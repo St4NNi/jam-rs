@@ -415,6 +415,9 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
+    /// The most bytes of one lent span in the tests of mapped reads, so they map many spans.
+    const MAP_BYTES: u64 = 4 << 10;
+
     /// Random stored seeds by key: color set id and, per entry of the set, seed locations.
     type Seeds = BTreeMap<u64, (u32, Vec<Vec<u32>>)>;
 
@@ -576,7 +579,9 @@ mod tests {
         let copied = write(directory.path(), &seeds, &sets, shape);
         let local = LocalFile::open(directory.path().join("seeds-12")).unwrap();
         assert!(local.with_mapped(0, 8, &mut |_| {}));
-        let mapped = SeedFile::open(Arc::new(local)).unwrap();
+        let mapped = SeedFile::open(Arc::new(local))
+            .unwrap()
+            .with_map_bytes(MAP_BYTES);
         let keys: Vec<u64> = seeds.keys().flat_map(|key| [*key, key + 1]).collect();
         let found = copied.find_seeds(&keys).unwrap();
         assert_eq!(mapped.find_seeds(&keys).unwrap(), found);
@@ -679,7 +684,9 @@ mod tests {
         write(directory.path(), &seeds, &sets, shape);
         let bytes = std::fs::read(directory.path().join("seeds-12")).unwrap();
         let source = Arc::new(Recording(bytes, Default::default()));
-        let file = SeedFile::open(source.clone()).unwrap();
+        let file = SeedFile::open(source.clone())
+            .unwrap()
+            .with_map_bytes(MAP_BYTES);
         *source.1.lock().unwrap() = (3, Vec::new());
         let keys: Vec<u64> = seeds.keys().step_by(7).copied().collect();
         let found = file.find_seeds(&keys).unwrap();
@@ -728,7 +735,9 @@ mod tests {
         let copied = write(directory.path(), &seeds, &[vec![1]], shape);
         let bytes = std::fs::read(directory.path().join("seeds-12")).unwrap();
         let lending = Arc::new(Lending(bytes, Default::default()));
-        let file = SeedFile::open(lending.clone()).unwrap();
+        let file = SeedFile::open(lending.clone())
+            .unwrap()
+            .with_map_bytes(MAP_BYTES);
         lending
             .1
             .iter()
@@ -741,11 +750,8 @@ mod tests {
             .1
             .each_ref()
             .map(|most| most.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(
-            lent > 0 && lent <= super::super::seed_file::MAP_BYTES,
-            "{lent}"
-        );
-        assert!(read > super::super::seed_file::MAP_BYTES, "{read}");
+        assert!(lent > 0 && lent <= MAP_BYTES, "{lent}");
+        assert!(read > MAP_BYTES, "{read}");
     }
 
     /// A flipped check-value bit in a singleton sketch bucket fails the lookup; without the

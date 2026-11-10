@@ -55,10 +55,9 @@ pub(crate) const CRCS_AT: usize = SECTIONS_AT + 16 * SECTIONS;
 pub(crate) const MANIFEST_AT: usize = CRCS_AT + 4 * SECTIONS;
 /// Where the CRC-32 of the header bytes before it lies.
 pub(crate) const HEADER_CRC_AT: usize = HEADER_BYTES as usize - 4;
-/// The most bytes that one mapping of a source lends to the reads of buckets and color sets,
-/// 4 KiB in tests so they map many spans. Pages stay resident only while they are mapped, and
-/// one mapping costs a few system calls.
-pub(crate) const MAP_BYTES: u64 = if cfg!(test) { 4 << 10 } else { 64 << 20 };
+/// The most bytes that one mapping of a source lends to the reads of buckets and color sets.
+/// Pages stay resident only while they are mapped, and one mapping costs a few system calls.
+const MAP_BYTES: u64 = 64 << 20;
 /// Bytes of the CRC-32 that ends every non-empty bucket, color set and contig table, so each
 /// read checks what it uses. It covers the unit's index, then its bytes.
 pub(crate) const UNIT_CHECK_BYTES: usize = 4;
@@ -155,6 +154,8 @@ pub struct SeedFile {
     /// Where the contig table of each entry starts in the file, then where the last one ends;
     /// empty without the locator part.
     table_starts: Vec<u64>,
+    /// The most bytes of one lent span, `MAP_BYTES`.
+    map_bytes: u64,
 }
 
 impl SeedFile {
@@ -212,6 +213,7 @@ impl SeedFile {
             sketch,
             locators,
             table_starts,
+            map_bytes: MAP_BYTES,
         })
     }
 
@@ -398,6 +400,13 @@ impl SeedFile {
         self.manifest.0.clone()
     }
 
+    /// The file with spans of at most `bytes` lent, so small files map many spans.
+    #[cfg(test)]
+    pub(crate) fn with_map_bytes(mut self, bytes: u64) -> Self {
+        self.map_bytes = bytes;
+        self
+    }
+
     /// Checks the CRC-32 of every section and of the manifest.
     #[cfg(test)]
     pub fn verify_checksums(&self) -> Result<(), IndexError> {
@@ -460,7 +469,7 @@ impl SeedFile {
         self.read_groups(ranges, &groups, mapped, &mut buffer, &mut visit)
     }
 
-    /// Visits `ranges` from spans of at most `MAP_BYTES` that the source lends without a copy,
+    /// Visits `ranges` from spans of at most `map_bytes` that the source lends without a copy,
     /// and returns the index of the first range not visited: that of the first span the source
     /// does not lend. A range larger than one span is read alone into `buffer`.
     fn lend_spans(
@@ -471,7 +480,7 @@ impl SeedFile {
     ) -> Result<usize, IndexError> {
         let mut mapped = 0;
         while let Some(first) = ranges.get(mapped) {
-            if first.end - first.start > MAP_BYTES {
+            if first.end - first.start > self.map_bytes {
                 let length = (first.end - first.start) as usize;
                 if buffer.len() < length {
                     buffer.resize(length, 0);
@@ -483,7 +492,8 @@ impl SeedFile {
                 continue;
             }
             let (mut end, mut next) = (first.end, mapped + 1);
-            let fits = |end: u64, range: &Range<u64>| range.end.max(end) - first.start <= MAP_BYTES;
+            let fits =
+                |end: u64, range: &Range<u64>| range.end.max(end) - first.start <= self.map_bytes;
             while let Some(range) = ranges.get(next).filter(|range| fits(end, range)) {
                 end = end.max(range.end);
                 next += 1;
