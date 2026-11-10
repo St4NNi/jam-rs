@@ -78,19 +78,19 @@ impl MemoryPlan {
                 .memory_budget
                 .saturating_add(searches)
         });
-        let margin = free / 8;
-        let fixed = storage.saturating_add(searches).saturating_add(margin);
-        let rest = free.saturating_sub(fixed);
-        let (tables, batch) = (rest / 8, rest / 4);
-        Self {
+        let mut plan = Self {
             free,
             storage,
             searches,
-            margin,
-            tables,
-            batch,
-            together: rest - tables - batch,
-        }
+            margin: free / 8,
+            tables: 0,
+            batch: 0,
+            together: 0,
+        };
+        let rest = free.saturating_sub(plan.fixed());
+        (plan.tables, plan.batch) = (rest / 8, rest / 4);
+        plan.together = rest - plan.tables - plan.batch;
+        plan
     }
 
     /// The fixed demands: pins and block cache, the searches and the margin.
