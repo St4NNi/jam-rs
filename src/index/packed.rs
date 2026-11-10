@@ -198,6 +198,21 @@ pub struct Contig {
     pub length: u64,
 }
 
+/// The four bases of each packed byte, the lowest two bits first.
+static UNPACKED: [[u8; 4]; 256] = {
+    let mut table = [[0u8; 4]; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        let mut base = 0;
+        while base < 4 {
+            table[byte][base] = b"ACGT"[(byte >> (2 * base)) & 3];
+            base += 1;
+        }
+        byte += 1;
+    }
+    table
+};
+
 /// An open packed sequence with the contig table of its entry. Opening only hints the header,
 /// which the first read checks; names are read only for the contigs asked for.
 pub struct PackedSequence {
@@ -320,9 +335,13 @@ impl PackedSequence {
         }
         let first_byte = (stored.start - BASES_AT) / BLOCK_BYTES * BLOCK_DATA;
         out.reserve((range.end - range.start) as usize);
-        for position in range.clone() {
-            let byte = packed[(position / 4 - first_byte) as usize];
-            out.push(b"ACGT"[usize::from((byte >> (2 * (position % 4))) & 3)]);
+        // Each byte holds four bases; the first and the last byte may hold some only.
+        let (first, last) = (range.start / 4, range.end.div_ceil(4));
+        for at in first..last {
+            let bases = &UNPACKED[usize::from(packed[(at - first_byte) as usize])];
+            let from = (range.start.max(4 * at) - 4 * at) as usize;
+            let to = (range.end.min(4 * at + 4) - 4 * at) as usize;
+            out.extend_from_slice(&bases[from..to]);
         }
         for run in self.table.runs_in(range.clone()) {
             let from = run.start.max(range.start) - range.start;

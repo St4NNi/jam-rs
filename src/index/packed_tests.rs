@@ -70,6 +70,15 @@ fn packed_round_trip() {
             assert_eq!(out, expected[16_383..16_390]);
             packed.read(index, 350..402, &mut out).unwrap();
             assert_eq!(out, expected[350..402]);
+            // Every start and end within a packed byte, across a block end.
+            for start in 16_380..16_388 {
+                for end in start..start + 9 {
+                    packed
+                        .read(index, start as u64..end as u64, &mut out)
+                        .unwrap();
+                    assert_eq!(out, expected[start..end], "{start}..{end}");
+                }
+            }
         }
         start += length;
     }
