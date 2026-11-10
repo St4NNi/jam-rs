@@ -335,17 +335,21 @@ impl EntryRequest<'_> {
         let kept = std::sync::atomic::AtomicUsize::new(0);
         let mut reused = (self.kept).map_or_else(Vec::new, |kept| std::mem::take(&mut *lock(kept)));
         if reused.len() != windows.len() {
-            reused = vec![None; windows.len()];
+            reused = (0..windows.len()).map(|_| None).collect();
         }
+        let reused_bytes: Vec<usize> = (reused.iter())
+            .map(|reused| reused.as_ref().map_or(0, |(_, bytes)| *bytes))
+            .collect();
         // Contigs are prepared and aligned on all threads, as an entry may hold thousands of
-        // contigs with one window each.
+        // contigs with one window each. A kept list is moved, so its fragments keep the bytes
+        // they hold and are charged as when aligned.
         let prepared: Vec<(ContigState, AlignWork)> = windows
             .par_iter()
-            .zip(&reused)
+            .zip(reused.into_par_iter())
             .map(|(windows, reused)| {
                 let mut work = AlignWork::default();
                 if let Some((list, _)) = reused {
-                    return (ContigState::Done(Ok(list.clone())), work);
+                    return (ContigState::Done(Ok(list)), work);
                 }
                 let round = control
                     .check()
@@ -393,9 +397,7 @@ impl EntryRequest<'_> {
         });
         let batch = order.len().div_ceil(REACH_BATCHES).max(LEAST_BATCH);
         // The bytes of the fragments of each contig, kept or not.
-        let mut needed: Vec<usize> = (reused.iter())
-            .map(|reused| reused.as_ref().map_or(0, |(_, bytes)| *bytes))
-            .collect();
+        let mut needed = reused_bytes;
         for part in order.chunks(batch) {
             if required.is_some_and(|required| self.short_of(&states, required)) {
                 return Ok((None, work, None));
@@ -441,23 +443,33 @@ impl EntryRequest<'_> {
         }
         // Their fragments are added in contig order, so the limit acts as on one thread.
         let within = config.keep_within_limits;
-        let snapshot = (self.kept.filter(|_| !within)).map(|kept| {
-            let saved = states
-                .iter()
-                .zip(&needed)
-                .map(|(state, &bytes)| match state {
-                    ContigState::Done(Ok(list)) => Some((list.clone(), bytes)),
+        // The first contig that failed fails the entry, as `collect` would find. When it passed a
+        // limit, the lists of the contigs that did not fail are kept for the next try.
+        let failed = states
+            .iter()
+            .position(|state| matches!(state, ContigState::Done(Err(_))));
+        if let (Some(kept), Some(failed), false) = (self.kept, failed, within) {
+            let mut saved = Vec::with_capacity(states.len());
+            let mut failure = None;
+            for (at, (state, bytes)) in states.into_iter().zip(needed).enumerate() {
+                saved.push(match state {
+                    ContigState::Done(Ok(list)) => Some((list, bytes)),
+                    ContigState::Done(Err(error)) if at == failed => {
+                        failure = Some(error);
+                        None
+                    }
                     _ => None,
                 });
-            (kept, saved.collect::<Vec<_>>())
-        });
-        let collected = Self::collect(config, states, needed);
-        if let (Err(error), Some((kept, saved))) = (&collected, snapshot)
-            && error.passed_limit().is_some()
-        {
-            *lock(kept) = saved;
+            }
+            let Some(failure) = failure else {
+                unreachable!("the failed contig is found");
+            };
+            if failure.passed_limit().is_some() {
+                *lock(kept) = saved;
+            }
+            return Err(failure);
         }
-        let (list, limited) = collected?;
+        let (list, limited) = Self::collect(config, states, needed)?;
         Ok((Some(list), work, limited))
     }
 

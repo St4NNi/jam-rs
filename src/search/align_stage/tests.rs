@@ -823,3 +823,94 @@ fn decided_within_limits() {
     assert_eq!((note.left_out_contigs, note.kept), (1, 1.0));
     assert!(note.limit.contains("the alignment windows of one contig"));
 }
+
+/// The lists of contigs kept from a try that passed a limit are moved into the next try, so each
+/// fragment is charged the bytes it holds when aligned fresh, and near the fragment limit of the
+/// entry the next try decides as a fresh one.
+#[test]
+fn kept_lists_charged_same() {
+    let directory = tempfile::tempdir().unwrap();
+    let query = random_bases(&mut rng(0x6e7), 75_000);
+    let flanked = |seed: u64, piece: &[u8]| {
+        let flank = |at: u64| random_bases(&mut rng(seed + at), 2_000);
+        [flank(0), piece.to_vec(), flank(1)].concat()
+    };
+    let contigs = vec![
+        ("c0".to_string(), flanked(10, &query[..3_000])),
+        ("c1".to_string(), flanked(20, &query[3_000..])),
+    ];
+    let shard = build(directory.path(), &[("two".to_string(), contigs)]);
+    let located = located(&shard, 0, &query, 300);
+    let packed = shard.packed(0).unwrap();
+    let defaults = AlignStageConfig::default();
+    let prepared = PreparedQuery::new(&query, false, &defaults).unwrap();
+    let (rule, workspace) = (rule("0.9"), AlignStageWorkspace::default());
+    let charge = |list: &[Fragment]| list.iter().map(place::fragment_bytes).sum::<usize>();
+    let fresh = |located: &LocatedEntry, config: &AlignStageConfig| {
+        entry_fragments(
+            &packed,
+            &prepared,
+            located,
+            config,
+            &rule,
+            &workspace,
+            no_stop(),
+        )
+    };
+    // The windows of the second contig pass a window limit of 64 KiB, those of the first not.
+    let narrow = |fragments| AlignStageConfig {
+        max_window_bases: 64 << 10,
+        max_fragment_bytes: fragments,
+        ..defaults
+    };
+    let first_try = |config: &AlignStageConfig, kept: &KeptContigs| {
+        let tried = align_packed_entry(
+            &packed,
+            &prepared,
+            &located,
+            config,
+            &rule,
+            &workspace,
+            no_stop(),
+            Some(kept),
+        );
+        let passed = tried.err().and_then(|error| error.passed_limit());
+        assert!(matches!(passed, Some((Limit::WindowBases, _))));
+    };
+    let kept = KeptContigs::default();
+    first_try(&narrow(defaults.max_fragment_bytes), &kept);
+    let first_contig = LocatedEntry {
+        alignment_windows: located.alignment_windows[..1].to_vec(),
+        ..located.clone()
+    };
+    let (alone, _, _) = fresh(&first_contig, &defaults).unwrap();
+    {
+        let held = lock(&kept);
+        let list = &held[0].as_ref().unwrap().0;
+        assert!(held[1].is_none() && !alone.is_empty());
+        assert_eq!((list, charge(list)), (&alone, charge(&alone)));
+    }
+    let (all, _, _) = fresh(&located, &defaults).unwrap();
+    let total = charge(&all);
+    for limit in [total - 1, total] {
+        let config = AlignStageConfig {
+            max_fragment_bytes: limit,
+            ..defaults
+        };
+        let kept = KeptContigs::default();
+        first_try(&narrow(limit), &kept);
+        let again = align_packed_entry(
+            &packed,
+            &prepared,
+            &located,
+            &config,
+            &rule,
+            &workspace,
+            no_stop(),
+            Some(&kept),
+        );
+        let fresh = fresh(&located, &config);
+        assert_eq!(again.is_ok(), fresh.is_ok(), "{limit} of {total}");
+        assert_eq!(again.is_ok(), limit == total);
+    }
+}
