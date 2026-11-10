@@ -39,7 +39,7 @@ pub use reshard::{ReshardOptions, Split, reshard};
 pub use seed_file::{
     ColorSetId, ColorSets, SEED_KEY_BITS, SeedFile, SeedLocation, StoredSeed, seed_key,
 };
-pub use shard::{Shard, ShardStats};
+pub use shard::{ContigTables, Shard, ShardStats};
 pub use sources::{IndexHead, Location, ShardOptions};
 pub use warm::warm;
 

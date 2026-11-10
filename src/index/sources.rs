@@ -6,6 +6,7 @@
 use super::manifest::{FileRecord, Manifest};
 use super::packed::{BASES_AT, BLOCK_BYTES};
 use super::plan::{Pin, Place, Plan, etag_file, header_starts};
+use super::shard::ContigTables;
 use super::{AtPath, IndexError};
 use crate::storage::{
     BlockCache, ChangeHook, Checked, LocalFile, MappedFile, PinnedPages, PinnedSource, ReadAt,
@@ -225,6 +226,8 @@ pub struct ShardOptions {
     /// A cache directory warmed by `jam index warm`; the ranges its plan pins are read from
     /// there. Without a plan for the shard nothing is pinned.
     pub pins: Option<PathBuf>,
+    /// The decoded contig tables that the shards of a run keep together.
+    pub tables: Option<Arc<ContigTables>>,
 }
 
 /// The file sources of one open shard.

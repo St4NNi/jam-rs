@@ -317,6 +317,7 @@ fn open_s3(config: &S3Config, pins: Option<&Path>, shards: usize) -> Vec<Shard> 
     let options = ShardOptions {
         cache: Some(BlockCache::open(&cache, runtime()).unwrap()),
         pins: pins.map(Path::to_path_buf),
+        ..ShardOptions::default()
     };
     // Shards open at the same time, as `jam search` opens them.
     (0..shards)

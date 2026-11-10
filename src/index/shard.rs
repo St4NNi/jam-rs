@@ -19,11 +19,52 @@ use std::ops::Range;
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-/// Bytes of decoded contig tables that a shard keeps for the next uses of their entries.
-const CONTIG_TABLE_BYTES: usize = 256 << 20;
+/// Decoded contig tables kept for the next uses of their entries, shared by all shards opened
+/// with it, within one budget in bytes. A table larger than the budget is never kept.
+pub struct ContigTables {
+    tables: foyer::Cache<(u64, u32), Arc<ContigTable>>,
+    bytes: usize,
+}
+
+impl ContigTables {
+    /// Tables that hold at most `bytes` bytes together.
+    pub fn new(bytes: usize) -> Self {
+        // One part, so the budget bounds all tables together and not each part of it.
+        let tables = foyer::CacheBuilder::new(bytes.max(1))
+            .with_shards(1)
+            .with_weighter(|_: &(u64, u32), table: &Arc<ContigTable>| table.memory_bytes())
+            .build();
+        Self { tables, bytes }
+    }
+
+    /// The budget in bytes.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The bytes that the kept tables take.
+    #[cfg(test)]
+    pub(crate) fn usage(&self) -> usize {
+        self.tables.usage()
+    }
+
+    fn get(&self, shard: u64, entry: u32) -> Option<Arc<ContigTable>> {
+        (self.tables.get(&(shard, entry))).map(|kept| Arc::clone(kept.value()))
+    }
+
+    /// Keeps `table` if it fits the budget; older tables make room for it.
+    fn keep(&self, shard: u64, entry: u32, table: &Arc<ContigTable>) {
+        if table.memory_bytes() <= self.bytes {
+            self.tables.insert((shard, entry), Arc::clone(table));
+        }
+    }
+}
+
+/// The number that the next shard opened takes, so shards share one table budget.
+static NEXT_SHARD: AtomicU64 = AtomicU64::new(0);
 
 /// Sizes and counts of a shard, for `jam stats`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -57,9 +98,11 @@ pub struct Shard {
     open_seconds: f64,
     /// Whether a search has reported `open_seconds` already.
     open_reported: AtomicBool,
-    /// Checked contig tables by entry, kept up to `CONTIG_TABLE_BYTES`, so the queries of a run
-    /// decode the table of an entry they all reach once.
-    tables: foyer::Cache<u32, Arc<ContigTable>>,
+    /// The checked contig tables that the shards opened with them keep, so the queries of a run
+    /// decode the table of an entry they all reach once; `None` keeps none.
+    tables: Option<Arc<ContigTables>>,
+    /// The number of the shard in `tables`.
+    number: u64,
 }
 
 impl Shard {
@@ -112,9 +155,8 @@ impl Shard {
             seeds,
             open_seconds: started.elapsed().as_secs_f64(),
             open_reported: AtomicBool::new(false),
-            tables: foyer::CacheBuilder::new(CONTIG_TABLE_BYTES)
-                .with_weighter(|_: &u32, table: &Arc<ContigTable>| table.memory_bytes())
-                .build(),
+            tables: options.tables.clone(),
+            number: NEXT_SHARD.fetch_add(1, Ordering::Relaxed),
         })
     }
 
@@ -180,11 +222,14 @@ impl Shard {
     /// Opens the packed sequence of an entry (stage 3) with its contig table. Its header is
     /// checked by the first read.
     pub fn packed(&self, entry: u32) -> Result<PackedSequence, IndexError> {
-        let table = match self.tables.get(&entry) {
-            Some(kept) => Arc::clone(kept.value()),
+        let kept = (self.tables.as_ref()).and_then(|tables| tables.get(self.number, entry));
+        let table = match kept {
+            Some(table) => table,
             None => {
                 let table = Arc::new(self.contig_table(entry)?);
-                self.tables.insert(entry, Arc::clone(&table));
+                if let Some(tables) = &self.tables {
+                    tables.keep(self.number, entry, &table);
+                }
                 table
             }
         };

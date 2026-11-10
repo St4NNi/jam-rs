@@ -196,6 +196,7 @@ fn warm_plasmid_timing() {
                 BlockCache::open(&CacheConfig::new(256 << 20, 64 << 10), runtime()).unwrap(),
             ),
             pins: Some(cache),
+            ..ShardOptions::default()
         };
         let shard = Shard::open_with(&location, &options).unwrap();
         time_prepare(name, &shard, &query);

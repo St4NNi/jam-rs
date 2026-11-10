@@ -75,8 +75,6 @@ fn check_every_seed(shard: &Shard, entries: &[Vec<Vec<u8>>]) {
             }))
             .collect();
         assert_eq!(shard.contig_table(entry).unwrap().starts(), bounds);
-        // Opened again, the entry takes its kept contig table.
-        assert_eq!(shard.packed(entry).unwrap().contig_starts(), bounds);
     }
 }
 
@@ -549,4 +547,46 @@ fn sketch_only_shards() {
     }
     let mixed = [whole, full];
     assert!(reshard(&mixed, &directory.path().join("mixed"), &options).is_err());
+}
+
+/// Two shards keep their contig tables within one shared budget: together they never hold more,
+/// a table of each is found again, and a table larger than the budget is never kept.
+#[test]
+fn tables_share_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let entries = generated_entries(6);
+    let shard = test_shard(directory.path(), &entries);
+    let path = shard.sequence_path(0).unwrap().with_extension("jam");
+    let bytes: Vec<usize> = (0..6)
+        .map(|e| shard.contig_table(e).unwrap().memory_bytes())
+        .collect();
+    let open = |tables: &Arc<ContigTables>| {
+        let options = ShardOptions {
+            tables: Some(Arc::clone(tables)),
+            ..ShardOptions::default()
+        };
+        Shard::open_with(&Location::File(path.clone()), &options).unwrap()
+    };
+    // Room for three tables of the six of each shard.
+    let budget = bytes.iter().take(3).sum::<usize>() + 1;
+    let tables = Arc::new(ContigTables::new(budget));
+    let (one, two) = (open(&tables), open(&tables));
+    for entry in 0..6 {
+        for shard in [&one, &two] {
+            let packed = shard.packed(entry).unwrap();
+            assert_eq!(
+                packed.contig_starts(),
+                shard.contig_table(entry).unwrap().starts()
+            );
+            assert!(tables.usage() <= budget, "{} of {budget}", tables.usage());
+        }
+    }
+    assert!(tables.usage() >= bytes[5].min(bytes[4]));
+    // Each table alone takes more than this budget.
+    let small = Arc::new(ContigTables::new(bytes.iter().min().unwrap() - 1));
+    let shard = open(&small);
+    for entry in 0..6 {
+        shard.packed(entry).unwrap();
+    }
+    assert_eq!(small.usage(), 0);
 }
