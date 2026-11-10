@@ -558,6 +558,9 @@ fn still_window_kept() {
     let aligned = align_located(&shard, &query, false, &located, &rule("0.9"));
     assert!(aligned.decision.qualifies);
     assert!(aligned.work.widenings > 0);
+    // Three rounds read both windows, then the second alone twice; without the kept window
+    // they read six.
+    assert_eq!((aligned.work.windows, aligned.work.widenings), (5, 2));
     let mut found: Vec<(Interval, String)> = (fragments(&aligned).into_iter())
         .map(|fragment| {
             (
