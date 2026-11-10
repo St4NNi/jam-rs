@@ -10,6 +10,7 @@ use crate::search::SearchConfig;
 use crate::service::{
     Reopen, ServedShard, Server, ServerLimits, ServiceError, bind, parse_address,
 };
+use crate::storage::lock;
 use clap::Args;
 use iroh::{EndpointAddr, SecretKey};
 use std::fs::OpenOptions;
@@ -89,12 +90,6 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
         shutdown.map_err(|error| ServiceError::Io(std::io::Error::other(error)))?;
         Ok(())
     })
-}
-
-fn lock(storage: &Mutex<ShardStorage>) -> std::sync::MutexGuard<'_, ShardStorage> {
-    storage
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Opens the shard again, with a fresh read of its manifest, for when an object of it on S3 was

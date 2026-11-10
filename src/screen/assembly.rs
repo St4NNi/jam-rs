@@ -19,6 +19,7 @@ use crate::loss::MissModel;
 use crate::search::QueryKmers;
 use crate::search::{SearchControl, Stopped};
 use crate::seeds::Seeder;
+use crate::storage::lock;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -400,10 +401,7 @@ impl<'a> Screener<'a> {
         if record.contigs <= 1 {
             return Ok(record.bases);
         }
-        let mut shortest = self
-            .shortest
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut shortest = lock(&self.shortest);
         if let Some(&length) = shortest.get(&entry) {
             return Ok(length);
         }

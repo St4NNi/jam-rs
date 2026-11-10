@@ -7,9 +7,10 @@ use super::protocol::{Reply, SearchRequest};
 use crate::index::Shard;
 use crate::report::{Record, ReportError};
 use crate::search::{EntryEvent, SearchConfig, SearchControl, Searcher};
+use crate::storage::lock;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 /// Entry events held between the search and their messages.
@@ -47,7 +48,7 @@ impl ServedShard {
 
     /// The shard that searches use now.
     fn current(&self) -> Arc<Shard> {
-        let shard = self.shard.lock().unwrap_or_else(PoisonError::into_inner);
+        let shard = lock(&self.shard);
         Arc::clone(&shard)
     }
 
@@ -60,7 +61,7 @@ impl ServedShard {
         if !searched.is_stale() {
             return;
         }
-        let mut shard = self.shard.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut shard = lock(&self.shard);
         if Arc::ptr_eq(&shard, searched)
             && let Some(opened) = reopen()
         {
