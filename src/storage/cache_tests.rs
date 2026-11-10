@@ -250,9 +250,10 @@ fn long_read_ahead() {
         let cache = BlockCache::open(&config, runtime()).unwrap();
         let cached = cache.wrap(Arc::new(source), DIGEST, None).unwrap();
         let mut out = vec![0; data.len()];
-        match ahead {
-            true => crate::storage::read_exact_ahead(&cached, 0, &mut out).unwrap(),
-            false => cached.read_exact_at(0, &mut out).unwrap(),
+        if ahead {
+            crate::storage::read_exact_ahead(&cached, 0, &mut out).unwrap()
+        } else {
+            cached.read_exact_at(0, &mut out).unwrap()
         }
         assert!(out == data);
         // A plain read asks for its next parts too.

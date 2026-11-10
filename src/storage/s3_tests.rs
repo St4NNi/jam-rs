@@ -109,9 +109,12 @@ fn replaced_object_refused() {
     let replaced = Arc::new(AtomicBool::new(false));
     let server = serve({
         let (old, new, replaced) = (old.clone(), new.clone(), Arc::clone(&replaced));
-        move |_, request| match replaced.load(Ordering::SeqCst) {
-            true => Reply::object(&new, request),
-            false => Reply::object(&old, request),
+        move |_, request| {
+            if replaced.load(Ordering::SeqCst) {
+                Reply::object(&new, request)
+            } else {
+                Reply::object(&old, request)
+            }
         }
     });
     let config = config(&server, quick());
@@ -145,9 +148,12 @@ fn check_reads_counted() {
     let replaced = Arc::new(AtomicBool::new(false));
     let server = serve({
         let (old, replaced) = (data.clone(), Arc::clone(&replaced));
-        move |_, request| match replaced.load(Ordering::SeqCst) {
-            true => Reply::object(&old[1..], request),
-            false => Reply::object(&old, request),
+        move |_, request| {
+            if replaced.load(Ordering::SeqCst) {
+                Reply::object(&old[1..], request)
+            } else {
+                Reply::object(&old, request)
+            }
         }
     });
     let config = config(&server, quick());

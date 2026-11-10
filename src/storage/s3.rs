@@ -365,9 +365,10 @@ impl S3Object {
             };
             this.etags.end_check(&this.location, &latch, &result);
         };
-        match self.is_known() {
-            true => drop(self.runtime.spawn_blocking(check)),
-            false => check(),
+        if self.is_known() {
+            drop(self.runtime.spawn_blocking(check))
+        } else {
+            check()
         }
     }
 

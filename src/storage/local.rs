@@ -69,9 +69,10 @@ impl ReadAt for LocalFile {
     }
 
     fn read_cost(&self) -> ReadCost {
-        match self.on_ceph {
-            true => ReadCost::Network,
-            false => ReadCost::Local,
+        if self.on_ceph {
+            ReadCost::Network
+        } else {
+            ReadCost::Local
         }
     }
 
