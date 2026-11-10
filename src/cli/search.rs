@@ -3,7 +3,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::memory::{align_budget, available};
+use super::memory::{align_budget, align_budget_now, available};
 use super::rule::RuleArgs;
 use super::storage::{CacheArgs, ShardStorage, shard_name};
 use super::{CliError, output_writer};
@@ -263,6 +263,15 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
         let (name, sequence) = &batch[index];
         sink.totals = QueryTotals::new(name);
         let query = Query { name, sequence };
+        // The room to raise a limit is read again for each query, as the use of memory changes.
+        let budget = align_budget_now(storage.ram_budget(), at_once);
+        let config = SearchConfig {
+            align: AlignStageConfig {
+                memory_budget: budget,
+                ..config.align
+            },
+            ..config
+        };
         let shared = share(sequence, pool, &config);
         let shared_of = |shard: usize| shared[first_of[shard]].as_ref();
         if at_once == 1 {

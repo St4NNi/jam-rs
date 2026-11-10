@@ -47,7 +47,7 @@ pub(super) fn available() -> Option<u64> {
 /// free now, less `taken` and what the searches take, shared by the searches. Without a known
 /// free RAM, the fixed budget of the stage 3 settings, which it says on the standard error.
 pub(super) fn align_budget(taken: u64, searches: usize) -> u64 {
-    let free = lowest_of(|text| cgroup_room(text, Path::new(ROOT)));
+    let free = free_room();
     if free.is_none() {
         let fixed = ByteSize(AlignStageConfig::default().memory_budget);
         eprintln!(
@@ -57,6 +57,17 @@ pub(super) fn align_budget(taken: u64, searches: usize) -> u64 {
         );
     }
     align_budget_of(free, taken, searches)
+}
+
+/// As `align_budget`, with the RAM free now, and without the line on the standard error.
+pub(super) fn align_budget_now(taken: u64, searches: usize) -> u64 {
+    align_budget_of(free_room(), taken, searches)
+}
+
+/// The RAM free now for the process: the room of its cgroup, or the RAM the machine has
+/// available, whichever is less.
+fn free_room() -> Option<u64> {
+    lowest_of(|text| cgroup_room(text, Path::new(ROOT)))
 }
 
 fn align_budget_of(free: Option<u64>, taken: u64, searches: usize) -> u64 {
@@ -101,8 +112,9 @@ fn cgroup_limit(own: &str, root: &Path) -> Option<u64> {
 /// The least room, memory limit less use, of the cgroup in `own` and those above it, below
 /// `root`. With cgroup v2 the limit is the lower of `memory.max` and `memory.high`, above which
 /// the kernel slows the process down, and `memory.current` is the use; with v1 they are
-/// `memory.limit_in_bytes` and `memory.usage_in_bytes`. In a container with its own cgroup
-/// namespace, as in a Kubernetes pod, the cgroup of the container is the root.
+/// `memory.limit_in_bytes` and `memory.usage_in_bytes`. The use leaves out the file pages of
+/// `memory.stat`, which the kernel reclaims, as `MemAvailable` does. In a container with its own
+/// cgroup namespace, as in a Kubernetes pod, the cgroup of the container is the root.
 fn cgroup_room(own: &str, root: &Path) -> Option<u64> {
     cgroup_least(own, root, true, |limit, used| {
         limit.saturating_sub(used.unwrap_or(0))
@@ -118,6 +130,11 @@ fn cgroup_least(
     value: impl Fn(u64, Option<u64>) -> u64,
 ) -> Option<u64> {
     let v2 = own.lines().find_map(|line| line.strip_prefix("0::"));
+    // The file pages in `memory.stat`, active and inactive, of the cgroup and those below it.
+    let file_keys = match v2 {
+        Some(_) => ["inactive_file", "active_file"],
+        None => ["total_inactive_file", "total_active_file"],
+    };
     let (base, (file, use_file), path) = match v2 {
         Some(path) => (root.to_path_buf(), ("memory.max", "memory.current"), path),
         None => {
@@ -143,13 +160,27 @@ fn cgroup_least(
             (limit, high) => limit.or(high),
         };
         if let Some(limit) = limit {
-            let value = value(limit, read(directory.join(use_file)));
+            let stat = std::fs::read_to_string(directory.join("memory.stat")).unwrap_or_default();
+            let reclaimable: u64 = file_keys
+                .iter()
+                .filter_map(|key| stat_value(&stat, key))
+                .sum();
+            let used = read(directory.join(use_file)).map(|used| used.saturating_sub(reclaimable));
+            let value = value(limit, used);
             least = Some(least.map_or(value, |least| least.min(value)));
         }
         if directory == base || !directory.pop() || !directory.starts_with(&base) {
             return least;
         }
     }
+}
+
+/// The value of `key` in the text of a `memory.stat` file.
+fn stat_value(stat: &str, key: &str) -> Option<u64> {
+    let line = stat
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some(key))?;
+    line.split_whitespace().nth(1)?.parse().ok()
 }
 
 #[cfg(test)]
@@ -213,6 +244,36 @@ mod tests {
         std::fs::write(root.path().join("memory.max"), "2147483648\n").unwrap();
         std::fs::write(root.path().join("memory.current"), "1073741824\n").unwrap();
         assert_eq!(cgroup_room("0::/\n", root.path()), Some(1 << 30));
+    }
+
+    /// The file pages that a cgroup holds, as the reads of a search leave them, count as room.
+    /// This changes only the budget for raising a limit that an entry passed, so such an entry
+    /// is raised instead of decided within its limits.
+    #[test]
+    fn file_pages_free() {
+        let (gib, root) = (1u64 << 30, tempfile::tempdir().unwrap());
+        let job = root.path().join("job");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("memory.max"), "17179869184\n").unwrap();
+        std::fs::write(job.join("memory.current"), "16106127360\n").unwrap();
+        // 15 GiB used, 1 GiB of it anonymous; 10 GiB inactive and 4 GiB active file pages.
+        let stat = "anon 1073741824\nfile 15032385536\nactive_anon 0\n\
+                    inactive_file 10737418240\nactive_file 4294967296\n";
+        std::fs::write(job.join("memory.stat"), stat).unwrap();
+        assert_eq!(cgroup_room("0::/job\n", root.path()), Some(15 * gib));
+        std::fs::remove_file(job.join("memory.stat")).unwrap();
+        assert_eq!(cgroup_room("0::/job\n", root.path()), Some(gib));
+        // cgroup v1 counts the pages of the cgroups below it under `total_`.
+        let v1 = root.path().join("memory/job");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::write(v1.join("memory.limit_in_bytes"), "4294967296\n").unwrap();
+        std::fs::write(v1.join("memory.usage_in_bytes"), "4294967296\n").unwrap();
+        let stat = "inactive_file 1\ntotal_inactive_file 1073741824\ntotal_active_file 0\n";
+        std::fs::write(v1.join("memory.stat"), stat).unwrap();
+        assert_eq!(cgroup_room("4:memory:/job\n", root.path()), Some(gib));
+        // Without the file pages one search has no budget to raise a limit; with them, 13.5 GiB.
+        assert_eq!(align_budget_of(Some(gib), 0, 1), 0);
+        assert_eq!(align_budget_of(Some(15 * gib), 0, 1), 27 * gib / 2);
     }
 
     #[test]
