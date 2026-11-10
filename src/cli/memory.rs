@@ -45,8 +45,9 @@ pub(super) fn available() -> Option<u64> {
 /// How a search run shares the RAM free for it once its shards are open: the pins and the block
 /// cache, the working memory of each search at once, a margin for estimates that are too low,
 /// and, of the rest, a share for the contig tables, one for the lookup keys and records of one
-/// batch of queries, and one for the queries searched at the same time. The parts never sum to
-/// more than the free RAM, so more RAM gives larger shares. The stage 3 budget is no share: it is
+/// batch of queries, and one for the queries searched at the same time. The first three are fixed
+/// demands, which can exceed the free RAM; then the shares are zero. Otherwise all parts sum to at
+/// most the free RAM, so more RAM gives larger shares. The stage 3 budget is no share: it is
 /// read from the free RAM before each query searched alone, when no other query runs and the
 /// contig tables are given back.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -72,9 +73,14 @@ impl MemoryPlan {
     /// tables take an eighth, a batch a quarter, and the queries at the same time the remainder.
     pub(super) fn of(free: Option<u64>, storage: u64, searches: usize) -> Self {
         let searches = SEARCH_BYTES.saturating_mul(searches.max(1) as u64);
-        let free = free.unwrap_or(AlignStageConfig::default().memory_budget + searches);
+        let free = free.unwrap_or_else(|| {
+            AlignStageConfig::default()
+                .memory_budget
+                .saturating_add(searches)
+        });
         let margin = free / 8;
-        let rest = (free.saturating_sub(storage).saturating_sub(searches)).saturating_sub(margin);
+        let fixed = storage.saturating_add(searches).saturating_add(margin);
+        let rest = free.saturating_sub(fixed);
         let (tables, batch) = (rest / 8, rest / 4);
         Self {
             free,
@@ -85,6 +91,11 @@ impl MemoryPlan {
             batch,
             together: rest - tables - batch,
         }
+    }
+
+    /// The fixed demands: pins and block cache, the searches and the margin.
+    pub(super) fn fixed(&self) -> u64 {
+        (self.storage.saturating_add(self.searches)).saturating_add(self.margin)
     }
 
     /// The plan as a line for the standard error.
@@ -351,6 +362,8 @@ mod tests {
         let entries = vec![vec![random_bases(&mut rng(11), 20_000)]];
         test_shard(directory.path(), &entries);
         let mut storage = ShardStorage::new().unwrap();
+        // A table budget of its own, as the share from the RAM free now can be zero.
+        storage.set_tables_bytes(64 << 20);
         let path = directory.path().join("shard.jam");
         let shards = storage.open_all(&[path.clone(), path], &CacheArgs::default(), false);
         let shards = shards.unwrap();
@@ -396,10 +409,14 @@ mod tests {
             for storage in [0, gib, 6 * gib] {
                 for searches in [1, 4, 16] {
                     let plan = MemoryPlan::of(Some(free), storage, searches);
-                    let parts = [plan.storage, plan.searches, plan.margin];
                     let shares = plan.tables + plan.batch + plan.together;
-                    let taken: u64 = parts.iter().sum();
-                    assert!(taken + shares <= free || shares == 0, "{plan:?}");
+                    let fixed = plan.storage + plan.searches + plan.margin;
+                    assert_eq!(plan.fixed(), fixed);
+                    // Fixed demands above the free RAM leave no shares; else all parts fit.
+                    match fixed <= free {
+                        true => assert!(fixed + shares <= free, "{plan:?}"),
+                        false => assert_eq!(shares, 0, "{plan:?}"),
+                    }
                     assert!(plan.together >= plan.batch && plan.batch >= plan.tables);
                     let budget = align_budget_of(Some(free), storage, 0, searches);
                     let left = free.saturating_sub(storage);
@@ -408,6 +425,12 @@ mod tests {
                 }
             }
         }
+        // 512 MiB free and one search: 1,600 MiB of fixed demands, so no shares.
+        let small = MemoryPlan::of(Some(gib / 2), 0, 1);
+        assert_eq!(small.fixed(), (1_600u64) << 20);
+        assert_eq!((small.tables, small.batch, small.together), (0, 0, 0));
+        // An extreme search count without a known free RAM saturates instead of overflowing.
+        assert_eq!(MemoryPlan::of(None, 0, usize::MAX).free, u64::MAX);
         // 16 GiB free, a local shard and one search: 2 GiB margin and 12.5 GiB to share.
         let plan = MemoryPlan::of(Some(16 * gib), 0, 1);
         assert_eq!(
