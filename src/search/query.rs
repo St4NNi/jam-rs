@@ -87,6 +87,18 @@ impl QueryKmers {
         Ok(Self::from_kept(seeder, query.len(), exact, lookups, kmers))
     }
 
+    /// All lookups that `plan` makes on `query` with their query starts, as `filtered` makes
+    /// them, and the number of query k-mers.
+    pub fn all_lookups(
+        seeder: &Seeder,
+        query: &[u8],
+        circular: bool,
+        plan: &LookupPlan,
+    ) -> (Vec<(u64, u32)>, u64) {
+        let (scanned, exact) = scanned(seeder, query, circular);
+        (make(seeder, &scanned, plan, 0..query.len()), exact)
+    }
+
     /// The number of lookups that `plan` makes on `query`, and their distinct seed keys,
     /// ascending. Each chunk of lookups is turned into keys at once, so the lookups are never
     /// held together.

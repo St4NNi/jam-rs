@@ -784,7 +784,8 @@ fn shared_pass_same() {
             stop: &stop,
         };
         let (sender, receiver) = sync_channel(1 << 16);
-        let shared = searcher.search_prepared(query, false, &config, control, &sender, prepared);
+        let shared =
+            searcher.search_prepared(query, false, &config, control, &sender, prepared, None);
         drop(sender);
         let mut shared_events = BTreeMap::<u32, Vec<EntryEvent>>::new();
         for event in receiver {
@@ -799,5 +800,66 @@ fn shared_pass_same() {
         };
         assert_eq!(without_times(shared.unwrap()), without_times(alone));
         assert_eq!(shared_events, alone_events);
+    }
+}
+
+/// A query searched with the parts made once for all shards of its seed scheme gives the same
+/// events and summaries, apart from the times, as searched alone; with a shared pass too. Parts
+/// made for other settings are not used.
+#[test]
+fn shared_query_same() {
+    let directory = tempfile::tempdir().unwrap();
+    let (shard, query) = planted_shard(directory.path());
+    let queries: Vec<Vec<u8>> = vec![query.clone(), reverse_complement(&query[2_500..4_000])];
+    let config = config(SearchStage::Align);
+    let searcher = Searcher::new(&shard).unwrap();
+    let pairs: Vec<(&[u8], bool)> = queries.iter().map(|q| (q.as_slice(), false)).collect();
+    let without_times = |mut summary: SearchSummary| {
+        summary.sketch.seconds = 0.0;
+        summary.locate.seconds = 0.0;
+        summary.align.seconds = 0.0;
+        summary.times = Default::default();
+        format!("{summary:?}")
+    };
+    let other = SearchConfig {
+        flank: 2_000,
+        ..config
+    };
+    for pass in [false, true] {
+        for (index, query) in queries.iter().enumerate() {
+            let (alone, alone_events) = search(&shard, query, false, &config, false);
+            let alone = without_times(alone);
+            for (made, lookups) in [(&config, true), (&config, false), (&other, true)] {
+                let shared = searcher.share_query(query, false, made, lookups);
+                let scheme = shard.manifest().parameters.scheme;
+                assert_eq!(shared.fits(scheme, query, false, &config), made == &config);
+                let stop = AtomicBool::new(false);
+                let control = SearchControl {
+                    deadline: None,
+                    stop: &stop,
+                };
+                let kmers = pass
+                    .then(|| searcher.prepare_kmers(&pairs, &config).swap_remove(index))
+                    .flatten();
+                assert_eq!(kmers.is_some(), pass);
+                let (sender, receiver) = sync_channel(1 << 16);
+                let summary = searcher.search_prepared(
+                    query,
+                    false,
+                    &config,
+                    control,
+                    &sender,
+                    kmers,
+                    Some(&shared),
+                );
+                drop(sender);
+                let mut events = BTreeMap::<u32, Vec<EntryEvent>>::new();
+                for event in receiver {
+                    events.entry(event.entry()).or_default().push(event);
+                }
+                assert_eq!(without_times(summary.unwrap()), alone);
+                assert_eq!(events, alone_events);
+            }
+        }
     }
 }

@@ -15,7 +15,7 @@ use crate::report::{
 };
 use crate::search::{
     EntryEvent, PreparedKmers, SearchConfig, SearchControl, SearchStage, SearchSummary, Searcher,
-    in_order,
+    SharedQuery, in_order,
 };
 use crate::service::{SearchRequest, SearchSettings, ServiceError, bind, parse_address, search};
 use crate::storage::lock;
@@ -220,6 +220,25 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
             };
         searchers.iter().map(bound).max().unwrap_or(0)
     };
+    // Shards of one seed scheme share the parts of a query that do not depend on the shard, made
+    // by the first of them. With a deadline, each search makes its own within its time.
+    let scheme = |shard: usize| shards[shard].shard.manifest().parameters.scheme;
+    let first_of: Vec<usize> = (0..shards.len())
+        .map(|shard| {
+            (0..shard)
+                .find(|&other| scheme(other) == scheme(shard))
+                .unwrap_or(shard)
+        })
+        .collect();
+    let share = |sequence: &[u8]| -> Vec<Option<SharedQuery>> {
+        (0..shards.len())
+            .map(|shard| {
+                let users = first_of.iter().filter(|&&first| first == shard).count();
+                let makes = users > 1 && args.deadline.is_none();
+                makes.then(|| searchers[shard].share_query(sequence, args.circular, &config, true))
+            })
+            .collect()
+    };
     // Entries decided within their limits, for the last line.
     let mut limited = 0;
     let incomplete = each_batch(inputs.query, budget, lookups, |batch| {
@@ -236,6 +255,8 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
         for (index, (name, sequence)) in batch.iter().enumerate() {
             sink.totals = QueryTotals::new(name);
             let query = Query { name, sequence };
+            let shared = share(sequence);
+            let shared_of = |shard: usize| shared[first_of[shard]].as_ref();
             if at_once == 1 {
                 let searched = shards.iter().zip(&searchers).zip(&mut prepared).enumerate();
                 for (shard, ((open, searcher), kmers)) in searched {
@@ -245,7 +266,8 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
                         skip_entry: skipped(shard, name),
                         ..config
                     };
-                    let summary = search_one(args, searcher, &config, &query, kmers, write)?;
+                    let parts = (kmers, shared_of(shard));
+                    let summary = search_one(args, searcher, &config, &query, parts, write)?;
                     limited += note_limits(name, &open.name, &summary);
                     sink.record(&open.name, Record::summary(name, &summary))?;
                 }
@@ -264,7 +286,8 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
                         skip_entry: skipped(shard, name),
                         ..config
                     };
-                    let summary = search_one(args, &searchers[shard], &config, &query, kmers, keep);
+                    let parts = (kmers, shared_of(shard));
+                    let summary = search_one(args, &searchers[shard], &config, &query, parts, keep);
                     (events, summary)
                 };
                 in_order(shards.len(), at_once, run, |shard, result| {
@@ -435,13 +458,14 @@ struct Query<'a> {
     sequence: &'a [u8],
 }
 
-/// Searches `query` in one shard and gives each event to `write` as it comes.
+/// Searches `query` in one shard, with the held seed keys of a shared pass and the parts that the
+/// shards of its seed scheme share, when given, and gives each event to `write` as it comes.
 fn search_one(
     args: &SearchArgs,
     searcher: &Searcher<'_>,
     config: &SearchConfig,
     query: &Query<'_>,
-    prepared: Option<PreparedKmers>,
+    (prepared, shared): (Option<PreparedKmers>, Option<&SharedQuery>),
     mut write: impl FnMut(EntryEvent) -> Result<(), CliError>,
 ) -> Result<SearchSummary, CliError> {
     let stop = AtomicBool::new(false);
@@ -456,8 +480,9 @@ fn search_one(
     std::thread::scope(|scope| {
         let search = scope.spawn(|| {
             let (sequence, circular) = (query.sequence, args.circular);
-            let summary =
-                searcher.search_prepared(sequence, circular, config, control, &sender, prepared);
+            let summary = searcher.search_prepared(
+                sequence, circular, config, control, &sender, prepared, shared,
+            );
             drop(sender);
             summary
         });

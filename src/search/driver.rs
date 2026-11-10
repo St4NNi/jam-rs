@@ -25,7 +25,7 @@ use crate::align::Interval;
 use crate::decide::DecisionRule;
 use crate::index::{PackedSequence, SEED_KEY_BITS, SeedLocation, Shard, StoredSeed, seed_key};
 use crate::loss::{MaxMiss, MissModel};
-use crate::seeds::{Seeder, low_complexity_mask};
+use crate::seeds::{SeedScheme, Seeder, low_complexity_mask};
 use crate::storage::lock;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -161,6 +161,53 @@ impl HeldBits {
     }
 }
 
+/// The most lookups that `Searcher::share_query` makes for all shards, 256 MiB.
+const SHARED_LOOKUPS: u64 = 1 << 24;
+
+/// The parts of the search of one query that depend only on the query, its settings and the
+/// seed scheme, made by `Searcher::share_query` once for all shards of that scheme.
+pub struct SharedQuery {
+    scheme: SeedScheme,
+    length: usize,
+    circular: bool,
+    /// The settings it was made with, without the entry to leave out.
+    config: SearchConfig,
+    masked: Vec<Interval>,
+    prepared: Option<PreparedQuery>,
+    /// All lookups of the plan with their query starts, and the query k-mers.
+    lookups: Option<(Vec<(u64, u32)>, u64)>,
+}
+
+impl SharedQuery {
+    /// Whether the parts were made for `query` with these settings and the seed scheme `scheme`.
+    pub(super) fn fits(
+        &self,
+        scheme: SeedScheme,
+        query: &[u8],
+        circular: bool,
+        config: &SearchConfig,
+    ) -> bool {
+        let config = SearchConfig {
+            skip_entry: None,
+            ..*config
+        };
+        self.scheme == scheme
+            && self.length == query.len()
+            && self.circular == circular
+            && self.config == config
+    }
+}
+
+/// The low-complexity stretches of `query`.
+fn masked_stretches(query: &[u8]) -> Vec<Interval> {
+    (low_complexity_mask(query).into_iter())
+        .map(|stretch| Interval {
+            start: stretch.start as u64,
+            end: stretch.end as u64,
+        })
+        .collect()
+}
+
 /// The work of stage 3, summed over entries.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct AlignStageWork {
@@ -238,6 +285,58 @@ impl<'a> Searcher<'a> {
         sketch.end - sketch.start >= bound.saturating_mul(SKETCH_BYTES_PER_LOOKUP)
     }
 
+    /// The parts of the search of `query` that do not depend on the shard, made once for all
+    /// shards of this seed scheme: the low-complexity stretches, the query prepared for stage 3,
+    /// and with `lookups` all lookups of its plan, when they take at most `SHARED_LOOKUPS`.
+    pub fn share_query(
+        &self,
+        query: &[u8],
+        circular: bool,
+        config: &SearchConfig,
+        lookups: bool,
+    ) -> SharedQuery {
+        let k = usize::from(self.seeder.scheme().k);
+        let searchable = query.len() >= k && query.len() < u32::MAX as usize;
+        let masked = masked_stretches(query);
+        let make = || {
+            let prepared = match config.last_stage {
+                SearchStage::Align => PreparedQuery::new(query, circular, &config.align).ok(),
+                _ => None,
+            };
+            let prepared = prepared.map(|mut prepared| {
+                prepared.low_complexity = masked.clone();
+                prepared
+            });
+            let lookups = (lookups && searchable).then(|| {
+                let (rule, length) = (&config.rule, query.len() as u64);
+                let plan = lookup_plan(&self.models, rule, config.max_miss, length, circular);
+                (lookup_bound(&plan, length) <= SHARED_LOOKUPS)
+                    .then(|| QueryKmers::all_lookups(&self.seeder, query, circular, &plan))
+            });
+            let lookups = lookups.flatten();
+            (prepared, lookups)
+        };
+        let made = match config.threads {
+            0 => Some(make()),
+            threads => (rayon::ThreadPoolBuilder::new().num_threads(threads).build())
+                .ok()
+                .map(|pool| pool.install(make)),
+        };
+        let (prepared, lookups) = made.unwrap_or((None, None));
+        SharedQuery {
+            scheme: self.seeder.scheme(),
+            length: query.len(),
+            circular,
+            config: SearchConfig {
+                skip_entry: None,
+                ..*config
+            },
+            masked,
+            prepared,
+            lookups,
+        }
+    }
+
     /// The seed keys that the sketch holds among the lookups of several queries, found in one
     /// pass: the keys of all of them are checked together, so close keys of different queries
     /// share bucket reads. Only the distinct keys of each query are held during the pass. Each
@@ -304,11 +403,13 @@ impl<'a> Searcher<'a> {
         control: SearchControl<'_>,
         events: &SyncSender<EntryEvent>,
     ) -> Result<SearchSummary, SearchError> {
-        self.search_prepared(query, circular, config, control, events, None)
+        self.search_prepared(query, circular, config, control, events, None, None)
     }
 
     /// As `search`, with the held seed keys from `prepare_kmers` when given. The query's share
-    /// of the time of the pass counts toward its preparation.
+    /// of the time of the pass counts toward its preparation. The parts of `shared` are used
+    /// when it was made for this query, its settings and the seed scheme of this shard.
+    #[allow(clippy::too_many_arguments)]
     pub fn search_prepared(
         &self,
         query: &[u8],
@@ -317,6 +418,7 @@ impl<'a> Searcher<'a> {
         control: SearchControl<'_>,
         events: &SyncSender<EntryEvent>,
         prepared: Option<PreparedKmers>,
+        shared: Option<&SharedQuery>,
     ) -> Result<SearchSummary, SearchError> {
         config.validate()?;
         if config.last_stage != SearchStage::Sketch && !self.shard.seed_file().has_locators() {
@@ -337,12 +439,12 @@ impl<'a> Searcher<'a> {
             query.len() as u64,
             circular,
         );
-        let masked: Vec<Interval> = (low_complexity_mask(query).into_iter())
-            .map(|stretch| Interval {
-                start: stretch.start as u64,
-                end: stretch.end as u64,
-            })
-            .collect();
+        let shared =
+            shared.filter(|shared| shared.fits(self.seeder.scheme(), query, circular, config));
+        let masked = match shared {
+            Some(shared) => shared.masked.clone(),
+            None => masked_stretches(query),
+        };
         let low_complexity = Interval::total_length(&masked);
         // A search that waited past its deadline, or was stopped meanwhile, builds no tables.
         if let Err(stopped) = control.check() {
@@ -357,8 +459,10 @@ impl<'a> Searcher<'a> {
         };
         let search = || {
             let start = PartStart::now();
+            let shared_prepared = shared.and_then(|shared| shared.prepared.as_ref());
             let (prepared, query_kmers) = rayon::join(
                 || match config.last_stage {
+                    SearchStage::Align if shared_prepared.is_some() => Ok(None),
                     SearchStage::Align => {
                         let prepared = PreparedQuery::new(query, circular, &config.align);
                         prepared.map(|mut prepared| {
@@ -372,27 +476,56 @@ impl<'a> Searcher<'a> {
                     let seeds = self.shard.seed_file();
                     // The stored seeds of the held keys, so stage 1 reads no bucket again.
                     let mut known = Vec::new();
-                    let kmers =
-                        QueryKmers::filtered(&self.seeder, query, circular, &plan, |lookups| {
+                    let is_held = |(held, bits): &(Arc<Vec<_>>, Arc<HeldBits>), key| {
+                        bits.may_hold(key) && held.binary_search_by_key(&key, |&(k, _)| k).is_ok()
+                    };
+                    let shared_lookups = shared.and_then(|shared| shared.lookups.as_ref());
+                    let kmers = match shared_lookups {
+                        // The lookups made once for all shards, of which this one keeps its own.
+                        Some((all, exact)) => (|| {
                             control.check()?;
-                            match &held {
-                                Some((held, bits)) => {
-                                    let held = |key| {
-                                        bits.may_hold(key)
-                                            && held.binary_search_by_key(&key, |&(k, _)| k).is_ok()
-                                    };
-                                    lookups.retain(|&(hash, _)| held(seed_key(hash)));
+                            let kept = match &held {
+                                Some(held) => (all.iter())
+                                    .filter(|l| is_held(held, seed_key(l.0)))
+                                    .copied()
+                                    .collect(),
+                                None => {
+                                    let keys = all.iter().map(|l| seed_key(l.0)).collect();
+                                    let found = held_seeds(seeds, keys)?;
+                                    let is_found =
+                                        |key| found.binary_search_by_key(&key, |&(k, _)| k).is_ok();
+                                    let kept = (all.iter())
+                                        .filter(|l| is_found(seed_key(l.0)))
+                                        .copied()
+                                        .collect();
+                                    known.extend(found);
+                                    kept
                                 }
-                                None => known.extend(keep_found_seeds(seeds, lookups)?),
-                            }
-                            Ok::<(), SearchError>(())
-                        });
+                            };
+                            let (length, made) = (query.len(), all.len() as u64);
+                            let seeder = &self.seeder;
+                            Ok(QueryKmers::from_kept(seeder, length, *exact, made, kept))
+                        })(),
+                        None => {
+                            QueryKmers::filtered(&self.seeder, query, circular, &plan, |lookups| {
+                                control.check()?;
+                                match &held {
+                                    Some(held) => {
+                                        lookups.retain(|&(hash, _)| is_held(held, seed_key(hash)))
+                                    }
+                                    None => known.extend(keep_found_seeds(seeds, lookups)?),
+                                }
+                                Ok::<(), SearchError>(())
+                            })
+                        }
+                    };
                     known.sort_unstable_by_key(|&(key, _)| key);
                     known.dedup_by_key(|&mut (key, _)| key);
                     kmers.map(|kmers| (kmers, known))
                 },
             );
             let prepared = prepared?;
+            let prepared = prepared.as_ref().or(shared_prepared);
             let (query_kmers, own_known) = match query_kmers {
                 Ok(found) => found,
                 Err(error) => {
@@ -405,7 +538,7 @@ impl<'a> Searcher<'a> {
             let passed = Mutex::new(Vec::new());
             let request = Request {
                 config,
-                prepared: prepared.as_ref(),
+                prepared,
                 workspace: &workspace,
                 control,
                 events,
