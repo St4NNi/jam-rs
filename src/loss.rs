@@ -111,9 +111,10 @@ impl MissModel {
             if union <= worst {
                 continue;
             }
-            worst = match blocks <= EXACT_BLOCKS {
-                true => self.exact_hit_miss(length, changes, blocks, hits, &factorials),
-                false => union,
+            worst = if blocks <= EXACT_BLOCKS {
+                self.exact_hit_miss(length, changes, blocks, hits, &factorials)
+            } else {
+                union
             }
             .max(worst);
         }

@@ -34,9 +34,10 @@ impl Fragment {
         let interval = alignment.query_interval;
         let shift = interval.start / query_length * query_length;
         let moved = Interval::new(interval.start - shift, interval.end - shift)?;
-        let fits = match circular {
-            false => moved.end <= query_length,
-            true => moved.len() <= query_length,
+        let fits = if circular {
+            moved.len() <= query_length
+        } else {
+            moved.end <= query_length
         };
         if !fits {
             return Err(DecideError::QueryOutside);
