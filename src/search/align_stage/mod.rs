@@ -352,6 +352,10 @@ impl EntryRequest<'_> {
                     .map_err(AlignStageError::from)
                     .and_then(|()| {
                         let job = self.job(windows.contig)?;
+                        // Without a coverage to reach the windows are read once, when aligned.
+                        if required.is_none() {
+                            return Ok((job.unread(&windows.ranges)?, None));
+                        }
                         let mut round = job.prepare(&windows.ranges, workspace, &mut work)?;
                         let reach =
                             required.and(round.prepared.as_deref().and_then(|p| job.reach(p)));

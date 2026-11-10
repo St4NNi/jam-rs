@@ -96,6 +96,15 @@ impl<'a> ContigJob<'a> {
         self.prepare_until_still(spans, step, workspace, work, Vec::new())
     }
 
+    /// The windows `ranges` of the contig as a round that is read when it is aligned.
+    pub fn unread(&self, ranges: &[Range<u64>]) -> Result<ContigRound, AlignStageError> {
+        Ok(ContigRound {
+            spans: self.checked_spans(ranges)?,
+            step: self.config.widening.max(edge_reach(self.config)),
+            prepared: None,
+        })
+    }
+
     /// Prepare rounds from `spans` until no window grows before aligning. A window depends on
     /// its span alone, so one whose span is in `known`, or did not grow in the round before, is
     /// taken as it is instead of read again.
