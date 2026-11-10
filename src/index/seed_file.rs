@@ -270,12 +270,8 @@ impl SeedFile {
         let starts = &self.table_starts;
         match (starts.get(entry as usize), starts.get(entry as usize + 1)) {
             (Some(&start), Some(&end)) => Ok(start..end),
-            _ if starts.is_empty() => Err(IndexError::Input(
-                "the shard was built with the sketch part only".into(),
-            )),
-            _ => Err(IndexError::Input(format!(
-                "entry {entry} is not in this shard"
-            ))),
+            _ if starts.is_empty() => Err(IndexError::SketchOnly),
+            _ => Err(IndexError::NoEntry(entry)),
         }
     }
 
@@ -323,9 +319,7 @@ impl SeedFile {
         buckets: &[u32],
         mut visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
-        let table = self.locators.as_ref().ok_or_else(|| {
-            IndexError::Input("the shard was built with the sketch part only".into())
-        })?;
+        let table = self.locators.as_ref().ok_or(IndexError::SketchOnly)?;
         let ranges = self.bucket_ranges(table, self.sections[4].start, buckets)?;
         self.read_ranges(&ranges, |index, bytes| {
             let bytes = checked_unit(bytes, buckets[index], "locator bucket")?;

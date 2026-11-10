@@ -379,11 +379,9 @@ impl Shard {
     /// The manifest record of an entry and where its packed sequence lies; an error for a shard
     /// built with the sketch part only.
     fn packed_record(&self, entry: u32) -> Result<(&EntryRecord, &SequenceRecord), IndexError> {
-        let record = (self.manifest().entries.get(entry as usize))
-            .ok_or_else(|| IndexError::Input(format!("entry {entry} is not in this shard")))?;
-        let sequence = record.sequence.as_ref().ok_or_else(|| {
-            IndexError::Input("the shard was built with the sketch part only".into())
-        })?;
+        let record =
+            (self.manifest().entries.get(entry as usize)).ok_or(IndexError::NoEntry(entry))?;
+        let sequence = record.sequence.as_ref().ok_or(IndexError::SketchOnly)?;
         Ok((record, sequence))
     }
 }

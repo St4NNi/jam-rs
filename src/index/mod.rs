@@ -70,6 +70,12 @@ pub enum IndexError {
     /// The caller gave input that cannot be indexed.
     #[error("{0}")]
     Input(String),
+    /// The shard has no locator part or packed sequences.
+    #[error("the shard was built with the sketch part only")]
+    SketchOnly,
+    /// The entry number is not one of the shard's.
+    #[error("entry {0} is not in this shard")]
+    NoEntry(u32),
     /// The seed scheme is not valid.
     #[error(transparent)]
     Seeds(#[from] SeedError),
