@@ -50,10 +50,11 @@ pub trait ReadAt: Send + Sync {
         ReadCost::Local
     }
 
-    /// The bytes `offset..offset + length` without a copy, when the source maps them from a
-    /// local file or holds them in memory; `None` when they must be read by `read_exact_at`.
-    fn mapped(&self, _offset: u64, _length: u64) -> Option<&[u8]> {
-        None
+    /// Calls `visit` with the bytes `offset..offset + length` without a copy and returns true,
+    /// when the source maps them from a local file or holds them in memory. Otherwise it calls
+    /// nothing and returns false, and the bytes must be read by `read_exact_at`.
+    fn with_mapped(&self, _offset: u64, _length: u64, _visit: &mut dyn FnMut(&[u8])) -> bool {
+        false
     }
 }
 
@@ -122,8 +123,8 @@ impl<T: ReadAt + ?Sized> ReadAt for Box<T> {
         (**self).read_cost()
     }
 
-    fn mapped(&self, offset: u64, length: u64) -> Option<&[u8]> {
-        (**self).mapped(offset, length)
+    fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        (**self).with_mapped(offset, length, visit)
     }
 }
 

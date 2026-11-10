@@ -88,8 +88,8 @@ impl ReadAt for MappedFile {
         self.bytes().len() as u64
     }
 
-    fn mapped(&self, offset: u64, length: u64) -> Option<&[u8]> {
-        slice_at(self.bytes(), offset, length)
+    fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        slice_at(self.bytes(), offset, length).map(visit).is_some()
     }
 
     /// Asks the kernel for the pages of a mapped file. A copy in anonymous memory is all in RAM

@@ -2,11 +2,10 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::{ReadAt, ReadCost, StorageError, checked_end, readahead, slice_at};
+use super::{ReadAt, ReadCost, StorageError, checked_end, readahead};
 use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::sync::OnceLock;
 
 /// A local file with the size it had when it was opened. Reads are positional, so threads never
 /// share a file position. The file is advised for random access, so reads are exact and
@@ -16,9 +15,6 @@ pub struct LocalFile {
     size: u64,
     /// Whether the file lies on CephFS, where each read costs much system time.
     on_ceph: bool,
-    /// The file mapped into memory at the first `mapped`, unless it lies on CephFS, where each
-    /// page fault would cost a remote read.
-    map: OnceLock<Option<memmap2::Mmap>>,
 }
 
 /// The `f_type` of CephFS in `statfs`.
@@ -51,27 +47,12 @@ impl LocalFile {
             file,
             size,
             on_ceph,
-            map: OnceLock::new(),
         })
     }
-
-    /// The file mapped for random access, so a page fault reads only its page and hints read
-    /// ahead as for `read_exact_at`; `None` on CephFS, for an empty file, or when mapping fails.
-    fn map(&self) -> Option<&memmap2::Mmap> {
-        let map = || {
-            if self.on_ceph || self.size == 0 {
-                return None;
-            }
-            // SAFETY: index files are written once under another name, then renamed, and never
-            // changed.
-            let map = unsafe { memmap2::MmapOptions::new().map(&self.file) }.ok()?;
-            // Advice only: without it page faults read around as well.
-            let _ = map.advise(memmap2::Advice::Random);
-            (map.len() as u64 == self.size).then_some(map)
-        };
-        self.map.get_or_init(map).as_ref()
-    }
 }
+
+/// Bytes of the pages that a mapping starts on.
+const PAGE_BYTES: u64 = 4096;
 
 impl ReadAt for LocalFile {
     fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
@@ -94,8 +75,32 @@ impl ReadAt for LocalFile {
         }
     }
 
-    fn mapped(&self, offset: u64, length: u64) -> Option<&[u8]> {
-        slice_at(self.map()?, offset, length)
+    /// Maps the pages of the bytes for the call alone, so after it no page of the file counts
+    /// toward the resident memory of the process. The mapping is advised for random access, so
+    /// a page fault reads only its page and hints read ahead as for `read_exact_at`. A file on
+    /// CephFS is not mapped, as each page fault would cost a remote read.
+    fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        let fits = usize::try_from(length)
+            .is_ok_and(|bytes| checked_end(offset, bytes, self.size).is_ok());
+        if self.on_ceph || length == 0 || !fits {
+            return false;
+        }
+        let start = offset / PAGE_BYTES * PAGE_BYTES;
+        let (skip, mapped) = (
+            (offset - start) as usize,
+            (offset - start + length) as usize,
+        );
+        let mut options = memmap2::MmapOptions::new();
+        options.offset(start).len(mapped);
+        // SAFETY: index files are written once under another name, then renamed, and never
+        // changed.
+        let Ok(map) = (unsafe { options.map(&self.file) }) else {
+            return false;
+        };
+        // Advice only: without it page faults read around as well.
+        let _ = map.advise(memmap2::Advice::Random);
+        visit(&map[skip..]);
+        true
     }
 }
 
@@ -116,8 +121,10 @@ mod tests {
         assert_eq!(buffer, data[9_700..]);
         assert!(file.read_exact_at(9_701, &mut buffer).is_err());
         file.will_need(0, 4096);
-        assert_eq!(file.mapped(9_700, 300), Some(&data[9_700..]));
-        assert_eq!(file.mapped(9_701, 300), None);
+        let mut seen = Vec::new();
+        assert!(file.with_mapped(9_700, 300, &mut |bytes| seen = bytes.to_vec()));
+        assert_eq!(seen, data[9_700..]);
+        assert!(!file.with_mapped(9_701, 300, &mut |_| {}));
         // A temporary directory is not on CephFS.
         assert_eq!(file.read_cost(), ReadCost::Local);
         assert!(LocalFile::open(directory.path().join("missing")).is_err());

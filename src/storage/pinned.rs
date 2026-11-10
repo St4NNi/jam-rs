@@ -82,12 +82,15 @@ impl ReadAt for PinnedSource {
         self.pinned.read_cost()
     }
 
-    fn mapped(&self, offset: u64, length: u64) -> Option<&[u8]> {
-        let end = offset.checked_add(length)?;
-        let inside = self.range.start <= offset && end <= self.range.end;
-        let bytes = inside.then(|| self.pinned.mapped(offset - self.range.start, length))??;
-        count_pinned();
-        Some(bytes)
+    fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        let inside = offset
+            .checked_add(length)
+            .is_some_and(|end| self.range.start <= offset && end <= self.range.end);
+        let lent = inside && (self.pinned).with_mapped(offset - self.range.start, length, visit);
+        if lent {
+            count_pinned();
+        }
+        lent
     }
 }
 
@@ -197,9 +200,11 @@ mod tests {
         // A pin in memory lends the bytes that lie wholly inside it.
         let lent = super::super::MappedFile::read_from(&data[3_000..7_000].to_vec()).unwrap();
         let lent = PinnedSource::new(Arc::new(lent), 3_000..7_000, Arc::new(rest));
-        assert_eq!(lent.mapped(3_100, 50), Some(&data[3_100..3_150]));
-        assert_eq!(lent.mapped(2_990, 20), None);
-        assert_eq!(source.mapped(3_100, 50), None);
+        let mut seen = Vec::new();
+        assert!(lent.with_mapped(3_100, 50, &mut |bytes| seen = bytes.to_vec()));
+        assert_eq!(seen, data[3_100..3_150]);
+        assert!(!lent.with_mapped(2_990, 20, &mut |_| {}));
+        assert!(!source.with_mapped(3_100, 50, &mut |_| {}));
         for (offset, length) in [
             (0, 100),
             (2_990, 20),

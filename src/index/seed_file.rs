@@ -441,22 +441,30 @@ impl SeedFile {
         }
         let mut hints: Vec<(u64, u64)> = groups.iter().map(|(r, _)| (r.start, r.end)).collect();
         will_need_ranges(self.source.as_ref(), &mut hints);
-        // The buffer only grows, so its bytes are zeroed once, not before every read. A source
-        // that maps its bytes is read without a copy.
+        // A source that maps its bytes lends the span of all ranges, without a copy.
+        let end = ranges.iter().map(|range| range.end).max();
+        if let (Some(first), Some(end)) = (ranges.first(), end) {
+            let mut visited = Ok(());
+            let lent = (self.source).with_mapped(first.start, end - first.start, &mut |bytes| {
+                let mut each = ranges.iter().enumerate();
+                visited = each.try_for_each(|(index, range)| {
+                    let at = (range.start - first.start) as usize;
+                    visit(index, &bytes[at..at + (range.end - range.start) as usize])
+                });
+            });
+            if lent {
+                return visited;
+            }
+        }
+        // The buffer only grows, so its bytes are zeroed once, not before every read.
         let mut buffer = Vec::new();
         for (joined, members) in groups {
             let length = (joined.end - joined.start) as usize;
-            let read = match self.source.mapped(joined.start, length as u64) {
-                Some(bytes) => bytes,
-                None => {
-                    if buffer.len() < length {
-                        buffer.resize(length, 0);
-                    }
-                    self.source
-                        .read_exact_at(joined.start, &mut buffer[..length])?;
-                    &buffer[..length]
-                }
-            };
+            if buffer.len() < length {
+                buffer.resize(length, 0);
+            }
+            let read = &mut buffer[..length];
+            self.source.read_exact_at(joined.start, read)?;
             for index in members {
                 let range = &ranges[index];
                 let at = (range.start - joined.start) as usize;

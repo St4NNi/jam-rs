@@ -573,7 +573,7 @@ mod tests {
         };
         let copied = write(directory.path(), &seeds, &sets, shape);
         let local = LocalFile::open(directory.path().join("seeds-12")).unwrap();
-        assert!(local.mapped(0, 8).is_some());
+        assert!(local.with_mapped(0, 8, &mut |_| {}));
         let mapped = SeedFile::open(Arc::new(local)).unwrap();
         let keys: Vec<u64> = seeds.keys().flat_map(|key| [*key, key + 1]).collect();
         let found = copied.find_seeds(&keys).unwrap();
