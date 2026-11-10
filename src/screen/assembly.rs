@@ -219,9 +219,10 @@ impl<'a> Screener<'a> {
             let pieces: Vec<u32> = counted.iter().map(|counted| counted.piece).collect();
             let (mut seeds, color_sets) = found;
             seeds.retain(|seed| pieces.binary_search(&seed.piece).is_ok());
-            let seeds = match seeds.is_empty() {
-                true => BatchSeeds::default(),
-                false => (seeds, color_sets),
+            let seeds = if seeds.is_empty() {
+                BatchSeeds::default()
+            } else {
+                (seeds, color_sets)
             };
             Ok::<_, ScreenError>((counted, seeds))
         };

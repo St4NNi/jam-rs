@@ -100,16 +100,15 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
         .ok_or_else(|| CliError::Usage("no shard".into()))?;
     // A local index may have a filter file, which saves building the seed key filter.
     let index = &args.index;
-    let filter = match is_s3(index) {
-        true => None,
-        false => {
-            let warn = |warning| eprintln!("jam: warning: {warning}");
-            let opened = KeyFilter::open(index, shard.seed_file(), FILTER_WARNING_BYTES, warn);
-            opened.unwrap_or_else(|why| {
-                eprintln!("jam: not using the filter file: {why}; building the filter instead");
-                None
-            })
-        }
+    let filter = if is_s3(index) {
+        None
+    } else {
+        let warn = |warning| eprintln!("jam: warning: {warning}");
+        let opened = KeyFilter::open(index, shard.seed_file(), FILTER_WARNING_BYTES, warn);
+        opened.unwrap_or_else(|why| {
+            eprintln!("jam: not using the filter file: {why}; building the filter instead");
+            None
+        })
     };
     let assemblies = read_list(&args.assemblies)?;
     check_names(&assemblies, args.contig_dir.is_some())?;

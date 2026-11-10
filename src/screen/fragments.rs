@@ -266,9 +266,10 @@ fn owned_part(piece: &Piece, start: u64, end: u64) -> Option<(u64, u64)> {
     let (start, end) = (to_contig(start), to_contig(end));
     let (owned_start, owned_end) = piece.owned;
     let piece_end = piece.offset + piece.length;
-    let kept_end = match end == piece_end && owned_end < piece_end {
-        true => owned_end,
-        false => end,
+    let kept_end = if end == piece_end && owned_end < piece_end {
+        owned_end
+    } else {
+        end
     };
     let kept_start = match start {
         _ if start >= owned_end => return None,
