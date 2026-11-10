@@ -6,6 +6,7 @@
 use super::bound::CoverageBound;
 use crate::decide::DecisionRule;
 use crate::loss::{MaxMiss, MissModel};
+use std::ops::Range;
 
 /// The seed hits that a qualifying copy is expected to give on the required bases before a plan
 /// is enough. A copy then shows a seed hit with a chance of about 99.97%.
@@ -105,6 +106,19 @@ impl LookupPlan {
     /// Whether query position `position` gets the lookups of level `full + 1`.
     pub fn is_sampled(&self, position: u64) -> bool {
         self.sampled_in(position / STRATUM) >> (position % STRATUM) & 1 == 1
+    }
+
+    /// Whether each of `positions` gets the lookups of level `full + 1`, as `is_sampled` says,
+    /// with the positions of each stratum found once.
+    pub fn are_sampled(&self, positions: Range<u64>) -> impl Iterator<Item = bool> + '_ {
+        let mut known = (u64::MAX, 0);
+        positions.map(move |position| {
+            let stratum = position / STRATUM;
+            if known.0 != stratum {
+                known = (stratum, self.sampled_in(stratum));
+            }
+            known.1 >> (position % STRATUM) & 1 == 1
+        })
     }
 }
 
@@ -537,7 +551,12 @@ mod tests {
     }
 
     fn sampled(plan: &LookupPlan, positions: u64) -> Vec<u64> {
-        (0..positions).filter(|&at| plan.is_sampled(at)).collect()
+        let each = (0..positions).filter(|&at| plan.is_sampled(at));
+        let strata = (0..positions).zip(plan.are_sampled(0..positions));
+        let by_strata = strata.filter(|(_, sampled)| *sampled).map(|(at, _)| at);
+        let each: Vec<u64> = each.collect();
+        assert_eq!(by_strata.collect::<Vec<_>>(), each);
+        each
     }
 
     /// The same plan picks the same positions, about the share of them, and a larger share

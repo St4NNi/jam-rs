@@ -115,8 +115,10 @@ impl QueryKmers {
         let pieces: Vec<(u64, Vec<u64>)> = (firsts.into_par_iter())
             .map(|start| {
                 let mut made = Vec::new();
-                for position in start..(start + chunk).min(query.len()) {
-                    lookups_at(seeder, &scanned, plan, position, &mut made);
+                let positions = start..(start + chunk).min(query.len());
+                let sampled = plan.are_sampled(positions.start as u64..positions.end as u64);
+                for (position, sampled) in positions.zip(sampled) {
+                    lookups_at(seeder, &scanned, plan, (position, sampled), &mut made);
                 }
                 let mut keys: Vec<u64> = made.iter().map(|&(hash, _)| seed_key(hash)).collect();
                 keys.sort_unstable();
@@ -279,8 +281,10 @@ fn make(
     let pieces: Vec<Vec<(u64, u32)>> = (firsts.into_par_iter())
         .map(|start| {
             let mut made = Vec::with_capacity(chunk * per_position as usize);
-            for position in start..(start + chunk).min(end) {
-                lookups_at(seeder, scanned, plan, position, &mut made);
+            let positions = start..(start + chunk).min(end);
+            let sampled = plan.are_sampled(positions.start as u64..positions.end as u64);
+            for (position, sampled) in positions.zip(sampled) {
+                lookups_at(seeder, scanned, plan, (position, sampled), &mut made);
             }
             made
         })
@@ -288,19 +292,20 @@ fn make(
     pieces.concat()
 }
 
-/// Adds to `made` the lookups that `plan` makes at query position `position`, each on the bases from there alone
+/// Adds to `made` the lookups that `plan` makes at query position `position` (with whether it is
+/// sampled), each on the bases from there alone
 /// (k, or k + 1 for the indel lookups, fewer at the end), so a position gets exactly the lookups
 /// that enumerating the whole query gives it. An indel lookup also starts at the last k - 1 bases.
 fn lookups_at(
     seeder: &Seeder,
     scanned: &[u8],
     plan: &LookupPlan,
-    position: usize,
+    (position, sampled): (usize, bool),
     made: &mut Vec<(u64, u32)>,
 ) {
     let k = usize::from(seeder.scheme().k);
     let bases = &scanned[position..(position + k + 1).min(scanned.len())];
-    let level = plan.full + usize::from(plan.is_sampled(position as u64));
+    let level = plan.full + usize::from(sampled);
     let mut push = |kmer: Kmer| {
         if kmer.position == 0 {
             made.push((kmer.hash, position as u32));
