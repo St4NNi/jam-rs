@@ -629,6 +629,84 @@ mod tests {
         }
     }
 
+    /// The spans a source still lends, and each hint, lent span and copied read as (kind,
+    /// offset, length).
+    type Calls = (usize, Vec<(u8, u64, u64)>);
+
+    /// A source in memory that lends its first spans, then refuses, and records its calls.
+    struct Recording(Vec<u8>, std::sync::Mutex<Calls>);
+
+    impl ReadAt for Recording {
+        fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+            let length = buffer.len() as u64;
+            self.1.lock().unwrap().1.push((b'r', offset, length));
+            self.0.read_exact_at(offset, buffer)
+        }
+
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn will_need(&self, offset: u64, length: u64) {
+            self.1.lock().unwrap().1.push((b'h', offset, length));
+        }
+
+        fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+            let mut calls = self.1.lock().unwrap();
+            if calls.0 == 0 {
+                return false;
+            }
+            calls.0 -= 1;
+            calls.1.push((b'm', offset, length));
+            drop(calls);
+            visit(&self.0[offset as usize..(offset + length) as usize]);
+            true
+        }
+    }
+
+    /// The hints, lent spans and copied reads of seed, color set and locator reads stay as
+    /// they are: spans are lent until the source refuses one, then joined groups are read.
+    #[test]
+    fn reads_and_lends_kept() {
+        let directory = tempfile::tempdir().unwrap();
+        let (seeds, sets) = random_seeds(10);
+        let shape = SeedFileShape {
+            bucket_bits: 10,
+            page_bits: 12,
+            entries: 5000,
+            locators: true,
+        };
+        write(directory.path(), &seeds, &sets, shape);
+        let bytes = std::fs::read(directory.path().join("seeds-12")).unwrap();
+        let source = Arc::new(Recording(bytes, Default::default()));
+        let file = SeedFile::open(source.clone()).unwrap();
+        *source.1.lock().unwrap() = (3, Vec::new());
+        let keys: Vec<u64> = seeds.keys().step_by(7).copied().collect();
+        let found = file.find_seeds(&keys).unwrap();
+        let ids: Vec<ColorSetId> = found.iter().flatten().map(|seed| seed.color_set).collect();
+        source.1.lock().unwrap().0 = 2;
+        file.read_color_sets(ids).unwrap();
+        let mut buckets: Vec<u32> = found.iter().flatten().map(|seed| seed.bucket).collect();
+        buckets.dedup();
+        source.1.lock().unwrap().0 = 1;
+        file.read_locator_buckets(&buckets, |_, _| Ok(())).unwrap();
+        let calls = std::mem::take(&mut source.1.lock().unwrap().1);
+        let count = |kind: u8| calls.iter().filter(|call| call.0 == kind).count();
+        let bytes = |kind: u8| {
+            (calls.iter())
+                .filter(|call| call.0 == kind)
+                .map(|c| c.2)
+                .sum::<u64>()
+        };
+        let digest = (calls.iter()).fold(0u64, |digest, &(kind, offset, length)| {
+            let call = u64::from(kind) ^ offset.rotate_left(8) ^ length.rotate_left(40);
+            digest.rotate_left(5) ^ call
+        });
+        let counts = b"hmr".map(|kind| (count(kind), bytes(kind)));
+        let expected = [(5, 2_203_630), (6, 21_584), (4, 2_201_222)];
+        assert_eq!((counts, digest), (expected, 12_782_411_946_241_026_716));
+    }
+
     /// A bucket larger than one mapping is read as a copy, and the others are lent, with the
     /// stored seeds of a copy of the whole file.
     #[test]
