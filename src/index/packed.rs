@@ -233,6 +233,11 @@ impl PackedSequence {
         self.table.contig_range(contig)
     }
 
+    /// The start of each contig in entry coordinates, then the bases of the entry.
+    pub fn contig_starts(&self) -> &[u64] {
+        self.table.starts()
+    }
+
     /// The name of a contig, read with the names of its name block.
     pub fn contig_name(&self, contig: usize) -> Result<Vec<u8>, IndexError> {
         let index = u32::try_from(contig).map_err(|_| no_contig(contig))?;

@@ -10,7 +10,7 @@ use super::events::DropReason;
 use super::located::{ContigWindows, LocatedEntry};
 use super::query::QueryKmers;
 use super::sketch_stage::{FoundSeeds, PossibleEntry};
-use crate::index::{SeedFile, SeedLocation, Shard, StoredSeed};
+use crate::index::{PackedSequence, SeedFile, SeedLocation, Shard, StoredSeed};
 use crate::seeds::Seeder;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -88,8 +88,11 @@ pub enum LocateOutcome {
 }
 
 /// Buffers of stage 2, reused across the entries of one thread.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct LocateWorkspace {
+    /// The packed sequence of the entry located last, with its contig table, opened once for the
+    /// seed check and the windows, for stage 3 to take.
+    pub packed: Option<PackedSequence>,
     positions: Vec<u32>,
     bins: Vec<u32>,
     bases: Vec<u8>,
@@ -154,6 +157,7 @@ fn locate(
 ) -> Result<LocateOutcome, SearchError> {
     workspace.verified_bins = 0;
     workspace.unverified = false;
+    workspace.packed = None;
     let LocateWorkspace {
         positions, bins, ..
     } = workspace;
@@ -176,15 +180,15 @@ fn locate(
     bins.dedup();
     let bin_bits = u32::from(shard.manifest().parameters.bin_bits);
     let hit_starts = positions.len() as u64;
+    let packed = shard.packed(possible.entry)?;
     if let Some(seeder) = request
         .verify
         .filter(|_| hit_starts as usize <= WEAK_HIT_STARTS)
     {
         let checked = Check {
-            shard,
+            packed: &packed,
             seeder,
             query: request.query,
-            entry: possible.entry,
             bin_bits,
         };
         if !checked.any_on_sequence(locations, workspace)? {
@@ -192,13 +196,18 @@ fn locate(
             return Ok(LocateOutcome::Dropped(DropReason::NoSeedHits));
         }
     }
-    let LocateWorkspace { bins, .. } = workspace;
-    let contig_table = shard.contig_table(possible.entry)?;
+    let alignment_windows = alignment_windows(
+        packed.contig_starts(),
+        &workspace.bins,
+        bin_bits,
+        request.flank,
+    );
+    workspace.packed = Some(packed);
     Ok(LocateOutcome::Located(LocatedEntry {
         entry: possible.entry,
         coverage_bound,
         containment_estimate: request.query.containment_estimate(hit_starts),
-        alignment_windows: alignment_windows(contig_table.starts(), bins, bin_bits, request.flank),
+        alignment_windows,
     }))
 }
 
@@ -237,10 +246,9 @@ pub(crate) fn ahead_bytes(cache_ram: Option<u64>) -> u64 {
 
 /// What checking the seed hits of one weak entry on its sequence needs.
 struct Check<'a> {
-    shard: &'a Shard,
+    packed: &'a PackedSequence,
     seeder: &'a Seeder,
     query: &'a QueryKmers,
-    entry: u32,
     bin_bits: u32,
 }
 
@@ -254,8 +262,7 @@ impl Check<'_> {
         locations: &[(u32, SeedLocation)],
         workspace: &mut LocateWorkspace,
     ) -> Result<bool, SearchError> {
-        let k = u64::from(self.seeder.scheme().k);
-        let packed = self.shard.packed(self.entry)?;
+        let (k, packed) = (u64::from(self.seeder.scheme().k), self.packed);
         let mut by_bin: Vec<(u32, u64)> = (locations.iter())
             .map(|(seed, location)| (location.bin, self.query.distinct()[*seed as usize].hash))
             .collect();

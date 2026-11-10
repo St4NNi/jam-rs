@@ -239,7 +239,13 @@ fn checked(
         &mut workspace,
         &mut work,
     );
-    (outcome.unwrap(), work)
+    let outcome = outcome.unwrap();
+    // A located entry hands its opened sequence with its contig table on to stage 3.
+    let handed = (workspace.packed.as_ref()).map(|packed| packed.contig_starts().to_vec());
+    let table = shard.contig_table(possible.entry).unwrap();
+    let located = matches!(outcome, LocateOutcome::Located(_));
+    assert_eq!(handed, located.then(|| table.starts().to_vec()));
+    (outcome, work)
 }
 
 /// A weak entry whose seed hits lie in its sequence is kept. Moved to a bin that does not hold

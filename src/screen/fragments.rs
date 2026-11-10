@@ -175,7 +175,11 @@ impl BatchAlignment<'_> {
         let LocateOutcome::Located(located) = outcome else {
             return Ok((Vec::new(), work));
         };
-        let packed = self.shard.packed(possible.entry)?;
+        // Opened by stage 2 with the contig table, which is read and decoded once per entry.
+        let packed = match locate.packed.take() {
+            Some(packed) => packed,
+            None => self.shard.packed(possible.entry)?,
+        };
         let (fragments, align_work, limited) = entry_fragments(
             &packed,
             query,

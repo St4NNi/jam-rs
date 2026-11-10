@@ -23,7 +23,7 @@ use super::sketch_stage::{
 use super::times::{PartStart, PartTime, SearchTimes};
 use crate::align::Interval;
 use crate::decide::DecisionRule;
-use crate::index::{SEED_KEY_BITS, SeedLocation, Shard, StoredSeed, seed_key};
+use crate::index::{PackedSequence, SEED_KEY_BITS, SeedLocation, Shard, StoredSeed, seed_key};
 use crate::loss::{MaxMiss, MissModel};
 use crate::seeds::{Seeder, low_complexity_mask};
 use crate::storage::lock;
@@ -577,6 +577,19 @@ impl<'a> Searcher<'a> {
                 let _ = request.events.send(unfinished);
                 continue;
             }
+            // Opened once for all tries of the entry.
+            let packed = match self.shard.packed(entry) {
+                Ok(packed) => packed,
+                Err(error) => {
+                    summary.completion = SearchError::from(error).into();
+                    let unfinished = EntryEvent::Unfinished {
+                        entry,
+                        stage: SearchStage::Align,
+                    };
+                    let _ = request.events.send(unfinished);
+                    continue;
+                }
+            };
             let started = Instant::now();
             let (mut config, mut error) = (*request.config, first);
             let first = error.to_string();
@@ -594,14 +607,14 @@ impl<'a> Searcher<'a> {
                         config: &config,
                         ..*request
                     };
-                    break self.align(prepared, &located, &within, &mut worker);
+                    break self.align(prepared, &packed, &located, &within, &mut worker);
                 };
                 config.align = raised;
                 let again = Request {
                     config: &config,
                     ..*request
                 };
-                match self.align(prepared, &located, &again, &mut worker) {
+                match self.align(prepared, &packed, &located, &again, &mut worker) {
                     Ok(Err(passed)) => error = passed,
                     last => break last,
                 }
@@ -736,21 +749,27 @@ impl<'a> Searcher<'a> {
                 return emit(events, dropped, SearchStage::Locate);
             }
         };
+        // Opened by stage 2 with the contig table, which is read and decoded once per entry.
+        let packed = match worker.locate_workspace.packed.take() {
+            Some(packed) => packed,
+            None => self.shard.packed(entry).map_err(|error| Halt {
+                stage: SearchStage::Locate,
+                error: error.into(),
+            })?,
+        };
         let Some(prepared) = request.prepared else {
             let windows = located.alignment_windows.iter().map(|w| w.contig);
-            let contigs = (self.shard.packed(entry))
-                .and_then(|packed| packed.contigs(windows))
-                .map_err(|error| Halt {
-                    stage: SearchStage::Locate,
-                    error: error.into(),
-                })?;
+            let contigs = (packed.contigs(windows)).map_err(|error| Halt {
+                stage: SearchStage::Locate,
+                error: error.into(),
+            })?;
             let event = EntryEvent::Located(located, contigs);
             return emit(events, event, SearchStage::Locate);
         };
         let event = EntryEvent::Located(located.clone(), BTreeMap::new());
         emit(events, event, SearchStage::Locate)?;
         let started = Instant::now();
-        let last = self.align(prepared, &located, request, worker);
+        let last = self.align(prepared, &packed, &located, request, worker);
         worker.align.entries += 1;
         worker.align.seconds += started.elapsed().as_secs_f64();
         let last = last.map_err(|error| Halt {
@@ -767,21 +786,21 @@ impl<'a> Searcher<'a> {
         }
     }
 
-    /// Stage 3 for one located entry: opens its packed sequence once, aligns and decides, and
+    /// Stage 3 for one located entry with its packed sequence: aligns and decides, and
     /// returns the last event of the entry, confirmed (with the contig table) or dropped, and how
     /// it was decided within its limits, or the error of a limit of stage 3 that it passed.
     fn align(
         &self,
         prepared: &PreparedQuery,
+        packed: &PackedSequence,
         located: &LocatedEntry,
         request: &Request<'_>,
         worker: &mut Worker,
     ) -> Result<Result<(EntryEvent, Option<Limited>), AlignStageError>, SearchError> {
-        let packed = self.shard.packed(located.entry)?;
         let windows = located.alignment_windows.iter();
         packed.will_need(windows.flat_map(|w| w.ranges.iter().map(|r| (w.contig as usize, r))));
         let aligned = align_packed_entry(
-            &packed,
+            packed,
             prepared,
             located,
             &request.config.align,
