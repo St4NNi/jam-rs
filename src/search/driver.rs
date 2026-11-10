@@ -29,7 +29,7 @@ use crate::seeds::{SeedScheme, Seeder, low_complexity_mask};
 use crate::storage::lock;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex};
@@ -241,7 +241,12 @@ pub struct Searcher<'a> {
     /// The miss models of the shard's k and w, for seeds hit with 0, 1 and 2 mismatches.
     models: [MissModel; 3],
     seeder: Seeder,
+    /// The plans made so far, so the steps of one query make its plan once.
+    plans: Mutex<Plans>,
 }
+
+/// Lookup plans by query length and form, with the rule and target each is for.
+type Plans = HashMap<(u64, bool), (DecisionRule, MaxMiss, LookupPlan)>;
 
 impl<'a> Searcher<'a> {
     /// A searcher of `shard`.
@@ -256,7 +261,20 @@ impl<'a> Searcher<'a> {
             shard,
             models: [model(0)?, model(1)?, model(2)?],
             seeder,
+            plans: Mutex::default(),
         })
+    }
+
+    /// The lookup plan of a query of `length` bases with the rule and target of `config`.
+    fn plan(&self, length: u64, circular: bool, config: &SearchConfig) -> LookupPlan {
+        let (rule, budget) = (config.rule, config.max_miss);
+        let known = lock(&self.plans).get(&(length, circular)).copied();
+        if let Some((_, _, plan)) = known.filter(|known| known.0 == rule && known.1 == budget) {
+            return plan;
+        }
+        let plan = lookup_plan(&self.models, &rule, budget, length, circular);
+        lock(&self.plans).insert((length, circular), (rule, budget, plan));
+        plan
     }
 
     /// The smallest query length from which every longer query reaches `--max-miss` with the
@@ -267,14 +285,7 @@ impl<'a> Searcher<'a> {
 
     /// The most lookups that the search of a query of `length` bases makes, by its plan.
     pub fn lookup_bound(&self, length: u64, circular: bool, config: &SearchConfig) -> u64 {
-        let plan = lookup_plan(
-            &self.models,
-            &config.rule,
-            config.max_miss,
-            length,
-            circular,
-        );
-        lookup_bound(&plan, length)
+        lookup_bound(&self.plan(length, circular, config), length)
     }
 
     /// Whether a query of `length` bases gains from a shared lookup pass: when its own pass could
@@ -308,8 +319,8 @@ impl<'a> Searcher<'a> {
                 prepared
             });
             let lookups = (lookups && searchable).then(|| {
-                let (rule, length) = (&config.rule, query.len() as u64);
-                let plan = lookup_plan(&self.models, rule, config.max_miss, length, circular);
+                let length = query.len() as u64;
+                let plan = self.plan(length, circular, config);
                 (lookup_bound(&plan, length) <= SHARED_LOOKUPS)
                     .then(|| QueryKmers::all_lookups(&self.seeder, query, circular, &plan))
             });
@@ -359,8 +370,7 @@ impl<'a> Searcher<'a> {
                     continue;
                 }
                 let length = query.len() as u64;
-                let rule = &config.rule;
-                let plan = lookup_plan(&self.models, rule, config.max_miss, length, circular);
+                let plan = self.plan(length, circular, config);
                 let (count, mut own) = QueryKmers::made_keys(&self.seeder, query, circular, &plan);
                 counts.push(Some(count));
                 keys.append(&mut own);
@@ -432,13 +442,7 @@ impl<'a> Searcher<'a> {
             ));
         }
         let budget = config.max_miss;
-        let plan = lookup_plan(
-            &self.models,
-            &config.rule,
-            budget,
-            query.len() as u64,
-            circular,
-        );
+        let plan = self.plan(query.len() as u64, circular, config);
         let shared =
             shared.filter(|shared| shared.fits(self.seeder.scheme(), query, circular, config));
         let masked = match shared {
@@ -1138,8 +1142,30 @@ fn emit(
 mod tests {
     use super::*;
     use crate::index::ColorSetId;
-    use crate::test_support::rng;
+    use crate::test_support::{random_bases, rng, test_shard};
     use rand::RngExt;
+
+    /// A kept plan is the plan of the rule and target asked for, also when they change.
+    #[test]
+    fn plans_kept_exact() {
+        let directory = tempfile::tempdir().unwrap();
+        let shard = test_shard(directory.path(), &[vec![random_bases(&mut rng(7), 2_000)]]);
+        let searcher = Searcher::new(&shard).unwrap();
+        let mut lower = SearchConfig::default();
+        lower.rule.min_identity = 0.8;
+        for config in [
+            SearchConfig::default(),
+            lower,
+            lower,
+            SearchConfig::default(),
+        ] {
+            for (length, circular) in [(1_299, false), (1_299, true), (50_000, false)] {
+                let (rule, budget) = (&config.rule, config.max_miss);
+                let plan = lookup_plan(&searcher.models, rule, budget, length, circular);
+                assert_eq!(searcher.plan(length, circular, &config), plan);
+            }
+        }
+    }
 
     /// The bits never drop a held key and drop most keys that are not held.
     #[test]
