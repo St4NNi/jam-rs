@@ -135,6 +135,15 @@ pub struct ShardStats {
     pub packed_bytes: u64,
 }
 
+/// The pause of the contig tables of a shard, ended when it is dropped.
+pub struct TablesPause<'a>(&'a Shard);
+
+impl Drop for TablesPause<'_> {
+    fn drop(&mut self) {
+        self.0.resume_tables();
+    }
+}
+
 /// A shard opened from a local directory or an S3 prefix.
 pub struct Shard {
     files: ShardFiles,
@@ -280,6 +289,12 @@ impl Shard {
         }
     }
 
+    /// A `pause_tables` that ends when the result is dropped, also when a panic unwinds.
+    pub fn paused_tables(&self) -> TablesPause<'_> {
+        self.pause_tables();
+        TablesPause(self)
+    }
+
     /// Opens the packed sequence of an entry (stage 3) with its contig table. Its header is
     /// checked by the first read.
     pub fn packed(&self, entry: u32) -> Result<PackedSequence, IndexError> {
@@ -409,6 +424,41 @@ mod tests {
         assert_eq!(tables.usage(), 0);
         shards[0].resume_tables();
         shards[1].packed(0).unwrap();
+        assert!(tables.usage() > 0);
+    }
+
+    /// A pause that a panic unwinds through still ends, so tables are kept again afterwards.
+    #[test]
+    fn pause_ends_unwinding() {
+        let tables = Arc::new(ContigTables::new(64 << 20));
+        let options = ShardOptions {
+            tables: Some(Arc::clone(&tables)),
+            ..ShardOptions::default()
+        };
+        let directory = tempfile::tempdir().unwrap();
+        test_shard(
+            directory.path(),
+            &[vec![random_bases(&mut rng(0x51d), 3_000)]],
+        );
+        let path = directory.path().join("shard.jam");
+        let shard = Shard::open_with(&Location::File(path), &options).unwrap();
+        {
+            let _paused = shard.paused_tables();
+            shard.packed(0).unwrap();
+            assert_eq!(tables.usage(), 0);
+        }
+        shard.packed(0).unwrap();
+        assert!(tables.usage() > 0);
+        shard.pause_tables();
+        shard.resume_tables();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _paused = shard.paused_tables();
+            // Unwinds without calling the panic hook.
+            std::panic::resume_unwind(Box::new(()));
+        }));
+        assert!(caught.is_err());
+        // One pause was left on if the guard did not end its own: nothing would be kept.
+        shard.packed(0).unwrap();
         assert!(tables.usage() > 0);
     }
 }
