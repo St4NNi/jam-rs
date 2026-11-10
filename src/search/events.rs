@@ -2,12 +2,12 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::LocatedEntry;
 use super::align_stage::{AlignStageError, AlignedEntry};
 use super::control::Stopped;
 use super::error::SearchError;
+use super::{ContigWindows, LocatedEntry};
 use crate::align::{EditRun, Interval};
-use crate::decide::Fragment;
+use crate::decide::{Fragment, SelectedFragment};
 use crate::index::Contig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -103,16 +103,16 @@ impl EntryEvent {
                 .sum::<usize>()
         };
         let fragment = |fragment: &Fragment| {
-            size_of::<Fragment>()
-                + fragment.query_segments.capacity() * size_of::<Interval>()
+            fragment.query_segments.capacity() * size_of::<Interval>()
                 + fragment.alignment.runs.capacity() * size_of::<EditRun>()
         };
         let held = match self {
             Self::Located(located, map) => {
-                let windows = (located.alignment_windows.iter())
-                    .map(|windows| size_of_val(windows) + windows.ranges.capacity() * 16)
+                let windows = &located.alignment_windows;
+                let ranges = (windows.iter())
+                    .map(|windows| windows.ranges.capacity() * 16)
                     .sum::<usize>();
-                windows + contigs(map)
+                windows.capacity() * size_of::<ContigWindows>() + ranges + contigs(map)
             }
             Self::Confirmed {
                 aligned,
@@ -120,6 +120,8 @@ impl EntryEvent {
             } => {
                 let mosaic = &aligned.decision.mosaic;
                 let intervals = mosaic.covered_intervals.capacity() + mosaic.gaps.capacity();
+                let lists = mosaic.primary.capacity() * size_of::<SelectedFragment>()
+                    + mosaic.alternatives.capacity() * size_of::<Fragment>();
                 let primary = mosaic.primary.iter().map(|selected| &selected.fragment);
                 let fragments = primary
                     .chain(&mosaic.alternatives)
@@ -131,6 +133,7 @@ impl EntryEvent {
                     .map_or(0, |limited| limited.limit.capacity());
                 size_of::<AlignedEntry>()
                     + intervals * size_of::<Interval>()
+                    + lists
                     + fragments
                     + limit
                     + contigs(map)
