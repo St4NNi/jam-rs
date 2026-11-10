@@ -138,11 +138,10 @@ impl ShardStorage {
 
     /// The location of the index file at `path`: `NAME.jam` or `s3://bucket/prefix/NAME.jam`.
     pub(super) fn location(&self, path: &Path) -> Result<Location, CliError> {
-        let text = path.to_string_lossy();
-        if !text.starts_with("s3://") {
+        if !is_s3(path) {
             return Ok(Location::File(path.to_path_buf()));
         }
-        Location::s3(&text, self.s3()?).map_err(|source| CliError::Shard {
+        Location::s3(&path.to_string_lossy(), self.s3()?).map_err(|source| CliError::Shard {
             path: path.to_path_buf(),
             source,
         })
@@ -295,6 +294,11 @@ impl ShardStorage {
         let config = S3Config::from_environment(limits, handle)?;
         Ok(self.s3.get_or_init(|| config))
     }
+}
+
+/// Whether `path` names an S3 object, `s3://bucket/key`.
+pub(super) fn is_s3(path: &Path) -> bool {
+    path.to_string_lossy().starts_with("s3://")
 }
 
 /// The name of the index file at `path` in records: its file name without `.jam`.

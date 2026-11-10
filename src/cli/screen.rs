@@ -4,7 +4,7 @@
 
 use super::memory::align_budget;
 use super::rule::RuleArgs;
-use super::storage::{CacheArgs, ShardStorage};
+use super::storage::{CacheArgs, ShardStorage, is_s3};
 use super::{CliError, output_writer, read_list};
 use crate::screen::{
     AssemblyFailure, AssemblySummary, CompactEntry, FILTER_WARNING_BYTES, KeyFilter, ScreenConfig,
@@ -100,7 +100,7 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
         .ok_or_else(|| CliError::Usage("no shard".into()))?;
     // A local index may have a filter file, which saves building the seed key filter.
     let index = &args.index;
-    let filter = match index.to_str().is_some_and(|text| text.starts_with("s3://")) {
+    let filter = match is_s3(index) {
         true => None,
         false => {
             let warn = |warning| eprintln!("jam: warning: {warning}");
