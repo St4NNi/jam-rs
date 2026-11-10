@@ -93,20 +93,23 @@ impl<'a> ContigJob<'a> {
     ) -> Result<ContigRound, AlignStageError> {
         let spans = self.checked_spans(ranges)?;
         let step = self.config.widening.max(edge_reach(self.config));
-        self.prepare_until_still(spans, step, workspace, work)
+        self.prepare_until_still(spans, step, workspace, work, Vec::new())
     }
 
-    /// Prepare rounds from `spans` until no window grows before aligning.
+    /// Prepare rounds from `spans` until no window grows before aligning. A window depends on
+    /// its span alone, so one whose span is in `known`, or did not grow in the round before, is
+    /// taken as it is instead of read again.
     fn prepare_until_still(
         &self,
         mut spans: Vec<Range<u64>>,
         mut step: u64,
         workspace: &AlignStageWorkspace,
         work: &mut AlignWork,
+        mut known: Vec<PreparedWindow>,
     ) -> Result<ContigRound, AlignStageError> {
         loop {
             self.control.check()?;
-            let (prepared, grown) = self.prepare_round(&mut spans, step, workspace, work)?;
+            let (prepared, grown) = self.prepare_round(&mut spans, step, workspace, work, known)?;
             if !grown {
                 return Ok(ContigRound {
                     spans,
@@ -114,6 +117,7 @@ impl<'a> ContigJob<'a> {
                     prepared: Some(prepared),
                 });
             }
+            known = still_windows(prepared, &spans);
             work.widenings += 1;
             merge_spans(&mut spans);
             step = step.saturating_mul(2);
@@ -137,7 +141,7 @@ impl<'a> ContigJob<'a> {
         let mut prepared = match prepared {
             Some(prepared) => prepared,
             None => {
-                let round = self.prepare_until_still(spans, step, workspace, work)?;
+                let round = self.prepare_until_still(spans, step, workspace, work, Vec::new())?;
                 (spans, step) = (round.spans, round.step);
                 round.prepared.unwrap_or_default()
             }
@@ -148,10 +152,11 @@ impl<'a> ContigJob<'a> {
                 return Ok(());
             }
             fragments.reset(first);
+            let known = still_windows(prepared, &spans);
             work.widenings += 1;
             merge_spans(&mut spans);
             step = step.saturating_mul(2);
-            let round = self.prepare_until_still(spans, step, workspace, work)?;
+            let round = self.prepare_until_still(spans, step, workspace, work, known)?;
             (spans, step) = (round.spans, round.step);
             prepared = round.prepared.unwrap_or_default();
         }
@@ -222,6 +227,7 @@ impl<'a> ContigJob<'a> {
         step: u64,
         workspace: &AlignStageWorkspace,
         work: &mut AlignWork,
+        mut known: Vec<PreparedWindow>,
     ) -> Result<(Vec<PreparedWindow>, bool), AlignStageError> {
         let config = self.config;
         let bases: u64 = spans.iter().map(|span| span.end - span.start).sum();
@@ -233,7 +239,16 @@ impl<'a> ContigJob<'a> {
                 kind: Limit::WindowBases,
             });
         }
-        let read = |span: &Range<u64>| {
+        let held: Vec<Option<PreparedWindow>> = (spans.iter())
+            .map(|span| {
+                let at = known.iter().position(|window| window.range() == *span)?;
+                Some(known.swap_remove(at))
+            })
+            .collect();
+        let read = |(span, held): (&Range<u64>, Option<PreparedWindow>)| {
+            if let Some(window) = held {
+                return Ok((window, AlignWork::default()));
+            }
             self.control.check()?;
             let mut read_work = AlignWork::default();
             let window = workspace.lend(|buffers| {
@@ -252,7 +267,11 @@ impl<'a> ContigJob<'a> {
             })?;
             Ok((window, read_work))
         };
-        let read: Vec<Result<_, AlignStageError>> = spans.par_iter().map(read).collect();
+        let read: Vec<Result<_, AlignStageError>> = spans
+            .par_iter()
+            .zip(held.into_par_iter())
+            .map(read)
+            .collect();
         let (k, reach) = (u64::from(config.anchors.a), edge_reach(config));
         let mut prepared = Vec::with_capacity(spans.len());
         let (mut bytes, mut grown) = (0usize, false);
@@ -355,6 +374,14 @@ impl<'a> ContigJob<'a> {
         walks::align_walks(self, window, &mut output, workspace, pool)?;
         Ok(output)
     }
+}
+
+/// The windows of `prepared` whose span in `spans` (in the same order) did not grow.
+fn still_windows(prepared: Vec<PreparedWindow>, spans: &[Range<u64>]) -> Vec<PreparedWindow> {
+    (prepared.into_iter().zip(spans))
+        .filter(|(window, span)| window.range() == **span)
+        .map(|(window, _)| window)
+        .collect()
 }
 
 impl WindowOutput {

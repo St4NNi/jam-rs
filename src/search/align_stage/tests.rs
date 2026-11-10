@@ -522,6 +522,58 @@ fn exact_pieces_chained() {
     assert_eq!(fragments(&aligned).len(), 13);
 }
 
+/// A window that does not grow is not read again while another window of its contig grows, and
+/// the entry gets the fragments of both, as when every window is read again.
+#[test]
+fn still_window_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let (first, second) = (
+        random_bases(&mut rng(45), 3_000),
+        random_bases(&mut rng(46), 20_000),
+    );
+    let query = [first.clone(), second.clone()].concat();
+    let random = |seed, length| random_bases(&mut rng(seed), length);
+    let contig = [
+        random(47, 5_000),
+        first,
+        random(48, 30_000),
+        second,
+        random(49, 5_000),
+    ]
+    .concat();
+    let shard = build(
+        directory.path(),
+        &single_contig_entries(&[("two", &contig)]),
+    );
+    // The whole first copy, and only the first bin of the second.
+    let located = LocatedEntry {
+        entry: 0,
+        coverage_bound: 23_000,
+        containment_estimate: 1.0,
+        alignment_windows: vec![ContigWindows {
+            contig: 0,
+            ranges: vec![2_000..11_000, 38_912..39_936],
+        }],
+    };
+    let aligned = align_located(&shard, &query, false, &located, &rule("0.9"));
+    assert!(aligned.decision.qualifies);
+    assert!(aligned.work.widenings > 0);
+    let mut found: Vec<(Interval, String)> = (fragments(&aligned).into_iter())
+        .map(|fragment| {
+            (
+                fragment.alignment.contig_interval,
+                format_cigar(&fragment.alignment.runs),
+            )
+        })
+        .collect();
+    found.sort_by_key(|(interval, _)| interval.start);
+    let expected = [
+        (Interval::new(5_000, 8_000).unwrap(), "3000=".to_string()),
+        (Interval::new(38_000, 58_000).unwrap(), "20000=".to_string()),
+    ];
+    assert_eq!(found, expected);
+}
+
 #[test]
 fn window_widens_edge() {
     let directory = tempfile::tempdir().unwrap();
