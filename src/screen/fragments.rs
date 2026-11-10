@@ -130,6 +130,10 @@ impl BatchAlignment<'_> {
             // An entry that passed a limit is aligned again alone, after the others, with that
             // limit raised within the memory budget each time.
             let mut config = *self.align;
+            // The contig tables kept for later entries give back their memory to the raises.
+            let passed = matches!(&result, Err(ScreenError::AlignStage(error))
+                if error.passed_limit().is_some());
+            let _paused = passed.then(|| self.shard.paused_tables());
             while let Err(ScreenError::AlignStage(error)) = &result
                 && let Some(raised) = (error.passed_limit())
                     .and_then(|(limit, needed)| config.raised(limit, needed, threads))
