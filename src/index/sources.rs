@@ -304,18 +304,17 @@ impl ShardFiles {
     /// The source of the index file: its pinned ranges locally, the rest through the cache if
     /// there is one, cached under the manifest digest.
     pub(crate) fn open_seeds(&self) -> Result<Arc<dyn ReadAt>, IndexError> {
-        self.open_at(&self.location, &self.seeds.path, &self.seeds, None)
+        self.open_at(&self.seeds, None)
     }
 
-    /// The file `name` (relative to the index file) of `record` at `location`, with its pins;
-    /// cached in blocks of `block_bytes`, or of the cache's block size.
+    /// The file of `record`, with its pins; cached in blocks of `block_bytes`, or of the cache's
+    /// block size.
     fn open_at(
         &self,
-        location: &Location,
-        name: &str,
         record: &FileRecord,
         block_bytes: Option<u64>,
     ) -> Result<Arc<dyn ReadAt>, IndexError> {
+        let (location, name) = (&self.location, record.path.as_str());
         let object = location.object(&record.path, record.bytes)?;
         let hook = self.forget(name, record, block_bytes);
         let object = object.map(|object| Arc::new(object.on_change(hook)));
@@ -413,7 +412,7 @@ impl ShardFiles {
         if let Some(source) = slot.get() {
             return Ok(Arc::clone(source));
         }
-        let source = self.open_at(&self.location, &record.path, record, Some(BLOCK_BYTES))?;
+        let source = self.open_at(record, Some(BLOCK_BYTES))?;
         if source.size() != record.bytes {
             let path = &record.path;
             return Err(IndexError::format(format!(
