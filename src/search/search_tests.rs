@@ -4,7 +4,7 @@
 
 use super::align_stage::AlignStageConfig;
 use super::control::{SearchControl, Stopped};
-use super::driver::{BatchParts, KEPT_AT_LAST_RESORT, SearchConfig, SearchSummary, Searcher};
+use super::driver::{BatchParts, KEPT_AT_LAST_RESORT, SearchConfig, Searcher};
 use super::events::{Completion, DropReason, EntryEvent, SearchStage};
 use crate::align::{Strand, format_cigar};
 use crate::decide::{Fragment, QueryCoverage};
@@ -12,7 +12,10 @@ use crate::index::{
     BuildOptions, ContigTables, EntryInput, Location, Shard, ShardOptions, build_shard,
 };
 use crate::seeds::reverse_complement;
-use crate::test_support::{build_options, diverged, no_stop, random_bases, rng, test_shard};
+use crate::test_support::{
+    build_options, diverged, no_stop, random_bases, rng, search_config, search_events, test_shard,
+    without_times,
+};
 use rand::RngExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -23,55 +26,11 @@ const QUERY_LENGTH: usize = 5_000;
 
 /// 90% query coverage at 95% identity, on three threads.
 fn config(last_stage: SearchStage) -> SearchConfig {
-    let mut config = SearchConfig {
+    SearchConfig {
         last_stage,
-        threads: 3,
         flank: 1_000,
-        ..SearchConfig::default()
-    };
-    config.rule.min_identity = 0.95;
-    config.rule.min_fragment_identity = 0.0;
-    config.rule.min_query_coverage = QueryCoverage::Share {
-        numerator: 9,
-        decimal_places: 1,
-    };
-    config
-}
-
-/// Runs a search and returns the summary and the events of each entry, in order. With
-/// `stop_early` the stop flag is set at the first event.
-fn search(
-    shard: &Shard,
-    query: &[u8],
-    circular: bool,
-    config: &SearchConfig,
-    stop_early: bool,
-) -> (SearchSummary, BTreeMap<u32, Vec<EntryEvent>>) {
-    let searcher = Searcher::new(shard).unwrap();
-    let stop = AtomicBool::new(false);
-    let control = SearchControl {
-        deadline: None,
-        stop: &stop,
-    };
-    // Without a buffer each event is handed over only when it is read, so a stop set at the first
-    // event is seen before stage 2 starts.
-    let (sender, receiver) = sync_channel(if stop_early { 0 } else { 16 });
-    let mut events = BTreeMap::<u32, Vec<EntryEvent>>::new();
-    let summary = std::thread::scope(|scope| {
-        let search = scope.spawn(|| {
-            let summary = searcher.search(query, circular, config, control, &sender);
-            drop(sender);
-            summary
-        });
-        for event in receiver {
-            if stop_early {
-                stop.store(true, Ordering::Relaxed);
-            }
-            events.entry(event.entry()).or_default().push(event);
-        }
-        search.join().unwrap().unwrap()
-    });
-    (summary, events)
+        ..search_config(3)
+    }
 }
 
 /// A query whose every 21-mer differs from the entry in exactly two bases is found by the
@@ -107,7 +66,7 @@ fn two_seeds_found() {
         decimal_places: 1,
     };
     // 1,476 k-mers at 70%: the rule takes level 2, which finds the entry.
-    let (summary, events) = search(&shard, &query, false, &base, false);
+    let (summary, events) = search_events(&shard, &query, false, &base, false);
     assert_eq!(summary.seed_mismatches, 2);
     // A plan by hits is not proven, so one hit start is enough.
     assert_eq!(summary.sketch.min_hit_starts, 1);
@@ -140,7 +99,8 @@ fn small_shard(directory: &std::path::Path) -> (Shard, Vec<u8>) {
 fn level_ends_search() {
     let directory = tempfile::tempdir().unwrap();
     let (shard, query) = small_shard(directory.path());
-    let (summary, events) = search(&shard, &query, false, &config(SearchStage::Sketch), false);
+    let (summary, events) =
+        search_events(&shard, &query, false, &config(SearchStage::Sketch), false);
     assert!(matches!(summary.completion, Completion::Complete));
     assert_eq!(summary.locate.entries, 0);
     assert_eq!(events.keys().copied().collect::<Vec<_>>(), [0, 1, 2, 3]);
@@ -157,7 +117,8 @@ fn level_ends_search() {
             .all(|list| list.len() == 1 && matches!(list[0], EntryEvent::Possible { .. }))
     );
     let open = summary.times.open_shard_seconds;
-    let (summary, events) = search(&shard, &query, false, &config(SearchStage::Locate), false);
+    let (summary, events) =
+        search_events(&shard, &query, false, &config(SearchStage::Locate), false);
     assert!(matches!(summary.completion, Completion::Complete));
     // The shard stays open: only the first search counts its open.
     assert!(open > 0.0 && summary.times.open_shard_seconds == 0.0);
@@ -187,7 +148,8 @@ fn sketch_only_answers() {
         .collect();
     build_shard(&inputs, &output, &options).unwrap();
     let shard = Shard::open(&output).unwrap();
-    let (summary, events) = search(&shard, &query, false, &config(SearchStage::Sketch), false);
+    let (summary, events) =
+        search_events(&shard, &query, false, &config(SearchStage::Sketch), false);
     assert!(matches!(summary.completion, Completion::Complete));
     assert_eq!(events.keys().copied().collect::<Vec<_>>(), [0, 1, 2, 3]);
     let searcher = Searcher::new(&shard).unwrap();
@@ -204,7 +166,8 @@ fn sketch_only_answers() {
 fn stop_marks_unfinished() {
     let directory = tempfile::tempdir().unwrap();
     let (shard, query) = small_shard(directory.path());
-    let (summary, events) = search(&shard, &query, false, &config(SearchStage::Locate), true);
+    let (summary, events) =
+        search_events(&shard, &query, false, &config(SearchStage::Locate), true);
     assert!(matches!(
         summary.completion,
         Completion::Stopped(Stopped::Asked)
@@ -323,7 +286,7 @@ fn accepted_identity_kept() {
                 frequent_seed_entries,
                 ..config(SearchStage::Locate)
             };
-            let (summary, events) = search(&shard, &query, circular, &config, false);
+            let (summary, events) = search_events(&shard, &query, circular, &config, false);
             assert!(matches!(summary.completion, Completion::Complete));
             for entry in 0..170u32 {
                 let last = events.get(&entry).and_then(|list| list.last());
@@ -388,7 +351,7 @@ fn long_stretch_kept() {
             ..config(SearchStage::Locate)
         };
         config.rule.min_query_coverage = QueryCoverage::Bases(PIECE as u64);
-        let (summary, events) = search(&shard, &query, false, &config, false);
+        let (summary, events) = search_events(&shard, &query, false, &config, false);
         assert!(matches!(summary.completion, Completion::Complete));
         for entry in 0..170u32 {
             let last = events.get(&entry).and_then(|list| list.last());
@@ -469,7 +432,8 @@ fn planted_shard(directory: &std::path::Path) -> (Shard, Vec<u8>) {
 fn planted_query_confirmed() {
     let directory = tempfile::tempdir().unwrap();
     let (shard, query) = planted_shard(directory.path());
-    let (summary, events) = search(&shard, &query, false, &config(SearchStage::Align), false);
+    let (summary, events) =
+        search_events(&shard, &query, false, &config(SearchStage::Align), false);
     // The unrelated entry never reaches stage 3.
     assert_eq!(summary.align.entries, 2);
     assert_eq!(summary.align.confirmed_entries, 2);
@@ -512,8 +476,8 @@ fn skipped_entry_left_out() {
         skip_entry: Some(1),
         ..all
     };
-    let (_, with) = search(&shard, &query, false, &all, false);
-    let (summary, without) = search(&shard, &query, false, &skipped, false);
+    let (_, with) = search_events(&shard, &query, false, &all, false);
+    let (summary, without) = search_events(&shard, &query, false, &skipped, false);
     assert!(with.contains_key(&1) && !without.contains_key(&1));
     assert_eq!(with.get(&0), without.get(&0));
     assert_eq!(with.len(), without.len() + 1);
@@ -527,7 +491,7 @@ fn decision_drops_entry() {
     // The query covers a fifth of the contig of entry 0 and a third of that of entry 1.
     let mut config = config(SearchStage::Align);
     config.rule.min_contig_coverage = 0.5;
-    let (summary, events) = search(&shard, &query, false, &config, false);
+    let (summary, events) = search_events(&shard, &query, false, &config, false);
     for entry in [0, 1] {
         assert_eq!(
             *last_event(&events, entry),
@@ -549,10 +513,10 @@ fn oversized_entry_aligned_again() {
     let directory = tempfile::tempdir().unwrap();
     let (shard, query) = planted_shard(directory.path());
     let config = config(SearchStage::Align);
-    let (expected, expected_events) = search(&shard, &query, false, &config, false);
+    let (expected, expected_events) = search_events(&shard, &query, false, &config, false);
     let mut limited = config;
     limited.align.max_fragment_bytes = 1;
-    let (summary, events) = search(&shard, &query, false, &limited, false);
+    let (summary, events) = search_events(&shard, &query, false, &limited, false);
     assert!(matches!(summary.completion, Completion::Complete));
     assert_eq!(summary.align.limited_entries, 0);
     assert_eq!(summary.align.confirmed_entries, 2);
@@ -622,7 +586,7 @@ fn raise_lets_go() {
     assert_eq!(summary.raised.len(), 1);
     assert!(seeds.upgrade().is_none(), "the held seeds are dropped");
     assert!(!later.holds_seeds() && !shared.holds_lookups() && !parts.holds_any());
-    let (_, alone) = search(&shard, &later_query, false, &limited, false);
+    let (_, alone) = search_events(&shard, &later_query, false, &limited, false);
     let (_, after) = searched(&later_query, Some(later), None, BatchParts::default());
     assert_eq!(after, alone);
 }
@@ -653,12 +617,12 @@ fn raised_contig_only() {
     let location = Location::File(directory.path().join("shard.jam"));
     let shard = Shard::open_with(&location, &options).unwrap();
     let config = config(SearchStage::Align);
-    let (expected, expected_events) = search(&shard, &query, false, &config, false);
+    let (expected, expected_events) = search_events(&shard, &query, false, &config, false);
     assert!(tables.usage() > 0);
     let mut limited = config;
     // Each contig passes the first limit, and the second contig the first raise of 64 KiB.
     limited.align.max_window_bases = 1;
-    let (summary, events) = search(&shard, &query, false, &limited, false);
+    let (summary, events) = search_events(&shard, &query, false, &limited, false);
     assert_eq!(tables.usage(), 0);
     shard.packed(0).unwrap();
     assert!(tables.usage() > 0);
@@ -706,7 +670,7 @@ fn last_resort_keeps_nothing() {
         ..limited.align
     };
     limited.align.memory_budget = first_raise.footprint(3) + 6 * 1_000;
-    let (summary, events) = search(&shard, &query, false, &limited, false);
+    let (summary, events) = search_events(&shard, &query, false, &limited, false);
     assert!(matches!(summary.completion, Completion::Complete));
     assert_eq!(
         (summary.limited.len(), summary.align.limited_entries),
@@ -716,7 +680,7 @@ fn last_resort_keeps_nothing() {
     let mut within = limited;
     within.align.max_window_bases = (64 << 10) + 1_000;
     within.align.keep_within_limits = true;
-    let (_, expected) = search(&shard, &query, false, &within, false);
+    let (_, expected) = search_events(&shard, &query, false, &within, false);
     let last = |events: &BTreeMap<u32, Vec<EntryEvent>>| {
         let mut last = events[&0].last().unwrap().clone();
         if let EntryEvent::Confirmed { aligned, .. } = &mut last {
@@ -740,7 +704,7 @@ fn oversized_entry_within_limits() {
     config.align.max_fragment_bytes = 1;
     // Room for 64 more bytes of fragments on the three threads of the search, too few for one.
     config.align.memory_budget = config.align.footprint(3) + 64;
-    let (summary, events) = search(&shard, &query, false, &config, false);
+    let (summary, events) = search_events(&shard, &query, false, &config, false);
     assert!(matches!(summary.completion, Completion::Complete));
     assert_eq!(summary.align.limited_entries, 2);
     assert!(summary.raised.is_empty());
@@ -776,12 +740,12 @@ fn repeat_query_unanswered() {
     let entries = vec![vec![[unique.clone(), repeat.clone()].concat()]];
     let shard = test_shard(directory.path(), &entries);
     let config = config(SearchStage::Align);
-    let (summary, events) = search(&shard, &repeat[1_000..5_000], false, &config, false);
+    let (summary, events) = search_events(&shard, &repeat[1_000..5_000], false, &config, false);
     assert!(matches!(summary.completion, Completion::Complete));
     assert_eq!(summary.sketch.low_complexity_bases, 4_000);
     assert!(events.is_empty(), "{events:?}");
     let mixed = [&unique[1_000..], &repeat[..300]].concat();
-    let (summary, events) = search(&shard, &mixed, false, &config, false);
+    let (summary, events) = search_events(&shard, &mixed, false, &config, false);
     // A DUST window that reaches over the border is masked whole.
     assert!((300..364).contains(&summary.sketch.low_complexity_bases));
     assert!(matches!(
@@ -803,7 +767,7 @@ fn repeat_bases_covered() {
     let shard = test_shard(directory.path(), &entries);
     let mut config = config(SearchStage::Align);
     config.rule.min_query_coverage = "0.5".parse().unwrap();
-    let (summary, events) = search(&shard, &query, false, &config, false);
+    let (summary, events) = search_events(&shard, &query, false, &config, false);
     let masked = summary.sketch.low_complexity_bases;
     assert!((1_000..1_064).contains(&masked), "{masked}");
     let EntryEvent::Confirmed { aligned, .. } = last_event(&events, 0) else {
@@ -832,7 +796,7 @@ fn circular_query_confirmed() {
         vec![random_bases(&mut random, 15_000)],
     ];
     let shard = test_shard(directory.path(), &entries);
-    let (summary, events) = search(&shard, &query, true, &config(SearchStage::Align), false);
+    let (summary, events) = search_events(&shard, &query, true, &config(SearchStage::Align), false);
     assert_eq!(summary.align.confirmed_entries, 1);
     let EntryEvent::Confirmed { aligned, .. } = last_event(&events, 0) else {
         panic!("{:?}", events[&0]);
@@ -856,7 +820,8 @@ fn failure_marks_unfinished() {
     let directory = tempfile::tempdir().unwrap();
     let (shard, query) = planted_shard(directory.path());
     std::fs::remove_file(shard.sequence_path(0).unwrap()).unwrap();
-    let (summary, events) = search(&shard, &query, false, &config(SearchStage::Align), false);
+    let (summary, events) =
+        search_events(&shard, &query, false, &config(SearchStage::Align), false);
     assert!(
         matches!(summary.completion, Completion::Failed(_)),
         "{:?}",
@@ -910,7 +875,7 @@ fn mosaic_pieces_kept() {
         numerator: 5,
         decimal_places: 1,
     };
-    let (summary, events) = search(&shard, &query, false, &config, false);
+    let (summary, events) = search_events(&shard, &query, false, &config, false);
     assert_eq!(summary.locate.unverified_entries, 0);
     for entry in [0, 1] {
         let list = &events[&entry];
@@ -947,7 +912,7 @@ fn shared_pass_same() {
     let prepared = searcher.prepare_kmers(&pairs, &config);
     assert!(prepared[4].is_none() && prepared[..4].iter().all(Option::is_some));
     for (query, prepared) in queries.iter().zip(prepared).take(4) {
-        let (alone, alone_events) = search(&shard, query, false, &config, false);
+        let (alone, alone_events) = search_events(&shard, query, false, &config, false);
         let stop = AtomicBool::new(false);
         let control = SearchControl {
             deadline: None,
@@ -961,13 +926,6 @@ fn shared_pass_same() {
         for event in receiver {
             shared_events.entry(event.entry()).or_default().push(event);
         }
-        let without_times = |mut summary: SearchSummary| {
-            summary.sketch.seconds = 0.0;
-            summary.locate.seconds = 0.0;
-            summary.align.seconds = 0.0;
-            summary.times = Default::default();
-            format!("{summary:?}")
-        };
         assert_eq!(without_times(shared.unwrap()), without_times(alone));
         assert_eq!(shared_events, alone_events);
     }
@@ -984,20 +942,13 @@ fn shared_query_same() {
     let config = config(SearchStage::Align);
     let searcher = Searcher::new(&shard).unwrap();
     let pairs: Vec<(&[u8], bool)> = queries.iter().map(|q| (q.as_slice(), false)).collect();
-    let without_times = |mut summary: SearchSummary| {
-        summary.sketch.seconds = 0.0;
-        summary.locate.seconds = 0.0;
-        summary.align.seconds = 0.0;
-        summary.times = Default::default();
-        format!("{summary:?}")
-    };
     let other = SearchConfig {
         flank: 2_000,
         ..config
     };
     for pass in [false, true] {
         for (index, query) in queries.iter().enumerate() {
-            let (alone, alone_events) = search(&shard, query, false, &config, false);
+            let (alone, alone_events) = search_events(&shard, query, false, &config, false);
             let alone = without_times(alone);
             for (made, lookups) in [(&config, true), (&config, false), (&other, true)] {
                 // The lookups are made once when their bytes fit, and else looked up in batches.
@@ -1062,7 +1013,7 @@ fn slices_take_all() {
         .collect();
     let shard = test_shard(directory.path(), &entries);
     let config = config(SearchStage::Align);
-    let (summary, events) = search(&shard, &query, false, &config, false);
+    let (summary, events) = search_events(&shard, &query, false, &config, false);
     assert_eq!(summary.sketch.possible_entries, 40);
     assert_eq!(summary.align.confirmed_entries, 40);
     assert!(
@@ -1070,7 +1021,7 @@ fn slices_take_all() {
             .values()
             .all(|list| matches!(list.last(), Some(EntryEvent::Confirmed { .. })))
     );
-    let (summary, events) = search(&shard, &query, false, &config, true);
+    let (summary, events) = search_events(&shard, &query, false, &config, true);
     assert!(matches!(
         summary.completion,
         Completion::Stopped(Stopped::Asked)

@@ -4,9 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::align_stage::{AlignStageConfig, PreparedQuery};
-use super::control::SearchControl;
-use super::driver::{SearchConfig, SearchSummary, Searcher};
-use super::events::EntryEvent;
+use super::driver::{SearchConfig, SearchSummary};
 use super::query::QueryKmers;
 use super::seed_mismatches::lookup_plan;
 use super::sketch_stage::keep_found;
@@ -17,12 +15,10 @@ use crate::loss::MissModel;
 use crate::seeds::Seeder;
 use crate::storage::{BlockCache, CacheConfig, S3Config, S3Limits};
 use crate::test_support::{
-    Reply, diverged, no_stop, random_bases, rng, runtime, serve, write_entries,
+    Reply, diverged, random_bases, rng, runtime, search_events, serve, write_entries,
 };
 use rand::RngExt;
-use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::mpsc::sync_channel;
 use std::time::Instant;
 
 const ENTRIES: usize = 150;
@@ -87,16 +83,8 @@ fn config() -> SearchConfig {
 
 /// Searches once: the summary and the events of each entry, in order, as text.
 fn search(shard: &Shard, query: &[u8]) -> (SearchSummary, String) {
-    let searcher = Searcher::new(shard).unwrap();
-    let (sender, receiver) = sync_channel(1 << 16);
-    let control: SearchControl<'_> = no_stop();
-    let summary = searcher.search(query, false, &config(), control, &sender);
-    drop(sender);
-    let mut events = BTreeMap::<u32, Vec<EntryEvent>>::new();
-    for event in receiver {
-        events.entry(event.entry()).or_default().push(event);
-    }
-    (summary.unwrap(), format!("{events:?}"))
+    let (summary, events) = search_events(shard, query, false, &config(), false);
+    (summary, format!("{events:?}"))
 }
 
 /// Prints the parts of three warm searches after one first search, and returns the events.

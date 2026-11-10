@@ -4,18 +4,19 @@
 // SPDX-License-Identifier: MIT
 
 use crate::align::{Alignment, Interval, Strand, parse_cigar};
-use crate::decide::Fragment;
+use crate::decide::{Fragment, QueryCoverage};
 use crate::index::{BuildOptions, EntryInput, Parameters, Shard, build_shard};
 use crate::loss::MissModel;
-use crate::search::SearchControl;
+use crate::search::{EntryEvent, SearchConfig, SearchControl, SearchSummary, Searcher};
 use crate::seeds::SeedScheme;
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::runtime::{Handle, Runtime};
 
@@ -221,6 +222,66 @@ pub fn no_stop() -> SearchControl<'static> {
         deadline: None,
         stop: &NEVER,
     }
+}
+
+/// 90% query coverage at 95% identity, on `threads` threads.
+pub fn search_config(threads: usize) -> SearchConfig {
+    let mut config = SearchConfig {
+        threads,
+        ..SearchConfig::default()
+    };
+    config.rule.min_identity = 0.95;
+    config.rule.min_fragment_identity = 0.0;
+    config.rule.min_query_coverage = QueryCoverage::Share {
+        numerator: 9,
+        decimal_places: 1,
+    };
+    config
+}
+
+/// Runs a search and returns the summary and the events of each entry, in order. With
+/// `stop_early` the stop flag is set at the first event.
+pub fn search_events(
+    shard: &Shard,
+    query: &[u8],
+    circular: bool,
+    config: &SearchConfig,
+    stop_early: bool,
+) -> (SearchSummary, BTreeMap<u32, Vec<EntryEvent>>) {
+    let searcher = Searcher::new(shard).unwrap();
+    let stop = AtomicBool::new(false);
+    let control = SearchControl {
+        deadline: None,
+        stop: &stop,
+    };
+    // Without a buffer each event is handed over only when it is read, so a stop set at the first
+    // event is seen before stage 2 starts.
+    let (sender, receiver) = sync_channel(if stop_early { 0 } else { 16 });
+    let mut events = BTreeMap::<u32, Vec<EntryEvent>>::new();
+    let summary = std::thread::scope(|scope| {
+        let search = scope.spawn(|| {
+            let summary = searcher.search(query, circular, config, control, &sender);
+            drop(sender);
+            summary
+        });
+        for event in receiver {
+            if stop_early {
+                stop.store(true, Ordering::Relaxed);
+            }
+            events.entry(event.entry()).or_default().push(event);
+        }
+        search.join().unwrap().unwrap()
+    });
+    (summary, events)
+}
+
+/// The summary of a search without its times, as text to compare.
+pub fn without_times(mut summary: SearchSummary) -> String {
+    summary.sketch.seconds = 0.0;
+    summary.locate.seconds = 0.0;
+    summary.align.seconds = 0.0;
+    summary.times = Default::default();
+    format!("{summary:?}")
 }
 
 /// A forward alignment with `cigar` of the query bases `query` and the contig bases `contig`,

@@ -3,21 +3,19 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::control::SearchControl;
-use super::driver::{SearchConfig, SearchSummary, Searcher};
+use super::driver::SearchConfig;
 use super::events::EntryEvent;
 use crate::index::{Location, Part, Place, Plan, Shard, ShardOptions, build_shard, warm};
 use crate::storage::{BlockCache, CacheConfig, S3Config, S3Limits};
 use crate::test_support::{
-    Reply, build_options, diverged, etag_of, no_stop, random_bases, rng, runtime, serve,
-    write_entries,
+    Reply, build_options, diverged, etag_of, random_bases, rng, runtime, search_events, serve,
+    without_times, write_entries,
 };
 use rand::RngExt;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -218,21 +216,8 @@ fn search_shard(
     query: &[u8],
     threads: usize,
 ) -> (String, BTreeMap<u32, Vec<EntryEvent>>) {
-    let searcher = Searcher::new(shard).unwrap();
-    let (sender, receiver) = sync_channel(1 << 16);
-    let control: SearchControl<'_> = no_stop();
-    let summary = searcher.search(query, false, &config(threads), control, &sender);
-    drop(sender);
-    let mut events = BTreeMap::<u32, Vec<EntryEvent>>::new();
-    for event in receiver {
-        events.entry(event.entry()).or_default().push(event);
-    }
-    let mut summary: SearchSummary = summary.unwrap();
-    summary.sketch.seconds = 0.0;
-    summary.locate.seconds = 0.0;
-    summary.align.seconds = 0.0;
-    summary.times = Default::default();
-    (format!("{summary:?}"), events)
+    let (summary, events) = search_events(shard, query, false, &config(threads), false);
+    (without_times(summary), events)
 }
 
 /// The results of searching every shard in turn, as one text to compare.

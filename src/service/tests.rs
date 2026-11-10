@@ -3,11 +3,10 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use crate::decide::QueryCoverage;
 use crate::index::{EntryInput, Shard, build_shard};
 use crate::report::{Dropped, Record, ShardRecord, Unfinished};
-use crate::search::{DropReason, SearchConfig, SearchControl, SearchStage};
-use crate::test_support::{build_options, random_bases, rng, with_substitutions};
+use crate::search::{DropReason, SearchControl, SearchStage};
+use crate::test_support::{build_options, random_bases, rng, search_config, with_substitutions};
 use iroh::protocol::Router;
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 use std::path::Path;
@@ -49,27 +48,12 @@ fn build(directory: &Path, name: &str, seed: u64) -> ServedShard {
     ServedShard::new(name.into(), Shard::open(&output).unwrap()).unwrap()
 }
 
-/// 90% query coverage at 95% identity, on two threads.
-fn config() -> SearchConfig {
-    let mut config = SearchConfig {
-        threads: 2,
-        ..SearchConfig::default()
-    };
-    config.rule.min_identity = 0.95;
-    config.rule.min_fragment_identity = 0.0;
-    config.rule.min_query_coverage = QueryCoverage::Share {
-        numerator: 9,
-        decimal_places: 1,
-    };
-    config
-}
-
 fn request(deadline_ms: Option<u64>) -> SearchRequest {
     SearchRequest {
         query_name: "query".into(),
         bases: query(),
         circular: false,
-        settings: SearchSettings::of(&config()),
+        settings: SearchSettings::of(&search_config(2)),
         deadline_ms,
         local_only: false,
     }
@@ -96,7 +80,7 @@ fn local_lines(shard: &ServedShard) -> Vec<String> {
         deadline: None,
         stop: &stop,
     };
-    shard.search(&request(None), &config(), control, &replies);
+    shard.search(&request(None), &search_config(2), control, &replies);
     drop(replies);
     let mut lines = Vec::new();
     while let Some(reply) = received.blocking_recv() {
@@ -118,7 +102,7 @@ fn address(endpoint: &Endpoint) -> EndpointAddr {
 }
 
 async fn serve(shard: ServedShard, peers: Vec<EndpointAddr>, limits: ServerLimits) -> Router {
-    let server = Server::new(endpoint().await, shard, peers, config(), limits);
+    let server = Server::new(endpoint().await, shard, peers, search_config(2), limits);
     server.spawn()
 }
 
@@ -372,7 +356,7 @@ fn closed_channel_stops() {
         deadline: None,
         stop: &stop,
     };
-    shard.search(&request(None), &config(), control, &replies);
+    shard.search(&request(None), &search_config(2), control, &replies);
     assert!(stop.load(Ordering::Relaxed));
 }
 
@@ -386,7 +370,7 @@ fn records_cross_postcard() {
         deadline: None,
         stop: &stop,
     };
-    shard.search(&request(None), &config(), control, &replies);
+    shard.search(&request(None), &search_config(2), control, &replies);
     drop(replies);
     let mut records = Vec::new();
     while let Some(reply) = received.blocking_recv() {
