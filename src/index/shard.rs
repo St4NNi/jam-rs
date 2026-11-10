@@ -18,26 +18,42 @@ use serde::Serialize;
 use std::ops::Range;
 #[cfg(test)]
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 /// Decoded contig tables kept for the next uses of their entries, shared by all shards opened
-/// with it, within one budget in bytes. A table larger than the budget is never kept.
+/// with it, within one budget in bytes. A table larger than the budget is never kept. While a
+/// limit of stage 3 is raised the tables are empty and none is kept, so they take nothing from
+/// the memory budget of the raise.
 pub struct ContigTables {
-    tables: foyer::Cache<(u64, u32), Arc<ContigTable>>,
+    /// Replaced by an empty cache at a pause, which drops the tables at once.
+    tables: RwLock<TableCache>,
     bytes: usize,
+    /// Raises in progress.
+    raising: AtomicUsize,
 }
 
 impl ContigTables {
     /// Tables that hold at most `bytes` bytes together.
     pub fn new(bytes: usize) -> Self {
-        // One part, so the budget bounds all tables together and not each part of it.
-        let tables = foyer::CacheBuilder::new(bytes.max(1))
-            .with_shards(1)
-            .with_weighter(|_: &(u64, u32), table: &Arc<ContigTable>| table.memory_bytes())
-            .build();
-        Self { tables, bytes }
+        Self {
+            tables: RwLock::new(table_cache(bytes)),
+            bytes,
+            raising: AtomicUsize::new(0),
+        }
+    }
+
+    /// Empties the tables, so their memory is free, and keeps none until `resume`.
+    pub fn pause(&self) {
+        self.raising.fetch_add(1, Ordering::SeqCst);
+        let empty = table_cache(self.bytes);
+        drop(std::mem::replace(&mut *write(&self.tables), empty));
+    }
+
+    /// Ends a `pause`.
+    pub fn resume(&self) {
+        self.raising.fetch_sub(1, Ordering::SeqCst);
     }
 
     /// The budget in bytes.
@@ -48,19 +64,50 @@ impl ContigTables {
     /// The bytes that the kept tables take.
     #[cfg(test)]
     pub(crate) fn usage(&self) -> usize {
-        self.tables.usage()
+        read(&self.tables).usage()
     }
 
     fn get(&self, shard: u64, entry: u32) -> Option<Arc<ContigTable>> {
-        (self.tables.get(&(shard, entry))).map(|kept| Arc::clone(kept.value()))
+        let tables = read(&self.tables);
+        (tables.get(&(shard, entry))).map(|kept| Arc::clone(kept.value()))
     }
 
-    /// Keeps `table` if it fits the budget; older tables make room for it.
+    /// Keeps `table` if it fits the budget and no raise is in progress; older tables make room
+    /// for it. A table kept while a pause began is taken out again.
     fn keep(&self, shard: u64, entry: u32, table: &Arc<ContigTable>) {
-        if table.memory_bytes() <= self.bytes {
-            self.tables.insert((shard, entry), Arc::clone(table));
+        let paused = || self.raising.load(Ordering::SeqCst) > 0;
+        if table.memory_bytes() > self.bytes || paused() {
+            return;
+        }
+        let tables = read(&self.tables);
+        tables.insert((shard, entry), Arc::clone(table));
+        if paused() {
+            tables.remove(&(shard, entry));
         }
     }
+}
+
+/// Contig tables by shard number and entry, weighted by their bytes.
+type TableCache = foyer::Cache<(u64, u32), Arc<ContigTable>>;
+
+/// An empty cache of tables of at most `bytes` bytes together, in one part, so the budget bounds
+/// all tables together and not each part of it.
+fn table_cache(bytes: usize) -> TableCache {
+    foyer::CacheBuilder::new(bytes.max(1))
+        .with_shards(1)
+        .with_weighter(|_: &(u64, u32), table: &Arc<ContigTable>| table.memory_bytes())
+        .build()
+}
+
+/// The cache behind `lock`; a thread that panicked holding it leaves a whole cache.
+fn read(lock: &RwLock<TableCache>) -> std::sync::RwLockReadGuard<'_, TableCache> {
+    lock.read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn write(lock: &RwLock<TableCache>) -> std::sync::RwLockWriteGuard<'_, TableCache> {
+    lock.write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// The number that the next shard opened takes, so shards share one table budget.
@@ -219,6 +266,21 @@ impl Shard {
         Ok(table)
     }
 
+    /// Empties the contig tables that this shard keeps with others and keeps none until
+    /// `resume_tables`, while a limit of stage 3 is raised.
+    pub fn pause_tables(&self) {
+        if let Some(tables) = &self.tables {
+            tables.pause();
+        }
+    }
+
+    /// Ends a `pause_tables`.
+    pub fn resume_tables(&self) {
+        if let Some(tables) = &self.tables {
+            tables.resume();
+        }
+    }
+
     /// Opens the packed sequence of an entry (stage 3) with its contig table. Its header is
     /// checked by the first read.
     pub fn packed(&self, entry: u32) -> Result<PackedSequence, IndexError> {
@@ -305,4 +367,49 @@ impl Shard {
 /// Bytes of a part of the seeds file, 0 without it.
 fn part_bytes(part: Option<&std::ops::Range<u64>>) -> u64 {
     part.map_or(0, |part| part.end - part.start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{random_bases, rng, test_shard};
+
+    /// Shards opened with one set of tables find their own table of an entry again, never the
+    /// table of the same entry in another shard, and keep none while paused.
+    #[test]
+    fn tables_by_shard() {
+        let tables = Arc::new(ContigTables::new(64 << 20));
+        let options = ShardOptions {
+            tables: Some(Arc::clone(&tables)),
+            ..ShardOptions::default()
+        };
+        let directories = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let mut random = rng(0x7ab1);
+        let shards: Vec<Shard> = (directories.iter().enumerate())
+            .map(|(at, directory)| {
+                // Entry 0 has one contig in the first shard and two in the second.
+                let contigs = (0..=at).map(|_| random_bases(&mut random, 3_000)).collect();
+                test_shard(directory.path(), &[contigs]);
+                let path = directory.path().join("shard.jam");
+                Shard::open_with(&Location::File(path), &options).unwrap()
+            })
+            .collect();
+        for shard in &shards {
+            shard.packed(0).unwrap();
+            let kept = tables.get(shard.number, 0).unwrap();
+            assert_eq!(kept.starts(), shard.contig_table(0).unwrap().starts());
+            // A second open takes the kept table itself.
+            let again = shard.packed(0).unwrap();
+            assert_eq!(again.contig_starts().as_ptr(), kept.starts().as_ptr());
+        }
+        let [one, two] = [&shards[0], &shards[1]].map(|shard| tables.get(shard.number, 0).unwrap());
+        assert_eq!((one.contig_count(), two.contig_count()), (1, 2));
+        shards[0].pause_tables();
+        assert_eq!(tables.usage(), 0);
+        shards[1].packed(0).unwrap();
+        assert_eq!(tables.usage(), 0);
+        shards[0].resume_tables();
+        shards[1].packed(0).unwrap();
+        assert!(tables.usage() > 0);
+    }
 }

@@ -715,6 +715,11 @@ impl<'a> Searcher<'a> {
         let threads = rayon::current_num_threads();
         let mut worker = Worker::default();
         let mut undecided = false;
+        // The contig tables kept for later entries give back their memory to the raises.
+        let raising = !passed.is_empty();
+        if raising {
+            self.shard.pause_tables();
+        }
         for (located, first) in passed {
             let entry = located.entry;
             if !matches!(summary.completion, Completion::Complete) {
@@ -833,6 +838,9 @@ impl<'a> Searcher<'a> {
             {
                 summary.completion = Completion::Stopped(Stopped::Asked);
             }
+        }
+        if raising {
+            self.shard.resume_tables();
         }
         summary.align.add(&worker.align);
         // A stop or a failure says more than an entry left undecided, so it takes precedence.

@@ -185,7 +185,9 @@ fn stat_value(stat: &str, key: &str) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::storage::{CacheArgs, ShardStorage};
     use super::*;
+    use crate::test_support::{random_bases, rng, test_shard};
 
     #[test]
     fn budget_by_ram() {
@@ -274,6 +276,41 @@ mod tests {
         // Without the file pages one search has no budget to raise a limit; with them, 13.5 GiB.
         assert_eq!(align_budget_of(Some(gib), 0, 1), 0);
         assert_eq!(align_budget_of(Some(15 * gib), 0, 1), 27 * gib / 2);
+    }
+
+    /// The contig tables of the shards take nothing from the stage 3 budget beyond the bytes
+    /// they hold, which the free RAM shows: before any is kept the budget is that of no tables,
+    /// and kept tables count once, as memory the cgroup uses.
+    #[test]
+    fn tables_counted_once() {
+        let (mib, gib) = (1u64 << 20, 1u64 << 30);
+        let directory = tempfile::tempdir().unwrap();
+        let entries = vec![vec![random_bases(&mut rng(11), 20_000)]];
+        test_shard(directory.path(), &entries);
+        let mut storage = ShardStorage::new().unwrap();
+        let path = directory.path().join("shard.jam");
+        let shards = storage.open_all(&[path.clone(), path], &CacheArgs::default(), false);
+        let shards = shards.unwrap();
+        // 4,608 MiB free and one search leave 3,072 MiB, as without the tables: more than the
+        // footprint on eight threads, so a limit can still be raised there.
+        let empty = align_budget_of(Some(4_608 * mib), storage.ram_budget(), 1);
+        assert_eq!(empty, 3_072 * mib);
+        assert!(empty > AlignStageConfig::default().footprint(8));
+        for shard in &shards {
+            shard.packed(0).unwrap();
+        }
+        let held = storage.tables_usage() as u64;
+        assert!(held > 0);
+        // The cgroup counts the bytes held as used, and the budget counts them only there.
+        let root = tempfile::tempdir().unwrap();
+        let job = root.path().join("job");
+        std::fs::create_dir_all(&job).unwrap();
+        std::fs::write(job.join("memory.max"), format!("{}\n", 16 * gib)).unwrap();
+        std::fs::write(job.join("memory.current"), format!("{}\n", gib + held)).unwrap();
+        let room = cgroup_room("0::/job\n", root.path());
+        assert_eq!(room, Some(15 * gib - held));
+        let full = align_budget_of(room, storage.ram_budget(), 1);
+        assert_eq!(full, 15 * gib - held - SEARCH_BYTES);
     }
 
     #[test]

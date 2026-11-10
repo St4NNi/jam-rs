@@ -74,9 +74,10 @@ pub(super) struct ShardStorage {
     tables: Arc<ContigTables>,
 }
 
-/// Bytes of decoded contig tables that all open shards keep together, beside the RAM budget: as
-/// much as one shard kept before, so a search of one shard keeps the same, and many shards no
-/// more. An entry of 1,000 assemblies holds about 2.3 MB of them.
+/// Bytes of decoded contig tables that all open shards keep together: as much as one shard kept
+/// before, so a search of one shard keeps the same, and many shards no more. An entry of 1,000
+/// assemblies holds about 2.3 MB of them. The stage 3 budget does not count them again: the bytes
+/// they hold are in use when it reads the free RAM, and while a limit is raised they hold none.
 const CONTIG_TABLE_BYTES: usize = 256 << 20;
 
 impl ShardStorage {
@@ -107,11 +108,15 @@ impl ShardStorage {
         self.searches = searches;
     }
 
-    /// The RAM budget of the pins and the block cache once it is open, else 0, and the bytes of
-    /// the contig tables of the shards.
+    /// The RAM budget of the pins and the block cache once it is open, else 0.
     pub(super) fn ram_budget(&self) -> u64 {
-        let tables = self.tables.bytes() as u64;
-        self.budget.map_or(0, |(memory, _, _)| memory) + tables
+        self.budget.map_or(0, |(memory, _, _)| memory)
+    }
+
+    /// The bytes that the contig tables of the shards hold.
+    #[cfg(test)]
+    pub(super) fn tables_usage(&self) -> usize {
+        self.tables.usage()
     }
 
     /// A line on the RAM budget and how it is shared, once the block cache is open.
@@ -311,26 +316,6 @@ impl Drop for ShardStorage {
 mod tests {
     use super::*;
     use crate::test_support::{random_bases, rng, runtime, serve_directory, test_shard};
-
-    /// Local shards opened by one storage keep their contig tables in its one budget, which the
-    /// RAM budget of the run counts.
-    #[test]
-    fn tables_in_budget() {
-        let directory = tempfile::tempdir().unwrap();
-        let entries = vec![vec![random_bases(&mut rng(11), 20_000)]];
-        test_shard(directory.path(), &entries);
-        let mut storage = ShardStorage::new().unwrap();
-        let path = directory.path().join("shard.jam");
-        let paths = [path.clone(), path];
-        let shards = storage
-            .open_all(&paths, &CacheArgs::default(), false)
-            .unwrap();
-        for shard in &shards {
-            shard.packed(0).unwrap();
-        }
-        assert!(storage.tables.usage() > 0 && storage.tables.usage() <= CONTIG_TABLE_BYTES);
-        assert_eq!(storage.ram_budget(), CONTIG_TABLE_BYTES as u64);
-    }
 
     #[test]
     fn serve_warms_unplanned() {

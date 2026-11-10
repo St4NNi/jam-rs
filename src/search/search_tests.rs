@@ -7,11 +7,14 @@ use super::driver::{SearchConfig, SearchSummary, Searcher};
 use super::events::{Completion, DropReason, EntryEvent, SearchStage};
 use crate::align::{Strand, format_cigar};
 use crate::decide::{Fragment, QueryCoverage};
-use crate::index::{BuildOptions, EntryInput, Shard, build_shard};
+use crate::index::{
+    BuildOptions, ContigTables, EntryInput, Location, Shard, ShardOptions, build_shard,
+};
 use crate::seeds::reverse_complement;
 use crate::test_support::{build_options, diverged, no_stop, random_bases, rng, test_shard};
 use rand::RngExt;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 
@@ -575,13 +578,25 @@ fn raised_contig_only() {
         .concat()
     };
     let contigs = vec![flanked(&query[..3_000]), flanked(&query[3_000..])];
-    let shard = test_shard(directory.path(), &[contigs]);
+    test_shard(directory.path(), &[contigs]);
+    // Kept contig tables are given up while limits are raised, and kept again after.
+    let tables = Arc::new(ContigTables::new(64 << 20));
+    let options = ShardOptions {
+        tables: Some(Arc::clone(&tables)),
+        ..ShardOptions::default()
+    };
+    let location = Location::File(directory.path().join("shard.jam"));
+    let shard = Shard::open_with(&location, &options).unwrap();
     let config = config(SearchStage::Align);
     let (expected, expected_events) = search(&shard, &query, false, &config, false);
+    assert!(tables.usage() > 0);
     let mut limited = config;
     // Each contig passes the first limit, and the second contig the first raise of 64 KiB.
     limited.align.max_window_bases = 1;
     let (summary, events) = search(&shard, &query, false, &limited, false);
+    assert_eq!(tables.usage(), 0);
+    shard.packed(0).unwrap();
+    assert!(tables.usage() > 0);
     assert!(matches!(summary.completion, Completion::Complete));
     assert_eq!(summary.raised.len(), 1);
     assert_eq!(summary.align.confirmed_entries, 1);
