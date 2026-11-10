@@ -700,12 +700,12 @@ type QueryResults = Vec<(Vec<EntryEvent>, Result<SearchSummary, CliError>)>;
 
 /// The most bytes that the search of one query of `length` bases with `lookups` lookups takes on
 /// `threads` threads beside the open shards, also when its lookups are made once for several
-/// shards (`shared`). Measured on worm as peak RSS above `jam stats` (1.40 GB) on the index of
-/// 1,000 assemblies, at 0.95 and 0.8 on 1 and 8 threads, for queries of 1 kb to 2 Mb: 8 to 528 MB
-/// on one thread and 256 to 1,003 MB on eight, the most for 2 Mb at 0.8. The bound takes 256 MiB,
-/// 48 MiB per thread, 16 bytes for each lookup of one batch of lookups (2^24 at most) and 160
-/// bytes per base: 10 to 80 percent above each measurement. Lookups made once for several shards
-/// are held whole, 16 bytes each.
+/// shards (`shared`). Measured on worm as peak RSS above `jam stats` (1,364 MiB) on the index of
+/// 1,000 assemblies, at 0.95 and 0.8 on 1 and 8 threads, for 32 searches of 1 kb to 2 Mb: 8 to
+/// 516 MiB on one thread and 250 to 979 MiB on eight, the most for 2 Mb at 0.8. The bound takes
+/// 256 MiB, 48 MiB per thread, 16 bytes for each lookup of one batch of lookups (2^24 at most)
+/// and 256 bytes per base: 18 percent above the measurement of 2 Mb at 0.8 on eight threads and
+/// more above all others. Lookups made once for several shards are held whole, 16 bytes each.
 fn query_bytes(length: u64, lookups: u64, threads: usize, shared: bool) -> u64 {
     let batch = lookups.min(1 << 24);
     let held = if shared { lookups } else { 0 };
@@ -713,7 +713,7 @@ fn query_bytes(length: u64, lookups: u64, threads: usize, shared: bool) -> u64 {
     (256u64 << 20)
         .saturating_add(per_thread)
         .saturating_add(batch.saturating_add(held).saturating_mul(16))
-        .saturating_add(length.saturating_mul(160))
+        .saturating_add(length.saturating_mul(256))
 }
 
 /// How many of the queries with estimated `bytes` (in file order) are searched at the same time:
@@ -1003,10 +1003,10 @@ mod tests {
     fn group_by_room() {
         let gib = 1u64 << 30;
         let gene = query_bytes(1_299, 1_299 * 76, 8, false);
-        // 256 MiB, 8 threads of 48 MiB, 16 bytes for each of 98,724 lookups and 160 per base.
+        // 256 MiB, 8 threads of 48 MiB, 16 bytes for each of 98,724 lookups and 256 per base.
         assert_eq!(
             gene,
-            (256 << 20) + 8 * (48 << 20) + 16 * 98_724 + 160 * 1_299
+            (256 << 20) + 8 * (48 << 20) + 16 * 98_724 + 256 * 1_299
         );
         assert_eq!(group_size(std::iter::repeat_n(gene, 8), 6 * gib), 8);
         assert_eq!(group_size(std::iter::repeat_n(gene, 8), 2 * gib), 3);
