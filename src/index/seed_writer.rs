@@ -6,8 +6,9 @@
 use super::bits::u32_at;
 use super::pages::{PartLayout, PartTable};
 use super::seed_file::{
-    CRCS_AT, HEADER_BYTES, MAGIC, MANIFEST_AT, PAGE_BITS, SECTIONS, SEED_KEY_BITS,
-    UNIT_CHECK_BYTES, VERSION, unit_check,
+    BUCKET_BITS_AT, CRCS_AT, ENTRIES_AT, HEADER_BYTES, HEADER_CRC_AT, KEY_BITS_AT, MAGIC,
+    MANIFEST_AT, PAGE_BITS, PAGE_BITS_AT, SECTIONS, SEED_KEY_BITS, UNIT_CHECK_BYTES, VERSION,
+    VERSION_AT, unit_check,
 };
 use super::{AtPath, IndexError};
 use sha2::{Digest, Sha256};
@@ -283,8 +284,8 @@ impl WrittenSeeds {
         }
         let crc = crc32fast::hash(manifest).to_le_bytes();
         self.header[MANIFEST_AT + 16..MANIFEST_AT + 20].copy_from_slice(&crc);
-        let header_crc = crc32fast::hash(&self.header[..252]);
-        self.header[252..].copy_from_slice(&header_crc.to_le_bytes());
+        let header_crc = crc32fast::hash(&self.header[..HEADER_CRC_AT]);
+        self.header[HEADER_CRC_AT..].copy_from_slice(&header_crc.to_le_bytes());
         self.file.write_all_at(&self.header, 0).at(path)?;
         self.file.sync_all().at(path)
     }
@@ -372,10 +373,10 @@ impl HeaderFields {
     ) -> Vec<u8> {
         let mut header = vec![0u8; HEADER_BYTES as usize];
         header[..16].copy_from_slice(&MAGIC);
-        header[16..20].copy_from_slice(&VERSION.to_le_bytes());
-        header[20] = self.shape.bucket_bits as u8;
-        header[21] = SEED_KEY_BITS as u8;
-        header[22] = self.shape.page_bits as u8;
+        header[VERSION_AT..VERSION_AT + 4].copy_from_slice(&VERSION.to_le_bytes());
+        header[BUCKET_BITS_AT] = self.shape.bucket_bits as u8;
+        header[KEY_BITS_AT] = SEED_KEY_BITS as u8;
+        header[PAGE_BITS_AT] = self.shape.page_bits as u8;
         let counts = [
             self.shape.entries,
             self.seeds,
@@ -388,14 +389,15 @@ impl HeaderFields {
             .into_iter()
             .chain(sections.iter().flat_map(|&(offset, bytes)| [offset, bytes]));
         for (index, value) in fields.enumerate() {
-            header[24 + 8 * index..32 + 8 * index].copy_from_slice(&value.to_le_bytes());
+            let at = ENTRIES_AT + 8 * index;
+            header[at..at + 8].copy_from_slice(&value.to_le_bytes());
         }
         for (index, crc) in crcs.iter().enumerate() {
             let at = CRCS_AT + 4 * index;
             header[at..at + 4].copy_from_slice(&crc.to_le_bytes());
         }
-        let header_crc = crc32fast::hash(&header[..252]);
-        header[252..].copy_from_slice(&header_crc.to_le_bytes());
+        let header_crc = crc32fast::hash(&header[..HEADER_CRC_AT]);
+        header[HEADER_CRC_AT..].copy_from_slice(&header_crc.to_le_bytes());
         header
     }
 }

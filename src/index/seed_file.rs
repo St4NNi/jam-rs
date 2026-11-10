@@ -37,10 +37,24 @@ pub(crate) const PAGE_BITS: Range<u32> = 6..17;
 /// The sections in file order: bucket table, sketch buckets, color set offsets, color sets,
 /// locator buckets, contig tables. The sketch part is sections 1 to 3, the locator part 4 and 5.
 pub(crate) const SECTIONS: usize = 6;
+/// Where the fields lie in the header, after the magic: the version (u32); the bits of buckets,
+/// seed keys and pages (one byte each); the counts of entries, seeds, color sets and locations
+/// and the page rows of the sketch and the locator part; the offset and bytes of each section.
+pub(crate) const VERSION_AT: usize = 16;
+pub(crate) const BUCKET_BITS_AT: usize = 20;
+pub(crate) const KEY_BITS_AT: usize = 21;
+pub(crate) const PAGE_BITS_AT: usize = 22;
+pub(crate) const ENTRIES_AT: usize = 24;
+const SEEDS_AT: usize = 32;
+const COLOR_SETS_AT: usize = 40;
+const PAGES_AT: usize = 56;
+const SECTIONS_AT: usize = 72;
 /// Where the CRC-32 of each section lies in the header.
-pub(crate) const CRCS_AT: usize = 72 + 16 * SECTIONS;
+pub(crate) const CRCS_AT: usize = SECTIONS_AT + 16 * SECTIONS;
 /// Where the offset and bytes of the manifest (u64 each) and its CRC-32 lie in the header.
 pub(crate) const MANIFEST_AT: usize = CRCS_AT + 4 * SECTIONS;
+/// Where the CRC-32 of the header bytes before it lies.
+pub(crate) const HEADER_CRC_AT: usize = HEADER_BYTES as usize - 4;
 /// The most bytes that one mapping of a source lends to the reads of buckets and color sets,
 /// 4 KiB in tests so they map many spans. Pages stay resident only while they are mapped, and
 /// one mapping costs a few system calls.
@@ -151,10 +165,11 @@ impl SeedFile {
         let (sections, crcs) = header_sections(&header)?;
         let manifest = header_manifest(&header);
         let field = |at: usize| u64_at(&header, at).unwrap_or_default();
-        let (bucket_bits, page_bits) = (u32::from(header[20]), u32::from(header[22]));
+        let bucket_bits = u32::from(header[BUCKET_BITS_AT]);
+        let page_bits = u32::from(header[PAGE_BITS_AT]);
         let bucket_range = u32::from(MIN_BUCKET_BITS)..=u32::from(MAX_BUCKET_BITS);
         if !bucket_range.contains(&bucket_bits)
-            || u32::from(header[21]) != SEED_KEY_BITS
+            || u32::from(header[KEY_BITS_AT]) != SEED_KEY_BITS
             || !PAGE_BITS.contains(&page_bits)
         {
             return Err(IndexError::format("seeds file parameters"));
@@ -166,7 +181,8 @@ impl SeedFile {
             return Err(IndexError::Checksum("seeds bucket table".into()));
         }
         let buckets = 1usize << bucket_bits;
-        let (sketch_pages, locator_pages) = (field(56) as usize, field(64) as usize);
+        let (sketch_pages, locator_pages) =
+            (field(PAGES_AT) as usize, field(PAGES_AT + 8) as usize);
         let sketch_bytes = sections[1].end - sections[1].start;
         let sketch = PartTable::decode(&table, page_bits, buckets, sketch_pages, sketch_bytes)?;
         let locators = match locator_pages {
@@ -179,16 +195,16 @@ impl SeedFile {
             }
         };
         let table_starts = match locators {
-            Some(_) => read_table_starts(source.as_ref(), &sections[5], field(24))?,
+            Some(_) => read_table_starts(source.as_ref(), &sections[5], field(ENTRIES_AT))?,
             None => Vec::new(),
         };
         Ok(Self {
             source,
             header,
             bucket_bits,
-            entries: field(24),
-            seeds: field(32),
-            color_sets: field(40),
+            entries: field(ENTRIES_AT),
+            seeds: field(SEEDS_AT),
+            color_sets: field(COLOR_SETS_AT),
             sections,
             #[cfg(test)]
             crcs,
@@ -503,16 +519,16 @@ impl SeedFile {
 pub(crate) fn header_sections(
     header: &[u8; HEADER_BYTES as usize],
 ) -> Result<([Range<u64>; SECTIONS], [u32; SECTIONS]), IndexError> {
-    if header[..16] != MAGIC || u32_at(header, 16) != Some(VERSION) {
+    if header[..16] != MAGIC || u32_at(header, VERSION_AT) != Some(VERSION) {
         return Err(IndexError::format("not a seeds file of this version"));
     }
-    if u32_at(header, 252) != Some(crc32fast::hash(&header[..252])) {
+    if u32_at(header, HEADER_CRC_AT) != Some(crc32fast::hash(&header[..HEADER_CRC_AT])) {
         return Err(IndexError::Checksum("seeds header".into()));
     }
     let field = |at: usize| u64_at(header, at).unwrap_or_default();
     let sections = std::array::from_fn(|index| {
-        let start = field(72 + 16 * index);
-        start..start.saturating_add(field(80 + 16 * index))
+        let start = field(SECTIONS_AT + 16 * index);
+        start..start.saturating_add(field(SECTIONS_AT + 8 + 16 * index))
     });
     let crcs = std::array::from_fn(|index| u32_at(header, CRCS_AT + 4 * index).unwrap_or(0));
     Ok((sections, crcs))
