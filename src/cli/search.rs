@@ -451,7 +451,9 @@ fn run_with(
             // `None` ends the group for a query searched again alone.
             let ended = in_order(count, workers, run, |offset, results| {
                 let index = first + offset;
-                let results = results.map_err(|_| Some(CliError::Panic))?;
+                // A query panics outside its searches as it would alone, and so does a query whose
+                // results are dropped when the group ends early.
+                let results = results.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
                 let passed = (results.iter()).any(|(_, summary)| {
                     (summary.as_ref()).is_ok_and(|s| !s.raised.is_empty() || !s.limited.is_empty())
                 });
