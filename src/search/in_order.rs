@@ -31,6 +31,14 @@ pub fn in_order<T: Send, E>(
     })
 }
 
+/// Runs `work` on `pool` when given, else on the current thread pool.
+pub fn install<T: Send>(pool: Option<&rayon::ThreadPool>, work: impl FnOnce() -> T + Send) -> T {
+    match pool {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

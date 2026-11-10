@@ -17,7 +17,7 @@ use crate::decide::Fragment;
 use crate::index::{ColorSets, Shard};
 use crate::loss::MissModel;
 use crate::search::QueryKmers;
-use crate::search::{SearchControl, Stopped};
+use crate::search::{SearchControl, Stopped, install};
 use crate::seeds::Seeder;
 use crate::storage::lock;
 use rayon::prelude::*;
@@ -381,10 +381,7 @@ impl<'a> Screener<'a> {
                     .map(|(at, item)| work(item).map(|done| (at, done)))
                     .collect::<Result<Vec<_>, ScreenError>>()
             };
-            let done = match self.pool {
-                Some(pool) => pool.install(run),
-                None => run(),
-            };
+            let done = install(self.pool, run);
             let read = reader
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
