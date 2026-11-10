@@ -285,7 +285,21 @@ mod tests {
             memory_budget: 0,
             ..config
         };
-        assert!(none.raised(Limit::FragmentBytes, None, 4).is_none());
+        // A budget of 0 raises no limit, on any number of threads.
+        let limits = [
+            Limit::WindowBases,
+            Limit::PreparedBytes,
+            Limit::DenseBytes,
+            Limit::FragmentBytes,
+            Limit::Cells,
+            Limit::Examined,
+        ];
+        for (limit, threads) in limits
+            .into_iter()
+            .flat_map(|limit| [(limit, 1), (limit, 4)])
+        {
+            assert!(none.raised(limit, Some(1 << 20), threads).is_none());
+        }
     }
 
     #[test]

@@ -14,8 +14,8 @@ use crate::report::{
     tsv_line,
 };
 use crate::search::{
-    EntryEvent, PreparedKmers, SearchConfig, SearchControl, SearchStage, SearchSummary, Searcher,
-    SharedQuery, in_order,
+    AlignStageConfig, EntryEvent, PreparedKmers, SearchConfig, SearchControl, SearchStage,
+    SearchSummary, Searcher, SharedQuery, in_order,
 };
 use crate::service::{SearchRequest, SearchSettings, ServiceError, bind, parse_address, search};
 use crate::storage::lock;
@@ -218,14 +218,12 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
     };
     let lookups = |sequence: &[u8]| {
         let length = sequence.len() as u64;
-        // A query that does not gain from a shared pass is searched alone.
-        let bound =
-            |searcher: &Searcher<'_>| match searcher.shares_lookups(length, args.circular, &config)
-            {
-                true => searcher.lookup_bound(length, args.circular, &config),
-                false => u64::MAX,
-            };
-        searchers.iter().map(bound).max().unwrap_or(0)
+        // A query that does not gain from a shared pass has no bound and is in no shared pass.
+        let bound = |searcher: &Searcher<'_>| {
+            (searcher.shares_lookups(length, args.circular, &config))
+                .then(|| searcher.lookup_bound(length, args.circular, &config))
+        };
+        searchers.iter().map(bound).max().unwrap_or(Some(0))
     };
     // Shards of one seed scheme share the parts of a query that do not depend on the shard, made
     // by the first of them. With a deadline, each search makes its own within its time.
@@ -237,7 +235,10 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
                 .unwrap_or(shard)
         })
         .collect();
-    let share = |sequence: &[u8]| -> Vec<Option<SharedQuery>> {
+    let share = |sequence: &[u8],
+                 pool: Option<&rayon::ThreadPool>,
+                 config: &SearchConfig|
+     -> Vec<Option<SharedQuery>> {
         (0..shards.len())
             .map(|shard| {
                 let users = first_of.iter().filter(|&&first| first == shard).count();
@@ -245,76 +246,182 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
                 let searcher = &searchers[shard];
                 makes.then(|| {
                     install(pool, || {
-                        searcher.share_query(sequence, args.circular, &config, true)
+                        searcher.share_query(sequence, args.circular, config, true)
                     })
                 })
             })
             .collect()
     };
+    // Searches query `index` of `batch` in every shard on all threads and writes its records,
+    // with the held seed keys `kmers` of each shard; returns 1 when it did not complete.
+    let alone = |batch: &[(String, Vec<u8>)],
+                 index: usize,
+                 kmers: Vec<Option<PreparedKmers>>,
+                 sink: &mut Sink,
+                 limited: &mut usize|
+     -> Result<usize, CliError> {
+        let (name, sequence) = &batch[index];
+        sink.totals = QueryTotals::new(name);
+        let query = Query { name, sequence };
+        let shared = share(sequence, pool, &config);
+        let shared_of = |shard: usize| shared[first_of[shard]].as_ref();
+        if at_once == 1 {
+            let searched = shards.iter().zip(&searchers).zip(kmers).enumerate();
+            for (shard, ((open, searcher), kmers)) in searched {
+                let write = |event: EntryEvent| sink.event(open, name, &event);
+                let config = SearchConfig {
+                    skip_entry: skipped(shard, name),
+                    ..config
+                };
+                let parts = (kmers, shared_of(shard));
+                let summary = search_one(args, pool, searcher, &config, &query, parts, write)?;
+                *limited += note_limits(name, &open.name, &summary);
+                sink.record(&open.name, Record::summary(name, &summary))?;
+            }
+        } else {
+            // Each shard keeps its events until the shards before it are written.
+            let kmers: Vec<Mutex<Option<PreparedKmers>>> =
+                kmers.into_iter().map(Mutex::new).collect();
+            let run = |shard: usize| {
+                let (mut events, kmers) = (Vec::new(), lock(&kmers[shard]).take());
+                let keep = |event| {
+                    events.push(event);
+                    Ok(())
+                };
+                let config = SearchConfig {
+                    skip_entry: skipped(shard, name),
+                    ..config
+                };
+                let parts = (kmers, shared_of(shard));
+                let searcher = &searchers[shard];
+                let summary = search_one(args, pool, searcher, &config, &query, parts, keep);
+                (events, summary)
+            };
+            in_order(shards.len(), at_once, run, |shard, result| {
+                let (events, summary) = result.map_err(|_| CliError::Panic)?;
+                let open = &shards[shard];
+                for event in &events {
+                    sink.event(open, name, event)?;
+                }
+                let summary = summary?;
+                *limited += note_limits(name, &open.name, &summary);
+                sink.record(&open.name, Record::summary(name, &summary))
+            })?;
+        }
+        sink.finish_query()
+    };
+    // Small queries of a batch are searched at the same time, one thread each, on pools of one
+    // thread made at the first such batch. Their records are kept until the queries before them
+    // are written.
+    let workers = pool.map_or_else(rayon::current_num_threads, |pool| {
+        pool.current_num_threads()
+    });
+    let mut singles: Vec<rayon::ThreadPool> = Vec::new();
+    let together = SearchConfig {
+        // An entry that passes a limit is not raised beside other searches: its query is searched
+        // again alone, with the budget, once the queries before it are written.
+        align: AlignStageConfig {
+            memory_budget: 0,
+            ..config.align
+        },
+        ..config
+    };
     // Entries decided within their limits, for the last line.
     let mut limited = 0;
-    let incomplete = each_batch(inputs.query, budget, lookups, |batch| {
+    let incomplete = each_batch(inputs.query, budget, lookups, |batch, shares| {
         let pairs: Vec<(&[u8], bool)> = (batch.iter())
             .map(|(_, sequence)| (sequence.as_slice(), args.circular))
             .collect();
         let mut prepared: Vec<Vec<Option<PreparedKmers>>> = (searchers.iter())
-            .map(|searcher| match batch.len() {
-                1 => vec![None],
-                _ => install(pool, || searcher.prepare_kmers(&pairs, &config)),
+            .map(|searcher| match (shares, batch.len()) {
+                (true, 2..) => install(pool, || searcher.prepare_kmers(&pairs, &config)),
+                _ => batch.iter().map(|_| None).collect(),
             })
             .collect();
+        let mut kmers_of = |index: usize| -> Vec<Option<PreparedKmers>> {
+            prepared
+                .iter_mut()
+                .map(|kmers| kmers[index].take())
+                .collect()
+        };
+        let small = |index: usize| {
+            let small = batch[index].1.len() as u64 <= SMALL_QUERY;
+            small && batch.len() > 1 && at_once == 1 && workers > 1
+        };
         let mut incomplete = 0;
-        for (index, (name, sequence)) in batch.iter().enumerate() {
-            sink.totals = QueryTotals::new(name);
-            let query = Query { name, sequence };
-            let shared = share(sequence);
-            let shared_of = |shard: usize| shared[first_of[shard]].as_ref();
-            if at_once == 1 {
-                let searched = shards.iter().zip(&searchers).zip(&mut prepared).enumerate();
-                for (shard, ((open, searcher), kmers)) in searched {
-                    let kmers = kmers[index].take();
-                    let write = |event: EntryEvent| sink.event(open, name, &event);
-                    let config = SearchConfig {
-                        skip_entry: skipped(shard, name),
-                        ..config
-                    };
-                    let parts = (kmers, shared_of(shard));
-                    let summary = search_one(args, pool, searcher, &config, &query, parts, write)?;
-                    limited += note_limits(name, &open.name, &summary);
-                    sink.record(&open.name, Record::summary(name, &summary))?;
-                }
-            } else {
-                // Each shard keeps its events until the shards before it are written.
-                let kmers: Vec<Mutex<Option<PreparedKmers>>> = (prepared.iter_mut())
-                    .map(|kmers| Mutex::new(kmers[index].take()))
-                    .collect();
-                let run = |shard: usize| {
-                    let (mut events, kmers) = (Vec::new(), lock(&kmers[shard]).take());
+        let mut first = 0;
+        while first < batch.len() {
+            let count = (first..batch.len())
+                .take_while(|&index| small(index))
+                .count();
+            if count < 2 {
+                incomplete += alone(batch, first, kmers_of(first), &mut sink, &mut limited)?;
+                first += 1;
+                continue;
+            }
+            if singles.is_empty() {
+                let single = || rayon::ThreadPoolBuilder::new().num_threads(1).build();
+                singles = (0..workers)
+                    .map(|_| single())
+                    .collect::<Result<_, _>>()
+                    .map_err(crate::search::SearchError::from)?;
+            }
+            let kmers: Vec<Mutex<Vec<Option<PreparedKmers>>>> = (first..first + count)
+                .map(|index| Mutex::new(kmers_of(index)))
+                .collect();
+            // The queries that run at once are `workers` in a row, so each has its own pool.
+            let run = |offset: usize| {
+                let index = first + offset;
+                let (name, sequence) = &batch[index];
+                let query = Query { name, sequence };
+                let single = Some(&singles[index % workers]);
+                let shared = share(sequence, single, &together);
+                let kmers = std::mem::take(&mut *lock(&kmers[offset]));
+                let mut results = Vec::new();
+                for (shard, kmers) in kmers.into_iter().enumerate() {
+                    let mut events = Vec::new();
                     let keep = |event| {
                         events.push(event);
                         Ok(())
                     };
                     let config = SearchConfig {
                         skip_entry: skipped(shard, name),
-                        ..config
+                        ..together
                     };
-                    let parts = (kmers, shared_of(shard));
+                    let parts = (kmers, shared[first_of[shard]].as_ref());
                     let searcher = &searchers[shard];
-                    let summary = search_one(args, pool, searcher, &config, &query, parts, keep);
-                    (events, summary)
-                };
-                in_order(shards.len(), at_once, run, |shard, result| {
-                    let (events, summary) = result.map_err(|_| CliError::Panic)?;
-                    let open = &shards[shard];
+                    let summary = search_one(args, single, searcher, &config, &query, parts, keep);
+                    let failed = summary.is_err();
+                    results.push((events, summary));
+                    if failed {
+                        break;
+                    }
+                }
+                results
+            };
+            in_order(count, workers, run, |offset, results| {
+                let (index, results) = (first + offset, results.map_err(|_| CliError::Panic)?);
+                let passed = (results.iter()).any(|(_, summary)| {
+                    (summary.as_ref()).is_ok_and(|s| !s.raised.is_empty() || !s.limited.is_empty())
+                });
+                if passed {
+                    let none = (0..shards.len()).map(|_| None).collect();
+                    incomplete += alone(batch, index, none, &mut sink, &mut limited)?;
+                    return Ok::<(), CliError>(());
+                }
+                let name = &batch[index].0;
+                sink.totals = QueryTotals::new(name);
+                for (open, (events, summary)) in shards.iter().zip(results) {
                     for event in &events {
                         sink.event(open, name, event)?;
                     }
                     let summary = summary?;
-                    limited += note_limits(name, &open.name, &summary);
-                    sink.record(&open.name, Record::summary(name, &summary))
-                })?;
-            }
-            incomplete += sink.finish_query()?;
+                    sink.record(&open.name, Record::summary(name, &summary))?;
+                }
+                incomplete += sink.finish_query()?;
+                Ok(())
+            })?;
+            first += count;
         }
         Ok(incomplete)
     })?;
@@ -417,15 +524,20 @@ fn batch_keys(available: Option<u64>) -> u64 {
     keys.clamp(1 << 24, 1 << 27)
 }
 
+/// The most bases that a batch of queries without a shared pass holds, 64 Mb.
+const BATCH_BASES: u64 = 1 << 26;
+
 /// Calls `search` with batches of query records (name, the first word of the id, and bases), in
-/// file order, and sums the incomplete queries it returns. A batch holds queries whose `lookups`
-/// (their most distinct seed keys) sum to at most `budget`, or one query. Fails on a file
-/// without records.
+/// file order, and whether they share a lookup pass, and sums the incomplete queries it returns.
+/// A batch holds queries whose `lookups` (their most distinct seed keys) sum to at most
+/// `budget`, or queries without a pass (`lookups` gives `None`) of at most `BATCH_BASES` bases
+/// together, or one query; with a `budget` of 0 every query is alone. Fails on a file without
+/// records.
 fn each_batch(
     path: &Path,
     budget: u64,
-    lookups: impl Fn(&[u8]) -> u64,
-    mut search: impl FnMut(&[(String, Vec<u8>)]) -> Result<usize, CliError>,
+    lookups: impl Fn(&[u8]) -> Option<u64>,
+    mut search: impl FnMut(&[(String, Vec<u8>)], bool) -> Result<usize, CliError>,
 ) -> Result<usize, CliError> {
     let query_error = |source| CliError::Query {
         path: path.to_path_buf(),
@@ -434,20 +546,26 @@ fn each_batch(
     let mut reader = needletail::parse_fastx_file(path).map_err(query_error)?;
     let (mut records, mut incomplete) = (0, 0);
     let (mut batch, mut used): (Vec<(String, Vec<u8>)>, u64) = (Vec::new(), 0);
+    let mut shares = false;
     while let Some(record) = reader.next() {
         let record = record.map_err(query_error)?;
         records += 1;
         let sequence = record.seq().into_owned();
-        let cost = lookups(&sequence);
-        if !batch.is_empty() && used.saturating_add(cost) > budget {
-            incomplete += search(&batch)?;
+        let (cost, limit, pass) = match lookups(&sequence) {
+            Some(cost) => (cost, budget, true),
+            None => (sequence.len() as u64, BATCH_BASES, false),
+        };
+        let joins = budget > 0 && shares == pass && used.saturating_add(cost) <= limit;
+        if !batch.is_empty() && !joins {
+            incomplete += search(&batch, shares)?;
             (batch, used) = (Vec::new(), 0);
         }
+        shares = pass;
         batch.push((first_word(record.id()), sequence));
         used = used.saturating_add(cost);
     }
     if !batch.is_empty() {
-        incomplete += search(&batch)?;
+        incomplete += search(&batch, shares)?;
     }
     match records {
         0 => Err(CliError::NoQueries(path.to_path_buf())),
@@ -514,6 +632,10 @@ fn search_one(
             })
     })
 }
+
+/// Queries of at most this many bases in a batch are searched at the same time, one thread each,
+/// as one such search cannot keep many threads busy.
+const SMALL_QUERY: u64 = 100_000;
 
 /// Runs `work` on `pool` when given, else on the current thread pool.
 fn install<T: Send>(pool: Option<&rayon::ThreadPool>, work: impl FnOnce() -> T + Send) -> T {
@@ -707,7 +829,7 @@ impl Sink {
 
 #[cfg(test)]
 mod tests {
-    use super::{MissCount, batch_keys};
+    use super::{MissCount, batch_keys, each_batch};
     use crate::cli::Cli;
     use clap::Parser;
 
@@ -731,6 +853,42 @@ mod tests {
                 .unwrap()
                 .contains("about 1,250 bases.")
         );
+    }
+
+    /// Queries with a shared pass fill a batch up to the budget of keys, queries without one
+    /// form batches of their own, and with a budget of 0 every query is alone.
+    #[test]
+    fn batches_by_kind() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("queries.fa");
+        let lengths = [30, 30, 30, 40, 40, 30];
+        let records: String = (lengths.iter().enumerate())
+            .map(|(at, &length)| format!(">q{at}\n{}\n", "ACGT".repeat(length / 4 + 1)))
+            .collect();
+        std::fs::write(&path, records).unwrap();
+        // Queries of 40 bases or more have no shared pass; the others cost 5 keys each.
+        let lookups = |sequence: &[u8]| (sequence.len() < 40).then_some(5);
+        let batches = |budget| {
+            let mut seen = Vec::new();
+            let search = |batch: &[(String, Vec<u8>)], shares| {
+                seen.push((batch.iter().map(|(name, _)| name.clone()).collect(), shares));
+                Ok(0)
+            };
+            each_batch(&path, budget, lookups, search).unwrap();
+            seen
+        };
+        let names =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
+        assert_eq!(
+            batches(10),
+            vec![
+                (names(&["q0", "q1"]), true),
+                (names(&["q2"]), true),
+                (names(&["q3", "q4"]), false),
+                (names(&["q5"]), true),
+            ]
+        );
+        assert_eq!(batches(0).len(), 6);
     }
 
     /// A batch holds the distinct keys of a sixteenth of the RAM, at least as many as before.

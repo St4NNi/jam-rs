@@ -366,6 +366,63 @@ fn shards_at_once_same_output() {
     assert_eq!(records.len(), 2, "{text}");
 }
 
+/// Small queries of a batch, searched at the same time, give the records of one thread: the
+/// same records, each query's records together, and the queries in file order.
+#[test]
+fn small_queries_together() {
+    let fixture = fixture();
+    let other_input = fixture.directory.path().join("other.fa");
+    write_fasta(&other_input, "other_contig", &random_bases(44, 20_000));
+    let planted = fixture.directory.path().join("plasmid_1.fa");
+    let again = fixture.directory.path().join("again.jam");
+    let mut arguments: Vec<&std::ffi::OsStr> = vec![
+        "index".as_ref(),
+        "build".as_ref(),
+        "-o".as_ref(),
+        again.as_os_str(),
+    ];
+    arguments.extend([planted.as_os_str(), other_input.as_os_str()]);
+    assert!(jam(&arguments).status.success());
+    let mut text = String::new();
+    for (number, (seed, start)) in [(11, 2_000), (22, 9_000), (99, 0), (33, 4_000), (22, 1_000)]
+        .into_iter()
+        .enumerate()
+    {
+        let piece = &random_bases(seed, 20_000)[start..start + 1_500];
+        text += &format!(">query_{number}\n{}\n", String::from_utf8_lossy(piece));
+    }
+    let queries = fixture.directory.path().join("queries.fa");
+    std::fs::write(&queries, text).unwrap();
+    let run = |threads: &str| {
+        let mut arguments: Vec<&std::ffi::OsStr> = vec!["search".as_ref()];
+        arguments.extend([
+            fixture.shard.as_os_str(),
+            again.as_os_str(),
+            queries.as_os_str(),
+        ]);
+        arguments.extend(["-t", threads].map(std::ffi::OsStr::new));
+        let output = jam(&arguments);
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let (one, four) = (run("1"), run("4"));
+    let names = |text: &str| -> Vec<String> {
+        let mut names: Vec<String> = (text.lines())
+            .map(|line| json(line)["q"].as_str().unwrap().to_string())
+            .collect();
+        names.dedup();
+        names
+    };
+    assert_eq!(names(&four), ["query_0", "query_1", "query_3", "query_4"]);
+    assert_eq!(names(&one), names(&four));
+    let sorted = |text: &str| {
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.sort_unstable();
+        lines.join("\n")
+    };
+    assert_eq!(sorted(&one), sorted(&four));
+}
+
 #[test]
 fn incomplete_search_fails() {
     let fixture = fixture();
