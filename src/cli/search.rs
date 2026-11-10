@@ -3,7 +3,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::memory::{align_budget, align_budget_now, available};
+use super::memory::{MemoryPlan, align_budget, align_budget_now, available};
 use super::rule::RuleArgs;
 use super::storage::{CacheArgs, ShardStorage, shard_name};
 use super::{CliError, output_writer};
@@ -204,6 +204,11 @@ fn run_with(
         eprintln!("{line}");
     }
     config.align.memory_budget = align_budget(storage.ram_budget(), at_once);
+    // How the RAM free once the shards are open is shared among the parts of the run.
+    let plan = MemoryPlan::now(storage.ram_budget(), at_once);
+    if args.verbose > 1 {
+        eprintln!("{}", plan.line());
+    }
     let searchers = shards
         .iter()
         .map(|open| Searcher::new(&open.shard))

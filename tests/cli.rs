@@ -261,7 +261,9 @@ fn verbose_on_stderr() {
     assert!(stdout.lines().all(|line| json(line).get("kind").is_none()));
     let (debug, progress): (Vec<&str>, Vec<&str>) =
         stderr.lines().partition(|line| line.starts_with('{'));
-    assert_eq!(progress.len(), 1, "{stderr}");
+    // With -vv the memory plan of the run comes first.
+    assert!(progress[0].starts_with("jam: memory plan of "), "{stderr}");
+    assert_eq!(progress.len(), 2, "{stderr}");
     let kinds: Vec<String> = debug
         .iter()
         .map(|line| json(line)["kind"].to_string())

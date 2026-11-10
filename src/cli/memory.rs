@@ -42,6 +42,68 @@ pub(super) fn available() -> Option<u64> {
     lowest_of(|text| cgroup_limit(text, Path::new(ROOT)))
 }
 
+/// How a search run shares the RAM free for it once its shards are open: the pins and the block
+/// cache, the working memory of each search at once, a margin for estimates that are too low,
+/// and, of the rest, a share for the contig tables, one for the lookup keys and records of one
+/// batch of queries, and one for the queries searched at the same time. The parts never sum to
+/// more than the free RAM, so more RAM gives larger shares. The stage 3 budget is no share: it is
+/// read from the free RAM before each query searched alone, when no other query runs and the
+/// contig tables are given back.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct MemoryPlan {
+    /// The free RAM read, or the fixed stage 3 budget and one search when it is not known.
+    pub free: u64,
+    pub storage: u64,
+    pub searches: u64,
+    pub margin: u64,
+    pub tables: u64,
+    pub batch: u64,
+    pub together: u64,
+}
+
+impl MemoryPlan {
+    /// The plan of a run with `storage` bytes of pins and block cache and `searches` searches at
+    /// the same time, from the RAM free now.
+    pub(super) fn now(storage: u64, searches: usize) -> Self {
+        Self::of(free_room(), storage, searches)
+    }
+
+    /// The plan with `free` bytes free. The margin is an eighth of them; of the rest, the contig
+    /// tables take an eighth, a batch a quarter, and the queries at the same time the remainder.
+    pub(super) fn of(free: Option<u64>, storage: u64, searches: usize) -> Self {
+        let searches = SEARCH_BYTES.saturating_mul(searches.max(1) as u64);
+        let free = free.unwrap_or(AlignStageConfig::default().memory_budget + searches);
+        let margin = free / 8;
+        let rest = (free.saturating_sub(storage).saturating_sub(searches)).saturating_sub(margin);
+        let (tables, batch) = (rest / 8, rest / 4);
+        Self {
+            free,
+            storage,
+            searches,
+            margin,
+            tables,
+            batch,
+            together: rest - tables - batch,
+        }
+    }
+
+    /// The plan as a line for the standard error.
+    pub(super) fn line(&self) -> String {
+        let size = |bytes| ByteSize(bytes).display().iec().to_string();
+        format!(
+            "jam: memory plan of {} free: {} pins and block cache, {} for the searches, {} margin, \
+             {} contig tables, {} for one batch, {} for queries at the same time",
+            size(self.free),
+            size(self.storage),
+            size(self.searches),
+            size(self.margin),
+            size(self.tables),
+            size(self.batch),
+            size(self.together)
+        )
+    }
+}
+
 /// The memory budget of stage 3 for an entry that passed a limit and is aligned again alone, when
 /// `searches` searches run at the same time beside `taken` bytes of pins and block cache: the RAM
 /// free now, less `taken` and what the searches take, shared by the searches. Without a known
@@ -323,6 +385,47 @@ mod tests {
         let kept = align_budget_of(read, storage.ram_budget(), 0, 1);
         assert_eq!(kept, 2_816 * mib);
         assert!(kept < AlignStageConfig::default().footprint(8));
+    }
+
+    /// The parts of the plan never sum to more than the free RAM, for small and large machines,
+    /// stores and searches at once, and the plan leaves the stage 3 budget as it is.
+    #[test]
+    fn plan_within_free() {
+        let gib = 1u64 << 30;
+        for free in [gib / 2, 2 * gib, 16 * gib, 64 * gib, 1024 * gib] {
+            for storage in [0, gib, 6 * gib] {
+                for searches in [1, 4, 16] {
+                    let plan = MemoryPlan::of(Some(free), storage, searches);
+                    let parts = [plan.storage, plan.searches, plan.margin];
+                    let shares = plan.tables + plan.batch + plan.together;
+                    let taken: u64 = parts.iter().sum();
+                    assert!(taken + shares <= free || shares == 0, "{plan:?}");
+                    assert!(plan.together >= plan.batch && plan.batch >= plan.tables);
+                    let budget = align_budget_of(Some(free), storage, 0, searches);
+                    let left = free.saturating_sub(storage);
+                    let baseline = left.saturating_sub(SEARCH_BYTES * searches as u64);
+                    assert_eq!(budget, baseline / searches as u64);
+                }
+            }
+        }
+        // 16 GiB free, a local shard and one search: 2 GiB margin and 12.5 GiB to share.
+        let plan = MemoryPlan::of(Some(16 * gib), 0, 1);
+        assert_eq!(
+            (plan.margin, plan.tables, plan.batch),
+            (2 * gib, 25 * gib / 16, 25 * gib / 8)
+        );
+        assert_eq!(plan.together, 125 * gib / 16);
+        assert!(
+            plan.line().contains("1.6 GiB contig tables"),
+            "{}",
+            plan.line()
+        );
+        // Without a known free RAM the fixed stage 3 budget stands for it.
+        let unknown = MemoryPlan::of(None, 0, 1);
+        assert_eq!(
+            unknown.free,
+            AlignStageConfig::default().memory_budget + SEARCH_BYTES
+        );
     }
 
     #[test]
