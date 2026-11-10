@@ -366,17 +366,16 @@ fn read_chunk(
                 .color_sets
                 .entries(stored.color_set)
                 .unwrap_or_default();
-            for (rank, &entry) in entries.iter().enumerate() {
-                let Some(&slot) = slots.get(entry as usize).filter(|&&slot| slot != u32::MAX)
-                else {
-                    continue;
-                };
-                values.clear();
-                part.locations(stored.place, rank as u32, &mut values)?;
+            let slot_of = |entry: u32| slots.get(entry as usize).filter(|&&slot| slot != u32::MAX);
+            let ranks = (entries.iter().enumerate())
+                .filter(|&(_, &entry)| slot_of(entry).is_some())
+                .map(|(rank, _)| rank as u32);
+            part.seed_locations(stored.place, ranks, &mut values, |rank, values| {
+                let slot = *slot_of(entries[rank as usize]).unwrap_or(&u32::MAX);
                 lookups += 1;
                 let locations = values.iter().map(|&value| SeedLocation::from_value(value));
                 read.extend(locations.map(|location| (slot, seed, location)));
-            }
+            })?;
         }
         Ok(())
     })?;

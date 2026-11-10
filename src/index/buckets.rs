@@ -306,6 +306,61 @@ impl<'a> LocatorBucket<'a> {
         Ok(())
     }
 
+    /// Calls `visit(rank, values)` with the seed location values of the seed at `place` in the
+    /// entry at each of `ranks` (ascending) of its color set, read with one cursor over the
+    /// pairs of the seed, so the flags before it are scanned once. `values` is the buffer they
+    /// are read into. Fails when the bucket holds no such pair.
+    pub fn seed_locations(
+        &self,
+        place: u32,
+        ranks: impl IntoIterator<Item = u32>,
+        values: &mut Vec<u32>,
+        mut visit: impl FnMut(u32, &[u32]),
+    ) -> Result<(), IndexError> {
+        let missing = || IndexError::format("seeds locator bucket misses a seed location");
+        let first_pair = match place.checked_sub(1) {
+            None => 0,
+            Some(before) => {
+                select(self.bits, 0, self.pairs, u64::from(before), true).ok_or_else(missing)? + 1
+            }
+        };
+        let rest = self.pairs.checked_sub(first_pair).ok_or_else(missing)?;
+        let seed_end =
+            first_pair + select(self.bits, first_pair, rest, 0, true).ok_or_else(missing)?;
+        let (flags, width) = (self.pairs, self.location_bits);
+        // The next pair and where its seed locations start.
+        let (mut pair, mut first) = match first_pair.checked_sub(1) {
+            None => (0, 0),
+            Some(before) => {
+                let end = select(self.bits, flags, self.locations, before, true);
+                (first_pair, end.ok_or_else(missing)? + 1)
+            }
+        };
+        // The offset of the end of the pair `skip` pairs after the next one.
+        let end_after = |first: u64, skip: u64| {
+            let rest = self.locations.saturating_sub(first);
+            Some(first + select(self.bits, flags + first, rest, skip, true)?)
+        };
+        for rank in ranks {
+            let wanted = first_pair + u64::from(rank);
+            if wanted > seed_end || wanted < pair {
+                return Err(missing());
+            }
+            if wanted > pair {
+                first = end_after(first, wanted - pair - 1).ok_or_else(missing)? + 1;
+            }
+            let last = end_after(first, 0).ok_or_else(missing)?;
+            values.clear();
+            for index in first..=last {
+                let bit = flags + self.locations + index * u64::from(width);
+                values.push(read_bits(self.bits, bit, width) as u32);
+            }
+            visit(rank, values);
+            (pair, first) = (wanted + 1, last + 1);
+        }
+        Ok(())
+    }
+
     /// Calls `visit(place, rank, location value)` for every seed location in stored order, and
     /// stops at the first error.
     pub fn for_each(
@@ -441,6 +496,29 @@ mod tests {
             );
         }
         assert_eq!(visited, expected);
+        // One cursor per seed gives the same values, also for every third rank only.
+        let mut values = Vec::new();
+        for (place, &count) in seed_pairs.iter().enumerate() {
+            let place = place as u32;
+            for step in [1, 3] {
+                let mut walked = Vec::new();
+                let ranks = (0..count).step_by(step);
+                let visit = |rank, values: &[u32]| walked.push((rank, values.to_vec()));
+                bucket
+                    .seed_locations(place, ranks.clone(), &mut values, visit)
+                    .unwrap();
+                let single = ranks.map(|rank| {
+                    let mut out = Vec::new();
+                    bucket.locations(place, rank, &mut out).unwrap();
+                    (rank, out)
+                });
+                assert_eq!(walked, single.collect::<Vec<_>>());
+            }
+            let past = bucket.seed_locations(place, [count], &mut values, |_, _| {});
+            assert!(past.is_err());
+            let back = bucket.seed_locations(place, [1, 0], &mut values, |_, _| {});
+            assert!(back.is_err() || count == 1);
+        }
         assert!(bucket.locations(200, 0, &mut Vec::new()).is_err());
         assert!(LocatorBucket::decode(&bytes[4..]).is_err());
     }
