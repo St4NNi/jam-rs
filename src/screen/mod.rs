@@ -23,8 +23,10 @@ pub use records::{AssemblyFailure, AssemblySummary, CompactEntry, ScreenContig, 
 use crate::align::AlignmentError;
 use crate::decide::{DecideError, DecisionRule};
 use crate::index::IndexError;
+use crate::loss::LossError;
 use crate::search::{AlignStageConfig, AlignStageError};
 use crate::search::{SearchError, Stopped};
+use crate::seeds::SeedError;
 use contig_output::write_contigs;
 use std::path::PathBuf;
 use thiserror::Error;
@@ -52,6 +54,10 @@ pub enum ScreenError {
     Alignment(#[from] AlignmentError),
     #[error(transparent)]
     Stopped(#[from] Stopped),
+    #[error(transparent)]
+    Seeds(#[from] SeedError),
+    #[error(transparent)]
+    Loss(#[from] LossError),
 }
 
 /// The settings of a screen.
