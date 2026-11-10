@@ -64,6 +64,15 @@ fn output_writer(path: Option<&Path>) -> Result<Box<dyn Write>, CliError> {
     Ok(Box::new(BufWriter::new(file)))
 }
 
+/// The thread count of `--threads`, checked: all cores when not given.
+fn thread_count(threads: Option<usize>) -> Result<usize, CliError> {
+    match threads {
+        Some(0) => Err(CliError::Usage("--threads must be at least 1".into())),
+        Some(threads) => Ok(threads),
+        None => Ok(std::thread::available_parallelism().map_or(1, usize::from)),
+    }
+}
+
 /// The paths of a list file: one per line, blank lines left out.
 fn read_list(list: &Path) -> Result<Vec<PathBuf>, CliError> {
     let text = std::fs::read_to_string(list).map_err(|source| CliError::File {

@@ -113,15 +113,7 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
     };
     let assemblies = read_list(&args.assemblies)?;
     check_names(&assemblies, args.contig_dir.is_some())?;
-    let threads = match args.threads {
-        Some(0) => return Err(CliError::Usage("--threads must be at least 1".into())),
-        Some(threads) => threads,
-        None => 0,
-    };
-    let threads = match threads {
-        0 => std::thread::available_parallelism().map_or(1, usize::from),
-        threads => threads,
-    };
+    let threads = super::thread_count(args.threads)?;
     let pool_of = |threads: usize| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)

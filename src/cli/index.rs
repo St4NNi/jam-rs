@@ -160,11 +160,7 @@ struct CommonArgs {
 impl CommonArgs {
     /// The thread count and the directory for temporary files.
     fn resolve(&self, output: &Path) -> Result<(usize, PathBuf), CliError> {
-        let threads = match self.threads {
-            Some(0) => return Err(CliError::Usage("--threads must be at least 1".into())),
-            Some(threads) => threads,
-            None => std::thread::available_parallelism().map_or(1, |n| n.get()),
-        };
+        let threads = super::thread_count(self.threads)?;
         let temp_dir = self.temp_dir.clone().unwrap_or_else(|| parent_of(output));
         Ok((threads, temp_dir))
     }
