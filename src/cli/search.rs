@@ -34,6 +34,12 @@ const EVENT_QUEUE: usize = 64;
 /// Shards searched at the same time when one is on S3, so many requests are in flight.
 const S3_SHARDS_AT_ONCE: usize = 4;
 
+/// The most bases that a batch of queries keeps queued, one query longer than this alone. The
+/// queued bases are read after the free RAM of the run, so they come out of the 1.5 GiB that
+/// the stage 3 budget leaves for each search (`SEARCH_BYTES`), of which the measured searches
+/// used at most 979 MiB (see `query_bytes`). Untuned.
+const QUEUED_BASES: u64 = 64 << 20;
+
 /// The output format.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum Format {
@@ -289,7 +295,7 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
         Some(_) => 0,
         None => batch_keys(plan.batch),
     };
-    let budget = (budget, plan.batch);
+    let budget = (budget, QUEUED_BASES);
     let lookups = |sequence: &[u8]| {
         let length = sequence.len() as u64;
         // A query that does not gain from a shared pass has no bound and is in no shared pass.
@@ -693,8 +699,9 @@ fn batch_keys(bytes: u64) -> u64 {
 /// Calls `search` with batches of query records (name, the first word of the id, and bases), in
 /// file order, and whether they share a lookup pass, and sums the incomplete queries it returns.
 /// A batch holds queries whose `lookups` (their most distinct seed keys) sum to at most the keys
-/// of `budget`, or queries without a pass (`lookups` gives `None`) of at most its bases together,
-/// or one query; with no keys every query is alone. Fails on a file without records.
+/// of `budget`, or queries without a pass (`lookups` gives `None`), and in both cases of at most
+/// its bases together, or one query; with no keys every query is alone. Fails on a file without
+/// records.
 fn each_batch(
     path: &Path,
     (budget, bases): (u64, u64),
@@ -708,7 +715,7 @@ fn each_batch(
     let mut reader = needletail::parse_fastx_file(path).map_err(query_error)?;
     let (mut records, mut incomplete) = (0, 0);
     let (mut batch, mut used): (Vec<(String, Vec<u8>)>, u64) = (Vec::new(), 0);
-    let mut shares = false;
+    let (mut shares, mut queued) = (false, 0u64);
     while let Some(record) = reader.next() {
         let record = record.map_err(query_error)?;
         records += 1;
@@ -717,14 +724,19 @@ fn each_batch(
             Some(cost) => (cost, budget, true),
             None => (sequence.len() as u64, bases, false),
         };
-        let joins = budget > 0 && shares == pass && used.saturating_add(cost) <= limit;
+        let length = sequence.len() as u64;
+        let joins = budget > 0
+            && shares == pass
+            && used.saturating_add(cost) <= limit
+            && queued.saturating_add(length) <= bases;
         if !batch.is_empty() && !joins {
             incomplete += search(&batch, shares)?;
-            (batch, used) = (Vec::new(), 0);
+            (batch, used, queued) = (Vec::new(), 0, 0);
         }
         shares = pass;
         batch.push((first_word(record.id()), sequence));
         used = used.saturating_add(cost);
+        queued = queued.saturating_add(length);
     }
     if !batch.is_empty() {
         incomplete += search(&batch, shares)?;
@@ -1078,7 +1090,8 @@ mod tests {
     }
 
     /// Queries with a shared pass fill a batch up to the budget of keys, queries without one
-    /// form batches of their own, and with a budget of 0 every query is alone.
+    /// form batches of their own, both up to the queued bases, and with a budget of 0 every
+    /// query is alone.
     #[test]
     fn batches_by_kind() {
         let directory = tempfile::tempdir().unwrap();
@@ -1090,15 +1103,16 @@ mod tests {
         std::fs::write(&path, records).unwrap();
         // Queries of 40 bases or more have no shared pass; the others cost 5 keys each.
         let lookups = |sequence: &[u8]| (sequence.len() < 40).then_some(5);
-        let batches = |budget| {
+        let bounded = |budget, bases| {
             let mut seen = Vec::new();
             let search = |batch: &[(String, Vec<u8>)], shares| {
                 seen.push((batch.iter().map(|(name, _)| name.clone()).collect(), shares));
                 Ok(0)
             };
-            each_batch(&path, (budget, 1 << 26), lookups, search).unwrap();
+            each_batch(&path, (budget, bases), lookups, search).unwrap();
             seen
         };
+        let batches = |budget| bounded(budget, 1 << 26);
         let names =
             |names: &[&str]| -> Vec<String> { names.iter().map(|n| n.to_string()).collect() };
         assert_eq!(
@@ -1111,6 +1125,19 @@ mod tests {
             ]
         );
         assert_eq!(batches(0).len(), 6);
+        // The queued bases (32 or 44 per query) bound batches of both kinds, and a query longer
+        // than the bound is a batch alone.
+        assert_eq!(
+            bounded(100, 64),
+            vec![
+                (names(&["q0", "q1"]), true),
+                (names(&["q2"]), true),
+                (names(&["q3"]), false),
+                (names(&["q4"]), false),
+                (names(&["q5"]), true),
+            ]
+        );
+        assert_eq!(bounded(100, 20).len(), 6);
     }
 
     /// Queries join the queries searched at the same time while their estimated bytes on all
