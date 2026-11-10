@@ -133,7 +133,7 @@ pub struct SearchSummary {
 
 /// The seed keys held by the sketch, found by `Searcher::prepare_kmers` for a batch of queries,
 /// and one query's share of the time of the pass.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct PreparedKmers {
     seeds: Arc<BatchSeeds>,
     time: PartTime,
@@ -167,6 +167,33 @@ impl PreparedKmers {
     #[cfg(test)]
     pub(super) fn seeds_weak(&self) -> Option<std::sync::Weak<impl Sized + use<>>> {
         self.held().map(|held| Arc::downgrade(&held))
+    }
+}
+
+/// What a batch of queries keeps for its later searches in all shards: the held seeds of each
+/// shard and the lookups made once for each seed scheme of the query. A search lets go of all of
+/// it before it raises a limit of stage 3 with its memory budget.
+#[derive(Clone, Copy, Default)]
+pub struct BatchParts<'a> {
+    pub seeds: &'a [Option<PreparedKmers>],
+    pub shared: &'a [Option<SharedQuery>],
+}
+
+impl BatchParts<'_> {
+    fn let_go(&self) {
+        for prepared in self.seeds.iter().flatten() {
+            drop(lock(&prepared.seeds).take());
+        }
+        for shared in self.shared.iter().flatten() {
+            drop(lock(&shared.lookups).take());
+        }
+    }
+
+    /// Whether any held seeds or lookups made once are still kept, in tests.
+    #[cfg(test)]
+    pub fn holds_any(&self) -> bool {
+        let seeds = self.seeds.iter().flatten().any(PreparedKmers::holds_seeds);
+        seeds || self.shared.iter().flatten().any(SharedQuery::holds_lookups)
     }
 }
 
@@ -475,13 +502,14 @@ impl<'a> Searcher<'a> {
         control: SearchControl<'_>,
         events: &SyncSender<EntryEvent>,
     ) -> Result<SearchSummary, SearchError> {
-        self.search_prepared(query, circular, config, control, events, None, None)
+        let parts = (None, None, BatchParts::default());
+        self.search_prepared(query, circular, config, control, events, parts)
     }
 
     /// As `search`, with the held seed keys from `prepare_kmers` when given. The query's share
     /// of the time of the pass counts toward its preparation. The parts of `shared` are used
-    /// when it was made for this query, its settings and the seed scheme of this shard.
-    #[allow(clippy::too_many_arguments)]
+    /// when it was made for this query, its settings and the seed scheme of this shard. A raise
+    /// lets go of `parts`.
     pub fn search_prepared(
         &self,
         query: &[u8],
@@ -489,8 +517,7 @@ impl<'a> Searcher<'a> {
         config: &SearchConfig,
         control: SearchControl<'_>,
         events: &SyncSender<EntryEvent>,
-        prepared: Option<PreparedKmers>,
-        shared: Option<&SharedQuery>,
+        (prepared, shared, parts): (Option<PreparedKmers>, Option<&SharedQuery>, BatchParts<'_>),
     ) -> Result<SearchSummary, SearchError> {
         config.validate()?;
         if config.last_stage != SearchStage::Sketch && !self.shard.seed_file().has_locators() {
@@ -614,6 +641,7 @@ impl<'a> Searcher<'a> {
                 low_complexity,
                 batch: batch.as_deref(),
                 shared,
+                parts,
                 passed: &passed,
             };
             let known = (held, own_known);
@@ -795,6 +823,7 @@ impl<'a> Searcher<'a> {
             if let Some(shared) = request.shared {
                 drop(lock(&shared.lookups).take());
             }
+            request.parts.let_go();
         }
         for (located, first) in passed {
             let entry = located.entry;
@@ -1102,6 +1131,8 @@ struct Request<'a> {
     /// raise of a limit lets go.
     batch: Option<&'a BatchSeeds>,
     shared: Option<&'a SharedQuery>,
+    /// The held seeds of all shards and the lookups of all seed schemes, which a raise lets go.
+    parts: BatchParts<'a>,
     /// The entries that passed a limit of stage 3, with the error of the limit.
     passed: &'a Mutex<Vec<(LocatedEntry, AlignStageError)>>,
 }

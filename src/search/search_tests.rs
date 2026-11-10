@@ -4,7 +4,7 @@
 
 use super::align_stage::AlignStageConfig;
 use super::control::{SearchControl, Stopped};
-use super::driver::{KEPT_AT_LAST_RESORT, SearchConfig, SearchSummary, Searcher};
+use super::driver::{BatchParts, KEPT_AT_LAST_RESORT, SearchConfig, SearchSummary, Searcher};
 use super::events::{Completion, DropReason, EntryEvent, SearchStage};
 use crate::align::{Strand, format_cigar};
 use crate::decide::{Fragment, QueryCoverage};
@@ -564,8 +564,9 @@ fn oversized_entry_aligned_again() {
 }
 
 /// A search that raises a limit lets go of the held seeds of its batch and of the lookups made
-/// once for its shards before the raise, and a later query of the batch then looks up its own
-/// keys and gets the events it gets alone.
+/// once for its shards before the raise, also those of the other shards and seed schemes in
+/// its batch parts, and a later query of the batch then looks up its own keys and gets the
+/// events it gets alone.
 #[test]
 fn raise_lets_go() {
     let directory = tempfile::tempdir().unwrap();
@@ -587,15 +588,28 @@ fn raise_lets_go() {
     let later = prepared[1].take().unwrap();
     let shared = searcher.share_query(&query, false, &limited, u64::MAX);
     assert!(later.holds_seeds() && shared.holds_lookups());
-    let searched = |query: &[u8], kmers, shared| {
+    // The held seeds of another shard and the lookups of another seed scheme, made the same way.
+    let others = [searcher.prepare_kmers(&pairs, &limited).swap_remove(1)];
+    let other_shared = [Some(searcher.share_query(
+        &later_query,
+        false,
+        &limited,
+        u64::MAX,
+    ))];
+    let parts = BatchParts {
+        seeds: &others,
+        shared: &other_shared,
+    };
+    assert!(parts.holds_any());
+    let searched = |query: &[u8], kmers, shared, parts| {
         let stop = AtomicBool::new(false);
         let control = SearchControl {
             deadline: None,
             stop: &stop,
         };
         let (sender, receiver) = sync_channel(1 << 16);
-        let summary =
-            searcher.search_prepared(query, false, &limited, control, &sender, kmers, shared);
+        let parts = (kmers, shared, parts);
+        let summary = searcher.search_prepared(query, false, &limited, control, &sender, parts);
         drop(sender);
         let mut events = BTreeMap::<u32, Vec<EntryEvent>>::new();
         for event in receiver {
@@ -603,12 +617,12 @@ fn raise_lets_go() {
         }
         (summary.unwrap(), events)
     };
-    let (summary, _) = searched(&query, prepared[0].take(), Some(&shared));
+    let (summary, _) = searched(&query, prepared[0].take(), Some(&shared), parts);
     assert_eq!(summary.raised.len(), 1);
     assert!(seeds.upgrade().is_none(), "the held seeds are dropped");
-    assert!(!later.holds_seeds() && !shared.holds_lookups());
+    assert!(!later.holds_seeds() && !shared.holds_lookups() && !parts.holds_any());
     let (_, alone) = search(&shard, &later_query, false, &limited, false);
-    let (_, after) = searched(&later_query, Some(later), None);
+    let (_, after) = searched(&later_query, Some(later), None, BatchParts::default());
     assert_eq!(after, alone);
 }
 
@@ -939,8 +953,8 @@ fn shared_pass_same() {
             stop: &stop,
         };
         let (sender, receiver) = sync_channel(1 << 16);
-        let shared =
-            searcher.search_prepared(query, false, &config, control, &sender, prepared, None);
+        let parts = (prepared, None, BatchParts::default());
+        let shared = searcher.search_prepared(query, false, &config, control, &sender, parts);
         drop(sender);
         let mut shared_events = BTreeMap::<u32, Vec<EntryEvent>>::new();
         for event in receiver {
@@ -1003,15 +1017,9 @@ fn shared_query_same() {
                     .flatten();
                 assert_eq!(kmers.is_some(), pass);
                 let (sender, receiver) = sync_channel(1 << 16);
-                let summary = searcher.search_prepared(
-                    query,
-                    false,
-                    &config,
-                    control,
-                    &sender,
-                    kmers,
-                    Some(&shared),
-                );
+                let parts = (kmers, Some(&shared), BatchParts::default());
+                let summary =
+                    searcher.search_prepared(query, false, &config, control, &sender, parts);
                 drop(sender);
                 let mut events = BTreeMap::<u32, Vec<EntryEvent>>::new();
                 for event in receiver {

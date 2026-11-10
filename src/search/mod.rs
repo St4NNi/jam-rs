@@ -25,7 +25,7 @@ pub use align_stage::{
 pub use bound::CoverageBound;
 pub use control::{SearchControl, Stopped};
 pub use driver::{
-    AlignStageWork, PreparedKmers, SearchConfig, SearchSummary, Searcher, SharedQuery,
+    AlignStageWork, BatchParts, PreparedKmers, SearchConfig, SearchSummary, Searcher, SharedQuery,
 };
 pub use error::SearchError;
 pub use events::{Completion, DropReason, EntryEvent, SearchStage};
