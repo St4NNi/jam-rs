@@ -434,9 +434,7 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
         }
         Ok(incomplete)
     })?;
-    let from = searchers
-        .first()
-        .and_then(|searcher| searcher.target_length(&config));
+    let from = || (searchers.first()).and_then(|searcher| searcher.target_length(&config));
     sink.hint(&config, from)?;
     if limited > 0 {
         eprintln!(
@@ -766,10 +764,18 @@ impl Sink {
         })
     }
 
-    /// Writes the hint on the standard error when some queries missed `--max-miss`.
-    fn hint(&self, config: &SearchConfig, from: Option<u64>) -> Result<(), CliError> {
+    /// Writes the hint on the standard error when some queries missed `--max-miss`, with the
+    /// length from which queries reach it, which `from` computes only then.
+    fn hint(
+        &self,
+        config: &SearchConfig,
+        from: impl FnOnce() -> Option<u64>,
+    ) -> Result<(), CliError> {
+        if self.seen.over == 0 {
+            return Ok(());
+        }
         let (miss, identity) = (config.max_miss.chance(), config.rule.min_identity);
-        if let Some(line) = self.seen.hint(miss, identity, from) {
+        if let Some(line) = self.seen.hint(miss, identity, from()) {
             writeln!(std::io::stderr(), "{line}")?;
         }
         Ok(())
