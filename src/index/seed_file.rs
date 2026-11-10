@@ -44,7 +44,7 @@ pub(crate) const MANIFEST_AT: usize = CRCS_AT + 4 * SECTIONS;
 /// The most bytes that one mapping of a source lends to the reads of buckets and color sets,
 /// 4 KiB in tests so they map many spans. Pages stay resident only while they are mapped, and
 /// one mapping costs a few system calls.
-const MAP_BYTES: u64 = if cfg!(test) { 4 << 10 } else { 64 << 20 };
+pub(crate) const MAP_BYTES: u64 = if cfg!(test) { 4 << 10 } else { 64 << 20 };
 /// Bytes of the CRC-32 that ends every non-empty bucket, color set and contig table, so each
 /// read checks what it uses. It covers the unit's index, then its bytes.
 pub(crate) const UNIT_CHECK_BYTES: usize = 4;
@@ -446,9 +446,22 @@ impl SeedFile {
         let mut hints: Vec<(u64, u64)> = groups.iter().map(|(r, _)| (r.start, r.end)).collect();
         will_need_ranges(self.source.as_ref(), &mut hints);
         // A source that maps its bytes lends spans of ranges of at most `MAP_BYTES`, without a
-        // copy; the first span that it does not lend, and all after it, are read.
-        let mut mapped = 0;
+        // copy; the first span that it does not lend, and all after it, are read. A range larger
+        // than one span is read alone. The buffer only grows, so its bytes are zeroed once, not
+        // before every read.
+        let (mut mapped, mut buffer) = (0, Vec::new());
         while let Some(first) = ranges.get(mapped) {
+            if first.end - first.start > MAP_BYTES {
+                let length = (first.end - first.start) as usize;
+                if buffer.len() < length {
+                    buffer.resize(length, 0);
+                }
+                self.source
+                    .read_exact_at(first.start, &mut buffer[..length])?;
+                visit(mapped, &buffer[..length])?;
+                mapped += 1;
+                continue;
+            }
             let (mut end, mut next) = (first.end, mapped + 1);
             let fits = |end: u64, range: &Range<u64>| range.end.max(end) - first.start <= MAP_BYTES;
             while let Some(range) = ranges.get(next).filter(|range| fits(end, range)) {
@@ -470,8 +483,6 @@ impl SeedFile {
             visited?;
             mapped = span.end;
         }
-        // The buffer only grows, so its bytes are zeroed once, not before every read.
-        let mut buffer = Vec::new();
         for (joined, members) in groups {
             if members.end <= mapped {
                 continue;

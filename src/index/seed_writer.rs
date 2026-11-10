@@ -606,6 +606,68 @@ mod tests {
         assert_eq!(locations(&mapped), locations(&copied));
     }
 
+    /// A source in memory that lends its bytes, and the longest read it lent and copied.
+    struct Lending(Vec<u8>, [std::sync::atomic::AtomicU64; 2]);
+
+    impl ReadAt for Lending {
+        fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+            self.1[1].fetch_max(buffer.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.0.read_exact_at(offset, buffer)
+        }
+
+        fn size(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+            self.1[0].fetch_max(length, std::sync::atomic::Ordering::Relaxed);
+            let bytes = &self.0[offset as usize..(offset + length) as usize];
+            visit(bytes);
+            true
+        }
+    }
+
+    /// A bucket larger than one mapping is read as a copy, and the others are lent, with the
+    /// stored seeds of a copy of the whole file.
+    #[test]
+    fn large_unit_copied() {
+        let directory = tempfile::tempdir().unwrap();
+        let check_bits = SEED_KEY_BITS - 8;
+        // Three thousand seeds in bucket 5, and one in each of a few others.
+        let in_five = (0..3_000u64).map(|at| (5 << check_bits) | (at * 7_919_993));
+        let others = [1u64, 9, 200].map(|bucket| bucket << check_bits);
+        let seeds: Seeds = (in_five.chain(others))
+            .map(|key| (key, (0, vec![vec![(key % 1_000) as u32]])))
+            .collect();
+        let shape = SeedFileShape {
+            bucket_bits: 8,
+            page_bits: 12,
+            entries: 2,
+            locators: true,
+        };
+        let copied = write(directory.path(), &seeds, &[vec![1]], shape);
+        let bytes = std::fs::read(directory.path().join("seeds-12")).unwrap();
+        let lending = Arc::new(Lending(bytes, Default::default()));
+        let file = SeedFile::open(lending.clone()).unwrap();
+        lending
+            .1
+            .iter()
+            .for_each(|most| most.store(0, std::sync::atomic::Ordering::Relaxed));
+        let keys: Vec<u64> = seeds.keys().copied().collect();
+        let found = file.find_seeds(&keys).unwrap();
+        assert_eq!(found, copied.find_seeds(&keys).unwrap());
+        assert!(found.iter().all(Option::is_some));
+        let [lent, read] = lending
+            .1
+            .each_ref()
+            .map(|most| most.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(
+            lent > 0 && lent <= super::super::seed_file::MAP_BYTES,
+            "{lent}"
+        );
+        assert!(read > super::super::seed_file::MAP_BYTES, "{read}");
+    }
+
     /// A flipped check-value bit in a singleton sketch bucket fails the lookup; without the
     /// bucket's CRC-32 it would only miss the seed.
     #[test]
