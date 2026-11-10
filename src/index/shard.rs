@@ -62,7 +62,6 @@ impl ContigTables {
     }
 
     /// The bytes that the kept tables take.
-    #[cfg(test)]
     pub(crate) fn usage(&self) -> usize {
         read(&self.tables).usage()
     }

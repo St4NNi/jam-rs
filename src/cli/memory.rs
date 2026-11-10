@@ -56,12 +56,13 @@ pub(super) fn align_budget(taken: u64, searches: usize) -> u64 {
             fixed.display().iec()
         );
     }
-    align_budget_of(free, taken, searches)
+    align_budget_of(free, taken, 0, searches)
 }
 
-/// As `align_budget`, with the RAM free now, and without the line on the standard error.
-pub(super) fn align_budget_now(taken: u64, searches: usize) -> u64 {
-    align_budget_of(free_room(), taken, searches)
+/// As `align_budget`, with the RAM free now, and without the line on the standard error. The
+/// `held` bytes of contig tables that the shards keep count as free, as a raise empties them.
+pub(super) fn align_budget_now(taken: u64, held: u64, searches: usize) -> u64 {
+    align_budget_of(free_room(), taken, held, searches)
 }
 
 /// The RAM free now for the process: the room of its cgroup, or the RAM the machine has
@@ -70,12 +71,12 @@ fn free_room() -> Option<u64> {
     lowest_of(|text| cgroup_room(text, Path::new(ROOT)))
 }
 
-fn align_budget_of(free: Option<u64>, taken: u64, searches: usize) -> u64 {
+fn align_budget_of(free: Option<u64>, taken: u64, held: u64, searches: usize) -> u64 {
     let Some(free) = free else {
         return AlignStageConfig::default().memory_budget;
     };
     let searches = searches.max(1) as u64;
-    let left = free.saturating_sub(taken);
+    let left = free.saturating_add(held).saturating_sub(taken);
     left.saturating_sub(SEARCH_BYTES.saturating_mul(searches)) / searches
 }
 
@@ -274,15 +275,15 @@ mod tests {
         std::fs::write(v1.join("memory.stat"), stat).unwrap();
         assert_eq!(cgroup_room("4:memory:/job\n", root.path()), Some(gib));
         // Without the file pages one search has no budget to raise a limit; with them, 13.5 GiB.
-        assert_eq!(align_budget_of(Some(gib), 0, 1), 0);
-        assert_eq!(align_budget_of(Some(15 * gib), 0, 1), 27 * gib / 2);
+        assert_eq!(align_budget_of(Some(gib), 0, 0, 1), 0);
+        assert_eq!(align_budget_of(Some(15 * gib), 0, 0, 1), 27 * gib / 2);
     }
 
-    /// The contig tables of the shards take nothing from the stage 3 budget beyond the bytes
-    /// they hold, which the free RAM shows: before any is kept the budget is that of no tables,
-    /// and kept tables count once, as memory the cgroup uses.
+    /// The contig tables of the shards take nothing from the stage 3 budget: the bytes they hold
+    /// are in the memory used now, and a raise empties them, so they count as free room again.
+    /// Before any is kept the budget is that of no tables, and with tables kept it is the same.
     #[test]
-    fn tables_counted_once() {
+    fn tables_free_room() {
         let (mib, gib) = (1u64 << 20, 1u64 << 30);
         let directory = tempfile::tempdir().unwrap();
         let entries = vec![vec![random_bases(&mut rng(11), 20_000)]];
@@ -293,7 +294,7 @@ mod tests {
         let shards = shards.unwrap();
         // 4,608 MiB free and one search leave 3,072 MiB, as without the tables: more than the
         // footprint on eight threads, so a limit can still be raised there.
-        let empty = align_budget_of(Some(4_608 * mib), storage.ram_budget(), 1);
+        let empty = align_budget_of(Some(4_608 * mib), storage.ram_budget(), 0, 1);
         assert_eq!(empty, 3_072 * mib);
         assert!(empty > AlignStageConfig::default().footprint(8));
         for shard in &shards {
@@ -301,7 +302,7 @@ mod tests {
         }
         let held = storage.tables_usage() as u64;
         assert!(held > 0);
-        // The cgroup counts the bytes held as used, and the budget counts them only there.
+        // The cgroup counts the bytes held as used, and the budget gives them back.
         let root = tempfile::tempdir().unwrap();
         let job = root.path().join("job");
         std::fs::create_dir_all(&job).unwrap();
@@ -309,18 +310,29 @@ mod tests {
         std::fs::write(job.join("memory.current"), format!("{}\n", gib + held)).unwrap();
         let room = cgroup_room("0::/job\n", root.path());
         assert_eq!(room, Some(15 * gib - held));
-        let full = align_budget_of(room, storage.ram_budget(), 1);
-        assert_eq!(full, 15 * gib - held - SEARCH_BYTES);
+        let full = align_budget_of(room, storage.ram_budget(), held, 1);
+        assert_eq!(full, 15 * gib - SEARCH_BYTES);
+        // A whole cache of 256 MiB kept: the room read is 4,352 MiB, but the budget is again
+        // 3,072 MiB, above the footprint on eight threads, so a limit can be raised. Without
+        // giving the tables back it is 2,816 MiB, below the footprint.
+        let cache = 256 * mib;
+        let read = Some(4_608 * mib - cache);
+        let back = align_budget_of(read, storage.ram_budget(), cache, 1);
+        assert_eq!(back, 3_072 * mib);
+        assert!(back > AlignStageConfig::default().footprint(8));
+        let kept = align_budget_of(read, storage.ram_budget(), 0, 1);
+        assert_eq!(kept, 2_816 * mib);
+        assert!(kept < AlignStageConfig::default().footprint(8));
     }
 
     #[test]
     fn align_budget_by_room() {
         let gib = 1u64 << 30;
         // 32 GiB free, 8 GiB for the cache: one search leaves 22.5 GiB, two 10.5 GiB each.
-        assert_eq!(align_budget_of(Some(32 * gib), 8 * gib, 1), 45 * gib / 2);
-        assert_eq!(align_budget_of(Some(32 * gib), 8 * gib, 2), 21 * gib / 2);
-        assert_eq!(align_budget_of(Some(gib), 8 * gib, 1), 0);
+        assert_eq!(align_budget_of(Some(32 * gib), 8 * gib, 0, 1), 45 * gib / 2);
+        assert_eq!(align_budget_of(Some(32 * gib), 8 * gib, 0, 2), 21 * gib / 2);
+        assert_eq!(align_budget_of(Some(gib), 8 * gib, 0, 1), 0);
         let default = AlignStageConfig::default().memory_budget;
-        assert_eq!(align_budget_of(None, 0, 1), default);
+        assert_eq!(align_budget_of(None, 0, 0, 1), default);
     }
 }

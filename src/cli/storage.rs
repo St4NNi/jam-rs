@@ -113,8 +113,7 @@ impl ShardStorage {
         self.budget.map_or(0, |(memory, _, _)| memory)
     }
 
-    /// The bytes that the contig tables of the shards hold.
-    #[cfg(test)]
+    /// The bytes that the contig tables of the shards hold, which a raise of a limit empties.
     pub(super) fn tables_usage(&self) -> usize {
         self.tables.usage()
     }

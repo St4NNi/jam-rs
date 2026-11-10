@@ -277,7 +277,9 @@ fn run_with(
         sink.totals = QueryTotals::new(name);
         let query = Query { name, sequence };
         // The room to raise a limit is read again for each query, as the use of memory changes.
-        let read = align_budget_now(storage.ram_budget(), at_once);
+        // The contig tables kept so far count as free, as a raise empties them.
+        let held = storage.tables_usage() as u64;
+        let read = align_budget_now(storage.ram_budget(), held, at_once);
         let budget = room(read, active.load(Ordering::Relaxed));
         let config = SearchConfig {
             align: AlignStageConfig {
