@@ -29,7 +29,7 @@ use std::time::Instant;
 pub struct ContigTables {
     /// Replaced by an empty cache at a pause, which drops the tables at once.
     tables: RwLock<TableCache>,
-    bytes: usize,
+    bytes: AtomicUsize,
     /// Raises in progress.
     raising: AtomicUsize,
 }
@@ -39,7 +39,7 @@ impl ContigTables {
     pub fn new(bytes: usize) -> Self {
         Self {
             tables: RwLock::new(table_cache(bytes)),
-            bytes,
+            bytes: AtomicUsize::new(bytes),
             raising: AtomicUsize::new(0),
         }
     }
@@ -47,7 +47,7 @@ impl ContigTables {
     /// Empties the tables, so their memory is free, and keeps none until `resume`.
     pub fn pause(&self) {
         self.raising.fetch_add(1, Ordering::SeqCst);
-        let empty = table_cache(self.bytes);
+        let empty = table_cache(self.bytes());
         drop(std::mem::replace(&mut *write(&self.tables), empty));
     }
 
@@ -58,7 +58,16 @@ impl ContigTables {
 
     /// The budget in bytes.
     pub fn bytes(&self) -> usize {
-        self.bytes
+        self.bytes.load(Ordering::SeqCst)
+    }
+
+    /// Sets the budget to `bytes`, which empties the tables.
+    pub fn resize(&self, bytes: usize) {
+        self.bytes.store(bytes, Ordering::SeqCst);
+        drop(std::mem::replace(
+            &mut *write(&self.tables),
+            table_cache(bytes),
+        ));
     }
 
     /// The bytes that the kept tables take.
@@ -75,7 +84,7 @@ impl ContigTables {
     /// for it. A table kept while a pause began is taken out again.
     fn keep(&self, shard: u64, entry: u32, table: &Arc<ContigTable>) {
         let paused = || self.raising.load(Ordering::SeqCst) > 0;
-        if table.memory_bytes() > self.bytes || paused() {
+        if table.memory_bytes() > self.bytes() || paused() {
             return;
         }
         let tables = read(&self.tables);
@@ -425,6 +434,10 @@ mod tests {
         shards[0].resume_tables();
         shards[1].packed(0).unwrap();
         assert!(tables.usage() > 0);
+        // A new budget empties the tables; one of no bytes keeps none.
+        tables.resize(0);
+        shards[1].packed(0).unwrap();
+        assert_eq!((tables.usage(), tables.bytes()), (0, 0));
     }
 
     /// A pause that a panic unwinds through still ends, so tables are kept again afterwards.

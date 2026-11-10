@@ -169,9 +169,6 @@ impl HeldBits {
     }
 }
 
-/// The most lookups that `Searcher::share_query` makes for all shards, 256 MiB.
-const SHARED_LOOKUPS: u64 = 1 << 24;
-
 /// The parts of the search of one query that depend only on the query, its settings and the
 /// seed scheme, made by `Searcher::share_query` once for all shards of that scheme.
 pub struct SharedQuery {
@@ -307,13 +304,13 @@ impl<'a> Searcher<'a> {
 
     /// The parts of the search of `query` that do not depend on the shard, made once for all
     /// shards of this seed scheme: the low-complexity stretches, the query prepared for stage 3,
-    /// and with `lookups` all lookups of its plan, when they take at most `SHARED_LOOKUPS`.
+    /// and all lookups of its plan, when they are at most `most_lookups`.
     pub fn share_query(
         &self,
         query: &[u8],
         circular: bool,
         config: &SearchConfig,
-        lookups: bool,
+        most_lookups: u64,
     ) -> SharedQuery {
         let k = usize::from(self.seeder.scheme().k);
         let searchable = query.len() >= k && query.len() < u32::MAX as usize;
@@ -327,10 +324,10 @@ impl<'a> Searcher<'a> {
                 prepared.low_complexity = masked.clone();
                 prepared
             });
-            let lookups = (lookups && searchable).then(|| {
+            let lookups = searchable.then(|| {
                 let length = query.len() as u64;
                 let plan = self.plan(length, circular, config);
-                (lookup_bound(&plan, length, self.seeder.scheme().k) <= SHARED_LOOKUPS)
+                (lookup_bound(&plan, length, self.seeder.scheme().k) <= most_lookups)
                     .then(|| QueryKmers::all_lookups(&self.seeder, query, circular, &plan))
             });
             let lookups = lookups.flatten();

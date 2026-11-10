@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::CliError;
-use super::memory::{available, default_budget};
+use super::memory::{MemoryPlan, available, default_budget};
 use crate::index::{ContigTables, Location, Place, Plan, Shard, ShardOptions, warm};
 use crate::storage::{BlockCache, CacheConfig, DiskConfig, S3Config, S3Limits};
 use bytesize::ByteSize;
@@ -74,12 +74,6 @@ pub(super) struct ShardStorage {
     tables: Arc<ContigTables>,
 }
 
-/// Bytes of decoded contig tables that all open shards keep together: as much as one shard kept
-/// before, so a search of one shard keeps the same, and many shards no more. An entry of 1,000
-/// assemblies holds about 2.3 MB of them. The stage 3 budget does not count them again: the bytes
-/// they hold are in use when it reads the free RAM, and while a limit is raised they hold none.
-const CONTIG_TABLE_BYTES: usize = 256 << 20;
-
 impl ShardStorage {
     /// Storage with its own runtime; the S3 store is set up at the first S3 shard. The runtime
     /// may start a blocking thread for each request in flight; it starts them only when needed.
@@ -99,7 +93,11 @@ impl ShardStorage {
             fit,
             searches: 1,
             budget: None,
-            tables: Arc::new(ContigTables::new(CONTIG_TABLE_BYTES)),
+            // The share of the RAM free now; a search sets it again by its plan once its shards
+            // are open. An entry of 1,000 assemblies holds about 2.3 MB of them. The stage 3
+            // budget does not count them again: the bytes they hold are in use when it reads the
+            // free RAM, and while a limit is raised they hold none.
+            tables: Arc::new(ContigTables::new(MemoryPlan::now(0, 1).tables as usize)),
         })
     }
 
@@ -111,6 +109,12 @@ impl ShardStorage {
     /// The RAM budget of the pins and the block cache once it is open, else 0.
     pub(super) fn ram_budget(&self) -> u64 {
         self.budget.map_or(0, |(memory, _, _)| memory)
+    }
+
+    /// Sets the bytes that the contig tables of all shards may hold together.
+    pub(super) fn set_tables_bytes(&self, bytes: u64) {
+        self.tables
+            .resize(usize::try_from(bytes).unwrap_or(usize::MAX));
     }
 
     /// The bytes that the contig tables of the shards hold, which a raise of a limit empties.

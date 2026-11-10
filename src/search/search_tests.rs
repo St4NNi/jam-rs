@@ -936,7 +936,8 @@ fn shared_query_same() {
             let (alone, alone_events) = search(&shard, query, false, &config, false);
             let alone = without_times(alone);
             for (made, lookups) in [(&config, true), (&config, false), (&other, true)] {
-                let shared = searcher.share_query(query, false, made, lookups);
+                let most = if lookups { u64::MAX } else { 0 };
+                let shared = searcher.share_query(query, false, made, most);
                 let scheme = shard.manifest().parameters.scheme;
                 assert_eq!(shared.fits(scheme, query, false, &config), made == &config);
                 let stop = AtomicBool::new(false);

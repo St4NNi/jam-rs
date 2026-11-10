@@ -3,7 +3,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::memory::{MemoryPlan, align_budget, align_budget_now, available};
+use super::memory::{MemoryPlan, align_budget, align_budget_now};
 use super::rule::RuleArgs;
 use super::storage::{CacheArgs, ShardStorage, shard_name};
 use super::{CliError, output_writer};
@@ -227,11 +227,16 @@ fn run_with(
     };
     let skipped = |shard: usize, name: &str| names.get(shard)?.get(name).copied();
     let mut sink = Sink::new(args)?;
+    storage.set_tables_bytes(plan.tables);
     // The deadline of a query starts with its own search, so with one nothing is looked up ahead.
     let budget = match args.deadline {
         Some(_) => 0,
-        None => batch_keys(available()),
+        None => batch_keys(plan.batch),
     };
+    let budget = (budget, plan.batch);
+    // Lookups made once for all shards of a seed scheme, 16 bytes each, as long as the share of
+    // the queries at the same time holds them.
+    let most_lookups = plan.together / 16;
     let lookups = |sequence: &[u8]| {
         let length = sequence.len() as u64;
         // A query that does not gain from a shared pass has no bound and is in no shared pass.
@@ -262,7 +267,7 @@ fn run_with(
                 let searcher = &searchers[shard];
                 makes.then(|| {
                     install(pool, || {
-                        searcher.share_query(sequence, args.circular, config, true)
+                        searcher.share_query(sequence, args.circular, config, most_lookups)
                     })
                 })
             })
@@ -403,7 +408,8 @@ fn run_with(
                     let next = &batch[first..batch.len().min(first + workers)];
                     let bytes = |(_, sequence): &(String, Vec<u8>)| {
                         let (length, lookups) = (sequence.len() as u64, lookups_of(sequence));
-                        query_bytes(length, lookups, workers, shared_scheme)
+                        let shared = shared_scheme && lookups <= most_lookups;
+                        query_bytes(length, lookups, workers, shared)
                     };
                     group_size(next.iter().map(bytes), plan.together)
                 }
@@ -576,28 +582,22 @@ fn each_query(
     }
 }
 
-/// The most distinct seed keys that the shared pass of one batch holds, by the RAM `available`:
-/// 8 bytes each in a sixteenth of it, from 2^24 to 2^27 keys (1 GiB from 16 GiB on). A query
-/// makes at most one distinct key per lookup, so the lookup bounds of the plans count its keys.
-/// The pass holds them beside the keys of the query being made; a query searched alone holds 16
-/// bytes per lookup, twice, while its lookups are made. A query with more keys is searched alone.
-fn batch_keys(available: Option<u64>) -> u64 {
-    let keys = available.unwrap_or(0) / 16 / size_of::<u64>() as u64;
-    keys.clamp(1 << 24, 1 << 27)
+/// The most distinct seed keys that the shared pass of one batch holds in `bytes`: 32 bytes
+/// each, the key and, should all be found, its stored seed, but at least the 2^24 keys of a fixed
+/// batch. A query makes at most one distinct key per lookup, so the lookup bounds of the plans
+/// count its keys. A query with more keys is searched alone.
+fn batch_keys(bytes: u64) -> u64 {
+    (bytes / 32).max(1 << 24)
 }
-
-/// The most bases that a batch of queries without a shared pass holds, 64 Mb.
-const BATCH_BASES: u64 = 1 << 26;
 
 /// Calls `search` with batches of query records (name, the first word of the id, and bases), in
 /// file order, and whether they share a lookup pass, and sums the incomplete queries it returns.
-/// A batch holds queries whose `lookups` (their most distinct seed keys) sum to at most
-/// `budget`, or queries without a pass (`lookups` gives `None`) of at most `BATCH_BASES` bases
-/// together, or one query; with a `budget` of 0 every query is alone. Fails on a file without
-/// records.
+/// A batch holds queries whose `lookups` (their most distinct seed keys) sum to at most the keys
+/// of `budget`, or queries without a pass (`lookups` gives `None`) of at most its bases together,
+/// or one query; with no keys every query is alone. Fails on a file without records.
 fn each_batch(
     path: &Path,
-    budget: u64,
+    (budget, bases): (u64, u64),
     lookups: impl Fn(&[u8]) -> Option<u64>,
     mut search: impl FnMut(&[(String, Vec<u8>)], bool) -> Result<usize, CliError>,
 ) -> Result<usize, CliError> {
@@ -615,7 +615,7 @@ fn each_batch(
         let sequence = record.seq().into_owned();
         let (cost, limit, pass) = match lookups(&sequence) {
             Some(cost) => (cost, budget, true),
-            None => (sequence.len() as u64, BATCH_BASES, false),
+            None => (sequence.len() as u64, bases, false),
         };
         let joins = budget > 0 && shares == pass && used.saturating_add(cost) <= limit;
         if !batch.is_empty() && !joins {
@@ -929,8 +929,8 @@ impl Sink {
 #[cfg(test)]
 mod tests {
     use super::{
-        AtomicUsize, CliError, MissCount, Ordering, SearchArgs, SearchConfig, batch_keys,
-        each_batch, group_size, query_bytes, run_with,
+        AtomicUsize, CliError, MemoryPlan, MissCount, Ordering, SearchArgs, SearchConfig,
+        batch_keys, each_batch, group_size, query_bytes, run_with,
     };
     use crate::cli::Cli;
     use crate::test_support::{random_bases, rng, test_shard};
@@ -979,7 +979,7 @@ mod tests {
                 seen.push((batch.iter().map(|(name, _)| name.clone()).collect(), shares));
                 Ok(0)
             };
-            each_batch(&path, budget, lookups, search).unwrap();
+            each_batch(&path, (budget, 1 << 26), lookups, search).unwrap();
             seen
         };
         let names =
@@ -1025,14 +1025,24 @@ mod tests {
         }
     }
 
-    /// A batch holds the distinct keys of a sixteenth of the RAM, at least as many as before.
+    /// A batch holds the distinct keys that its share of the plan holds at 32 bytes each, more
+    /// with more RAM, and at least the keys of a fixed batch.
     #[test]
     fn batch_keys_by_ram() {
         let gib = 1u64 << 30;
-        assert_eq!(batch_keys(Some(16 * gib)), 1 << 27);
-        assert_eq!(batch_keys(Some(256 * gib)), 1 << 27);
-        assert_eq!(batch_keys(Some(4 * gib)), 1 << 25);
-        assert_eq!(batch_keys(None), 1 << 24);
+        assert_eq!(
+            batch_keys(MemoryPlan::of(Some(16 * gib), 0, 1).batch),
+            25 << 22
+        );
+        assert_eq!(
+            batch_keys(MemoryPlan::of(Some(256 * gib), 0, 1).batch),
+            445 << 22
+        );
+        assert_eq!(
+            batch_keys(MemoryPlan::of(Some(2 * gib), 0, 1).batch),
+            1 << 24
+        );
+        assert_eq!(batch_keys(0), 1 << 24);
     }
 
     /// The arguments of `jam search` on `shard` and `queries` with `threads`, written to `out`.
