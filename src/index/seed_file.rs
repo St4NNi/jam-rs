@@ -389,34 +389,9 @@ impl SeedFile {
         Ok(read)
     }
 
-    /// The bytes of the contig tables section in the file.
-    #[cfg(test)]
-    pub(crate) fn contig_tables(&self) -> Range<u64> {
-        self.sections[5].clone()
-    }
-
     /// The bytes of the manifest in the file.
     pub fn manifest_range(&self) -> Range<u64> {
         self.manifest.0.clone()
-    }
-
-    /// The file with spans of at most `bytes` lent, so small files map many spans.
-    #[cfg(test)]
-    pub(crate) fn with_map_bytes(mut self, bytes: u64) -> Self {
-        self.map_bytes = bytes;
-        self
-    }
-
-    /// Checks the CRC-32 of every section and of the manifest.
-    #[cfg(test)]
-    pub fn verify_checksums(&self) -> Result<(), IndexError> {
-        let sections = self.sections.iter().cloned().zip(self.crcs);
-        for (section, crc) in sections.chain([self.manifest.clone()]) {
-            if crc_of(self.source.as_ref(), section)? != crc {
-                return Err(IndexError::Checksum("seeds section".into()));
-            }
-        }
-        Ok(())
     }
 
     /// The file ranges of `buckets` in a part that starts at `start`.
@@ -541,6 +516,31 @@ impl SeedFile {
                 let range = &ranges[index];
                 let at = (range.start - joined.start) as usize;
                 visit(index, &read[at..at + (range.end - range.start) as usize])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl SeedFile {
+    /// The bytes of the contig tables section in the file.
+    pub(crate) fn contig_tables(&self) -> Range<u64> {
+        self.sections[5].clone()
+    }
+
+    /// The file with spans of at most `bytes` lent, so small files map many spans.
+    pub(crate) fn with_map_bytes(mut self, bytes: u64) -> Self {
+        self.map_bytes = bytes;
+        self
+    }
+
+    /// Checks the CRC-32 of every section and of the manifest.
+    pub fn verify_checksums(&self) -> Result<(), IndexError> {
+        let sections = self.sections.iter().cloned().zip(self.crcs);
+        for (section, crc) in sections.chain([self.manifest.clone()]) {
+            if crc_of(self.source.as_ref(), section)? != crc {
+                return Err(IndexError::Checksum("seeds section".into()));
             }
         }
         Ok(())

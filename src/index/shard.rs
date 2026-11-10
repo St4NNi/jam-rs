@@ -177,13 +177,6 @@ impl Shard {
         self.files.is_stale()
     }
 
-    /// Opens the local index file at `path`, with its sequence file next to it.
-    #[cfg(test)]
-    pub fn open(path: &Path) -> Result<Self, IndexError> {
-        let location = Location::File(path.to_path_buf());
-        Self::open_with(&location, &ShardOptions::default())
-    }
-
     /// Opens the shard at `location` as `options` say. Only headers and sizes are checked;
     /// `verify` reads everything.
     pub fn open_with(location: &Location, options: &ShardOptions) -> Result<Self, IndexError> {
@@ -225,18 +218,6 @@ impl Shard {
         })
     }
 
-    /// The SHA-256 digest of the manifest, which names this version of the shard.
-    #[cfg(test)]
-    pub fn digest(&self) -> &str {
-        &self.head.digest
-    }
-
-    /// The head of the seeds file: manifest, digest, size and name.
-    #[cfg(test)]
-    pub fn head(&self) -> &IndexHead {
-        &self.head
-    }
-
     /// Wall seconds that opening the shard took, the first time they are asked for, then 0: a
     /// shard kept open, as by a server, counts its open once.
     pub fn take_open_seconds(&self) -> f64 {
@@ -260,15 +241,6 @@ impl Shard {
     /// The seeds file (stages 1 and 2).
     pub fn seed_file(&self) -> &SeedFile {
         &self.seeds
-    }
-
-    /// The local path of the sequence file of an entry; an error when it lies on S3.
-    #[cfg(test)]
-    pub fn sequence_path(&self, entry: u32) -> Result<PathBuf, IndexError> {
-        let (record, sequence) = self.packed_record(entry)?;
-        self.files.sequence_path(sequence.file).ok_or_else(|| {
-            IndexError::Input(format!("the packed sequence of {} is on S3", record.name))
-        })
     }
 
     /// The contig table of an entry from the locator part of the seeds file, checked against
@@ -340,25 +312,6 @@ impl Shard {
         }
     }
 
-    /// Checks the SHA-256 digest of the seeds and of every sequence file, and the checksums of
-    /// every section and of the manifest.
-    #[cfg(test)]
-    pub fn verify(&self) -> Result<(), IndexError> {
-        let file = self.files.open_seeds_uncached()?;
-        let seeds = HEADER_BYTES..self.seeds.manifest_range().start;
-        if sha256_range(file.as_ref(), seeds)? != self.manifest().seeds_sha256 {
-            return Err(IndexError::Checksum(
-                "the seeds differ from the manifest".into(),
-            ));
-        }
-        self.seeds.verify_checksums()?;
-        for file in 0..self.manifest().sequence_files.len() {
-            let (source, record) = self.files.open_uncached(file)?;
-            verify_source(source.as_ref(), record)?;
-        }
-        Ok(())
-    }
-
     /// Sizes and counts of the shard.
     pub fn stats(&self) -> ShardStats {
         let entries = &self.manifest().entries;
@@ -384,6 +337,51 @@ impl Shard {
             (self.manifest().entries.get(entry as usize)).ok_or(IndexError::NoEntry(entry))?;
         let sequence = record.sequence.as_ref().ok_or(IndexError::SketchOnly)?;
         Ok((record, sequence))
+    }
+}
+
+#[cfg(test)]
+impl Shard {
+    /// Opens the local index file at `path`, with its sequence file next to it.
+    pub fn open(path: &Path) -> Result<Self, IndexError> {
+        let location = Location::File(path.to_path_buf());
+        Self::open_with(&location, &ShardOptions::default())
+    }
+
+    /// The SHA-256 digest of the manifest, which names this version of the shard.
+    pub fn digest(&self) -> &str {
+        &self.head.digest
+    }
+
+    /// The head of the seeds file: manifest, digest, size and name.
+    pub fn head(&self) -> &IndexHead {
+        &self.head
+    }
+
+    /// The local path of the sequence file of an entry; an error when it lies on S3.
+    pub fn sequence_path(&self, entry: u32) -> Result<PathBuf, IndexError> {
+        let (record, sequence) = self.packed_record(entry)?;
+        self.files.sequence_path(sequence.file).ok_or_else(|| {
+            IndexError::Input(format!("the packed sequence of {} is on S3", record.name))
+        })
+    }
+
+    /// Checks the SHA-256 digest of the seeds and of every sequence file, and the checksums of
+    /// every section and of the manifest.
+    pub fn verify(&self) -> Result<(), IndexError> {
+        let file = self.files.open_seeds_uncached()?;
+        let seeds = HEADER_BYTES..self.seeds.manifest_range().start;
+        if sha256_range(file.as_ref(), seeds)? != self.manifest().seeds_sha256 {
+            return Err(IndexError::Checksum(
+                "the seeds differ from the manifest".into(),
+            ));
+        }
+        self.seeds.verify_checksums()?;
+        for file in 0..self.manifest().sequence_files.len() {
+            let (source, record) = self.files.open_uncached(file)?;
+            verify_source(source.as_ref(), record)?;
+        }
+        Ok(())
     }
 }
 
