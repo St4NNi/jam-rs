@@ -2,8 +2,9 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
+use super::align_stage::AlignStageConfig;
 use super::control::{SearchControl, Stopped};
-use super::driver::{SearchConfig, SearchSummary, Searcher};
+use super::driver::{KEPT_AT_LAST_RESORT, SearchConfig, SearchSummary, Searcher};
 use super::events::{Completion, DropReason, EntryEvent, SearchStage};
 use crate::align::{Strand, format_cigar};
 use crate::decide::{Fragment, QueryCoverage};
@@ -611,6 +612,57 @@ fn raised_contig_only() {
         events
     };
     assert_eq!(without_work(events), without_work(expected_events));
+}
+
+/// An entry whose next raise is refused after a try that kept one contig is decided within its
+/// limits with no kept list alive, as when it is aligned within those limits at once.
+#[test]
+fn last_resort_keeps_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x1a57);
+    let query = random_bases(&mut random, 110_000);
+    let mut flanked = |piece: &[u8]| {
+        let flank = |random: &mut _| random_bases(random, 2_000);
+        [flank(&mut random), piece.to_vec(), flank(&mut random)].concat()
+    };
+    // The windows of the first contig fit 64 KiB, those of the second do not.
+    let contigs = vec![flanked(&query[..40_000]), flanked(&query[40_000..])];
+    let shard = test_shard(directory.path(), &[contigs]);
+    let mut config = config(SearchStage::Align);
+    config.rule.min_query_coverage = QueryCoverage::Share {
+        numerator: 3,
+        decimal_places: 1,
+    };
+    let mut limited = config;
+    limited.align.max_window_bases = 1;
+    // Room for 1,000 window bases more than 64 KiB on the three threads: the first raise goes to
+    // 64 KiB, the next to 66,536 bases, and the one after is refused.
+    let first_raise = AlignStageConfig {
+        max_window_bases: 64 << 10,
+        ..limited.align
+    };
+    limited.align.memory_budget = first_raise.footprint(3) + 6 * 1_000;
+    let (summary, events) = search(&shard, &query, false, &limited, false);
+    assert!(matches!(summary.completion, Completion::Complete));
+    assert_eq!(
+        (summary.limited.len(), summary.align.limited_entries),
+        (1, 1)
+    );
+    assert_eq!(KEPT_AT_LAST_RESORT.load(Ordering::Relaxed), 0);
+    let mut within = limited;
+    within.align.max_window_bases = (64 << 10) + 1_000;
+    within.align.keep_within_limits = true;
+    let (_, expected) = search(&shard, &query, false, &within, false);
+    let last = |events: &BTreeMap<u32, Vec<EntryEvent>>| {
+        let mut last = events[&0].last().unwrap().clone();
+        if let EntryEvent::Confirmed { aligned, .. } = &mut last {
+            aligned.work = Default::default();
+        }
+        last
+    };
+    let decided = last(&events);
+    assert!(matches!(&decided, EntryEvent::Confirmed { aligned, .. } if aligned.limited.is_some()));
+    assert_eq!(decided, last(&expected));
 }
 
 /// An entry whose limit the memory budget cannot raise is decided within its limits: the
