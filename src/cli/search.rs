@@ -167,11 +167,18 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
         }
         return run_remote(args, server);
     }
-    let base = SearchConfig {
-        threads: args.threads.unwrap_or(0),
-        ..SearchConfig::default()
+    let mut config = settings_of(args)?.apply(&SearchConfig::default())?;
+    // One thread pool for the whole run; the searches run on it and build none of their own.
+    let pool = match args.threads {
+        Some(threads) => Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .map_err(crate::search::SearchError::from)?,
+        ),
+        None => None,
     };
-    let mut config = settings_of(args)?.apply(&base)?;
+    let pool = pool.as_ref();
     let inputs = args.inputs()?;
     let on_s3 = (inputs.shards.iter()).any(|path| path.to_string_lossy().starts_with("s3://"));
     let at_once = match (args.shards_at_once, on_s3) {
@@ -235,7 +242,12 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
             .map(|shard| {
                 let users = first_of.iter().filter(|&&first| first == shard).count();
                 let makes = users > 1 && args.deadline.is_none();
-                makes.then(|| searchers[shard].share_query(sequence, args.circular, &config, true))
+                let searcher = &searchers[shard];
+                makes.then(|| {
+                    install(pool, || {
+                        searcher.share_query(sequence, args.circular, &config, true)
+                    })
+                })
             })
             .collect()
     };
@@ -248,7 +260,7 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
         let mut prepared: Vec<Vec<Option<PreparedKmers>>> = (searchers.iter())
             .map(|searcher| match batch.len() {
                 1 => vec![None],
-                _ => searcher.prepare_kmers(&pairs, &config),
+                _ => install(pool, || searcher.prepare_kmers(&pairs, &config)),
             })
             .collect();
         let mut incomplete = 0;
@@ -267,7 +279,7 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
                         ..config
                     };
                     let parts = (kmers, shared_of(shard));
-                    let summary = search_one(args, searcher, &config, &query, parts, write)?;
+                    let summary = search_one(args, pool, searcher, &config, &query, parts, write)?;
                     limited += note_limits(name, &open.name, &summary);
                     sink.record(&open.name, Record::summary(name, &summary))?;
                 }
@@ -287,7 +299,8 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
                         ..config
                     };
                     let parts = (kmers, shared_of(shard));
-                    let summary = search_one(args, &searchers[shard], &config, &query, parts, keep);
+                    let searcher = &searchers[shard];
+                    let summary = search_one(args, pool, searcher, &config, &query, parts, keep);
                     (events, summary)
                 };
                 in_order(shards.len(), at_once, run, |shard, result| {
@@ -462,6 +475,7 @@ struct Query<'a> {
 /// shards of its seed scheme share, when given, and gives each event to `write` as it comes.
 fn search_one(
     args: &SearchArgs,
+    pool: Option<&rayon::ThreadPool>,
     searcher: &Searcher<'_>,
     config: &SearchConfig,
     query: &Query<'_>,
@@ -480,9 +494,11 @@ fn search_one(
     std::thread::scope(|scope| {
         let search = scope.spawn(|| {
             let (sequence, circular) = (query.sequence, args.circular);
-            let summary = searcher.search_prepared(
-                sequence, circular, config, control, &sender, prepared, shared,
-            );
+            let summary = install(pool, || {
+                searcher.search_prepared(
+                    sequence, circular, config, control, &sender, prepared, shared,
+                )
+            });
             drop(sender);
             summary
         });
@@ -497,6 +513,14 @@ fn search_one(
                 source,
             })
     })
+}
+
+/// Runs `work` on `pool` when given, else on the current thread pool.
+fn install<T: Send>(pool: Option<&rayon::ThreadPool>, work: impl FnOnce() -> T + Send) -> T {
+    match pool {
+        Some(pool) => pool.install(work),
+        None => work(),
+    }
 }
 
 /// The search settings of the command line, checked; the threads and the deadline stay local.
