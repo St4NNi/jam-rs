@@ -88,9 +88,9 @@ pub(super) fn build_mosaic(
     prepared.sort_by(compare_fragments);
     prepared.dedup_by(|left, right| left.fragment == right.fragment);
     let mut masked = IntervalSet::default();
-    low_complexity
-        .iter()
-        .for_each(|&piece| masked.insert(piece));
+    for &piece in low_complexity {
+        masked.insert(piece);
+    }
 
     // 1: all fragments, highest identity first, each over the bases it adds.
     let all = 0..prepared.len();
@@ -152,11 +152,12 @@ fn add_in_order(
             continue;
         }
         let counts = new_counts(&item.fragment, &spanned)?;
-        item.fragment
-            .query_segments
-            .iter()
-            .for_each(|&piece| spanned.insert(piece));
-        bases.iter().for_each(|&piece| covered.insert(piece));
+        for &piece in &item.fragment.query_segments {
+            spanned.insert(piece);
+        }
+        for &piece in &bases {
+            covered.insert(piece);
+        }
         added.push(Added {
             index,
             bases,
@@ -266,9 +267,9 @@ fn base_totals<'a>(
 /// The query bases of `covered` outside `low_complexity`.
 pub(super) fn normal_covered(covered: &[Interval], low_complexity: &[Interval]) -> u64 {
     let mut masked = IntervalSet::default();
-    low_complexity
-        .iter()
-        .for_each(|&piece| masked.insert(piece));
+    for &piece in low_complexity {
+        masked.insert(piece);
+    }
     base_totals([covered], &masked).1
 }
 

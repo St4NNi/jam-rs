@@ -237,9 +237,9 @@ fn in_partial_files<T>(
         Ok(built)
     });
     if built.is_err() {
-        partial
-            .iter()
-            .for_each(|path| drop(std::fs::remove_file(path)));
+        for path in &partial {
+            drop(std::fs::remove_file(path));
+        }
     }
     built
 }

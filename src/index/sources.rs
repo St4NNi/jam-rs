@@ -385,7 +385,9 @@ impl ShardFiles {
         names.extend(self.files.iter().map(|file| file.path.clone()));
         Arc::new(move |version| {
             location.forget_etags(&names);
-            pins.iter().for_each(|path| remove_pin(path));
+            for path in &pins {
+                remove_pin(path);
+            }
             if let Some(cache) = &cache {
                 cache.forget(&digest, block_bytes, size, version);
             }

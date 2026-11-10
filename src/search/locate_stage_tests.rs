@@ -271,9 +271,9 @@ fn chance_keys_dropped() {
     assert_eq!((work.unverified_entries, work.verified_bins), (0, 1));
     // Bin 60 of 256 bases starts at 15,360, far from the piece.
     let moved = |locations: &mut Vec<(u32, crate::index::SeedLocation)>| {
-        locations
-            .iter_mut()
-            .for_each(|(_, location)| location.bin = 60);
+        for (_, location) in locations.iter_mut() {
+            location.bin = 60;
+        }
     };
     let (dropped, work) = checked(&shard, &query, moved);
     assert_eq!(dropped, LocateOutcome::Dropped(DropReason::NoSeedHits));

@@ -235,7 +235,9 @@ fn quads_match_bases() {
         let name = format!("contig_{index}").into_bytes();
         quads.add_contig(&name, &sequence).unwrap();
         bases.starts.push(bases.bases);
-        sequence.iter().for_each(|&byte| bases.push_base(byte));
+        for &byte in &sequence {
+            bases.push_base(byte);
+        }
     }
     assert_eq!(quads.bases, bases.bases);
     assert_eq!(quads.packed, bases.packed);

@@ -61,7 +61,9 @@ impl PackedWriter {
         self.packed.reserve((sequence.len() / 4).saturating_sub(1));
         let fill = (4 - (self.bases & 3) as usize) & 3;
         let (head, rest) = sequence.split_at(fill.min(sequence.len()));
-        head.iter().for_each(|&byte| self.push_base(byte));
+        for &byte in head {
+            self.push_base(byte);
+        }
         // From a byte boundary on, four bases of A, C, G or T fill one byte at once.
         let (quads, remainder) = rest.as_chunks::<4>();
         for quad in quads {
@@ -74,7 +76,9 @@ impl PackedWriter {
                 _ => quad.iter().for_each(|&byte| self.push_base(byte)),
             }
         }
-        remainder.iter().for_each(|&byte| self.push_base(byte));
+        for &byte in remainder {
+            self.push_base(byte);
+        }
         Ok(())
     }
 
