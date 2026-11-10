@@ -519,8 +519,9 @@ mod tests {
                 let new = lookup_plan(&models, &rule, MaxMiss::default(), length, false);
                 let old = planned(&models, &rule, old_budget, length, false, false);
                 let at = format!("{identity} {length}: {new:?} {old:?}");
+                let k = models[0].k() as u8;
                 assert!(
-                    lookup_bound(&new, length) <= lookup_bound(&old, length),
+                    lookup_bound(&new, length, k) <= lookup_bound(&old, length, k),
                     "{at}"
                 );
                 assert!(level_two(&new) <= level_two(&old), "{at}");

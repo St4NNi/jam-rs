@@ -75,7 +75,8 @@ impl QueryKmers {
         mut keep: impl FnMut(&mut Vec<(u64, u32)>) -> Result<(), E>,
     ) -> Result<Self, E> {
         let (scanned, exact) = scanned(seeder, query, circular);
-        let batch = (BATCH_LOOKUPS / LOOKUPS_PER_POSITION[plan.level()]).max(1) as usize;
+        let per_position = lookups_per_position(seeder.scheme().k)[plan.level()];
+        let batch = (BATCH_LOOKUPS / per_position).max(1) as usize;
         let (mut kmers, mut lookups) = (Vec::new(), 0);
         for first in (0..query.len()).step_by(batch) {
             let end = (first + batch).min(query.len());
@@ -109,7 +110,7 @@ impl QueryKmers {
         plan: &LookupPlan,
     ) -> (u64, Vec<u64>) {
         let (scanned, _) = scanned(seeder, query, circular);
-        let per_position = LOOKUPS_PER_POSITION[plan.level()];
+        let per_position = lookups_per_position(seeder.scheme().k)[plan.level()];
         let chunk = (CHUNK_LOOKUPS / per_position).clamp(1, CHUNK_POSITIONS) as usize;
         let firsts: Vec<usize> = (0..query.len()).step_by(chunk).collect();
         let pieces: Vec<(u64, Vec<u64>)> = (firsts.into_par_iter())
@@ -225,15 +226,22 @@ const CHUNK_LOOKUPS: u64 = 1 << 18;
 /// The most query positions in one chunk, so exact lookups still spread over the threads.
 const CHUNK_POSITIONS: u64 = 4_096;
 
-/// The lookups per query position, by the highest level of a plan, at k 25: 1, 1 + 75,
-/// 1 + 75 + 2,700, and that plus 116 indel variants with their 75 substitutions each.
-const LOOKUPS_PER_POSITION: [u64; 4] = [1, 76, 2_776, 2_776 + 116 * 76];
+/// The lookups per query position with k-mers of `k` bases, by the highest level of a plan: 1,
+/// then 3 k with one substitution, 9 k (k - 1) / 2 with two, and 5 k - 9 indel variants with
+/// their 3 k substitutions each. At k 25: 1, 76, 2,776, and 2,776 plus 116 times 76.
+fn lookups_per_position(k: u8) -> [u64; 4] {
+    let k = u64::from(k);
+    let one = 1 + 3 * k;
+    let two = one + 9 * k * k.saturating_sub(1) / 2;
+    [1, one, two, two + (5 * k).saturating_sub(9) * one]
+}
 
-/// The most lookups that `plan` makes on a query of `length` bases: those of the full level at
-/// every position, and those of the higher level at the sampled positions, at most one more
-/// per stratum than planned.
-pub fn lookup_bound(plan: &LookupPlan, length: u64) -> u64 {
-    let full = LOOKUPS_PER_POSITION[if plan.full == 2 && plan.indels {
+/// The most lookups that `plan` makes on a query of `length` bases with k-mers of `k` bases:
+/// those of the full level at every position, and those of the higher level at the sampled
+/// positions, at most one more per stratum than planned.
+pub fn lookup_bound(plan: &LookupPlan, length: u64, k: u8) -> u64 {
+    let per_position = lookups_per_position(k);
+    let full = per_position[if plan.full == 2 && plan.indels {
         3
     } else {
         plan.full
@@ -247,7 +255,7 @@ pub fn lookup_bound(plan: &LookupPlan, length: u64) -> u64 {
             (share + strata).min(length)
         }
     };
-    let extra = LOOKUPS_PER_POSITION[plan.level()] - full;
+    let extra = per_position[plan.level()] - full;
     length
         .saturating_mul(full)
         .saturating_add(sampled.saturating_mul(extra))
@@ -274,7 +282,7 @@ fn make(
     plan: &LookupPlan,
     positions: Range<usize>,
 ) -> Vec<(u64, u32)> {
-    let per_position = LOOKUPS_PER_POSITION[plan.level()];
+    let per_position = lookups_per_position(seeder.scheme().k)[plan.level()];
     let chunk = (CHUNK_LOOKUPS / per_position).clamp(1, CHUNK_POSITIONS) as usize;
     let end = positions.end;
     let firsts: Vec<usize> = positions.step_by(chunk).collect();
@@ -478,6 +486,9 @@ mod tests {
     /// those of all lookups.
     #[test]
     fn bound_holds_keys() {
+        // The counts of the indexes with k 25 stay those of the fixed table they replace.
+        assert_eq!(lookups_per_position(25), [1, 76, 2_776, 2_776 + 116 * 76]);
+        assert_eq!(lookups_per_position(32)[2], 4_561);
         let seeder = seeder();
         let query = random_bases(&mut rng(9), 2_000);
         for (full, sampled, indels) in [
@@ -495,7 +506,8 @@ mod tests {
                 expected_hits: 0.0,
             };
             let all = QueryKmers::planned(&seeder, &query, false, &plan);
-            assert!(lookup_bound(&plan, 2_000) >= all.lookups(), "{plan:?}");
+            let k = seeder.scheme().k;
+            assert!(lookup_bound(&plan, 2_000, k) >= all.lookups(), "{plan:?}");
             let (count, keys) = QueryKmers::made_keys(&seeder, &query, false, &plan);
             assert_eq!(count, all.lookups());
             let mut expected: Vec<u64> = (all.distinct().iter())

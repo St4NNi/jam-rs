@@ -289,7 +289,8 @@ impl<'a> Searcher<'a> {
 
     /// The most lookups that the search of a query of `length` bases makes, by its plan.
     pub fn lookup_bound(&self, length: u64, circular: bool, config: &SearchConfig) -> u64 {
-        lookup_bound(&self.plan(length, circular, config), length)
+        let k = self.seeder.scheme().k;
+        lookup_bound(&self.plan(length, circular, config), length, k)
     }
 
     /// Whether a query of `length` bases gains from a shared lookup pass: when its own pass could
@@ -325,7 +326,7 @@ impl<'a> Searcher<'a> {
             let lookups = (lookups && searchable).then(|| {
                 let length = query.len() as u64;
                 let plan = self.plan(length, circular, config);
-                (lookup_bound(&plan, length) <= SHARED_LOOKUPS)
+                (lookup_bound(&plan, length, self.seeder.scheme().k) <= SHARED_LOOKUPS)
                     .then(|| QueryKmers::all_lookups(&self.seeder, query, circular, &plan))
             });
             let lookups = lookups.flatten();
