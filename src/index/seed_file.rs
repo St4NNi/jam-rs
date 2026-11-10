@@ -321,7 +321,7 @@ impl SeedFile {
         mut visit: impl FnMut(u32, SketchBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         let check_bits = SEED_KEY_BITS - self.bucket_bits;
-        let ranges = self.bucket_ranges(&self.sketch, self.sections[1].start, buckets)?;
+        let ranges = Self::bucket_ranges(&self.sketch, self.sections[1].start, buckets)?;
         self.read_ranges(&ranges, |index, bytes| {
             let bytes = checked_unit(bytes, buckets[index], "sketch bucket")?;
             visit(buckets[index], SketchBucket::decode(bytes, check_bits)?)
@@ -336,7 +336,7 @@ impl SeedFile {
         mut visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         let table = self.locators.as_ref().ok_or(IndexError::SketchOnly)?;
-        let ranges = self.bucket_ranges(table, self.sections[4].start, buckets)?;
+        let ranges = Self::bucket_ranges(table, self.sections[4].start, buckets)?;
         self.read_ranges(&ranges, |index, bytes| {
             let bytes = checked_unit(bytes, buckets[index], "locator bucket")?;
             visit(buckets[index], LocatorBucket::decode(bytes)?)
@@ -412,7 +412,6 @@ impl SeedFile {
 
     /// The file ranges of `buckets` in a part that starts at `start`.
     fn bucket_ranges(
-        &self,
         table: &PartTable,
         start: u64,
         buckets: &[u32],

@@ -326,7 +326,7 @@ impl ShardFiles {
         // Each pin takes its range from the source before it, so several parts of one file can
         // be pinned. A pin of the whole file is wrapped too, so its reads are counted.
         for (pin, path) in self.pins.get(name).into_iter().flatten() {
-            if !path.exists() || !self.pin_current(object.as_deref(), path) {
+            if !path.exists() || !Self::pin_current(object.as_deref(), path) {
                 continue;
             }
             let file = LocalFile::open(path)?;
@@ -359,7 +359,7 @@ impl ShardFiles {
     /// Whether the pin file at `path` holds bytes of the version that `object` has. Its ETag is
     /// taken as the known one if none is known. A pin without an ETag, or of another version, is
     /// not used and removed. Pins of a directory have no ETag.
-    fn pin_current(&self, object: Option<&S3Object>, path: &Path) -> bool {
+    fn pin_current(object: Option<&S3Object>, path: &Path) -> bool {
         let Some(object) = object else {
             return true;
         };

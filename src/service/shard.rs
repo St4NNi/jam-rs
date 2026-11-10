@@ -114,7 +114,7 @@ impl ServedShard {
                 searcher.search(&request.bases, request.circular, config, control, &events)
             });
             for event in received {
-                let reply = Reply::record(self.name.clone(), self.record(shard, query, &event)?);
+                let reply = Reply::record(self.name.clone(), Self::record(shard, query, &event)?);
                 if replies.blocking_send(reply).is_err() {
                     control.stop.store(true, Ordering::Relaxed);
                     break;
@@ -125,12 +125,7 @@ impl ServedShard {
         })
     }
 
-    fn record(
-        &self,
-        shard: &Shard,
-        query: &str,
-        event: &EntryEvent,
-    ) -> Result<Record, ServiceError> {
+    fn record(shard: &Shard, query: &str, event: &EntryEvent) -> Result<Record, ServiceError> {
         let index = event.entry();
         let entry = (shard.manifest().entries.get(index as usize))
             .ok_or(ReportError::UnknownEntry(index))?;
