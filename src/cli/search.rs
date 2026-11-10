@@ -722,12 +722,15 @@ fn each_batch(
     while let Some(record) = reader.next() {
         let record = record.map_err(query_error)?;
         records += 1;
-        let sequence = record.seq().into_owned();
+        // Decided on the bases of the record, which are copied into a batch only after the
+        // search of the batch before; until then only the reader's buffer holds this one query.
+        let sequence = record.seq();
+        let length = sequence.len() as u64;
         let (cost, limit, pass) = match lookups(&sequence) {
             Some(cost) => (cost, budget, true),
-            None => (sequence.len() as u64, bases, false),
+            None => (length, bases, false),
         };
-        let length = sequence.len() as u64;
+        drop(sequence);
         let joins = budget > 0
             && shares == pass
             && used.saturating_add(cost) <= limit
@@ -737,7 +740,7 @@ fn each_batch(
             (batch, used, queued) = (Vec::new(), 0, 0);
         }
         shares = pass;
-        batch.push((first_word(record.id()), sequence));
+        batch.push((first_word(record.id()), record.seq().into_owned()));
         used = used.saturating_add(cost);
         queued = queued.saturating_add(length);
     }
