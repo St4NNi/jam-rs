@@ -44,11 +44,11 @@ pub(super) fn counted_contig_fragments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::decide::fragment::tests;
+    use crate::test_support;
 
     /// A fragment on `contig` from `contig_start` on; the contig rule reads no query segment.
     fn fragment(contig: u32, contig_start: u64, cigar: &str) -> Fragment {
-        let mut fragment = tests::fragment(contig, &[], cigar);
+        let mut fragment = test_support::fragment(contig, &[], cigar);
         let interval = fragment.alignment.contig_interval;
         let shifted = Interval::new(contig_start, contig_start + interval.len());
         fragment.alignment.contig_interval = shifted.unwrap();

@@ -165,7 +165,7 @@ pub(super) fn slice_fragment(
 mod tests {
     use super::*;
     use crate::align::parse_cigar;
-    use crate::decide::fragment::tests::fragment;
+    use crate::test_support::fragment;
     use rand::RngExt;
 
     fn segments(cigar: &str, limit: f64) -> Vec<(usize, usize)> {

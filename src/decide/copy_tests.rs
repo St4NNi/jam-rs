@@ -3,10 +3,9 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::fragment::tests::fragment;
 use super::{DecisionRule, Fragment};
 use crate::align::Interval;
-use crate::test_support::rng;
+use crate::test_support::{fragment, rng};
 use rand::RngExt;
 use rand::rngs::StdRng;
 

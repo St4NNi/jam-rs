@@ -208,9 +208,8 @@ mod tests {
     }
 
     use super::*;
-    use crate::decide::fragment::tests::fragment;
     use crate::seeds::low_complexity_mask;
-    use crate::test_support::{random_bases, rng};
+    use crate::test_support::{fragment, random_bases, rng};
 
     fn rule(coverage: &str) -> DecisionRule {
         DecisionRule {

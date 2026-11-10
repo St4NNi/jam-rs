@@ -531,7 +531,7 @@ fn gaps_between(covered: &[Interval], query_length: u64) -> Vec<Interval> {
 mod tests {
     use super::*;
     use crate::align::Strand;
-    use crate::decide::fragment::tests::fragment;
+    use crate::test_support::fragment;
 
     /// The shared test fragment with another score.
     fn scored(contig_index: u32, score: i32, segments: &[(u64, u64)], cigar: &str) -> Fragment {

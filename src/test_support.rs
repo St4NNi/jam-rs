@@ -3,6 +3,8 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
+use crate::align::{Alignment, Interval, Strand, parse_cigar};
+use crate::decide::Fragment;
 use crate::index::{BuildOptions, EntryInput, Parameters, Shard, build_shard};
 use crate::loss::MissModel;
 use crate::search::SearchControl;
@@ -218,6 +220,36 @@ pub fn no_stop() -> SearchControl<'static> {
     SearchControl {
         deadline: None,
         stop: &NEVER,
+    }
+}
+
+/// A forward alignment with `cigar` of the query bases `query` and the contig bases `contig`,
+/// scored 1.
+pub fn alignment(cigar: &str, query: (u64, u64), contig: (u64, u64)) -> Alignment {
+    Alignment {
+        score: 1,
+        strand: Strand::Forward,
+        query_interval: Interval::new(query.0, query.1).unwrap(),
+        contig_interval: Interval::new(contig.0, contig.1).unwrap(),
+        runs: parse_cigar(cigar).unwrap(),
+    }
+}
+
+/// A forward fragment with `cigar`, scored 2 per match and -3 or -1 per other column, from
+/// position 0 of the query and of the contig.
+pub fn fragment(contig_index: u32, segments: &[(u64, u64)], cigar: &str) -> Fragment {
+    let mut alignment = alignment(cigar, (0, 0), (0, 0));
+    let counts = alignment.counts();
+    alignment.score = 2 * counts.matches as i32
+        - (3 * counts.substitutions + counts.insertions + counts.deletions) as i32;
+    alignment.query_interval = Interval::new(0, counts.query_bases()).unwrap();
+    alignment.contig_interval = Interval::new(0, counts.contig_bases()).unwrap();
+    let segments = segments.iter();
+    let segments = segments.map(|&(start, end)| Interval::new(start, end).unwrap());
+    Fragment {
+        contig_index,
+        query_segments: segments.collect(),
+        alignment,
     }
 }
 

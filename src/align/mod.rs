@@ -310,16 +310,7 @@ impl std::fmt::Display for Budgeted {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn alignment(cigar: &str, query: (u64, u64), contig: (u64, u64)) -> Alignment {
-        Alignment {
-            score: 1,
-            strand: Strand::Forward,
-            query_interval: Interval::new(query.0, query.1).unwrap(),
-            contig_interval: Interval::new(contig.0, contig.1).unwrap(),
-            runs: parse_cigar(cigar).unwrap(),
-        }
-    }
+    use crate::test_support::alignment;
 
     #[test]
     fn indels_take_bases() {
