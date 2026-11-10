@@ -3,7 +3,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::memory::align_budget;
+use super::memory::{align_budget, available};
 use super::rule::RuleArgs;
 use super::storage::{CacheArgs, ShardStorage, shard_name};
 use super::{CliError, output_writer};
@@ -207,7 +207,7 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
     // The deadline of a query starts with its own search, so with one nothing is looked up ahead.
     let budget = match args.deadline {
         Some(_) => 0,
-        None => BATCH_LOOKUPS,
+        None => batch_keys(available()),
     };
     let lookups = |sequence: &[u8]| {
         let length = sequence.len() as u64;
@@ -371,15 +371,20 @@ fn each_query(
     }
 }
 
-/// The most lookups that the queries of one batch may make together, by the bounds of their
-/// plans: 2^24. The shared pass holds one 8-byte seed key per lookup at most, 128 MiB, beside
-/// the keys of the query being made; a query searched alone holds 16 bytes per lookup, twice,
-/// while its lookups are made. A query with more lookups is searched alone.
-const BATCH_LOOKUPS: u64 = 1 << 24;
+/// The most distinct seed keys that the shared pass of one batch holds, by the RAM `available`:
+/// 8 bytes each in a sixteenth of it, from 2^24 to 2^27 keys (1 GiB from 16 GiB on). A query
+/// makes at most one distinct key per lookup, so the lookup bounds of the plans count its keys.
+/// The pass holds them beside the keys of the query being made; a query searched alone holds 16
+/// bytes per lookup, twice, while its lookups are made. A query with more keys is searched alone.
+fn batch_keys(available: Option<u64>) -> u64 {
+    let keys = available.unwrap_or(0) / 16 / size_of::<u64>() as u64;
+    keys.clamp(1 << 24, 1 << 27)
+}
 
 /// Calls `search` with batches of query records (name, the first word of the id, and bases), in
 /// file order, and sums the incomplete queries it returns. A batch holds queries whose `lookups`
-/// sum to at most `budget`, or one query. Fails on a file without records.
+/// (their most distinct seed keys) sum to at most `budget`, or one query. Fails on a file
+/// without records.
 fn each_batch(
     path: &Path,
     budget: u64,
@@ -653,7 +658,7 @@ impl Sink {
 
 #[cfg(test)]
 mod tests {
-    use super::MissCount;
+    use super::{MissCount, batch_keys};
     use crate::cli::Cli;
     use clap::Parser;
 
@@ -677,6 +682,16 @@ mod tests {
                 .unwrap()
                 .contains("about 1,250 bases.")
         );
+    }
+
+    /// A batch holds the distinct keys of a sixteenth of the RAM, at least as many as before.
+    #[test]
+    fn batch_keys_by_ram() {
+        let gib = 1u64 << 30;
+        assert_eq!(batch_keys(Some(16 * gib)), 1 << 27);
+        assert_eq!(batch_keys(Some(256 * gib)), 1 << 27);
+        assert_eq!(batch_keys(Some(4 * gib)), 1 << 25);
+        assert_eq!(batch_keys(None), 1 << 24);
     }
 
     #[test]
