@@ -407,7 +407,7 @@ mod tests {
     use crate::index::contig_table::ContigTable;
     use crate::index::seed_file::SeedFile;
     use crate::index::seed_file::{ColorSetId, encode_color_set};
-    use crate::storage::ReadAt;
+    use crate::storage::{LocalFile, ReadAt};
     use crate::test_support::rng;
     use rand::RngExt;
     use std::collections::BTreeMap;
@@ -557,6 +557,53 @@ mod tests {
             .unwrap();
             assert_eq!(next, wanted.len());
         }
+    }
+
+    /// A local file lends its mapped bytes to the reads of seeds, color sets and locations, and
+    /// they give what the reads of a copy give.
+    #[test]
+    fn mapped_reads_same() {
+        let directory = tempfile::tempdir().unwrap();
+        let (seeds, sets) = random_seeds(10);
+        let shape = SeedFileShape {
+            bucket_bits: 10,
+            page_bits: 12,
+            entries: 5000,
+            locators: true,
+        };
+        let copied = write(directory.path(), &seeds, &sets, shape);
+        let local = LocalFile::open(directory.path().join("seeds-12")).unwrap();
+        assert!(local.mapped(0, 8).is_some());
+        let mapped = SeedFile::open(Arc::new(local)).unwrap();
+        let keys: Vec<u64> = seeds.keys().flat_map(|key| [*key, key + 1]).collect();
+        let found = copied.find_seeds(&keys).unwrap();
+        assert_eq!(mapped.find_seeds(&keys).unwrap(), found);
+        let ids: Vec<ColorSetId> = found.iter().flatten().map(|seed| seed.color_set).collect();
+        let (one, two) = (
+            copied.read_color_sets(ids.clone()),
+            mapped.read_color_sets(ids.clone()),
+        );
+        let (one, two) = (one.unwrap(), two.unwrap());
+        assert!(
+            ids.iter()
+                .all(|&id| one.entries(id).is_some() && one.entries(id) == two.entries(id))
+        );
+        let mut buckets: Vec<u32> = found.iter().flatten().map(|seed| seed.bucket).collect();
+        buckets.dedup();
+        let locations = |file: &SeedFile| {
+            let mut all = Vec::new();
+            file.read_locator_buckets(&buckets, |bucket, part| {
+                for seed in found.iter().flatten().filter(|seed| seed.bucket == bucket) {
+                    let mut out = Vec::new();
+                    part.locations(seed.place, 0, &mut out).unwrap();
+                    all.push(out);
+                }
+                Ok(())
+            })
+            .unwrap();
+            all
+        };
+        assert_eq!(locations(&mapped), locations(&copied));
     }
 
     /// A flipped check-value bit in a singleton sketch bucket fails the lookup; without the

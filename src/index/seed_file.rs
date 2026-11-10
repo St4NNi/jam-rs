@@ -418,7 +418,7 @@ impl SeedFile {
 
     /// Reads `ranges` (ascending by start) and calls `visit(index, bytes)` for each. Close ranges
     /// are read as one by the read cost of the source, which is told about all reads before the
-    /// first one.
+    /// first one; a source that maps its bytes lends them instead.
     fn read_ranges(
         &self,
         ranges: &[Range<u64>],
@@ -441,15 +441,22 @@ impl SeedFile {
         }
         let mut hints: Vec<(u64, u64)> = groups.iter().map(|(r, _)| (r.start, r.end)).collect();
         will_need_ranges(self.source.as_ref(), &mut hints);
-        // The buffer only grows, so its bytes are zeroed once, not before every read.
+        // The buffer only grows, so its bytes are zeroed once, not before every read. A source
+        // that maps its bytes is read without a copy.
         let mut buffer = Vec::new();
         for (joined, members) in groups {
             let length = (joined.end - joined.start) as usize;
-            if buffer.len() < length {
-                buffer.resize(length, 0);
-            }
-            let read = &mut buffer[..length];
-            self.source.read_exact_at(joined.start, read)?;
+            let read = match self.source.mapped(joined.start, length as u64) {
+                Some(bytes) => bytes,
+                None => {
+                    if buffer.len() < length {
+                        buffer.resize(length, 0);
+                    }
+                    self.source
+                        .read_exact_at(joined.start, &mut buffer[..length])?;
+                    &buffer[..length]
+                }
+            };
             for index in members {
                 let range = &ranges[index];
                 let at = (range.start - joined.start) as usize;

@@ -81,6 +81,14 @@ impl ReadAt for PinnedSource {
     fn read_cost(&self) -> ReadCost {
         self.pinned.read_cost()
     }
+
+    fn mapped(&self, offset: u64, length: u64) -> Option<&[u8]> {
+        let end = offset.checked_add(length)?;
+        let inside = self.range.start <= offset && end <= self.range.end;
+        let bytes = inside.then(|| self.pinned.mapped(offset - self.range.start, length))??;
+        count_pinned();
+        Some(bytes)
+    }
 }
 
 /// A source whose pages of `page` bytes at `starts` come from a local copy that holds them one
@@ -184,8 +192,14 @@ mod tests {
         // The rest holds zeros where the pin lies, so bytes from the wrong side show.
         let mut rest = data.clone();
         rest[3_000..7_000].fill(0);
-        let source = PinnedSource::new(pinned, 3_000..7_000, Arc::new(rest));
+        let source = PinnedSource::new(pinned, 3_000..7_000, Arc::new(rest.clone()));
         assert_eq!(source.size(), 10_000);
+        // A pin in memory lends the bytes that lie wholly inside it.
+        let lent = super::super::MappedFile::read_from(&data[3_000..7_000].to_vec()).unwrap();
+        let lent = PinnedSource::new(Arc::new(lent), 3_000..7_000, Arc::new(rest));
+        assert_eq!(lent.mapped(3_100, 50), Some(&data[3_100..3_150]));
+        assert_eq!(lent.mapped(2_990, 20), None);
+        assert_eq!(source.mapped(3_100, 50), None);
         for (offset, length) in [
             (0, 100),
             (2_990, 20),

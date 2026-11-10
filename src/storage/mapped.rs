@@ -2,7 +2,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::{ReadAt, StorageError, read_slice};
+use super::{ReadAt, StorageError, read_slice, slice_at};
 use rayon::prelude::*;
 use std::io;
 use std::path::Path;
@@ -86,6 +86,10 @@ impl ReadAt for MappedFile {
 
     fn size(&self) -> u64 {
         self.bytes().len() as u64
+    }
+
+    fn mapped(&self, offset: u64, length: u64) -> Option<&[u8]> {
+        slice_at(self.bytes(), offset, length)
     }
 
     /// Asks the kernel for the pages of a mapped file. A copy in anonymous memory is all in RAM

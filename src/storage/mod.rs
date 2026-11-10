@@ -49,6 +49,12 @@ pub trait ReadAt: Send + Sync {
     fn read_cost(&self) -> ReadCost {
         ReadCost::Local
     }
+
+    /// The bytes `offset..offset + length` without a copy, when the source maps them from a
+    /// local file or holds them in memory; `None` when they must be read by `read_exact_at`.
+    fn mapped(&self, _offset: u64, _length: u64) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// What one read of a source costs beyond its bytes. Two ranges are read as one when the bytes
@@ -114,6 +120,10 @@ impl<T: ReadAt + ?Sized> ReadAt for Box<T> {
 
     fn read_cost(&self) -> ReadCost {
         (**self).read_cost()
+    }
+
+    fn mapped(&self, offset: u64, length: u64) -> Option<&[u8]> {
+        (**self).mapped(offset, length)
     }
 }
 
@@ -192,6 +202,12 @@ pub(crate) fn read_slice(bytes: &[u8], offset: u64, buffer: &mut [u8]) -> io::Re
         .ok_or_else(past_the_end)?;
     buffer.copy_from_slice(part);
     Ok(())
+}
+
+/// The bytes `offset..offset + length` of `bytes`, if they lie within it.
+pub(crate) fn slice_at(bytes: &[u8], offset: u64, length: u64) -> Option<&[u8]> {
+    let start = usize::try_from(offset).ok()?;
+    bytes.get(start..start.checked_add(usize::try_from(length).ok()?)?)
 }
 
 /// The error of a read that starts or ends after the last byte.
