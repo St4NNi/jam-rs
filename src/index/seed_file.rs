@@ -41,6 +41,10 @@ pub(crate) const SECTIONS: usize = 6;
 pub(crate) const CRCS_AT: usize = 72 + 16 * SECTIONS;
 /// Where the offset and bytes of the manifest (u64 each) and its CRC-32 lie in the header.
 pub(crate) const MANIFEST_AT: usize = CRCS_AT + 4 * SECTIONS;
+/// The most bytes that one mapping of a source lends to the reads of buckets and color sets,
+/// 4 KiB in tests so they map many spans. Pages stay resident only while they are mapped, and
+/// one mapping costs a few system calls.
+const MAP_BYTES: u64 = if cfg!(test) { 4 << 10 } else { 64 << 20 };
 /// Bytes of the CRC-32 that ends every non-empty bucket, color set and contig table, so each
 /// read checks what it uses. It covers the unit's index, then its bytes.
 pub(crate) const UNIT_CHECK_BYTES: usize = 4;
@@ -441,31 +445,49 @@ impl SeedFile {
         }
         let mut hints: Vec<(u64, u64)> = groups.iter().map(|(r, _)| (r.start, r.end)).collect();
         will_need_ranges(self.source.as_ref(), &mut hints);
-        // The members of one joined read, from its bytes.
-        let mut members_of = |joined: &Range<u64>, members: Range<usize>, read: &[u8]| {
-            members.into_iter().try_for_each(|index| {
-                let range = &ranges[index];
-                let at = (range.start - joined.start) as usize;
-                visit(index, &read[at..at + (range.end - range.start) as usize])
-            })
-        };
-        // The buffer only grows, so its bytes are zeroed once, not before every read. A source
-        // that maps its bytes lends each joined read without a copy.
+        // A source that maps its bytes lends spans of ranges of at most `MAP_BYTES`, without a
+        // copy; the first span that it does not lend, and all after it, are read.
+        let mut mapped = 0;
+        while let Some(first) = ranges.get(mapped) {
+            let (mut end, mut next) = (first.end, mapped + 1);
+            let fits = |end: u64, range: &Range<u64>| range.end.max(end) - first.start <= MAP_BYTES;
+            while let Some(range) = ranges.get(next).filter(|range| fits(end, range)) {
+                end = end.max(range.end);
+                next += 1;
+            }
+            let (span, length) = (mapped..next, end - first.start);
+            let mut visited = Ok(());
+            let mut lent = |bytes: &[u8]| {
+                visited = span.clone().try_for_each(|index| {
+                    let range = &ranges[index];
+                    let at = (range.start - first.start) as usize;
+                    visit(index, &bytes[at..at + (range.end - range.start) as usize])
+                });
+            };
+            if !self.source.with_mapped(first.start, length, &mut lent) {
+                break;
+            }
+            visited?;
+            mapped = span.end;
+        }
+        // The buffer only grows, so its bytes are zeroed once, not before every read.
         let mut buffer = Vec::new();
         for (joined, members) in groups {
-            let length = (joined.end - joined.start) as usize;
-            let mut visited = None;
-            let mut lent = |read: &[u8]| visited = Some(members_of(&joined, members.clone(), read));
-            if (self.source).with_mapped(joined.start, length as u64, &mut lent) {
-                visited.unwrap_or(Ok(()))?;
+            if members.end <= mapped {
                 continue;
             }
+            let length = (joined.end - joined.start) as usize;
             if buffer.len() < length {
                 buffer.resize(length, 0);
             }
             let read = &mut buffer[..length];
             self.source.read_exact_at(joined.start, read)?;
-            members_of(&joined, members, read)?;
+            let unread = members.start.max(mapped)..members.end;
+            for index in unread {
+                let range = &ranges[index];
+                let at = (range.start - joined.start) as usize;
+                visit(index, &read[at..at + (range.end - range.start) as usize])?;
+            }
         }
         Ok(())
     }
