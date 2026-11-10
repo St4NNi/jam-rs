@@ -22,6 +22,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
+/// Bytes of decoded contig tables that a shard keeps for the next uses of their entries.
+const CONTIG_TABLE_BYTES: usize = 256 << 20;
+
 /// Sizes and counts of a shard, for `jam stats`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct ShardStats {
@@ -54,6 +57,9 @@ pub struct Shard {
     open_seconds: f64,
     /// Whether a search has reported `open_seconds` already.
     open_reported: AtomicBool,
+    /// Checked contig tables by entry, kept up to `CONTIG_TABLE_BYTES`, so the queries of a run
+    /// decode the table of an entry they all reach once.
+    tables: foyer::Cache<u32, Arc<ContigTable>>,
 }
 
 impl Shard {
@@ -106,6 +112,9 @@ impl Shard {
             seeds,
             open_seconds: started.elapsed().as_secs_f64(),
             open_reported: AtomicBool::new(false),
+            tables: foyer::CacheBuilder::new(CONTIG_TABLE_BYTES)
+                .with_weighter(|_: &u32, table: &Arc<ContigTable>| table.memory_bytes())
+                .build(),
         })
     }
 
@@ -171,7 +180,14 @@ impl Shard {
     /// Opens the packed sequence of an entry (stage 3) with its contig table. Its header is
     /// checked by the first read.
     pub fn packed(&self, entry: u32) -> Result<PackedSequence, IndexError> {
-        let table = self.contig_table(entry)?;
+        let table = match self.tables.get(&entry) {
+            Some(kept) => Arc::clone(kept.value()),
+            None => {
+                let table = Arc::new(self.contig_table(entry)?);
+                self.tables.insert(entry, Arc::clone(&table));
+                table
+            }
+        };
         let (_, sequence) = self.packed_record(entry)?;
         let file = self.files.sequence(sequence.file)?;
         let source = SliceSource::new(file, sequence.range())?;

@@ -75,6 +75,8 @@ fn check_every_seed(shard: &Shard, entries: &[Vec<Vec<u8>>]) {
             }))
             .collect();
         assert_eq!(shard.contig_table(entry).unwrap().starts(), bounds);
+        // Opened again, the entry takes its kept contig table.
+        assert_eq!(shard.packed(entry).unwrap().contig_starts(), bounds);
     }
 }
 

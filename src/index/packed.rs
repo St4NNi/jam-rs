@@ -202,18 +202,18 @@ pub struct Contig {
 /// which the first read checks; names are read only for the contigs asked for.
 pub struct PackedSequence {
     source: Arc<dyn ReadAt>,
-    table: ContigTable,
+    table: Arc<ContigTable>,
     /// The end of each name block, set once the header page has been read and checked.
     name_ends: OnceLock<Vec<u64>>,
 }
 
 impl PackedSequence {
     /// Opens a packed sequence with the contig table of its entry, and hints its header.
-    pub fn open(source: Arc<dyn ReadAt>, table: ContigTable) -> Self {
+    pub fn open(source: Arc<dyn ReadAt>, table: impl Into<Arc<ContigTable>>) -> Self {
         source.will_need(0, BASES_AT);
         Self {
             source,
-            table,
+            table: table.into(),
             name_ends: OnceLock::new(),
         }
     }

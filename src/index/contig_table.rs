@@ -50,6 +50,13 @@ impl ContigTable {
         &self.starts
     }
 
+    /// Bytes that the table takes in memory.
+    pub(crate) fn memory_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.starts.len() * size_of::<u64>()
+            + self.runs.len() * size_of::<Run>()
+    }
+
     /// Entry coordinates of a contig.
     pub fn contig_range(&self, contig: usize) -> Result<Range<u64>, IndexError> {
         match (self.starts.get(contig), self.starts.get(contig + 1)) {
