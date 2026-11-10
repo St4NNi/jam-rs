@@ -18,8 +18,9 @@ pub fn in_order<T: Send, E>(
     thread::scope(|scope| {
         let mut running: VecDeque<(usize, ScopedJoinHandle<'_, T>)> = VecDeque::new();
         for index in 0..count {
-            if running.len() >= at_once.max(1) {
-                let (first, handle) = running.pop_front().expect("one runs");
+            if running.len() >= at_once.max(1)
+                && let Some((first, handle)) = running.pop_front()
+            {
                 write(first, handle.join())?;
             }
             running.push_back((index, scope.spawn(move || run(index))));
