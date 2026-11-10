@@ -89,15 +89,40 @@ impl QueryKmers {
     }
 
     /// All lookups that `plan` makes on `query` with their query starts, as `filtered` makes
-    /// them, and the number of query k-mers.
+    /// them, the number of query k-mers, and the most bytes held while they were made, which
+    /// `lookups_bytes` bounds. They go into one buffer of the bound of the plan; the chunks are
+    /// made in waves of one per thread, and each wave is moved into the buffer before the next.
     pub fn all_lookups(
         seeder: &Seeder,
         query: &[u8],
         circular: bool,
         plan: &LookupPlan,
-    ) -> (Vec<(u64, u32)>, u64) {
+    ) -> (Vec<(u64, u32)>, u64, u64) {
         let (scanned, exact) = scanned(seeder, query, circular);
-        (make(seeder, &scanned, plan, 0..query.len()), exact)
+        let bound = lookup_bound(plan, query.len() as u64, seeder.scheme().k);
+        let mut all = Vec::with_capacity(usize::try_from(bound).unwrap_or(usize::MAX));
+        let chunk = chunk_positions(seeder, plan);
+        let firsts: Vec<usize> = (0..query.len()).step_by(chunk).collect();
+        let mut peak = 0;
+        for wave in firsts.chunks(rayon::current_num_threads().max(1)) {
+            let pieces: Vec<Vec<(u64, u32)>> = (wave.par_iter())
+                .map(|&start| {
+                    chunk_lookups(
+                        seeder,
+                        &scanned,
+                        plan,
+                        start..query.len().min(start + chunk),
+                    )
+                })
+                .collect();
+            let held: usize = pieces.iter().map(Vec::capacity).sum();
+            peak = peak.max(all.capacity() + held);
+            for piece in pieces {
+                all.extend(piece);
+            }
+        }
+        let peak = peak.max(all.capacity()) * size_of::<(u64, u32)>();
+        (all, exact, peak as u64)
     }
 
     /// The number of lookups that `plan` makes on `query`, and their distinct seed keys,
@@ -282,22 +307,44 @@ fn make(
     plan: &LookupPlan,
     positions: Range<usize>,
 ) -> Vec<(u64, u32)> {
-    let per_position = lookups_per_position(seeder.scheme().k)[plan.level()];
-    let chunk = (CHUNK_LOOKUPS / per_position).clamp(1, CHUNK_POSITIONS) as usize;
+    let chunk = chunk_positions(seeder, plan);
     let end = positions.end;
     let firsts: Vec<usize> = positions.step_by(chunk).collect();
     let pieces: Vec<Vec<(u64, u32)>> = (firsts.into_par_iter())
-        .map(|start| {
-            let mut made = Vec::with_capacity(chunk * per_position as usize);
-            let positions = start..(start + chunk).min(end);
-            let sampled = plan.are_sampled(positions.start as u64..positions.end as u64);
-            for (position, sampled) in positions.zip(sampled) {
-                lookups_at(seeder, scanned, plan, (position, sampled), &mut made);
-            }
-            made
-        })
+        .map(|start| chunk_lookups(seeder, scanned, plan, start..(start + chunk).min(end)))
         .collect();
     pieces.concat()
+}
+
+/// The query positions of one chunk of lookups of `plan`.
+fn chunk_positions(seeder: &Seeder, plan: &LookupPlan) -> usize {
+    let per_position = lookups_per_position(seeder.scheme().k)[plan.level()];
+    (CHUNK_LOOKUPS / per_position).clamp(1, CHUNK_POSITIONS) as usize
+}
+
+/// The lookups of `plan` at the query positions `positions`, in a buffer of the most they make.
+fn chunk_lookups(
+    seeder: &Seeder,
+    scanned: &[u8],
+    plan: &LookupPlan,
+    positions: Range<usize>,
+) -> Vec<(u64, u32)> {
+    let per_position = lookups_per_position(seeder.scheme().k)[plan.level()] as usize;
+    let mut made = Vec::with_capacity(positions.len() * per_position);
+    let sampled = plan.are_sampled(positions.start as u64..positions.end as u64);
+    for (position, sampled) in positions.zip(sampled) {
+        lookups_at(seeder, scanned, plan, (position, sampled), &mut made);
+    }
+    made
+}
+
+/// The most bytes that `QueryKmers::all_lookups` holds for `lookups` lookups (a bound of the
+/// plan) on `threads` threads: the buffer of the lookups and one chunk for each thread.
+pub fn lookups_bytes(lookups: u64, threads: usize) -> u64 {
+    let wave = CHUNK_LOOKUPS.saturating_mul(threads.max(1) as u64);
+    lookups
+        .saturating_add(wave)
+        .saturating_mul(size_of::<(u64, u32)>() as u64)
 }
 
 /// Adds to `made` the lookups that `plan` makes at query position `position` (with whether it is
@@ -516,6 +563,31 @@ mod tests {
             expected.sort_unstable();
             expected.dedup();
             assert_eq!(keys, expected);
+        }
+    }
+
+    /// All lookups made into one buffer are those made in pieces, and the bytes held at the peak
+    /// of making them, the capacities of the buffer and of the pieces of a wave, stay within the
+    /// bytes charged for them.
+    #[test]
+    fn one_buffer_peak() {
+        let seeder = seeder();
+        let query = random_bases(&mut rng(10), 20_000);
+        let k = seeder.scheme().k;
+        for (threads, full) in [(1, 0), (3, 1), (3, 2), (8, 2)] {
+            let plan = LookupPlan::full(full);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let (all, exact, peak) =
+                pool.install(|| QueryKmers::all_lookups(&seeder, &query, false, &plan));
+            let (scanned, kmers) = scanned(&seeder, &query, false);
+            assert_eq!(all, make(&seeder, &scanned, &plan, 0..query.len()));
+            assert_eq!(exact, kmers);
+            assert!(peak >= (all.capacity() * size_of::<(u64, u32)>()) as u64);
+            let bound = lookup_bound(&plan, query.len() as u64, k);
+            assert!(peak <= lookups_bytes(bound, threads), "{threads} {full}");
         }
     }
 }

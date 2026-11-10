@@ -985,8 +985,12 @@ fn shared_query_same() {
             let (alone, alone_events) = search(&shard, query, false, &config, false);
             let alone = without_times(alone);
             for (made, lookups) in [(&config, true), (&config, false), (&other, true)] {
-                let most = if lookups { u64::MAX } else { 0 };
+                // The lookups are made once when their bytes fit, and else looked up in batches.
+                let length = query.len() as u64;
+                let bytes = searcher.shared_bytes(length, false, made, made.threads);
+                let most = if lookups { bytes } else { bytes - 1 };
                 let shared = searcher.share_query(query, false, made, most);
+                assert_eq!(shared.holds_lookups(), lookups);
                 let scheme = shard.manifest().parameters.scheme;
                 assert_eq!(shared.fits(scheme, query, false, &config), made == &config);
                 let stop = AtomicBool::new(false);

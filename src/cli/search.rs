@@ -243,9 +243,6 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
         None => batch_keys(plan.batch),
     };
     let budget = (budget, plan.batch);
-    // Lookups made once for all shards of a seed scheme, 16 bytes each, as long as the share of
-    // the queries at the same time holds them.
-    let most_lookups = plan.together / 16;
     let lookups = |sequence: &[u8]| {
         let length = sequence.len() as u64;
         // A query that does not gain from a shared pass has no bound and is in no shared pass.
@@ -265,18 +262,34 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
                 .unwrap_or(shard)
         })
         .collect();
+    // The bytes of the lookups of a query that each shard makes once for all shards of its seed
+    // scheme, as long as together they fit the share of the queries at the same time.
+    let makes = |shard: usize| {
+        let users = first_of.iter().filter(|&&first| first == shard).count();
+        users > 1 && args.deadline.is_none()
+    };
+    let workers = pool.map_or_else(rayon::current_num_threads, |pool| {
+        pool.current_num_threads()
+    });
+    let shared_of = |sequence: &[u8], config: &SearchConfig| {
+        let length = sequence.len() as u64;
+        let bytes = (0..shards.len()).map(|shard| {
+            (makes(shard))
+                .then(|| searchers[shard].shared_bytes(length, args.circular, config, workers))
+        });
+        shared_bytes(bytes, plan.together)
+    };
     let share = |sequence: &[u8],
                  pool: Option<&rayon::ThreadPool>,
                  config: &SearchConfig|
      -> Vec<Option<SharedQuery>> {
+        let most = shared_of(sequence, config);
         (0..shards.len())
             .map(|shard| {
-                let users = first_of.iter().filter(|&&first| first == shard).count();
-                let makes = users > 1 && args.deadline.is_none();
                 let searcher = &searchers[shard];
-                makes.then(|| {
+                makes(shard).then(|| {
                     install(pool, || {
-                        searcher.share_query(sequence, args.circular, config, most_lookups)
+                        searcher.share_query(sequence, args.circular, config, most[shard])
                     })
                 })
             })
@@ -354,17 +367,12 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     };
     // Queries of a batch are searched at the same time on the threads of the run, as far as the
     // plan has room for them. Their records are kept until the queries before them are written.
-    let workers = pool.map_or_else(rayon::current_num_threads, |pool| {
-        pool.current_num_threads()
-    });
-    // The most lookups of a query in any shard. Lookups made once for all shards of a seed scheme
-    // are held as long as the query runs.
+    // The most lookups of a query in any shard.
     let lookups_of = |sequence: &[u8]| {
         let length = sequence.len() as u64;
         let bound = |searcher: &Searcher<'_>| searcher.lookup_bound(length, args.circular, &config);
         searchers.iter().map(bound).max().unwrap_or(0)
     };
-    let shared_scheme = (0..shards.len()).any(|shard| first_of[shard] != shard);
     let together = SearchConfig {
         // An entry that passes a limit is not raised beside other searches: its query is searched
         // again alone, with the budget, once the queries before it are written.
@@ -415,7 +423,7 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
                     let next = &batch[first..batch.len().min(first + workers)];
                     let bytes = |(_, sequence): &(String, Vec<u8>)| {
                         let (length, lookups) = (sequence.len() as u64, lookups_of(sequence));
-                        let shared = shared_scheme && lookups <= most_lookups;
+                        let shared = shared_of(sequence, &together).iter().sum();
                         query_bytes(length, lookups, workers, shared)
                     };
                     group_size(next.iter().map(bytes), plan.together)
@@ -712,15 +720,33 @@ type QueryResults = Vec<(Vec<EntryEvent>, Result<SearchSummary, CliError>)>;
 /// 516 MiB on one thread and 250 to 979 MiB on eight, the most for 2 Mb at 0.8. The bound takes
 /// 256 MiB, 48 MiB per thread, 16 bytes for each lookup of one batch of lookups (2^24 at most)
 /// and 256 bytes per base: 18 percent above the measurement of 2 Mb at 0.8 on eight threads and
-/// more above all others. Lookups made once for several shards are held whole, 16 bytes each.
-fn query_bytes(length: u64, lookups: u64, threads: usize, shared: bool) -> u64 {
+/// more above all others. Lookups made once for several shards take `shared` bytes on top.
+fn query_bytes(length: u64, lookups: u64, threads: usize, shared: u64) -> u64 {
     let batch = lookups.min(1 << 24);
-    let held = if shared { lookups } else { 0 };
     let per_thread = (48u64 << 20).saturating_mul(threads.max(1) as u64);
     (256u64 << 20)
         .saturating_add(per_thread)
-        .saturating_add(batch.saturating_add(held).saturating_mul(16))
+        .saturating_add(batch.saturating_mul(16))
         .saturating_add(length.saturating_mul(256))
+        .saturating_add(shared)
+}
+
+/// The bytes of the lookups that each shard makes once for all shards of its seed scheme, from
+/// `bytes`, the bytes of those that may make them: in shard order, as long as all together fit
+/// `room`, and 0 for the others, which look up in batches.
+fn shared_bytes(bytes: impl Iterator<Item = Option<u64>>, room: u64) -> Vec<u64> {
+    let mut total = 0u64;
+    let made = bytes.map(|bytes| {
+        let sum = total.saturating_add(bytes.unwrap_or(0));
+        match bytes {
+            Some(bytes) if sum <= room => {
+                total = sum;
+                bytes
+            }
+            _ => 0,
+        }
+    });
+    made.collect()
 }
 
 /// How many of the queries with estimated `bytes` (in file order) are searched at the same time:
@@ -937,7 +963,7 @@ impl Sink {
 mod tests {
     use super::{
         AtomicUsize, CliError, MemoryPlan, MissCount, Ordering, RunHooks, SearchArgs, SearchConfig,
-        batch_keys, each_batch, group_size, query_bytes, run_with,
+        batch_keys, each_batch, group_size, query_bytes, run_with, shared_bytes,
     };
     use crate::cli::Cli;
     use crate::test_support::{random_bases, rng, test_shard};
@@ -1009,7 +1035,7 @@ mod tests {
     #[test]
     fn group_by_room() {
         let gib = 1u64 << 30;
-        let gene = query_bytes(1_299, 1_299 * 76, 8, false);
+        let gene = query_bytes(1_299, 1_299 * 76, 8, 0);
         // 256 MiB, 8 threads of 48 MiB, 16 bytes for each of 98,724 lookups and 256 per base.
         assert_eq!(
             gene,
@@ -1017,7 +1043,7 @@ mod tests {
         );
         assert_eq!(group_size(std::iter::repeat_n(gene, 8), 6 * gib), 8);
         assert_eq!(group_size(std::iter::repeat_n(gene, 8), 2 * gib), 3);
-        let long = query_bytes(2_000_000, 2_000_000 * 2_776, 8, true);
+        let long = query_bytes(2_000_000, 2_000_000 * 2_776, 8, 16 * 2_000_000 * 2_776);
         assert!(long > 64 * gib);
         assert_eq!(group_size([long, gene].into_iter(), 16 * gib), 1);
         assert_eq!(group_size([gene, long, gene].into_iter(), 16 * gib), 1);
@@ -1029,6 +1055,22 @@ mod tests {
                 assert!(count == 1 || total <= room, "{room} {count}");
                 assert!(count == bytes.len() || total + bytes[count] > room);
             }
+        }
+    }
+
+    /// Shards make the lookups of a query once for their seed scheme while the bytes of all of
+    /// them fit the room; the others, and shards that may not, look up in batches.
+    #[test]
+    fn shared_by_room() {
+        let bytes = [Some(3), None, Some(4), Some(2), Some(5)];
+        let shared = |room| shared_bytes(bytes.into_iter(), room);
+        assert_eq!(shared(14), [3, 0, 4, 2, 5]);
+        assert_eq!(shared(13), [3, 0, 4, 2, 0]);
+        assert_eq!(shared(8), [3, 0, 4, 0, 0]);
+        assert_eq!(shared(5), [3, 0, 0, 2, 0]);
+        assert_eq!(shared(0), [0; 5]);
+        for room in 0..16 {
+            assert!(shared(room).iter().sum::<u64>() <= room);
         }
     }
 

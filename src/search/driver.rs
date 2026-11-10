@@ -15,7 +15,7 @@ use super::locate_stage::{
     will_need_entry,
 };
 use super::located::LocatedEntry;
-use super::query::{QueryKmers, lookup_bound};
+use super::query::{QueryKmers, lookup_bound, lookups_bytes};
 use super::seed_mismatches::{LookupPlan, lookup_plan, search_bound, target_length};
 use super::sketch_stage::{
     PossibleEntry, SketchLimits, SketchWork, held_seeds, keep_found_seeds, sketch_stage_known,
@@ -334,6 +334,18 @@ impl<'a> Searcher<'a> {
         lookup_bound(&self.plan(length, circular, config), length, k)
     }
 
+    /// The most bytes that the lookups of a query of `length` bases made once for all shards take
+    /// on `threads` threads, while they are made and while they are held.
+    pub fn shared_bytes(
+        &self,
+        length: u64,
+        circular: bool,
+        config: &SearchConfig,
+        threads: usize,
+    ) -> u64 {
+        lookups_bytes(self.lookup_bound(length, circular, config), threads)
+    }
+
     /// Whether a query of `length` bases gains from a shared lookup pass: when its own pass could
     /// read more sketch bytes than making its lookups again costs, at `SKETCH_BYTES_PER_LOOKUP`.
     pub fn shares_lookups(&self, length: u64, circular: bool, config: &SearchConfig) -> bool {
@@ -344,13 +356,14 @@ impl<'a> Searcher<'a> {
 
     /// The parts of the search of `query` that do not depend on the shard, made once for all
     /// shards of this seed scheme: the low-complexity stretches, the query prepared for stage 3,
-    /// and all lookups of its plan, when they are at most `most_lookups`.
+    /// and all lookups of its plan, when the bytes they take (`shared_bytes`) are at most
+    /// `most_bytes`.
     pub fn share_query(
         &self,
         query: &[u8],
         circular: bool,
         config: &SearchConfig,
-        most_lookups: u64,
+        most_bytes: u64,
     ) -> SharedQuery {
         let k = usize::from(self.seeder.scheme().k);
         let searchable = query.len() >= k && query.len() < u32::MAX as usize;
@@ -367,10 +380,13 @@ impl<'a> Searcher<'a> {
             let lookups = searchable.then(|| {
                 let length = query.len() as u64;
                 let plan = self.plan(length, circular, config);
-                (lookup_bound(&plan, length, self.seeder.scheme().k) <= most_lookups)
+                let bound = lookup_bound(&plan, length, self.seeder.scheme().k);
+                (lookups_bytes(bound, rayon::current_num_threads()) <= most_bytes)
                     .then(|| QueryKmers::all_lookups(&self.seeder, query, circular, &plan))
             });
-            let lookups = lookups.flatten();
+            let lookups = lookups
+                .flatten()
+                .map(|(lookups, kmers, _)| (lookups, kmers));
             (prepared, lookups)
         };
         let made = match config.threads {
