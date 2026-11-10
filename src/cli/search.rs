@@ -337,16 +337,19 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
                  config: &SearchConfig|
      -> Vec<Option<SharedQuery>> {
         let most = shared_of(sequence, config);
-        (0..shards.len())
-            .map(|shard| {
-                let searcher = &searchers[shard];
-                makes(shard).then(|| {
-                    install(pool, || {
-                        searcher.share_query(sequence, args.circular, config, most[shard])
-                    })
+        // The seed schemes after the first take its prepared query, so one table is made.
+        let mut made: Vec<Option<SharedQuery>> = Vec::with_capacity(shards.len());
+        for shard in 0..shards.len() {
+            let parts = (most[shard], made.iter().flatten().next());
+            let searcher = &searchers[shard];
+            let shared = makes(shard).then(|| {
+                install(pool, || {
+                    searcher.share_query(sequence, args.circular, config, parts)
                 })
-            })
-            .collect()
+            });
+            made.push(shared);
+        }
+        made
     };
     // Searches query `index` of `batch` in every shard on all threads and writes its records,
     // with the held seed keys `kmers` of each shard; returns 1 when it did not complete. A raise

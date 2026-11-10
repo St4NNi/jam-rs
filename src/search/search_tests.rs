@@ -586,7 +586,7 @@ fn raise_lets_go() {
     let mut prepared = searcher.prepare_kmers(&pairs, &limited);
     let seeds = prepared[0].as_ref().unwrap().seeds_weak().unwrap();
     let later = prepared[1].take().unwrap();
-    let shared = searcher.share_query(&query, false, &limited, u64::MAX);
+    let shared = searcher.share_query(&query, false, &limited, (u64::MAX, None));
     assert!(later.holds_seeds() && shared.holds_lookups());
     // The held seeds of another shard and the lookups of another seed scheme, made the same way.
     let others = [searcher.prepare_kmers(&pairs, &limited).swap_remove(1)];
@@ -594,7 +594,7 @@ fn raise_lets_go() {
         &later_query,
         false,
         &limited,
-        u64::MAX,
+        (u64::MAX, None),
     ))];
     let parts = BatchParts {
         seeds: &others,
@@ -1003,7 +1003,10 @@ fn shared_query_same() {
                 let length = query.len() as u64;
                 let bytes = searcher.shared_bytes(length, false, made, made.threads);
                 let most = if lookups { bytes } else { bytes - 1 };
-                let shared = searcher.share_query(query, false, made, most);
+                let shared = searcher.share_query(query, false, made, (most, None));
+                // Parts of another seed scheme take the prepared query made for the same settings.
+                let again = searcher.share_query(query, false, &config, (most, Some(&shared)));
+                assert_eq!(again.same_prepared(&shared), made == &config);
                 assert_eq!(shared.holds_lookups(), lookups);
                 let scheme = shard.manifest().parameters.scheme;
                 assert_eq!(shared.fits(scheme, query, false, &config), made == &config);

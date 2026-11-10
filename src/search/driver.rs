@@ -235,7 +235,9 @@ pub struct SharedQuery {
     /// The settings it was made with, without the entry to leave out.
     config: SearchConfig,
     masked: Vec<Interval>,
-    prepared: Option<PreparedQuery>,
+    /// The query prepared for stage 3, which depends on the query and the align settings only,
+    /// so the parts of all seed schemes of the query share it.
+    prepared: Option<Arc<PreparedQuery>>,
     /// All lookups of the plan with their query starts, and the query k-mers, until a search of
     /// the query raises a limit of stage 3 and lets them go.
     lookups: SharedLookups,
@@ -249,6 +251,15 @@ impl SharedQuery {
     #[cfg(test)]
     pub(super) fn holds_lookups(&self) -> bool {
         lock(&self.lookups).is_some()
+    }
+
+    /// Whether both parts hold the same prepared query, in tests.
+    #[cfg(test)]
+    pub(super) fn same_prepared(&self, other: &SharedQuery) -> bool {
+        match (&self.prepared, &other.prepared) {
+            (Some(one), Some(two)) => Arc::ptr_eq(one, two),
+            _ => false,
+        }
     }
 
     /// Whether the parts were made for `query` with these settings and the seed scheme `scheme`.
@@ -384,26 +395,30 @@ impl<'a> Searcher<'a> {
     /// The parts of the search of `query` that do not depend on the shard, made once for all
     /// shards of this seed scheme: the low-complexity stretches, the query prepared for stage 3,
     /// and all lookups of its plan, when the bytes they take (`shared_bytes`) are at most
-    /// `most_bytes`.
+    /// `most_bytes`. The prepared query of `other`, the parts of another seed scheme made for
+    /// the same query and settings, is taken instead of preparing it again.
     pub fn share_query(
         &self,
         query: &[u8],
         circular: bool,
         config: &SearchConfig,
-        most_bytes: u64,
+        (most_bytes, other): (u64, Option<&SharedQuery>),
     ) -> SharedQuery {
         let k = usize::from(self.seeder.scheme().k);
         let searchable = query.len() >= k && query.len() < u32::MAX as usize;
         let masked = masked_stretches(query);
+        let other = other.filter(|other| other.fits(other.scheme, query, circular, config));
         let make = || {
-            let prepared = match config.last_stage {
-                SearchStage::Align => PreparedQuery::new(query, circular, &config.align).ok(),
+            let prepared = match (config.last_stage, other) {
+                (SearchStage::Align, Some(other)) => other.prepared.clone(),
+                (SearchStage::Align, None) => (PreparedQuery::new(query, circular, &config.align))
+                    .ok()
+                    .map(|mut prepared| {
+                        prepared.low_complexity = masked.clone();
+                        Arc::new(prepared)
+                    }),
                 _ => None,
             };
-            let prepared = prepared.map(|mut prepared| {
-                prepared.low_complexity = masked.clone();
-                prepared
-            });
             let lookups = searchable.then(|| {
                 let length = query.len() as u64;
                 let plan = self.plan(length, circular, config);
@@ -552,7 +567,7 @@ impl<'a> Searcher<'a> {
         };
         let search = || {
             let start = PartStart::now();
-            let shared_prepared = shared.and_then(|shared| shared.prepared.as_ref());
+            let shared_prepared = shared.and_then(|shared| shared.prepared.as_deref());
             let (prepared, query_kmers) = rayon::join(
                 || match config.last_stage {
                     SearchStage::Align if shared_prepared.is_some() => Ok(None),
