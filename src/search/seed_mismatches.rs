@@ -104,6 +104,7 @@ impl LookupPlan {
     }
 
     /// Whether query position `position` gets the lookups of level `full + 1`.
+    #[cfg(test)]
     pub fn is_sampled(&self, position: u64) -> bool {
         self.sampled_in(position / STRATUM) >> (position % STRATUM) & 1 == 1
     }

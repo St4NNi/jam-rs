@@ -276,6 +276,7 @@ impl<'a> LocatorBucket<'a> {
 
     /// Appends the seed location values of the seed at `place` in the entry at `rank` of its
     /// color set, or fails when the bucket holds no such pair.
+    #[cfg(test)]
     pub fn locations(&self, place: u32, rank: u32, out: &mut Vec<u32>) -> Result<(), IndexError> {
         let missing = || IndexError::format("seeds locator bucket misses a seed location");
         let first_pair = match place.checked_sub(1) {
