@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant};
 
@@ -156,6 +156,16 @@ fn open_shards(
 /// Searches every query record in every shard and writes the records. Fails when a search did
 /// not complete, after all records are written.
 pub fn run(args: &SearchArgs) -> Result<(), CliError> {
+    run_with(args, |_| {}, |budget, _| budget)
+}
+
+/// As `run`, with the settings changed by `adjust`, and with the stage 3 budget of a query
+/// searched alone given by `room` from the budget read and the searches running beside it.
+fn run_with(
+    args: &SearchArgs,
+    adjust: impl Fn(&mut SearchConfig),
+    room: impl Fn(u64, usize) -> u64,
+) -> Result<(), CliError> {
     if let Some(note) = args.rule.rule().identity_note() {
         eprintln!("jam: {note}");
     }
@@ -168,6 +178,7 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
         return run_remote(args, server);
     }
     let mut config = settings_of(args)?.apply(&SearchConfig::default())?;
+    adjust(&mut config);
     // One thread pool for the whole run; the searches run on it and build none of their own.
     let pool = match args.threads {
         Some(threads) => Some(
@@ -254,6 +265,8 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
     };
     // Searches query `index` of `batch` in every shard on all threads and writes its records,
     // with the held seed keys `kmers` of each shard; returns 1 when it did not complete.
+    // Searches that run at the same time on pools of one thread; none while a query runs alone.
+    let active = AtomicUsize::new(0);
     let alone = |batch: &[(String, Vec<u8>)],
                  index: usize,
                  kmers: Vec<Option<PreparedKmers>>,
@@ -264,7 +277,8 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
         sink.totals = QueryTotals::new(name);
         let query = Query { name, sequence };
         // The room to raise a limit is read again for each query, as the use of memory changes.
-        let budget = align_budget_now(storage.ram_budget(), at_once);
+        let read = align_budget_now(storage.ram_budget(), at_once);
+        let budget = room(read, active.load(Ordering::Relaxed));
         let config = SearchConfig {
             align: AlignStageConfig {
                 memory_budget: budget,
@@ -347,11 +361,22 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
                 _ => batch.iter().map(|_| None).collect(),
             })
             .collect();
-        let mut kmers_of = |index: usize| -> Vec<Option<PreparedKmers>> {
-            prepared
-                .iter_mut()
-                .map(|kmers| kmers[index].take())
-                .collect()
+        // The held seed keys of each query, by shard; a search takes those of its query.
+        let held: Vec<Mutex<Vec<Option<PreparedKmers>>>> = (0..batch.len())
+            .map(|index| {
+                Mutex::new(
+                    prepared
+                        .iter_mut()
+                        .map(|kmers| kmers[index].take())
+                        .collect(),
+                )
+            })
+            .collect();
+        // A query searched once already, in a group that ended early, has none left.
+        let kmers_of = |index: usize| {
+            let mut kmers = std::mem::take(&mut *lock(&held[index]));
+            kmers.resize_with(shards.len(), || None);
+            kmers
         };
         let small = |index: usize| {
             let small = batch[index].1.len() as u64 <= SMALL_QUERY;
@@ -375,19 +400,16 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
                     .collect::<Result<_, _>>()
                     .map_err(crate::search::SearchError::from)?;
             }
-            let kmers: Vec<Mutex<Vec<Option<PreparedKmers>>>> = (first..first + count)
-                .map(|index| Mutex::new(kmers_of(index)))
-                .collect();
             // The queries that run at once are `workers` in a row, so each has its own pool.
             let run = |offset: usize| {
+                active.fetch_add(1, Ordering::Relaxed);
                 let index = first + offset;
                 let (name, sequence) = &batch[index];
                 let query = Query { name, sequence };
                 let single = Some(&singles[index % workers]);
                 let shared = share(sequence, single, &together);
-                let kmers = std::mem::take(&mut *lock(&kmers[offset]));
                 let mut results = Vec::new();
-                for (shard, kmers) in kmers.into_iter().enumerate() {
+                for (shard, kmers) in kmers_of(index).into_iter().enumerate() {
                     let mut events = Vec::new();
                     let keep = |event| {
                         events.push(event);
@@ -406,18 +428,14 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
                         break;
                     }
                 }
+                active.fetch_sub(1, Ordering::Relaxed);
                 results
             };
-            in_order(count, workers, run, |offset, results| {
-                let (index, results) = (first + offset, results.map_err(|_| CliError::Panic)?);
-                let passed = (results.iter()).any(|(_, summary)| {
-                    (summary.as_ref()).is_ok_and(|s| !s.raised.is_empty() || !s.limited.is_empty())
-                });
-                if passed {
-                    let none = (0..shards.len()).map(|_| None).collect();
-                    incomplete += alone(batch, index, none, &mut sink, &mut limited)?;
-                    return Ok::<(), CliError>(());
-                }
+            // A query of which an entry passed a limit ends the group: the queries running beside
+            // it end and their records are dropped, and only then is it searched again alone,
+            // with the budget read once nothing else runs. The group starts again after it.
+            let mut again = None;
+            let mut written = |index: usize, results: QueryResults| -> Result<(), CliError> {
                 let name = &batch[index].0;
                 sink.totals = QueryTotals::new(name);
                 for (open, (events, summary)) in shards.iter().zip(results) {
@@ -429,8 +447,31 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
                 }
                 incomplete += sink.finish_query()?;
                 Ok(())
-            })?;
-            first += count;
+            };
+            // `None` ends the group for a query searched again alone.
+            let ended = in_order(count, workers, run, |offset, results| {
+                let index = first + offset;
+                let results = results.map_err(|_| Some(CliError::Panic))?;
+                let passed = (results.iter()).any(|(_, summary)| {
+                    (summary.as_ref()).is_ok_and(|s| !s.raised.is_empty() || !s.limited.is_empty())
+                });
+                if passed {
+                    again = Some(index);
+                    return Err(None);
+                }
+                written(index, results).map_err(Some)
+            });
+            match (ended, again) {
+                (Ok(()), _) => first += count,
+                (Err(Some(error)), _) => return Err(error),
+                (Err(None), index) => {
+                    let Some(index) = index else {
+                        unreachable!("a group ends early only for a query searched again");
+                    };
+                    incomplete += alone(batch, index, kmers_of(index), &mut sink, &mut limited)?;
+                    first = index + 1;
+                }
+            }
         }
         Ok(incomplete)
     })?;
@@ -640,6 +681,9 @@ fn search_one(
     })
 }
 
+/// The events and the summary of one query in each shard, up to the first that failed.
+type QueryResults = Vec<(Vec<EntryEvent>, Result<SearchSummary, CliError>)>;
+
 /// Queries of at most this many bases in a batch are searched at the same time, one thread each,
 /// as one such search cannot keep many threads busy.
 const SMALL_QUERY: u64 = 100_000;
@@ -844,9 +888,15 @@ impl Sink {
 
 #[cfg(test)]
 mod tests {
-    use super::{MissCount, batch_keys, each_batch};
+    use super::{
+        AtomicUsize, CliError, MissCount, Ordering, SearchArgs, SearchConfig, batch_keys,
+        each_batch, run_with,
+    };
     use crate::cli::Cli;
+    use crate::test_support::{random_bases, rng, test_shard};
     use clap::Parser;
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn hint_when_over() {
@@ -914,6 +964,132 @@ mod tests {
         assert_eq!(batch_keys(Some(256 * gib)), 1 << 27);
         assert_eq!(batch_keys(Some(4 * gib)), 1 << 25);
         assert_eq!(batch_keys(None), 1 << 24);
+    }
+
+    /// The arguments of `jam search` on `shard` and `queries` with `threads`, written to `out`.
+    fn search_args(shard: &Path, queries: &Path, threads: &str, out: &Path) -> SearchArgs {
+        #[derive(Parser)]
+        struct Line {
+            #[command(flatten)]
+            search: SearchArgs,
+        }
+        let words = [shard.as_os_str(), queries.as_os_str()];
+        let more = ["-t", threads, "-o"].map(OsStr::new);
+        let line = ["jam".as_ref()].into_iter().chain(words).chain(more);
+        Line::parse_from(line.chain([out.as_os_str()])).search
+    }
+
+    /// A shard of three entries and a file of queries that copy parts of them, one of them in
+    /// two entries, with the query `short` of a few bases third when given.
+    fn queries_and_shard(directory: &Path, short: bool) -> (PathBuf, PathBuf) {
+        let mut random = rng(0x5010);
+        let shared = random_bases(&mut random, 2_000);
+        let entries: Vec<Vec<Vec<u8>>> = (0..3)
+            .map(|_| vec![[random_bases(&mut random, 20_000), shared.clone()].concat()])
+            .collect();
+        test_shard(directory, &entries);
+        let mut pieces = vec![
+            entries[0][0][1_000..3_000].to_vec(),
+            entries[1][0][5_000..6_500].to_vec(),
+            entries[2][0][9_000..11_000].to_vec(),
+            shared.clone(),
+            entries[0][0][15_000..16_500].to_vec(),
+        ];
+        if short {
+            pieces.insert(2, b"ACGTACGT".to_vec());
+        }
+        let text: String = (pieces.iter().enumerate())
+            .map(|(at, piece)| format!(">q{at}\n{}\n", String::from_utf8_lossy(piece)))
+            .collect();
+        let queries = directory.join("queries.fa");
+        std::fs::write(&queries, text).unwrap();
+        (directory.join("shard.jam"), queries)
+    }
+
+    fn sorted(path: &Path) -> Vec<String> {
+        let mut lines: Vec<String> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        lines.sort_unstable();
+        lines
+    }
+
+    /// Queries searched at the same time whose entries pass a limit are searched again alone,
+    /// once the other queries of their group have ended, and give the records of one thread and
+    /// of the default limits.
+    #[test]
+    fn solo_rerun_same() {
+        let directory = tempfile::tempdir().unwrap();
+        let (shard, queries) = queries_and_shard(directory.path(), false);
+        let out = |name: &str| directory.path().join(name);
+        let tiny = |config: &mut SearchConfig| config.align.max_fragment_bytes = 1;
+        let (beside, reads) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let room = |_: u64, running: usize| {
+            beside.fetch_max(running, Ordering::Relaxed);
+            reads.fetch_add(1, Ordering::Relaxed);
+            4 << 30
+        };
+        let fixed = |_: u64, _: usize| 4 << 30;
+        run_with(
+            &search_args(&shard, &queries, "1", &out("default")),
+            |_| {},
+            fixed,
+        )
+        .unwrap();
+        run_with(
+            &search_args(&shard, &queries, "1", &out("one")),
+            tiny,
+            fixed,
+        )
+        .unwrap();
+        run_with(
+            &search_args(&shard, &queries, "4", &out("four")),
+            tiny,
+            room,
+        )
+        .unwrap();
+        let default = sorted(&out("default"));
+        assert_eq!(default.len(), 7, "{default:?}");
+        assert_eq!(sorted(&out("one")), default);
+        assert_eq!(sorted(&out("four")), default);
+        assert_eq!(beside.load(Ordering::Relaxed), 0);
+        assert_eq!(reads.load(Ordering::Relaxed), 5);
+        let names = |name| -> Vec<String> {
+            let text = std::fs::read_to_string(out(name)).unwrap();
+            let mut names: Vec<String> = (text.lines())
+                .map(|line| line.split('"').nth(3).unwrap_or_default().to_string())
+                .collect();
+            names.dedup();
+            names
+        };
+        assert_eq!(names("four"), names("default"));
+    }
+
+    /// A query that fails among queries searched at the same time fails the run after the
+    /// records of the queries before it, as on one thread.
+    #[test]
+    fn failed_query_same() {
+        let directory = tempfile::tempdir().unwrap();
+        let (shard, queries) = queries_and_shard(directory.path(), true);
+        let out = |name: &str| directory.path().join(name);
+        let fixed = |_: u64, _: usize| 4 << 30;
+        let one = run_with(
+            &search_args(&shard, &queries, "1", &out("one")),
+            |_| {},
+            fixed,
+        );
+        let four = run_with(
+            &search_args(&shard, &queries, "4", &out("four")),
+            |_| {},
+            fixed,
+        );
+        assert!(matches!(one, Err(CliError::Search { .. })), "{one:?}");
+        assert!(matches!(four, Err(CliError::Search { .. })), "{four:?}");
+        let written = sorted(&out("one"));
+        assert!(!written.is_empty());
+        assert_eq!(sorted(&out("four")), written);
     }
 
     #[test]
