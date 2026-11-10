@@ -23,7 +23,7 @@ use super::sketch_stage::{
 use super::times::{PartStart, PartTime, SearchTimes};
 use crate::align::Interval;
 use crate::decide::DecisionRule;
-use crate::index::{SeedLocation, Shard, StoredSeed, seed_key};
+use crate::index::{SEED_KEY_BITS, SeedLocation, Shard, StoredSeed, seed_key};
 use crate::loss::{MaxMiss, MissModel};
 use crate::seeds::{Seeder, low_complexity_mask};
 use crate::storage::lock;
@@ -128,7 +128,37 @@ pub struct SearchSummary {
 #[derive(Debug)]
 pub struct PreparedKmers {
     held: Arc<Vec<(u64, StoredSeed)>>,
+    bits: Arc<HeldBits>,
     time: PartTime,
+}
+
+/// One bit for each value of the top bits of a seed key, set for the held keys, about 16 bits
+/// per held key: a lookup whose bit is clear is not held, so most lookups need no binary search.
+#[derive(Debug)]
+struct HeldBits {
+    words: Vec<u64>,
+    /// Right shift of a seed key that gives its bit.
+    shift: u32,
+}
+
+impl HeldBits {
+    fn new(held: &[(u64, StoredSeed)]) -> Self {
+        let slots = (held.len() as u64).saturating_mul(16).next_power_of_two();
+        let bits = slots.trailing_zeros().clamp(6, SEED_KEY_BITS);
+        let shift = SEED_KEY_BITS - bits;
+        let mut words = vec![0u64; 1 << (bits - 6)];
+        for &(key, _) in held {
+            let slot = key >> shift;
+            words[(slot / 64) as usize] |= 1 << (slot % 64);
+        }
+        Self { words, shift }
+    }
+
+    /// Whether the seed key `key` may be held; false only when it is not.
+    fn may_hold(&self, key: u64) -> bool {
+        let slot = key >> self.shift;
+        (self.words[(slot / 64) as usize] >> (slot % 64)) & 1 == 1
+    }
 }
 
 /// The work of stage 3, summed over entries.
@@ -237,6 +267,7 @@ impl<'a> Searcher<'a> {
                 keys.append(&mut own);
             }
             let held = Arc::new(held_seeds(self.shard.seed_file(), keys)?);
+            let bits = Arc::new(HeldBits::new(&held));
             let time = start.finish();
             let total: u64 = counts.iter().flatten().sum();
             Ok::<_, SearchError>(
@@ -244,6 +275,7 @@ impl<'a> Searcher<'a> {
                     .map(|count| {
                         count.map(|count| PreparedKmers {
                             held: Arc::clone(&held),
+                            bits: Arc::clone(&bits),
                             time: time.share(count as f64 / total.max(1) as f64),
                         })
                     })
@@ -320,7 +352,7 @@ impl<'a> Searcher<'a> {
         }
         // The query tables are built on the threads of the search too.
         let (held, prepared_time) = match prepared {
-            Some(prepared) => (Some(prepared.held), prepared.time),
+            Some(prepared) => (Some((prepared.held, prepared.bits)), prepared.time),
             None => (None, PartTime::default()),
         };
         let search = || {
@@ -344,11 +376,12 @@ impl<'a> Searcher<'a> {
                         QueryKmers::filtered(&self.seeder, query, circular, &plan, |lookups| {
                             control.check()?;
                             match &held {
-                                Some(held) => {
-                                    let held = |hash| {
-                                        held.binary_search_by_key(&seed_key(hash), |&(k, _)| k)
+                                Some((held, bits)) => {
+                                    let held = |key| {
+                                        bits.may_hold(key)
+                                            && held.binary_search_by_key(&key, |&(k, _)| k).is_ok()
                                     };
-                                    lookups.retain(|&(hash, _)| held(hash).is_ok());
+                                    lookups.retain(|&(hash, _)| held(seed_key(hash)));
                                 }
                                 None => known.extend(keep_found_seeds(seeds, lookups)?),
                             }
@@ -377,7 +410,7 @@ impl<'a> Searcher<'a> {
                 control,
                 events,
                 low_complexity,
-                known: held.as_deref().map_or(&own_known, |held| held),
+                known: held.as_ref().map_or(&own_known, |(held, _)| held),
                 passed: &passed,
             };
             let mut summary = self.run(&query_kmers, circular, &plan, budget, &request, start);
@@ -947,4 +980,37 @@ fn emit(
         stage,
         error: SearchError::Stopped(Stopped::Asked),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::ColorSetId;
+    use crate::test_support::rng;
+    use rand::RngExt;
+
+    /// The bits never drop a held key and drop most keys that are not held.
+    #[test]
+    fn held_bits_exact() {
+        let mut random = rng(0xb175);
+        let mut keys = |count| -> Vec<u64> {
+            (0..count)
+                .map(|_| random.random_range(0..1u64 << SEED_KEY_BITS))
+                .collect()
+        };
+        let stored = StoredSeed {
+            bucket: 0,
+            place: 0,
+            color_set: ColorSetId(0),
+        };
+        let held: Vec<(u64, StoredSeed)> = keys(10_000).into_iter().map(|k| (k, stored)).collect();
+        let bits = HeldBits::new(&held);
+        assert!(held.iter().all(|&(key, _)| bits.may_hold(key)));
+        let passed = keys(100_000)
+            .into_iter()
+            .filter(|&k| bits.may_hold(k))
+            .count();
+        assert!(passed < 10_000, "{passed}");
+        assert!(!HeldBits::new(&[]).may_hold(1 << 40));
+    }
 }
