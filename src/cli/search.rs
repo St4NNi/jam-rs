@@ -270,7 +270,7 @@ fn run_with(
     };
     // Searches query `index` of `batch` in every shard on all threads and writes its records,
     // with the held seed keys `kmers` of each shard; returns 1 when it did not complete.
-    // Searches that run at the same time on pools of one thread; none while a query runs alone.
+    // Queries that are searched at the same time; none while a query is searched alone.
     let active = AtomicUsize::new(0);
     let alone = |batch: &[(String, Vec<u8>)],
                  index: usize,
@@ -340,13 +340,19 @@ fn run_with(
         }
         sink.finish_query()
     };
-    // Small queries of a batch are searched at the same time, one thread each, on pools of one
-    // thread made at the first such batch. Their records are kept until the queries before them
-    // are written.
+    // Queries of a batch are searched at the same time on the threads of the run, as far as the
+    // plan has room for them. Their records are kept until the queries before them are written.
     let workers = pool.map_or_else(rayon::current_num_threads, |pool| {
         pool.current_num_threads()
     });
-    let mut singles: Vec<rayon::ThreadPool> = Vec::new();
+    // The most lookups of a query in any shard. Lookups made once for all shards of a seed scheme
+    // are held as long as the query runs.
+    let lookups_of = |sequence: &[u8]| {
+        let length = sequence.len() as u64;
+        let bound = |searcher: &Searcher<'_>| searcher.lookup_bound(length, args.circular, &config);
+        searchers.iter().map(bound).max().unwrap_or(0)
+    };
+    let shared_scheme = (0..shards.len()).any(|shard| first_of[shard] != shard);
     let together = SearchConfig {
         // An entry that passes a limit is not raised beside other searches: its query is searched
         // again alone, with the budget, once the queries before it are written.
@@ -385,36 +391,35 @@ fn run_with(
             kmers.resize_with(shards.len(), || None);
             kmers
         };
-        let small = |index: usize| {
-            let small = batch[index].1.len() as u64 <= SMALL_QUERY;
-            small && batch.len() > 1 && at_once == 1 && workers > 1
-        };
+        let together_ok = batch.len() > 1 && at_once == 1 && workers > 1;
         let mut incomplete = 0;
         let mut first = 0;
         while first < batch.len() {
-            let count = (first..batch.len())
-                .take_while(|&index| small(index))
-                .count();
+            // The queries from `first` that are searched at the same time, on the threads of the
+            // run, which go to the work of any of them: as many as there are threads at most,
+            // while the bytes they take on all threads fit the share of the plan.
+            let count = match together_ok {
+                true => {
+                    let next = &batch[first..batch.len().min(first + workers)];
+                    let bytes = |(_, sequence): &(String, Vec<u8>)| {
+                        let (length, lookups) = (sequence.len() as u64, lookups_of(sequence));
+                        query_bytes(length, lookups, workers, shared_scheme)
+                    };
+                    group_size(next.iter().map(bytes), plan.together)
+                }
+                false => 1,
+            };
             if count < 2 {
                 incomplete += alone(batch, first, kmers_of(first), &mut sink, &mut limited)?;
                 first += 1;
                 continue;
             }
-            if singles.is_empty() {
-                let single = || rayon::ThreadPoolBuilder::new().num_threads(1).build();
-                singles = (0..workers)
-                    .map(|_| single())
-                    .collect::<Result<_, _>>()
-                    .map_err(crate::search::SearchError::from)?;
-            }
-            // The queries that run at once are `workers` in a row, so each has its own pool.
             let run = |offset: usize| {
                 active.fetch_add(1, Ordering::Relaxed);
                 let index = first + offset;
                 let (name, sequence) = &batch[index];
                 let query = Query { name, sequence };
-                let single = Some(&singles[index % workers]);
-                let shared = share(sequence, single, &together);
+                let shared = share(sequence, pool, &together);
                 let mut results = Vec::new();
                 for (shard, kmers) in kmers_of(index).into_iter().enumerate() {
                     let mut events = Vec::new();
@@ -428,7 +433,7 @@ fn run_with(
                     };
                     let parts = (kmers, shared[first_of[shard]].as_ref());
                     let searcher = &searchers[shard];
-                    let summary = search_one(args, single, searcher, &config, &query, parts, keep);
+                    let summary = search_one(args, pool, searcher, &config, &query, parts, keep);
                     let failed = summary.is_err();
                     results.push((events, summary));
                     if failed {
@@ -456,7 +461,7 @@ fn run_with(
                 Ok(())
             };
             // `None` ends the group for a query searched again alone.
-            let ended = in_order(count, workers, run, |offset, results| {
+            let ended = in_order(count, count, run, |offset, results| {
                 let index = first + offset;
                 // A query panics outside its searches as it would alone, and so does a query whose
                 // results are dropped when the group ends early.
@@ -693,9 +698,35 @@ fn search_one(
 /// The events and the summary of one query in each shard, up to the first that failed.
 type QueryResults = Vec<(Vec<EntryEvent>, Result<SearchSummary, CliError>)>;
 
-/// Queries of at most this many bases in a batch are searched at the same time, one thread each,
-/// as one such search cannot keep many threads busy.
-const SMALL_QUERY: u64 = 100_000;
+/// The most bytes that the search of one query of `length` bases with `lookups` lookups takes on
+/// `threads` threads beside the open shards, also when its lookups are made once for several
+/// shards (`shared`). Measured on worm as peak RSS above `jam stats` (1.40 GB) on the index of
+/// 1,000 assemblies, at 0.95 and 0.8 on 1 and 8 threads, for queries of 1 kb to 2 Mb: 8 to 528 MB
+/// on one thread and 256 to 1,003 MB on eight, the most for 2 Mb at 0.8. The bound takes 256 MiB,
+/// 48 MiB per thread, 16 bytes for each lookup of one batch of lookups (2^24 at most) and 160
+/// bytes per base: 10 to 80 percent above each measurement. Lookups made once for several shards
+/// are held whole, 16 bytes each.
+fn query_bytes(length: u64, lookups: u64, threads: usize, shared: bool) -> u64 {
+    let batch = lookups.min(1 << 24);
+    let held = if shared { lookups } else { 0 };
+    let per_thread = (48u64 << 20).saturating_mul(threads.max(1) as u64);
+    (256u64 << 20)
+        .saturating_add(per_thread)
+        .saturating_add(batch.saturating_add(held).saturating_mul(16))
+        .saturating_add(length.saturating_mul(160))
+}
+
+/// How many of the queries with estimated `bytes` (in file order) are searched at the same time:
+/// the most from the first whose bytes together fit `room`, at least one, so a query of any
+/// size that does not fit is searched alone.
+fn group_size(bytes: impl Iterator<Item = u64>, room: u64) -> usize {
+    let mut total = 0u64;
+    let fits = bytes.take_while(|&bytes| {
+        total = total.saturating_add(bytes);
+        total <= room
+    });
+    fits.count().max(1)
+}
 
 /// Runs `work` on `pool` when given, else on the current thread pool.
 fn install<T: Send>(pool: Option<&rayon::ThreadPool>, work: impl FnOnce() -> T + Send) -> T {
@@ -899,7 +930,7 @@ impl Sink {
 mod tests {
     use super::{
         AtomicUsize, CliError, MissCount, Ordering, SearchArgs, SearchConfig, batch_keys,
-        each_batch, run_with,
+        each_batch, group_size, query_bytes, run_with,
     };
     use crate::cli::Cli;
     use crate::test_support::{random_bases, rng, test_shard};
@@ -963,6 +994,35 @@ mod tests {
             ]
         );
         assert_eq!(batches(0).len(), 6);
+    }
+
+    /// Queries join the queries searched at the same time while their estimated bytes on all
+    /// threads fit the room; a query of any size that does not fit is searched alone, and a group
+    /// never takes more bytes than the room.
+    #[test]
+    fn group_by_room() {
+        let gib = 1u64 << 30;
+        let gene = query_bytes(1_299, 1_299 * 76, 8, false);
+        // 256 MiB, 8 threads of 48 MiB, 16 bytes for each of 98,724 lookups and 160 per base.
+        assert_eq!(
+            gene,
+            (256 << 20) + 8 * (48 << 20) + 16 * 98_724 + 160 * 1_299
+        );
+        assert_eq!(group_size(std::iter::repeat_n(gene, 8), 6 * gib), 8);
+        assert_eq!(group_size(std::iter::repeat_n(gene, 8), 2 * gib), 3);
+        let long = query_bytes(2_000_000, 2_000_000 * 2_776, 8, true);
+        assert!(long > 64 * gib);
+        assert_eq!(group_size([long, gene].into_iter(), 16 * gib), 1);
+        assert_eq!(group_size([gene, long, gene].into_iter(), 16 * gib), 1);
+        assert_eq!(group_size([gene; 3].into_iter(), 0), 1);
+        for room in [0, gib, 4 * gib, 16 * gib, 256 * gib] {
+            for bytes in [vec![gene; 64], vec![3 * gib, gib, gene, 2 * gib, gene]] {
+                let count = group_size(bytes.iter().copied(), room);
+                let total: u64 = bytes[..count].iter().sum();
+                assert!(count == 1 || total <= room, "{room} {count}");
+                assert!(count == bytes.len() || total + bytes[count] > room);
+            }
+        }
     }
 
     /// A batch holds the distinct keys of a sixteenth of the RAM, at least as many as before.
