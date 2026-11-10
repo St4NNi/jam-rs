@@ -70,6 +70,10 @@ const SKETCH_BYTES_PER_LOOKUP: u64 = 256;
 /// are in flight as the store allows (512); their blocks take a share of the block cache.
 pub(super) const ENTRIES_AHEAD: usize = 512;
 
+/// Candidate entries whose seed locations stage 2 reads and holds at once; 16 in tests, so
+/// searches with many candidates go through several slices.
+const LOCATE_SLICE: usize = if cfg!(test) { 16 } else { 4096 };
+
 /// The least frequent-seed limit that `SearchConfig::frequent_seed_entries` takes by default.
 pub const MIN_FREQUENT_LIMIT: u64 = 32;
 
@@ -654,32 +658,39 @@ impl<'a> Searcher<'a> {
             verify: Some(&self.seeder),
         };
         let start = PartStart::now();
-        let locations = read_entry_locations(
-            self.shard.seed_file(),
-            &locate,
-            &sketch.found,
-            &sketch.candidates,
-            control,
-            &mut summary.locate,
-        );
-        let queue = EntryQueue::new(&sketch.candidates, control, events);
-        let locations = match locations {
-            Ok(locations) => locations,
-            Err(error) => {
-                queue.give_up(SearchStage::Locate);
-                summary.completion = error.into();
-                summary.times.entries = start.finish();
-                return summary;
-            }
-        };
-        let finish = |index: usize, possible: &PossibleEntry, worker: &mut Worker| {
-            self.finish_entry(possible, &locations[index], &locate, request, worker)
-        };
         let reach = config.flank.max(u64::from(self.seeder.scheme().k));
-        let prefetch = |index: usize, possible: &PossibleEntry| {
-            will_need_entry(self.shard, possible.entry, &locations[index], reach);
-        };
-        queue.run(finish, prefetch, &mut summary);
+        // The seed locations are read for a slice of candidates at a time, in their order, so
+        // only those of one slice are held.
+        for slice in sketch.candidates.chunks(LOCATE_SLICE) {
+            let queue = EntryQueue::new(slice, control, events);
+            if !matches!(summary.completion, Completion::Complete) {
+                queue.give_up(SearchStage::Locate);
+                continue;
+            }
+            let locations = read_entry_locations(
+                self.shard.seed_file(),
+                &locate,
+                &sketch.found,
+                slice,
+                control,
+                &mut summary.locate,
+            );
+            let locations = match locations {
+                Ok(locations) => locations,
+                Err(error) => {
+                    queue.give_up(SearchStage::Locate);
+                    summary.completion = error.into();
+                    continue;
+                }
+            };
+            let finish = |index: usize, possible: &PossibleEntry, worker: &mut Worker| {
+                self.finish_entry(possible, &locations[index], &locate, request, worker)
+            };
+            let prefetch = |index: usize, possible: &PossibleEntry| {
+                will_need_entry(self.shard, possible.entry, &locations[index], reach);
+            };
+            queue.run(finish, prefetch, &mut summary);
+        }
         let passed = std::mem::take(&mut *lock(request.passed));
         self.align_again(passed, request, &mut summary);
         summary.times.entries = start.finish();

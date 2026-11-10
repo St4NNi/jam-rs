@@ -863,3 +863,44 @@ fn shared_query_same() {
         }
     }
 }
+
+/// Candidates in more than one slice of stage 2 are all located and aligned; a stop at the first
+/// event leaves every one of them unfinished, also in the slices after the first.
+#[test]
+fn slices_take_all() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x511c);
+    let query = random_bases(&mut random, 2_000);
+    let entries: Vec<Vec<Vec<u8>>> = (0..40)
+        .map(|_| {
+            let copy = diverged(&mut random, &query, 0.99);
+            vec![
+                [
+                    random_bases(&mut random, 500),
+                    copy,
+                    random_bases(&mut random, 500),
+                ]
+                .concat(),
+            ]
+        })
+        .collect();
+    let shard = test_shard(directory.path(), &entries);
+    let config = config(SearchStage::Align);
+    let (summary, events) = search(&shard, &query, false, &config, false);
+    assert_eq!(summary.sketch.possible_entries, 40);
+    assert_eq!(summary.align.confirmed_entries, 40);
+    assert!(
+        events
+            .values()
+            .all(|list| matches!(list.last(), Some(EntryEvent::Confirmed { .. })))
+    );
+    let (summary, events) = search(&shard, &query, false, &config, true);
+    assert!(matches!(
+        summary.completion,
+        Completion::Stopped(Stopped::Asked)
+    ));
+    assert_eq!(events.len(), 40);
+    let unfinished =
+        |list: &Vec<EntryEvent>| matches!(list.last(), Some(EntryEvent::Unfinished { .. }));
+    assert!(events.values().all(unfinished), "{events:?}");
+}
