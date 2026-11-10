@@ -25,7 +25,7 @@ const MAX_BLOCK_BYTES: u64 = 1 << 20;
 const FILL_BYTES: u64 = 1 << 20;
 /// Bytes of fetches in flight at once: an eighth of the RAM budget, within these bounds. Each
 /// fetch takes room for its bytes before it reads, so many large parts at once stay bounded.
-const FETCH_ROOM: std::ops::RangeInclusive<u64> = (32 << 20)..=(1 << 30);
+const FETCH_ROOM: RangeInclusive<u64> = (32 << 20)..=(1 << 30);
 /// Parts of a long read asked for ahead of the first, so its blocks stay in the cache until
 /// read.
 const PARTS_AHEAD: u64 = 16;
@@ -106,8 +106,6 @@ pub struct BlockCache {
     places: usize,
     /// Room for the bytes of fetches in flight, and all of it.
     fetch_room: (Arc<Semaphore>, u32),
-    /// The most hinted ranges fetched or waiting at once.
-    most_hints: usize,
     /// Blocks being fetched now, so another read waits for them instead of asking again.
     in_flight: Mutex<HashMap<BlockKey, Arc<Fetch>>>,
     runtime: Handle,
@@ -117,12 +115,7 @@ impl BlockCache {
     /// Builds the cache; disk reads and read-ahead run on `runtime`. Fails if the block size is
     /// not between 1 byte and 1 MiB or the disk level cannot be created.
     pub fn open(config: &CacheConfig, runtime: Handle) -> Result<Arc<Self>, StorageError> {
-        let block_bytes = config.block_bytes;
-        if block_bytes == 0 || block_bytes > MAX_BLOCK_BYTES {
-            return Err(StorageError::Config(format!(
-                "cache block size {block_bytes} is not between 1 and {MAX_BLOCK_BYTES} bytes"
-            )));
-        }
+        let block_bytes = checked_block_bytes(config.block_bytes)?;
         let mut storage = HybridCacheBuilder::new()
             .with_policy(HybridCachePolicy::WriteOnInsertion)
             .memory(config.ram_bytes as usize)
@@ -165,7 +158,6 @@ impl BlockCache {
                 let room = Self::fetch_room(config.ram_bytes) as u32;
                 (Arc::new(Semaphore::new(room as usize)), room)
             },
-            most_hints: config.read_ahead * HINTS_PER_PLACE,
             in_flight: Mutex::default(),
             runtime,
         }))
@@ -179,15 +171,9 @@ impl BlockCache {
         digest: &str,
         block_bytes: Option<u64>,
     ) -> Result<CachedSource, StorageError> {
-        let mut file = [0u8; 32];
-        hex::decode_to_slice(digest, &mut file)
-            .map_err(|_| StorageError::Config(format!("{digest:?} is not a SHA-256 digest")))?;
-        let block_bytes = block_bytes.unwrap_or(self.block_bytes);
-        if block_bytes == 0 || block_bytes > MAX_BLOCK_BYTES {
-            return Err(StorageError::Config(format!(
-                "cache block size {block_bytes} is not between 1 and {MAX_BLOCK_BYTES} bytes"
-            )));
-        }
+        let file = decode_digest(digest)
+            .ok_or_else(|| StorageError::Config(format!("{digest:?} is not a SHA-256 digest")))?;
+        let block_bytes = checked_block_bytes(block_bytes.unwrap_or(self.block_bytes))?;
         let part_bytes = inner.read_cost().part_bytes();
         Ok(CachedSource {
             inner,
@@ -228,7 +214,7 @@ impl BlockCache {
         if let Some(places) = &self.read_ahead {
             places.close();
             self.hints.close();
-            while self.hints.available_permits() < self.most_hints {
+            while self.hints.available_permits() < self.places * HINTS_PER_PLACE {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
@@ -378,16 +364,13 @@ impl BlockCache {
         let room = Arc::clone(room);
         self.runtime.block_on(room.acquire_many_owned(bytes)).ok()
     }
-}
 
-impl BlockCache {
     /// Drops the blocks of the file with SHA-256 digest `digest` and ETag version `version`,
     /// for a file of `size` bytes in blocks of `block_bytes` (the cache's size if `None`).
     pub fn forget(&self, digest: &str, block_bytes: Option<u64>, size: u64, version: u64) {
-        let mut file = [0u8; 32];
-        if hex::decode_to_slice(digest, &mut file).is_err() {
+        let Some(file) = decode_digest(digest) else {
             return;
-        }
+        };
         let block_bytes = block_bytes.unwrap_or(self.block_bytes).max(1);
         let file = FileKey {
             digest: file,
@@ -399,6 +382,23 @@ impl BlockCache {
             self.blocks.remove(&file.block(block));
         }
     }
+}
+
+/// `block_bytes` if it is between 1 byte and [`MAX_BLOCK_BYTES`].
+fn checked_block_bytes(block_bytes: u64) -> Result<u64, StorageError> {
+    if block_bytes == 0 || block_bytes > MAX_BLOCK_BYTES {
+        return Err(StorageError::Config(format!(
+            "cache block size {block_bytes} is not between 1 and {MAX_BLOCK_BYTES} bytes"
+        )));
+    }
+    Ok(block_bytes)
+}
+
+/// The 32 bytes of a SHA-256 digest in hex, or `None` if `digest` is not one.
+fn decode_digest(digest: &str) -> Option<[u8; 32]> {
+    let mut file = [0u8; 32];
+    hex::decode_to_slice(digest, &mut file).ok()?;
+    Some(file)
 }
 
 /// A source read through a [`BlockCache`].
