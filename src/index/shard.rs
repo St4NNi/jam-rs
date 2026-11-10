@@ -240,9 +240,10 @@ impl Shard {
     /// Wall seconds that opening the shard took, the first time they are asked for, then 0: a
     /// shard kept open, as by a server, counts its open once.
     pub fn take_open_seconds(&self) -> f64 {
-        match self.open_reported.swap(true, Ordering::Relaxed) {
-            false => self.open_seconds,
-            true => 0.0,
+        if self.open_reported.swap(true, Ordering::Relaxed) {
+            0.0
+        } else {
+            self.open_seconds
         }
     }
 

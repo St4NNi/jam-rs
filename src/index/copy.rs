@@ -47,13 +47,13 @@ pub fn copy_index(source: &Location, target: &Location) -> Result<CopySummary, I
     for file in files {
         let check = |path: &Path| {
             let local = LocalFile::open(path)?;
-            match local.size() == file.bytes && sha256_range(&local, 0..file.bytes)? == file.sha256
-            {
-                true => Ok(()),
-                false => Err(IndexError::Checksum(format!(
+            if local.size() == file.bytes && sha256_range(&local, 0..file.bytes)? == file.sha256 {
+                Ok(())
+            } else {
+                Err(IndexError::Checksum(format!(
                     "the copy of {} differs",
                     file.path
-                ))),
+                )))
             }
         };
         let from = source.open(&file.path, file.bytes)?;
@@ -82,11 +82,12 @@ fn check_index(location: &Location, head: &IndexHead) -> Result<(), IndexError> 
     let seeds = HEADER_BYTES..SeedFile::open(Arc::clone(&file))?.manifest_range().start;
     let same = copied.digest == head.digest
         && sha256_range(file.as_ref(), seeds)? == head.manifest.seeds_sha256;
-    match same {
-        true => Ok(()),
-        false => Err(IndexError::Checksum(
+    if same {
+        Ok(())
+    } else {
+        Err(IndexError::Checksum(
             "the copy of the index file differs".into(),
-        )),
+        ))
     }
 }
 

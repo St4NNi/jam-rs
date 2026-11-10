@@ -278,9 +278,12 @@ mod tests {
             .filter(|path| {
                 !path.to_string_lossy().contains(".etag") && !path.ends_with("etags.log")
             })
-            .map(|path| match path.is_dir() {
-                true => disk_bytes(&path),
-                false => std::fs::metadata(&path).unwrap().len(),
+            .map(|path| {
+                if path.is_dir() {
+                    disk_bytes(&path)
+                } else {
+                    std::fs::metadata(&path).unwrap().len()
+                }
             })
             .sum()
     }
