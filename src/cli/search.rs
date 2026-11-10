@@ -969,27 +969,40 @@ mod tests {
     }
 
     /// The arguments of `jam search` on `shard` and `queries` with `threads`, written to `out`.
-    fn search_args(shard: &Path, queries: &Path, threads: &str, out: &Path) -> SearchArgs {
+    fn search_args(shards: &[PathBuf], queries: &Path, threads: &str, out: &Path) -> SearchArgs {
         #[derive(Parser)]
         struct Line {
             #[command(flatten)]
             search: SearchArgs,
         }
-        let words = [shard.as_os_str(), queries.as_os_str()];
+        let words = (shards.iter().map(|shard| shard.as_os_str())).chain([queries.as_os_str()]);
         let more = ["-t", threads, "-o"].map(OsStr::new);
         let line = ["jam".as_ref()].into_iter().chain(words).chain(more);
         Line::parse_from(line.chain([out.as_os_str()])).search
     }
 
-    /// A shard of three entries and a file of queries that copy parts of them, one of them in
-    /// two entries, with the query `short` of a few bases third when given.
-    fn queries_and_shard(directory: &Path, short: bool) -> (PathBuf, PathBuf) {
+    /// A shard of three entries in `directory` and in each of `others`, and a file of queries
+    /// that copy parts of them, one of them in all entries, with a query of a few bases third
+    /// when `short`.
+    fn queries_and_shards(
+        directory: &Path,
+        others: &[&Path],
+        short: bool,
+    ) -> (Vec<PathBuf>, PathBuf) {
         let mut random = rng(0x5010);
         let shared = random_bases(&mut random, 2_000);
         let entries: Vec<Vec<Vec<u8>>> = (0..3)
             .map(|_| vec![[random_bases(&mut random, 20_000), shared.clone()].concat()])
             .collect();
-        test_shard(directory, &entries);
+        let directories = [directory].into_iter().chain(others.iter().copied());
+        // Each shard has its own name, as records name their shard.
+        let shards = (directories.enumerate().map(|(at, directory)| {
+            test_shard(directory, &entries);
+            let named = directory.join(format!("shard{at}.jam"));
+            std::fs::rename(directory.join("shard.jam"), &named).unwrap();
+            named
+        }))
+        .collect();
         let mut pieces = vec![
             entries[0][0][1_000..3_000].to_vec(),
             entries[1][0][5_000..6_500].to_vec(),
@@ -1005,7 +1018,7 @@ mod tests {
             .collect();
         let queries = directory.join("queries.fa");
         std::fs::write(&queries, text).unwrap();
-        (directory.join("shard.jam"), queries)
+        (shards, queries)
     }
 
     fn sorted(path: &Path) -> Vec<String> {
@@ -1018,13 +1031,13 @@ mod tests {
         lines
     }
 
-    /// Queries searched at the same time whose entries pass a limit are searched again alone,
-    /// once the other queries of their group have ended, and give the records of one thread and
-    /// of the default limits.
+    /// Queries searched at the same time in two shards whose entries pass a limit are searched
+    /// again alone, once the other queries of their group have ended, and the group starts again
+    /// after each; they give the records of one thread and of the default limits.
     #[test]
     fn solo_rerun_same() {
-        let directory = tempfile::tempdir().unwrap();
-        let (shard, queries) = queries_and_shard(directory.path(), false);
+        let (directory, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (shard, queries) = queries_and_shards(directory.path(), &[second.path()], false);
         let out = |name: &str| directory.path().join(name);
         let tiny = |config: &mut SearchConfig| config.align.max_fragment_bytes = 1;
         let (beside, reads) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -1053,7 +1066,7 @@ mod tests {
         )
         .unwrap();
         let default = sorted(&out("default"));
-        assert_eq!(default.len(), 7, "{default:?}");
+        assert_eq!(default.len(), 14, "{default:?}");
         assert_eq!(sorted(&out("one")), default);
         assert_eq!(sorted(&out("four")), default);
         assert_eq!(beside.load(Ordering::Relaxed), 0);
@@ -1074,7 +1087,7 @@ mod tests {
     #[test]
     fn failed_query_same() {
         let directory = tempfile::tempdir().unwrap();
-        let (shard, queries) = queries_and_shard(directory.path(), true);
+        let (shard, queries) = queries_and_shards(directory.path(), &[], true);
         let out = |name: &str| directory.path().join(name);
         let fixed = |_: u64, _: usize| 4 << 30;
         let one = run_with(
