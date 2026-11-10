@@ -441,35 +441,31 @@ impl SeedFile {
         }
         let mut hints: Vec<(u64, u64)> = groups.iter().map(|(r, _)| (r.start, r.end)).collect();
         will_need_ranges(self.source.as_ref(), &mut hints);
-        // A source that maps its bytes lends the span of all ranges, without a copy.
-        let end = ranges.iter().map(|range| range.end).max();
-        if let (Some(first), Some(end)) = (ranges.first(), end) {
-            let mut visited = Ok(());
-            let lent = (self.source).with_mapped(first.start, end - first.start, &mut |bytes| {
-                let mut each = ranges.iter().enumerate();
-                visited = each.try_for_each(|(index, range)| {
-                    let at = (range.start - first.start) as usize;
-                    visit(index, &bytes[at..at + (range.end - range.start) as usize])
-                });
-            });
-            if lent {
-                return visited;
-            }
-        }
-        // The buffer only grows, so its bytes are zeroed once, not before every read.
+        // The members of one joined read, from its bytes.
+        let mut members_of = |joined: &Range<u64>, members: Range<usize>, read: &[u8]| {
+            members.into_iter().try_for_each(|index| {
+                let range = &ranges[index];
+                let at = (range.start - joined.start) as usize;
+                visit(index, &read[at..at + (range.end - range.start) as usize])
+            })
+        };
+        // The buffer only grows, so its bytes are zeroed once, not before every read. A source
+        // that maps its bytes lends each joined read without a copy.
         let mut buffer = Vec::new();
         for (joined, members) in groups {
             let length = (joined.end - joined.start) as usize;
+            let mut visited = None;
+            let mut lent = |read: &[u8]| visited = Some(members_of(&joined, members.clone(), read));
+            if (self.source).with_mapped(joined.start, length as u64, &mut lent) {
+                visited.unwrap_or(Ok(()))?;
+                continue;
+            }
             if buffer.len() < length {
                 buffer.resize(length, 0);
             }
             let read = &mut buffer[..length];
             self.source.read_exact_at(joined.start, read)?;
-            for index in members {
-                let range = &ranges[index];
-                let at = (range.start - joined.start) as usize;
-                visit(index, &read[at..at + (range.end - range.start) as usize])?;
-            }
+            members_of(&joined, members, read)?;
         }
         Ok(())
     }
