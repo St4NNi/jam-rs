@@ -454,11 +454,22 @@ impl SeedFile {
         }
         let mut hints: Vec<(u64, u64)> = groups.iter().map(|(r, _)| (r.start, r.end)).collect();
         will_need_ranges(self.source.as_ref(), &mut hints);
-        // A source that maps its bytes lends spans of ranges of at most `MAP_BYTES`, without a
-        // copy; the first span that it does not lend, and all after it, are read. A range larger
-        // than one span is read alone. The buffer only grows, so its bytes are zeroed once, not
-        // before every read.
-        let (mut mapped, mut buffer) = (0, Vec::new());
+        // The buffer only grows, so its bytes are zeroed once, not before every read.
+        let mut buffer = Vec::new();
+        let mapped = self.lend_spans(ranges, &mut buffer, &mut visit)?;
+        self.read_groups(ranges, &groups, mapped, &mut buffer, &mut visit)
+    }
+
+    /// Visits `ranges` from spans of at most `MAP_BYTES` that the source lends without a copy,
+    /// and returns the index of the first range not visited: that of the first span the source
+    /// does not lend. A range larger than one span is read alone into `buffer`.
+    fn lend_spans(
+        &self,
+        ranges: &[Range<u64>],
+        buffer: &mut Vec<u8>,
+        visit: &mut impl FnMut(usize, &[u8]) -> Result<(), IndexError>,
+    ) -> Result<usize, IndexError> {
+        let mut mapped = 0;
         while let Some(first) = ranges.get(mapped) {
             if first.end - first.start > MAP_BYTES {
                 let length = (first.end - first.start) as usize;
@@ -492,8 +503,21 @@ impl SeedFile {
             visited?;
             mapped = span.end;
         }
+        Ok(mapped)
+    }
+
+    /// Reads the joined `groups` of `ranges` into `buffer` and visits their ranges from index
+    /// `from` on.
+    fn read_groups(
+        &self,
+        ranges: &[Range<u64>],
+        groups: &[(Range<u64>, Range<usize>)],
+        from: usize,
+        buffer: &mut Vec<u8>,
+        visit: &mut impl FnMut(usize, &[u8]) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
         for (joined, members) in groups {
-            if members.end <= mapped {
+            if members.end <= from {
                 continue;
             }
             let length = (joined.end - joined.start) as usize;
@@ -502,7 +526,7 @@ impl SeedFile {
             }
             let read = &mut buffer[..length];
             self.source.read_exact_at(joined.start, read)?;
-            let unread = members.start.max(mapped)..members.end;
+            let unread = members.start.max(from)..members.end;
             for index in unread {
                 let range = &ranges[index];
                 let at = (range.start - joined.start) as usize;
