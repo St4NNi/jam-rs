@@ -563,6 +563,55 @@ fn oversized_entry_aligned_again() {
     assert_eq!(events, expected_events);
 }
 
+/// A search that raises a limit lets go of the held seeds of its batch and of the lookups made
+/// once for its shards before the raise, and a later query of the batch then looks up its own
+/// keys and gets the events it gets alone.
+#[test]
+fn raise_lets_go() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x1e75);
+    let query = random_bases(&mut random, 75_000);
+    let mut flanked = |piece: &[u8]| {
+        let flank = |random: &mut _| random_bases(random, 2_000);
+        [flank(&mut random), piece.to_vec(), flank(&mut random)].concat()
+    };
+    let contigs = vec![flanked(&query[..3_000]), flanked(&query[3_000..])];
+    let shard = test_shard(directory.path(), &[contigs]);
+    let mut limited = config(SearchStage::Align);
+    limited.align.max_window_bases = 1;
+    let searcher = Searcher::new(&shard).unwrap();
+    let later_query = query[10_000..20_000].to_vec();
+    let pairs = [(&query[..], false), (&later_query[..], false)];
+    let mut prepared = searcher.prepare_kmers(&pairs, &limited);
+    let seeds = prepared[0].as_ref().unwrap().seeds_weak().unwrap();
+    let later = prepared[1].take().unwrap();
+    let shared = searcher.share_query(&query, false, &limited, u64::MAX);
+    assert!(later.holds_seeds() && shared.holds_lookups());
+    let searched = |query: &[u8], kmers, shared| {
+        let stop = AtomicBool::new(false);
+        let control = SearchControl {
+            deadline: None,
+            stop: &stop,
+        };
+        let (sender, receiver) = sync_channel(1 << 16);
+        let summary =
+            searcher.search_prepared(query, false, &limited, control, &sender, kmers, shared);
+        drop(sender);
+        let mut events = BTreeMap::<u32, Vec<EntryEvent>>::new();
+        for event in receiver {
+            events.entry(event.entry()).or_default().push(event);
+        }
+        (summary.unwrap(), events)
+    };
+    let (summary, _) = searched(&query, prepared[0].take(), Some(&shared));
+    assert_eq!(summary.raised.len(), 1);
+    assert!(seeds.upgrade().is_none(), "the held seeds are dropped");
+    assert!(!later.holds_seeds() && !shared.holds_lookups());
+    let (_, alone) = search(&shard, &later_query, false, &limited, false);
+    let (_, after) = searched(&later_query, Some(later), None);
+    assert_eq!(after, alone);
+}
+
 /// An entry raised twice aligns again only the contig that failed: its events are those of the
 /// default limits, and the last try reads the windows of that contig alone.
 #[test]

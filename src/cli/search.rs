@@ -3,7 +3,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::memory::{MemoryPlan, align_budget, align_budget_now};
+use super::memory::{MemoryPlan, align_budget_from, free_room};
 use super::rule::RuleArgs;
 use super::storage::{CacheArgs, ShardStorage, shard_name};
 use super::{CliError, output_writer};
@@ -156,16 +156,21 @@ fn open_shards(
 /// Searches every query record in every shard and writes the records. Fails when a search did
 /// not complete, after all records are written.
 pub fn run(args: &SearchArgs) -> Result<(), CliError> {
-    run_with(args, |_| {}, |budget, _| budget)
+    run_with(args, &RunHooks::default())
 }
 
-/// As `run`, with the settings changed by `adjust`, and with the stage 3 budget of a query
-/// searched alone given by `room` from the budget read and the searches running beside it.
-fn run_with(
-    args: &SearchArgs,
-    adjust: impl Fn(&mut SearchConfig),
-    room: impl Fn(u64, usize) -> u64,
-) -> Result<(), CliError> {
+/// What a test changes of a run: its settings, the RAM it reads as free at its start, and the
+/// stage 3 budget of each query searched alone, from the budget of the run and the queries
+/// searched beside it.
+#[derive(Default)]
+struct RunHooks<'a> {
+    adjust: Option<&'a dyn Fn(&mut SearchConfig)>,
+    free: Option<&'a dyn Fn() -> Option<u64>>,
+    room: Option<&'a dyn Fn(u64, usize) -> u64>,
+}
+
+/// As `run`, with the changes of `hooks`.
+fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     if let Some(note) = args.rule.rule().identity_note() {
         eprintln!("jam: {note}");
     }
@@ -178,7 +183,9 @@ fn run_with(
         return run_remote(args, server);
     }
     let mut config = settings_of(args)?.apply(&SearchConfig::default())?;
-    adjust(&mut config);
+    if let Some(adjust) = hooks.adjust {
+        adjust(&mut config);
+    }
     // One thread pool for the whole run; the searches run on it and build none of their own.
     let pool = match args.threads {
         Some(threads) => Some(
@@ -203,9 +210,11 @@ fn run_with(
     if let Some(line) = storage.budget_line().filter(|_| args.verbose > 0) {
         eprintln!("{line}");
     }
-    config.align.memory_budget = align_budget(storage.ram_budget(), at_once);
-    // How the RAM free once the shards are open is shared among the parts of the run.
-    let plan = MemoryPlan::now(storage.ram_budget(), at_once);
+    // The RAM free once the shards are open gives the stage 3 budget of every query searched
+    // alone, as before batches and tables take any, and the plan of the run.
+    let free = hooks.free.map_or_else(free_room, |free| free());
+    config.align.memory_budget = align_budget_from(free, storage.ram_budget(), at_once);
+    let plan = MemoryPlan::of(free, storage.ram_budget(), at_once);
     if args.verbose > 1 {
         eprintln!("{}", plan.line());
     }
@@ -286,11 +295,9 @@ fn run_with(
         let (name, sequence) = &batch[index];
         sink.totals = QueryTotals::new(name);
         let query = Query { name, sequence };
-        // The room to raise a limit is read again for each query, as the use of memory changes.
-        // The contig tables kept so far count as free, as a raise empties them.
-        let held = storage.tables_usage() as u64;
-        let read = align_budget_now(storage.ram_budget(), held, at_once);
-        let budget = room(read, active.load(Ordering::Relaxed));
+        // The budget of the start of the run: a raise lets go of what the run keeps since then.
+        let (start, beside) = (config.align.memory_budget, active.load(Ordering::Relaxed));
+        let budget = hooks.room.map_or(start, |room| room(start, beside));
         let config = SearchConfig {
             align: AlignStageConfig {
                 memory_budget: budget,
@@ -929,7 +936,7 @@ impl Sink {
 #[cfg(test)]
 mod tests {
     use super::{
-        AtomicUsize, CliError, MemoryPlan, MissCount, Ordering, SearchArgs, SearchConfig,
+        AtomicUsize, CliError, MemoryPlan, MissCount, Ordering, RunHooks, SearchArgs, SearchConfig,
         batch_keys, each_batch, group_size, query_bytes, run_with,
     };
     use crate::cli::Cli;
@@ -1118,30 +1125,35 @@ mod tests {
         let out = |name: &str| directory.path().join(name);
         let tiny = |config: &mut SearchConfig| config.align.max_fragment_bytes = 1;
         let (beside, reads) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let room = |_: u64, running: usize| {
+        let (free, budget) = start_free();
+        let (one_free, four_free) = (start_free().0, start_free().0);
+        let room = |start: u64, running: usize| {
+            assert_eq!(start, budget);
             beside.fetch_max(running, Ordering::Relaxed);
             reads.fetch_add(1, Ordering::Relaxed);
-            4 << 30
+            start
         };
-        let fixed = |_: u64, _: usize| 4 << 30;
+        let default = RunHooks {
+            free: Some(&free),
+            ..RunHooks::default()
+        };
+        let one = RunHooks {
+            adjust: Some(&tiny),
+            free: Some(&one_free),
+            room: None,
+        };
+        let four = RunHooks {
+            adjust: Some(&tiny),
+            free: Some(&four_free),
+            room: Some(&room),
+        };
         run_with(
             &search_args(&shard, &queries, "1", &out("default")),
-            |_| {},
-            fixed,
+            &default,
         )
         .unwrap();
-        run_with(
-            &search_args(&shard, &queries, "1", &out("one")),
-            tiny,
-            fixed,
-        )
-        .unwrap();
-        run_with(
-            &search_args(&shard, &queries, "4", &out("four")),
-            tiny,
-            room,
-        )
-        .unwrap();
+        run_with(&search_args(&shard, &queries, "1", &out("one")), &one).unwrap();
+        run_with(&search_args(&shard, &queries, "4", &out("four")), &four).unwrap();
         let default = sorted(&out("default"));
         assert_eq!(default.len(), 14, "{default:?}");
         assert_eq!(sorted(&out("one")), default);
@@ -1159,6 +1171,64 @@ mod tests {
         assert_eq!(names("four"), names("default"));
     }
 
+    /// A reading of the free RAM for one run: 4,608 MiB at the start, 256 MiB less at any later
+    /// reading, as the batch and the tables of the run take it; and the stage 3 budget of d3ced19
+    /// for one search on the first reading, 3,072 MiB.
+    fn start_free() -> (impl Fn() -> Option<u64>, u64) {
+        let reads = AtomicUsize::new(0);
+        let free = move || {
+            let later = reads.fetch_add(1, Ordering::Relaxed) > 0;
+            Some((4_608u64 - if later { 256 } else { 0 }) << 20)
+        };
+        (free, 3_072 << 20)
+    }
+
+    /// An early query of a batch whose entry passes a limit is searched again alone with the
+    /// budget of the start of the run, and the batch gives the records of one thread and of the
+    /// default limits.
+    #[test]
+    fn early_rerun_same() {
+        let directory = tempfile::tempdir().unwrap();
+        let (shard, queries) = queries_and_shards(directory.path(), &[], false);
+        let out = |name: &str| directory.path().join(name);
+        // The windows of the third query, about 19 kb, pass this limit; those of the others not.
+        let narrow = |config: &mut SearchConfig| config.align.max_window_bases = 17_000;
+        let (free, budget) = start_free();
+        let (one_free, four_free) = (start_free().0, start_free().0);
+        let reads = AtomicUsize::new(0);
+        let room = |start: u64, _: usize| {
+            assert_eq!(start, budget);
+            reads.fetch_add(1, Ordering::Relaxed);
+            start
+        };
+        let default = RunHooks {
+            free: Some(&free),
+            ..RunHooks::default()
+        };
+        let one = RunHooks {
+            adjust: Some(&narrow),
+            free: Some(&one_free),
+            room: None,
+        };
+        let four = RunHooks {
+            adjust: Some(&narrow),
+            free: Some(&four_free),
+            room: Some(&room),
+        };
+        run_with(
+            &search_args(&shard, &queries, "1", &out("default")),
+            &default,
+        )
+        .unwrap();
+        run_with(&search_args(&shard, &queries, "1", &out("one")), &one).unwrap();
+        run_with(&search_args(&shard, &queries, "4", &out("four")), &four).unwrap();
+        let default = sorted(&out("default"));
+        assert_eq!(sorted(&out("one")), default);
+        assert_eq!(sorted(&out("four")), default);
+        // Only the third query was searched alone; the others were searched at the same time.
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+
     /// A query that fails among queries searched at the same time fails the run after the
     /// records of the queries before it, as on one thread.
     #[test]
@@ -1166,17 +1236,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let (shard, queries) = queries_and_shards(directory.path(), &[], true);
         let out = |name: &str| directory.path().join(name);
-        let fixed = |_: u64, _: usize| 4 << 30;
-        let one = run_with(
-            &search_args(&shard, &queries, "1", &out("one")),
-            |_| {},
-            fixed,
-        );
-        let four = run_with(
-            &search_args(&shard, &queries, "4", &out("four")),
-            |_| {},
-            fixed,
-        );
+        let hooks = RunHooks::default();
+        let one = run_with(&search_args(&shard, &queries, "1", &out("one")), &hooks);
+        let four = run_with(&search_args(&shard, &queries, "4", &out("four")), &hooks);
         assert!(matches!(one, Err(CliError::Search { .. })), "{one:?}");
         assert!(matches!(four, Err(CliError::Search { .. })), "{four:?}");
         let written = sorted(&out("one"));

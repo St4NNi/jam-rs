@@ -47,9 +47,9 @@ pub(super) fn available() -> Option<u64> {
 /// and, of the rest, a share for the contig tables, one for the lookup keys and records of one
 /// batch of queries, and one for the queries searched at the same time. The first three are fixed
 /// demands, which can exceed the free RAM; then the shares are zero. Otherwise all parts sum to at
-/// most the free RAM, so more RAM gives larger shares. The stage 3 budget is no share: it is
-/// read from the free RAM before each query searched alone, when no other query runs and the
-/// contig tables are given back.
+/// most the free RAM, so more RAM gives larger shares. The stage 3 budget is no share: it is that
+/// of the RAM free at the start of the run, for every query searched alone, and before a limit is
+/// raised the contig tables, the held seeds of a batch and the lookups made once are let go.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct MemoryPlan {
     /// The free RAM read, or the fixed stage 3 budget and one search when it is not known.
@@ -120,7 +120,11 @@ impl MemoryPlan {
 /// free now, less `taken` and what the searches take, shared by the searches. Without a known
 /// free RAM, the fixed budget of the stage 3 settings, which it says on the standard error.
 pub(super) fn align_budget(taken: u64, searches: usize) -> u64 {
-    let free = free_room();
+    align_budget_from(free_room(), taken, searches)
+}
+
+/// As `align_budget`, with `free` bytes free.
+pub(super) fn align_budget_from(free: Option<u64>, taken: u64, searches: usize) -> u64 {
     if free.is_none() {
         let fixed = ByteSize(AlignStageConfig::default().memory_budget);
         eprintln!(
@@ -132,15 +136,9 @@ pub(super) fn align_budget(taken: u64, searches: usize) -> u64 {
     align_budget_of(free, taken, 0, searches)
 }
 
-/// As `align_budget`, with the RAM free now, and without the line on the standard error. The
-/// `held` bytes of contig tables that the shards keep count as free, as a raise empties them.
-pub(super) fn align_budget_now(taken: u64, held: u64, searches: usize) -> u64 {
-    align_budget_of(free_room(), taken, held, searches)
-}
-
 /// The RAM free now for the process: the room of its cgroup, or the RAM the machine has
 /// available, whichever is less.
-fn free_room() -> Option<u64> {
+pub(super) fn free_room() -> Option<u64> {
     lowest_of(|text| cgroup_room(text, Path::new(ROOT)))
 }
 

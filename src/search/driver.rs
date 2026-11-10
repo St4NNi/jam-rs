@@ -135,9 +135,39 @@ pub struct SearchSummary {
 /// and one query's share of the time of the pass.
 #[derive(Debug)]
 pub struct PreparedKmers {
-    held: Arc<Vec<(u64, StoredSeed)>>,
-    bits: Arc<HeldBits>,
+    seeds: Arc<BatchSeeds>,
     time: PartTime,
+}
+
+/// The held seeds of a batch of queries, kept for its searches until one of them raises a limit
+/// of stage 3: then they are let go, so the raise has their memory, and the later queries of the
+/// batch look up their own keys.
+type BatchSeeds = Mutex<Option<Arc<HeldSeeds>>>;
+
+/// The stored seeds of the held seed keys of a batch, ascending by key, and their bit filter.
+#[derive(Debug)]
+struct HeldSeeds {
+    held: Vec<(u64, StoredSeed)>,
+    bits: HeldBits,
+}
+
+impl PreparedKmers {
+    /// The held seeds, once a search of the batch let them go `None`.
+    fn held(&self) -> Option<Arc<HeldSeeds>> {
+        lock(&self.seeds).clone()
+    }
+
+    /// Whether the held seeds of the batch are still kept, in tests.
+    #[cfg(test)]
+    pub(super) fn holds_seeds(&self) -> bool {
+        self.held().is_some()
+    }
+
+    /// A weak reference to the held seeds, which ends once they are dropped, in tests.
+    #[cfg(test)]
+    pub(super) fn seeds_weak(&self) -> Option<std::sync::Weak<impl Sized + use<>>> {
+        self.held().map(|held| Arc::downgrade(&held))
+    }
 }
 
 /// One bit for each value of the top bits of a seed key, set for the held keys, about 16 bits
@@ -179,11 +209,21 @@ pub struct SharedQuery {
     config: SearchConfig,
     masked: Vec<Interval>,
     prepared: Option<PreparedQuery>,
-    /// All lookups of the plan with their query starts, and the query k-mers.
-    lookups: Option<(Vec<(u64, u32)>, u64)>,
+    /// All lookups of the plan with their query starts, and the query k-mers, until a search of
+    /// the query raises a limit of stage 3 and lets them go.
+    lookups: SharedLookups,
 }
 
+/// All lookups of a query with their query starts, and the query k-mers, while they are kept.
+type SharedLookups = Mutex<Option<Arc<(Vec<(u64, u32)>, u64)>>>;
+
 impl SharedQuery {
+    /// Whether the lookups made once are still kept, in tests.
+    #[cfg(test)]
+    pub(super) fn holds_lookups(&self) -> bool {
+        lock(&self.lookups).is_some()
+    }
+
     /// Whether the parts were made for `query` with these settings and the seed scheme `scheme`.
     pub(super) fn fits(
         &self,
@@ -350,7 +390,7 @@ impl<'a> Searcher<'a> {
             },
             masked,
             prepared,
-            lookups,
+            lookups: Mutex::new(lookups.map(Arc::new)),
         }
     }
 
@@ -381,16 +421,16 @@ impl<'a> Searcher<'a> {
                 counts.push(Some(count));
                 keys.append(&mut own);
             }
-            let held = Arc::new(held_seeds(self.shard.seed_file(), keys)?);
-            let bits = Arc::new(HeldBits::new(&held));
+            let held = held_seeds(self.shard.seed_file(), keys)?;
+            let bits = HeldBits::new(&held);
+            let seeds = Arc::new(Mutex::new(Some(Arc::new(HeldSeeds { held, bits }))));
             let time = start.finish();
             let total: u64 = counts.iter().flatten().sum();
             Ok::<_, SearchError>(
                 (counts.into_iter())
                     .map(|count| {
                         count.map(|count| PreparedKmers {
-                            held: Arc::clone(&held),
-                            bits: Arc::clone(&bits),
+                            seeds: Arc::clone(&seeds),
                             time: time.share(count as f64 / total.max(1) as f64),
                         })
                     })
@@ -463,9 +503,9 @@ impl<'a> Searcher<'a> {
             return Ok(summary);
         }
         // The query tables are built on the threads of the search too.
-        let (held, prepared_time) = match prepared {
-            Some(prepared) => (Some((prepared.held, prepared.bits)), prepared.time),
-            None => (None, PartTime::default()),
+        let (held, batch, prepared_time) = match prepared {
+            Some(prepared) => (prepared.held(), Some(prepared.seeds), prepared.time),
+            None => (None, None, PartTime::default()),
         };
         let search = || {
             let start = PartStart::now();
@@ -486,11 +526,14 @@ impl<'a> Searcher<'a> {
                     let seeds = self.shard.seed_file();
                     // The stored seeds of the held keys, so stage 1 reads no bucket again.
                     let mut known = Vec::new();
-                    let is_held = |(held, bits): &(Arc<Vec<_>>, Arc<HeldBits>), key| {
-                        bits.may_hold(key) && held.binary_search_by_key(&key, |&(k, _)| k).is_ok()
+                    let is_held = |held: &HeldSeeds, key| {
+                        let found = |held: &[(u64, StoredSeed)]| {
+                            held.binary_search_by_key(&key, |&(k, _)| k).is_ok()
+                        };
+                        held.bits.may_hold(key) && found(&held.held)
                     };
-                    let shared_lookups = shared.and_then(|shared| shared.lookups.as_ref());
-                    let kmers = match shared_lookups {
+                    let shared_lookups = shared.and_then(|shared| lock(&shared.lookups).clone());
+                    let kmers = match shared_lookups.as_deref() {
                         // The lookups made once for all shards, of which this one keeps its own.
                         Some((all, exact)) => (|| {
                             control.check()?;
@@ -553,10 +596,13 @@ impl<'a> Searcher<'a> {
                 control,
                 events,
                 low_complexity,
-                known: held.as_ref().map_or(&own_known, |(held, _)| held),
+                batch: batch.as_deref(),
+                shared,
                 passed: &passed,
             };
-            let mut summary = self.run(&query_kmers, circular, &plan, budget, &request, start);
+            let known = (held, own_known);
+            let run = (&query_kmers, circular, &plan, budget);
+            let mut summary = self.run(run, known, &request, start);
             summary.seed_mismatches = plan.level() as u8;
             summary.times.prepare_query = summary.times.prepare_query.plus(&prepared_time);
             Ok(summary)
@@ -572,12 +618,12 @@ impl<'a> Searcher<'a> {
 
     /// Stage 1 runs in parallel chunks; then each worker takes the next candidate entry, highest
     /// coverage bound first, through stages 2 and 3, so the events of an entry come in order.
+    /// The stored seeds that the lookups found already, `known`, serve stage 1 alone and are
+    /// let go after it.
     fn run(
         &self,
-        query_kmers: &QueryKmers,
-        circular: bool,
-        plan: &LookupPlan,
-        budget: MaxMiss,
+        (query_kmers, circular, plan, budget): (&QueryKmers, bool, &LookupPlan, MaxMiss),
+        known: (Option<Arc<HeldSeeds>>, Vec<(u64, StoredSeed)>),
         request: &Request<'_>,
         start: PartStart,
     ) -> SearchSummary {
@@ -610,14 +656,20 @@ impl<'a> Searcher<'a> {
             return summary;
         }
         let start = PartStart::now();
-        let mut sketch = match sketch_stage_known(
+        let (held, own_known) = known;
+        let known = held
+            .as_deref()
+            .map_or(&own_known[..], |held| &held.held[..]);
+        let sketch = sketch_stage_known(
             self.shard.seed_file(),
             query_kmers,
-            request.known,
+            known,
             &bound,
             self.sketch_limits(config),
             control,
-        ) {
+        );
+        drop((held, own_known));
+        let mut sketch = match sketch {
             Ok(sketch) => sketch,
             Err(error) => {
                 summary.completion = error.into();
@@ -718,6 +770,16 @@ impl<'a> Searcher<'a> {
         let mut undecided = false;
         // The contig tables kept for later entries give back their memory to the raises.
         let _paused = (!passed.is_empty()).then(|| self.shard.paused_tables());
+        // A raise has the memory of the held seeds of the batch and of the lookups made once for
+        // the shards: the later searches look up their own keys.
+        if !passed.is_empty() && request.config.align.memory_budget > 0 {
+            if let Some(batch) = request.batch {
+                drop(lock(batch).take());
+            }
+            if let Some(shared) = request.shared {
+                drop(lock(&shared.lookups).take());
+            }
+        }
         for (located, first) in passed {
             let entry = located.entry;
             if !matches!(summary.completion, Completion::Complete) {
@@ -1020,8 +1082,10 @@ struct Request<'a> {
     events: &'a SyncSender<EntryEvent>,
     /// Query bases in low-complexity stretches.
     low_complexity: u64,
-    /// The stored seeds of seed keys that the lookups found already, ascending by key.
-    known: &'a [(u64, StoredSeed)],
+    /// The held seeds of the batch of the query and the parts shared with other shards, which a
+    /// raise of a limit lets go.
+    batch: Option<&'a BatchSeeds>,
+    shared: Option<&'a SharedQuery>,
     /// The entries that passed a limit of stage 3, with the error of the limit.
     passed: &'a Mutex<Vec<(LocatedEntry, AlignStageError)>>,
 }

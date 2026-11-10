@@ -118,6 +118,7 @@ impl ShardStorage {
     }
 
     /// The bytes that the contig tables of the shards hold, which a raise of a limit empties.
+    #[cfg(test)]
     pub(super) fn tables_usage(&self) -> usize {
         self.tables.usage()
     }
