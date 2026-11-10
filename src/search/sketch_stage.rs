@@ -225,9 +225,10 @@ pub fn sketch_stage_known(
     let few = (candidates.iter())
         .filter(|(_, hit_starts)| *hit_starts < bound.min_hits())
         .count();
-    let min_hits = match few > FEW_HIT_ENTRIES {
-        true => bound.min_hits(),
-        false => 1,
+    let min_hits = if few > FEW_HIT_ENTRIES {
+        bound.min_hits()
+    } else {
+        1
     };
     let kept = candidates.len();
     let mut candidates: Vec<PossibleEntry> = (candidates.into_iter())

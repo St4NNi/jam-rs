@@ -70,9 +70,10 @@ impl LookupPlan {
 
     /// The highest level of the plan: 0 exact, 1 or 2 mismatches, 3 also one indel.
     pub fn level(&self) -> usize {
-        match self.indels {
-            true => 3,
-            false => self.full + usize::from(self.sampled > 0),
+        if self.indels {
+            3
+        } else {
+            self.full + usize::from(self.sampled > 0)
         }
     }
 
@@ -215,9 +216,10 @@ fn planned(
         }
     };
     let cheap = |r: usize| r < 2 || starts <= full_two_limit(k, w);
-    let one_hit = match two_at_level_two {
-        true => one_hit_budget(budget),
-        false => budget,
+    let one_hit = if two_at_level_two {
+        one_hit_budget(budget)
+    } else {
+        budget
     };
     let two_hits = |r: usize| {
         two_at_level_two && two_hit_bound(models, rule, budget, length, circular, r).is_some()
@@ -229,9 +231,10 @@ fn planned(
     if let Some(r) = proven {
         return plan(r, 0, true);
     }
-    let target = match rule.min_identity >= HIGH_IDENTITY {
-        true => HIGH_IDENTITY_HITS,
-        false => EXPECTED_HITS,
+    let target = if rule.min_identity >= HIGH_IDENTITY {
+        HIGH_IDENTITY_HITS
+    } else {
+        EXPECTED_HITS
     };
     let needed = target / per_start;
     match (0..3).find(|&r| chance(r) >= needed) {
@@ -241,9 +244,10 @@ fn planned(
             let sampled = ((share * starts as f64).ceil() as u64).clamp(1, starts);
             // Level 1 is cheap (76 lookups per k-mer), so it goes on every k-mer; only level 2
             // is sampled.
-            match sampled == starts || r == 1 {
-                true => plan(r, 0, false),
-                false => plan(r - 1, sampled, false),
+            if sampled == starts || r == 1 {
+                plan(r, 0, false)
+            } else {
+                plan(r - 1, sampled, false)
             }
         }
         None => plan(2, 0, false),
@@ -404,9 +408,10 @@ mod tests {
             let percent = (100.0 * plan.sampled as f64 / plan.starts as f64).round();
             assert_eq!(percent as u64, share, "{at}");
             assert_eq!((plan.indels, plan.proven), (indels, proven), "{at}");
-            let target = match identity >= HIGH_IDENTITY {
-                true => HIGH_IDENTITY_HITS,
-                false => EXPECTED_HITS,
+            let target = if identity >= HIGH_IDENTITY {
+                HIGH_IDENTITY_HITS
+            } else {
+                EXPECTED_HITS
             };
             if !proven && plan.full < 2 {
                 assert!(plan.expected_hits >= target - 0.01, "{at}");

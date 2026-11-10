@@ -109,18 +109,20 @@ impl<'a> CoverageBound<'a> {
     /// The modeled total chance of missing a qualifying entry: the seed miss bound, plus the
     /// chance the pruning spends, `n * U(a + 1)`, when it is on.
     pub fn total_miss(&self) -> f64 {
-        let pruning = match self.prunes() {
-            true => self.starts(self.allowance) as f64 * self.stretch_miss(self.allowance),
-            false => 0.0,
+        let pruning = if self.prunes() {
+            self.starts(self.allowance) as f64 * self.stretch_miss(self.allowance)
+        } else {
+            0.0
         };
         (self.seed_miss_bound() + pruning).min(1.0)
     }
 
     /// The starts of a seedless stretch of a + 1 bases: L on a circular query, else L - a.
     fn starts(&self, allowance: u64) -> u64 {
-        match self.circular {
-            true => self.query_length,
-            false => self.query_length.saturating_sub(allowance).max(1),
+        if self.circular {
+            self.query_length
+        } else {
+            self.query_length.saturating_sub(allowance).max(1)
         }
     }
 

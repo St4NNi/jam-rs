@@ -310,9 +310,12 @@ fn few_hit_entries_dropped() {
     // The same seed part, so the same coverage bounds; only the hit minimum differs.
     let one = bound(5_000, 0);
     let two = one.with_min_hits(2, one.seed_miss_bound(), MaxMiss::default());
-    let starts = |candidate: &PossibleEntry| match candidate.containment_estimate < 1.0 {
-        true => (candidate.containment_estimate * expected).round() as u64,
-        false => u64::MAX,
+    let starts = |candidate: &PossibleEntry| {
+        if candidate.containment_estimate < 1.0 {
+            (candidate.containment_estimate * expected).round() as u64
+        } else {
+            u64::MAX
+        }
     };
     let frequent = SketchLimits {
         frequent_seed_entries: 1,
