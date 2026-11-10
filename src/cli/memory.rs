@@ -45,7 +45,8 @@ pub(super) fn available() -> Option<u64> {
 /// How a search run shares the RAM free for it once its shards are open: the pins and the block
 /// cache, the working memory of each search at once, a margin for estimates that are too low,
 /// and, of the rest, a share for the contig tables, one for the lookup keys and records of one
-/// batch of queries, and one for the queries searched at the same time. The first three are fixed
+/// batch of queries, one for the events that queries searched at the same time keep until the
+/// queries before them are written, and one for those queries. The first three are fixed
 /// demands, which can exceed the free RAM; then the shares are zero. Otherwise all parts sum to at
 /// most the free RAM, so more RAM gives larger shares. The stage 3 budget is no share: it is that
 /// of the RAM free at the start of the run, for every query searched alone, and before a limit is
@@ -59,6 +60,7 @@ pub(super) struct MemoryPlan {
     pub margin: u64,
     pub tables: u64,
     pub batch: u64,
+    pub events: u64,
     pub together: u64,
 }
 
@@ -70,7 +72,8 @@ impl MemoryPlan {
     }
 
     /// The plan with `free` bytes free. The margin is an eighth of them; of the rest, the contig
-    /// tables take an eighth, a batch a quarter, and the queries at the same time the remainder.
+    /// tables take an eighth, a batch a quarter, the kept events an eighth, and the queries at the
+    /// same time the remainder.
     pub(super) fn of(free: Option<u64>, storage: u64, searches: usize) -> Self {
         let searches = SEARCH_BYTES.saturating_mul(searches.max(1) as u64);
         let free = free.unwrap_or_else(|| {
@@ -85,11 +88,12 @@ impl MemoryPlan {
             margin: free / 8,
             tables: 0,
             batch: 0,
+            events: 0,
             together: 0,
         };
         let rest = free.saturating_sub(plan.fixed());
-        (plan.tables, plan.batch) = (rest / 8, rest / 4);
-        plan.together = rest - plan.tables - plan.batch;
+        (plan.tables, plan.batch, plan.events) = (rest / 8, rest / 4, rest / 8);
+        plan.together = rest - plan.tables - plan.batch - plan.events;
         plan
     }
 
@@ -103,13 +107,15 @@ impl MemoryPlan {
         let size = |bytes| ByteSize(bytes).display().iec().to_string();
         format!(
             "jam: memory plan of {} free: {} pins and block cache, {} for the searches, {} margin, \
-             {} contig tables, {} for one batch, {} for queries at the same time",
+             {} contig tables, {} for one batch, {} for kept events, {} for queries at the same \
+             time",
             size(self.free),
             size(self.storage),
             size(self.searches),
             size(self.margin),
             size(self.tables),
             size(self.batch),
+            size(self.events),
             size(self.together)
         )
     }
@@ -407,7 +413,7 @@ mod tests {
             for storage in [0, gib, 6 * gib] {
                 for searches in [1, 4, 16] {
                     let plan = MemoryPlan::of(Some(free), storage, searches);
-                    let shares = plan.tables + plan.batch + plan.together;
+                    let shares = plan.tables + plan.batch + plan.events + plan.together;
                     let fixed = plan.storage + plan.searches + plan.margin;
                     assert_eq!(plan.fixed(), fixed);
                     // Fixed demands above the free RAM leave no shares; else all parts fit.
@@ -426,16 +432,19 @@ mod tests {
         // 512 MiB free and one search: 1,600 MiB of fixed demands, so no shares.
         let small = MemoryPlan::of(Some(gib / 2), 0, 1);
         assert_eq!(small.fixed(), (1_600u64) << 20);
-        assert_eq!((small.tables, small.batch, small.together), (0, 0, 0));
+        assert_eq!(
+            (small.tables, small.batch, small.events, small.together),
+            (0, 0, 0, 0)
+        );
         // An extreme search count without a known free RAM saturates instead of overflowing.
         assert_eq!(MemoryPlan::of(None, 0, usize::MAX).free, u64::MAX);
         // 16 GiB free, a local shard and one search: 2 GiB margin and 12.5 GiB to share.
         let plan = MemoryPlan::of(Some(16 * gib), 0, 1);
         assert_eq!(
-            (plan.margin, plan.tables, plan.batch),
-            (2 * gib, 25 * gib / 16, 25 * gib / 8)
+            (plan.margin, plan.tables, plan.batch, plan.events),
+            (2 * gib, 25 * gib / 16, 25 * gib / 8, 25 * gib / 16)
         );
-        assert_eq!(plan.together, 125 * gib / 16);
+        assert_eq!(plan.together, 25 * gib / 4);
         assert!(
             plan.line().contains("1.6 GiB contig tables"),
             "{}",

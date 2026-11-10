@@ -6,6 +6,8 @@ use super::LocatedEntry;
 use super::align_stage::{AlignStageError, AlignedEntry};
 use super::control::Stopped;
 use super::error::SearchError;
+use crate::align::{EditRun, Interval};
+use crate::decide::Fragment;
 use crate::index::Contig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -90,6 +92,52 @@ impl EntryEvent {
             Self::Located(located, _) => located.entry,
             Self::Confirmed { aligned, .. } => aligned.entry,
         }
+    }
+
+    /// The bytes the event holds, about: its own size and the capacities of its lists, with 64
+    /// bytes for each contig of a map.
+    pub fn held_bytes(&self) -> u64 {
+        let contigs = |contigs: &BTreeMap<u32, Contig>| {
+            (contigs.values())
+                .map(|contig| 64 + contig.name.capacity())
+                .sum::<usize>()
+        };
+        let fragment = |fragment: &Fragment| {
+            size_of::<Fragment>()
+                + fragment.query_segments.capacity() * size_of::<Interval>()
+                + fragment.alignment.runs.capacity() * size_of::<EditRun>()
+        };
+        let held = match self {
+            Self::Located(located, map) => {
+                let windows = (located.alignment_windows.iter())
+                    .map(|windows| size_of_val(windows) + windows.ranges.capacity() * 16)
+                    .sum::<usize>();
+                windows + contigs(map)
+            }
+            Self::Confirmed {
+                aligned,
+                contigs: map,
+            } => {
+                let mosaic = &aligned.decision.mosaic;
+                let intervals = mosaic.covered_intervals.capacity() + mosaic.gaps.capacity();
+                let primary = mosaic.primary.iter().map(|selected| &selected.fragment);
+                let fragments = primary
+                    .chain(&mosaic.alternatives)
+                    .map(fragment)
+                    .sum::<usize>();
+                let limit = aligned
+                    .limited
+                    .as_ref()
+                    .map_or(0, |limited| limited.limit.capacity());
+                size_of::<AlignedEntry>()
+                    + intervals * size_of::<Interval>()
+                    + fragments
+                    + limit
+                    + contigs(map)
+            }
+            _ => 0,
+        };
+        (size_of::<Self>() + held) as u64
     }
 }
 

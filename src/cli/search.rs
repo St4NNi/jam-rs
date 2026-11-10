@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant};
 
@@ -159,14 +159,56 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
     run_with(args, &RunHooks::default())
 }
 
-/// What a test changes of a run: its settings, the RAM it reads as free at its start, and the
+/// What a test changes of a run: its settings, the RAM it reads as free at its start, the
 /// stage 3 budget of each query searched alone, from the budget of the run and the queries
-/// searched beside it.
+/// searched beside it, and the share of the kept events with the count of their bytes.
 #[derive(Default)]
 struct RunHooks<'a> {
     adjust: Option<&'a dyn Fn(&mut SearchConfig)>,
     free: Option<&'a dyn Fn() -> Option<u64>>,
     room: Option<&'a dyn Fn(u64, usize) -> u64>,
+    events: Option<(u64, &'a AtomicU64)>,
+}
+
+/// The events of one query in one shard kept while it is searched beside other queries, with
+/// their bytes counted in `held` for as long as they are kept.
+struct KeptEvents<'a> {
+    events: Vec<EntryEvent>,
+    bytes: u64,
+    held: &'a AtomicU64,
+}
+
+impl<'a> KeptEvents<'a> {
+    fn new(held: &'a AtomicU64) -> Self {
+        Self {
+            events: Vec::new(),
+            bytes: 0,
+            held,
+        }
+    }
+
+    /// Keeps `event` while the events of all queries fit `room`; once they do not, `full` is
+    /// set and this and every later event of the group fail, which stops their searches.
+    fn keep(&mut self, event: EntryEvent, room: u64, full: &AtomicBool) -> Result<(), CliError> {
+        if full.load(Ordering::Relaxed) {
+            return Err(CliError::EventShareFull);
+        }
+        let bytes = event.held_bytes();
+        let held = self.held.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.bytes += bytes;
+        self.events.push(event);
+        if held > room {
+            full.store(true, Ordering::Relaxed);
+            return Err(CliError::EventShareFull);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for KeptEvents<'_> {
+    fn drop(&mut self) {
+        self.held.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 /// As `run`, with the changes of `hooks`.
@@ -382,6 +424,11 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
         },
         ..config
     };
+    // The events that the queries searched at the same time keep fit the share of the plan; past
+    // it the group stops, and its queries and the rest of the run are searched one at a time.
+    let own_held = AtomicU64::new(0);
+    let (event_room, kept_bytes) = hooks.events.unwrap_or((plan.events, &own_held));
+    let full = AtomicBool::new(false);
     // Entries decided within their limits, for the last line.
     let mut limited = 0;
     let incomplete = each_batch(inputs.query, budget, lookups, |batch, shares| {
@@ -418,7 +465,7 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
             // The queries from `first` that are searched at the same time, on the threads of the
             // run, which go to the work of any of them: as many as there are threads at most,
             // while the bytes they take on all threads fit the share of the plan.
-            let count = match together_ok {
+            let count = match together_ok && !full.load(Ordering::Relaxed) {
                 true => {
                     let next = &batch[first..batch.len().min(first + workers)];
                     let bytes = |(_, sequence): &(String, Vec<u8>)| {
@@ -443,11 +490,8 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
                 let shared = share(sequence, pool, &together);
                 let mut results = Vec::new();
                 for (shard, kmers) in kmers_of(index).into_iter().enumerate() {
-                    let mut events = Vec::new();
-                    let keep = |event| {
-                        events.push(event);
-                        Ok(())
-                    };
+                    let mut events = KeptEvents::new(kept_bytes);
+                    let keep = |event| events.keep(event, event_room, &full);
                     let config = SearchConfig {
                         skip_entry: skipped(shard, name),
                         ..together
@@ -472,7 +516,7 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
                 let name = &batch[index].0;
                 sink.totals = QueryTotals::new(name);
                 for (open, (events, summary)) in shards.iter().zip(results) {
-                    for event in &events {
+                    for event in &events.events {
                         sink.event(open, name, event)?;
                     }
                     let summary = summary?;
@@ -487,6 +531,12 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
                 // A query panics outside its searches as it would alone, and so does a query whose
                 // results are dropped when the group ends early.
                 let results = results.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                // Once the kept events pass their share, this query and those after it are
+                // searched again one at a time, streamed as their events come.
+                if full.load(Ordering::Relaxed) {
+                    again = Some(index);
+                    return Err(None);
+                }
                 let passed = (results.iter()).any(|(_, summary)| {
                     (summary.as_ref()).is_ok_and(|s| !s.raised.is_empty() || !s.limited.is_empty())
                 });
@@ -711,7 +761,7 @@ fn search_one(
 }
 
 /// The events and the summary of one query in each shard, up to the first that failed.
-type QueryResults = Vec<(Vec<EntryEvent>, Result<SearchSummary, CliError>)>;
+type QueryResults<'a> = Vec<(KeptEvents<'a>, Result<SearchSummary, CliError>)>;
 
 /// The most bytes that the search of one query of `length` bases with `lookups` lookups takes on
 /// `threads` threads beside the open shards, also when its lookups are made once for several
@@ -962,8 +1012,8 @@ impl Sink {
 #[cfg(test)]
 mod tests {
     use super::{
-        AtomicUsize, CliError, MemoryPlan, MissCount, Ordering, RunHooks, SearchArgs, SearchConfig,
-        batch_keys, each_batch, group_size, query_bytes, run_with, shared_bytes,
+        AtomicU64, AtomicUsize, CliError, MemoryPlan, MissCount, Ordering, RunHooks, SearchArgs,
+        SearchConfig, batch_keys, each_batch, group_size, query_bytes, run_with, shared_bytes,
     };
     use crate::cli::Cli;
     use crate::test_support::{random_bases, rng, test_shard};
@@ -1183,11 +1233,13 @@ mod tests {
             adjust: Some(&tiny),
             free: Some(&one_free),
             room: None,
+            events: None,
         };
         let four = RunHooks {
             adjust: Some(&tiny),
             free: Some(&four_free),
             room: Some(&room),
+            events: None,
         };
         run_with(
             &search_args(&shard, &queries, "1", &out("default")),
@@ -1251,11 +1303,13 @@ mod tests {
             adjust: Some(&narrow),
             free: Some(&one_free),
             room: None,
+            events: None,
         };
         let four = RunHooks {
             adjust: Some(&narrow),
             free: Some(&four_free),
             room: Some(&room),
+            events: None,
         };
         run_with(
             &search_args(&shard, &queries, "1", &out("default")),
@@ -1269,6 +1323,49 @@ mod tests {
         assert_eq!(sorted(&out("four")), default);
         // Only the third query was searched alone; the others were searched at the same time.
         assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+
+    /// Queries searched at the same time whose kept events pass their share stop; they and the
+    /// rest of the run are searched one at a time and give the records of one thread, in its
+    /// query order, on one, two and four threads, and no kept bytes are left counted.
+    #[test]
+    fn events_overflow_same() {
+        let (directory, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (shard, queries) = queries_and_shards(directory.path(), &[second.path()], false);
+        let out = |name: &str| directory.path().join(name);
+        let names = |name: &str| -> Vec<String> {
+            let text = std::fs::read_to_string(out(name)).unwrap();
+            let mut names: Vec<String> = (text.lines())
+                .map(|line| line.split('"').nth(3).unwrap_or_default().to_string())
+                .collect();
+            names.dedup();
+            names
+        };
+        let default = RunHooks::default();
+        run_with(&search_args(&shard, &queries, "1", &out("one")), &default).unwrap();
+        assert_eq!(sorted(&out("one")).len(), 14);
+        for threads in ["1", "2", "4"] {
+            let (free, budget) = start_free();
+            let (kept, reads) = (AtomicU64::new(0), AtomicUsize::new(0));
+            let room = |start: u64, _: usize| {
+                assert_eq!(start, budget);
+                reads.fetch_add(1, Ordering::Relaxed);
+                start
+            };
+            let small = RunHooks {
+                free: Some(&free),
+                room: Some(&room),
+                events: Some((1, &kept)),
+                ..RunHooks::default()
+            };
+            let name = format!("small{threads}");
+            run_with(&search_args(&shard, &queries, threads, &out(&name)), &small).unwrap();
+            assert_eq!(sorted(&out(&name)), sorted(&out("one")), "{threads}");
+            assert_eq!(names(&name), names("one"), "{threads}");
+            assert_eq!(kept.load(Ordering::Relaxed), 0, "{threads}");
+            // Every query is searched alone: the first group stops at its first event.
+            assert_eq!(reads.load(Ordering::Relaxed), 5, "{threads}");
+        }
     }
 
     /// A query that fails among queries searched at the same time fails the run after the

@@ -64,6 +64,10 @@ pub enum CliError {
          the lines above name them"
     )]
     Incomplete(usize),
+    /// Queries searched at the same time kept more events than their share of the memory plan;
+    /// they are searched again one at a time.
+    #[error("the queries searched at the same time kept more events than their share")]
+    EventShareFull,
     /// The screen settings are invalid or the shard cannot be screened.
     #[error(transparent)]
     Screen(#[from] ScreenError),
