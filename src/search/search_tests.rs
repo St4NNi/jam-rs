@@ -559,6 +559,45 @@ fn oversized_entry_aligned_again() {
     assert_eq!(events, expected_events);
 }
 
+/// An entry raised twice aligns again only the contig that failed: its events are those of the
+/// default limits, and the last try reads the windows of that contig alone.
+#[test]
+fn raised_contig_only() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x2a15);
+    let query = random_bases(&mut random, 75_000);
+    let mut flanked = |piece: &[u8]| {
+        [
+            random_bases(&mut random, 2_000),
+            piece.to_vec(),
+            random_bases(&mut random, 2_000),
+        ]
+        .concat()
+    };
+    let contigs = vec![flanked(&query[..3_000]), flanked(&query[3_000..])];
+    let shard = test_shard(directory.path(), &[contigs]);
+    let config = config(SearchStage::Align);
+    let (expected, expected_events) = search(&shard, &query, false, &config, false);
+    let mut limited = config;
+    // Each contig passes the first limit, and the second contig the first raise of 64 KiB.
+    limited.align.max_window_bases = 1;
+    let (summary, events) = search(&shard, &query, false, &limited, false);
+    assert!(matches!(summary.completion, Completion::Complete));
+    assert_eq!(summary.raised.len(), 1);
+    assert_eq!(summary.align.confirmed_entries, 1);
+    assert!(summary.align.counts.windows < expected.align.counts.windows);
+    // The same events, apart from the work counted for the last try.
+    let without_work = |mut events: BTreeMap<u32, Vec<EntryEvent>>| {
+        for event in events.values_mut().flatten() {
+            if let EntryEvent::Confirmed { aligned, .. } = event {
+                aligned.work = Default::default();
+            }
+        }
+        events
+    };
+    assert_eq!(without_work(events), without_work(expected_events));
+}
+
 /// An entry whose limit the memory budget cannot raise is decided within its limits: the
 /// search completes, and the summary names the entry, the limit and the share kept. Its
 /// fragments stay within the limit that the tiny budget allows, so none is kept here.

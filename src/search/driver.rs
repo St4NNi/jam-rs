@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::align_stage::{
-    AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, Limited, PreparedQuery,
-    align_packed_entry,
+    AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, KeptContigs, Limit, Limited,
+    PreparedQuery, align_packed_entry,
 };
 use super::control::{SearchControl, Stopped};
 use super::error::SearchError;
@@ -741,6 +741,9 @@ impl<'a> Searcher<'a> {
             let started = Instant::now();
             let (mut config, mut error) = (*request.config, first);
             let first = error.to_string();
+            // The contigs that did not fail in the try before. They are dropped when the resident
+            // cells are raised, as those decide how the kernel keeps its traceback.
+            let kept = KeptContigs::default();
             let last = loop {
                 let passed = error.passed_limit();
                 let raised =
@@ -755,14 +758,24 @@ impl<'a> Searcher<'a> {
                         config: &config,
                         ..*request
                     };
-                    break self.align(prepared, &packed, &located, &within, &mut worker);
+                    break self.align(prepared, &packed, &located, &within, &mut worker, None);
                 };
                 config.align = raised;
                 let again = Request {
                     config: &config,
                     ..*request
                 };
-                match self.align(prepared, &packed, &located, &again, &mut worker) {
+                if passed.is_some_and(|(limit, _)| limit == Limit::Cells) {
+                    lock(&kept).clear();
+                }
+                match self.align(
+                    prepared,
+                    &packed,
+                    &located,
+                    &again,
+                    &mut worker,
+                    Some(&kept),
+                ) {
                     Ok(Err(passed)) => error = passed,
                     last => break last,
                 }
@@ -917,7 +930,7 @@ impl<'a> Searcher<'a> {
         let event = EntryEvent::Located(located.clone(), BTreeMap::new());
         emit(events, event, SearchStage::Locate)?;
         let started = Instant::now();
-        let last = self.align(prepared, &packed, &located, request, worker);
+        let last = self.align(prepared, &packed, &located, request, worker, None);
         worker.align.entries += 1;
         worker.align.seconds += started.elapsed().as_secs_f64();
         let last = last.map_err(|error| Halt {
@@ -944,6 +957,7 @@ impl<'a> Searcher<'a> {
         located: &LocatedEntry,
         request: &Request<'_>,
         worker: &mut Worker,
+        kept: Option<&KeptContigs>,
     ) -> Result<Result<(EntryEvent, Option<Limited>), AlignStageError>, SearchError> {
         let windows = located.alignment_windows.iter();
         packed.will_need(windows.flat_map(|w| w.ranges.iter().map(|r| (w.contig as usize, r))));
@@ -955,6 +969,7 @@ impl<'a> Searcher<'a> {
             &request.config.rule,
             request.workspace,
             request.control,
+            kept,
         );
         let dropped = |reason| EntryEvent::Dropped {
             entry: located.entry,

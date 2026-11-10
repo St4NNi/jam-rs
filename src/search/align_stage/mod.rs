@@ -29,6 +29,7 @@ use super::{LocatedEntry, SearchControl, Stopped};
 use crate::align::{AlignmentError, AlignmentWorkspace, Budgeted, Interval, JoinScratch};
 use crate::decide::{DecideError, Decision, DecisionRule, Fragment};
 use crate::index::{IndexError, PackedSequence};
+use crate::storage::lock;
 use place::Collected;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -173,6 +174,11 @@ pub struct Limited {
 /// the entry was kept within its limits.
 type EntryFragments = (Option<Vec<Fragment>>, AlignWork, Option<Limited>);
 
+/// The fragments of each contig of an entry that passed a limit, with the bytes each needed, or
+/// `None` for a contig that failed. They stand for the contigs that did not fail in the next try
+/// of the entry, when the limit raised there does not change how alignments run.
+pub type KeptContigs = Mutex<Vec<Option<(Vec<Fragment>, usize)>>>;
+
 /// Aligns the query in the windows of a located entry of `shard` and decides the entry.
 #[cfg(test)]
 pub fn align_entry(
@@ -186,12 +192,17 @@ pub fn align_entry(
 ) -> Result<AlignedEntry, AlignStageError> {
     control.check()?;
     let packed = shard.packed(located.entry)?;
-    align_packed_entry(&packed, query, located, config, rule, workspace, control)
+    align_packed_entry(
+        &packed, query, located, config, rule, workspace, control, None,
+    )
 }
 
 /// Aligns the query in the windows of a located entry, read from an open packed sequence (any
 /// source, such as S3 or a block cache), and decides the entry from the fragments. Chains and
 /// dense walks are aligned per window; a window grows while an alignment reaches its edge.
+/// With `kept`, the contigs it holds from the try before are not aligned again, and when the
+/// entry passes a limit it gets the fragments of the contigs that did not.
+#[allow(clippy::too_many_arguments)]
 pub fn align_packed_entry(
     packed: &PackedSequence,
     query: &PreparedQuery,
@@ -200,6 +211,7 @@ pub fn align_packed_entry(
     rule: &DecisionRule,
     workspace: &AlignStageWorkspace,
     control: SearchControl<'_>,
+    kept: Option<&KeptContigs>,
 ) -> Result<AlignedEntry, AlignStageError> {
     let request = EntryRequest {
         packed,
@@ -209,6 +221,7 @@ pub fn align_packed_entry(
         rule,
         workspace,
         control,
+        kept,
     };
     let required = rule.min_query_coverage.required_bases(query.length());
     // An entry whose fragments cannot reach the coverage is decided without them.
@@ -259,6 +272,7 @@ pub fn entry_fragments(
         rule,
         workspace,
         control,
+        kept: None,
     };
     let (fragments, work, limited) = request.fragments(None)?;
     Ok((fragments.unwrap_or_default(), work, limited))
@@ -284,6 +298,7 @@ struct EntryRequest<'a> {
     rule: &'a DecisionRule,
     workspace: &'a AlignStageWorkspace,
     control: SearchControl<'a>,
+    kept: Option<&'a KeptContigs>,
 }
 
 /// A contig of an entry while its entry is aligned: its prepared round, or its result.
@@ -318,12 +333,20 @@ impl EntryRequest<'_> {
         let required = required.filter(|_| !self.query.circular());
         let windows = &self.located.alignment_windows;
         let kept = std::sync::atomic::AtomicUsize::new(0);
+        let mut reused = (self.kept).map_or_else(Vec::new, |kept| std::mem::take(&mut *lock(kept)));
+        if reused.len() != windows.len() {
+            reused = vec![None; windows.len()];
+        }
         // Contigs are prepared and aligned on all threads, as an entry may hold thousands of
         // contigs with one window each.
         let prepared: Vec<(ContigState, AlignWork)> = windows
             .par_iter()
-            .map(|windows| {
+            .zip(&reused)
+            .map(|(windows, reused)| {
                 let mut work = AlignWork::default();
+                if let Some((list, _)) = reused {
+                    return (ContigState::Done(Ok(list.clone())), work);
+                }
                 let round = control
                     .check()
                     .map_err(AlignStageError::from)
@@ -366,7 +389,9 @@ impl EntryRequest<'_> {
         });
         let batch = order.len().div_ceil(REACH_BATCHES).max(LEAST_BATCH);
         // The bytes of the fragments of each contig, kept or not.
-        let mut needed = vec![0; states.len()];
+        let mut needed: Vec<usize> = (reused.iter())
+            .map(|reused| reused.as_ref().map_or(0, |(_, bytes)| *bytes))
+            .collect();
         for part in order.chunks(batch) {
             if required.is_some_and(|required| self.short_of(&states, required)) {
                 return Ok((None, work, None));
@@ -412,6 +437,34 @@ impl EntryRequest<'_> {
         }
         // Their fragments are added in contig order, so the limit acts as on one thread.
         let within = config.keep_within_limits;
+        let snapshot = (self.kept.filter(|_| !within)).map(|kept| {
+            let saved = states
+                .iter()
+                .zip(&needed)
+                .map(|(state, &bytes)| match state {
+                    ContigState::Done(Ok(list)) => Some((list.clone(), bytes)),
+                    _ => None,
+                });
+            (kept, saved.collect::<Vec<_>>())
+        });
+        let collected = Self::collect(config, states, needed);
+        if let (Err(error), Some((kept, saved))) = (&collected, snapshot)
+            && error.passed_limit().is_some()
+        {
+            *lock(kept) = saved;
+        }
+        let (list, limited) = collected?;
+        Ok((Some(list), work, limited))
+    }
+
+    /// The fragments of the aligned contigs `states`, which needed `needed` bytes each, added in
+    /// contig order, and how they were kept within the limits of `config`.
+    fn collect(
+        config: &AlignStageConfig,
+        states: Vec<ContigState>,
+        needed: Vec<usize>,
+    ) -> Result<(Vec<Fragment>, Option<Limited>), AlignStageError> {
+        let within = config.keep_within_limits;
         let mut fragments = collected(config);
         let (mut entry_needed, mut left_out, mut passed) = (0, 0, None);
         for (state, bytes) in states.into_iter().zip(needed) {
@@ -455,7 +508,7 @@ impl EntryRequest<'_> {
                 left_out_contigs: left_out,
             }
         });
-        Ok((Some(list), work, limited))
+        Ok((list, limited))
     }
 
     /// Whether the aligned fragments and the reach of the contigs not aligned yet cover fewer

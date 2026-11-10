@@ -137,6 +137,7 @@ fn short_entries_stop() {
                 &rule,
                 &workspace,
                 no_stop(),
+                None,
             )
             .unwrap();
             let (fragments, all_work, _) = entry_fragments(

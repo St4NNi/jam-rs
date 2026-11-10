@@ -701,6 +701,7 @@ fn stop_between_windows() {
             &rule("0.5"),
             &AlignStageWorkspace::default(),
             control,
+            None,
         )
     });
     assert!(matches!(
