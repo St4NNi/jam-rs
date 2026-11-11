@@ -880,7 +880,7 @@ impl<'a> Searcher<'a> {
             let first = error.to_string();
             // The contigs that did not fail in the try before. They are dropped when the resident
             // cells are raised, as those decide how the kernel keeps its traceback.
-            let kept = KeptContigs::default();
+            let mut kept = KeptContigs::new();
             let last = loop {
                 let passed = error.passed_limit();
                 let raised =
@@ -892,10 +892,9 @@ impl<'a> Searcher<'a> {
                     // The last resort: the entry is decided within the limits it has, with all its
                     // contigs aligned again, so the fragments kept for a raise are let go first.
                     config.align.keep_within_limits = true;
-                    *lock(&kept) = Vec::new();
+                    kept = Vec::new();
                     #[cfg(test)]
-                    KEPT_AT_LAST_RESORT
-                        .fetch_max(lock(&kept).iter().flatten().count(), Ordering::Relaxed);
+                    KEPT_AT_LAST_RESORT.fetch_max(kept.iter().flatten().count(), Ordering::Relaxed);
                     let within = Request {
                         config: &config,
                         ..*request
@@ -908,7 +907,7 @@ impl<'a> Searcher<'a> {
                     ..*request
                 };
                 if passed.is_some_and(|(limit, _)| limit == Limit::Cells) {
-                    lock(&kept).clear();
+                    kept.clear();
                 }
                 match self.align(
                     prepared,
@@ -916,7 +915,7 @@ impl<'a> Searcher<'a> {
                     &located,
                     &again,
                     &mut worker,
-                    Some(&kept),
+                    Some(&mut kept),
                 ) {
                     Ok(Err(passed)) => error = passed,
                     last => break last,
@@ -1099,7 +1098,7 @@ impl<'a> Searcher<'a> {
         located: &LocatedEntry,
         request: &Request<'_>,
         worker: &mut Worker,
-        kept: Option<&KeptContigs>,
+        kept: Option<&mut KeptContigs>,
     ) -> Result<Result<(EntryEvent, Option<Limited>), AlignStageError>, SearchError> {
         let windows = located.alignment_windows.iter();
         packed.will_need(windows.flat_map(|w| w.ranges.iter().map(|r| (w.contig as usize, r))));

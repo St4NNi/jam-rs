@@ -866,7 +866,7 @@ fn kept_lists_charged_same() {
         max_fragment_bytes: fragments,
         ..defaults
     };
-    let first_try = |config: &AlignStageConfig, kept: &KeptContigs| {
+    let first_try = |config: &AlignStageConfig, kept: &mut KeptContigs| {
         let tried = align_packed_entry(
             &packed,
             &prepared,
@@ -880,19 +880,16 @@ fn kept_lists_charged_same() {
         let passed = tried.err().and_then(|error| error.passed_limit());
         assert!(matches!(passed, Some((Limit::WindowBases, _))));
     };
-    let kept = KeptContigs::default();
-    first_try(&narrow(defaults.max_fragment_bytes), &kept);
+    let mut kept = KeptContigs::new();
+    first_try(&narrow(defaults.max_fragment_bytes), &mut kept);
     let first_contig = LocatedEntry {
         alignment_windows: located.alignment_windows[..1].to_vec(),
         ..located.clone()
     };
     let (alone, _, _) = fresh(&first_contig, &defaults).unwrap();
-    {
-        let held = lock(&kept);
-        let list = &held[0].as_ref().unwrap().0;
-        assert!(held[1].is_none() && !alone.is_empty());
-        assert_eq!((list, charge(list)), (&alone, charge(&alone)));
-    }
+    let list = &kept[0].as_ref().unwrap().0;
+    assert!(kept[1].is_none() && !alone.is_empty());
+    assert_eq!((list, charge(list)), (&alone, charge(&alone)));
     let (all, _, _) = fresh(&located, &defaults).unwrap();
     let total = charge(&all);
     for limit in [total - 1, total] {
@@ -900,8 +897,8 @@ fn kept_lists_charged_same() {
             max_fragment_bytes: limit,
             ..defaults
         };
-        let kept = KeptContigs::default();
-        first_try(&narrow(limit), &kept);
+        let mut kept = KeptContigs::new();
+        first_try(&narrow(limit), &mut kept);
         let again = align_packed_entry(
             &packed,
             &prepared,
@@ -910,7 +907,7 @@ fn kept_lists_charged_same() {
             &rule,
             &workspace,
             no_stop(),
-            Some(&kept),
+            Some(&mut kept),
         );
         let fresh = fresh(&located, &config);
         assert_eq!(again.is_ok(), fresh.is_ok(), "{limit} of {total}");

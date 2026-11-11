@@ -177,7 +177,7 @@ type EntryFragments = (Option<Vec<Fragment>>, AlignWork, Option<Limited>);
 /// The fragments of each contig of an entry that passed a limit, with the bytes each needed, or
 /// `None` for a contig that failed. They stand for the contigs that did not fail in the next try
 /// of the entry, when the limit raised there does not change how alignments run.
-pub type KeptContigs = Mutex<Vec<Option<(Vec<Fragment>, usize)>>>;
+pub type KeptContigs = Vec<Option<(Vec<Fragment>, usize)>>;
 
 /// Aligns the query in the windows of a located entry of `shard` and decides the entry.
 #[cfg(test)]
@@ -211,7 +211,7 @@ pub fn align_packed_entry(
     rule: &DecisionRule,
     workspace: &AlignStageWorkspace,
     control: SearchControl<'_>,
-    kept: Option<&KeptContigs>,
+    kept: Option<&mut KeptContigs>,
 ) -> Result<AlignedEntry, AlignStageError> {
     let request = EntryRequest {
         packed,
@@ -221,11 +221,10 @@ pub fn align_packed_entry(
         rule,
         workspace,
         control,
-        kept,
     };
     let required = rule.min_query_coverage.required_bases(query.length());
     // An entry whose fragments cannot reach the coverage is decided without them.
-    let (fragments, work, limited) = request.fragments(Some(required))?;
+    let (fragments, work, limited) = request.fragments(Some(required), kept)?;
     let fragments = fragments.unwrap_or_default();
     control.check()?;
     let contig_length = |contig: u32| {
@@ -272,9 +271,8 @@ pub fn entry_fragments(
         rule,
         workspace,
         control,
-        kept: None,
     };
-    let (fragments, work, limited) = request.fragments(None)?;
+    let (fragments, work, limited) = request.fragments(None, None)?;
     Ok((fragments.unwrap_or_default(), work, limited))
 }
 
@@ -298,7 +296,6 @@ struct EntryRequest<'a> {
     rule: &'a DecisionRule,
     workspace: &'a AlignStageWorkspace,
     control: SearchControl<'a>,
-    kept: Option<&'a KeptContigs>,
 }
 
 /// A contig of an entry while its entry is aligned: its prepared round, or its result.
@@ -324,16 +321,20 @@ impl EntryRequest<'_> {
     /// cannot cover that many query bases: the contigs not aligned yet are counted by their
     /// reach, and the entry stops once aligned and unaligned contigs together fall short. Within
     /// limits, the fragments of the highest scores are kept and contigs that pass another limit
-    /// are left out.
-    fn fragments(&self, required: Option<u64>) -> Result<EntryFragments, AlignStageError> {
+    /// are left out. `kept` is as for `align_packed_entry`.
+    fn fragments(
+        &self,
+        required: Option<u64>,
+        mut kept: Option<&mut KeptContigs>,
+    ) -> Result<EntryFragments, AlignStageError> {
         let (config, workspace, control) = (self.config, self.workspace, self.control);
         config.validate()?;
         self.rule.validate()?;
         self.query.check(config)?;
         let required = required.filter(|_| !self.query.circular());
         let windows = &self.located.alignment_windows;
-        let kept = std::sync::atomic::AtomicUsize::new(0);
-        let mut reused = (self.kept).map_or_else(Vec::new, |kept| std::mem::take(&mut *lock(kept)));
+        let prepared_bytes = std::sync::atomic::AtomicUsize::new(0);
+        let mut reused = kept.as_deref_mut().map_or_else(Vec::new, std::mem::take);
         if reused.len() != windows.len() {
             reused = (0..windows.len()).map(|_| None).collect();
         }
@@ -370,9 +371,9 @@ impl EntryRequest<'_> {
                             .map(PreparedWindow::bytes)
                             .sum();
                         let order = std::sync::atomic::Ordering::Relaxed;
-                        if kept.fetch_add(bytes, order) + bytes > KEPT_PREPARED_BYTES {
+                        if prepared_bytes.fetch_add(bytes, order) + bytes > KEPT_PREPARED_BYTES {
                             round.prepared = None;
-                            kept.fetch_sub(bytes, order);
+                            prepared_bytes.fetch_sub(bytes, order);
                         }
                         Ok((round, reach))
                     });
@@ -450,7 +451,7 @@ impl EntryRequest<'_> {
         let failed = states
             .iter()
             .position(|state| matches!(state, ContigState::Done(Err(_))));
-        if let (Some(kept), Some(failed), false) = (self.kept, failed, within) {
+        if let (Some(kept), Some(failed), false) = (kept, failed, within) {
             let mut saved = Vec::with_capacity(states.len());
             let mut failure = None;
             for (at, (state, bytes)) in states.into_iter().zip(needed).enumerate() {
@@ -467,7 +468,7 @@ impl EntryRequest<'_> {
                 unreachable!("the failed contig is found");
             };
             if failure.passed_limit().is_some() {
-                *lock(kept) = saved;
+                *kept = saved;
             }
             return Err(failure);
         }
