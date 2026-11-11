@@ -32,6 +32,8 @@ pub struct ContigTables {
     bytes: AtomicUsize,
     /// Raises in progress.
     raising: AtomicUsize,
+    /// Shards opened with the tables so far, which number them.
+    shards: AtomicU64,
 }
 
 impl ContigTables {
@@ -41,7 +43,13 @@ impl ContigTables {
             tables: RwLock::new(table_cache(bytes)),
             bytes: AtomicUsize::new(bytes),
             raising: AtomicUsize::new(0),
+            shards: AtomicU64::new(0),
         }
+    }
+
+    /// The number of the next shard opened with the tables, which keys its tables.
+    fn shard_number(&self) -> u64 {
+        self.shards.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Empties the tables, so their memory is free, and keeps none until `resume`.
@@ -118,9 +126,6 @@ fn write(lock: &RwLock<TableCache>) -> std::sync::RwLockWriteGuard<'_, TableCach
     lock.write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
-
-/// The number that the next shard opened takes, so shards share one table budget.
-static NEXT_SHARD: AtomicU64 = AtomicU64::new(0);
 
 /// Sizes and counts of a shard, for `jam stats`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -214,7 +219,7 @@ impl Shard {
             open_seconds: started.elapsed().as_secs_f64(),
             open_reported: AtomicBool::new(false),
             tables: options.tables.clone(),
-            number: NEXT_SHARD.fetch_add(1, Ordering::Relaxed),
+            number: (options.tables.as_ref()).map_or(0, |tables| tables.shard_number()),
         })
     }
 
