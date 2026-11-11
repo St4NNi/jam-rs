@@ -33,7 +33,7 @@ use crate::storage::lock;
 use place::Collected;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use thiserror::Error;
 use window::PreparedWindow;
 
@@ -94,7 +94,7 @@ pub struct AlignStageWorkspace {
 impl AlignStageWorkspace {
     /// Runs `work` with buffers that no other thread uses meanwhile.
     fn lend<T>(&self, work: impl FnOnce(&mut WindowWorkspace) -> T) -> T {
-        let idle = || self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        let idle = || lock(&self.idle);
         let mut buffers = idle().pop().unwrap_or_default();
         let result = work(&mut buffers);
         idle().push(buffers);
