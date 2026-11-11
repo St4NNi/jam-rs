@@ -277,16 +277,17 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
         .map(|open| Searcher::new(&open.shard))
         .collect::<Result<Vec<_>, _>>()?;
     // With --skip-self, the entries of each shard by name.
-    let names: Vec<HashMap<&str, u32>> = match args.skip_self {
-        true => (shards.iter())
+    let names: Vec<HashMap<&str, u32>> = if args.skip_self {
+        (shards.iter())
             .map(|open| {
                 let entries = open.shard.manifest().entries.iter().enumerate();
                 entries
                     .map(|(at, entry)| (entry.name.as_str(), at as u32))
                     .collect()
             })
-            .collect(),
-        false => Vec::new(),
+            .collect()
+    } else {
+        Vec::new()
     };
     let skipped = |shard: usize, name: &str| names.get(shard)?.get(name).copied();
     let mut sink = Sink::new(args)?;
@@ -493,17 +494,16 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
             // The queries from `first` that are searched at the same time, on the threads of the
             // run, which go to the work of any of them: as many as there are threads at most,
             // while the bytes they take on all threads fit the share of the plan.
-            let count = match together_ok && !full.load(Ordering::Relaxed) {
-                true => {
-                    let next = &batch[first..batch.len().min(first + workers)];
-                    let bytes = |(_, sequence): &(String, Vec<u8>)| {
-                        let (length, lookups) = (sequence.len() as u64, lookups_of(sequence));
-                        let shared = shared_of(sequence, &together).iter().sum();
-                        query_bytes(length, lookups, workers, shared)
-                    };
-                    group_size(next.iter().map(bytes), plan.together)
-                }
-                false => 1,
+            let count = if together_ok && !full.load(Ordering::Relaxed) {
+                let next = &batch[first..batch.len().min(first + workers)];
+                let bytes = |(_, sequence): &(String, Vec<u8>)| {
+                    let (length, lookups) = (sequence.len() as u64, lookups_of(sequence));
+                    let shared = shared_of(sequence, &together).iter().sum();
+                    query_bytes(length, lookups, workers, shared)
+                };
+                group_size(next.iter().map(bytes), plan.together)
+            } else {
+                1
             };
             if count < 2 {
                 incomplete += alone(

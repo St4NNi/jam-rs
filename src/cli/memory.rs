@@ -417,9 +417,10 @@ mod tests {
                     let fixed = plan.storage + plan.searches + plan.margin;
                     assert_eq!(plan.fixed(), fixed);
                     // Fixed demands above the free RAM leave no shares; else all parts fit.
-                    match fixed <= free {
-                        true => assert!(fixed + shares <= free, "{plan:?}"),
-                        false => assert_eq!(shares, 0, "{plan:?}"),
+                    if fixed <= free {
+                        assert!(fixed + shares <= free, "{plan:?}")
+                    } else {
+                        assert_eq!(shares, 0, "{plan:?}")
                     }
                     assert!(plan.together >= plan.batch && plan.batch >= plan.tables);
                     let budget = align_budget_of(Some(free), storage, 0, searches);
