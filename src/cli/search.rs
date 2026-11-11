@@ -550,7 +550,6 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
             // A query of which an entry passed a limit ends the group: the queries running beside
             // it end and their records are dropped, and only then is it searched again alone,
             // with the budget read once nothing else runs. The group starts again after it.
-            let mut again = None;
             let mut written = |index: usize, results: QueryResults| -> Result<(), CliError> {
                 let name = &batch[index].0;
                 sink.totals = QueryTotals::new(name);
@@ -564,7 +563,6 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
                 incomplete += sink.finish_query()?;
                 Ok(())
             };
-            // `None` ends the group for a query searched again alone.
             let ended = in_order(count, count, run, |offset, results| {
                 let index = first + offset;
                 // A query panics outside its searches as it would alone, and so does a query whose
@@ -576,25 +574,20 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
                     if let Some(overflows) = hooks.overflows {
                         overflows.fetch_add(1, Ordering::Relaxed);
                     }
-                    again = Some(index);
-                    return Err(None);
+                    return Err(GroupEnd::Alone(index));
                 }
                 let passed = (results.iter()).any(|(_, summary)| {
                     (summary.as_ref()).is_ok_and(|s| !s.raised.is_empty() || !s.limited.is_empty())
                 });
                 if passed {
-                    again = Some(index);
-                    return Err(None);
+                    return Err(GroupEnd::Alone(index));
                 }
-                written(index, results).map_err(Some)
+                written(index, results).map_err(GroupEnd::Failed)
             });
-            match (ended, again) {
-                (Ok(()), _) => first += count,
-                (Err(Some(error)), _) => return Err(error),
-                (Err(None), index) => {
-                    let Some(index) = index else {
-                        unreachable!("a group ends early only for a query searched again");
-                    };
+            match ended {
+                Ok(()) => first += count,
+                Err(GroupEnd::Failed(error)) => return Err(error),
+                Err(GroupEnd::Alone(index)) => {
                     incomplete += alone(
                         batch,
                         index,
@@ -621,6 +614,14 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
         0 => Ok(()),
         count => Err(CliError::Incomplete(count)),
     }
+}
+
+/// Why a group of queries searched at the same time ended before all were written.
+enum GroupEnd {
+    /// Writing the records failed.
+    Failed(CliError),
+    /// The query at this index of the batch is searched again alone.
+    Alone(usize),
 }
 
 /// Searches every query record on the server and writes its records as a local search does.
