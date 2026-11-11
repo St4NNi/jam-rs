@@ -53,14 +53,14 @@ impl ContigTables {
     }
 
     /// Empties the tables, so their memory is free, and keeps none until `resume`.
-    pub fn pause(&self) {
+    fn pause(&self) {
         self.raising.fetch_add(1, Ordering::SeqCst);
         let empty = table_cache(self.bytes());
         drop(std::mem::replace(&mut *write(&self.tables), empty));
     }
 
     /// Ends a `pause`.
-    pub fn resume(&self) {
+    fn resume(&self) {
         self.raising.fetch_sub(1, Ordering::SeqCst);
     }
 
@@ -264,14 +264,14 @@ impl Shard {
 
     /// Empties the contig tables that this shard keeps with others and keeps none until
     /// `resume_tables`, while a limit of stage 3 is raised.
-    pub fn pause_tables(&self) {
+    fn pause_tables(&self) {
         if let Some(tables) = &self.tables {
             tables.pause();
         }
     }
 
     /// Ends a `pause_tables`.
-    pub fn resume_tables(&self) {
+    fn resume_tables(&self) {
         if let Some(tables) = &self.tables {
             tables.resume();
         }
