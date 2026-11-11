@@ -177,6 +177,9 @@ impl PreparedKmers {
 pub struct BatchParts<'a> {
     pub seeds: &'a [Option<PreparedKmers>],
     pub shared: &'a [Option<SharedQuery>],
+    /// Called with these parts once they are let go, before the first raise, in tests.
+    #[cfg(test)]
+    pub raising: Option<&'a (dyn Fn(&BatchParts<'_>) + Sync)>,
 }
 
 impl BatchParts<'_> {
@@ -839,6 +842,10 @@ impl<'a> Searcher<'a> {
                 drop(lock(&shared.lookups).take());
             }
             request.parts.let_go();
+            #[cfg(test)]
+            if let Some(raising) = request.parts.raising {
+                raising(&request.parts);
+            }
         }
         for (located, first) in passed {
             let entry = located.entry;

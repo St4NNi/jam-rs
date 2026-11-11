@@ -167,18 +167,19 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
 
 /// What a test changes of a run: its settings, the RAM it reads as free at its start, the
 /// stage 3 budget of each query searched alone, from the budget of the run and the queries
-/// searched beside it, the share of the kept events with the count of their bytes, a look at the
-/// batch parts after each search of a query searched alone, with its summary, and whether every
-/// query gets a shared lookup pass.
+/// searched beside it, the share of the kept events with the count of their bytes, the count of
+/// groups that end as their kept events pass that share, whether every query gets a shared lookup
+/// pass, and a look at the batch parts when a search starts to raise a limit.
 #[derive(Default)]
 struct RunHooks<'a> {
     adjust: Option<&'a dyn Fn(&mut SearchConfig)>,
     free: Option<&'a dyn Fn() -> Option<u64>>,
     room: Option<&'a dyn Fn(u64, usize) -> u64>,
     events: Option<(u64, &'a AtomicU64)>,
-    #[allow(clippy::type_complexity)]
-    searched: Option<&'a dyn Fn(&BatchParts<'_>, &SearchSummary)>,
+    overflows: Option<&'a AtomicUsize>,
     shared_pass: bool,
+    #[cfg(test)]
+    raising: Option<&'a (dyn Fn(&BatchParts<'_>) + Sync)>,
 }
 
 /// The events of one query in one shard kept while it is searched beside other queries, with
@@ -381,6 +382,8 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
         let batch_parts = BatchParts {
             seeds,
             shared: &shared,
+            #[cfg(test)]
+            raising: hooks.raising,
         };
         if at_once == 1 {
             let searched = shards.iter().zip(&searchers).zip(kmers).enumerate();
@@ -392,9 +395,6 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
                 };
                 let parts = (kmers, shared_of(shard), batch_parts);
                 let summary = search_one(args, pool, searcher, &config, &query, parts, write)?;
-                if let Some(searched) = hooks.searched {
-                    searched(&batch_parts, &summary);
-                }
                 *limited += note_limits(name, &open.name, &summary);
                 sink.record(&open.name, Record::summary(name, &summary))?;
             }
@@ -572,6 +572,9 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
                 // Once the kept events pass their share, this query and those after it are
                 // searched again one at a time, streamed as their events come.
                 if full.load(Ordering::Relaxed) {
+                    if let Some(overflows) = hooks.overflows {
+                        overflows.fetch_add(1, Ordering::Relaxed);
+                    }
                     again = Some(index);
                     return Err(None);
                 }
@@ -1064,8 +1067,8 @@ impl Sink {
 mod tests {
     use super::{
         AtomicU64, AtomicUsize, BatchParts, CliError, MemoryPlan, MissCount, Ordering, RunHooks,
-        SearchArgs, SearchConfig, SearchSummary, batch_keys, each_batch, group_size, query_bytes,
-        run_with, shared_bytes,
+        SearchArgs, SearchConfig, batch_keys, each_batch, group_size, query_bytes, run_with,
+        shared_bytes,
     };
     use crate::cli::Cli;
     use crate::test_support::{random_bases, rng, test_shard};
@@ -1301,17 +1304,19 @@ mod tests {
             free: Some(&one_free),
             room: None,
             events: None,
-            searched: None,
+            overflows: None,
+            raising: None,
             shared_pass: false,
         };
         let (raises, parts) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let searched = released(&raises, &parts);
+        let raising = released(&raises, &parts);
         let four = RunHooks {
             adjust: Some(&tiny),
             free: Some(&four_free),
             room: Some(&room),
             events: None,
-            searched: Some(&searched),
+            overflows: None,
+            raising: Some(&raising),
             shared_pass: true,
         };
         run_with(
@@ -1342,23 +1347,23 @@ mod tests {
         assert_eq!(names("four"), names("default"));
     }
 
-    /// A look at the batch parts after each search of a query searched alone: a search that
-    /// raised a limit left no held seeds of any shard and no lookups made once. Counts the
-    /// searches that raised and the handles to let go that the searches had.
+    /// A look at the batch parts when a search starts to raise a limit: no held seeds of any
+    /// shard and no lookups made once are left. Counts the raises and the handles let go.
     fn released<'a>(
         raises: &'a AtomicUsize,
         parts: &'a AtomicUsize,
-    ) -> impl Fn(&BatchParts<'_>, &SearchSummary) + 'a {
-        move |batch, summary| {
+    ) -> impl Fn(&BatchParts<'_>) + Sync + 'a {
+        move |batch| {
             let handles = batch.seeds.iter().flatten().count();
             parts.fetch_add(
                 handles + batch.shared.iter().flatten().count(),
                 Ordering::Relaxed,
             );
-            if !summary.raised.is_empty() {
-                raises.fetch_add(1, Ordering::Relaxed);
-                assert!(!batch.holds_any(), "a raise left held seeds or lookups");
-            }
+            raises.fetch_add(1, Ordering::Relaxed);
+            assert!(
+                !batch.holds_any(),
+                "a raise starts with held seeds or lookups"
+            );
         }
     }
 
@@ -1401,7 +1406,8 @@ mod tests {
             free: Some(&one_free),
             room: None,
             events: None,
-            searched: None,
+            overflows: None,
+            raising: None,
             shared_pass: false,
         };
         let four = RunHooks {
@@ -1409,7 +1415,8 @@ mod tests {
             free: Some(&four_free),
             room: Some(&room),
             events: None,
-            searched: None,
+            overflows: None,
+            raising: None,
             shared_pass: false,
         };
         run_with(
@@ -1452,7 +1459,8 @@ mod tests {
             let (free, budget) = start_free();
             let (kept, reads) = (AtomicU64::new(0), AtomicUsize::new(0));
             let (raises, parts) = (AtomicUsize::new(0), AtomicUsize::new(0));
-            let searched = released(&raises, &parts);
+            let overflows = AtomicUsize::new(0);
+            let raising = released(&raises, &parts);
             let room = |start: u64, _: usize| {
                 assert_eq!(start, budget);
                 reads.fetch_add(1, Ordering::Relaxed);
@@ -1463,7 +1471,8 @@ mod tests {
                 free: Some(&free),
                 room: Some(&room),
                 events: Some((1, &kept)),
-                searched: Some(&searched),
+                overflows: Some(&overflows),
+                raising: Some(&raising),
                 shared_pass: true,
             };
             let name = format!("small{threads}");
@@ -1471,7 +1480,10 @@ mod tests {
             assert_eq!(sorted(&out(&name)), sorted(&out("one")), "{threads}");
             assert_eq!(names(&name), names("one"), "{threads}");
             assert_eq!(kept.load(Ordering::Relaxed), 0, "{threads}");
-            // Every query is searched alone: the first group stops at its first event.
+            // A group formed on two and four threads and stopped at its first event; then every
+            // query is searched alone.
+            let grouped = usize::from(threads != "1");
+            assert_eq!(overflows.load(Ordering::Relaxed), grouped, "{threads}");
             assert_eq!(reads.load(Ordering::Relaxed), 5, "{threads}");
             assert_eq!(raises.load(Ordering::Relaxed), 10, "{threads}");
             assert_eq!(parts.load(Ordering::Relaxed), 30, "{threads}");

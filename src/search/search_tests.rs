@@ -599,6 +599,7 @@ fn raise_lets_go() {
     let parts = BatchParts {
         seeds: &others,
         shared: &other_shared,
+        raising: None,
     };
     assert!(parts.holds_any());
     let searched = |query: &[u8], kmers, shared, parts| {
