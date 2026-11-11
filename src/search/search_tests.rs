@@ -522,9 +522,13 @@ fn oversized_entry_aligned_again() {
     assert_eq!(summary.align.confirmed_entries, 2);
     assert_eq!(summary.align.counts, expected.align.counts);
     assert_eq!(summary.raised.len(), 2);
-    assert!(summary.raised[0].contains("the fragments of one entry need"));
+    assert!(
+        summary.raised[0]
+            .to_string()
+            .contains("the fragments of one entry need")
+    );
     assert!(summary.limited.is_empty());
-    let mut raised = summary.raised.clone();
+    let mut raised: Vec<String> = summary.raised.iter().map(ToString::to_string).collect();
     raised.sort();
     let passed = |entry, bytes| {
         format!(
@@ -717,12 +721,12 @@ fn oversized_entry_within_limits() {
     assert_eq!(summary.align.limited_entries, 2);
     assert!(summary.raised.is_empty());
     assert_eq!(summary.limited.len(), 2);
-    for line in &summary.limited {
+    for line in summary.limited.iter().map(ToString::to_string) {
         assert!(line.contains("decided within its limits"), "{line}");
         assert!(line.contains("more than the limit of 65;"), "{line}");
         assert!(line.contains("0.0% of its fragment bytes kept"), "{line}");
     }
-    let mut limited = summary.limited.clone();
+    let mut limited: Vec<String> = summary.limited.iter().map(ToString::to_string).collect();
     limited.sort();
     let budget = config.align.memory_budget;
     let within = |entry, bytes| {

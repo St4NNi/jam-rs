@@ -9,7 +9,7 @@ use super::align_stage::{
 };
 use super::control::{SearchControl, Stopped};
 use super::error::SearchError;
-use super::events::{Completion, DropReason, EntryEvent, SearchStage};
+use super::events::{Completion, DropReason, EntryEvent, LimitNote, SearchStage};
 use super::locate_stage::{
     LocateOutcome, LocateRequest, LocateWork, LocateWorkspace, locate_entry, read_entry_locations,
     will_need_entry,
@@ -117,13 +117,13 @@ pub struct SearchSummary {
     pub align: AlignStageWork,
     /// Wall seconds, CPU seconds and major page faults of the parts of the search.
     pub times: SearchTimes,
-    /// One line for each entry that passed a limit of stage 3 and was decided once the limit
+    /// A note for each entry that passed a limit of stage 3 and was decided once the limit
     /// was raised.
-    pub raised: Vec<String>,
-    /// One line for each entry that passed a limit of stage 3 that the memory budget could not
+    pub raised: Vec<LimitNote>,
+    /// A note for each entry that passed a limit of stage 3 that the memory budget could not
     /// raise, so the entry was decided within its limits (or, should even that fail, not
     /// decided).
-    pub limited: Vec<String>,
+    pub limited: Vec<LimitNote>,
 }
 
 /// The seed keys held by the sketch, found by `Searcher::prepare_kmers` for a batch of queries,
@@ -927,34 +927,30 @@ impl<'a> Searcher<'a> {
             let budget = config.align.memory_budget;
             let last = match last {
                 Ok(Ok((last, None))) => {
-                    summary.raised.push(format!(
-                        "entry {name} passed a limit ({first}) and was aligned again alone \
-                         with it raised"
-                    ));
+                    summary
+                        .raised
+                        .push(LimitNote::Raised { entry: name, first });
                     last
                 }
                 Ok(Ok((last, Some(limited)))) => {
                     worker.align.limited_entries += 1;
-                    let left_out = match limited.left_out_contigs {
-                        0 => String::new(),
-                        contigs => format!(", {contigs} contigs left out"),
+                    let note = LimitNote::Within {
+                        entry: name,
+                        budget,
+                        limited,
                     };
-                    summary.limited.push(format!(
-                        "entry {name} was decided within its limits, as the memory budget of \
-                         {budget} bytes cannot raise them: {}; {:.1}% of its fragment bytes \
-                         kept{left_out}",
-                        limited.limit,
-                        100.0 * limited.kept
-                    ));
+                    summary.limited.push(note);
                     last
                 }
                 Ok(Err(error)) => {
                     worker.align.limited_entries += 1;
                     undecided = true;
-                    summary.limited.push(format!(
-                        "entry {name} was not decided: {error}; it cannot be raised further \
-                         within the memory budget of {budget} bytes"
-                    ));
+                    let note = LimitNote::Undecided {
+                        entry: name,
+                        budget,
+                        error,
+                    };
+                    summary.limited.push(note);
                     EntryEvent::Dropped {
                         entry,
                         stage: SearchStage::Align,

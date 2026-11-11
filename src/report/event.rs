@@ -234,7 +234,9 @@ impl Record {
         let (status, reason, error) = match &summary.completion {
             Completion::Complete => (Status::Complete, None, None),
             Completion::ResourceIncomplete => {
-                let limited = (!summary.limited.is_empty()).then(|| summary.limited.join("; "));
+                let notes = summary.limited.iter().map(ToString::to_string);
+                let limited =
+                    (!summary.limited.is_empty()).then(|| notes.collect::<Vec<_>>().join("; "));
                 (Status::Incomplete, Some(Reason::ResourceLimit), limited)
             }
             Completion::Stopped(Stopped::Deadline) => {

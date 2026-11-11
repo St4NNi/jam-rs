@@ -2,7 +2,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::align_stage::{AlignStageError, AlignedEntry};
+use super::align_stage::{AlignStageError, AlignedEntry, Limited};
 use super::control::Stopped;
 use super::error::SearchError;
 use super::{ContigWindows, LocatedEntry};
@@ -144,6 +144,62 @@ impl EntryEvent {
     }
 }
 
+/// An entry that passed a limit of stage 3, and how it was decided, for the search summary.
+#[derive(Debug)]
+pub enum LimitNote {
+    /// Decided once the limit it passed first, `first`, was raised.
+    Raised { entry: String, first: String },
+    /// Decided within its limits, which the memory budget of `budget` bytes cannot raise.
+    Within {
+        entry: String,
+        budget: u64,
+        limited: Limited,
+    },
+    /// Not decided, as `error` cannot be raised further within the memory budget.
+    Undecided {
+        entry: String,
+        budget: u64,
+        error: AlignStageError,
+    },
+}
+
+impl std::fmt::Display for LimitNote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Raised { entry, first } => write!(
+                f,
+                "entry {entry} passed a limit ({first}) and was aligned again alone with it raised"
+            ),
+            Self::Within {
+                entry,
+                budget,
+                limited,
+            } => {
+                write!(
+                    f,
+                    "entry {entry} was decided within its limits, as the memory budget of \
+                     {budget} bytes cannot raise them: {}; {:.1}% of its fragment bytes kept",
+                    limited.limit,
+                    100.0 * limited.kept
+                )?;
+                match limited.left_out_contigs {
+                    0 => Ok(()),
+                    contigs => write!(f, ", {contigs} contigs left out"),
+                }
+            }
+            Self::Undecided {
+                entry,
+                budget,
+                error,
+            } => write!(
+                f,
+                "entry {entry} was not decided: {error}; it cannot be raised further within the \
+                 memory budget of {budget} bytes"
+            ),
+        }
+    }
+}
+
 /// How a search ended. Only `Complete` means every possible entry was decided.
 #[derive(Debug)]
 pub enum Completion {
@@ -164,5 +220,68 @@ impl From<SearchError> for Completion {
             | SearchError::Align(AlignStageError::Stopped(stopped)) => Self::Stopped(stopped),
             error => Self::Failed(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::search::align_stage::Limit;
+
+    /// The notes print the sentences that the search wrote before they were records.
+    #[test]
+    fn notes_keep_sentences() {
+        let error = || AlignStageError::TooLarge {
+            what: "the fragments of one entry",
+            needed: 120,
+            limit: 65,
+            kind: Limit::FragmentBytes,
+        };
+        let (name, budget, first) = ("entry1".to_string(), 1_000u64, error().to_string());
+        let raised = LimitNote::Raised {
+            entry: name.clone(),
+            first: first.clone(),
+        };
+        let expected = format!(
+            "entry {name} passed a limit ({first}) and was aligned again alone \
+                         with it raised"
+        );
+        assert_eq!(raised.to_string(), expected);
+        for left_out_contigs in [0, 3] {
+            let limited = Limited {
+                limit: first.clone(),
+                kept: 0.25,
+                left_out_contigs,
+            };
+            let left_out = match limited.left_out_contigs {
+                0 => String::new(),
+                contigs => format!(", {contigs} contigs left out"),
+            };
+            let expected = format!(
+                "entry {name} was decided within its limits, as the memory budget of \
+                         {budget} bytes cannot raise them: {}; {:.1}% of its fragment bytes \
+                         kept{left_out}",
+                limited.limit,
+                100.0 * limited.kept
+            );
+            let entry = name.clone();
+            let note = LimitNote::Within {
+                entry,
+                budget,
+                limited,
+            };
+            assert_eq!(note.to_string(), expected);
+        }
+        let expected = format!(
+            "entry {name} was not decided: {}; it cannot be raised further \
+                         within the memory budget of {budget} bytes",
+            error()
+        );
+        let note = LimitNote::Undecided {
+            entry: name,
+            budget,
+            error: error(),
+        };
+        assert_eq!(note.to_string(), expected);
     }
 }

@@ -28,7 +28,7 @@ pub use driver::{
     AlignStageWork, BatchParts, PreparedKmers, SearchConfig, SearchSummary, Searcher, SharedQuery,
 };
 pub use error::SearchError;
-pub use events::{Completion, DropReason, EntryEvent, SearchStage};
+pub use events::{Completion, DropReason, EntryEvent, LimitNote, SearchStage};
 pub use in_order::{in_order, install};
 pub use locate_stage::{
     EntryLocations, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace, locate_entry,
