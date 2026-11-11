@@ -249,6 +249,17 @@ pub fn search_events(
     stop_early: bool,
 ) -> (SearchSummary, BTreeMap<u32, Vec<EntryEvent>>) {
     let searcher = Searcher::new(shard).unwrap();
+    search_with(&searcher, query, circular, config, stop_early)
+}
+
+/// The same with `searcher`.
+pub fn search_with(
+    searcher: &Searcher<'_>,
+    query: &[u8],
+    circular: bool,
+    config: &SearchConfig,
+    stop_early: bool,
+) -> (SearchSummary, BTreeMap<u32, Vec<EntryEvent>>) {
     let stop = AtomicBool::new(false);
     let control = SearchControl {
         deadline: None,

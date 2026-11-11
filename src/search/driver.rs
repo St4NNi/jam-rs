@@ -74,9 +74,8 @@ pub(super) const ENTRIES_AHEAD: usize = 512;
 #[cfg(test)]
 pub(super) static KEPT_AT_LAST_RESORT: AtomicUsize = AtomicUsize::new(0);
 
-/// Candidate entries whose seed locations stage 2 reads and holds at once; 16 in tests, so
-/// searches with many candidates go through several slices.
-const LOCATE_SLICE: usize = if cfg!(test) { 16 } else { 4096 };
+/// Candidate entries whose seed locations stage 2 reads and holds at once.
+const LOCATE_SLICE: usize = 4096;
 
 /// The least frequent-seed limit that `SearchConfig::frequent_seed_entries` takes by default.
 pub const MIN_FREQUENT_LIMIT: u64 = 32;
@@ -329,6 +328,8 @@ pub struct Searcher<'a> {
     seeder: Seeder,
     /// The plans made so far, so the steps of one query make its plan once.
     plans: Mutex<Plans>,
+    /// Candidate entries of one slice of stage 2, `LOCATE_SLICE`.
+    locate_slice: usize,
 }
 
 /// Lookup plans by query length and form, with the rule and target each is for.
@@ -348,6 +349,7 @@ impl<'a> Searcher<'a> {
             models: [model(0)?, model(1)?, model(2)?],
             seeder,
             plans: Mutex::default(),
+            locate_slice: LOCATE_SLICE,
         })
     }
 
@@ -779,7 +781,7 @@ impl<'a> Searcher<'a> {
         let reach = config.flank.max(u64::from(self.seeder.scheme().k));
         // The seed locations are read for a slice of candidates at a time, in their order, so
         // only those of one slice are held.
-        for slice in sketch.candidates.chunks(LOCATE_SLICE) {
+        for slice in sketch.candidates.chunks(self.locate_slice) {
             let queue = EntryQueue::new(slice, control, events);
             if !matches!(summary.completion, Completion::Complete) {
                 queue.give_up(SearchStage::Locate);
@@ -1136,6 +1138,15 @@ impl<'a> Searcher<'a> {
             contigs,
         };
         Ok(Ok((confirmed, limited)))
+    }
+}
+
+#[cfg(test)]
+impl Searcher<'_> {
+    /// The searcher with slices of `slice` candidates in stage 2, so few candidates fill several.
+    pub(crate) fn with_locate_slice(mut self, slice: usize) -> Self {
+        self.locate_slice = slice;
+        self
     }
 }
 

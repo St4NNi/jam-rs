@@ -13,8 +13,8 @@ use crate::index::{
 };
 use crate::seeds::reverse_complement;
 use crate::test_support::{
-    build_options, diverged, no_stop, random_bases, rng, search_config, search_events, test_shard,
-    without_times,
+    build_options, diverged, no_stop, random_bases, rng, search_config, search_events, search_with,
+    test_shard, without_times,
 };
 use rand::RngExt;
 use std::collections::BTreeMap;
@@ -1013,7 +1013,8 @@ fn slices_take_all() {
         .collect();
     let shard = test_shard(directory.path(), &entries);
     let config = config(SearchStage::Align);
-    let (summary, events) = search_events(&shard, &query, false, &config, false);
+    let searcher = Searcher::new(&shard).unwrap().with_locate_slice(16);
+    let (summary, events) = search_with(&searcher, &query, false, &config, false);
     assert_eq!(summary.sketch.possible_entries, 40);
     assert_eq!(summary.align.confirmed_entries, 40);
     assert!(
@@ -1021,7 +1022,7 @@ fn slices_take_all() {
             .values()
             .all(|list| matches!(list.last(), Some(EntryEvent::Confirmed { .. })))
     );
-    let (summary, events) = search_events(&shard, &query, false, &config, true);
+    let (summary, events) = search_with(&searcher, &query, false, &config, true);
     assert!(matches!(
         summary.completion,
         Completion::Stopped(Stopped::Asked)
