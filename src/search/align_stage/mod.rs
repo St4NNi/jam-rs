@@ -548,9 +548,10 @@ impl EntryRequest<'_> {
 
 /// The collection of the fragments of a contig or an entry under `config`.
 fn collected(config: &AlignStageConfig) -> Collected {
-    match config.keep_within_limits {
-        true => Collected::keeping_best(config.max_fragment_bytes),
-        false => Collected::new(config.max_fragment_bytes),
+    if config.keep_within_limits {
+        Collected::keeping_best(config.max_fragment_bytes)
+    } else {
+        Collected::new(config.max_fragment_bytes)
     }
 }
 

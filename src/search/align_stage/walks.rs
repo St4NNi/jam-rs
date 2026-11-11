@@ -404,21 +404,26 @@ pub(super) fn join_short_walks(
     // No fragment of `aligned` holds a short walk, so only the joins made before are asked.
     let mut made_before = JoinedIndex::default();
     let length = window.bases.len() as u64;
-    let is_held = |joined: &[Fragment], made_before: &JoinedIndex, walk: &Walk| match off {
-        true => held(joined, walk),
-        false => made_before.holds(joined, walk, length, window.start, &holds),
+    let is_held = |joined: &[Fragment], made_before: &JoinedIndex, walk: &Walk| {
+        if off {
+            held(joined, walk)
+        } else {
+            made_before.holds(joined, walk, length, window.start, &holds)
+        }
     };
     // In blocks: the joins of a block are computed ahead on all threads, then taken in order.
     let compute = ahead(short.len(), JOINS_AHEAD_FROM);
-    let block = match compute {
-        true => JOINS_PER_THREAD * rayon::current_num_threads(),
-        false => short.len(),
+    let block = if compute {
+        JOINS_PER_THREAD * rayon::current_num_threads()
+    } else {
+        short.len()
     };
     for part in short.chunks(block) {
         let unheld = |&index: &usize| !is_held(&joined, &made_before, &walks[index]);
-        let mut computed = match compute {
-            true => joins_ahead(job, window, part, &unheld, &*scratch, &context),
-            false => Vec::new(),
+        let mut computed = if compute {
+            joins_ahead(job, window, part, &unheld, &*scratch, &context)
+        } else {
+            Vec::new()
         };
         for (at, &index) in part.iter().enumerate() {
             job.control.check()?;
@@ -670,9 +675,12 @@ mod held_tests {
         // Joins added one at a time: the runs and the joins since answer as a scan of all.
         let (length, offset, query_length) = (5_000u64, 1_000u64, 800u64);
         let mut random = rng(71);
-        let strand = |reverse: bool| match reverse {
-            true => Strand::Reverse,
-            false => Strand::Forward,
+        let strand = |reverse: bool| {
+            if reverse {
+                Strand::Reverse
+            } else {
+                Strand::Forward
+            }
         };
         let holds = |fragment: &Fragment, walk: &Walk| {
             holds_walk(
