@@ -361,6 +361,11 @@ impl<'a> Searcher<'a> {
         plan
     }
 
+    /// Whether `query` holds at least k bases and fewer than 2^32, as a search needs.
+    fn searchable(&self, query: &[u8]) -> bool {
+        query.len() >= usize::from(self.seeder.scheme().k) && query.len() < u32::MAX as usize
+    }
+
     /// The smallest query length from which every longer query reaches `--max-miss` with the
     /// lookups the rule chooses, or `None` if none does.
     pub fn target_length(&self, config: &SearchConfig) -> Option<u64> {
@@ -406,8 +411,7 @@ impl<'a> Searcher<'a> {
         config: &SearchConfig,
         (most_bytes, other): (u64, Option<&SharedQuery>),
     ) -> SharedQuery {
-        let k = usize::from(self.seeder.scheme().k);
-        let searchable = query.len() >= k && query.len() < u32::MAX as usize;
+        let searchable = self.searchable(query);
         let masked = masked_stretches(query);
         let other = other.filter(|other| other.fits(other.scheme, query, circular, config));
         let make = || {
@@ -468,10 +472,9 @@ impl<'a> Searcher<'a> {
     ) -> Vec<Option<PreparedKmers>> {
         let pass = || {
             let start = PartStart::now();
-            let k = usize::from(self.seeder.scheme().k);
             let (mut keys, mut counts) = (Vec::new(), Vec::with_capacity(queries.len()));
             for &(query, circular) in queries {
-                if query.len() < k || query.len() >= u32::MAX as usize {
+                if !self.searchable(query) {
                     counts.push(None);
                     continue;
                 }
@@ -543,7 +546,7 @@ impl<'a> Searcher<'a> {
                 "the shard was built with the sketch part only: search it with --level sketch",
             ));
         }
-        if query.len() < usize::from(self.seeder.scheme().k) || query.len() >= u32::MAX as usize {
+        if !self.searchable(query) {
             return Err(SearchError::InvalidQuery(
                 "the query must hold at least k bases and fewer than 2^32",
             ));
