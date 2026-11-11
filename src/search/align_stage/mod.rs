@@ -286,11 +286,11 @@ pub struct EntryRequest<'a> {
     pub control: SearchControl<'a>,
 }
 
-/// A contig of an entry while its entry is aligned: its prepared round, or its result.
-enum ContigState {
-    Prepared(contig::ContigRound, Option<Vec<Interval>>),
-    Done(Result<Vec<Fragment>, AlignStageError>),
-}
+/// The prepared round of a contig, with the query bases it can reach when that is asked.
+type PreparedContig = (contig::ContigRound, Option<Vec<Interval>>);
+
+/// The fragments of a contig, or why it failed.
+type ContigResult = Result<Vec<Fragment>, AlignStageError>;
 
 impl EntryRequest<'_> {
     fn job(&self, contig: u32) -> Result<contig::ContigJob<'_>, AlignStageError> {
@@ -315,30 +315,72 @@ impl EntryRequest<'_> {
         required: Option<u64>,
         mut kept: Option<&mut KeptContigs>,
     ) -> Result<EntryFragments, AlignStageError> {
-        let (config, workspace, control) = (self.config, self.workspace, self.control);
+        let config = self.config;
         config.validate()?;
         self.rule.validate()?;
         self.query.check(config)?;
         let required = required.filter(|_| !self.query.circular());
         let windows = &self.located.alignment_windows;
-        let prepared_bytes = std::sync::atomic::AtomicUsize::new(0);
         let mut reused = kept.as_deref_mut().map_or_else(Vec::new, std::mem::take);
         if reused.len() != windows.len() {
             reused = (0..windows.len()).map(|_| None).collect();
         }
-        let reused_bytes: Vec<usize> = (reused.iter())
+        // The bytes of the fragments of each contig, kept or not.
+        let mut needed: Vec<usize> = (reused.iter())
             .map(|reused| reused.as_ref().map_or(0, |(_, bytes)| *bytes))
             .collect();
+        let (mut rounds, mut results, mut work) = self.prepare(required, reused);
+        let reached =
+            self.align_batches(&mut rounds, &mut results, &mut needed, &mut work, required);
+        if !reached {
+            return Ok((None, work, None));
+        }
+        // The first contig that failed fails the entry, as `collect` would find. When it passed a
+        // limit, the lists of the contigs that did not fail are kept for the next try.
+        let failed = (results.iter()).position(|result| matches!(result, Some(Err(_))));
+        if let (Some(kept), Some(failed), false) = (kept, failed, config.keep_within_limits)
+            && let Some(Err(failure)) = results[failed].take()
+        {
+            if failure.passed_limit().is_some() {
+                *kept = (results.into_iter().zip(needed))
+                    .map(|(result, bytes)| match result {
+                        Some(Ok(list)) => Some((list, bytes)),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            return Err(failure);
+        }
+        // Their fragments are added in contig order, so the limit acts as on one thread.
+        let (list, limited) = Self::collect(config, results, needed)?;
+        Ok((Some(list), work, limited))
+    }
+
+    /// The contigs of the entry prepared on all threads: the round of each contig to align, with
+    /// the query bases it can reach when `required` is given, or its result when it needs no
+    /// alignment, as `reused` holds its list or its preparation failed; and the work done.
+    fn prepare(
+        &self,
+        required: Option<u64>,
+        reused: KeptContigs,
+    ) -> (
+        Vec<Option<PreparedContig>>,
+        Vec<Option<ContigResult>>,
+        AlignWork,
+    ) {
+        let (workspace, control) = (self.workspace, self.control);
+        let windows = &self.located.alignment_windows;
+        let prepared_bytes = std::sync::atomic::AtomicUsize::new(0);
         // Contigs are prepared and aligned on all threads, as an entry may hold thousands of
         // contigs with one window each. A kept list is moved, so its fragments keep the bytes
         // they hold and are charged as when aligned.
-        let prepared: Vec<(ContigState, AlignWork)> = windows
+        let prepared: Vec<_> = windows
             .par_iter()
             .zip(reused.into_par_iter())
             .map(|(windows, reused)| {
                 let mut work = AlignWork::default();
                 if let Some((list, _)) = reused {
-                    return (ContigState::Done(Ok(list)), work);
+                    return (None, Some(Ok(list)), work);
                 }
                 let round = control
                     .check()
@@ -365,45 +407,50 @@ impl EntryRequest<'_> {
                         }
                         Ok((round, reach))
                     });
-                let state = match round {
-                    Ok((round, reach)) => ContigState::Prepared(round, reach),
-                    Err(error) => ContigState::Done(Err(error)),
-                };
-                (state, work)
+                match round {
+                    Ok(round) => (Some(round), None, work),
+                    Err(error) => (None, Some(Err(error)), work),
+                }
             })
             .collect();
-        let (mut states, works): (Vec<ContigState>, Vec<AlignWork>) = prepared.into_iter().unzip();
+        let (mut rounds, mut results) = (Vec::new(), Vec::new());
         let mut work = AlignWork::default();
-        for contig_work in &works {
-            work.add(contig_work);
+        for (round, result, contig_work) in prepared {
+            rounds.push(round);
+            results.push(result);
+            work.add(&contig_work);
         }
-        // Contigs that may still grow first, then those that reach the most query bases.
-        let mut order: Vec<usize> = (0..states.len()).collect();
-        order.sort_by_key(|&at| match &states[at] {
-            ContigState::Prepared(_, reach) => (
+        (rounds, results, work)
+    }
+
+    /// Aligns the prepared `rounds` in batches, contigs that may still grow first, then those
+    /// that reach the most query bases, and puts the result of each and the bytes it needed in
+    /// place. False when the entry stops, as the contigs fall short of `required` query bases.
+    fn align_batches(
+        &self,
+        rounds: &mut [Option<PreparedContig>],
+        results: &mut [Option<ContigResult>],
+        needed: &mut [usize],
+        work: &mut AlignWork,
+        required: Option<u64>,
+    ) -> bool {
+        let (config, workspace, control) = (self.config, self.workspace, self.control);
+        let windows = &self.located.alignment_windows;
+        let mut order: Vec<usize> = (0..rounds.len()).collect();
+        order.sort_by_key(|&at| match &rounds[at] {
+            Some((_, reach)) => (
                 reach.is_some(),
                 std::cmp::Reverse(reach.as_deref().map_or(0, Interval::total_length)),
             ),
-            ContigState::Done(_) => (false, std::cmp::Reverse(0)),
+            None => (false, std::cmp::Reverse(0)),
         });
         let batch = order.len().div_ceil(REACH_BATCHES).max(LEAST_BATCH);
-        // The bytes of the fragments of each contig, kept or not.
-        let mut needed = reused_bytes;
         for part in order.chunks(batch) {
-            if required.is_some_and(|required| self.short_of(&states, required)) {
-                return Ok((None, work, None));
+            if required.is_some_and(|required| Self::short_of(rounds, results, required)) {
+                return false;
             }
-            let taken: Vec<(usize, contig::ContigRound)> = part
-                .iter()
-                .filter_map(
-                    |&at| match std::mem::replace(&mut states[at], placeholder()) {
-                        ContigState::Prepared(round, _) => Some((at, round)),
-                        done => {
-                            states[at] = done;
-                            None
-                        }
-                    },
-                )
+            let taken: Vec<(usize, contig::ContigRound)> = (part.iter())
+                .filter_map(|&at| Some((at, rounds[at].take()?.0)))
                 .collect();
             let aligned: Vec<_> = taken
                 .into_par_iter()
@@ -429,55 +476,24 @@ impl EntryRequest<'_> {
             for (at, result, bytes, contig_work) in aligned {
                 work.add(&contig_work);
                 needed[at] = bytes;
-                states[at] = ContigState::Done(result);
+                results[at] = Some(result);
             }
         }
-        // Their fragments are added in contig order, so the limit acts as on one thread.
-        let within = config.keep_within_limits;
-        // The first contig that failed fails the entry, as `collect` would find. When it passed a
-        // limit, the lists of the contigs that did not fail are kept for the next try.
-        let failed = states
-            .iter()
-            .position(|state| matches!(state, ContigState::Done(Err(_))));
-        if let (Some(kept), Some(failed), false) = (kept, failed, within) {
-            let mut saved = Vec::with_capacity(states.len());
-            let mut failure = None;
-            for (at, (state, bytes)) in states.into_iter().zip(needed).enumerate() {
-                saved.push(match state {
-                    ContigState::Done(Ok(list)) => Some((list, bytes)),
-                    ContigState::Done(Err(error)) if at == failed => {
-                        failure = Some(error);
-                        None
-                    }
-                    _ => None,
-                });
-            }
-            let Some(failure) = failure else {
-                unreachable!("the failed contig is found");
-            };
-            if failure.passed_limit().is_some() {
-                *kept = saved;
-            }
-            return Err(failure);
-        }
-        let (list, limited) = Self::collect(config, states, needed)?;
-        Ok((Some(list), work, limited))
+        true
     }
 
-    /// The fragments of the aligned contigs `states`, which needed `needed` bytes each, added in
+    /// The fragments of the aligned contigs, whose `results` needed `needed` bytes each, added in
     /// contig order, and how they were kept within the limits of `config`.
     fn collect(
         config: &AlignStageConfig,
-        states: Vec<ContigState>,
+        results: Vec<Option<ContigResult>>,
         needed: Vec<usize>,
     ) -> Result<(Vec<Fragment>, Option<Limited>), AlignStageError> {
         let within = config.keep_within_limits;
         let mut fragments = collected(config);
         let (mut entry_needed, mut left_out, mut passed) = (0, 0, None);
-        for (state, bytes) in states.into_iter().zip(needed) {
-            let ContigState::Done(result) = state else {
-                unreachable!("every contig is aligned");
-            };
+        let results = results.into_iter().zip(needed);
+        for (result, bytes) in results.filter_map(|(result, bytes)| Some((result?, bytes))) {
             let list = match result {
                 Ok(list) => list,
                 // The last resort leaves out a contig that passes a limit.
@@ -520,13 +536,18 @@ impl EntryRequest<'_> {
 
     /// Whether the aligned fragments and the reach of the contigs not aligned yet cover fewer
     /// than `required` query bases. Never after a contig failed, so failures stay as they are.
-    fn short_of(&self, states: &[ContigState], required: u64) -> bool {
+    fn short_of(
+        rounds: &[Option<PreparedContig>],
+        results: &[Option<ContigResult>],
+        required: u64,
+    ) -> bool {
         let mut covered = Vec::new();
-        for state in states {
-            match state {
-                ContigState::Prepared(_, Some(reach)) => covered.extend_from_slice(reach),
-                ContigState::Prepared(_, None) | ContigState::Done(Err(_)) => return false,
-                ContigState::Done(Ok(fragments)) => covered.extend(
+        for (round, result) in rounds.iter().zip(results) {
+            match (round, result) {
+                (Some((_, Some(reach))), _) => covered.extend_from_slice(reach),
+                (Some((_, None)), _) | (None, Some(Err(_))) => return false,
+                (None, None) => {}
+                (None, Some(Ok(fragments))) => covered.extend(
                     fragments
                         .iter()
                         .flat_map(|fragment| fragment.query_segments.iter().copied()),
@@ -544,9 +565,4 @@ fn collected(config: &AlignStageConfig) -> Collected {
     } else {
         Collected::new(config.max_fragment_bytes)
     }
-}
-
-/// A state to hold a contig's place while its round is taken out.
-fn placeholder() -> ContigState {
-    ContigState::Done(Ok(Vec::new()))
 }
