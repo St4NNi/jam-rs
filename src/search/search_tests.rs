@@ -1008,6 +1008,10 @@ fn shared_query_same() {
                 // Parts of another seed scheme take the prepared query made for the same settings.
                 let again = searcher.share_query(query, false, &config, (most, Some(&shared)));
                 assert_eq!(again.same_prepared(&shared), made == &config);
+                // A seed scheme of one shard takes the prepared query and makes no lookups.
+                let single = searcher.share_query(query, false, &config, (0, Some(&shared)));
+                assert!(!single.holds_lookups());
+                assert_eq!(single.same_prepared(&shared), made == &config);
                 assert_eq!(shared.holds_lookups(), lookups);
                 let scheme = shard.manifest().parameters.scheme;
                 assert_eq!(shared.fits(scheme, query, false, &config), made == &config);

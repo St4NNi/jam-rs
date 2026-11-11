@@ -316,12 +316,13 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
                 .unwrap_or(shard)
         })
         .collect();
+    let parts_of = match args.deadline {
+        None => shared_parts(&first_of),
+        Some(_) => vec![(false, false); shards.len()],
+    };
     // The bytes of the lookups of a query that each shard makes once for all shards of its seed
     // scheme, as long as together they fit the share of the queries at the same time.
-    let makes = |shard: usize| {
-        let users = first_of.iter().filter(|&&first| first == shard).count();
-        users > 1 && args.deadline.is_none()
-    };
+    let makes = |shard: usize| parts_of[shard].1;
     let workers = pool.map_or_else(rayon::current_num_threads, |pool| {
         pool.current_num_threads()
     });
@@ -343,7 +344,7 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
         for shard in 0..shards.len() {
             let parts = (most[shard], made.iter().flatten().next());
             let searcher = &searchers[shard];
-            let shared = makes(shard).then(|| {
+            let shared = parts_of[shard].0.then(|| {
                 install(pool, || {
                     searcher.share_query(sequence, args.circular, config, parts)
                 })
@@ -865,6 +866,21 @@ fn group_size(bytes: impl Iterator<Item = u64>, room: u64) -> usize {
     fits.count().max(1)
 }
 
+/// Which shards make the parts of a query once for their seed scheme, from the first shard of
+/// the scheme of each shard, and whether those parts hold its lookups: a scheme of two shards or
+/// more makes both; a scheme of one shard makes parts without lookups when another scheme makes
+/// parts, so that every search of the query takes the one prepared query.
+fn shared_parts(first_of: &[usize]) -> Vec<(bool, bool)> {
+    let users = |shard: usize| first_of.iter().filter(|&&first| first == shard).count();
+    let any = (0..first_of.len()).any(|shard| users(shard) > 1);
+    (0..first_of.len())
+        .map(|shard| {
+            let lookups = users(shard) > 1;
+            (lookups || any && first_of[shard] == shard, lookups)
+        })
+        .collect()
+}
+
 /// Runs `work` on `pool` when given, else on the current thread pool.
 fn install<T: Send>(pool: Option<&rayon::ThreadPool>, work: impl FnOnce() -> T + Send) -> T {
     match pool {
@@ -1068,7 +1084,7 @@ mod tests {
     use super::{
         AtomicU64, AtomicUsize, BatchParts, CliError, MemoryPlan, MissCount, Ordering, RunHooks,
         SearchArgs, SearchConfig, batch_keys, each_batch, group_size, query_bytes, run_with,
-        shared_bytes,
+        shared_bytes, shared_parts,
     };
     use crate::cli::Cli;
     use crate::test_support::{random_bases, rng, test_shard};
@@ -1176,6 +1192,21 @@ mod tests {
                 assert!(count == bytes.len() || total + bytes[count] > room);
             }
         }
+    }
+
+    /// Every seed scheme makes the parts of a query once as soon as one scheme has two shards or
+    /// more, so all searches take one prepared query; only those schemes make the lookups once.
+    /// Shards A/A/B have first shards 0, 0 and 2.
+    #[test]
+    fn parts_by_scheme() {
+        let (no, parts, both) = ((false, false), (true, false), (true, true));
+        assert_eq!(shared_parts(&[0]), [no]);
+        assert_eq!(shared_parts(&[0, 0]), [both, no]);
+        assert_eq!(shared_parts(&[0, 1]), [no, no]);
+        assert_eq!(shared_parts(&[0, 0, 2]), [both, no, parts]);
+        assert_eq!(shared_parts(&[0, 1, 1]), [parts, both, no]);
+        assert_eq!(shared_parts(&[0, 0, 2, 2]), [both, no, both, no]);
+        assert_eq!(shared_parts(&[0, 1, 0, 3]), [both, parts, no, parts]);
     }
 
     /// Shards make the lookups of a query once for their seed scheme while the bytes of all of
