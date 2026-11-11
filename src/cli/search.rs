@@ -5,7 +5,7 @@
 
 use super::memory::{MemoryPlan, align_budget_from, free_room};
 use super::rule::RuleArgs;
-use super::storage::{CacheArgs, ShardStorage, shard_name};
+use super::storage::{CacheArgs, ShardStorage, is_s3, shard_name};
 use super::{CliError, output_writer};
 use crate::index::Shard;
 use crate::loss::MaxMiss;
@@ -15,7 +15,7 @@ use crate::report::{
 };
 use crate::search::{
     AlignStageConfig, BatchParts, EntryEvent, PreparedKmers, SearchConfig, SearchControl,
-    SearchStage, SearchSummary, Searcher, SharedQuery, in_order,
+    SearchStage, SearchSummary, Searcher, SharedQuery, in_order, install,
 };
 use crate::service::{SearchRequest, SearchSettings, ServiceError, bind, parse_address, search};
 use crate::storage::lock;
@@ -252,7 +252,7 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     };
     let pool = pool.as_ref();
     let inputs = args.inputs()?;
-    let on_s3 = (inputs.shards.iter()).any(|path| path.to_string_lossy().starts_with("s3://"));
+    let on_s3 = inputs.shards.iter().any(|path| is_s3(path));
     let at_once = match (args.shards_at_once, on_s3) {
         (Some(count), _) => usize::from(count),
         (None, true) => S3_SHARDS_AT_ONCE,
@@ -879,14 +879,6 @@ fn shared_parts(first_of: &[usize]) -> Vec<(bool, bool)> {
             (lookups || any && first_of[shard] == shard, lookups)
         })
         .collect()
-}
-
-/// Runs `work` on `pool` when given, else on the current thread pool.
-fn install<T: Send>(pool: Option<&rayon::ThreadPool>, work: impl FnOnce() -> T + Send) -> T {
-    match pool {
-        Some(pool) => pool.install(work),
-        None => work(),
-    }
 }
 
 /// The search settings of the command line, checked; the threads and the deadline stay local.
