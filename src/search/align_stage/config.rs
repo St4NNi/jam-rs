@@ -177,6 +177,26 @@ impl AlignStageConfig {
         (raised > value).then(|| self.with_limit(limit, raised))
     }
 
+    /// Aligns an entry again while `result`, its last try, passed a limit that `raised` can
+    /// raise on `threads` threads: `again` aligns it with the raised settings, and gets the
+    /// limit raised. `passed` gives the limit a try passed and what it needed, if any. Returns
+    /// the settings and the result of the last try.
+    pub fn align_with_raises<R>(
+        mut self,
+        threads: usize,
+        mut result: R,
+        passed: impl Fn(&R) -> Option<(Limit, Option<u64>)>,
+        mut again: impl FnMut(&Self, Limit) -> R,
+    ) -> (Self, R) {
+        while let Some((limit, needed)) = passed(&result)
+            && let Some(raised) = self.raised(limit, needed, threads)
+        {
+            self = raised;
+            result = again(&self, limit);
+        }
+        (self, result)
+    }
+
     fn limit_value(&self, limit: Limit) -> u64 {
         match limit {
             Limit::WindowBases => self.max_window_bases,

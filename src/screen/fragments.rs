@@ -126,26 +126,23 @@ impl BatchAlignment<'_> {
         let mut turned = Vec::new();
         let threads = rayon::current_num_threads();
         let (mut locate, mut align) = (LocateWorkspace::default(), AlignStageWorkspace::default());
-        for (entry, mut result) in candidates.iter().zip(&locations).zip(results) {
+        for (entry, result) in candidates.iter().zip(&locations).zip(results) {
             // An entry that passed a limit is aligned again alone, after the others, with that
             // limit raised within the memory budget each time.
-            let mut config = *self.align;
+            let passed = |result: &Result<_, _>| match result {
+                Err(ScreenError::AlignStage(error)) => error.passed_limit(),
+                _ => None,
+            };
             // The contig tables kept for later entries give back their memory to the raises.
-            let passed = matches!(&result, Err(ScreenError::AlignStage(error))
-                if error.passed_limit().is_some());
-            let _paused = passed.then(|| self.shard.paused_tables());
-            while let Err(ScreenError::AlignStage(error)) = &result
-                && let Some(raised) = (error.passed_limit())
-                    .and_then(|(limit, needed)| config.raised(limit, needed, threads))
-            {
-                config = raised;
+            let _paused = passed(&result).map(|_| self.shard.paused_tables());
+            let again = |config: &AlignStageConfig, _| {
                 let workspaces = (&mut locate, &mut align);
-                result = self.entry(batch, &request, &query, entry, &config, workspaces);
-            }
+                self.entry(batch, &request, &query, entry, config, workspaces)
+            };
+            let (mut config, mut result) =
+                self.align.align_with_raises(threads, result, passed, again);
             // The last resort: the entry is aligned within the limits it has.
-            if let Err(ScreenError::AlignStage(error)) = &result
-                && error.passed_limit().is_some()
-            {
+            if passed(&result).is_some() {
                 config.keep_within_limits = true;
                 let workspaces = (&mut locate, &mut align);
                 result = self.entry(batch, &request, &query, entry, &config, workspaces);

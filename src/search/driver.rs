@@ -872,48 +872,55 @@ impl<'a> Searcher<'a> {
                 }
             };
             let started = Instant::now();
-            let (mut config, mut error) = (*request.config, first);
+            let error = first;
             let first = error.to_string();
             // The contigs that did not fail in the try before. They are dropped when the resident
             // cells are raised, as those decide how the kernel keeps its traceback.
             let mut kept = KeptContigs::new();
-            let last = loop {
-                let passed = error.passed_limit();
-                let raised =
-                    passed.and_then(|(limit, needed)| config.align.raised(limit, needed, threads));
-                let Some(raised) = raised else {
-                    if config.align.keep_within_limits {
-                        break Ok(Err(error));
-                    }
-                    // The last resort: the entry is decided within the limits it has, with all its
-                    // contigs aligned again, so the fragments kept for a raise are let go first.
-                    config.align.keep_within_limits = true;
-                    kept = Vec::new();
-                    let within = Request {
-                        config: &config,
-                        ..*request
-                    };
-                    break self.align(prepared, &packed, &located, &within, &mut worker, None);
+            let passed = |last: &Result<Result<_, AlignStageError>, _>| match last {
+                Ok(Err(error)) => error.passed_limit(),
+                _ => None,
+            };
+            let again = |align: &AlignStageConfig, limit| {
+                if limit == Limit::Cells {
+                    kept.clear();
+                }
+                let config = SearchConfig {
+                    align: *align,
+                    ..*request.config
                 };
-                config.align = raised;
                 let again = Request {
                     config: &config,
                     ..*request
                 };
-                if passed.is_some_and(|(limit, _)| limit == Limit::Cells) {
-                    kept.clear();
-                }
-                match self.align(
+                self.align(
                     prepared,
                     &packed,
                     &located,
                     &again,
                     &mut worker,
                     Some(&mut kept),
-                ) {
-                    Ok(Err(passed)) => error = passed,
-                    last => break last,
+                )
+            };
+            let (align, last) =
+                (request.config.align).align_with_raises(threads, Ok(Err(error)), passed, again);
+            let mut config = SearchConfig {
+                align,
+                ..*request.config
+            };
+            let last = match last {
+                // The last resort: the entry is decided within the limits it has, with all its
+                // contigs aligned again, so the fragments kept for a raise are let go first.
+                Ok(Err(_)) if !config.align.keep_within_limits => {
+                    config.align.keep_within_limits = true;
+                    kept = Vec::new();
+                    let within = Request {
+                        config: &config,
+                        ..*request
+                    };
+                    self.align(prepared, &packed, &located, &within, &mut worker, None)
                 }
+                last => last,
             };
             worker.align.seconds += started.elapsed().as_secs_f64();
             let name = self.entry_name(entry);
