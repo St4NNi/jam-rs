@@ -70,10 +70,6 @@ const SKETCH_BYTES_PER_LOOKUP: u64 = 256;
 /// are in flight as the store allows (512); their blocks take a share of the block cache.
 pub(super) const ENTRIES_AHEAD: usize = 512;
 
-/// The most contig lists still kept when a last resort began, in tests.
-#[cfg(test)]
-pub(super) static KEPT_AT_LAST_RESORT: AtomicUsize = AtomicUsize::new(0);
-
 /// Candidate entries whose seed locations stage 2 reads and holds at once.
 const LOCATE_SLICE: usize = 4096;
 
@@ -893,8 +889,6 @@ impl<'a> Searcher<'a> {
                     // contigs aligned again, so the fragments kept for a raise are let go first.
                     config.align.keep_within_limits = true;
                     kept = Vec::new();
-                    #[cfg(test)]
-                    KEPT_AT_LAST_RESORT.fetch_max(kept.iter().flatten().count(), Ordering::Relaxed);
                     let within = Request {
                         config: &config,
                         ..*request

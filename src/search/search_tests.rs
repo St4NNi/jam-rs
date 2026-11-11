@@ -4,7 +4,7 @@
 
 use super::align_stage::AlignStageConfig;
 use super::control::{SearchControl, Stopped};
-use super::driver::{BatchParts, KEPT_AT_LAST_RESORT, SearchConfig, Searcher};
+use super::driver::{BatchParts, SearchConfig, Searcher};
 use super::events::{Completion, DropReason, EntryEvent, SearchStage};
 use crate::align::{Strand, format_cigar};
 use crate::decide::{Fragment, QueryCoverage};
@@ -19,7 +19,7 @@ use crate::test_support::{
 use rand::RngExt;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::sync_channel;
 
 const QUERY_LENGTH: usize = 5_000;
@@ -643,7 +643,7 @@ fn raised_contig_only() {
 }
 
 /// An entry whose next raise is refused after a try that kept one contig is decided within its
-/// limits with no kept list alive, as when it is aligned within those limits at once.
+/// limits as when it is aligned within those limits at once.
 #[test]
 fn last_resort_keeps_nothing() {
     let directory = tempfile::tempdir().unwrap();
@@ -676,7 +676,6 @@ fn last_resort_keeps_nothing() {
         (summary.limited.len(), summary.align.limited_entries),
         (1, 1)
     );
-    assert_eq!(KEPT_AT_LAST_RESORT.load(Ordering::Relaxed), 0);
     let mut within = limited;
     within.align.max_window_bases = (64 << 10) + 1_000;
     within.align.keep_within_limits = true;
