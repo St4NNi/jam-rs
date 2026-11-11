@@ -107,9 +107,9 @@ fn short_entries_stop() {
     let whole = with_substitutions(&mut random, &query, 0.97);
     // Short flanks keep the reach of each piece small: past the first batch it falls short.
     let mut pieces = piece_contigs(&query, 3, 2_500, 100);
-    pieces
-        .iter_mut()
-        .for_each(|(_, bases)| bases.truncate(bases.len().min(1_900)));
+    for (_, bases) in &mut pieces {
+        bases.truncate(bases.len().min(1_900));
+    }
     let entries: Vec<EntryContigs> = vec![
         ("pieces".to_string(), pieces),
         ("whole".to_string(), vec![("c".to_string(), whole)]),

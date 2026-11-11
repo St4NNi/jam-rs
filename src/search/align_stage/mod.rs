@@ -385,7 +385,9 @@ impl EntryRequest<'_> {
             .collect();
         let (mut states, works): (Vec<ContigState>, Vec<AlignWork>) = prepared.into_iter().unzip();
         let mut work = AlignWork::default();
-        works.iter().for_each(|contig_work| work.add(contig_work));
+        for contig_work in &works {
+            work.add(contig_work);
+        }
         // Contigs that may still grow first, then those that reach the most query bases.
         let mut order: Vec<usize> = (0..states.len()).collect();
         order.sort_by_key(|&at| match &states[at] {

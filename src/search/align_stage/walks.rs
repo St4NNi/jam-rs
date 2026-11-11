@@ -321,7 +321,9 @@ fn keep_gapped(
         if runs.iter().all(|run| kept.covers_walk(run, length, true)) {
             continue;
         }
-        runs.iter().for_each(|run| kept.add_walk(run));
+        for run in &runs {
+            kept.add_walk(run);
+        }
         output.work.alignments += 1;
         output.fragments.push(Fragment::place(
             job.contig,
