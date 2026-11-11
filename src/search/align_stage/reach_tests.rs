@@ -130,25 +130,27 @@ fn short_entries_stop() {
             let located = located(&shard, entry, &query, 3_000);
             let packed = shard.packed(entry).unwrap();
             let aligned = align_packed_entry(
-                &packed,
-                &prepared,
-                &located,
-                &config,
-                &rule,
-                &workspace,
-                no_stop(),
+                &EntryRequest {
+                    packed: &packed,
+                    query: &prepared,
+                    located: &located,
+                    config: &config,
+                    rule: &rule,
+                    workspace: &workspace,
+                    control: no_stop(),
+                },
                 None,
             )
             .unwrap();
-            let (fragments, all_work, _) = entry_fragments(
-                &packed,
-                &prepared,
-                &located,
-                &config,
-                &rule,
-                &workspace,
-                no_stop(),
-            )
+            let (fragments, all_work, _) = entry_fragments(&EntryRequest {
+                packed: &packed,
+                query: &prepared,
+                located: &located,
+                config: &config,
+                rule: &rule,
+                workspace: &workspace,
+                control: no_stop(),
+            })
             .unwrap();
             let low = &prepared.low_complexity;
             let full = rule

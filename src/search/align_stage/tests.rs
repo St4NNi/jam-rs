@@ -697,13 +697,15 @@ fn stop_between_windows() {
         .unwrap();
     let result = one_thread.install(|| {
         align_packed_entry(
-            &packed,
-            &query,
-            &located,
-            &config,
-            &rule("0.5"),
-            &AlignStageWorkspace::default(),
-            control,
+            &EntryRequest {
+                packed: &packed,
+                query: &query,
+                located: &located,
+                config: &config,
+                rule: &rule("0.5"),
+                workspace: &AlignStageWorkspace::default(),
+                control,
+            },
             None,
         )
     });
@@ -850,15 +852,15 @@ fn kept_lists_charged_same() {
     let (rule, workspace) = (rule("0.9"), AlignStageWorkspace::default());
     let charge = |list: &[Fragment]| list.iter().map(place::fragment_bytes).sum::<usize>();
     let fresh = |located: &LocatedEntry, config: &AlignStageConfig| {
-        entry_fragments(
-            &packed,
-            &prepared,
+        entry_fragments(&EntryRequest {
+            packed: &packed,
+            query: &prepared,
             located,
             config,
-            &rule,
-            &workspace,
-            no_stop(),
-        )
+            rule: &rule,
+            workspace: &workspace,
+            control: no_stop(),
+        })
     };
     // The windows of the second contig pass a window limit of 64 KiB, those of the first not.
     let narrow = |fragments| AlignStageConfig {
@@ -868,13 +870,15 @@ fn kept_lists_charged_same() {
     };
     let first_try = |config: &AlignStageConfig, kept: &mut KeptContigs| {
         let tried = align_packed_entry(
-            &packed,
-            &prepared,
-            &located,
-            config,
-            &rule,
-            &workspace,
-            no_stop(),
+            &EntryRequest {
+                packed: &packed,
+                query: &prepared,
+                located: &located,
+                config,
+                rule: &rule,
+                workspace: &workspace,
+                control: no_stop(),
+            },
             Some(kept),
         );
         let passed = tried.err().and_then(|error| error.passed_limit());
@@ -900,13 +904,15 @@ fn kept_lists_charged_same() {
         let mut kept = KeptContigs::new();
         first_try(&narrow(limit), &mut kept);
         let again = align_packed_entry(
-            &packed,
-            &prepared,
-            &located,
-            &config,
-            &rule,
-            &workspace,
-            no_stop(),
+            &EntryRequest {
+                packed: &packed,
+                query: &prepared,
+                located: &located,
+                config: &config,
+                rule: &rule,
+                workspace: &workspace,
+                control: no_stop(),
+            },
             Some(&mut kept),
         );
         let fresh = fresh(&located, &config);

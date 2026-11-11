@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::align_stage::{
-    AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, KeptContigs, Limit, Limited,
-    PreparedQuery, align_packed_entry,
+    AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, EntryRequest, KeptContigs,
+    Limit, Limited, PreparedQuery, align_packed_entry,
 };
 use super::control::{SearchControl, Stopped};
 use super::error::SearchError;
@@ -1097,13 +1097,15 @@ impl<'a> Searcher<'a> {
         let windows = located.alignment_windows.iter();
         packed.will_need(windows.flat_map(|w| w.ranges.iter().map(|r| (w.contig as usize, r))));
         let aligned = align_packed_entry(
-            packed,
-            prepared,
-            located,
-            &request.config.align,
-            &request.config.rule,
-            request.workspace,
-            request.control,
+            &EntryRequest {
+                packed,
+                query: prepared,
+                located,
+                config: &request.config.align,
+                rule: &request.config.rule,
+                workspace: request.workspace,
+                control: request.control,
+            },
             kept,
         );
         let dropped = |reason| EntryEvent::Dropped {

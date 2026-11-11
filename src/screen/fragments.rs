@@ -15,7 +15,7 @@ use crate::search::PossibleEntry;
 use crate::search::QueryKmers;
 use crate::search::SearchControl;
 use crate::search::{
-    AlignStageConfig, AlignStageWorkspace, AlignWork, PreparedQuery, entry_fragments,
+    AlignStageConfig, AlignStageWorkspace, AlignWork, EntryRequest, PreparedQuery, entry_fragments,
 };
 use crate::search::{FoundSeeds, read_entry_locations};
 use crate::search::{LocateOutcome, LocateRequest, LocateWork, LocateWorkspace, locate_entry};
@@ -184,15 +184,15 @@ impl BatchAlignment<'_> {
             Some(packed) => packed,
             None => self.shard.packed(possible.entry)?,
         };
-        let (fragments, align_work, limited) = entry_fragments(
-            &packed,
+        let (fragments, align_work, limited) = entry_fragments(&EntryRequest {
+            packed: &packed,
             query,
-            &located,
+            located: &located,
             config,
-            self.rule,
-            align,
-            self.control,
-        )?;
+            rule: self.rule,
+            workspace: align,
+            control: self.control,
+        })?;
         work.align = align_work;
         work.aligned_entries = 1;
         work.limited_entries = u64::from(limited.is_some());

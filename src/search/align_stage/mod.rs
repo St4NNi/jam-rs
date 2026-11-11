@@ -193,7 +193,16 @@ pub fn align_entry(
     control.check()?;
     let packed = shard.packed(located.entry)?;
     align_packed_entry(
-        &packed, query, located, config, rule, workspace, control, None,
+        &EntryRequest {
+            packed: &packed,
+            query,
+            located,
+            config,
+            rule,
+            workspace,
+            control,
+        },
+        None,
     )
 }
 
@@ -202,26 +211,18 @@ pub fn align_entry(
 /// dense walks are aligned per window; a window grows while an alignment reaches its edge.
 /// With `kept`, the contigs it holds from the try before are not aligned again, and when the
 /// entry passes a limit it gets the fragments of the contigs that did not.
-#[allow(clippy::too_many_arguments)]
 pub fn align_packed_entry(
-    packed: &PackedSequence,
-    query: &PreparedQuery,
-    located: &LocatedEntry,
-    config: &AlignStageConfig,
-    rule: &DecisionRule,
-    workspace: &AlignStageWorkspace,
-    control: SearchControl<'_>,
+    request: &EntryRequest<'_>,
     kept: Option<&mut KeptContigs>,
 ) -> Result<AlignedEntry, AlignStageError> {
-    let request = EntryRequest {
+    let EntryRequest {
         packed,
         query,
         located,
-        config,
         rule,
-        workspace,
         control,
-    };
+        ..
+    } = *request;
     let required = rule.min_query_coverage.required_bases(query.length());
     // An entry whose fragments cannot reach the coverage is decided without them.
     let (fragments, work, limited) = request.fragments(Some(required), kept)?;
@@ -255,23 +256,8 @@ pub fn align_packed_entry(
 /// decision, for callers that decide over other units, such as the screen, and how the entry was
 /// kept within its limits. The fragment limits of `rule` still apply to dense walks.
 pub fn entry_fragments(
-    packed: &PackedSequence,
-    query: &PreparedQuery,
-    located: &LocatedEntry,
-    config: &AlignStageConfig,
-    rule: &DecisionRule,
-    workspace: &AlignStageWorkspace,
-    control: SearchControl<'_>,
+    request: &EntryRequest<'_>,
 ) -> Result<(Vec<Fragment>, AlignWork, Option<Limited>), AlignStageError> {
-    let request = EntryRequest {
-        packed,
-        query,
-        located,
-        config,
-        rule,
-        workspace,
-        control,
-    };
     let (fragments, work, limited) = request.fragments(None, None)?;
     Ok((fragments.unwrap_or_default(), work, limited))
 }
@@ -286,16 +272,18 @@ const REACH_BATCHES: usize = 64;
 /// The fewest contigs of one batch, so that the threads stay busy.
 const LEAST_BATCH: usize = 16;
 
-/// One located entry with everything its contigs are aligned with.
+/// One located entry with everything its contigs are aligned with: the open packed sequence of
+/// the entry (any source, such as S3 or a block cache), the query prepared for stage 3, and the
+/// settings, buffers and control of the search.
 #[derive(Clone, Copy)]
-struct EntryRequest<'a> {
-    packed: &'a PackedSequence,
-    query: &'a PreparedQuery,
-    located: &'a LocatedEntry,
-    config: &'a AlignStageConfig,
-    rule: &'a DecisionRule,
-    workspace: &'a AlignStageWorkspace,
-    control: SearchControl<'a>,
+pub struct EntryRequest<'a> {
+    pub packed: &'a PackedSequence,
+    pub query: &'a PreparedQuery,
+    pub located: &'a LocatedEntry,
+    pub config: &'a AlignStageConfig,
+    pub rule: &'a DecisionRule,
+    pub workspace: &'a AlignStageWorkspace,
+    pub control: SearchControl<'a>,
 }
 
 /// A contig of an entry while its entry is aligned: its prepared round, or its result.
