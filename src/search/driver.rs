@@ -399,7 +399,8 @@ impl<'a> Searcher<'a> {
     /// shards of this seed scheme: the low-complexity stretches, the query prepared for stage 3,
     /// and all lookups of its plan, when the bytes they take (`shared_bytes`) are at most
     /// `most_bytes`. The prepared query of `other`, the parts of another seed scheme made for
-    /// the same query and settings, is taken instead of preparing it again.
+    /// the same query and settings, is taken instead of preparing it again. `other` must be made
+    /// for this same query: only its length is compared, not its bases.
     pub fn share_query(
         &self,
         query: &[u8],
@@ -526,8 +527,9 @@ impl<'a> Searcher<'a> {
 
     /// As `search`, with the held seed keys from `prepare_kmers` when given. The query's share
     /// of the time of the pass counts toward its preparation. The parts of `shared` are used
-    /// when it was made for this query, its settings and the seed scheme of this shard. A raise
-    /// lets go of `parts`.
+    /// when it was made for this query, its settings and the seed scheme of this shard; it must be
+    /// made for this same query, as only its length is compared, not its bases. A raise lets go
+    /// of `parts`.
     pub fn search_prepared(
         &self,
         query: &[u8],
