@@ -524,6 +524,15 @@ fn oversized_entry_aligned_again() {
     assert_eq!(summary.raised.len(), 2);
     assert!(summary.raised[0].contains("the fragments of one entry need"));
     assert!(summary.limited.is_empty());
+    let mut raised = summary.raised.clone();
+    raised.sort();
+    let passed = |entry, bytes| {
+        format!(
+            "entry entry{entry} passed a limit (the fragments of one entry need {bytes} bytes or \
+             bases, more than the limit of 1) and was aligned again alone with it raised"
+        )
+    };
+    assert_eq!(raised, [passed(0, 168), passed(1, 120)]);
     assert_eq!(events, expected_events);
 }
 
@@ -713,6 +722,17 @@ fn oversized_entry_within_limits() {
         assert!(line.contains("more than the limit of 65;"), "{line}");
         assert!(line.contains("0.0% of its fragment bytes kept"), "{line}");
     }
+    let mut limited = summary.limited.clone();
+    limited.sort();
+    let budget = config.align.memory_budget;
+    let within = |entry, bytes| {
+        format!(
+            "entry entry{entry} was decided within its limits, as the memory budget of {budget} \
+             bytes cannot raise them: the fragments of one entry need {bytes} bytes or bases, \
+             more than the limit of 65; 0.0% of its fragment bytes kept"
+        )
+    };
+    assert_eq!(limited, [within(0, 168), within(1, 120)]);
     for entry in [0, 1] {
         assert_eq!(
             *last_event(&events, entry),
