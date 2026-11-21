@@ -88,6 +88,7 @@ pruning has a small, modeled probability of missing a true match; see
 | `jam search` | Search for query sequences in an index and align them. |
 | `jam serve` | Serve an index over the network for `jam search --server`. |
 | `jam screen` | Stream large assemblies against an index of small sequences. |
+| `jam hit-table` | Build a closeness-ordered binary alignment store and PostgreSQL COPY BINARY files from screen outputs. |
 
 ### jam index build
 
@@ -296,13 +297,14 @@ Normal options:
   assembly is named after its file name.
 - `-c, --coverage C` and `-i, --identity I`: minimum coverage and identity required for each
   indexed small sequence, as in `jam search`.
-- `-t, --threads N` (default: all cores): number of threads. With 16 or fewer, all threads form
-  one pool, and up to N assemblies are open at once (one per thread, at most the number of
-  assemblies), so `-t 2` screens two assemblies at once. With more than 16, the threads are split
-  into ceil(N/16) pools of 16 (the last one smaller), and each pool screens one assembly at a
-  time, so `-t 32` screens two assemblies at once and `-t 64` four. In both cases a pool works on
-  the batches of its assemblies in parallel.
+- `-t, --threads N` (default: all cores): number of threads in the shared screening pool. Up to
+  min(N, 8) assemblies are kept open at once and feed batches into the unified pool, so even a
+  single remaining tail assembly can use every core.
 - `-o, --output FILE`: write results to this file instead of standard output.
+- `--format json|compact|bin` (default `json`): output format. `json` writes full `entry` lines,
+  `compact` writes `pair` lines without CIGAR strings or gaps, and `bin` writes a lossless
+  zstd-framed seekable binary file containing full pairs, fragments, binary CIGARs, and a footer
+  block index.
 
 Advanced options:
 
@@ -313,6 +315,15 @@ Advanced options:
   entries whose score is at least the highest score on that contig minus M. M is a plain
   difference, not a ratio: with M 0.05 and a best score of 0.90, entries that score 0.85 or
   more count. Without this option, a contig counts toward every entry it qualifies for.
+- `--min-fragment-identity I` (0 to 1): post-decision acceptance filter requiring each kept
+  primary fragment to have at least this sequence identity before re-evaluating coverage and
+  identity.
+- `--min-pooled-identity I` (0 to 1): post-decision acceptance filter requiring the pooled
+  identity across kept fragments (total matches over total aligned columns) to reach at least I.
+- `--min-contig-share S` (0 to 1): post-decision acceptance filter requiring each counted contig
+  to have a union aligned share of at least S across kept fragments. When any post-decision
+  acceptance filter is enabled, the `assembly` summary preserves both raw (`reported_entries`)
+  and filtered (`accepted_entries`, `accepted_contigs`, `accepted_bases`) counts.
 - `--batch-bases N` (default 500000): number of contig bases searched together in one batch.
 - `--contig-dir DIR`: write contigs that share enough with an entry into this directory, as one
   gzipped FASTA file per assembly.
@@ -324,7 +335,27 @@ Advanced options:
   their coverage, the per-contig `entries` and `best_score`, and which entries qualify (records can
   disappear or appear). With it, the screen gives the same results as earlier builds, apart from timing fields.
 - `--compact`: write one `pair` line per small sequence and assembly instead of the `entry`
-  line, without CIGAR strings and gaps, for very large result sets. See [Screening assemblies](#screening-assemblies).
+  line, without CIGAR strings and gaps, for very large result sets (alias for `--format compact`).
+  See [Screening assemblies](#screening-assemblies).
+
+### jam hit-table
+
+    jam hit-table -o DIR [OPTIONS] INPUT...
+
+Streams one or more `jam screen` outputs (`--format bin` `.jambin`, `.jsonl`, or `.jsonl.gz`)
+through a memory-bounded external merge sort to build a closeness-ordered seekable binary
+alignment store (`alignments.jambin` and `lookup.idx`), PostgreSQL `COPY BINARY` files
+(`*.pgbin`), `schema.sql`, and `census.json`.
+
+- `-o, --output-dir DIR`: directory to create and populate with the output files.
+- `--memory SIZE` (default `2GiB`): in-memory sort buffer budget before spilling sorted runs to
+  temporary files for k-way merging.
+- `--page-size N` (default 64): number of pairs packed into each immutable PostgreSQL `bytea`
+  page in both forward (by plasmid) and reverse (by sample) orientations.
+- `--block-records N` (default: `--page-size`): number of pairs stored per zstd-seekable block in
+  `alignments.jambin`.
+- `--postgres-mode both|packed|narrow` (default `both`): choose whether to write both packed
+  `bytea` page tables and narrow row tables, or only one representation.
 
 ## Output
 
