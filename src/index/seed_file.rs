@@ -814,6 +814,7 @@ impl SeedFile {
             &self.sketch_pages,
             &ranges,
             "sketch",
+            true,
             |index, bytes| visit(buckets[index], SketchBucket::decode(bytes, check_bits)?),
         )
     }
@@ -838,6 +839,7 @@ impl SeedFile {
             &self.overflow_sketch_pages,
             &ranges,
             "overflow sketch",
+            true,
             |index, bytes| visit(buckets[index], SketchBucket::decode(bytes, check_bits)?),
         )
     }
@@ -907,6 +909,25 @@ impl SeedFile {
     pub fn read_locator_buckets(
         &self,
         buckets: &[u32],
+        visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        self.read_locator_buckets_inner(buckets, true, visit)
+    }
+
+    /// Like `read_locator_buckets`, skipping duplicate per-chunk `will_need_ranges` hints when
+    /// the caller already prefetched the batch via `will_need_locator_buckets`.
+    pub(crate) fn read_locator_buckets_prehinted(
+        &self,
+        buckets: &[u32],
+        visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        self.read_locator_buckets_inner(buckets, false, visit)
+    }
+
+    fn read_locator_buckets_inner(
+        &self,
+        buckets: &[u32],
+        hint: bool,
         mut visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         let table = self.locators.as_ref().ok_or(IndexError::SketchOnly)?;
@@ -919,6 +940,7 @@ impl SeedFile {
             &self.locator_pages,
             &ranges,
             "locator",
+            hint,
             |index, bytes| visit(buckets[index], LocatorBucket::decode(bytes)?),
         )
     }
@@ -928,6 +950,25 @@ impl SeedFile {
     pub fn read_overflow_locator_buckets(
         &self,
         buckets: &[u32],
+        visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        self.read_overflow_locator_buckets_inner(buckets, true, visit)
+    }
+
+    /// Like `read_overflow_locator_buckets`, skipping duplicate per-chunk `will_need_ranges`
+    /// hints when the caller already prefetched the batch via `will_need_locator_buckets`.
+    pub(crate) fn read_overflow_locator_buckets_prehinted(
+        &self,
+        buckets: &[u32],
+        visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        self.read_overflow_locator_buckets_inner(buckets, false, visit)
+    }
+
+    fn read_overflow_locator_buckets_inner(
+        &self,
+        buckets: &[u32],
+        hint: bool,
         mut visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         if self.locators.is_none() {
@@ -949,6 +990,7 @@ impl SeedFile {
             &self.overflow_locator_pages,
             &ranges,
             "overflow locator",
+            hint,
             |index, bytes| visit(buckets[index], LocatorBucket::decode(bytes)?),
         )
     }
@@ -1007,6 +1049,7 @@ impl SeedFile {
             &self.offsets_pages,
             &dir_ranges,
             "color set offsets",
+            true,
             |_, bytes| {
                 dir_entries.push(decode_dir_pair(bytes, sec3_len, sec4_len, dir_bytes)?);
                 Ok(())
@@ -1027,6 +1070,7 @@ impl SeedFile {
             &self.offsets_pages,
             &block_ranges,
             "color set offsets",
+            true,
             |block_idx, bytes| {
                 let block = blocks[block_idx];
                 let base_offset = dir_entries[block_idx].0;
@@ -1056,6 +1100,7 @@ impl SeedFile {
             &self.color_sets_pages,
             &set_ranges,
             "color set",
+            true,
             |_, bytes| {
                 decode_color_set(bytes, self.entries, &mut read.entries)
                     .ok_or_else(|| IndexError::format("color set"))?;
@@ -1111,12 +1156,14 @@ impl SeedFile {
     /// (`with_mapped`), each page is verified once and recorded in `check.verified` so subsequent
     /// reads slice only the exact bucket bytes with zero 64 KiB expansion and zero CRC re-hashing.
     /// Non-mapped/remote sources always verify full pages on every read.
+    #[allow(clippy::too_many_arguments)]
     fn read_checked_ranges(
         &self,
         section: &Range<u64>,
         check: &VerifiedSection,
         ranges: &[Range<u64>],
         what: &str,
+        hint: bool,
         mut visit: impl FnMut(usize, &[u8]) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         if ranges.is_empty() {
@@ -1159,8 +1206,10 @@ impl SeedFile {
             }
             return Ok(());
         }
-        let mut hints: Vec<(u64, u64)> = spans.iter().map(|(r, _)| (r.start, r.end)).collect();
-        will_need_ranges(self.source.as_ref(), &mut hints);
+        if hint {
+            let mut hints: Vec<(u64, u64)> = spans.iter().map(|(r, _)| (r.start, r.end)).collect();
+            will_need_ranges(self.source.as_ref(), &mut hints);
+        }
 
         let mut buffer = Vec::new();
         let mut next_index = 0usize;
@@ -1169,9 +1218,13 @@ impl SeedFile {
             if first_span.end - first_span.start > self.map_bytes {
                 let members = spans[span_idx].1.clone();
                 let first_r = &ranges[non_empty[members.start]];
-                let last_r = &ranges[non_empty[members.end - 1]];
+                let max_end = non_empty[members.clone()]
+                    .iter()
+                    .map(|&idx| ranges[idx].end)
+                    .max()
+                    .unwrap_or(first_r.end);
                 let first_page = ((first_r.start - section.start) >> self.page_bits) as usize;
-                let last_page = ((last_r.end - 1 - section.start) >> self.page_bits) as usize;
+                let last_page = ((max_end - 1 - section.start) >> self.page_bits) as usize;
                 let full_start = section.start + ((first_page as u64) << self.page_bits);
                 let full_end =
                     (section.start + (((last_page as u64) + 1) << self.page_bits)).min(section.end);

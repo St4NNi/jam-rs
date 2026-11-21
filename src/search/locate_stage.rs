@@ -564,9 +564,9 @@ fn read_chunk(
             Ok(())
         };
         if overflow {
-            seed_file.read_overflow_locator_buckets(&buckets, &mut visit)?;
+            seed_file.read_overflow_locator_buckets_prehinted(&buckets, &mut visit)?;
         } else {
-            seed_file.read_locator_buckets(&buckets, &mut visit)?;
+            seed_file.read_locator_buckets_prehinted(&buckets, &mut visit)?;
         }
     }
     Ok((lookups, read))
