@@ -95,7 +95,7 @@ impl QueryTable {
         anchors: AnchorConfig,
         chains: ChainConfig,
     ) -> Result<Self, AlignmentError> {
-        Ok(Self::split(query, circular, anchors, chains)?.0)
+        Ok(Self::split_optional(query, circular, anchors, chains, false)?.0)
     }
 
     /// The table of the query k-mers that pass the entropy limit, and the table of the k-mers
@@ -107,6 +107,20 @@ impl QueryTable {
         anchors: AnchorConfig,
         chains: ChainConfig,
     ) -> Result<(Self, Self), AlignmentError> {
+        let (table, low) = Self::split_optional(query, circular, anchors, chains, true)?;
+        Ok((table, low.expect("low-complexity table requested")))
+    }
+
+    /// The table of the query k-mers that pass the entropy limit, and optionally the table of the
+    /// k-mers below it when `build_low` is true. When `build_low` is false, low-complexity k-mers
+    /// are skipped during scanning and no second table is allocated or sorted.
+    pub fn split_optional(
+        query: &[u8],
+        circular: bool,
+        anchors: AnchorConfig,
+        chains: ChainConfig,
+        build_low: bool,
+    ) -> Result<(Self, Option<Self>), AlignmentError> {
         anchors.validate()?;
         chains.validate()?;
         let query_length = u32::try_from(query.len())
@@ -134,8 +148,10 @@ impl QueryTable {
                 let (forward, reverse) = (kmer.forward, kmer.reverse);
                 let pairs = if passes.holds(forward) {
                     &mut kept
-                } else {
+                } else if build_low {
                     &mut low
+                } else {
+                    return;
                 };
                 let left = base_code(before(start)).unwrap_or(4);
                 pairs.push((jamhash_u64(forward), forward, left, start as u32));
@@ -148,14 +164,6 @@ impl QueryTable {
             .step_by(SCAN_PIECE)
             .map(scan_piece)
             .collect();
-        let kept = pieces
-            .par_iter()
-            .flat_map_iter(|piece| piece.0.iter().copied());
-        let low = pieces
-            .par_iter()
-            .flat_map_iter(|piece| piece.1.iter().copied());
-        let (kept, low): (Vec<KmerPair>, Vec<KmerPair>) = (kept.collect(), low.collect());
-        drop(pieces);
         let shape = TableShape {
             anchors,
             chains,
@@ -163,11 +171,25 @@ impl QueryTable {
             circular,
             period: period(query, circular, a),
         };
+        let kept: Vec<KmerPair> = pieces
+            .par_iter()
+            .flat_map_iter(|piece| piece.0.iter().copied())
+            .collect();
+        if !build_low {
+            drop(pieces);
+            return Ok((shape.table(kept, scanned, None), None));
+        }
+        let low: Vec<KmerPair> = pieces
+            .par_iter()
+            .flat_map_iter(|piece| piece.1.iter().copied())
+            .collect();
+        drop(pieces);
         let low_scanned = scanned.clone();
-        Ok(rayon::join(
+        let (table, low_table) = rayon::join(
             || shape.table(kept, scanned, None),
             || shape.table(low, low_scanned, Some(passes)),
-        ))
+        );
+        Ok((table, Some(low_table)))
     }
 
     /// The occurrences of `key`: query positions, with `REVERSE` set for the reverse strand.
