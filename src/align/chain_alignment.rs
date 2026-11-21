@@ -11,8 +11,8 @@ use super::chains::Chain;
 use super::cigar::{MAX_RUN_LENGTH, push_run_len};
 use super::kernel::AlignmentInput;
 use super::{
-    Alignment, AlignmentConfig, AlignmentError, AlignmentWorkspace, EditOperation, Interval,
-    bases_match, known_bases,
+    Alignment, AlignmentConfig, AlignmentError, AlignmentWorkspace, EditOperation, HIGH_BITS,
+    Interval, bases_match, bases_match_mask_u64, rc_bases_match_u64,
 };
 use crate::seeds::complement;
 
@@ -82,6 +82,25 @@ fn align_chain_kernel(
     workspace: &mut AlignmentWorkspace,
     reach: u64,
 ) -> Result<Option<Alignment>, AlignmentError> {
+    let mut bases = std::mem::take(&mut workspace.chain_query);
+    let result = align_chain_kernel_with_buf(
+        chain, window, offset, table, config, workspace, &mut bases, reach,
+    );
+    workspace.chain_query = bases;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn align_chain_kernel_with_buf(
+    chain: &Chain,
+    window: &[u8],
+    offset: u64,
+    table: &QueryTable,
+    config: BandConfig,
+    workspace: &mut AlignmentWorkspace,
+    bases: &mut Vec<u8>,
+    reach: u64,
+) -> Result<Option<Alignment>, AlignmentError> {
     let geometry = ChainGeometry::new(chain, window.len() as u64, table, config, reach);
     let a = u64::from(table.anchors().a);
     let length = u64::from(table.query_length());
@@ -116,10 +135,10 @@ fn align_chain_kernel(
                 + geometry.centre,
             ..config.alignment
         };
-        let mut bases = Vec::new();
-        table.copy_bases(query_start, query_span, &mut bases)?;
+        bases.clear();
+        table.copy_bases(query_start, query_span, bases)?;
         let input = AlignmentInput {
-            query: &bases,
+            query: bases,
             query_offset: query_start,
             contig: &window[forward_low as usize..forward_high as usize],
             contig_offset: offset + forward_low,
@@ -260,7 +279,8 @@ fn exact_alignment(
 }
 
 /// Checks whether `paired` bases starting at `query_start` (wrapping around `query.len()`) match
-/// the oriented `window` bases starting at `contig_start`.
+/// the oriented `window` bases starting at `contig_start`, using 64-bit word matching on both
+/// forward and reverse-complement strands while preserving exact `bases_match` semantics.
 fn exact_bases_match(
     query: &[u8],
     window: &[u8],
@@ -278,22 +298,36 @@ fn exact_bases_match(
         if reverse {
             let rev_end = window.len() - contig_start - at;
             let contig_slice = &window[rev_end - piece..rev_end];
-            if !query_slice
-                .iter()
-                .zip(contig_slice.iter().rev())
-                .all(|(&q, &c)| bases_match(q, complement(c)))
-            {
-                return false;
+            let mut i = 0usize;
+            while i + 8 <= piece {
+                let qw = u64::from_ne_bytes(query_slice[i..i + 8].try_into().unwrap());
+                let c_start = piece - i - 8;
+                let cw = u64::from_ne_bytes(contig_slice[c_start..c_start + 8].try_into().unwrap());
+                if !rc_bases_match_u64(qw, cw) {
+                    return false;
+                }
+                i += 8;
+            }
+            while i < piece {
+                if !bases_match(query_slice[i], complement(contig_slice[piece - 1 - i])) {
+                    return false;
+                }
+                i += 1;
             }
         } else {
             let contig_slice = &window[contig_start + at..contig_start + at + piece];
-            if !(query_slice == contig_slice && known_bases(query_slice))
-                && !query_slice
-                    .iter()
-                    .zip(contig_slice)
-                    .all(|(&q, &c)| bases_match(q, c))
-            {
-                return false;
+            let (q_chunks, q_tail) = query_slice.as_chunks::<8>();
+            let (c_chunks, c_tail) = contig_slice.as_chunks::<8>();
+            for (&qc, &cc) in q_chunks.iter().zip(c_chunks) {
+                if bases_match_mask_u64(u64::from_ne_bytes(qc), u64::from_ne_bytes(cc)) != HIGH_BITS
+                {
+                    return false;
+                }
+            }
+            for (&q, &c) in q_tail.iter().zip(c_tail) {
+                if !bases_match(q, c) {
+                    return false;
+                }
             }
         }
         at += piece;

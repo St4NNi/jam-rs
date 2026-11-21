@@ -144,6 +144,8 @@ pub struct AlignmentWorkspace {
     /// The query then the contig as compared bytes: known bases in lowercase, unknown ones as a
     /// code of their side.
     folded: Vec<u8>,
+    /// Reusable query copy buffer for chain alignments across widening iterations.
+    pub(in crate::align) chain_query: Vec<u8>,
     endpoint: endpoints::EndpointWorkspace,
     wfa: WfaWorkspace,
 }
@@ -216,19 +218,22 @@ impl AlignmentWorkspace {
         contig: &[u8],
         config: AlignmentConfig,
     ) -> Result<RawAlignment, AlignmentError> {
-        if query.len() >= 64 {
+        if query.len() >= 128 {
             let sub = config
                 .match_score
                 .saturating_sub(config.mismatch_score)
                 .max(1);
             let max_penalty =
-                ((query.len() as u64).saturating_mul(sub as u64) / 40).clamp(16, 128) as i32;
+                ((query.len() as u64).saturating_mul(sub as u64) / 140).clamp(15, 220) as i32;
             let band_diags = 2usize
                 .saturating_mul(config.band_width as usize)
                 .saturating_add(1);
-            let max_pool = (query.len().saturating_mul(band_diags) / 32).clamp(2_048, 16_384);
+            let max_pool = (max_penalty as usize)
+                .saturating_mul(band_diags)
+                .saturating_mul(3)
+                .clamp(2_048, 196_608);
             if let Some(raw) =
-                wfa::wfa_local(&mut self.wfa, query, contig, config, max_penalty, max_pool)?
+                wfa::wfa_local_fast(&mut self.wfa, query, contig, config, max_penalty, max_pool)?
             {
                 return Ok(raw);
             }

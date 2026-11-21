@@ -5,7 +5,7 @@
 use super::endpoints::AffinePath;
 use super::{AlignmentConfig, RawAlignment};
 use crate::align::cigar::{MAX_RUN_LENGTH, push_run_len};
-use crate::align::{AlignmentError, EditOperation, EditRun};
+use crate::align::{AlignmentError, EditOperation, EditRun, known_bases};
 use std::mem::size_of;
 
 const UNSET: i32 = i32::MIN;
@@ -70,34 +70,49 @@ impl WfaTables {
         }
     }
 
-    fn alloc_slice(&mut self, len: usize, max_pool: usize) -> Option<usize> {
+    #[inline(always)]
+    fn push_pool(&mut self, val: i32, max_pool: usize) -> Option<()> {
+        let len = self.pool.len();
+        if len >= max_pool {
+            return None;
+        }
+        if len == self.pool.capacity() {
+            let grow = self
+                .pool
+                .capacity()
+                .saturating_mul(2)
+                .max(256)
+                .min(max_pool);
+            self.pool.reserve_exact(grow - len);
+        }
+        self.pool.push(val);
+        Some(())
+    }
+
+    #[inline(always)]
+    fn extend_pool(&mut self, vals: &[i32], max_pool: usize) -> Option<u32> {
         let off = self.pool.len();
-        let needed = off.checked_add(len).filter(|&n| n <= max_pool)?;
+        let needed = off.checked_add(vals.len())?;
+        if needed > max_pool {
+            return None;
+        }
         if needed > self.pool.capacity() {
-            let cap = self
+            let grow = self
                 .pool
                 .capacity()
                 .saturating_mul(2)
                 .max(needed)
+                .max(256)
                 .min(max_pool);
-            self.pool.reserve_exact(cap - off);
+            self.pool.reserve_exact(grow - off);
         }
-        self.pool.resize(needed, UNSET);
-        Some(off)
-    }
-
-    fn trim_slice(&mut self, off: usize, lo: i32, first: Option<usize>, last: usize) -> WfSlice {
-        let Some(first) = first else {
-            self.pool.truncate(off);
-            return WfSlice::EMPTY;
-        };
-        if first > 0 {
-            self.pool.copy_within(off + first..=off + last, off);
-        }
-        self.pool.truncate(off + last - first + 1);
-        WfSlice(lo + first as i32, lo + last as i32, off as u32)
+        self.pool.extend_from_slice(vals);
+        Some(off as u32)
     }
 }
+
+/// Stack buffer size for disjoint wavefront construction before appending to `WfaTables::pool`.
+const STACK_SPAN: usize = 512;
 
 /// Reusable wavefront buffers for exact WFA alignment.
 #[derive(Debug, Default)]
@@ -185,11 +200,11 @@ fn gcd(mut a: i64, mut b: i64) -> i64 {
 }
 
 fn fold_pair(query: &[u8], contig: &[u8], output: &mut Vec<u8>) {
-    let fold = |b: u8, u: u8| match b {
-        b'A' | b'a' => 1,
-        b'C' | b'c' => 2,
-        b'G' | b'g' => 3,
-        b'T' | b't' => 4,
+    let fold = |b: u8, u: u8| match b & !0x20 {
+        b'A' => 1,
+        b'C' => 2,
+        b'G' => 3,
+        b'T' => 4,
         _ => u,
     };
     output.clear();
@@ -201,26 +216,75 @@ fn fold_pair(query: &[u8], contig: &[u8], output: &mut Vec<u8>) {
     output.extend(contig.iter().map(|&b| fold(b, CONTIG_UNKNOWN)));
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn extend_lcp_avx2(a: &[u8], b: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+    let limit = a.len().min(b.len());
+    let mut i = 0usize;
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
+    while i + 32 <= limit {
+        // SAFETY: `i + 32 <= limit <= a.len().min(b.len())`.
+        let va = unsafe { _mm256_loadu_si256(ap.add(i).cast()) };
+        let vb = unsafe { _mm256_loadu_si256(bp.add(i).cast()) };
+        let eq = _mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) as u32;
+        if eq != u32::MAX {
+            return i + (!eq).trailing_zeros() as usize;
+        }
+        i += 32;
+    }
+    while i + 8 <= limit {
+        let diff = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap())
+            ^ u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
+        if diff != 0 {
+            return i + (diff.trailing_zeros() >> 3) as usize;
+        }
+        i += 8;
+    }
+    while i < limit && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
 #[inline(always)]
-fn extend_lcp(fq: &[u8], fc: &[u8], mut qi: usize, mut ci: usize) -> usize {
-    let (start, end) = (qi, qi + (fq.len() - qi).min(fc.len() - ci));
-    while let (Some(&a_bytes), Some(&b_bytes)) = (
-        fq.get(qi..end).and_then(<[u8]>::first_chunk::<8>),
-        fc.get(ci..).and_then(<[u8]>::first_chunk::<8>),
-    ) {
-        let diff = u64::from_ne_bytes(a_bytes) ^ u64::from_ne_bytes(b_bytes);
+fn extend_lcp(fq: &[u8], fc: &[u8], qi: usize, ci: usize) -> usize {
+    let limit = (fq.len() - qi).min(fc.len() - ci);
+    let a = &fq[qi..qi + limit];
+    let b = &fc[ci..ci + limit];
+    let mut i = 0usize;
+    if limit >= 8 {
+        let diff = u64::from_ne_bytes(a[..8].try_into().unwrap())
+            ^ u64::from_ne_bytes(b[..8].try_into().unwrap());
         if diff != 0 {
             #[cfg(target_endian = "little")]
-            return (qi - start) + (diff.trailing_zeros() / 8) as usize;
+            return (diff.trailing_zeros() >> 3) as usize;
             #[cfg(target_endian = "big")]
-            return (qi - start) + (diff.leading_zeros() / 8) as usize;
+            return (diff.leading_zeros() >> 3) as usize;
         }
-        (qi, ci) = (qi + 8, ci + 8);
+        i = 8;
+        #[cfg(target_arch = "x86_64")]
+        if limit >= 40 && is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability verified at runtime above.
+            return 8 + unsafe { extend_lcp_avx2(&a[8..], &b[8..]) };
+        }
+        while i + 8 <= limit {
+            let diff = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap())
+                ^ u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
+            if diff != 0 {
+                #[cfg(target_endian = "little")]
+                return i + (diff.trailing_zeros() >> 3) as usize;
+                #[cfg(target_endian = "big")]
+                return i + (diff.leading_zeros() >> 3) as usize;
+            }
+            i += 8;
+        }
     }
-    while qi < end && fq[qi] == fc[ci] {
-        (qi, ci) = (qi + 1, ci + 1);
+    while i < limit && a[i] == b[i] {
+        i += 1;
     }
-    qi - start
+    i
 }
 
 #[inline(always)]
@@ -251,24 +315,41 @@ fn fill_gap(
     let Some((lo, hi)) = diagonal_span(&[from_m, from_g], shift, b) else {
         return Some(WfSlice::EMPTY);
     };
-    let len = (hi - lo + 1) as usize;
-    let off = t.alloc_slice(len, max_pool)?;
-    let (mut first, mut last) = (None, 0usize);
-    for idx in 0..len {
-        let (k, pk) = (lo + idx as i32, lo + idx as i32 - shift);
+    let span_len = (hi - lo + 1) as usize;
+    let mut stack = [UNSET; STACK_SPAN];
+    let mut heap = Vec::new();
+    let buf: &mut [i32] = if span_len <= STACK_SPAN {
+        &mut stack[..span_len]
+    } else {
+        heap.resize(span_len, UNSET);
+        &mut heap
+    };
+    let pool = &t.pool;
+    let (mut first_idx, mut last_idx) = (usize::MAX, 0usize);
+    for (idx, k) in (lo..=hi).enumerate() {
+        let pk = k - shift;
         let mut best = UNSET;
-        for val in [from_m.get(&t.pool, pk), from_g.get(&t.pool, pk)] {
-            if val != UNSET && ((ins && val - k <= m) || (!ins && val < n)) {
-                best = best.max(val + i32::from(!ins));
-            }
+        let vm = from_m.get(pool, pk);
+        if vm != UNSET && ((ins && vm - k <= m) || (!ins && vm < n)) {
+            best = vm + i32::from(!ins);
+        }
+        let vg = from_g.get(pool, pk);
+        if vg != UNSET && ((ins && vg - k <= m) || (!ins && vg < n)) {
+            best = best.max(vg + i32::from(!ins));
         }
         if best != UNSET {
-            t.pool[off + idx] = best;
-            first.get_or_insert(idx);
-            last = idx;
+            buf[idx] = best;
+            if first_idx == usize::MAX {
+                first_idx = idx;
+            }
+            last_idx = idx;
         }
     }
-    Some(t.trim_slice(off, lo, first, last))
+    if first_idx == usize::MAX {
+        return Some(WfSlice::EMPTY);
+    }
+    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
+    Some(WfSlice(lo + first_idx as i32, lo + last_idx as i32, off))
 }
 
 fn fill_match(
@@ -282,30 +363,46 @@ fn fill_match(
     let Some((lo, hi)) = diagonal_span(&[from_sub, from_i, from_d], 0, b) else {
         return Some((WfSlice::EMPTY, false));
     };
-    let len = (hi - lo + 1) as usize;
-    let off = t.alloc_slice(len, max_pool)?;
-    let (mut first, mut last, mut reached) = (None, 0usize, false);
-    for idx in 0..len {
-        let k = lo + idx as i32;
-        let vs = from_sub.get(&t.pool, k);
+    let span_len = (hi - lo + 1) as usize;
+    let mut stack = [UNSET; STACK_SPAN];
+    let mut heap = Vec::new();
+    let buf: &mut [i32] = if span_len <= STACK_SPAN {
+        &mut stack[..span_len]
+    } else {
+        heap.resize(span_len, UNSET);
+        &mut heap
+    };
+    let pool = &t.pool;
+    let (mut first_idx, mut last_idx, mut reached) = (usize::MAX, 0usize, false);
+    for (idx, k) in (lo..=hi).enumerate() {
+        let vs = from_sub.get(pool, k);
         let sub = if vs != UNSET && vs < n && vs + 1 - k <= m {
             vs + 1
         } else {
             UNSET
         };
-        let raw = sub.max(from_d.get(&t.pool, k)).max(from_i.get(&t.pool, k));
+        let raw = sub.max(from_d.get(pool, k)).max(from_i.get(pool, k));
         if raw != UNSET {
             let j = raw + extend_lcp(fq, fc, (raw - k) as usize, raw as usize) as i32;
-            t.pool[off + idx] = j;
-            first.get_or_insert(idx);
-            last = idx;
+            buf[idx] = j;
+            if first_idx == usize::MAX {
+                first_idx = idx;
+            }
+            last_idx = idx;
             if k == n - m && j == n {
                 reached = true;
                 break;
             }
         }
     }
-    Some((t.trim_slice(off, lo, first, last), reached))
+    if first_idx == usize::MAX {
+        return Some((WfSlice::EMPTY, false));
+    }
+    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
+    Some((
+        WfSlice(lo + first_idx as i32, lo + last_idx as i32, off),
+        reached,
+    ))
 }
 
 fn expand_global(
@@ -324,10 +421,10 @@ fn expand_global(
         return Some(0);
     }
     let wf_cap = max_pen as usize + 1;
-    let off0 = (max_pen > 0)
-        .then(|| t.alloc_slice(1, max_pool))
-        .flatten()?;
-    t.pool[off0] = j0;
+    if max_pen <= 0 {
+        return None;
+    }
+    t.push_pool(j0, max_pool)?;
     t.push_wfs(WfSlice(0, 0, 0), WfSlice::EMPTY, WfSlice::EMPTY, wf_cap);
     for s in 1..=max_pen {
         let dist = (max_pen - s) / p.gap_extend;
@@ -392,8 +489,12 @@ pub(in crate::align) fn wfa_global(
     if diff > 0 && i64::from(p.gap_open) + diff * i64::from(p.gap_extend) > i64::from(max_penalty) {
         return Ok(None);
     }
-    fold_pair(query, contig, &mut workspace.folded);
-    let (fq, fc) = workspace.folded.split_at(m);
+    let (fq, fc): (&[u8], &[u8]) = if known_bases(query) && known_bases(contig) {
+        (query, contig)
+    } else {
+        fold_pair(query, contig, &mut workspace.folded);
+        workspace.folded.split_at(m)
+    };
     let max_pool_cells = max_pool_cells.min(u32::MAX as usize);
     let Some(opt_s) = expand_global(
         &mut workspace.tables,
@@ -636,30 +737,49 @@ fn fill_local_gap(
     let Some((lo, hi)) = diagonal_span(&[from_m, from_g], shift, b) else {
         return Some(WfSlice::EMPTY);
     };
-    let len = (hi - lo + 1) as usize;
-    let off = t.alloc_slice(len, max_pool)?;
-    let (mut first, mut last) = (None, 0usize);
+    let span_len = (hi - lo + 1) as usize;
+    let mut stack = [UNSET; STACK_SPAN];
+    let mut heap = Vec::new();
+    let buf: &mut [i32] = if span_len <= STACK_SPAN {
+        &mut stack[..span_len]
+    } else {
+        heap.resize(span_len, UNSET);
+        &mut heap
+    };
+    let pool = &t.pool;
     let min_i = s / p.sm + 1;
-    for idx in 0..len {
-        let k = lo + idx as i32;
+    let (mut first_idx, mut last_idx) = (usize::MAX, 0usize);
+    for (idx, k) in (lo..=hi).enumerate() {
         let pk = k - shift;
         let i_max = m.min(n - k);
         let mut best = UNSET;
-        for val in [from_m.get(&t.pool, pk), from_g.get(&t.pool, pk)] {
-            if val != UNSET {
-                let next = val + i32::from(ins);
-                if next >= min_i && next <= i_max {
-                    best = best.max(next);
-                }
+        let vm = from_m.get(pool, pk);
+        if vm != UNSET {
+            let next = vm + i32::from(ins);
+            if next >= min_i && next <= i_max {
+                best = next;
+            }
+        }
+        let vg = from_g.get(pool, pk);
+        if vg != UNSET {
+            let next = vg + i32::from(ins);
+            if next >= min_i && next <= i_max && next > best {
+                best = next;
             }
         }
         if best != UNSET {
-            t.pool[off + idx] = best;
-            first.get_or_insert(idx);
-            last = idx;
+            buf[idx] = best;
+            if first_idx == usize::MAX {
+                first_idx = idx;
+            }
+            last_idx = idx;
         }
     }
-    Some(t.trim_slice(off, lo, first, last))
+    if first_idx == usize::MAX {
+        return Some(WfSlice::EMPTY);
+    }
+    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
+    Some(WfSlice(lo + first_idx as i32, lo + last_idx as i32, off))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -690,20 +810,27 @@ fn fill_local_match(
     let Some((lo, hi)) = span else {
         return Some(WfSlice::EMPTY);
     };
-    let len = (hi - lo + 1) as usize;
-    let off = t.alloc_slice(len, max_pool)?;
-    let (mut first, mut last) = (None, 0usize);
+    let span_len = (hi - lo + 1) as usize;
+    let mut stack = [UNSET; STACK_SPAN];
+    let mut heap = Vec::new();
+    let buf: &mut [i32] = if span_len <= STACK_SPAN {
+        &mut stack[..span_len]
+    } else {
+        heap.resize(span_len, UNSET);
+        &mut heap
+    };
+    let pool = &t.pool;
     let min_i = s / p.sm + 1;
-    for idx in 0..len {
-        let k = lo + idx as i32;
+    let (mut first_idx, mut last_idx) = (usize::MAX, 0usize);
+    for (idx, k) in (lo..=hi).enumerate() {
         let i_max = m.min(n - k);
-        let vs = from_sub.get(&t.pool, k);
+        let vs = from_sub.get(pool, k);
         let sub = if vs != UNSET && vs + 1 >= min_i && vs < i_max {
             vs + 1
         } else {
             UNSET
         };
-        let raw = sub.max(from_d.get(&t.pool, k)).max(from_i.get(&t.pool, k));
+        let raw = sub.max(from_d.get(pool, k)).max(from_i.get(pool, k));
         let i_end = if raw != UNSET {
             raw + extend_lcp(fq, fc, raw as usize, (raw + k) as usize) as i32
         } else if let Some(i_start) = start_row
@@ -711,19 +838,27 @@ fn fill_local_match(
             && i_start < i_max
             && fq[i_start as usize] == fc[(i_start + k) as usize]
         {
-            i_start + extend_lcp(fq, fc, i_start as usize, (i_start + k) as usize) as i32
+            i_start
+                + 1
+                + extend_lcp(fq, fc, i_start as usize + 1, (i_start + k) as usize + 1) as i32
         } else {
             UNSET
         };
         if i_end != UNSET {
-            t.pool[off + idx] = i_end;
-            first.get_or_insert(idx);
-            last = idx;
+            buf[idx] = i_end;
+            if first_idx == usize::MAX {
+                first_idx = idx;
+            }
+            last_idx = idx;
             let score = p.sm * i_end - s;
             best.consider(score, i_end, i_end + k, s, k);
         }
     }
-    Some(t.trim_slice(off, lo, first, last))
+    if first_idx == usize::MAX {
+        return Some(WfSlice::EMPTY);
+    }
+    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
+    Some(WfSlice(lo + first_idx as i32, lo + last_idx as i32, off))
 }
 
 fn expand_local(
@@ -733,6 +868,7 @@ fn expand_local(
     (k_lo, k_hi): (i32, i32),
     max_pen: i32,
     max_pool: usize,
+    early_abort: bool,
 ) -> Option<LocalBest> {
     let (m, n) = (fq.len() as i32, fc.len() as i32);
     if k_hi < 0 && i64::from(max_pen) < i64::from(p.sm) * i64::from(-k_hi) {
@@ -740,6 +876,21 @@ fn expand_local(
     }
     t.clear();
     let wf_cap = max_pen as usize + 1;
+    let probe_1 = if early_abort && m >= 256 && max_pen >= 20 {
+        10.min(max_pen / 2)
+    } else {
+        -1
+    };
+    let probe_2 = if early_abort && m >= 256 && max_pen >= 60 {
+        24.min(max_pen / 2)
+    } else {
+        -1
+    };
+    let probe_3 = if early_abort && m >= 256 && max_pen >= 48 {
+        max_pen / 2
+    } else {
+        -1
+    };
     let (mut best, mut proven) = (LocalBest::default(), false);
     for s in 0..=max_pen {
         if i64::from(p.sm) * i64::from(m) - i64::from(s) < i64::from(best.score) {
@@ -776,6 +927,21 @@ fn expand_local(
         };
         let m_s = fill_local_match(t, (fq, fc), p, max_pool, s, (i_s, d_s), b, &mut best)?;
         t.push_wfs(m_s, i_s, d_s, wf_cap);
+        if s == probe_1 || s == probe_2 || s == probe_3 {
+            // Zero-loss pace check: if the best alignment after `s` deficit lags behind the rate
+            // required to finish within `max_pen`, abort early and let banded DP handle it.
+            let target = (i64::from(p.sm) * i64::from(m) - i64::from(max_pen)).max(0);
+            let (num, den) = if s == probe_1 {
+                (1, 2)
+            } else if s == probe_2 {
+                (3, 5)
+            } else {
+                (3, 4)
+            };
+            if i64::from(best.score) * i64::from(max_pen) * den < target * i64::from(s) * num {
+                return None;
+            }
+        }
     }
     let complete = proven
         || (best.score > 0
@@ -786,6 +952,7 @@ fn expand_local(
 /// Computes the exact banded local affine alignment matching the DP kernel, or returns `Ok(None)`
 /// when edits exceed `max_penalty`, wavefront storage exceeds `max_pool_cells`, or an ambiguous
 /// traceback tie asks the banded DP kernel to decide.
+#[cfg(test)]
 pub(in crate::align) fn wfa_local(
     workspace: &mut WfaWorkspace,
     query: &[u8],
@@ -793,6 +960,47 @@ pub(in crate::align) fn wfa_local(
     config: AlignmentConfig,
     max_penalty: i32,
     max_pool_cells: usize,
+) -> Result<Option<RawAlignment>, AlignmentError> {
+    wfa_local_impl(
+        workspace,
+        query,
+        contig,
+        config,
+        max_penalty,
+        max_pool_cells,
+        false,
+    )
+}
+
+/// As `wfa_local`, with a zero-loss early-abort pace check so divergent chains hand off to the
+/// banded DP kernel after only a few waves.
+pub(in crate::align) fn wfa_local_fast(
+    workspace: &mut WfaWorkspace,
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+    max_penalty: i32,
+    max_pool_cells: usize,
+) -> Result<Option<RawAlignment>, AlignmentError> {
+    wfa_local_impl(
+        workspace,
+        query,
+        contig,
+        config,
+        max_penalty,
+        max_pool_cells,
+        true,
+    )
+}
+
+fn wfa_local_impl(
+    workspace: &mut WfaWorkspace,
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+    max_penalty: i32,
+    max_pool_cells: usize,
+    early_abort: bool,
 ) -> Result<Option<RawAlignment>, AlignmentError> {
     if config.validate().is_err()
         || query.is_empty()
@@ -827,8 +1035,12 @@ pub(in crate::align) fn wfa_local(
     if k_lo > k_hi {
         return Ok(None);
     }
-    fold_pair(query, contig, &mut workspace.folded);
-    let (fq, fc) = workspace.folded.split_at(m);
+    let (fq, fc): (&[u8], &[u8]) = if known_bases(query) && known_bases(contig) {
+        (query, contig)
+    } else {
+        fold_pair(query, contig, &mut workspace.folded);
+        workspace.folded.split_at(m)
+    };
     let Some(best) = expand_local(
         &mut workspace.tables,
         (fq, fc),
@@ -836,6 +1048,7 @@ pub(in crate::align) fn wfa_local(
         (k_lo, k_hi),
         max_penalty,
         max_pool_cells,
+        early_abort,
     ) else {
         return Ok(None);
     };

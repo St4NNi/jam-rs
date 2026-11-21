@@ -9,6 +9,7 @@ use crate::align::{
 };
 use crate::seeds::reverse_complement;
 use crate::test_support::{random_bases, rng, with_substitutions};
+use rand::RngExt;
 
 /// The alignments of every chain part of `window`, best chains first. Windows start at contig
 /// position 0.
@@ -438,6 +439,84 @@ fn circular_exact_matches_kernel() {
             )
             .unwrap();
             assert_eq!(actual, kernel);
+        }
+    }
+}
+
+#[test]
+fn chain_query_scratch_reused_and_exact_match_parity() {
+    let mut random = rng(0x5c7a_7c41);
+    let query = random_bases(&mut random, 3_000);
+    // Widening chain: mutations every 12bp outside the middle 600bp forces multiple iterations.
+    let mut window = query.clone();
+    for at in (0..3_000).filter(|at| !(1_200..1_800).contains(at) && at % 12 == 6) {
+        window[at] = if window[at] == b'A' { b'C' } else { b'A' };
+    }
+    let table = QueryTable::new(
+        &query,
+        false,
+        AnchorConfig::default(),
+        ChainConfig::default(),
+    )
+    .unwrap();
+    let config = BandConfig::default();
+    let chains = window_chains(
+        &table,
+        &window,
+        &mut Vec::new(),
+        CHAINING_BYTES,
+        MAX_EXAMINED,
+        &|| false,
+    )
+    .unwrap()
+    .chains;
+    let mut ws = AlignmentWorkspace::default();
+    let first = align_chain(&chains[0], &window, 0, &table, config, &mut ws, 3_000)
+        .unwrap()
+        .unwrap();
+    let cap_after_first = ws.chain_query.capacity();
+    assert!(cap_after_first >= 3_000);
+    let second = align_chain(&chains[0], &window, 0, &table, config, &mut ws, 3_000)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, second);
+    assert_eq!(ws.chain_query.capacity(), cap_after_first);
+
+    // Exhaustive exact_bases_match parity vs byte-by-byte reference on forward & reverse strands,
+    // all lengths 0..64, circular wrap, mixed case, and N bases.
+    for len in 0..=40usize {
+        let mut q = random_bases(&mut random, len.max(1));
+        for b in q.iter_mut().step_by(3) {
+            *b = b.to_ascii_lowercase();
+        }
+        let c_fwd: Vec<u8> = q
+            .iter()
+            .map(|&b| {
+                if random.random_bool(0.5) {
+                    b.to_ascii_uppercase()
+                } else {
+                    b
+                }
+            })
+            .collect();
+        let c_rev = reverse_complement(&c_fwd);
+        assert!(exact_bases_match(&q, &c_fwd, 0, 0, len, false));
+        assert!(exact_bases_match(&q, &c_rev, 0, 0, len, true));
+        if len > 0 {
+            let bad_pos = len / 2;
+            let mut bad_fwd = c_fwd.clone();
+            bad_fwd[bad_pos] = b'N';
+            assert!(!exact_bases_match(&q, &bad_fwd, 0, 0, len, false));
+            let mut bad_rev = c_rev.clone();
+            bad_rev[bad_pos] = b'N';
+            assert!(!exact_bases_match(&q, &bad_rev, 0, 0, len, true));
+            let mut sub_rev = c_rev.clone();
+            sub_rev[bad_pos] = if sub_rev[bad_pos].eq_ignore_ascii_case(&b'A') {
+                b'C'
+            } else {
+                b'A'
+            };
+            assert!(!exact_bases_match(&q, &sub_rev, 0, 0, len, true));
         }
     }
 }

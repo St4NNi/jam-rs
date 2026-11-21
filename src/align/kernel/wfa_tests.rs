@@ -662,3 +662,98 @@ fn wfa_local_regression_pruning_and_tandem_indels() {
         );
     }
 }
+
+#[test]
+fn align_fast_high_identity_chain_parity() {
+    use super::super::{AlignmentInput, AlignmentWorkspace, Strand};
+    use crate::test_support::with_substitutions;
+
+    let mut generator = rng(0x9995_c4a1);
+    let mut fast_ws = AlignmentWorkspace::default();
+    let mut dp_ws = AlignmentWorkspace::default();
+    let config = AlignmentConfig {
+        diagonal_offset: 64,
+        ..AlignmentConfig::default()
+    };
+
+    for &len in &[256usize, 2_000, 8_000] {
+        let query = random_bases(&mut generator, len);
+        let flank_l = random_bases(&mut generator, 64);
+        let flank_r = random_bases(&mut generator, 64);
+        for &identity in &[0.95f64, 0.97, 0.985, 0.995, 0.999] {
+            let mut copy = with_substitutions(&mut generator, &query, identity);
+            if identity >= 0.98 && len >= 2_000 {
+                // Inject one small indel in the middle to test gapped high-identity chains too.
+                copy.insert(len / 2, b'G');
+            }
+            let contig = [flank_l.as_slice(), copy.as_slice(), flank_r.as_slice()].concat();
+            let input = AlignmentInput {
+                query: &query,
+                query_offset: 0,
+                contig: &contig,
+                contig_offset: 0,
+            };
+            let fast = fast_ws.align_fast(input, Strand::Forward, config).unwrap();
+            let dp = dp_ws.align(input, Strand::Forward, config).unwrap();
+            assert_eq!(fast, dp, "len {len} identity {identity}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "timing: run with --ignored --nocapture"]
+fn align_fast_crossover_timed() {
+    use super::super::{AlignmentInput, AlignmentWorkspace, Strand};
+    use crate::test_support::with_substitutions;
+    use std::time::Instant;
+
+    let mut generator = rng(0x9995_c4a2);
+    let mut fast_ws = AlignmentWorkspace::default();
+    let mut dp_ws = AlignmentWorkspace::default();
+    let config = AlignmentConfig {
+        diagonal_offset: 64,
+        ..AlignmentConfig::default()
+    };
+
+    for &len in &[500usize, 2_000, 8_000] {
+        let query = random_bases(&mut generator, len);
+        let flank_l = random_bases(&mut generator, 64);
+        let flank_r = random_bases(&mut generator, 64);
+        let iters = match len {
+            500 => 400,
+            2_000 => 100,
+            _ => 25,
+        };
+        for &identity in &[0.95f64, 0.97, 0.985, 0.99, 0.995, 0.999] {
+            let copy = with_substitutions(&mut generator, &query, identity);
+            let contig = [flank_l.as_slice(), copy.as_slice(), flank_r.as_slice()].concat();
+            let input = AlignmentInput {
+                query: &query,
+                query_offset: 0,
+                contig: &contig,
+                contig_offset: 0,
+            };
+            // Warmup & parity check.
+            let f = fast_ws.align_fast(input, Strand::Forward, config).unwrap();
+            let d = dp_ws.align(input, Strand::Forward, config).unwrap();
+            assert_eq!(f, d);
+
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let _ = fast_ws.align_fast(input, Strand::Forward, config).unwrap();
+            }
+            let fast_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            let t1 = Instant::now();
+            for _ in 0..iters {
+                let _ = dp_ws.align(input, Strand::Forward, config).unwrap();
+            }
+            let dp_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+            println!(
+                "len={len:5} id={identity:.3}  align_fast={fast_us:8.1}us  dp={dp_us:8.1}us  ratio={:.2}x",
+                dp_us / fast_us
+            );
+        }
+    }
+}

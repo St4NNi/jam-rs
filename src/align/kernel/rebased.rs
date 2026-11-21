@@ -51,7 +51,9 @@ pub(super) fn update_hooks(change: impl FnOnce(&mut TestHooks)) {
 }
 
 /// Largest per-wave score spread the rebased kernel accepts a configuration for.
-const REBASE_MAX_SPREAD: i64 = 8_000;
+/// Keeps `low (4_000) - spread >= -12_000 >> LOW_VIOLATION (-30_000)` and `match_score <= 8_000`
+/// so `high (24_000) + match_score <= 32_000 < i16::MAX`.
+const REBASE_MAX_SPREAD: i64 = 16_000;
 
 /// Sentinel offset of a stored score that is zero, or too far below the base to represent.
 pub(super) const OFFSET_FLOOR: i16 = i16::MIN;
