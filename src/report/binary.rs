@@ -17,17 +17,25 @@ pub use super::binary_reader::BinaryScreenReader;
 pub const MAGIC: [u8; 8] = *b"JAMBIN01";
 /// Footer magic in the last 8 bytes of a binary screen file.
 pub const FOOTER_MAGIC: [u8; 8] = *b"JAMEND01";
-/// Format version written and read by this implementation.
-pub const VERSION: u32 = 1;
+/// Format version written and read by this implementation (v2: block-local contig names and
+/// CRC-32 verified EOF seek table).
+pub const VERSION: u32 = 2;
 /// Fixed header size of every pair record inside an entries block.
 pub const PAIR_HEADER_BYTES: usize = 32;
 /// Fixed header size of every fragment record inside a pair record.
 pub const FRAGMENT_HEADER_BYTES: usize = 20;
 /// Default entry records per zstd-framed block.
 pub const DEFAULT_BLOCK_RECORDS: usize = 1_024;
+/// Default raw byte threshold before flushing an entries block (4 MiB) so blocks stay small and
+/// never approach `u32::MAX`.
+pub const DEFAULT_MAX_BLOCK_RAW_BYTES: usize = 4 << 20;
 pub(super) const FILE_HEADER_BYTES: usize = 16;
 pub(super) const BLOCK_HEADER_BYTES: usize = 16;
-pub(super) const FOOTER_BYTES: usize = 24;
+pub(super) const FOOTER_BYTES: usize = 28;
+/// Upper bound on uncompressed EOF seek table size (256 MiB) to reject corrupt lengths safely.
+pub(super) const MAX_INDEX_RAW_BYTES: usize = 256 << 20;
+/// Upper bound on a single decompressed block payload (512 MiB).
+pub(super) const MAX_BLOCK_RAW_BYTES: usize = 512 << 20;
 const ZSTD_LEVEL: i32 = 3;
 
 /// Errors reading or writing the lossless binary screen format.
@@ -193,9 +201,11 @@ pub struct BinaryScreenWriter<W: Write> {
     writer: W,
     offset: u64,
     block_records: usize,
+    max_block_raw_bytes: usize,
     entries_dict: StringTable,
     assemblies_dict: StringTable,
-    contigs_dict: StringTable,
+    block_contigs_map: HashMap<String, u32>,
+    block_contigs: Vec<String>,
     entry_buf: Vec<u8>,
     entry_count: u32,
     entry_blocks_written: u32,
@@ -216,9 +226,11 @@ impl<W: Write> BinaryScreenWriter<W> {
             writer,
             offset: FILE_HEADER_BYTES as u64,
             block_records: DEFAULT_BLOCK_RECORDS,
+            max_block_raw_bytes: DEFAULT_MAX_BLOCK_RAW_BYTES,
             entries_dict: StringTable::default(),
             assemblies_dict: StringTable::default(),
-            contigs_dict: StringTable::default(),
+            block_contigs_map: HashMap::new(),
+            block_contigs: Vec::new(),
             entry_buf: Vec::new(),
             entry_count: 0,
             entry_blocks_written: 0,
@@ -235,16 +247,36 @@ impl<W: Write> BinaryScreenWriter<W> {
         self
     }
 
+    /// Overrides the maximum raw bytes buffered before flushing an entries block.
+    pub fn with_max_block_raw_bytes(mut self, bytes: usize) -> Self {
+        self.max_block_raw_bytes = bytes.max(1);
+        self
+    }
+
+    fn intern_block_contig(&mut self, name: &str) -> u32 {
+        if let Some(&id) = self.block_contigs_map.get(name) {
+            return id;
+        }
+        let id = self.block_contigs.len() as u32;
+        let owned = name.to_string();
+        self.block_contigs_map.insert(owned.clone(), id);
+        self.block_contigs.push(owned);
+        id
+    }
+
     /// Appends one `ScreenEntry` losslessly and returns `(entry_block_index, pair_offset)` so
     /// downstream stores can address this pair directly in one seekable block read.
     pub fn write_entry(&mut self, entry: &ScreenEntry) -> Result<(u32, u32), BinaryError> {
+        if self.entry_count > 0 && self.entry_buf.len() >= self.max_block_raw_bytes {
+            self.flush_entries()?;
+        }
         let location = (self.entry_blocks_written, self.entry_count);
         let plasmid_id = self.entries_dict.intern(&entry.entry);
         let assembly_id = self.assemblies_dict.intern(&entry.assembly);
         let contig_name_ids: Vec<u32> = entry
             .contigs
             .iter()
-            .map(|c| self.contigs_dict.intern(&c.name))
+            .map(|c| self.intern_block_contig(&c.name))
             .collect();
         encode_entry(
             entry,
@@ -254,7 +286,9 @@ impl<W: Write> BinaryScreenWriter<W> {
             &mut self.entry_buf,
         );
         self.entry_count += 1;
-        if self.entry_count as usize >= self.block_records {
+        if self.entry_count as usize >= self.block_records
+            || self.entry_buf.len() >= self.max_block_raw_bytes
+        {
             self.flush_entries()?;
         }
         Ok(location)
@@ -309,19 +343,12 @@ impl<W: Write> BinaryScreenWriter<W> {
     }
 
     fn flush_dictionary(&mut self) -> Result<(), BinaryError> {
-        if !self.entries_dict.has_pending()
-            && !self.assemblies_dict.has_pending()
-            && !self.contigs_dict.has_pending()
-        {
+        if !self.entries_dict.has_pending() && !self.assemblies_dict.has_pending() {
             return Ok(());
         }
         let mut raw = Vec::new();
         let mut total = 0u32;
-        for table in [
-            &mut self.entries_dict,
-            &mut self.assemblies_dict,
-            &mut self.contigs_dict,
-        ] {
+        for table in [&mut self.entries_dict, &mut self.assemblies_dict] {
             put_var_u64(table.pending.len() as u64, &mut raw);
             total = total.saturating_add(table.pending.len() as u32);
             for s in table.pending.drain(..) {
@@ -338,7 +365,14 @@ impl<W: Write> BinaryScreenWriter<W> {
             return Ok(());
         }
         self.flush_dictionary()?;
-        let mut raw = Vec::with_capacity(4 + self.entry_buf.len());
+        let mut raw = Vec::with_capacity(16 + self.entry_buf.len());
+        put_var_u64(self.block_contigs.len() as u64, &mut raw);
+        for name in self.block_contigs.drain(..) {
+            let bytes = name.as_bytes();
+            put_var_u64(bytes.len() as u64, &mut raw);
+            raw.extend_from_slice(bytes);
+        }
+        self.block_contigs_map.clear();
         raw.extend_from_slice(&self.entry_count.to_le_bytes());
         raw.extend_from_slice(&self.entry_buf);
         let count = self.entry_count;
@@ -415,12 +449,14 @@ impl<W: Write> BinaryScreenWriter<W> {
             u32::try_from(raw.len()).map_err(|_| BinaryError::Corrupt("index raw size > 4GiB"))?;
         let compressed_len = u32::try_from(compressed.len())
             .map_err(|_| BinaryError::Corrupt("index compressed size > 4GiB"))?;
+        let index_crc = crc32fast::hash(&compressed);
         self.writer.write_all(&compressed)?;
         let mut footer = [0u8; FOOTER_BYTES];
         footer[..8].copy_from_slice(&index_offset.to_le_bytes());
         footer[8..12].copy_from_slice(&raw_len.to_le_bytes());
         footer[12..16].copy_from_slice(&compressed_len.to_le_bytes());
-        footer[16..24].copy_from_slice(&FOOTER_MAGIC);
+        footer[16..20].copy_from_slice(&index_crc.to_le_bytes());
+        footer[20..28].copy_from_slice(&FOOTER_MAGIC);
         self.writer.write_all(&footer)?;
         self.offset += u64::from(compressed_len) + FOOTER_BYTES as u64;
         Ok(())

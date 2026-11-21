@@ -198,13 +198,57 @@ fn encode_fragment(fragment: &Fragment, new_bases: Option<u64>, out: &mut Vec<u8
     encode_binary_cigar(&aln.runs, out);
 }
 
+/// Encodes one self-contained `Entries` block payload holding a single `ScreenEntry` with its
+/// block-local contig name dictionary (used for spilled external-merge runs).
+pub(super) fn encode_single_entry_block(
+    entry: &ScreenEntry,
+    plasmid_id: u32,
+    assembly_id: u32,
+) -> Vec<u8> {
+    let mut local_map: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let mut local_names: Vec<&str> = Vec::with_capacity(entry.contigs.len());
+    let mut contig_ids = Vec::with_capacity(entry.contigs.len());
+    for c in &entry.contigs {
+        let id = if let Some(&id) = local_map.get(c.name.as_str()) {
+            id
+        } else {
+            let id = local_names.len() as u32;
+            local_map.insert(c.name.as_str(), id);
+            local_names.push(c.name.as_str());
+            id
+        };
+        contig_ids.push(id);
+    }
+    let mut raw = Vec::new();
+    put_var_u64(local_names.len() as u64, &mut raw);
+    for name in local_names {
+        let bytes = name.as_bytes();
+        put_var_u64(bytes.len() as u64, &mut raw);
+        raw.extend_from_slice(bytes);
+    }
+    raw.extend_from_slice(&1u32.to_le_bytes());
+    encode_entry(entry, plasmid_id, assembly_id, &contig_ids, &mut raw);
+    raw
+}
+
 pub(super) fn decode_entries_block(
     raw: &[u8],
     entries_dict: &[String],
     assemblies_dict: &[String],
-    contigs_dict: &[String],
 ) -> Result<Vec<ScreenEntry>, BinaryError> {
     let mut cursor = 0usize;
+    let contig_dict_len = usize::try_from(take_var_u64(raw, &mut cursor)?)
+        .map_err(|_| BinaryError::Corrupt("block contig dictionary count overflow"))?;
+    let mut block_contigs =
+        Vec::with_capacity(contig_dict_len.min(raw.len().saturating_sub(cursor)));
+    for _ in 0..contig_dict_len {
+        let len = usize::try_from(take_var_u64(raw, &mut cursor)?)
+            .map_err(|_| BinaryError::Corrupt("block contig name length overflow"))?;
+        let bytes = take_bytes(raw, &mut cursor, len)?;
+        let s = std::str::from_utf8(bytes)
+            .map_err(|_| BinaryError::Corrupt("non-utf8 block contig name"))?;
+        block_contigs.push(s.to_string());
+    }
     let count = take_u32(raw, &mut cursor)? as usize;
     let mut out = Vec::with_capacity(count.min(raw.len() / PAIR_HEADER_BYTES));
     for _ in 0..count {
@@ -249,9 +293,11 @@ pub(super) fn decode_entries_block(
         for _ in 0..contig_count {
             let id = take_u32(raw, &mut cursor)?;
             let name_id = take_u32(raw, &mut cursor)? as usize;
-            let name = contigs_dict
+            let name = block_contigs
                 .get(name_id)
-                .ok_or(BinaryError::Corrupt("contig dictionary id out of range"))?
+                .ok_or(BinaryError::Corrupt(
+                    "block contig dictionary id out of range",
+                ))?
                 .clone();
             let length = take_var_u64(raw, &mut cursor)?;
             let aligned = take_var_u64(raw, &mut cursor)?;
@@ -317,6 +363,9 @@ pub(super) fn decode_entries_block(
             alternatives,
             gaps,
         });
+    }
+    if cursor != raw.len() {
+        return Err(BinaryError::Corrupt("trailing bytes in entries block"));
     }
     Ok(out)
 }
@@ -388,10 +437,9 @@ pub(super) fn decode_dictionary_into(
     raw: &[u8],
     entries: &mut Vec<String>,
     assemblies: &mut Vec<String>,
-    contigs: &mut Vec<String>,
 ) -> Result<(), BinaryError> {
     let mut cursor = 0usize;
-    for target in [entries, assemblies, contigs] {
+    for target in [entries, assemblies] {
         let count = usize::try_from(take_var_u64(raw, &mut cursor)?)
             .map_err(|_| BinaryError::Corrupt("dictionary count overflow"))?;
         target.reserve(count.min(raw.len().saturating_sub(cursor)));
@@ -404,13 +452,23 @@ pub(super) fn decode_dictionary_into(
             target.push(s.to_string());
         }
     }
+    if cursor != raw.len() {
+        return Err(BinaryError::Corrupt("trailing bytes in dictionary block"));
+    }
     Ok(())
 }
 
 pub(super) fn decode_seek_table(raw: &[u8]) -> Result<Vec<BlockIndexEntry>, BinaryError> {
     let mut cursor = 0usize;
     let count = take_u32(raw, &mut cursor)? as usize;
-    let mut blocks = Vec::with_capacity(count.min(raw.len() / 21));
+    let expected = count
+        .checked_mul(21)
+        .and_then(|n| n.checked_add(4))
+        .ok_or(BinaryError::Corrupt("seek table entry count overflow"))?;
+    if expected != raw.len() {
+        return Err(BinaryError::Corrupt("seek table length mismatch"));
+    }
+    let mut blocks = Vec::with_capacity(count);
     for _ in 0..count {
         let offset = take_u64(raw, &mut cursor)?;
         let raw_len = take_u32(raw, &mut cursor)?;
@@ -424,6 +482,9 @@ pub(super) fn decode_seek_table(raw: &[u8]) -> Result<Vec<BlockIndexEntry>, Bina
             kind,
             record_count,
         });
+    }
+    if cursor != raw.len() {
+        return Err(BinaryError::Corrupt("trailing bytes in seek table"));
     }
     Ok(blocks)
 }

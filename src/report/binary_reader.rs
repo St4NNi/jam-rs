@@ -4,7 +4,8 @@
 
 use super::binary::{
     BLOCK_HEADER_BYTES, BinaryError, BlockIndexEntry, BlockKind, FILE_HEADER_BYTES, FOOTER_BYTES,
-    FOOTER_MAGIC, MAGIC, ScreenRecord, VERSION, WireFailure, WireSummary,
+    FOOTER_MAGIC, MAGIC, MAX_BLOCK_RAW_BYTES, MAX_INDEX_RAW_BYTES, ScreenRecord, VERSION,
+    WireFailure, WireSummary,
 };
 use super::binary_codec::{decode_dictionary_into, decode_entries_block, decode_seek_table};
 use crate::screen::{AssemblyFailure, AssemblySummary, ScreenEntry};
@@ -17,12 +18,12 @@ pub struct BinaryScreenReader<R: Read + Seek> {
     entry_block_positions: Vec<usize>,
     entries_dict: Vec<String>,
     assemblies_dict: Vec<String>,
-    contigs_dict: Vec<String>,
 }
 
 impl<R: Read + Seek> BinaryScreenReader<R> {
-    /// Opens a binary screen file, validates header and footer, loads its seek table, and decodes
-    /// its string dictionaries so any block can be read directly by index.
+    /// Opens a binary screen file, validates header, footer, and seek-table CRC-32, loads its
+    /// seek table, and decodes the plasmid/assembly dictionaries. Contig names are stored
+    /// block-locally inside each `Entries` block so reader memory stays bounded.
     pub fn open(mut reader: R) -> Result<Self, BinaryError> {
         let len = reader.seek(SeekFrom::End(0))?;
         if len < (FILE_HEADER_BYTES + FOOTER_BYTES) as u64 {
@@ -41,19 +42,40 @@ impl<R: Read + Seek> BinaryScreenReader<R> {
         reader.seek(SeekFrom::End(-(FOOTER_BYTES as i64)))?;
         let mut footer = [0u8; FOOTER_BYTES];
         reader.read_exact(&mut footer)?;
-        if footer[16..24] != FOOTER_MAGIC {
+        if footer[20..28] != FOOTER_MAGIC {
             return Err(BinaryError::Corrupt("bad footer magic"));
         }
         let index_offset = u64::from_le_bytes(footer[..8].try_into().unwrap());
         let index_raw_len = u32::from_le_bytes(footer[8..12].try_into().unwrap()) as usize;
         let index_comp_len = u32::from_le_bytes(footer[12..16].try_into().unwrap()) as usize;
-        if index_offset + index_comp_len as u64 + FOOTER_BYTES as u64 != len {
+        let expected_index_crc = u32::from_le_bytes(footer[16..20].try_into().unwrap());
+        if index_offset < FILE_HEADER_BYTES as u64 {
+            return Err(BinaryError::Corrupt("seek table offset inside file header"));
+        }
+        if index_raw_len > MAX_INDEX_RAW_BYTES || index_comp_len > MAX_INDEX_RAW_BYTES {
+            return Err(BinaryError::Corrupt(
+                "seek table exceeds maximum allowed size",
+            ));
+        }
+        let expected_end = index_offset
+            .checked_add(index_comp_len as u64)
+            .and_then(|v| v.checked_add(FOOTER_BYTES as u64))
+            .ok_or(BinaryError::Corrupt("seek table bounds overflow"))?;
+        if expected_end != len {
             return Err(BinaryError::Corrupt("seek table bounds mismatch"));
         }
         reader.seek(SeekFrom::Start(index_offset))?;
         let mut comp = vec![0u8; index_comp_len];
         reader.read_exact(&mut comp)?;
+        if crc32fast::hash(&comp) != expected_index_crc {
+            return Err(BinaryError::Corrupt("seek table CRC mismatch"));
+        }
         let raw = zstd::bulk::decompress(&comp, index_raw_len)?;
+        if raw.len() != index_raw_len {
+            return Err(BinaryError::Corrupt(
+                "seek table decompressed length mismatch",
+            ));
+        }
         let blocks = decode_seek_table(&raw)?;
         let entry_block_positions = blocks
             .iter()
@@ -67,7 +89,6 @@ impl<R: Read + Seek> BinaryScreenReader<R> {
             entry_block_positions,
             entries_dict: Vec::new(),
             assemblies_dict: Vec::new(),
-            contigs_dict: Vec::new(),
         };
         let dict_indices: Vec<usize> = me
             .blocks
@@ -79,12 +100,7 @@ impl<R: Read + Seek> BinaryScreenReader<R> {
         for idx in dict_indices {
             let block = me.blocks[idx];
             let payload = me.read_block_raw(&block)?;
-            decode_dictionary_into(
-                &payload,
-                &mut me.entries_dict,
-                &mut me.assemblies_dict,
-                &mut me.contigs_dict,
-            )?;
+            decode_dictionary_into(&payload, &mut me.entries_dict, &mut me.assemblies_dict)?;
         }
         Ok(me)
     }
@@ -108,12 +124,7 @@ impl<R: Read + Seek> BinaryScreenReader<R> {
             .ok_or(BinaryError::Corrupt("entry block index out of range"))?;
         let block = self.blocks[block_index];
         let raw = self.read_block_raw(&block)?;
-        decode_entries_block(
-            &raw,
-            &self.entries_dict,
-            &self.assemblies_dict,
-            &self.contigs_dict,
-        )
+        decode_entries_block(&raw, &self.entries_dict, &self.assemblies_dict)
     }
 
     /// Reads one `ScreenEntry` directly by `(entry_block, pair_offset)` in one seekable read.
@@ -140,12 +151,8 @@ impl<R: Read + Seek> BinaryScreenReader<R> {
         match block.kind {
             BlockKind::Dictionary => Ok(Vec::new()),
             BlockKind::Entries => {
-                let entries = decode_entries_block(
-                    &raw,
-                    &self.entries_dict,
-                    &self.assemblies_dict,
-                    &self.contigs_dict,
-                )?;
+                let entries =
+                    decode_entries_block(&raw, &self.entries_dict, &self.assemblies_dict)?;
                 Ok(entries.into_iter().map(ScreenRecord::Entry).collect())
             }
             BlockKind::Summaries => {
@@ -188,6 +195,14 @@ impl<R: Read + Seek> BinaryScreenReader<R> {
     }
 
     fn read_block_raw(&mut self, block: &BlockIndexEntry) -> Result<Vec<u8>, BinaryError> {
+        if block.offset < FILE_HEADER_BYTES as u64 {
+            return Err(BinaryError::Corrupt("block offset inside file header"));
+        }
+        if block.raw_len as usize > MAX_BLOCK_RAW_BYTES
+            || block.compressed_len as usize > MAX_BLOCK_RAW_BYTES
+        {
+            return Err(BinaryError::Corrupt("block exceeds maximum allowed size"));
+        }
         self.reader.seek(SeekFrom::Start(block.offset))?;
         let mut header = [0u8; BLOCK_HEADER_BYTES];
         self.reader.read_exact(&mut header)?;
@@ -205,6 +220,10 @@ impl<R: Read + Seek> BinaryScreenReader<R> {
         if crc32fast::hash(&comp) != expected_crc {
             return Err(BinaryError::Corrupt("block CRC mismatch"));
         }
-        Ok(zstd::bulk::decompress(&comp, raw_len as usize)?)
+        let raw = zstd::bulk::decompress(&comp, raw_len as usize)?;
+        if raw.len() != raw_len as usize {
+            return Err(BinaryError::Corrupt("block decompressed length mismatch"));
+        }
+        Ok(raw)
     }
 }

@@ -6,7 +6,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::binary::{BinaryError, BinaryScreenWriter};
-use super::binary_codec::{decode_entries_block, encode_entry};
+use super::binary_codec::{decode_entries_block, encode_single_entry_block};
 use super::hit_input::stream_screen_entries;
 use super::hit_merge::{
     ForwardRecord, REVERSE_STUB_BYTES, ReverseStub, merge_forward_runs, merge_reverse_runs,
@@ -125,10 +125,9 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
 
     let mut plasmids = Interner::default();
     let mut assemblies = Interner::default();
-    let mut contigs = Interner::default();
 
-    // Pass 1: stream all input files, intern dictionaries, spill sorted closeness runs when RAM
-    // hits `budget`.
+    // Pass 1: stream all input files, intern plasmid/assembly dictionaries, spill sorted closeness
+    // runs when RAM hits `budget`. Contig names stay block-local inside each encoded entry.
     let mut run_buf: Vec<ForwardRecord> = Vec::new();
     let mut run_bytes = 0usize;
     let mut forward_runs: Vec<NamedTempFile> = Vec::new();
@@ -136,20 +135,7 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
         stream_screen_entries(path, |entry| {
             let plasmid_id = plasmids.intern(&entry.entry);
             let assembly_id = assemblies.intern(&entry.assembly);
-            let contig_ids: Vec<u32> = entry
-                .contigs
-                .iter()
-                .map(|c| contigs.intern(&c.name))
-                .collect();
-            let mut encoded_entry = Vec::new();
-            encoded_entry.extend_from_slice(&1u32.to_le_bytes());
-            encode_entry(
-                &entry,
-                plasmid_id,
-                assembly_id,
-                &contig_ids,
-                &mut encoded_entry,
-            );
+            let encoded_entry = encode_single_entry_block(&entry, plasmid_id, assembly_id);
             let rec = ForwardRecord {
                 plasmid_id,
                 assembly_id,
@@ -223,12 +209,8 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
     let rev_cap = (budget / REVERSE_STUB_BYTES).max(16);
 
     merge_forward_runs(&mut run_buf, &forward_runs, |rec| {
-        let mut entries = decode_entries_block(
-            &rec.encoded_entry,
-            &plasmids.list,
-            &assemblies.list,
-            &contigs.list,
-        )?;
+        let mut entries =
+            decode_entries_block(&rec.encoded_entry, &plasmids.list, &assemblies.list)?;
         let entry = entries
             .pop()
             .ok_or(BinaryError::Corrupt("empty decoded run record"))?;

@@ -158,3 +158,85 @@ fn binary_screen_lossless_and_seekable() {
     assert_eq!(summaries, vec![summary]);
     assert_eq!(failures, vec![failure]);
 }
+
+#[test]
+fn binary_screen_rejects_corrupt_footer_and_crc_and_flushes_by_bytes() {
+    use super::super::binary_codec::{decode_entries_block, decode_seek_table};
+
+    let e1 = sample_entry("pA", "asm1.fa", false);
+    let e2 = sample_entry("pB", "asm2.fa", true);
+
+    // Flushing by raw byte threshold splits entries into separate blocks even when block_records
+    // is large, and block-local contig dictionaries still round-trip losslessly.
+    let mut writer = BinaryScreenWriter::new(Vec::new())
+        .unwrap()
+        .with_block_records(1_000)
+        .with_max_block_raw_bytes(64);
+    assert_eq!(writer.write_entry(&e1).unwrap(), (0, 0));
+    assert_eq!(writer.write_entry(&e2).unwrap(), (1, 0));
+    let good = writer.finish().unwrap();
+
+    let mut reader = BinaryScreenReader::open(Cursor::new(good.clone())).unwrap();
+    assert_eq!(reader.entry_block_count(), 2);
+    assert_eq!(
+        reader.read_entry(0, 0).unwrap().contigs[0].name,
+        "contig_seven"
+    );
+    assert_eq!(
+        reader.read_entry(1, 0).unwrap().contigs[0].name,
+        "contig_seven"
+    );
+
+    // Corrupting the EOF seek-table CRC-32 is rejected.
+    let mut bad_crc = good.clone();
+    let crc_pos = bad_crc.len() - FOOTER_BYTES + 16;
+    bad_crc[crc_pos] ^= 0xff;
+    assert!(matches!(
+        BinaryScreenReader::open(Cursor::new(bad_crc)),
+        Err(BinaryError::Corrupt("seek table CRC mismatch"))
+    ));
+
+    // Overflowing index_offset + index_comp_len in the footer is rejected cleanly via checked_add.
+    let mut overflow_footer = good.clone();
+    let off_pos = overflow_footer.len() - FOOTER_BYTES;
+    overflow_footer[off_pos..off_pos + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(matches!(
+        BinaryScreenReader::open(Cursor::new(overflow_footer)),
+        Err(BinaryError::Corrupt("seek table bounds overflow"))
+    ));
+
+    // index_offset inside file header is rejected.
+    let mut header_off = good.clone();
+    let off_pos = header_off.len() - FOOTER_BYTES;
+    header_off[off_pos..off_pos + 8].copy_from_slice(&4u64.to_le_bytes());
+    assert!(matches!(
+        BinaryScreenReader::open(Cursor::new(header_off)),
+        Err(BinaryError::Corrupt("seek table offset inside file header"))
+    ));
+
+    // Oversized index_raw_len is rejected before decompression allocates.
+    let mut huge_raw = good.clone();
+    let raw_pos = huge_raw.len() - FOOTER_BYTES + 8;
+    huge_raw[raw_pos..raw_pos + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(matches!(
+        BinaryScreenReader::open(Cursor::new(huge_raw)),
+        Err(BinaryError::Corrupt(
+            "seek table exceeds maximum allowed size"
+        ))
+    ));
+
+    // Trailing garbage in seek table and entries block is rejected.
+    let mut seek_with_garbage = vec![0u8; 4]; // 0 entries
+    seek_with_garbage.push(0x99);
+    assert!(matches!(
+        decode_seek_table(&seek_with_garbage),
+        Err(BinaryError::Corrupt(_))
+    ));
+    let mut entries_with_garbage = vec![0u8]; // 0 local contigs
+    entries_with_garbage.extend_from_slice(&0u32.to_le_bytes()); // 0 entries
+    entries_with_garbage.push(0x42);
+    assert!(matches!(
+        decode_entries_block(&entries_with_garbage, &[], &[]),
+        Err(BinaryError::Corrupt("trailing bytes in entries block"))
+    ));
+}
