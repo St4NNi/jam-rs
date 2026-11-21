@@ -1,8 +1,9 @@
-//! The commands: `index`, `search`, `stats`, `screen` and `serve`.
+//! The commands: `index`, `search`, `stats`, `screen`, `serve` and `hit-table`.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
 mod error;
+mod hit_table;
 mod index;
 mod memory;
 mod rule;
@@ -39,6 +40,8 @@ enum Command {
     Screen(screen::ScreenArgs),
     /// Serve a shard over iroh, as the coordinator of its peers when it has some
     Serve(serve::ServeArgs),
+    /// Build closeness-ordered binary alignment stores and PostgreSQL COPY BINARY tables
+    HitTable(hit_table::HitTableArgs),
 }
 
 /// Parses the command line and runs the chosen command.
@@ -49,6 +52,7 @@ pub fn run() -> Result<(), CliError> {
         Command::Stats(args) => stats::run(&args),
         Command::Screen(args) => screen::run(&args),
         Command::Serve(args) => serve::run(&args),
+        Command::HitTable(args) => hit_table::run(&args),
     }
 }
 
