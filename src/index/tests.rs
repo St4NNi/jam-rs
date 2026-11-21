@@ -60,7 +60,6 @@ fn check_every_seed(shard: &Shard, entries: &[Vec<Vec<u8>>]) {
                 seeds += 1;
                 let expected = SeedLocation {
                     bin: ((start + seed.position) >> parameters.bin_bits) as u32,
-                    reverse: seed.reverse,
                 };
                 check_seed_file(shard.seed_file(), seed.hash, entry, expected);
             });

@@ -1115,4 +1115,148 @@ mod tests {
         assert!(SeedFile::open(Arc::new(cut)).is_err());
         assert!(Arc::new(bytes).size() > 0);
     }
+
+    #[test]
+    fn verified_page_cache_skips_rehash_and_rejects_corruption() {
+        let directory = tempfile::tempdir().unwrap();
+        let (seeds, multi_sets) = random_seeds(10);
+        let shape = SeedFileShape {
+            bucket_bits: 10,
+            overflow_bucket_bits: 8,
+            page_bits: 12,
+            entries: u64::from(TEST_ENTRIES),
+            locators: true,
+        };
+        let unmapped = write(directory.path(), &seeds, &multi_sets, shape);
+        let bytes = std::fs::read(directory.path().join("seeds-12")).unwrap();
+
+        // 1. Mapped source verifies each touched page once and skips CRC re-hashing on repeat
+        // reads, slicing only the exact bucket bytes instead of expanding to a full page.
+        let lending = Arc::new(Lending(bytes.clone(), Default::default()));
+        let mapped = SeedFile::open(lending.clone()).unwrap();
+        let keys: Vec<u64> = seeds.keys().copied().collect();
+        let first_found = mapped.find_seeds(&keys).unwrap();
+        assert!(mapped.page_crc_checks() > 0);
+        assert_eq!(first_found, unmapped.find_seeds(&keys).unwrap());
+
+        mapped.reset_page_crc_checks();
+        let second_found = mapped.find_seeds(&keys).unwrap();
+        assert_eq!(mapped.page_crc_checks(), 0);
+        assert_eq!(second_found, first_found);
+
+        // Single already-verified bucket read lends strictly less than one full page.
+        let sample_key = keys[0];
+        lending.1[0].store(0, std::sync::atomic::Ordering::Relaxed);
+        let single = mapped.find_seeds(&[sample_key]).unwrap();
+        assert_eq!(single[0], first_found[0]);
+        assert_eq!(mapped.page_crc_checks(), 0);
+        let lent_len = lending.1[0].load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            lent_len > 0 && lent_len < (1u64 << shape.page_bits),
+            "{lent_len}"
+        );
+
+        // Locator buckets also verify once and skip re-hashing on subsequent reads.
+        let mut main_buckets: Vec<u32> = first_found
+            .iter()
+            .flatten()
+            .filter(|s| !s.overflow)
+            .map(|s| s.bucket)
+            .collect();
+        main_buckets.sort_unstable();
+        main_buckets.dedup();
+        mapped.will_need_locator_buckets(&main_buckets, &[]);
+        mapped.reset_page_crc_checks();
+        let mut first_locs = Vec::new();
+        mapped
+            .read_locator_buckets(&main_buckets, |bucket, part| {
+                part.for_each(|place, rank, value| {
+                    first_locs.push((bucket, place, rank, value));
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert!(mapped.page_crc_checks() > 0);
+        mapped.reset_page_crc_checks();
+        let mut second_locs = Vec::new();
+        mapped
+            .read_locator_buckets(&main_buckets, |bucket, part| {
+                part.for_each(|place, rank, value| {
+                    second_locs.push((bucket, place, rank, value));
+                    Ok(())
+                })
+            })
+            .unwrap();
+        assert_eq!(mapped.page_crc_checks(), 0);
+        assert_eq!(second_locs, first_locs);
+
+        // 2. Non-mapped source (`Vec<u8>`) keeps per-read page CRC checks intact.
+        unmapped.reset_page_crc_checks();
+        assert_eq!(
+            unmapped.find_seeds(&[sample_key]).unwrap()[0],
+            first_found[0]
+        );
+        assert!(unmapped.page_crc_checks() > 0);
+        unmapped.reset_page_crc_checks();
+        assert_eq!(
+            unmapped.find_seeds(&[sample_key]).unwrap()[0],
+            first_found[0]
+        );
+        assert!(unmapped.page_crc_checks() > 0);
+
+        // 3. Corrupted page on a mapped source is rejected on first read and remains unverified
+        // so subsequent reads also reject it.
+        let mut corrupted_bytes = bytes.clone();
+        corrupted_bytes[mapped.sketch_part().start as usize + 1] ^= 0xff;
+        let corrupted =
+            SeedFile::open(Arc::new(Lending(corrupted_bytes, Default::default()))).unwrap();
+        assert!(matches!(
+            corrupted.find_seeds(&keys),
+            Err(IndexError::Checksum(_))
+        ));
+        assert!(matches!(
+            corrupted.find_seeds(&keys),
+            Err(IndexError::Checksum(_))
+        ));
+
+        // 4. Multi-threaded concurrent verification over a shared mapped SeedFile is race-free.
+        let shared = Arc::new(
+            SeedFile::open(Arc::new(
+                crate::storage::MappedFile::open(&directory.path().join("seeds-12"), false)
+                    .unwrap(),
+            ))
+            .unwrap(),
+        );
+        let ids: Vec<ColorSetId> = first_found.iter().flatten().map(|s| s.color_set).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let shared = Arc::clone(&shared);
+                let keys = &keys;
+                let first_found = &first_found;
+                let main_buckets = &main_buckets;
+                let first_locs = &first_locs;
+                let ids = &ids;
+                scope.spawn(move || {
+                    for _ in 0..3 {
+                        assert_eq!(shared.find_seeds(keys).unwrap(), *first_found);
+                        let sets = shared.read_color_sets(ids.iter().copied()).unwrap();
+                        assert!(ids.iter().all(|&id| sets.entries(id).is_some()));
+                        let mut locs = Vec::new();
+                        shared
+                            .read_locator_buckets(main_buckets, |bucket, part| {
+                                part.for_each(|place, rank, value| {
+                                    locs.push((bucket, place, rank, value));
+                                    Ok(())
+                                })
+                            })
+                            .unwrap();
+                        assert_eq!(locs, *first_locs);
+                    }
+                });
+            }
+        });
+        shared.reset_page_crc_checks();
+        assert_eq!(shared.find_seeds(&keys).unwrap(), first_found);
+        assert_eq!(shared.page_crc_checks(), 0);
+    }
 }

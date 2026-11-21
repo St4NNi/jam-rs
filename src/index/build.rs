@@ -547,7 +547,7 @@ impl<'a> EntryBuilder<'a> {
         let start = self.packed.bases();
         self.packed.add_contig(name, sequence)?;
         let bin_bits = self.context.parameters.bin_bits;
-        if self.packed.bases() >> bin_bits >= 1 << 31 {
+        if u32::try_from(self.packed.bases() >> bin_bits).is_err() {
             return Err(IndexError::Input(
                 "an entry has too many bases for its bins".into(),
             ));
@@ -648,10 +648,7 @@ fn seed_contig(context: &Context, start: u64, sequence: &[u8], records: &mut Vec
     let bin_bits = context.parameters.bin_bits;
     context.seeder.seeds(sequence, |seed| {
         let bin = ((start + seed.position) >> bin_bits) as u32;
-        let location = SeedLocation {
-            bin,
-            reverse: seed.reverse,
-        };
+        let location = SeedLocation { bin };
         records.push((seed_key(seed.hash), location.value()));
     });
 }
