@@ -506,6 +506,9 @@ fn affine_path_scalar(
 /// so plain 32-bit vector additions match scalar `saturating_add` bit-for-bit.
 #[cfg(target_arch = "x86_64")]
 fn can_avoid_overflow(rows: usize, columns: usize, config: AlignmentConfig) -> bool {
+    if config.validate().is_err() {
+        return false;
+    }
     let Some(steps) = i64::try_from(rows)
         .ok()
         .zip(i64::try_from(columns).ok())

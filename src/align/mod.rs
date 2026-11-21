@@ -78,6 +78,8 @@ pub(crate) const fn bases_match_mask_u64(a: u64, b: u64) -> u64 {
 pub(crate) const fn rc_bases_match_u64(q: u64, c: u64) -> bool {
     let qu = q & UPPER_MASK;
     let cu = c & UPPER_MASK;
+    // `complement` maps both `T`/`t` (0x54) and `U`/`u` (0x55) to `A`; fold `U` to `T` carry-free.
+    let cu = cu ^ (eq_byte_mask(cu, b'U') >> 7);
     // For upper-case A (0x41) and T (0x54) bit 1 is 0 and complement is ^0x15;
     // for C (0x43) and G (0x47) bit 1 is 1 and complement is ^0x04.
     let is_at = (!qu & 0x0202_0202_0202_0202) >> 1;
@@ -525,6 +527,22 @@ mod tests {
                     u64::from_ne_bytes(*q),
                     u64::from_ne_bytes(bad)
                 ));
+            }
+        }
+
+        // Exhaustive 256 x 256 single-lane sweep for `rc_bases_match_u64` (including U/u).
+        for qb in 0u8..=255 {
+            for cb in 0u8..=255 {
+                let mut q_bytes = *b"ACGTACGT";
+                let mut c_bytes = *b"ACGTACGT";
+                q_bytes[1] = qb;
+                c_bytes[6] = cb;
+                let expected = bases_match(qb, complement(cb));
+                assert_eq!(
+                    rc_bases_match_u64(u64::from_ne_bytes(q_bytes), u64::from_ne_bytes(c_bytes)),
+                    expected,
+                    "rc_bases_match_u64 mismatch for qb={qb:#x} cb={cb:#x}"
+                );
             }
         }
 
