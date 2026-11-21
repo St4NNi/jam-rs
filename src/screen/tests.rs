@@ -879,19 +879,27 @@ fn multi_contig_retry_reuses_completed_contigs() {
 #[test]
 fn memory_admission_bounds_concurrent_raises() {
     use super::dedup::MemoryAdmission;
+    use crate::search::SearchControl;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     let admission = Arc::new(MemoryAdmission::new(100));
     let peak = Arc::new(AtomicU64::new(0));
     let active = Arc::new(AtomicU64::new(0));
+    let stop = AtomicBool::new(false);
     std::thread::scope(|scope| {
         for _ in 0..4 {
             let admission = Arc::clone(&admission);
             let peak = Arc::clone(&peak);
             let active = Arc::clone(&active);
+            let stop = &stop;
             scope.spawn(move || {
-                let _permit = admission.acquire(60).unwrap();
+                let control = SearchControl {
+                    deadline: None,
+                    stop,
+                };
+                let permit = admission.acquire(60, control).unwrap().unwrap();
+                assert_eq!(permit.bytes(), 60);
                 let now = active.fetch_add(60, Ordering::SeqCst) + 60;
                 peak.fetch_max(now, Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(15));
@@ -901,6 +909,110 @@ fn memory_admission_bounds_concurrent_raises() {
     });
     assert!(peak.load(Ordering::SeqCst) <= 100);
     assert_eq!(admission.in_use(), 0);
+
+    // Waiting acquirer wakes promptly when `control.stop` is raised.
+    let held = admission
+        .acquire(
+            80,
+            SearchControl {
+                deadline: None,
+                stop: &stop,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let waiter = std::thread::spawn({
+        let admission = Arc::clone(&admission);
+        let cancel = Arc::clone(&cancel);
+        move || {
+            let control = SearchControl {
+                deadline: None,
+                stop: &cancel,
+            };
+            admission.acquire(60, control).map(|_| ())
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    cancel.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        waiter.join().unwrap(),
+        Err(crate::search::Stopped::Asked)
+    ));
+    drop(held);
+    assert_eq!(admission.in_use(), 0);
+}
+
+/// Concurrent multi-assembly retries with tight `MemoryAdmission` inside `Screener::with_pool`
+/// must run retries outside the Rayon pool without deadlocking and match unconstrained results.
+#[test]
+fn concurrent_retries_in_pool_do_not_deadlock() {
+    use crate::search::SearchControl;
+    use std::sync::atomic::AtomicBool;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0x317);
+    let c0 = random_bases(&mut r, 3_000);
+    let c1 = random_bases(&mut r, 3_000);
+    let shard = index_of(directory.path(), &[("multi", &[&c0, &c1])]);
+    let asm_paths: Vec<_> = (0..4)
+        .map(|i| {
+            let path = directory.path().join(format!("asm_{i}.fa"));
+            let fasta = [b">a0\n".as_slice(), &c0, b"\n>a1\n", &c1, b"\n"].concat();
+            std::fs::write(&path, fasta).unwrap();
+            path
+        })
+        .collect();
+    let (expected, _) = screen_path(&shard, &asm_paths[0], &ScreenConfig::default());
+    assert_eq!(expected.len(), 2);
+
+    // Small 2-thread pool with 4 concurrent feeder threads and a tight memory budget big enough
+    // for only one raised retry at a time.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let mut tight = ScreenConfig::default();
+    tight.align.max_fragment_bytes = 1;
+    let one_retry_footprint = tight.align.footprint(2);
+    tight.align.memory_budget = one_retry_footprint + (1 << 20);
+    let screener = Screener::new(&shard, tight).unwrap().with_pool(&pool);
+    let stop = AtomicBool::new(false);
+
+    let results: Vec<(Vec<ScreenEntry>, AssemblySummary)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = asm_paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let screener = &screener;
+                let stop = &stop;
+                scope.spawn(move || {
+                    let mut reported = Vec::new();
+                    let control = SearchControl {
+                        deadline: None,
+                        stop,
+                    };
+                    let summary = screener
+                        .screen_assembly(path, &format!("asm_{i}"), control, &mut |entry| {
+                            reported.push(entry);
+                            Ok(())
+                        })
+                        .unwrap();
+                    (reported, summary)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (reported, summary) in results {
+        assert_eq!(summary.limited_entries, 0);
+        assert_eq!(reported.len(), expected.len());
+        for (a, b) in reported.iter().zip(&expected) {
+            assert_eq!(a.entry, b.entry);
+            assert_eq!(a.covered_bases, b.covered_bases);
+            assert_eq!(a.matches, b.matches);
+        }
+    }
 }
 
 #[test]
