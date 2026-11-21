@@ -6,20 +6,22 @@
 use super::ScreenError;
 use super::batch::{Batch, Piece};
 use super::dedup::{
-    DedupGroup, LocatedCandidate, MemoryAdmission, MemoryPermit, build_dedup_groups,
+    DedupPlan, LocatedCandidate, MemoryAdmission, MemoryPermit, WindowPlan, anchor_bytes,
+    build_dedup_plan, prepared_bytes_upper, verify_trimmed_projection,
 };
 use super::turn::{slice_alignment, swap_roles};
-use crate::align::{Alignment, AlignmentConfig, EditRun, Interval};
+use crate::align::{Alignment, AlignmentConfig, CHAINING_BYTES, EditRun, Interval};
 use crate::decide::{DecisionRule, Fragment};
 use crate::index::{SeedLocation, Shard};
 use crate::loss::{MaxMiss, MissModel};
 use crate::search::{
-    AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, CoverageBound, EntryRequest,
-    FoundSeeds, Limit, Limited, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace,
-    LocatedEntry, PossibleEntry, PreparedQuery, QueryKmers, SearchControl, Searcher,
-    entry_fragments, install, locate_entry, read_entry_locations,
+    AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, ContigWindows,
+    CoverageBound, EntryRequest, FoundSeeds, Limit, Limited, LocateOutcome, LocateRequest,
+    LocateWork, LocateWorkspace, LocatedEntry, PossibleEntry, PreparedQuery, QueryKmers,
+    SearchControl, Searcher, entry_fragments, install, locate_entry, read_entry_locations,
 };
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use std::mem::size_of;
 
 /// An entry contig, the query of the screen: the entry and the contig within it.
@@ -66,6 +68,52 @@ impl FragmentWork {
         self.aligned_entries += other.aligned_entries;
         self.limited_entries += other.limited_entries;
     }
+}
+
+/// One unit of stage-3 alignment work scheduled across Rayon in the first pass.
+enum Stage3Job {
+    /// Candidate whose windows are all unique (or ineligible for dedup), aligned in one call.
+    DirectCandidate(usize),
+    /// Representative window of a shared deduplication group `group_id`.
+    GroupRep(usize),
+    /// Unique non-empty window belonging to a mixed (partially deduplicated / empty) candidate.
+    UniqueWindow {
+        cand_index: usize,
+        contig_slot: usize,
+        range_slot: usize,
+    },
+}
+
+/// Outcome of aligning a shared group's representative window once.
+enum GroupOutcome {
+    Ok {
+        fragments: Vec<Fragment>,
+        align_work: AlignWork,
+        limited: Option<Limited>,
+        frag_bytes: usize,
+        no_walks: bool,
+        post_verified_trimmed: bool,
+    },
+    LimitHit(Option<ScreenError>),
+}
+
+/// Outcome of aligning a single unique window of a mixed candidate.
+enum SingleWindowOutcome {
+    Ok {
+        fragments: Vec<Fragment>,
+        align_work: AlignWork,
+        limited: Option<Limited>,
+        frag_bytes: usize,
+        no_walks: bool,
+    },
+    LimitHit,
+}
+
+/// Result of one `Stage3Job`.
+enum Stage3JobOut {
+    Direct(usize, FirstPass),
+    Group(usize, GroupOutcome),
+    Unique((usize, usize, usize), SingleWindowOutcome),
 }
 
 /// Outcome of the first stage-3 pass for one located candidate.
@@ -188,25 +236,143 @@ impl BatchAlignment<'_> {
             });
         }
 
-        // Exact lossless alignment deduplication across single-window candidates with identical
-        // window bases and identical contig-edge flags (`cut_left`, `cut_right`).
-        let groups = build_dedup_groups(&located, self.dedup_windows, self.control)?;
-        let group_results: Vec<Result<Vec<(usize, FirstPass)>, ScreenError>> = groups
+        // Zero-loss per-window exact and flank-isolated shared-segment deduplication across all
+        // candidates (including multi-window and multi-contig candidates).
+        let plan = build_dedup_plan(
+            &located,
+            &query,
+            self.align,
+            self.low_complexity_walks,
+            self.dedup_windows,
+            self.control,
+        )?;
+        let mut jobs: Vec<Stage3Job> = Vec::with_capacity(located.len());
+        for (i, &is_direct) in plan.direct_candidates.iter().enumerate() {
+            if is_direct {
+                jobs.push(Stage3Job::DirectCandidate(i));
+            } else {
+                for (contig_slot, contig_plans) in plan.candidate_windows[i].iter().enumerate() {
+                    for (range_slot, wp) in contig_plans.iter().enumerate() {
+                        if matches!(wp, WindowPlan::Unique) {
+                            jobs.push(Stage3Job::UniqueWindow {
+                                cand_index: i,
+                                contig_slot,
+                                range_slot,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        for group_id in 0..plan.groups.len() {
+            jobs.push(Stage3Job::GroupRep(group_id));
+        }
+
+        let job_results: Vec<Result<Stage3JobOut, ScreenError>> = jobs
             .par_iter()
-            .map_init(AlignStageWorkspace::default, |workspace, group| {
-                self.align_group(&batch, &query, &located, group, workspace)
+            .map_init(AlignStageWorkspace::default, |workspace, job| match *job {
+                Stage3Job::DirectCandidate(index) => {
+                    let outcome = self.align_single_first_pass(
+                        &batch,
+                        &query,
+                        &located[index],
+                        index,
+                        workspace,
+                    )?;
+                    Ok(Stage3JobOut::Direct(index, outcome))
+                }
+                Stage3Job::GroupRep(group_id) => {
+                    let outcome =
+                        self.align_group_rep(&query, &located, &plan, group_id, workspace)?;
+                    Ok(Stage3JobOut::Group(group_id, outcome))
+                }
+                Stage3Job::UniqueWindow {
+                    cand_index,
+                    contig_slot,
+                    range_slot,
+                } => {
+                    let outcome = self.align_unique_window(
+                        &query,
+                        &located[cand_index],
+                        &plan,
+                        contig_slot,
+                        range_slot,
+                        workspace,
+                    )?;
+                    Ok(Stage3JobOut::Unique(
+                        (cand_index, contig_slot, range_slot),
+                        outcome,
+                    ))
+                }
             })
             .collect();
 
         let mut outcomes: Vec<Option<FirstPass>> = (0..located.len()).map(|_| None).collect();
-        for group_out in group_results {
-            for (index, outcome) in group_out? {
-                outcomes[index] = Some(outcome);
+        let mut group_outcomes: Vec<Option<GroupOutcome>> =
+            (0..plan.groups.len()).map(|_| None).collect();
+        let mut unique_outcomes: FxHashMap<(usize, usize, usize), SingleWindowOutcome> =
+            FxHashMap::default();
+        for res in job_results {
+            match res? {
+                Stage3JobOut::Direct(index, outcome) => outcomes[index] = Some(outcome),
+                Stage3JobOut::Group(gid, outcome) => group_outcomes[gid] = Some(outcome),
+                Stage3JobOut::Unique(key, outcome) => {
+                    unique_outcomes.insert(key, outcome);
+                }
             }
         }
 
-        // Any follower whose representative widened or hit a limit falls back to independent
-        // alignment in parallel for 100% zero loss.
+        // Handle single-window candidates that are themselves a group representative hitting a
+        // limit first so `ScreenError` moves cleanly without re-alignment.
+        let mut to_assemble: Vec<usize> = Vec::new();
+        for (i, &is_direct) in plan.direct_candidates.iter().enumerate() {
+            if is_direct {
+                continue;
+            }
+            let is_single = located[i].located.alignment_windows.len() == 1
+                && located[i].located.alignment_windows[0].ranges.len() == 1;
+            if is_single
+                && let WindowPlan::Group {
+                    group_id,
+                    member_slot: None,
+                } = plan.candidate_windows[i][0][0]
+                && let Some(GroupOutcome::LimitHit(err_slot)) = group_outcomes[group_id].as_mut()
+                && let Some(error) = err_slot.take()
+            {
+                outcomes[i] = Some(FirstPass::NeedsRetry {
+                    index: i,
+                    error,
+                    align: AlignWork::default(),
+                });
+                continue;
+            }
+            to_assemble.push(i);
+        }
+
+        let assembled: Vec<Result<(usize, FirstPass), ScreenError>> = to_assemble
+            .par_iter()
+            .map(|&index| {
+                let outcome = self.assemble_candidate(
+                    &batch,
+                    &located[index],
+                    index,
+                    &plan,
+                    &group_outcomes,
+                    &unique_outcomes,
+                )?;
+                Ok((index, outcome))
+            })
+            .collect();
+        for res in assembled {
+            let (index, outcome) = res?;
+            outcomes[index] = Some(outcome);
+        }
+        drop(group_outcomes);
+        drop(unique_outcomes);
+        drop(plan);
+
+        // Any candidate whose representative widened, hit a limit, or failed zero-loss safety
+        // checks falls back to independent alignment in parallel for 100% zero loss.
         let fallbacks: Vec<usize> = outcomes
             .iter()
             .filter_map(|outcome| match outcome {
@@ -341,27 +507,32 @@ impl BatchAlignment<'_> {
         Ok((Some(LocatedCandidate { located, packed }), locate_work))
     }
 
-    /// Runs stage 3 on one deduplication group's representative. When the representative succeeds
-    /// without widening or hitting a limit, projects its exact fragments onto all group members;
-    /// otherwise marks members for independent fallback alignment.
-    fn align_group(
+    /// Runs stage 3 once on a shared deduplication group's representative window and verifies
+    /// zero-loss projection invariants for any flank-trimmed followers.
+    fn align_group_rep(
         &self,
-        batch: &Batch,
         query: &PreparedQuery,
         located: &[LocatedCandidate],
-        group: &DedupGroup,
+        plan: &DedupPlan,
+        group_id: usize,
         workspace: &AlignStageWorkspace,
-    ) -> Result<Vec<(usize, FirstPass)>, ScreenError> {
-        let rep = &located[group.rep_index];
-        if group.members.is_empty() {
-            let outcome =
-                self.align_single_first_pass(batch, query, rep, group.rep_index, workspace)?;
-            return Ok(vec![(group.rep_index, outcome)]);
-        }
+    ) -> Result<GroupOutcome, ScreenError> {
+        let group = &plan.groups[group_id];
+        let rep = &group.rep;
+        let cand = &located[rep.cand_index];
+        let single_located = LocatedEntry {
+            entry: cand.located.entry,
+            coverage_bound: cand.located.coverage_bound,
+            containment_estimate: cand.located.containment_estimate,
+            alignment_windows: vec![ContigWindows {
+                contig: rep.contig,
+                ranges: vec![rep.range()],
+            }],
+        };
         let result = entry_fragments(&EntryRequest {
-            packed: &rep.packed,
+            packed: &cand.packed,
             query,
-            located: &rep.located,
+            located: &single_located,
             config: self.align,
             rule: self.rule,
             workspace,
@@ -370,77 +541,315 @@ impl BatchAlignment<'_> {
         let (fragments, align_work, limited) = match result {
             Ok(done) => done,
             Err(error) if error.passed_limit().is_some() => {
-                let mut out = Vec::with_capacity(1 + group.members.len());
-                out.push((
-                    group.rep_index,
-                    FirstPass::NeedsRetry {
-                        index: group.rep_index,
-                        error: ScreenError::AlignStage(error),
-                        align: AlignWork::default(),
-                    },
-                ));
-                for member in &group.members {
-                    out.push((member.index, FirstPass::Fallback(member.index)));
-                }
-                return Ok(out);
+                return Ok(GroupOutcome::LimitHit(Some(ScreenError::AlignStage(error))));
             }
             Err(error) => return Err(ScreenError::AlignStage(error)),
         };
+        let frag_bytes: usize = fragments.iter().map(fragment_bytes).sum();
+        let (post_verified_trimmed, no_walks) = verify_trimmed_projection(
+            plan,
+            rep,
+            &cand.packed,
+            &fragments,
+            &align_work,
+            limited.as_ref(),
+            group.any_trimmed,
+        )?;
+        Ok(GroupOutcome::Ok {
+            fragments,
+            align_work,
+            limited,
+            frag_bytes,
+            no_walks,
+            post_verified_trimmed,
+        })
+    }
 
-        let rep_turned = self.turn_fragments(batch, rep.located.entry, &fragments)?;
-        let mut out = Vec::with_capacity(1 + group.members.len());
-        out.push((
-            group.rep_index,
-            FirstPass::Done {
-                fragments: rep_turned,
-                align: align_work,
-                limited: limited.is_some(),
-            },
-        ));
-
-        let can_project = align_work.widenings == 0
-            && limited.is_none()
-            && group.rep_window.as_ref().is_some_and(|(_, rep_range)| {
-                fragments.iter().all(|f| {
-                    f.alignment.contig_interval.start >= rep_range.start
-                        && f.alignment.contig_interval.end <= rep_range.end
-                })
-            });
-        if !can_project {
-            for member in &group.members {
-                out.push((member.index, FirstPass::Fallback(member.index)));
+    /// Runs stage 3 on one unique non-empty window belonging to a mixed candidate.
+    fn align_unique_window(
+        &self,
+        query: &PreparedQuery,
+        candidate: &LocatedCandidate,
+        plan: &DedupPlan,
+        contig_slot: usize,
+        range_slot: usize,
+        workspace: &AlignStageWorkspace,
+    ) -> Result<SingleWindowOutcome, ScreenError> {
+        let cw = &candidate.located.alignment_windows[contig_slot];
+        let range = &cw.ranges[range_slot];
+        let single_located = LocatedEntry {
+            entry: candidate.located.entry,
+            coverage_bound: candidate.located.coverage_bound,
+            containment_estimate: candidate.located.containment_estimate,
+            alignment_windows: vec![ContigWindows {
+                contig: cw.contig,
+                ranges: vec![range.clone()],
+            }],
+        };
+        let result = entry_fragments(&EntryRequest {
+            packed: &candidate.packed,
+            query,
+            located: &single_located,
+            config: self.align,
+            rule: self.rule,
+            workspace,
+            control: self.control,
+        });
+        let (fragments, align_work, limited) = match result {
+            Ok(done) => done,
+            Err(error) if error.passed_limit().is_some() => {
+                return Ok(SingleWindowOutcome::LimitHit);
             }
-            return Ok(out);
+            Err(error) => return Err(ScreenError::AlignStage(error)),
+        };
+        let frag_bytes: usize = fragments.iter().map(fragment_bytes).sum();
+        let window_len = (range.end - range.start) as usize;
+        let no_walks = !plan.params.low_complexity_walks
+            && plan.params.allow_trim_and_empty
+            && plan.kmer_set.as_ref().is_some_and(|ks| {
+                let bound = (window_len / plan.params.stride as usize + 1)
+                    .saturating_mul(ks.max_occurrences());
+                anchor_bytes(bound, plan.params.min_anchors) <= CHAINING_BYTES
+            });
+        Ok(SingleWindowOutcome::Ok {
+            fragments,
+            align_work,
+            limited,
+            frag_bytes,
+            no_walks,
+        })
+    }
+
+    /// Assembles a non-direct candidate's exact `ScreenFragment`s in `(contig, window)` order
+    /// from its empty windows, shared group outcomes, and unique window outcomes, falling back
+    /// to independent alignment whenever any zero-loss or limit condition is not proven.
+    fn assemble_candidate(
+        &self,
+        batch: &Batch,
+        candidate: &LocatedCandidate,
+        cand_index: usize,
+        plan: &DedupPlan,
+        group_outcomes: &[Option<GroupOutcome>],
+        unique_outcomes: &FxHashMap<(usize, usize, usize), SingleWindowOutcome>,
+    ) -> Result<FirstPass, ScreenError> {
+        let entry = candidate.located.entry;
+        let is_single_window = candidate.located.alignment_windows.len() == 1
+            && candidate.located.alignment_windows[0].ranges.len() == 1;
+        // A single-window candidate that is itself a group representative already ran the exact
+        // full-entry `entry_fragments` call, so use its result directly even if it widened.
+        if is_single_window
+            && let WindowPlan::Group {
+                group_id,
+                member_slot: None,
+            } = plan.candidate_windows[cand_index][0][0]
+        {
+            return match group_outcomes[group_id].as_ref() {
+                Some(GroupOutcome::Ok {
+                    fragments,
+                    align_work,
+                    limited,
+                    ..
+                }) => {
+                    let turned = self.turn_fragments(batch, entry, fragments)?;
+                    Ok(FirstPass::Done {
+                        fragments: turned,
+                        align: *align_work,
+                        limited: limited.is_some(),
+                    })
+                }
+                _ => Ok(FirstPass::Fallback(cand_index)),
+            };
         }
 
-        let (_, rep_range) = group.rep_window.as_ref().expect("checked above");
         let scores = &self.align.band.alignment;
-        for member in &group.members {
-            let member_entry = located[member.index].located.entry;
-            let mut projected = Vec::new();
-            for fragment in &fragments {
-                let mut shifted = fragment.alignment.clone();
-                let start = shifted.contig_interval.start - rep_range.start + member.start;
-                let end = shifted.contig_interval.end - rep_range.start + member.start;
-                shifted.contig_interval = Interval::new(start, end)?;
-                for (contig, alignment) in cut_at_contigs(batch, &shifted, scores)? {
-                    projected.push(ScreenFragment {
-                        entry: member_entry,
-                        entry_contig: member.contig,
-                        fragment: Fragment::new(contig, vec![alignment.query_interval], alignment),
-                    });
+        let mut turned = Vec::new();
+        let mut total_align = AlignWork::default();
+        let mut total_frag_bytes = 0usize;
+
+        for (contig_slot, cw) in candidate.located.alignment_windows.iter().enumerate() {
+            let contig_window_count = cw.ranges.len();
+            let mut need_prepared_check = contig_window_count > 1;
+            let mut contig_prepared_upper = 0usize;
+
+            for (range_slot, range) in cw.ranges.iter().enumerate() {
+                match plan.candidate_windows[cand_index][contig_slot][range_slot] {
+                    WindowPlan::Empty => {
+                        let len = (range.end - range.start) as usize;
+                        contig_prepared_upper =
+                            contig_prepared_upper.saturating_add(len.saturating_mul(2));
+                    }
+                    WindowPlan::Unique => {
+                        let Some(SingleWindowOutcome::Ok {
+                            fragments,
+                            align_work,
+                            limited,
+                            frag_bytes,
+                            no_walks,
+                        }) = unique_outcomes.get(&(cand_index, contig_slot, range_slot))
+                        else {
+                            return Ok(FirstPass::Fallback(cand_index));
+                        };
+                        if limited.is_some()
+                            || (contig_window_count > 1 && align_work.widenings > 0)
+                        {
+                            return Ok(FirstPass::Fallback(cand_index));
+                        }
+                        if need_prepared_check {
+                            if !*no_walks {
+                                return Ok(FirstPass::Fallback(cand_index));
+                            }
+                            let len = (range.end - range.start) as usize;
+                            contig_prepared_upper = contig_prepared_upper
+                                .saturating_add(prepared_bytes_upper(len, align_work.anchors));
+                        }
+                        for fragment in fragments {
+                            for (contig, alignment) in
+                                cut_at_contigs(batch, &fragment.alignment, scores)?
+                            {
+                                turned.push(ScreenFragment {
+                                    entry,
+                                    entry_contig: fragment.contig_index,
+                                    fragment: Fragment::new(
+                                        contig,
+                                        vec![alignment.query_interval],
+                                        alignment,
+                                    ),
+                                });
+                            }
+                        }
+                        total_align.add(align_work);
+                        total_frag_bytes = total_frag_bytes.saturating_add(*frag_bytes);
+                    }
+                    WindowPlan::Group {
+                        group_id,
+                        member_slot: None,
+                    } => {
+                        let Some(GroupOutcome::Ok {
+                            fragments,
+                            align_work,
+                            limited,
+                            frag_bytes,
+                            no_walks,
+                            ..
+                        }) = group_outcomes[group_id].as_ref()
+                        else {
+                            return Ok(FirstPass::Fallback(cand_index));
+                        };
+                        if limited.is_some()
+                            || (contig_window_count > 1 && align_work.widenings > 0)
+                        {
+                            return Ok(FirstPass::Fallback(cand_index));
+                        }
+                        if need_prepared_check {
+                            if !*no_walks {
+                                return Ok(FirstPass::Fallback(cand_index));
+                            }
+                            let len = plan.groups[group_id].rep.window_len();
+                            contig_prepared_upper = contig_prepared_upper
+                                .saturating_add(prepared_bytes_upper(len, align_work.anchors));
+                        }
+                        for fragment in fragments {
+                            for (contig, alignment) in
+                                cut_at_contigs(batch, &fragment.alignment, scores)?
+                            {
+                                turned.push(ScreenFragment {
+                                    entry,
+                                    entry_contig: fragment.contig_index,
+                                    fragment: Fragment::new(
+                                        contig,
+                                        vec![alignment.query_interval],
+                                        alignment,
+                                    ),
+                                });
+                            }
+                        }
+                        total_align.add(align_work);
+                        total_frag_bytes = total_frag_bytes.saturating_add(*frag_bytes);
+                    }
+                    WindowPlan::Group {
+                        group_id,
+                        member_slot: Some(m_slot),
+                    } => {
+                        let group = &plan.groups[group_id];
+                        let rep = &group.rep;
+                        let follower = &group.followers[m_slot];
+                        let Some(GroupOutcome::Ok {
+                            fragments,
+                            align_work,
+                            limited,
+                            frag_bytes,
+                            no_walks,
+                            post_verified_trimmed,
+                        }) = group_outcomes[group_id].as_ref()
+                        else {
+                            return Ok(FirstPass::Fallback(cand_index));
+                        };
+                        if align_work.widenings > 0 || limited.is_some() {
+                            return Ok(FirstPass::Fallback(cand_index));
+                        }
+                        let pair_trimmed = rep.is_trimmed() || follower.is_trimmed();
+                        if pair_trimmed && !*post_verified_trimmed {
+                            return Ok(FirstPass::Fallback(cand_index));
+                        }
+                        if contig_window_count > 1 || follower.window_len() > rep.window_len() {
+                            need_prepared_check = true;
+                            if !*no_walks {
+                                return Ok(FirstPass::Fallback(cand_index));
+                            }
+                            contig_prepared_upper = contig_prepared_upper.saturating_add(
+                                prepared_bytes_upper(follower.window_len(), align_work.anchors),
+                            );
+                        }
+                        let rep_core_abs = rep.core_abs_start();
+                        let rep_core_end = rep.range_start + rep.core_hi as u64;
+                        let fol_core_abs = follower.core_abs_start();
+                        let fol_len = follower.window_len() as u64;
+                        for fragment in fragments {
+                            let ci = fragment.alignment.contig_interval;
+                            if ci.start < rep_core_abs || ci.end > rep_core_end {
+                                return Ok(FirstPass::Fallback(cand_index));
+                            }
+                            let shifted_lo = (ci.start - rep_core_abs) + follower.core_lo as u64;
+                            let shifted_hi = (ci.end - rep_core_abs) + follower.core_lo as u64;
+                            if pair_trimmed
+                                && ((follower.cut_left && shifted_lo <= plan.params.a)
+                                    || (follower.cut_right
+                                        && shifted_hi + plan.params.a >= fol_len))
+                            {
+                                return Ok(FirstPass::Fallback(cand_index));
+                            }
+                            let mut shifted = fragment.alignment.clone();
+                            let start = ci.start - rep_core_abs + fol_core_abs;
+                            let end = ci.end - rep_core_abs + fol_core_abs;
+                            shifted.contig_interval = Interval::new(start, end)?;
+                            for (contig, alignment) in cut_at_contigs(batch, &shifted, scores)? {
+                                turned.push(ScreenFragment {
+                                    entry,
+                                    entry_contig: follower.contig,
+                                    fragment: Fragment::new(
+                                        contig,
+                                        vec![alignment.query_interval],
+                                        alignment,
+                                    ),
+                                });
+                            }
+                        }
+                        total_frag_bytes = total_frag_bytes.saturating_add(*frag_bytes);
+                    }
                 }
             }
-            out.push((
-                member.index,
-                FirstPass::Done {
-                    fragments: projected,
-                    align: AlignWork::default(),
-                    limited: false,
-                },
-            ));
+            if need_prepared_check && contig_prepared_upper > self.align.max_prepared_bytes {
+                return Ok(FirstPass::Fallback(cand_index));
+            }
         }
-        Ok(out)
+        if total_frag_bytes > self.align.max_fragment_bytes {
+            return Ok(FirstPass::Fallback(cand_index));
+        }
+        Ok(FirstPass::Done {
+            fragments: turned,
+            align: total_align,
+            limited: false,
+        })
     }
 
     fn align_single_first_pass(
