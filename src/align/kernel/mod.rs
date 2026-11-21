@@ -145,6 +145,7 @@ pub struct AlignmentWorkspace {
     /// code of their side.
     folded: Vec<u8>,
     endpoint: endpoints::EndpointWorkspace,
+    wfa: WfaWorkspace,
 }
 
 /// A local alignment in the positions of the oriented query and contig slices.
@@ -185,6 +186,50 @@ impl AlignmentWorkspace {
             }
         };
         finish(raw, input, strand)
+    }
+
+    /// As `align`, attempting the exact banded local WFA fast path first for high-identity inputs
+    /// and falling back to the banded DP kernel whenever edits exceed the crossover threshold.
+    pub(in crate::align) fn align_fast(
+        &mut self,
+        input: AlignmentInput<'_>,
+        strand: Strand,
+        config: AlignmentConfig,
+    ) -> Result<Alignment, AlignmentError> {
+        let raw = match strand {
+            Strand::Forward => self.align_raw_fast(input.query, input.contig, config)?,
+            Strand::Reverse => {
+                let mut reverse = std::mem::take(&mut self.reverse);
+                reverse_complement_into(input.contig, &mut reverse);
+                let result = self.align_raw_fast(input.query, &reverse, config);
+                self.reverse = reverse;
+                result?
+            }
+        };
+        finish(raw, input, strand)
+    }
+
+    fn align_raw_fast(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+    ) -> Result<RawAlignment, AlignmentError> {
+        if query.len() >= 64 {
+            let sub = config
+                .match_score
+                .saturating_sub(config.mismatch_score)
+                .max(1);
+            let max_penalty = ((query.len() as i64 * i64::from(sub)) / 20).clamp(16, 512) as i32;
+            let band_diags = 2 * config.band_width as usize + 1;
+            let max_pool = (query.len().saturating_mul(band_diags) / 8).clamp(4_096, 262_144);
+            if let Some(raw) =
+                wfa::wfa_local(&mut self.wfa, query, contig, config, max_penalty, max_pool)?
+            {
+                return Ok(raw);
+            }
+        }
+        self.align_raw(query, contig, config)
     }
 }
 

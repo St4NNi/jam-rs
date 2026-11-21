@@ -123,7 +123,7 @@ fn align_chain_kernel(
             contig: &window[forward_low as usize..forward_high as usize],
             contig_offset: offset + forward_low,
         };
-        let alignment = match workspace.align(input, chain.strand, scores) {
+        let alignment = match workspace.align_fast(input, chain.strand, scores) {
             Ok(alignment) => alignment,
             Err(AlignmentError::NoAlignment) => return Ok(None),
             Err(error) => return Err(error),

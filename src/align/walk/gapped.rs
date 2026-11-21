@@ -256,7 +256,7 @@ fn kernel(
     strand: Strand,
     scores: AlignmentConfig,
 ) -> Result<Option<Alignment>, AlignmentError> {
-    match workspace.align(aligned, strand, scores) {
+    match workspace.align_fast(aligned, strand, scores) {
         Ok(alignment) => Ok(Some(alignment)),
         Err(AlignmentError::NoAlignment) => Ok(None),
         Err(error) => Err(error),
