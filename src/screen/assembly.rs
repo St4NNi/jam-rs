@@ -3,7 +3,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::batch::{AssemblyContigs, Batch, read_batches};
+use super::batch::{AssemblyContigs, Batch, ContigSink, read_batches};
 use super::decision::decide_entries;
 use super::fragments::{BatchAlignment, EntryContig, FragmentWork, ScreenFragment};
 use super::key_filter::KeyFilter;
@@ -12,7 +12,7 @@ use super::survey::{
     PieceSeed, SEEDS_PART, SurveyLimits, Surveyed, expected_seeds, found_seeds, kept_seed_hits,
     query_seeds, survey,
 };
-use super::{ScreenConfig, ScreenError, write_contigs};
+use super::{RetainedContig, ScreenConfig, ScreenError, write_contigs, write_retained_contigs};
 use crate::decide::Fragment;
 use crate::index::{ColorSets, Shard};
 use crate::loss::MissModel;
@@ -24,6 +24,7 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::time::Instant;
 
@@ -44,13 +45,25 @@ pub struct Screener<'a> {
     pool: Option<&'a rayon::ThreadPool>,
 }
 
+/// Hit pieces of a batch retained from pass 1 so stage 2/3 can align without re-reading the file.
+struct RetainedBatch {
+    /// Original piece indices of the batch kept in `batch`, sorted ascending.
+    original_pieces: Vec<u32>,
+    batch: Batch,
+}
+
 /// The searched contigs of an assembly and, for each batch, the entries its pieces count for.
 struct SurveyedAssembly {
     contigs: AssemblyContigs,
     surveyed: Vec<Vec<Surveyed>>,
     /// The found seeds of each batch in the pieces that count for some entry, and their color
-    /// sets, so that stage 2 does not look them up again.
+    /// sets, so that stage 2 does not look them up again. Empty in `--survey-only`.
     found: Vec<BatchSeeds>,
+    /// Retained hit-only subset of each batch when within `config.retained_bytes`.
+    retained_batches: Vec<Option<RetainedBatch>>,
+    /// Retained searched contigs when `--contig-dir` is set and the whole assembly fits within
+    /// `config.retained_bytes`.
+    retained_contigs: Option<Vec<RetainedContig>>,
 }
 
 /// Found seeds of the pieces of a batch, sorted by piece, and their color sets.
@@ -78,6 +91,46 @@ fn kept_subset(
         })
         .collect();
     (batch.subset(&pieces), kept, (seeds, color_sets))
+}
+
+/// As `kept_subset`, built directly from a `RetainedBatch` captured during pass 1.
+fn kept_subset_retained(
+    retained: &RetainedBatch,
+    kept: &HashMap<u32, Vec<u32>>,
+    (seeds, color_sets): BatchSeeds,
+) -> (Batch, HashMap<u32, Vec<u32>>, BatchSeeds) {
+    let mut orig_pieces: Vec<u32> = kept.values().flatten().copied().collect();
+    orig_pieces.sort_unstable();
+    orig_pieces.dedup();
+    let sub_pieces: Vec<u32> = orig_pieces
+        .iter()
+        .map(|orig| {
+            retained
+                .original_pieces
+                .binary_search(orig)
+                .expect("kept piece must be present in retained hit subset") as u32
+        })
+        .collect();
+    let renumber = |piece: &u32| {
+        orig_pieces
+            .binary_search(piece)
+            .ok()
+            .map(|piece| piece as u32)
+    };
+    let kept = (kept.iter())
+        .map(|(&entry, old)| (entry, old.iter().filter_map(renumber).collect()))
+        .collect();
+    let seeds = (seeds.into_iter())
+        .filter_map(|seed| {
+            let piece = renumber(&seed.piece)?;
+            Some(PieceSeed { piece, ..seed })
+        })
+        .collect();
+    (
+        retained.batch.subset(&sub_pieces),
+        kept,
+        (seeds, color_sets),
+    )
 }
 
 /// Receives every entry contig found in an assembly.
@@ -145,6 +198,8 @@ impl<'a> Screener<'a> {
             contigs,
             surveyed,
             found,
+            retained_batches,
+            retained_contigs,
         }) = self.survey_assembly(path, control, &mut summary)?
         else {
             return Ok(summary);
@@ -165,12 +220,27 @@ impl<'a> Screener<'a> {
         summary.survey_seconds = started.elapsed().as_secs_f64();
         if self.config.survey_only {
             if let Some(directory) = &self.config.contig_dir {
-                write_contigs(path, name, &self.config, directory, &matched)?;
+                self.emit_contigs(
+                    path,
+                    name,
+                    directory,
+                    &matched,
+                    retained_contigs.as_deref(),
+                    control,
+                )?;
             }
             return Ok(summary);
         }
         let started = Instant::now();
-        let found = self.align_assembly(path, &surveyed, found, &kept, control, &mut summary)?;
+        let found = self.align_assembly(
+            path,
+            &surveyed,
+            found,
+            retained_batches,
+            &kept,
+            control,
+            &mut summary,
+        )?;
         let entry_contig = |key: EntryContig| self.entry_contig(key);
         let reported = decide_entries(
             found,
@@ -178,6 +248,7 @@ impl<'a> Screener<'a> {
             &self.config.rule,
             self.config.closest_margin,
             name,
+            control,
             &entry_contig,
         )?;
         let mut reported_contigs = HashSet::new();
@@ -192,10 +263,32 @@ impl<'a> Screener<'a> {
             .map(|&contig| contigs.list[contig as usize].length)
             .sum();
         if let Some(directory) = &self.config.contig_dir {
-            write_contigs(path, name, &self.config, directory, &reported_contigs)?;
+            self.emit_contigs(
+                path,
+                name,
+                directory,
+                &reported_contigs,
+                retained_contigs.as_deref(),
+                control,
+            )?;
         }
         summary.align_seconds = started.elapsed().as_secs_f64();
         Ok(summary)
+    }
+
+    fn emit_contigs(
+        &self,
+        path: &Path,
+        name: &str,
+        directory: &Path,
+        chosen: &HashSet<u32>,
+        retained: Option<&[RetainedContig]>,
+        control: SearchControl<'_>,
+    ) -> Result<(), ScreenError> {
+        match retained {
+            Some(retained) => write_retained_contigs(name, directory, chosen, retained, control),
+            None => write_contigs(path, name, &self.config, directory, chosen, control),
+        }
     }
 
     /// Reads the batches of the assembly and surveys each. `None` for an empty file.
@@ -212,29 +305,84 @@ impl<'a> Screener<'a> {
             closest_margin: self.config.closest_margin,
         };
         let seed_file = self.shard.seed_file();
+        let survey_only = self.config.survey_only;
+        let max_retained = self.config.retained_bytes;
+        let retained_bytes = AtomicUsize::new(0);
         let survey_batch = |batch: &Batch| {
             let found = found_seeds(seed_file, &self.filter, &self.seeder, batch, control)?;
             let counted = survey(&self.seeder, batch, &found, limits, control)?;
+            if survey_only {
+                return Ok::<_, ScreenError>((counted, BatchSeeds::default(), None));
+            }
             // Only the pieces that count for some entry can be aligned.
-            let pieces: Vec<u32> = counted.iter().map(|counted| counted.piece).collect();
+            let mut pieces: Vec<u32> = counted.iter().map(|counted| counted.piece).collect();
+            pieces.sort_unstable();
+            pieces.dedup();
             let (mut seeds, color_sets) = found;
             seeds.retain(|seed| pieces.binary_search(&seed.piece).is_ok());
-            let seeds = if seeds.is_empty() {
-                BatchSeeds::default()
+            if seeds.is_empty() {
+                return Ok((counted, BatchSeeds::default(), None));
+            }
+            let retained = if max_retained > 0 {
+                let subset = batch.subset(&pieces);
+                let size = subset.bases.len();
+                let previous = retained_bytes.fetch_add(size, Ordering::Relaxed);
+                if previous.saturating_add(size) <= max_retained {
+                    Some(RetainedBatch {
+                        original_pieces: pieces,
+                        batch: subset,
+                    })
+                } else {
+                    retained_bytes.fetch_sub(size, Ordering::Relaxed);
+                    None
+                }
             } else {
-                (seeds, color_sets)
+                None
             };
-            Ok::<_, ScreenError>((counted, seeds))
+            Ok((counted, (seeds, color_sets), retained))
         };
+        let retain_contigs = self.config.contig_dir.is_some() && max_retained > 0;
+        let contig_buffer: Mutex<Option<(Vec<RetainedContig>, usize)>> =
+            Mutex::new(retain_contigs.then(|| (Vec::new(), 0usize)));
+        let mut contig_sink =
+            |id: u32, header: &[u8], sequence: &[u8]| -> Result<(), ScreenError> {
+                let mut guard = lock(&contig_buffer);
+                if let Some((list, used)) = guard.as_mut() {
+                    let bytes = header.len() + sequence.len();
+                    if used.saturating_add(bytes) <= max_retained {
+                        *used += bytes;
+                        list.push(RetainedContig {
+                            id,
+                            header: header.to_vec(),
+                            sequence: sequence.to_vec(),
+                        });
+                    } else {
+                        *guard = None;
+                    }
+                }
+                Ok(())
+            };
+        let sink: Option<&mut ContigSink<'_>> =
+            retain_contigs.then_some(&mut contig_sink as &mut ContigSink<'_>);
         let (contigs, done) = self.streamed_batches(
             path,
+            control,
+            sink,
             |_, batch| Some(batch.clone()),
             |batch| survey_batch(&batch),
         )?;
         let Some(contigs) = contigs else {
             return Ok(None);
         };
-        let (surveyed, kept_seeds): (Vec<_>, Vec<_>) = done.into_iter().unzip();
+        let mut surveyed = Vec::with_capacity(done.len());
+        let mut kept_seeds = Vec::with_capacity(done.len());
+        let mut retained_batches = Vec::with_capacity(done.len());
+        for (counts, seeds, retained) in done {
+            surveyed.push(counts);
+            kept_seeds.push(seeds);
+            retained_batches.push(retained);
+        }
+        let retained_contigs = lock(&contig_buffer).take().map(|(list, _)| list);
         summary.contigs = contigs.list.len() as u64;
         summary.bases = contigs.bases;
         summary.skipped_contigs = contigs.skipped;
@@ -243,6 +391,8 @@ impl<'a> Screener<'a> {
             contigs,
             surveyed,
             found: kept_seeds,
+            retained_batches,
+            retained_contigs,
         }))
     }
 
@@ -268,13 +418,17 @@ impl<'a> Screener<'a> {
         Ok(kept)
     }
 
-    /// Reads the batches again and aligns those that reached a kept entry. Returns the fragments
-    /// of each entry contig, cut at the contig borders and turned around, for the decision.
+    /// Aligns batches that reached a kept entry, using hit subsets retained from pass 1 and only
+    /// re-reading the input file for any batch that exceeded `config.retained_bytes`. Returns the
+    /// fragments of each entry contig, cut at the contig borders and turned around, for the
+    /// decision.
+    #[allow(clippy::too_many_arguments)]
     fn align_assembly(
         &self,
         path: &Path,
         surveyed: &[Vec<Surveyed>],
         mut seeds: Vec<BatchSeeds>,
+        mut retained_batches: Vec<Option<RetainedBatch>>,
         kept: &HashSet<u32>,
         control: SearchControl<'_>,
         summary: &mut AssemblySummary,
@@ -302,18 +456,55 @@ impl<'a> Screener<'a> {
             low_complexity_walks: self.config.low_complexity_walks,
             control,
         };
+        let mut ready = Vec::new();
+        let mut missing = HashSet::new();
+        for (index, kept_pieces) in pieces.iter().enumerate() {
+            if kept_pieces.is_empty() {
+                continue;
+            }
+            if let Some(retained) = retained_batches.get_mut(index).and_then(Option::take) {
+                let batch_seeds = std::mem::take(&mut seeds[index]);
+                let (batch, kept_map, batch_seeds) =
+                    kept_subset_retained(&retained, kept_pieces, batch_seeds);
+                ready.push((index, batch, kept_map, batch_seeds));
+            } else {
+                missing.insert(index);
+            }
+        }
+        let mut done: Vec<(usize, (Vec<ScreenFragment>, FragmentWork))> =
+            install(self.pool, || {
+                ready
+                    .into_par_iter()
+                    .map(|(index, batch, kept_map, batch_seeds)| {
+                        let result = self.align_batch(&aligner, &batch, &kept_map, batch_seeds)?;
+                        Ok::<_, ScreenError>((index, result))
+                    })
+                    .collect::<Result<Vec<_>, ScreenError>>()
+            })?;
+        if !missing.is_empty() {
+            let (_, streamed) = self.streamed_batches(
+                path,
+                control,
+                None,
+                |index, batch| {
+                    if !missing.contains(&index) {
+                        return None;
+                    }
+                    let kept_map = pieces.get(index).filter(|kept| !kept.is_empty())?;
+                    let batch_seeds = std::mem::take(&mut seeds[index]);
+                    Some((index, kept_subset(batch, kept_map, batch_seeds)))
+                },
+                |(index, (batch, kept_map, batch_seeds))| {
+                    let result = self.align_batch(&aligner, &batch, &kept_map, batch_seeds)?;
+                    Ok((index, result))
+                },
+            )?;
+            done.extend(streamed);
+        }
+        done.sort_unstable_by_key(|&(index, _)| index);
         let mut work = FragmentWork::default();
-        let (_, done) = self.streamed_batches(
-            path,
-            |index, batch| {
-                let kept = pieces.get(index).filter(|kept| !kept.is_empty())?;
-                let seeds = std::mem::take(&mut seeds[index]);
-                Some(kept_subset(batch, kept, seeds))
-            },
-            |(batch, kept, seeds)| self.align_batch(&aligner, &batch, &kept, seeds),
-        )?;
         // In batch order, so that the fragments of an entry contig keep their order.
-        for (turned, part) in done {
+        for (_, (turned, part)) in done {
             work.add(&part);
             for turned in turned {
                 found
@@ -351,6 +542,8 @@ impl<'a> Screener<'a> {
     fn streamed_batches<T: Send, R: Send>(
         &self,
         path: &Path,
+        control: SearchControl<'_>,
+        contig_sink: Option<&mut ContigSink<'_>>,
         mut item: impl FnMut(usize, &Batch) -> Option<T> + Send,
         work: impl Fn(T) -> Result<R, ScreenError> + Sync + Send,
     ) -> Result<(Option<AssemblyContigs>, Vec<R>), ScreenError> {
@@ -366,6 +559,7 @@ impl<'a> Screener<'a> {
                     self.config.batch_bases,
                     self.config.overlap(),
                     self.config.rule.min_fragment_columns as usize,
+                    control,
                     &mut |index, batch| {
                         let Some(item) = item(index, batch) else {
                             return Ok(());
@@ -373,7 +567,7 @@ impl<'a> Screener<'a> {
                         sent += 1;
                         sender.send((sent, item)).map_err(|_| Stopped::Asked.into())
                     },
-                    None,
+                    contig_sink,
                 )
             });
             // A failed item drops the receiver, which stops the reader.

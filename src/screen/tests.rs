@@ -700,3 +700,88 @@ fn cut_matches_kept() {
     assert_eq!(whole.primary.len() + whole.alternatives.len(), 1);
     assert_eq!(whole.contigs[0].aligned, 3_000);
 }
+
+#[test]
+fn single_pass_retention_matches_streaming_fallback() {
+    use std::io::Write;
+    let directory = tempfile::tempdir().unwrap();
+    let plasmid_a = random_bases(&mut rng(0x101), 4_000);
+    let plasmid_b = random_bases(&mut rng(0x102), 3_500);
+    let shard = plasmids(
+        directory.path(),
+        &[("plasmid_a", &plasmid_a), ("plasmid_b", &plasmid_b)],
+    );
+    let fasta = [
+        b">c1\n".as_slice(),
+        &random_bases(&mut rng(0x103), 1_000),
+        &plasmid_a,
+        b"\n>noise\n",
+        &random_bases(&mut rng(0x104), 4_000),
+        b"\n>c2\n",
+        &reverse_complement(&plasmid_b),
+        b"\n",
+    ]
+    .concat();
+    let gz_path = directory.path().join("sample.fa.gz");
+    let mut encoder = flate2::write::GzEncoder::new(
+        std::fs::File::create(&gz_path).unwrap(),
+        flate2::Compression::fast(),
+    );
+    encoder.write_all(&fasta).unwrap();
+    encoder.finish().unwrap();
+
+    let dir_retained = directory.path().join("contigs_retained");
+    let dir_fallback = directory.path().join("contigs_fallback");
+    let retained_cfg = ScreenConfig {
+        batch_bases: 5_000,
+        contig_dir: Some(dir_retained.clone()),
+        retained_bytes: DEFAULT_RETAINED_BYTES,
+        ..ScreenConfig::default()
+    };
+    let fallback_cfg = ScreenConfig {
+        batch_bases: 5_000,
+        contig_dir: Some(dir_fallback.clone()),
+        retained_bytes: 0,
+        ..ScreenConfig::default()
+    };
+    let (rep_retained, sum_retained) = screen_path(&shard, &gz_path, &retained_cfg);
+    let (rep_fallback, sum_fallback) = screen_path(&shard, &gz_path, &fallback_cfg);
+    assert_eq!(
+        serde_json::to_string(&rep_retained).unwrap(),
+        serde_json::to_string(&rep_fallback).unwrap()
+    );
+    assert_eq!(sum_retained.reported_entries, sum_fallback.reported_entries);
+    assert_eq!(sum_retained.reported_contigs, sum_fallback.reported_contigs);
+    assert_eq!(sum_retained.alignments, sum_fallback.alignments);
+    assert_eq!(sum_retained.fragments, sum_fallback.fragments);
+
+    let read_gz = |path: &Path| {
+        use std::io::Read;
+        let mut s = String::new();
+        flate2::read::MultiGzDecoder::new(std::fs::File::open(path).unwrap())
+            .read_to_string(&mut s)
+            .unwrap();
+        s
+    };
+    assert_eq!(
+        read_gz(&dir_retained.join("assembly.gz")),
+        read_gz(&dir_fallback.join("assembly.gz"))
+    );
+}
+
+#[test]
+fn cancellation_stops_screen_early() {
+    use std::sync::atomic::AtomicBool;
+    let directory = tempfile::tempdir().unwrap();
+    let plasmid = random_bases(&mut rng(0x201), 3_000);
+    let shard = plasmids(directory.path(), &[("plasmid", &plasmid)]);
+    let path = write_assembly(directory.path(), &[("c1", plasmid)]);
+    let screener = Screener::new(&shard, ScreenConfig::default()).unwrap();
+    let stop = AtomicBool::new(true);
+    let control = crate::search::SearchControl {
+        deadline: None,
+        stop: &stop,
+    };
+    let result = screener.screen_assembly(&path, "assembly", control, &mut |_| Ok(()));
+    assert!(matches!(result, Err(ScreenError::Stopped(_))), "{result:?}");
+}

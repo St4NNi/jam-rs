@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::ScreenError;
+use crate::search::SearchControl;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
@@ -117,7 +118,8 @@ pub(super) struct AssemblyContigs {
 }
 
 /// Receives every searched contig: its id, the header line of its record and its bases.
-pub(super) type ContigSink<'a> = dyn FnMut(u32, &[u8], &[u8]) -> Result<(), ScreenError> + 'a;
+pub(super) type ContigSink<'a> =
+    dyn FnMut(u32, &[u8], &[u8]) -> Result<(), ScreenError> + Send + 'a;
 
 /// Receives every batch with its index.
 pub(super) type BatchVisit<'a> = dyn FnMut(usize, &Batch) -> Result<(), ScreenError> + 'a;
@@ -130,6 +132,7 @@ pub(super) fn read_batches(
     batch_bases: usize,
     overlap: usize,
     min_bases: usize,
+    control: SearchControl<'_>,
     visit: &mut BatchVisit<'_>,
     mut sink: Option<&mut ContigSink<'_>>,
 ) -> Result<Option<AssemblyContigs>, ScreenError> {
@@ -140,6 +143,7 @@ pub(super) fn read_batches(
     let mut contigs = AssemblyContigs::default();
     let (mut index, mut batch) = (0, Batch::default());
     while let Some(record) = reader.next() {
+        control.check()?;
         let record = record.map_err(|error| failed(&error))?;
         let sequence = record.seq();
         let known = sequence
@@ -179,6 +183,37 @@ pub(super) fn read_batches(
         visit(index, &batch)?;
     }
     Ok(Some(contigs))
+}
+
+/// Streams searched contigs directly from `path` (plain or gzip FASTA) to `visit` without cutting
+/// or copying them into batches, using the same `min_bases` filter and id assignment as
+/// `read_batches`.
+pub(super) fn visit_contigs(
+    path: &Path,
+    min_bases: usize,
+    control: SearchControl<'_>,
+    visit: &mut ContigSink<'_>,
+) -> Result<(), ScreenError> {
+    let failed = |error: &dyn std::fmt::Display| input_error(path, error);
+    let Some(mut reader) = open_fasta(path)? else {
+        return Ok(());
+    };
+    let mut contig = 0u32;
+    while let Some(record) = reader.next() {
+        control.check()?;
+        let record = record.map_err(|error| failed(&error))?;
+        let sequence = record.seq();
+        let known = sequence
+            .iter()
+            .filter(|base| matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T'))
+            .count();
+        if sequence.len() < min_bases || known < min_bases {
+            continue;
+        }
+        visit(contig, record.id(), &sequence)?;
+        contig += 1;
+    }
+    Ok(())
 }
 
 fn input_error(path: &Path, error: &dyn std::fmt::Display) -> ScreenError {
@@ -224,6 +259,7 @@ mod tests {
             batch_bases,
             0,
             4,
+            crate::test_support::no_stop(),
             &mut |index, batch| {
                 assert_eq!(index, seen.len());
                 seen.push((batch.bases.clone(), batch.pieces.clone()));

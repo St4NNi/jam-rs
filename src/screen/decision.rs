@@ -9,6 +9,7 @@ use super::fragments::EntryContig;
 use super::records::{ScreenContig, ScreenEntry};
 use crate::align::Interval;
 use crate::decide::{DecisionRule, Fragment};
+use crate::search::SearchControl;
 use std::collections::{HashMap, HashSet};
 
 /// How an entry contig aligns to one assembly contig.
@@ -121,6 +122,7 @@ pub(super) fn decide_entries(
     rule: &DecisionRule,
     closest_margin: Option<f64>,
     assembly: &str,
+    control: SearchControl<'_>,
     entry_contig: &EntryContigName<'_>,
 ) -> Result<Vec<ScreenEntry>, ScreenError> {
     let scores = contig_scores(&found, contigs, rule, closest_margin);
@@ -128,6 +130,7 @@ pub(super) fn decide_entries(
     keys.sort_unstable();
     let mut reported = Vec::new();
     for key in keys {
+        control.check()?;
         let mut fragments = found.remove(&key).unwrap_or_default();
         if let Some(allowed) = &scores.allowed {
             let allowed = allowed.get(&key);
@@ -142,9 +145,11 @@ pub(super) fn decide_entries(
             length,
             fragments,
             &[],
-            || false,
+            || control.check().is_err(),
             |contig| contigs[contig as usize].length,
-        )?;
+        );
+        control.check()?;
+        let decision = decision?;
         if !decision.qualifies {
             continue;
         }
