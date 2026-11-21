@@ -138,16 +138,23 @@ impl ReadAt for Vec<u8> {
     }
 }
 
-/// Ranges closer than this many bytes are hinted as one at least, so reads become fewer and
-/// larger.
-const HINT_GAP: u64 = 32 << 10;
+/// Ranges closer than this many bytes are hinted as one at least, so low-IOPS volumes such as
+/// Cinder merge nearby random bucket prefetches into fewer streaming `MADV_WILLNEED` IOs.
+const HINT_GAP: u64 = 128 << 10;
+
+/// Minimum maximum span for coalesced prefetch hints so Cinder can stream up to 2 MiB per hint
+/// without changing `ReadCost::Local` `read_exact_at` grouping.
+const HINT_LIMIT: u64 = 2 << 20;
 
 /// Tells `source` that the byte ranges `start..end` will be read soon, joining ranges that lie
 /// close together by its read cost. It never changes what is read.
 pub fn will_need_ranges(source: &dyn ReadAt, ranges: &mut [(u64, u64)]) {
     ranges.sort_unstable();
     let cost = source.read_cost();
-    let (gap, limit) = (cost.join_gap().max(HINT_GAP), cost.join_limit());
+    let (gap, limit) = (
+        cost.join_gap().max(HINT_GAP),
+        cost.join_limit().max(HINT_LIMIT),
+    );
     let mut joined: Option<(u64, u64)> = None;
     for &(start, end) in ranges.iter() {
         match &mut joined {
@@ -279,6 +286,25 @@ mod tests {
         let local = Hinted::default();
         will_need_ranges(&local, &mut ranges);
         assert_eq!(lock(&local.0).len(), 50);
+    }
+
+    #[test]
+    fn local_hints_coalesce_across_cinder_gaps() {
+        assert_eq!(ReadCost::Local.join_gap(), 8 << 10);
+        assert_eq!(ReadCost::Local.join_limit(), 1 << 20);
+        let source = Hinted::default();
+        // 100 KiB step is within HINT_GAP (128 KiB), so adjacent hints coalesce up to HINT_LIMIT (2 MiB).
+        let step = 100 << 10;
+        let mut ranges: Vec<(u64, u64)> = (0..40).map(|at| (at * step, at * step + 64)).collect();
+        will_need_ranges(&source, &mut ranges);
+        let hints = lock(&source.0).clone();
+        assert_eq!(hints.len(), 2, "{hints:?}");
+        assert!(hints.iter().all(|(_, length)| *length <= HINT_LIMIT));
+        // Gaps above HINT_GAP stay separate.
+        let wide = Hinted::default();
+        let mut separate = [(0, 64), (HINT_GAP + 65, HINT_GAP + 128)];
+        will_need_ranges(&wide, &mut separate);
+        assert_eq!(lock(&wide.0).len(), 2);
     }
 
     #[test]

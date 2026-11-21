@@ -83,14 +83,22 @@ impl ReadAt for PinnedSource {
     }
 
     fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
-        let inside = offset
-            .checked_add(length)
-            .is_some_and(|end| self.range.start <= offset && end <= self.range.end);
-        let lent = inside && (self.pinned).with_mapped(offset - self.range.start, length, visit);
-        if lent {
-            count_pinned();
+        let Some(end) = offset.checked_add(length) else {
+            return false;
+        };
+        if self.range.start <= offset && end <= self.range.end {
+            let lent = self
+                .pinned
+                .with_mapped(offset - self.range.start, length, visit);
+            if lent {
+                count_pinned();
+            }
+            return lent;
         }
-        lent
+        if end <= self.range.start || offset >= self.range.end {
+            return self.rest.with_mapped(offset, length, visit);
+        }
+        false
     }
 }
 
@@ -205,6 +213,16 @@ mod tests {
         assert_eq!(seen, data[3_100..3_150]);
         assert!(!lent.with_mapped(2_990, 20, &mut |_| {}));
         assert!(!source.with_mapped(3_100, 50, &mut |_| {}));
+        // Stacked mapped pins (e.g., sketch in RAM underneath locators on SSD) lend both ranges.
+        let second = super::super::MappedFile::read_from(&data[7_000..9_000].to_vec()).unwrap();
+        let stacked = PinnedSource::new(Arc::new(second), 7_000..9_000, Arc::new(lent));
+        let mut seen_inner = Vec::new();
+        assert!(stacked.with_mapped(3_100, 50, &mut |bytes| seen_inner = bytes.to_vec()));
+        assert_eq!(seen_inner, data[3_100..3_150]);
+        let mut seen_outer = Vec::new();
+        assert!(stacked.with_mapped(7_200, 40, &mut |bytes| seen_outer = bytes.to_vec()));
+        assert_eq!(seen_outer, data[7_200..7_240]);
+        assert!(!stacked.with_mapped(6_990, 20, &mut |_| {}));
         for (offset, length) in [
             (0, 100),
             (2_990, 20),

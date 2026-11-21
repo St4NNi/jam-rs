@@ -77,4 +77,11 @@ impl ReadAt for Checked {
     fn read_cost(&self) -> ReadCost {
         self.inner.read_cost()
     }
+
+    fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        if self.object.changes() != self.changes || !self.passed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.inner.with_mapped(offset, length, visit)
+    }
 }

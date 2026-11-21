@@ -11,8 +11,9 @@ use super::control::{SearchControl, Stopped};
 use super::error::SearchError;
 use super::events::{Completion, DropReason, EntryEvent, LimitNote, SearchStage};
 use super::locate_stage::{
-    LocateOutcome, LocateRequest, LocateWork, LocateWorkspace, locate_entry, read_entry_locations,
-    will_need_entry,
+    DEFAULT_FREQUENT_PAIR_BUDGET, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace,
+    frequent_slice_groups, locate_entry, merge_entry_locations, read_entry_locations,
+    read_frequent_locations_by_slice, will_need_entry,
 };
 use super::located::LocatedEntry;
 use super::query::{QueryKmers, lookup_bound, lookups_bytes};
@@ -403,6 +404,8 @@ pub struct Searcher<'a> {
     plans: Mutex<Plans>,
     /// Candidate entries of one slice of stage 2, `LOCATE_SLICE`.
     locate_slice: usize,
+    /// Maximum `(candidate, frequent_seed)` pairs buffered across a multi-slice frequent-seed pass.
+    frequent_pair_budget: usize,
 }
 
 /// Lookup plans by query length and form, with the rule and target each is for.
@@ -427,6 +430,7 @@ impl<'a> Searcher<'a> {
             seeder,
             plans: Mutex::default(),
             locate_slice: LOCATE_SLICE,
+            frequent_pair_budget: DEFAULT_FREQUENT_PAIR_BUDGET,
         })
     }
 
@@ -893,32 +897,88 @@ impl<'a> Searcher<'a> {
         };
         let start = PartStart::now();
         let reach = config.flank.max(u64::from(self.seeder.scheme().k));
-        // The seed locations are read for a slice of candidates at a time, in their order, so
-        // only those of one slice are held.
-        for slice in sketch.candidates.chunks(self.locate_slice) {
-            let queue = EntryQueue::new(slice, control, events);
+        let seed_file = self.shard.seed_file();
+        let groups = frequent_slice_groups(
+            &sketch.candidates,
+            self.locate_slice,
+            &sketch.frequent_seeds,
+            &sketch.found,
+            seed_file.entry_count(),
+            self.frequent_pair_budget,
+        );
+        let rare_locate = LocateRequest {
+            frequent_seeds: &[],
+            ..locate
+        };
+        // Seed locations are read per candidate slice so memory stays bounded; across multi-slice
+        // groups, frequent-seed locator buckets are read once per group instead of once per slice.
+        let mut stolen_resource_incomplete = false;
+        for slice_range in groups {
+            let cand_start = slice_range.start * self.locate_slice;
+            let cand_end = (slice_range.end * self.locate_slice).min(sketch.candidates.len());
+            let group_candidates = &sketch.candidates[cand_start..cand_end];
             if !matches!(summary.completion, Completion::Complete) {
-                queue.give_up(SearchStage::Locate);
+                for slice in group_candidates.chunks(self.locate_slice) {
+                    EntryQueue::new(slice, control, events).give_up(SearchStage::Locate);
+                }
                 continue;
             }
-            let locations = read_entry_locations(
-                self.shard.seed_file(),
-                &locate,
-                &sketch.found,
-                slice,
-                control,
-                &mut summary.locate,
-            );
-            let locations = match locations {
-                Ok(locations) => locations,
-                Err(error) => {
+            let mut frequent_by_slice = if slice_range.len() > 1 {
+                match read_frequent_locations_by_slice(
+                    seed_file,
+                    &sketch.frequent_seeds,
+                    &sketch.found,
+                    group_candidates,
+                    self.locate_slice,
+                    control,
+                    &mut summary.locate,
+                ) {
+                    Ok(locs) => Some(locs),
+                    Err(error) => {
+                        for slice in group_candidates.chunks(self.locate_slice) {
+                            EntryQueue::new(slice, control, events).give_up(SearchStage::Locate);
+                        }
+                        summary.completion = error.into();
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            for (local_slice_idx, slice) in group_candidates.chunks(self.locate_slice).enumerate() {
+                let queue = EntryQueue::new(slice, control, events);
+                if !matches!(summary.completion, Completion::Complete) {
                     queue.give_up(SearchStage::Locate);
-                    summary.completion = error.into();
                     continue;
                 }
-            };
-            let finish =
-                |index: usize, backlog: usize, possible: &PossibleEntry, worker: &mut Worker| {
+                let slice_locate = if frequent_by_slice.is_some() {
+                    &rare_locate
+                } else {
+                    &locate
+                };
+                let mut locations = match read_entry_locations(
+                    seed_file,
+                    slice_locate,
+                    &sketch.found,
+                    slice,
+                    control,
+                    &mut summary.locate,
+                ) {
+                    Ok(locations) => locations,
+                    Err(error) => {
+                        queue.give_up(SearchStage::Locate);
+                        summary.completion = error.into();
+                        continue;
+                    }
+                };
+                if let Some(freq_slices) = &mut frequent_by_slice {
+                    let freq = std::mem::take(&mut freq_slices[local_slice_idx]);
+                    merge_entry_locations(&mut locations, freq);
+                }
+                let finish = |index: usize,
+                              backlog: usize,
+                              possible: &PossibleEntry,
+                              worker: &mut Worker| {
                     self.finish_entry(
                         possible,
                         &locations[index],
@@ -928,13 +988,17 @@ impl<'a> Searcher<'a> {
                         worker,
                     )
                 };
-            let prefetch = |index: usize, possible: &PossibleEntry| {
-                will_need_entry(&self.shard, possible.entry, &locations[index], reach);
-            };
-            queue.run(finish, prefetch, &mut summary);
+                let prefetch = |index: usize, possible: &PossibleEntry| {
+                    will_need_entry(&self.shard, possible.entry, &locations[index], reach);
+                };
+                stolen_resource_incomplete |= queue.run(finish, prefetch, &mut summary);
+            }
         }
         let passed = std::mem::take(&mut *lock(request.passed));
         self.align_again(passed, request, &mut summary);
+        if stolen_resource_incomplete && matches!(summary.completion, Completion::Complete) {
+            summary.completion = Completion::ResourceIncomplete;
+        }
         summary.times.entries = start.finish();
         summary
     }
@@ -1215,12 +1279,19 @@ impl<'a> Searcher<'a> {
         let event = EntryEvent::Located(located.clone(), BTreeMap::new());
         emit(events, event, SearchStage::Locate)?;
         if let Some(stealer) = request.stealer
-            && let Some((stolen_work, resource_incomplete)) = stealer(&located, backlog)
+            && let Some((stolen_work, resource_incomplete, raised, limited)) =
+                stealer(&located, backlog)
         {
             worker.align.add(&stolen_work);
             worker.resource_incomplete |= resource_incomplete;
+            worker.raised.extend(raised);
+            worker.limited.extend(limited);
             return Ok(());
         }
+        request.control.check().map_err(|stopped| Halt {
+            stage: SearchStage::Align,
+            error: SearchError::Stopped(stopped),
+        })?;
         let prepared = lazy.get().map_err(|error| Halt {
             stage: SearchStage::Align,
             error: error.into(),
@@ -1327,15 +1398,26 @@ impl Searcher<'static> {
     }
 
     /// Aligns and decides one already-located entry against an open `PackedSequence` (used by
-    /// cross-shard stage-3 work stealing), including limit raises and last-resort within-limits
-    /// handling matching `Searcher::align_again`. Returns `(event, work, resource_incomplete)`.
+    /// cross-shard stage-3 work stealing), including limit raises, last-resort within-limits
+    /// handling, and `LimitNote` recording matching `Searcher::align_again`.
+    #[allow(clippy::type_complexity)]
     pub fn align_remote_entry(
         packed: &PackedSequence,
         prepared: &PreparedQuery,
         located: &LocatedEntry,
+        entry_name: &str,
         config: &SearchConfig,
         control: SearchControl<'_>,
-    ) -> Result<(EntryEvent, AlignStageWork, bool), SearchError> {
+    ) -> Result<
+        (
+            EntryEvent,
+            AlignStageWork,
+            bool,
+            Vec<LimitNote>,
+            Vec<LimitNote>,
+        ),
+        SearchError,
+    > {
         let workspace = AlignStageWorkspace::default();
         let mut align_work = AlignStageWork {
             entries: 1,
@@ -1394,13 +1476,13 @@ impl Searcher<'static> {
             )))
         };
 
+        let mut raised_notes = Vec::new();
+        let mut limited_notes = Vec::new();
         let first = run_one(&config.align, &mut align_work, None)?;
         let (event, resource_incomplete) = match first {
-            Ok((event, limited)) => {
-                align_work.limited_entries += u64::from(limited.is_some());
-                (event, false)
-            }
+            Ok((event, _)) => (event, false),
             Err(error) => {
+                let first_error = error.to_string();
                 let threads = rayon::current_num_threads();
                 let mut kept = KeptContigs::new();
                 let passed = |last: &Result<Result<_, AlignStageError>, _>| match last {
@@ -1422,13 +1504,31 @@ impl Searcher<'static> {
                     kept.clear();
                     last = run_one(&raised_align, &mut align_work, None);
                 }
+                let budget = raised_align.memory_budget;
                 match last? {
-                    Ok((event, limited)) => {
-                        align_work.limited_entries += u64::from(limited.is_some());
+                    Ok((event, None)) => {
+                        raised_notes.push(LimitNote::Raised {
+                            entry: entry_name.to_string(),
+                            first: first_error,
+                        });
                         (event, false)
                     }
-                    Err(_) => {
+                    Ok((event, Some(limited))) => {
                         align_work.limited_entries += 1;
+                        limited_notes.push(LimitNote::Within {
+                            entry: entry_name.to_string(),
+                            budget,
+                            limited,
+                        });
+                        (event, false)
+                    }
+                    Err(err) => {
+                        align_work.limited_entries += 1;
+                        limited_notes.push(LimitNote::Undecided {
+                            entry: entry_name.to_string(),
+                            budget,
+                            error: err,
+                        });
                         (
                             EntryEvent::Dropped {
                                 entry: located.entry,
@@ -1442,7 +1542,13 @@ impl Searcher<'static> {
             }
         };
         align_work.seconds += started.elapsed().as_secs_f64();
-        Ok((event, align_work, resource_incomplete))
+        Ok((
+            event,
+            align_work,
+            resource_incomplete,
+            raised_notes,
+            limited_notes,
+        ))
     }
 }
 
@@ -1451,6 +1557,12 @@ impl Searcher<'_> {
     /// The searcher with slices of `slice` candidates in stage 2, so few candidates fill several.
     pub(crate) fn with_locate_slice(mut self, slice: usize) -> Self {
         self.locate_slice = slice;
+        self
+    }
+
+    /// The searcher with a smaller frequent-seed pair budget so tests exercise multi-group splits.
+    pub(crate) fn with_frequent_pair_budget(mut self, budget: usize) -> Self {
+        self.frequent_pair_budget = budget;
         self
     }
 }
@@ -1480,8 +1592,10 @@ struct Request<'a> {
 }
 
 /// Callback that can offload a located entry's stage-3 alignment when backlog is high.
-pub type Stage3StealerFn<'a> =
-    dyn Fn(&LocatedEntry, usize) -> Option<(AlignStageWork, bool)> + Sync + 'a;
+#[allow(clippy::type_complexity)]
+pub type Stage3StealerFn<'a> = dyn Fn(&LocatedEntry, usize) -> Option<(AlignStageWork, bool, Vec<LimitNote>, Vec<LimitNote>)>
+    + Sync
+    + 'a;
 
 /// What one worker thread keeps across entries: its buffers and its share of the work.
 #[derive(Default)]
@@ -1490,6 +1604,8 @@ struct Worker {
     locate: LocateWork,
     align: AlignStageWork,
     resource_incomplete: bool,
+    raised: Vec<LimitNote>,
+    limited: Vec<LimitNote>,
 }
 
 /// Why a worker stopped taking entries: the error, and the stage the entry was in.
@@ -1531,10 +1647,12 @@ impl<'a> EntryQueue<'a> {
     }
 
     /// Runs `finish` for every entry on the workers of the current thread pool, then adds their
-    /// work to `summary`. The first error, by worker, decides how the search ended. Taking an
-    /// entry calls `prefetch` (with its place) for the entry `ENTRIES_AHEAD` later, so many
-    /// reads are in flight while the workers compute.
-    fn run<F, P>(&self, finish: F, prefetch: P, summary: &mut SearchSummary)
+    /// work to `summary`. The first error, by worker, decides how the search ended. Returns
+    /// whether any stolen entry ended `ResourceIncomplete`, which the caller applies only after
+    /// all slices and `align_again` finish so fatal errors/stops keep precedence and later slices
+    /// are never aborted. Taking an entry calls `prefetch` (with its place) for the entry
+    /// `ENTRIES_AHEAD` later, so many reads are in flight while the workers compute.
+    fn run<F, P>(&self, finish: F, prefetch: P, summary: &mut SearchSummary) -> bool
     where
         F: Fn(usize, usize, &PossibleEntry, &mut Worker) -> Result<(), Halt> + Sync,
         P: Fn(usize, &PossibleEntry) + Sync,
@@ -1551,14 +1669,14 @@ impl<'a> EntryQueue<'a> {
         for end in ends {
             summary.locate.add(&end.worker.locate);
             summary.align.add(&end.worker.align);
+            summary.raised.extend(end.worker.raised);
+            summary.limited.extend(end.worker.limited);
             resource_incomplete |= end.worker.resource_incomplete;
             if let (Completion::Complete, Err(error)) = (&summary.completion, end.result) {
                 summary.completion = error.into();
             }
         }
-        if resource_incomplete && matches!(summary.completion, Completion::Complete) {
-            summary.completion = Completion::ResourceIncomplete;
-        }
+        resource_incomplete
     }
 
     fn work_on<F, P>(&self, finish: &F, prefetch: &P, ahead: usize) -> WorkerEnd

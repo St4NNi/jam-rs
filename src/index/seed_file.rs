@@ -17,6 +17,7 @@ use crate::storage::{ReadAt, read_exact_ahead, will_need_ranges};
 use integer_encoding::VarInt;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bits of a seed's hash stored within one tier (bucket bits, then check value).
 pub const TIER_KEY_BITS: u32 = 44;
@@ -255,27 +256,24 @@ fn bloom_place(raw_key: u64, blocks: usize) -> (usize, [u32; 8]) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct ColorSetId(pub u32);
 
-/// One stored bin and strand of a seed occurrence.
+/// One stored bin of a seed occurrence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct SeedLocation {
     /// Bin within the entry: the seed starts in bases `bin << bin_bits` onward.
     pub bin: u32,
-    /// The canonical k-mer is the reverse complement of the contig strand.
-    pub reverse: bool,
 }
 
 impl SeedLocation {
-    /// The stored value: bin shifted left by one, strand in the low bit.
+    /// The stored value: the bin directly.
+    #[inline]
     pub fn value(self) -> u32 {
-        (self.bin << 1) | u32::from(self.reverse)
+        self.bin
     }
 
     /// The seed location of a stored value.
+    #[inline]
     pub fn from_value(value: u32) -> Self {
-        Self {
-            bin: value >> 1,
-            reverse: value & 1 == 1,
-        }
+        Self { bin: value }
     }
 }
 
@@ -326,6 +324,47 @@ impl ColorSets {
     }
 }
 
+/// Lock-free bitset tracking which pages of an immutable mapped section have already passed
+/// CRC-32 verification in this `SeedFile`.
+struct VerifiedPages {
+    words: Vec<AtomicU64>,
+}
+
+impl VerifiedPages {
+    fn new(pages: usize) -> Self {
+        Self {
+            words: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    #[inline]
+    fn is_verified(&self, page: usize) -> bool {
+        self.words
+            .get(page / 64)
+            .is_some_and(|word| (word.load(Ordering::Acquire) >> (page % 64)) & 1 != 0)
+    }
+
+    #[inline]
+    fn mark_verified(&self, page: usize) {
+        if let Some(word) = self.words.get(page / 64) {
+            word.fetch_or(1u64 << (page % 64), Ordering::Release);
+        }
+    }
+}
+
+/// Page CRC-32 directory and lock-free verified-page cache for one page-checked section.
+struct VerifiedSection {
+    crcs: Vec<u32>,
+    verified: VerifiedPages,
+}
+
+impl VerifiedSection {
+    fn new(crcs: Vec<u32>) -> Self {
+        let verified = VerifiedPages::new(crcs.len());
+        Self { crcs, verified }
+    }
+}
+
 /// An open seeds file, read by offset from a local file or S3.
 pub struct SeedFile {
     source: Arc<dyn ReadAt>,
@@ -346,16 +385,23 @@ pub struct SeedFile {
     sketch: PartTable,
     overflow_sketch: Option<PartTable>,
     overflow_filter: OverflowFilter,
-    sketch_page_crcs: Vec<u32>,
-    overflow_sketch_page_crcs: Vec<u32>,
-    offsets_page_crcs: Vec<u32>,
-    color_sets_page_crcs: Vec<u32>,
+    sketch_pages: VerifiedSection,
+    overflow_sketch_pages: VerifiedSection,
+    offsets_pages: VerifiedSection,
+    color_sets_pages: VerifiedSection,
     locators: Option<PartTable>,
     overflow_locators: Option<PartTable>,
-    locator_page_crcs: Vec<u32>,
-    overflow_locator_page_crcs: Vec<u32>,
+    locator_pages: VerifiedSection,
+    overflow_locator_pages: VerifiedSection,
     /// The most bytes of one lent span, `MAP_BYTES`.
     map_bytes: u64,
+    /// Number of page CRC-32 hashes computed in `read_checked_ranges` (for tests).
+    #[cfg(test)]
+    page_crc_checks: AtomicU64,
+    /// Number of locator buckets read in `read_locator_buckets` /
+    /// `read_overflow_locator_buckets` (for tests).
+    #[cfg(test)]
+    locator_bucket_reads: AtomicU64,
 }
 
 impl SeedFile {
@@ -554,15 +600,19 @@ impl SeedFile {
             sketch,
             overflow_sketch,
             overflow_filter,
-            sketch_page_crcs,
-            overflow_sketch_page_crcs,
-            offsets_page_crcs,
-            color_sets_page_crcs,
+            sketch_pages: VerifiedSection::new(sketch_page_crcs),
+            overflow_sketch_pages: VerifiedSection::new(overflow_sketch_page_crcs),
+            offsets_pages: VerifiedSection::new(offsets_page_crcs),
+            color_sets_pages: VerifiedSection::new(color_sets_page_crcs),
             locators,
             overflow_locators,
-            locator_page_crcs,
-            overflow_locator_page_crcs,
+            locator_pages: VerifiedSection::new(locator_page_crcs),
+            overflow_locator_pages: VerifiedSection::new(overflow_locator_page_crcs),
             map_bytes: MAP_BYTES,
+            #[cfg(test)]
+            page_crc_checks: AtomicU64::new(0),
+            #[cfg(test)]
+            locator_bucket_reads: AtomicU64::new(0),
         })
     }
 
@@ -761,9 +811,10 @@ impl SeedFile {
         let ranges = Self::bucket_ranges(&self.sketch, self.sections[0].start, buckets)?;
         self.read_checked_ranges(
             &self.sections[0],
-            &self.sketch_page_crcs,
+            &self.sketch_pages,
             &ranges,
             "sketch",
+            true,
             |index, bytes| visit(buckets[index], SketchBucket::decode(bytes, check_bits)?),
         )
     }
@@ -785,11 +836,72 @@ impl SeedFile {
         let ranges = Self::bucket_ranges(table, self.sections[1].start, buckets)?;
         self.read_checked_ranges(
             &self.sections[1],
-            &self.overflow_sketch_page_crcs,
+            &self.overflow_sketch_pages,
             &ranges,
             "overflow sketch",
+            true,
             |index, bytes| visit(buckets[index], SketchBucket::decode(bytes, check_bits)?),
         )
+    }
+
+    /// Advises the underlying source that `main_buckets` and `overflow_buckets` will be read soon,
+    /// issuing one coalesced prefetch batch across both locator tiers before parallel reads start.
+    pub fn will_need_locator_buckets(&self, main_buckets: &[u32], overflow_buckets: &[u32]) {
+        let mut hints = Vec::with_capacity(main_buckets.len() + overflow_buckets.len());
+        if let Some(table) = &self.locators {
+            self.collect_bucket_hints(
+                table,
+                &self.sections[6],
+                &self.locator_pages,
+                main_buckets,
+                &mut hints,
+            );
+        }
+        if let Some(table) = &self.overflow_locators {
+            self.collect_bucket_hints(
+                table,
+                &self.sections[7],
+                &self.overflow_locator_pages,
+                overflow_buckets,
+                &mut hints,
+            );
+        }
+        if !hints.is_empty() {
+            will_need_ranges(self.source.as_ref(), &mut hints);
+        }
+    }
+
+    fn collect_bucket_hints(
+        &self,
+        table: &PartTable,
+        section: &Range<u64>,
+        check: &VerifiedSection,
+        buckets: &[u32],
+        hints: &mut Vec<(u64, u64)>,
+    ) {
+        for &bucket in buckets {
+            let Some(range) = table.range(bucket as usize) else {
+                continue;
+            };
+            if range.is_empty() {
+                continue;
+            }
+            let start = section.start + range.start;
+            let end = section.start + range.end;
+            let first_page = (range.start >> self.page_bits) as usize;
+            let last_page = ((range.end - 1) >> self.page_bits) as usize;
+            let hint_start = if check.verified.is_verified(first_page) {
+                start
+            } else {
+                section.start + ((first_page as u64) << self.page_bits)
+            };
+            let hint_end = if check.verified.is_verified(last_page) {
+                end
+            } else {
+                (section.start + (((last_page as u64) + 1) << self.page_bits)).min(section.end)
+            };
+            hints.push((hint_start, hint_end));
+        }
     }
 
     /// Reads the main locator buckets `buckets` (ascending and distinct) and calls `visit`.
@@ -797,15 +909,38 @@ impl SeedFile {
     pub fn read_locator_buckets(
         &self,
         buckets: &[u32],
+        visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        self.read_locator_buckets_inner(buckets, true, visit)
+    }
+
+    /// Like `read_locator_buckets`, skipping duplicate per-chunk `will_need_ranges` hints when
+    /// the caller already prefetched the batch via `will_need_locator_buckets`.
+    pub(crate) fn read_locator_buckets_prehinted(
+        &self,
+        buckets: &[u32],
+        visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        self.read_locator_buckets_inner(buckets, false, visit)
+    }
+
+    fn read_locator_buckets_inner(
+        &self,
+        buckets: &[u32],
+        hint: bool,
         mut visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         let table = self.locators.as_ref().ok_or(IndexError::SketchOnly)?;
         let ranges = Self::bucket_ranges(table, self.sections[6].start, buckets)?;
+        #[cfg(test)]
+        self.locator_bucket_reads
+            .fetch_add(buckets.len() as u64, Ordering::Relaxed);
         self.read_checked_ranges(
             &self.sections[6],
-            &self.locator_page_crcs,
+            &self.locator_pages,
             &ranges,
             "locator",
+            hint,
             |index, bytes| visit(buckets[index], LocatorBucket::decode(bytes)?),
         )
     }
@@ -815,6 +950,25 @@ impl SeedFile {
     pub fn read_overflow_locator_buckets(
         &self,
         buckets: &[u32],
+        visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        self.read_overflow_locator_buckets_inner(buckets, true, visit)
+    }
+
+    /// Like `read_overflow_locator_buckets`, skipping duplicate per-chunk `will_need_ranges`
+    /// hints when the caller already prefetched the batch via `will_need_locator_buckets`.
+    pub(crate) fn read_overflow_locator_buckets_prehinted(
+        &self,
+        buckets: &[u32],
+        visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        self.read_overflow_locator_buckets_inner(buckets, false, visit)
+    }
+
+    fn read_overflow_locator_buckets_inner(
+        &self,
+        buckets: &[u32],
+        hint: bool,
         mut visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         if self.locators.is_none() {
@@ -828,11 +982,15 @@ impl SeedFile {
             };
         };
         let ranges = Self::bucket_ranges(table, self.sections[7].start, buckets)?;
+        #[cfg(test)]
+        self.locator_bucket_reads
+            .fetch_add(buckets.len() as u64, Ordering::Relaxed);
         self.read_checked_ranges(
             &self.sections[7],
-            &self.overflow_locator_page_crcs,
+            &self.overflow_locator_pages,
             &ranges,
             "overflow locator",
+            hint,
             |index, bytes| visit(buckets[index], LocatorBucket::decode(bytes)?),
         )
     }
@@ -888,9 +1046,10 @@ impl SeedFile {
         let mut dir_entries = Vec::with_capacity(blocks.len());
         self.read_checked_ranges(
             sec3,
-            &self.offsets_page_crcs,
+            &self.offsets_pages,
             &dir_ranges,
             "color set offsets",
+            true,
             |_, bytes| {
                 dir_entries.push(decode_dir_pair(bytes, sec3_len, sec4_len, dir_bytes)?);
                 Ok(())
@@ -908,9 +1067,10 @@ impl SeedFile {
         let mut cursor = 0usize;
         self.read_checked_ranges(
             sec3,
-            &self.offsets_page_crcs,
+            &self.offsets_pages,
             &block_ranges,
             "color set offsets",
+            true,
             |block_idx, bytes| {
                 let block = blocks[block_idx];
                 let base_offset = dir_entries[block_idx].0;
@@ -937,9 +1097,10 @@ impl SeedFile {
         read.ids.extend_from_slice(multis);
         self.read_checked_ranges(
             sec4,
-            &self.color_sets_page_crcs,
+            &self.color_sets_pages,
             &set_ranges,
             "color set",
+            true,
             |_, bytes| {
                 decode_color_set(bytes, self.entries, &mut read.entries)
                     .ok_or_else(|| IndexError::format("color set"))?;
@@ -974,14 +1135,35 @@ impl SeedFile {
             .collect()
     }
 
+    #[inline]
+    fn check_page_crc(
+        &self,
+        check: &VerifiedSection,
+        page: usize,
+        page_slice: &[u8],
+        what: &str,
+    ) -> Result<(), IndexError> {
+        #[cfg(test)]
+        self.page_crc_checks.fetch_add(1, Ordering::Relaxed);
+        if check.crcs.get(page).copied() != Some(crc32fast::hash(page_slice)) {
+            return Err(IndexError::Checksum(format!("seeds {what} page {page}")));
+        }
+        Ok(())
+    }
+
     /// Reads `ranges` (ascending by start, all inside `section`), verifies every touched page's
-    /// CRC-32 once, and calls `visit(index, bytes)` in input order.
+    /// CRC-32, and calls `visit(index, bytes)` in input order. For mapped immutable sources
+    /// (`with_mapped`), each page is verified once and recorded in `check.verified` so subsequent
+    /// reads slice only the exact bucket bytes with zero 64 KiB expansion and zero CRC re-hashing.
+    /// Non-mapped/remote sources always verify full pages on every read.
+    #[allow(clippy::too_many_arguments)]
     fn read_checked_ranges(
         &self,
         section: &Range<u64>,
-        page_crcs: &[u32],
+        check: &VerifiedSection,
         ranges: &[Range<u64>],
         what: &str,
+        hint: bool,
         mut visit: impl FnMut(usize, &[u8]) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         if ranges.is_empty() {
@@ -996,10 +1178,18 @@ impl SeedFile {
             }
             let rel_start = range.start - section.start;
             let rel_end = range.end - section.start;
-            let first_page = rel_start >> self.page_bits;
-            let last_page = (rel_end - 1) >> self.page_bits;
-            let span_start = section.start + (first_page << self.page_bits);
-            let span_end = (section.start + ((last_page + 1) << self.page_bits)).min(section.end);
+            let first_page = (rel_start >> self.page_bits) as usize;
+            let last_page = ((rel_end - 1) >> self.page_bits) as usize;
+            let span_start = if check.verified.is_verified(first_page) {
+                range.start
+            } else {
+                section.start + ((first_page as u64) << self.page_bits)
+            };
+            let span_end = if check.verified.is_verified(last_page) {
+                range.end
+            } else {
+                (section.start + (((last_page as u64) + 1) << self.page_bits)).min(section.end)
+            };
             let item = non_empty.len();
             non_empty.push(index);
             match spans.last_mut() {
@@ -1010,133 +1200,173 @@ impl SeedFile {
                 _ => spans.push((span_start..span_end, item..item + 1)),
             }
         }
-        let span_ranges: Vec<Range<u64>> = spans.iter().map(|(r, _)| r.clone()).collect();
-        let mut next_index = 0usize;
-        self.read_ranges(&span_ranges, |span_idx, span_bytes| {
-            let (span, members) = &spans[span_idx];
-            let first_page = ((span.start - section.start) >> self.page_bits) as usize;
-            for (offset, page_slice) in span_bytes.chunks(page_bytes as usize).enumerate() {
-                let page = first_page + offset;
-                if page_crcs.get(page).copied() != Some(crc32fast::hash(page_slice)) {
-                    return Err(IndexError::Checksum(format!("seeds {what} page {page}")));
-                }
+        if non_empty.is_empty() {
+            for index in 0..ranges.len() {
+                visit(index, &[])?;
             }
-            for &range_idx in &non_empty[members.clone()] {
-                while next_index < range_idx {
-                    visit(next_index, &[])?;
-                    next_index += 1;
-                }
-                let range = &ranges[range_idx];
-                let at = (range.start - span.start) as usize;
-                let len = (range.end - range.start) as usize;
-                visit(range_idx, &span_bytes[at..at + len])?;
-                next_index = range_idx + 1;
-            }
-            Ok(())
-        })?;
-        while next_index < ranges.len() {
-            visit(next_index, &[])?;
-            next_index += 1;
+            return Ok(());
         }
-        Ok(())
-    }
+        if hint {
+            let mut hints: Vec<(u64, u64)> = spans.iter().map(|(r, _)| (r.start, r.end)).collect();
+            will_need_ranges(self.source.as_ref(), &mut hints);
+        }
 
-    /// Reads `ranges` (ascending by start) and calls `visit(index, bytes)` for each.
-    fn read_ranges(
-        &self,
-        ranges: &[Range<u64>],
-        mut visit: impl FnMut(usize, &[u8]) -> Result<(), IndexError>,
-    ) -> Result<(), IndexError> {
-        let cost = self.source.read_cost();
-        let (gap, limit) = (cost.join_gap(), cost.join_limit());
-        let mut groups: Vec<(Range<u64>, Range<usize>)> = Vec::new();
-        for (index, range) in ranges.iter().enumerate() {
-            match groups.last_mut() {
-                Some((joined, members))
-                    if range.start <= joined.end.saturating_add(gap)
-                        && range.end.max(joined.end) - joined.start <= limit =>
-                {
-                    joined.end = joined.end.max(range.end);
-                    members.end = index + 1;
-                }
-                _ => groups.push((range.clone(), index..index + 1)),
-            }
-        }
-        let mut hints: Vec<(u64, u64)> = groups.iter().map(|(r, _)| (r.start, r.end)).collect();
-        will_need_ranges(self.source.as_ref(), &mut hints);
         let mut buffer = Vec::new();
-        let mapped = self.lend_spans(ranges, &mut buffer, &mut visit)?;
-        self.read_groups(ranges, &groups, mapped, &mut buffer, &mut visit)
-    }
-
-    fn lend_spans(
-        &self,
-        ranges: &[Range<u64>],
-        buffer: &mut Vec<u8>,
-        visit: &mut impl FnMut(usize, &[u8]) -> Result<(), IndexError>,
-    ) -> Result<usize, IndexError> {
-        let mut mapped = 0;
-        while let Some(first) = ranges.get(mapped) {
-            if first.end - first.start > self.map_bytes {
-                let length = (first.end - first.start) as usize;
+        let mut next_index = 0usize;
+        let mut span_idx = 0usize;
+        while let Some((first_span, _)) = spans.get(span_idx) {
+            if first_span.end - first_span.start > self.map_bytes {
+                let members = spans[span_idx].1.clone();
+                let first_r = &ranges[non_empty[members.start]];
+                let max_end = non_empty[members.clone()]
+                    .iter()
+                    .map(|&idx| ranges[idx].end)
+                    .max()
+                    .unwrap_or(first_r.end);
+                let first_page = ((first_r.start - section.start) >> self.page_bits) as usize;
+                let last_page = ((max_end - 1 - section.start) >> self.page_bits) as usize;
+                let full_start = section.start + ((first_page as u64) << self.page_bits);
+                let full_end =
+                    (section.start + (((last_page as u64) + 1) << self.page_bits)).min(section.end);
+                let length = (full_end - full_start) as usize;
                 if buffer.len() < length {
                     buffer.resize(length, 0);
                 }
-                self.source
-                    .read_exact_at(first.start, &mut buffer[..length])?;
-                visit(mapped, &buffer[..length])?;
-                mapped += 1;
+                let full_bytes = &mut buffer[..length];
+                self.source.read_exact_at(full_start, full_bytes)?;
+                for (offset, page_slice) in full_bytes.chunks(page_bytes as usize).enumerate() {
+                    self.check_page_crc(check, first_page + offset, page_slice, what)?;
+                }
+                for &range_idx in &non_empty[members] {
+                    while next_index < range_idx {
+                        visit(next_index, &[])?;
+                        next_index += 1;
+                    }
+                    let range = &ranges[range_idx];
+                    let at = (range.start - full_start) as usize;
+                    let len = (range.end - range.start) as usize;
+                    visit(range_idx, &full_bytes[at..at + len])?;
+                    next_index = range_idx + 1;
+                }
+                span_idx += 1;
                 continue;
             }
-            let (mut end, mut next) = (first.end, mapped + 1);
-            let fits =
-                |end: u64, range: &Range<u64>| range.end.max(end) - first.start <= self.map_bytes;
-            while let Some(range) = ranges.get(next).filter(|range| fits(end, range)) {
-                end = end.max(range.end);
-                next += 1;
+            let (mut end, mut next_span) = (first_span.end, span_idx + 1);
+            let fits = |end: u64, span: &Range<u64>| {
+                span.end.max(end) - first_span.start <= self.map_bytes
+            };
+            while let Some((span, _)) = spans.get(next_span).filter(|(s, _)| fits(end, s)) {
+                end = end.max(span.end);
+                next_span += 1;
             }
-            let (span, length) = (mapped..next, end - first.start);
-            let mut visited = Ok(());
+            let group = span_idx..next_span;
+            let base = first_span.start;
+            let length = end - base;
+            let mut visited: Result<(), IndexError> = Ok(());
             let mut lent = |bytes: &[u8]| {
-                visited = span.clone().try_for_each(|index| {
-                    let range = &ranges[index];
-                    let at = (range.start - first.start) as usize;
-                    visit(index, &bytes[at..at + (range.end - range.start) as usize])
+                visited = group.clone().try_for_each(|s_idx| {
+                    let (span, members) = &spans[s_idx];
+                    let span_off = (span.start - base) as usize;
+                    let span_bytes = &bytes[span_off..span_off + (span.end - span.start) as usize];
+                    for &range_idx in &non_empty[members.clone()] {
+                        let range = &ranges[range_idx];
+                        let first_page = ((range.start - section.start) >> self.page_bits) as usize;
+                        let last_page =
+                            ((range.end - 1 - section.start) >> self.page_bits) as usize;
+                        for page in first_page..=last_page {
+                            if !check.verified.is_verified(page) {
+                                let p_start = section.start + ((page as u64) << self.page_bits);
+                                let p_end = (p_start + page_bytes).min(section.end);
+                                let at = (p_start - span.start) as usize;
+                                let len = (p_end - p_start) as usize;
+                                self.check_page_crc(check, page, &span_bytes[at..at + len], what)?;
+                                check.verified.mark_verified(page);
+                            }
+                        }
+                        while next_index < range_idx {
+                            visit(next_index, &[])?;
+                            next_index += 1;
+                        }
+                        let at = (range.start - span.start) as usize;
+                        let len = (range.end - range.start) as usize;
+                        visit(range_idx, &span_bytes[at..at + len])?;
+                        next_index = range_idx + 1;
+                    }
+                    Ok(())
                 });
             };
-            if !self.source.with_mapped(first.start, length, &mut lent) {
+            if !self.source.with_mapped(base, length, &mut lent) {
                 break;
             }
             visited?;
-            mapped = span.end;
+            span_idx = next_span;
         }
-        Ok(mapped)
-    }
-
-    fn read_groups(
-        &self,
-        ranges: &[Range<u64>],
-        groups: &[(Range<u64>, Range<usize>)],
-        from: usize,
-        buffer: &mut Vec<u8>,
-        visit: &mut impl FnMut(usize, &[u8]) -> Result<(), IndexError>,
-    ) -> Result<(), IndexError> {
-        for (joined, members) in groups {
-            if members.end <= from {
-                continue;
+        if span_idx < spans.len() {
+            let mut full_spans: Vec<(Range<u64>, Range<usize>)> = Vec::new();
+            let start_item = spans[span_idx].1.start;
+            for item in start_item..non_empty.len() {
+                let range = &ranges[non_empty[item]];
+                let first_page = (range.start - section.start) >> self.page_bits;
+                let last_page = (range.end - 1 - section.start) >> self.page_bits;
+                let full_start = section.start + (first_page << self.page_bits);
+                let full_end =
+                    (section.start + ((last_page + 1) << self.page_bits)).min(section.end);
+                match full_spans.last_mut() {
+                    Some((prev, members)) if full_start < prev.end => {
+                        prev.end = prev.end.max(full_end);
+                        members.end = item + 1;
+                    }
+                    _ => full_spans.push((full_start..full_end, item..item + 1)),
+                }
             }
-            let length = (joined.end - joined.start) as usize;
-            if buffer.len() < length {
-                buffer.resize(length, 0);
+            let cost = self.source.read_cost();
+            let (gap, limit) = (cost.join_gap(), cost.join_limit());
+            let mut groups: Vec<(Range<u64>, Range<usize>)> = Vec::new();
+            for (index, (span, _)) in full_spans.iter().enumerate() {
+                match groups.last_mut() {
+                    Some((joined, members))
+                        if span.start <= joined.end.saturating_add(gap)
+                            && span.end.max(joined.end) - joined.start <= limit =>
+                    {
+                        joined.end = joined.end.max(span.end);
+                        members.end = index + 1;
+                    }
+                    _ => groups.push((span.clone(), index..index + 1)),
+                }
             }
-            let read = &mut buffer[..length];
-            self.source.read_exact_at(joined.start, read)?;
-            let unread = members.start.max(from)..members.end;
-            for index in unread {
-                let range = &ranges[index];
-                let at = (range.start - joined.start) as usize;
-                visit(index, &read[at..at + (range.end - range.start) as usize])?;
+            for (joined, members) in groups {
+                let length = (joined.end - joined.start) as usize;
+                if buffer.len() < length {
+                    buffer.resize(length, 0);
+                }
+                let read = &mut buffer[..length];
+                self.source.read_exact_at(joined.start, read)?;
+                for fs_idx in members {
+                    let (full_span, items) = &full_spans[fs_idx];
+                    let fs_at = (full_span.start - joined.start) as usize;
+                    let fs_len = (full_span.end - full_span.start) as usize;
+                    let span_bytes = &read[fs_at..fs_at + fs_len];
+                    let first_page = ((full_span.start - section.start) >> self.page_bits) as usize;
+                    for (offset, page_slice) in span_bytes.chunks(page_bytes as usize).enumerate() {
+                        self.check_page_crc(check, first_page + offset, page_slice, what)?;
+                    }
+                    for &range_idx in &non_empty[items.clone()] {
+                        while next_index < range_idx {
+                            visit(next_index, &[])?;
+                            next_index += 1;
+                        }
+                        let range = &ranges[range_idx];
+                        let at = (range.start - full_span.start) as usize;
+                        let len = (range.end - range.start) as usize;
+                        visit(range_idx, &span_bytes[at..at + len])?;
+                        next_index = range_idx + 1;
+                    }
+                }
             }
+        }
+        while next_index < ranges.len() {
+            visit(next_index, &[])?;
+            next_index += 1;
         }
         Ok(())
     }
@@ -1148,6 +1378,26 @@ impl SeedFile {
     pub(crate) fn with_map_bytes(mut self, bytes: u64) -> Self {
         self.map_bytes = bytes;
         self
+    }
+
+    /// Number of page CRC-32 hashes computed so far in `read_checked_ranges` (for tests).
+    pub(crate) fn page_crc_checks(&self) -> u64 {
+        self.page_crc_checks.load(Ordering::Relaxed)
+    }
+
+    /// Resets the page CRC-32 counter (for tests).
+    pub(crate) fn reset_page_crc_checks(&self) {
+        self.page_crc_checks.store(0, Ordering::Relaxed);
+    }
+
+    /// Number of locator buckets read so far (for tests).
+    pub(crate) fn locator_bucket_reads(&self) -> u64 {
+        self.locator_bucket_reads.load(Ordering::Relaxed)
+    }
+
+    /// Resets the locator bucket read counter (for tests).
+    pub(crate) fn reset_locator_bucket_reads(&self) {
+        self.locator_bucket_reads.store(0, Ordering::Relaxed);
     }
 
     /// Checks the CRC-32 of every section and of the manifest.

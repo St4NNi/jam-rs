@@ -3,12 +3,15 @@
 // SPDX-License-Identifier: MIT
 
 use super::ServiceError;
-use super::protocol::{AlignCompleted, AlignReply, AlignTask, OutboundFrame, Reply, SearchRequest};
+use super::protocol::{
+    AlignCompleted, AlignReply, AlignTask, MAX_MESSAGE_BYTES, OutboundFrame, Reply, SearchRequest,
+    WireLimitNote, alignment_windows_within_limits,
+};
 use crate::index::{IndexError, Location, PackedSequence, Shard};
 use crate::report::{Record, ReportError};
 use crate::search::{
-    AlignStageWork, ContigWindows, EntryEvent, LocatedEntry, PreparedQuery, SearchConfig,
-    SearchControl, SearchStage, Searcher, install,
+    AlignStageWork, ContigWindows, EntryEvent, LimitNote, LocatedEntry, PreparedQuery,
+    SearchConfig, SearchControl, SearchStage, Searcher, install,
 };
 use crate::storage::{ReadAt, S3Config, S3Limits, S3Object, SliceSource, lock};
 use std::sync::atomic::Ordering;
@@ -28,8 +31,14 @@ pub type Reopen = Box<dyn Fn() -> Option<Shard> + Send + Sync>;
 
 /// Stage-3 work stealer callback passed from the coordinator into `Searcher`, receiving the exact
 /// active `&Shard` snapshot being searched.
-pub(super) type Stage3Stealer<'a> =
-    dyn Fn(&Shard, &LocatedEntry, usize) -> Option<(AlignStageWork, bool)> + Sync + 'a;
+#[allow(clippy::type_complexity)]
+pub(super) type Stage3Stealer<'a> = dyn Fn(
+        &Shard,
+        &LocatedEntry,
+        usize,
+    ) -> Option<(AlignStageWork, bool, Vec<LimitNote>, Vec<LimitNote>)>
+    + Sync
+    + 'a;
 
 /// Everything a peer needs to read an entry's packed sequence directly from shared/S3 storage.
 pub(super) struct SequenceTarget {
@@ -143,6 +152,16 @@ impl ServedShard {
         control: SearchControl<'_>,
         runtime: &tokio::runtime::Handle,
     ) -> Result<AlignReply, ServiceError> {
+        if task.bases.len() > MAX_MESSAGE_BYTES / 2 {
+            return Ok(AlignReply::Refused {
+                reason: "query bases exceed remote alignment limit".into(),
+            });
+        }
+        if !alignment_windows_within_limits(&task.alignment_windows) {
+            return Ok(AlignReply::Refused {
+                reason: "alignment windows exceed remote alignment limit".into(),
+            });
+        }
         if !task.sequence_location.starts_with("s3://") {
             return Ok(AlignReply::Refused {
                 reason: "remote alignment requires an s3:// sequence location".into(),
@@ -158,11 +177,21 @@ impl ServedShard {
                 reason: "sequence range exceeds file length".into(),
             });
         }
+        if control.check().is_err() {
+            return Ok(AlignReply::Refused {
+                reason: "search stopped".into(),
+            });
+        }
         let s3 = self.s3_for_remote(runtime)?;
         let source: Arc<dyn ReadAt> = Arc::new(
             S3Object::open(s3, &task.sequence_location, task.sequence_file_bytes)
                 .map_err(IndexError::from)?,
         );
+        if control.check().is_err() {
+            return Ok(AlignReply::Refused {
+                reason: "search stopped".into(),
+            });
+        }
         let slice = SliceSource::new(source, task.sequence_offset..end)?;
         let table = PackedSequence::read_contig_table(&slice)?;
         if table.encoded_bytes() != task.sequence_table_bytes {
@@ -184,8 +213,14 @@ impl ServedShard {
                 })
                 .collect(),
         };
-        let (event, work, resource_incomplete) =
-            Searcher::align_remote_entry(&packed, prepared, &located, config, control)?;
+        let (event, work, resource_incomplete, raised, limited) = Searcher::align_remote_entry(
+            &packed,
+            prepared,
+            &located,
+            &task.entry_name,
+            config,
+            control,
+        )?;
         let (confirmed, dropped) = match &event {
             EntryEvent::Confirmed { .. } => {
                 match Record::from_event(&task.query_name, &task.entry_name, &event)? {
@@ -201,6 +236,8 @@ impl ServedShard {
             dropped,
             work,
             resource_incomplete,
+            raised: raised.iter().map(WireLimitNote::from).collect(),
+            limited: limited.iter().map(WireLimitNote::from).collect(),
         })))
     }
 
