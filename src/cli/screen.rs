@@ -6,12 +6,13 @@ use super::memory::align_budget;
 use super::rule::RuleArgs;
 use super::storage::{CacheArgs, ShardStorage, is_s3};
 use super::{CliError, output_writer, read_list};
+use crate::report::BinaryScreenWriter;
 use crate::screen::{
-    AssemblyFailure, AssemblySummary, CompactEntry, FILTER_WARNING_BYTES, KeyFilter, ScreenConfig,
-    ScreenEntry, Screener,
+    AcceptFilter, AssemblyFailure, AssemblySummary, CompactEntry, FILTER_WARNING_BYTES, KeyFilter,
+    ScreenConfig, ScreenEntry, Screener,
 };
 use crate::search::{SearchControl, Stopped};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -24,6 +25,18 @@ const MAX_CONCURRENT_ASSEMBLIES: usize = 8;
 
 /// Records held between the screening threads and the writer.
 const RECORD_QUEUE: usize = 64;
+
+/// Output format of `jam screen`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum ScreenFormat {
+    /// Full JSON lines (`entry`, `assembly`, `failed`)
+    #[default]
+    Json,
+    /// Compact JSON lines (`pair` without CIGAR strings or gaps)
+    Compact,
+    /// Lossless native zstd-framed binary format with seekable blocks and binary CIGARs
+    Bin,
+}
 
 /// The options of `jam screen`.
 #[derive(Debug, Args)]
@@ -40,6 +53,15 @@ pub struct ScreenArgs {
     /// share of the contig times identity), 0 to 1; without it, for every entry it qualifies for
     #[arg(long)]
     closest_margin: Option<f64>,
+    /// Post-decision acceptance filter: minimum per-fragment identity (0 to 1)
+    #[arg(long)]
+    min_fragment_identity: Option<f64>,
+    /// Post-decision acceptance filter: minimum pooled identity across kept fragments (0 to 1)
+    #[arg(long)]
+    min_pooled_identity: Option<f64>,
+    /// Post-decision acceptance filter: minimum counted-contig union aligned share (0 to 1)
+    #[arg(long)]
+    min_contig_share: Option<f64>,
     /// Bases of contigs searched together
     #[arg(long, default_value_t = ScreenConfig::default().batch_bases)]
     batch_bases: usize,
@@ -55,16 +77,17 @@ pub struct ScreenArgs {
     /// qualify can then differ from earlier builds
     #[arg(long)]
     low_complexity: bool,
-    /// Threads to use [default: all cores]. Up to 16, they form one pool with up to N assemblies
-    /// open at once; above 16, pools of 16 (the last one smaller) that each screen one assembly at
-    /// a time. A pool works on the batches of its assemblies in parallel
+    /// Threads to use [default: all cores]
     #[arg(short, long)]
     threads: Option<usize>,
     /// Write to this file instead of the standard output
     #[arg(short, long)]
     output: Option<PathBuf>,
+    /// Output format: `json` (default), `compact`, or `bin` (lossless seekable binary)
+    #[arg(long, value_enum, default_value_t = ScreenFormat::Json)]
+    format: ScreenFormat,
     /// Write one compact `pair` record per entry contig and assembly instead of the entry record:
-    /// contigs and fragments as arrays, without CIGAR strings and gaps
+    /// contigs and fragments as arrays, without CIGAR strings and gaps (alias for --format compact)
     #[arg(long)]
     compact: bool,
 }
@@ -82,12 +105,22 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
     if let Some(note) = args.rule.rule().identity_note() {
         eprintln!("jam: {note}");
     }
+    let format = if args.compact {
+        ScreenFormat::Compact
+    } else {
+        args.format
+    };
     let mut config = ScreenConfig {
         closest_margin: args.closest_margin,
         batch_bases: args.batch_bases,
         contig_dir: args.contig_dir.clone(),
         survey_only: args.survey_only,
         low_complexity_walks: args.low_complexity,
+        accept: AcceptFilter {
+            min_fragment_identity: args.min_fragment_identity,
+            min_pooled_identity: args.min_pooled_identity,
+            min_contig_share: args.min_contig_share,
+        },
         ..ScreenConfig::new(args.rule.rule())
     };
     // A shard on S3 is read through a block cache in RAM.
@@ -148,18 +181,38 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
         drop(sender);
         // A write error returns at once; the dropped receiver then stops the screens.
         let mut failed = 0;
-        for line in receiver {
-            let is_failure = matches!(line, Line::Failure(_));
-            let text = match line {
-                Line::Entry(entry) if args.compact => {
-                    serde_json::to_string(&CompactEntry::from(entry))?
+        match format {
+            ScreenFormat::Bin => {
+                let mut bin = BinaryScreenWriter::new(&mut writer)
+                    .map_err(|e| CliError::Output(std::io::Error::other(e)))?;
+                for line in receiver {
+                    let is_failure = matches!(line, Line::Failure(_));
+                    let result = match line {
+                        Line::Entry(entry) => bin.write_entry(&entry).map(|_| ()),
+                        Line::Summary(summary) => bin.write_summary(&summary),
+                        Line::Failure(failure) => bin.write_failure(&failure),
+                    };
+                    result.map_err(|e| CliError::Output(std::io::Error::other(e)))?;
+                    failed += usize::from(is_failure);
                 }
-                Line::Entry(entry) => serde_json::to_string(&entry)?,
-                Line::Summary(summary) => serde_json::to_string(&summary)?,
-                Line::Failure(failure) => serde_json::to_string(&failure)?,
-            };
-            writeln!(writer, "{text}")?;
-            failed += usize::from(is_failure);
+                bin.finish()
+                    .map_err(|e| CliError::Output(std::io::Error::other(e)))?;
+            }
+            ScreenFormat::Json | ScreenFormat::Compact => {
+                for line in receiver {
+                    let is_failure = matches!(line, Line::Failure(_));
+                    let text = match line {
+                        Line::Entry(entry) if format == ScreenFormat::Compact => {
+                            serde_json::to_string(&CompactEntry::from(entry))?
+                        }
+                        Line::Entry(entry) => serde_json::to_string(&entry)?,
+                        Line::Summary(summary) => serde_json::to_string(&summary)?,
+                        Line::Failure(failure) => serde_json::to_string(&failure)?,
+                    };
+                    writeln!(writer, "{text}")?;
+                    failed += usize::from(is_failure);
+                }
+            }
         }
         Ok::<_, CliError>(failed)
     })?;
@@ -245,5 +298,32 @@ mod tests {
         };
         assert!(!parse(&[]));
         assert!(parse(&["--low-complexity"]));
+    }
+
+    #[test]
+    fn screen_format_and_accept_flags_parse() {
+        #[derive(clap::Parser)]
+        struct Command {
+            #[command(flatten)]
+            args: ScreenArgs,
+        }
+        let cmd = <Command as clap::Parser>::parse_from([
+            "jam",
+            "INDEX",
+            "--assemblies",
+            "LIST",
+            "--format",
+            "bin",
+            "--min-fragment-identity",
+            "0.95",
+            "--min-pooled-identity",
+            "0.98",
+            "--min-contig-share",
+            "0.5",
+        ]);
+        assert_eq!(cmd.args.format, ScreenFormat::Bin);
+        assert_eq!(cmd.args.min_fragment_identity, Some(0.95));
+        assert_eq!(cmd.args.min_pooled_identity, Some(0.98));
+        assert_eq!(cmd.args.min_contig_share, Some(0.5));
     }
 }
