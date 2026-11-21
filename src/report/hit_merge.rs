@@ -4,11 +4,15 @@
 
 use super::binary::BinaryError;
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
+
+/// Maximum spilled run files opened simultaneously per external-merge wave to stay well below
+/// OS open-file limits (`EMFILE`) and bound concurrent zstd decoder memory.
+pub(super) const MAX_MERGE_FANIN: usize = 64;
 
 /// One forward-ordered record held in RAM or spilled in a sorted run.
 #[derive(Clone)]
@@ -22,8 +26,8 @@ pub(super) struct ForwardRecord {
     pub substitutions: u64,
     pub insertions: u64,
     pub deletions: u64,
-    pub contig_count: u16,
-    pub fragment_count: u16,
+    pub contig_count: u32,
+    pub fragment_count: u32,
     pub encoded_entry: Vec<u8>,
 }
 
@@ -131,6 +135,8 @@ pub(super) fn spill_forward_run(
 }
 
 fn write_forward_spill_record(w: &mut impl Write, r: &ForwardRecord) -> std::io::Result<()> {
+    let payload_len = u32::try_from(r.encoded_entry.len())
+        .map_err(|_| std::io::Error::other("encoded entry exceeds u32::MAX"))?;
     w.write_all(&r.plasmid_id.to_le_bytes())?;
     w.write_all(&r.assembly_id.to_le_bytes())?;
     w.write_all(&r.identity.to_bits().to_le_bytes())?;
@@ -142,12 +148,12 @@ fn write_forward_spill_record(w: &mut impl Write, r: &ForwardRecord) -> std::io:
     w.write_all(&r.deletions.to_le_bytes())?;
     w.write_all(&r.contig_count.to_le_bytes())?;
     w.write_all(&r.fragment_count.to_le_bytes())?;
-    w.write_all(&(r.encoded_entry.len() as u32).to_le_bytes())?;
+    w.write_all(&payload_len.to_le_bytes())?;
     w.write_all(&r.encoded_entry)
 }
 
 fn read_forward_spill_record(r: &mut impl Read) -> std::io::Result<Option<ForwardRecord>> {
-    let mut head = [0u8; 72];
+    let mut head = [0u8; 76];
     let mut filled = 0;
     while filled < head.len() {
         let n = r.read(&mut head[filled..])?;
@@ -162,7 +168,7 @@ fn read_forward_spill_record(r: &mut impl Read) -> std::io::Result<Option<Forwar
         }
         filled += n;
     }
-    let payload_len = u32::from_le_bytes(head[68..72].try_into().unwrap()) as usize;
+    let payload_len = u32::from_le_bytes(head[72..76].try_into().unwrap()) as usize;
     let mut encoded_entry = vec![0u8; payload_len];
     r.read_exact(&mut encoded_entry)?;
     Ok(Some(ForwardRecord {
@@ -175,8 +181,8 @@ fn read_forward_spill_record(r: &mut impl Read) -> std::io::Result<Option<Forwar
         substitutions: u64::from_le_bytes(head[40..48].try_into().unwrap()),
         insertions: u64::from_le_bytes(head[48..56].try_into().unwrap()),
         deletions: u64::from_le_bytes(head[56..64].try_into().unwrap()),
-        contig_count: u16::from_le_bytes(head[64..66].try_into().unwrap()),
-        fragment_count: u16::from_le_bytes(head[66..68].try_into().unwrap()),
+        contig_count: u32::from_le_bytes(head[64..68].try_into().unwrap()),
+        fragment_count: u32::from_le_bytes(head[68..72].try_into().unwrap()),
         encoded_entry,
     }))
 }
@@ -206,7 +212,61 @@ impl Ord for HeapForward {
     }
 }
 
+/// Multi-pass bounded-fan-in (`<= MAX_MERGE_FANIN`) forward external merge, deduplicating
+/// repeated `(plasmid_id, assembly_id)` pairs by keeping the highest-closeness record.
 pub(super) fn merge_forward_runs(
+    in_mem: &mut Vec<ForwardRecord>,
+    mut runs: Vec<NamedTempFile>,
+    temp_dir: &Path,
+    mut emit: impl FnMut(ForwardRecord) -> Result<(), BinaryError>,
+) -> Result<(), BinaryError> {
+    while runs.len() > MAX_MERGE_FANIN {
+        let mut next_runs = Vec::with_capacity(runs.len().div_ceil(MAX_MERGE_FANIN));
+        let mut iter = runs.into_iter();
+        loop {
+            let wave: Vec<NamedTempFile> = iter.by_ref().take(MAX_MERGE_FANIN).collect();
+            if wave.is_empty() {
+                break;
+            }
+            if wave.len() == 1 {
+                next_runs.push(wave.into_iter().next().unwrap());
+                continue;
+            }
+            let temp = NamedTempFile::new_in(temp_dir)?;
+            let mut enc = zstd::stream::write::Encoder::new(BufWriter::new(temp.as_file()), 1)?;
+            merge_forward_dedup(&mut Vec::new(), &wave, |rec| {
+                write_forward_spill_record(&mut enc, &rec)?;
+                Ok(())
+            })?;
+            enc.finish()?.flush()?;
+            drop(wave);
+            next_runs.push(temp);
+        }
+        runs = next_runs;
+    }
+    merge_forward_dedup(in_mem, &runs, &mut emit)
+}
+
+fn merge_forward_dedup(
+    in_mem: &mut Vec<ForwardRecord>,
+    runs: &[NamedTempFile],
+    mut emit: impl FnMut(ForwardRecord) -> Result<(), BinaryError>,
+) -> Result<(), BinaryError> {
+    let mut current_plasmid: Option<u32> = None;
+    let mut seen_assemblies: HashSet<u32> = HashSet::new();
+    merge_forward_slice(in_mem, runs, |rec| {
+        if current_plasmid != Some(rec.plasmid_id) {
+            current_plasmid = Some(rec.plasmid_id);
+            seen_assemblies.clear();
+        }
+        if seen_assemblies.insert(rec.assembly_id) {
+            emit(rec)?;
+        }
+        Ok(())
+    })
+}
+
+fn merge_forward_slice(
     in_mem: &mut Vec<ForwardRecord>,
     runs: &[NamedTempFile],
     mut emit: impl FnMut(ForwardRecord) -> Result<(), BinaryError>,
@@ -293,7 +353,41 @@ impl Ord for HeapReverse {
     }
 }
 
+/// Multi-pass bounded-fan-in (`<= MAX_MERGE_FANIN`) reverse external merge.
 pub(super) fn merge_reverse_runs(
+    in_mem: &mut Vec<ReverseStub>,
+    mut runs: Vec<NamedTempFile>,
+    temp_dir: &Path,
+    mut emit: impl FnMut(ReverseStub) -> Result<(), BinaryError>,
+) -> Result<(), BinaryError> {
+    while runs.len() > MAX_MERGE_FANIN {
+        let mut next_runs = Vec::with_capacity(runs.len().div_ceil(MAX_MERGE_FANIN));
+        let mut iter = runs.into_iter();
+        loop {
+            let wave: Vec<NamedTempFile> = iter.by_ref().take(MAX_MERGE_FANIN).collect();
+            if wave.is_empty() {
+                break;
+            }
+            if wave.len() == 1 {
+                next_runs.push(wave.into_iter().next().unwrap());
+                continue;
+            }
+            let temp = NamedTempFile::new_in(temp_dir)?;
+            let mut enc = zstd::stream::write::Encoder::new(BufWriter::new(temp.as_file()), 1)?;
+            merge_reverse_slice(&mut Vec::new(), &wave, |stub| {
+                stub.write_to(&mut enc)?;
+                Ok(())
+            })?;
+            enc.finish()?.flush()?;
+            drop(wave);
+            next_runs.push(temp);
+        }
+        runs = next_runs;
+    }
+    merge_reverse_slice(in_mem, &runs, &mut emit)
+}
+
+fn merge_reverse_slice(
     in_mem: &mut Vec<ReverseStub>,
     runs: &[NamedTempFile],
     mut emit: impl FnMut(ReverseStub) -> Result<(), BinaryError>,

@@ -118,10 +118,18 @@ impl Interner {
 /// Runs the full memory-bounded streaming external-merge hit-table build and returns exact census
 /// counts.
 pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, BinaryError> {
+    if config.page_size == 0 || config.page_size > usize::from(u16::MAX) {
+        return Err(BinaryError::Corrupt(
+            "page_size must be between 1 and 65535",
+        ));
+    }
+    if config.block_records == 0 {
+        return Err(BinaryError::Corrupt("block_records must be at least 1"));
+    }
     std::fs::create_dir_all(&config.output_dir)?;
     let budget = config.memory_budget.max(1024);
-    let page_size = config.page_size.max(1);
-    let block_records = config.block_records.max(1);
+    let page_size = config.page_size;
+    let block_records = config.block_records;
 
     let mut plasmids = Interner::default();
     let mut assemblies = Interner::default();
@@ -135,6 +143,10 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
         stream_screen_entries(path, |entry| {
             let plasmid_id = plasmids.intern(&entry.entry);
             let assembly_id = assemblies.intern(&entry.assembly);
+            let contig_count = u32::try_from(entry.contigs.len())
+                .map_err(|_| BinaryError::Corrupt("contig count exceeds u32::MAX"))?;
+            let fragment_count = u32::try_from(entry.primary.len() + entry.alternatives.len())
+                .map_err(|_| BinaryError::Corrupt("fragment count exceeds u32::MAX"))?;
             let encoded_entry = encode_single_entry_block(&entry, plasmid_id, assembly_id);
             let rec = ForwardRecord {
                 plasmid_id,
@@ -146,9 +158,8 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
                 substitutions: entry.substitutions,
                 insertions: entry.insertions,
                 deletions: entry.deletions,
-                contig_count: u16::try_from(entry.contigs.len()).unwrap_or(u16::MAX),
-                fragment_count: u16::try_from(entry.primary.len() + entry.alternatives.len())
-                    .unwrap_or(u16::MAX),
+                contig_count,
+                fragment_count,
                 encoded_entry,
             };
             run_bytes += rec.approx_bytes();
@@ -160,8 +171,15 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
             Ok(())
         })?;
     }
+    // Spill any remaining forward buffer before Pass 2 begins so forward and reverse buffers
+    // never concurrently occupy double peak RAM.
     if !run_buf.is_empty() {
-        run_buf.sort_by(ForwardRecord::cmp_closeness);
+        if !forward_runs.is_empty() || config.postgres_mode.write_packed() {
+            forward_runs.push(spill_forward_run(&mut run_buf, &config.output_dir)?);
+            run_buf.shrink_to_fit();
+        } else {
+            run_buf.sort_by(ForwardRecord::cmp_closeness);
+        }
     }
 
     write_dictionary_pgcopy(&config.output_dir.join("plasmids.pgbin"), &plasmids.list)?;
@@ -208,7 +226,7 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
     let mut rev_runs: Vec<NamedTempFile> = Vec::new();
     let rev_cap = (budget / REVERSE_STUB_BYTES).max(16);
 
-    merge_forward_runs(&mut run_buf, &forward_runs, |rec| {
+    merge_forward_runs(&mut run_buf, forward_runs, &config.output_dir, |rec| {
         let mut entries =
             decode_entries_block(&rec.encoded_entry, &plasmids.list, &assemblies.list)?;
         let entry = entries
@@ -232,19 +250,19 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
 
         if let Some(narrow) = narrow_writer.as_mut() {
             narrow.begin_row(13)?;
-            narrow.write_i32(rec.plasmid_id as i32)?;
-            narrow.write_i32(rec.assembly_id as i32)?;
+            narrow.write_i32(pg_i32(rec.plasmid_id)?)?;
+            narrow.write_i32(pg_i32(rec.assembly_id)?)?;
             narrow.write_f64(rec.identity)?;
             narrow.write_f64(rec.query_coverage)?;
-            narrow.write_i64(rec.covered_bases as i64)?;
-            narrow.write_i64(rec.matches as i64)?;
-            narrow.write_i64(rec.substitutions as i64)?;
-            narrow.write_i64(rec.insertions as i64)?;
-            narrow.write_i64(rec.deletions as i64)?;
-            narrow.write_i32(i32::from(rec.contig_count))?;
-            narrow.write_i32(i32::from(rec.fragment_count))?;
-            narrow.write_i32(align_block as i32)?;
-            narrow.write_i32(align_pair_offset as i32)?;
+            narrow.write_i64(pg_i64(rec.covered_bases)?)?;
+            narrow.write_i64(pg_i64(rec.matches)?)?;
+            narrow.write_i64(pg_i64(rec.substitutions)?)?;
+            narrow.write_i64(pg_i64(rec.insertions)?)?;
+            narrow.write_i64(pg_i64(rec.deletions)?)?;
+            narrow.write_i32(pg_i32(rec.contig_count)?)?;
+            narrow.write_i32(pg_i32(rec.fragment_count)?)?;
+            narrow.write_i32(pg_i32(align_block)?)?;
+            narrow.write_i32(pg_i32(align_pair_offset)?)?;
         }
 
         let edits = u32::try_from(
@@ -255,6 +273,8 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
         .unwrap_or(u32::MAX);
         let covered_u32 = u32::try_from(rec.covered_bases).unwrap_or(u32::MAX);
         let matches_u32 = u32::try_from(rec.matches).unwrap_or(u32::MAX);
+        let packed_contigs = u16::try_from(rec.contig_count).unwrap_or(u16::MAX);
+        let packed_fragments = u16::try_from(rec.fragment_count).unwrap_or(u16::MAX);
 
         if let Some(writer) = fwd_page_writer.as_mut() {
             let item = PackedPageEntry {
@@ -264,8 +284,8 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
                 covered_bases: covered_u32,
                 matches: matches_u32,
                 edits,
-                contig_count: rec.contig_count,
-                fragment_count: rec.fragment_count,
+                contig_count: packed_contigs,
+                fragment_count: packed_fragments,
                 align_block,
                 align_pair_offset,
             };
@@ -281,8 +301,8 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
                 covered_bases: covered_u32,
                 matches: matches_u32,
                 edits,
-                contig_count: rec.contig_count,
-                fragment_count: rec.fragment_count,
+                contig_count: packed_contigs,
+                fragment_count: packed_fragments,
                 align_block,
                 align_pair_offset,
             });
@@ -292,7 +312,6 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
         }
         Ok(())
     })?;
-    drop(forward_runs);
 
     census.alignment_blocks = u64::from(align_writer.entry_blocks_written());
     align_writer.finish()?;
@@ -316,7 +335,7 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
             config.output_dir.join("pages_by_sample.pgbin"),
         )?))?;
         let mut rev_pager = PageAccumulator::new(ORIENTATION_BY_SAMPLE, page_size);
-        merge_reverse_runs(&mut rev_buf, &rev_runs, |stub| {
+        merge_reverse_runs(&mut rev_buf, rev_runs, &config.output_dir, |stub| {
             let item = PackedPageEntry {
                 peer_id: stub.plasmid_id,
                 identity: stub.identity as f32,
@@ -332,7 +351,6 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
             rev_pager.push(stub.assembly_id, stub.identity, item, &mut rev_page_writer)?;
             Ok(())
         })?;
-        drop(rev_runs);
         rev_pager.flush(&mut rev_page_writer)?;
         census.reverse_pages = rev_page_writer.rows_written();
         rev_page_writer.finish()?;
@@ -357,11 +375,20 @@ pub fn read_lookup_index(path: &Path) -> Result<Vec<PlasmidBlockRange>, BinaryEr
     Ok(postcard::from_bytes(&bytes)?)
 }
 
+fn pg_i32(value: u32) -> Result<i32, BinaryError> {
+    i32::try_from(value).map_err(|_| BinaryError::Corrupt("PostgreSQL INT4 overflow"))
+}
+
+fn pg_i64(value: u64) -> Result<i64, BinaryError> {
+    i64::try_from(value).map_err(|_| BinaryError::Corrupt("PostgreSQL INT8 overflow"))
+}
+
 fn write_dictionary_pgcopy(path: &Path, values: &[String]) -> Result<(), BinaryError> {
     let mut writer = PgCopyWriter::new(BufWriter::new(File::create(path)?))?;
     for (id, name) in values.iter().enumerate() {
+        let id = i32::try_from(id).map_err(|_| BinaryError::Corrupt("dictionary INT4 overflow"))?;
         writer.begin_row(2)?;
-        writer.write_i32(id as i32)?;
+        writer.write_i32(id)?;
         writer.write_bytes(name.as_bytes())?;
     }
     writer.finish()?;
@@ -426,10 +453,14 @@ impl PageAccumulator {
             return Ok(());
         }
         let payload = encode_packed_page(self.orientation, &self.items);
+        let pg_key = i32::try_from(key)
+            .map_err(|_| std::io::Error::other("packed page key exceeds INT4"))?;
+        let pg_count = i32::try_from(self.items.len())
+            .map_err(|_| std::io::Error::other("packed page count exceeds INT4"))?;
         writer.begin_row(6)?;
-        writer.write_i32(key as i32)?;
+        writer.write_i32(pg_key)?;
         writer.write_i32(self.page_index)?;
-        writer.write_i32(self.items.len() as i32)?;
+        writer.write_i32(pg_count)?;
         writer.write_f64(self.max_identity)?;
         writer.write_f64(self.min_identity)?;
         writer.write_bytes(&payload)?;

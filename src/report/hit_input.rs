@@ -215,31 +215,33 @@ fn parse_json_line(line: &str) -> Result<Option<ScreenEntry>, BinaryError> {
                     .map_err(|_| BinaryError::Corrupt("invalid pair query interval"))?;
                 let c_int = Interval::new(c_start, c_end)
                     .map_err(|_| BinaryError::Corrupt("invalid pair contig interval"))?;
-                let span = u32::try_from(q_int.len().max(1)).unwrap_or(u32::MAX);
-                let m = u32::try_from(matches).unwrap_or(span).min(span);
+                let q_len = q_int.len();
+                let c_len = c_int.len();
+                let paired = q_len.min(c_len);
+                let m = matches.min(paired);
+                let x = paired - m;
                 let mut runs = Vec::new();
-                if m > 0 {
-                    runs.push(EditRun {
-                        operation: EditOperation::Match,
-                        length: m,
-                    });
+                push_cigar_run(&mut runs, EditOperation::Match, m);
+                push_cigar_run(&mut runs, EditOperation::Substitution, x);
+                if q_len > c_len {
+                    push_cigar_run(&mut runs, EditOperation::Insertion, q_len - c_len);
+                } else if c_len > q_len {
+                    push_cigar_run(&mut runs, EditOperation::Deletion, c_len - q_len);
                 }
-                if span > m {
-                    runs.push(EditRun {
-                        operation: EditOperation::Substitution,
-                        length: span - m,
-                    });
-                }
+                let alignment = Alignment {
+                    score: 0,
+                    strand,
+                    query_interval: q_int,
+                    contig_interval: c_int,
+                    runs,
+                };
+                alignment
+                    .validate()
+                    .map_err(|_| BinaryError::Corrupt("invalid synthesized pair CIGAR"))?;
                 let frag = Fragment {
                     contig_index: cid,
                     query_segments: vec![q_int],
-                    alignment: Alignment {
-                        score: 0,
-                        strand,
-                        query_interval: q_int,
-                        contig_interval: c_int,
-                        runs,
-                    },
+                    alignment,
                 };
                 if is_primary != 0 {
                     primary.push(SelectedFragment {
@@ -287,6 +289,17 @@ fn parse_json_line(line: &str) -> Result<Option<ScreenEntry>, BinaryError> {
         }
         "assembly" | "failed" => Ok(None),
         _ => Ok(None),
+    }
+}
+
+fn push_cigar_run(runs: &mut Vec<EditRun>, operation: EditOperation, mut length: u64) {
+    while length > 0 {
+        let step = u32::try_from(length).unwrap_or(u32::MAX);
+        runs.push(EditRun {
+            operation,
+            length: step,
+        });
+        length -= u64::from(step);
     }
 }
 

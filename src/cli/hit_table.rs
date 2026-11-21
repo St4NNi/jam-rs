@@ -37,8 +37,11 @@ pub struct HitTableArgs {
 
 /// Runs `jam hit-table`.
 pub fn run(args: &HitTableArgs) -> Result<(), CliError> {
-    if args.page_size == 0 {
-        return Err(CliError::Usage("--page-size must be at least 1".into()));
+    if args.page_size == 0 || args.page_size > usize::from(u16::MAX) {
+        return Err(CliError::Usage(format!(
+            "--page-size must be between 1 and {}",
+            u16::MAX
+        )));
     }
     let block_records = args.block_records.unwrap_or(args.page_size);
     if block_records == 0 {
