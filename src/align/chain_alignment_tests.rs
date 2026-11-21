@@ -264,3 +264,180 @@ fn periodic_exact_diagonals() {
         .collect();
     assert_eq!(mappings, expected);
 }
+
+#[test]
+fn circular_exact_matches_kernel() {
+    let query = random_bases(&mut rng(101), 2400);
+    let table = QueryTable::new(
+        &query,
+        true,
+        AnchorConfig::default(),
+        ChainConfig::default(),
+    )
+    .unwrap();
+    let config = BandConfig::default();
+    let mut workspace = AlignmentWorkspace::default();
+    let check = |window: &[u8],
+                 offset: u64,
+                 reach: u64,
+                 expect_bypass: bool,
+                 ws: &mut AlignmentWorkspace| {
+        let chains = window_chains(
+            &table,
+            window,
+            &mut Vec::new(),
+            CHAINING_BYTES,
+            MAX_EXAMINED,
+            &|| false,
+        )
+        .unwrap()
+        .chains;
+        assert!(!chains.is_empty());
+        for chain in chains {
+            for part in split_by_drift(&chain, config.max_drift, 3) {
+                let bypassed =
+                    exact_alignment(&part, window, offset, &table, config, reach).unwrap();
+                assert_eq!(bypassed.is_some(), expect_bypass);
+                let actual = align_chain(&part, window, offset, &table, config, ws, reach).unwrap();
+                let kernel =
+                    align_chain_kernel(&part, window, offset, &table, config, ws, reach).unwrap();
+                assert_eq!(actual, kernel);
+            }
+        }
+    };
+    // Full rotated plasmid copies on forward and reverse strands with non-zero offsets.
+    for rotation in [0, 1, 17, 1200, 2399] {
+        let rotated = [&query[rotation..], &query[..rotation]].concat();
+        check(&rotated, 0, query.len() as u64, true, &mut workspace);
+        check(&rotated, 777, query.len() as u64, true, &mut workspace);
+        check(
+            &reverse_complement(&rotated),
+            42,
+            query.len() as u64,
+            true,
+            &mut workspace,
+        );
+    }
+    // Lowercase window matches the same as uppercase through the bypass.
+    let lower_rot = [&query[900..], &query[..900]].concat().to_ascii_lowercase();
+    check(&lower_rot, 15, query.len() as u64, true, &mut workspace);
+    // Partial circular copies spanning and not spanning the origin, on both strands.
+    let partial_wrap = [&query[1900..], &query[..600]].concat();
+    check(&partial_wrap, 100, query.len() as u64, true, &mut workspace);
+    check(
+        &reverse_complement(&partial_wrap),
+        200,
+        query.len() as u64,
+        true,
+        &mut workspace,
+    );
+    let partial_mid = query[400..1500].to_vec();
+    check(&partial_mid, 50, query.len() as u64, true, &mut workspace);
+    // Short reach on an exact copy must match the kernel stretch.
+    let rot_half = [&query[1100..], &query[..1100]].concat();
+    check(&rot_half, 10, 64, true, &mut workspace);
+    // Flanked exact copy (both stride-aligned and stride-shifted) must match the kernel.
+    for flank_left in [400usize, 401, 402, 403] {
+        let flanked = [
+            random_bases(&mut rng(102 + flank_left as u64), flank_left),
+            rot_half.clone(),
+            random_bases(&mut rng(202 + flank_left as u64), 300),
+        ]
+        .concat();
+        let chains = window_chains(
+            &table,
+            &flanked,
+            &mut Vec::new(),
+            CHAINING_BYTES,
+            MAX_EXAMINED,
+            &|| false,
+        )
+        .unwrap()
+        .chains;
+        assert!(!chains.is_empty());
+        for chain in chains {
+            for part in split_by_drift(&chain, config.max_drift, 3) {
+                let actual = align_chain(
+                    &part,
+                    &flanked,
+                    33,
+                    &table,
+                    config,
+                    &mut workspace,
+                    query.len() as u64,
+                )
+                .unwrap();
+                let kernel = align_chain_kernel(
+                    &part,
+                    &flanked,
+                    33,
+                    &table,
+                    config,
+                    &mut workspace,
+                    query.len() as u64,
+                )
+                .unwrap();
+                assert_eq!(actual, kernel);
+            }
+        }
+    }
+    // Single substitution must not take the exact bypass and must match the kernel.
+    let mut mutated = rot_half.clone();
+    mutated[500] = if mutated[500] == b'A' { b'C' } else { b'A' };
+    check(&mutated, 0, query.len() as u64, false, &mut workspace);
+    // Single indel introduces drift, must not take the exact bypass and must match the kernel.
+    let mut gapped = rot_half.clone();
+    gapped.insert(700, b'G');
+    check(&gapped, 0, query.len() as u64, false, &mut workspace);
+    // Unknown base N on both sides must not match, so it must not bypass.
+    let mut with_n = query.clone();
+    with_n[800] = b'N';
+    let table_n = QueryTable::new(
+        &with_n,
+        true,
+        AnchorConfig::default(),
+        ChainConfig::default(),
+    )
+    .unwrap();
+    let window_n = [&with_n[1500..], &with_n[..1500]].concat();
+    let chains_n = window_chains(
+        &table_n,
+        &window_n,
+        &mut Vec::new(),
+        CHAINING_BYTES,
+        MAX_EXAMINED,
+        &|| false,
+    )
+    .unwrap()
+    .chains;
+    for chain in chains_n {
+        for part in split_by_drift(&chain, config.max_drift, 3) {
+            assert!(
+                exact_alignment(&part, &window_n, 0, &table_n, config, with_n.len() as u64)
+                    .unwrap()
+                    .is_none()
+            );
+            let actual = align_chain(
+                &part,
+                &window_n,
+                0,
+                &table_n,
+                config,
+                &mut workspace,
+                with_n.len() as u64,
+            )
+            .unwrap();
+            let kernel = align_chain_kernel(
+                &part,
+                &window_n,
+                0,
+                &table_n,
+                config,
+                &mut workspace,
+                with_n.len() as u64,
+            )
+            .unwrap();
+            assert_eq!(actual, kernel);
+        }
+    }
+}

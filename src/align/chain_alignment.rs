@@ -11,7 +11,7 @@ use super::chains::Chain;
 use super::kernel::AlignmentInput;
 use super::{
     Alignment, AlignmentConfig, AlignmentError, AlignmentWorkspace, EditOperation, EditRun,
-    Interval, bases_match,
+    Interval, bases_match, known_bases,
 };
 use crate::seeds::complement;
 
@@ -65,9 +65,22 @@ pub fn align_chain(
     workspace: &mut AlignmentWorkspace,
     reach: u64,
 ) -> Result<Option<Alignment>, AlignmentError> {
-    if let Some(exact) = exact_alignment(chain, window, offset, table, config)? {
+    if let Some(exact) = exact_alignment(chain, window, offset, table, config, reach)? {
         return Ok(Some(exact));
     }
+    align_chain_kernel(chain, window, offset, table, config, workspace, reach)
+}
+
+/// Aligns one chain through the banded DP kernel, widening while the alignment runs into an edge.
+fn align_chain_kernel(
+    chain: &Chain,
+    window: &[u8],
+    offset: u64,
+    table: &QueryTable,
+    config: BandConfig,
+    workspace: &mut AlignmentWorkspace,
+    reach: u64,
+) -> Result<Option<Alignment>, AlignmentError> {
     let geometry = ChainGeometry::new(chain, window.len() as u64, table, config, reach);
     let a = u64::from(table.anchors().a);
     let length = u64::from(table.query_length());
@@ -137,39 +150,84 @@ pub fn align_chain(
     }
 }
 
-/// The alignment of a linear chain whose anchors all lie on one diagonal along which the query
-/// and the window are equal, without the kernel. When both are copies of one short repeat, the
-/// diagonal of the chain is taken as it is.
+/// The alignment of a chain whose anchors all lie on one diagonal along which the query and the
+/// window are equal, without the kernel. Circular queries wrap over the origin along the widest
+/// stretch of the chain. When both are copies of one short linear repeat, the diagonal of the
+/// chain is taken as it is.
 fn exact_alignment(
     chain: &Chain,
     window: &[u8],
     offset: u64,
     table: &QueryTable,
     config: BandConfig,
+    reach: u64,
 ) -> Result<Option<Alignment>, AlignmentError> {
-    let query = table.query();
-    let length = query.len() as u64;
-    let diagonal_of = |anchor: &Anchor| i64::from(anchor.contig) - i64::from(anchor.query);
-    let diagonal = diagonal_of(&chain.anchors[0]);
-    if table.circular()
-        || !chain
-            .anchors
-            .iter()
-            .all(|anchor| diagonal_of(anchor) == diagonal)
+    if config.alignment.validate().is_err()
+        || chain.anchors.is_empty()
+        || chain.anchors.len() != chain.offsets.len()
     {
         return Ok(None);
     }
-    let (query_start, contig_start) = ((-diagonal).max(0) as u64, diagonal.max(0) as u64);
-    let paired = (length - query_start).min(window.len() as u64 - contig_start);
-    let equal = (0..paired as usize).all(|at| {
-        let contig = if chain.strand.is_reverse() {
-            complement(window[window.len() - 1 - contig_start as usize - at])
-        } else {
-            window[contig_start as usize + at]
-        };
-        bases_match(query[query_start as usize + at], contig)
-    }) || table.periodic_pair(window).is_some();
-    if paired == 0 || !equal {
+    let query = table.query();
+    let length = query.len() as u64;
+    if length == 0 {
+        return Ok(None);
+    }
+    let (query_start, contig_start, paired) = if table.circular() {
+        let first = chain.anchors[0];
+        let first_contig = i64::from(first.contig);
+        let first_offset = chain.offsets[0];
+        let same_diagonal = chain
+            .anchors
+            .iter()
+            .zip(&chain.offsets)
+            .all(|(anchor, &off)| {
+                let Some(delta) = off.checked_sub(first_offset) else {
+                    return false;
+                };
+                i64::from(anchor.contig) - first_contig == i64::from(delta)
+                    && (u64::from(first.query) + u64::from(delta)) % length
+                        == u64::from(anchor.query)
+            });
+        if !same_diagonal {
+            return Ok(None);
+        }
+        let geometry = ChainGeometry::new(chain, window.len() as u64, table, config, reach);
+        if geometry.span > length {
+            return Ok(None);
+        }
+        let widest = geometry.stretch(geometry.extension);
+        let contig_start = geometry.first_contig - widest.left;
+        let paired = widest
+            .query_span
+            .min((window.len() as u64).saturating_sub(contig_start));
+        (widest.query_start, contig_start, paired)
+    } else {
+        let diagonal_of = |anchor: &Anchor| i64::from(anchor.contig) - i64::from(anchor.query);
+        let diagonal = diagonal_of(&chain.anchors[0]);
+        if !chain
+            .anchors
+            .iter()
+            .all(|anchor| diagonal_of(anchor) == diagonal)
+        {
+            return Ok(None);
+        }
+        let (query_start, contig_start) = ((-diagonal).max(0) as u64, diagonal.max(0) as u64);
+        let paired = (length - query_start).min((window.len() as u64).saturating_sub(contig_start));
+        (query_start, contig_start, paired)
+    };
+    if paired == 0 {
+        return Ok(None);
+    }
+    let equal = exact_bases_match(
+        query,
+        window,
+        query_start as usize,
+        contig_start as usize,
+        paired as usize,
+        chain.strand.is_reverse(),
+    ) || (!table.circular() && table.periodic_pair(window).is_some());
+    if !equal {
         return Ok(None);
     }
     let (low, high) = if chain.strand.is_reverse() {
@@ -184,7 +242,7 @@ fn exact_alignment(
         score: config
             .alignment
             .match_score
-            .checked_mul(paired as i32)
+            .checked_mul(i32::try_from(paired).map_err(|_| AlignmentError::LengthOverflow)?)
             .ok_or(AlignmentError::LengthOverflow)?,
         strand: chain.strand,
         query_interval: Interval::new(query_start, query_start + paired)?,
@@ -195,6 +253,48 @@ fn exact_alignment(
         }],
     };
     Ok(Some(alignment))
+}
+
+/// Checks whether `paired` bases starting at `query_start` (wrapping around `query.len()`) match
+/// the oriented `window` bases starting at `contig_start`.
+fn exact_bases_match(
+    query: &[u8],
+    window: &[u8],
+    query_start: usize,
+    contig_start: usize,
+    paired: usize,
+    reverse: bool,
+) -> bool {
+    let query_len = query.len();
+    let mut at = 0usize;
+    while at < paired {
+        let from = (query_start + at) % query_len;
+        let piece = (paired - at).min(query_len - from);
+        let query_slice = &query[from..from + piece];
+        if reverse {
+            let rev_end = window.len() - contig_start - at;
+            let contig_slice = &window[rev_end - piece..rev_end];
+            if !query_slice
+                .iter()
+                .zip(contig_slice.iter().rev())
+                .all(|(&q, &c)| bases_match(q, complement(c)))
+            {
+                return false;
+            }
+        } else {
+            let contig_slice = &window[contig_start + at..contig_start + at + piece];
+            if !(query_slice == contig_slice && known_bases(query_slice))
+                && !query_slice
+                    .iter()
+                    .zip(contig_slice)
+                    .all(|(&q, &c)| bases_match(q, c))
+            {
+                return false;
+            }
+        }
+        at += piece;
+    }
+    true
 }
 
 /// The band and the window choices of one chain.
