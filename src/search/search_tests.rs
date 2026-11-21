@@ -1106,3 +1106,125 @@ fn prepared_query_built_lazily() {
     assert_eq!(summary.align.confirmed_entries, 2);
     assert!(present.is_prepared());
 }
+
+/// Frequent-seed locator buckets are read once across multi-slice Stage 2 searches (and bounded
+/// cleanly by super-slice pair budgets), giving exact bit-for-bit results matching single-slice.
+#[test]
+fn frequent_seeds_deduplicated_across_slices() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0xf2e9);
+    let query = random_bases(&mut random, 2_000);
+    // 36 entries sharing the planted query: with `frequent_seed_entries = Some(8)`, almost every
+    // query seed becomes frequent.
+    let entries: Vec<Vec<Vec<u8>>> = (0..36)
+        .map(|_| {
+            let copy = diverged(&mut random, &query, 0.99);
+            vec![
+                [
+                    random_bases(&mut random, 400),
+                    copy,
+                    random_bases(&mut random, 400),
+                ]
+                .concat(),
+            ]
+        })
+        .collect();
+    let shard = test_shard(directory.path(), &entries);
+    let cfg = SearchConfig {
+        frequent_seed_entries: Some(8),
+        ..config(SearchStage::Align)
+    };
+    let single = Searcher::new(&shard).unwrap().with_locate_slice(1_000);
+    shard.seed_file().reset_locator_bucket_reads();
+    let (expected_summary, expected_events) = search_with(&single, &query, false, &cfg, false);
+    let single_locator_reads = shard.seed_file().locator_bucket_reads();
+    assert!(expected_summary.sketch.frequent_seeds > 0);
+    assert!(single_locator_reads > 0);
+    assert_eq!(expected_summary.align.confirmed_entries, 36);
+    let expected_text = without_times(expected_summary);
+
+    // Multi-slice with single super-slice reads frequent-seed locator buckets ONCE across all 6
+    // slices (not 6x), matching the single-slice bucket read count (plus any rare-seed overlap).
+    let multi = Searcher::new(&shard).unwrap().with_locate_slice(6);
+    shard.seed_file().reset_locator_bucket_reads();
+    let (multi_summary, multi_events) = search_with(&multi, &query, false, &cfg, false);
+    let multi_locator_reads = shard.seed_file().locator_bucket_reads();
+    assert_eq!(without_times(multi_summary), expected_text);
+    assert_eq!(multi_events, expected_events);
+    // Without deduplication, 6 slices would re-read all frequent-seed buckets 6x (~6x reads).
+    assert!(
+        multi_locator_reads <= single_locator_reads * 2,
+        "frequent-seed buckets should not be re-read per slice: single={single_locator_reads}, multi={multi_locator_reads}"
+    );
+
+    // Multi-slice with tiny frequent pair budget forces multiple super-slices and still matches.
+    let bounded = Searcher::new(&shard)
+        .unwrap()
+        .with_locate_slice(6)
+        .with_frequent_pair_budget(64);
+    shard.seed_file().reset_locator_bucket_reads();
+    let (bounded_summary, bounded_events) = search_with(&bounded, &query, false, &cfg, false);
+    let bounded_locator_reads = shard.seed_file().locator_bucket_reads();
+    assert_eq!(without_times(bounded_summary), expected_text);
+    assert_eq!(bounded_events, expected_events);
+    assert!(
+        bounded_locator_reads >= multi_locator_reads,
+        "tight pair budget splits into more super-slices: multi={multi_locator_reads}, bounded={bounded_locator_reads}"
+    );
+}
+
+/// Short queries in Align mode cap the initial Stage-2 flank to `query_len + 1_024` (cutting
+/// packed-sequence reads with zero loss), while Locate-only searches keep `config.flank` exact.
+#[test]
+fn query_scaled_initial_flank_zero_loss() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0xf1a4);
+    let query = random_bases(&mut random, 1_300);
+    let copy = diverged(&mut random, &query, 0.99);
+    let contig = [
+        random_bases(&mut random, 12_000),
+        copy,
+        random_bases(&mut random, 12_000),
+    ]
+    .concat();
+    let shard = test_shard(directory.path(), &[vec![contig]]);
+
+    let mut locate_cfg = SearchConfig {
+        last_stage: SearchStage::Locate,
+        flank: 8_192,
+        ..search_config(2)
+    };
+    let (_, locate_events) = search_events(&shard, &query, false, &locate_cfg, false);
+    let EntryEvent::Located(locate_only, _) = &locate_events[&0][1] else {
+        panic!("expected Located event");
+    };
+    let locate_window = &locate_only.alignment_windows[0].ranges[0];
+    // Locate-only uses full 8_192 flank on each side (~17.7 kb window).
+    assert!(
+        locate_window.end - locate_window.start >= 16_000,
+        "locate-only should preserve exact config.flank: {locate_window:?}"
+    );
+
+    locate_cfg.last_stage = SearchStage::Align;
+    let (align_summary, align_events) = search_events(&shard, &query, false, &locate_cfg, false);
+    assert_eq!(align_summary.align.confirmed_entries, 1);
+    let EntryEvent::Located(align_located, _) = &align_events[&0][1] else {
+        panic!("expected Located event in Align search");
+    };
+    let align_window = &align_located.alignment_windows[0].ranges[0];
+    // Align mode caps initial flank to 1_300 + 1_024 = 2_324 (~6 kb window instead of ~18 kb).
+    assert!(
+        align_window.end - align_window.start < 7_000,
+        "align mode should cap initial flank to query_len + 1_024: {align_window:?}"
+    );
+    // Confirmed alignment is exact and lossless.
+    let frags = fragments(last_event(&align_events, 0));
+    assert_eq!(frags.len(), 1);
+    assert_eq!(
+        (
+            frags[0].alignment.contig_interval.start,
+            frags[0].alignment.contig_interval.end
+        ),
+        (12_000, 13_300)
+    );
+}

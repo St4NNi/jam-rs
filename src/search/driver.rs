@@ -11,8 +11,9 @@ use super::control::{SearchControl, Stopped};
 use super::error::SearchError;
 use super::events::{Completion, DropReason, EntryEvent, LimitNote, SearchStage};
 use super::locate_stage::{
-    LocateOutcome, LocateRequest, LocateWork, LocateWorkspace, locate_entry, read_entry_locations,
-    will_need_entry,
+    DEFAULT_FREQUENT_PAIR_BUDGET, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace,
+    frequent_slice_groups, locate_entry, merge_entry_locations, read_entry_locations,
+    read_frequent_locations_by_slice, will_need_entry,
 };
 use super::located::LocatedEntry;
 use super::query::{QueryKmers, lookup_bound, lookups_bytes};
@@ -78,6 +79,26 @@ const LOCATE_SLICE: usize = 4096;
 
 /// The least frequent-seed limit that `SearchConfig::frequent_seed_entries` takes by default.
 pub const MIN_FREQUENT_LIMIT: u64 = 32;
+
+/// Scales stage-3 edge-reach extension and widening step for short queries when the initial
+/// stage-2 flank is capped below `config.flank`:
+/// - `extension` is clamped to `query_len` (lossless: `ChainGeometry::new` already clamps
+///   alignment extension to `query_len`, and `align_round` widens any alignment reaching a cut
+///   edge).
+/// - `widening` is clamped to the resulting `edge_reach` (`max_gap + extension + a`), avoiding an
+///   extra full-step overshoot on round-1 widening while remaining strictly lossless.
+fn scaled_align_config(align: AlignStageConfig, query_len: u64) -> AlignStageConfig {
+    let extension = align
+        .extension
+        .min(query_len.min(u64::from(u32::MAX)).max(1) as u32);
+    let edge_reach =
+        u64::from(align.chains.max_gap) + u64::from(extension) + u64::from(align.anchors.a);
+    AlignStageConfig {
+        extension,
+        widening: align.widening.min(edge_reach),
+        ..align
+    }
+}
 
 impl Default for SearchConfig {
     fn default() -> Self {
@@ -403,6 +424,8 @@ pub struct Searcher<'a> {
     plans: Mutex<Plans>,
     /// Candidate entries of one slice of stage 2, `LOCATE_SLICE`.
     locate_slice: usize,
+    /// Maximum `(candidate, frequent_seed)` pairs buffered across a multi-slice frequent-seed pass.
+    frequent_pair_budget: usize,
 }
 
 /// Lookup plans by query length and form, with the rule and target each is for.
@@ -427,6 +450,7 @@ impl<'a> Searcher<'a> {
             seeder,
             plans: Mutex::default(),
             locate_slice: LOCATE_SLICE,
+            frequent_pair_budget: DEFAULT_FREQUENT_PAIR_BUDGET,
         })
     }
 
@@ -771,8 +795,18 @@ impl<'a> Searcher<'a> {
             };
             let workspace = AlignStageWorkspace::default();
             let passed = Mutex::new(Vec::new());
+            let scaled_config = if config.last_stage == SearchStage::Align
+                && config.flank > (query.len() as u64).saturating_add(1_024)
+            {
+                SearchConfig {
+                    align: scaled_align_config(config.align, query.len() as u64),
+                    ..*config
+                }
+            } else {
+                *config
+            };
             let request = Request {
-                config,
+                config: &scaled_config,
                 prepared,
                 workspace: &workspace,
                 control,
@@ -884,41 +918,105 @@ impl<'a> Searcher<'a> {
         if config.last_stage == SearchStage::Sketch {
             return summary;
         }
+        // When Stage 3 runs, `align_stage::window::widen` automatically widens any window whose
+        // chain or walk reaches an edge, so capping the initial Stage-2 flank to
+        // `query_len + 1_024` cuts packed-sequence I/O and anchoring on short queries with zero
+        // loss. Locate-only searches keep `config.flank` exact.
+        let initial_flank = if config.last_stage == SearchStage::Align {
+            config.flank.min(length.saturating_add(1_024))
+        } else {
+            config.flank
+        };
         let locate = LocateRequest {
             query: query_kmers,
             bound: &bound,
             frequent_seeds: &sketch.frequent_seeds,
-            flank: config.flank,
+            flank: initial_flank,
             verify: Some(&self.seeder),
         };
         let start = PartStart::now();
-        let reach = config.flank.max(u64::from(self.seeder.scheme().k));
-        // The seed locations are read for a slice of candidates at a time, in their order, so
-        // only those of one slice are held.
-        for slice in sketch.candidates.chunks(self.locate_slice) {
-            let queue = EntryQueue::new(slice, control, events);
+        let reach = initial_flank.max(u64::from(self.seeder.scheme().k));
+        let seed_file = self.shard.seed_file();
+        let groups = frequent_slice_groups(
+            &sketch.candidates,
+            self.locate_slice,
+            &sketch.frequent_seeds,
+            &sketch.found,
+            seed_file.entry_count(),
+            self.frequent_pair_budget,
+        );
+        let rare_locate = LocateRequest {
+            frequent_seeds: &[],
+            ..locate
+        };
+        // Seed locations are read per candidate slice so memory stays bounded; across multi-slice
+        // groups, frequent-seed locator buckets are read once per group instead of once per slice.
+        for slice_range in groups {
+            let cand_start = slice_range.start * self.locate_slice;
+            let cand_end = (slice_range.end * self.locate_slice).min(sketch.candidates.len());
+            let group_candidates = &sketch.candidates[cand_start..cand_end];
             if !matches!(summary.completion, Completion::Complete) {
-                queue.give_up(SearchStage::Locate);
+                for slice in group_candidates.chunks(self.locate_slice) {
+                    EntryQueue::new(slice, control, events).give_up(SearchStage::Locate);
+                }
                 continue;
             }
-            let locations = read_entry_locations(
-                self.shard.seed_file(),
-                &locate,
-                &sketch.found,
-                slice,
-                control,
-                &mut summary.locate,
-            );
-            let locations = match locations {
-                Ok(locations) => locations,
-                Err(error) => {
+            let mut frequent_by_slice = if slice_range.len() > 1 {
+                match read_frequent_locations_by_slice(
+                    seed_file,
+                    &sketch.frequent_seeds,
+                    &sketch.found,
+                    group_candidates,
+                    self.locate_slice,
+                    control,
+                    &mut summary.locate,
+                ) {
+                    Ok(locs) => Some(locs),
+                    Err(error) => {
+                        for slice in group_candidates.chunks(self.locate_slice) {
+                            EntryQueue::new(slice, control, events).give_up(SearchStage::Locate);
+                        }
+                        summary.completion = error.into();
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            for (local_slice_idx, slice) in group_candidates.chunks(self.locate_slice).enumerate() {
+                let queue = EntryQueue::new(slice, control, events);
+                if !matches!(summary.completion, Completion::Complete) {
                     queue.give_up(SearchStage::Locate);
-                    summary.completion = error.into();
                     continue;
                 }
-            };
-            let finish =
-                |index: usize, backlog: usize, possible: &PossibleEntry, worker: &mut Worker| {
+                let slice_locate = if frequent_by_slice.is_some() {
+                    &rare_locate
+                } else {
+                    &locate
+                };
+                let mut locations = match read_entry_locations(
+                    seed_file,
+                    slice_locate,
+                    &sketch.found,
+                    slice,
+                    control,
+                    &mut summary.locate,
+                ) {
+                    Ok(locations) => locations,
+                    Err(error) => {
+                        queue.give_up(SearchStage::Locate);
+                        summary.completion = error.into();
+                        continue;
+                    }
+                };
+                if let Some(freq_slices) = &mut frequent_by_slice {
+                    let freq = std::mem::take(&mut freq_slices[local_slice_idx]);
+                    merge_entry_locations(&mut locations, freq);
+                }
+                let finish = |index: usize,
+                              backlog: usize,
+                              possible: &PossibleEntry,
+                              worker: &mut Worker| {
                     self.finish_entry(
                         possible,
                         &locations[index],
@@ -928,10 +1026,11 @@ impl<'a> Searcher<'a> {
                         worker,
                     )
                 };
-            let prefetch = |index: usize, possible: &PossibleEntry| {
-                will_need_entry(&self.shard, possible.entry, &locations[index], reach);
-            };
-            queue.run(finish, prefetch, &mut summary);
+                let prefetch = |index: usize, possible: &PossibleEntry| {
+                    will_need_entry(&self.shard, possible.entry, &locations[index], reach);
+                };
+                queue.run(finish, prefetch, &mut summary);
+            }
         }
         let passed = std::mem::take(&mut *lock(request.passed));
         self.align_again(passed, request, &mut summary);
@@ -1394,7 +1493,12 @@ impl Searcher<'static> {
             )))
         };
 
-        let first = run_one(&config.align, &mut align_work, None)?;
+        let align = if config.flank > prepared.length().saturating_add(1_024) {
+            scaled_align_config(config.align, prepared.length())
+        } else {
+            config.align
+        };
+        let first = run_one(&align, &mut align_work, None)?;
         let (event, resource_incomplete) = match first {
             Ok((event, limited)) => {
                 align_work.limited_entries += u64::from(limited.is_some());
@@ -1414,9 +1518,7 @@ impl Searcher<'static> {
                     run_one(align, &mut align_work, Some(&mut kept))
                 };
                 let (mut raised_align, mut last) =
-                    config
-                        .align
-                        .align_with_raises(threads, Ok(Err(error)), passed, again);
+                    align.align_with_raises(threads, Ok(Err(error)), passed, again);
                 if matches!(last, Ok(Err(_))) && !raised_align.keep_within_limits {
                     raised_align.keep_within_limits = true;
                     kept.clear();
@@ -1451,6 +1553,12 @@ impl Searcher<'_> {
     /// The searcher with slices of `slice` candidates in stage 2, so few candidates fill several.
     pub(crate) fn with_locate_slice(mut self, slice: usize) -> Self {
         self.locate_slice = slice;
+        self
+    }
+
+    /// The searcher with a smaller frequent-seed pair budget so tests exercise multi-group splits.
+    pub(crate) fn with_frequent_pair_budget(mut self, budget: usize) -> Self {
+        self.frequent_pair_budget = budget;
         self
     }
 }
