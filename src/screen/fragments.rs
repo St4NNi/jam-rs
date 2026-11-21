@@ -548,6 +548,7 @@ impl BatchAlignment<'_> {
         let frag_bytes: usize = fragments.iter().map(fragment_bytes).sum();
         let (post_verified_trimmed, no_walks) = verify_trimmed_projection(
             plan,
+            query,
             rep,
             &cand.packed,
             &fragments,
