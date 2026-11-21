@@ -9,6 +9,64 @@ use super::bits::{BitWriter, bits_needed, read_bits, u32_at};
 const SKETCH_HEADER_BYTES: usize = 8;
 const LOCATOR_HEADER_BYTES: usize = 12;
 const MAX_ESCAPES: usize = (1 << 24) - 1;
+/// Minimum Elias-Fano group size at which `SketchBucket::find` switches from linear scan to binary
+/// search over the sorted low parts of the group.
+const GROUP_BINARY_SEARCH_MIN: u64 = 8;
+
+/// Smallest little-endian byte width (1..=4) that represents `value`.
+#[inline]
+fn bytes_for_value(value: u32) -> u32 {
+    if value <= u32::from(u8::MAX) {
+        1
+    } else if value <= u32::from(u16::MAX) {
+        2
+    } else if value <= 0x00ff_ffff {
+        3
+    } else {
+        4
+    }
+}
+
+/// Packs `(width, escapes, escape_bytes)` into the 32-bit bucket header word:
+/// bits 0..24 hold `escapes`, bits 24..30 hold `width` (`0..=32`), and bits 30..32 hold
+/// `escape_bytes - 1` (`0..=3` for 1..=4 byte escaped values).
+#[inline]
+fn pack_header(width: u32, escapes: usize, escape_bytes: u32) -> u32 {
+    debug_assert!(width <= 32);
+    debug_assert!(escapes <= MAX_ESCAPES);
+    debug_assert!((1..=4).contains(&escape_bytes));
+    ((escape_bytes - 1) << 30) | (width << 24) | escapes as u32
+}
+
+/// Unpacks `(width, escapes, escape_bytes)` from the 32-bit bucket header word.
+#[inline]
+fn unpack_header(packed: u32) -> (u32, u32, u32) {
+    let escape_bytes = (packed >> 30) + 1;
+    let width = (packed >> 24) & 0x3f;
+    let escapes = packed & 0x00ff_ffff;
+    (width, escapes, escape_bytes)
+}
+
+/// Appends the low `escape_bytes` (1..=4) little-endian bytes of `value` to `out`.
+#[inline]
+fn push_le_var(out: &mut Vec<u8>, value: u32, escape_bytes: u32) {
+    out.extend_from_slice(&value.to_le_bytes()[..escape_bytes as usize]);
+}
+
+/// Reads an `escape_bytes`-byte (1..=4) little-endian `u32` at `offset` in `bytes`.
+#[inline]
+fn read_le_var(bytes: &[u8], offset: usize, escape_bytes: u32) -> u32 {
+    match escape_bytes {
+        1 => u32::from(bytes.get(offset).copied().unwrap_or(0)),
+        2 => bytes
+            .get(offset..offset + 2)
+            .map_or(0, |s| u32::from(u16::from_le_bytes([s[0], s[1]]))),
+        3 => bytes
+            .get(offset..offset + 3)
+            .map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], 0])),
+        _ => u32_at(bytes, offset).unwrap_or(0),
+    }
+}
 
 /// Appends the sketch bucket of `seeds`, as (check value, color set id) with check values of
 /// `check_bits` bits, ascending and distinct. An empty bucket has no bytes. Check values are
@@ -18,9 +76,9 @@ pub(crate) fn encode_sketch_bucket(seeds: &[(u64, u32)], check_bits: u32, out: &
         return;
     }
     let ids: Vec<u32> = seeds.iter().map(|(_, id)| *id).collect();
-    let (width, escapes) = choose_width(&ids);
+    let (width, escapes, escape_bytes) = choose_width(&ids);
     out.extend_from_slice(&(seeds.len() as u32).to_le_bytes());
-    out.extend_from_slice(&((width << 24) | escapes as u32).to_le_bytes());
+    out.extend_from_slice(&pack_header(width, escapes, escape_bytes).to_le_bytes());
     let direct = (1u64 << width) - escapes as u64;
     let mut escaped = 0u64;
     let mut values = Vec::with_capacity(ids.len());
@@ -30,7 +88,7 @@ pub(crate) fn encode_sketch_bucket(seeds: &[(u64, u32)], check_bits: u32, out: &
         } else {
             values.push(direct + escaped);
             escaped += 1;
-            out.extend_from_slice(&id.to_le_bytes());
+            push_le_var(out, id, escape_bytes);
         }
     }
     let (high_bits, low_bits) = check_split(seeds.len() as u64, check_bits);
@@ -59,9 +117,11 @@ pub(crate) fn encode_sketch_bucket(seeds: &[(u64, u32)], check_bits: u32, out: &
 #[derive(Clone, Copy, Debug)]
 pub struct SketchBucket<'a> {
     bytes: &'a [u8],
+    bits: &'a [u8],
     seeds: u32,
     width: u32,
     escapes: u32,
+    escape_bytes: u8,
     /// Bits of the low part of a check value.
     low_bits: u32,
     /// Bits of the unary high parts: one per seed and one per possible high part.
@@ -71,37 +131,47 @@ pub struct SketchBucket<'a> {
 impl<'a> SketchBucket<'a> {
     /// Checks the header and size of a bucket; empty bytes are an empty bucket.
     pub(crate) fn decode(bytes: &'a [u8], check_bits: u32) -> Result<Self, IndexError> {
+        if bytes.is_empty() {
+            let (high_bits, low_bits) = check_split(0, check_bits);
+            return Ok(Self {
+                bytes,
+                bits: bytes,
+                seeds: 0,
+                width: 0,
+                escapes: 0,
+                escape_bytes: 1,
+                low_bits,
+                upper_bits: 1 << high_bits,
+            });
+        }
         let damaged = || IndexError::format("seeds sketch bucket");
-        let seeds = if bytes.is_empty() {
-            0
-        } else {
-            u32_at(bytes, 0).ok_or_else(damaged)?
-        };
-        let packed = u32_at(bytes, 4).unwrap_or_default();
-        let (width, escapes) = (packed >> 24, packed & 0x00ff_ffff);
+        let seeds = u32_at(bytes, 0).ok_or_else(damaged)?;
+        let packed = u32_at(bytes, 4).ok_or_else(damaged)?;
+        let (width, escapes, escape_bytes) = unpack_header(packed);
         let (high_bits, low_bits) = check_split(u64::from(seeds), check_bits);
         let upper_bits = u64::from(seeds) + (1 << high_bits);
-        let bucket = Self {
-            bytes,
-            seeds,
-            width,
-            escapes,
-            low_bits,
-            upper_bits,
-        };
-        if bytes.is_empty() {
-            return Ok(bucket);
-        }
-        let bits = upper_bits + u64::from(seeds) * u64::from(low_bits + width);
-        let expected = (SKETCH_HEADER_BYTES as u64 + 4 * u64::from(escapes)) + bits.div_ceil(8);
+        let bits_count = upper_bits + u64::from(seeds) * u64::from(low_bits + width);
+        let escape_table_bytes = u64::from(escape_bytes) * u64::from(escapes);
+        let expected = SKETCH_HEADER_BYTES as u64 + escape_table_bytes + bits_count.div_ceil(8);
         if seeds == 0
             || width > 32
-            || u64::from(escapes) > 1u64 << width
+            || u64::from(escapes) > (1u64 << width)
+            || (escapes == 0 && escape_bytes != 1)
             || expected != bytes.len() as u64
         {
             return Err(damaged());
         }
-        Ok(bucket)
+        let bits_start = SKETCH_HEADER_BYTES + escape_table_bytes as usize;
+        Ok(Self {
+            bytes,
+            bits: &bytes[bits_start..],
+            seeds,
+            width,
+            escapes,
+            escape_bytes: escape_bytes as u8,
+            low_bits,
+            upper_bits,
+        })
     }
 
     /// Stored seeds in the bucket.
@@ -117,22 +187,48 @@ impl<'a> SketchBucket<'a> {
     /// The place of the seed with this check value among the seeds of the bucket, and its color
     /// set id.
     pub fn find(&self, check: u64) -> Option<(u32, u32)> {
-        let bits = self.bits();
-        let group = check >> self.low_bits;
+        if self.seeds == 0 {
+            return None;
+        }
+        let bits = self.bits;
+        let low_bits = self.low_bits;
+        let group = check >> low_bits;
         // The seeds of a high part follow the zero that ends the group before it.
-        let mut position = match group.checked_sub(1) {
+        let position = match group.checked_sub(1) {
             None => 0,
             Some(before) => select(bits, 0, self.upper_bits, before, false)? + 1,
         };
-        let mut place = position.checked_sub(group)?;
-        let wanted = check & ((1 << self.low_bits) - 1);
-        while position < self.upper_bits && read_bits(bits, position, 1) == 1 {
-            let low = self.low_part(place);
-            if low >= wanted {
-                let place = place as u32;
-                return (low == wanted).then(|| (place, self.color_set(place)));
+        let start_place = position.checked_sub(group)?;
+        let group_len = count_ones_run(bits, position, self.upper_bits);
+        if group_len == 0 {
+            return None;
+        }
+        let wanted = check & ((1u64 << low_bits) - 1);
+        let low_stride = u64::from(low_bits);
+        if group_len < GROUP_BINARY_SEARCH_MIN {
+            for place in start_place..start_place + group_len {
+                let low = read_bits(bits, self.upper_bits + place * low_stride, low_bits);
+                if low >= wanted {
+                    let place = place as u32;
+                    return (low == wanted).then(|| (place, self.color_set(place)));
+                }
             }
-            (place, position) = (place + 1, position + 1);
+            return None;
+        }
+        let mut lo = 0u64;
+        let mut hi = group_len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let place = start_place + mid;
+            let low = read_bits(bits, self.upper_bits + place * low_stride, low_bits);
+            match low.cmp(&wanted) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    let place = place as u32;
+                    return Some((place, self.color_set(place)));
+                }
+            }
         }
         None
     }
@@ -140,20 +236,21 @@ impl<'a> SketchBucket<'a> {
     /// The check value of the seed at `place`.
     pub fn check(&self, place: u32) -> u64 {
         let place = u64::from(place);
-        let position = select(self.bits(), 0, self.upper_bits, place, true).unwrap_or(place);
+        let position = select(self.bits, 0, self.upper_bits, place, true).unwrap_or(place);
         ((position - place) << self.low_bits) | self.low_part(place)
     }
 
+    #[inline]
     fn low_part(&self, place: u64) -> u64 {
         let bit = self.upper_bits + place * u64::from(self.low_bits);
-        read_bits(self.bits(), bit, self.low_bits)
+        read_bits(self.bits, bit, self.low_bits)
     }
 
     /// The color set id of the seed at `place`.
     pub fn color_set(&self, place: u32) -> u32 {
         let start = self.upper_bits + u64::from(self.seeds) * u64::from(self.low_bits);
         let value = read_bits(
-            self.bits(),
+            self.bits,
             start + u64::from(place) * u64::from(self.width),
             self.width,
         );
@@ -162,13 +259,9 @@ impl<'a> SketchBucket<'a> {
             return value as u32;
         }
         // The size check of `decode` keeps every escaped id inside the bucket.
-        let at = SKETCH_HEADER_BYTES + 4 * (value - direct) as usize;
-        u32_at(self.bytes, at).unwrap_or_default()
-    }
-
-    fn bits(&self) -> &'a [u8] {
-        let start = SKETCH_HEADER_BYTES + 4 * self.escapes as usize;
-        self.bytes.get(start..).unwrap_or_default()
+        let escape_bytes = usize::from(self.escape_bytes);
+        let at = SKETCH_HEADER_BYTES + escape_bytes * (value - direct) as usize;
+        read_le_var(self.bytes, at, u32::from(self.escape_bytes))
     }
 }
 
@@ -179,16 +272,20 @@ fn check_split(seeds: u64, check_bits: u32) -> (u32, u32) {
     (high_bits, check_bits - high_bits)
 }
 
-/// The id width and escape count with the fewest bits for these values.
-fn choose_width(ids: &[u32]) -> (u32, usize) {
+/// The id width, escape count, and escaped-value byte width (1..=4) with the fewest bits for
+/// these values.
+fn choose_width(ids: &[u32]) -> (u32, usize, u32) {
     if ids.is_empty() {
-        return (0, 0);
+        return (0, 0, 1);
     }
     let mut sorted = ids.to_vec();
     sorted.sort_unstable();
     let count = sorted.len();
-    let max = u64::from(sorted[count - 1]);
-    let mut best = (bits_needed(max), 0);
+    let max_u32 = sorted[count - 1];
+    let max = u64::from(max_u32);
+    let escape_bytes = bytes_for_value(max_u32);
+    let escape_bits = u64::from(escape_bytes) * 8;
+    let mut best = (bits_needed(max), 0usize, 1u32);
     let mut best_cost = count as u64 * u64::from(best.0);
     for width in 0..best.0 {
         let base_cost = count as u64 * u64::from(width);
@@ -196,7 +293,7 @@ fn choose_width(ids: &[u32]) -> (u32, usize) {
             break;
         }
         let slots = 1u64 << width;
-        let max_escapes = ((best_cost - 1 - base_cost) / 32)
+        let max_escapes = ((best_cost - 1 - base_cost) / escape_bits)
             .min(slots)
             .min(count.min(MAX_ESCAPES) as u64) as usize;
         // Least fixed point of f(e) = count(v >= slots - e): any valid escape count e* >= f(e)
@@ -205,8 +302,8 @@ fn choose_width(ids: &[u32]) -> (u32, usize) {
         while escapes <= max_escapes {
             let direct = slots - escapes as u64;
             if escapes == count || u64::from(sorted[count - 1 - escapes]) < direct {
-                let cost = base_cost + 32 * escapes as u64;
-                (best, best_cost) = ((width, escapes), cost);
+                let cost = base_cost + escape_bits * escapes as u64;
+                (best, best_cost) = ((width, escapes, escape_bytes), cost);
                 break;
             }
             let cut = sorted[..count - escapes].partition_point(|&id| u64::from(id) < direct);
@@ -228,15 +325,15 @@ pub(crate) fn encode_locator_bucket(
     if seed_pairs.is_empty() {
         return;
     }
-    let (width, escapes) = choose_width(locations);
+    let (width, escapes, escape_bytes) = choose_width(locations);
     out.extend_from_slice(&(pair_locations.len() as u32).to_le_bytes());
     out.extend_from_slice(&(locations.len() as u32).to_le_bytes());
-    out.extend_from_slice(&((width << 24) | escapes as u32).to_le_bytes());
+    out.extend_from_slice(&pack_header(width, escapes, escape_bytes).to_le_bytes());
     let direct = (1u64 << width) - escapes as u64;
     if escapes > 0 {
         for &location in locations {
             if u64::from(location) >= direct {
-                out.extend_from_slice(&location.to_le_bytes());
+                push_le_var(out, location, escape_bytes);
             }
         }
     }
@@ -268,6 +365,7 @@ pub struct LocatorBucket<'a> {
     pairs: u64,
     locations: u64,
     width: u32,
+    escape_bytes: u8,
     direct: u64,
 }
 
@@ -281,6 +379,7 @@ impl<'a> LocatorBucket<'a> {
                 pairs: 0,
                 locations: 0,
                 width: 0,
+                escape_bytes: 1,
                 direct: 0,
             });
         }
@@ -288,24 +387,26 @@ impl<'a> LocatorBucket<'a> {
         let pairs = u64::from(u32_at(bytes, 0).ok_or_else(damaged)?);
         let locations = u64::from(u32_at(bytes, 4).ok_or_else(damaged)?);
         let packed = u32_at(bytes, 8).ok_or_else(damaged)?;
-        let (width, escapes) = (packed >> 24, packed & 0x00ff_ffff);
+        let (width, escapes, escape_bytes) = unpack_header(packed);
         let bits = pairs + locations * (1 + u64::from(width));
-        let escape_bytes = 4 * u64::from(escapes);
-        let expected = LOCATOR_HEADER_BYTES as u64 + escape_bytes + bits.div_ceil(8);
+        let escape_table_bytes = u64::from(escape_bytes) * u64::from(escapes);
+        let expected = LOCATOR_HEADER_BYTES as u64 + escape_table_bytes + bits.div_ceil(8);
         if width > 32
             || u64::from(escapes) > (1u64 << width)
+            || (escapes == 0 && escape_bytes != 1)
             || pairs > locations
             || expected != bytes.len() as u64
         {
             return Err(damaged());
         }
-        let bits_start = LOCATOR_HEADER_BYTES + 4 * escapes as usize;
+        let bits_start = LOCATOR_HEADER_BYTES + escape_table_bytes as usize;
         Ok(Self {
             bytes,
             bits: &bytes[bits_start..],
             pairs,
             locations,
             width,
+            escape_bytes: escape_bytes as u8,
             direct: (1u64 << width) - u64::from(escapes),
         })
     }
@@ -318,8 +419,9 @@ impl<'a> LocatorBucket<'a> {
             return value as u32;
         }
         // The size check of `decode` keeps every escaped value inside the bucket.
-        let at = LOCATOR_HEADER_BYTES + 4 * (value - self.direct) as usize;
-        u32_at(self.bytes, at).unwrap_or_default()
+        let escape_bytes = usize::from(self.escape_bytes);
+        let at = LOCATOR_HEADER_BYTES + escape_bytes * (value - self.direct) as usize;
+        read_le_var(self.bytes, at, u32::from(self.escape_bytes))
     }
 
     /// Appends the seed location values of the seed at `place` in the entry at `rank` of its
@@ -503,6 +605,38 @@ fn mask_bits(width: u32) -> u64 {
     } else {
         (1u64 << width) - 1
     }
+}
+
+/// Number of consecutive 1-bits starting at bit `start` before `end`, using word-level scans.
+#[inline]
+fn count_ones_run(bits: &[u8], start: u64, end: u64) -> u64 {
+    if start >= end {
+        return 0;
+    }
+    let limit = end - start;
+    let byte_idx = (start / 8) as usize;
+    let shift = (start % 8) as u32;
+    let word = read_word_padded(bits, byte_idx) >> shift;
+    let avail = u64::from(64 - shift).min(limit);
+    let ones = u64::from(word.trailing_ones());
+    if ones < avail {
+        return ones;
+    }
+    let mut total = avail;
+    let mut pos = start + total;
+    while pos < end {
+        let byte_idx = (pos / 8) as usize;
+        let shift = (pos % 8) as u32;
+        let word = read_word_padded(bits, byte_idx) >> shift;
+        let avail = u64::from(64 - shift).min(end - pos);
+        let ones = u64::from(word.trailing_ones());
+        if ones < avail {
+            return total + ones;
+        }
+        total += avail;
+        pos += avail;
+    }
+    total
 }
 
 /// The offset (from `start`) of the bit with index `index` among the bits equal to `one` in the
@@ -700,26 +834,29 @@ mod tests {
         assert!(LocatorBucket::decode(&bytes[4..]).is_err());
     }
 
-    fn choose_width_naive(ids: &[u32]) -> (u32, usize) {
+    fn choose_width_naive(ids: &[u32]) -> (u32, usize, u32) {
         if ids.is_empty() {
-            return (0, 0);
+            return (0, 0, 1);
         }
         let mut sorted = ids.to_vec();
         sorted.sort_unstable();
         let count = sorted.len();
-        let max = u64::from(sorted[count - 1]);
-        let mut best = (bits_needed(max), 0);
+        let max_u32 = sorted[count - 1];
+        let max = u64::from(max_u32);
+        let escape_bytes = bytes_for_value(max_u32);
+        let escape_bits = u64::from(escape_bytes) * 8;
+        let mut best = (bits_needed(max), 0, 1u32);
         let mut best_cost = count as u64 * u64::from(best.0);
         for width in 0..best.0 {
             let slots = 1u64 << width;
             for escapes in 0..=count.min(MAX_ESCAPES) {
-                let cost = count as u64 * u64::from(width) + 32 * escapes as u64;
+                let cost = count as u64 * u64::from(width) + escape_bits * escapes as u64;
                 if cost >= best_cost || escapes as u64 > slots {
                     break;
                 }
                 let direct = slots - escapes as u64;
                 if escapes == count || u64::from(sorted[count - 1 - escapes]) < direct {
-                    (best, best_cost) = ((width, escapes), cost);
+                    (best, best_cost) = ((width, escapes, escape_bytes), cost);
                     break;
                 }
             }
@@ -734,6 +871,13 @@ mod tests {
             vec![0],
             vec![0, 0, 0],
             vec![1],
+            vec![255],
+            vec![0, 0, 0, 0, 255],
+            vec![0, 0, 0, 0, 256],
+            vec![0, 0, 0, 0, 65_535],
+            vec![0, 0, 0, 0, 65_536],
+            vec![0, 0, 0, 0, 0x00ff_ffff],
+            vec![0, 0, 0, 0, 0x0100_0000],
             vec![u32::MAX],
             vec![0, 0, 100],
             vec![2, 2, 2, 5],
@@ -748,9 +892,9 @@ mod tests {
             assert_eq!(choose_width(case), choose_width_naive(case), "{case:?}");
         }
         let mut draws = rng(0xc005e);
-        for _ in 0..300 {
+        for _ in 0..400 {
             let len = draws.random_range(1..250);
-            let mode = draws.random_range(0..4);
+            let mode = draws.random_range(0..6);
             let values: Vec<u32> = (0..len)
                 .map(|_| match mode {
                     0 => match draws.random_range(0..25) {
@@ -759,6 +903,14 @@ mod tests {
                     },
                     1 => draws.random_range(0..32),
                     2 => draws.random_range(0..1 << 16),
+                    3 => match draws.random_range(0..15) {
+                        0 => draws.random_range(128..=255),
+                        _ => draws.random_range(0..8),
+                    },
+                    4 => match draws.random_range(0..15) {
+                        0 => draws.random_range(0x0001_0000..=0x00ff_ffff),
+                        _ => draws.random_range(0..32),
+                    },
                     _ => match draws.random_range(0..6) {
                         0 => draws.random_range(0..16),
                         1 => draws.random_range(12..20),
@@ -767,6 +919,165 @@ mod tests {
                 })
                 .collect();
             assert_eq!(choose_width(&values), choose_width_naive(&values));
+        }
+    }
+
+    #[test]
+    fn variable_width_escapes_round_trip_all_boundaries() {
+        let boundaries: &[(u32, u32)] = &[
+            (255, 1),
+            (256, 2),
+            (65_535, 2),
+            (65_536, 3),
+            (0x00ff_ffff, 3),
+            (0x0100_0000, 4),
+            (u32::MAX, 4),
+        ];
+        for &(outlier, expected_escape_bytes) in boundaries {
+            // 64 zeros plus 2 outliers force compact escapes at `expected_escape_bytes`.
+            let mut ids = vec![0u32; 64];
+            ids[11] = outlier;
+            ids[53] = outlier.saturating_sub(1).max(16);
+            let (width, escapes, escape_bytes) = choose_width(&ids);
+            assert!(escapes >= 1, "outlier={outlier}");
+            assert_eq!(escape_bytes, expected_escape_bytes, "outlier={outlier}");
+            assert!(width <= 8);
+
+            // SketchBucket round-trip & header inspection.
+            let seeds: Vec<(u64, u32)> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| ((i as u64) * 37 + 5, id))
+                .collect();
+            let mut sbytes = Vec::new();
+            encode_sketch_bucket(&seeds, 20, &mut sbytes);
+            let packed = u32_at(&sbytes, 4).unwrap();
+            let (dec_w, dec_e, dec_eb) = unpack_header(packed);
+            assert_eq!(
+                (dec_w, dec_e as usize, dec_eb),
+                (width, escapes, escape_bytes)
+            );
+            let sbucket = SketchBucket::decode(&sbytes, 20).unwrap();
+            for (place, &(check, id)) in seeds.iter().enumerate() {
+                assert_eq!(sbucket.find(check), Some((place as u32, id)));
+                assert_eq!(sbucket.color_set(place as u32), id);
+            }
+
+            // LocatorBucket round-trip & header inspection.
+            let seed_pairs = vec![1u32; ids.len()];
+            let pair_locations = vec![1u32; ids.len()];
+            let mut lbytes = Vec::new();
+            encode_locator_bucket(&seed_pairs, &pair_locations, &ids, &mut lbytes);
+            let lpacked = u32_at(&lbytes, 8).unwrap();
+            let (lw, le, leb) = unpack_header(lpacked);
+            assert_eq!((lw, le as usize, leb), (width, escapes, escape_bytes));
+            let lbucket = LocatorBucket::decode(&lbytes).unwrap();
+            let mut decoded = Vec::new();
+            lbucket
+                .for_each(|_, _, v| {
+                    decoded.push(v);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(decoded, ids);
+        }
+
+        // Edge case: all zeros (no escapes) and empty buckets.
+        let zero_seeds: Vec<(u64, u32)> = (0..10u64).map(|i| (i * 13, 0)).collect();
+        let mut bytes = Vec::new();
+        encode_sketch_bucket(&zero_seeds, 16, &mut bytes);
+        assert_eq!(unpack_header(u32_at(&bytes, 4).unwrap()), (0, 0, 1));
+        let bucket = SketchBucket::decode(&bytes, 16).unwrap();
+        for (place, &(check, id)) in zero_seeds.iter().enumerate() {
+            assert_eq!(bucket.find(check), Some((place as u32, id)));
+        }
+        // Reject non-canonical escape_bytes when escapes == 0.
+        let mut bad = bytes.clone();
+        bad[7] |= 0x40;
+        assert!(SketchBucket::decode(&bad, 16).is_err());
+
+        // Edge case: every entry escaped (e.g. width=1, escapes=2 on 2 large distinct values?
+        // width=1 has slots=2, escapes=2 -> direct=0; check manually constructed valid all-escaped
+        // buckets of width=0..2).
+        let all_escaped_seeds = vec![(10u64, 255u32)];
+        let mut buf = Vec::new();
+        encode_sketch_bucket(&all_escaped_seeds, 16, &mut buf);
+        assert_eq!(
+            SketchBucket::decode(&buf, 16).unwrap().find(10),
+            Some((0, 255))
+        );
+        // Empty locator bucket.
+        let mut empty_loc = Vec::new();
+        encode_locator_bucket(&[], &[], &[], &mut empty_loc);
+        assert!(empty_loc.is_empty());
+        assert!(LocatorBucket::decode(&empty_loc).is_ok());
+    }
+
+    #[test]
+    fn sketch_find_word_scan_and_binary_search_match_dense_groups() {
+        // Test count_ones_run against bit-by-bit reference across word boundaries.
+        let mut draws = rng(0x1111_2222);
+        let mut data = vec![0u8; 32];
+        for byte in &mut data {
+            *byte = draws.random();
+        }
+        // Put a long run of 100 consecutive ones starting at bit 37.
+        for bit in 37..137u64 {
+            data[(bit / 8) as usize] |= 1 << (bit % 8);
+        }
+        for start in [0u64, 1, 7, 8, 36, 37, 38, 63, 64, 65, 100, 136, 137, 250] {
+            for end in [start, start + 1, start + 7, start + 64, start + 120, 256] {
+                let end = end.min(256);
+                let expected = (start..end)
+                    .take_while(|&bit| read_bits(&data, bit, 1) == 1)
+                    .count() as u64;
+                assert_eq!(
+                    count_ones_run(&data, start, end),
+                    expected,
+                    "start={start} end={end}"
+                );
+            }
+        }
+
+        // Construct buckets where many seeds share the exact same high bits (group_len = 1, 7, 8,
+        // 15, 70), exercising linear scan, binary search, and multi-word unary run counting.
+        let check_bits = 24u32;
+        for group_size in [1usize, 7, 8, 15, 70] {
+            let total_seeds = group_size + 4;
+            let (_, low_bits) = check_split(total_seeds as u64, check_bits);
+            let target_high = 1u64;
+            let mut seeds: Vec<(u64, u32)> = Vec::new();
+            seeds.push((0, 5));
+            for i in 0..group_size {
+                let low = (i as u64) * 5 + 3;
+                let check = (target_high << low_bits) | low;
+                seeds.push((check, (i as u32) * 17 + 1));
+            }
+            let next_high = 2u64;
+            seeds.push(((next_high << low_bits) | 1, 99));
+            seeds.push(((next_high << low_bits) | 9, 1_000_000));
+            seeds.push(((next_high << low_bits) | 15, 2));
+            let mut encoded = Vec::new();
+            encode_sketch_bucket(&seeds, check_bits, &mut encoded);
+            let bucket = SketchBucket::decode(&encoded, check_bits).unwrap();
+            for (place, &(check, id)) in seeds.iter().enumerate() {
+                assert_eq!(
+                    bucket.find(check),
+                    Some((place as u32, id)),
+                    "group_size={group_size} place={place}"
+                );
+                assert_eq!(bucket.check(place as u32), check);
+                // Probe immediate neighbours that are absent.
+                if check > 0 && seeds.binary_search_by_key(&(check - 1), |s| s.0).is_err() {
+                    assert_eq!(bucket.find(check - 1), None);
+                }
+                if seeds.binary_search_by_key(&(check + 1), |s| s.0).is_err() {
+                    assert_eq!(bucket.find(check + 1), None);
+                }
+            }
+            // Probe empty group and out-of-range check value.
+            assert_eq!(bucket.find((3u64 << low_bits) | 7), None);
+            assert_eq!(bucket.find(1u64 << check_bits), None);
         }
     }
 
