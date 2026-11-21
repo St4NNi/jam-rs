@@ -14,12 +14,16 @@ const LARGE_READ: usize = 256 << 10;
 /// Bytes per read when a source is copied into memory; the reads run on all threads.
 const COPY_CHUNK: usize = 8 << 20;
 
+/// Smallest mapping size that asks Linux for transparent huge pages.
+#[cfg(target_os = "linux")]
+const HUGE_PAGE_MIN: usize = 2 << 20;
+
 /// A local file mapped into memory, or a copy of a source in anonymous memory, read by offset.
 /// It suits files that are read whole or often, such as the sketch.
 pub struct MappedFile {
     map: Option<memmap2::Mmap>,
-    /// Whether the bytes are a copy in anonymous memory, which hints cannot speed up.
-    anonymous: bool,
+    /// Whether the bytes are already in RAM (anonymous copy or tmpfs), where hints cannot help.
+    in_ram: bool,
 }
 
 impl MappedFile {
@@ -31,10 +35,11 @@ impl MappedFile {
             source,
         };
         let file = std::fs::File::open(path).map_err(failed)?;
+        let on_tmpfs = super::local::is_tmpfs_file(&file);
         if file.metadata().map_err(failed)?.len() == 0 {
             return Ok(Self {
                 map: None,
-                anonymous: false,
+                in_ram: on_tmpfs,
             });
         }
         let mut options = memmap2::MmapOptions::new();
@@ -43,9 +48,10 @@ impl MappedFile {
         }
         // SAFETY: the files are written once under another name, then renamed, and never changed.
         let map = unsafe { options.map(&file).map_err(failed)? };
+        advise_huge_page(&map);
         Ok(Self {
             map: Some(map),
-            anonymous: false,
+            in_ram: on_tmpfs,
         })
     }
 
@@ -55,10 +61,11 @@ impl MappedFile {
         if size == 0 {
             return Ok(Self {
                 map: None,
-                anonymous: true,
+                in_ram: true,
             });
         }
         let mut map = memmap2::MmapMut::map_anon(size)?;
+        advise_huge_page_mut(&map);
         map.par_chunks_mut(COPY_CHUNK)
             .enumerate()
             .try_for_each(|(index, chunk)| {
@@ -66,7 +73,7 @@ impl MappedFile {
             })?;
         Ok(Self {
             map: Some(map.make_read_only()?),
-            anonymous: true,
+            in_ram: true,
         })
     }
 
@@ -74,6 +81,24 @@ impl MappedFile {
     pub fn bytes(&self) -> &[u8] {
         self.map.as_deref().unwrap_or_default()
     }
+}
+
+fn advise_huge_page(map: &memmap2::Mmap) {
+    #[cfg(target_os = "linux")]
+    if map.len() >= HUGE_PAGE_MIN {
+        let _ = map.advise(memmap2::Advice::HugePage);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = map;
+}
+
+fn advise_huge_page_mut(map: &memmap2::MmapMut) {
+    #[cfg(target_os = "linux")]
+    if map.len() >= HUGE_PAGE_MIN {
+        let _ = map.advise(memmap2::Advice::HugePage);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = map;
 }
 
 impl ReadAt for MappedFile {
@@ -92,10 +117,10 @@ impl ReadAt for MappedFile {
         slice_at(self.bytes(), offset, length).map(visit).is_some()
     }
 
-    /// Asks the kernel for the pages of a mapped file. A copy in anonymous memory is all in RAM
-    /// already, so its hints are left out, which saves a system call per read.
+    /// Asks the kernel for the pages of a mapped file. Bytes already in RAM (anonymous memory or
+    /// tmpfs) skip the hint, which saves a system call per read.
     fn will_need(&self, offset: u64, length: u64) {
-        let Some(map) = self.map.as_ref().filter(|_| !self.anonymous) else {
+        let Some(map) = self.map.as_ref().filter(|_| !self.in_ram) else {
             return;
         };
         let (Ok(offset), Ok(length)) = (usize::try_from(offset), usize::try_from(length)) else {
@@ -135,5 +160,19 @@ mod tests {
                 .bytes()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn huge_page_mapping_keeps_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("large");
+        let size = (2 << 20) + 123;
+        let data: Vec<u8> = (0..=251).cycle().take(size).collect();
+        std::fs::write(&path, &data).unwrap();
+        let mapped = MappedFile::open(&path, false).unwrap();
+        assert_eq!(mapped.bytes(), data);
+        let copied = MappedFile::read_from(&data).unwrap();
+        assert_eq!(copied.bytes(), data);
+        assert!(copied.in_ram);
     }
 }

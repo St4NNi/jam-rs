@@ -15,11 +15,41 @@ pub struct LocalFile {
     size: u64,
     /// Whether the file lies on CephFS, where each read costs much system time.
     on_ceph: bool,
+    /// Whether the file lies on tmpfs, where its bytes already reside in RAM.
+    on_tmpfs: bool,
 }
 
 /// The `f_type` of CephFS in `statfs`.
 #[cfg(target_os = "linux")]
 const CEPH_SUPER_MAGIC: i64 = 0x00c3_6400;
+
+/// Whether a Linux `statfs::f_type` value names tmpfs.
+#[cfg(target_os = "linux")]
+pub(crate) fn is_tmpfs_magic(f_type: i64) -> bool {
+    f_type == libc::TMPFS_MAGIC as i64
+}
+
+/// The Linux filesystem magic of an open file descriptor, if `fstatfs` succeeds.
+#[cfg(target_os = "linux")]
+fn fs_type(file: &File) -> Option<i64> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is open, and `stats` is written by the call before use.
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::fstatfs(file.as_raw_fd(), &mut stats) } == 0).then_some(stats.f_type as i64)
+}
+
+/// Whether `file` resides on tmpfs (Linux only).
+pub(crate) fn is_tmpfs_file(file: &File) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        fs_type(file).is_some_and(is_tmpfs_magic)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = file;
+        false
+    }
+}
 
 impl LocalFile {
     /// Opens the file at `path` for reading.
@@ -32,22 +62,29 @@ impl LocalFile {
         let file = File::open(path).map_err(failed)?;
         let size = file.metadata().map_err(failed)?.len();
         #[cfg(target_os = "linux")]
-        let on_ceph = {
+        let (on_ceph, on_tmpfs) = {
             use std::os::fd::AsRawFd;
             // SAFETY: the descriptor is open, and the call only sets advice.
             unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
-            // SAFETY: the descriptor is open, and `stats` is written by the call before use.
-            let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
-            let known = unsafe { libc::fstatfs(file.as_raw_fd(), &mut stats) } == 0;
-            known && stats.f_type as i64 == CEPH_SUPER_MAGIC
+            let magic = fs_type(&file);
+            (
+                magic == Some(CEPH_SUPER_MAGIC),
+                magic.is_some_and(is_tmpfs_magic),
+            )
         };
         #[cfg(not(target_os = "linux"))]
-        let on_ceph = false;
+        let (on_ceph, on_tmpfs) = (false, false);
         Ok(Self {
             file,
             size,
             on_ceph,
+            on_tmpfs,
         })
+    }
+
+    /// Whether the file lies on tmpfs, where its pages already live in RAM.
+    pub fn is_tmpfs(&self) -> bool {
+        self.on_tmpfs
     }
 }
 
@@ -129,6 +166,26 @@ mod tests {
         // A temporary directory is not on CephFS.
         assert_eq!(file.read_cost(), ReadCost::Local);
         assert!(LocalFile::open(directory.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn tmpfs_detection_matches_magic() {
+        #[cfg(target_os = "linux")]
+        {
+            assert!(is_tmpfs_magic(libc::TMPFS_MAGIC as i64));
+            assert!(!is_tmpfs_magic(CEPH_SUPER_MAGIC));
+            assert!(!is_tmpfs_magic(0));
+            if let Ok(shm) = File::open("/dev/shm") {
+                if let Some(magic) = fs_type(&shm) {
+                    assert_eq!(is_tmpfs_file(&shm), is_tmpfs_magic(magic));
+                }
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("probe");
+        std::fs::write(&path, b"hello").unwrap();
+        let local = LocalFile::open(&path).unwrap();
+        assert_eq!(local.is_tmpfs(), is_tmpfs_file(&local.file));
     }
 
     #[test]

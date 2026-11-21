@@ -340,7 +340,10 @@ impl ShardFiles {
             }
             // A pin on disk is mapped, so a warm read is a copy from the page cache without a
             // system call. On CephFS each fault would cost a remote read, so it is read by offset.
+            // A RAM pin already living on tmpfs is mapped directly instead of copying into a
+            // second anonymous RAM buffer.
             let local: Arc<dyn ReadAt> = match pin.place {
+                Place::Ram if file.is_tmpfs() => Arc::new(MappedFile::open(path, false)?),
                 Place::Ram => Arc::new(MappedFile::read_from(&file)?),
                 Place::Ssd if file.read_cost() != ReadCost::Local => Arc::new(file),
                 Place::Ssd => Arc::new(MappedFile::open(path, false)?),
