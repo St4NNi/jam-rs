@@ -152,7 +152,7 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
     // Keep bounded concurrent assemblies open to feed the single unified pool; when only one
     // large tail assembly remains, it uses all `threads` cores instead of idling sibling pools.
     let at_once = threads
-        .div_ceil(8)
+        .div_ceil(2)
         .clamp(1, MAX_CONCURRENT_ASSEMBLIES)
         .min(assemblies.len().max(1));
     // Process-wide stage-3 memory budget; `Screener`'s memory admission coordinates concurrent

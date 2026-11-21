@@ -222,11 +222,11 @@ impl AlignmentWorkspace {
                 .saturating_sub(config.mismatch_score)
                 .max(1);
             let max_penalty =
-                ((query.len() as u64).saturating_mul(sub as u64) / 20).clamp(16, 512) as i32;
+                ((query.len() as u64).saturating_mul(sub as u64) / 40).clamp(16, 128) as i32;
             let band_diags = 2usize
                 .saturating_mul(config.band_width as usize)
                 .saturating_add(1);
-            let max_pool = (query.len().saturating_mul(band_diags) / 8).clamp(4_096, 262_144);
+            let max_pool = (query.len().saturating_mul(band_diags) / 32).clamp(2_048, 16_384);
             if let Some(raw) =
                 wfa::wfa_local(&mut self.wfa, query, contig, config, max_penalty, max_pool)?
             {

@@ -324,8 +324,14 @@ fn write_shard(
     };
     let path = directory.join(format!("{name}.{INDEX_EXTENSION}"));
     let writer = SeedWriter::create(&path, &options.temporary_directory, shape)?;
-    let (written_main, mut writer) =
-        stream_merge_tier(&active, u32::from(bucket_bits), &colors, locators, writer)?;
+    let (written_main, mut writer) = stream_merge_tier(
+        &active,
+        u32::from(bucket_bits),
+        main_seeds,
+        &colors,
+        locators,
+        writer,
+    )?;
     let mut overflow_filter = OverflowFilter::new(overflow_seeds);
     let mut written_overflow = 0u64;
     if overflow_bucket_bits > 0 {
@@ -394,6 +400,21 @@ fn build_active_inputs<'a>(shards: &'a [InputShard], part: &[EntrySource]) -> Ve
     active
 }
 
+/// Target seeds per streaming merge slice (~32k seeds) so small shards read each 64 KiB page once
+/// instead of thousands of times while huge multi-billion-seed shards stay bounded up to
+/// `2^max_bits` slices.
+const SEEDS_PER_SLICE: u64 = 32_768;
+
+fn choose_slice_bits(estimated_seeds: u64, max_bits: u32) -> u32 {
+    if max_bits == 0 || estimated_seeds < SEEDS_PER_SLICE {
+        return 0;
+    }
+    (estimated_seeds / SEEDS_PER_SLICE)
+        .next_power_of_two()
+        .trailing_zeros()
+        .min(max_bits)
+}
+
 /// Pass 1: sketch-only parallel k-way merge across key-range slices to count exact main and
 /// overflow distinct seeds and frequency-rank shared multi-entry color sets.
 fn count_and_rank(
@@ -403,12 +424,17 @@ fn count_and_rank(
     let counter = ColorCounter::new();
     let main_seeds = AtomicU64::new(0);
     let overflow_seeds = AtomicU64::new(0);
-    let main_bits = active
+    let max_main_bits = active
         .iter()
         .map(|input| input.seeds.bucket_bits())
         .max()
-        .unwrap_or(8)
-        .clamp(8, 12);
+        .unwrap_or(0)
+        .min(12);
+    let est_main: u64 = active
+        .iter()
+        .map(|input| input.seeds.main_seed_count())
+        .sum();
+    let main_bits = choose_slice_bits(est_main, max_main_bits);
     count_tier(active, false, main_bits, &main_seeds, &counter)?;
     let max_ov_bits = active
         .iter()
@@ -416,7 +442,11 @@ fn count_and_rank(
         .max()
         .unwrap_or(0);
     if max_ov_bits > 0 {
-        let ov_bits = max_ov_bits.clamp(8, 10);
+        let est_ov: u64 = active
+            .iter()
+            .map(|input| input.seeds.overflow_seed_count())
+            .sum();
+        let ov_bits = choose_slice_bits(est_ov, max_ov_bits.min(10));
         count_tier(active, true, ov_bits, &overflow_seeds, &counter)?;
     }
     Ok((
@@ -472,11 +502,12 @@ fn count_tier(
 fn stream_merge_tier(
     active: &[ActiveInput<'_>],
     out_bucket_bits: u32,
+    main_seeds: u64,
     colors: &ColorTable,
     locators: bool,
     mut writer: SeedWriter,
 ) -> Result<(u64, SeedWriter), IndexError> {
-    let slice_bits = out_bucket_bits.min(12);
+    let slice_bits = choose_slice_bits(main_seeds, out_bucket_bits.min(12));
     let slices: Vec<usize> = (0..1usize << slice_bits).collect();
     let (send, receive) = std::sync::mpsc::sync_channel::<Vec<Vec<EncodedBucket>>>(1);
     let (encoded, pushed) = std::thread::scope(|scope| {
@@ -536,7 +567,7 @@ fn stream_merge_overflow(
     mut writer: SeedWriter,
     overflow_seeds: u64,
 ) -> Result<(u64, OverflowFilter, SeedWriter), IndexError> {
-    let slice_bits = out_bucket_bits.min(10);
+    let slice_bits = choose_slice_bits(overflow_seeds, out_bucket_bits.min(10));
     let slices: Vec<usize> = (0..1usize << slice_bits).collect();
     let (send, receive) = std::sync::mpsc::sync_channel::<Vec<Vec<EncodedBucket>>>(1);
     let (encoded, pushed) = std::thread::scope(|scope| {
