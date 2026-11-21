@@ -785,3 +785,120 @@ fn cancellation_stops_screen_early() {
     let result = screener.screen_assembly(&path, "assembly", control, &mut |_| Ok(()));
     assert!(matches!(result, Err(ScreenError::Stopped(_))), "{result:?}");
 }
+
+/// Exact lossless window deduplication across duplicate plasmids, shared cassettes at different
+/// offsets (forward and reverse), and widened windows matches undeduplicated output bit-for-bit
+/// while executing fewer stage-3 alignments.
+#[test]
+fn dedup_windows_matches_undeduplicated_bit_for_bit() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xded0);
+    let exact_plasmid = random_bases(&mut r, 4_000);
+    let cassette = random_bases(&mut r, 3_000);
+    // Two longer plasmids carrying the exact same cassette at different offsets with distinct
+    // flanks far enough away that initial flank-sized windows around the cassette match, plus a
+    // third plasmid whose match triggers window widening (flank = 500 < cassette).
+    let carrier_a = [
+        &random_bases(&mut r, 5_000)[..],
+        &cassette,
+        &random_bases(&mut r, 5_000),
+    ]
+    .concat();
+    let carrier_b = [
+        &random_bases(&mut r, 8_000)[..],
+        &cassette,
+        &random_bases(&mut r, 4_000),
+    ]
+    .concat();
+    let shard = plasmids(
+        directory.path(),
+        &[
+            ("dup_1", &exact_plasmid),
+            ("dup_2", &exact_plasmid),
+            ("dup_3", &exact_plasmid),
+            ("carrier_a", &carrier_a),
+            ("carrier_b", &carrier_b),
+        ],
+    );
+    let contigs = [
+        ("fwd_plasmid", exact_plasmid.clone()),
+        ("rev_cassette", reverse_complement(&cassette)),
+    ];
+    let dedup_cfg = ScreenConfig {
+        flank: 600,
+        dedup_windows: true,
+        rule: DecisionRule {
+            min_query_coverage: "0.2".parse().unwrap(),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..dedup_cfg.clone()
+    };
+    let (rep_dedup, sum_dedup) = screen(&shard, directory.path(), &contigs, &dedup_cfg);
+    let (rep_raw, sum_raw) = screen(&shard, directory.path(), &contigs, &raw_cfg);
+    assert_eq!(names(&rep_dedup), names(&rep_raw));
+    assert_eq!(
+        serde_json::to_string(&rep_dedup).unwrap(),
+        serde_json::to_string(&rep_raw).unwrap()
+    );
+    assert!(
+        sum_dedup.alignments < sum_raw.alignments,
+        "expected dedup ({}) to run fewer alignments than raw ({})",
+        sum_dedup.alignments,
+        sum_raw.alignments
+    );
+}
+
+/// Multi-contig entries hitting a fragment-byte limit reuse completed contigs across raises and
+/// match the unconstrained output bit-for-bit.
+#[test]
+fn multi_contig_retry_reuses_completed_contigs() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0x301);
+    let c0 = random_bases(&mut r, 3_000);
+    let c1 = random_bases(&mut r, 3_000);
+    let shard = index_of(directory.path(), &[("multi", &[&c0, &c1])]);
+    let contigs = [("a0", c0), ("a1", c1)];
+    let (expected, _) = screen(&shard, directory.path(), &contigs, &ScreenConfig::default());
+    assert_eq!(expected.len(), 2);
+
+    let mut limited = ScreenConfig::default();
+    limited.align.max_fragment_bytes = 1;
+    limited.align.memory_budget = 1 << 40;
+    let (actual, summary) = screen(&shard, directory.path(), &contigs, &limited);
+    assert_eq!(summary.limited_entries, 0);
+    assert_eq!(
+        serde_json::to_string(&actual).unwrap(),
+        serde_json::to_string(&expected).unwrap()
+    );
+}
+
+#[test]
+fn memory_admission_bounds_concurrent_raises() {
+    use super::dedup::MemoryAdmission;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let admission = Arc::new(MemoryAdmission::new(100));
+    let peak = Arc::new(AtomicU64::new(0));
+    let active = Arc::new(AtomicU64::new(0));
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let admission = Arc::clone(&admission);
+            let peak = Arc::clone(&peak);
+            let active = Arc::clone(&active);
+            scope.spawn(move || {
+                let _permit = admission.acquire(60).unwrap();
+                let now = active.fetch_add(60, Ordering::SeqCst) + 60;
+                peak.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                active.fetch_sub(60, Ordering::SeqCst);
+            });
+        }
+    });
+    assert!(peak.load(Ordering::SeqCst) <= 100);
+    assert_eq!(admission.in_use(), 0);
+}
