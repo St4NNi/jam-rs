@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::ServiceError;
-use super::client;
-use super::protocol::{Reply, SearchRequest};
+use super::client::PeerPool;
+use super::protocol::{OutboundFrame, RawReplyKind, Reply, SearchRequest};
 use super::shard::ServedShard;
 use crate::search::{SearchConfig, SearchControl};
 use iroh::{Endpoint, EndpointAddr};
@@ -27,6 +27,8 @@ pub struct ShardSearch {
     pub request: SearchRequest,
     /// The server's settings with the client's choices in place.
     pub config: SearchConfig,
+    /// Optional dedicated Rayon pool (e.g. fast lane) for the local search.
+    pub pool: Option<Arc<rayon::ThreadPool>>,
     /// When the search stops, from the request's deadline.
     pub deadline: Option<Instant>,
     /// Set when the client left; the own shard's search then ends.
@@ -34,10 +36,12 @@ pub struct ShardSearch {
 }
 
 /// The shards one search runs on: the own shard and, unless the request is local only, every
-/// peer, dialled through `endpoint`.
+/// peer, dialled through `endpoint` and `peer_pool`.
 pub struct Shards<'a> {
     /// The endpoint that dials the peers.
     pub endpoint: &'a Endpoint,
+    /// Persistent QUIC connections to peers.
+    pub peer_pool: &'a Arc<PeerPool>,
     /// The shard of this server.
     pub own: &'a Arc<ServedShard>,
     /// The servers of the other shards.
@@ -49,7 +53,7 @@ pub struct Shards<'a> {
 pub fn start(
     shards: &Shards<'_>,
     search: &Arc<ShardSearch>,
-    replies: &mpsc::Sender<Reply>,
+    replies: &mpsc::Sender<OutboundFrame>,
     running: OwnedSemaphorePermit,
 ) {
     let peers = if search.request.local_only {
@@ -58,9 +62,13 @@ pub fn start(
         shards.peers
     };
     for peer in peers {
-        let (endpoint, peer) = (shards.endpoint.clone(), peer.clone());
+        let (endpoint, pool, peer) = (
+            shards.endpoint.clone(),
+            Arc::clone(shards.peer_pool),
+            peer.clone(),
+        );
         let (search, replies) = (search.clone(), replies.clone());
-        tokio::spawn(async move { forward_peer(&endpoint, peer, &search, &replies).await });
+        tokio::spawn(async move { forward_peer(&endpoint, &pool, peer, &search, &replies).await });
     }
     let (shard, search, replies) = (shards.own.clone(), search.clone(), replies.clone());
     tokio::task::spawn_blocking(move || {
@@ -68,39 +76,48 @@ pub fn start(
             deadline: search.deadline,
             stop: &search.stop,
         };
-        shard.search(&search.request, &search.config, control, &replies);
+        shard.search_frames(
+            &search.request,
+            &search.config,
+            search.pool.as_deref(),
+            control,
+            &replies,
+        );
         drop(running);
     });
 }
 
-/// Forwards the messages of one peer. A peer that fails before its summary gets a failed summary,
-/// named by its node id.
+/// Forwards the raw postcard frames of one peer. A peer that fails before its summary gets a
+/// failed summary, named by its node id.
 async fn forward_peer(
     endpoint: &Endpoint,
+    peer_pool: &PeerPool,
     peer: EndpointAddr,
     search: &ShardSearch,
-    replies: &mpsc::Sender<Reply>,
+    replies: &mpsc::Sender<OutboundFrame>,
 ) {
     let id = peer.id;
-    if let Err(source) = relay(endpoint, peer, search, replies).await {
+    if let Err(source) = relay(endpoint, peer_pool, peer, search, replies).await {
         let error = ServiceError::Peer {
             peer: id,
             source: Box::new(source),
         };
         let failed = Reply::failed(id.to_string(), &search.request, &error);
         // A closed channel means the client left.
-        let _ = replies.send(failed).await;
+        let _ = replies.send(OutboundFrame::Message(failed)).await;
     }
 }
 
-/// Sends the search to `peer` and passes its messages on. Each wait ends at the deadline plus
-/// `PEER_GRACE`, and connecting also after `PEER_CONNECT`. An error after the peer's summary
-/// changes nothing, so it is dropped.
+/// Sends the search to `peer` over `peer_pool` and forwards its raw postcard frames verbatim
+/// without decode and re-encode. Each wait ends at the deadline plus `PEER_GRACE`, and
+/// connecting also after `PEER_CONNECT`. An error after the peer's summary changes nothing, so
+/// it is dropped.
 async fn relay(
     endpoint: &Endpoint,
+    peer_pool: &PeerPool,
     peer: EndpointAddr,
     search: &ShardSearch,
-    replies: &mpsc::Sender<Reply>,
+    replies: &mpsc::Sender<OutboundFrame>,
 ) -> Result<(), ServiceError> {
     let limit = search.deadline.map(|deadline| deadline + PEER_GRACE);
     let mut request = search.request.clone();
@@ -111,18 +128,18 @@ async fn relay(
     });
     let connected = Instant::now() + PEER_CONNECT;
     let connect_limit = limit.map_or(connected, |limit| limit.min(connected));
-    let connect = client::search(endpoint, peer, &request);
+    let connect = peer_pool.search(endpoint, peer, &request);
     let mut answer = within(Some(connect_limit), connect).await?;
     let mut summarized = false;
     loop {
-        let reply = match within(limit, answer.next()).await {
-            Ok(Some(reply)) => reply,
+        let (kind, frame) = match within(limit, answer.next_raw()).await {
+            Ok(Some(item)) => item,
             Ok(None) => return Ok(()),
             Err(_) if summarized => return Ok(()),
             Err(error) => return Err(error),
         };
-        summarized |= matches!(reply, Reply::Summary { .. });
-        if replies.send(reply).await.is_err() {
+        summarized |= kind == RawReplyKind::Summary;
+        if replies.send(OutboundFrame::Raw(frame)).await.is_err() {
             return Ok(());
         }
     }

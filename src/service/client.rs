@@ -3,14 +3,108 @@
 // SPDX-License-Identifier: MIT
 
 use super::ServiceError;
-use super::protocol::{ALPN, MessageReader, Reply, SearchRequest, framed, receive, send};
+use super::protocol::{
+    ALPN, MessageReader, RawReplyKind, Reply, SearchRequest, classify_reply_frame, framed, receive,
+    receive_raw, send,
+};
+use crate::storage::lock;
 use iroh::endpoint::Connection;
-use iroh::{Endpoint, EndpointAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio_util::bytes::Bytes;
 
 /// The messages of one search. Dropping it stops the stream, which stops the search.
 pub struct Answer {
     reader: MessageReader,
     _connection: Connection,
+}
+
+/// Persistent QUIC connection pool to peer servers, keyed by peer `EndpointId`.
+#[derive(Default)]
+pub struct PeerPool {
+    slots: Mutex<HashMap<EndpointId, Arc<tokio::sync::Mutex<Option<Connection>>>>>,
+}
+
+impl PeerPool {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn slot(&self, id: EndpointId) -> Arc<tokio::sync::Mutex<Option<Connection>>> {
+        let mut slots = lock(&self.slots);
+        Arc::clone(slots.entry(id).or_default())
+    }
+
+    /// Returns a live pooled connection to `peer`, connecting on demand.
+    pub async fn connect(
+        &self,
+        endpoint: &Endpoint,
+        peer: &EndpointAddr,
+    ) -> Result<Connection, ServiceError> {
+        let slot = self.slot(peer.id);
+        let mut guard = slot.lock().await;
+        if let Some(connection) = guard.as_ref()
+            && connection.close_reason().is_none()
+        {
+            return Ok(connection.clone());
+        }
+        let connection = endpoint.connect(peer.clone(), ALPN).await?;
+        *guard = Some(connection.clone());
+        Ok(connection)
+    }
+
+    /// Drops a cached connection if it matches `broken` so the next call reconnects.
+    async fn drop_if_same(&self, id: EndpointId, broken: &Connection) {
+        let slot = self.slot(id);
+        let mut guard = slot.lock().await;
+        if guard
+            .as_ref()
+            .is_some_and(|cached| cached.stable_id() == broken.stable_id())
+        {
+            *guard = None;
+        }
+    }
+
+    /// Sends `request` to `peer` over a pooled connection, transparently reconnecting once if the
+    /// cached connection was closed or reset.
+    pub async fn search(
+        &self,
+        endpoint: &Endpoint,
+        peer: EndpointAddr,
+        request: &SearchRequest,
+    ) -> Result<Answer, ServiceError> {
+        let first = self.connect(endpoint, &peer).await?;
+        match search_on(first.clone(), request).await {
+            Ok(answer) => Ok(answer),
+            Err(_) => {
+                self.drop_if_same(peer.id, &first).await;
+                let fresh = self.connect(endpoint, &peer).await?;
+                search_on(fresh, request).await
+            }
+        }
+    }
+
+    /// Number of currently cached peer connections (for tests).
+    #[cfg(test)]
+    pub(crate) fn cached_count(&self) -> usize {
+        lock(&self.slots).len()
+    }
+}
+
+/// Sends `request` over an existing QUIC connection on a new bidirectional stream.
+pub async fn search_on(
+    connection: Connection,
+    request: &SearchRequest,
+) -> Result<Answer, ServiceError> {
+    let (send_half, receive_half) = connection.open_bi().await?;
+    let (mut writer, reader) = framed(send_half, receive_half);
+    send(&mut writer, request).await?;
+    writer.get_mut().finish()?;
+    Ok(Answer {
+        reader,
+        _connection: connection,
+    })
 }
 
 /// Sends `request` to the server at `server` on its own connection and stream.
@@ -20,14 +114,7 @@ pub async fn search(
     request: &SearchRequest,
 ) -> Result<Answer, ServiceError> {
     let connection = endpoint.connect(server, ALPN).await?;
-    let (send_half, receive_half) = connection.open_bi().await?;
-    let (mut writer, reader) = framed(send_half, receive_half);
-    send(&mut writer, request).await?;
-    writer.get_mut().finish()?;
-    Ok(Answer {
-        reader,
-        _connection: connection,
-    })
+    search_on(connection, request).await
 }
 
 impl Answer {
@@ -39,6 +126,34 @@ impl Answer {
             Some(Reply::Refused { reason }) => Err(ServiceError::Refused(reason)),
             Some(reply) => Ok(Some(reply)),
             None => Err(ServiceError::EndedEarly),
+        }
+    }
+
+    /// The next raw postcard frame with its classification, or `None` after `Reply::End`.
+    /// Decodes only `End` and `Refused` control frames so record/summary frames can be forwarded
+    /// without decode and re-encode.
+    pub async fn next_raw(&mut self) -> Result<Option<(RawReplyKind, Bytes)>, ServiceError> {
+        let Some(frame) = receive_raw(&mut self.reader).await? else {
+            return Err(ServiceError::EndedEarly);
+        };
+        match classify_reply_frame(&frame) {
+            RawReplyKind::End => match postcard::from_bytes::<Reply>(&frame)? {
+                Reply::End => Ok(None),
+                Reply::Refused { reason } => Err(ServiceError::Refused(reason)),
+                _ => Ok(Some((RawReplyKind::Record, frame))),
+            },
+            RawReplyKind::Refused => match postcard::from_bytes::<Reply>(&frame)? {
+                Reply::Refused { reason } => Err(ServiceError::Refused(reason)),
+                Reply::End => Ok(None),
+                _ => Ok(Some((RawReplyKind::Record, frame))),
+            },
+            kind @ (RawReplyKind::Record | RawReplyKind::Summary) => Ok(Some((kind, frame))),
+            RawReplyKind::Unknown => match postcard::from_bytes::<Reply>(&frame)? {
+                Reply::End => Ok(None),
+                Reply::Refused { reason } => Err(ServiceError::Refused(reason)),
+                Reply::Summary { .. } => Ok(Some((RawReplyKind::Summary, frame))),
+                _ => Ok(Some((RawReplyKind::Record, frame))),
+            },
         }
     }
 }
