@@ -93,16 +93,20 @@ pub enum WireRequest {
     Align(AlignTask),
 }
 
+/// Result payload of a completed remote stage-3 alignment task.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AlignCompleted {
+    pub confirmed: Option<Confirmed>,
+    pub dropped: Option<DropReason>,
+    pub work: AlignStageWork,
+    pub resource_incomplete: bool,
+}
+
 /// A peer's response to one `AlignTask`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AlignReply {
     /// Stage 3 completed on the peer; carries the resulting `Confirmed` record or `DropReason`.
-    Completed {
-        confirmed: Option<Confirmed>,
-        dropped: Option<DropReason>,
-        work: AlignStageWork,
-        resource_incomplete: bool,
-    },
+    Completed(Box<AlignCompleted>),
     /// Peer has no idle capacity or could not open the sequence; caller falls back locally.
     Refused { reason: String },
 }

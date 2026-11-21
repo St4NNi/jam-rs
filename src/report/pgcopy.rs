@@ -73,7 +73,7 @@ pub fn decode_packed_page(bytes: &[u8]) -> Result<(u8, Vec<PackedPageEntry>), Bi
         return Err(BinaryError::Corrupt("packed page payload length mismatch"));
     }
     let mut entries = Vec::with_capacity(count);
-    for chunk in bytes[4..].chunks_exact(PACKED_PAIR_BYTES) {
+    for chunk in bytes[4..].as_chunks::<PACKED_PAIR_BYTES>().0 {
         entries.push(PackedPageEntry {
             peer_id: u32::from_le_bytes(chunk[0..4].try_into().unwrap()),
             identity: f32::from_bits(u32::from_le_bytes(chunk[4..8].try_into().unwrap())),

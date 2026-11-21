@@ -625,7 +625,7 @@ impl<'a> Searcher<'a> {
         config: &SearchConfig,
         control: SearchControl<'_>,
         events: &SyncSender<EntryEvent>,
-        stealer: &(dyn Fn(&LocatedEntry, usize) -> Option<(AlignStageWork, bool)> + Sync),
+        stealer: &Stage3StealerFn<'_>,
     ) -> Result<SearchSummary, SearchError> {
         let parts = (None, None, BatchParts::default());
         self.search_prepared_with_stealer(
@@ -656,6 +656,7 @@ impl<'a> Searcher<'a> {
         self.search_prepared_with_stealer(query, circular, config, control, events, parts, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn search_prepared_with_stealer(
         &self,
         query: &[u8],
@@ -664,7 +665,7 @@ impl<'a> Searcher<'a> {
         control: SearchControl<'_>,
         events: &SyncSender<EntryEvent>,
         (prepared, shared, parts): (Option<PreparedKmers>, Option<&SharedQuery>, BatchParts<'_>),
-        stealer: Option<&(dyn Fn(&LocatedEntry, usize) -> Option<(AlignStageWork, bool)> + Sync)>,
+        stealer: Option<&Stage3StealerFn<'_>>,
     ) -> Result<SearchSummary, SearchError> {
         config.validate()?;
         if config.last_stage != SearchStage::Sketch && !self.shard.seed_file().has_locators() {
@@ -1475,8 +1476,12 @@ struct Request<'a> {
     /// The entries that passed a limit of stage 3, with the error of the limit.
     passed: &'a Mutex<Vec<(LocatedEntry, AlignStageError)>>,
     /// Optional stage-3 work stealer invoked after stage 2 locates a candidate entry.
-    stealer: Option<&'a (dyn Fn(&LocatedEntry, usize) -> Option<(AlignStageWork, bool)> + Sync)>,
+    stealer: Option<&'a Stage3StealerFn<'a>>,
 }
+
+/// Callback that can offload a located entry's stage-3 alignment when backlog is high.
+pub type Stage3StealerFn<'a> =
+    dyn Fn(&LocatedEntry, usize) -> Option<(AlignStageWork, bool)> + Sync + 'a;
 
 /// What one worker thread keeps across entries: its buffers and its share of the work.
 #[derive(Default)]

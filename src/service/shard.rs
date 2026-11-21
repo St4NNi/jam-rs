@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::ServiceError;
-use super::protocol::{AlignReply, AlignTask, OutboundFrame, Reply, SearchRequest};
+use super::protocol::{AlignCompleted, AlignReply, AlignTask, OutboundFrame, Reply, SearchRequest};
 use crate::index::{ContigTable, IndexError, Location, PackedSequence, Shard};
 use crate::report::{Record, ReportError};
 use crate::search::{
@@ -190,12 +190,12 @@ impl ServedShard {
             EntryEvent::Dropped { reason, .. } => (None, Some(*reason)),
             _ => (None, None),
         };
-        Ok(AlignReply::Completed {
+        Ok(AlignReply::Completed(Box::new(AlignCompleted {
             confirmed,
             dropped,
             work,
             resource_incomplete,
-        })
+        })))
     }
 
     fn s3_for_remote(&self, runtime: &tokio::runtime::Handle) -> Result<&S3Config, ServiceError> {
@@ -311,6 +311,7 @@ impl ServedShard {
 
     /// Runs the search on a scoped thread and turns its kept events into messages. Leaving the
     /// loop drops the event receiver, which also stops the search.
+    #[allow(clippy::too_many_arguments)]
     fn search_events(
         &self,
         searcher: &Searcher<'_>,

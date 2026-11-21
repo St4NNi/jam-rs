@@ -319,7 +319,7 @@ impl Server {
         let reply = tokio::select! {
             result = work => match result {
                 Ok(Ok(reply)) => {
-                    if matches!(reply, AlignReply::Completed { .. }) {
+                    if matches!(reply, AlignReply::Completed(_)) {
                         self.state.stolen_completed.fetch_add(1, Ordering::Relaxed);
                     }
                     reply

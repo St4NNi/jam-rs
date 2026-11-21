@@ -204,7 +204,7 @@ impl BatchAlignment<'_> {
 
         let mut turned = Vec::new();
         let threads = rayon::current_num_threads();
-        let mut align_workspace = AlignStageWorkspace::default();
+        let align_workspace = AlignStageWorkspace::default();
         for outcome in outcomes.into_iter().flatten() {
             match outcome {
                 FirstPass::Done {
@@ -229,7 +229,7 @@ impl BatchAlignment<'_> {
                         error,
                         first_align,
                         threads,
-                        &mut align_workspace,
+                        &align_workspace,
                     )?;
                     turned.extend(fragments);
                     work.align.add(&retry_align);

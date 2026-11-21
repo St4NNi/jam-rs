@@ -204,14 +204,9 @@ fn steal_entry(
         peer_pool.align_task(endpoint, peer.clone(), &task),
     ));
     match reply {
-        Ok(AlignReply::Completed {
-            confirmed,
-            dropped,
-            work,
-            resource_incomplete,
-        }) => {
+        Ok(AlignReply::Completed(done)) => {
             idle_peers.push(peer);
-            if let Some(record) = confirmed {
+            if let Some(record) = done.confirmed {
                 let frame = OutboundFrame::Message(Reply::Confirmed {
                     shard: shard.name().to_string(),
                     record,
@@ -219,7 +214,7 @@ fn steal_entry(
                 if replies.blocking_send(frame).is_err() {
                     search.stop.store(true, Ordering::Relaxed);
                 }
-            } else if let Some(reason) = dropped
+            } else if let Some(reason) = done.dropped
                 && search.request.include_debug
             {
                 let frame = OutboundFrame::Message(Reply::Dropped {
@@ -235,7 +230,7 @@ fn steal_entry(
                     search.stop.store(true, Ordering::Relaxed);
                 }
             }
-            Some((work, resource_incomplete))
+            Some((done.work, done.resource_incomplete))
         }
         Ok(AlignReply::Refused { .. }) | Err(_) => None,
     }
