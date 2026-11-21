@@ -5,6 +5,7 @@
 
 use super::batch::{AssemblyContigs, Batch, ContigSink, read_batches};
 use super::decision::decide_entries;
+use super::dedup::MemoryAdmission;
 use super::fragments::{BatchAlignment, EntryContig, FragmentWork, ScreenFragment};
 use super::key_filter::KeyFilter;
 use super::records::{AssemblySummary, ScreenEntry};
@@ -41,6 +42,8 @@ pub struct Screener<'a> {
     filter: KeyFilter,
     /// The shortest contig of each entry with more than one contig, once read.
     shortest: Mutex<HashMap<u32, u64>>,
+    /// Process-wide memory admission bounding concurrent limit-raising retries across assemblies.
+    admission: MemoryAdmission,
     /// The threads that survey and align the batches, when the caller is not one of them.
     pool: Option<&'a rayon::ThreadPool>,
 }
@@ -161,6 +164,7 @@ impl<'a> Screener<'a> {
             Some(filter) => filter,
             None => KeyFilter::new(shard.seed_file())?,
         };
+        let admission = MemoryAdmission::new(config.align.memory_budget);
         Ok(Self {
             shard,
             config,
@@ -168,6 +172,7 @@ impl<'a> Screener<'a> {
             model,
             filter,
             shortest: Mutex::new(HashMap::new()),
+            admission,
             pool: None,
         })
     }
@@ -454,6 +459,8 @@ impl<'a> Screener<'a> {
             align: &self.config.align,
             flank: self.config.flank,
             low_complexity_walks: self.config.low_complexity_walks,
+            dedup_windows: self.config.dedup_windows,
+            admission: &self.admission,
             control,
         };
         let mut ready = Vec::new();

@@ -122,7 +122,9 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
         .div_ceil(8)
         .clamp(1, MAX_CONCURRENT_ASSEMBLIES)
         .min(assemblies.len().max(1));
-    config.align.memory_budget = align_budget(storage.ram_budget(), at_once);
+    // Process-wide stage-3 memory budget; `Screener`'s memory admission coordinates concurrent
+    // limit-raising retries across open assemblies so one raise can use full room without OOM.
+    config.align.memory_budget = align_budget(storage.ram_budget(), 1);
     // The key filter of the shard is built on all threads and shared by all assemblies.
     let screener = pool
         .install(|| Screener::new_with(&shard, config, filter))?
