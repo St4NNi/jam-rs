@@ -7,13 +7,21 @@ use super::contig::{ContigJob, WindowOutput};
 use super::paths::AlignedPath;
 use super::place::query_room;
 use super::window::PreparedWindow;
-use super::{AlignStageConfig, AlignStageError};
-use crate::align::{AlignmentWorkspace, Chain, align_chain, split_by_drift};
+use super::{AlignStageConfig, AlignStageError, AlignStageWorkspace};
+use crate::align::{Alignment, AlignmentWorkspace, Chain, align_chain, split_by_drift};
+use rayon::prelude::*;
 
 /// Query bases that the alignment of leftover anchors may reach beyond them on each side. Blocks
 /// that one alignment would have joined lie closer than this, so the window of the second block
 /// holds no part of the first.
 const LEFTOVER_REACH: u64 = 64;
+
+/// Initial drift-split chain parts from which independent batches align in parallel across worker
+/// threads while committing results in exact chain order.
+const PARALLEL_CHAINS_FROM: usize = 16;
+
+/// Chain parts per thread in one speculative parallel batch.
+const CHAINS_PER_THREAD: usize = 8;
 
 /// Aligns every chain of `window`. Anchors that an alignment leaves out, such as a second
 /// conserved block beyond a costly insertion, are aligned again on their own.
@@ -22,30 +30,110 @@ pub(super) fn align_chains(
     window: &PreparedWindow,
     output: &mut WindowOutput,
     workspace: &mut AlignmentWorkspace,
+    pool: &AlignStageWorkspace,
 ) -> Result<(), AlignStageError> {
     let config = job.config;
     let length = job.query.length();
-    for chain in &window.chains {
-        let parts = split_by_drift(
-            chain,
-            config.band.max_drift,
-            job.query.table.fewest_anchors(),
-        );
-        // The parts in chain order, each allowed to reach the whole query.
-        let mut pending: Vec<(Chain, u64)> =
-            parts.into_iter().rev().map(|part| (part, length)).collect();
-        while let Some((part, reach)) = pending.pop() {
+    let fewest = job.query.table.fewest_anchors();
+    let parts: Vec<Chain> = window
+        .chains
+        .iter()
+        .flat_map(|chain| split_by_drift(chain, config.band.max_drift, fewest))
+        .collect();
+    let threads = rayon::current_num_threads();
+    if parts.len() < PARALLEL_CHAINS_FROM || threads <= 1 {
+        for part in parts {
+            align_with_leftovers(job, window, output, workspace, part, length)?;
+        }
+        return Ok(());
+    }
+    let batch_size = (CHAINS_PER_THREAD * threads).max(PARALLEL_CHAINS_FROM);
+    for chunk in parts.chunks(batch_size) {
+        let candidates: Vec<bool> = chunk
+            .iter()
+            .map(|part| !output.paths.redundant(part, length) && !chain_too_sparse(config, part))
+            .collect();
+        let computed: Vec<Option<Result<Option<Alignment>, crate::align::AlignmentError>>> = chunk
+            .par_iter()
+            .zip(candidates.par_iter())
+            .map(|(part, &run)| {
+                if !run || job.control.check().is_err() {
+                    return None;
+                }
+                Some(pool.lend(|buffers| {
+                    align_chain(
+                        part,
+                        &window.bases,
+                        window.start,
+                        &job.query.table,
+                        config.band,
+                        &mut buffers.alignment,
+                        length,
+                    )
+                }))
+            })
+            .collect();
+        for (part, precomputed) in chunk.iter().zip(computed) {
             job.control.check()?;
-            if output.paths.redundant(&part, length) {
+            if output.paths.redundant(part, length) {
                 output.work.redundant_chains += 1;
                 continue;
             }
-            if chain_too_sparse(config, &part) {
+            if chain_too_sparse(config, part) {
                 continue;
             }
-            if let Some(rest) = align_part(job, window, output, workspace, &part, reach)? {
-                pending.push((rest, LEFTOVER_REACH));
+            let aligned = match precomputed {
+                Some(result) => result?,
+                None => align_chain(
+                    part,
+                    &window.bases,
+                    window.start,
+                    &job.query.table,
+                    config.band,
+                    workspace,
+                    length,
+                )?,
+            };
+            if let Some(rest) = record_alignment(job, window, output, part, aligned)? {
+                align_with_leftovers(job, window, output, workspace, rest, LEFTOVER_REACH)?;
             }
+        }
+    }
+    Ok(())
+}
+
+/// Aligns one chain part and any uncovered leftover anchors iteratively in exact stack order.
+fn align_with_leftovers(
+    job: &ContigJob<'_>,
+    window: &PreparedWindow,
+    output: &mut WindowOutput,
+    workspace: &mut AlignmentWorkspace,
+    first: Chain,
+    first_reach: u64,
+) -> Result<(), AlignStageError> {
+    let config = job.config;
+    let length = job.query.length();
+    let mut pending = vec![(first, first_reach)];
+    while let Some((part, reach)) = pending.pop() {
+        job.control.check()?;
+        if output.paths.redundant(&part, length) {
+            output.work.redundant_chains += 1;
+            continue;
+        }
+        if chain_too_sparse(config, &part) {
+            continue;
+        }
+        let aligned = align_chain(
+            &part,
+            &window.bases,
+            window.start,
+            &job.query.table,
+            config.band,
+            workspace,
+            reach,
+        )?;
+        if let Some(rest) = record_alignment(job, window, output, &part, aligned)? {
+            pending.push((rest, LEFTOVER_REACH));
         }
     }
     Ok(())
@@ -68,26 +156,16 @@ fn chain_too_sparse(config: &AlignStageConfig, chain: &Chain) -> bool {
     density.powf(1.0 / k as f64) < config.min_chain_identity
 }
 
-/// Aligns one chain part. When its alignment is kept, returns the anchors it leaves out.
-fn align_part(
+/// Records the result of aligning `part`. When its alignment is kept, returns the anchors it
+/// leaves out.
+fn record_alignment(
     job: &ContigJob<'_>,
     window: &PreparedWindow,
     output: &mut WindowOutput,
-    workspace: &mut AlignmentWorkspace,
     part: &Chain,
-    reach: u64,
+    aligned: Option<Alignment>,
 ) -> Result<Option<Chain>, AlignStageError> {
-    let config = job.config;
     output.work.chains += 1;
-    let aligned = align_chain(
-        part,
-        &window.bases,
-        window.start,
-        &job.query.table,
-        config.band,
-        workspace,
-        reach,
-    )?;
     let Some(alignment) = aligned else {
         return Ok(None);
     };
@@ -106,7 +184,11 @@ fn align_part(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::align::{Anchor, Strand};
+    use crate::align::{Anchor, Strand, window_chains};
+    use crate::decide::DecisionRule;
+    use crate::search::align_stage::{AlignWork, PreparedQuery};
+    use crate::seeds::reverse_complement;
+    use crate::test_support::{no_stop, random_bases, rng, with_substitutions};
 
     fn chain(anchors: usize, spacing: u32) -> Chain {
         Chain {
@@ -138,5 +220,70 @@ mod tests {
             &AlignStageConfig::default(),
             &chain(30, 400)
         ));
+    }
+
+    #[test]
+    fn parallel_chains_match_sequential() {
+        let mut random = rng(0xc4a1_0001);
+        let query = random_bases(&mut random, 400);
+        let mut bases = random_bases(&mut random, 120);
+        for copy in 0..24usize {
+            let mutated = with_substitutions(&mut random, &query, 0.97);
+            if copy % 2 == 0 {
+                bases.extend_from_slice(&mutated);
+            } else {
+                bases.extend(reverse_complement(&mutated));
+            }
+            bases.extend(random_bases(&mut random, 80));
+        }
+        let config = AlignStageConfig::default();
+        let prepared = PreparedQuery::new(&query, false, &config).unwrap();
+        let mut anchor_buf = Vec::new();
+        let chains = window_chains(
+            &prepared.table,
+            &bases,
+            &mut anchor_buf,
+            config.max_dense_bytes,
+            config.max_examined,
+            &|| false,
+        )
+        .unwrap()
+        .chains;
+        assert!(chains.len() >= PARALLEL_CHAINS_FROM, "{}", chains.len());
+        let window = PreparedWindow {
+            start: 0,
+            bases: bases.clone(),
+            chains,
+            walks: Vec::new(),
+            reverse: Vec::new(),
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let shard = crate::test_support::test_shard(directory.path(), &[vec![bases]]);
+        let packed = shard.packed(0).unwrap();
+        let rule = DecisionRule::default();
+        let job = ContigJob::new(&packed, 0, &prepared, &config, &rule, no_stop()).unwrap();
+        let run = |threads: usize| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let shared = AlignStageWorkspace::default();
+            let mut ws = AlignmentWorkspace::default();
+            let mut output = WindowOutput {
+                span: window.range(),
+                step: 1024,
+                grown: false,
+                paths: super::super::paths::PathIndex::default(),
+                fragments: Vec::new(),
+                work: AlignWork::default(),
+            };
+            pool.install(|| align_chains(&job, &window, &mut output, &mut ws, &shared))
+                .unwrap();
+            (output.fragments, output.work, output.span, output.grown)
+        };
+        let seq = run(1);
+        let par = run(4);
+        assert_eq!(par, seq);
+        assert!(seq.0.len() >= 24, "{}", seq.0.len());
     }
 }

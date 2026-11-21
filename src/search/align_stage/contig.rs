@@ -379,7 +379,7 @@ impl<'a> ContigJob<'a> {
         pool: &AlignStageWorkspace,
     ) -> Result<WindowOutput, AlignStageError> {
         self.control.check()?;
-        chains::align_chains(self, window, &mut output, &mut workspace.alignment)?;
+        chains::align_chains(self, window, &mut output, &mut workspace.alignment, pool)?;
         walks::align_walks(self, window, &mut output, workspace, pool)?;
         Ok(output)
     }
