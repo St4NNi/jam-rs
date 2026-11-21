@@ -25,6 +25,30 @@ pub const ALPN: &[u8] = b"jam/3";
 /// query length.
 pub const MAX_MESSAGE_BYTES: usize = 64 << 20;
 
+/// Maximum encoded bytes of one `Reply::StealOffer` frame so both the offer and the resulting
+/// `WireRequest::Align` (which adds up to `MAX_MESSAGE_BYTES / 2` query bases) stay strictly
+/// below `MAX_MESSAGE_BYTES`.
+pub const MAX_STEAL_OFFER_BYTES: usize = MAX_MESSAGE_BYTES / 4;
+
+/// Maximum contig entries or total alignment window ranges permitted in one `StealOffer` or
+/// `AlignTask` to prevent memory amplification on decode or oversized frames.
+pub const MAX_STEAL_OFFER_RANGES: usize = MAX_STEAL_OFFER_BYTES / 4;
+
+/// Checks that `windows` stays within `MAX_STEAL_OFFER_RANGES` both in contig entry count and
+/// in overflow-safe total range count.
+pub(crate) fn alignment_windows_within_limits<T>(windows: &[(u32, Vec<T>)]) -> bool {
+    if windows.len() > MAX_STEAL_OFFER_RANGES {
+        return false;
+    }
+    windows
+        .iter()
+        .try_fold(0usize, |acc, (_, ranges)| {
+            let next = acc.checked_add(ranges.len())?;
+            (next <= MAX_STEAL_OFFER_RANGES).then_some(next)
+        })
+        .is_some()
+}
+
 /// A search: the only message a client sends on its stream.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchRequest {

@@ -4,7 +4,8 @@
 
 use super::ServiceError;
 use super::protocol::{
-    AlignCompleted, AlignReply, AlignTask, OutboundFrame, Reply, SearchRequest, WireLimitNote,
+    AlignCompleted, AlignReply, AlignTask, MAX_MESSAGE_BYTES, OutboundFrame, Reply, SearchRequest,
+    WireLimitNote, alignment_windows_within_limits,
 };
 use crate::index::{IndexError, Location, PackedSequence, Shard};
 use crate::report::{Record, ReportError};
@@ -151,6 +152,16 @@ impl ServedShard {
         control: SearchControl<'_>,
         runtime: &tokio::runtime::Handle,
     ) -> Result<AlignReply, ServiceError> {
+        if task.bases.len() > MAX_MESSAGE_BYTES / 2 {
+            return Ok(AlignReply::Refused {
+                reason: "query bases exceed remote alignment limit".into(),
+            });
+        }
+        if !alignment_windows_within_limits(&task.alignment_windows) {
+            return Ok(AlignReply::Refused {
+                reason: "alignment windows exceed remote alignment limit".into(),
+            });
+        }
         if !task.sequence_location.starts_with("s3://") {
             return Ok(AlignReply::Refused {
                 reason: "remote alignment requires an s3:// sequence location".into(),
@@ -166,11 +177,21 @@ impl ServedShard {
                 reason: "sequence range exceeds file length".into(),
             });
         }
+        if control.check().is_err() {
+            return Ok(AlignReply::Refused {
+                reason: "search stopped".into(),
+            });
+        }
         let s3 = self.s3_for_remote(runtime)?;
         let source: Arc<dyn ReadAt> = Arc::new(
             S3Object::open(s3, &task.sequence_location, task.sequence_file_bytes)
                 .map_err(IndexError::from)?,
         );
+        if control.check().is_err() {
+            return Ok(AlignReply::Refused {
+                reason: "search stopped".into(),
+            });
+        }
         let slice = SliceSource::new(source, task.sequence_offset..end)?;
         let table = PackedSequence::read_contig_table(&slice)?;
         if table.encoded_bytes() != task.sequence_table_bytes {

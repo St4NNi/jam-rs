@@ -1640,3 +1640,145 @@ async fn disconnect_and_deadline_cancel_cluster_stealing_promptly() {
     heavy_router.shutdown().await.unwrap();
     idle_router.shutdown().await.unwrap();
 }
+
+/// Verifies receiver-side enforcement on `AlignTask` (oversize query bases and amplified empty
+/// contig window counts refused cleanly) and coordinator handling of corrupt/oversize
+/// `Reply::StealOffer` frames from a rogue peer without hanging or detaching tasks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversize_align_task_and_corrupt_steal_offer_rejected_cleanly() {
+    use super::protocol::{
+        ALPN, AlignReply, AlignTask, MAX_MESSAGE_BYTES, MAX_STEAL_OFFER_BYTES,
+        MAX_STEAL_OFFER_RANGES, framed, receive, send_raw,
+    };
+    use iroh::endpoint::Connection;
+    use iroh::protocol::{AcceptError, ProtocolHandler, Router};
+    use tokio_util::bytes::Bytes;
+
+    let directory = tempfile::tempdir().unwrap();
+    let local_shard = build(directory.path(), "alpha", 17);
+    let server = Server::new(
+        endpoint().await,
+        local_shard,
+        Vec::new(),
+        search_config(2),
+        ServerLimits::default(),
+    );
+    let router = server.spawn();
+    let addr = address(router.endpoint());
+    let client = endpoint().await;
+    let pool = PeerPool::new();
+
+    // 1. Oversize AlignTask with too many empty contig entries (> MAX_STEAL_OFFER_RANGES) is
+    // refused by the receiver without allocating windows or touching S3.
+    let amplified_task = AlignTask {
+        shard: "alpha".into(),
+        query_name: "q".into(),
+        bases: query(),
+        circular: false,
+        settings: super::SearchSettings::of(&search_config(2)),
+        deadline_ms: Some(5_000),
+        entry: 0,
+        entry_name: "e0".into(),
+        coverage_bound: 1_000,
+        containment_estimate: 1.0,
+        sequence_location: "s3://bucket/alpha.jamseq".into(),
+        sequence_file_bytes: 1_000,
+        sequence_offset: 0,
+        sequence_bytes: 100,
+        sequence_table_bytes: 0,
+        alignment_windows: (0..=MAX_STEAL_OFFER_RANGES as u32)
+            .map(|c| (c, Vec::new()))
+            .collect(),
+    };
+    let reply = pool
+        .align_task(&client, addr.clone(), &amplified_task)
+        .await
+        .unwrap();
+    assert!(
+        matches!(reply, AlignReply::Refused { ref reason } if reason.contains("alignment windows")),
+        "{reply:?}"
+    );
+
+    // 2. Oversize AlignTask with bases > MAX_MESSAGE_BYTES / 2 is refused cleanly.
+    let huge_bases_task = AlignTask {
+        bases: vec![b'A'; MAX_MESSAGE_BYTES / 2 + 1],
+        alignment_windows: Vec::new(),
+        ..amplified_task
+    };
+    let reply = pool
+        .align_task(&client, addr, &huge_bases_task)
+        .await
+        .unwrap();
+    assert!(
+        matches!(reply, AlignReply::Refused { ref reason } if reason.contains("query bases")),
+        "{reply:?}"
+    );
+
+    router.shutdown().await.unwrap();
+
+    // 3. Rogue peer sending a corrupt `StealOffer` frame and an oversize `StealOffer` frame on a
+    // `PeerSearch` stream: coordinator returns a failed summary for the peer cleanly and promptly
+    // without hanging or detaching `writer_task`.
+    #[derive(Clone, Debug)]
+    struct RoguePeer {
+        payload: Bytes,
+    }
+
+    impl ProtocolHandler for RoguePeer {
+        async fn accept(&self, connection: Connection) -> Result<(), AcceptError> {
+            while let Ok((send_half, recv_half)) = connection.accept_bi().await {
+                let payload = self.payload.clone();
+                tokio::spawn(async move {
+                    let (mut writer, mut reader) = framed(send_half, recv_half);
+                    let _ = receive::<WireRequest>(&mut reader).await;
+                    let _ = send_raw(&mut writer, payload).await;
+                    let _ = writer.get_mut().finish();
+                });
+            }
+            Ok(())
+        }
+    }
+
+    for (label, payload) in [
+        ("corrupt", Bytes::from_static(&[8u8, 0xff, 0xff, 0xff])),
+        ("oversize", {
+            let mut raw = vec![0u8; MAX_STEAL_OFFER_BYTES + 16];
+            raw[0] = 8; // Reply::StealOffer discriminant
+            Bytes::from(raw)
+        }),
+    ] {
+        let rogue_ep = endpoint().await;
+        let rogue_router = Router::builder(rogue_ep)
+            .accept(ALPN, RoguePeer { payload })
+            .spawn();
+        let coord_shard = build(directory.path(), &format!("coord_{label}"), 23);
+        let coord_router = Server::new(
+            endpoint().await,
+            coord_shard,
+            vec![address(rogue_router.endpoint())],
+            search_config(2),
+            ServerLimits::default(),
+        )
+        .spawn();
+
+        let started = std::time::Instant::now();
+        let lines = remote_lines(&client, &coord_router, &request(Some(5_000))).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "rogue peer ({label}) should fail promptly, took {:?}",
+            started.elapsed()
+        );
+        // Coordinator's own shard still succeeds, while the rogue peer produces a failed summary.
+        assert!(confirms(&lines, &format!("coord_{label}")), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("\"status\":\"failed\"")
+                    && !l.contains(&format!("coord_{label}"))),
+            "expected failed summary for rogue peer ({label}): {lines:?}"
+        );
+
+        coord_router.shutdown().await.unwrap();
+        rogue_router.shutdown().await.unwrap();
+    }
+}

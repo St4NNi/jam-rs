@@ -8,7 +8,8 @@ use super::client::PeerPool;
 use super::coordinator::{PeerStealBridge, RunningGuards, ShardSearch, Shards, start};
 use super::protocol::{
     ALPN, AlignReply, AlignTask, MAX_MESSAGE_BYTES, MessageReader, MessageWriter, OutboundFrame,
-    PeerCommand, Reply, SearchRequest, WireRequest, framed, receive, send, send_raw,
+    PeerCommand, Reply, SearchRequest, WireRequest, alignment_windows_within_limits, framed,
+    receive, send, send_raw,
 };
 use super::shard::ServedShard;
 use crate::align::{AnchorConfig, ChainConfig};
@@ -345,6 +346,16 @@ impl Server {
     /// Dropping the returned future immediately cancels the blocking compute via `StopOnDrop`
     /// without mutating any shared search stop flag.
     pub(super) async fn execute_local_steal(&self, task: AlignTask) -> AlignReply {
+        if task.bases.len() > MAX_MESSAGE_BYTES / 2 {
+            return AlignReply::Refused {
+                reason: "query bases exceed remote alignment limit".into(),
+            };
+        }
+        if !alignment_windows_within_limits(&task.alignment_windows) {
+            return AlignReply::Refused {
+                reason: "alignment windows exceed remote alignment limit".into(),
+            };
+        }
         let Ok(place) = self.state.places.clone().try_acquire_owned() else {
             return AlignReply::Refused {
                 reason: BUSY.to_string(),
@@ -388,6 +399,11 @@ impl Server {
                 stop: &stop_flag,
             };
             install(Some(&steal_pool), || {
+                if control.check().is_err() {
+                    return Ok(AlignReply::Refused {
+                        reason: "search stopped".into(),
+                    });
+                }
                 let prepared =
                     get_or_prepare_query(&state, &task.bases, task.circular, &config.align)?;
                 state

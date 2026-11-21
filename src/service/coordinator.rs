@@ -7,15 +7,17 @@
 use super::ServiceError;
 use super::client::PeerPool;
 use super::protocol::{
-    AlignReply, AlignTask, MAX_MESSAGE_BYTES, OutboundFrame, PeerCommand, RawReplyKind, Reply,
-    SearchRequest, StealOffer, StealOutcome, send,
+    AlignReply, AlignTask, MAX_MESSAGE_BYTES, MAX_STEAL_OFFER_BYTES, MAX_STEAL_OFFER_RANGES,
+    OutboundFrame, PeerCommand, RawReplyKind, Reply, SearchRequest, StealOffer, StealOutcome,
+    alignment_windows_within_limits, send,
 };
 use super::server::{ActiveGuard, BUSY, Server};
 use super::shard::ServedShard;
 use crate::index::Shard;
 use crate::report::Dropped;
 use crate::search::{
-    AlignStageWork, LimitNote, LocatedEntry, SearchConfig, SearchControl, SearchStage,
+    AlignStageWork, ContigWindows, LimitNote, LocatedEntry, SearchConfig, SearchControl,
+    SearchStage,
 };
 use crate::storage::lock;
 use iroh::{Endpoint, EndpointAddr};
@@ -48,14 +50,97 @@ const ERROR_BACKOFF: Duration = Duration::from_millis(200);
 /// aborting the writer task, preventing stalled/blackholed peers from hanging past `PEER_GRACE`.
 const WRITER_FLUSH_GRACE: Duration = Duration::from_millis(500);
 
-/// Maximum encoded bytes of one `Reply::StealOffer` frame so both the offer and the resulting
-/// `WireRequest::Align` (which adds up to `MAX_MESSAGE_BYTES / 2` query bases) stay strictly
-/// below `MAX_MESSAGE_BYTES`. Pathological entries fall back locally without failing the stream.
-const MAX_STEAL_OFFER_BYTES: usize = MAX_MESSAGE_BYTES / 4;
+/// Checks that `windows` stays within `MAX_STEAL_OFFER_RANGES` both in contig entry count and
+/// in overflow-safe total range count.
+fn located_windows_within_limits(windows: &[ContigWindows]) -> bool {
+    if windows.len() > MAX_STEAL_OFFER_RANGES {
+        return false;
+    }
+    windows
+        .iter()
+        .try_fold(0usize, |acc, window| {
+            let next = acc.checked_add(window.ranges.len())?;
+            (next <= MAX_STEAL_OFFER_RANGES).then_some(next)
+        })
+        .is_some()
+}
 
-/// Fast pre-check on total window ranges in one `StealOffer` (each range encodes to >= 2 bytes)
-/// to avoid allocating pathological offers before checking exact encoded byte length.
-const MAX_STEAL_OFFER_RANGES: usize = MAX_STEAL_OFFER_BYTES / 4;
+/// Conservative upper bound on the postcard-encoded size of `offer` in bytes (each contig header
+/// varint pair is <= 10 B, each `(u64, u64)` range is <= 20 B, fixed fields <= 128 B). Avoids
+/// serializing normal small offers in `steal_own_entry` just to measure their size.
+fn max_encoded_offer_bytes(offer: &StealOffer) -> Option<usize> {
+    let fixed = 128usize
+        .checked_add(offer.shard.len())?
+        .checked_add(offer.entry_name.len())?
+        .checked_add(offer.sequence_location.len())?;
+    offer
+        .alignment_windows
+        .iter()
+        .try_fold(fixed, |acc, (_, ranges)| {
+            let range_bytes = ranges.len().checked_mul(20)?;
+            acc.checked_add(10)?.checked_add(range_bytes)
+        })
+}
+
+/// Aborts a spawned Tokio task on drop unless explicitly disarmed after graceful completion,
+/// guaranteeing `writer_task` can never be detached on any return path (`?`, error, cancel).
+struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+
+impl AbortOnDrop {
+    fn new(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self(Some(handle))
+    }
+
+    async fn finish_within(mut self, grace: Duration) {
+        if let Some(mut handle) = self.0.take()
+            && tokio::time::timeout(grace, &mut handle).await.is_err()
+        {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Outcome of validating and decoding a received `Reply::StealOffer` frame on the coordinator.
+enum DecodedStealOffer {
+    /// Well-formed offer within all frame, contig, and range limits.
+    Valid(Box<StealOffer>),
+    /// Frame decoded cleanly, but its contig/range counts exceed limits; decline by `offer_id`
+    /// without touching any idle worker.
+    Oversize { offer_id: u64 },
+    /// Frame was not a `StealOffer` variant (ignore cleanly).
+    Other,
+}
+
+/// Enforces `MAX_STEAL_OFFER_BYTES` before decoding `frame`, decodes via postcard without
+/// detaching callers, and enforces `MAX_STEAL_OFFER_RANGES` on both contig and range counts.
+fn decode_checked_steal_offer(frame: &[u8]) -> Result<DecodedStealOffer, ServiceError> {
+    if frame.len() > MAX_STEAL_OFFER_BYTES {
+        return Err(ServiceError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "steal offer frame exceeds limit ({} > {MAX_STEAL_OFFER_BYTES} bytes)",
+                frame.len()
+            ),
+        )));
+    }
+    let Reply::StealOffer(offer) = postcard::from_bytes::<Reply>(frame)? else {
+        return Ok(DecodedStealOffer::Other);
+    };
+    if !alignment_windows_within_limits(&offer.alignment_windows) {
+        return Ok(DecodedStealOffer::Oversize {
+            offer_id: offer.offer_id,
+        });
+    }
+    Ok(DecodedStealOffer::Valid(offer))
+}
 
 /// Owned server capacity guards held inside the blocking local search until compute stops even if
 /// the client disconnects early.
@@ -355,15 +440,8 @@ fn offer_to_coordinator(
         || search.stop.load(Ordering::Relaxed)
         || !bridge.available.load(Ordering::Acquire)
         || bridge.closed.load(Ordering::Acquire)
+        || !located_windows_within_limits(&located.alignment_windows)
     {
-        return None;
-    }
-    let total_ranges: usize = located
-        .alignment_windows
-        .iter()
-        .map(|window| window.ranges.len())
-        .sum();
-    if total_ranges > MAX_STEAL_OFFER_RANGES {
         return None;
     }
     let target = shard.sequence_target(active_shard, located.entry)?;
@@ -436,15 +514,10 @@ fn steal_own_entry(
     located: &LocatedEntry,
     backlog: usize,
 ) -> Option<(AlignStageWork, bool, Vec<LimitNote>, Vec<LimitNote>)> {
-    if backlog < shard.steal_threshold() || ctx.search.stop.load(Ordering::Relaxed) {
-        return None;
-    }
-    let total_ranges: usize = located
-        .alignment_windows
-        .iter()
-        .map(|window| window.ranges.len())
-        .sum();
-    if total_ranges > MAX_STEAL_OFFER_RANGES {
+    if backlog < shard.steal_threshold()
+        || ctx.search.stop.load(Ordering::Relaxed)
+        || !located_windows_within_limits(&located.alignment_windows)
+    {
         return None;
     }
     let worker = ctx.idle_workers.pop()?;
@@ -472,10 +545,9 @@ fn steal_own_entry(
             })
             .collect(),
     };
-    let Ok(offer_bytes) = postcard::to_allocvec(&offer) else {
-        return None;
-    };
-    if offer_bytes.len() > MAX_STEAL_OFFER_BYTES {
+    let fits = max_encoded_offer_bytes(&offer).is_some_and(|bound| bound <= MAX_STEAL_OFFER_BYTES)
+        || postcard::to_allocvec(&offer).is_ok_and(|bytes| bytes.len() <= MAX_STEAL_OFFER_BYTES);
+    if !fits {
         return None;
     }
     match handle.block_on(execute_steal_offer(worker, offer, ctx, replies)) {
@@ -695,7 +767,7 @@ async fn relay_steal_capable(
         };
         let mut answer = stream.answer;
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PeerCommand>();
-        let mut writer_task = tokio::spawn(async move {
+        let writer_guard = AbortOnDrop::new(tokio::spawn(async move {
             let mut writer = stream.writer;
             while let Some(cmd) = cmd_rx.recv().await {
                 if send(&mut writer, &cmd).await.is_err() {
@@ -703,7 +775,7 @@ async fn relay_steal_capable(
                 }
             }
             let _ = writer.get_mut().finish();
-        });
+        }));
         let mut in_flight: JoinSet<()> = JoinSet::new();
         let mut notified_idle = *idle_rx.borrow();
         if notified_idle {
@@ -746,8 +818,17 @@ async fn relay_steal_capable(
             match next {
                 Ok(Some((RawReplyKind::StealOffer, frame))) => {
                     received_any = true;
-                    let Reply::StealOffer(offer) = postcard::from_bytes::<Reply>(&frame)? else {
-                        continue;
+                    let offer = match decode_checked_steal_offer(&frame) {
+                        Ok(DecodedStealOffer::Valid(offer)) => offer,
+                        Ok(DecodedStealOffer::Oversize { offer_id }) => {
+                            let _ = cmd_tx.send(PeerCommand::StealResult {
+                                offer_id,
+                                outcome: StealOutcome::Declined,
+                            });
+                            continue;
+                        }
+                        Ok(DecodedStealOffer::Other) => continue,
+                        Err(error) => break Err(error),
                     };
                     let offer_id = offer.offer_id;
                     while in_flight.try_join_next().is_some() {}
@@ -796,18 +877,13 @@ async fn relay_steal_capable(
             }
         };
         // Cancel any in-flight steal tasks immediately (dropping their `WorkerLease`s and firing
-        // `StopOnDrop` for local steals) and avoid hanging on a stalled peer's writer task.
+        // `StopOnDrop` for local steals) and avoid detaching or hanging on `writer_task`.
         drop(in_flight);
         drop(cmd_tx);
         if result.is_ok() && !retry_dead && !ctx.search.stop.load(Ordering::Relaxed) {
-            if tokio::time::timeout(WRITER_FLUSH_GRACE, &mut writer_task)
-                .await
-                .is_err()
-            {
-                writer_task.abort();
-            }
+            writer_guard.finish_within(WRITER_FLUSH_GRACE).await;
         } else {
-            writer_task.abort();
+            drop(writer_guard);
         }
         if retry_dead {
             retried = true;
@@ -972,5 +1048,88 @@ mod tests {
             recovered,
             "aborted JoinSet steal task must return its WorkerLease to IdleWorkers"
         );
+    }
+
+    /// Verifies that `AbortOnDrop` immediately aborts a spawned writer task on early drop so
+    /// corrupt frames or errors never detach background tasks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn abort_on_drop_cancels_writer_task_on_early_exit() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_clone = Arc::clone(&dropped);
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_clone = Arc::clone(&started);
+        struct MarkDrop(Arc<AtomicBool>);
+        impl Drop for MarkDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let guard = AbortOnDrop::new(tokio::spawn(async move {
+            let _mark = MarkDrop(dropped_clone);
+            started_clone.notify_one();
+            std::future::pending::<()>().await;
+        }));
+        started.notified().await;
+        drop(guard);
+        for _ in 0..40 {
+            if dropped.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "AbortOnDrop must cancel spawned writer task when dropped"
+        );
+    }
+
+    /// Verifies `decode_checked_steal_offer` enforces `MAX_STEAL_OFFER_BYTES` before decoding,
+    /// rejects corrupt postcard frames as errors, and declines amplified contig counts cleanly.
+    #[test]
+    fn decode_checked_steal_offer_rejects_oversize_corrupt_and_amplified_frames() {
+        // 1. Oversize raw frame (> MAX_STEAL_OFFER_BYTES) rejected before postcard decode.
+        let mut huge = vec![0u8; MAX_STEAL_OFFER_BYTES + 1];
+        huge[0] = 8; // Reply::StealOffer discriminant
+        assert!(matches!(
+            decode_checked_steal_offer(&huge),
+            Err(ServiceError::Io(_))
+        ));
+
+        // 2. Truncated/corrupt StealOffer frame returns Message error without panicking.
+        let corrupt = [8u8, 0xff, 0xff, 0xff];
+        assert!(matches!(
+            decode_checked_steal_offer(&corrupt),
+            Err(ServiceError::Message(_))
+        ));
+
+        // 3. Amplified offer within byte limit (many empty contig entries with small varint id 0,
+        // 2 bytes each = ~8.4 MiB <= 16 MiB MAX_STEAL_OFFER_BYTES) declines cleanly without touching
+        // any idle worker.
+        let amplified = StealOffer {
+            offer_id: 42,
+            shard: "s".into(),
+            entry: 0,
+            entry_name: "e".into(),
+            coverage_bound: 100,
+            containment_estimate: 1.0,
+            sequence_location: "s3://b/k".into(),
+            sequence_file_bytes: 1_000,
+            sequence_offset: 0,
+            sequence_bytes: 100,
+            sequence_table_bytes: 0,
+            alignment_windows: (0..=MAX_STEAL_OFFER_RANGES)
+                .map(|_| (0u32, Vec::new()))
+                .collect(),
+        };
+        let encoded = postcard::to_allocvec(&Reply::StealOffer(Box::new(amplified))).unwrap();
+        assert!(
+            encoded.len() <= MAX_STEAL_OFFER_BYTES,
+            "amplified empty-contig offer should fit inside byte limit ({})",
+            encoded.len()
+        );
+        assert!(matches!(
+            decode_checked_steal_offer(&encoded),
+            Ok(DecodedStealOffer::Oversize { offer_id: 42 })
+        ));
     }
 }
