@@ -26,18 +26,27 @@ impl Cut {
     }
 }
 
-/// The score of runs: a gap costs its opening and every base.
+/// The score of runs: a gap costs its opening and every base. Adjacent chunks of the same gap
+/// operation count as one gap opening.
 fn score_runs(runs: &[EditRun], scores: &AlignmentConfig) -> Result<i32, AlignmentError> {
     let mut score = 0i64;
+    let mut previous: Option<EditOperation> = None;
     for run in runs {
-        let length = i64::from(run.length);
-        score += match run.operation {
+        let operation = run.operation();
+        let length = i64::from(run.length());
+        score += match operation {
             EditOperation::Match => length * i64::from(scores.match_score),
             EditOperation::Substitution => length * i64::from(scores.mismatch_score),
             EditOperation::Insertion | EditOperation::Deletion => {
-                i64::from(scores.gap_open_score) + length * i64::from(scores.gap_extend_score)
+                let open = if previous == Some(operation) {
+                    0
+                } else {
+                    i64::from(scores.gap_open_score)
+                };
+                open + length * i64::from(scores.gap_extend_score)
             }
         };
+        previous = Some(operation);
     }
     i32::try_from(score).map_err(|_| AlignmentError::LengthOverflow)
 }
@@ -48,13 +57,14 @@ fn cut_runs(alignment: &Alignment, from: u64, to: u64) -> Vec<Cut> {
     let mut cuts = Vec::new();
     let (mut query, mut contig) = (alignment.query_interval.start, 0u64);
     for run in &alignment.runs {
-        let length = u64::from(run.length);
+        let operation = run.operation();
+        let length = u64::from(run.length());
         let (lo, hi) = (query.max(low), (query + length).min(high));
-        match run.operation {
+        match operation {
             EditOperation::Match | EditOperation::Substitution => {
                 if lo < hi {
                     cuts.push(Cut {
-                        operation: run.operation,
+                        operation,
                         length: (hi - lo) as u32,
                         query: lo,
                         contig_before: contig + (lo - query),
@@ -67,7 +77,7 @@ fn cut_runs(alignment: &Alignment, from: u64, to: u64) -> Vec<Cut> {
             EditOperation::Insertion => {
                 if lo < hi {
                     cuts.push(Cut {
-                        operation: run.operation,
+                        operation,
                         length: (hi - lo) as u32,
                         query: lo,
                         contig_before: contig,
@@ -79,8 +89,8 @@ fn cut_runs(alignment: &Alignment, from: u64, to: u64) -> Vec<Cut> {
             EditOperation::Deletion => {
                 if query > low && query < high {
                     cuts.push(Cut {
-                        operation: run.operation,
-                        length: run.length,
+                        operation,
+                        length: run.length(),
                         query,
                         contig_before: contig,
                     });
@@ -109,10 +119,7 @@ pub(super) fn slice_alignment(
     let cuts = &cuts[first..=last];
     let runs: Vec<EditRun> = cuts
         .iter()
-        .map(|cut| EditRun {
-            operation: cut.operation,
-            length: cut.length,
-        })
+        .map(|cut| EditRun::new(cut.operation, cut.length))
         .collect();
     let mut sliced = Alignment {
         score: score_runs(&runs, scores)?,
@@ -147,13 +154,13 @@ pub(super) fn swap_roles(alignment: &Alignment) -> Alignment {
     let mut runs: Vec<EditRun> = alignment
         .runs
         .iter()
-        .map(|run| EditRun {
-            operation: match run.operation {
+        .map(|run| {
+            let operation = match run.operation() {
                 EditOperation::Insertion => EditOperation::Deletion,
                 EditOperation::Deletion => EditOperation::Insertion,
                 other => other,
-            },
-            length: run.length,
+            };
+            EditRun::new(operation, run.length())
         })
         .collect();
     if alignment.strand == Strand::Reverse {
@@ -189,13 +196,14 @@ mod tests {
         };
         let (mut q, mut c) = (alignment.query_interval.start as usize, 0usize);
         for run in &alignment.runs {
-            for _ in 0..run.length {
-                match run.operation {
+            let operation = run.operation();
+            for _ in 0..run.length() {
+                match operation {
                     EditOperation::Match => assert_eq!(query[q], oriented[c]),
                     EditOperation::Substitution => assert_ne!(query[q], oriented[c]),
                     _ => {}
                 }
-                match run.operation {
+                match operation {
                     EditOperation::Match | EditOperation::Substitution => (q, c) = (q + 1, c + 1),
                     EditOperation::Insertion => q += 1,
                     EditOperation::Deletion => c += 1,

@@ -39,6 +39,26 @@ pub struct EditRun {
     pub length: u32,
 }
 
+impl EditRun {
+    /// Creates an edit run of `length` columns with `operation`.
+    #[inline]
+    pub const fn new(operation: EditOperation, length: u32) -> Self {
+        Self { operation, length }
+    }
+
+    /// The operation of every column of the run.
+    #[inline]
+    pub const fn operation(self) -> EditOperation {
+        self.operation
+    }
+
+    /// The number of columns in the run.
+    #[inline]
+    pub const fn length(self) -> u32 {
+        self.length
+    }
+}
+
 /// The CIGAR text of `runs`, such as `12=1X3I40=`.
 pub fn format_cigar(runs: &[EditRun]) -> String {
     let mut cigar = String::with_capacity(runs.len() * 4);
