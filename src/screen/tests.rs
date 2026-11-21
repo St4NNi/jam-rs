@@ -1807,6 +1807,380 @@ fn dedup_custom_band_width_case4b_parity() {
             );
         }
     }
+
+    // Strengthened adversarial decoy for `band_width = 512` under Case 4B: `rep` and `fol` share
+    // an identical core (`total_drift = 0`, 300 bp anchor) with a 480 bp tandem-shifted prefix
+    // (diagonal `-480 <= 512`). At `narrow = 2_048`, diagonal `0` beats the clipped `-480` path
+    // (`+2_844 > +2_796`) and hits the left edge (`aligned_start == 0 <= 64`), widening `narrow` to
+    // `8_192`. At `narrow = 8_192`, the unclipped `-480` path wins on `rep` (`+3_072 > +2_844`)
+    // with `max_ext = 1_800` (`1_800 + 64 < 2_048`, whereas `1_800 + 512 > 2_048`), while `fol`
+    // recovers a higher-scoring 4_000 bp outer-flank decoy strictly outside `core` (`3_152`).
+    let decoy_dir = tempfile::tempdir().unwrap();
+    let mut rd = rng(0xca55_0113);
+    let mut query_d = random_bases(&mut rd, 26_000);
+    let q0 = 12_000usize;
+    let flip = |b: u8| match b {
+        b'A' => b'C',
+        b'C' => b'G',
+        b'G' => b'T',
+        _ => b'A',
+    };
+    let base_480 = random_bases(&mut rd, 480);
+    // Populate `query_d[q0 - 2_048 .. q0]` with 480-bp periodic copies, each copy flipped at
+    // copy-unique offsets `i % 28 == 2 * copy` and `14 + 2 * copy` (26/28 match to `base_480`,
+    // 24/28 match between adjacent copies, zero shared 15-mers between copies).
+    for dist in 1..=2_048usize {
+        let q_idx = q0 - dist;
+        let copy = (dist - 1) / 480;
+        let pos = (480 - (dist % 480)) % 480;
+        let mut b = base_480[pos];
+        let m = pos % 28;
+        if m == 2 * copy || m == 14 + 2 * copy {
+            b = flip(b);
+        }
+        query_d[q_idx] = b;
+    }
+    let mut q15_d = rustc_hash::FxHashSet::default();
+    crate::seeds::kmers(&query_d, 15, |km| {
+        q15_d.insert(km.canonical());
+    });
+    let scrub_15 = |buf: &mut [u8], q15: &rustc_hash::FxHashSet<u64>| {
+        for _ in 0..4 {
+            let mut hits = Vec::new();
+            crate::seeds::kmers(buf, 15, |km| {
+                if q15.contains(&km.canonical()) {
+                    hits.push(km.position + 7);
+                }
+            });
+            if hits.is_empty() {
+                break;
+            }
+            for pos in hits {
+                buf[pos] = flip(buf[pos]);
+            }
+        }
+    };
+    let mutate_every = |src: &[u8], step: usize, off: usize| -> Vec<u8> {
+        src.iter()
+            .enumerate()
+            .map(|(i, &b)| if i % step == off { flip(b) } else { b })
+            .collect()
+    };
+
+    let mut diag0_lead = mutate_every(&query_d[q0 - 480..q0], 14, 11);
+    diag0_lead[479] = flip(query_d[q0 - 1]);
+    scrub_15(&mut diag0_lead, &q15_d);
+
+    let mut neg480_block = mutate_every(&query_d[q0 - 1_800..q0], 14, 11);
+    scrub_15(&mut neg480_block, &q15_d);
+
+    let anchor = query_d[q0..q0 + 300].to_vec();
+    let mut left_pad_in_core = random_bases(&mut rd, 3_152 - 2_280);
+    scrub_15(&mut left_pad_in_core, &q15_d);
+    let mut right_pad_in_core = random_bases(&mut rd, 3_152);
+    scrub_15(&mut right_pad_in_core, &q15_d);
+
+    // Core spans `[c_0 - 3_152 .. c_0 + 300 + 3_152]`, identical between `bw_rep` and `bw_fol`.
+    let mut shared_core = [
+        left_pad_in_core,
+        neg480_block,
+        diag0_lead,
+        anchor,
+        right_pad_in_core,
+    ]
+    .concat();
+    // Break any accidental boundary 15-mers outside `[3_152 .. 3_152 + 300]`.
+    scrub_15(&mut shared_core[..3_152], &q15_d);
+    scrub_15(&mut shared_core[3_152 + 300..], &q15_d);
+    shared_core[3_151] = flip(query_d[q0 - 1]);
+    shared_core[3_152 + 300] = flip(query_d[q0 + 300]);
+
+    let mut rep_l = random_bases(&mut rd, 48);
+    let mut rep_r = random_bases(&mut rd, 48);
+    scrub_15(&mut rep_l, &q15_d);
+    scrub_15(&mut rep_r, &q15_d);
+    let rep_decoy = [rep_l, shared_core.clone(), rep_r].concat();
+
+    // Place a 4_000 bp mutated outer-flank decoy on `bw_fol` strictly outside `core` at
+    // `[c_0 - 7_500 .. c_0 - 3_500]` (matching `query_d[q0 - 7_500 .. q0 - 3_500]` along diagonal
+    // `0`, scoring ~+6_000 >> +3_072, reachable inside `narrow = 8_192`).
+    let mut outer_decoy = mutate_every(&query_d[q0 - 7_500..q0 - 3_500], 10, 5);
+    scrub_15(&mut outer_decoy, &q15_d);
+    let mut fol_l = random_bases(&mut rd, 8_000);
+    let mut fol_mid = random_bases(&mut rd, 348);
+    let mut fol_r = random_bases(&mut rd, 8_000);
+    scrub_15(&mut fol_l, &q15_d);
+    scrub_15(&mut fol_mid, &q15_d);
+    scrub_15(&mut fol_r, &q15_d);
+    let fol_decoy = [fol_l, outer_decoy, fol_mid, shared_core, fol_r].concat();
+
+    let decoy_shard = plasmids(
+        decoy_dir.path(),
+        &[("bw_rep", &rep_decoy), ("bw_fol", &fol_decoy)],
+    );
+    let mut bw_dedup = ScreenConfig {
+        flank: 8_192,
+        dedup_windows: true,
+        rule: DecisionRule {
+            min_identity: 0.70,
+            min_fragment_identity: 0.70,
+            min_query_coverage: QueryCoverage::Bases(1_000),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    bw_dedup.align.band.alignment.band_width = 512;
+    let bw_raw = ScreenConfig {
+        dedup_windows: false,
+        ..bw_dedup.clone()
+    };
+    let decoy_contigs = [("qd", query_d)];
+    let (rep_bd, _) = screen(&decoy_shard, decoy_dir.path(), &decoy_contigs, &bw_dedup);
+    let (rep_br, _) = screen(&decoy_shard, decoy_dir.path(), &decoy_contigs, &bw_raw);
+    assert_eq!(rep_bd.len(), 2);
+    assert_eq!(
+        serde_json::to_string(&rep_bd).unwrap(),
+        serde_json::to_string(&rep_br).unwrap(),
+        "band_width=512 outer-flank decoy parity mismatch"
+    );
+    let cov_rep = rep_bd
+        .iter()
+        .find(|e| e.entry == "bw_rep")
+        .unwrap()
+        .covered_bases;
+    let cov_fol = rep_bd
+        .iter()
+        .find(|e| e.entry == "bw_fol")
+        .unwrap()
+        .covered_bases;
+    assert!(
+        cov_fol > cov_rep + 1_000,
+        "bw_fol must recover outer-flank decoy ({cov_fol} vs {cov_rep})"
+    );
+}
+
+/// Regression test 3b (dropped `C_0` counterexample in Case 4B `single_chain_needed_margin`):
+/// constructs the exact 9-anchor `min_anchors = 5` counterexample on two interleaved diagonals
+/// (`rel_d = 0` for `[0, 4, 6, 8]` and `rel_d = -100` for `[1, 2, 3, 5, 7]`) where every
+/// consecutive step has strictly positive gain, yet `chain_anchors` drops `C_0 = [0, 4, 6, 8]`
+/// (length 4 < 5) and emits `C_1 = [1, 2, 3, 5, 7]` whose alignment widens `narrow` to `8_192`.
+/// A higher-scoring outer-flank block on `follower` must be recovered with bit-identical parity.
+#[test]
+fn dedup_dropped_c0_interleaved_diagonals_case4b_parity() {
+    use super::dedup::{LocatedCandidate, build_dedup_plan};
+    use crate::search::{AlignStageConfig, ContigWindows, LocatedEntry, PreparedQuery};
+    use crate::seeds::Seeder;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xca55_0015);
+    let mut query_bases = random_bases(&mut r, 26_000);
+    let q0 = 12_000usize;
+
+    let flip = |b: u8| match b {
+        b'A' => b'C',
+        b'C' => b'G',
+        b'G' => b'T',
+        _ => b'A',
+    };
+    let mutate_every = |src: &[u8], step: usize| -> Vec<u8> {
+        src.iter()
+            .enumerate()
+            .map(|(i, &b)| if i % step == step / 2 { flip(b) } else { b })
+            .collect()
+    };
+
+    // Anchor 1..3 block: 23 exact bases at `(c_off = 400, q_off = 500)` give exactly 3 strided
+    // 15-mers (`400, 404, 408`) AND one Stage-1/Stage-2 minimizer seed (`k = 21, w = 20` from
+    // `test_support::parameters()`). Pick a very low-hash 21-mer so Stage 1 and Stage 2 are
+    // guaranteed to keep and locate both `c0_rep` and `c0_fol` from this single 23-bp block.
+    let scheme = crate::test_support::parameters().scheme;
+    let seeder = Seeder::new(scheme).unwrap();
+    let mut best_23 = random_bases(&mut r, 23);
+    let mut best_hash = u64::MAX;
+    for _ in 0..20_000 {
+        let cand = random_bases(&mut r, 23);
+        let mut h = u64::MAX;
+        seeder.query_kmers(&cand[..21], |km| h = km.hash);
+        if h < best_hash {
+            best_hash = h;
+            best_23 = cand;
+            if h < u64::MAX / 5_000 {
+                break;
+            }
+        }
+    }
+    query_bases[q0 + 500..q0 + 523].copy_from_slice(&best_23);
+
+    let mut q15 = rustc_hash::FxHashSet::default();
+    crate::seeds::kmers(&query_bases, 15, |km| {
+        q15.insert(km.canonical());
+    });
+    let scrub_15 = |buf: &mut [u8]| {
+        for _ in 0..4 {
+            let mut hits = Vec::new();
+            crate::seeds::kmers(buf, 15, |km| {
+                if q15.contains(&km.canonical()) {
+                    hits.push(km.position + 7);
+                }
+            });
+            if hits.is_empty() {
+                break;
+            }
+            for pos in hits {
+                buf[pos] = flip(buf[pos]);
+            }
+        }
+    };
+
+    // Core layout: `core` spans `c_0 - 3_152 .. c_0 + 2_423 + 3_152` (length 8_727).
+    // `c_0` sits at offset `3_152` inside `core` (exact multiple of `stride = 4`).
+    let core_len = 3_152 + 2_423 + 3_152;
+    let c0_in_core = 3_152usize;
+    let mut core = random_bases(&mut r, core_len);
+
+    // Along `C_1`'s diagonal (`rel_d = -100`, where `c_1 = c_0 + 400` pairs with `q_1 = q0 + 500`),
+    // write 2_050 bp of 90%-identity homology (`c = c_0 - 1_650 .. c_0 + 400`, matching
+    // `q = q0 - 1_550 .. q0 + 500`, mutated every 10 bp so zero 15-mer matches). This causes
+    // `C_1`'s alignment to extend 2_050 bp left of `q_1`, hitting `narrow = 2_048` and widening to
+    // `narrow = 8_192`, while `q0 - (q0 - 1_550) = 1_550` stays far below `2_048 - 164`.
+    let mut left_ext = mutate_every(&query_bases[q0 - 1_550..q0 + 500], 10);
+    let le_last = left_ext.len() - 1;
+    left_ext[le_last] = flip(left_ext[le_last]);
+    core[c0_in_core - 1_650..c0_in_core + 400].copy_from_slice(&left_ext);
+    // Scrub all accidental 15-mer collisions across `core` BEFORE planting the exact 9 anchors.
+    scrub_15(&mut core);
+
+    // Place the exact 9 strided anchors (`a = 15`, `stride = 4`):
+    // - `rel_d = 0`:    0 `(0, 0)`, 4 `(808, 808)`, 6 `(1_608, 1_608)`, 8 `(2_408, 2_408)`
+    // - `rel_d = -100`: 1 `(400, 500)`, 2 `(404, 504)`, 3 `(408, 508)` [via 23 bp `best_23`],
+    //                   5 `(1_208, 1_308)`, 7 `(2_008, 2_108)`.
+    core[c0_in_core + 400..c0_in_core + 423].copy_from_slice(&best_23);
+    core[c0_in_core + 399] = flip(query_bases[q0 + 499]);
+    core[c0_in_core + 423] = flip(query_bases[q0 + 523]);
+
+    for (c_off, q_off) in [
+        (0usize, 0usize),
+        (808, 808),
+        (1_208, 1_308),
+        (1_608, 1_608),
+        (2_008, 2_108),
+        (2_408, 2_408),
+    ] {
+        core[c0_in_core + c_off..c0_in_core + c_off + 15]
+            .copy_from_slice(&query_bases[q0 + q_off..q0 + q_off + 15]);
+        core[c0_in_core + c_off - 1] = flip(query_bases[q0 + q_off - 1]);
+        core[c0_in_core + c_off + 15] = flip(query_bases[q0 + q_off + 15]);
+    }
+
+    // `rep_seq`: short flanks (`48` bp, multiple of 4 so `core_lo % 4 == 0`), scrubbed of 15-mers.
+    let mut rep_l = random_bases(&mut r, 48);
+    let mut rep_r = random_bases(&mut r, 48);
+    scrub_15(&mut rep_l);
+    scrub_15(&mut rep_r);
+    let rep_seq = [rep_l, core.clone(), rep_r].concat();
+
+    // `fol_seq`: 4_000 bp higher-scoring outer-flank block on `C_1`'s diagonal (`rel_d = -100`,
+    // `c = c_0 - 7_500 .. c_0 - 3_500`, matching `q = q0 - 7_400 .. q0 - 3_400`, mutated every 10 bp
+    // and scrubbed so zero 15-mers match!), strictly outside `core` (`c_0 - 3_152`), inside `8_192`.
+    let mut outer_block = mutate_every(&query_bases[q0 - 7_400..q0 - 3_400], 10);
+    scrub_15(&mut outer_block);
+    let mut fol_l = random_bases(&mut r, 8_000);
+    let mut fol_mid = random_bases(&mut r, 348);
+    let mut fol_r = random_bases(&mut r, 8_000);
+    scrub_15(&mut fol_l);
+    scrub_15(&mut fol_mid);
+    scrub_15(&mut fol_r);
+    let mut fol_seq = [fol_l, outer_block, fol_mid, core, fol_r].concat();
+    // Break any 15-mer spanning the splice boundaries of the flanks.
+    scrub_15(&mut fol_seq[..15_500 - 3_152]);
+    scrub_15(&mut fol_seq[15_500 + 2_423 + 3_152..]);
+
+    let shard = plasmids(
+        directory.path(),
+        &[("c0_rep", &rep_seq), ("c0_fol", &fol_seq)],
+    );
+
+    let mut align_cfg = AlignStageConfig::default();
+    align_cfg.chains.min_anchors = 5;
+
+    // 1. Direct plan check: confirm `rep` and `fol` actually land in the same trimmed dedup group!
+    let pq = PreparedQuery::new_for_walks(&query_bases, false, &align_cfg, false).unwrap();
+    let fol_win_start = 15_500u64 - 8_192;
+    let fol_win_end = (15_500u64 + 2_423 + 8_192).min(fol_seq.len() as u64);
+    let cands = vec![
+        LocatedCandidate {
+            located: LocatedEntry {
+                entry: 0,
+                coverage_bound: 500,
+                containment_estimate: 0.1,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: std::iter::once(0..rep_seq.len() as u64).collect(),
+                }],
+            },
+            packed: shard.packed(0).unwrap(),
+        },
+        LocatedCandidate {
+            located: LocatedEntry {
+                entry: 1,
+                coverage_bound: 500,
+                containment_estimate: 0.1,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: std::iter::once(fol_win_start..fol_win_end).collect(),
+                }],
+            },
+            packed: shard.packed(1).unwrap(),
+        },
+    ];
+    let plan = build_dedup_plan(&cands, &pq, &align_cfg, false, true, no_stop()).unwrap();
+    assert_eq!(
+        plan.groups.len(),
+        1,
+        "rep and fol must share a trimmed core dedup group"
+    );
+    assert!(plan.groups[0].any_trimmed);
+
+    // 2. End-to-end `screen()` parity with `min_anchors = 5` and `flank = 8_192`.
+    let dedup_cfg = ScreenConfig {
+        flank: 8_192,
+        dedup_windows: true,
+        align: align_cfg,
+        rule: DecisionRule {
+            min_identity: 0.70,
+            min_fragment_identity: 0.70,
+            min_query_coverage: QueryCoverage::Bases(1_000),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..dedup_cfg.clone()
+    };
+    let contigs = [("q_c0", query_bases)];
+    let (rep_d, _) = screen(&shard, directory.path(), &contigs, &dedup_cfg);
+    let (rep_r, _) = screen(&shard, directory.path(), &contigs, &raw_cfg);
+    assert_eq!(rep_d.len(), 2);
+    assert_eq!(
+        serde_json::to_string(&rep_d).unwrap(),
+        serde_json::to_string(&rep_r).unwrap(),
+        "dropped C_0 interleaved-diagonals Case 4B parity mismatch"
+    );
+    let cov_rep = rep_d
+        .iter()
+        .find(|e| e.entry == "c0_rep")
+        .unwrap()
+        .covered_bases;
+    let cov_fol = rep_d
+        .iter()
+        .find(|e| e.entry == "c0_fol")
+        .unwrap()
+        .covered_bases;
+    assert!(
+        cov_fol > cov_rep + 1_000,
+        "c0_fol must recover outer-flank block via narrow=8192 widening ({cov_fol} vs {cov_rep})"
+    );
 }
 
 /// Regression test 4 (`keep_within_limits = true` on a multi-window candidate): `Collected::keeping_best`

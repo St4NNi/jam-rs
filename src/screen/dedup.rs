@@ -41,11 +41,6 @@ const FIRST_EXTENSION: u64 = 128;
 /// Parallel chain speculative threshold matching `search::align_stage::chains::PARALLEL_CHAINS_FROM`.
 const PARALLEL_CHAINS_FROM: u64 = 16;
 
-/// Chaining drift constants matching `align::chains::{DRIFT_BASES, DRIFT_SHARE, DRIFT_COST}`.
-const CHAIN_DRIFT_BASES: i64 = 50;
-const CHAIN_DRIFT_SHARE: i64 = 5;
-const CHAIN_DRIFT_COST: i64 = 10;
-
 /// Query length threshold for single-anchor chains matching `align::anchors::SINGLE_ANCHOR_BASES`.
 const SINGLE_ANCHOR_BASES: u64 = 1_000;
 
@@ -751,10 +746,12 @@ pub(super) fn prepared_bytes_upper(window_len: usize, anchors: u64) -> usize {
 }
 
 /// Exact single-chain reach check: when `anchors` is the complete single-strand unique-occurrence
-/// anchor list of `rep` and every consecutive step has a valid strictly positive chaining link
-/// within `max_drift`, the first chain `C_0` provably spans `anchors[0]..=anchors[last]` with
-/// drift bounded by `total_drift`, giving an exact tight upper bound on `align_chain_kernel`'s
-/// final `narrow` and required margin.
+/// anchor list of `rep` and every consecutive step lies on the exact same diagonal (`drift == 0`)
+/// within `max_gap`, descending predecessor scan with strict `>` and subadditivity of
+/// `min(step, a)` guarantees `links[i].previous == i - 1` and strictly increasing scores for all
+/// `i >= 1`. Thus `C_0` provably equals the entire slice `anchors[0..]` (never dropped for
+/// `path.len() < fewest` and never split by `split_by_drift`), giving an exact tight upper bound
+/// on `align_chain_kernel`'s final `narrow` and required margin.
 fn single_chain_needed_margin(
     params: &DedupParams,
     anchors: &[Anchor],
@@ -765,58 +762,22 @@ fn single_chain_needed_margin(
     } else {
         params.min_anchors
     };
-    if anchors.len() < fewest as usize {
+    if anchors.is_empty() || anchors.len() < fewest as usize {
         return None;
     }
-    let a = params.a as i64;
     let max_gap = i64::from(params.max_gap);
-    let d0 = i64::from(anchors[0].contig) - i64::from(anchors[0].query);
-    let (mut low_d, mut high_d) = (0i64, 0i64);
     for pair in anchors.windows(2) {
         let (prev, curr) = (pair[0], pair[1]);
         let contig_step = i64::from(curr.contig) - i64::from(prev.contig);
         let query_step = i64::from(curr.query) - i64::from(prev.query);
-        if contig_step <= 0 || contig_step > max_gap || query_step <= 0 || query_step > max_gap {
+        if contig_step <= 0 || contig_step > max_gap || query_step != contig_step {
             return None;
         }
-        let drift = (contig_step - query_step).abs();
-        if drift > CHAIN_DRIFT_BASES + contig_step.min(query_step) / CHAIN_DRIFT_SHARE {
-            return None;
-        }
-        let gap_cost = if drift == 0 {
-            0
-        } else {
-            drift / CHAIN_DRIFT_COST + 1 + i64::from(64 - (drift as u64).leading_zeros()) / 2
-        };
-        if contig_step.min(query_step).min(a) <= gap_cost {
-            return None;
-        }
-        let rel_d = (i64::from(curr.contig) - i64::from(curr.query)) - d0;
-        low_d = low_d.min(rel_d);
-        high_d = high_d.max(rel_d);
     }
-    let total_drift = low_d.unsigned_abs().max(high_d.unsigned_abs());
-    if total_drift > params.max_drift {
-        return None;
-    }
-    let c_margin = total_drift.saturating_add(DRIFT_MARGIN);
-    // Match `ChainGeometry::new`: compute the exact band centre and width so custom
-    // `band_width > 2 * DRIFT_MARGIN` cannot underestimate diagonal reach across narrow rounds.
-    let (centre, band) = if c_margin > params.band_width {
-        let centre = low_d + (high_d - low_d) / 2;
-        let half = (high_d - centre)
-            .max(centre - low_d)
-            .unsigned_abs()
-            .saturating_add(DRIFT_MARGIN);
-        (centre, params.band_width.max(half))
-    } else {
-        (0i64, params.band_width.max(c_margin))
-    };
-    let c_band = centre
-        .unsigned_abs()
-        .saturating_add(band)
-        .max(params.band_width)
-        .max(c_margin);
+    // All anchors lie on one diagonal (`total_drift == 0`), so `ChainGeometry::new` sets
+    // `margin = DRIFT_MARGIN`, `centre = 0`, and `band = band_width.max(DRIFT_MARGIN)`.
+    let c_margin = DRIFT_MARGIN;
+    let c_band = params.band_width.max(c_margin);
     let mut narrow = FIRST_EXTENSION;
     while narrow <= c_margin {
         narrow = narrow.saturating_mul(4);
