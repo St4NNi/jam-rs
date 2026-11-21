@@ -4,8 +4,8 @@
 
 use super::ServiceError;
 use super::protocol::{
-    ALPN, AlignReply, AlignTask, MessageReader, RawReplyKind, Reply, SearchRequest, WireRequest,
-    classify_reply_frame, framed, receive, receive_raw, send,
+    ALPN, AlignReply, AlignTask, MessageReader, MessageWriter, RawReplyKind, Reply, SearchRequest,
+    WireRequest, classify_reply_frame, framed, receive, receive_raw, send,
 };
 use crate::storage::lock;
 use iroh::endpoint::Connection;
@@ -18,6 +18,13 @@ use tokio_util::bytes::Bytes;
 pub struct Answer {
     reader: MessageReader,
     connection: Connection,
+}
+
+/// Bidirectional stream for a coordinator-to-peer `PeerSearch`, keeping `writer` open for
+/// `PeerCommand` work-stealing responses.
+pub(super) struct PeerStream {
+    pub(super) writer: MessageWriter,
+    pub(super) answer: Answer,
 }
 
 /// Persistent QUIC connection pool to peer servers, keyed by peer `EndpointId`.
@@ -85,6 +92,25 @@ impl PeerPool {
         }
     }
 
+    /// Sends a steal-capable `PeerSearch` request to `peer` over a pooled connection, keeping the
+    /// coordinator-to-peer send half open for `PeerCommand` frames.
+    pub(super) async fn search_peer(
+        &self,
+        endpoint: &Endpoint,
+        peer: EndpointAddr,
+        request: &SearchRequest,
+    ) -> Result<PeerStream, ServiceError> {
+        let first = self.connect(endpoint, &peer).await?;
+        match search_peer_on(first.clone(), request).await {
+            Ok(stream) => Ok(stream),
+            Err(_) => {
+                self.drop_if_same(peer.id, &first).await;
+                let fresh = self.connect(endpoint, &peer).await?;
+                search_peer_on(fresh, request).await
+            }
+        }
+    }
+
     /// Dispatches one stolen stage-3 `AlignTask` to `peer` over a pooled connection,
     /// transparently reconnecting once if the cached connection was closed or reset.
     pub async fn align_task(
@@ -121,6 +147,20 @@ pub async fn search_on(
     send(&mut writer, &WireRequest::Search(request.clone())).await?;
     writer.get_mut().finish()?;
     Ok(Answer { reader, connection })
+}
+
+/// Sends a steal-capable `PeerSearch` over an existing QUIC connection, keeping `writer` open.
+async fn search_peer_on(
+    connection: Connection,
+    request: &SearchRequest,
+) -> Result<PeerStream, ServiceError> {
+    let (send_half, receive_half) = connection.open_bi().await?;
+    let (mut writer, reader) = framed(send_half, receive_half);
+    send(&mut writer, &WireRequest::PeerSearch(request.clone())).await?;
+    Ok(PeerStream {
+        writer,
+        answer: Answer { reader, connection },
+    })
 }
 
 /// Sends one stolen `AlignTask` over an existing QUIC connection and awaits its single reply.
@@ -180,11 +220,14 @@ impl Answer {
                 Reply::End => Ok(None),
                 _ => Ok(Some((RawReplyKind::Record, frame))),
             },
-            kind @ (RawReplyKind::Record | RawReplyKind::Summary) => Ok(Some((kind, frame))),
+            kind @ (RawReplyKind::Record | RawReplyKind::Summary | RawReplyKind::StealOffer) => {
+                Ok(Some((kind, frame)))
+            }
             RawReplyKind::Unknown => match postcard::from_bytes::<Reply>(&frame)? {
                 Reply::End => Ok(None),
                 Reply::Refused { reason } => Err(ServiceError::Refused(reason)),
                 Reply::Summary { .. } => Ok(Some((RawReplyKind::Summary, frame))),
+                Reply::StealOffer(_) => Ok(Some((RawReplyKind::StealOffer, frame))),
                 _ => Ok(Some((RawReplyKind::Record, frame))),
             },
         }

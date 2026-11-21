@@ -557,6 +557,24 @@ fn raw_reply_classification_matches_postcard() {
         classify_reply_frame(&postcard::to_allocvec(&Reply::End).unwrap()),
         RawReplyKind::End
     );
+    let offer = Reply::StealOffer(Box::new(StealOffer {
+        offer_id: 1,
+        shard: "alpha".into(),
+        entry: 0,
+        entry_name: "e0".into(),
+        coverage_bound: 100,
+        containment_estimate: 0.9,
+        sequence_location: "s3://bucket/alpha.jamseq".into(),
+        sequence_file_bytes: 1_000,
+        sequence_offset: 0,
+        sequence_bytes: 100,
+        sequence_table_bytes: 16,
+        alignment_windows: Vec::new(),
+    }));
+    assert_eq!(
+        classify_reply_frame(&postcard::to_allocvec(&offer).unwrap()),
+        RawReplyKind::StealOffer
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -926,4 +944,199 @@ async fn align_remote_security_and_fast_lane_isolation() {
     drop(held_general);
 
     router.shutdown().await.unwrap();
+}
+
+/// Builds an S3-backed cluster of three shards (light coordinator, heavy skewed peer, light
+/// sibling peer) and verifies that the skewed peer shard offloads stage-3 work to idle siblings
+/// (and/or the idle coordinator) with 100% exact lossless output matching local search.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn skewed_peer_offloads_stage3_to_idle_sibling_and_coordinator() {
+    use crate::index::{Location, ShardOptions};
+    use crate::storage::{S3Config, S3Limits};
+    use crate::test_support::{runtime, serve_directory};
+
+    let served = tempfile::tempdir().unwrap();
+    let mut random = rng(0x9ee2_57ea);
+    let q = query();
+
+    let build_named = |name: &str, count: usize, planted: bool, random: &mut rand::rngs::StdRng| {
+        let inputs: Vec<EntryInput> = (0..count)
+            .map(|index| {
+                let mut seq = random_bases(random, 20_000);
+                if planted {
+                    let copy = with_substitutions(random, &q, 0.99);
+                    seq.splice(6_000..6_000 + QUERY_LENGTH, copy);
+                }
+                let path = served.path().join(format!("{name}_entry{index}.fa"));
+                let mut text = format!(">{name}_contig{index}\n").into_bytes();
+                text.extend_from_slice(&seq);
+                std::fs::write(&path, text).unwrap();
+                EntryInput {
+                    name: format!("{name}_entry{index}"),
+                    path,
+                }
+            })
+            .collect();
+        build_shard(
+            &inputs,
+            &served.path().join(format!("{name}.jam")),
+            &build_options(served.path(), 2),
+        )
+        .unwrap();
+    };
+
+    build_named("coord_light", 2, false, &mut random);
+    build_named("peer_heavy", 14, true, &mut random);
+    build_named("peer_sibling", 2, false, &mut random);
+
+    let (mock_s3, asked) = serve_directory(served.path());
+    let s3 = S3Config::new(
+        "local",
+        Some(mock_s3.address.as_str()),
+        true,
+        S3Limits::default(),
+        runtime(),
+    )
+    .unwrap()
+    .unsigned();
+    let coord_loc = Location::s3("s3://bucket/coord_light.jam", &s3).unwrap();
+    let heavy_loc = Location::s3("s3://bucket/peer_heavy.jam", &s3).unwrap();
+    let sibling_loc = Location::s3("s3://bucket/peer_sibling.jam", &s3).unwrap();
+
+    let open_served = |name: &str, loc: &Location, threshold: Option<usize>| {
+        let mut served = ServedShard::new(
+            name.into(),
+            Shard::open_with(loc, &ShardOptions::default()).unwrap(),
+        )
+        .unwrap()
+        .with_location(loc.clone());
+        if let Some(t) = threshold {
+            served = served.with_steal_threshold(t);
+        }
+        served
+    };
+
+    let (expected, coord_served, heavy_served, sibling_served) =
+        tokio::task::block_in_place(|| {
+            let mut expected = Vec::new();
+            for (name, loc) in [
+                ("coord_light", &coord_loc),
+                ("peer_heavy", &heavy_loc),
+                ("peer_sibling", &sibling_loc),
+            ] {
+                let local = open_served(name, loc, None);
+                expected.extend(local_lines(&local));
+            }
+            expected.sort();
+            (
+                expected,
+                open_served("coord_light", &coord_loc, Some(1)),
+                open_served("peer_heavy", &heavy_loc, Some(1)),
+                open_served("peer_sibling", &sibling_loc, Some(1)),
+            )
+        });
+
+    // Skewed peer runs on 2 threads so multiple entries are located concurrently while idle
+    // sibling and idle coordinator steal from it.
+    let mut heavy_cfg = search_config(2);
+    heavy_cfg.threads = 2;
+    let heavy_server = Server::new(
+        endpoint().await,
+        heavy_served,
+        Vec::new(),
+        heavy_cfg,
+        ServerLimits::default(),
+    );
+    let heavy_router = heavy_server.spawn();
+
+    let sibling_server = Server::new(
+        endpoint().await,
+        sibling_served,
+        Vec::new(),
+        search_config(2),
+        ServerLimits::default(),
+    );
+    let sibling_handle = sibling_server.clone();
+    let sibling_router = sibling_server.spawn();
+
+    let coordinator_server = Server::new(
+        endpoint().await,
+        coord_served,
+        vec![
+            address(heavy_router.endpoint()),
+            address(sibling_router.endpoint()),
+        ],
+        search_config(2),
+        ServerLimits::default(),
+    );
+    let coord_handle = coordinator_server.clone();
+    let coordinator_router = coordinator_server.spawn();
+
+    let client = endpoint().await;
+    let actual = remote_lines(&client, &coordinator_router, &request(None)).await;
+    assert_eq!(actual, expected);
+    let total_stolen = sibling_handle.stolen_completed() + coord_handle.stolen_completed();
+    assert!(
+        total_stolen >= 2,
+        "skewed peer shard should offload work to idle sibling ({}) or coordinator ({})",
+        sibling_handle.stolen_completed(),
+        coord_handle.stolen_completed()
+    );
+
+    // Also prove sibling steals directly even when coordinator's general lane is saturated.
+    let before_sibling = sibling_handle.stolen_completed();
+    let held_coord_general_1 = coord_handle.hold_general_permit().await;
+    let held_coord_general_2 = coord_handle.hold_general_permit().await;
+    let held_coord_general_3 = coord_handle.hold_general_permit().await;
+    // Note: default limits have searches=4 -> 3 general permits + 1 fast permit. Holding all 3
+    // general permits forces the small query onto the coordinator's fast lane and causes
+    // coordinator local stealing to return BUSY, so the idle sibling must pick up the offers.
+    let actual_sibling_only = remote_lines(&client, &coordinator_router, &request(None)).await;
+    assert_eq!(actual_sibling_only, expected);
+    let sibling_delta = sibling_handle.stolen_completed() - before_sibling;
+    assert!(
+        sibling_delta >= 2,
+        "idle sibling shard should steal directly from skewed peer when coordinator is busy (delta={sibling_delta})"
+    );
+    drop((
+        held_coord_general_1,
+        held_coord_general_2,
+        held_coord_general_3,
+    ));
+
+    // Finally prove zero-loss fallback when BOTH coordinator and sibling refuse steals as BUSY.
+    let held_c = [
+        coord_handle.hold_general_permit().await,
+        coord_handle.hold_general_permit().await,
+        coord_handle.hold_general_permit().await,
+    ];
+    let held_s = [
+        sibling_handle.hold_general_permit().await,
+        sibling_handle.hold_general_permit().await,
+        sibling_handle.hold_general_permit().await,
+    ];
+    let before_total = sibling_handle.stolen_completed() + coord_handle.stolen_completed();
+    let actual_fallback = remote_lines(&client, &coordinator_router, &request(None)).await;
+    assert_eq!(actual_fallback, expected);
+    assert_eq!(
+        sibling_handle.stolen_completed() + coord_handle.stolen_completed(),
+        before_total,
+        "no steals should run when all idle peers' general lanes are full"
+    );
+    drop((held_c, held_s));
+
+    let heavy_reads = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|key| *key == "peer_heavy.jamseq")
+        .count();
+    assert!(
+        heavy_reads > 0,
+        "expected S3 reads against peer_heavy.jamseq"
+    );
+
+    coordinator_router.shutdown().await.unwrap();
+    heavy_router.shutdown().await.unwrap();
+    sibling_router.shutdown().await.unwrap();
 }

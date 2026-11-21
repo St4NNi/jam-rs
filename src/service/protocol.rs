@@ -90,6 +90,63 @@ pub enum WireRequest {
     Search(SearchRequest),
     /// Stolen stage-3 alignment task for one located entry.
     Align(AlignTask),
+    /// Coordinator-to-peer search stream where the peer may offer overflow stage-3 entries back
+    /// to the coordinator via `Reply::StealOffer` and receive `PeerCommand` responses.
+    PeerSearch(SearchRequest),
+}
+
+/// One located entry offered by a busy peer shard to the coordinator for cluster-wide stage-3
+/// work stealing. Query bases and settings stay on the coordinator and are not resent.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StealOffer {
+    /// Per-stream unique offer identifier echoed in `PeerCommand::StealResult`.
+    pub offer_id: u64,
+    /// Shard name owning this entry.
+    pub shard: String,
+    /// Entry index in the owning shard.
+    pub entry: u32,
+    /// Entry name in the owning shard.
+    pub entry_name: String,
+    /// Stage-2 coverage bound.
+    pub coverage_bound: u64,
+    /// Stage-2 containment estimate.
+    pub containment_estimate: f64,
+    /// Path or `s3://bucket/key` of the sequence file holding this entry's packed sequence.
+    pub sequence_location: String,
+    /// Total byte length of the sequence file (for `S3Object::open`).
+    pub sequence_file_bytes: u64,
+    /// Byte offset of the entry's packed sequence within the sequence file.
+    pub sequence_offset: u64,
+    /// Byte length of the entry's packed sequence.
+    pub sequence_bytes: u64,
+    /// Expected encoded byte length of the contig table stored in the entry's packed sequence.
+    pub sequence_table_bytes: u64,
+    /// Alignment windows per contig as `(contig_index, Vec<(start, end)>)`.
+    pub alignment_windows: Vec<(u32, Vec<(u64, u64)>)>,
+}
+
+/// Outcome of a peer's `Reply::StealOffer`, returned by the coordinator.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum StealOutcome {
+    /// An idle cluster worker completed stage 3 and emitted any `Confirmed`/`Dropped` record.
+    Completed {
+        work: AlignStageWork,
+        resource_incomplete: bool,
+    },
+    /// No idle worker completed the task; the owning peer must align locally (zero loss).
+    Declined,
+}
+
+/// Control messages sent from the coordinator back to a peer on an open `PeerSearch` stream.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PeerCommand {
+    /// Advises the peer whether at least one idle worker exists in the cluster.
+    StealAvailable(bool),
+    /// Result of an earlier `Reply::StealOffer`.
+    StealResult {
+        offer_id: u64,
+        outcome: StealOutcome,
+    },
 }
 
 /// Result payload of a completed remote stage-3 alignment task.
@@ -130,6 +187,9 @@ pub enum Reply {
     Refused { reason: String },
     /// The last message of a search.
     End,
+    /// An overflow stage-3 entry offered by a peer shard to the coordinator for work stealing.
+    /// Never forwarded to external search clients.
+    StealOffer(Box<StealOffer>),
 }
 
 impl Reply {
@@ -161,7 +221,7 @@ impl Reply {
             Self::Dropped { shard, record } => (shard, Record::Dropped(record)),
             Self::Unfinished { shard, record } => (shard, Record::Unfinished(record)),
             Self::Summary { shard, record } => (shard, Record::Summary(record)),
-            Self::Refused { .. } | Self::End => return None,
+            Self::Refused { .. } | Self::End | Self::StealOffer(_) => return None,
         };
         Some(ShardRecord { shard, record })
     }
@@ -198,18 +258,20 @@ pub enum RawReplyKind {
     Summary,
     Refused,
     End,
+    StealOffer,
     Unknown,
 }
 
 /// Classifies a raw postcard `Reply` frame by its first varint byte without decoding the body.
 /// Variant order in `Reply`: 0=Possible, 1=Located, 2=Confirmed, 3=Dropped, 4=Unfinished,
-/// 5=Summary, 6=Refused, 7=End.
+/// 5=Summary, 6=Refused, 7=End, 8=StealOffer.
 pub fn classify_reply_frame(bytes: &[u8]) -> RawReplyKind {
     match bytes.first().copied() {
         Some(0..=4) => RawReplyKind::Record,
         Some(5) => RawReplyKind::Summary,
         Some(6) => RawReplyKind::Refused,
         Some(7) => RawReplyKind::End,
+        Some(8) => RawReplyKind::StealOffer,
         _ => RawReplyKind::Unknown,
     }
 }

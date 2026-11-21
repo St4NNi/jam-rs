@@ -5,15 +5,15 @@
 
 use super::ServiceError;
 use super::client::PeerPool;
-use super::coordinator::{RunningGuards, ShardSearch, Shards, start};
+use super::coordinator::{PeerStealBridge, RunningGuards, ShardSearch, Shards, start};
 use super::protocol::{
-    ALPN, AlignReply, AlignTask, MessageReader, MessageWriter, OutboundFrame, Reply, SearchRequest,
-    WireRequest, framed, receive, send, send_raw,
+    ALPN, AlignReply, AlignTask, MAX_MESSAGE_BYTES, MessageReader, MessageWriter, OutboundFrame,
+    PeerCommand, Reply, SearchRequest, WireRequest, framed, receive, send, send_raw,
 };
 use super::shard::ServedShard;
 use crate::align::{AnchorConfig, ChainConfig};
 use crate::search::{
-    AlignStageConfig, PreparedQuery, SearchConfig, SearchControl, Searcher, install,
+    AlignStageConfig, PreparedQuery, SearchConfig, SearchControl, SearchStage, Searcher, install,
 };
 use crate::storage::lock;
 use iroh::endpoint::Connection;
@@ -250,7 +250,7 @@ impl Server {
         }
     }
 
-    /// Answers one stream: either a normal shard/cluster search or a stolen stage-3 task.
+    /// Answers one stream: a client search, a steal-capable peer search, or a stolen stage-3 task.
     async fn answer(
         &self,
         writer: MessageWriter,
@@ -260,7 +260,10 @@ impl Server {
             .await?
             .ok_or(ServiceError::EndedEarly)?;
         match request {
-            WireRequest::Search(request) => self.answer_search(request, writer).await,
+            WireRequest::Search(request) => self.answer_search(request, writer, None).await,
+            WireRequest::PeerSearch(request) => {
+                self.answer_search(request, writer, Some(reader)).await
+            }
             WireRequest::Align(task) => self.answer_align(task, writer).await,
         }
     }
@@ -269,6 +272,7 @@ impl Server {
         &self,
         request: SearchRequest,
         mut writer: MessageWriter,
+        peer_reader: Option<MessageReader>,
     ) -> Result<(), ServiceError> {
         let gone = writer.get_ref().stopped();
         let deadline = (request.deadline_ms).map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -285,33 +289,89 @@ impl Server {
             return refuse(writer, BUSY.to_string()).await;
         };
         let stop = Arc::new(AtomicBool::new(false));
+        let peer_bridge = peer_reader.as_ref().and_then(|_| {
+            (request.local_only
+                && self.state.shard.can_steal()
+                && config.last_stage == SearchStage::Align
+                && request.bases.len() <= MAX_MESSAGE_BYTES / 2)
+                .then(|| Arc::new(PeerStealBridge::default()))
+        });
+        let reader_task = peer_reader.map(|mut reader| {
+            let bridge = peer_bridge.clone();
+            tokio::spawn(async move {
+                struct CloseOnDrop(Option<Arc<PeerStealBridge>>);
+                impl Drop for CloseOnDrop {
+                    fn drop(&mut self) {
+                        if let Some(bridge) = &self.0 {
+                            bridge.close();
+                        }
+                    }
+                }
+                let _guard = CloseOnDrop(bridge.clone());
+                while let Ok(Some(cmd)) = receive::<PeerCommand>(&mut reader).await {
+                    if let Some(bridge) = &bridge {
+                        bridge.handle_command(cmd);
+                    }
+                }
+            })
+        });
         let outcome = tokio::select! {
-            outcome = self.run(request, config, deadline, Arc::clone(&stop), place, &mut writer) => outcome,
+            outcome = self.run(
+                request,
+                config,
+                deadline,
+                Arc::clone(&stop),
+                place,
+                peer_bridge.clone(),
+                &mut writer,
+            ) => outcome,
             _ = gone => Ok(()),
         };
-        // Ends the own shard's search if the client left; peers end as their messages find no
-        // receiver.
+        // Ends the own shard's search if the client left; closes any pending steal waits so
+        // Rayon workers unwind immediately.
         stop.store(true, Ordering::Relaxed);
+        if let Some(bridge) = &peer_bridge {
+            bridge.close();
+        }
+        if let Some(task) = reader_task {
+            task.abort();
+        }
         outcome
     }
 
-    /// Executes a stolen stage-3 alignment task only when this server has idle general-lane
-    /// capacity, never stealing the reserved fast lane and running on the dedicated `steal_pool`
-    /// so incoming stolen tasks cannot deadlock with outbound steals.
-    async fn answer_align(
+    /// Executes one stolen stage-3 alignment task locally on `steal_pool` only when idle
+    /// general-lane capacity is available (never taking the reserved fast lane). Used both for
+    /// inbound `WireRequest::Align` RPCs and when an idle coordinator steals from a skewed peer.
+    pub(super) async fn execute_local_steal(
         &self,
         task: AlignTask,
-        mut writer: MessageWriter,
-    ) -> Result<(), ServiceError> {
+        external_stop: Option<Arc<AtomicBool>>,
+    ) -> AlignReply {
+        if external_stop
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return AlignReply::Refused {
+                reason: "search stopped".into(),
+            };
+        }
         let Ok(place) = self.state.places.clone().try_acquire_owned() else {
-            return refuse_align(writer, BUSY.to_string()).await;
+            return AlignReply::Refused {
+                reason: BUSY.to_string(),
+            };
         };
         let Ok(lane) = self.state.general.clone().try_acquire_owned() else {
-            return refuse_align(writer, BUSY.to_string()).await;
+            return AlignReply::Refused {
+                reason: BUSY.to_string(),
+            };
         };
         let mut config = match task.settings.apply(&self.state.config) {
             Ok(config) => config,
-            Err(error) => return refuse_align(writer, error.to_string()).await,
+            Err(error) => {
+                return AlignReply::Refused {
+                    reason: error.to_string(),
+                };
+            }
         };
         let deadline = task
             .deadline_ms
@@ -327,11 +387,11 @@ impl Server {
         let steal_pool = Arc::clone(&self.state.steal_pool);
         let runtime = tokio::runtime::Handle::current();
         let stop = Arc::new(AtomicBool::new(false));
+        let _stop_on_drop = StopOnDrop(Arc::clone(&stop));
         let stop_flag = Arc::clone(&stop);
-        let gone = writer.get_ref().stopped();
         let work = tokio::task::spawn_blocking(move || {
             // Keep owned place, lane, and active guards alive until compute actually stops even
-            // if the caller disconnects early.
+            // if the caller disconnects or times out early.
             let _guards = (place, lane, active_guard);
             let control = SearchControl {
                 deadline,
@@ -345,21 +405,32 @@ impl Server {
                     .align_remote(&task, &prepared, &config, control, &runtime)
             })
         });
-        let reply = tokio::select! {
-            result = work => match result {
-                Ok(Ok(reply)) => {
-                    if matches!(reply, AlignReply::Completed(_)) {
-                        self.state.stolen_completed.fetch_add(1, Ordering::Relaxed);
-                    }
-                    reply
+        match work.await {
+            Ok(Ok(reply)) => {
+                if matches!(reply, AlignReply::Completed(_)) {
+                    self.state.stolen_completed.fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(Err(error)) => AlignReply::Refused { reason: error.to_string() },
-                Err(_) => AlignReply::Refused { reason: "align worker panicked".into() },
-            },
-            _ = gone => {
-                stop.store(true, Ordering::Relaxed);
-                return Ok(());
+                reply
             }
+            Ok(Err(error)) => AlignReply::Refused {
+                reason: error.to_string(),
+            },
+            Err(_) => AlignReply::Refused {
+                reason: "align worker panicked".into(),
+            },
+        }
+    }
+
+    /// Executes an inbound `WireRequest::Align` RPC using `execute_local_steal`.
+    async fn answer_align(
+        &self,
+        task: AlignTask,
+        mut writer: MessageWriter,
+    ) -> Result<(), ServiceError> {
+        let gone = writer.get_ref().stopped();
+        let reply = tokio::select! {
+            reply = self.execute_local_steal(task, None) => reply,
+            _ = gone => return Ok(()),
         };
         send(&mut writer, &reply).await?;
         writer.get_mut().finish()?;
@@ -368,6 +439,7 @@ impl Server {
 
     /// Waits for a running place until the deadline, starts the search on every shard and
     /// writes its messages. A search still waiting at its deadline is refused as expired.
+    #[allow(clippy::too_many_arguments)]
     async fn run(
         &self,
         request: SearchRequest,
@@ -375,6 +447,7 @@ impl Server {
         deadline: Option<Instant>,
         stop: Arc<AtomicBool>,
         place: OwnedSemaphorePermit,
+        peer_bridge: Option<Arc<PeerStealBridge>>,
         writer: &mut MessageWriter,
     ) -> Result<(), ServiceError> {
         let is_fast = request.bases.len() <= FAST_QUERY_MAX_BASES;
@@ -419,6 +492,8 @@ impl Server {
             peer_pool: &self.state.peer_pool,
             own: &self.state.shard,
             peers: &self.state.peers,
+            local: self,
+            peer_bridge,
         };
         let guards = RunningGuards {
             _place: place,
@@ -436,6 +511,15 @@ impl Server {
         send(writer, &Reply::End).await?;
         writer.get_mut().finish()?;
         Ok(())
+    }
+}
+
+/// Sets a cancellation flag when a stolen task future is dropped (timeout or client disconnect).
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -477,12 +561,6 @@ static LOW_IDENTITY_LOGGED: AtomicBool = AtomicBool::new(false);
 
 async fn refuse(mut writer: MessageWriter, reason: String) -> Result<(), ServiceError> {
     send(&mut writer, &Reply::Refused { reason }).await?;
-    writer.get_mut().finish()?;
-    Ok(())
-}
-
-async fn refuse_align(mut writer: MessageWriter, reason: String) -> Result<(), ServiceError> {
-    send(&mut writer, &AlignReply::Refused { reason }).await?;
     writer.get_mut().finish()?;
     Ok(())
 }
