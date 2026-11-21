@@ -22,10 +22,12 @@ use thiserror::Error;
 pub use client::{Answer, PeerPool, search};
 pub use coordinator::{PEER_CONNECT, PEER_GRACE};
 pub use endpoint::{bind, parse_address};
-pub use protocol::{ALPN, MAX_MESSAGE_BYTES, Reply, SearchRequest};
+pub use protocol::{
+    ALPN, AlignReply, AlignTask, MAX_MESSAGE_BYTES, Reply, SearchRequest, WireRequest,
+};
 pub use server::{FAST_QUERY_MAX_BASES, MemoryBudgetFn, Server, ServerLimits};
 pub use settings::SearchSettings;
-pub use shard::{Reopen, ServedShard};
+pub use shard::{DEFAULT_STEAL_THRESHOLD, Reopen, ServedShard};
 
 /// Errors of serving and of remote searches.
 #[derive(Debug, Error)]

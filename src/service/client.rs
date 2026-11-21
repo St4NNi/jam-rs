@@ -4,8 +4,8 @@
 
 use super::ServiceError;
 use super::protocol::{
-    ALPN, MessageReader, RawReplyKind, Reply, SearchRequest, classify_reply_frame, framed, receive,
-    receive_raw, send,
+    ALPN, AlignReply, AlignTask, MessageReader, RawReplyKind, Reply, SearchRequest, WireRequest,
+    classify_reply_frame, framed, receive, receive_raw, send,
 };
 use crate::storage::lock;
 use iroh::endpoint::Connection;
@@ -85,6 +85,25 @@ impl PeerPool {
         }
     }
 
+    /// Dispatches one stolen stage-3 `AlignTask` to `peer` over a pooled connection,
+    /// transparently reconnecting once if the cached connection was closed or reset.
+    pub async fn align_task(
+        &self,
+        endpoint: &Endpoint,
+        peer: EndpointAddr,
+        task: &AlignTask,
+    ) -> Result<AlignReply, ServiceError> {
+        let first = self.connect(endpoint, &peer).await?;
+        match align_task_on(first.clone(), task).await {
+            Ok(reply) => Ok(reply),
+            Err(_) => {
+                self.drop_if_same(peer.id, &first).await;
+                let fresh = self.connect(endpoint, &peer).await?;
+                align_task_on(fresh, task).await
+            }
+        }
+    }
+
     /// Number of currently cached peer connections (for tests).
     #[cfg(test)]
     pub(crate) fn cached_count(&self) -> usize {
@@ -99,12 +118,24 @@ pub async fn search_on(
 ) -> Result<Answer, ServiceError> {
     let (send_half, receive_half) = connection.open_bi().await?;
     let (mut writer, reader) = framed(send_half, receive_half);
-    send(&mut writer, request).await?;
+    send(&mut writer, &WireRequest::Search(request.clone())).await?;
     writer.get_mut().finish()?;
     Ok(Answer {
         reader,
         _connection: connection,
     })
+}
+
+/// Sends one stolen `AlignTask` over an existing QUIC connection and awaits its single reply.
+async fn align_task_on(
+    connection: Connection,
+    task: &AlignTask,
+) -> Result<AlignReply, ServiceError> {
+    let (send_half, receive_half) = connection.open_bi().await?;
+    let (mut writer, mut reader) = framed(send_half, receive_half);
+    send(&mut writer, &WireRequest::Align(task.clone())).await?;
+    writer.get_mut().finish()?;
+    receive(&mut reader).await?.ok_or(ServiceError::EndedEarly)
 }
 
 /// Sends `request` to the server at `server` on its own connection and stream.

@@ -7,16 +7,21 @@ use super::ServiceError;
 use super::client::PeerPool;
 use super::coordinator::{ShardSearch, Shards, start};
 use super::protocol::{
-    ALPN, MessageReader, MessageWriter, OutboundFrame, Reply, SearchRequest, framed, receive, send,
-    send_raw,
+    ALPN, AlignReply, AlignTask, MessageReader, MessageWriter, OutboundFrame, Reply, SearchRequest,
+    WireRequest, framed, receive, send, send_raw,
 };
 use super::shard::ServedShard;
-use crate::search::SearchConfig;
+use crate::search::{
+    AlignStageConfig, PreparedQuery, SearchConfig, SearchControl, Searcher, install,
+};
+use crate::storage::lock;
 use iroh::endpoint::Connection;
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointAddr};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
@@ -55,6 +60,18 @@ impl Default for ServerLimits {
     }
 }
 
+/// Cached `PreparedQuery` for stolen stage-3 tasks so multiple entries stolen for the same query
+/// prepare its tables once.
+struct CachedPrepared {
+    hash: u64,
+    circular: bool,
+    config: AlignStageConfig,
+    bases: Arc<Vec<u8>>,
+    prepared: Arc<PreparedQuery>,
+}
+
+const PREPARED_CACHE_CAPACITY: usize = 4;
+
 /// Shared interior state of a `Server` so accepted QUIC streams can run concurrently.
 struct ServerState {
     endpoint: Endpoint,
@@ -79,6 +96,10 @@ struct ServerState {
     general_pool: Option<Arc<rayon::ThreadPool>>,
     /// Running and waiting searches together.
     places: Semaphore,
+    /// Recent prepared queries cached for stolen stage-3 alignment tasks.
+    prepared_cache: Mutex<VecDeque<CachedPrepared>>,
+    /// Count of stolen stage-3 alignment tasks completed by this server.
+    stolen_completed: AtomicU64,
 }
 
 /// A server of one shard, and the coordinator of its peers' shards when it has peers.
@@ -142,8 +163,15 @@ impl Server {
                 fast_pool,
                 general_pool,
                 places: Semaphore::new(limits.searches + limits.queue),
+                prepared_cache: Mutex::new(VecDeque::new()),
+                stolen_completed: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Number of stolen stage-3 tasks completed by this server.
+    pub fn stolen_completed(&self) -> u64 {
+        self.state.stolen_completed.load(Ordering::Relaxed)
     }
 
     /// Uses `budget` to compute each request's stage-3 memory budget dynamically from live room
@@ -187,17 +215,27 @@ impl Server {
         }
     }
 
-    /// Answers the search on one stream. When the client stops the stream or leaves, the
-    /// search stops.
+    /// Answers one stream: either a normal shard/cluster search or a stolen stage-3 task.
     async fn answer(
         &self,
-        mut writer: MessageWriter,
+        writer: MessageWriter,
         mut reader: MessageReader,
     ) -> Result<(), ServiceError> {
-        let gone = writer.get_ref().stopped();
-        let request: SearchRequest = receive(&mut reader)
+        let request: WireRequest = receive(&mut reader)
             .await?
             .ok_or(ServiceError::EndedEarly)?;
+        match request {
+            WireRequest::Search(request) => self.answer_search(request, writer).await,
+            WireRequest::Align(task) => self.answer_align(task, writer).await,
+        }
+    }
+
+    async fn answer_search(
+        &self,
+        request: SearchRequest,
+        mut writer: MessageWriter,
+    ) -> Result<(), ServiceError> {
+        let gone = writer.get_ref().stopped();
         let deadline = (request.deadline_ms).map(|ms| Instant::now() + Duration::from_millis(ms));
         let config = match request.settings.apply(&self.state.config) {
             Ok(config) => config,
@@ -220,6 +258,83 @@ impl Server {
         // receiver.
         stop.store(true, Ordering::Relaxed);
         outcome
+    }
+
+    /// Executes a stolen stage-3 alignment task only when this server has idle capacity, so
+    /// incoming user searches are never delayed by stolen work.
+    async fn answer_align(
+        &self,
+        task: AlignTask,
+        mut writer: MessageWriter,
+    ) -> Result<(), ServiceError> {
+        let Ok(_place) = self.state.places.try_acquire() else {
+            return refuse_align(writer, BUSY.to_string()).await;
+        };
+        let is_fast = task.bases.len() <= FAST_QUERY_MAX_BASES;
+        let lane = self
+            .state
+            .general
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .or_else(|| {
+                is_fast
+                    .then(|| self.state.fast.clone().try_acquire_owned().ok())
+                    .flatten()
+            });
+        let Some(_lane) = lane else {
+            return refuse_align(writer, BUSY.to_string()).await;
+        };
+        let mut config = match task.settings.apply(&self.state.config) {
+            Ok(config) => config,
+            Err(error) => return refuse_align(writer, error.to_string()).await,
+        };
+        let deadline = task
+            .deadline_ms
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let active = self.state.active.fetch_add(1, Ordering::AcqRel) + 1;
+        let _active_guard = ActiveGuard(&self.state.active);
+        if let Some(budget) = &self.state.budget {
+            config.align.memory_budget = budget(active);
+        }
+        config.pause_tables_on_raise = active <= 1;
+        let state = Arc::clone(&self.state);
+        let pool = self.state.general_pool.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let gone = writer.get_ref().stopped();
+        let work = tokio::task::spawn_blocking(move || {
+            let control = SearchControl {
+                deadline,
+                stop: &stop_flag,
+            };
+            let prepared = get_or_prepare_query(&state, &task.bases, task.circular, &config.align)?;
+            install(pool.as_deref(), || {
+                state
+                    .shard
+                    .align_remote(&task, &prepared, &config, control, &runtime)
+            })
+        });
+        let reply = tokio::select! {
+            result = work => match result {
+                Ok(Ok(reply)) => {
+                    if matches!(reply, AlignReply::Completed { .. }) {
+                        self.state.stolen_completed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    reply
+                }
+                Ok(Err(error)) => AlignReply::Refused { reason: error.to_string() },
+                Err(_) => AlignReply::Refused { reason: "align worker panicked".into() },
+            },
+            _ = gone => {
+                stop.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+        };
+        send(&mut writer, &reply).await?;
+        writer.get_mut().finish()?;
+        Ok(())
     }
 
     /// Waits for a running place until the deadline, starts the search on every shard and
@@ -323,4 +438,46 @@ async fn refuse(mut writer: MessageWriter, reason: String) -> Result<(), Service
     send(&mut writer, &Reply::Refused { reason }).await?;
     writer.get_mut().finish()?;
     Ok(())
+}
+
+async fn refuse_align(mut writer: MessageWriter, reason: String) -> Result<(), ServiceError> {
+    send(&mut writer, &AlignReply::Refused { reason }).await?;
+    writer.get_mut().finish()?;
+    Ok(())
+}
+
+/// Returns a cached `PreparedQuery` matching `(bases, circular, config)` or builds and caches it.
+fn get_or_prepare_query(
+    state: &ServerState,
+    bases: &[u8],
+    circular: bool,
+    config: &AlignStageConfig,
+) -> Result<Arc<PreparedQuery>, ServiceError> {
+    let mut hasher = rustc_hash::FxHasher::default();
+    bases.hash(&mut hasher);
+    let hash = hasher.finish();
+    {
+        let cache = lock(&state.prepared_cache);
+        if let Some(entry) = cache.iter().find(|entry| {
+            entry.hash == hash
+                && entry.circular == circular
+                && entry.config == *config
+                && entry.bases.as_slice() == bases
+        }) {
+            return Ok(Arc::clone(&entry.prepared));
+        }
+    }
+    let prepared = Arc::new(Searcher::prepare_remote_query(bases, circular, config)?);
+    let mut cache = lock(&state.prepared_cache);
+    if cache.len() >= PREPARED_CACHE_CAPACITY {
+        cache.pop_front();
+    }
+    cache.push_back(CachedPrepared {
+        hash,
+        circular,
+        config: *config,
+        bases: Arc::new(bases.to_vec()),
+        prepared: Arc::clone(&prepared),
+    });
+    Ok(prepared)
 }

@@ -65,8 +65,11 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
     let shard = shards
         .pop()
         .ok_or_else(|| CliError::Usage("no shard".into()))?;
+    let location = lock(&storage).location(&args.shard)?;
     let name = shard_name(&args.shard);
-    let shard = ServedShard::new(name, shard)?.with_reopen(reopen(&storage, args));
+    let shard = ServedShard::new(name, shard)?
+        .with_location(location)
+        .with_reopen(reopen(&storage, args));
     let mut config = SearchConfig {
         threads: args.threads.unwrap_or(0),
         ..SearchConfig::default()
