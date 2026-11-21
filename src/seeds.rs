@@ -6,7 +6,13 @@
 //! A k-mer below the entropy limit is never an ordinary seed; its runs get salted seeds of their
 //! own, and the query side salts such query k-mers too, so both sides meet.
 
+#[path = "seeds_simd.rs"]
+mod simd;
+
 use serde::{Deserialize, Serialize};
+use simd::clean_base_code;
+#[cfg(test)]
+use simd::{find_non_acgt, is_acgt};
 use std::ops::Range;
 use thiserror::Error;
 
@@ -127,17 +133,19 @@ impl Seeder {
     /// below the entropy limit give no seed; their runs select salted seeds of their own.
     pub fn seeds(&self, contig: &[u8], mut emit: impl FnMut(Kmer)) {
         let (k, w) = (usize::from(self.scheme.k), usize::from(self.scheme.w));
+        let use_avx2 = simd::has_avx2();
         let mut all_min = StreamingMinimizer::new(w);
         let mut low_min = StreamingMinimizer::new(w);
         let mut low_seeds = Vec::new();
         let mut start = 0;
         while start < contig.len() {
-            let rel_end = find_non_acgt(&contig[start..]);
+            let rel_end = simd::find_non_acgt_with(&contig[start..], use_avx2);
             let end = start + rel_end;
             if rel_end >= k {
                 self.seed_run(
                     &contig[start..end],
                     start,
+                    use_avx2,
                     &mut all_min,
                     &mut low_min,
                     &mut emit,
@@ -151,10 +159,12 @@ impl Seeder {
 
     /// Streams one clean run (all bytes in ACGTacgt, length at least `k`) through the two-stack
     /// minimizers, emitting ordinary seeds directly and recording salted low-complexity seeds.
+    #[allow(clippy::too_many_arguments)]
     fn seed_run(
         &self,
         run: &[u8],
         offset: usize,
+        use_avx2: bool,
         all_min: &mut StreamingMinimizer,
         low_min: &mut StreamingMinimizer,
         emit: &mut impl FnMut(Kmer),
@@ -163,35 +173,126 @@ impl Seeder {
         let k = usize::from(self.scheme.k);
         let mask = kmer_mask(k as u32);
         let rev_shift = 2 * (k - 1);
+        let rev_base = [
+            3u64 << rev_shift,
+            2u64 << rev_shift,
+            1u64 << rev_shift,
+            0u64,
+        ];
         let (mut forward, mut reverse, mut counts) = (0u64, 0u64, 0u32);
 
         // Warm up the first k - 1 bases without emitting k-mers or subtracting outgoing bases.
         for &byte in &run[..k - 1] {
             let code = clean_base_code(byte);
-            counts += 1u32 << (code * 8);
+            counts += COUNT_DELTA[code as usize];
             forward = (forward << 2) | code;
-            reverse = (reverse >> 2) | ((3 - code) << rev_shift);
+            reverse = (reverse >> 2) | rev_base[code as usize];
         }
 
         // First complete k-mer at run[k - 1], starting at `offset`.
         let mut pos = offset as u64;
         let first_code = clean_base_code(run[k - 1]);
-        counts += 1u32 << (first_code * 8);
+        counts += COUNT_DELTA[first_code as usize];
         forward = ((forward << 2) | first_code) & mask;
-        reverse = (reverse >> 2) | ((3 - first_code) << rev_shift);
-        let first_entry = self.make_entry(forward, reverse, counts, pos);
+        reverse = (reverse >> 2) | rev_base[first_code as usize];
+        let (first_canon, first_pf) = self.make_canon_flags(forward, reverse, counts, pos);
+        let first_entry = MinEntry {
+            hash: jamhash::jamhash_u64(first_canon),
+            pos_flags: first_pf,
+        };
         Self::feed_entry(first_entry, all_min, low_min, emit, low_seeds);
 
-        // Hot loop: every base replaces the outgoing base from the high two bits of `forward`.
-        for &byte in &run[k..] {
-            pos += 1;
-            let outgoing = (forward >> rev_shift) & 3;
-            let code = clean_base_code(byte);
-            counts = counts + (1u32 << (code * 8)) - (1u32 << (outgoing * 8));
-            forward = ((forward << 2) | code) & mask;
-            reverse = (reverse >> 2) | ((3 - code) << rev_shift);
-            let entry = self.make_entry(forward, reverse, counts, pos);
-            Self::feed_entry(entry, all_min, low_min, emit, low_seeds);
+        // Hot loop: batch-convert 256-byte blocks to 2-bit codes, then process 4 k-mers per
+        // iteration so 4 independent `jamhash_u64` chains execute in parallel out of order.
+        let mut codes = [0u8; CODE_BLOCK];
+        for chunk in run[k..].chunks(CODE_BLOCK) {
+            let len = chunk.len();
+            simd::ascii_to_2bit_with(chunk, &mut codes[..len], use_avx2);
+            let (quads, rem) = codes[..len].as_chunks::<4>();
+            for &[c0, c1, c2, c3] in quads {
+                let outgoing0 = ((forward >> rev_shift) & 3) as usize;
+                let code0 = usize::from(c0);
+                counts = counts + COUNT_DELTA[code0] - COUNT_DELTA[outgoing0];
+                forward = ((forward << 2) | code0 as u64) & mask;
+                reverse = (reverse >> 2) | rev_base[code0];
+                pos += 1;
+                let (canon0, pf0) = self.make_canon_flags(forward, reverse, counts, pos);
+
+                let outgoing1 = ((forward >> rev_shift) & 3) as usize;
+                let code1 = usize::from(c1);
+                counts = counts + COUNT_DELTA[code1] - COUNT_DELTA[outgoing1];
+                forward = ((forward << 2) | code1 as u64) & mask;
+                reverse = (reverse >> 2) | rev_base[code1];
+                pos += 1;
+                let (canon1, pf1) = self.make_canon_flags(forward, reverse, counts, pos);
+
+                let outgoing2 = ((forward >> rev_shift) & 3) as usize;
+                let code2 = usize::from(c2);
+                counts = counts + COUNT_DELTA[code2] - COUNT_DELTA[outgoing2];
+                forward = ((forward << 2) | code2 as u64) & mask;
+                reverse = (reverse >> 2) | rev_base[code2];
+                pos += 1;
+                let (canon2, pf2) = self.make_canon_flags(forward, reverse, counts, pos);
+
+                let outgoing3 = ((forward >> rev_shift) & 3) as usize;
+                let code3 = usize::from(c3);
+                counts = counts + COUNT_DELTA[code3] - COUNT_DELTA[outgoing3];
+                forward = ((forward << 2) | code3 as u64) & mask;
+                reverse = (reverse >> 2) | rev_base[code3];
+                pos += 1;
+                let (canon3, pf3) = self.make_canon_flags(forward, reverse, counts, pos);
+
+                let h0 = jamhash::jamhash_u64(canon0);
+                let h1 = jamhash::jamhash_u64(canon1);
+                let h2 = jamhash::jamhash_u64(canon2);
+                let h3 = jamhash::jamhash_u64(canon3);
+
+                let entries = [
+                    MinEntry {
+                        hash: h0,
+                        pos_flags: pf0,
+                    },
+                    MinEntry {
+                        hash: h1,
+                        pos_flags: pf1,
+                    },
+                    MinEntry {
+                        hash: h2,
+                        pos_flags: pf2,
+                    },
+                    MinEntry {
+                        hash: h3,
+                        pos_flags: pf3,
+                    },
+                ];
+                if (pf0 & pf1 & pf2 & pf3) & PASSES_BIT != 0 && low_min.is_empty() {
+                    for entry in entries {
+                        if let Some(best) = all_min.push(entry)
+                            && best.passes()
+                        {
+                            emit(best.kmer());
+                        }
+                    }
+                } else {
+                    for entry in entries {
+                        Self::feed_entry(entry, all_min, low_min, emit, low_seeds);
+                    }
+                }
+            }
+            for &c in rem {
+                let outgoing = ((forward >> rev_shift) & 3) as usize;
+                let code = usize::from(c);
+                counts = counts + COUNT_DELTA[code] - COUNT_DELTA[outgoing];
+                forward = ((forward << 2) | code as u64) & mask;
+                reverse = (reverse >> 2) | rev_base[code];
+                pos += 1;
+                let (canon, pf) = self.make_canon_flags(forward, reverse, counts, pos);
+                let entry = MinEntry {
+                    hash: jamhash::jamhash_u64(canon),
+                    pos_flags: pf,
+                };
+                Self::feed_entry(entry, all_min, low_min, emit, low_seeds);
+            }
         }
 
         if let Some(best) = all_min.finish()
@@ -205,7 +306,13 @@ impl Seeder {
     }
 
     #[inline(always)]
-    fn make_entry(&self, forward: u64, reverse: u64, counts: u32, position: u64) -> MinEntry {
+    fn make_canon_flags(
+        &self,
+        forward: u64,
+        reverse: u64,
+        counts: u32,
+        position: u64,
+    ) -> (u64, u64) {
         debug_assert!(position <= POS_MASK);
         // The canonical k-mer is the reverse complement when it is the smaller: its A, C and
         // G are the T, G and C of the k-mer read on the run.
@@ -219,10 +326,7 @@ impl Seeder {
         let passes = self.passes_counts(c0, c1, c2);
         let pos_flags =
             position | (u64::from(backward) << REVERSE_SHIFT) | (u64::from(passes) << PASSES_SHIFT);
-        MinEntry {
-            hash: jamhash::jamhash_u64(canonical),
-            pos_flags,
-        }
+        (canonical, pos_flags)
     }
 
     #[inline(always)]
@@ -250,7 +354,153 @@ impl Seeder {
     /// Calls `emit` for every k-mer of a query, in order. A k-mer below the entropy limit gets the
     /// salted hash, as the seeds of low-complexity runs do.
     pub fn query_kmers(&self, query: &[u8], mut emit: impl FnMut(Kmer)) {
-        kmers(query, self.scheme.k, |code| emit(self.query_kmer(code)));
+        let k = usize::from(self.scheme.k);
+        let mask = kmer_mask(k as u32);
+        let rev_shift = 2 * (k - 1);
+        let rev_base = [
+            3u64 << rev_shift,
+            2u64 << rev_shift,
+            1u64 << rev_shift,
+            0u64,
+        ];
+        let use_avx2 = simd::has_avx2();
+        let mut codes = [0u8; CODE_BLOCK];
+        let mut start = 0;
+        while start < query.len() {
+            let rel_end = simd::find_non_acgt_with(&query[start..], use_avx2);
+            let end = start + rel_end;
+            if rel_end >= k {
+                let run = &query[start..end];
+                let (mut forward, mut reverse, mut counts) = (0u64, 0u64, 0u32);
+                for &byte in &run[..k - 1] {
+                    let code = clean_base_code(byte);
+                    counts += COUNT_DELTA[code as usize];
+                    forward = (forward << 2) | code;
+                    reverse = (reverse >> 2) | rev_base[code as usize];
+                }
+                let mut pos = start as u64;
+                let first_code = clean_base_code(run[k - 1]);
+                counts += COUNT_DELTA[first_code as usize];
+                forward = ((forward << 2) | first_code) & mask;
+                reverse = (reverse >> 2) | rev_base[first_code as usize];
+                let (canon, pf) = self.make_canon_flags(forward, reverse, counts, pos);
+                let mut hash = jamhash::jamhash_u64(canon);
+                if pf & PASSES_BIT == 0 {
+                    hash ^= LOW_COMPLEXITY_SALT;
+                }
+                emit(Kmer {
+                    hash,
+                    position: pos,
+                    reverse: pf & REVERSE_BIT != 0,
+                });
+
+                for chunk in run[k..].chunks(CODE_BLOCK) {
+                    let len = chunk.len();
+                    simd::ascii_to_2bit_with(chunk, &mut codes[..len], use_avx2);
+                    let (quads, rem) = codes[..len].as_chunks::<4>();
+                    for &[c0, c1, c2, c3] in quads {
+                        let out0 = ((forward >> rev_shift) & 3) as usize;
+                        let code0 = usize::from(c0);
+                        counts = counts + COUNT_DELTA[code0] - COUNT_DELTA[out0];
+                        forward = ((forward << 2) | code0 as u64) & mask;
+                        reverse = (reverse >> 2) | rev_base[code0];
+                        pos += 1;
+                        let (canon0, pf0) = self.make_canon_flags(forward, reverse, counts, pos);
+
+                        let out1 = ((forward >> rev_shift) & 3) as usize;
+                        let code1 = usize::from(c1);
+                        counts = counts + COUNT_DELTA[code1] - COUNT_DELTA[out1];
+                        forward = ((forward << 2) | code1 as u64) & mask;
+                        reverse = (reverse >> 2) | rev_base[code1];
+                        pos += 1;
+                        let (canon1, pf1) = self.make_canon_flags(forward, reverse, counts, pos);
+
+                        let out2 = ((forward >> rev_shift) & 3) as usize;
+                        let code2 = usize::from(c2);
+                        counts = counts + COUNT_DELTA[code2] - COUNT_DELTA[out2];
+                        forward = ((forward << 2) | code2 as u64) & mask;
+                        reverse = (reverse >> 2) | rev_base[code2];
+                        pos += 1;
+                        let (canon2, pf2) = self.make_canon_flags(forward, reverse, counts, pos);
+
+                        let out3 = ((forward >> rev_shift) & 3) as usize;
+                        let code3 = usize::from(c3);
+                        counts = counts + COUNT_DELTA[code3] - COUNT_DELTA[out3];
+                        forward = ((forward << 2) | code3 as u64) & mask;
+                        reverse = (reverse >> 2) | rev_base[code3];
+                        pos += 1;
+                        let (canon3, pf3) = self.make_canon_flags(forward, reverse, counts, pos);
+
+                        let h0 = jamhash::jamhash_u64(canon0)
+                            ^ if pf0 & PASSES_BIT == 0 {
+                                LOW_COMPLEXITY_SALT
+                            } else {
+                                0
+                            };
+                        let h1 = jamhash::jamhash_u64(canon1)
+                            ^ if pf1 & PASSES_BIT == 0 {
+                                LOW_COMPLEXITY_SALT
+                            } else {
+                                0
+                            };
+                        let h2 = jamhash::jamhash_u64(canon2)
+                            ^ if pf2 & PASSES_BIT == 0 {
+                                LOW_COMPLEXITY_SALT
+                            } else {
+                                0
+                            };
+                        let h3 = jamhash::jamhash_u64(canon3)
+                            ^ if pf3 & PASSES_BIT == 0 {
+                                LOW_COMPLEXITY_SALT
+                            } else {
+                                0
+                            };
+
+                        emit(Kmer {
+                            hash: h0,
+                            position: pf0 & POS_MASK,
+                            reverse: pf0 & REVERSE_BIT != 0,
+                        });
+                        emit(Kmer {
+                            hash: h1,
+                            position: pf1 & POS_MASK,
+                            reverse: pf1 & REVERSE_BIT != 0,
+                        });
+                        emit(Kmer {
+                            hash: h2,
+                            position: pf2 & POS_MASK,
+                            reverse: pf2 & REVERSE_BIT != 0,
+                        });
+                        emit(Kmer {
+                            hash: h3,
+                            position: pf3 & POS_MASK,
+                            reverse: pf3 & REVERSE_BIT != 0,
+                        });
+                    }
+                    for &c in rem {
+                        let out = ((forward >> rev_shift) & 3) as usize;
+                        let code = usize::from(c);
+                        counts = counts + COUNT_DELTA[code] - COUNT_DELTA[out];
+                        forward = ((forward << 2) | code as u64) & mask;
+                        reverse = (reverse >> 2) | rev_base[code];
+                        pos += 1;
+                        let (canon, pf) = self.make_canon_flags(forward, reverse, counts, pos);
+                        let hash = jamhash::jamhash_u64(canon)
+                            ^ if pf & PASSES_BIT == 0 {
+                                LOW_COMPLEXITY_SALT
+                            } else {
+                                0
+                            };
+                        emit(Kmer {
+                            hash,
+                            position: pos,
+                            reverse: pf & REVERSE_BIT != 0,
+                        });
+                    }
+                }
+            }
+            start = end + 1;
+        }
     }
 
     /// Calls `emit` for every k-mer with one substitution against a k-mer of the query (3 k per
@@ -404,11 +654,98 @@ impl KmerCode {
 /// Calls `visit` for every k-mer of `sequence` that holds only A, C, G and T (either case).
 /// `k` is 1 to 32.
 pub fn kmers(sequence: &[u8], k: u8, mut visit: impl FnMut(KmerCode)) {
-    scan(sequence, k, |step| {
-        if let Step::Kmer(code) = step {
-            visit(code);
+    let k_usize = usize::from(k);
+    let mask = kmer_mask(u32::from(k));
+    let rev_shift = 2 * (k_usize - 1);
+    let rev_base = [
+        3u64 << rev_shift,
+        2u64 << rev_shift,
+        1u64 << rev_shift,
+        0u64,
+    ];
+    let use_avx2 = simd::has_avx2();
+    let mut codes = [0u8; CODE_BLOCK];
+    let mut start = 0;
+    while start < sequence.len() {
+        let rel_end = simd::find_non_acgt_with(&sequence[start..], use_avx2);
+        let end = start + rel_end;
+        if rel_end >= k_usize {
+            let run = &sequence[start..end];
+            let (mut forward, mut reverse) = (0u64, 0u64);
+            for &byte in &run[..k_usize - 1] {
+                let code = clean_base_code(byte);
+                forward = (forward << 2) | code;
+                reverse = (reverse >> 2) | rev_base[code as usize];
+            }
+            let mut pos = start;
+            let first_code = clean_base_code(run[k_usize - 1]);
+            forward = ((forward << 2) | first_code) & mask;
+            reverse = (reverse >> 2) | rev_base[first_code as usize];
+            visit(KmerCode {
+                position: pos,
+                forward,
+                reverse,
+            });
+            for chunk in run[k_usize..].chunks(CODE_BLOCK) {
+                let len = chunk.len();
+                simd::ascii_to_2bit_with(chunk, &mut codes[..len], use_avx2);
+                let (quads, rem) = codes[..len].as_chunks::<4>();
+                for &[c0, c1, c2, c3] in quads {
+                    let b0 = usize::from(c0);
+                    forward = ((forward << 2) | b0 as u64) & mask;
+                    reverse = (reverse >> 2) | rev_base[b0];
+                    pos += 1;
+                    visit(KmerCode {
+                        position: pos,
+                        forward,
+                        reverse,
+                    });
+
+                    let b1 = usize::from(c1);
+                    forward = ((forward << 2) | b1 as u64) & mask;
+                    reverse = (reverse >> 2) | rev_base[b1];
+                    pos += 1;
+                    visit(KmerCode {
+                        position: pos,
+                        forward,
+                        reverse,
+                    });
+
+                    let b2 = usize::from(c2);
+                    forward = ((forward << 2) | b2 as u64) & mask;
+                    reverse = (reverse >> 2) | rev_base[b2];
+                    pos += 1;
+                    visit(KmerCode {
+                        position: pos,
+                        forward,
+                        reverse,
+                    });
+
+                    let b3 = usize::from(c3);
+                    forward = ((forward << 2) | b3 as u64) & mask;
+                    reverse = (reverse >> 2) | rev_base[b3];
+                    pos += 1;
+                    visit(KmerCode {
+                        position: pos,
+                        forward,
+                        reverse,
+                    });
+                }
+                for &c in rem {
+                    let b = usize::from(c);
+                    forward = ((forward << 2) | b as u64) & mask;
+                    reverse = (reverse >> 2) | rev_base[b];
+                    pos += 1;
+                    visit(KmerCode {
+                        position: pos,
+                        forward,
+                        reverse,
+                    });
+                }
+            }
         }
-    });
+        start = end + 1;
+    }
 }
 
 /// The 2-bit code of a base (A 0, C 1, G 2, T 3, either case), `None` for any other byte.
@@ -533,13 +870,21 @@ fn reverse_code(forward: u64, k: usize) -> u64 {
     word.swap_bytes() >> (64 - 2 * k)
 }
 
+/// Stack block size for vectorized ASCII-to-2-bit conversion in clean runs.
+const CODE_BLOCK: usize = 256;
+
+/// Packed byte-count increment for each 2-bit base code (A 0, C 1, G 2, T 3).
+const COUNT_DELTA: [u32; 4] = [1, 1 << 8, 1 << 16, 1 << 24];
+
 /// One step of a scan: a k-mer, or a byte other than A, C, G or T that ends a clean run.
+#[cfg(test)]
 enum Step {
     Kmer(KmerCode),
     Break,
 }
 
 /// Calls `visit` for every k-mer of `sequence` and for every byte that breaks a run.
+#[cfg(test)]
 fn scan(sequence: &[u8], k: u8, mut visit: impl FnMut(Step)) {
     let k = u32::from(k);
     let mask = kmer_mask(k);
@@ -572,49 +917,6 @@ const REVERSE_SHIFT: u32 = 62;
 const PASSES_SHIFT: u32 = 63;
 const REVERSE_BIT: u64 = 1u64 << REVERSE_SHIFT;
 const PASSES_BIT: u64 = 1u64 << PASSES_SHIFT;
-
-/// Whether `byte` is an ASCII DNA base (`ACGTacgt`).
-#[inline(always)]
-fn is_acgt(byte: u8) -> bool {
-    let upper = byte & !0x20;
-    upper == b'A' || upper == b'C' || upper == b'G' || upper == b'T'
-}
-
-/// Returns the index of the first byte in `bytes` that is not `ACGTacgt`, or `bytes.len()`.
-/// Scans 32-byte chunks so LLVM auto-vectorizes clean stretches without per-byte branches.
-#[inline]
-fn find_non_acgt(bytes: &[u8]) -> usize {
-    const CHUNK: usize = 32;
-    let mut offset = 0;
-    let (chunks, tail) = bytes.as_chunks::<CHUNK>();
-    for chunk in chunks {
-        let mut all_valid = true;
-        for &byte in chunk {
-            all_valid &= is_acgt(byte);
-        }
-        if !all_valid {
-            for (index, &byte) in chunk.iter().enumerate() {
-                if !is_acgt(byte) {
-                    return offset + index;
-                }
-            }
-        }
-        offset += CHUNK;
-    }
-    for (index, &byte) in tail.iter().enumerate() {
-        if !is_acgt(byte) {
-            return offset + index;
-        }
-    }
-    bytes.len()
-}
-
-/// Branchless 2-bit code (A 0, C 1, G 2, T 3) for a byte already known to be in `ACGTacgt`.
-#[inline(always)]
-fn clean_base_code(byte: u8) -> u64 {
-    let shifted = (byte >> 1) & 3;
-    u64::from(shifted ^ (shifted >> 1))
-}
 
 /// One k-mer candidate in a streaming minimizer window (16 bytes).
 #[derive(Clone, Copy, Default)]
@@ -675,47 +977,65 @@ impl StreamingMinimizer {
     }
 
     #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Cold block-boundary transition: initializes buffers on first use or recomputes suffix
+    /// minima once every `w` items.
+    #[cold]
+    #[inline(never)]
+    fn start_block(&mut self, entry: MinEntry) {
+        if self.count > 0 {
+            let last = self.w - 1;
+            let mut min = self.ring[last];
+            self.suffix_min[last] = min;
+            for s in (1..last).rev() {
+                let cur = self.ring[s];
+                if cur.hash <= min.hash {
+                    min = cur;
+                }
+                self.suffix_min[s] = min;
+            }
+        } else if self.ring.is_empty() {
+            self.ring.resize(self.w, MinEntry::default());
+            self.suffix_min.resize(self.w, MinEntry::default());
+        }
+        self.prefix_min = entry;
+    }
+
+    #[inline(always)]
     fn push(&mut self, entry: MinEntry) -> Option<MinEntry> {
         if self.w == 1 {
             return Some(entry);
         }
-        if self.slot == 0 {
-            if self.count > 0 {
-                let last = self.w - 1;
-                let mut min = self.ring[last];
-                self.suffix_min[last] = min;
-                for s in (1..last).rev() {
-                    let cur = self.ring[s];
-                    if cur.hash <= min.hash {
-                        min = cur;
-                    }
-                    self.suffix_min[s] = min;
-                }
-            } else if self.ring.is_empty() {
-                self.ring.resize(self.w, MinEntry::default());
-                self.suffix_min.resize(self.w, MinEntry::default());
-            }
-            self.prefix_min = entry;
+        let cur_slot = self.slot;
+        if cur_slot == 0 {
+            self.start_block(entry);
         } else if entry.hash < self.prefix_min.hash {
             self.prefix_min = entry;
         }
-        let cur_slot = self.slot;
         self.ring[cur_slot] = entry;
         self.count += 1;
         let next_slot = cur_slot + 1;
-        self.slot = if next_slot == self.w { 0 } else { next_slot };
+        if next_slot == self.w {
+            self.slot = 0;
+            let best = self.prefix_min;
+            if best.pos_flags == self.last_emitted {
+                return None;
+            }
+            self.last_emitted = best.pos_flags;
+            return Some(best);
+        }
+        self.slot = next_slot;
         if self.count < self.w {
             return None;
         }
-        let best = if next_slot == self.w {
-            self.prefix_min
+        let left = self.suffix_min[next_slot];
+        let best = if left.hash <= self.prefix_min.hash {
+            left
         } else {
-            let left = self.suffix_min[next_slot];
-            if left.hash <= self.prefix_min.hash {
-                left
-            } else {
-                self.prefix_min
-            }
+            self.prefix_min
         };
         if best.pos_flags == self.last_emitted {
             return None;
