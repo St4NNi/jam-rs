@@ -3,21 +3,43 @@
 // SPDX-License-Identifier: MIT
 
 use super::ServiceError;
-use super::protocol::{OutboundFrame, Reply, SearchRequest};
-use crate::index::Shard;
+use super::protocol::{AlignReply, AlignTask, OutboundFrame, Reply, SearchRequest};
+use crate::index::{ContigTable, IndexError, Location, PackedSequence, Shard};
 use crate::report::{Record, ReportError};
-use crate::search::{EntryEvent, SearchConfig, SearchControl, SearchStage, Searcher, install};
-use crate::storage::lock;
+use crate::search::{
+    AlignStageWork, ContigWindows, EntryEvent, LocatedEntry, PreparedQuery, SearchConfig,
+    SearchControl, SearchStage, Searcher, install,
+};
+use crate::storage::{LocalFile, ReadAt, S3Config, S3Limits, S3Object, SliceSource, lock};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc;
 
 /// Entry events held between the search and their messages.
 const EVENT_QUEUE: usize = 64;
 
+/// Minimum remaining candidate entries in a slice before an overloaded shard spills stage-3 work
+/// to idle peers.
+pub const DEFAULT_STEAL_THRESHOLD: usize = 8;
+
 /// Opens the shard again; `None` when it cannot be opened.
 pub type Reopen = Box<dyn Fn() -> Option<Shard> + Send + Sync>;
+
+/// Stage-3 work stealer callback passed from the coordinator into `Searcher`.
+pub(super) type Stage3Stealer<'a> =
+    dyn Fn(&LocatedEntry, usize) -> Option<(AlignStageWork, bool)> + Sync + 'a;
+
+/// Everything a peer needs to read an entry's packed sequence directly from shared/S3 storage.
+pub(super) struct SequenceTarget {
+    pub entry_name: String,
+    pub location: String,
+    pub file_bytes: u64,
+    pub offset: u64,
+    pub bytes: u64,
+    pub contig_table_bytes: Vec<u8>,
+}
 
 /// An open shard with its name and a persistent `Searcher` whose lookup plan cache is reused
 /// across requests.
@@ -26,6 +48,13 @@ pub struct ServedShard {
     searcher: Mutex<Arc<Searcher<'static>>>,
     /// How to open the shard again once an S3 object of it was replaced.
     reopen: Option<Reopen>,
+    /// Where the shard's files live, enabling idle peers to read sequence windows for stolen
+    /// stage-3 work.
+    location: Option<Location>,
+    /// S3 client configuration for reading remote shards' sequence objects when stealing work.
+    s3: OnceLock<S3Config>,
+    /// Minimum remaining slice backlog before attempting stage-3 work stealing.
+    steal_threshold: usize,
 }
 
 impl ServedShard {
@@ -37,6 +66,9 @@ impl ServedShard {
             name,
             searcher: Mutex::new(Arc::new(searcher)),
             reopen: None,
+            location: None,
+            s3: OnceLock::new(),
+            steal_threshold: DEFAULT_STEAL_THRESHOLD,
         })
     }
 
@@ -45,6 +77,134 @@ impl ServedShard {
     pub fn with_reopen(mut self, reopen: Reopen) -> Self {
         self.reopen = Some(reopen);
         self
+    }
+
+    /// Records where this shard's files live so idle cluster peers can read packed sequence
+    /// slices directly during cross-shard stage-3 work stealing.
+    pub fn with_location(mut self, location: Location) -> Self {
+        if let Location::S3 { config, .. } = &location {
+            let _ = self.s3.set((**config).clone());
+        }
+        self.location = Some(location);
+        self
+    }
+
+    /// Supplies an explicit S3 configuration for reading stolen stage-3 sequence objects from
+    /// remote peers (useful in tests or mixed local/S3 clusters).
+    pub fn with_s3_config(self, config: S3Config) -> Self {
+        let _ = self.s3.set(config);
+        self
+    }
+
+    /// Sets the minimum remaining slice backlog before spilling stage-3 work to idle peers.
+    pub fn with_steal_threshold(mut self, threshold: usize) -> Self {
+        self.steal_threshold = threshold;
+        self
+    }
+
+    /// Whether this shard has a location peers can read for stage-3 work stealing.
+    pub(super) fn can_steal(&self) -> bool {
+        self.location.is_some()
+    }
+
+    /// Minimum remaining slice backlog before attempting stage-3 work stealing.
+    pub(super) fn steal_threshold(&self) -> usize {
+        self.steal_threshold
+    }
+
+    /// Resolves the sequence file location, byte range, and encoded contig table of `entry` for
+    /// dispatching an `AlignTask` to an idle peer.
+    pub(super) fn sequence_target(&self, entry: u32) -> Option<SequenceTarget> {
+        let location = self.location.as_ref()?;
+        let searcher = self.current();
+        let shard = searcher.shard();
+        let manifest = shard.manifest();
+        let record = manifest.entries.get(entry as usize)?;
+        let seq = record.sequence.as_ref()?;
+        let file = manifest.sequence_files.get(seq.file)?;
+        let seq_location = match location {
+            Location::S3 { location, .. } => resolve_s3_relative(location, &file.path),
+            Location::File(path) => path
+                .with_file_name("")
+                .join(&file.path)
+                .to_string_lossy()
+                .into_owned(),
+        };
+        let contig_table_bytes = shard.seed_file().contig_table_bytes(entry).ok()?;
+        Some(SequenceTarget {
+            entry_name: record.name.clone(),
+            location: seq_location,
+            file_bytes: file.bytes,
+            offset: seq.offset,
+            bytes: seq.bytes,
+            contig_table_bytes,
+        })
+    }
+
+    /// Executes one stolen stage-3 `AlignTask` against the sequence object named in `task`.
+    pub(super) fn align_remote(
+        &self,
+        task: &AlignTask,
+        prepared: &PreparedQuery,
+        config: &SearchConfig,
+        control: SearchControl<'_>,
+        runtime: &tokio::runtime::Handle,
+    ) -> Result<AlignReply, ServiceError> {
+        let source: Arc<dyn ReadAt> = if task.sequence_location.starts_with("s3://") {
+            let s3 = self.s3_for_remote(runtime)?;
+            Arc::new(
+                S3Object::open(s3, &task.sequence_location, task.sequence_file_bytes)
+                    .map_err(IndexError::from)?,
+            )
+        } else {
+            Arc::new(LocalFile::open(Path::new(&task.sequence_location)).map_err(IndexError::from)?)
+        };
+        let slice = SliceSource::new(
+            source,
+            task.sequence_offset..task.sequence_offset + task.sequence_bytes,
+        )?;
+        let table = ContigTable::decode(&task.contig_table_bytes)?;
+        let packed = PackedSequence::open(Arc::new(slice), table);
+        let located = LocatedEntry {
+            entry: task.entry,
+            coverage_bound: task.coverage_bound,
+            containment_estimate: task.containment_estimate,
+            alignment_windows: task
+                .alignment_windows
+                .iter()
+                .map(|(contig, ranges)| ContigWindows {
+                    contig: *contig,
+                    ranges: ranges.iter().map(|&(start, end)| start..end).collect(),
+                })
+                .collect(),
+        };
+        let (event, work, resource_incomplete) =
+            Searcher::align_remote_entry(&packed, prepared, &located, config, control)?;
+        let (confirmed, dropped) = match &event {
+            EntryEvent::Confirmed { .. } => {
+                match Record::from_event(&task.query_name, &task.entry_name, &event)? {
+                    Record::Confirmed(record) => (Some(record), None),
+                    _ => (None, None),
+                }
+            }
+            EntryEvent::Dropped { reason, .. } => (None, Some(*reason)),
+            _ => (None, None),
+        };
+        Ok(AlignReply::Completed {
+            confirmed,
+            dropped,
+            work,
+            resource_incomplete,
+        })
+    }
+
+    fn s3_for_remote(&self, runtime: &tokio::runtime::Handle) -> Result<&S3Config, ServiceError> {
+        if let Some(config) = self.s3.get() {
+            return Ok(config);
+        }
+        let config = S3Config::from_environment(S3Limits::default(), runtime.clone())
+            .map_err(IndexError::from)?;
+        Ok(self.s3.get_or_init(|| config))
     }
 
     /// The searcher that requests use now.
@@ -92,12 +252,13 @@ impl ServedShard {
         control: SearchControl<'_>,
         replies: &mpsc::Sender<Reply>,
     ) {
-        self.search_with_pool(request, config, None, control, |reply| {
+        self.search_with_pool(request, config, None, None, control, |reply| {
             replies.blocking_send(reply).is_ok()
         });
     }
 
     /// As `search`, running inside `pool` when given and sending `OutboundFrame::Message`s.
+    #[allow(dead_code)]
     pub(super) fn search_frames(
         &self,
         request: &SearchRequest,
@@ -106,7 +267,22 @@ impl ServedShard {
         control: SearchControl<'_>,
         replies: &mpsc::Sender<OutboundFrame>,
     ) {
-        self.search_with_pool(request, config, pool, control, |reply| {
+        self.search_with_pool(request, config, pool, None, control, |reply| {
+            replies.blocking_send(OutboundFrame::Message(reply)).is_ok()
+        });
+    }
+
+    /// As `search_frames`, optionally spilling stage-3 work via `stealer`.
+    pub(super) fn search_frames_with_stealer(
+        &self,
+        request: &SearchRequest,
+        config: &SearchConfig,
+        pool: Option<&rayon::ThreadPool>,
+        stealer: Option<&Stage3Stealer<'_>>,
+        control: SearchControl<'_>,
+        replies: &mpsc::Sender<OutboundFrame>,
+    ) {
+        self.search_with_pool(request, config, pool, stealer, control, |reply| {
             replies.blocking_send(OutboundFrame::Message(reply)).is_ok()
         });
     }
@@ -116,12 +292,14 @@ impl ServedShard {
         request: &SearchRequest,
         config: &SearchConfig,
         pool: Option<&rayon::ThreadPool>,
+        stealer: Option<&Stage3Stealer<'_>>,
         control: SearchControl<'_>,
         mut emit: impl FnMut(Reply) -> bool,
     ) {
         let searcher = self.current();
-        let summary = match self.search_events(&searcher, request, config, pool, control, &mut emit)
-        {
+        let summary = match self.search_events(
+            &searcher, request, config, pool, stealer, control, &mut emit,
+        ) {
             Ok(summary) => Reply::record(self.name.clone(), summary),
             Err(error) => Reply::failed(self.name.clone(), request, &error),
         };
@@ -139,6 +317,7 @@ impl ServedShard {
         request: &SearchRequest,
         config: &SearchConfig,
         pool: Option<&rayon::ThreadPool>,
+        stealer: Option<&Stage3Stealer<'_>>,
         control: SearchControl<'_>,
         emit: &mut impl FnMut(Reply) -> bool,
     ) -> Result<Record, ServiceError> {
@@ -148,8 +327,18 @@ impl ServedShard {
         let skip_debug = !request.include_debug && config.last_stage == SearchStage::Align;
         std::thread::scope(|scope| {
             let search = scope.spawn(move || {
-                install(pool, || {
-                    searcher.search(&request.bases, request.circular, config, control, &events)
+                install(pool, || match stealer {
+                    Some(stealer) => searcher.search_with_stealer(
+                        &request.bases,
+                        request.circular,
+                        config,
+                        control,
+                        &events,
+                        stealer,
+                    ),
+                    None => {
+                        searcher.search(&request.bases, request.circular, config, control, &events)
+                    }
                 })
             });
             for event in received {
@@ -173,6 +362,24 @@ impl ServedShard {
             .ok_or(ReportError::UnknownEntry(index))?;
         Ok(Record::from_event(query, &entry.name, event)?)
     }
+}
+
+/// Resolves a relative sequence file path next to an S3 index location `s3://bucket/prefix/NAME.jam`.
+fn resolve_s3_relative(index_location: &str, relative: &str) -> String {
+    let rest = index_location
+        .strip_prefix("s3://")
+        .unwrap_or(index_location);
+    let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut parts: Vec<&str> = key.split('/').collect();
+    parts.pop();
+    for part in relative.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()),
+            part => parts.push(part),
+        }
+    }
+    format!("s3://{bucket}/{}", parts.join("/"))
 }
 
 /// Whether `event` is omitted on normal align-level searches when `include_debug` is false.

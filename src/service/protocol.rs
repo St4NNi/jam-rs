@@ -8,6 +8,7 @@ use super::settings::SearchSettings;
 use crate::report::{
     Confirmed, Dropped, Located, Possible, Record, ShardRecord, Summary, Unfinished,
 };
+use crate::search::{AlignStageWork, DropReason};
 use futures_util::{SinkExt, StreamExt};
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::de::DeserializeOwned;
@@ -44,6 +45,66 @@ pub struct SearchRequest {
     /// sent for align searches.
     #[serde(default)]
     pub include_debug: bool,
+}
+
+/// One located entry's stage-3 alignment task stolen by an idle peer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AlignTask {
+    /// Shard name owning this entry.
+    pub shard: String,
+    /// Query name carried in any `Confirmed` record.
+    pub query_name: String,
+    /// Query bases.
+    pub bases: Vec<u8>,
+    /// Whether the query is circular.
+    pub circular: bool,
+    /// Client search settings applied against the peer's base config.
+    pub settings: SearchSettings,
+    /// Remaining deadline in milliseconds from receipt.
+    pub deadline_ms: Option<u64>,
+    /// Entry index in the owning shard.
+    pub entry: u32,
+    /// Entry name in the owning shard.
+    pub entry_name: String,
+    /// Stage-2 coverage bound.
+    pub coverage_bound: u64,
+    /// Stage-2 containment estimate.
+    pub containment_estimate: f64,
+    /// Path or `s3://bucket/key` of the sequence file holding this entry's packed sequence.
+    pub sequence_location: String,
+    /// Total byte length of the sequence file (for `S3Object::open`).
+    pub sequence_file_bytes: u64,
+    /// Byte offset of the entry's packed sequence within the sequence file.
+    pub sequence_offset: u64,
+    /// Byte length of the entry's packed sequence.
+    pub sequence_bytes: u64,
+    /// Encoded contig table bytes for the entry.
+    pub contig_table_bytes: Vec<u8>,
+    /// Alignment windows per contig as `(contig_index, Vec<(start, end)>)`.
+    pub alignment_windows: Vec<(u32, Vec<(u64, u64)>)>,
+}
+
+/// A request sent on one QUIC bidirectional stream.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum WireRequest {
+    /// Normal search over one shard (and its peers unless `local_only`).
+    Search(SearchRequest),
+    /// Stolen stage-3 alignment task for one located entry.
+    Align(AlignTask),
+}
+
+/// A peer's response to one `AlignTask`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AlignReply {
+    /// Stage 3 completed on the peer; carries the resulting `Confirmed` record or `DropReason`.
+    Completed {
+        confirmed: Option<Confirmed>,
+        dropped: Option<DropReason>,
+        work: AlignStageWork,
+        resource_incomplete: bool,
+    },
+    /// Peer has no idle capacity or could not open the sequence; caller falls back locally.
+    Refused { reason: String },
 }
 
 /// A message from the server: the records of every shard, each shard ending with one summary,
