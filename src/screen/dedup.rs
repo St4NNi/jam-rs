@@ -551,6 +551,8 @@ pub(super) struct DedupParams {
     pub min_anchors: u32,
     pub max_drift: u64,
     pub drift_margin: u64,
+    pub band_width: u64,
+    pub max_band: u64,
     pub edge_reach: u64,
     pub narrow_0: u64,
     pub m_static: u64,
@@ -575,6 +577,7 @@ impl DedupParams {
         let min_anchors = config.chains.min_anchors;
         let max_drift = u64::from(config.band.max_drift);
         let drift_margin = max_drift.saturating_add(DRIFT_MARGIN);
+        let band_width = u64::from(config.band.alignment.band_width);
         let max_band = u64::from(config.band.max_band());
         let edge_reach = u64::from(max_gap)
             .saturating_add(u64::from(config.extension))
@@ -613,6 +616,8 @@ impl DedupParams {
             min_anchors,
             max_drift,
             drift_margin,
+            band_width,
+            max_band,
             edge_reach,
             narrow_0,
             m_static,
@@ -636,6 +641,9 @@ pub(super) struct WindowRef {
     pub range_end: u64,
     pub cut_left: bool,
     pub cut_right: bool,
+    /// Effective cut-edge flags after any flank-isolation masking.
+    pub eff_cut_left: bool,
+    pub eff_cut_right: bool,
     /// Core slice start relative to `range_start`.
     pub core_lo: usize,
     /// Core slice end relative to `range_start`.
@@ -653,8 +661,11 @@ impl WindowRef {
     }
 
     #[inline]
-    pub fn is_trimmed(&self) -> bool {
-        self.core_lo > 0 || self.core_hi < self.window_len()
+    pub fn is_trimmed_or_masked(&self) -> bool {
+        self.core_lo > 0
+            || self.core_hi < self.window_len()
+            || self.cut_left != self.eff_cut_left
+            || self.cut_right != self.eff_cut_right
     }
 
     #[inline]
@@ -723,10 +734,20 @@ pub(super) fn anchor_bytes(count: usize, min_anchors: u32) -> usize {
 /// Conservative upper bound on `PreparedWindow::bytes()` for a window that produced `anchors`
 /// anchors and no dense walks.
 pub(super) fn prepared_bytes_upper(window_len: usize, anchors: u64) -> usize {
+    // Non-empty `Vec<u8>` allocations have `RawVec::MIN_NON_ZERO_CAP = 8` for 1-byte elements.
+    let bases_upper = if window_len == 0 {
+        0
+    } else {
+        window_len.saturating_mul(2).max(8)
+    };
     let anchors = anchors as usize;
-    let chain_upper =
-        anchors.saturating_mul(size_of::<Chain>() + size_of::<Anchor>() + size_of::<u32>());
-    window_len.saturating_mul(2).saturating_add(chain_upper)
+    let chain_upper = if anchors == 0 {
+        0
+    } else {
+        // Account for `RawVec::MIN_NON_ZERO_CAP = 4` on per-chain `anchors` and `offsets` Vecs.
+        anchors.saturating_mul(size_of::<Chain>() + 4 * (size_of::<Anchor>() + size_of::<u32>()))
+    };
+    bases_upper.saturating_add(chain_upper)
 }
 
 /// Exact single-chain reach check: when `anchors` is the complete single-strand unique-occurrence
@@ -779,6 +800,23 @@ fn single_chain_needed_margin(
         return None;
     }
     let c_margin = total_drift.saturating_add(DRIFT_MARGIN);
+    // Match `ChainGeometry::new`: compute the exact band centre and width so custom
+    // `band_width > 2 * DRIFT_MARGIN` cannot underestimate diagonal reach across narrow rounds.
+    let (centre, band) = if c_margin > params.band_width {
+        let centre = low_d + (high_d - low_d) / 2;
+        let half = (high_d - centre)
+            .max(centre - low_d)
+            .unsigned_abs()
+            .saturating_add(DRIFT_MARGIN);
+        (centre, params.band_width.max(half))
+    } else {
+        (0i64, params.band_width.max(c_margin))
+    };
+    let c_band = centre
+        .unsigned_abs()
+        .saturating_add(band)
+        .max(params.band_width)
+        .max(c_margin);
     let mut narrow = FIRST_EXTENSION;
     while narrow <= c_margin {
         narrow = narrow.saturating_mul(4);
@@ -791,7 +829,7 @@ fn single_chain_needed_margin(
     let max_ext = first_q
         .saturating_sub(qi.start)
         .max(qi.end.saturating_sub(last_q_end));
-    let threshold = max_ext.saturating_add(c_margin);
+    let threshold = max_ext.saturating_add(c_band);
     while narrow <= threshold && narrow < params.query_len {
         narrow = narrow.saturating_mul(4).min(params.query_len);
     }
@@ -927,7 +965,13 @@ pub(super) fn verify_trimmed_projection(
     }
 
     let mut narrow = params.narrow_0;
-    let threshold = max_q_dist.saturating_add(params.drift_margin);
+    let worst_diag = params.max_band.max(
+        params
+            .max_drift
+            .div_ceil(2)
+            .saturating_add(params.band_width),
+    );
+    let threshold = max_q_dist.saturating_add(worst_diag);
     while narrow <= threshold && narrow < params.query_len {
         narrow = narrow.saturating_mul(4).min(params.query_len);
     }
@@ -998,7 +1042,7 @@ pub(super) fn build_dedup_plan_with_cap(
         kmer_set: None,
     };
 
-    if !enabled || located.is_empty() || max_rep_bytes == 0 {
+    if !enabled || located.is_empty() || max_rep_bytes == 0 || config.keep_within_limits {
         let params = DedupParams::new(query, config, low_complexity_walks, None);
         return Ok(direct_all(params));
     }
@@ -1023,6 +1067,7 @@ pub(super) fn build_dedup_plan_with_cap(
                 .contig_range(contig_windows.contig as usize)?;
             let contig_len = contig_range.end - contig_range.start;
             let mut contig_bases = 0u64;
+            let mut contig_empty_bytes = 0u64;
             let mut prev_end: Option<u64> = None;
             for range in &contig_windows.ranges {
                 if range.start >= range.end || range.end > contig_len {
@@ -1034,18 +1079,23 @@ pub(super) fn build_dedup_plan_with_cap(
                     break;
                 }
                 prev_end = Some(range.end);
-                contig_bases = contig_bases.saturating_add(range.end - range.start);
+                let w_len = range.end - range.start;
+                contig_bases = contig_bases.saturating_add(w_len);
+                contig_empty_bytes =
+                    contig_empty_bytes.saturating_add(w_len.saturating_mul(2).max(8));
             }
             if !cand_ok || contig_bases > config.max_window_bases {
                 cand_ok = false;
                 break;
             }
-            // Empty-window skipping requires the contig's bases (with conservative 2x capacity
-            // headroom) to stay within `max_prepared_bytes` so limit-raising / `limited_entries`
-            // accounting never diverges.
-            let can_skip_empty = contig_bases.saturating_mul(2) <= config.max_prepared_bytes as u64;
+            // Empty-window skipping requires the contig's per-window `Vec<u8>` capacity upper
+            // bound (including Rust's 8-byte `MIN_NON_ZERO_CAP`) to stay within
+            // `max_prepared_bytes` so limit-raising / `limited_entries` accounting never diverges.
+            let can_skip_empty = contig_empty_bytes <= config.max_prepared_bytes as u64;
             for (range_slot, range) in contig_windows.ranges.iter().enumerate() {
                 let len = (range.end - range.start) as usize;
+                let cut_left = range.start > 0;
+                let cut_right = range.end < contig_len;
                 cand_tasks.push((
                     WindowRef {
                         cand_index,
@@ -1054,8 +1104,10 @@ pub(super) fn build_dedup_plan_with_cap(
                         contig: contig_windows.contig,
                         range_start: range.start,
                         range_end: range.end,
-                        cut_left: range.start > 0,
-                        cut_right: range.end < contig_len,
+                        cut_left,
+                        cut_right,
+                        eff_cut_left: cut_left,
+                        eff_cut_right: cut_right,
                         core_lo: 0,
                         core_hi: len,
                         hit_lo: 0,
@@ -1239,7 +1291,8 @@ pub(super) fn build_dedup_plan_with_cap(
             .members
             .sort_unstable_by_key(|w| (w.cand_index, w.contig_slot, w.range_slot));
         let followers = pending.members;
-        let any_trimmed = rep.is_trimmed() || followers.iter().any(WindowRef::is_trimmed);
+        let any_trimmed =
+            rep.is_trimmed_or_masked() || followers.iter().any(WindowRef::is_trimmed_or_masked);
         let group_id = groups.len();
         candidate_windows[rep.cand_index][rep.contig_slot][rep.range_slot] = WindowPlan::Group {
             group_id,
@@ -1309,6 +1362,8 @@ fn scan_window(
                 win_ref.hit_hi = len;
                 win_ref.core_lo = 0;
                 win_ref.core_hi = len;
+                win_ref.eff_cut_left = win_ref.cut_left;
+                win_ref.eff_cut_right = win_ref.cut_right;
                 (win_ref.cut_left, win_ref.cut_right, 0u8)
             }
             Some((hit_lo, hit_hi)) => {
@@ -1316,11 +1371,20 @@ fn scan_window(
                 win_ref.hit_hi = hit_hi;
                 let core_margin = usize::try_from(params.core_margin).unwrap_or(usize::MAX);
                 let edge_reach = usize::try_from(params.edge_reach).unwrap_or(usize::MAX);
+                // When low-complexity walks are active, an ungapped walk can extend up to
+                // `query_len - a < core_margin` bases outside `[hit_lo..hit_hi]`, so masking a
+                // cut edge requires `core_lo >= edge_reach` (`hit_lo >= core_margin + edge_reach`)
+                // and symmetrically `len - core_hi >= edge_reach` on the right.
+                let cut_margin = if params.low_complexity_walks {
+                    core_margin.saturating_add(edge_reach)
+                } else {
+                    core_margin.max(edge_reach)
+                };
                 let right_flank = len - hit_hi;
                 let trim_left =
-                    hit_lo >= core_margin && (!win_ref.cut_left || hit_lo >= edge_reach);
+                    hit_lo >= core_margin && (!win_ref.cut_left || hit_lo >= cut_margin);
                 let trim_right =
-                    right_flank >= core_margin && (!win_ref.cut_right || right_flank >= edge_reach);
+                    right_flank >= core_margin && (!win_ref.cut_right || right_flank >= cut_margin);
                 win_ref.core_lo = if trim_left { hit_lo - core_margin } else { 0 };
                 win_ref.core_hi = if trim_right {
                     hit_hi + core_margin
@@ -1329,6 +1393,8 @@ fn scan_window(
                 };
                 let eff_cut_left = if trim_left { false } else { win_ref.cut_left };
                 let eff_cut_right = if trim_right { false } else { win_ref.cut_right };
+                win_ref.eff_cut_left = eff_cut_left;
+                win_ref.eff_cut_right = eff_cut_right;
                 let stride_phase = (win_ref.core_lo % params.stride as usize) as u8;
                 (eff_cut_left, eff_cut_right, stride_phase)
             }
@@ -1338,6 +1404,8 @@ fn scan_window(
         win_ref.hit_hi = len;
         win_ref.core_lo = 0;
         win_ref.core_hi = len;
+        win_ref.eff_cut_left = win_ref.cut_left;
+        win_ref.eff_cut_right = win_ref.cut_right;
         (win_ref.cut_left, win_ref.cut_right, 0u8)
     };
 
@@ -1448,5 +1516,19 @@ mod tests {
         let normal = random_bases(&mut rng(0xc1cc), 500);
         let pq_circular = PreparedQuery::new_for_walks(&normal, true, &config, false).unwrap();
         assert!(BatchKmerSet::build(&pq_circular, &config, false).is_none());
+    }
+
+    #[test]
+    fn prepared_bytes_upper_respects_vec_min_capacity() {
+        assert_eq!(prepared_bytes_upper(0, 0), 0);
+        assert_eq!(prepared_bytes_upper(1, 0), 8);
+        assert_eq!(prepared_bytes_upper(2, 0), 8);
+        assert_eq!(prepared_bytes_upper(3, 0), 8);
+        assert_eq!(prepared_bytes_upper(4, 0), 8);
+        assert_eq!(prepared_bytes_upper(5, 0), 10);
+        assert!(
+            prepared_bytes_upper(1, 1)
+                >= 8 + size_of::<Chain>() + 4 * (size_of::<Anchor>() + size_of::<u32>())
+        );
     }
 }

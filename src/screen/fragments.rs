@@ -661,6 +661,10 @@ impl BatchAlignment<'_> {
             };
         }
 
+        if self.align.keep_within_limits {
+            return Ok(FirstPass::Fallback(cand_index));
+        }
+
         let scores = &self.align.band.alignment;
         let mut turned = Vec::new();
         let mut total_align = AlignWork::default();
@@ -676,7 +680,7 @@ impl BatchAlignment<'_> {
                     WindowPlan::Empty => {
                         let len = (range.end - range.start) as usize;
                         contig_prepared_upper =
-                            contig_prepared_upper.saturating_add(len.saturating_mul(2));
+                            contig_prepared_upper.saturating_add(prepared_bytes_upper(len, 0));
                     }
                     WindowPlan::Unique => {
                         let Some(SingleWindowOutcome::Ok {
@@ -787,8 +791,27 @@ impl BatchAlignment<'_> {
                         if align_work.widenings > 0 || limited.is_some() {
                             return Ok(FirstPass::Fallback(cand_index));
                         }
-                        let pair_trimmed = rep.is_trimmed() || follower.is_trimmed();
+                        let pair_trimmed = rep.is_trimmed_or_masked()
+                            || follower.is_trimmed_or_masked()
+                            || follower.cut_left != rep.cut_left
+                            || follower.cut_right != rep.cut_right;
                         if pair_trimmed && !*post_verified_trimmed {
+                            return Ok(FirstPass::Fallback(cand_index));
+                        }
+                        // When dense/low-complexity walks may run, ungapped walk extension
+                        // outside `[hit_lo..hit_hi]` can enter `edge_reach` on a cut follower
+                        // without widening `rep`, unless `follower`'s outer flank past `core`
+                        // itself clears `edge_reach`.
+                        let fol_right_trim = follower.window_len() - follower.core_hi;
+                        let rep_right_trim = rep.window_len() - rep.core_hi;
+                        if !*no_walks
+                            && ((follower.cut_left
+                                && (!rep.cut_left || follower.core_lo < rep.core_lo)
+                                && (follower.core_lo as u64) < plan.params.edge_reach)
+                                || (follower.cut_right
+                                    && (!rep.cut_right || fol_right_trim < rep_right_trim)
+                                    && (fol_right_trim as u64) < plan.params.edge_reach))
+                        {
                             return Ok(FirstPass::Fallback(cand_index));
                         }
                         if contig_window_count > 1 || follower.window_len() > rep.window_len() {
@@ -804,6 +827,8 @@ impl BatchAlignment<'_> {
                         let rep_core_end = rep.range_start + rep.core_hi as u64;
                         let fol_core_abs = follower.core_abs_start();
                         let fol_len = follower.window_len() as u64;
+                        let more_permissive_left = follower.cut_left && !rep.cut_left;
+                        let more_permissive_right = follower.cut_right && !rep.cut_right;
                         for fragment in fragments {
                             let ci = fragment.alignment.contig_interval;
                             if ci.start < rep_core_abs || ci.end > rep_core_end {
@@ -811,10 +836,12 @@ impl BatchAlignment<'_> {
                             }
                             let shifted_lo = (ci.start - rep_core_abs) + follower.core_lo as u64;
                             let shifted_hi = (ci.end - rep_core_abs) + follower.core_lo as u64;
-                            if pair_trimmed
-                                && ((follower.cut_left && shifted_lo <= plan.params.a)
-                                    || (follower.cut_right
-                                        && shifted_hi + plan.params.a >= fol_len))
+                            if ((pair_trimmed || more_permissive_left)
+                                && follower.cut_left
+                                && shifted_lo <= plan.params.a)
+                                || ((pair_trimmed || more_permissive_right)
+                                    && follower.cut_right
+                                    && shifted_hi + plan.params.a >= fol_len)
                             {
                                 return Ok(FirstPass::Fallback(cand_index));
                             }
