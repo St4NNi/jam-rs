@@ -3,16 +3,21 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-/// Whether this CPU supports AVX2 at runtime.
+/// Proof token witnessing whether the running CPU supports AVX2.
+/// Constructible only via `has_avx2()`, so callers cannot pass an unchecked flag to SIMD paths.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Avx2Flag(bool);
+
+/// Detects whether this CPU supports AVX2 at runtime and returns a witness token.
 #[inline(always)]
-pub(super) fn has_avx2() -> bool {
+pub(super) fn has_avx2() -> Avx2Flag {
     #[cfg(target_arch = "x86_64")]
     {
-        std::arch::is_x86_feature_detected!("avx2")
+        Avx2Flag(std::arch::is_x86_feature_detected!("avx2"))
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        false
+        Avx2Flag(false)
     }
 }
 
@@ -37,16 +42,17 @@ pub(super) fn find_non_acgt(bytes: &[u8]) -> usize {
     find_non_acgt_with(bytes, has_avx2())
 }
 
-/// As `find_non_acgt`, using a hoisted runtime AVX2 feature flag.
+/// As `find_non_acgt`, using a hoisted runtime AVX2 witness token.
 #[inline]
-pub(super) fn find_non_acgt_with(bytes: &[u8], use_avx2: bool) -> usize {
+pub(super) fn find_non_acgt_with(bytes: &[u8], use_avx2: Avx2Flag) -> usize {
     #[cfg(target_arch = "x86_64")]
-    if use_avx2 && bytes.len() >= 32 {
-        // SAFETY: `use_avx2` is only true when `is_x86_feature_detected!("avx2")` holds.
+    if use_avx2.0 && bytes.len() >= 32 {
+        // SAFETY: `Avx2Flag` is only constructed by `has_avx2()`, which checks
+        // `is_x86_feature_detected!("avx2")`.
         return unsafe { find_non_acgt_avx2(bytes) };
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = use_avx2;
+    let _ = use_avx2.0;
     find_non_acgt_swar(bytes)
 }
 
@@ -142,25 +148,26 @@ unsafe fn find_non_acgt_avx2(bytes: &[u8]) -> usize {
 }
 
 /// Converts a slice `src` of clean ASCII bases (`ACGTacgt`) into 2-bit codes (A 0, C 1, G 2, T 3)
-/// stored in `dst`, using a hoisted runtime AVX2 flag.
+/// stored in `dst`, using a hoisted runtime AVX2 witness token.
 #[inline]
-pub(super) fn ascii_to_2bit_with(src: &[u8], dst: &mut [u8], use_avx2: bool) {
-    debug_assert_eq!(src.len(), dst.len());
+pub(super) fn ascii_to_2bit_with(src: &[u8], dst: &mut [u8], use_avx2: Avx2Flag) {
+    assert_eq!(src.len(), dst.len());
     #[cfg(target_arch = "x86_64")]
-    if use_avx2 && src.len() >= 32 {
-        // SAFETY: `use_avx2` is only true when `is_x86_feature_detected!("avx2")` holds.
+    if use_avx2.0 && src.len() >= 32 {
+        // SAFETY: `Avx2Flag` is only constructed by `has_avx2()`, and `src.len() == dst.len()`
+        // is enforced above.
         unsafe { ascii_to_2bit_avx2(src, dst) };
         return;
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = use_avx2;
+    let _ = use_avx2.0;
     ascii_to_2bit_swar(src, dst);
 }
 
 /// Portable 8-byte SWAR conversion of clean `ACGTacgt` bytes to 2-bit codes.
 #[inline]
 pub(super) fn ascii_to_2bit_swar(src: &[u8], dst: &mut [u8]) {
-    debug_assert_eq!(src.len(), dst.len());
+    assert_eq!(src.len(), dst.len());
     let (src_chunks, src_tail) = src.as_chunks::<8>();
     let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
     for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
@@ -180,7 +187,7 @@ pub(super) fn ascii_to_2bit_swar(src: &[u8], dst: &mut [u8]) {
 unsafe fn ascii_to_2bit_avx2(src: &[u8], dst: &mut [u8]) {
     use std::arch::x86_64::*;
 
-    debug_assert_eq!(src.len(), dst.len());
+    assert_eq!(src.len(), dst.len());
     // Low nibble of ACGTacgt: A/a -> 1 (code 0), C/c -> 3 (code 1), T/t -> 4 (code 3),
     // G/g -> 7 (code 2). Bit 7 is 0 for all ASCII bases, so `vpshufb` uses the low nibble.
     let lut = _mm256_setr_epi8(

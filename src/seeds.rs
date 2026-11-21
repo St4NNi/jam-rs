@@ -164,7 +164,7 @@ impl Seeder {
         &self,
         run: &[u8],
         offset: usize,
-        use_avx2: bool,
+        use_avx2: simd::Avx2Flag,
         all_min: &mut StreamingMinimizer,
         low_min: &mut StreamingMinimizer,
         emit: &mut impl FnMut(Kmer),
