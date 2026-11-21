@@ -20,11 +20,13 @@ mod rebased_avx2;
 mod tests;
 mod traceback;
 mod waves;
+mod wfa;
 
 use super::{Alignment, AlignmentError, EditOperation, EditRun, Interval, Strand};
 pub(super) use endpoints::{EndpointWorkspace, PathEnd, affine_path};
 use geometry::WaveCarry;
 use waves::WaveChunk;
+pub(super) use wfa::{WfaWorkspace, wfa_global};
 
 /// The default limit of resident traceback cells of one pass.
 const DEFAULT_MAX_CELLS: usize = 4_000_000;

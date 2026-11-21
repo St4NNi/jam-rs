@@ -80,6 +80,22 @@ pub(in crate::align) struct AffinePath {
     contig_bases: usize,
 }
 
+impl AffinePath {
+    pub(super) fn new(
+        runs: Vec<EditRun>,
+        score: i32,
+        query_bases: usize,
+        contig_bases: usize,
+    ) -> Self {
+        Self {
+            runs,
+            score,
+            query_bases,
+            contig_bases,
+        }
+    }
+}
+
 impl AlignmentWorkspace {
     /// Extends `core`, an alignment from `align` over the same `input`, by an anchored
     /// semi-global alignment of at most `max_extension` bases beyond each end. The result is
