@@ -19,7 +19,9 @@ mod turn;
 
 pub use assembly::{EntrySink, Screener};
 pub use key_filter::{FILTER_WARNING_BYTES, KeyFilter};
-pub use records::{AssemblyFailure, AssemblySummary, CompactEntry, ScreenContig, ScreenEntry};
+pub use records::{
+    AcceptFilter, AssemblyFailure, AssemblySummary, CompactEntry, ScreenContig, ScreenEntry,
+};
 
 use crate::align::AlignmentError;
 use crate::decide::{DecideError, DecisionRule};
@@ -91,6 +93,8 @@ pub struct ScreenConfig {
     /// Deduplicate stage-3 alignments across candidate entries in the same batch whose located
     /// alignment windows have byte-for-byte identical bases and identical contig-edge flags.
     pub dedup_windows: bool,
+    /// Optional in-process exact acceptance filter applied to reported entries before emission.
+    pub accept: AcceptFilter,
 }
 
 /// Default per-assembly RAM cap for single-pass hit piece retention (128 MiB).
@@ -117,6 +121,7 @@ impl ScreenConfig {
             low_complexity_walks: false,
             retained_bytes: DEFAULT_RETAINED_BYTES,
             dedup_windows: true,
+            accept: AcceptFilter::default(),
         }
     }
 
@@ -124,6 +129,7 @@ impl ScreenConfig {
     pub fn validate(&self) -> Result<(), ScreenError> {
         self.rule.validate()?;
         self.align.validate()?;
+        self.accept.validate()?;
         if self.flank == 0 {
             return Err(ScreenError::InvalidConfig("the flank must be at least 1"));
         }

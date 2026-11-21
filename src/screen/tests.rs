@@ -902,3 +902,63 @@ fn memory_admission_bounds_concurrent_raises() {
     assert!(peak.load(Ordering::SeqCst) <= 100);
     assert_eq!(admission.in_use(), 0);
 }
+
+#[test]
+fn acceptance_filter_preserves_raw_and_accepted_counts() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xacc1);
+    let exact = random_bases(&mut r, 4_000);
+    let mutated = with_substitutions(&mut r, &exact, 0.94);
+    let shard = plasmids(
+        directory.path(),
+        &[("exact", &exact), ("divergent", &mutated)],
+    );
+    // Carrier contig holds `exact` embedded in a much longer background so contig share is ~0.25.
+    let long_carrier = [
+        &random_bases(&mut r, 6_000)[..],
+        &exact,
+        &random_bases(&mut r, 6_000),
+    ]
+    .concat();
+    let contigs = [("carrier", long_carrier)];
+
+    // Base screen accepts both `exact` and `divergent` at 0.90 identity.
+    let base_cfg = ScreenConfig::new(DecisionRule {
+        min_identity: 0.90,
+        min_fragment_identity: 0.90,
+        ..DecisionRule::default()
+    });
+    let (raw, raw_sum) = screen(&shard, directory.path(), &contigs, &base_cfg);
+    assert_eq!(names(&raw), ["exact", "divergent"]);
+    assert_eq!(raw_sum.raw_reported_entries, None);
+    assert_eq!(raw_sum.filtered_entries, 0);
+
+    // Pooled + per-fragment identity filter drops `divergent` while keeping `exact`.
+    let id_cfg = ScreenConfig {
+        accept: AcceptFilter {
+            min_fragment_identity: Some(0.98),
+            min_pooled_identity: Some(0.98),
+            min_contig_share: None,
+        },
+        ..base_cfg.clone()
+    };
+    let (kept, sum) = screen(&shard, directory.path(), &contigs, &id_cfg);
+    assert_eq!(names(&kept), ["exact"]);
+    assert_eq!(sum.raw_reported_entries, Some(2));
+    assert_eq!(sum.reported_entries, 1);
+    assert_eq!(sum.filtered_entries, 1);
+
+    // Contig share filter rejects both because carrier contig is 16 kb (aligned share ~0.25 < 0.5).
+    let share_cfg = ScreenConfig {
+        accept: AcceptFilter {
+            min_contig_share: Some(0.5),
+            ..AcceptFilter::default()
+        },
+        ..base_cfg
+    };
+    let (kept_share, sum_share) = screen(&shard, directory.path(), &contigs, &share_cfg);
+    assert!(kept_share.is_empty());
+    assert_eq!(sum_share.raw_reported_entries, Some(2));
+    assert_eq!(sum_share.reported_entries, 0);
+    assert_eq!(sum_share.filtered_entries, 2);
+}

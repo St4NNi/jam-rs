@@ -256,8 +256,16 @@ impl<'a> Screener<'a> {
             control,
             &entry_contig,
         )?;
+        let raw_reported = reported.len() as u64;
+        if self.config.accept.is_active() {
+            summary.raw_reported_entries = Some(raw_reported);
+        }
         let mut reported_contigs = HashSet::new();
         for found in reported {
+            let Some(found) = self.config.accept.apply(found, &self.config.rule) else {
+                summary.filtered_entries += 1;
+                continue;
+            };
             reported_contigs.extend(found.contigs.iter().map(|contig| contig.id));
             summary.reported_entries += 1;
             emit(found)?;
