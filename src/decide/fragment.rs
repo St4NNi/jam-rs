@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::DecideError;
-use crate::align::{Alignment, Interval};
+use crate::align::{Alignment, EditCounts, Interval};
 use serde::Serialize;
 
 /// An alignment placed on the query and on one contig of an entry. Over the end of a circular
@@ -16,16 +16,42 @@ pub struct Fragment {
     pub query_segments: Vec<Interval>,
     /// The alignment, with its query interval moved to start inside the query.
     pub alignment: Alignment,
+    /// Cached base counts of `alignment.runs`, avoiding repeated CIGAR scans.
+    #[serde(skip)]
+    counts: EditCounts,
 }
 
 impl Fragment {
     /// A fragment on `contig_index` spanning `query_segments` with `alignment`.
     pub fn new(contig_index: u32, query_segments: Vec<Interval>, alignment: Alignment) -> Self {
+        let counts = alignment.counts();
         Self {
             contig_index,
             query_segments,
             alignment,
+            counts,
         }
+    }
+
+    /// A fragment whose `EditCounts` were already computed from `alignment.runs`.
+    pub(super) fn with_counts(
+        contig_index: u32,
+        query_segments: Vec<Interval>,
+        alignment: Alignment,
+        counts: EditCounts,
+    ) -> Self {
+        debug_assert_eq!(counts, alignment.counts());
+        Self {
+            contig_index,
+            query_segments,
+            alignment,
+            counts,
+        }
+    }
+
+    /// The cached base counts of `alignment.runs`.
+    pub fn counts(&self) -> EditCounts {
+        self.counts
     }
 
     /// The fragment of `alignment` on contig `contig_index`. A circular alignment may start one
@@ -52,11 +78,11 @@ impl Fragment {
             return Err(DecideError::QueryOutside);
         }
         alignment.query_interval = moved;
-        Ok(Self {
+        Ok(Self::new(
             contig_index,
-            query_segments: moved.wrap(query_length).collect(),
+            moved.wrap(query_length).collect(),
             alignment,
-        })
+        ))
     }
 }
 
@@ -97,5 +123,8 @@ mod tests {
         assert_eq!(empty, Err(DecideError::EmptyQuery));
         let inside = Fragment::place(0, alignment((5, 100)), 100, false).unwrap();
         assert_eq!(inside.query_segments, [interval(5, 100)]);
+        assert_eq!(inside.counts(), inside.alignment.counts());
+        let json = serde_json::to_value(&inside).unwrap();
+        assert!(json.get("counts").is_none());
     }
 }

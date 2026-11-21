@@ -80,7 +80,7 @@ pub(super) fn build_mosaic(
             Ok(Prepared {
                 support_bases: Interval::total_length(&support),
                 support,
-                counts: fragment.alignment.counts(),
+                counts: fragment.counts(),
                 fragment,
             })
         })

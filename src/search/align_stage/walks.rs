@@ -8,9 +8,9 @@ use super::place::query_room;
 use super::window::PreparedWindow;
 use super::{AlignStageError, AlignStageWorkspace, Limit, WindowWorkspace};
 use crate::align::{
-    Alignment, AlignmentError, DenseResults, DenseWalk, EditOperation, JoinContext, JoinLimits,
-    JoinScratch, KernelInput, Walk, align_dense_walk, gap_continuation, holds_walk, long_enough,
-    walk_alignment,
+    Alignment, AlignmentError, DenseResults, DenseWalk, EditCounts, EditOperation, JoinContext,
+    JoinLimits, JoinScratch, KernelInput, Walk, align_dense_walk, gap_continuation, holds_walk,
+    long_enough, walk_alignment,
 };
 use crate::decide::Fragment;
 use crate::seeds::base_code;
@@ -347,7 +347,7 @@ pub(super) fn join_short_walks(
     let (query, rule, walks) = (job.query, job.rule, &window.walks);
     let mut joined: Vec<Fragment> = Vec::new();
     let holds = |fragment: &Fragment, walk: &Walk| {
-        rule.counts_fragment(&fragment.alignment)
+        rule.counts_edit_counts(fragment.counts())
             && holds_walk(
                 &fragment.alignment,
                 walk,
@@ -367,8 +367,17 @@ pub(super) fn join_short_walks(
     let index = (held_index_from(aligned.len()) && !off).then(|| HeldIndex::new(aligned));
     let held_aligned = |walk: &Walk| match &index {
         Some(index) => index
-            .near(walk, window.bases.len() as u64, window.start)
-            .any(|at| holds(&aligned[at], walk)),
+            .near_entries(walk, window.bases.len() as u64, window.start)
+            .any(|(at, counts)| {
+                rule.counts_edit_counts(counts)
+                    && holds_walk(
+                        &aligned[at].alignment,
+                        walk,
+                        window.bases.len(),
+                        window.start,
+                        query.length(),
+                    )
+            }),
         None => held(aligned, walk),
     };
     // The deadline is checked for each walk, as a window with many walks takes long here.
@@ -542,39 +551,54 @@ fn held_index_from(fragments: usize) -> bool {
 /// Fragments in one group of `HeldIndex`, which keeps the largest contig end of each group.
 const HELD_GROUP: usize = 32;
 
+/// One indexed fragment: contig span, slice index, and cached base counts.
+#[derive(Clone, Copy)]
+struct HeldEntry {
+    start: u64,
+    end: u64,
+    index: usize,
+    counts: EditCounts,
+}
+
 /// The fragments of a window by strand and contig start, with the largest contig end of each
 /// group of `HELD_GROUP`, to find those that can hold a walk without asking every fragment.
 struct HeldIndex {
-    /// Per strand (forward, reverse): (contig start, contig end, fragment) by contig start.
-    sorted: [Vec<(u64, u64, usize)>; 2],
+    /// Per strand (forward, reverse): indexed fragments by contig start.
+    sorted: [Vec<HeldEntry>; 2],
     ends: [Vec<u64>; 2],
 }
 
 impl HeldIndex {
     fn new(fragments: &[Fragment]) -> Self {
-        let mut sorted: [Vec<(u64, u64, usize)>; 2] = [Vec::new(), Vec::new()];
+        let mut sorted: [Vec<HeldEntry>; 2] = [Vec::new(), Vec::new()];
         for (at, fragment) in fragments.iter().enumerate() {
             let contig = fragment.alignment.contig_interval;
             let strand = usize::from(fragment.alignment.strand.is_reverse());
-            sorted[strand].push((contig.start, contig.end, at));
+            sorted[strand].push(HeldEntry {
+                start: contig.start,
+                end: contig.end,
+                index: at,
+                counts: fragment.counts(),
+            });
         }
         let ends = sorted.each_mut().map(|list| {
-            list.sort_unstable();
+            list.sort_unstable_by_key(|entry| (entry.start, entry.end, entry.index));
             list.chunks(HELD_GROUP)
-                .map(|group| group.iter().map(|&(_, end, _)| end).max().unwrap_or(0))
+                .map(|group| group.iter().map(|entry| entry.end).max().unwrap_or(0))
                 .collect()
         });
         Self { sorted, ends }
     }
 
-    /// The fragments on the strand of `walk` whose contig positions hold the walk's, in no
-    /// particular order: all that `holds_walk` can accept, and maybe others.
-    fn near<'a>(
+    /// The fragments on the strand of `walk` whose contig positions hold the walk's, with their
+    /// cached base counts, in no particular order: all that `holds_walk` can accept, and maybe
+    /// others.
+    fn near_entries<'a>(
         &'a self,
         walk: &Walk,
         length: u64,
         offset: u64,
-    ) -> impl Iterator<Item = usize> + 'a {
+    ) -> impl Iterator<Item = (usize, EditCounts)> + 'a {
         // As in `holds_walk`: the walk's contig positions on the forward strand.
         let (low, high) = (u64::from(walk.contig), u64::from(walk.contig + walk.length));
         let (low, high) = if walk.strand.is_reverse() {
@@ -585,7 +609,7 @@ impl HeldIndex {
         let (low, high) = (offset + low, offset + high);
         let strand = usize::from(walk.strand.is_reverse());
         let (sorted, ends) = (&self.sorted[strand], &self.ends[strand]);
-        let before = sorted.partition_point(|&(start, _, _)| start <= low);
+        let before = sorted.partition_point(|entry| entry.start <= low);
         (0..before.div_ceil(HELD_GROUP))
             .rev()
             .filter(move |&group| ends[group] >= high)
@@ -593,8 +617,18 @@ impl HeldIndex {
                 let end = ((group + 1) * HELD_GROUP).min(before);
                 sorted[group * HELD_GROUP..end].iter()
             })
-            .filter(move |&&(_, end, _)| end >= high)
-            .map(|&(_, _, at)| at)
+            .filter(move |entry| entry.end >= high)
+            .map(|entry| (entry.index, entry.counts))
+    }
+
+    /// The fragment indices returned by `near_entries`.
+    fn near<'a>(
+        &'a self,
+        walk: &Walk,
+        length: u64,
+        offset: u64,
+    ) -> impl Iterator<Item = usize> + 'a {
+        self.near_entries(walk, length, offset).map(|(at, _)| at)
     }
 }
 
