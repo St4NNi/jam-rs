@@ -7,7 +7,10 @@
 
 use crate::align::BandConfig;
 use crate::align::anchors::QueryTable;
-use crate::align::{AlignmentError, Budgeted, Strand, bases_match, known_bases};
+use crate::align::{
+    AlignmentError, Budgeted, HIGH_BITS, Strand, bases_match, bases_match_mask_u64,
+    first_high_bit_byte, trailing_clear_high_bit_bytes,
+};
 use crate::seeds::{base_code, kmers, reverse_complement};
 use rayon::prelude::*;
 use std::mem::size_of;
@@ -24,8 +27,12 @@ pub(crate) static PARALLEL_FROM: std::sync::atomic::AtomicUsize =
 /// Window positions scanned for match starts by one task.
 const SCAN_POSITIONS: usize = 1 << 16;
 
-/// Match starts walked by one task, extended to whole diagonals.
+/// Match starts walked by one task at most, extended to whole diagonals.
 const WALK_STARTS: usize = 1 << 14;
+
+/// Match starts on one strand from which sorting and walking run across the current Rayon pool
+/// even on sub-1 MiB windows.
+const PARALLEL_WALK_STARTS: usize = 16_384;
 
 /// Whether a window of `bases` is scanned and walked on the threads of the current pool.
 fn parallel(bases: usize) -> bool {
@@ -34,6 +41,15 @@ fn parallel(bases: usize) -> bool {
     #[cfg(not(test))]
     let from = PARALLEL_FROM;
     bases >= from && rayon::current_num_threads() > 1
+}
+
+/// Whether sorting and walking `starts` runs on the threads of the current pool.
+fn parallel_walk(window_parallel: bool, starts: usize) -> bool {
+    #[cfg(test)]
+    if PARALLEL_FROM.load(std::sync::atomic::Ordering::Relaxed) == usize::MAX {
+        return false;
+    }
+    (window_parallel || starts >= PARALLEL_WALK_STARTS) && rayon::current_num_threads() > 1
 }
 
 /// The best-scoring ungapped stretch around one or more match starts of a diagonal. `contig` is
@@ -171,7 +187,7 @@ pub fn dense_walks(
         (Strand::Forward, window, &mut forward),
         (Strand::Reverse, &reverse[..], &mut backward),
     ] {
-        if !parallel {
+        if !parallel_walk(parallel, starts.len()) {
             starts.sort_unstable();
             for group in starts.chunk_by(|a, b| a.diagonal == b.diagonal) {
                 walk_diagonal(table, sequence, strand, group, config, &mut walks);
@@ -369,9 +385,11 @@ impl WalkedStarts<'_> {
     /// walks keeps the rest apart.
     fn walk_all(&self, starts: &[Start], walks: &mut Vec<Walk>) {
         let mut tasks = Vec::new();
+        let threads = rayon::current_num_threads().max(1);
+        let target = (starts.len() / (threads * 4)).clamp(1_024, WALK_STARTS);
         let mut rest = starts;
         while !rest.is_empty() {
-            let mut end = WALK_STARTS.min(rest.len());
+            let mut end = target.min(rest.len());
             while end < rest.len() && rest[end - 1].diagonal == rest[end].diagonal {
                 end += 1;
             }
@@ -480,7 +498,8 @@ fn walk_diagonal(
 /// The bases an extension compares at once.
 const BLOCK: usize = 8;
 
-/// The number of equal bytes in two blocks of `BLOCK` bytes.
+/// The number of equal bytes in two blocks of `BLOCK` bytes (kept for unit test coverage).
+#[cfg(test)]
 fn equal_bytes(contig: &[u8], query: &[u8]) -> u32 {
     let word = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().unwrap_or([0; BLOCK]));
     let differ = word(contig) ^ word(query);
@@ -538,16 +557,18 @@ impl Extension {
     }
 
     /// Adds a block of `BLOCK` bases when no base of it can reach a new best score or drop too
-    /// far, as then only the number of equal bases counts. Returns whether it did.
+    /// far, as then only the number of matching bases counts. Uses 64-bit word matching that
+    /// handles case-folding and ambiguous bases exactly.
     fn far_block(&mut self, contig: &[u8], query: &[u8]) -> bool {
         let bases = BLOCK as i64;
         if self.score + bases * self.matched > self.best
             || self.best - self.score - bases * self.mismatched > self.drop
-            || !known_bases(query)
         {
             return false;
         }
-        let equal = i64::from(equal_bytes(contig, query));
+        let cw = u64::from_ne_bytes(contig.try_into().unwrap());
+        let qw = u64::from_ne_bytes(query.try_into().unwrap());
+        let equal = i64::from(bases_match_mask_u64(cw, qw).count_ones());
         self.score += equal * self.matched + (bases - equal) * self.mismatched;
         self.length += BLOCK;
         true
@@ -555,16 +576,34 @@ impl Extension {
 
     /// Extends over equally long `contig` and `query` from their starts; false once the walk ends.
     fn forward(&mut self, contig: &[u8], query: &[u8]) -> bool {
+        let len = contig.len();
         let mut at = 0;
-        while at < contig.len() {
-            if at + BLOCK <= contig.len()
-                && self.score >= self.best
-                && contig[at..at + BLOCK] == query[at..at + BLOCK]
-                && known_bases(&query[at..at + BLOCK])
-            {
-                self.equal_block(BLOCK);
-                at += BLOCK;
-            } else if at + BLOCK <= contig.len()
+        while at < len {
+            if self.score >= self.best && at + BLOCK <= len {
+                let start = at;
+                let mut mismatch_at_end = false;
+                while at + BLOCK <= len {
+                    let cw = u64::from_ne_bytes(contig[at..at + BLOCK].try_into().unwrap());
+                    let qw = u64::from_ne_bytes(query[at..at + BLOCK].try_into().unwrap());
+                    let mismatch = (!bases_match_mask_u64(cw, qw)) & HIGH_BITS;
+                    if mismatch == 0 {
+                        at += BLOCK;
+                    } else {
+                        at += first_high_bit_byte(mismatch);
+                        mismatch_at_end = true;
+                        break;
+                    }
+                }
+                if at > start {
+                    self.equal_block(at - start);
+                }
+                if mismatch_at_end {
+                    if !self.step(false) {
+                        return false;
+                    }
+                    at += 1;
+                }
+            } else if at + BLOCK <= len
                 && self.far_block(&contig[at..at + BLOCK], &query[at..at + BLOCK])
             {
                 at += BLOCK;
@@ -581,15 +620,32 @@ impl Extension {
     fn backward(&mut self, contig: &[u8], query: &[u8]) -> bool {
         let mut at = contig.len();
         while at > 0 {
-            let block = at.saturating_sub(BLOCK)..at;
-            if at >= BLOCK
-                && self.score >= self.best
-                && contig[block.clone()] == query[block.clone()]
-                && known_bases(&query[block.clone()])
+            if self.score >= self.best && at >= BLOCK {
+                let start = at;
+                let mut mismatch_at_end = false;
+                while at >= BLOCK {
+                    let cw = u64::from_ne_bytes(contig[at - BLOCK..at].try_into().unwrap());
+                    let qw = u64::from_ne_bytes(query[at - BLOCK..at].try_into().unwrap());
+                    let mismatch = (!bases_match_mask_u64(cw, qw)) & HIGH_BITS;
+                    if mismatch == 0 {
+                        at -= BLOCK;
+                    } else {
+                        at -= trailing_clear_high_bit_bytes(mismatch);
+                        mismatch_at_end = true;
+                        break;
+                    }
+                }
+                if start > at {
+                    self.equal_block(start - at);
+                }
+                if mismatch_at_end {
+                    if !self.step(false) {
+                        return false;
+                    }
+                    at -= 1;
+                }
+            } else if at >= BLOCK && self.far_block(&contig[at - BLOCK..at], &query[at - BLOCK..at])
             {
-                self.equal_block(BLOCK);
-                at -= BLOCK;
-            } else if at >= BLOCK && self.far_block(&contig[block.clone()], &query[block]) {
                 at -= BLOCK;
             } else if self.step(bases_match(contig[at - 1], query[at - 1])) {
                 at -= 1;
@@ -664,7 +720,7 @@ mod tests {
     fn stepped(extension: &mut Extension, pairs: impl Iterator<Item = (u8, u8)>) -> bool {
         pairs
             .into_iter()
-            .all(|(contig, query)| extension.step(contig == query))
+            .all(|(contig, query)| extension.step(bases_match(contig, query)))
     }
 
     #[test]
@@ -683,10 +739,10 @@ mod tests {
         let config = BandConfig::default();
         for round in 0..400 {
             let length = random.random_range(0..1500);
-            let contig = random_bases(&mut random, length);
+            let mut contig = random_bases(&mut random, length);
             // From a copy to unrelated bases, so walks end anywhere.
             let changes = [0.0, 0.05, 0.3, 0.75][round % 4];
-            let query: Vec<u8> = contig
+            let mut query: Vec<u8> = contig
                 .iter()
                 .map(|&base| {
                     if random.random_bool(changes) {
@@ -696,6 +752,21 @@ mod tests {
                     }
                 })
                 .collect();
+            // Inject lowercase and ambiguous bases on every 5th round to verify exact parity.
+            if round % 5 == 0 {
+                for b in contig.iter_mut().step_by(7) {
+                    *b = b.to_ascii_lowercase();
+                }
+                for b in query.iter_mut().step_by(11) {
+                    *b = b.to_ascii_lowercase();
+                }
+                for idx in (round % 13..length).step_by(29) {
+                    contig[idx] = b'N';
+                    if idx % 2 == 0 {
+                        query[idx] = b'N';
+                    }
+                }
+            }
             let state =
                 |extension: &Extension| (extension.score, extension.best, extension.best_length);
             let (mut fast, mut slow) = (

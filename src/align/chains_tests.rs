@@ -582,8 +582,64 @@ fn dense_runs_timed() {
 
 #[test]
 fn index_after_lookback() {
-    assert!(!index_from(64 * 1_000, 1_000));
-    assert!(index_from(64 * 1_000 + 1, 1_000));
+    assert!(!index_from(8 * 1_000, 1_000));
+    assert!(index_from(8 * 1_000 + 1, 1_000));
+    assert!(!index_from(8 * 255 + 1, 255));
+    assert!(index_from(8 * 256 + 1, 256));
+}
+
+#[test]
+fn tight_band_and_stale_groups_link_as_one_by_one() {
+    // Small max_gap exercises tight adaptive buckets (64/128) and stale-group skipping across
+    // distant contig clusters on both linear and circular queries.
+    let query = random_bases(&mut rng(63), 12_000);
+    let mut random = rng(64);
+    let chains = ChainConfig {
+        max_gap: 400,
+        ..ChainConfig::default()
+    };
+    for circular in [false, true] {
+        let table = QueryTable::new(&query, circular, AnchorConfig::default(), chains).unwrap();
+        let mut anchors = Vec::new();
+        for cluster in 0..8u32 {
+            let base = cluster * 3_000;
+            for step in (0..600u32).step_by(9) {
+                let contig = base + step;
+                for _ in 0..random.random_range(4..18u32) {
+                    let q = if random.random_bool(0.35) {
+                        (contig
+                            + [0, 4_000, 11_800][random.random_range(0..3)]
+                            + random.random_range(0..40))
+                            % 12_000
+                    } else {
+                        random.random_range(0..12_000)
+                    };
+                    anchors.push(Anchor {
+                        strand: Strand::Forward,
+                        contig,
+                        query: q,
+                    });
+                }
+            }
+        }
+        anchors.sort_unstable();
+        anchors.dedup();
+        let drift = DRIFT_BASES + 400 / DRIFT_SHARE;
+        let idx = DiagonalIndex::new(&table, &anchors, 0, drift).unwrap();
+        assert!(
+            (1i64 << idx.bucket_shift) < MAX_DIAGONALS,
+            "expected tighter adaptive bucket width, got {}",
+            1i64 << idx.bucket_shift
+        );
+        let mut examined = Examined::new(u64::MAX, &|| false);
+        let links = chain_links(&table, &anchors, &mut examined).unwrap();
+        let found: Vec<(i64, usize, i64)> = links
+            .iter()
+            .map(|link| (link.score, link.previous, link.span))
+            .collect();
+        assert_eq!(found, links_one_by_one(&table, &anchors));
+        assert!(found.iter().filter(|link| link.1 != usize::MAX).count() > anchors.len() / 5);
+    }
 }
 
 #[test]

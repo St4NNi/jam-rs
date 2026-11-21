@@ -7,7 +7,8 @@ use crate::align::BandConfig;
 use crate::align::anchors::QueryTable;
 use crate::align::cigar::{counts, push_run_len};
 use crate::align::{
-    Alignment, AlignmentError, EditOperation, EditRun, Interval, bases_match, known_bases,
+    Alignment, AlignmentError, EditOperation, EditRun, HIGH_BITS, Interval, bases_match,
+    bases_match_mask_u64, first_high_bit_byte, known_bases,
 };
 use crate::seeds::kmers;
 use rustc_hash::FxHashMap;
@@ -37,16 +38,20 @@ pub fn walk_alignment(
         let mut step = 0;
         while step < piece {
             let equal = step;
-            loop {
-                if step + 8 <= piece
-                    && contig_piece[step..step + 8] == query_piece[step..step + 8]
-                    && known_bases(&query_piece[step..step + 8])
-                {
+            while step + 8 <= piece {
+                let cw = u64::from_ne_bytes(contig_piece[step..step + 8].try_into().unwrap());
+                let qw = u64::from_ne_bytes(query_piece[step..step + 8].try_into().unwrap());
+                let mismatch = (!bases_match_mask_u64(cw, qw)) & HIGH_BITS;
+                if mismatch == 0 {
                     step += 8;
-                } else if step < piece && bases_match(contig_piece[step], query_piece[step]) {
-                    step += 1;
                 } else {
+                    step += first_high_bit_byte(mismatch);
                     break;
+                }
+            }
+            if step + 8 > piece {
+                while step < piece && bases_match(contig_piece[step], query_piece[step]) {
+                    step += 1;
                 }
             }
             if step > equal {
@@ -206,4 +211,90 @@ pub(super) fn oriented_alignment(
         contig_interval: Interval::new(offset + start, offset + end)?,
         runs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::align::{AnchorConfig, ChainConfig, Strand, format_cigar};
+    use crate::test_support::{random_bases, rng};
+    use rand::RngExt;
+
+    #[test]
+    fn walk_alignment_u64_matches_bytewise() {
+        let mut random = rng(0x0a1c_51a9);
+        let alphabet = b"ACGTacgtNnR";
+        for circular in [false, true] {
+            for len in 1..=65usize {
+                let mut query = random_bases(&mut random, 48);
+                for b in query.iter_mut().step_by(5) {
+                    *b = b.to_ascii_lowercase();
+                }
+                query[13] = b'N';
+                let q_start = if circular {
+                    random.random_range(0..query.len())
+                } else {
+                    0
+                };
+                let walk_len = if circular {
+                    len.min(query.len())
+                } else {
+                    len.min(query.len() - q_start)
+                };
+                let mut contig = Vec::with_capacity(walk_len + 10);
+                contig.extend_from_slice(b"ACGT");
+                for step in 0..walk_len {
+                    let qb = query[(q_start + step) % query.len()];
+                    let cb = if random.random_bool(0.2) {
+                        alphabet[random.random_range(0..alphabet.len())]
+                    } else if random.random_bool(0.35) {
+                        qb.to_ascii_lowercase()
+                    } else {
+                        qb.to_ascii_uppercase()
+                    };
+                    contig.push(cb);
+                }
+                let table = QueryTable::new(
+                    &query,
+                    circular,
+                    AnchorConfig::default(),
+                    ChainConfig::default(),
+                )
+                .unwrap();
+                let walk = Walk {
+                    strand: Strand::Forward,
+                    contig: 4,
+                    query: q_start as u32,
+                    length: walk_len as u32,
+                };
+                let got =
+                    walk_alignment(&walk, &contig, 10, &table, BandConfig::default()).unwrap();
+                // Byte-by-byte oracle.
+                let mut ops = Vec::with_capacity(walk_len);
+                let mut m = 0i64;
+                let mut x = 0i64;
+                for step in 0..walk_len {
+                    if bases_match(contig[4 + step], query[(q_start + step) % query.len()]) {
+                        ops.push(EditOperation::Match);
+                        m += 1;
+                    } else {
+                        ops.push(EditOperation::Substitution);
+                        x += 1;
+                    }
+                }
+                let expected_runs = crate::align::cigar::runs_of(&ops).unwrap();
+                let cfg = BandConfig::default().alignment;
+                let expected_score = i32::try_from(
+                    i64::from(cfg.match_score) * m + i64::from(cfg.mismatch_score) * x,
+                )
+                .unwrap();
+                assert_eq!(got.score, expected_score);
+                assert_eq!(
+                    format_cigar(&got.runs),
+                    format_cigar(&expected_runs),
+                    "circular {circular} len {walk_len}"
+                );
+            }
+        }
+    }
 }

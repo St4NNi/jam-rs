@@ -484,16 +484,19 @@ fn joins_ahead(
     let walks = &window.walks;
     let tasks: Vec<Vec<_>> = part
         .par_chunks(JOINS_PER_TASK)
-        .map(|task| {
-            let mut scratch = JoinScratch::sharing(context);
-            let join = |index: &usize| {
-                let oriented = window.oriented(&walks[*index]);
-                let (at, offset) = (*index, window.start);
-                (job.control.check().is_ok() && unheld(index))
-                    .then(|| scratch.join_shared(prepared, walks, at, oriented, offset, context))
-            };
-            task.iter().map(join).collect()
-        })
+        .map_init(
+            || JoinScratch::sharing(context),
+            |scratch, task| {
+                let join = |index: &usize| {
+                    let oriented = window.oriented(&walks[*index]);
+                    let (at, offset) = (*index, window.start);
+                    (job.control.check().is_ok() && unheld(index)).then(|| {
+                        scratch.join_shared(prepared, walks, at, oriented, offset, context)
+                    })
+                };
+                task.iter().map(join).collect()
+            },
+        )
         .collect();
     #[cfg(test)]
     COMPUTED_AHEAD.fetch_add(

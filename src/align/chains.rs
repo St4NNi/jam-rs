@@ -346,21 +346,29 @@ pub(super) fn chain_anchors(
 /// Predecessors with a valid link that one anchor considers at most.
 const LOOKBACK: usize = 64;
 
-/// Diagonals of one group of the diagonal index.
-const DIAGONALS: i64 = 1 << 10;
+/// Minimum anchors on one strand before triggering the diagonal index early.
+const INDEX_MIN_ANCHORS: usize = 256;
+/// Predecessors examined per anchor before building the diagonal index.
+const INDEX_FACTOR: usize = 8;
+
+/// Largest and smallest diagonal bucket widths (powers of two) of the diagonal index.
+const MAX_DIAGONALS: i64 = 1 << 10;
+const MIN_DIAGONALS: i64 = 1 << 6;
 
 /// The anchors of one strand grouped by diagonal (contig less query position), each group in
-/// anchor order: 4 bytes per anchor and per group.
+/// anchor order, with a monotonically advancing cursor per group.
 struct DiagonalIndex {
     lowest: i64,
+    bucket_shift: u32,
     starts: Vec<u32>,
+    cursors: Vec<u32>,
     order: Vec<u32>,
 }
 
 impl DiagonalIndex {
     /// The index of `anchors`, whose window gives `window_anchors` anchors, for links that drift
-    /// at most `drift`. `None` when one lookup could need more groups than `Near` holds, or when
-    /// the index and what `anchor_bytes` prices for the window pass `CHAINING_BYTES`.
+    /// at most `drift`. Picks the tightest power-of-two bucket width in `[MIN_DIAGONALS, MAX_DIAGONALS]`
+    /// that keeps lookups within `NEAR_GROUPS` and memory within `CHAINING_BYTES`.
     fn new(
         table: &QueryTable,
         anchors: &[Anchor],
@@ -368,19 +376,30 @@ impl DiagonalIndex {
         drift: i64,
     ) -> Option<Self> {
         let centres = if table.circular() { 2 } else { 1 };
-        if centres * ((2 * drift) / DIAGONALS + 2) > NEAR_GROUPS as i64 {
+        let mut bucket = MIN_DIAGONALS;
+        while bucket < MAX_DIAGONALS && centres * ((2 * drift) / bucket + 2) > NEAR_GROUPS as i64 {
+            bucket <<= 1;
+        }
+        if centres * ((2 * drift) / bucket + 2) > NEAR_GROUPS as i64 {
             return None;
         }
         let diagonal = |anchor: &Anchor| i64::from(anchor.contig) - i64::from(anchor.query);
         let lowest = anchors.iter().map(diagonal).min().unwrap_or(0);
         let highest = anchors.iter().map(diagonal).max().unwrap_or(0);
-        let groups = ((highest - lowest) / DIAGONALS) as usize + 1;
-        let bytes = (anchors.len() + groups + 2) * std::mem::size_of::<u32>();
         let priced = anchor_bytes(window_anchors.max(anchors.len()), table);
-        if priced.saturating_add(bytes) > CHAINING_BYTES {
-            return None;
-        }
-        let group = |anchor: &Anchor| ((diagonal(anchor) - lowest) / DIAGONALS) as usize;
+        let groups = loop {
+            let g = ((highest - lowest) / bucket) as usize + 1;
+            let bytes = (anchors.len() + 2 * g + 2) * std::mem::size_of::<u32>();
+            if priced.saturating_add(bytes) <= CHAINING_BYTES {
+                break g;
+            }
+            if bucket >= MAX_DIAGONALS {
+                return None;
+            }
+            bucket <<= 1;
+        };
+        let bucket_shift = bucket.trailing_zeros();
+        let group = |anchor: &Anchor| ((diagonal(anchor) - lowest) >> bucket_shift) as usize;
         // Counts at `group + 2`, summed: `starts[group + 1]` is where the group starts, and it
         // moves to the group's end as its anchors are placed.
         let mut starts = vec![0u32; groups + 2];
@@ -397,40 +416,66 @@ impl DiagonalIndex {
             *at += 1;
         }
         starts.pop();
+        let cursors = starts[..groups].to_vec();
         Some(Self {
             lowest,
+            bucket_shift,
             starts,
+            cursors,
             order,
         })
     }
 
     /// The anchors before index `end` whose diagonal is within `drift` of the diagonal of
     /// `anchor` or, on a circular query, of that diagonal less the query length, from the last
-    /// to the first. Their groups may hold other anchors too.
-    fn near(&self, table: &QueryTable, anchor: &Anchor, end: usize, drift: i64) -> Near<'_> {
+    /// to the first. Groups whose highest remaining anchor already lies past `max_gap` are
+    /// skipped immediately, preserving exact predecessor order for every anchor within `max_gap`.
+    fn near(
+        &mut self,
+        table: &QueryTable,
+        anchors: &[Anchor],
+        anchor: &Anchor,
+        end: usize,
+        drift: i64,
+        max_gap: i64,
+    ) -> Near<'_> {
         let diagonal = i64::from(anchor.contig) - i64::from(anchor.query);
         let length = i64::from(table.query_length());
         let last = self.starts.len() as i64 - 2;
+        let shift = self.bucket_shift;
+        let min_contig = i64::from(anchor.contig) - max_gap;
         let mut near = Near {
             heads: [&[]; NEAR_GROUPS],
             count: 0,
         };
         let mut previous = -1;
         let centres = [diagonal - length, diagonal];
-        for centre in &centres[usize::from(!table.circular())..] {
-            let first = (centre - drift - self.lowest)
-                .div_euclid(DIAGONALS)
-                .max(previous + 1);
-            let high = (centre + drift - self.lowest)
-                .div_euclid(DIAGONALS)
-                .min(last);
+        for &centre in &centres[usize::from(!table.circular())..] {
+            let first = ((centre - drift - self.lowest) >> shift).max(previous + 1);
+            let high = ((centre + drift - self.lowest) >> shift).min(last);
             for group in first.max(0)..=high {
                 let group = group as usize;
-                let members =
-                    &self.order[self.starts[group] as usize..self.starts[group + 1] as usize];
-                let cut = members.partition_point(|&index| (index as usize) < end);
-                near.heads[near.count] = &members[..cut];
-                near.count += 1;
+                let group_start = self.starts[group] as usize;
+                let group_end = self.starts[group + 1] as usize;
+                let mut cut = self.cursors[group] as usize;
+                if cut < group_end && (self.order[cut] as usize) < end {
+                    if group_end - cut > 64 && (self.order[cut + 64] as usize) < end {
+                        cut += self.order[cut..group_end]
+                            .partition_point(|&index| (index as usize) < end);
+                    } else {
+                        while cut < group_end && (self.order[cut] as usize) < end {
+                            cut += 1;
+                        }
+                    }
+                    self.cursors[group] = cut as u32;
+                }
+                if cut > group_start {
+                    let highest_idx = self.order[cut - 1] as usize;
+                    if i64::from(anchors[highest_idx].contig) >= min_contig {
+                        near.heads[near.count] = &self.order[group_start..cut];
+                        near.count += 1;
+                    }
+                }
                 previous = group as i64;
             }
         }
@@ -447,6 +492,7 @@ enum Predecessors<'a> {
 impl Iterator for Predecessors<'_> {
     type Item = usize;
 
+    #[inline(always)]
     fn next(&mut self) -> Option<usize> {
         match self {
             Self::All(all) => all.next(),
@@ -456,15 +502,16 @@ impl Iterator for Predecessors<'_> {
 }
 
 /// Whether a strand of `anchors` anchors that examined `total` predecessors so far looks up
-/// the next ones by diagonal: once it passed the lookback of every anchor.
+/// the next ones by diagonal.
 fn index_from(total: u64, anchors: usize) -> bool {
-    total > (LOOKBACK * anchors) as u64
+    anchors >= INDEX_MIN_ANCHORS && total > (INDEX_FACTOR * anchors) as u64
 }
 
 /// Groups of the diagonal index that one lookup reads at most.
 const NEAR_GROUPS: usize = 8;
 
-/// Anchor indices from up to `NEAR_GROUPS` groups of the diagonal index, highest first.
+/// Non-empty anchor index slices from up to `NEAR_GROUPS` groups of the diagonal index,
+/// yielded highest index first.
 struct Near<'a> {
     heads: [&'a [u32]; NEAR_GROUPS],
     count: usize,
@@ -473,15 +520,41 @@ struct Near<'a> {
 impl Iterator for Near<'_> {
     type Item = usize;
 
+    #[inline(always)]
     fn next(&mut self) -> Option<usize> {
-        let heads = &mut self.heads[..self.count];
-        let (best, &index) = heads
-            .iter()
-            .enumerate()
-            .filter_map(|(at, head)| head.last().map(|index| (at, index)))
-            .max_by_key(|&(_, index)| index)?;
-        heads[best] = &heads[best][..heads[best].len() - 1];
-        Some(index as usize)
+        match self.count {
+            0 => None,
+            1 => {
+                let head = self.heads[0];
+                let last = head.len() - 1;
+                let index = head[last] as usize;
+                if last == 0 {
+                    self.count = 0;
+                } else {
+                    self.heads[0] = &head[..last];
+                }
+                Some(index)
+            }
+            n => {
+                let mut best = 0;
+                let mut best_index = self.heads[0][self.heads[0].len() - 1];
+                for at in 1..n {
+                    let idx = self.heads[at][self.heads[at].len() - 1];
+                    if idx > best_index {
+                        best = at;
+                        best_index = idx;
+                    }
+                }
+                let last = self.heads[best].len() - 1;
+                if last == 0 {
+                    self.count = n - 1;
+                    self.heads[best] = self.heads[self.count];
+                } else {
+                    self.heads[best] = &self.heads[best][..last];
+                }
+                Some(best_index as usize)
+            }
+        }
     }
 }
 
@@ -555,18 +628,27 @@ fn chain_links(
     let band = DRIFT_BASES + max_gap / DRIFT_SHARE;
     let (mut index, mut tried, mut total) = (None, false, 0u64);
     let mut links: Vec<Link> = Vec::with_capacity(anchors.len());
+    let mut end = 0usize;
     for (current, anchor) in anchors.iter().enumerate() {
         let (mut best, mut from, mut best_span) = (a, usize::MAX, 0);
-        let end = anchors[..current].partition_point(|earlier| earlier.contig < anchor.contig);
+        if current > 0 && anchors[current - 1].contig < anchor.contig {
+            end = current;
+        }
+        debug_assert_eq!(
+            end,
+            anchors[..current].partition_point(|earlier| earlier.contig < anchor.contig)
+        );
         let (mut eligible, mut scanned) = (0, 0u64);
-        // Once the predecessors examined pass the lookback of every anchor, as most are far
-        // off the diagonal, only those near it are examined, in the same order.
+        // Once examined predecessors exceed the trigger threshold, switch to diagonal-indexed
+        // lookup in the exact same decreasing anchor-index order.
         if !tried && index_from(total, anchors.len()) {
             tried = true;
             index = DiagonalIndex::new(table, anchors, examined.window_anchors, band);
         }
-        let predecessors = match &index {
-            Some(index) => Predecessors::Near(index.near(table, anchor, end, band)),
+        let predecessors = match &mut index {
+            Some(index) => {
+                Predecessors::Near(index.near(table, anchors, anchor, end, band, max_gap))
+            }
             None => Predecessors::All((0..end).rev()),
         };
         for earlier in predecessors {

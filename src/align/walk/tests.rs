@@ -603,8 +603,16 @@ fn parallel_walks_same() {
         };
         let alone = run(usize::MAX, 256 << 20).unwrap();
         let spread = run(0, 256 << 20).unwrap();
+        // Sub-1 MiB window (~120 kb) with default 1 MiB PARALLEL_FROM still parallelizes
+        // walk_diagonal because starts.len() >= 16_384, and must match sequential output.
+        let high_starts = run(1 << 20, 256 << 20).unwrap();
         assert_eq!(spread.walks, alone.walks, "circular {circular}");
         assert_eq!(spread.reverse, alone.reverse);
+        assert_eq!(
+            high_starts.walks, alone.walks,
+            "high_starts circular {circular}"
+        );
+        assert_eq!(high_starts.reverse, alone.reverse);
         assert!(alone.walks.len() > 50_000, "{}", alone.walks.len());
         let small = (
             run(usize::MAX, 1 << 20).unwrap_err(),
