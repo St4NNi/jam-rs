@@ -11,7 +11,10 @@ use crate::align::BandConfig;
 use crate::align::anchors::QueryTable;
 use crate::align::cigar::{append_runs, counts};
 use crate::align::kernel::{EndpointWorkspace, PathEnd, WfaWorkspace, affine_path, wfa_global};
-use crate::align::{Alignment, AlignmentError, EditCounts, EditOperation, EditRun, bases_match};
+use crate::align::{
+    Alignment, AlignmentError, EditCounts, EditOperation, EditRun, bases_match,
+    bases_match_mask_u64,
+};
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
 use std::mem::size_of;
@@ -126,6 +129,8 @@ pub struct JoinScratch {
     gap_runs: Vec<EditRun>,
     #[cfg(test)]
     gap_alignments: u64,
+    #[cfg(test)]
+    gap_skipped: u64,
 }
 
 impl JoinScratch {
@@ -162,6 +167,7 @@ impl JoinScratch {
         #[cfg(test)]
         {
             self.gap_alignments = 0;
+            self.gap_skipped = 0;
         }
         self.matrix.fit(reach(context) as usize + 1);
         self.starts = (0..walks.len() as u32).collect();
@@ -231,6 +237,32 @@ impl JoinScratch {
         self.join_ordered(Some(prepared), walks, at, oriented, offset, context)
     }
 
+    /// Unpruned reference path for parity testing against lower-bound gap skipping.
+    #[cfg(test)]
+    fn join_through_unpruned(
+        &mut self,
+        walks: &[Walk],
+        at: usize,
+        oriented: &[u8],
+        offset: u64,
+        context: &JoinContext<'_>,
+    ) -> Result<Option<Alignment>, AlignmentError> {
+        self.link_walks(None, walks, at, context);
+        if self.linked.len() < 2 {
+            return Ok(None);
+        }
+        let middle = self
+            .linked
+            .iter()
+            .position(|&index| index as usize == at)
+            .unwrap_or(0);
+        self.score_parts_unpruned(None, walks, oriented, context)?;
+        let Some(selection) = self.best_run(middle, context.limits) else {
+            return Ok(None);
+        };
+        self.assemble_selection(None, walks, oriented, offset, context, selection)
+    }
+
     /// The join through walk `at`, with the walk orders of `prepared`, or its own without.
     fn join_ordered(
         &mut self,
@@ -250,10 +282,23 @@ impl JoinScratch {
             .iter()
             .position(|&index| index as usize == at)
             .unwrap_or(0);
-        self.score_parts(prepared, walks, oriented, context)?;
-        let Some(Selection { score, first, last }) = self.best_run(middle, context.limits) else {
+        let Some(selection) = self.score_and_select(prepared, walks, middle, oriented, context)?
+        else {
             return Ok(None);
         };
+        self.assemble_selection(prepared, walks, oriented, offset, context, selection)
+    }
+
+    /// Builds the final alignment from the winning `selection` of `self.linked`.
+    fn assemble_selection(
+        &mut self,
+        prepared: Option<&JoinScratch>,
+        walks: &[Walk],
+        oriented: &[u8],
+        offset: u64,
+        context: &JoinContext<'_>,
+        Selection { score, first, last }: Selection,
+    ) -> Result<Option<Alignment>, AlignmentError> {
         let mut runs: Vec<EditRun> = Vec::new();
         for position in first..=last {
             let walk_idx = self.linked[position];
@@ -331,8 +376,9 @@ impl JoinScratch {
         found
     }
 
-    /// The parts of every linked walk and of the piece after it.
-    fn score_parts(
+    /// The parts of every linked walk and of the piece after it (unpruned path).
+    #[cfg(test)]
+    fn score_parts_unpruned(
         &mut self,
         prepared: Option<&JoinScratch>,
         walks: &[Walk],
@@ -344,20 +390,7 @@ impl JoinScratch {
         for position in 0..self.linked.len() {
             let walk_idx = self.linked[position];
             let walk = walks[walk_idx as usize];
-            let mut part = Part::default();
-            for step in 0..walk.length as usize {
-                let same = bases_match(
-                    query[(walk.query as usize + step) % query.len()],
-                    oriented[walk.contig as usize + step],
-                );
-                part.score += i64::from(if same {
-                    context.band.alignment.match_score
-                } else {
-                    context.band.alignment.mismatch_score
-                });
-                part.counts.matches += u64::from(same);
-                part.counts.substitutions += u64::from(!same);
-            }
+            let part = score_walk(walk, query, oriented, context.band);
             let piece = match self.linked.get(position + 1) {
                 Some(&next_idx) => {
                     self.piece_part(prepared, walks, walk_idx, next_idx, oriented, context)?
@@ -367,6 +400,290 @@ impl JoinScratch {
             self.parts.push([part, piece]);
         }
         Ok(())
+    }
+
+    /// Scores walk parts first, derives sound per-gap edit/column upper bounds for uncached gaps,
+    /// skips any gap proven unreachable by every qualifying run through `middle`, and aligns only
+    /// surviving gaps outward from `middle`.
+    fn score_and_select(
+        &mut self,
+        prepared: Option<&JoinScratch>,
+        walks: &[Walk],
+        middle: usize,
+        oriented: &[u8],
+        context: &JoinContext<'_>,
+    ) -> Result<Option<Selection>, AlignmentError> {
+        let n = self.linked.len();
+        let limits = context.limits;
+        let limit = limits.min_identity;
+        if limit.is_nan() || limit == f64::INFINITY {
+            #[cfg(test)]
+            {
+                let uncached = (0..n - 1)
+                    .filter(|&i| {
+                        self.cached_part(prepared, self.linked[i], self.linked[i + 1])
+                            .is_none()
+                    })
+                    .count();
+                self.gap_skipped += uncached as u64;
+            }
+            return Ok(None);
+        }
+
+        let query = context.table.query();
+        self.parts.clear();
+        for position in 0..n {
+            let walk = walks[self.linked[position] as usize];
+            self.parts.push([
+                score_walk(walk, query, oriented, context.band),
+                Part::default(),
+            ]);
+        }
+
+        if limit > 1.0 {
+            if limits.min_columns > 0 || self.parts[middle][0].counts.columns() > 0 {
+                #[cfg(test)]
+                {
+                    let uncached = (0..n - 1)
+                        .filter(|&i| {
+                            self.cached_part(prepared, self.linked[i], self.linked[i + 1])
+                                .is_none()
+                        })
+                        .count();
+                    self.gap_skipped += uncached as u64;
+                }
+                return Ok(None);
+            }
+            for i in 0..n - 1 {
+                self.parts[i][1] = self.piece_part(
+                    prepared,
+                    walks,
+                    self.linked[i],
+                    self.linked[i + 1],
+                    oriented,
+                    context,
+                )?;
+            }
+            return Ok(self.best_run(middle, limits));
+        }
+
+        if limit <= 0.0 {
+            let min_cols = if limit == f64::NEG_INFINITY {
+                limits.min_columns.max(1)
+            } else {
+                limits.min_columns
+            };
+            let mut max_total_cols: u64 =
+                self.parts[..n].iter().map(|p| p[0].counts.columns()).sum();
+            let mut uncached = 0usize;
+            for i in 0..n - 1 {
+                let before_idx = self.linked[i];
+                let next_idx = self.linked[i + 1];
+                if let Some(part) = self.cached_part(prepared, before_idx, next_idx) {
+                    self.parts[i][1] = part;
+                    max_total_cols = max_total_cols.saturating_add(part.counts.columns());
+                } else {
+                    uncached += 1;
+                    let (q_gap, c_gap) = gap_lengths(
+                        walks[before_idx as usize],
+                        walks[next_idx as usize],
+                        query.len(),
+                    );
+                    max_total_cols = max_total_cols.saturating_add(q_gap + c_gap);
+                }
+            }
+            if max_total_cols < min_cols {
+                #[cfg(test)]
+                {
+                    self.gap_skipped += uncached as u64;
+                }
+                return Ok(None);
+            }
+            for i in 0..n - 1 {
+                let before_idx = self.linked[i];
+                let next_idx = self.linked[i + 1];
+                if self.cached_part(prepared, before_idx, next_idx).is_none() {
+                    self.parts[i][1] =
+                        self.piece_part(prepared, walks, before_idx, next_idx, oriented, context)?;
+                }
+            }
+            return Ok(self.best_run(middle, limits));
+        }
+
+        // General case: `0.0 < limit <= 1.0`.
+        let mut walk_surplus = Vec::with_capacity(n);
+        let mut walk_cols = Vec::with_capacity(n);
+        for p in &self.parts[..n] {
+            let cols = p[0].counts.columns();
+            walk_cols.push(cols);
+            walk_surplus.push(p[0].counts.matches as f64 - limit * cols as f64);
+        }
+
+        let mut gaps = Vec::with_capacity(n - 1);
+        #[cfg(test)]
+        let mut unaligned_total = 0usize;
+        #[cfg(test)]
+        let mut aligned_now = 0usize;
+        for i in 0..n - 1 {
+            let before_idx = self.linked[i];
+            let next_idx = self.linked[i + 1];
+            if let Some(part) = self.cached_part(prepared, before_idx, next_idx) {
+                self.parts[i][1] = part;
+                let cols = part.counts.columns();
+                gaps.push(GapState {
+                    surplus: part.counts.matches as f64 - limit * cols as f64,
+                    cols,
+                    aligned: true,
+                });
+            } else {
+                #[cfg(test)]
+                {
+                    unaligned_total += 1;
+                }
+                let before = walks[before_idx as usize];
+                let next = walks[next_idx as usize];
+                let end = before.query as usize + before.length as usize;
+                let query_gap =
+                    (next.query as usize + query.len() - end % query.len()) % query.len();
+                self.piece.clear();
+                context
+                    .table
+                    .copy_bases(end as u64, query_gap as u64, &mut self.piece)?;
+                let contig =
+                    &oriented[(before.contig + before.length) as usize..next.contig as usize];
+                let bounds = gap_edit_bounds(&self.piece, contig);
+                gaps.push(GapState {
+                    surplus: bounds.max_surplus(limit),
+                    cols: bounds.max_columns,
+                    aligned: false,
+                });
+            }
+        }
+
+        let Some((mut min_first, mut max_last)) = shrink_range(
+            0,
+            n - 1,
+            middle,
+            &walk_surplus,
+            &walk_cols,
+            &gaps,
+            limits.min_columns,
+        ) else {
+            #[cfg(test)]
+            {
+                self.gap_skipped += unaligned_total as u64;
+            }
+            return Ok(None);
+        };
+
+        // Align surviving uncached gaps outward from `middle`, re-shrinking whenever an aligned
+        // gap turns out tighter than its optimistic bound.
+        let mut left_next = middle.checked_sub(1);
+        let mut right_next = (middle < max_last).then_some(middle);
+        loop {
+            let next_gap = loop {
+                let take_left = left_next.filter(|&i| i >= min_first);
+                let take_right = right_next.filter(|&i| i < max_last);
+                match (take_left, take_right) {
+                    (None, None) => break None,
+                    (Some(l), Some(r)) => {
+                        if middle - 1 - l <= r - middle {
+                            left_next = l.checked_sub(1);
+                            if !gaps[l].aligned {
+                                break Some(l);
+                            }
+                        } else {
+                            right_next = Some(r + 1);
+                            if !gaps[r].aligned {
+                                break Some(r);
+                            }
+                        }
+                    }
+                    (Some(l), None) => {
+                        left_next = l.checked_sub(1);
+                        if !gaps[l].aligned {
+                            break Some(l);
+                        }
+                    }
+                    (None, Some(r)) => {
+                        right_next = Some(r + 1);
+                        if !gaps[r].aligned {
+                            break Some(r);
+                        }
+                    }
+                }
+            };
+            let Some(i) = next_gap else {
+                break;
+            };
+            let part = self.piece_part(
+                prepared,
+                walks,
+                self.linked[i],
+                self.linked[i + 1],
+                oriented,
+                context,
+            )?;
+            self.parts[i][1] = part;
+            #[cfg(test)]
+            {
+                aligned_now += 1;
+            }
+            let exact_cols = part.counts.columns();
+            let exact_surplus = part.counts.matches as f64 - limit * exact_cols as f64;
+            let tightened = exact_surplus < gaps[i].surplus - 1e-12 || exact_cols < gaps[i].cols;
+            gaps[i] = GapState {
+                surplus: exact_surplus,
+                cols: exact_cols,
+                aligned: true,
+            };
+            if tightened {
+                let Some((nf, nl)) = shrink_range(
+                    min_first,
+                    max_last,
+                    middle,
+                    &walk_surplus,
+                    &walk_cols,
+                    &gaps,
+                    limits.min_columns,
+                ) else {
+                    #[cfg(test)]
+                    {
+                        self.gap_skipped += (unaligned_total - aligned_now) as u64;
+                    }
+                    return Ok(None);
+                };
+                (min_first, max_last) = (nf, nl);
+            }
+        }
+
+        #[cfg(test)]
+        {
+            self.gap_skipped += (unaligned_total - aligned_now) as u64;
+        }
+        Ok(best_run_parts(
+            &self.parts[min_first..=max_last],
+            middle - min_first,
+            limits,
+        )
+        .map(|sel| Selection {
+            score: sel.score,
+            first: sel.first + min_first,
+            last: sel.last + min_first,
+        }))
+    }
+
+    fn cached_part(
+        &self,
+        prepared: Option<&JoinScratch>,
+        before_idx: u32,
+        next_idx: u32,
+    ) -> Option<Part> {
+        let key = (before_idx, next_idx);
+        prepared
+            .and_then(|shared| shared.gap_cache.get(&key))
+            .or_else(|| self.gap_cache.get(&key))
+            .map(|cached| cached.part)
     }
 
     /// The best run of walks `first..=last` around position `middle` that meets the limits, by
@@ -516,6 +833,278 @@ impl JoinScratch {
             counts: counts(&path.runs),
         };
         Ok((part, path.runs))
+    }
+}
+
+/// Scores one ungapped walk using 64-bit word base matching.
+fn score_walk(walk: Walk, query: &[u8], oriented: &[u8], band: BandConfig) -> Part {
+    let mut matches = 0u64;
+    let len = walk.length as usize;
+    let contig = walk.contig as usize;
+    let qlen = query.len();
+    let mut at = 0usize;
+    while at < len {
+        let from = (walk.query as usize + at) % qlen;
+        let piece = (len - at).min(qlen - from);
+        let qs = &query[from..from + piece];
+        let cs = &oriented[contig + at..contig + at + piece];
+        let (q_chunks, q_tail) = qs.as_chunks::<8>();
+        let (c_chunks, c_tail) = cs.as_chunks::<8>();
+        for (&qc, &cc) in q_chunks.iter().zip(c_chunks) {
+            matches += u64::from(
+                bases_match_mask_u64(u64::from_ne_bytes(qc), u64::from_ne_bytes(cc)).count_ones(),
+            );
+        }
+        for (&qb, &cb) in q_tail.iter().zip(c_tail) {
+            matches += u64::from(bases_match(qb, cb));
+        }
+        at += piece;
+    }
+    let substitutions = u64::from(walk.length) - matches;
+    let score = i64::from(band.alignment.match_score) * matches as i64
+        + i64::from(band.alignment.mismatch_score) * substitutions as i64;
+    Part {
+        score,
+        counts: EditCounts {
+            matches,
+            substitutions,
+            insertions: 0,
+            deletions: 0,
+        },
+    }
+}
+
+/// Returns `(query_gap_len, contig_gap_len)` for the piece between `before` and `next`.
+fn gap_lengths(before: Walk, next: Walk, query_len: usize) -> (u64, u64) {
+    let end = before.query as usize + before.length as usize;
+    let query_gap = (next.query as usize + query_len - end % query_len) % query_len;
+    let contig_gap = usize::try_from(next.contig - (before.contig + before.length)).unwrap_or(0);
+    (query_gap as u64, contig_gap as u64)
+}
+
+/// Maps `A/a -> 0`, `C/c -> 1`, `G/g -> 2`, `T/t -> 3`, and any other byte to `4`.
+#[inline(always)]
+fn base_code_4(b: u8) -> u8 {
+    match b & !0x20 {
+        b'A' => 0,
+        b'C' => 1,
+        b'G' => 2,
+        b'T' => 3,
+        _ => 4,
+    }
+}
+
+/// Sound optimistic bounds for any fixed-end global alignment of `(q, c)`.
+#[derive(Clone, Copy, Debug)]
+struct GapBounds {
+    max_matches: u64,
+    min_edits: u64,
+    max_columns: u64,
+    max_side: u64,
+    sum_sides: u64,
+}
+
+impl GapBounds {
+    /// Upper bound on `M - limit * C` over all valid alignments of `(q, c)` for `0.0 < limit <= 1.0`.
+    ///
+    /// Proof: Every alignment satisfies `2*M + E + X = sum_sides` (with `X >= 0`),
+    /// `M <= max_matches`, `E >= min_edits`, and `C = M + E >= max_side`.
+    /// Therefore `M <= m_opt = min(max_matches, (sum_sides - min_edits) / 2)`.
+    /// Setting `c_opt = max(m_opt + min_edits, max_side)`:
+    /// - If `c_opt == max_side`, `M <= m_opt` and `C >= c_opt` give `M - limit*C <= m_opt - limit*c_opt`.
+    /// - If `c_opt == m_opt + min_edits`, `1 - limit >= 0` and `limit > 0` give
+    ///   `M - limit*C = (1 - limit)*M - limit*E <= (1 - limit)*m_opt - limit*min_edits = m_opt - limit*c_opt`.
+    fn max_surplus(self, limit: f64) -> f64 {
+        let m_opt = self
+            .max_matches
+            .min(self.sum_sides.saturating_sub(self.min_edits) / 2);
+        let c_opt = (m_opt + self.min_edits).max(self.max_side);
+        m_opt as f64 - limit * c_opt as f64
+    }
+}
+
+/// Computes mathematically sound match upper bound and edit lower bound for `(q, c)`.
+///
+/// Combines length difference, 1-mer known-base composition overlap (non-ACGT bases never match),
+/// and valid 3-mer L1 distance (`ceil((L1_3 + |len_q - len_c|) / 6)`). Because non-ACGT bytes
+/// reset the 3-mer run and only reduce valid 3-mers created or destroyed by any single-base edit,
+/// every substitution changes valid 3-mer L1 by at most 6 and every indel by at most 5.
+fn gap_edit_bounds(q: &[u8], c: &[u8]) -> GapBounds {
+    let lq = q.len() as u64;
+    let lc = c.len() as u64;
+    let len_diff = lq.abs_diff(lc);
+    let max_side = lq.max(lc);
+    let sum_sides = lq + lc;
+    if lq == 0 || lc == 0 {
+        return GapBounds {
+            max_matches: 0,
+            min_edits: max_side,
+            max_columns: max_side,
+            max_side,
+            sum_sides,
+        };
+    }
+
+    let mut q1 = [0u64; 4];
+    let mut c1 = [0u64; 4];
+    let use_3mer = (lq >= 3 || lc >= 3) && max_side <= i32::MAX as u64;
+    let mut diff3 = [0i32; 64];
+
+    let mut run = 0u32;
+    let mut code3 = 0usize;
+    for &b in q {
+        let code = base_code_4(b);
+        if code < 4 {
+            q1[code as usize] += 1;
+            if use_3mer {
+                code3 = ((code3 << 2) | code as usize) & 63;
+                run += 1;
+                if run >= 3 {
+                    diff3[code3] += 1;
+                }
+            }
+        } else {
+            run = 0;
+        }
+    }
+
+    run = 0;
+    code3 = 0;
+    for &b in c {
+        let code = base_code_4(b);
+        if code < 4 {
+            c1[code as usize] += 1;
+            if use_3mer {
+                code3 = ((code3 << 2) | code as usize) & 63;
+                run += 1;
+                if run >= 3 {
+                    diff3[code3] -= 1;
+                }
+            }
+        } else {
+            run = 0;
+        }
+    }
+
+    let max_matches = q1[0].min(c1[0]) + q1[1].min(c1[1]) + q1[2].min(c1[2]) + q1[3].min(c1[3]);
+    let lb_1mer = max_side - max_matches;
+    let lb_3mer = if use_3mer {
+        let l1_3: u64 = diff3.iter().map(|&d| u64::from(d.unsigned_abs())).sum();
+        (l1_3 + len_diff).div_ceil(6)
+    } else {
+        0
+    };
+    let min_edits = len_diff.max(lb_1mer).max(lb_3mer);
+    GapBounds {
+        max_matches,
+        min_edits,
+        max_columns: sum_sides,
+        max_side,
+        sum_sides,
+    }
+}
+
+/// Per-gap optimistic or exact identity surplus and column upper bound.
+#[derive(Clone, Copy)]
+struct GapState {
+    surplus: f64,
+    cols: u64,
+    aligned: bool,
+}
+
+/// Shrinks `[min_first..=max_last]` (containing `middle`) to a fixed point by eliminating barrier
+/// gaps that no qualifying run through `middle` can cross. Returns `None` when no qualifying run
+/// of at least two walks exists.
+fn shrink_range(
+    mut min_first: usize,
+    mut max_last: usize,
+    middle: usize,
+    walk_surplus: &[f64],
+    walk_cols: &[u64],
+    gaps: &[GapState],
+    min_columns: u64,
+) -> Option<(usize, usize)> {
+    let n = walk_surplus.len();
+    let mut best_left_to = vec![0.0f64; n];
+    let mut best_right_from = vec![0.0f64; n];
+    loop {
+        if min_first >= max_last {
+            return None;
+        }
+        let mut max_total_cols = 0u64;
+        for &c in &walk_cols[min_first..=max_last] {
+            max_total_cols = max_total_cols.saturating_add(c);
+        }
+        for g in &gaps[min_first..max_last] {
+            max_total_cols = max_total_cols.saturating_add(g.cols);
+        }
+        if max_total_cols < min_columns {
+            return None;
+        }
+        let span_len = max_last - min_first + 1;
+        let tol = ((8 * span_len + 32) as f64) * f64::EPSILON * (max_total_cols as f64 + 1.0);
+        if !tol.is_finite() || tol >= 0.5 {
+            return Some((min_first, max_last));
+        }
+
+        if min_first < middle {
+            best_left_to[min_first] = walk_surplus[min_first];
+            for k in min_first + 1..middle {
+                best_left_to[k] =
+                    walk_surplus[k] + (best_left_to[k - 1] + gaps[k - 1].surplus).max(0.0);
+            }
+        }
+        if middle < max_last {
+            best_right_from[max_last] = walk_surplus[max_last];
+            for k in (middle + 1..max_last).rev() {
+                best_right_from[k] =
+                    walk_surplus[k] + (gaps[k].surplus + best_right_from[k + 1]).max(0.0);
+            }
+        }
+
+        let mut max_right_ext = 0.0f64;
+        let mut acc = 0.0f64;
+        for last in middle + 1..=max_last {
+            acc += gaps[last - 1].surplus + walk_surplus[last];
+            max_right_ext = max_right_ext.max(acc);
+        }
+
+        let mut max_left_ext = 0.0f64;
+        let mut acc = 0.0f64;
+        for first in (min_first..middle).rev() {
+            acc += walk_surplus[first] + gaps[first].surplus;
+            max_left_ext = max_left_ext.max(acc);
+        }
+
+        let mut new_min_first = min_first;
+        let mut acc = walk_surplus[middle];
+        for i in (min_first..middle).rev() {
+            let bridge = acc + gaps[i].surplus;
+            let max_crossing = best_left_to[i] + bridge + max_right_ext;
+            if max_crossing + tol < 0.0 {
+                new_min_first = i + 1;
+                break;
+            }
+            acc = bridge + walk_surplus[i];
+        }
+
+        let mut new_max_last = max_last;
+        let mut acc = walk_surplus[middle];
+        for i in middle..max_last {
+            let bridge = acc + gaps[i].surplus;
+            let max_crossing = max_left_ext + bridge + best_right_from[i + 1];
+            if max_crossing + tol < 0.0 {
+                new_max_last = i;
+                break;
+            }
+            acc = bridge + walk_surplus[i + 1];
+        }
+
+        if new_min_first == min_first && new_max_last == max_last {
+            return Some((min_first, max_last));
+        }
+        min_first = new_min_first;
+        max_last = new_max_last;
     }
 }
 
@@ -1099,5 +1688,344 @@ mod tests {
         assert_eq!(cached.gap_alignments, 11);
         assert_eq!(shared_worker.gap_alignments, 0);
         assert!(cached.held_bytes() <= JoinScratch::bytes(walks.len(), &context));
+    }
+
+    #[test]
+    fn gap_edit_bounds_sound_against_dp() {
+        use crate::align::AlignmentConfig;
+        use crate::test_support::random_bases;
+
+        let mut random = rng(0x6a9b_0001);
+        let mut matrix = EndpointWorkspace::default();
+        let config = AlignmentConfig::default();
+        let alphabet = b"ACGTacgtNnRy-";
+        let limits = [0.25, 0.5, 0.75, 0.9, 0.95, 1.0];
+
+        for case in 0..600usize {
+            let lq = match case % 6 {
+                0 => 0,
+                1 => random.random_range(1..4),
+                2 => random.random_range(3..16),
+                _ => random.random_range(10..80),
+            };
+            let lc = match case % 7 {
+                0 => 0,
+                1 => random.random_range(1..4),
+                _ => random.random_range(1..80),
+            };
+            let make_seq = |len: usize, mode: usize, r: &mut rand::rngs::StdRng| -> Vec<u8> {
+                match mode {
+                    0 => random_bases(r, len),
+                    1 => (0..len)
+                        .map(|_| alphabet[r.random_range(0..alphabet.len())])
+                        .collect(),
+                    2 => {
+                        let mut s = random_bases(r, len);
+                        for b in &mut s {
+                            if r.random_bool(0.35) {
+                                *b = b.to_ascii_lowercase();
+                            }
+                            if r.random_bool(0.15) {
+                                *b = b'N';
+                            }
+                        }
+                        s
+                    }
+                    _ => {
+                        let unit = [b"ACGT".as_slice(), b"AAA", b"AT"][r.random_range(0..3)];
+                        unit.iter().copied().cycle().take(len).collect()
+                    }
+                }
+            };
+            let q = make_seq(lq, case % 4, &mut random);
+            let mut c = if case % 3 == 0 {
+                make_seq(lc, (case / 4) % 4, &mut random)
+            } else {
+                // Mutate q with substitutions, indels, case flips and Ns.
+                let mut mutated = Vec::with_capacity(lq + 10);
+                let rate = [5u32, 30, 120, 300][case % 4];
+                for &b in &q {
+                    let roll = random.random_range(0..1000u32);
+                    if roll < rate {
+                        mutated.push(alphabet[random.random_range(0..alphabet.len())]);
+                    } else if roll < rate + rate / 4 {
+                        // deletion
+                    } else if roll < rate + rate / 2 {
+                        mutated.push(b);
+                        mutated.push(alphabet[random.random_range(0..alphabet.len())]);
+                    } else {
+                        mutated.push(if random.random_bool(0.2) {
+                            b.to_ascii_lowercase()
+                        } else {
+                            b
+                        });
+                    }
+                }
+                mutated
+            };
+            if case == 10 {
+                c = vec![b'N'; lq.max(5)];
+            }
+            let path = affine_path(&mut matrix, &q, &c, config, PathEnd::Corner).unwrap();
+            let c_counts = counts(&path.runs);
+            let actual_edits = c_counts.substitutions + c_counts.insertions + c_counts.deletions;
+            let actual_cols = c_counts.columns();
+            let bounds = gap_edit_bounds(&q, &c);
+
+            assert!(
+                c_counts.matches <= bounds.max_matches,
+                "case {case}: matches {} > max_matches {}",
+                c_counts.matches,
+                bounds.max_matches
+            );
+            assert!(
+                bounds.min_edits <= actual_edits,
+                "case {case}: min_edits {} > actual_edits {actual_edits}",
+                bounds.min_edits
+            );
+            assert!(
+                actual_cols <= bounds.max_columns,
+                "case {case}: cols {actual_cols} > max_columns {}",
+                bounds.max_columns
+            );
+            for &limit in &limits {
+                let actual_surplus = c_counts.matches as f64 - limit * actual_cols as f64;
+                let ub = bounds.max_surplus(limit);
+                assert!(
+                    actual_surplus <= ub + 1e-9,
+                    "case {case} limit {limit}: actual {actual_surplus} > ub {ub}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn join_pruning_parity_and_skips_impossible_gaps() {
+        use crate::align::{AnchorConfig, ChainConfig, Strand};
+        use crate::test_support::random_bases;
+
+        let mut random = rng(0x9a95_0042);
+
+        // Adversarial case 1: High-identity flanking walks around an impossible divergent gap
+        // must skip DP on the impossible gap while still finding valid joins on the other side.
+        let query = random_bases(&mut random, 1_500);
+        // Walks: w0 (20bp) --[180bp divergent gap]--> w1 (25bp) --[4bp near-identical]--> w2 (60bp)
+        let mut contig = Vec::new();
+        contig.extend_from_slice(&query[0..20]);
+        let w0 = Walk {
+            strand: Strand::Forward,
+            contig: 0,
+            query: 0,
+            length: 20,
+        };
+        // Completely unrelated 180bp gap (all T vs query random -> huge 1-mer + 3-mer distance).
+        contig.extend(std::iter::repeat_n(b'T', 180));
+        let c1 = contig.len() as u32;
+        contig.extend_from_slice(&query[200..225]);
+        let w1 = Walk {
+            strand: Strand::Forward,
+            contig: c1,
+            query: 200,
+            length: 25,
+        };
+        // Tiny 4bp gap with 1 mismatch.
+        let mut g1 = query[225..229].to_vec();
+        g1[0] = if g1[0] == b'A' { b'C' } else { b'A' };
+        contig.extend_from_slice(&g1);
+        let c2 = contig.len() as u32;
+        contig.extend_from_slice(&query[229..289]);
+        let w2 = Walk {
+            strand: Strand::Forward,
+            contig: c2,
+            query: 229,
+            length: 60,
+        };
+        let walks = [w0, w1, w2];
+        let table = QueryTable::new(
+            &query,
+            false,
+            AnchorConfig::default(),
+            ChainConfig::default(),
+        )
+        .unwrap();
+        let context = JoinContext {
+            table: &table,
+            band: BandConfig::default(),
+            limits: JoinLimits {
+                min_columns: 80,
+                min_identity: 0.90,
+            },
+        };
+        let mut pruned = JoinScratch::default();
+        pruned.prepare(&walks, &context);
+        let mut unpruned = JoinScratch::default();
+        unpruned.prepare(&walks, &context);
+        // Joining through w1 (middle = 1): gap 0 (w0..w1) is impossible at 0.90 identity and
+        // must be skipped; gap 1 (w1..w2) succeeds and gives an identical alignment.
+        let got = pruned
+            .join_through(&walks, 1, &contig, 0, &context)
+            .unwrap();
+        let expected = unpruned
+            .join_through_unpruned(&walks, 1, &contig, 0, &context)
+            .unwrap();
+        assert_eq!(got, expected);
+        assert!(got.is_some());
+        assert_eq!(
+            pruned.gap_alignments, 1,
+            "only the reachable gap is aligned"
+        );
+        assert_eq!(pruned.gap_skipped, 1, "divergent barrier gap must skip DP");
+
+        // Joining through w0 (middle = 0) cannot cross gap 0 at all -> 0 DP calls!
+        let mut pruned0 = JoinScratch::default();
+        pruned0.prepare(&walks, &context);
+        let got0 = pruned0
+            .join_through(&walks, 0, &contig, 0, &context)
+            .unwrap();
+        let expected0 = unpruned
+            .join_through_unpruned(&walks, 0, &contig, 0, &context)
+            .unwrap();
+        assert_eq!(got0, expected0);
+        assert!(got0.is_none());
+        assert_eq!(pruned0.gap_alignments, 0);
+        assert!(pruned0.gap_skipped >= 1);
+
+        // Randomized & adversarial parity sweep: linear & circular, ambiguous bases, indels,
+        // mixed case, high-identity flanking walks around divergent gaps, edge limits.
+        let mut total_skipped = 0u64;
+        let mut total_found = 0u64;
+        for case in 0..120usize {
+            let circular = case % 3 == 0;
+            let qlen = random.random_range(300..900usize);
+            let mut q = random_bases(&mut random, qlen);
+            if case % 5 == 0 {
+                for pos in (case % 7..q.len()).step_by(19) {
+                    q[pos] = b"NnR"[pos % 3];
+                }
+            }
+            if case % 7 == 0 {
+                for b in q.iter_mut().step_by(4) {
+                    *b = b.to_ascii_lowercase();
+                }
+            }
+            let num_walks = random.random_range(2..=8usize);
+            let mut c_seq = Vec::new();
+            let mut ws = Vec::new();
+            let start_q = if circular {
+                random.random_range(0..qlen)
+            } else {
+                random.random_range(0..qlen / 4)
+            };
+            let mut cur_q = start_q;
+            let mut covered = 0usize;
+            for w_idx in 0..num_walks {
+                let wlen = random.random_range(15..60usize);
+                if covered + wlen >= qlen {
+                    break;
+                }
+                let c_start = c_seq.len() as u32;
+                for step in 0..wlen {
+                    let mut base = q[(cur_q + step) % qlen];
+                    if random.random_bool(0.05) {
+                        base = b"ACGTN"[random.random_range(0..5)];
+                    }
+                    c_seq.push(base);
+                }
+                ws.push(Walk {
+                    strand: Strand::Forward,
+                    contig: c_start,
+                    query: (cur_q % qlen) as u32,
+                    length: wlen as u32,
+                });
+                cur_q += wlen;
+                covered += wlen;
+                if w_idx + 1 < num_walks {
+                    let qg = random.random_range(0..60usize);
+                    let cg = if random.random_bool(0.5) {
+                        qg
+                    } else {
+                        qg.saturating_add(random.random_range(0..15))
+                            .saturating_sub(random.random_range(0..10))
+                    };
+                    if covered + qg >= qlen {
+                        break;
+                    }
+                    // Mix low-divergence, high-divergence, homopolymer, and N-filled gaps.
+                    match (case + w_idx) % 4 {
+                        0 => {
+                            for step in 0..cg {
+                                let b = q[(cur_q + step.min(qg.saturating_sub(1))) % qlen];
+                                c_seq.push(if random.random_bool(0.15) { b'C' } else { b });
+                            }
+                        }
+                        1 => c_seq.extend(random_bases(&mut random, cg)),
+                        2 => c_seq.extend(std::iter::repeat_n(b'A', cg)),
+                        _ => {
+                            for step in 0..cg {
+                                c_seq.push(if step % 3 == 0 { b'N' } else { b'G' });
+                            }
+                        }
+                    }
+                    cur_q += qg;
+                    covered += qg;
+                }
+            }
+            if ws.len() < 2 {
+                continue;
+            }
+            let tbl = QueryTable::new(
+                &q,
+                circular,
+                AnchorConfig::default(),
+                ChainConfig::default(),
+            )
+            .unwrap();
+            let min_id = [0.0, 0.5, 0.75, 0.85, 0.92, 0.98, 1.0, 1.1, f64::NAN][case % 9];
+            let min_cols = [0u64, 40, 80, 150, 400][case % 5];
+            let ctx = JoinContext {
+                table: &tbl,
+                band: BandConfig::default(),
+                limits: JoinLimits {
+                    min_columns: min_cols,
+                    min_identity: min_id,
+                },
+            };
+            let mut p_scratch = JoinScratch::default();
+            p_scratch.prepare(&ws, &ctx);
+            let mut u_scratch = JoinScratch::default();
+            u_scratch.prepare(&ws, &ctx);
+            let mut shared = JoinScratch::sharing(&ctx);
+            for at in 0..ws.len() {
+                let mut fresh_p = JoinScratch::default();
+                fresh_p.prepare(&ws, &ctx);
+                let got = fresh_p.join_through(&ws, at, &c_seq, 50, &ctx).unwrap();
+                let got_cached = p_scratch.join_through(&ws, at, &c_seq, 50, &ctx).unwrap();
+                let got_shared = shared
+                    .join_shared(&p_scratch, &ws, at, &c_seq, 50, &ctx)
+                    .unwrap();
+                let exp = u_scratch
+                    .join_through_unpruned(&ws, at, &c_seq, 50, &ctx)
+                    .unwrap();
+                assert_eq!(
+                    got, exp,
+                    "case {case} circular {circular} root {at} limits {:?}",
+                    ctx.limits
+                );
+                assert_eq!(got_cached, exp, "cached case {case} root {at}");
+                assert_eq!(got_shared, exp, "shared case {case} root {at}");
+                total_skipped += fresh_p.gap_skipped;
+                if got.is_some() {
+                    total_found += 1;
+                }
+            }
+        }
+        assert!(
+            total_skipped > 100,
+            "expected many skipped gaps, got {total_skipped}"
+        );
+        assert!(
+            total_found > 50,
+            "expected many valid joins, got {total_found}"
+        );
     }
 }

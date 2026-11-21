@@ -33,8 +33,89 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 
+/// High bit of every byte lane in a `u64`.
+pub(crate) const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+/// Low 7 bits of every byte lane in a `u64`.
+const LOW_BITS: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+/// Clears ASCII bit 5 (`0x20`) in every byte lane to fold `a/c/g/t` to `A/C/G/T`.
+const UPPER_MASK: u64 = 0xdfdf_dfdf_dfdf_dfdf;
+
+/// Sets bit 7 of each byte lane where `x` equals 0, and clears all other bits.
+/// Carry-free and borrow-free across all 8 byte lanes.
+#[inline(always)]
+const fn eq_zero_mask(x: u64) -> u64 {
+    let nonzero = ((x & LOW_BITS) + LOW_BITS) | x;
+    (!nonzero) & HIGH_BITS
+}
+
+/// Sets bit 7 of each byte lane where `word` equals `byte`, and clears all other bits.
+#[inline(always)]
+const fn eq_byte_mask(word: u64, byte: u8) -> u64 {
+    eq_zero_mask(word ^ u64::from_ne_bytes([byte; 8]))
+}
+
+/// Sets bit 7 of each byte lane where `word` holds an upper-case `A`, `C`, `G` or `T`.
+#[inline(always)]
+pub(crate) const fn known_upper_mask_u64(word: u64) -> u64 {
+    eq_byte_mask(word, b'A')
+        | eq_byte_mask(word, b'C')
+        | eq_byte_mask(word, b'G')
+        | eq_byte_mask(word, b'T')
+}
+
+/// Sets bit 7 of each byte lane where `bases_match(a_i, b_i)` is true, and clears all other bits.
+/// Exact for all byte values, including lower-case ASCII and ambiguous/non-ACGT bytes.
+#[inline(always)]
+pub(crate) const fn bases_match_mask_u64(a: u64, b: u64) -> u64 {
+    let au = a & UPPER_MASK;
+    let bu = b & UPPER_MASK;
+    known_upper_mask_u64(au) & eq_zero_mask(au ^ bu)
+}
+
+/// Whether every byte in `q` matches the reverse complement of `c`:
+/// `bases_match(q[i], complement(c[7 - i]))` for all `i in 0..8`.
+#[inline(always)]
+pub(crate) const fn rc_bases_match_u64(q: u64, c: u64) -> bool {
+    let qu = q & UPPER_MASK;
+    let cu = c & UPPER_MASK;
+    // For upper-case A (0x41) and T (0x54) bit 1 is 0 and complement is ^0x15;
+    // for C (0x43) and G (0x47) bit 1 is 1 and complement is ^0x04.
+    let is_at = (!qu & 0x0202_0202_0202_0202) >> 1;
+    let comp_mask = ((is_at << 4) | is_at) ^ 0x0404_0404_0404_0404;
+    let expected_cu = (qu ^ comp_mask).swap_bytes();
+    cu == expected_cu && known_upper_mask_u64(qu) == HIGH_BITS
+}
+
+/// Byte index (`0..8`) of the first lane whose high bit is set in `mask` (must be non-zero).
+#[inline(always)]
+pub(crate) const fn first_high_bit_byte(mask: u64) -> usize {
+    #[cfg(target_endian = "little")]
+    {
+        (mask.trailing_zeros() >> 3) as usize
+    }
+    #[cfg(target_endian = "big")]
+    {
+        (mask.leading_zeros() >> 3) as usize
+    }
+}
+
+/// Number of trailing lanes (`0..8`) from byte 7 downwards whose high bit is clear in `mask`
+/// (`mask` must be non-zero).
+#[inline(always)]
+pub(crate) const fn trailing_clear_high_bit_bytes(mask: u64) -> usize {
+    #[cfg(target_endian = "little")]
+    {
+        (mask.leading_zeros() >> 3) as usize
+    }
+    #[cfg(target_endian = "big")]
+    {
+        (mask.trailing_zeros() >> 3) as usize
+    }
+}
+
 /// Whether a query base and a contig base match: the same A, C, G or T in either case. Unknown
 /// bases (N and IUPAC codes) never match, not even themselves.
+#[inline(always)]
 pub(crate) fn bases_match(query: u8, contig: u8) -> bool {
     query.eq_ignore_ascii_case(&contig)
         && matches!(query.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T')
@@ -43,8 +124,13 @@ pub(crate) fn bases_match(query: u8, contig: u8) -> bool {
 /// Whether every byte is an upper-case A, C, G or T, so equal blocks of such bytes match base
 /// by base. Other blocks are compared base by base with `bases_match`.
 pub(crate) fn known_bases(bases: &[u8]) -> bool {
-    bases
-        .iter()
+    let (chunks, tail) = bases.as_chunks::<8>();
+    for &chunk in chunks {
+        if known_upper_mask_u64(u64::from_ne_bytes(chunk)) != HIGH_BITS {
+            return false;
+        }
+    }
+    tail.iter()
         .all(|base| matches!(base, b'A' | b'C' | b'G' | b'T'))
 }
 
@@ -359,5 +445,96 @@ mod tests {
             r#"[{"operation":"=","length":3},{"operation":"D","length":1}]"#
         );
         assert_eq!(serde_json::from_str::<Vec<EditRun>>(&json).unwrap(), runs);
+    }
+
+    #[test]
+    fn swar_base_matching_exhaustive() {
+        use crate::seeds::complement;
+
+        // Verify borrow/carry independence across all 256 byte pairs in adjacent lanes.
+        for b0 in 0u8..=255 {
+            for b1 in [0u8, 1, 2, 0x20, 0x41, 0x61, 0x7f, 0x80, 0xfe, 0xff] {
+                let a = [b0, b1, b'A', b'c', b'G', b't', b'N', b'a'];
+                let b = [b0, b1 ^ 1, b'a', b'C', b'g', b'T', b'N', b'A'];
+                let mask = bases_match_mask_u64(u64::from_ne_bytes(a), u64::from_ne_bytes(b));
+                let mask_bytes = mask.to_ne_bytes();
+                for i in 0..8 {
+                    let expected = if bases_match(a[i], b[i]) { 0x80 } else { 0x00 };
+                    assert_eq!(
+                        mask_bytes[i], expected,
+                        "lane {i} a={:?} b={:?}",
+                        a[i], b[i]
+                    );
+                }
+                let known = known_upper_mask_u64(u64::from_ne_bytes(a)).to_ne_bytes();
+                for i in 0..8 {
+                    let expected = if matches!(a[i], b'A' | b'C' | b'G' | b'T') {
+                        0x80
+                    } else {
+                        0x00
+                    };
+                    assert_eq!(known[i], expected, "known lane {i} byte={}", a[i]);
+                }
+            }
+        }
+
+        // Verify reverse-complement matching across mixed cases and ambiguous bytes.
+        let samples: [&[u8; 8]; 6] = [
+            b"ACGTacgt",
+            b"AAAAtttt",
+            b"CCCCgggg",
+            b"ACGTTACG",
+            b"ACGNACGT",
+            b"acg!acgt",
+        ];
+        for q in samples {
+            let mut rc = [0u8; 8];
+            for i in 0..8 {
+                rc[7 - i] = complement(q[i]);
+            }
+            let expected = (0..8).all(|i| bases_match(q[i], complement(rc[7 - i])));
+            assert_eq!(
+                rc_bases_match_u64(u64::from_ne_bytes(*q), u64::from_ne_bytes(rc)),
+                expected
+            );
+            // Flip case on contig; result must stay identical.
+            let mut rc_flip = rc;
+            for byte in &mut rc_flip {
+                if byte.is_ascii_alphabetic() {
+                    *byte ^= 0x20;
+                }
+            }
+            assert_eq!(
+                rc_bases_match_u64(u64::from_ne_bytes(*q), u64::from_ne_bytes(rc_flip)),
+                expected
+            );
+            // Corrupt each single position and verify rejection.
+            for pos in 0..8 {
+                let mut bad = rc;
+                bad[pos] = if bad[pos].eq_ignore_ascii_case(&b'A') {
+                    b'C'
+                } else {
+                    b'A'
+                };
+                assert!(!rc_bases_match_u64(
+                    u64::from_ne_bytes(*q),
+                    u64::from_ne_bytes(bad)
+                ));
+                bad[pos] = b'N';
+                assert!(!rc_bases_match_u64(
+                    u64::from_ne_bytes(*q),
+                    u64::from_ne_bytes(bad)
+                ));
+            }
+        }
+
+        // Verify first/trailing lane helpers.
+        for first in 0..8usize {
+            let mut bytes = [0u8; 8];
+            bytes[first] = 0x80;
+            let mask = u64::from_ne_bytes(bytes);
+            assert_eq!(first_high_bit_byte(mask), first);
+            assert_eq!(trailing_clear_high_bit_bytes(mask), 7 - first);
+        }
     }
 }
