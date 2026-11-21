@@ -701,6 +701,172 @@ fn align_fast_high_identity_chain_parity() {
 }
 
 #[test]
+fn wfa_avx2_transitions_match_scalar_and_dp_wide_wavefronts() {
+    use super::super::AlignmentWorkspace;
+    use std::sync::atomic::Ordering;
+
+    let mut generator = rng(0x57fa_a7c2);
+    let (mut wfa_avx2, mut wfa_scalar) = (WfaWorkspace::default(), WfaWorkspace::default());
+    let mut dp_ws = EndpointWorkspace::default();
+    let mut banded_ws = AlignmentWorkspace::scalar();
+    let configs = [
+        AlignmentConfig::default(),
+        AlignmentConfig {
+            match_score: 1,
+            mismatch_score: -1,
+            gap_open_score: -2,
+            gap_extend_score: -1,
+            band_width: 64,
+            ..AlignmentConfig::default()
+        },
+        AlignmentConfig {
+            match_score: 3,
+            mismatch_score: -4,
+            gap_open_score: 0,
+            gap_extend_score: -2,
+            band_width: 96,
+            ..AlignmentConfig::default()
+        },
+    ];
+
+    // Global WFA with large edit distances so wavefront spans exceed 16, 32, and 64 diagonals.
+    let mut global_wide = 0usize;
+    for case in 0..160usize {
+        let config = configs[case % configs.len()];
+        let len = generator.random_range(120..360usize);
+        let mut query = random_bases(&mut generator, len);
+        if case % 5 == 0 {
+            for pos in (case % 9..len).step_by(23) {
+                query[pos] = b'N';
+            }
+        }
+        let mut contig = Vec::with_capacity(len + 40);
+        let rate = [40u32, 80, 140, 220][case % 4];
+        for &b in &query {
+            let roll = generator.random_range(0..1000u32);
+            if roll < rate {
+                contig.push(b"ACGTN"[generator.random_range(0..5)]);
+            } else if roll < rate + 30 {
+                // deletion
+            } else if roll < rate + 60 {
+                contig.push(b);
+                let extra = generator.random_range(1..=6);
+                contig.extend(random_bases(&mut generator, extra));
+            } else {
+                contig.push(b);
+            }
+        }
+        FORCE_SCALAR_WFA.store(false, Ordering::Relaxed);
+        let got_avx2 = wfa_global(&mut wfa_avx2, &query, &contig, config, 800, 1 << 20).unwrap();
+        FORCE_SCALAR_WFA.store(true, Ordering::Relaxed);
+        let got_scalar =
+            wfa_global(&mut wfa_scalar, &query, &contig, config, 800, 1 << 20).unwrap();
+        FORCE_SCALAR_WFA.store(false, Ordering::Relaxed);
+        assert_eq!(
+            got_avx2.as_ref().map(|p| (p.score, &p.runs)),
+            got_scalar.as_ref().map(|p| (p.score, &p.runs)),
+            "global AVX2 vs scalar case {case}"
+        );
+        // Also compare exact wavefront pool contents to verify bit-identical transitions even
+        // when traceback falls back on a tie.
+        assert_eq!(
+            wfa_avx2.tables.pool, wfa_scalar.tables.pool,
+            "global pool mismatch case {case}"
+        );
+        if wfa_avx2
+            .tables
+            .m_wf
+            .iter()
+            .any(|wf| wf.0 <= wf.1 && (wf.1 - wf.0 + 1) >= 16)
+        {
+            global_wide += 1;
+        }
+        if let Some(path) = got_avx2 {
+            let dp = affine_path(&mut dp_ws, &query, &contig, config, PathEnd::Corner).unwrap();
+            assert_eq!((path.score, path.runs), (dp.score, dp.runs));
+        }
+    }
+    assert!(
+        global_wide > 100,
+        "expected wide global wavefronts (>= 16 diagonals), got {global_wide}"
+    );
+
+    // Local WFA with wide bands (band_width 32..=128) hitting both `fill_local_gap_avx2` and
+    // `fill_local_match_avx2` (including `start_row = Some(...)` fresh-start diagonals).
+    let mut local_wide = 0usize;
+    for case in 0..120usize {
+        let base_cfg = configs[case % configs.len()];
+        let len = generator.random_range(120..320usize);
+        let query = random_bases(&mut generator, len);
+        let flank = random_bases(&mut generator, 24);
+        let mut copy = Vec::with_capacity(len + 16);
+        let rate = [10u32, 30, 60, 100][case % 4];
+        for &b in &query {
+            let roll = generator.random_range(0..1000u32);
+            if roll < rate {
+                copy.push(b"ACGT"[generator.random_range(0..4)]);
+            } else if roll < rate + 15 {
+                // deletion
+            } else if roll < rate + 30 {
+                copy.push(b);
+                let extra = generator.random_range(1..=4);
+                copy.extend(random_bases(&mut generator, extra));
+            } else {
+                copy.push(b);
+            }
+        }
+        let contig = [flank.as_slice(), copy.as_slice(), flank.as_slice()].concat();
+        let config = AlignmentConfig {
+            band_width: [32u32, 64, 96, 128][case % 4],
+            diagonal_offset: 24 + (case as i64 % 7 - 3),
+            ..base_cfg
+        };
+        FORCE_SCALAR_WFA.store(false, Ordering::Relaxed);
+        let got_avx2 = wfa_local(&mut wfa_avx2, &query, &contig, config, 220, 1 << 19).unwrap();
+        FORCE_SCALAR_WFA.store(true, Ordering::Relaxed);
+        let got_scalar = wfa_local(&mut wfa_scalar, &query, &contig, config, 220, 1 << 19).unwrap();
+        FORCE_SCALAR_WFA.store(false, Ordering::Relaxed);
+        assert_eq!(
+            got_avx2
+                .as_ref()
+                .map(|r| (r.score, r.query_interval, r.contig_interval, &r.runs)),
+            got_scalar
+                .as_ref()
+                .map(|r| (r.score, r.query_interval, r.contig_interval, &r.runs)),
+            "local AVX2 vs scalar case {case}"
+        );
+        assert_eq!(
+            wfa_avx2.tables.pool, wfa_scalar.tables.pool,
+            "local pool mismatch case {case}"
+        );
+        if wfa_avx2
+            .tables
+            .m_wf
+            .iter()
+            .any(|wf| wf.0 <= wf.1 && (wf.1 - wf.0 + 1) >= 16)
+        {
+            local_wide += 1;
+        }
+        if let Some(raw) = got_avx2 {
+            let expected = banded_ws.align_raw(&query, &contig, config).unwrap();
+            assert_eq!(
+                (raw.score, raw.query_interval, raw.contig_interval, raw.runs),
+                (
+                    expected.score,
+                    expected.query_interval,
+                    expected.contig_interval,
+                    expected.runs
+                )
+            );
+        }
+    }
+    assert!(
+        local_wide > 100,
+        "expected wide local wavefronts (>= 16 diagonals), got {local_wide}"
+    );
+}
+
+#[test]
 #[ignore = "timing: run with --ignored --nocapture"]
 fn align_fast_crossover_timed() {
     use super::super::{AlignmentInput, AlignmentWorkspace, Strand};

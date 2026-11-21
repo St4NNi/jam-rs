@@ -15,6 +15,32 @@ const CONTIG_UNKNOWN: u8 = 5;
 const MAX_WFA_LEN: usize = (i32::MAX / 4) as usize;
 const MAX_WFA_PENALTY: i32 = i32::MAX / 4;
 
+/// Minimum wavefront diagonal span to dispatch the 8-lane AVX2 transition loops.
+#[cfg(target_arch = "x86_64")]
+const AVX2_WFA_MIN_SPAN: usize = 16;
+
+/// Test hook forcing scalar WFA transitions so tests can verify bit-identical AVX2 parity.
+#[cfg(test)]
+pub(super) static FORCE_SCALAR_WFA: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Runtime check for AVX2 WFA transitions (respecting `FORCE_SCALAR_WFA` in tests).
+#[inline(always)]
+fn use_avx2_wfa() -> bool {
+    #[cfg(test)]
+    if FORCE_SCALAR_WFA.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct WfSlice(i32, i32, u32);
 
@@ -287,6 +313,508 @@ fn extend_lcp(fq: &[u8], fc: &[u8], qi: usize, ci: usize) -> usize {
     i
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn extend_lcp_with_avx2(fq: &[u8], fc: &[u8], qi: usize, ci: usize) -> usize {
+    let limit = (fq.len() - qi).min(fc.len() - ci);
+    let a = &fq[qi..qi + limit];
+    let b = &fc[ci..ci + limit];
+    let mut i = 0usize;
+    if limit >= 8 {
+        let diff = u64::from_ne_bytes(a[..8].try_into().unwrap())
+            ^ u64::from_ne_bytes(b[..8].try_into().unwrap());
+        if diff != 0 {
+            return (diff.trailing_zeros() >> 3) as usize;
+        }
+        i = 8;
+        if limit >= 40 {
+            // SAFETY: caller enables AVX2.
+            return 8 + unsafe { extend_lcp_avx2(&a[8..], &b[8..]) };
+        }
+        while i + 8 <= limit {
+            let diff = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap())
+                ^ u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
+            if diff != 0 {
+                return i + (diff.trailing_zeros() >> 3) as usize;
+            }
+            i += 8;
+        }
+    }
+    while i < limit && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+/// Loads 8 consecutive diagonals `k..k + 8` from `wf`, filling out-of-slice lanes with `UNSET`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn load_wf_8(wf: WfSlice, pool: &[i32], k: i32) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    if wf.0 <= wf.1 {
+        if k >= wf.0 && k + 7 <= wf.1 {
+            let off = wf.2 as usize + (k - wf.0) as usize;
+            // SAFETY: `k >= wf.0` and `k + 7 <= wf.1` guarantee all 8 elements lie in `wf`'s slice.
+            return unsafe { _mm256_loadu_si256(pool.as_ptr().add(off).cast()) };
+        }
+        if k + 7 >= wf.0 && k <= wf.1 {
+            let mut tmp = [UNSET; 8];
+            let lo = k.max(wf.0);
+            let hi = (k + 7).min(wf.1);
+            let dst_off = (lo - k) as usize;
+            let src_off = wf.2 as usize + (lo - wf.0) as usize;
+            let count = (hi - lo + 1) as usize;
+            tmp[dst_off..dst_off + count].copy_from_slice(&pool[src_off..src_off + count]);
+            // SAFETY: `tmp` has 8 initialized `i32` elements.
+            return unsafe { _mm256_loadu_si256(tmp.as_ptr().cast()) };
+        }
+    }
+    _mm256_set1_epi32(UNSET)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_gap_avx2(
+    pool: &[i32],
+    from_m: WfSlice,
+    from_g: WfSlice,
+    m: i32,
+    n: i32,
+    lo: i32,
+    hi: i32,
+    ins: bool,
+    buf: &mut [i32],
+) -> (usize, usize) {
+    use std::arch::x86_64::*;
+    let shift = if ins { -1 } else { 1 };
+    let span_len = (hi - lo + 1) as usize;
+    let v_unset = _mm256_set1_epi32(UNSET);
+    let v_m = _mm256_set1_epi32(m);
+    let v_n = _mm256_set1_epi32(n);
+    let v_one = _mm256_set1_epi32(1);
+    let v_eight = _mm256_set1_epi32(8);
+    let mut k_vec = _mm256_add_epi32(
+        _mm256_set1_epi32(lo),
+        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+    );
+    let (mut first_idx, mut last_idx) = (usize::MAX, 0usize);
+    let mut idx = 0usize;
+    let mut k = lo;
+    let buf_ptr = buf.as_mut_ptr();
+    while idx + 8 <= span_len {
+        let pk = k - shift;
+        // SAFETY: `load_wf_8` checks slice bounds against `pool`.
+        let vm = unsafe { load_wf_8(from_m, pool, pk) };
+        let vg = unsafe { load_wf_8(from_g, pool, pk) };
+        let best = if ins {
+            let lim = _mm256_add_epi32(v_m, k_vec);
+            let vm_ok =
+                _mm256_andnot_si256(_mm256_cmpgt_epi32(vm, lim), _mm256_cmpgt_epi32(vm, v_unset));
+            let vg_ok =
+                _mm256_andnot_si256(_mm256_cmpgt_epi32(vg, lim), _mm256_cmpgt_epi32(vg, v_unset));
+            let vm_f = _mm256_blendv_epi8(v_unset, vm, vm_ok);
+            let vg_f = _mm256_blendv_epi8(v_unset, vg, vg_ok);
+            _mm256_max_epi32(vm_f, vg_f)
+        } else {
+            let vm_ok =
+                _mm256_and_si256(_mm256_cmpgt_epi32(vm, v_unset), _mm256_cmpgt_epi32(v_n, vm));
+            let vg_ok =
+                _mm256_and_si256(_mm256_cmpgt_epi32(vg, v_unset), _mm256_cmpgt_epi32(v_n, vg));
+            let vm_f = _mm256_blendv_epi8(v_unset, _mm256_add_epi32(vm, v_one), vm_ok);
+            let vg_f = _mm256_blendv_epi8(v_unset, _mm256_add_epi32(vg, v_one), vg_ok);
+            _mm256_max_epi32(vm_f, vg_f)
+        };
+        // SAFETY: `idx + 8 <= span_len == buf.len()`.
+        unsafe { _mm256_storeu_si256(buf_ptr.add(idx).cast(), best) };
+        let mask =
+            _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(best, v_unset))) as u32;
+        if mask != 0 {
+            if first_idx == usize::MAX {
+                first_idx = idx + mask.trailing_zeros() as usize;
+            }
+            last_idx = idx + (31 - mask.leading_zeros()) as usize;
+        }
+        idx += 8;
+        k += 8;
+        k_vec = _mm256_add_epi32(k_vec, v_eight);
+    }
+    while idx < span_len {
+        let pk = k - shift;
+        let mut best = UNSET;
+        let vm = from_m.get(pool, pk);
+        if vm != UNSET && ((ins && vm - k <= m) || (!ins && vm < n)) {
+            best = vm + i32::from(!ins);
+        }
+        let vg = from_g.get(pool, pk);
+        if vg != UNSET && ((ins && vg - k <= m) || (!ins && vg < n)) {
+            best = best.max(vg + i32::from(!ins));
+        }
+        if best != UNSET {
+            buf[idx] = best;
+            if first_idx == usize::MAX {
+                first_idx = idx;
+            }
+            last_idx = idx;
+        }
+        idx += 1;
+        k += 1;
+    }
+    (first_idx, last_idx)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_match_avx2(
+    pool: &[i32],
+    fq: &[u8],
+    fc: &[u8],
+    from_sub: WfSlice,
+    from_i: WfSlice,
+    from_d: WfSlice,
+    lo: i32,
+    hi: i32,
+    buf: &mut [i32],
+) -> (usize, usize, bool) {
+    use std::arch::x86_64::*;
+    let (m, n) = (fq.len() as i32, fc.len() as i32);
+    let target_k = n - m;
+    let span_len = (hi - lo + 1) as usize;
+    let v_unset = _mm256_set1_epi32(UNSET);
+    let v_m = _mm256_set1_epi32(m);
+    let v_n = _mm256_set1_epi32(n);
+    let v_one = _mm256_set1_epi32(1);
+    let v_eight = _mm256_set1_epi32(8);
+    let mut k_vec = _mm256_add_epi32(
+        _mm256_set1_epi32(lo),
+        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+    );
+    let (mut first_idx, mut last_idx) = (usize::MAX, 0usize);
+    let mut idx = 0usize;
+    let mut k = lo;
+    while idx + 8 <= span_len {
+        // SAFETY: `load_wf_8` checks slice bounds against `pool`.
+        let vs = unsafe { load_wf_8(from_sub, pool, k) };
+        let lim = _mm256_min_epi32(v_n, _mm256_add_epi32(v_m, k_vec));
+        let sub_ok = _mm256_and_si256(_mm256_cmpgt_epi32(vs, v_unset), _mm256_cmpgt_epi32(lim, vs));
+        let sub = _mm256_blendv_epi8(v_unset, _mm256_add_epi32(vs, v_one), sub_ok);
+        let vd = unsafe { load_wf_8(from_d, pool, k) };
+        let vi = unsafe { load_wf_8(from_i, pool, k) };
+        let raw = _mm256_max_epi32(_mm256_max_epi32(sub, vd), vi);
+        let mut mask =
+            _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(raw, v_unset))) as u32;
+        if mask != 0 {
+            let mut lanes = [UNSET; 8];
+            // SAFETY: `lanes` has 8 `i32` slots.
+            unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), raw) };
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let r = lanes[lane];
+                let kl = k + lane as i32;
+                let j = r + unsafe { extend_lcp_with_avx2(fq, fc, (r - kl) as usize, r as usize) }
+                    as i32;
+                let pos = idx + lane;
+                buf[pos] = j;
+                if first_idx == usize::MAX {
+                    first_idx = pos;
+                }
+                last_idx = pos;
+                if kl == target_k && j == n {
+                    return (first_idx, last_idx, true);
+                }
+            }
+        }
+        idx += 8;
+        k += 8;
+        k_vec = _mm256_add_epi32(k_vec, v_eight);
+    }
+    while idx < span_len {
+        let vs = from_sub.get(pool, k);
+        let sub = if vs != UNSET && vs < n && vs + 1 - k <= m {
+            vs + 1
+        } else {
+            UNSET
+        };
+        let raw = sub.max(from_d.get(pool, k)).max(from_i.get(pool, k));
+        if raw != UNSET {
+            let j = raw
+                + unsafe { extend_lcp_with_avx2(fq, fc, (raw - k) as usize, raw as usize) } as i32;
+            buf[idx] = j;
+            if first_idx == usize::MAX {
+                first_idx = idx;
+            }
+            last_idx = idx;
+            if k == target_k && j == n {
+                return (first_idx, last_idx, true);
+            }
+        }
+        idx += 1;
+        k += 1;
+    }
+    (first_idx, last_idx, false)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_local_gap_avx2(
+    pool: &[i32],
+    from_m: WfSlice,
+    from_g: WfSlice,
+    m: i32,
+    n: i32,
+    min_i: i32,
+    lo: i32,
+    hi: i32,
+    ins: bool,
+    buf: &mut [i32],
+) -> (usize, usize) {
+    use std::arch::x86_64::*;
+    let shift = if ins { -1 } else { 1 };
+    let span_len = (hi - lo + 1) as usize;
+    let v_unset = _mm256_set1_epi32(UNSET);
+    let v_m = _mm256_set1_epi32(m);
+    let v_n = _mm256_set1_epi32(n);
+    let v_min_m1 = _mm256_set1_epi32(min_i - 1);
+    let v_add = _mm256_set1_epi32(i32::from(ins));
+    let v_eight = _mm256_set1_epi32(8);
+    let mut k_vec = _mm256_add_epi32(
+        _mm256_set1_epi32(lo),
+        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+    );
+    let (mut first_idx, mut last_idx) = (usize::MAX, 0usize);
+    let mut idx = 0usize;
+    let mut k = lo;
+    let buf_ptr = buf.as_mut_ptr();
+    while idx + 8 <= span_len {
+        let pk = k - shift;
+        let i_max = _mm256_min_epi32(v_m, _mm256_sub_epi32(v_n, k_vec));
+        // SAFETY: `load_wf_8` checks slice bounds against `pool`.
+        let vm = unsafe { load_wf_8(from_m, pool, pk) };
+        let vg = unsafe { load_wf_8(from_g, pool, pk) };
+        let next_m = _mm256_add_epi32(vm, v_add);
+        let ok_m = _mm256_andnot_si256(
+            _mm256_cmpgt_epi32(next_m, i_max),
+            _mm256_and_si256(
+                _mm256_cmpgt_epi32(vm, v_unset),
+                _mm256_cmpgt_epi32(next_m, v_min_m1),
+            ),
+        );
+        let cand_m = _mm256_blendv_epi8(v_unset, next_m, ok_m);
+        let next_g = _mm256_add_epi32(vg, v_add);
+        let ok_g = _mm256_andnot_si256(
+            _mm256_cmpgt_epi32(next_g, i_max),
+            _mm256_and_si256(
+                _mm256_cmpgt_epi32(vg, v_unset),
+                _mm256_cmpgt_epi32(next_g, v_min_m1),
+            ),
+        );
+        let cand_g = _mm256_blendv_epi8(v_unset, next_g, ok_g);
+        let best = _mm256_max_epi32(cand_m, cand_g);
+        // SAFETY: `idx + 8 <= span_len == buf.len()`.
+        unsafe { _mm256_storeu_si256(buf_ptr.add(idx).cast(), best) };
+        let mask =
+            _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(best, v_unset))) as u32;
+        if mask != 0 {
+            if first_idx == usize::MAX {
+                first_idx = idx + mask.trailing_zeros() as usize;
+            }
+            last_idx = idx + (31 - mask.leading_zeros()) as usize;
+        }
+        idx += 8;
+        k += 8;
+        k_vec = _mm256_add_epi32(k_vec, v_eight);
+    }
+    while idx < span_len {
+        let pk = k - shift;
+        let i_max = m.min(n - k);
+        let mut best = UNSET;
+        let vm = from_m.get(pool, pk);
+        if vm != UNSET {
+            let next = vm + i32::from(ins);
+            if next >= min_i && next <= i_max {
+                best = next;
+            }
+        }
+        let vg = from_g.get(pool, pk);
+        if vg != UNSET {
+            let next = vg + i32::from(ins);
+            if next >= min_i && next <= i_max && next > best {
+                best = next;
+            }
+        }
+        if best != UNSET {
+            buf[idx] = best;
+            if first_idx == usize::MAX {
+                first_idx = idx;
+            }
+            last_idx = idx;
+        }
+        idx += 1;
+        k += 1;
+    }
+    (first_idx, last_idx)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_local_match_avx2(
+    pool: &[i32],
+    fq: &[u8],
+    fc: &[u8],
+    sm: i32,
+    s: i32,
+    min_i: i32,
+    start_row: Option<i32>,
+    from_sub: WfSlice,
+    from_i: WfSlice,
+    from_d: WfSlice,
+    lo: i32,
+    hi: i32,
+    buf: &mut [i32],
+    best: &mut LocalBest,
+) -> (usize, usize) {
+    use std::arch::x86_64::*;
+    let (m, n) = (fq.len() as i32, fc.len() as i32);
+    let span_len = (hi - lo + 1) as usize;
+    let v_unset = _mm256_set1_epi32(UNSET);
+    let v_m = _mm256_set1_epi32(m);
+    let v_n = _mm256_set1_epi32(n);
+    let v_one = _mm256_set1_epi32(1);
+    let v_min_m1 = _mm256_set1_epi32(min_i - 1);
+    let v_eight = _mm256_set1_epi32(8);
+    let mut k_vec = _mm256_add_epi32(
+        _mm256_set1_epi32(lo),
+        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+    );
+    let (mut first_idx, mut last_idx) = (usize::MAX, 0usize);
+    let mut idx = 0usize;
+    let mut k = lo;
+    while idx + 8 <= span_len {
+        let i_max = _mm256_min_epi32(v_m, _mm256_sub_epi32(v_n, k_vec));
+        // SAFETY: `load_wf_8` checks slice bounds against `pool`.
+        let vs = unsafe { load_wf_8(from_sub, pool, k) };
+        let vs1 = _mm256_add_epi32(vs, v_one);
+        let sub_ok = _mm256_and_si256(
+            _mm256_cmpgt_epi32(vs, v_unset),
+            _mm256_and_si256(
+                _mm256_cmpgt_epi32(vs1, v_min_m1),
+                _mm256_cmpgt_epi32(i_max, vs),
+            ),
+        );
+        let sub = _mm256_blendv_epi8(v_unset, vs1, sub_ok);
+        let vd = unsafe { load_wf_8(from_d, pool, k) };
+        let vi = unsafe { load_wf_8(from_i, pool, k) };
+        let raw = _mm256_max_epi32(_mm256_max_epi32(sub, vd), vi);
+        let raw_mask =
+            _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(raw, v_unset))) as u32;
+        let fresh_mask = if let Some(i_start) = start_row {
+            let col0 = i_start + k;
+            if col0 >= 0 && col0 + 8 <= n {
+                let qv = _mm_set1_epi8(fq[i_start as usize] as i8);
+                // SAFETY: `0 <= col0` and `col0 + 8 <= n == fc.len()`.
+                let cv = unsafe { _mm_loadl_epi64(fc.as_ptr().add(col0 as usize).cast()) };
+                (_mm_movemask_epi8(_mm_cmpeq_epi8(qv, cv)) as u32) & 0xFF
+            } else {
+                let q_byte = fq[i_start as usize];
+                let mut fm = 0u32;
+                for lane in 0..8i32 {
+                    let col = col0 + lane;
+                    if col >= 0 && col < n && fc[col as usize] == q_byte {
+                        fm |= 1u32 << lane;
+                    }
+                }
+                fm
+            }
+        } else {
+            0
+        };
+        let mut active = raw_mask | fresh_mask;
+        if active != 0 {
+            let mut lanes = [UNSET; 8];
+            if raw_mask != 0 {
+                // SAFETY: `lanes` has 8 `i32` slots.
+                unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), raw) };
+            }
+            while active != 0 {
+                let lane = active.trailing_zeros() as usize;
+                active &= active - 1;
+                let kl = k + lane as i32;
+                let r = lanes[lane];
+                let i_end = if r != UNSET {
+                    r + unsafe { extend_lcp_with_avx2(fq, fc, r as usize, (r + kl) as usize) }
+                        as i32
+                } else {
+                    let i_start = start_row.unwrap();
+                    i_start
+                        + 1
+                        + unsafe {
+                            extend_lcp_with_avx2(
+                                fq,
+                                fc,
+                                i_start as usize + 1,
+                                (i_start + kl) as usize + 1,
+                            )
+                        } as i32
+                };
+                let pos = idx + lane;
+                buf[pos] = i_end;
+                if first_idx == usize::MAX {
+                    first_idx = pos;
+                }
+                last_idx = pos;
+                let score = sm * i_end - s;
+                best.consider(score, i_end, i_end + kl, s, kl);
+            }
+        }
+        idx += 8;
+        k += 8;
+        k_vec = _mm256_add_epi32(k_vec, v_eight);
+    }
+    while idx < span_len {
+        let i_max = m.min(n - k);
+        let vs = from_sub.get(pool, k);
+        let sub = if vs != UNSET && vs + 1 >= min_i && vs < i_max {
+            vs + 1
+        } else {
+            UNSET
+        };
+        let raw = sub.max(from_d.get(pool, k)).max(from_i.get(pool, k));
+        let i_end = if raw != UNSET {
+            raw + unsafe { extend_lcp_with_avx2(fq, fc, raw as usize, (raw + k) as usize) } as i32
+        } else if let Some(i_start) = start_row
+            && i_start >= (-k).max(0)
+            && i_start < i_max
+            && fq[i_start as usize] == fc[(i_start + k) as usize]
+        {
+            i_start
+                + 1
+                + unsafe {
+                    extend_lcp_with_avx2(fq, fc, i_start as usize + 1, (i_start + k) as usize + 1)
+                } as i32
+        } else {
+            UNSET
+        };
+        if i_end != UNSET {
+            buf[idx] = i_end;
+            if first_idx == usize::MAX {
+                first_idx = idx;
+            }
+            last_idx = idx;
+            let score = sm * i_end - s;
+            best.consider(score, i_end, i_end + k, s, k);
+        }
+        idx += 1;
+        k += 1;
+    }
+    (first_idx, last_idx)
+}
+
 #[inline(always)]
 fn push_run_rev(runs: &mut Vec<EditRun>, operation: EditOperation, length: u32) {
     push_run_len(runs, operation, u64::from(length));
@@ -308,6 +836,7 @@ fn fill_gap(
     p: GlobalPenalties,
     (m, n, max_pool): (i32, i32, usize),
     (s, ins, b): (i32, bool, (i32, i32)),
+    use_avx2: bool,
 ) -> Option<WfSlice> {
     let from_m = wf_at(&t.m_wf, s, p.gap_first);
     let from_g = wf_at(if ins { &t.i_wf } else { &t.d_wf }, s, p.gap_extend);
@@ -325,6 +854,38 @@ fn fill_gap(
         &mut heap
     };
     let pool = &t.pool;
+    #[cfg(target_arch = "x86_64")]
+    let (first_idx, last_idx) = if use_avx2 && span_len >= AVX2_WFA_MIN_SPAN {
+        // SAFETY: `use_avx2` verified AVX2 support at runtime.
+        unsafe { fill_gap_avx2(pool, from_m, from_g, m, n, lo, hi, ins, buf) }
+    } else {
+        fill_gap_scalar(pool, from_m, from_g, m, n, lo, hi, ins, buf)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (first_idx, last_idx) = {
+        let _ = use_avx2;
+        fill_gap_scalar(pool, from_m, from_g, m, n, lo, hi, ins, buf)
+    };
+    if first_idx == usize::MAX {
+        return Some(WfSlice::EMPTY);
+    }
+    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
+    Some(WfSlice(lo + first_idx as i32, lo + last_idx as i32, off))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_gap_scalar(
+    pool: &[i32],
+    from_m: WfSlice,
+    from_g: WfSlice,
+    m: i32,
+    n: i32,
+    lo: i32,
+    hi: i32,
+    ins: bool,
+    buf: &mut [i32],
+) -> (usize, usize) {
+    let shift = if ins { -1 } else { 1 };
     let (mut first_idx, mut last_idx) = (usize::MAX, 0usize);
     for (idx, k) in (lo..=hi).enumerate() {
         let pk = k - shift;
@@ -345,11 +906,7 @@ fn fill_gap(
             last_idx = idx;
         }
     }
-    if first_idx == usize::MAX {
-        return Some(WfSlice::EMPTY);
-    }
-    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
-    Some(WfSlice(lo + first_idx as i32, lo + last_idx as i32, off))
+    (first_idx, last_idx)
 }
 
 fn fill_match(
@@ -357,8 +914,8 @@ fn fill_match(
     (fq, fc): (&[u8], &[u8]),
     (p, max_pool): (GlobalPenalties, usize),
     (s, from_i, from_d, b): (i32, WfSlice, WfSlice, (i32, i32)),
+    use_avx2: bool,
 ) -> Option<(WfSlice, bool)> {
-    let (m, n) = (fq.len() as i32, fc.len() as i32);
     let from_sub = wf_at(&t.m_wf, s, p.mismatch);
     let Some((lo, hi)) = diagonal_span(&[from_sub, from_i, from_d], 0, b) else {
         return Some((WfSlice::EMPTY, false));
@@ -373,6 +930,41 @@ fn fill_match(
         &mut heap
     };
     let pool = &t.pool;
+    #[cfg(target_arch = "x86_64")]
+    let (first_idx, last_idx, reached) = if use_avx2 && span_len >= AVX2_WFA_MIN_SPAN {
+        // SAFETY: `use_avx2` verified AVX2 support at runtime.
+        unsafe { fill_match_avx2(pool, fq, fc, from_sub, from_i, from_d, lo, hi, buf) }
+    } else {
+        fill_match_scalar(pool, fq, fc, from_sub, from_i, from_d, lo, hi, buf)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (first_idx, last_idx, reached) = {
+        let _ = use_avx2;
+        fill_match_scalar(pool, fq, fc, from_sub, from_i, from_d, lo, hi, buf)
+    };
+    if first_idx == usize::MAX {
+        return Some((WfSlice::EMPTY, false));
+    }
+    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
+    Some((
+        WfSlice(lo + first_idx as i32, lo + last_idx as i32, off),
+        reached,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_match_scalar(
+    pool: &[i32],
+    fq: &[u8],
+    fc: &[u8],
+    from_sub: WfSlice,
+    from_i: WfSlice,
+    from_d: WfSlice,
+    lo: i32,
+    hi: i32,
+    buf: &mut [i32],
+) -> (usize, usize, bool) {
+    let (m, n) = (fq.len() as i32, fc.len() as i32);
     let (mut first_idx, mut last_idx, mut reached) = (usize::MAX, 0usize, false);
     for (idx, k) in (lo..=hi).enumerate() {
         let vs = from_sub.get(pool, k);
@@ -395,14 +987,7 @@ fn fill_match(
             }
         }
     }
-    if first_idx == usize::MAX {
-        return Some((WfSlice::EMPTY, false));
-    }
-    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
-    Some((
-        WfSlice(lo + first_idx as i32, lo + last_idx as i32, off),
-        reached,
-    ))
+    (first_idx, last_idx, reached)
 }
 
 fn expand_global(
@@ -424,14 +1009,15 @@ fn expand_global(
     if max_pen <= 0 {
         return None;
     }
+    let use_avx2 = use_avx2_wfa();
     t.push_pool(j0, max_pool)?;
     t.push_wfs(WfSlice(0, 0, 0), WfSlice::EMPTY, WfSlice::EMPTY, wf_cap);
     for s in 1..=max_pen {
         let dist = (max_pen - s) / p.gap_extend;
         let b = ((target_k - dist).max(-m), (target_k + dist).min(n));
-        let i_s = fill_gap(t, p, (m, n, max_pool), (s, true, b))?;
-        let d_s = fill_gap(t, p, (m, n, max_pool), (s, false, b))?;
-        let (m_s, reached) = fill_match(t, (fq, fc), (p, max_pool), (s, i_s, d_s, b))?;
+        let i_s = fill_gap(t, p, (m, n, max_pool), (s, true, b), use_avx2)?;
+        let d_s = fill_gap(t, p, (m, n, max_pool), (s, false, b), use_avx2)?;
+        let (m_s, reached) = fill_match(t, (fq, fc), (p, max_pool), (s, i_s, d_s, b), use_avx2)?;
         t.push_wfs(m_s, i_s, d_s, wf_cap);
         if reached {
             return Some(s);
@@ -726,6 +1312,7 @@ fn fill_local_gap(
     p: LocalPenalties,
     (m, n, max_pool): (i32, i32, usize),
     (s, ins, b): (i32, bool, (i32, i32)),
+    use_avx2: bool,
 ) -> Option<WfSlice> {
     let (first_cost, ext_cost, shift) = if ins {
         (p.ins_first, p.ins_ext, -1)
@@ -748,6 +1335,39 @@ fn fill_local_gap(
     };
     let pool = &t.pool;
     let min_i = s / p.sm + 1;
+    #[cfg(target_arch = "x86_64")]
+    let (first_idx, last_idx) = if use_avx2 && span_len >= AVX2_WFA_MIN_SPAN {
+        // SAFETY: `use_avx2` verified AVX2 support at runtime.
+        unsafe { fill_local_gap_avx2(pool, from_m, from_g, m, n, min_i, lo, hi, ins, buf) }
+    } else {
+        fill_local_gap_scalar(pool, from_m, from_g, m, n, min_i, lo, hi, ins, buf)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (first_idx, last_idx) = {
+        let _ = use_avx2;
+        fill_local_gap_scalar(pool, from_m, from_g, m, n, min_i, lo, hi, ins, buf)
+    };
+    if first_idx == usize::MAX {
+        return Some(WfSlice::EMPTY);
+    }
+    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
+    Some(WfSlice(lo + first_idx as i32, lo + last_idx as i32, off))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_local_gap_scalar(
+    pool: &[i32],
+    from_m: WfSlice,
+    from_g: WfSlice,
+    m: i32,
+    n: i32,
+    min_i: i32,
+    lo: i32,
+    hi: i32,
+    ins: bool,
+    buf: &mut [i32],
+) -> (usize, usize) {
+    let shift = if ins { -1 } else { 1 };
     let (mut first_idx, mut last_idx) = (usize::MAX, 0usize);
     for (idx, k) in (lo..=hi).enumerate() {
         let pk = k - shift;
@@ -775,11 +1395,7 @@ fn fill_local_gap(
             last_idx = idx;
         }
     }
-    if first_idx == usize::MAX {
-        return Some(WfSlice::EMPTY);
-    }
-    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
-    Some(WfSlice(lo + first_idx as i32, lo + last_idx as i32, off))
+    (first_idx, last_idx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -792,6 +1408,7 @@ fn fill_local_match(
     (from_i, from_d): (WfSlice, WfSlice),
     b: (i32, i32),
     best: &mut LocalBest,
+    use_avx2: bool,
 ) -> Option<WfSlice> {
     let (m, n) = (fq.len() as i32, fc.len() as i32);
     let from_sub = wf_at(&t.m_wf, s, p.sub);
@@ -821,6 +1438,52 @@ fn fill_local_match(
     };
     let pool = &t.pool;
     let min_i = s / p.sm + 1;
+    #[cfg(target_arch = "x86_64")]
+    let (first_idx, last_idx) = if use_avx2 && span_len >= AVX2_WFA_MIN_SPAN {
+        // SAFETY: `use_avx2` verified AVX2 support at runtime.
+        unsafe {
+            fill_local_match_avx2(
+                pool, fq, fc, p.sm, s, min_i, start_row, from_sub, from_i, from_d, lo, hi, buf,
+                best,
+            )
+        }
+    } else {
+        fill_local_match_scalar(
+            pool, fq, fc, p.sm, s, min_i, start_row, from_sub, from_i, from_d, lo, hi, buf, best,
+        )
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (first_idx, last_idx) = {
+        let _ = use_avx2;
+        fill_local_match_scalar(
+            pool, fq, fc, p.sm, s, min_i, start_row, from_sub, from_i, from_d, lo, hi, buf, best,
+        )
+    };
+    if first_idx == usize::MAX {
+        return Some(WfSlice::EMPTY);
+    }
+    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
+    Some(WfSlice(lo + first_idx as i32, lo + last_idx as i32, off))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_local_match_scalar(
+    pool: &[i32],
+    fq: &[u8],
+    fc: &[u8],
+    sm: i32,
+    s: i32,
+    min_i: i32,
+    start_row: Option<i32>,
+    from_sub: WfSlice,
+    from_i: WfSlice,
+    from_d: WfSlice,
+    lo: i32,
+    hi: i32,
+    buf: &mut [i32],
+    best: &mut LocalBest,
+) -> (usize, usize) {
+    let (m, n) = (fq.len() as i32, fc.len() as i32);
     let (mut first_idx, mut last_idx) = (usize::MAX, 0usize);
     for (idx, k) in (lo..=hi).enumerate() {
         let i_max = m.min(n - k);
@@ -850,15 +1513,11 @@ fn fill_local_match(
                 first_idx = idx;
             }
             last_idx = idx;
-            let score = p.sm * i_end - s;
+            let score = sm * i_end - s;
             best.consider(score, i_end, i_end + k, s, k);
         }
     }
-    if first_idx == usize::MAX {
-        return Some(WfSlice::EMPTY);
-    }
-    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
-    Some(WfSlice(lo + first_idx as i32, lo + last_idx as i32, off))
+    (first_idx, last_idx)
 }
 
 fn expand_local(
@@ -876,6 +1535,7 @@ fn expand_local(
     }
     t.clear();
     let wf_cap = max_pen as usize + 1;
+    let use_avx2 = use_avx2_wfa();
     let probe_1 = if early_abort && m >= 256 && max_pen >= 20 {
         10.min(max_pen / 2)
     } else {
@@ -921,11 +1581,21 @@ fn expand_local(
             (WfSlice::EMPTY, WfSlice::EMPTY)
         } else {
             (
-                fill_local_gap(t, p, (m, n, max_pool), (s, true, b))?,
-                fill_local_gap(t, p, (m, n, max_pool), (s, false, b))?,
+                fill_local_gap(t, p, (m, n, max_pool), (s, true, b), use_avx2)?,
+                fill_local_gap(t, p, (m, n, max_pool), (s, false, b), use_avx2)?,
             )
         };
-        let m_s = fill_local_match(t, (fq, fc), p, max_pool, s, (i_s, d_s), b, &mut best)?;
+        let m_s = fill_local_match(
+            t,
+            (fq, fc),
+            p,
+            max_pool,
+            s,
+            (i_s, d_s),
+            b,
+            &mut best,
+            use_avx2,
+        )?;
         t.push_wfs(m_s, i_s, d_s, wf_cap);
         if s == probe_1 || s == probe_2 || s == probe_3 {
             // Zero-loss pace check: if the best alignment after `s` deficit lags behind the rate
