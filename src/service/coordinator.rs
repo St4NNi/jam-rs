@@ -8,7 +8,9 @@ use super::client::PeerPool;
 use super::protocol::{
     AlignReply, AlignTask, MAX_MESSAGE_BYTES, OutboundFrame, RawReplyKind, Reply, SearchRequest,
 };
+use super::server::{ActiveGuard, BUSY};
 use super::shard::ServedShard;
+use crate::index::Shard;
 use crate::report::Dropped;
 use crate::search::{AlignStageWork, LocatedEntry, SearchConfig, SearchControl, SearchStage};
 use crate::storage::lock;
@@ -26,24 +28,45 @@ pub const PEER_GRACE: Duration = Duration::from_secs(5);
 /// How long connecting to a peer may take; inside one cluster it takes milliseconds.
 pub const PEER_CONNECT: Duration = Duration::from_secs(5);
 
-/// Upper bound on waiting for a single stolen stage-3 alignment task when no search deadline is
-/// set; on timeout the coordinator falls back to local alignment.
+/// Upper bound on waiting for a single stolen stage-3 alignment task; on timeout the coordinator
+/// falls back to local alignment.
 const STEAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Brief backoff before re-trying a peer that returned a transient `BUSY` refusal to a stolen
+/// alignment task, avoiding spin-hammering while never permanently dropping the peer.
+const BUSY_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Owned server capacity guards held inside the blocking local search until compute stops even if
+/// the client disconnects early.
+pub(super) struct RunningGuards {
+    pub _place: OwnedSemaphorePermit,
+    pub _lane: OwnedSemaphorePermit,
+    pub _active: ActiveGuard,
+}
 
 /// Peers that finished their own shard search cleanly and are available to steal stage-3 entries
 /// from the coordinator's shard when its backlog is deep.
 #[derive(Default)]
 struct IdlePeers {
-    queue: Mutex<VecDeque<EndpointAddr>>,
+    queue: Mutex<VecDeque<(EndpointAddr, Option<Instant>)>>,
 }
 
 impl IdlePeers {
     fn push(&self, peer: EndpointAddr) {
-        lock(&self.queue).push_back(peer);
+        lock(&self.queue).push_back((peer, None));
+    }
+
+    fn push_backoff(&self, peer: EndpointAddr, delay: Duration) {
+        lock(&self.queue).push_back((peer, Some(Instant::now() + delay)));
     }
 
     fn pop(&self) -> Option<EndpointAddr> {
-        lock(&self.queue).pop_front()
+        let mut queue = lock(&self.queue);
+        let now = Instant::now();
+        let pos = queue
+            .iter()
+            .position(|(_, ready_at)| ready_at.is_none_or(|t| now >= t))?;
+        queue.remove(pos).map(|(addr, _)| addr)
     }
 }
 
@@ -75,12 +98,12 @@ pub struct Shards<'a> {
 }
 
 /// Starts the search on every shard. Each task holds a clone of `replies`, so the channel closes
-/// once every shard has sent its summary. `running` is held until the own shard's search ends.
-pub fn start(
+/// once every shard has sent its summary. `guards` are held until the own shard's search stops.
+pub(super) fn start(
     shards: &Shards<'_>,
     search: &Arc<ShardSearch>,
     replies: &mpsc::Sender<OutboundFrame>,
-    running: OwnedSemaphorePermit,
+    guards: RunningGuards,
 ) {
     let peers = if search.request.local_only {
         &[]
@@ -105,16 +128,21 @@ pub fn start(
     let can_steal =
         !peers.is_empty() && shard.can_steal() && search.config.last_stage == SearchStage::Align;
     tokio::task::spawn_blocking(move || {
+        let _guards = guards;
         let control = SearchControl {
             deadline: search.deadline,
             stop: &search.stop,
         };
-        let stealer = |located: &LocatedEntry, backlog: usize| -> Option<(AlignStageWork, bool)> {
+        let stealer = |active_shard: &Shard,
+                       located: &LocatedEntry,
+                       backlog: usize|
+         -> Option<(AlignStageWork, bool)> {
             steal_entry(
                 &handle,
                 &endpoint,
                 &peer_pool,
                 &shard,
+                active_shard,
                 &search,
                 &replies,
                 &idle_peers,
@@ -132,7 +160,6 @@ pub fn start(
             control,
             &replies,
         );
-        drop(running);
     });
 }
 
@@ -144,6 +171,7 @@ fn steal_entry(
     endpoint: &Endpoint,
     peer_pool: &PeerPool,
     shard: &ServedShard,
+    active_shard: &Shard,
     search: &ShardSearch,
     replies: &mpsc::Sender<OutboundFrame>,
     idle_peers: &IdlePeers,
@@ -154,7 +182,7 @@ fn steal_entry(
         return None;
     }
     let peer = idle_peers.pop()?;
-    let target = match shard.sequence_target(located.entry) {
+    let target = match shard.sequence_target(active_shard, located.entry) {
         Some(target) => target,
         None => {
             idle_peers.push(peer);
@@ -165,10 +193,10 @@ fn steal_entry(
         idle_peers.push(peer);
         return None;
     }
-    let deadline_ms = search.deadline.map(|deadline| {
-        let left = deadline.saturating_duration_since(Instant::now());
-        u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
-    });
+    let cap = Instant::now() + STEAL_TIMEOUT;
+    let wait_until = search.deadline.map_or(cap, |deadline| deadline.min(cap));
+    let left = wait_until.saturating_duration_since(Instant::now());
+    let deadline_ms = Some(u64::try_from(left.as_millis()).unwrap_or(u64::MAX));
     let task = AlignTask {
         shard: shard.name().to_string(),
         query_name: search.request.query_name.clone(),
@@ -196,9 +224,6 @@ fn steal_entry(
             })
             .collect(),
     };
-    let wait_until = search
-        .deadline
-        .unwrap_or_else(|| Instant::now() + STEAL_TIMEOUT);
     let reply = handle.block_on(within(
         Some(wait_until),
         peer_pool.align_task(endpoint, peer.clone(), &task),
@@ -232,7 +257,13 @@ fn steal_entry(
             }
             Some((done.work, done.resource_incomplete))
         }
-        Ok(AlignReply::Refused { .. }) | Err(_) => None,
+        Ok(AlignReply::Refused { reason }) => {
+            if reason == BUSY {
+                idle_peers.push_backoff(peer, BUSY_BACKOFF);
+            }
+            None
+        }
+        Err(_) => None,
     }
 }
 
@@ -266,9 +297,8 @@ async fn forward_peer(
 }
 
 /// Sends the search to `peer` over `peer_pool` and forwards its raw postcard frames verbatim
-/// without decode and re-encode. Each wait ends at the deadline plus `PEER_GRACE`, and
-/// connecting also after `PEER_CONNECT`. An error after the peer's summary changes nothing, so
-/// it is dropped.
+/// without decode and re-encode. Retries once on a half-open dead pooled connection if the first
+/// frame fails with a transport error before any reply is forwarded.
 async fn relay(
     endpoint: &Endpoint,
     peer_pool: &PeerPool,
@@ -279,26 +309,48 @@ async fn relay(
     let limit = search.deadline.map(|deadline| deadline + PEER_GRACE);
     let mut request = search.request.clone();
     request.local_only = true;
-    request.deadline_ms = search.deadline.map(|deadline| {
-        let left = deadline.saturating_duration_since(Instant::now());
-        u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
-    });
-    let connected = Instant::now() + PEER_CONNECT;
-    let connect_limit = limit.map_or(connected, |limit| limit.min(connected));
-    let connect = peer_pool.search(endpoint, peer, &request);
-    let mut answer = within(Some(connect_limit), connect).await?;
-    let mut summarized = false;
+    let mut retried = false;
     loop {
-        let (kind, frame) = match within(limit, answer.next_raw()).await {
-            Ok(Some(item)) => item,
-            Ok(None) => return Ok(()),
-            Err(_) if summarized => return Ok(()),
-            Err(error) => return Err(error),
+        request.deadline_ms = search.deadline.map(|deadline| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
+        });
+        let connected = Instant::now() + PEER_CONNECT;
+        let connect_limit = limit.map_or(connected, |limit| limit.min(connected));
+        let connect = peer_pool.search(endpoint, peer.clone(), &request);
+        let mut answer = within(Some(connect_limit), connect).await?;
+        let mut summarized = false;
+        let mut received_any = false;
+        let retry_dead = loop {
+            match within(limit, answer.next_raw()).await {
+                Ok(Some((kind, frame))) => {
+                    received_any = true;
+                    summarized |= kind == RawReplyKind::Summary;
+                    if replies.send(OutboundFrame::Raw(frame)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                Ok(None) => return Ok(()),
+                Err(_) if summarized => return Ok(()),
+                Err(error)
+                    if !received_any
+                        && !retried
+                        && !matches!(
+                            error,
+                            ServiceError::Refused(_) | ServiceError::Timeout(_)
+                        ) =>
+                {
+                    peer_pool.drop_if_same(peer.id, answer.connection()).await;
+                    break true;
+                }
+                Err(error) => return Err(error),
+            }
         };
-        summarized |= kind == RawReplyKind::Summary;
-        if replies.send(OutboundFrame::Raw(frame)).await.is_err() {
-            return Ok(());
+        if retry_dead {
+            retried = true;
+            continue;
         }
+        return Ok(());
     }
 }
 

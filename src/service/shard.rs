@@ -10,8 +10,7 @@ use crate::search::{
     AlignStageWork, ContigWindows, EntryEvent, LocatedEntry, PreparedQuery, SearchConfig,
     SearchControl, SearchStage, Searcher, install,
 };
-use crate::storage::{LocalFile, ReadAt, S3Config, S3Limits, S3Object, SliceSource, lock};
-use std::path::Path;
+use crate::storage::{ReadAt, S3Config, S3Limits, S3Object, SliceSource, lock};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -27,9 +26,10 @@ pub const DEFAULT_STEAL_THRESHOLD: usize = 8;
 /// Opens the shard again; `None` when it cannot be opened.
 pub type Reopen = Box<dyn Fn() -> Option<Shard> + Send + Sync>;
 
-/// Stage-3 work stealer callback passed from the coordinator into `Searcher`.
+/// Stage-3 work stealer callback passed from the coordinator into `Searcher`, receiving the exact
+/// active `&Shard` snapshot being searched.
 pub(super) type Stage3Stealer<'a> =
-    dyn Fn(&LocatedEntry, usize) -> Option<(AlignStageWork, bool)> + Sync + 'a;
+    dyn Fn(&Shard, &LocatedEntry, usize) -> Option<(AlignStageWork, bool)> + Sync + 'a;
 
 /// Everything a peer needs to read an entry's packed sequence directly from shared/S3 storage.
 pub(super) struct SequenceTarget {
@@ -102,9 +102,9 @@ impl ServedShard {
         self
     }
 
-    /// Whether this shard has a location peers can read for stage-3 work stealing.
+    /// Whether this shard lives on S3 so idle cluster peers can read its sequence slices directly.
     pub(super) fn can_steal(&self) -> bool {
-        self.location.is_some()
+        matches!(self.location, Some(Location::S3 { .. }))
     }
 
     /// Minimum remaining slice backlog before attempting stage-3 work stealing.
@@ -112,24 +112,17 @@ impl ServedShard {
         self.steal_threshold
     }
 
-    /// Resolves the sequence file location, byte range, and encoded contig table of `entry` for
-    /// dispatching an `AlignTask` to an idle peer.
-    pub(super) fn sequence_target(&self, entry: u32) -> Option<SequenceTarget> {
-        let location = self.location.as_ref()?;
-        let searcher = self.current();
-        let shard = searcher.shard();
+    /// Resolves the S3 sequence object location, byte range, and encoded contig table of `entry`
+    /// from the active `shard` snapshot for dispatching an `AlignTask` to an idle peer.
+    pub(super) fn sequence_target(&self, shard: &Shard, entry: u32) -> Option<SequenceTarget> {
+        let Some(Location::S3 { location, .. }) = self.location.as_ref() else {
+            return None;
+        };
         let manifest = shard.manifest();
         let record = manifest.entries.get(entry as usize)?;
         let seq = record.sequence.as_ref()?;
         let file = manifest.sequence_files.get(seq.file)?;
-        let seq_location = match location {
-            Location::S3 { location, .. } => resolve_s3_relative(location, &file.path),
-            Location::File(path) => path
-                .with_file_name("")
-                .join(&file.path)
-                .to_string_lossy()
-                .into_owned(),
-        };
+        let seq_location = resolve_s3_relative(location, &file.path);
         let contig_table_bytes = shard.seed_file().contig_table_bytes(entry).ok()?;
         Some(SequenceTarget {
             entry_name: record.name.clone(),
@@ -141,7 +134,8 @@ impl ServedShard {
         })
     }
 
-    /// Executes one stolen stage-3 `AlignTask` against the sequence object named in `task`.
+    /// Executes one stolen stage-3 `AlignTask` against the S3 sequence object named in `task`.
+    /// Rejects non-`s3://` paths and overflowing byte ranges with `AlignReply::Refused`.
     pub(super) fn align_remote(
         &self,
         task: &AlignTask,
@@ -150,19 +144,27 @@ impl ServedShard {
         control: SearchControl<'_>,
         runtime: &tokio::runtime::Handle,
     ) -> Result<AlignReply, ServiceError> {
-        let source: Arc<dyn ReadAt> = if task.sequence_location.starts_with("s3://") {
-            let s3 = self.s3_for_remote(runtime)?;
-            Arc::new(
-                S3Object::open(s3, &task.sequence_location, task.sequence_file_bytes)
-                    .map_err(IndexError::from)?,
-            )
-        } else {
-            Arc::new(LocalFile::open(Path::new(&task.sequence_location)).map_err(IndexError::from)?)
+        if !task.sequence_location.starts_with("s3://") {
+            return Ok(AlignReply::Refused {
+                reason: "remote alignment requires an s3:// sequence location".into(),
+            });
+        }
+        let Some(end) = task.sequence_offset.checked_add(task.sequence_bytes) else {
+            return Ok(AlignReply::Refused {
+                reason: "sequence range overflow".into(),
+            });
         };
-        let slice = SliceSource::new(
-            source,
-            task.sequence_offset..task.sequence_offset + task.sequence_bytes,
-        )?;
+        if end > task.sequence_file_bytes {
+            return Ok(AlignReply::Refused {
+                reason: "sequence range exceeds file length".into(),
+            });
+        }
+        let s3 = self.s3_for_remote(runtime)?;
+        let source: Arc<dyn ReadAt> = Arc::new(
+            S3Object::open(s3, &task.sequence_location, task.sequence_file_bytes)
+                .map_err(IndexError::from)?,
+        );
+        let slice = SliceSource::new(source, task.sequence_offset..end)?;
         let table = ContigTable::decode(&task.contig_table_bytes)?;
         let packed = PackedSequence::open(Arc::new(slice), table);
         let located = LocatedEntry {
@@ -329,14 +331,19 @@ impl ServedShard {
         std::thread::scope(|scope| {
             let search = scope.spawn(move || {
                 install(pool, || match stealer {
-                    Some(stealer) => searcher.search_with_stealer(
-                        &request.bases,
-                        request.circular,
-                        config,
-                        control,
-                        &events,
-                        stealer,
-                    ),
+                    Some(stealer) => {
+                        let bound = |located: &LocatedEntry, backlog: usize| {
+                            stealer(shard, located, backlog)
+                        };
+                        searcher.search_with_stealer(
+                            &request.bases,
+                            request.circular,
+                            config,
+                            control,
+                            &events,
+                            &bound,
+                        )
+                    }
                     None => {
                         searcher.search(&request.bases, request.circular, config, control, &events)
                     }

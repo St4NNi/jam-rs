@@ -17,7 +17,7 @@ use tokio_util::bytes::Bytes;
 /// The messages of one search. Dropping it stops the stream, which stops the search.
 pub struct Answer {
     reader: MessageReader,
-    _connection: Connection,
+    connection: Connection,
 }
 
 /// Persistent QUIC connection pool to peer servers, keyed by peer `EndpointId`.
@@ -55,7 +55,7 @@ impl PeerPool {
     }
 
     /// Drops a cached connection if it matches `broken` so the next call reconnects.
-    async fn drop_if_same(&self, id: EndpointId, broken: &Connection) {
+    pub(super) async fn drop_if_same(&self, id: EndpointId, broken: &Connection) {
         let slot = self.slot(id);
         let mut guard = slot.lock().await;
         if guard
@@ -120,10 +120,7 @@ pub async fn search_on(
     let (mut writer, reader) = framed(send_half, receive_half);
     send(&mut writer, &WireRequest::Search(request.clone())).await?;
     writer.get_mut().finish()?;
-    Ok(Answer {
-        reader,
-        _connection: connection,
-    })
+    Ok(Answer { reader, connection })
 }
 
 /// Sends one stolen `AlignTask` over an existing QUIC connection and awaits its single reply.
@@ -149,6 +146,11 @@ pub async fn search(
 }
 
 impl Answer {
+    /// Underlying QUIC connection carrying this answer stream.
+    pub(super) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
     /// The next record message, or `None` after the end. A refusal, or a stream that ends
     /// without its end message, is an error.
     pub async fn next(&mut self) -> Result<Option<Reply>, ServiceError> {
