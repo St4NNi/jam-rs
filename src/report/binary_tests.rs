@@ -45,29 +45,29 @@ fn sample_entry(name: &str, assembly: &str, circular: bool) -> ScreenEntry {
         }],
         primary: vec![SelectedFragment {
             new_bases: 352,
-            fragment: Fragment {
-                contig_index: 7,
-                query_segments: q_segments,
-                alignment: Alignment {
+            fragment: Fragment::new(
+                7,
+                q_segments,
+                Alignment {
                     score: 678,
                     strand: Strand::Reverse,
                     query_interval: q_interval,
                     contig_interval: Interval::new(1_000, 1_356).unwrap(),
                     runs: primary_runs,
                 },
-            },
+            ),
         }],
-        alternatives: vec![Fragment {
-            contig_index: 7,
-            query_segments: vec![Interval::new(10, 110).unwrap()],
-            alignment: Alignment {
+        alternatives: vec![Fragment::new(
+            7,
+            vec![Interval::new(10, 110).unwrap()],
+            Alignment {
                 score: 195,
                 strand: Strand::Forward,
                 query_interval: Interval::new(10, 110).unwrap(),
                 contig_interval: Interval::new(5_000, 5_100).unwrap(),
                 runs: alt_runs,
             },
-        }],
+        )],
         gaps: vec![Interval::new(355, 400).unwrap()],
     }
 }

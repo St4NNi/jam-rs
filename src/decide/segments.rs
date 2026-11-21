@@ -21,14 +21,11 @@ pub(super) fn reaches(counts: EditCounts, limit: f64) -> bool {
     i128::from(counts.matches) * SCALE >= limit_steps(limit) * i128::from(counts.columns())
 }
 
-/// Totals of a fragment before one of its runs: score at the limit, columns, and the query and
-/// contig bases spanned.
+/// Totals of a fragment before one of its runs: score at the limit and prefix base counts.
 #[derive(Clone, Copy, Default)]
 struct Totals {
     score: i128,
-    columns: u64,
-    query: u64,
-    contig: u64,
+    counts: EditCounts,
 }
 
 /// The run totals of a fragment, one entry before each run and one after the last.
@@ -43,19 +40,26 @@ impl RunOffsets {
         let mut total = Totals::default();
         totals.push(total);
         for run in runs {
-            let length = u64::from(run.length);
-            let (query, contig) = match run.operation {
-                EditOperation::Match | EditOperation::Substitution => (true, true),
-                EditOperation::Insertion => (true, false),
-                EditOperation::Deletion => (false, true),
-            };
-            total.score += match run.operation {
-                EditOperation::Match => (SCALE - step) * i128::from(run.length),
-                _ => -step * i128::from(run.length),
-            };
-            total.columns += length;
-            total.query += if query { length } else { 0 };
-            total.contig += if contig { length } else { 0 };
+            let run_length = run.length();
+            let length = u64::from(run_length);
+            match run.operation() {
+                EditOperation::Match => {
+                    total.score += (SCALE - step) * i128::from(run_length);
+                    total.counts.matches += length;
+                }
+                EditOperation::Substitution => {
+                    total.score -= step * i128::from(run_length);
+                    total.counts.substitutions += length;
+                }
+                EditOperation::Insertion => {
+                    total.score -= step * i128::from(run_length);
+                    total.counts.insertions += length;
+                }
+                EditOperation::Deletion => {
+                    total.score -= step * i128::from(run_length);
+                    total.counts.deletions += length;
+                }
+            }
             totals.push(total);
         }
         Self(totals)
@@ -80,7 +84,7 @@ pub(super) fn maximal_segments(runs: &[EditRun], offsets: &RunOffsets) -> Vec<(u
     let totals = &offsets.0;
     let mut list: Vec<Candidate> = Vec::new();
     for (index, run) in runs.iter().enumerate() {
-        if run.operation != EditOperation::Match {
+        if run.operation() != EditOperation::Match {
             continue;
         }
         let mut item = Candidate {
@@ -125,8 +129,14 @@ pub(super) fn slice_fragment(
         offsets.0[last],
         offsets.0[alignment.runs.len()],
     );
-    let (query_start, query_length) = (head.query, tail.query - head.query);
-    let (contig_start, contig_length) = (head.contig, tail.contig - head.contig);
+    let part_counts = EditCounts {
+        matches: tail.counts.matches - head.counts.matches,
+        substitutions: tail.counts.substitutions - head.counts.substitutions,
+        insertions: tail.counts.insertions - head.counts.insertions,
+        deletions: tail.counts.deletions - head.counts.deletions,
+    };
+    let (query_start, query_length) = (head.counts.query_bases(), part_counts.query_bases());
+    let (contig_start, contig_length) = (head.counts.contig_bases(), part_counts.contig_bases());
     let query = alignment.query_interval.start + query_start;
     let contig = alignment.contig_interval;
     let contig_interval = match alignment.strand {
@@ -146,19 +156,21 @@ pub(super) fn slice_fragment(
         query_length,
         &mut query_segments,
     )?;
-    let part = tail.columns - head.columns;
-    let score = i128::from(alignment.score) * i128::from(part) / i128::from(whole.columns.max(1));
-    Ok(Fragment {
-        contig_index: fragment.contig_index,
+    let part = part_counts.columns();
+    let score =
+        i128::from(alignment.score) * i128::from(part) / i128::from(whole.counts.columns().max(1));
+    Ok(Fragment::with_counts(
+        fragment.contig_index,
         query_segments,
-        alignment: Alignment {
+        Alignment {
             score: score as i32,
             strand: alignment.strand,
             query_interval: Interval::new(query, query + query_length)?,
             contig_interval,
             runs: alignment.runs[first..last].to_vec(),
         },
-    })
+        part_counts,
+    ))
 }
 
 #[cfg(test)]
@@ -213,7 +225,7 @@ mod tests {
     fn plain_scan(runs: &[EditRun], offsets: &RunOffsets) -> Vec<(usize, usize)> {
         let mut list: Vec<(usize, usize, i128, i128)> = Vec::new();
         for (index, run) in runs.iter().enumerate() {
-            if run.operation != EditOperation::Match {
+            if run.operation() != EditOperation::Match {
                 continue;
             }
             let (before, after) = (offsets.0[index].score, offsets.0[index + 1].score);
@@ -262,6 +274,7 @@ mod tests {
             Interval::new(6, 12).unwrap()
         );
         assert_eq!(part.alignment.runs, parse_cigar("6=").unwrap());
+        assert_eq!(part.counts(), part.alignment.counts());
         assert!(part.alignment.validate().is_ok());
         let mut reverse = whole.clone();
         reverse.alignment.strand = Strand::Reverse;

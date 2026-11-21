@@ -5,7 +5,7 @@
 use super::dense::Walk;
 use crate::align::BandConfig;
 use crate::align::anchors::QueryTable;
-use crate::align::cigar::{append_runs, counts};
+use crate::align::cigar::{counts, push_run_len};
 use crate::align::{
     Alignment, AlignmentError, EditOperation, EditRun, Interval, bases_match, known_bases,
 };
@@ -50,11 +50,11 @@ pub fn walk_alignment(
                 }
             }
             if step > equal {
-                append_runs(&mut runs, [run(EditOperation::Match, step - equal)])?;
+                push_run_len(&mut runs, EditOperation::Match, (step - equal) as u64);
                 matches += (step - equal) as i64;
             }
             if step < piece {
-                append_runs(&mut runs, [run(EditOperation::Substitution, 1)])?;
+                push_run_len(&mut runs, EditOperation::Substitution, 1);
                 (substitutions, step) = (substitutions + 1, step + 1);
             }
         }
@@ -206,11 +206,4 @@ pub(super) fn oriented_alignment(
         contig_interval: Interval::new(offset + start, offset + end)?,
         runs,
     })
-}
-
-fn run(operation: EditOperation, length: usize) -> EditRun {
-    EditRun {
-        operation,
-        length: length as u32,
-    }
 }

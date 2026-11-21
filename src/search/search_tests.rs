@@ -536,7 +536,7 @@ fn oversized_entry_aligned_again() {
              bases, more than the limit of 1) and was aligned again alone with it raised"
         )
     };
-    assert_eq!(raised, [passed(0, 168), passed(1, 120)]);
+    assert_eq!(raised, [passed(0, 156), passed(1, 132)]);
     assert_eq!(events, expected_events);
 }
 
@@ -736,7 +736,7 @@ fn oversized_entry_within_limits() {
              more than the limit of 65; 0.0% of its fragment bytes kept"
         )
     };
-    assert_eq!(limited, [within(0, 168), within(1, 120)]);
+    assert_eq!(limited, [within(0, 156), within(1, 132)]);
     for entry in [0, 1] {
         assert_eq!(
             *last_event(&events, entry),

@@ -23,7 +23,7 @@ pub(super) fn counted_contig_fragments(
             .entry(contig)
             .or_default()
             .push(fragment.alignment.contig_interval);
-        *contig_counts.entry(contig).or_default() += fragment.alignment.counts();
+        *contig_counts.entry(contig).or_default() += fragment.counts();
     }
     let counted: HashSet<u32> = contig_counts
         .into_iter()

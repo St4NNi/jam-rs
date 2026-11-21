@@ -3,8 +3,45 @@
 // SPDX-License-Identifier: MIT
 
 use super::DecideError;
-use crate::align::{Alignment, Interval};
+use crate::align::{Alignment, EditCounts, Interval};
 use serde::Serialize;
+
+/// Compact 16-byte cached `EditCounts`; `u32::MAX` in any lane falls back to `alignment.counts()`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct CompactCounts {
+    matches: u32,
+    substitutions: u32,
+    insertions: u32,
+    deletions: u32,
+}
+
+impl CompactCounts {
+    fn from_counts(counts: EditCounts) -> Self {
+        let clamp = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
+        Self {
+            matches: clamp(counts.matches),
+            substitutions: clamp(counts.substitutions),
+            insertions: clamp(counts.insertions),
+            deletions: clamp(counts.deletions),
+        }
+    }
+
+    fn get(self, alignment: &Alignment) -> EditCounts {
+        if self.matches == u32::MAX
+            || self.substitutions == u32::MAX
+            || self.insertions == u32::MAX
+            || self.deletions == u32::MAX
+        {
+            return alignment.counts();
+        }
+        EditCounts {
+            matches: u64::from(self.matches),
+            substitutions: u64::from(self.substitutions),
+            insertions: u64::from(self.insertions),
+            deletions: u64::from(self.deletions),
+        }
+    }
+}
 
 /// An alignment placed on the query and on one contig of an entry. Over the end of a circular
 /// query it has two query segments, up to the query end and from the query start.
@@ -16,9 +53,44 @@ pub struct Fragment {
     pub query_segments: Vec<Interval>,
     /// The alignment, with its query interval moved to start inside the query.
     pub alignment: Alignment,
+    /// Cached base counts of `alignment.runs`, avoiding repeated CIGAR scans.
+    #[serde(skip_serializing)]
+    counts: CompactCounts,
 }
 
 impl Fragment {
+    /// A fragment on `contig_index` spanning `query_segments` with `alignment`.
+    pub fn new(contig_index: u32, query_segments: Vec<Interval>, alignment: Alignment) -> Self {
+        let counts = CompactCounts::from_counts(alignment.counts());
+        Self {
+            contig_index,
+            query_segments,
+            alignment,
+            counts,
+        }
+    }
+
+    /// A fragment whose `EditCounts` were already computed from `alignment.runs`.
+    pub(super) fn with_counts(
+        contig_index: u32,
+        query_segments: Vec<Interval>,
+        alignment: Alignment,
+        counts: EditCounts,
+    ) -> Self {
+        debug_assert_eq!(counts, alignment.counts());
+        Self {
+            contig_index,
+            query_segments,
+            alignment,
+            counts: CompactCounts::from_counts(counts),
+        }
+    }
+
+    /// The cached base counts of `alignment.runs`.
+    pub fn counts(&self) -> EditCounts {
+        self.counts.get(&self.alignment)
+    }
+
     /// The fragment of `alignment` on contig `contig_index`. A circular alignment may start one
     /// or more query lengths on; it is moved back to start inside the query, and an alignment
     /// over the query end gets two query segments.
@@ -43,11 +115,11 @@ impl Fragment {
             return Err(DecideError::QueryOutside);
         }
         alignment.query_interval = moved;
-        Ok(Self {
+        Ok(Self::new(
             contig_index,
-            query_segments: moved.wrap(query_length).collect(),
+            moved.wrap(query_length).collect(),
             alignment,
-        })
+        ))
     }
 }
 
@@ -88,5 +160,8 @@ mod tests {
         assert_eq!(empty, Err(DecideError::EmptyQuery));
         let inside = Fragment::place(0, alignment((5, 100)), 100, false).unwrap();
         assert_eq!(inside.query_segments, [interval(5, 100)]);
+        assert_eq!(inside.counts(), inside.alignment.counts());
+        let json = serde_json::to_value(&inside).unwrap();
+        assert!(json.get("counts").is_none());
     }
 }

@@ -118,17 +118,17 @@ mod tests {
             }],
             primary: vec![SelectedFragment {
                 new_bases: covered,
-                fragment: Fragment {
-                    contig_index: 0,
-                    query_segments: vec![q_int],
-                    alignment: Alignment {
+                fragment: Fragment::new(
+                    0,
+                    vec![q_int],
+                    Alignment {
                         score: matches as i32 * 2 - subs as i32 * 4,
                         strand: Strand::Forward,
                         query_interval: q_int,
                         contig_interval: c_int,
                         runs: parse_cigar(&cigar).unwrap(),
                     },
-                },
+                ),
             }],
             alternatives: Vec::new(),
             gaps: Vec::new(),
@@ -321,17 +321,17 @@ mod tests {
                 let c = Interval::new(0, 1).unwrap();
                 SelectedFragment {
                     new_bases: 1,
-                    fragment: Fragment {
-                        contig_index: i as u32,
-                        query_segments: vec![q],
-                        alignment: Alignment {
+                    fragment: Fragment::new(
+                        i as u32,
+                        vec![q],
+                        Alignment {
                             score: 2,
                             strand: Strand::Forward,
                             query_interval: q,
                             contig_interval: c,
                             runs: parse_cigar("1=").unwrap(),
                         },
-                    },
+                    ),
                 }
             })
             .collect();

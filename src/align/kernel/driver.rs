@@ -106,16 +106,15 @@ impl AlignmentWorkspace {
         contig: &[u8],
         config: AlignmentConfig,
     ) -> Result<RawAlignment, AlignmentError> {
-        #[cfg(test)]
-        let force_i32 = TEST_HOOKS.get().force_i32;
-        #[cfg(not(test))]
-        let force_i32 = false;
         // Every pass compares bytes directly, so it reads folded copies of both.
         let mut folded = std::mem::take(&mut self.folded);
         fold_bases(query, contig, &mut folded);
         let (query, contig) = folded.split_at(query.len());
         let mut result = Err(PassStop::Rebase);
-        if VECTOR && !force_i32 && rebased_local_scores(config) {
+        let run_rebased = VECTOR && rebased_local_scores(config);
+        #[cfg(test)]
+        let run_rebased = run_rebased && !TEST_HOOKS.get().force_i32;
+        if run_rebased {
             // SAFETY: forwarded from this function's contract.
             result = unsafe { self.run_pass::<VECTOR>(query, contig, config, ScoreWidth::I16) };
             #[cfg(test)]

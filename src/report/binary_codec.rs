@@ -6,7 +6,7 @@
 use super::binary::{
     BinaryError, BlockIndexEntry, BlockKind, FRAGMENT_HEADER_BYTES, PAIR_HEADER_BYTES,
 };
-use crate::align::{Alignment, EditOperation, EditRun, Interval, Strand};
+use crate::align::{Alignment, EditOperation, EditRun, Interval, MAX_RUN_LENGTH, Strand};
 use crate::decide::{Fragment, SelectedFragment};
 use crate::screen::{ScreenContig, ScreenEntry};
 use integer_encoding::VarInt;
@@ -24,13 +24,13 @@ const FRAG_FLAG_CUSTOM_SEGMENTS: u8 = 1 << 3;
 pub fn encode_binary_cigar(runs: &[EditRun], out: &mut Vec<u8>) {
     put_var_u64(runs.len() as u64, out);
     for run in runs {
-        let op = match run.operation {
+        let op = match run.operation() {
             EditOperation::Match => 0u64,
             EditOperation::Substitution => 1u64,
             EditOperation::Insertion => 2u64,
             EditOperation::Deletion => 3u64,
         };
-        put_var_u64((u64::from(run.length) << 2) | op, out);
+        put_var_u64((u64::from(run.length()) << 2) | op, out);
     }
 }
 
@@ -50,10 +50,10 @@ pub fn decode_binary_cigar(bytes: &[u8], cursor: &mut usize) -> Result<Vec<EditR
         };
         let length = u32::try_from(packed >> 2)
             .map_err(|_| BinaryError::Corrupt("cigar run length overflow"))?;
-        if length == 0 {
-            return Err(BinaryError::Corrupt("zero-length cigar run"));
+        if length == 0 || length > MAX_RUN_LENGTH {
+            return Err(BinaryError::Corrupt("invalid cigar run length"));
         }
-        runs.push(EditRun { operation, length });
+        runs.push(EditRun::new(operation, length));
     }
     Ok(runs)
 }
@@ -419,17 +419,17 @@ fn decode_fragment(raw: &[u8], cursor: &mut usize) -> Result<(Fragment, Option<u
         vec![query_interval]
     };
     let runs = decode_binary_cigar(raw, cursor)?;
-    let fragment = Fragment {
+    let fragment = Fragment::new(
         contig_index,
         query_segments,
-        alignment: Alignment {
+        Alignment {
             score,
             strand,
             query_interval,
             contig_interval,
             runs,
         },
-    };
+    );
     Ok((fragment, new_bases))
 }
 

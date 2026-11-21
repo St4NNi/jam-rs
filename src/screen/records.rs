@@ -82,7 +82,7 @@ impl From<ScreenEntry> for CompactEntry {
                 "+"
             };
             let (query, contig) = (alignment.query_interval, alignment.contig_interval);
-            let counts = alignment.counts();
+            let counts = fragment.counts();
             let (matches, identity) = (counts.matches, round(counts.identity()));
             let contig_id = fragment.contig_index;
             (
@@ -234,13 +234,13 @@ fn fragment_dedup_key(fragment: &Fragment) -> FragDedupKey {
         .runs
         .iter()
         .map(|r| {
-            let op = match r.operation {
+            let op = match r.operation() {
                 EditOperation::Match => 0u8,
                 EditOperation::Substitution => 1,
                 EditOperation::Insertion => 2,
                 EditOperation::Deletion => 3,
             };
-            (op, r.length)
+            (op, r.length())
         })
         .collect();
     (
@@ -305,7 +305,7 @@ impl AcceptFilter {
         // 2. Per-fragment identity check using exact scaled integer math.
         if let Some(min_frag) = self.min_fragment_identity {
             deduped.retain(|(_, _, fragment)| {
-                let counts = fragment.alignment.counts();
+                let counts = fragment.counts();
                 reaches_ratio(counts.matches, counts.columns(), min_frag)
             });
         }
@@ -346,7 +346,7 @@ impl AcceptFilter {
         if let Some(min_pooled) = self.min_pooled_identity {
             let mut pooled = EditCounts::default();
             for (_, _, fragment) in &deduped {
-                pooled += fragment.alignment.counts();
+                pooled += fragment.counts();
             }
             if !reaches_ratio(pooled.matches, pooled.columns(), min_pooled) {
                 return None;
@@ -446,7 +446,7 @@ fn contig_edit_counts<'a>(
 ) -> HashMap<u32, EditCounts> {
     let mut by_contig: HashMap<u32, EditCounts> = HashMap::new();
     for fragment in fragments {
-        *by_contig.entry(fragment.contig_index).or_default() += fragment.alignment.counts();
+        *by_contig.entry(fragment.contig_index).or_default() += fragment.counts();
     }
     by_contig
 }

@@ -80,7 +80,7 @@ pub(super) fn build_mosaic(
             Ok(Prepared {
                 support_bases: Interval::total_length(&support),
                 support,
-                counts: fragment.alignment.counts(),
+                counts: fragment.counts(),
                 fragment,
             })
         })
@@ -397,8 +397,8 @@ fn new_counts(fragment: &Fragment, spanned: &IntervalSet) -> Result<EditCounts, 
     let mut counts = EditCounts::default();
     let mut offset = 0u64;
     for run in &fragment.alignment.runs {
-        let length = u64::from(run.length);
-        match run.operation {
+        let length = u64::from(run.length());
+        match run.operation() {
             EditOperation::Match => counts.matches += new_in(offset, length)?,
             EditOperation::Substitution => counts.substitutions += new_in(offset, length)?,
             EditOperation::Insertion => counts.insertions += new_in(offset, length)?,
@@ -465,8 +465,8 @@ fn covered_intervals(query_length: u64, fragment: &Fragment) -> Result<Vec<Inter
     let mut offset = 0u64;
     let mut support = Vec::new();
     for run in &fragment.alignment.runs {
-        let length = u64::from(run.length);
-        match run.operation {
+        let length = u64::from(run.length());
+        match run.operation() {
             EditOperation::Match | EditOperation::Substitution => {
                 project_segments(segments, offset, length, &mut support)?;
                 offset += length;

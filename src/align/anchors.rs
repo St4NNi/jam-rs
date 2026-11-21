@@ -95,7 +95,7 @@ impl QueryTable {
         anchors: AnchorConfig,
         chains: ChainConfig,
     ) -> Result<Self, AlignmentError> {
-        Ok(Self::split(query, circular, anchors, chains)?.0)
+        Ok(Self::split_optional(query, circular, anchors, chains, false)?.0)
     }
 
     /// The table of the query k-mers that pass the entropy limit, and the table of the k-mers
@@ -107,67 +107,31 @@ impl QueryTable {
         anchors: AnchorConfig,
         chains: ChainConfig,
     ) -> Result<(Self, Self), AlignmentError> {
-        anchors.validate()?;
-        chains.validate()?;
-        let query_length = u32::try_from(query.len())
-            .ok()
-            .filter(|&length| length < REVERSE)
-            .ok_or(AlignmentError::QueryTooLong)?;
-        let a = usize::from(anchors.a);
-        let mut scanned = query.to_vec();
-        if circular && query.len() >= a {
-            scanned.extend_from_slice(&query[..a - 1]);
-        }
-        let before = |start: usize| match start.checked_sub(1) {
-            Some(at) => query[at],
-            None if circular => query[query.len() - 1],
-            None => b'N',
-        };
-        let passes = EntropyLimit::new(anchors);
-        // The query is scanned in pieces on all threads; the tables sort the pairs anyway.
-        let scan_piece = |from: usize| {
-            let (mut kept, mut low): (Vec<KmerPair>, Vec<KmerPair>) = (Vec::new(), Vec::new());
-            let to = (from + SCAN_PIECE).min(query.len());
-            let piece = &scanned[from..(to + a - 1).min(scanned.len())];
-            kmers(piece, anchors.a, |kmer| {
-                let start = from + kmer.position;
-                let (forward, reverse) = (kmer.forward, kmer.reverse);
-                let pairs = if passes.holds(forward) {
-                    &mut kept
-                } else {
-                    &mut low
-                };
-                let left = base_code(before(start)).unwrap_or(4);
-                pairs.push((jamhash_u64(forward), forward, left, start as u32));
-                pairs.push((jamhash_u64(reverse), reverse, 5, start as u32 | REVERSE));
-            });
-            (kept, low)
-        };
-        let pieces: Vec<(Vec<KmerPair>, Vec<KmerPair>)> = (0..query.len())
-            .into_par_iter()
-            .step_by(SCAN_PIECE)
-            .map(scan_piece)
-            .collect();
-        let kept = pieces
-            .par_iter()
-            .flat_map_iter(|piece| piece.0.iter().copied());
-        let low = pieces
-            .par_iter()
-            .flat_map_iter(|piece| piece.1.iter().copied());
-        let (kept, low): (Vec<KmerPair>, Vec<KmerPair>) = (kept.collect(), low.collect());
-        drop(pieces);
-        let shape = TableShape {
-            anchors,
-            chains,
-            query_length,
-            circular,
-            period: period(query, circular, a),
-        };
+        let (shape, passes, scanned, kept, low) =
+            scan_pairs(query, circular, anchors, chains, true)?;
         let low_scanned = scanned.clone();
         Ok(rayon::join(
             || shape.table(kept, scanned, None),
             || shape.table(low, low_scanned, Some(passes)),
         ))
+    }
+
+    /// The table of the query k-mers that pass the entropy limit, and optionally the table of the
+    /// k-mers below it when `build_low` is true. When `build_low` is false, low-complexity k-mers
+    /// are skipped during scanning and no second table is allocated or sorted.
+    pub fn split_optional(
+        query: &[u8],
+        circular: bool,
+        anchors: AnchorConfig,
+        chains: ChainConfig,
+        build_low: bool,
+    ) -> Result<(Self, Option<Self>), AlignmentError> {
+        if build_low {
+            let (table, low) = Self::split(query, circular, anchors, chains)?;
+            return Ok((table, Some(low)));
+        }
+        let (shape, _, scanned, kept, _) = scan_pairs(query, circular, anchors, chains, false)?;
+        Ok((shape.table(kept, scanned, None), None))
     }
 
     /// The occurrences of `key`: query positions, with `REVERSE` set for the reverse strand.
@@ -442,6 +406,88 @@ type KmerPair = (u64, u64, u8, u32);
 
 /// Query positions that one thread scans for k-mers at a time.
 const SCAN_PIECE: usize = 1 << 16;
+
+/// Scans `query` on all threads into k-mer pairs passing the entropy limit and, when `build_low`
+/// is true, pairs below it.
+type ScannedPairs = (
+    TableShape,
+    EntropyLimit,
+    Vec<u8>,
+    Vec<KmerPair>,
+    Vec<KmerPair>,
+);
+
+fn scan_pairs(
+    query: &[u8],
+    circular: bool,
+    anchors: AnchorConfig,
+    chains: ChainConfig,
+    build_low: bool,
+) -> Result<ScannedPairs, AlignmentError> {
+    anchors.validate()?;
+    chains.validate()?;
+    let query_length = u32::try_from(query.len())
+        .ok()
+        .filter(|&length| length < REVERSE)
+        .ok_or(AlignmentError::QueryTooLong)?;
+    let a = usize::from(anchors.a);
+    let mut scanned = query.to_vec();
+    if circular && query.len() >= a {
+        scanned.extend_from_slice(&query[..a - 1]);
+    }
+    let before = |start: usize| match start.checked_sub(1) {
+        Some(at) => query[at],
+        None if circular => query[query.len() - 1],
+        None => b'N',
+    };
+    let passes = EntropyLimit::new(anchors);
+    // The query is scanned in pieces on all threads; the tables sort the pairs anyway.
+    let scan_piece = |from: usize| {
+        let (mut kept, mut low): (Vec<KmerPair>, Vec<KmerPair>) = (Vec::new(), Vec::new());
+        let to = (from + SCAN_PIECE).min(query.len());
+        let piece = &scanned[from..(to + a - 1).min(scanned.len())];
+        kmers(piece, anchors.a, |kmer| {
+            let start = from + kmer.position;
+            let (forward, reverse) = (kmer.forward, kmer.reverse);
+            let pairs = if passes.holds(forward) {
+                &mut kept
+            } else if build_low {
+                &mut low
+            } else {
+                return;
+            };
+            let left = base_code(before(start)).unwrap_or(4);
+            pairs.push((jamhash_u64(forward), forward, left, start as u32));
+            pairs.push((jamhash_u64(reverse), reverse, 5, start as u32 | REVERSE));
+        });
+        (kept, low)
+    };
+    let pieces: Vec<(Vec<KmerPair>, Vec<KmerPair>)> = (0..query.len())
+        .into_par_iter()
+        .step_by(SCAN_PIECE)
+        .map(scan_piece)
+        .collect();
+    let shape = TableShape {
+        anchors,
+        chains,
+        query_length,
+        circular,
+        period: period(query, circular, a),
+    };
+    let kept: Vec<KmerPair> = pieces
+        .par_iter()
+        .flat_map_iter(|piece| piece.0.iter().copied())
+        .collect();
+    let low: Vec<KmerPair> = if build_low {
+        pieces
+            .par_iter()
+            .flat_map_iter(|piece| piece.1.iter().copied())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok((shape, passes, scanned, kept, low))
+}
 
 /// What the two tables of one query share.
 #[derive(Clone, Copy)]

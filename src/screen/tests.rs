@@ -1135,16 +1135,18 @@ fn acceptance_filter_exact_ratios_and_mosaic_rebuilding() {
     use crate::align::{Alignment, Interval, Strand, parse_cigar};
     use crate::decide::{Fragment, SelectedFragment};
 
-    let make_frag = |contig: u32, q: (u64, u64), c: (u64, u64), cigar: &str, score: i32| Fragment {
-        contig_index: contig,
-        query_segments: vec![Interval::new(q.0, q.1).unwrap()],
-        alignment: Alignment {
-            score,
-            strand: Strand::Forward,
-            query_interval: Interval::new(q.0, q.1).unwrap(),
-            contig_interval: Interval::new(c.0, c.1).unwrap(),
-            runs: parse_cigar(cigar).unwrap(),
-        },
+    let make_frag = |contig: u32, q: (u64, u64), c: (u64, u64), cigar: &str, score: i32| {
+        Fragment::new(
+            contig,
+            vec![Interval::new(q.0, q.1).unwrap()],
+            Alignment {
+                score,
+                strand: Strand::Forward,
+                query_interval: Interval::new(q.0, q.1).unwrap(),
+                contig_interval: Interval::new(c.0, c.1).unwrap(),
+                runs: parse_cigar(cigar).unwrap(),
+            },
+        )
     };
 
     // 1. Exact scaled integer boundary checks (55/100 at 0.55 and 243/300 at 0.81).

@@ -20,11 +20,13 @@ mod rebased_avx2;
 mod tests;
 mod traceback;
 mod waves;
+mod wfa;
 
 use super::{Alignment, AlignmentError, EditOperation, EditRun, Interval, Strand};
 pub(super) use endpoints::{EndpointWorkspace, PathEnd, affine_path};
 use geometry::WaveCarry;
 use waves::WaveChunk;
+pub(super) use wfa::{WfaWorkspace, wfa_global};
 
 /// The default limit of resident traceback cells of one pass.
 const DEFAULT_MAX_CELLS: usize = 4_000_000;
@@ -143,6 +145,7 @@ pub struct AlignmentWorkspace {
     /// code of their side.
     folded: Vec<u8>,
     endpoint: endpoints::EndpointWorkspace,
+    wfa: WfaWorkspace,
 }
 
 /// A local alignment in the positions of the oriented query and contig slices.
@@ -166,6 +169,7 @@ impl AlignmentWorkspace {
     /// The best local alignment of the query window to the contig window on `strand`, within the
     /// band of `config`. On the reverse strand the band's diagonals count positions in the
     /// reverse complement of the contig window.
+    #[cfg(test)]
     pub(in crate::align) fn align(
         &mut self,
         input: AlignmentInput<'_>,
@@ -183,6 +187,53 @@ impl AlignmentWorkspace {
             }
         };
         finish(raw, input, strand)
+    }
+
+    /// As `align`, attempting the exact banded local WFA fast path first for high-identity inputs
+    /// and falling back to the banded DP kernel whenever edits exceed the crossover threshold.
+    pub(in crate::align) fn align_fast(
+        &mut self,
+        input: AlignmentInput<'_>,
+        strand: Strand,
+        config: AlignmentConfig,
+    ) -> Result<Alignment, AlignmentError> {
+        let raw = match strand {
+            Strand::Forward => self.align_raw_fast(input.query, input.contig, config)?,
+            Strand::Reverse => {
+                let mut reverse = std::mem::take(&mut self.reverse);
+                reverse_complement_into(input.contig, &mut reverse);
+                let result = self.align_raw_fast(input.query, &reverse, config);
+                self.reverse = reverse;
+                result?
+            }
+        };
+        finish(raw, input, strand)
+    }
+
+    fn align_raw_fast(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+    ) -> Result<RawAlignment, AlignmentError> {
+        if query.len() >= 64 {
+            let sub = config
+                .match_score
+                .saturating_sub(config.mismatch_score)
+                .max(1);
+            let max_penalty =
+                ((query.len() as u64).saturating_mul(sub as u64) / 20).clamp(16, 512) as i32;
+            let band_diags = 2usize
+                .saturating_mul(config.band_width as usize)
+                .saturating_add(1);
+            let max_pool = (query.len().saturating_mul(band_diags) / 8).clamp(4_096, 262_144);
+            if let Some(raw) =
+                wfa::wfa_local(&mut self.wfa, query, contig, config, max_penalty, max_pool)?
+            {
+                return Ok(raw);
+            }
+        }
+        self.align_raw(query, contig, config)
     }
 }
 

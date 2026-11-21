@@ -139,10 +139,12 @@ impl BatchAlignment<'_> {
             flank: self.flank,
             verify: None,
         };
-        let mut query = PreparedQuery::new(&batch.bases, false, self.align)?;
-        if !self.low_complexity_walks {
-            query.skip_low_complexity_walks();
-        }
+        let query = PreparedQuery::new_for_walks(
+            &batch.bases,
+            false,
+            self.align,
+            self.low_complexity_walks,
+        )?;
         let candidates: Vec<PossibleEntry> = (seed_hits.into_iter())
             .map(|(entry, seed_hits)| PossibleEntry {
                 entry,
@@ -425,11 +427,7 @@ impl BatchAlignment<'_> {
                     projected.push(ScreenFragment {
                         entry: member_entry,
                         entry_contig: member.contig,
-                        fragment: Fragment {
-                            contig_index: contig,
-                            query_segments: vec![alignment.query_interval],
-                            alignment,
-                        },
+                        fragment: Fragment::new(contig, vec![alignment.query_interval], alignment),
                     });
                 }
             }
@@ -673,11 +671,7 @@ impl BatchAlignment<'_> {
                 turned.push(ScreenFragment {
                     entry,
                     entry_contig: fragment.contig_index,
-                    fragment: Fragment {
-                        contig_index: contig,
-                        query_segments: vec![alignment.query_interval],
-                        alignment,
-                    },
+                    fragment: Fragment::new(contig, vec![alignment.query_interval], alignment),
                 });
             }
         }

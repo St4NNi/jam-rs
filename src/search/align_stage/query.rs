@@ -26,15 +26,32 @@ impl PreparedQuery {
         circular: bool,
         config: &AlignStageConfig,
     ) -> Result<Self, AlignStageError> {
+        Self::new_for_walks(query, circular, config, true)
+    }
+
+    /// Prepares `query`, linear or circular, with the anchor settings of `config`, skipping
+    /// construction of the low-complexity anchor table when `low_complexity_walks` is false.
+    pub fn new_for_walks(
+        query: &[u8],
+        circular: bool,
+        config: &AlignStageConfig,
+        low_complexity_walks: bool,
+    ) -> Result<Self, AlignStageError> {
         config.validate()?;
         if query.is_empty() {
             return Err(AlignStageError::EmptyQuery);
         }
         let bases = query.to_ascii_uppercase();
-        let (table, low) = QueryTable::split(&bases, circular, config.anchors, config.chains)?;
+        let (table, low) = QueryTable::split_optional(
+            &bases,
+            circular,
+            config.anchors,
+            config.chains,
+            low_complexity_walks,
+        )?;
         Ok(Self {
             table,
-            low: (low.max_occurrences() > 0).then_some(low),
+            low: low.filter(|low| low.max_occurrences() > 0),
             low_complexity: Vec::new(),
         })
     }
@@ -89,5 +106,59 @@ mod tests {
         let mut other = config;
         other.anchors.a = 17;
         assert!(homopolymer.check(&other).is_err());
+    }
+
+    #[test]
+    fn new_for_walks_matches_skip() {
+        use crate::align::window_chains;
+        use crate::test_support::{random_bases, rng};
+
+        let config = AlignStageConfig::default();
+        let mixed = [
+            random_bases(&mut rng(41), 600),
+            vec![b'A'; 200],
+            random_bases(&mut rng(42), 600),
+            b"AT".repeat(80),
+        ]
+        .concat();
+        let window = [mixed.clone(), mixed[..200].to_vec()].concat();
+        for circular in [false, true] {
+            let mut skipped = PreparedQuery::new(&mixed, circular, &config).unwrap();
+            assert!(skipped.low.is_some());
+            skipped.skip_low_complexity_walks();
+            let direct = PreparedQuery::new_for_walks(&mixed, circular, &config, false).unwrap();
+            assert_eq!(direct.bases(), skipped.bases());
+            assert_eq!(direct.length(), skipped.length());
+            assert_eq!(direct.circular(), skipped.circular());
+            assert!(direct.low.is_none());
+            assert_eq!(
+                direct.table.max_occurrences(),
+                skipped.table.max_occurrences()
+            );
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let left = window_chains(
+                &skipped.table,
+                &window,
+                &mut a,
+                config.max_dense_bytes,
+                config.max_examined,
+                &|| false,
+            )
+            .unwrap();
+            let right = window_chains(
+                &direct.table,
+                &window,
+                &mut b,
+                config.max_dense_bytes,
+                config.max_examined,
+                &|| false,
+            )
+            .unwrap();
+            assert_eq!(a, b);
+            assert_eq!(left.chains, right.chains);
+            assert_eq!(left.dense_above, right.dense_above);
+            let with_walks = PreparedQuery::new_for_walks(&mixed, circular, &config, true).unwrap();
+            assert!(with_walks.low.is_some());
+        }
     }
 }

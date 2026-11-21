@@ -102,11 +102,16 @@ impl DecisionRule {
         Ok(())
     }
 
+    /// Whether `counts` meet `min_fragment_columns` and `min_fragment_identity`, the limit taken
+    /// to nine decimals and compared exactly.
+    pub fn counts_edit_counts(&self, counts: EditCounts) -> bool {
+        counts.columns() >= self.min_fragment_columns && reaches(counts, self.min_fragment_identity)
+    }
+
     /// Whether a fragment with this alignment counts: it needs `min_fragment_columns` columns
     /// and `min_fragment_identity`, the limit taken to nine decimals and compared exactly.
     pub fn counts_fragment(&self, alignment: &Alignment) -> bool {
-        let counts = alignment.counts();
-        counts.columns() >= self.min_fragment_columns && reaches(counts, self.min_fragment_identity)
+        self.counts_edit_counts(alignment.counts())
     }
 
     /// Adds the counted stretches of a fragment to `output`: the whole fragment when it meets the
@@ -116,7 +121,7 @@ impl DecisionRule {
         fragment: Fragment,
         output: &mut Vec<Fragment>,
     ) -> Result<(), DecideError> {
-        if self.counts_fragment(&fragment.alignment) {
+        if self.counts_edit_counts(fragment.counts()) {
             output.push(fragment);
             return Ok(());
         }
@@ -124,7 +129,7 @@ impl DecisionRule {
         let offsets = RunOffsets::new(runs, self.min_fragment_identity);
         for (first, last) in maximal_segments(runs, &offsets) {
             let part = slice_fragment(&fragment, &offsets, first, last)?;
-            if part.alignment.counts().columns() >= self.min_fragment_columns {
+            if part.counts().columns() >= self.min_fragment_columns {
                 output.push(part);
             }
         }

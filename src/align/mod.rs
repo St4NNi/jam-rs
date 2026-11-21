@@ -20,7 +20,7 @@ pub use chains::{
 };
 #[cfg(test)]
 pub use cigar::parse_cigar;
-pub use cigar::{EditOperation, EditRun, format_cigar};
+pub use cigar::{EditOperation, EditRun, MAX_RUN_LENGTH, format_cigar};
 pub use kernel::{AlignmentConfig, AlignmentWorkspace};
 pub use walk::{
     DenseResults, DenseWalk, DenseWalks, JoinContext, JoinLimits, JoinScratch, KernelInput, Walk,

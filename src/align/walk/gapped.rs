@@ -108,6 +108,19 @@ const SAME_FROM: usize = 256;
 pub(crate) static SAME_OFF: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Whether test hooks disable identical-box reuse so tests can compare against uncached kernels.
+#[inline(always)]
+fn same_off() -> bool {
+    #[cfg(test)]
+    {
+        SAME_OFF.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// Kernel results taken from an earlier box with the same input, for tests.
 #[cfg(test)]
 pub(crate) static SAME_FOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -256,7 +269,7 @@ fn kernel(
     strand: Strand,
     scores: AlignmentConfig,
 ) -> Result<Option<Alignment>, AlignmentError> {
-    match workspace.align(aligned, strand, scores) {
+    match workspace.align_fast(aligned, strand, scores) {
         Ok(alignment) => Ok(Some(alignment)),
         Err(AlignmentError::NoAlignment) => Ok(None),
         Err(error) => Err(error),
@@ -321,11 +334,7 @@ fn box_kernel(
 ) -> Result<Option<Alignment>, AlignmentError> {
     let (window, offset) = (input.window, input.offset);
     let (aligned, scores) = cells.kernel_input(bases, window, offset, config);
-    #[cfg(test)]
-    let off = SAME_OFF.load(std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(test))]
-    let off = false;
-    let key = (results.kernels.len() >= SAME_FROM && !off).then(|| {
+    let key = (results.kernels.len() >= SAME_FROM && !same_off()).then(|| {
         let mut hasher = FxHasher::default();
         (
             cells.strand.is_reverse(),
@@ -612,8 +621,8 @@ fn path_diagonals(
     let first = contig_at as i64 - query_at as i64;
     let mut diagonals = (first, first);
     for run in &alignment.runs {
-        let length = u64::from(run.length);
-        match run.operation {
+        let length = u64::from(run.length());
+        match run.operation() {
             EditOperation::Deletion => contig_at += length,
             EditOperation::Insertion => query_at += length,
             EditOperation::Match | EditOperation::Substitution => {

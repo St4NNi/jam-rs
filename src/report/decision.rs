@@ -65,7 +65,7 @@ impl FragmentRecord {
             .get(&fragment.contig_index)
             .ok_or(ReportError::UnknownContig(fragment.contig_index))?;
         let alignment = &fragment.alignment;
-        let counts = alignment.counts();
+        let counts = fragment.counts();
         Ok(Self {
             contig: contig.name.clone(),
             contig_length: contig.length,

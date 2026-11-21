@@ -62,7 +62,7 @@ fn contig_scores(
         let aligned = aligned_bases(fragments.iter());
         let mut pairing: HashMap<u32, (u64, u64)> = HashMap::new();
         for fragment in fragments {
-            let counts = fragment.alignment.counts();
+            let counts = fragment.counts();
             let total = pairing.entry(fragment.contig_index).or_default();
             total.0 += counts.matches;
             total.1 += counts.columns();

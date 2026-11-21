@@ -5,7 +5,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::binary::{BinaryError, BinaryScreenReader, MAGIC, ScreenRecord};
-use crate::align::{Alignment, EditOperation, EditRun, Interval, Strand};
+use crate::align::{Alignment, EditOperation, EditRun, Interval, MAX_RUN_LENGTH, Strand};
 use crate::decide::{Fragment, SelectedFragment};
 use crate::screen::{ScreenContig, ScreenEntry};
 use serde::Deserialize;
@@ -238,11 +238,7 @@ fn parse_json_line(line: &str) -> Result<Option<ScreenEntry>, BinaryError> {
                 alignment
                     .validate()
                     .map_err(|_| BinaryError::Corrupt("invalid synthesized pair CIGAR"))?;
-                let frag = Fragment {
-                    contig_index: cid,
-                    query_segments: vec![q_int],
-                    alignment,
-                };
+                let frag = Fragment::new(cid, vec![q_int], alignment);
                 if is_primary != 0 {
                     primary.push(SelectedFragment {
                         new_bases: q_int.len(),
@@ -294,38 +290,35 @@ fn parse_json_line(line: &str) -> Result<Option<ScreenEntry>, BinaryError> {
 
 fn push_cigar_run(runs: &mut Vec<EditRun>, operation: EditOperation, mut length: u64) {
     while length > 0 {
-        let step = u32::try_from(length).unwrap_or(u32::MAX);
-        runs.push(EditRun {
-            operation,
-            length: step,
-        });
+        let step = length.min(u64::from(MAX_RUN_LENGTH)) as u32;
+        runs.push(EditRun::new(operation, step));
         length -= u64::from(step);
     }
 }
 
 fn into_fragment(f: JsonFragment) -> Result<Fragment, BinaryError> {
     let runs = parse_cigar_runs(&f.alignment.cigar)?;
-    Ok(Fragment {
-        contig_index: f.contig_index,
-        query_segments: f.query_segments,
-        alignment: Alignment {
+    Ok(Fragment::new(
+        f.contig_index,
+        f.query_segments,
+        Alignment {
             score: f.alignment.score,
             strand: f.alignment.strand,
             query_interval: f.alignment.query_interval,
             contig_interval: f.alignment.contig_interval,
             runs,
         },
-    })
+    ))
 }
 
 fn parse_cigar_runs(cigar: &str) -> Result<Vec<EditRun>, BinaryError> {
     let mut runs = Vec::new();
-    let mut len = 0u32;
+    let mut len = 0u64;
     for b in cigar.bytes() {
         if b.is_ascii_digit() {
             len = len
                 .checked_mul(10)
-                .and_then(|v| v.checked_add(u32::from(b - b'0')))
+                .and_then(|v| v.checked_add(u64::from(b - b'0')))
                 .ok_or(BinaryError::Corrupt("cigar run length overflow"))?;
             continue;
         }
@@ -339,10 +332,7 @@ fn parse_cigar_runs(cigar: &str) -> Result<Vec<EditRun>, BinaryError> {
         if len == 0 {
             return Err(BinaryError::Corrupt("zero-length cigar run"));
         }
-        runs.push(EditRun {
-            operation,
-            length: len,
-        });
+        push_cigar_run(&mut runs, operation, len);
         len = 0;
     }
     if len != 0 || runs.is_empty() {

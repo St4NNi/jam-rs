@@ -80,6 +80,22 @@ pub(in crate::align) struct AffinePath {
     contig_bases: usize,
 }
 
+impl AffinePath {
+    pub(super) fn new(
+        runs: Vec<EditRun>,
+        score: i32,
+        query_bases: usize,
+        contig_bases: usize,
+    ) -> Self {
+        Self {
+            runs,
+            score,
+            query_bases,
+            contig_bases,
+        }
+    }
+}
+
 impl AlignmentWorkspace {
     /// Extends `core`, an alignment from `align` over the same `input`, by an anchored
     /// semi-global alignment of at most `max_extension` bases beyond each end. The result is
@@ -488,17 +504,27 @@ fn trace_endpoint(
     })
 }
 
-/// The affine score of `runs`.
+/// The affine score of `runs`. Adjacent chunks of the same gap operation share one gap opening.
 fn score_runs(runs: &[EditRun], config: AlignmentConfig) -> i32 {
-    runs.iter().fold(0, |score, run| {
-        let length = i32::try_from(run.length).unwrap_or(i32::MAX);
-        let delta = match run.operation {
+    let mut score = 0i32;
+    let mut previous: Option<EditOperation> = None;
+    for run in runs {
+        let operation = run.operation();
+        let length = i32::try_from(run.length()).unwrap_or(i32::MAX);
+        let delta = match operation {
             EditOperation::Match => config.match_score.saturating_mul(length),
             EditOperation::Substitution => config.mismatch_score.saturating_mul(length),
-            EditOperation::Insertion | EditOperation::Deletion => config
-                .gap_open_score
-                .saturating_add(config.gap_extend_score.saturating_mul(length)),
+            EditOperation::Insertion | EditOperation::Deletion => {
+                let open = if previous == Some(operation) {
+                    0
+                } else {
+                    config.gap_open_score
+                };
+                open.saturating_add(config.gap_extend_score.saturating_mul(length))
+            }
         };
-        score.saturating_add(delta)
-    })
+        score = score.saturating_add(delta);
+        previous = Some(operation);
+    }
+    score
 }
