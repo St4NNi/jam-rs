@@ -252,6 +252,12 @@ pub struct PackedSequence {
 }
 
 impl PackedSequence {
+    /// Reads and checks the block-indexed contig table stored at the front of a packed sequence
+    /// `source` (immediately after its header page).
+    pub fn read_contig_table(source: &dyn ReadAt) -> Result<ContigTable, IndexError> {
+        read_contig_table(source)
+    }
+
     /// Opens a packed sequence with the contig table of its entry, and hints its header.
     pub fn open(source: Arc<dyn ReadAt>, table: impl Into<Arc<ContigTable>>) -> Self {
         source.will_need(0, BASES_AT);

@@ -19,13 +19,16 @@ use iroh::EndpointId;
 use iroh::endpoint::{BindError, ClosedStream, ConnectError, ConnectionError, InvalidSocketAddr};
 use thiserror::Error;
 
-pub use client::{Answer, search};
+pub use client::{Answer, PeerPool, search};
 pub use coordinator::{PEER_CONNECT, PEER_GRACE};
 pub use endpoint::{bind, parse_address};
-pub use protocol::{ALPN, MAX_MESSAGE_BYTES, Reply, SearchRequest};
-pub use server::{Server, ServerLimits};
+pub use protocol::{
+    ALPN, AlignCompleted, AlignReply, AlignTask, MAX_MESSAGE_BYTES, Reply, SearchRequest,
+    WireRequest,
+};
+pub use server::{FAST_QUERY_MAX_BASES, MemoryBudgetFn, Server, ServerLimits};
 pub use settings::SearchSettings;
-pub use shard::{Reopen, ServedShard};
+pub use shard::{DEFAULT_STEAL_THRESHOLD, Reopen, ServedShard};
 
 /// Errors of serving and of remote searches.
 #[derive(Debug, Error)]

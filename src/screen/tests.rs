@@ -700,3 +700,681 @@ fn cut_matches_kept() {
     assert_eq!(whole.primary.len() + whole.alternatives.len(), 1);
     assert_eq!(whole.contigs[0].aligned, 3_000);
 }
+
+#[test]
+fn single_pass_retention_matches_streaming_fallback() {
+    use std::io::Write;
+    let directory = tempfile::tempdir().unwrap();
+    let plasmid_a = random_bases(&mut rng(0x101), 4_000);
+    let plasmid_b = random_bases(&mut rng(0x102), 3_500);
+    let shard = plasmids(
+        directory.path(),
+        &[("plasmid_a", &plasmid_a), ("plasmid_b", &plasmid_b)],
+    );
+    let fasta = [
+        b">c1\n".as_slice(),
+        &random_bases(&mut rng(0x103), 1_000),
+        &plasmid_a,
+        b"\n>noise\n",
+        &random_bases(&mut rng(0x104), 4_000),
+        b"\n>c2\n",
+        &reverse_complement(&plasmid_b),
+        b"\n",
+    ]
+    .concat();
+    let gz_path = directory.path().join("sample.fa.gz");
+    let mut encoder = flate2::write::GzEncoder::new(
+        std::fs::File::create(&gz_path).unwrap(),
+        flate2::Compression::fast(),
+    );
+    encoder.write_all(&fasta).unwrap();
+    encoder.finish().unwrap();
+
+    let dir_retained = directory.path().join("contigs_retained");
+    let dir_fallback = directory.path().join("contigs_fallback");
+    let retained_cfg = ScreenConfig {
+        batch_bases: 5_000,
+        contig_dir: Some(dir_retained.clone()),
+        retained_bytes: DEFAULT_RETAINED_BYTES,
+        ..ScreenConfig::default()
+    };
+    let fallback_cfg = ScreenConfig {
+        batch_bases: 5_000,
+        contig_dir: Some(dir_fallback.clone()),
+        retained_bytes: 0,
+        ..ScreenConfig::default()
+    };
+    let (rep_retained, sum_retained) = screen_path(&shard, &gz_path, &retained_cfg);
+    let (rep_fallback, sum_fallback) = screen_path(&shard, &gz_path, &fallback_cfg);
+    assert_eq!(
+        serde_json::to_string(&rep_retained).unwrap(),
+        serde_json::to_string(&rep_fallback).unwrap()
+    );
+    assert_eq!(sum_retained.reported_entries, sum_fallback.reported_entries);
+    assert_eq!(sum_retained.reported_contigs, sum_fallback.reported_contigs);
+    assert_eq!(sum_retained.alignments, sum_fallback.alignments);
+    assert_eq!(sum_retained.fragments, sum_fallback.fragments);
+
+    let read_gz = |path: &Path| {
+        use std::io::Read;
+        let mut s = String::new();
+        flate2::read::MultiGzDecoder::new(std::fs::File::open(path).unwrap())
+            .read_to_string(&mut s)
+            .unwrap();
+        s
+    };
+    assert_eq!(
+        read_gz(&dir_retained.join("assembly.gz")),
+        read_gz(&dir_fallback.join("assembly.gz"))
+    );
+}
+
+#[test]
+fn cancellation_stops_screen_early() {
+    use std::sync::atomic::AtomicBool;
+    let directory = tempfile::tempdir().unwrap();
+    let plasmid = random_bases(&mut rng(0x201), 3_000);
+    let shard = plasmids(directory.path(), &[("plasmid", &plasmid)]);
+    let path = write_assembly(directory.path(), &[("c1", plasmid)]);
+    let screener = Screener::new(&shard, ScreenConfig::default()).unwrap();
+    let stop = AtomicBool::new(true);
+    let control = crate::search::SearchControl {
+        deadline: None,
+        stop: &stop,
+    };
+    let result = screener.screen_assembly(&path, "assembly", control, &mut |_| Ok(()));
+    assert!(matches!(result, Err(ScreenError::Stopped(_))), "{result:?}");
+}
+
+/// Exact lossless window deduplication across duplicate plasmids, shared cassettes at different
+/// offsets (forward and reverse), and widened windows matches undeduplicated output bit-for-bit
+/// while executing fewer stage-3 alignments.
+#[test]
+fn dedup_windows_matches_undeduplicated_bit_for_bit() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xded0);
+    let exact_plasmid = random_bases(&mut r, 4_000);
+    let cassette = random_bases(&mut r, 3_000);
+    // Two longer plasmids carrying the exact same cassette at different offsets with distinct
+    // flanks far enough away that initial flank-sized windows around the cassette match, plus a
+    // third plasmid whose match triggers window widening (flank = 500 < cassette).
+    let carrier_a = [
+        &random_bases(&mut r, 5_000)[..],
+        &cassette,
+        &random_bases(&mut r, 5_000),
+    ]
+    .concat();
+    let carrier_b = [
+        &random_bases(&mut r, 8_000)[..],
+        &cassette,
+        &random_bases(&mut r, 4_000),
+    ]
+    .concat();
+    let shard = plasmids(
+        directory.path(),
+        &[
+            ("dup_1", &exact_plasmid),
+            ("dup_2", &exact_plasmid),
+            ("dup_3", &exact_plasmid),
+            ("carrier_a", &carrier_a),
+            ("carrier_b", &carrier_b),
+        ],
+    );
+    let contigs = [
+        ("fwd_plasmid", exact_plasmid.clone()),
+        ("rev_cassette", reverse_complement(&cassette)),
+    ];
+    let dedup_cfg = ScreenConfig {
+        flank: 600,
+        dedup_windows: true,
+        rule: DecisionRule {
+            min_query_coverage: "0.2".parse().unwrap(),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..dedup_cfg.clone()
+    };
+    let (rep_dedup, sum_dedup) = screen(&shard, directory.path(), &contigs, &dedup_cfg);
+    let (rep_raw, sum_raw) = screen(&shard, directory.path(), &contigs, &raw_cfg);
+    assert_eq!(names(&rep_dedup), names(&rep_raw));
+    assert_eq!(
+        serde_json::to_string(&rep_dedup).unwrap(),
+        serde_json::to_string(&rep_raw).unwrap()
+    );
+    assert!(
+        sum_dedup.alignments < sum_raw.alignments,
+        "expected dedup ({}) to run fewer alignments than raw ({})",
+        sum_dedup.alignments,
+        sum_raw.alignments
+    );
+}
+
+#[test]
+fn dedup_groups_cap_falls_back_to_singletons() {
+    use super::dedup::{LocatedCandidate, build_dedup_groups_with_cap};
+    use crate::search::{ContigWindows, LocatedEntry, SearchControl};
+    use std::sync::atomic::AtomicBool;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xded1);
+    let seq_a = random_bases(&mut r, 2_000);
+    let seq_b = random_bases(&mut r, 2_000);
+    let shard = plasmids(
+        directory.path(),
+        &[
+            ("a1", &seq_a),
+            ("a2", &seq_a),
+            ("b1", &seq_b),
+            ("b2", &seq_b),
+        ],
+    );
+    let candidates: Vec<LocatedCandidate> = (0..4)
+        .map(|entry| LocatedCandidate {
+            located: LocatedEntry {
+                entry,
+                coverage_bound: 2_000,
+                containment_estimate: 1.0,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: std::iter::once(0..2_000).collect(),
+                }],
+            },
+            packed: shard.packed(entry).unwrap(),
+        })
+        .collect();
+    let stop = AtomicBool::new(false);
+    let control = SearchControl {
+        deadline: None,
+        stop: &stop,
+    };
+
+    // Uncapped groups both duplicate pairs (2 representatives, 2 followers).
+    let grouped = build_dedup_groups_with_cap(&candidates, true, 16_384, control).unwrap();
+    assert_eq!(grouped.len(), 2);
+    assert_eq!(grouped[0].members.len(), 1);
+    assert_eq!(grouped[1].members.len(), 1);
+
+    // Cap allowing only one 2 kb representative keeps the first pair deduplicated and falls back
+    // to singleton groups for the second pair without losing any candidate.
+    let capped = build_dedup_groups_with_cap(&candidates, true, 2_000, control).unwrap();
+    assert_eq!(capped.len(), 3);
+    assert_eq!(capped[0].members.len(), 1);
+    assert!(capped[1].members.is_empty());
+    assert!(capped[2].members.is_empty());
+}
+
+/// Multi-contig entries hitting a fragment-byte limit reuse completed contigs across raises and
+/// match the unconstrained output bit-for-bit.
+#[test]
+fn multi_contig_retry_reuses_completed_contigs() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0x301);
+    let c0 = random_bases(&mut r, 3_000);
+    let c1 = random_bases(&mut r, 3_000);
+    let shard = index_of(directory.path(), &[("multi", &[&c0, &c1])]);
+    let contigs = [("a0", c0), ("a1", c1)];
+    let (expected, _) = screen(&shard, directory.path(), &contigs, &ScreenConfig::default());
+    assert_eq!(expected.len(), 2);
+
+    let mut limited = ScreenConfig::default();
+    limited.align.max_fragment_bytes = 1;
+    limited.align.memory_budget = 1 << 40;
+    let (actual, summary) = screen(&shard, directory.path(), &contigs, &limited);
+    assert_eq!(summary.limited_entries, 0);
+    assert_eq!(
+        serde_json::to_string(&actual).unwrap(),
+        serde_json::to_string(&expected).unwrap()
+    );
+}
+
+#[test]
+fn memory_admission_bounds_concurrent_raises() {
+    use super::dedup::MemoryAdmission;
+    use crate::search::SearchControl;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let admission = Arc::new(MemoryAdmission::new(100));
+    let peak = Arc::new(AtomicU64::new(0));
+    let active = Arc::new(AtomicU64::new(0));
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            let admission = Arc::clone(&admission);
+            let peak = Arc::clone(&peak);
+            let active = Arc::clone(&active);
+            let stop = &stop;
+            scope.spawn(move || {
+                let control = SearchControl {
+                    deadline: None,
+                    stop,
+                };
+                let permit = admission.acquire(60, control).unwrap().unwrap();
+                assert_eq!(permit.bytes(), 60);
+                let now = active.fetch_add(60, Ordering::SeqCst) + 60;
+                peak.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                active.fetch_sub(60, Ordering::SeqCst);
+            });
+        }
+    });
+    assert!(peak.load(Ordering::SeqCst) <= 100);
+    assert_eq!(admission.in_use(), 0);
+
+    // Waiting acquirer wakes promptly when `control.stop` is raised.
+    let held = admission
+        .acquire(
+            80,
+            SearchControl {
+                deadline: None,
+                stop: &stop,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let waiter = std::thread::spawn({
+        let admission = Arc::clone(&admission);
+        let cancel = Arc::clone(&cancel);
+        move || {
+            let control = SearchControl {
+                deadline: None,
+                stop: &cancel,
+            };
+            admission.acquire(60, control).map(|_| ())
+        }
+    });
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    cancel.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        waiter.join().unwrap(),
+        Err(crate::search::Stopped::Asked)
+    ));
+    drop(held);
+    assert_eq!(admission.in_use(), 0);
+}
+
+/// Concurrent multi-assembly retries with tight `MemoryAdmission` inside `Screener::with_pool`
+/// must run retries outside the Rayon pool without deadlocking and match unconstrained results.
+#[test]
+fn concurrent_retries_in_pool_do_not_deadlock() {
+    use crate::search::SearchControl;
+    use std::sync::atomic::AtomicBool;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0x317);
+    let c0 = random_bases(&mut r, 3_000);
+    let c1 = random_bases(&mut r, 3_000);
+    let shard = index_of(directory.path(), &[("multi", &[&c0, &c1])]);
+    let asm_paths: Vec<_> = (0..4)
+        .map(|i| {
+            let path = directory.path().join(format!("asm_{i}.fa"));
+            let fasta = [b">a0\n".as_slice(), &c0, b"\n>a1\n", &c1, b"\n"].concat();
+            std::fs::write(&path, fasta).unwrap();
+            path
+        })
+        .collect();
+    let (expected, _) = screen_path(&shard, &asm_paths[0], &ScreenConfig::default());
+    assert_eq!(expected.len(), 2);
+
+    // Small 2-thread pool with 4 concurrent feeder threads and a tight memory budget big enough
+    // for only one raised retry at a time.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .unwrap();
+    let mut tight = ScreenConfig::default();
+    tight.align.max_fragment_bytes = 1;
+    let one_retry_footprint = tight.align.footprint(2);
+    tight.align.memory_budget = one_retry_footprint + (1 << 20);
+    let screener = Screener::new(&shard, tight).unwrap().with_pool(&pool);
+    let stop = AtomicBool::new(false);
+
+    let results: Vec<(Vec<ScreenEntry>, AssemblySummary)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = asm_paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let screener = &screener;
+                let stop = &stop;
+                scope.spawn(move || {
+                    let mut reported = Vec::new();
+                    let control = SearchControl {
+                        deadline: None,
+                        stop,
+                    };
+                    let summary = screener
+                        .screen_assembly(path, &format!("asm_{i}"), control, &mut |entry| {
+                            reported.push(entry);
+                            Ok(())
+                        })
+                        .unwrap();
+                    (reported, summary)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (reported, summary) in results {
+        assert_eq!(summary.limited_entries, 0);
+        assert_eq!(reported.len(), expected.len());
+        for (a, b) in reported.iter().zip(&expected) {
+            assert_eq!(a.entry, b.entry);
+            assert_eq!(a.covered_bases, b.covered_bases);
+            assert_eq!(a.matches, b.matches);
+        }
+    }
+}
+
+#[test]
+fn acceptance_filter_preserves_raw_and_accepted_counts() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xacc1);
+    let exact = random_bases(&mut r, 4_000);
+    let mutated = with_substitutions(&mut r, &exact, 0.94);
+    let shard = plasmids(
+        directory.path(),
+        &[("exact", &exact), ("divergent", &mutated)],
+    );
+    // Carrier contig holds `exact` embedded in a much longer background so contig share is ~0.25.
+    let long_carrier = [
+        &random_bases(&mut r, 6_000)[..],
+        &exact,
+        &random_bases(&mut r, 6_000),
+    ]
+    .concat();
+    let contigs = [("carrier", long_carrier)];
+
+    // Base screen accepts both `exact` and `divergent` at 0.90 identity.
+    let base_cfg = ScreenConfig::new(DecisionRule {
+        min_identity: 0.90,
+        min_fragment_identity: 0.90,
+        ..DecisionRule::default()
+    });
+    let (raw, raw_sum) = screen(&shard, directory.path(), &contigs, &base_cfg);
+    assert_eq!(names(&raw), ["exact", "divergent"]);
+    assert_eq!(raw_sum.raw_reported_entries, None);
+    assert_eq!(raw_sum.filtered_entries, 0);
+
+    // Pooled + per-fragment identity filter drops `divergent` while keeping `exact`.
+    let id_cfg = ScreenConfig {
+        accept: AcceptFilter {
+            min_fragment_identity: Some(0.98),
+            min_pooled_identity: Some(0.98),
+            min_contig_share: None,
+        },
+        ..base_cfg.clone()
+    };
+    let (kept, sum) = screen(&shard, directory.path(), &contigs, &id_cfg);
+    assert_eq!(names(&kept), ["exact"]);
+    assert_eq!(sum.raw_reported_entries, Some(2));
+    assert_eq!(sum.reported_entries, 1);
+    assert_eq!(sum.filtered_entries, 1);
+
+    // Contig share filter rejects both because carrier contig is 16 kb (aligned share ~0.25 < 0.5).
+    let share_cfg = ScreenConfig {
+        accept: AcceptFilter {
+            min_contig_share: Some(0.5),
+            ..AcceptFilter::default()
+        },
+        ..base_cfg
+    };
+    let (kept_share, sum_share) = screen(&shard, directory.path(), &contigs, &share_cfg);
+    assert!(kept_share.is_empty());
+    assert_eq!(sum_share.raw_reported_entries, Some(2));
+    assert_eq!(sum_share.reported_entries, 0);
+    assert_eq!(sum_share.filtered_entries, 2);
+}
+
+#[test]
+fn acceptance_filter_exact_ratios_and_mosaic_rebuilding() {
+    use super::records::ScreenContig;
+    use crate::align::{Alignment, Interval, Strand, parse_cigar};
+    use crate::decide::{Fragment, SelectedFragment};
+
+    let make_frag = |contig: u32, q: (u64, u64), c: (u64, u64), cigar: &str, score: i32| Fragment {
+        contig_index: contig,
+        query_segments: vec![Interval::new(q.0, q.1).unwrap()],
+        alignment: Alignment {
+            score,
+            strand: Strand::Forward,
+            query_interval: Interval::new(q.0, q.1).unwrap(),
+            contig_interval: Interval::new(c.0, c.1).unwrap(),
+            runs: parse_cigar(cigar).unwrap(),
+        },
+    };
+
+    // 1. Exact scaled integer boundary checks (55/100 at 0.55 and 243/300 at 0.81).
+    for (matches, mismatches, len, limit) in [
+        (55u64, 45u64, 100u64, 0.55f64),
+        (56, 44, 100, 0.56),
+        (67, 33, 100, 0.67),
+        (68, 32, 100, 0.68),
+        (243, 57, 300, 0.81),
+    ] {
+        let cigar = format!("{matches}={mismatches}X");
+        let frag = make_frag(0, (0, len), (0, len), &cigar, matches as i32);
+        let entry = ScreenEntry {
+            kind: "entry",
+            entry: "p".into(),
+            entry_length: len,
+            assembly: "a".into(),
+            covered_bases: len,
+            query_coverage: 1.0,
+            identity: matches as f64 / len as f64,
+            matches,
+            substitutions: mismatches,
+            insertions: 0,
+            deletions: 0,
+            contigs: vec![ScreenContig {
+                id: 0,
+                name: "c0".into(),
+                length: len,
+                aligned: len,
+                identity: matches as f64 / len as f64,
+                score: matches as f64 / len as f64,
+                best_score: 1.0,
+                entries: 1,
+            }],
+            primary: vec![SelectedFragment {
+                new_bases: len,
+                fragment: frag,
+            }],
+            alternatives: Vec::new(),
+            gaps: Vec::new(),
+        };
+        let rule = DecisionRule {
+            min_identity: limit,
+            min_fragment_identity: limit,
+            min_query_coverage: "0.5".parse().unwrap(),
+            ..DecisionRule::default()
+        };
+        let filter = AcceptFilter {
+            min_fragment_identity: Some(limit),
+            min_pooled_identity: Some(limit),
+            min_contig_share: Some(1.0),
+        };
+        assert!(
+            filter.apply(entry, &rule).is_some(),
+            "exact ratio {matches}/{len} must pass {limit}"
+        );
+    }
+
+    // Exact contig-share boundary (55/100 at 0.55 and 243/300 at 0.81).
+    for (aligned, contig_len, share) in [(55u64, 100u64, 0.55f64), (243, 300, 0.81)] {
+        let frag = make_frag(0, (0, aligned), (0, aligned), &format!("{aligned}="), 100);
+        let entry = ScreenEntry {
+            kind: "entry",
+            entry: "p".into(),
+            entry_length: aligned,
+            assembly: "a".into(),
+            covered_bases: aligned,
+            query_coverage: 1.0,
+            identity: 1.0,
+            matches: aligned,
+            substitutions: 0,
+            insertions: 0,
+            deletions: 0,
+            contigs: vec![ScreenContig {
+                id: 0,
+                name: "c0".into(),
+                length: contig_len,
+                aligned,
+                identity: 1.0,
+                score: aligned as f64 / contig_len as f64,
+                best_score: 1.0,
+                entries: 1,
+            }],
+            primary: vec![SelectedFragment {
+                new_bases: aligned,
+                fragment: frag,
+            }],
+            alternatives: Vec::new(),
+            gaps: Vec::new(),
+        };
+        let filter = AcceptFilter {
+            min_contig_share: Some(share),
+            ..AcceptFilter::default()
+        };
+        assert!(filter.apply(entry, &DecisionRule::default()).is_some());
+    }
+
+    // 2. Dropped primary + surviving covering alternative promotes alternative into `primary`,
+    // refreshes `contigs`, and keeps mosaic counts exact.
+    let dropped_primary = make_frag(0, (0, 1_000), (0, 1_000), "1000=", 2_000);
+    let surviving_alt = make_frag(1, (0, 1_000), (0, 1_000), "980=20X", 1_900);
+    let promoted_entry = ScreenEntry {
+        kind: "entry",
+        entry: "p".into(),
+        entry_length: 1_000,
+        assembly: "a".into(),
+        covered_bases: 1_000,
+        query_coverage: 1.0,
+        identity: 1.0,
+        matches: 1_000,
+        substitutions: 0,
+        insertions: 0,
+        deletions: 0,
+        contigs: vec![
+            ScreenContig {
+                id: 0,
+                name: "low_share".into(),
+                length: 10_000,
+                aligned: 1_000,
+                identity: 1.0,
+                score: 0.1,
+                best_score: 0.1,
+                entries: 1,
+            },
+            ScreenContig {
+                id: 1,
+                name: "pure".into(),
+                length: 1_000,
+                aligned: 1_000,
+                identity: 0.98,
+                score: 0.98,
+                best_score: 0.98,
+                entries: 1,
+            },
+        ],
+        primary: vec![SelectedFragment {
+            new_bases: 1_000,
+            fragment: dropped_primary,
+        }],
+        alternatives: vec![surviving_alt],
+        gaps: Vec::new(),
+    };
+    let share_filter = AcceptFilter {
+        min_contig_share: Some(0.5),
+        ..AcceptFilter::default()
+    };
+    let rebuilt = share_filter
+        .apply(promoted_entry, &DecisionRule::default())
+        .expect("surviving alternative should be promoted to primary");
+    assert_eq!(rebuilt.primary.len(), 1);
+    assert!(rebuilt.alternatives.is_empty());
+    assert_eq!(rebuilt.primary[0].fragment.contig_index, 1);
+    assert_eq!(rebuilt.primary[0].new_bases, 1_000);
+    assert_eq!(
+        (
+            rebuilt.covered_bases,
+            rebuilt.matches,
+            rebuilt.substitutions
+        ),
+        (1_000, 980, 20)
+    );
+    assert_eq!(rebuilt.contigs.len(), 1);
+    assert_eq!(rebuilt.contigs[0].id, 1);
+    assert!((rebuilt.contigs[0].identity - 0.98).abs() < 1e-12);
+    assert!((rebuilt.contigs[0].score - 0.98).abs() < 1e-12);
+
+    // 3. Per-contig `min_pooled_identity` drops weak contig even when overall pooled identity
+    // passes, AND surviving multi-copy alternatives do not double-count mosaic matches.
+    let copy_a = make_frag(0, (0, 1_000), (0, 1_000), "1000=", 2_000);
+    let copy_b = make_frag(0, (0, 1_000), (1_000, 2_000), "990=10X", 1_950);
+    let weak_contig_frag = make_frag(1, (0, 200), (0, 200), "160=40X", 200);
+    let multi_entry = ScreenEntry {
+        kind: "entry",
+        entry: "p".into(),
+        entry_length: 1_000,
+        assembly: "a".into(),
+        covered_bases: 1_000,
+        query_coverage: 1.0,
+        identity: 1.0,
+        matches: 1_000,
+        substitutions: 0,
+        insertions: 0,
+        deletions: 0,
+        contigs: vec![
+            ScreenContig {
+                id: 0,
+                name: "tandem".into(),
+                length: 2_000,
+                aligned: 2_000,
+                identity: 0.995,
+                score: 0.995,
+                best_score: 0.995,
+                entries: 1,
+            },
+            ScreenContig {
+                id: 1,
+                name: "weak".into(),
+                length: 200,
+                aligned: 200,
+                identity: 0.8,
+                score: 0.8,
+                best_score: 0.8,
+                entries: 1,
+            },
+        ],
+        primary: vec![SelectedFragment {
+            new_bases: 1_000,
+            fragment: copy_a,
+        }],
+        alternatives: vec![copy_b, weak_contig_frag],
+        gaps: Vec::new(),
+    };
+    let pooled_filter = AcceptFilter {
+        min_pooled_identity: Some(0.95),
+        ..AcceptFilter::default()
+    };
+    let rebuilt_multi = pooled_filter
+        .apply(multi_entry, &DecisionRule::default())
+        .expect("tandem contig should survive while weak contig is dropped");
+    assert_eq!(rebuilt_multi.contigs.len(), 1);
+    assert_eq!(rebuilt_multi.contigs[0].id, 0);
+    assert_eq!(rebuilt_multi.primary.len(), 1);
+    assert_eq!(rebuilt_multi.alternatives.len(), 1);
+    // Mosaic counts only the primary non-overlapping coverage (1000 matches, NOT 1990).
+    assert_eq!(
+        (
+            rebuilt_multi.covered_bases,
+            rebuilt_multi.matches,
+            rebuilt_multi.substitutions
+        ),
+        (1_000, 1_000, 0)
+    );
+}

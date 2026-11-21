@@ -1055,3 +1055,54 @@ fn slices_take_all() {
         |list: &Vec<EntryEvent>| matches!(list.last(), Some(EntryEvent::Unfinished { .. }));
     assert!(events.values().all(unfinished), "{events:?}");
 }
+
+/// Stage 3 query tables are built lazily only once at least one candidate entry is located.
+#[test]
+fn prepared_query_built_lazily() {
+    let directory = tempfile::tempdir().unwrap();
+    let (shard, planted) = planted_shard(directory.path());
+    let unrelated = random_bases(&mut rng(0x1a27), QUERY_LENGTH);
+    let config = config(SearchStage::Align);
+    let searcher = Searcher::new(&shard).unwrap();
+
+    let missing = searcher.share_query(&unrelated, false, &config, (u64::MAX, None));
+    assert!(!missing.is_prepared());
+    let stop = AtomicBool::new(false);
+    let control = SearchControl {
+        deadline: None,
+        stop: &stop,
+    };
+    let (sender, receiver) = sync_channel(64);
+    let summary = searcher
+        .search_prepared(
+            &unrelated,
+            false,
+            &config,
+            control,
+            &sender,
+            (None, Some(&missing), BatchParts::default()),
+        )
+        .unwrap();
+    drop(sender);
+    assert_eq!(receiver.iter().count(), 0);
+    assert_eq!(summary.align.entries, 0);
+    assert!(!missing.is_prepared());
+
+    let present = searcher.share_query(&planted, false, &config, (u64::MAX, None));
+    assert!(!present.is_prepared());
+    let (sender, receiver) = sync_channel(64);
+    let summary = searcher
+        .search_prepared(
+            &planted,
+            false,
+            &config,
+            control,
+            &sender,
+            (None, Some(&present), BatchParts::default()),
+        )
+        .unwrap();
+    drop(sender);
+    let _ = receiver.iter().count();
+    assert_eq!(summary.align.confirmed_entries, 2);
+    assert!(present.is_prepared());
+}

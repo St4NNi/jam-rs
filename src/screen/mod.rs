@@ -6,6 +6,7 @@ mod assembly;
 mod batch;
 mod contig_output;
 mod decision;
+mod dedup;
 #[cfg(test)]
 mod forward_tests;
 mod fragments;
@@ -18,7 +19,9 @@ mod turn;
 
 pub use assembly::{EntrySink, Screener};
 pub use key_filter::{FILTER_WARNING_BYTES, KeyFilter};
-pub use records::{AssemblyFailure, AssemblySummary, CompactEntry, ScreenContig, ScreenEntry};
+pub use records::{
+    AcceptFilter, AssemblyFailure, AssemblySummary, CompactEntry, ScreenContig, ScreenEntry,
+};
 
 use crate::align::AlignmentError;
 use crate::decide::{DecideError, DecisionRule};
@@ -27,7 +30,7 @@ use crate::loss::LossError;
 use crate::search::{AlignStageConfig, AlignStageError};
 use crate::search::{SearchError, Stopped};
 use crate::seeds::SeedError;
-use contig_output::write_contigs;
+use contig_output::{RetainedContig, write_contigs, write_retained_contigs};
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -84,7 +87,18 @@ pub struct ScreenConfig {
     /// Walk the copies of low-complexity query k-mers, as `jam search` does. Off by default:
     /// matches found only through them mean little and can take very long.
     pub low_complexity_walks: bool,
+    /// Byte cap for retaining hit batch pieces (and contigs for `--contig-dir`) in RAM during
+    /// pass 1 to avoid re-reading and re-decompressing assembly files in pass 2.
+    pub retained_bytes: usize,
+    /// Deduplicate stage-3 alignments across candidate entries in the same batch whose located
+    /// alignment windows have byte-for-byte identical bases and identical contig-edge flags.
+    pub dedup_windows: bool,
+    /// Optional in-process exact acceptance filter applied to reported entries before emission.
+    pub accept: AcceptFilter,
 }
+
+/// Default per-assembly RAM cap for single-pass hit piece retention (128 MiB).
+pub const DEFAULT_RETAINED_BYTES: usize = 128 << 20;
 
 impl ScreenConfig {
     /// Bases by which the pieces of a long contig overlap: a flank on each side of a cut, so
@@ -105,6 +119,9 @@ impl ScreenConfig {
             contig_dir: None,
             survey_only: false,
             low_complexity_walks: false,
+            retained_bytes: DEFAULT_RETAINED_BYTES,
+            dedup_windows: true,
+            accept: AcceptFilter::default(),
         }
     }
 
@@ -112,6 +129,7 @@ impl ScreenConfig {
     pub fn validate(&self) -> Result<(), ScreenError> {
         self.rule.validate()?;
         self.align.validate()?;
+        self.accept.validate()?;
         if self.flank == 0 {
             return Err(ScreenError::InvalidConfig("the flank must be at least 1"));
         }

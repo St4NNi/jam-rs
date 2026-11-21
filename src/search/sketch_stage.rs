@@ -191,11 +191,7 @@ pub fn sketch_stage_known(
     control.check()?;
     let entries = seed_file.entry_count() as u32;
     let (held, held_starts) = frequent_starts(color_sets, &frequent, query, entries);
-    let frequent = Frequent {
-        positions: query.sorted_positions(&frequent_seeds),
-        held,
-        held_starts,
-    };
+    let frequent = Frequent { held, held_starts };
     let mut candidates: Vec<(PossibleEntry, u64)> = seed_hits
         .par_chunk_by(|a, b| a.0 == b.0)
         .filter_map(|hits| {
@@ -380,9 +376,6 @@ fn split_frequent(
 
 /// What stage 1 knows of the frequent seeds for every entry.
 struct Frequent {
-    /// The query starts of all frequent seeds, ascending; an entry in any frequent color set
-    /// counts them all as possibly hit, which can only raise its bound.
-    positions: Vec<u32>,
     /// For each entry, the index in `held_starts` of the query starts of the frequent seeds
     /// whose color sets hold it, or `NOT_HELD`.
     held: Vec<u32>,
@@ -501,8 +494,6 @@ fn possible_entry(
         positions.sort_unstable();
         positions.dedup();
         hit_starts = positions.len() as u64;
-        positions.extend_from_slice(&frequent.positions);
-        positions.sort_unstable();
     }
     let coverage_bound = bound.bound(&positions);
     let candidate = PossibleEntry {

@@ -142,6 +142,12 @@ pub(super) fn align_budget_from(free: Option<u64>, taken: u64, searches: usize) 
     align_budget_of(free, taken, 0, searches)
 }
 
+/// Computes the current stage 3 memory budget from live cgroup/host free room (with reclaimable
+/// file pages subtracted), without logging on every request.
+pub(super) fn dynamic_align_budget(taken: u64, searches: usize) -> u64 {
+    align_budget_of(free_room(), taken, 0, searches)
+}
+
 /// The RAM free now for the process: the room of its cgroup, or the RAM the machine has
 /// available, whichever is less.
 pub(super) fn free_room() -> Option<u64> {

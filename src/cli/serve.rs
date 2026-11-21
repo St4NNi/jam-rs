@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::CliError;
-use super::memory::align_budget;
+use super::memory::{align_budget, dynamic_align_budget};
 use super::storage::{CacheArgs, ShardStorage, shard_name};
 use crate::search::SearchConfig;
 use crate::service::{
@@ -65,13 +65,22 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
     let shard = shards
         .pop()
         .ok_or_else(|| CliError::Usage("no shard".into()))?;
+    let location = lock(&storage).location(&args.shard)?;
     let name = shard_name(&args.shard);
-    let shard = ServedShard::new(name, shard)?.with_reopen(reopen(&storage, args));
+    let shard = ServedShard::new(name, shard)?
+        .with_location(location)
+        .with_reopen(reopen(&storage, args));
     let mut config = SearchConfig {
         threads: args.threads.unwrap_or(0),
         ..SearchConfig::default()
     };
-    config.align.memory_budget = align_budget(lock(&storage).ram_budget(), args.searches);
+    let ram_budget = lock(&storage).ram_budget();
+    config.align.memory_budget = align_budget(ram_budget, args.searches);
+    let budget_storage = Arc::clone(&storage);
+    let dynamic_budget = Arc::new(move |active_searches: usize| {
+        let taken = lock(&budget_storage).ram_budget();
+        dynamic_align_budget(taken, active_searches.max(1))
+    });
     let limits = ServerLimits {
         searches: args.searches,
         queue: args.queue,
@@ -83,7 +92,9 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
         let sockets = endpoint.bound_sockets();
         let addresses: Vec<String> = sockets.iter().map(|at| format!("{id}@{at}")).collect();
         println!("{}", addresses.join(" "));
-        let router = Server::new(endpoint, shard, args.peer.clone(), config, limits).spawn();
+        let router = Server::new(endpoint, shard, args.peer.clone(), config, limits)
+            .with_memory_budget(dynamic_budget)
+            .spawn();
         let stopped = stop_signal().await;
         let shutdown = router.shutdown().await;
         stopped.map_err(ServiceError::from)?;

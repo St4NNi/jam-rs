@@ -56,6 +56,7 @@ fn request(deadline_ms: Option<u64>) -> SearchRequest {
         settings: SearchSettings::of(&search_config(2)),
         deadline_ms,
         local_only: false,
+        include_debug: false,
     }
 }
 
@@ -370,7 +371,9 @@ fn records_cross_postcard() {
         deadline: None,
         stop: &stop,
     };
-    shard.search(&request(None), &search_config(2), control, &replies);
+    let mut debug_request = request(None);
+    debug_request.include_debug = true;
+    shard.search(&debug_request, &search_config(2), control, &replies);
     drop(replies);
     let mut records = Vec::new();
     while let Some(reply) = received.blocking_recv() {
@@ -454,4 +457,473 @@ fn replaced_shard_reopened() {
     let failed = local_lines(&shard).concat();
     assert!(failed.contains("retry"), "{failed}");
     assert_eq!(local_lines(&shard), expected);
+}
+
+#[test]
+fn searcher_plan_cache_reused() {
+    let directory = tempfile::tempdir().unwrap();
+    let shard = build(directory.path(), "alpha", 11);
+    assert_eq!(shard.cached_plans(), 0);
+    let first = local_lines(&shard);
+    assert_eq!(shard.cached_plans(), 1);
+    let second = local_lines(&shard);
+    assert_eq!(shard.cached_plans(), 1);
+    assert_eq!(first, second);
+}
+
+#[test]
+fn align_omits_debug_records_by_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let shard = build(directory.path(), "alpha", 11);
+    let default_lines = local_lines(&shard);
+    assert!(confirms(&default_lines, "alpha"), "{default_lines:?}");
+    assert!(
+        !default_lines.iter().any(|l| {
+            l.contains("\"kind\":\"possible\"")
+                || l.contains("\"kind\":\"located\"")
+                || l.contains("\"kind\":\"dropped\"")
+        }),
+        "debug events should be omitted by default: {default_lines:?}"
+    );
+    let (replies, mut received) = mpsc::channel(1_024);
+    let stop = AtomicBool::new(false);
+    let control = SearchControl {
+        deadline: None,
+        stop: &stop,
+    };
+    let mut debug_request = request(None);
+    debug_request.include_debug = true;
+    shard.search(&debug_request, &search_config(2), control, &replies);
+    drop(replies);
+    let mut debug_lines = Vec::new();
+    while let Some(reply) = received.blocking_recv() {
+        debug_lines.push(line(reply));
+    }
+    assert!(
+        debug_lines
+            .iter()
+            .any(|l| l.contains("\"kind\":\"possible\""))
+            && debug_lines
+                .iter()
+                .any(|l| l.contains("\"kind\":\"located\"")),
+        "include_debug=true should emit possible and located events: {debug_lines:?}"
+    );
+}
+
+#[test]
+fn raw_reply_classification_matches_postcard() {
+    use super::protocol::{RawReplyKind, classify_reply_frame};
+    let directory = tempfile::tempdir().unwrap();
+    let shard = build(directory.path(), "alpha", 11);
+    let (replies, mut received) = mpsc::channel(1_024);
+    let stop = AtomicBool::new(false);
+    let control = SearchControl {
+        deadline: None,
+        stop: &stop,
+    };
+    let mut debug_request = request(None);
+    debug_request.include_debug = true;
+    shard.search(&debug_request, &search_config(2), control, &replies);
+    drop(replies);
+    let mut seen_record = 0usize;
+    let mut seen_summary = 0usize;
+    while let Some(reply) = received.blocking_recv() {
+        let bytes = postcard::to_allocvec(&reply).unwrap();
+        let kind = classify_reply_frame(&bytes);
+        match reply {
+            Reply::Summary { .. } => {
+                assert_eq!(kind, RawReplyKind::Summary);
+                seen_summary += 1;
+            }
+            Reply::Possible { .. }
+            | Reply::Located { .. }
+            | Reply::Confirmed { .. }
+            | Reply::Dropped { .. }
+            | Reply::Unfinished { .. } => {
+                assert_eq!(kind, RawReplyKind::Record);
+                seen_record += 1;
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert!(seen_record >= 3 && seen_summary == 1);
+    assert_eq!(
+        classify_reply_frame(
+            &postcard::to_allocvec(&Reply::Refused { reason: "x".into() }).unwrap()
+        ),
+        RawReplyKind::Refused
+    );
+    assert_eq!(
+        classify_reply_frame(&postcard::to_allocvec(&Reply::End).unwrap()),
+        RawReplyKind::End
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_pool_reuses_and_reconnects() {
+    let directory = tempfile::tempdir().unwrap();
+    let secret = SecretKey::generate();
+    let ep1 = bind(secret.clone(), &["127.0.0.1:0".parse().unwrap()])
+        .await
+        .unwrap();
+    let bound = ep1
+        .bound_sockets()
+        .into_iter()
+        .find(|s| s.is_ipv4())
+        .unwrap();
+    let peer_addr = EndpointAddr::new(ep1.id()).with_ip_addr(bound);
+    let router1 = Server::new(
+        ep1,
+        build(directory.path(), "alpha", 11),
+        Vec::new(),
+        search_config(2),
+        ServerLimits::default(),
+    )
+    .spawn();
+    let client = endpoint().await;
+    let pool = PeerPool::new();
+    let req = request(None);
+
+    let first_conn = pool.connect(&client, &peer_addr).await.unwrap();
+    let second_conn = pool.connect(&client, &peer_addr).await.unwrap();
+    assert_eq!(first_conn.stable_id(), second_conn.stable_id());
+    assert_eq!(pool.cached_count(), 1);
+
+    let mut ans1 = pool.search(&client, peer_addr.clone(), &req).await.unwrap();
+    let mut lines1 = Vec::new();
+    while let Some(reply) = ans1.next().await.unwrap() {
+        lines1.push(line(reply));
+    }
+    lines1.sort();
+    assert!(confirms(&lines1, "alpha"));
+
+    // Closing the cached connection forces transparent reconnect on the next search.
+    first_conn.close(0u32.into(), b"reset");
+    let mut ans2 = pool.search(&client, peer_addr.clone(), &req).await.unwrap();
+    let mut lines2 = Vec::new();
+    while let Some(reply) = ans2.next().await.unwrap() {
+        lines2.push(line(reply));
+    }
+    lines2.sort();
+    assert_eq!(lines2, lines1);
+    let reconnected = pool.connect(&client, &peer_addr).await.unwrap();
+    assert_ne!(reconnected.stable_id(), first_conn.stable_id());
+
+    // Shutting down the peer and rebinding the same node identity on a fresh port also reconnects.
+    router1.shutdown().await.unwrap();
+    drop(router1);
+    let ep2 = bind(secret, &["127.0.0.1:0".parse().unwrap()])
+        .await
+        .unwrap();
+    let peer_addr2 = address(&ep2);
+    let shard2 = ServedShard::new(
+        "alpha".into(),
+        Shard::open(&directory.path().join("alpha.jam")).unwrap(),
+    )
+    .unwrap();
+    let router2 = Server::new(
+        ep2,
+        shard2,
+        Vec::new(),
+        search_config(2),
+        ServerLimits::default(),
+    )
+    .spawn();
+
+    let mut ans3 = pool.search(&client, peer_addr2, &req).await.unwrap();
+    let mut lines3 = Vec::new();
+    while let Some(reply) = ans3.next().await.unwrap() {
+        lines3.push(line(reply));
+    }
+    lines3.sort();
+    assert_eq!(lines3, lines1);
+    router2.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_lane_and_dynamic_memory_budget() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let directory = tempfile::tempdir().unwrap();
+    let shard = build(directory.path(), "alpha", 11);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_seen = Arc::clone(&calls);
+    let mut config = search_config(4);
+    config.threads = 4;
+    let server = Server::new(
+        endpoint().await,
+        shard,
+        Vec::new(),
+        config,
+        ServerLimits {
+            searches: 2,
+            queue: 4,
+        },
+    )
+    .with_memory_budget(Arc::new(move |active| {
+        assert!(active >= 1);
+        calls_seen.fetch_add(1, Ordering::Relaxed);
+        64 << 20
+    }));
+    let router = server.spawn();
+    let client = endpoint().await;
+    let lines = remote_lines(&client, &router, &request(None)).await;
+    assert!(confirms(&lines, "alpha"), "{lines:?}");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    router.shutdown().await.unwrap();
+}
+
+/// Over S3-backed shards, a peer that finishes its own shard early steals stage-3 alignment
+/// entries from an overloaded coordinator shard and produces identical output to local search.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s3_work_stealing_matches_local() {
+    use crate::index::{Location, ShardOptions};
+    use crate::storage::{S3Config, S3Limits};
+    use crate::test_support::{runtime, serve_directory};
+
+    let served = tempfile::tempdir().unwrap();
+    let mut random = rng(0x57ea1);
+    let q = query();
+    // Heavy shard: 12 entries all containing the planted query so stage-3 backlog triggers stealing.
+    let heavy_inputs: Vec<EntryInput> = (0..12)
+        .map(|index| {
+            let mut planted = random_bases(&mut random, 20_000);
+            let copy = with_substitutions(&mut random, &q, 0.99);
+            planted.splice(6_000..6_000 + QUERY_LENGTH, copy);
+            let path = served.path().join(format!("heavy_entry{index}.fa"));
+            let mut text = format!(">heavy_contig{index}\n").into_bytes();
+            text.extend_from_slice(&planted);
+            std::fs::write(&path, text).unwrap();
+            EntryInput {
+                name: format!("heavy_entry{index}"),
+                path,
+            }
+        })
+        .collect();
+    build_shard(
+        &heavy_inputs,
+        &served.path().join("heavy.jam"),
+        &build_options(served.path(), 2),
+    )
+    .unwrap();
+
+    // Light shard: 2 unrelated entries, finishes stage 1 immediately and becomes an idle peer.
+    let light_inputs: Vec<EntryInput> = (0..2)
+        .map(|index| {
+            let path = served.path().join(format!("light_entry{index}.fa"));
+            let mut text = format!(">light_contig{index}\n").into_bytes();
+            text.extend_from_slice(&random_bases(&mut random, 12_000));
+            std::fs::write(&path, text).unwrap();
+            EntryInput {
+                name: format!("light_entry{index}"),
+                path,
+            }
+        })
+        .collect();
+    build_shard(
+        &light_inputs,
+        &served.path().join("light.jam"),
+        &build_options(served.path(), 2),
+    )
+    .unwrap();
+
+    let (mock_s3, asked) = serve_directory(served.path());
+    let s3 = S3Config::new(
+        "local",
+        Some(mock_s3.address.as_str()),
+        true,
+        S3Limits::default(),
+        runtime(),
+    )
+    .unwrap()
+    .unsigned();
+    let heavy_loc = Location::s3("s3://bucket/heavy.jam", &s3).unwrap();
+    let light_loc = Location::s3("s3://bucket/light.jam", &s3).unwrap();
+
+    let (expected, heavy_served, light_served) = tokio::task::block_in_place(|| {
+        let heavy_local = ServedShard::new(
+            "heavy".into(),
+            Shard::open_with(&heavy_loc, &ShardOptions::default()).unwrap(),
+        )
+        .unwrap();
+        let light_local = ServedShard::new(
+            "light".into(),
+            Shard::open_with(&light_loc, &ShardOptions::default()).unwrap(),
+        )
+        .unwrap();
+        let mut expected = local_lines(&heavy_local);
+        expected.extend(local_lines(&light_local));
+        expected.sort();
+
+        let heavy_served = ServedShard::new(
+            "heavy".into(),
+            Shard::open_with(&heavy_loc, &ShardOptions::default()).unwrap(),
+        )
+        .unwrap()
+        .with_location(heavy_loc)
+        .with_steal_threshold(1);
+        let light_served = ServedShard::new(
+            "light".into(),
+            Shard::open_with(&light_loc, &ShardOptions::default()).unwrap(),
+        )
+        .unwrap()
+        .with_location(light_loc);
+        (expected, heavy_served, light_served)
+    });
+
+    let budget_tick = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let tick_clone = std::sync::Arc::clone(&budget_tick);
+    let light_server = Server::new(
+        endpoint().await,
+        light_served,
+        Vec::new(),
+        search_config(2),
+        ServerLimits::default(),
+    )
+    .with_memory_budget(std::sync::Arc::new(move |_| {
+        let step = tick_clone.fetch_add(1, Ordering::Relaxed);
+        (64 << 20) + step * (1 << 20)
+    }));
+    let light_handle = light_server.clone();
+    let light_router = light_server.spawn();
+
+    let mut heavy_config = search_config(1);
+    heavy_config.threads = 1;
+    let coordinator = Server::new(
+        endpoint().await,
+        heavy_served,
+        vec![address(light_router.endpoint())],
+        heavy_config,
+        ServerLimits::default(),
+    )
+    .spawn();
+
+    let client = endpoint().await;
+    let actual = remote_lines(&client, &coordinator, &request(None)).await;
+    assert_eq!(actual, expected);
+    assert!(
+        light_handle.stolen_completed() >= 2,
+        "idle peer should have stolen multiple stage-3 entries (got {})",
+        light_handle.stolen_completed()
+    );
+    assert!(
+        light_handle.prepared_cache_hits() > 0,
+        "CachedPrepared should hit even when dynamic memory_budget varies per task"
+    );
+    let seq_reads = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|key| *key == "heavy.jamseq")
+        .count();
+    assert!(seq_reads > 0, "expected S3 reads against heavy.jamseq");
+
+    coordinator.shutdown().await.unwrap();
+    light_router.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn align_remote_security_and_fast_lane_isolation() {
+    use super::protocol::{ALPN, AlignReply, AlignTask};
+    use super::server::BUSY;
+    use crate::index::Location;
+
+    assert_eq!(ALPN, b"jam/3");
+
+    let directory = tempfile::tempdir().unwrap();
+    let local_shard = build(directory.path(), "alpha", 11)
+        .with_location(Location::File(directory.path().join("alpha.jam")));
+    assert!(
+        !local_shard.can_steal(),
+        "local file shards must not enable cross-shard stealing"
+    );
+
+    let server = Server::new(
+        endpoint().await,
+        local_shard,
+        Vec::new(),
+        search_config(2),
+        ServerLimits {
+            searches: 2,
+            queue: 4,
+        },
+    );
+    let handle = server.clone();
+    let router = server.spawn();
+    let addr = address(router.endpoint());
+    let client = endpoint().await;
+    let pool = PeerPool::new();
+
+    let base_task = |loc: &str, offset: u64, bytes: u64| AlignTask {
+        shard: "alpha".into(),
+        query_name: "q".into(),
+        bases: query(),
+        circular: false,
+        settings: super::SearchSettings::of(&search_config(2)),
+        deadline_ms: Some(5_000),
+        entry: 0,
+        entry_name: "e0".into(),
+        coverage_bound: 1_000,
+        containment_estimate: 1.0,
+        sequence_location: loc.into(),
+        sequence_file_bytes: 1_000,
+        sequence_offset: offset,
+        sequence_bytes: bytes,
+        sequence_table_bytes: 0,
+        alignment_windows: Vec::new(),
+    };
+
+    // 1. Non-s3:// sequence_location must be refused (never open arbitrary local files).
+    let local_reply = pool
+        .align_task(
+            &client,
+            addr.clone(),
+            &base_task(
+                &directory.path().join("alpha.jamseq").to_string_lossy(),
+                0,
+                100,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(local_reply, AlignReply::Refused { .. }),
+        "{local_reply:?}"
+    );
+
+    // 2. Overflowing sequence_offset + sequence_bytes must be refused cleanly.
+    let overflow_reply = pool
+        .align_task(
+            &client,
+            addr.clone(),
+            &base_task("s3://bucket/alpha.jamseq", u64::MAX, 16),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(overflow_reply, AlignReply::Refused { .. }),
+        "{overflow_reply:?}"
+    );
+
+    // 3. When general lane is full, answer_align must return BUSY without taking the reserved
+    // fast lane, and a small interactive search must still succeed on the fast lane.
+    let held_general = handle.hold_general_permit().await;
+    let busy_reply = pool
+        .align_task(
+            &client,
+            addr.clone(),
+            &base_task("s3://bucket/alpha.jamseq", 0, 100),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(busy_reply, AlignReply::Refused { ref reason } if reason == BUSY),
+        "{busy_reply:?}"
+    );
+    let fast_lines = remote_lines(&client, &router, &request(None)).await;
+    assert!(confirms(&fast_lines, "alpha"), "{fast_lines:?}");
+    drop(held_general);
+
+    router.shutdown().await.unwrap();
 }

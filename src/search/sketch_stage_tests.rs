@@ -144,22 +144,78 @@ fn frequent_seeds_count() {
     };
     let kept = run(&shard, &query, 2_500, limits);
     assert!(kept.iter().any(|(entry, _)| *entry == 0));
-    // With no room for seed hits every seed is frequent. The entries in their color sets keep
-    // the full bound; the unrelated entry is in none of them and is left out.
+    // With no room for seed hits every seed is frequent. Each entry keeps the exact coverage bound
+    // of the frequent seeds whose color sets hold it, matching an unlimited expansion; the
+    // unrelated entry is in none of them and is left out.
     let limits = SketchLimits {
         frequent_seed_entries: u64::MAX,
         max_seed_hits: 0,
     };
-    let kept = run(&shard, &query, 2_500, limits);
+    let unlimited_kept = run(&shard, &query, 1_000, UNLIMITED);
+    let kept = run(&shard, &query, 1_000, limits);
+    assert_eq!(kept, unlimited_kept);
+    // Entry 2 only holds the first 1,500 bases, so it does not inherit the full bound from 0 and 1.
+    let kept = run(&shard, &query, 3_500, limits);
     assert_eq!(
         kept.iter().map(|(entry, _)| *entry).collect::<Vec<_>>(),
-        [0, 1, 2]
+        [0, 1]
     );
-    assert!(kept.iter().all(|(_, bound)| *bound == 5_000));
     // Every seed is frequent, and each entry still counts only the seeds of its color sets.
     let estimates = estimates(&shard, &query, limits);
     assert!(estimates[0] > 0.8, "{estimates:?}");
     assert!(estimates[2] > 0.15 && estimates[2] < 0.45, "{estimates:?}");
+}
+
+/// An entry that shares one frequent seed with other entries keeps only its own frequent seed
+/// positions and does not inherit unrelated frequent seed positions from other entries.
+#[test]
+fn frequent_positions_per_entry() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0xf2e1);
+    let head = random_bases(&mut random, 300);
+    let tail = random_bases(&mut random, 4_700);
+    let query = [head.clone(), tail.clone()].concat();
+    // Entries 0..3 hold the full query, making both head and tail seeds frequent at limit 2.
+    // Entry 3 holds only the short head, so it shares frequent seeds in 0..300 only.
+    let mut entries: Vec<Vec<Vec<u8>>> = (0..3)
+        .map(|_| vec![[random_bases(&mut random, 400), query.clone()].concat()])
+        .collect();
+    entries.push(vec![
+        [
+            random_bases(&mut random, 400),
+            head,
+            random_bases(&mut random, 400),
+        ]
+        .concat(),
+    ]);
+    let mut options = build_options(directory.path(), 2);
+    options.bucket_bits = Some(20);
+    let output = directory.path().join("shard.jam");
+    build_shard(
+        &write_entries(directory.path(), &entries),
+        &output,
+        &options,
+    )
+    .unwrap();
+    let shard = Shard::open(&output).unwrap();
+    let limits = SketchLimits {
+        frequent_seed_entries: 2,
+        max_seed_hits: u64::MAX,
+    };
+    let unlimited = run(&shard, &query, 1_000, UNLIMITED);
+    let frequent = run(&shard, &query, 1_000, limits);
+    assert_eq!(frequent, unlimited);
+    let entry3 = frequent.iter().find(|(entry, _)| *entry == 3).unwrap().1;
+    assert!(
+        entry3 < 2_500,
+        "entry 3 inherited unrelated frequent positions: {entry3}"
+    );
+    // Requiring 3,500 bases drops entry 3 even though it shares frequent seeds with entries 0..3.
+    let kept = run(&shard, &query, 3_500, limits);
+    assert_eq!(
+        kept.iter().map(|(entry, _)| *entry).collect::<Vec<_>>(),
+        [0, 1, 2]
+    );
 }
 
 #[test]

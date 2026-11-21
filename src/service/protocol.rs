@@ -8,6 +8,7 @@ use super::settings::SearchSettings;
 use crate::report::{
     Confirmed, Dropped, Located, Possible, Record, ShardRecord, Summary, Unfinished,
 };
+use crate::search::{AlignStageWork, DropReason};
 use futures_util::{SinkExt, StreamExt};
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::de::DeserializeOwned;
@@ -17,7 +18,7 @@ use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
 /// The ALPN of the protocol. Its last part is the version, so a client and a server of other
 /// versions do not connect.
-pub const ALPN: &[u8] = b"jam/2";
+pub const ALPN: &[u8] = b"jam/3";
 
 /// The largest message, so a damaged length cannot claim unbounded memory. It also bounds the
 /// query length.
@@ -39,6 +40,74 @@ pub struct SearchRequest {
     /// Search the server's own shard only. A coordinator sets it for its peers, so peers that
     /// name each other do not loop.
     pub local_only: bool,
+    /// Include `Possible`, `Located`, and `Dropped` events in the reply stream for align-level
+    /// searches. When false (default), only `Confirmed`, `Unfinished`, `Summary`, and `End` are
+    /// sent for align searches.
+    pub include_debug: bool,
+}
+
+/// One located entry's stage-3 alignment task stolen by an idle peer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AlignTask {
+    /// Shard name owning this entry.
+    pub shard: String,
+    /// Query name carried in any `Confirmed` record.
+    pub query_name: String,
+    /// Query bases.
+    pub bases: Vec<u8>,
+    /// Whether the query is circular.
+    pub circular: bool,
+    /// Client search settings applied against the peer's base config.
+    pub settings: SearchSettings,
+    /// Remaining deadline in milliseconds from receipt.
+    pub deadline_ms: Option<u64>,
+    /// Entry index in the owning shard.
+    pub entry: u32,
+    /// Entry name in the owning shard.
+    pub entry_name: String,
+    /// Stage-2 coverage bound.
+    pub coverage_bound: u64,
+    /// Stage-2 containment estimate.
+    pub containment_estimate: f64,
+    /// Path or `s3://bucket/key` of the sequence file holding this entry's packed sequence.
+    pub sequence_location: String,
+    /// Total byte length of the sequence file (for `S3Object::open`).
+    pub sequence_file_bytes: u64,
+    /// Byte offset of the entry's packed sequence within the sequence file.
+    pub sequence_offset: u64,
+    /// Byte length of the entry's packed sequence.
+    pub sequence_bytes: u64,
+    /// Expected encoded byte length of the contig table stored in the entry's packed sequence.
+    pub sequence_table_bytes: u64,
+    /// Alignment windows per contig as `(contig_index, Vec<(start, end)>)`.
+    pub alignment_windows: Vec<(u32, Vec<(u64, u64)>)>,
+}
+
+/// A request sent on one QUIC bidirectional stream.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum WireRequest {
+    /// Normal search over one shard (and its peers unless `local_only`).
+    Search(SearchRequest),
+    /// Stolen stage-3 alignment task for one located entry.
+    Align(AlignTask),
+}
+
+/// Result payload of a completed remote stage-3 alignment task.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AlignCompleted {
+    pub confirmed: Option<Confirmed>,
+    pub dropped: Option<DropReason>,
+    pub work: AlignStageWork,
+    pub resource_incomplete: bool,
+}
+
+/// A peer's response to one `AlignTask`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AlignReply {
+    /// Stage 3 completed on the peer; carries the resulting `Confirmed` record or `DropReason`.
+    Completed(Box<AlignCompleted>),
+    /// Peer has no idle capacity or could not open the sequence; caller falls back locally.
+    Refused { reason: String },
 }
 
 /// A message from the server: the records of every shard, each shard ending with one summary,
@@ -115,6 +184,36 @@ pub fn framed(send: SendStream, receive: RecvStream) -> (MessageWriter, MessageR
     )
 }
 
+/// Either a pre-encoded postcard frame forwarded verbatim from a peer, or a local `Reply`.
+#[derive(Clone, Debug)]
+pub enum OutboundFrame {
+    Raw(Bytes),
+    Message(Reply),
+}
+
+/// Classification of a raw postcard-encoded `Reply` frame from its discriminant byte alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawReplyKind {
+    Record,
+    Summary,
+    Refused,
+    End,
+    Unknown,
+}
+
+/// Classifies a raw postcard `Reply` frame by its first varint byte without decoding the body.
+/// Variant order in `Reply`: 0=Possible, 1=Located, 2=Confirmed, 3=Dropped, 4=Unfinished,
+/// 5=Summary, 6=Refused, 7=End.
+pub fn classify_reply_frame(bytes: &[u8]) -> RawReplyKind {
+    match bytes.first().copied() {
+        Some(0..=4) => RawReplyKind::Record,
+        Some(5) => RawReplyKind::Summary,
+        Some(6) => RawReplyKind::Refused,
+        Some(7) => RawReplyKind::End,
+        _ => RawReplyKind::Unknown,
+    }
+}
+
 /// Writes one message.
 pub async fn send(
     writer: &mut MessageWriter,
@@ -123,6 +222,20 @@ pub async fn send(
     let bytes = postcard::to_allocvec(message)?;
     writer.send(Bytes::from(bytes)).await?;
     Ok(())
+}
+
+/// Writes a pre-encoded postcard frame without re-encoding.
+pub async fn send_raw(writer: &mut MessageWriter, bytes: Bytes) -> Result<(), ServiceError> {
+    writer.send(bytes).await?;
+    Ok(())
+}
+
+/// Reads the next raw frame without decoding, or `None` when the other side finished its stream.
+pub async fn receive_raw(reader: &mut MessageReader) -> Result<Option<Bytes>, ServiceError> {
+    match reader.next().await {
+        Some(frame) => Ok(Some(frame?.freeze())),
+        None => Ok(None),
+    }
 }
 
 /// Reads the next message, or `None` when the other side finished its stream.
