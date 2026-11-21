@@ -156,18 +156,29 @@ impl<'a> ContigJob<'a> {
             }
         };
         let first = fragments.mark();
+        let mut preserved: Vec<PreservedWindow> = Vec::new();
         loop {
-            if !self.align_round(&prepared, &mut spans, step, workspace, fragments, work)? {
+            if !self.align_round(
+                &prepared,
+                &mut spans,
+                step,
+                workspace,
+                fragments,
+                work,
+                &mut preserved,
+            )? {
                 return Ok(());
             }
             fragments.reset(first);
             let known = still_windows(prepared, &spans);
             work.widenings += 1;
             merge_spans(&mut spans);
+            preserved.retain(|entry| spans.contains(&entry.span));
             step = step.saturating_mul(2);
             let round = self.prepare_until_still(spans, step, workspace, work, known)?;
             (spans, step) = (round.spans, round.step);
             prepared = round.prepared.unwrap_or_default();
+            preserved.retain(|entry| spans.contains(&entry.span));
         }
     }
 
@@ -307,9 +318,11 @@ impl<'a> ContigJob<'a> {
         Ok((prepared, grown))
     }
 
-    /// Aligns the chains and dense walks of every window on several threads, then joins the short
-    /// walks of the windows before the first one that grows, and adds the fragments in window
-    /// order. Returns whether a window grew.
+    /// Aligns the chains and dense walks of every window on several threads, reusing preserved
+    /// results of unchanged windows, then joins the short walks of the windows before the first
+    /// one that grows, and adds the fragments in window order on the final round. Returns whether
+    /// any window grew.
+    #[allow(clippy::too_many_arguments)]
     fn align_round(
         &self,
         prepared: &[PreparedWindow],
@@ -318,11 +331,24 @@ impl<'a> ContigJob<'a> {
         workspace: &AlignStageWorkspace,
         fragments: &mut Collected,
         work: &mut AlignWork,
+        preserved: &mut Vec<PreservedWindow>,
     ) -> Result<bool, AlignStageError> {
-        let aligned: Vec<Result<WindowOutput, AlignStageError>> = prepared
+        let held: Vec<Option<PreservedWindow>> = spans
+            .iter()
+            .map(|span| {
+                let at = preserved.iter().position(|entry| entry.span == *span)?;
+                Some(preserved.swap_remove(at))
+            })
+            .collect();
+        preserved.clear();
+        let aligned: Vec<Result<AlignedWindow, AlignStageError>> = prepared
             .par_iter()
             .zip(spans.par_iter())
-            .map(|(window, span)| {
+            .zip(held.into_par_iter())
+            .map(|((window, span), kept)| {
+                if let Some(kept) = kept {
+                    return Ok(AlignedWindow::Preserved(kept));
+                }
                 let output = WindowOutput {
                     span: span.clone(),
                     step,
@@ -331,38 +357,75 @@ impl<'a> ContigJob<'a> {
                     fragments: Vec::new(),
                     work: AlignWork::default(),
                 };
-                workspace.lend(|buffers| self.align_window(window, output, buffers, workspace))
+                workspace
+                    .lend(|buffers| self.align_window(window, output, buffers, workspace))
+                    .map(AlignedWindow::Fresh)
             })
             .collect();
         // Joins are made only while no window has grown, as their fragments would be dropped.
         let joined = aligned
             .iter()
-            .position(|output| output.as_ref().map_or(true, |output| output.grown))
+            .position(|output| match output {
+                Err(_) => true,
+                Ok(AlignedWindow::Fresh(output)) => output.grown,
+                Ok(AlignedWindow::Preserved(_)) => false,
+            })
             .unwrap_or(aligned.len());
-        let joins: Vec<Result<Vec<Fragment>, AlignStageError>> = prepared[..joined]
+        let joins: Vec<Result<Option<Vec<Fragment>>, AlignStageError>> = prepared[..joined]
             .par_iter()
             .zip(aligned[..joined].par_iter())
             .map(|(window, output)| {
-                let held = output.as_ref().map_or(&[][..], |output| &output.fragments);
+                let held = match output {
+                    Ok(AlignedWindow::Preserved(kept)) if kept.joined.is_some() => return Ok(None),
+                    Ok(AlignedWindow::Preserved(kept)) => &kept.fragments[..],
+                    Ok(AlignedWindow::Fresh(output)) => &output.fragments[..],
+                    Err(_) => &[][..],
+                };
                 workspace
                     .lend(|buffers| walks::join_short_walks(self, window, held, &mut buffers.joins))
+                    .map(Some)
             })
             .collect();
         let mut joins = joins.into_iter();
         let mut grown = false;
-        for (span, output) in spans.iter_mut().zip(aligned) {
-            let output = output?;
-            *span = output.span;
-            grown |= output.grown;
-            work.add(&output.work);
-            for fragment in output.fragments {
-                fragments.push(fragment);
+        let mut resolved = Vec::with_capacity(aligned.len());
+        for (span, item) in spans.iter_mut().zip(aligned) {
+            let (win_span, win_grown, win_fragments, mut win_joined) = match item? {
+                AlignedWindow::Fresh(output) => {
+                    *span = output.span.clone();
+                    grown |= output.grown;
+                    work.add(&output.work);
+                    (output.span, output.grown, output.fragments, None)
+                }
+                AlignedWindow::Preserved(kept) => (kept.span, false, kept.fragments, kept.joined),
+            };
+            if let Some(join) = joins.next()
+                && let Some(new_joined) = join?
+            {
+                work.alignments += new_joined.len() as u64;
+                win_joined = Some(new_joined);
             }
-            if let Some(join) = joins.next() {
-                let joined = join?;
-                work.alignments += joined.len() as u64;
-                for fragment in joined {
+            resolved.push((win_span, win_grown, win_fragments, win_joined));
+        }
+        if grown {
+            for (win_span, win_grown, win_fragments, win_joined) in resolved {
+                if !win_grown {
+                    preserved.push(PreservedWindow {
+                        span: win_span,
+                        fragments: win_fragments,
+                        joined: win_joined,
+                    });
+                }
+            }
+        } else {
+            for (_, _, win_fragments, win_joined) in resolved {
+                for fragment in win_fragments {
                     fragments.push(fragment);
+                }
+                if let Some(joined) = win_joined {
+                    for fragment in joined {
+                        fragments.push(fragment);
+                    }
                 }
             }
         }
@@ -383,6 +446,19 @@ impl<'a> ContigJob<'a> {
         walks::align_walks(self, window, &mut output, workspace, pool)?;
         Ok(output)
     }
+}
+
+/// Final results of a window that did not grow in an earlier widening round.
+struct PreservedWindow {
+    span: Range<u64>,
+    fragments: Vec<Fragment>,
+    joined: Option<Vec<Fragment>>,
+}
+
+/// Either a freshly aligned window or one reused from an earlier widening round.
+enum AlignedWindow {
+    Fresh(WindowOutput),
+    Preserved(PreservedWindow),
 }
 
 /// The windows of `prepared` whose span in `spans` (in the same order) did not grow.
@@ -446,5 +522,81 @@ impl WindowOutput {
             job.query.circular(),
         )?);
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{align_located, build, fragments, rule, single_contig_entries};
+    use crate::search::{ContigWindows, LocatedEntry};
+    use crate::test_support::{random_bases, rng};
+
+    /// An unchanged window is aligned only once even when another window on the same contig
+    /// widens during alignment.
+    #[test]
+    fn unchanged_window_not_realigned() {
+        let directory = tempfile::tempdir().unwrap();
+        let (first, second) = (
+            random_bases(&mut rng(61), 2_000),
+            random_bases(&mut rng(62), 10_000),
+        );
+        let query = [first.clone(), second.clone()].concat();
+        // Mutate every 10th base in `second[1000..10000]` so no 15-mer anchor lands past 1,000 bp
+        // inside window 1 (leaving 7,500 bp to its right edge, beyond `edge_reach` = 7,015), while
+        // the alignment extends across the 90%-identity stretch to hit the cut edge and widen
+        // window 1 inside `align_round`.
+        let mut second_copy = second.clone();
+        for pos in (1_000..10_000).step_by(10) {
+            second_copy[pos] = if second_copy[pos] == b'A' { b'C' } else { b'A' };
+        }
+        let contig = [
+            random_bases(&mut rng(63), 9_000),
+            first,
+            random_bases(&mut rng(64), 19_000),
+            second_copy,
+            random_bases(&mut rng(65), 10_000),
+        ]
+        .concat();
+        let shard = build(
+            directory.path(),
+            &single_contig_entries(&[("preserve", &contig)]),
+        );
+        // Window 0 spans 1,000..19,000 around `first` (9,000..11,000, 8,000 bp margins > 7,015).
+        // Window 1 spans 22,000..38,500 around `second_copy` (30,000..40,000; anchors only in
+        // 30,000..31,000, so 8,000 bp left and 7,500 bp right margins pass `prepare_round`).
+        let located = LocatedEntry {
+            entry: 0,
+            coverage_bound: 12_000,
+            containment_estimate: 1.0,
+            alignment_windows: vec![ContigWindows {
+                contig: 0,
+                ranges: vec![1_000..19_000, 22_000..38_500],
+            }],
+        };
+        let whole = LocatedEntry {
+            alignment_windows: vec![ContigWindows {
+                contig: 0,
+                ranges: vec![0..contig.len() as u64],
+            }],
+            ..located.clone()
+        };
+        let limit = rule("0.5");
+        let aligned = align_located(&shard, &query, false, &located, &limit);
+        let expected = align_located(&shard, &query, false, &whole, &limit);
+        assert_eq!(aligned.decision, expected.decision);
+        assert_eq!(fragments(&aligned).len(), fragments(&expected).len());
+        // Round 1 prepares both windows without widening; `align_round` widens only window 1
+        // (1 widening, 3 total window reads). Window 0 is preserved, so only 3 chains align
+        // (window 0 once + window 1 twice), not 4.
+        assert_eq!(
+            (
+                aligned.work.windows,
+                aligned.work.widenings,
+                aligned.work.chains
+            ),
+            (3, 1, 3),
+            "{:?}",
+            aligned.work
+        );
     }
 }
