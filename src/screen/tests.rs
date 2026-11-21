@@ -854,8 +854,10 @@ fn dedup_windows_matches_undeduplicated_bit_for_bit() {
 
 #[test]
 fn dedup_groups_cap_falls_back_to_singletons() {
-    use super::dedup::{LocatedCandidate, build_dedup_groups_with_cap};
-    use crate::search::{ContigWindows, LocatedEntry, SearchControl};
+    use super::dedup::{LocatedCandidate, build_dedup_plan_with_cap};
+    use crate::search::{
+        AlignStageConfig, ContigWindows, LocatedEntry, PreparedQuery, SearchControl,
+    };
     use std::sync::atomic::AtomicBool;
 
     let directory = tempfile::tempdir().unwrap();
@@ -890,20 +892,1402 @@ fn dedup_groups_cap_falls_back_to_singletons() {
         deadline: None,
         stop: &stop,
     };
+    let align_cfg = AlignStageConfig::default();
+    // Batch query hits both `seq_a` and `seq_b` so neither is empty.
+    let batch_bases = [seq_a.as_slice(), &[b'N'; 64], seq_b.as_slice()].concat();
+    let query = PreparedQuery::new_for_walks(&batch_bases, false, &align_cfg, false).unwrap();
 
-    // Uncapped groups both duplicate pairs (2 representatives, 2 followers).
-    let grouped = build_dedup_groups_with_cap(&candidates, true, 16_384, control).unwrap();
-    assert_eq!(grouped.len(), 2);
-    assert_eq!(grouped[0].members.len(), 1);
-    assert_eq!(grouped[1].members.len(), 1);
+    // Uncapped groups both duplicate pairs (2 groups, each with 1 representative + 1 follower).
+    let grouped = build_dedup_plan_with_cap(
+        &candidates,
+        &query,
+        &align_cfg,
+        false,
+        true,
+        16_384,
+        control,
+    )
+    .unwrap();
+    assert_eq!(grouped.groups.len(), 2);
+    assert_eq!(grouped.groups[0].followers.len(), 1);
+    assert_eq!(grouped.groups[1].followers.len(), 1);
+    assert!(grouped.direct_candidates.iter().all(|&d| !d));
 
     // Cap allowing only one 2 kb representative keeps the first pair deduplicated and falls back
-    // to singleton groups for the second pair without losing any candidate.
-    let capped = build_dedup_groups_with_cap(&candidates, true, 2_000, control).unwrap();
-    assert_eq!(capped.len(), 3);
-    assert_eq!(capped[0].members.len(), 1);
-    assert!(capped[1].members.is_empty());
-    assert!(capped[2].members.is_empty());
+    // to direct singleton execution for the second pair without losing any candidate.
+    let capped =
+        build_dedup_plan_with_cap(&candidates, &query, &align_cfg, false, true, 2_000, control)
+            .unwrap();
+    assert_eq!(capped.groups.len(), 1);
+    assert_eq!(capped.groups[0].followers.len(), 1);
+    assert_eq!(capped.direct_candidates, vec![false, false, true, true]);
+}
+
+/// Shared cassettes embedded in plasmids of very different lengths (10 kb vs 50 kb) with
+/// completely distinct silent outer flanks deduplicate via flank-isolated core projection in both
+/// small batches (unconditional static margin) and large batches (post-alignment tight margin),
+/// matching undeduplicated output bit-for-bit with strictly fewer alignments.
+#[test]
+fn dedup_shared_cassette_different_plasmid_lengths() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xca55_0001);
+    // 10 kb shared cassette with a 1.5 kb hit in the center (4.25 kb identical flank on each side
+    // inside the cassette for small batches), plus a 24 kb shared cassette for large batches where
+    // `core_margin = 9_296` trims inside the shared backbone even with a 25 kb batch query.
+    let small_cassette = random_bases(&mut r, 10_000);
+    let small_hit = small_cassette[4_250..5_750].to_vec();
+
+    // Plasmid A (10 kb = just the cassette) vs Plasmid B (50 kb with 20 kb distinct flanks on
+    // each side; placed at an offset congruent mod stride = 4).
+    let small_10k = small_cassette.clone();
+    let small_50k = [
+        random_bases(&mut r, 20_000),
+        small_cassette.clone(),
+        random_bases(&mut r, 20_000),
+    ]
+    .concat();
+    let small_35k = [
+        random_bases(&mut r, 12_000),
+        small_cassette,
+        random_bases(&mut r, 13_000),
+    ]
+    .concat();
+
+    let shard_small = plasmids(
+        directory.path(),
+        &[
+            ("p10k", &small_10k),
+            ("p50k", &small_50k),
+            ("p35k", &small_35k),
+        ],
+    );
+    let base_cfg = ScreenConfig {
+        flank: 8_192,
+        dedup_windows: true,
+        rule: DecisionRule {
+            min_query_coverage: QueryCoverage::Bases(1_000),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..base_cfg.clone()
+    };
+
+    // Forward hit AND reverse-complement hit on the 10 kb vs 50 kb vs 35 kb plasmids.
+    for (label, contig) in [
+        ("fwd_hit", small_hit.clone()),
+        ("rev_hit", reverse_complement(&small_hit)),
+    ] {
+        let contigs = [(label, contig)];
+        let (rep_dedup, sum_dedup) = screen(&shard_small, directory.path(), &contigs, &base_cfg);
+        let (rep_raw, sum_raw) = screen(&shard_small, directory.path(), &contigs, &raw_cfg);
+        assert_eq!(rep_dedup.len(), 3, "{label}");
+        assert_eq!(
+            serde_json::to_string(&rep_dedup).unwrap(),
+            serde_json::to_string(&rep_raw).unwrap(),
+            "small-batch shared cassette mismatch for {label}"
+        );
+        // All 3 differently-sized plasmids (10 kb, 35 kb, 50 kb) must collapse to 1 alignment.
+        assert_eq!(
+            (sum_dedup.alignments, sum_raw.alignments),
+            (1, 3),
+            "{label}: expected 10k/35k/50k plasmids to share one core alignment"
+        );
+    }
+
+    // Large-batch case (`query_len > 22_000 > core_margin = 3_152`): tests a 10 kb plasmid AND
+    // three 48-60 kb plasmids sharing the same 8 kb cassette with distinct outer flanks, verifying
+    // Check 4B (post-alignment single-chain tight margin) collapses all 4 to 1 alignment!
+    let big_dir = tempfile::tempdir().unwrap();
+    let big_cassette = random_bases(&mut r, 8_400);
+    let big_hit = big_cassette[3_400..5_000].to_vec();
+    let filler_plasmid = random_bases(&mut r, 20_000);
+    let big_10k = [
+        random_bases(&mut r, 800),
+        big_cassette.clone(),
+        random_bases(&mut r, 800),
+    ]
+    .concat();
+    let big_p1 = [
+        random_bases(&mut r, 12_000),
+        big_cassette.clone(),
+        random_bases(&mut r, 12_000),
+    ]
+    .concat();
+    let big_p2 = [
+        random_bases(&mut r, 20_000),
+        big_cassette.clone(),
+        random_bases(&mut r, 21_600),
+    ]
+    .concat();
+    let big_p3 = [
+        random_bases(&mut r, 16_000),
+        big_cassette,
+        random_bases(&mut r, 20_000),
+    ]
+    .concat();
+    let shard_big = plasmids(
+        big_dir.path(),
+        &[
+            ("big_10k", &big_10k),
+            ("big_p1", &big_p1),
+            ("big_p2", &big_p2),
+            ("big_p3", &big_p3),
+            ("filler", &filler_plasmid),
+        ],
+    );
+    // Include `filler_plasmid` (20 kb) in the batch so `kept_subset` batch length is > 21 kb
+    // (> core_margin = 3_152), ensuring Check 4B (post-alignment tight margin) is exercised.
+    let big_contigs = [("filler_c", filler_plasmid), ("shared_hit", big_hit)];
+    let (rep_dedup, sum_dedup) = screen(&shard_big, big_dir.path(), &big_contigs, &base_cfg);
+    let (rep_raw, sum_raw) = screen(&shard_big, big_dir.path(), &big_contigs, &raw_cfg);
+    assert_eq!(rep_dedup.len(), 5);
+    assert_eq!(
+        serde_json::to_string(&rep_dedup).unwrap(),
+        serde_json::to_string(&rep_raw).unwrap(),
+        "large-batch post-alignment shared cassette mismatch"
+    );
+    // 1 alignment for `filler` + 1 shared alignment for `big_10k`/`big_p1`/`big_p2`/`big_p3` = 2 vs 5.
+    assert_eq!(
+        (sum_dedup.alignments, sum_raw.alignments),
+        (2, 5),
+        "large batch: expected 10 kb + 50 kb shared-cassette plasmids to collapse to 1 core alignment"
+    );
+}
+
+/// Two plasmids sharing an identical cassette MUST NOT merge when one of them ALSO has a second
+/// matching hit in its flank.
+#[test]
+fn dedup_flank_second_hit_never_merges() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xca55_0002);
+    let cassette = random_bases(&mut r, 10_000);
+    let hit_main = cassette[4_200..5_800].to_vec();
+    let hit_extra = random_bases(&mut r, 1_200);
+
+    let p_clean = [
+        random_bases(&mut r, 12_000),
+        cassette.clone(),
+        random_bases(&mut r, 12_000),
+    ]
+    .concat();
+    let p_with_extra_in_flank = [
+        random_bases(&mut r, 9_000),
+        hit_extra.clone(),
+        random_bases(&mut r, 1_800),
+        cassette,
+        random_bases(&mut r, 12_000),
+    ]
+    .concat();
+    let shard = plasmids(
+        directory.path(),
+        &[("clean", &p_clean), ("with_extra", &p_with_extra_in_flank)],
+    );
+    let contigs = [("main_c", hit_main), ("extra_c", hit_extra)];
+    let dedup_cfg = ScreenConfig {
+        flank: 8_192,
+        dedup_windows: true,
+        rule: DecisionRule {
+            min_query_coverage: QueryCoverage::Bases(1_000),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..dedup_cfg.clone()
+    };
+    let (rep_dedup, _) = screen(&shard, directory.path(), &contigs, &dedup_cfg);
+    let (rep_raw, _) = screen(&shard, directory.path(), &contigs, &raw_cfg);
+    assert_eq!(rep_dedup.len(), 2);
+    assert_eq!(
+        serde_json::to_string(&rep_dedup).unwrap(),
+        serde_json::to_string(&rep_raw).unwrap()
+    );
+    // `with_extra` must report strictly more covered bases than `clean` (both main and extra hits).
+    let cov_clean = rep_dedup
+        .iter()
+        .find(|e| e.entry == "clean")
+        .unwrap()
+        .covered_bases;
+    let cov_extra = rep_dedup
+        .iter()
+        .find(|e| e.entry == "with_extra")
+        .unwrap()
+        .covered_bases;
+    assert!(cov_extra > cov_clean + 1_000, "{cov_extra} vs {cov_clean}");
+}
+
+/// Multi-window and multi-contig candidates deduplicate at the per-window level across entries
+/// and within the same contig (e.g. tandem repeats or circular origin wrap-around), matching
+/// undeduplicated output bit-for-bit while executing strictly fewer alignments.
+#[test]
+fn dedup_multi_window_and_multi_contig_candidates() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xca55_0003);
+    let shared_a = random_bases(&mut r, 3_000);
+    let shared_b = random_bases(&mut r, 3_000);
+    let unique_c = random_bases(&mut r, 3_000);
+    let spacer1 = random_bases(&mut r, 22_000);
+    let spacer2 = random_bases(&mut r, 22_000);
+
+    // Multi-window contig: two disjoint windows (separated by 22 kb > 2 * flank=4096) on one
+    // contig. `mw1` and `mw2` share Window 0 (`shared_a`) and have different Window 1s; `tandem`
+    // has two identical windows (`shared_a` twice) on one contig.
+    let mw1 = [
+        random_bases(&mut r, 5_000),
+        shared_a.clone(),
+        spacer1.clone(),
+        shared_b.clone(),
+        random_bases(&mut r, 5_000),
+    ]
+    .concat();
+    let mw2 = [
+        random_bases(&mut r, 5_000),
+        shared_a.clone(),
+        spacer2.clone(),
+        unique_c.clone(),
+        random_bases(&mut r, 5_000),
+    ]
+    .concat();
+    let tandem = [
+        random_bases(&mut r, 5_000),
+        shared_a.clone(),
+        spacer1,
+        shared_a.clone(),
+        random_bases(&mut r, 5_000),
+    ]
+    .concat();
+    // Circular wrap-around: origin-spanning assembly contig matches both ends of two plasmids
+    // (2 windows on 1 contig for each).
+    let wrap_left = random_bases(&mut r, 2_000);
+    let wrap_right = random_bases(&mut r, 2_000);
+    let circ_mid = random_bases(&mut r, 22_000);
+    let circ_p1 = [wrap_right.clone(), circ_mid.clone(), wrap_left.clone()].concat();
+    let circ_p2 = [wrap_right.clone(), circ_mid, wrap_left.clone()].concat();
+    let wrap_contig = [wrap_left, wrap_right].concat();
+
+    // Multi-contig entries sharing contig 0 (`shared_a`) with distinct contig 1.
+    let shard = index_of(
+        directory.path(),
+        &[
+            ("single_a", &[&shared_a]),
+            ("mw1", &[&mw1]),
+            ("mw2", &[&mw2]),
+            ("tandem", &[&tandem]),
+            ("mc1", &[&shared_a, &shared_b]),
+            ("mc2", &[&shared_a, &unique_c]),
+            ("circ_p1", &[&circ_p1]),
+            ("circ_p2", &[&circ_p2]),
+        ],
+    );
+    let contigs = [
+        ("q_a", shared_a),
+        ("q_b", reverse_complement(&shared_b)),
+        ("q_c", unique_c),
+        ("q_wrap", wrap_contig),
+    ];
+    let dedup_cfg = ScreenConfig {
+        flank: 4_096,
+        dedup_windows: true,
+        rule: DecisionRule {
+            min_query_coverage: "0.05".parse().unwrap(),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..dedup_cfg.clone()
+    };
+    let (rep_dedup, sum_dedup) = screen(&shard, directory.path(), &contigs, &dedup_cfg);
+    let (rep_raw, sum_raw) = screen(&shard, directory.path(), &contigs, &raw_cfg);
+    assert!(rep_dedup.len() >= 8, "{}", rep_dedup.len());
+    assert_eq!(
+        serde_json::to_string(&rep_dedup).unwrap(),
+        serde_json::to_string(&rep_raw).unwrap()
+    );
+    assert!(
+        sum_dedup.alignments < sum_raw.alignments,
+        "multi-window/multi-contig: expected dedup ({}) < raw ({})",
+        sum_dedup.alignments,
+        sum_raw.alignments
+    );
+}
+
+/// Stride-phase parity, low-complexity mode (`--low-complexity`), circular `PreparedQuery`, empty
+/// window skipping, and tight memory limits (both with retries and with `memory_budget = 0`) all
+/// maintain 100% bit-identical parity between `dedup = true` and `dedup = false`.
+#[test]
+fn dedup_stride_phase_low_complexity_circular_and_limits_parity() {
+    use super::dedup::{LocatedCandidate, WindowPlan, build_dedup_plan};
+    use crate::search::{AlignStageConfig, ContigWindows, LocatedEntry, PreparedQuery};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xca55_0004);
+
+    // 1. Stride-phase test: 8 plasmids carrying an imperfect (96% identity) shared cassette at
+    // all 4 phases mod `stride = 4` (2 copies per phase, with different silent flanks).
+    let cassette_ref = random_bases(&mut r, 9_000);
+    let hit_query = cassette_ref[3_750..5_250].to_vec();
+    let cassette_mut = with_substitutions(&mut r, &cassette_ref, 0.96);
+    let mut phase_entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for phase in 0..4usize {
+        for copy in 0..2usize {
+            let left_len = 12_000 + copy * 4_000 + phase;
+            let seq = [
+                random_bases(&mut r, left_len),
+                cassette_mut.clone(),
+                random_bases(&mut r, 12_000 + copy * 2_000),
+            ]
+            .concat();
+            phase_entries.push((format!("ph{phase}_c{copy}"), seq));
+        }
+    }
+    let phase_refs: Vec<(&str, &[u8])> = phase_entries
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_slice()))
+        .collect();
+    let phase_shard = plasmids(directory.path(), &phase_refs);
+    let phase_cfg = ScreenConfig {
+        flank: 8_192,
+        dedup_windows: true,
+        rule: DecisionRule {
+            min_identity: 0.90,
+            min_fragment_identity: 0.90,
+            min_query_coverage: QueryCoverage::Bases(1_000),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let phase_raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..phase_cfg.clone()
+    };
+    let (rep_dedup, sum_dedup) = screen(
+        &phase_shard,
+        directory.path(),
+        &[("mut_hit", hit_query)],
+        &phase_cfg,
+    );
+    let (rep_raw, sum_raw) = screen(
+        &phase_shard,
+        directory.path(),
+        &[("mut_hit", cassette_ref[3_750..5_250].to_vec())],
+        &phase_raw_cfg,
+    );
+    assert_eq!(rep_dedup.len(), 8);
+    assert_eq!(
+        serde_json::to_string(&rep_dedup).unwrap(),
+        serde_json::to_string(&rep_raw).unwrap(),
+        "stride-phase dedup parity mismatch"
+    );
+    assert!(
+        sum_dedup.alignments < sum_raw.alignments,
+        "stride-phase: expected dedup ({}) < raw ({})",
+        sum_dedup.alignments,
+        sum_raw.alignments
+    );
+
+    // 2. Low-complexity mode (`low_complexity_walks = true`) with homopolymers + repeats.
+    let lc_dir = tempfile::tempdir().unwrap();
+    let lc_seq = [
+        random_bases(&mut r, 2_000),
+        vec![b'A'; 400],
+        b"AT".repeat(200),
+        random_bases(&mut r, 2_000),
+    ]
+    .concat();
+    let lc_long = [
+        random_bases(&mut r, 10_000),
+        lc_seq.clone(),
+        random_bases(&mut r, 10_000),
+    ]
+    .concat();
+    let lc_shard = plasmids(
+        lc_dir.path(),
+        &[
+            ("lc_a", &lc_seq),
+            ("lc_b", &lc_seq),
+            ("lc_long1", &lc_long),
+            ("lc_long2", &lc_long),
+        ],
+    );
+    let lc_contigs = [("lc_q", lc_seq[1_500..3_200].to_vec())];
+    let lc_cfg = ScreenConfig {
+        low_complexity_walks: true,
+        dedup_windows: true,
+        rule: DecisionRule {
+            min_query_coverage: "0.05".parse().unwrap(),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let lc_raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..lc_cfg.clone()
+    };
+    let (rep_lc_d, sum_lc_d) = screen(&lc_shard, lc_dir.path(), &lc_contigs, &lc_cfg);
+    let (rep_lc_r, sum_lc_r) = screen(&lc_shard, lc_dir.path(), &lc_contigs, &lc_raw_cfg);
+    assert_eq!(rep_lc_d.len(), 4);
+    assert_eq!(
+        serde_json::to_string(&rep_lc_d).unwrap(),
+        serde_json::to_string(&rep_lc_r).unwrap(),
+        "low-complexity dedup parity mismatch"
+    );
+    assert!(sum_lc_d.alignments < sum_lc_r.alignments);
+
+    // 3. Direct plan checks: Case 1 (empty zero-hit window skip) AND circular `PreparedQuery`
+    // (exact full-window dedup stays enabled while flank trimming is safely disabled).
+    let plan_dir = tempfile::tempdir().unwrap();
+    let target = random_bases(&mut r, 2_000);
+    let noise_win = random_bases(&mut r, 2_000);
+    let plan_shard = plasmids(
+        plan_dir.path(),
+        &[("t1", &target), ("t2", &target), ("empty_cand", &noise_win)],
+    );
+    let make_cands = || {
+        (0..3u32)
+            .map(|entry| LocatedCandidate {
+                located: LocatedEntry {
+                    entry,
+                    coverage_bound: 2_000,
+                    containment_estimate: 1.0,
+                    alignment_windows: vec![ContigWindows {
+                        contig: 0,
+                        ranges: std::iter::once(0..2_000).collect(),
+                    }],
+                },
+                packed: plan_shard.packed(entry).unwrap(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let align_cfg = AlignStageConfig::default();
+    let lin_q = PreparedQuery::new_for_walks(&target, false, &align_cfg, false).unwrap();
+    let lin_plan =
+        build_dedup_plan(&make_cands(), &lin_q, &align_cfg, false, true, no_stop()).unwrap();
+    assert_eq!(lin_plan.groups.len(), 1);
+    assert!(matches!(
+        lin_plan.candidate_windows[2][0][0],
+        WindowPlan::Empty
+    ));
+
+    let circ_q = PreparedQuery::new(&target, true, &align_cfg).unwrap();
+    let circ_plan =
+        build_dedup_plan(&make_cands(), &circ_q, &align_cfg, false, true, no_stop()).unwrap();
+    // Exact full-window match (t1, t2) still deduplicates on circular queries, while empty skip
+    // and flank trimming are disabled (`kmer_set == None`).
+    assert!(circ_plan.kmer_set.is_none());
+    assert_eq!(circ_plan.groups.len(), 1);
+    assert!(circ_plan.direct_candidates[2]);
+
+    // 4. Tight limit parity (both retry with headroom and `memory_budget = 0` limited entries).
+    let lim_dir = tempfile::tempdir().unwrap();
+    let p_lim = random_bases(&mut r, 4_000);
+    let lim_shard = plasmids(
+        lim_dir.path(),
+        &[("lim1", &p_lim), ("lim2", &p_lim), ("lim3", &p_lim)],
+    );
+    let lim_contigs = [("q", p_lim)];
+    for budget in [1u64 << 40, 0] {
+        let mut d_cfg = ScreenConfig::default();
+        d_cfg.align.max_fragment_bytes = 1;
+        d_cfg.align.memory_budget = budget;
+        d_cfg.dedup_windows = true;
+        let mut r_cfg = d_cfg.clone();
+        r_cfg.dedup_windows = false;
+        let (rep_d, sum_d) = screen(&lim_shard, lim_dir.path(), &lim_contigs, &d_cfg);
+        let (rep_r, sum_r) = screen(&lim_shard, lim_dir.path(), &lim_contigs, &r_cfg);
+        assert_eq!(
+            serde_json::to_string(&rep_d).unwrap(),
+            serde_json::to_string(&rep_r).unwrap(),
+            "tight-limit parity mismatch budget={budget}"
+        );
+        assert_eq!(sum_d.limited_entries, sum_r.limited_entries);
+    }
+}
+
+/// Regression test 1 (masked cut-edge at `hit_lo == core_margin`): when a `cut_left = true`
+/// follower has `hit_lo == core_margin`, its `core_lo` is `0` while `eff_cut_left` is masked to
+/// `false`. It must be tracked as trimmed/masked so `verify_trimmed_projection` and the
+/// `widen_at_edges` guard still run and match `dedup = false` bit-for-bit.
+#[test]
+fn dedup_masked_cut_edge_exact_core_margin_parity() {
+    use super::dedup::{LocatedCandidate, build_dedup_plan};
+    use crate::search::{AlignStageConfig, ContigWindows, LocatedEntry, PreparedQuery};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xca55_0011);
+
+    let mut align_cfg = AlignStageConfig::default();
+    align_cfg.chains.max_gap = 100;
+    align_cfg.extension = 100;
+
+    // Query: 1_992 bp upstream + 3_152 bp prefix + 600 bp anchor (total 5_744 bp -> Case 4B with
+    // `core_margin = 3_152`, `edge_reach = 215 <= core_margin`).
+    let upstream = random_bases(&mut r, 1_992);
+    let q_prefix = random_bases(&mut r, 3_152);
+    let q_anchor = random_bases(&mut r, 600);
+    let query_bases = [upstream.clone(), q_prefix.clone(), q_anchor.clone()].concat();
+
+    let pq = PreparedQuery::new_for_walks(&query_bases, false, &align_cfg, false).unwrap();
+
+    // Mutate every 10th base of `q_prefix` (plus its final base) so NO exact 15-mer matches in
+    // `[0..3_152)`, while banded DP still aligns across the entire prefix down to `contig_pos <= a`.
+    let mutate_every = |src: &[u8], step: usize| -> Vec<u8> {
+        src.iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                if i % step == step / 2 {
+                    match b {
+                        b'A' => b'C',
+                        b'C' => b'G',
+                        b'G' => b'T',
+                        _ => b'A',
+                    }
+                } else {
+                    b
+                }
+            })
+            .collect()
+    };
+    let mut mut_prefix = mutate_every(&q_prefix, 10);
+    let last = mut_prefix.len() - 1;
+    mut_prefix[last] = match mut_prefix[last] {
+        b'A' => b'C',
+        b'C' => b'G',
+        b'G' => b'T',
+        _ => b'A',
+    };
+    // Upstream block with mutations every 20 bp: no 25-mer Stage-2 seed, but plenty of 15-mer
+    // Stage-3 anchors discovered only when `follower` widens left!
+    let mut_upstream = mutate_every(&upstream, 20);
+    let tail = random_bases(&mut r, 1_000);
+    let gap = random_bases(&mut r, 1_000);
+
+    // Place `q_anchor` in `fol_seq` at exact bin-aligned offset `6_144` (`24 * 256`, matching
+    // `bin_bits = 8` in `build_options`) so `flank = 3_152` lands Stage 2's window at
+    // `fol_start = 2_992` with exact `hit_lo = 3_152 == core_margin` and `cut_left = true`.
+    let rep_seq = [mut_prefix.clone(), q_anchor.clone(), tail.clone()].concat();
+    let fol_seq = [mut_upstream, gap, mut_prefix, q_anchor, tail].concat();
+    let shard = plasmids(directory.path(), &[("rep", &rep_seq), ("fol", &fol_seq)]);
+    assert_eq!(shard.manifest().parameters.bin_bits, 8);
+
+    // 1. Direct plan assertion: exact `hit_lo == core_margin`, `core_lo == 0`, `cut_left` masked.
+    let rep_len = rep_seq.len() as u64;
+    let fol_start = 2_992u64;
+    let cands = vec![
+        LocatedCandidate {
+            located: LocatedEntry {
+                entry: 0,
+                coverage_bound: 600,
+                containment_estimate: 0.5,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: std::iter::once(0..rep_len).collect(),
+                }],
+            },
+            packed: shard.packed(0).unwrap(),
+        },
+        LocatedCandidate {
+            located: LocatedEntry {
+                entry: 1,
+                coverage_bound: 600,
+                containment_estimate: 0.5,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: std::iter::once(fol_start..fol_start + rep_len).collect(),
+                }],
+            },
+            packed: shard.packed(1).unwrap(),
+        },
+    ];
+    let plan = build_dedup_plan(&cands, &pq, &align_cfg, false, true, no_stop()).unwrap();
+    assert_eq!(plan.params.core_margin, 3_152);
+    assert_eq!(plan.groups.len(), 1);
+    let group = &plan.groups[0];
+    assert!(group.any_trimmed, "masked cut edge must set any_trimmed");
+    let fol_ref = if group.rep.cut_left {
+        &group.rep
+    } else {
+        &group.followers[0]
+    };
+    assert_eq!(fol_ref.hit_lo, plan.params.core_margin as usize);
+    assert_eq!(fol_ref.core_lo, 0);
+    assert!(fol_ref.cut_left && !fol_ref.eff_cut_left);
+    assert!(fol_ref.is_trimmed_or_masked());
+
+    // 2. Full end-to-end `screen()` parity with `flank = 3_152` so Stage 2 lands `fol`'s window
+    // start at exact `6_144 - 3_152 = 2_992` (`hit_lo == core_margin`).
+    let dedup_cfg = ScreenConfig {
+        flank: 3_152,
+        dedup_windows: true,
+        align: align_cfg,
+        rule: DecisionRule {
+            min_identity: 0.85,
+            min_fragment_identity: 0.85,
+            min_query_coverage: QueryCoverage::Bases(500),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..dedup_cfg.clone()
+    };
+    let contigs = [("q", query_bases)];
+    let (rep_d, _) = screen(&shard, directory.path(), &contigs, &dedup_cfg);
+    let (rep_r, _) = screen(&shard, directory.path(), &contigs, &raw_cfg);
+    assert_eq!(rep_d.len(), 2);
+    assert_eq!(
+        serde_json::to_string(&rep_d).unwrap(),
+        serde_json::to_string(&rep_r).unwrap(),
+        "masked cut-edge parity mismatch"
+    );
+    let cov_rep = rep_d
+        .iter()
+        .find(|e| e.entry == "rep")
+        .unwrap()
+        .covered_bases;
+    let cov_fol = rep_d
+        .iter()
+        .find(|e| e.entry == "fol")
+        .unwrap()
+        .covered_bases;
+    assert!(
+        cov_fol > cov_rep + 500,
+        "follower must widen left to recover upstream hit ({cov_fol} vs {cov_rep})"
+    );
+}
+
+/// Regression test 2 (low-complexity walk extending `< edge_reach` on a cut follower): ungapped
+/// walk extension outside `[hit_lo..hit_hi]` must not mask a cut edge unless `core` itself clears
+/// `edge_reach`, preserving exact `near_edges` widening parity.
+#[test]
+fn dedup_low_complexity_walk_cut_follower_parity() {
+    use super::dedup::{LocatedCandidate, build_dedup_plan};
+    use crate::search::{AlignStageConfig, ContigWindows, LocatedEntry, PreparedQuery};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xca55_0012);
+
+    let extra_up = random_bases(&mut r, 1_600);
+    let prefix = random_bases(&mut r, 1_600);
+    let poly_a = vec![b'A'; 120];
+    let suffix = random_bases(&mut r, 400);
+    let query_bases = [
+        extra_up.clone(),
+        prefix.clone(),
+        poly_a.clone(),
+        suffix.clone(),
+    ]
+    .concat();
+
+    let mutate_every = |src: &[u8], step: usize| -> Vec<u8> {
+        src.iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                if i % step == step / 2 {
+                    match b {
+                        b'A' => b'C',
+                        b'C' => b'G',
+                        b'G' => b'T',
+                        _ => b'A',
+                    }
+                } else {
+                    b
+                }
+            })
+            .collect()
+    };
+    // 90% ungapped identity with zero exact 15-mers: walk starts at `poly_a` and extends left
+    // across `mut_prefix` into `< edge_reach (7_015)`.
+    let mut mut_prefix = mutate_every(&prefix, 10);
+    mut_prefix[prefix.len() - 1] = b'C';
+    // Upstream block with no 25-mer seed (mutated every 20 bp) but 15-mer anchors discovered only
+    // when `near_edges` widens `fol` left!
+    let mut_upstream = mutate_every(&extra_up, 20);
+    let lead = random_bases(&mut r, 5_900);
+    let tail = random_bases(&mut r, 1_000);
+    let gap = random_bases(&mut r, 2_164);
+
+    // In `rep_seq`, `poly_a` starts at `5_900 + 1_600 = 7_500 >= edge_reach (7_015)`, while the
+    // ungapped walk across `mut_prefix` reaches `5_900 < 7_015`. In `fol_seq`, `poly_a` starts at
+    // bin-aligned `11_264` (`44 * 256`), so `flank = 7_500` gives `fol_start = 3_764`
+    // (`cut_left = true`, `hit_lo = 7_500`, `core_lo < edge_reach`).
+    let rep_seq = [
+        lead.clone(),
+        mut_prefix.clone(),
+        poly_a.clone(),
+        suffix.clone(),
+        tail.clone(),
+    ]
+    .concat();
+    let fol_seq = [mut_upstream, gap, lead, mut_prefix, poly_a, suffix, tail].concat();
+    let shard = plasmids(
+        directory.path(),
+        &[("lc_rep", &rep_seq), ("lc_fol", &fol_seq)],
+    );
+    assert_eq!(shard.manifest().parameters.bin_bits, 8);
+
+    // 1. Direct plan check: `low_complexity_walks = true` must NOT mask `cut_left` when
+    // `core_lo = hit_lo - core_margin < edge_reach`.
+    let align_cfg = AlignStageConfig::default();
+    let pq = PreparedQuery::new_for_walks(&query_bases, false, &align_cfg, true).unwrap();
+    let rep_len = rep_seq.len() as u64;
+    let fol_start = 3_764u64;
+    let cands = vec![
+        LocatedCandidate {
+            located: LocatedEntry {
+                entry: 0,
+                coverage_bound: 520,
+                containment_estimate: 0.5,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: std::iter::once(0..rep_len).collect(),
+                }],
+            },
+            packed: shard.packed(0).unwrap(),
+        },
+        LocatedCandidate {
+            located: LocatedEntry {
+                entry: 1,
+                coverage_bound: 520,
+                containment_estimate: 0.5,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: std::iter::once(fol_start..fol_start + rep_len).collect(),
+                }],
+            },
+            packed: shard.packed(1).unwrap(),
+        },
+    ];
+    let plan = build_dedup_plan(&cands, &pq, &align_cfg, true, true, no_stop()).unwrap();
+    assert!(
+        plan.groups.is_empty(),
+        "cut follower with core_lo < edge_reach must not merge with uncut rep under low_complexity_walks"
+    );
+
+    // 2. End-to-end `screen()` parity with `low_complexity_walks = true` and `flank = 7_500`.
+    let dedup_cfg = ScreenConfig {
+        flank: 7_500,
+        low_complexity_walks: true,
+        dedup_windows: true,
+        rule: DecisionRule {
+            min_identity: 0.85,
+            min_fragment_identity: 0.85,
+            min_query_coverage: QueryCoverage::Bases(400),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..dedup_cfg.clone()
+    };
+    let contigs = [("lc_q", query_bases)];
+    let (rep_d, _) = screen(&shard, directory.path(), &contigs, &dedup_cfg);
+    let (rep_r, _) = screen(&shard, directory.path(), &contigs, &raw_cfg);
+    assert_eq!(rep_d.len(), 2);
+    assert_eq!(
+        serde_json::to_string(&rep_d).unwrap(),
+        serde_json::to_string(&rep_r).unwrap(),
+        "low-complexity walk cut-follower parity mismatch"
+    );
+    let cov_rep = rep_d
+        .iter()
+        .find(|e| e.entry == "lc_rep")
+        .unwrap()
+        .covered_bases;
+    let cov_fol = rep_d
+        .iter()
+        .find(|e| e.entry == "lc_fol")
+        .unwrap()
+        .covered_bases;
+    assert!(
+        cov_fol > cov_rep + 500,
+        "cut follower must widen left via walk near_edges to recover upstream hit ({cov_fol} vs {cov_rep})"
+    );
+}
+
+/// Regression test 3 (custom `band_width > 2 * DRIFT_MARGIN` under Case 4B): large batch
+/// (`core_margin < m_static`) with custom `band_width = 512` (and `2_048`) must maintain 100%
+/// bit-identical parity between `dedup = true` and `dedup = false`.
+#[test]
+fn dedup_custom_band_width_case4b_parity() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xca55_0013);
+
+    // 8.5 kb shared cassette with a 2 kb query hit in the middle, inside a > 24 kb batch so
+    // `core_margin < m_static` (Case 4B).
+    let cassette = random_bases(&mut r, 8_500);
+    let hit = cassette[3_250..5_250].to_vec();
+    // Divergent variant with a 200 bp deletion inside the cassette to stress wide-band DP.
+    let cassette_indel = [&cassette[..4_000], &cassette[4_200..]].concat();
+
+    let p_small = [
+        random_bases(&mut r, 800),
+        cassette.clone(),
+        random_bases(&mut r, 800),
+    ]
+    .concat();
+    let p_big1 = [
+        random_bases(&mut r, 20_000),
+        cassette.clone(),
+        random_bases(&mut r, 20_000),
+    ]
+    .concat();
+    let p_big2 = [
+        random_bases(&mut r, 15_000),
+        cassette,
+        random_bases(&mut r, 25_000),
+    ]
+    .concat();
+    let p_indel1 = [
+        random_bases(&mut r, 18_000),
+        cassette_indel.clone(),
+        random_bases(&mut r, 18_000),
+    ]
+    .concat();
+    let p_indel2 = [
+        random_bases(&mut r, 24_000),
+        cassette_indel,
+        random_bases(&mut r, 12_000),
+    ]
+    .concat();
+    let shard = plasmids(
+        directory.path(),
+        &[
+            ("small", &p_small),
+            ("big1", &p_big1),
+            ("big2", &p_big2),
+            ("indel1", &p_indel1),
+            ("indel2", &p_indel2),
+        ],
+    );
+    let contigs = [
+        ("bg1", random_bases(&mut r, 12_000)),
+        ("hit", hit),
+        ("bg2", random_bases(&mut r, 12_000)),
+    ];
+
+    for band_width in [512u32, 2_048u32] {
+        let mut dedup_cfg = ScreenConfig {
+            flank: 8_192,
+            dedup_windows: true,
+            rule: DecisionRule {
+                min_identity: 0.85,
+                min_fragment_identity: 0.85,
+                min_query_coverage: QueryCoverage::Bases(1_000),
+                ..DecisionRule::default()
+            },
+            ..ScreenConfig::default()
+        };
+        dedup_cfg.align.band.alignment.band_width = band_width;
+        let raw_cfg = ScreenConfig {
+            dedup_windows: false,
+            ..dedup_cfg.clone()
+        };
+        let (rep_d, sum_d) = screen(&shard, directory.path(), &contigs, &dedup_cfg);
+        let (rep_r, sum_r) = screen(&shard, directory.path(), &contigs, &raw_cfg);
+        assert_eq!(rep_d.len(), 5);
+        assert_eq!(
+            serde_json::to_string(&rep_d).unwrap(),
+            serde_json::to_string(&rep_r).unwrap(),
+            "custom band_width={band_width} Case 4B parity mismatch"
+        );
+        if band_width == 512 {
+            assert!(
+                sum_d.alignments < sum_r.alignments,
+                "band_width=512 should still dedup shared cassettes: {} vs {}",
+                sum_d.alignments,
+                sum_r.alignments
+            );
+        }
+    }
+
+    // Strengthened adversarial decoy for `band_width = 512` under Case 4B: `rep` and `fol` share
+    // an identical core (`total_drift = 0`, 300 bp anchor) with a 480 bp tandem-shifted prefix
+    // (diagonal `-480 <= 512`). At `narrow = 2_048`, diagonal `0` beats the clipped `-480` path
+    // (`+2_844 > +2_796`) and hits the left edge (`aligned_start == 0 <= 64`), widening `narrow` to
+    // `8_192`. At `narrow = 8_192`, the unclipped `-480` path wins on `rep` (`+3_072 > +2_844`)
+    // with `max_ext = 1_800` (`1_800 + 64 < 2_048`, whereas `1_800 + 512 > 2_048`), while `fol`
+    // recovers a higher-scoring 4_000 bp outer-flank decoy strictly outside `core` (`3_152`).
+    let decoy_dir = tempfile::tempdir().unwrap();
+    let mut rd = rng(0xca55_0113);
+    let mut query_d = random_bases(&mut rd, 26_000);
+    let q0 = 12_000usize;
+    let flip = |b: u8| match b {
+        b'A' => b'C',
+        b'C' => b'G',
+        b'G' => b'T',
+        _ => b'A',
+    };
+    let base_480 = random_bases(&mut rd, 480);
+    // Populate `query_d[q0 - 2_048 .. q0]` with 480-bp periodic copies, each copy flipped at
+    // copy-unique offsets `i % 28 == 2 * copy` and `14 + 2 * copy` (26/28 match to `base_480`,
+    // 24/28 match between adjacent copies, zero shared 15-mers between copies).
+    for dist in 1..=2_048usize {
+        let q_idx = q0 - dist;
+        let copy = (dist - 1) / 480;
+        let pos = (480 - (dist % 480)) % 480;
+        let mut b = base_480[pos];
+        let m = pos % 28;
+        if m == 2 * copy || m == 14 + 2 * copy {
+            b = flip(b);
+        }
+        query_d[q_idx] = b;
+    }
+    let mut q15_d = rustc_hash::FxHashSet::default();
+    crate::seeds::kmers(&query_d, 15, |km| {
+        q15_d.insert(km.canonical());
+    });
+    let scrub_15 = |buf: &mut [u8], q15: &rustc_hash::FxHashSet<u64>| {
+        for _ in 0..4 {
+            let mut hits = Vec::new();
+            crate::seeds::kmers(buf, 15, |km| {
+                if q15.contains(&km.canonical()) {
+                    hits.push(km.position + 7);
+                }
+            });
+            if hits.is_empty() {
+                break;
+            }
+            for pos in hits {
+                buf[pos] = flip(buf[pos]);
+            }
+        }
+    };
+    let mutate_every = |src: &[u8], step: usize, off: usize| -> Vec<u8> {
+        src.iter()
+            .enumerate()
+            .map(|(i, &b)| if i % step == off { flip(b) } else { b })
+            .collect()
+    };
+
+    let mut diag0_lead = mutate_every(&query_d[q0 - 480..q0], 14, 11);
+    diag0_lead[479] = flip(query_d[q0 - 1]);
+    scrub_15(&mut diag0_lead, &q15_d);
+
+    let mut neg480_block = mutate_every(&query_d[q0 - 1_800..q0], 14, 11);
+    scrub_15(&mut neg480_block, &q15_d);
+
+    let anchor = query_d[q0..q0 + 300].to_vec();
+    let mut left_pad_in_core = random_bases(&mut rd, 3_152 - 2_280);
+    scrub_15(&mut left_pad_in_core, &q15_d);
+    let mut right_pad_in_core = random_bases(&mut rd, 3_152);
+    scrub_15(&mut right_pad_in_core, &q15_d);
+
+    // Core spans `[c_0 - 3_152 .. c_0 + 300 + 3_152]`, identical between `bw_rep` and `bw_fol`.
+    let mut shared_core = [
+        left_pad_in_core,
+        neg480_block,
+        diag0_lead,
+        anchor,
+        right_pad_in_core,
+    ]
+    .concat();
+    // Break any accidental boundary 15-mers outside `[3_152 .. 3_152 + 300]`.
+    scrub_15(&mut shared_core[..3_152], &q15_d);
+    scrub_15(&mut shared_core[3_152 + 300..], &q15_d);
+    shared_core[3_151] = flip(query_d[q0 - 1]);
+    shared_core[3_152 + 300] = flip(query_d[q0 + 300]);
+
+    let mut rep_l = random_bases(&mut rd, 48);
+    let mut rep_r = random_bases(&mut rd, 48);
+    scrub_15(&mut rep_l, &q15_d);
+    scrub_15(&mut rep_r, &q15_d);
+    let rep_decoy = [rep_l, shared_core.clone(), rep_r].concat();
+
+    // Place a 4_000 bp mutated outer-flank decoy on `bw_fol` strictly outside `core` at
+    // `[c_0 - 7_500 .. c_0 - 3_500]` (matching `query_d[q0 - 7_500 .. q0 - 3_500]` along diagonal
+    // `0`, scoring ~+6_000 >> +3_072, reachable inside `narrow = 8_192`).
+    let mut outer_decoy = mutate_every(&query_d[q0 - 7_500..q0 - 3_500], 10, 5);
+    scrub_15(&mut outer_decoy, &q15_d);
+    let mut fol_l = random_bases(&mut rd, 8_000);
+    let mut fol_mid = random_bases(&mut rd, 348);
+    let mut fol_r = random_bases(&mut rd, 8_000);
+    scrub_15(&mut fol_l, &q15_d);
+    scrub_15(&mut fol_mid, &q15_d);
+    scrub_15(&mut fol_r, &q15_d);
+    let fol_decoy = [fol_l, outer_decoy, fol_mid, shared_core, fol_r].concat();
+
+    let decoy_shard = plasmids(
+        decoy_dir.path(),
+        &[("bw_rep", &rep_decoy), ("bw_fol", &fol_decoy)],
+    );
+    let mut bw_dedup = ScreenConfig {
+        flank: 8_192,
+        dedup_windows: true,
+        rule: DecisionRule {
+            min_identity: 0.70,
+            min_fragment_identity: 0.70,
+            min_query_coverage: QueryCoverage::Bases(1_000),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    bw_dedup.align.band.alignment.band_width = 512;
+    let bw_raw = ScreenConfig {
+        dedup_windows: false,
+        ..bw_dedup.clone()
+    };
+    let decoy_contigs = [("qd", query_d)];
+    let (rep_bd, _) = screen(&decoy_shard, decoy_dir.path(), &decoy_contigs, &bw_dedup);
+    let (rep_br, _) = screen(&decoy_shard, decoy_dir.path(), &decoy_contigs, &bw_raw);
+    assert_eq!(rep_bd.len(), 2);
+    assert_eq!(
+        serde_json::to_string(&rep_bd).unwrap(),
+        serde_json::to_string(&rep_br).unwrap(),
+        "band_width=512 outer-flank decoy parity mismatch"
+    );
+    let cov_rep = rep_bd
+        .iter()
+        .find(|e| e.entry == "bw_rep")
+        .unwrap()
+        .covered_bases;
+    let cov_fol = rep_bd
+        .iter()
+        .find(|e| e.entry == "bw_fol")
+        .unwrap()
+        .covered_bases;
+    assert!(
+        cov_fol > cov_rep + 1_000,
+        "bw_fol must recover outer-flank decoy ({cov_fol} vs {cov_rep})"
+    );
+}
+
+/// Regression test 3b (dropped `C_0` counterexample in Case 4B `single_chain_needed_margin`):
+/// constructs the exact 9-anchor `min_anchors = 5` counterexample on two interleaved diagonals
+/// (`rel_d = 0` for `[0, 4, 6, 8]` and `rel_d = -100` for `[1, 2, 3, 5, 7]`) where every
+/// consecutive step has strictly positive gain, yet `chain_anchors` drops `C_0 = [0, 4, 6, 8]`
+/// (length 4 < 5) and emits `C_1 = [1, 2, 3, 5, 7]` whose alignment widens `narrow` to `8_192`.
+/// A higher-scoring outer-flank block on `follower` must be recovered with bit-identical parity.
+#[test]
+fn dedup_dropped_c0_interleaved_diagonals_case4b_parity() {
+    use super::dedup::{LocatedCandidate, build_dedup_plan};
+    use crate::search::{AlignStageConfig, ContigWindows, LocatedEntry, PreparedQuery};
+    use crate::seeds::Seeder;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xca55_0015);
+    let mut query_bases = random_bases(&mut r, 26_000);
+    let q0 = 12_000usize;
+
+    let flip = |b: u8| match b {
+        b'A' => b'C',
+        b'C' => b'G',
+        b'G' => b'T',
+        _ => b'A',
+    };
+    let mutate_every = |src: &[u8], step: usize| -> Vec<u8> {
+        src.iter()
+            .enumerate()
+            .map(|(i, &b)| if i % step == step / 2 { flip(b) } else { b })
+            .collect()
+    };
+
+    // Anchor 1..3 block: 23 exact bases at `(c_off = 400, q_off = 500)` give exactly 3 strided
+    // 15-mers (`400, 404, 408`) AND one Stage-1/Stage-2 minimizer seed (`k = 21, w = 20` from
+    // `test_support::parameters()`). Pick a very low-hash 21-mer so Stage 1 and Stage 2 are
+    // guaranteed to keep and locate both `c0_rep` and `c0_fol` from this single 23-bp block.
+    let scheme = crate::test_support::parameters().scheme;
+    let seeder = Seeder::new(scheme).unwrap();
+    let mut best_23 = random_bases(&mut r, 23);
+    let mut best_hash = u64::MAX;
+    for _ in 0..20_000 {
+        let cand = random_bases(&mut r, 23);
+        let mut h = u64::MAX;
+        seeder.query_kmers(&cand[..21], |km| h = km.hash);
+        if h < best_hash {
+            best_hash = h;
+            best_23 = cand;
+            if h < u64::MAX / 5_000 {
+                break;
+            }
+        }
+    }
+    query_bases[q0 + 500..q0 + 523].copy_from_slice(&best_23);
+
+    let mut q15 = rustc_hash::FxHashSet::default();
+    crate::seeds::kmers(&query_bases, 15, |km| {
+        q15.insert(km.canonical());
+    });
+    let scrub_15 = |buf: &mut [u8]| {
+        for _ in 0..4 {
+            let mut hits = Vec::new();
+            crate::seeds::kmers(buf, 15, |km| {
+                if q15.contains(&km.canonical()) {
+                    hits.push(km.position + 7);
+                }
+            });
+            if hits.is_empty() {
+                break;
+            }
+            for pos in hits {
+                buf[pos] = flip(buf[pos]);
+            }
+        }
+    };
+
+    // Core layout: `core` spans `c_0 - 3_152 .. c_0 + 2_423 + 3_152` (length 8_727).
+    // `c_0` sits at offset `3_152` inside `core` (exact multiple of `stride = 4`).
+    let core_len = 3_152 + 2_423 + 3_152;
+    let c0_in_core = 3_152usize;
+    let mut core = random_bases(&mut r, core_len);
+
+    // Along `C_1`'s diagonal (`rel_d = -100`, where `c_1 = c_0 + 400` pairs with `q_1 = q0 + 500`),
+    // write 2_050 bp of 90%-identity homology (`c = c_0 - 1_650 .. c_0 + 400`, matching
+    // `q = q0 - 1_550 .. q0 + 500`, mutated every 10 bp so zero 15-mer matches). This causes
+    // `C_1`'s alignment to extend 2_050 bp left of `q_1`, hitting `narrow = 2_048` and widening to
+    // `narrow = 8_192`, while `q0 - (q0 - 1_550) = 1_550` stays far below `2_048 - 164`.
+    let mut left_ext = mutate_every(&query_bases[q0 - 1_550..q0 + 500], 10);
+    let le_last = left_ext.len() - 1;
+    left_ext[le_last] = flip(left_ext[le_last]);
+    core[c0_in_core - 1_650..c0_in_core + 400].copy_from_slice(&left_ext);
+    // Scrub all accidental 15-mer collisions across `core` BEFORE planting the exact 9 anchors.
+    scrub_15(&mut core);
+
+    // Place the exact 9 strided anchors (`a = 15`, `stride = 4`):
+    // - `rel_d = 0`:    0 `(0, 0)`, 4 `(808, 808)`, 6 `(1_608, 1_608)`, 8 `(2_408, 2_408)`
+    // - `rel_d = -100`: 1 `(400, 500)`, 2 `(404, 504)`, 3 `(408, 508)` [via 23 bp `best_23`],
+    //                   5 `(1_208, 1_308)`, 7 `(2_008, 2_108)`.
+    core[c0_in_core + 400..c0_in_core + 423].copy_from_slice(&best_23);
+    core[c0_in_core + 399] = flip(query_bases[q0 + 499]);
+    core[c0_in_core + 423] = flip(query_bases[q0 + 523]);
+
+    for (c_off, q_off) in [
+        (0usize, 0usize),
+        (808, 808),
+        (1_208, 1_308),
+        (1_608, 1_608),
+        (2_008, 2_108),
+        (2_408, 2_408),
+    ] {
+        core[c0_in_core + c_off..c0_in_core + c_off + 15]
+            .copy_from_slice(&query_bases[q0 + q_off..q0 + q_off + 15]);
+        core[c0_in_core + c_off - 1] = flip(query_bases[q0 + q_off - 1]);
+        core[c0_in_core + c_off + 15] = flip(query_bases[q0 + q_off + 15]);
+    }
+
+    // `rep_seq`: short flanks (`48` bp, multiple of 4 so `core_lo % 4 == 0`), scrubbed of 15-mers.
+    let mut rep_l = random_bases(&mut r, 48);
+    let mut rep_r = random_bases(&mut r, 48);
+    scrub_15(&mut rep_l);
+    scrub_15(&mut rep_r);
+    let rep_seq = [rep_l, core.clone(), rep_r].concat();
+
+    // `fol_seq`: 4_000 bp higher-scoring outer-flank block on `C_1`'s diagonal (`rel_d = -100`,
+    // `c = c_0 - 7_500 .. c_0 - 3_500`, matching `q = q0 - 7_400 .. q0 - 3_400`, mutated every 10 bp
+    // and scrubbed so zero 15-mers match!), strictly outside `core` (`c_0 - 3_152`), inside `8_192`.
+    let mut outer_block = mutate_every(&query_bases[q0 - 7_400..q0 - 3_400], 10);
+    scrub_15(&mut outer_block);
+    let mut fol_l = random_bases(&mut r, 8_000);
+    let mut fol_mid = random_bases(&mut r, 348);
+    let mut fol_r = random_bases(&mut r, 8_000);
+    scrub_15(&mut fol_l);
+    scrub_15(&mut fol_mid);
+    scrub_15(&mut fol_r);
+    let mut fol_seq = [fol_l, outer_block, fol_mid, core, fol_r].concat();
+    // Break any 15-mer spanning the splice boundaries of the flanks.
+    scrub_15(&mut fol_seq[..15_500 - 3_152]);
+    scrub_15(&mut fol_seq[15_500 + 2_423 + 3_152..]);
+
+    let shard = plasmids(
+        directory.path(),
+        &[("c0_rep", &rep_seq), ("c0_fol", &fol_seq)],
+    );
+
+    let mut align_cfg = AlignStageConfig::default();
+    align_cfg.chains.min_anchors = 5;
+
+    // 1. Direct plan check: confirm `rep` and `fol` actually land in the same trimmed dedup group!
+    let pq = PreparedQuery::new_for_walks(&query_bases, false, &align_cfg, false).unwrap();
+    let fol_win_start = 15_500u64 - 8_192;
+    let fol_win_end = (15_500u64 + 2_423 + 8_192).min(fol_seq.len() as u64);
+    let cands = vec![
+        LocatedCandidate {
+            located: LocatedEntry {
+                entry: 0,
+                coverage_bound: 500,
+                containment_estimate: 0.1,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: std::iter::once(0..rep_seq.len() as u64).collect(),
+                }],
+            },
+            packed: shard.packed(0).unwrap(),
+        },
+        LocatedCandidate {
+            located: LocatedEntry {
+                entry: 1,
+                coverage_bound: 500,
+                containment_estimate: 0.1,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: std::iter::once(fol_win_start..fol_win_end).collect(),
+                }],
+            },
+            packed: shard.packed(1).unwrap(),
+        },
+    ];
+    let plan = build_dedup_plan(&cands, &pq, &align_cfg, false, true, no_stop()).unwrap();
+    assert_eq!(
+        plan.groups.len(),
+        1,
+        "rep and fol must share a trimmed core dedup group"
+    );
+    assert!(plan.groups[0].any_trimmed);
+
+    // 2. End-to-end `screen()` parity with `min_anchors = 5` and `flank = 8_192`.
+    let dedup_cfg = ScreenConfig {
+        flank: 8_192,
+        dedup_windows: true,
+        align: align_cfg,
+        rule: DecisionRule {
+            min_identity: 0.70,
+            min_fragment_identity: 0.70,
+            min_query_coverage: QueryCoverage::Bases(1_000),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..dedup_cfg.clone()
+    };
+    let contigs = [("q_c0", query_bases)];
+    let (rep_d, _) = screen(&shard, directory.path(), &contigs, &dedup_cfg);
+    let (rep_r, _) = screen(&shard, directory.path(), &contigs, &raw_cfg);
+    assert_eq!(rep_d.len(), 2);
+    assert_eq!(
+        serde_json::to_string(&rep_d).unwrap(),
+        serde_json::to_string(&rep_r).unwrap(),
+        "dropped C_0 interleaved-diagonals Case 4B parity mismatch"
+    );
+    let cov_rep = rep_d
+        .iter()
+        .find(|e| e.entry == "c0_rep")
+        .unwrap()
+        .covered_bases;
+    let cov_fol = rep_d
+        .iter()
+        .find(|e| e.entry == "c0_fol")
+        .unwrap()
+        .covered_bases;
+    assert!(
+        cov_fol > cov_rep + 1_000,
+        "c0_fol must recover outer-flank block via narrow=8192 widening ({cov_fol} vs {cov_rep})"
+    );
+}
+
+/// Regression test 4 (`keep_within_limits = true` on a multi-window candidate): `Collected::keeping_best`
+/// uses `limit - limit / 8` and charges `HELD_BYTES` per fragment; dedup must match direct
+/// `entry_fragments` bit-for-bit across tight fragment limits.
+#[test]
+fn dedup_keep_within_limits_multi_window_parity() {
+    use super::dedup::{LocatedCandidate, build_dedup_plan};
+    use crate::search::{AlignStageConfig, ContigWindows, LocatedEntry, PreparedQuery};
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xca55_0014);
+
+    let seg_a = random_bases(&mut r, 3_000);
+    let seg_b = random_bases(&mut r, 2_000);
+    let seg_b_mut = with_substitutions(&mut r, &seg_b, 0.94);
+    let seg_c = random_bases(&mut r, 2_500);
+    let spacer1 = random_bases(&mut r, 22_000);
+    let spacer2 = random_bases(&mut r, 22_000);
+
+    let mw1 = [
+        random_bases(&mut r, 5_000),
+        seg_a.clone(),
+        spacer1,
+        seg_b_mut,
+        random_bases(&mut r, 5_000),
+    ]
+    .concat();
+    let mw2 = [
+        random_bases(&mut r, 5_000),
+        seg_a.clone(),
+        spacer2,
+        seg_c.clone(),
+        random_bases(&mut r, 5_000),
+    ]
+    .concat();
+    let shard = plasmids(
+        directory.path(),
+        &[("single_a", &seg_a), ("mw1", &mw1), ("mw2", &mw2)],
+    );
+
+    // Direct plan check: `keep_within_limits = true` forces direct execution for all candidates.
+    let kwl_align = AlignStageConfig {
+        keep_within_limits: true,
+        ..AlignStageConfig::default()
+    };
+    let pq = PreparedQuery::new_for_walks(&seg_a, false, &kwl_align, false).unwrap();
+    let cands = vec![
+        LocatedCandidate {
+            located: LocatedEntry {
+                entry: 0,
+                coverage_bound: 3_000,
+                containment_estimate: 1.0,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: std::iter::once(0..3_000).collect(),
+                }],
+            },
+            packed: shard.packed(0).unwrap(),
+        },
+        LocatedCandidate {
+            located: LocatedEntry {
+                entry: 1,
+                coverage_bound: 3_000,
+                containment_estimate: 0.5,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: vec![5_000..8_000, 30_000..32_000],
+                }],
+            },
+            packed: shard.packed(1).unwrap(),
+        },
+    ];
+    let plan = build_dedup_plan(&cands, &pq, &kwl_align, false, true, no_stop()).unwrap();
+    assert!(plan.groups.is_empty());
+    assert!(plan.direct_candidates.iter().all(|&d| d));
+
+    // End-to-end parity across tight `max_fragment_bytes` thresholds in `Best::push`'s eviction zone.
+    let contigs = [("qa", seg_a), ("qb", seg_b), ("qc", seg_c)];
+    for max_frag_bytes in [200usize, 320, 480, 768, 2_048] {
+        let mut dedup_cfg = ScreenConfig {
+            flank: 4_096,
+            dedup_windows: true,
+            rule: DecisionRule {
+                min_identity: 0.85,
+                min_fragment_identity: 0.85,
+                min_query_coverage: QueryCoverage::Bases(500),
+                ..DecisionRule::default()
+            },
+            ..ScreenConfig::default()
+        };
+        dedup_cfg.align.keep_within_limits = true;
+        dedup_cfg.align.max_fragment_bytes = max_frag_bytes;
+        dedup_cfg.align.memory_budget = 0;
+        let raw_cfg = ScreenConfig {
+            dedup_windows: false,
+            ..dedup_cfg.clone()
+        };
+        let (rep_d, sum_d) = screen(&shard, directory.path(), &contigs, &dedup_cfg);
+        let (rep_r, sum_r) = screen(&shard, directory.path(), &contigs, &raw_cfg);
+        assert_eq!(
+            serde_json::to_string(&rep_d).unwrap(),
+            serde_json::to_string(&rep_r).unwrap(),
+            "keep_within_limits multi-window parity mismatch max_frag_bytes={max_frag_bytes}"
+        );
+        assert_eq!(sum_d.limited_entries, sum_r.limited_entries);
+    }
 }
 
 /// Multi-contig entries hitting a fragment-byte limit reuse completed contigs across raises and
