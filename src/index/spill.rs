@@ -132,7 +132,6 @@ impl SeedSpill {
         page_bits: u32,
         entries: u64,
         locators: bool,
-        contig_tables: &[Vec<u8>],
     ) -> Result<(SeedTotals, WrittenSeeds), IndexError> {
         for (writer, path) in self
             .main_writers
@@ -187,7 +186,7 @@ impl SeedSpill {
             overflow_filter = filter;
             writer = returned_writer;
         }
-        let written = writer.finish(&overflow_filter, &ranked, contig_tables)?;
+        let written = writer.finish(&overflow_filter, &ranked)?;
         let totals = SeedTotals {
             seeds: written_main + written_overflow,
             color_sets: ranked.len() as u64,

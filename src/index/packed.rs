@@ -16,8 +16,8 @@ use std::sync::{Arc, OnceLock};
 const MAGIC: [u8; 16] = *b"jam-rs 2bit seq\0";
 const VERSION: u32 = 1;
 /// Bytes of the header fields at the front of the header page.
-const HEADER_BYTES: u64 = 64;
-/// The packed bases start after a page that holds the header, so blocks line up with pages.
+const HEADER_BYTES: u64 = 72;
+/// Bytes of the header page at the front of every packed sequence.
 pub(crate) const BASES_AT: u64 = 4096;
 /// Bytes of one stored block: packed bases, then their CRC-32.
 pub(crate) const BLOCK_BYTES: u64 = 4096;
@@ -145,6 +145,10 @@ impl PackedWriter {
             names.extend_from_slice(&crc.to_le_bytes());
             index.extend_from_slice(&(names.len() as u64).to_le_bytes());
         }
+        let table = self.contig_table();
+        let mut contig_table = Vec::new();
+        let runs_offset = table.encode(&mut contig_table);
+        let table_bytes = contig_table.len() as u64;
         let mut header = vec![0u8; BASES_AT as usize];
         header[HEADER_BYTES as usize..][..index.len()].copy_from_slice(&index);
         header[..16].copy_from_slice(&MAGIC);
@@ -153,6 +157,8 @@ impl PackedWriter {
         for (at, value) in fields.into_iter().enumerate() {
             header[24 + 8 * at..32 + 8 * at].copy_from_slice(&value.to_le_bytes());
         }
+        header[56..64].copy_from_slice(&table_bytes.to_le_bytes());
+        header[64..72].copy_from_slice(&runs_offset.to_le_bytes());
         let header_crc = page_crc(&header);
         header[48..52].copy_from_slice(&header_crc.to_le_bytes());
         let block_crcs = (self.packed.chunks(BLOCK_DATA as usize))
@@ -160,6 +166,7 @@ impl PackedWriter {
             .collect();
         Ok(PackedFile {
             header,
+            contig_table,
             packed: self.packed,
             block_crcs,
             names,
@@ -187,6 +194,7 @@ impl PackedWriter {
 /// A packed sequence file in parts, written in the order of [`PackedFile::parts`].
 pub struct PackedFile {
     header: Vec<u8>,
+    contig_table: Vec<u8>,
     packed: Vec<u8>,
     block_crcs: Vec<[u8; 4]>,
     /// The name blocks.
@@ -194,13 +202,18 @@ pub struct PackedFile {
 }
 
 impl PackedFile {
+    /// Bytes of the encoded contig table stored after the header page.
+    pub(crate) fn table_bytes(&self) -> u64 {
+        self.contig_table.len() as u64
+    }
+
     /// The bytes of the file as consecutive slices.
     pub fn parts(&self) -> Vec<&[u8]> {
         let blocks = self
             .packed
             .chunks(BLOCK_DATA as usize)
             .zip(&self.block_crcs);
-        let mut parts = vec![&self.header[..]];
+        let mut parts = vec![&self.header[..], &self.contig_table[..]];
         parts.extend(blocks.flat_map(|(block, crc)| [block, &crc[..]]));
         parts.push(&self.names);
         parts
@@ -264,9 +277,30 @@ impl PackedSequence {
         self.table.contig_range(contig)
     }
 
+    /// Calls `visit(contig_index, contig_range)` for every non-empty contig whose entry range
+    /// overlaps `range`, in ascending contig order.
+    pub fn contigs_overlapping(
+        &self,
+        range: Range<u64>,
+        visit: impl FnMut(u32, Range<u64>),
+    ) -> Result<(), IndexError> {
+        self.table.contigs_overlapping(range, visit)
+    }
+
+    /// The contig covering entry coordinate `pos` and its entry range, or `None` past the end.
+    pub fn contig_at(&self, pos: u64) -> Option<(usize, Range<u64>)> {
+        self.table.contig_at(pos)
+    }
+
     /// The start of each contig in entry coordinates, then the bases of the entry.
-    pub fn contig_starts(&self) -> &[u64] {
+    #[cfg(test)]
+    pub fn contig_starts(&self) -> Vec<u64> {
         self.table.starts()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_arc(&self) -> &Arc<ContigTable> {
+        &self.table
     }
 
     /// The name of a contig, read with the names of its name block.
@@ -339,26 +373,13 @@ impl PackedSequence {
             return Ok(());
         };
         self.check_header()?;
-        let mut bytes = vec![0u8; (stored.end - stored.start) as usize];
-        self.source.read_exact_at(stored.start, &mut bytes)?;
-        let mut packed = Vec::with_capacity(bytes.len());
-        for block in bytes.chunks(BLOCK_BYTES as usize) {
-            let (data, crc) = block.split_at(block.len().saturating_sub(4));
-            if u32_at(crc, 0) != Some(crc32fast::hash(data)) {
-                return Err(IndexError::Checksum("packed bases".into()));
-            }
-            packed.extend_from_slice(data);
-        }
-        let first_byte = (stored.start - BASES_AT) / BLOCK_BYTES * BLOCK_DATA;
-        out.reserve((range.end - range.start) as usize);
-        // Each byte holds four bases; the first and the last byte may hold some only.
-        let (first, last) = (range.start / 4, range.end.div_ceil(4));
-        for at in first..last {
-            let bases = &UNPACKED[usize::from(packed[(at - first_byte) as usize])];
-            let from = (range.start.max(4 * at) - 4 * at) as usize;
-            let to = (range.end.min(4 * at + 4) - 4 * at) as usize;
-            out.extend_from_slice(&bases[from..to]);
-        }
+        unpack_stored(
+            self.source.as_ref(),
+            stored,
+            self.bases_at(),
+            range.clone(),
+            out,
+        )?;
         for run in self.table.runs_in(range.clone()) {
             let from = run.start.max(range.start) - range.start;
             let to = (run.start + u64::from(run.length)).min(range.end) - range.start;
@@ -367,15 +388,20 @@ impl PackedSequence {
         Ok(())
     }
 
+    /// Where the packed bases start, right after the header page and contig table.
+    fn bases_at(&self) -> u64 {
+        BASES_AT + self.table.encoded_bytes()
+    }
+
     /// The file range of the stored blocks that hold bases `range` (entry coordinates), or
     /// `None` when it is empty.
     fn stored_range(&self, range: Range<u64>) -> Option<Range<u64>> {
-        stored_range(self.bases(), range)
+        stored_range(self.bases(), self.table.encoded_bytes(), range)
     }
 
     /// Where the name blocks start, after the bases, from the contig table.
     fn names_at(&self) -> u64 {
-        names_at(self.bases())
+        names_at(self.bases(), self.table.encoded_bytes())
     }
 
     /// Reads and checks the header page once: its CRC-32, and that it fits the contig table and
@@ -384,28 +410,14 @@ impl PackedSequence {
         if let Some(ends) = self.name_ends.get() {
             return Ok(ends);
         }
-        let mut header = vec![0u8; BASES_AT as usize];
-        self.source.read_exact_at(0, &mut header)?;
-        if header[..16] != MAGIC || u32_at(&header, 16) != Some(VERSION) {
-            return Err(IndexError::format("not a packed sequence of this version"));
-        }
-        if u32_at(&header, 48) != Some(page_crc(&header)) || header[20..24] != [0; 4] {
-            return Err(IndexError::Checksum("packed sequence header".into()));
-        }
-        let [contigs, bases, names] = [24, 32, 40].map(|at| u64_at(&header, at).unwrap_or(0));
-        let blocks = contigs.div_ceil(name_block(contigs)) as usize;
-        let ends: Vec<u64> = (0..blocks)
-            .map(|block| u64_at(&header, HEADER_BYTES as usize + 8 * block).unwrap_or(0))
-            .collect();
-        if contigs != self.contig_count() as u64
-            || bases != self.bases()
-            || self.names_at().checked_add(names) != Some(self.source.size())
-            || !ends.is_sorted()
-            || ends.last().is_some_and(|&end| end != names)
+        let header = parse_header(self.source.as_ref())?;
+        if header.contigs != self.contig_count() as u64
+            || header.bases != self.bases()
+            || header.table_bytes != self.table.encoded_bytes()
         {
             return Err(IndexError::format("packed sequence layout"));
         }
-        Ok(self.name_ends.get_or_init(|| ends))
+        Ok(self.name_ends.get_or_init(|| header.name_ends))
     }
 
     /// The names of the given contigs. Only the name blocks that hold them are read, at once;
@@ -476,22 +488,154 @@ impl PackedSequence {
     }
 }
 
+/// Parsed fields of a checked packed-sequence header page.
+struct PackedHeader {
+    contigs: u64,
+    bases: u64,
+    table_bytes: u64,
+    runs_offset: u64,
+    name_ends: Vec<u64>,
+}
+
+/// Reads and verifies the 4 KiB header page of a packed sequence.
+fn parse_header(source: &dyn ReadAt) -> Result<PackedHeader, IndexError> {
+    let mut header = vec![0u8; BASES_AT as usize];
+    source.read_exact_at(0, &mut header)?;
+    if header[..16] != MAGIC || u32_at(&header, 16) != Some(VERSION) {
+        return Err(IndexError::format("not a packed sequence of this version"));
+    }
+    if u32_at(&header, 48) != Some(page_crc(&header))
+        || header[20..24] != [0; 4]
+        || header[52..56] != [0; 4]
+    {
+        return Err(IndexError::Checksum("packed sequence header".into()));
+    }
+    let [contigs, bases, names] = [24, 32, 40].map(|at| u64_at(&header, at).unwrap_or(0));
+    let table_bytes = u64_at(&header, 56).unwrap_or(0);
+    let runs_offset = u64_at(&header, 64).unwrap_or(0);
+    let blocks = contigs.div_ceil(name_block(contigs)) as usize;
+    let name_ends: Vec<u64> = (0..blocks)
+        .map(|block| u64_at(&header, HEADER_BYTES as usize + 8 * block).unwrap_or(0))
+        .collect();
+    if runs_offset > table_bytes
+        || names_at(bases, table_bytes).checked_add(names) != Some(source.size())
+        || !name_ends.is_sorted()
+        || name_ends.last().is_some_and(|&end| end != names)
+    {
+        return Err(IndexError::format("packed sequence layout"));
+    }
+    Ok(PackedHeader {
+        contigs,
+        bases,
+        table_bytes,
+        runs_offset,
+        name_ends,
+    })
+}
+
+/// Reads and checks the block-indexed contig table of a packed sequence from `source`.
+pub(crate) fn read_contig_table(source: &dyn ReadAt) -> Result<ContigTable, IndexError> {
+    let header = parse_header(source)?;
+    let length = usize::try_from(header.table_bytes)
+        .map_err(|_| IndexError::format("packed sequence contig table"))?;
+    let mut bytes = vec![0u8; length];
+    source.read_exact_at(BASES_AT, &mut bytes)?;
+    let table = ContigTable::decode(&bytes, header.runs_offset)?;
+    if table.contig_count() as u64 != header.contigs || table.bases() != header.bases {
+        return Err(IndexError::format("packed sequence contig table"));
+    }
+    Ok(table)
+}
+
+/// Reads bases `range` (entry coordinates) from `source` without decoding the contig table.
+/// Reads only the header page, the touched 4 KiB base blocks, and the runs sub-section when
+/// non-empty.
+pub(crate) fn read_entry_bases(
+    source: &dyn ReadAt,
+    range: Range<u64>,
+    out: &mut Vec<u8>,
+) -> Result<(), IndexError> {
+    out.clear();
+    let header = parse_header(source)?;
+    if range.start > range.end || range.end > header.bases {
+        return Err(IndexError::Input(format!(
+            "bases {range:?} lie outside the entry"
+        )));
+    }
+    let Some(stored) = stored_range(header.bases, header.table_bytes, range.clone()) else {
+        return Ok(());
+    };
+    unpack_stored(
+        source,
+        stored,
+        BASES_AT + header.table_bytes,
+        range.clone(),
+        out,
+    )?;
+    if header.runs_offset < header.table_bytes {
+        let runs_len = (header.table_bytes - header.runs_offset) as usize;
+        let mut run_bytes = vec![0u8; runs_len];
+        source.read_exact_at(BASES_AT + header.runs_offset, &mut run_bytes)?;
+        let runs = ContigTable::decode_runs(&run_bytes, header.bases)?;
+        let first = runs.partition_point(|run| run.start + u64::from(run.length) <= range.start);
+        for run in runs[first..].iter().take_while(|run| run.start < range.end) {
+            let from = run.start.max(range.start) - range.start;
+            let to = (run.start + u64::from(run.length)).min(range.end) - range.start;
+            out[from as usize..to as usize].fill(run.byte);
+        }
+    }
+    Ok(())
+}
+
+/// Reads and unpacks stored 2-bit base blocks `stored` (where packed bases start at `bases_at`)
+/// for entry coordinates `range` into `out`.
+fn unpack_stored(
+    source: &dyn ReadAt,
+    stored: Range<u64>,
+    bases_at: u64,
+    range: Range<u64>,
+    out: &mut Vec<u8>,
+) -> Result<(), IndexError> {
+    let mut bytes = vec![0u8; (stored.end - stored.start) as usize];
+    source.read_exact_at(stored.start, &mut bytes)?;
+    let mut packed = Vec::with_capacity(bytes.len());
+    for block in bytes.chunks(BLOCK_BYTES as usize) {
+        let (data, crc) = block.split_at(block.len().saturating_sub(4));
+        if u32_at(crc, 0) != Some(crc32fast::hash(data)) {
+            return Err(IndexError::Checksum("packed bases".into()));
+        }
+        packed.extend_from_slice(data);
+    }
+    let first_byte = (stored.start - bases_at) / BLOCK_BYTES * BLOCK_DATA;
+    out.reserve((range.end - range.start) as usize);
+    let (first, last) = (range.start / 4, range.end.div_ceil(4));
+    for at in first..last {
+        let bases = &UNPACKED[usize::from(packed[(at - first_byte) as usize])];
+        let from = (range.start.max(4 * at) - 4 * at) as usize;
+        let to = (range.end.min(4 * at + 4) - 4 * at) as usize;
+        out.extend_from_slice(&bases[from..to]);
+    }
+    Ok(())
+}
+
 /// The file range of the stored blocks that hold bases `range` (entry coordinates) of an entry
-/// of `bases` bases, or `None` when it is empty.
-fn stored_range(bases: u64, range: Range<u64>) -> Option<Range<u64>> {
+/// of `bases` bases with a contig table of `table_bytes` bytes, or `None` when it is empty.
+fn stored_range(bases: u64, table_bytes: u64, range: Range<u64>) -> Option<Range<u64>> {
     if range.is_empty() {
         return None;
     }
+    let bases_at = BASES_AT + table_bytes;
     let first = range.start / 4 / BLOCK_DATA;
     let last = (range.end - 1) / 4 / BLOCK_DATA;
-    let end = (BASES_AT + (last + 1) * BLOCK_BYTES).min(names_at(bases));
-    Some(BASES_AT + first * BLOCK_BYTES..end)
+    let end = (bases_at + (last + 1) * BLOCK_BYTES).min(names_at(bases, table_bytes));
+    Some(bases_at + first * BLOCK_BYTES..end)
 }
 
-/// Where the name blocks start in the packed sequence of an entry of `bases` bases.
-fn names_at(bases: u64) -> u64 {
+/// Where the name blocks start in the packed sequence of an entry of `bases` bases with a contig
+/// table of `table_bytes` bytes.
+fn names_at(bases: u64, table_bytes: u64) -> u64 {
     let data = bases.div_ceil(4);
-    BASES_AT + data + 4 * data.div_ceil(BLOCK_DATA)
+    BASES_AT + table_bytes + data + 4 * data.div_ceil(BLOCK_DATA)
 }
 
 /// Asks `source`, the packed sequence of an entry of `bases` bases, for its header page and the
@@ -500,12 +644,13 @@ fn names_at(bases: u64) -> u64 {
 pub(crate) fn will_need_bases(
     source: &dyn ReadAt,
     bases: u64,
+    table_bytes: u64,
     ranges: impl IntoIterator<Item = Range<u64>>,
 ) {
     let mut stored = vec![(0, BASES_AT)];
     for range in ranges {
         let range = range.start.min(bases)..range.end.min(bases);
-        stored.extend(stored_range(bases, range).map(|r| (r.start, r.end)));
+        stored.extend(stored_range(bases, table_bytes, range).map(|r| (r.start, r.end)));
     }
     will_need_ranges(source, &mut stored);
 }

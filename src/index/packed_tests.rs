@@ -209,7 +209,7 @@ fn damage_is_detected() {
     assert!(packed.read_bases(0..10, &mut out).is_ok());
     // Damage in a block of bases is found when that block is read.
     let mut bytes = original.clone();
-    bytes[BASES_AT as usize + BLOCK_BYTES as usize + 10] ^= 1;
+    bytes[BASES_AT as usize + table.encoded_bytes() as usize + BLOCK_BYTES as usize + 10] ^= 1;
     std::fs::write(&damaged, &bytes).unwrap();
     let packed = open(&damaged, &table);
     assert!(packed.read_bases(0..10, &mut out).is_ok());
@@ -219,6 +219,31 @@ fn damage_is_detected() {
     assert!(open(&damaged, &table).read_bases(0..10, &mut out).is_err());
     let other = ContigTable::new([1, 2], Vec::new());
     assert!(open(&path, &other).read_bases(0..1, &mut out).is_err());
+}
+
+#[test]
+fn entry_bases_and_contig_table_read_directly() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("entry.packed");
+    let contigs = contigs(9);
+    let expected_table = write(&path, &contigs);
+    let source = MappedFile::open(&path, false).unwrap();
+    let table = read_contig_table(&source).unwrap();
+    assert_eq!(table, expected_table);
+    let packed = PackedSequence::open(Arc::new(MappedFile::open(&path, false).unwrap()), table);
+    let (mut direct, mut via_packed) = (Vec::new(), Vec::new());
+    for range in [0..500u64, 90..450, 16_000..17_000, 70_000..packed.bases()] {
+        read_entry_bases(&source, range.clone(), &mut direct).unwrap();
+        packed.read_bases(range, &mut via_packed).unwrap();
+        assert_eq!(direct, via_packed);
+    }
+    // An entry without non-ACGT runs reads bases with zero runs sub-section.
+    let clean_path = directory.path().join("clean.packed");
+    let clean = vec![(b"c0".to_vec(), b"ACGTACGTACGT".repeat(200))];
+    write(&clean_path, &clean);
+    let clean_source = MappedFile::open(&clean_path, false).unwrap();
+    read_entry_bases(&clean_source, 10..200, &mut direct).unwrap();
+    assert_eq!(direct, clean[0].1[10..200]);
 }
 
 /// Packing four bases at once gives the bytes and runs that packing base by base gives, for

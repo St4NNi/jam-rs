@@ -1,13 +1,12 @@
 //! The seeds of an index file (stages 1 and 2), before its manifest: a bucket table and overflow
 //! filter in RAM, the sketch part with main and overflow tiers and color sets, and the optional
-//! locator part with locations and contig tables.
+//! locator part with seed locations.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use super::buckets::{LocatorBucket, SketchBucket};
-use super::contig_table::ContigTable;
 use super::pages::PartTable;
 use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
 use crate::storage::{ReadAt, read_exact_ahead, will_need_ranges};
@@ -89,8 +88,7 @@ pub(crate) const PAGE_BITS: Range<u32> = 6..17;
 /// 5: color sets
 /// 6: main locator buckets
 /// 7: overflow locator buckets
-/// 8: contig tables
-pub(crate) const SECTIONS: usize = 9;
+pub(crate) const SECTIONS: usize = 8;
 pub(crate) const VERSION_AT: usize = 16;
 pub(crate) const BUCKET_BITS_AT: usize = 20;
 pub(crate) const OVERFLOW_BUCKET_BITS_AT: usize = 21;
@@ -316,9 +314,6 @@ pub struct SeedFile {
     overflow_filter: OverflowFilter,
     locators: Option<PartTable>,
     overflow_locators: Option<PartTable>,
-    /// Where the contig table of each entry starts in the file, then where the last one ends;
-    /// empty without the locator part.
-    table_starts: Vec<u64>,
     /// The most bytes of one lent span, `MAP_BYTES`.
     map_bytes: u64,
 }
@@ -430,10 +425,6 @@ impl SeedFile {
             }
             OverflowFilter::decode(&filter_bytes, overflow_seeds)?
         };
-        let table_starts = match locators {
-            Some(_) => read_table_starts(source.as_ref(), &sections[8], field(ENTRIES_AT))?,
-            None => Vec::new(),
-        };
         Ok(Self {
             source,
             header,
@@ -452,7 +443,6 @@ impl SeedFile {
             overflow_filter,
             locators,
             overflow_locators,
-            table_starts,
             map_bytes: MAP_BYTES,
         })
     }
@@ -532,38 +522,7 @@ impl SeedFile {
 
     /// The bytes of the locator part in the file, if it has one.
     pub fn locator_part(&self) -> Option<Range<u64>> {
-        (self.locators.as_ref()).map(|_| self.sections[6].start..self.sections[8].end)
-    }
-
-    /// The contig table of an entry; an error without the locator part.
-    pub fn contig_table(&self, entry: u32) -> Result<ContigTable, IndexError> {
-        ContigTable::decode(&self.contig_table_bytes(entry)?)
-    }
-
-    /// The encoded contig table of an entry, as a reshard copies it.
-    pub(crate) fn contig_table_bytes(&self, entry: u32) -> Result<Vec<u8>, IndexError> {
-        let range = self.contig_table_range(entry)?;
-        let mut bytes = vec![0u8; (range.end - range.start) as usize];
-        self.source.read_exact_at(range.start, &mut bytes)?;
-        let length = checked_unit(&bytes, entry, "contig table")?.len();
-        bytes.truncate(length);
-        Ok(bytes)
-    }
-
-    /// Tells the source that the contig table of an entry will be read soon.
-    pub fn hint_contig_table(&self, entry: u32) {
-        if let Ok(range) = self.contig_table_range(entry) {
-            self.source.will_need(range.start, range.end - range.start);
-        }
-    }
-
-    fn contig_table_range(&self, entry: u32) -> Result<Range<u64>, IndexError> {
-        let starts = &self.table_starts;
-        match (starts.get(entry as usize), starts.get(entry as usize + 1)) {
-            (Some(&start), Some(&end)) => Ok(start..end),
-            _ if starts.is_empty() => Err(IndexError::SketchOnly),
-            _ => Err(IndexError::NoEntry(entry)),
-        }
+        (self.locators.as_ref()).map(|_| self.sections[6].start..self.sections[7].end)
     }
 
     /// Finds the stored seed of a single 64-bit hash, checking the in-RAM overflow filter first
@@ -918,11 +877,6 @@ impl SeedFile {
 
 #[cfg(test)]
 impl SeedFile {
-    /// The bytes of the contig tables section in the file.
-    pub(crate) fn contig_tables(&self) -> Range<u64> {
-        self.sections[8].clone()
-    }
-
     /// The file with spans of at most `bytes` lent, so small files map many spans.
     pub(crate) fn with_map_bytes(mut self, bytes: u64) -> Self {
         self.map_bytes = bytes;
@@ -1017,29 +971,6 @@ fn checked_unit<'a>(stored: &'a [u8], index: u32, what: &str) -> Result<&'a [u8]
         return Err(damaged());
     }
     Ok(bytes)
-}
-
-fn read_table_starts(
-    source: &dyn ReadAt,
-    section: &Range<u64>,
-    entries: u64,
-) -> Result<Vec<u64>, IndexError> {
-    let count = usize::try_from(entries + 1).map_err(|_| IndexError::format("seeds entries"))?;
-    let mut bytes = vec![0u8; 8 * count];
-    if 8 * count as u64 > section.end - section.start {
-        return Err(IndexError::format("seeds contig tables"));
-    }
-    read_exact_ahead(source, section.start, &mut bytes)?;
-    let starts: Vec<u64> = (bytes.as_chunks::<8>().0.iter())
-        .map(|word| section.start.saturating_add(u64::from_le_bytes(*word)))
-        .collect();
-    let valid = starts.first() == Some(&(section.start + 8 * count as u64))
-        && starts.last() == Some(&section.end)
-        && starts.is_sorted();
-    if !valid {
-        return Err(IndexError::format("seeds contig tables"));
-    }
-    Ok(starts)
 }
 
 fn check_sections(

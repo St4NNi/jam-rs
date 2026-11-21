@@ -144,17 +144,16 @@ pub fn build_shard(
             waiting: AtomicU64::new(0),
         };
         pool.install(|| {
-            let built = if options.singleton {
+            let mut entries = if options.singleton {
                 index_records(inputs, &context)?
             } else {
                 index_files(inputs, &context)?
             };
-            let (mut entries, tables): (Vec<_>, Vec<_>) = built.into_iter().unzip();
             check_names(entries.iter().map(|entry| entry.name.as_str()))?;
             let (index, chunk_paths) = partial.split_last().unwrap_or((&partial[0], &[]));
             let pieces = context.packed.as_deref().unwrap_or(Path::new(""));
             let (pieces, places) = place_sequences(&mut entries, pieces, chunks)?;
-            let tables = (!options.sketch_only).then_some(tables);
+            let locators = !options.sketch_only;
             let names = &names[..chunk_paths.len()];
             // The chunks are written while the seeds are, as both take long.
             std::thread::scope(|scope| {
@@ -168,7 +167,7 @@ pub fn build_shard(
                     &entries,
                     context.spill,
                     bucket_bits,
-                    tables,
+                    locators,
                 );
                 let files = files
                     .join()
@@ -248,9 +247,8 @@ fn in_partial_files<T>(
     Ok(built)
 }
 
-/// Writes the index file `path` from the seed records in `spill` (with the locator part when there
-/// are contig tables) and the manifest of these entries and sequence files; the build chooses
-/// the bucket bits unless `bucket_bits` is given.
+/// Writes the index file `path` from the seed records in `spill` and the manifest of these
+/// entries and sequence files; the build chooses the bucket bits unless `bucket_bits` is given.
 pub(crate) fn complete_shard(
     path: &Path,
     parameters: Parameters,
@@ -258,16 +256,9 @@ pub(crate) fn complete_shard(
     sequence_files: Vec<FileRecord>,
     spill: SeedSpill,
     bucket_bits: Option<u8>,
-    contig_tables: Option<Vec<Vec<u8>>>,
+    locators: bool,
 ) -> Result<Manifest, IndexError> {
-    let seeds = write_seeds(
-        path,
-        parameters,
-        &entries,
-        spill,
-        bucket_bits,
-        contig_tables,
-    )?;
+    let seeds = write_seeds(path, parameters, &entries, spill, bucket_bits, locators)?;
     finish_index(seeds, entries, sequence_files)
 }
 
@@ -287,7 +278,7 @@ fn write_seeds(
     entries: &[EntryRecord],
     spill: SeedSpill,
     bucket_bits: Option<u8>,
-    contig_tables: Option<Vec<Vec<u8>>>,
+    locators: bool,
 ) -> Result<Seeds, IndexError> {
     if u32::try_from(entries.len()).is_err() {
         return Err(IndexError::Input(
@@ -302,15 +293,12 @@ fn write_seeds(
         }
         .validate()?;
     }
-    let has_locators = contig_tables.is_some();
-    let tables = contig_tables.unwrap_or_default();
     let (totals, written) = spill.write(
         path,
         bucket_bits,
         u32::from(parameters.page_bits),
         entries.len() as u64,
-        has_locators,
-        &tables,
+        locators,
     )?;
     let parameters = Parameters {
         bucket_bits: totals.bucket_bits,
@@ -359,8 +347,8 @@ struct Context {
     waiting: AtomicU64,
 }
 
-/// An entry's record and its encoded contig table.
-type BuiltEntry = (EntryRecord, Vec<u8>);
+/// An entry's manifest record.
+type BuiltEntry = EntryRecord;
 
 /// One entry per file: files run in parallel, in the order of `spread_by_size`. Threads read files
 /// ahead of the ones that index them, so these find small files in the page cache.
@@ -627,8 +615,6 @@ impl<'a> EntryBuilder<'a> {
             self.packed.bases(),
             self.packed.shortest_contig(),
         );
-        let mut table = Vec::new();
-        self.packed.contig_table().encode(&mut table);
         let sequence = match &self.context.packed {
             Some(pieces) => {
                 let path = pieces.join(self.entry.to_string());
@@ -636,15 +622,14 @@ impl<'a> EntryBuilder<'a> {
             }
             None => None,
         };
-        let record = EntryRecord {
+        Ok(EntryRecord {
             name,
             contigs,
             bases,
             shortest_contig,
             sequence,
             seed_locations,
-        };
-        Ok((record, table))
+        })
     }
 }
 
@@ -680,9 +665,10 @@ fn seed_contig(
 /// Writes the packed sequence of an entry to `path`; its record has its size and digest, and
 /// gets its place when the chunks are written.
 fn write_packed(writer: PackedWriter, path: &Path) -> Result<SequenceRecord, IndexError> {
-    let parts = writer.finish()?;
+    let packed = writer.finish()?;
+    let table_bytes = packed.table_bytes();
     let file = std::fs::File::create_new(path).at(path)?;
-    let parts = parts.parts();
+    let parts = packed.parts();
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
     for part in &parts {
         out.write_all(part).at(path)?;
@@ -692,6 +678,7 @@ fn write_packed(writer: PackedWriter, path: &Path) -> Result<SequenceRecord, Ind
         file: 0,
         offset: 0,
         bytes: parts.iter().map(|part| part.len() as u64).sum(),
+        table_bytes,
         sha256: sha256_hex(&parts),
     })
 }

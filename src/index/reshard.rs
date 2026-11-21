@@ -219,15 +219,11 @@ fn write_shard(
 ) -> Result<Manifest, IndexError> {
     let locators = shards[0].seeds.has_locators();
     let mut entries = Vec::with_capacity(part.len());
-    let mut tables = Vec::with_capacity(part.len());
     let mut files: Vec<FileRecord> = Vec::new();
     let mut pieces = Vec::new();
     for &EntrySource { shard, entry } in part {
         let input = &shards[shard];
         let mut record = input.manifest.entries[entry as usize].clone();
-        if locators {
-            tables.push(input.seeds.contig_table_bytes(entry)?);
-        }
         if let Some(sequence) = &mut record.sequence {
             let file = &input.manifest.sequence_files[sequence.file];
             let source = normalized(&input.path.with_file_name("").join(&file.path));
@@ -278,9 +274,8 @@ fn write_shard(
         }
     }
     let parameters = shards[0].manifest.parameters;
-    let tables = locators.then_some(tables);
     let path = directory.join(format!("{name}.{INDEX_EXTENSION}"));
-    complete_shard(&path, parameters, entries, files, spill, None, tables)
+    complete_shard(&path, parameters, entries, files, spill, None, locators)
 }
 
 /// `path` with its `.` and `..` parts resolved, without following links.

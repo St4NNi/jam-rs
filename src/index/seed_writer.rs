@@ -197,13 +197,12 @@ impl SeedWriter {
         Ok(())
     }
 
-    /// Writes the overflow filter, color sets, contig tables, header and bucket tables, and joins
-    /// all parts into the file.
+    /// Writes the overflow filter, color sets, header and bucket tables, and joins all parts into
+    /// the file.
     pub(crate) fn finish(
         mut self,
         overflow_filter: &OverflowFilter,
         color_sets: &[impl AsRef<[u8]>],
-        contig_tables: &[Vec<u8>],
     ) -> Result<WrittenSeeds, IndexError> {
         while self.next_bucket < 1 << self.shape.bucket_bits {
             self.push_one(&[], &[])?;
@@ -281,16 +280,6 @@ impl SeedWriter {
             Some(part) => (after_locators.next_multiple_of(page), part.bytes),
             None => (after_locators, 0),
         };
-        let tables = match &locators {
-            Some(_) => encode_tables(contig_tables, self.shape.entries)?,
-            None => Vec::new(),
-        };
-        let after_overflow_loc = sections[7].0 + sections[7].1;
-        sections[8] = if locators.is_some() {
-            (after_overflow_loc.next_multiple_of(8), tables.len() as u64)
-        } else {
-            (after_overflow_loc, 0)
-        };
         let crcs = [
             crc32fast::hash(&table),
             sketch.crc,
@@ -300,7 +289,6 @@ impl SeedWriter {
             set_crc.finalize(),
             locators.as_ref().map_or(0, |part| part.crc),
             overflow_locators.as_ref().map_or(0, |part| part.crc),
-            crc32fast::hash(&tables),
         ];
         let pages = [
             sketch.table.page_count() as u32,
@@ -341,7 +329,6 @@ impl SeedWriter {
             if let Some(overflow) = overflow_locators {
                 out.copy(sections[7].0, overflow).at(path)?;
             }
-            out.put(sections[8].0, &tables).at(path)?;
         }
         let file = (out.file.into_inner())
             .map_err(|error| error.into_error())
@@ -354,7 +341,7 @@ impl SeedWriter {
             end: out.written,
             sha256: hex::encode(out.digest.finalize()),
             sketch_part: part(1).start..part(5).end,
-            locator_part: locators_written.then(|| part(6).start..part(8).end),
+            locator_part: locators_written.then(|| part(6).start..part(7).end),
         })
     }
 }
@@ -388,24 +375,6 @@ impl WrittenSeeds {
         self.file.write_all_at(&self.header, 0).at(path)?;
         self.file.sync_all().at(path)
     }
-}
-
-fn encode_tables(tables: &[Vec<u8>], entries: u64) -> Result<Vec<u8>, IndexError> {
-    if tables.len() as u64 != entries {
-        return Err(IndexError::format("a contig table for every entry"));
-    }
-    let mut section = Vec::new();
-    let mut at = 8 * (tables.len() as u64 + 1);
-    section.extend_from_slice(&at.to_le_bytes());
-    for table in tables {
-        at += (table.len() + UNIT_CHECK_BYTES) as u64;
-        section.extend_from_slice(&at.to_le_bytes());
-    }
-    for (entry, table) in tables.iter().enumerate() {
-        section.extend_from_slice(table);
-        section.extend_from_slice(&unit_check(entry as u32, table));
-    }
-    Ok(section)
 }
 
 struct FinishedPart {
@@ -503,7 +472,6 @@ impl HeaderFields {
 mod tests {
     use super::*;
     use crate::index::buckets::{encode_locator_bucket, encode_sketch_bucket};
-    use crate::index::contig_table::ContigTable;
     use crate::index::seed_file::{
         ColorSetId, SeedFile, encode_color_set, is_overflow_key, seed_key, tagged_key, tier_key,
     };
@@ -551,16 +519,6 @@ mod tests {
             seeds.insert(key, (id as u32, locations));
         }
         (seeds, sets)
-    }
-
-    fn contig_tables(entries: u64) -> Vec<Vec<u8>> {
-        (0..entries)
-            .map(|entry| {
-                let mut bytes = Vec::new();
-                ContigTable::new([entry + 1, 7], Vec::new()).encode(&mut bytes);
-                bytes
-            })
-            .collect()
     }
 
     fn encode_group(
@@ -618,7 +576,7 @@ mod tests {
                 bytes
             })
             .collect();
-        let written = writer.finish(&filter, &encoded, &contig_tables(shape.entries));
+        let written = writer.finish(&filter, &encoded);
         written.unwrap().append_manifest(b"{}").unwrap();
         SeedFile::open(Arc::new(std::fs::read(&path).unwrap())).unwrap()
     }
@@ -664,17 +622,8 @@ mod tests {
             }
             if !locators {
                 assert!(file.read_locator_buckets(&[0], |_, _| Ok(())).is_err());
-                assert!(file.contig_table(0).is_err());
                 continue;
             }
-            for entry in [0, 17, 4999] {
-                let table = file.contig_table(entry).unwrap();
-                assert_eq!(
-                    table.starts(),
-                    &[0, u64::from(entry) + 1, u64::from(entry) + 8]
-                );
-            }
-            assert!(file.contig_table(5000).is_err());
             let mut buckets: Vec<u32> = wanted_main.iter().map(|(seed, _)| seed.bucket).collect();
             buckets.dedup();
             let mut next = 0;

@@ -248,12 +248,38 @@ impl Shard {
         &self.seeds
     }
 
-    /// The contig table of an entry from the locator part of the seeds file, checked against
+    /// Bases of an entry, from the manifest without opening its sequence file.
+    pub fn entry_bases(&self, entry: u32) -> Result<u64, IndexError> {
+        let record =
+            (self.manifest().entries.get(entry as usize)).ok_or(IndexError::NoEntry(entry))?;
+        Ok(record.bases)
+    }
+
+    /// Reads bases `range` (entry coordinates) of an entry directly from its packed sequence
+    /// without decoding its contig table (used by stage-2 weak verification).
+    pub fn read_entry_bases(
+        &self,
+        entry: u32,
+        range: Range<u64>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
+        let (_, sequence) = self.packed_record(entry)?;
+        let file = self.files.sequence(sequence.file)?;
+        let source = SliceSource::new(file, sequence.range())?;
+        packed::read_entry_bases(&source, range, out)
+    }
+
+    /// The block-indexed contig table of an entry from its packed sequence file, checked against
     /// the manifest.
     pub fn contig_table(&self, entry: u32) -> Result<ContigTable, IndexError> {
-        let (record, _) = self.packed_record(entry)?;
-        let table = self.seeds.contig_table(entry)?;
-        if table.contig_count() as u64 != record.contigs || table.bases() != record.bases {
+        let (record, sequence) = self.packed_record(entry)?;
+        let file = self.files.sequence(sequence.file)?;
+        let source = SliceSource::new(file, sequence.range())?;
+        let table = packed::read_contig_table(&source)?;
+        if table.contig_count() as u64 != record.contigs
+            || table.bases() != record.bases
+            || table.encoded_bytes() != sequence.table_bytes
+        {
             return Err(IndexError::format(format!(
                 "the contig table of {} differs from the manifest",
                 record.name
@@ -313,7 +339,7 @@ impl Shard {
             return;
         };
         if let Ok(source) = SliceSource::new(file, sequence.range()) {
-            packed::will_need_bases(&source, record.bases, ranges);
+            packed::will_need_bases(&source, record.bases, sequence.table_bytes, ranges);
         }
     }
 
@@ -426,7 +452,7 @@ mod tests {
             assert_eq!(kept.starts(), shard.contig_table(0).unwrap().starts());
             // A second open takes the kept table itself.
             let again = shard.packed(0).unwrap();
-            assert_eq!(again.contig_starts().as_ptr(), kept.starts().as_ptr());
+            assert!(Arc::ptr_eq(again.table_arc(), &kept));
         }
         let [one, two] = [&shards[0], &shards[1]].map(|shard| tables.get(shard.number, 0).unwrap());
         assert_eq!((one.contig_count(), two.contig_count()), (1, 2));

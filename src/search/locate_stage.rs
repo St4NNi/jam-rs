@@ -180,13 +180,14 @@ fn locate(
     bins.dedup();
     let bin_bits = u32::from(shard.manifest().parameters.bin_bits);
     let hit_starts = positions.len() as u64;
-    let packed = shard.packed(possible.entry)?;
     if let Some(seeder) = request
         .verify
         .filter(|_| hit_starts as usize <= WEAK_HIT_STARTS)
     {
         let checked = Check {
-            packed: &packed,
+            shard,
+            entry: possible.entry,
+            bases: shard.entry_bases(possible.entry)?,
             seeder,
             query: request.query,
             bin_bits,
@@ -196,12 +197,8 @@ fn locate(
             return Ok(LocateOutcome::Dropped(DropReason::NoSeedHits));
         }
     }
-    let alignment_windows = alignment_windows(
-        packed.contig_starts(),
-        &workspace.bins,
-        bin_bits,
-        request.flank,
-    );
+    let packed = shard.packed(possible.entry)?;
+    let alignment_windows = alignment_windows(&packed, &workspace.bins, bin_bits, request.flank)?;
     workspace.packed = Some(packed);
     Ok(LocateOutcome::Located(LocatedEntry {
         entry: possible.entry,
@@ -217,7 +214,6 @@ fn locate(
 /// cache lasts. These hold each bin with k bases on each side, which the seed check reads, and
 /// the alignment window around it.
 pub fn will_need_entry(shard: &Shard, entry: u32, locations: &[(u32, SeedLocation)], reach: u64) {
-    shard.seed_file().hint_contig_table(entry);
     let bin_bits = u32::from(shard.manifest().parameters.bin_bits);
     let mut bins: Vec<u32> = locations.iter().map(|(_, location)| location.bin).collect();
     bins.sort_unstable();
@@ -246,7 +242,9 @@ pub(crate) fn ahead_bytes(cache_ram: Option<u64>) -> u64 {
 
 /// What checking the seed hits of one weak entry on its sequence needs.
 struct Check<'a> {
-    packed: &'a PackedSequence,
+    shard: &'a Shard,
+    entry: u32,
+    bases: u64,
     seeder: &'a Seeder,
     query: &'a QueryKmers,
     bin_bits: u32,
@@ -256,13 +254,14 @@ impl Check<'_> {
     /// Whether any seed hit is on the sequence: whether the bin of a seed location, with k bases
     /// more on each side, holds the looked-up k-mer (with its substitutions or indel) on either
     /// strand. A seed hit whose 44-bit key only matches by chance fails, as the full hash differs.
-    /// Bins are read one by one until a seed hit checks out.
+    /// Bins are read directly without decoding the contig table, one by one until a seed hit
+    /// checks out.
     fn any_on_sequence(
         &self,
         locations: &[(u32, SeedLocation)],
         workspace: &mut LocateWorkspace,
     ) -> Result<bool, SearchError> {
-        let (k, packed) = (u64::from(self.seeder.scheme().k), self.packed);
+        let k = u64::from(self.seeder.scheme().k);
         let mut by_bin: Vec<(u32, u64)> = (locations.iter())
             .map(|(seed, location)| (location.bin, self.query.distinct()[*seed as usize].hash))
             .collect();
@@ -271,12 +270,13 @@ impl Check<'_> {
         let mut hashes = Vec::new();
         for same in by_bin.chunk_by(|a, b| a.0 == b.0) {
             let start = u64::from(same[0].0) << self.bin_bits;
-            let end = (start + (1 << self.bin_bits) + k).min(packed.bases());
+            let end = (start + (1 << self.bin_bits) + k).min(self.bases);
             let start = start.saturating_sub(k);
             if start >= end {
                 continue;
             }
-            packed.read_bases(start..end, &mut workspace.bases)?;
+            self.shard
+                .read_entry_bases(self.entry, start..end, &mut workspace.bases)?;
             workspace.verified_bins += 1;
             hashes.clear();
             (self.seeder).query_kmers(&workspace.bases, |kmer| hashes.push(kmer.hash));
@@ -397,33 +397,26 @@ fn read_chunk(
 }
 
 /// The alignment windows of an entry: each candidate bin widened by `flank` on both sides, cut
-/// at the ends of the contigs it touches, and merged per contig. `bins` must be ascending, and
-/// contig `i` spans `contig_starts[i]..contig_starts[i + 1]` (the last start is the entry end).
+/// at the ends of the contigs it touches, and merged per contig. `bins` must be ascending.
 fn alignment_windows(
-    contig_starts: &[u64],
+    packed: &PackedSequence,
     bins: &[u32],
     bin_bits: u32,
     flank: u64,
-) -> Vec<ContigWindows> {
+) -> Result<Vec<ContigWindows>, SearchError> {
     let mut windows: Vec<ContigWindows> = Vec::new();
     for &bin in bins {
         let start = u64::from(bin) << bin_bits;
         let end = start + (1u64 << bin_bits);
-        // The first contig that ends after the bin start; a bin can span several contigs.
-        let first = contig_starts.partition_point(|&contig_start| contig_start <= start);
-        for contig in first.saturating_sub(1)..contig_starts.len().saturating_sub(1) {
-            let range = contig_starts[contig]..contig_starts[contig + 1];
-            if range.start >= end {
-                break;
-            }
+        packed.contigs_overlapping(start..end, |contig, range| {
             let window = start.saturating_sub(flank).max(range.start)..(end + flank).min(range.end);
             if !window.is_empty() {
                 let local = window.start - range.start..window.end - range.start;
-                push_window(&mut windows, contig as u32, local);
+                push_window(&mut windows, contig, local);
             }
-        }
+        })?;
     }
-    windows
+    Ok(windows)
 }
 
 /// Appends a window, merging it with the last window of the same contig when they touch.

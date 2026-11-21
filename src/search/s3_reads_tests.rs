@@ -251,12 +251,10 @@ fn part_of(local: &[Shard], key: &str, start: u64, end: u64) -> &'static str {
         .unwrap();
     let manifest = local[number].manifest();
     if key.ends_with(".jam") {
-        let tables = local[number].seed_file().contig_tables();
         let locators = manifest.locator_part.clone().unwrap_or_default();
         return match start {
             0 if end <= crate::index::SEED_HEADER_BYTES as u64 => "seeds header",
             _ if start < manifest.sketch_part.end => "sketch",
-            _ if tables.contains(&start) => "contig tables",
             _ if start < locators.end => "locators",
             _ => "manifest",
         };
@@ -270,9 +268,11 @@ fn part_of(local: &[Shard], key: &str, start: u64, end: u64) -> &'static str {
     let Some(entry) = sequence else {
         return "packed gap";
     };
-    let offset = entry.sequence.as_ref().unwrap().offset;
+    let sequence = entry.sequence.as_ref().unwrap();
+    let offset = sequence.offset;
+    let bases_at = offset + 4096 + sequence.table_bytes;
     let data = entry.bases.div_ceil(4);
-    let names_at = offset + 4096 + data + 4 * data.div_ceil(4092);
+    let names_at = bases_at + data + 4 * data.div_ceil(4092);
     let header = start < offset + 4096;
     let bases = start < names_at && end > offset + 4096;
     match (header, bases, end > names_at) {
@@ -390,13 +390,7 @@ fn store_search(length: usize) {
     warm_all(&s3, &cache, &[Part::Sketch, Part::Locators], 0, SHARDS);
     let searched = cold(Some(&cache), "sketch and locators pinned");
     // The seeds file is read from the pins alone.
-    for part in [
-        "seeds header",
-        "sketch",
-        "locators",
-        "contig tables",
-        "manifest",
-    ] {
+    for part in ["seeds header", "sketch", "locators", "manifest"] {
         assert!(!searched.contains_key(part), "{part}: {searched:?}");
     }
     let parts = [Part::Sketch, Part::Locators, Part::Headers];

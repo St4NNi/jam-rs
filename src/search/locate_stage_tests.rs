@@ -241,10 +241,10 @@ fn checked(
     );
     let outcome = outcome.unwrap();
     // A located entry hands its opened sequence with its contig table on to stage 3.
-    let handed = (workspace.packed.as_ref()).map(|packed| packed.contig_starts().to_vec());
+    let handed = (workspace.packed.as_ref()).map(crate::index::PackedSequence::contig_starts);
     let table = shard.contig_table(possible.entry).unwrap();
     let located = matches!(outcome, LocateOutcome::Located(_));
-    assert_eq!(handed, located.then(|| table.starts().to_vec()));
+    assert_eq!(handed, located.then(|| table.starts()));
     (outcome, work)
 }
 

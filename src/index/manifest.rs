@@ -95,6 +95,8 @@ pub struct SequenceRecord {
     pub offset: u64,
     /// Bytes of the packed sequence.
     pub bytes: u64,
+    /// Bytes of the block-indexed contig table stored after the header page.
+    pub table_bytes: u64,
     /// SHA-256 digest of those bytes, lower case hex.
     pub sha256: String,
 }
@@ -271,6 +273,7 @@ mod tests {
             file: 0,
             offset: 4096,
             bytes: 3,
+            table_bytes: 0,
             sha256: sha256_hex(&[b"abc"]),
         };
         let mut manifest = Manifest {
