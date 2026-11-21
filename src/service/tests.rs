@@ -558,3 +558,118 @@ fn raw_reply_classification_matches_postcard() {
         RawReplyKind::End
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_pool_reuses_and_reconnects() {
+    let directory = tempfile::tempdir().unwrap();
+    let secret = SecretKey::generate();
+    let ep1 = bind(secret.clone(), &["127.0.0.1:0".parse().unwrap()])
+        .await
+        .unwrap();
+    let bound = ep1
+        .bound_sockets()
+        .into_iter()
+        .find(|s| s.is_ipv4())
+        .unwrap();
+    let peer_addr = EndpointAddr::new(ep1.id()).with_ip_addr(bound);
+    let router1 = Server::new(
+        ep1,
+        build(directory.path(), "alpha", 11),
+        Vec::new(),
+        search_config(2),
+        ServerLimits::default(),
+    )
+    .spawn();
+    let client = endpoint().await;
+    let pool = PeerPool::new();
+    let req = request(None);
+
+    let first_conn = pool.connect(&client, &peer_addr).await.unwrap();
+    let second_conn = pool.connect(&client, &peer_addr).await.unwrap();
+    assert_eq!(first_conn.stable_id(), second_conn.stable_id());
+    assert_eq!(pool.cached_count(), 1);
+
+    let mut ans1 = pool.search(&client, peer_addr.clone(), &req).await.unwrap();
+    let mut lines1 = Vec::new();
+    while let Some(reply) = ans1.next().await.unwrap() {
+        lines1.push(line(reply));
+    }
+    lines1.sort();
+    assert!(confirms(&lines1, "alpha"));
+
+    // Closing the cached connection forces transparent reconnect on the next search.
+    first_conn.close(0u32.into(), b"reset");
+    let mut ans2 = pool.search(&client, peer_addr.clone(), &req).await.unwrap();
+    let mut lines2 = Vec::new();
+    while let Some(reply) = ans2.next().await.unwrap() {
+        lines2.push(line(reply));
+    }
+    lines2.sort();
+    assert_eq!(lines2, lines1);
+    let reconnected = pool.connect(&client, &peer_addr).await.unwrap();
+    assert_ne!(reconnected.stable_id(), first_conn.stable_id());
+
+    // Shutting down the peer and rebinding the same node identity on a fresh port also reconnects.
+    router1.shutdown().await.unwrap();
+    drop(router1);
+    let ep2 = bind(secret, &["127.0.0.1:0".parse().unwrap()])
+        .await
+        .unwrap();
+    let peer_addr2 = address(&ep2);
+    let shard2 = ServedShard::new(
+        "alpha".into(),
+        Shard::open(&directory.path().join("alpha.jam")).unwrap(),
+    )
+    .unwrap();
+    let router2 = Server::new(
+        ep2,
+        shard2,
+        Vec::new(),
+        search_config(2),
+        ServerLimits::default(),
+    )
+    .spawn();
+
+    let mut ans3 = pool.search(&client, peer_addr2, &req).await.unwrap();
+    let mut lines3 = Vec::new();
+    while let Some(reply) = ans3.next().await.unwrap() {
+        lines3.push(line(reply));
+    }
+    lines3.sort();
+    assert_eq!(lines3, lines1);
+    router2.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fast_lane_and_dynamic_memory_budget() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    let directory = tempfile::tempdir().unwrap();
+    let shard = build(directory.path(), "alpha", 11);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_seen = Arc::clone(&calls);
+    let mut config = search_config(4);
+    config.threads = 4;
+    let server = Server::new(
+        endpoint().await,
+        shard,
+        Vec::new(),
+        config,
+        ServerLimits {
+            searches: 2,
+            queue: 4,
+        },
+    )
+    .with_memory_budget(Arc::new(move |active| {
+        assert!(active >= 1);
+        calls_seen.fetch_add(1, Ordering::Relaxed);
+        64 << 20
+    }));
+    let router = server.spawn();
+    let client = endpoint().await;
+    let lines = remote_lines(&client, &router, &request(None)).await;
+    assert!(confirms(&lines, "alpha"), "{lines:?}");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    router.shutdown().await.unwrap();
+}
