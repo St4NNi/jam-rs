@@ -1,5 +1,6 @@
-//! Builds the seeds file of a shard from seed records spilled to temporary files by key range:
-//! a first pass counts and ranks the color sets across both tiers, a second encodes the buckets.
+//! Builds the seeds file of a shard from 8-byte seed records spilled to temporary files by tier
+//! and key range: Pass 1 counts per-entry seed locations and ranks multi-entry color sets, Pass 2
+//! encodes and streams buckets directly to the output seeds file.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -13,35 +14,44 @@ use super::seed_writer::{SeedFileShape, SeedWriter, WrittenSeeds};
 use super::{AtPath, IndexError};
 use crate::storage::lock;
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-/// Main tier spill partitions: 2^12 = 4,096 files.
+/// Main tier spill partitions: 2^12 = 4,096 files (top 12 bits of the 44-bit tier key).
 const PARTITION_BITS: u32 = 12;
-/// Overflow tier spill partitions: 2^8 = 256 files.
+/// Overflow tier spill partitions: 2^8 = 256 files (top 8 bits; next 4 bits live in run headers).
 const OVERFLOW_PARTITION_BITS: u32 = 8;
+/// Maximum records per overflow run header (28-bit count; top 4 bits carry the sub-partition).
+const MAX_OVERFLOW_RUN: usize = (1 << 28) - 1;
 /// Units encoded per parallel round, so encoded buckets wait in memory only briefly.
 const WRITE_ROUND: usize = 64;
 
-/// One seed location of one entry: the tagged seed key in bits 64 and up, then the entry, then
-/// the seed location value. Sorting records sorts by tier, key, entry and seed location.
-pub(crate) fn seed_record(key: u64, entry: u32, location: u32) -> u128 {
-    (u128::from(key) << 64) | (u128::from(entry) << 32) | u128::from(location)
+/// One globally deduplicated seed location read back from a spill partition.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+struct SpillRecord {
+    key: u64,
+    entry: u32,
+    location: u32,
 }
 
 /// Totals of a written seeds file.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct SeedTotals {
     /// Distinct seed keys across both tiers.
     pub(crate) seeds: u64,
     pub(crate) color_sets: u64,
     pub(crate) bucket_bits: u8,
+    /// Globally deduplicated `(key, location)` count per entry.
+    pub(crate) entry_seed_locations: Vec<u64>,
 }
 
 /// Seed records of a shard being built, in temporary files by tier and key range.
+/// Each flushed batch writes an 8-byte run header followed by 8-byte `(key_low32 << 32) | loc`
+/// records (half the disk traffic of 16-byte records).
 pub(crate) struct SeedSpill {
     directory: tempfile::TempDir,
     main_paths: Vec<PathBuf>,
@@ -81,45 +91,94 @@ impl SeedSpill {
         })
     }
 
-    /// Adds seed records made by `seed_record`, from any thread; they are sorted here.
-    pub(crate) fn push(&self, records: &mut [u128]) -> Result<(), IndexError> {
+    /// Sorts, deduplicates, and spills a batch of `(tagged_key, location)` pairs for `entry`,
+    /// clearing `records` afterwards.
+    pub(crate) fn push_entry(
+        &self,
+        entry: u32,
+        records: &mut Vec<(u64, u32)>,
+    ) -> Result<(), IndexError> {
+        if records.is_empty() {
+            return Ok(());
+        }
         records.sort_unstable();
-        let split = records.partition_point(|record| !is_overflow_key((*record >> 64) as u64));
+        records.dedup();
+        let split = records.partition_point(|&(key, _)| !is_overflow_key(key));
         let (main, overflow) = records.split_at(split);
-        Self::push_tier(main, PARTITION_BITS, &self.main_paths, &self.main_writers)?;
-        Self::push_tier(
+        Self::push_main(entry, main, &self.main_paths, &self.main_writers)?;
+        Self::push_overflow(
+            entry,
             overflow,
-            OVERFLOW_PARTITION_BITS,
             &self.overflow_paths,
             &self.overflow_writers,
-        )
+        )?;
+        records.clear();
+        Ok(())
     }
 
-    fn push_tier(
-        records: &[u128],
-        partition_bits: u32,
+    fn push_main(
+        entry: u32,
+        records: &[(u64, u32)],
         paths: &[PathBuf],
         writers: &[Mutex<BufWriter<File>>],
     ) -> Result<(), IndexError> {
         if records.is_empty() {
             return Ok(());
         }
-        let partition = |record: &u128| {
-            (tier_key((*record >> 64) as u64) >> (TIER_KEY_BITS - partition_bits)) as usize
-        };
+        let partition = |record: &(u64, u32)| (tier_key(record.0) >> 32) as usize;
         let mut bytes = Vec::new();
         for group in records.chunk_by(|a, b| partition(a) == partition(b)) {
-            bytes.clear();
-            bytes.extend(group.iter().flat_map(|record| record.to_le_bytes()));
             let index = partition(&group[0]);
             let path = &paths[index];
-            lock(&writers[index]).write_all(&bytes).at(path)?;
+            for chunk in group.chunks(u32::MAX as usize) {
+                bytes.clear();
+                bytes.reserve(8 + 8 * chunk.len());
+                bytes.extend_from_slice(&entry.to_le_bytes());
+                bytes.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+                for &(key, location) in chunk {
+                    let packed = (u64::from(key as u32) << 32) | u64::from(location);
+                    bytes.extend_from_slice(&packed.to_le_bytes());
+                }
+                lock(&writers[index]).write_all(&bytes).at(path)?;
+            }
         }
         Ok(())
     }
 
-    /// Writes the seeds of the index file at `path` from the records, up to the manifest, and
-    /// returns their totals.
+    fn push_overflow(
+        entry: u32,
+        records: &[(u64, u32)],
+        paths: &[PathBuf],
+        writers: &[Mutex<BufWriter<File>>],
+    ) -> Result<(), IndexError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let part12 = |record: &(u64, u32)| (tier_key(record.0) >> 32) as usize;
+        let mut bytes = Vec::new();
+        for group in records.chunk_by(|a, b| part12(a) == part12(b)) {
+            let p12 = part12(&group[0]);
+            let file_index = p12 >> 4;
+            let sub4 = (p12 & 0xf) as u32;
+            let path = &paths[file_index];
+            for chunk in group.chunks(MAX_OVERFLOW_RUN) {
+                bytes.clear();
+                bytes.reserve(8 + 8 * chunk.len());
+                bytes.extend_from_slice(&entry.to_le_bytes());
+                let header = (sub4 << 28) | (chunk.len() as u32);
+                bytes.extend_from_slice(&header.to_le_bytes());
+                for &(key, location) in chunk {
+                    let packed = (u64::from(key as u32) << 32) | u64::from(location);
+                    bytes.extend_from_slice(&packed.to_le_bytes());
+                }
+                lock(&writers[file_index]).write_all(&bytes).at(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the seeds of the index file at `path` from the spilled records, up to the manifest,
+    /// and returns their totals.
     pub(crate) fn write(
         self,
         path: &Path,
@@ -140,8 +199,8 @@ impl SeedSpill {
                 .map_err(|error| error.into_error())
                 .at(path)?;
         }
-        let (colors, main_seeds, overflow_seeds) =
-            count_color_sets(&self.main_paths, &self.overflow_paths, entries as u32)?;
+        let (colors, main_seeds, overflow_seeds, entry_seed_locations) =
+            count_color_sets(&self.main_paths, &self.overflow_paths, entries)?;
         let bucket_bits =
             u32::from(forced_bucket_bits.unwrap_or_else(|| choose_bucket_bits(main_seeds)));
         let overflow_bucket_bits = if overflow_seeds == 0 {
@@ -161,6 +220,7 @@ impl SeedSpill {
             paths: self.main_paths,
             partition_bits: PARTITION_BITS,
             bucket_bits,
+            overflow: false,
         };
         let (written_main, mut writer) =
             stream_tier(&main_units, &colors, locators, writer, false)?;
@@ -171,6 +231,7 @@ impl SeedSpill {
                 paths: self.overflow_paths,
                 partition_bits: OVERFLOW_PARTITION_BITS,
                 bucket_bits: overflow_bucket_bits,
+                overflow: true,
             };
             let (count, filter, returned_writer) =
                 stream_overflow(&overflow_units, &colors, locators, writer, overflow_seeds)?;
@@ -183,6 +244,7 @@ impl SeedSpill {
             seeds: written_main + written_overflow,
             color_sets: entries + colors.len() as u64,
             bucket_bits: bucket_bits as u8,
+            entry_seed_locations,
         };
         Ok((totals, written))
     }
@@ -193,6 +255,7 @@ struct Units {
     paths: Vec<PathBuf>,
     partition_bits: u32,
     bucket_bits: u32,
+    overflow: bool,
 }
 
 impl Units {
@@ -200,89 +263,148 @@ impl Units {
         1 << self.bucket_bits.min(self.partition_bits)
     }
 
-    fn read(&self, unit: usize) -> Result<Vec<u128>, IndexError> {
+    fn read(&self, unit: usize) -> Result<Vec<SpillRecord>, IndexError> {
         let per_unit = self.paths.len() / self.count();
-        let mut bytes = Vec::new();
-        for path in &self.paths[unit * per_unit..(unit + 1) * per_unit] {
-            File::open(path)
-                .and_then(|mut file| file.read_to_end(&mut bytes))
-                .at(path)?;
+        let first = unit * per_unit;
+        let mut records = Vec::new();
+        for part_idx in first..first + per_unit {
+            read_spill_file(&self.paths[part_idx], part_idx, self.overflow, &mut records)?;
         }
-        let mut records: Vec<u128> = (bytes.as_chunks::<16>().0.iter())
-            .map(|chunk| u128::from_le_bytes(*chunk))
-            .collect();
         records.sort_unstable();
         records.dedup();
         Ok(records)
     }
 }
 
-fn read_path_records(path: &Path) -> Result<Vec<u128>, IndexError> {
+fn read_spill_file(
+    path: &Path,
+    part_idx: usize,
+    overflow: bool,
+    out: &mut Vec<SpillRecord>,
+) -> Result<(), IndexError> {
     let mut bytes = Vec::new();
     File::open(path)
         .and_then(|mut file| file.read_to_end(&mut bytes))
         .at(path)?;
-    let mut records: Vec<u128> = (bytes.as_chunks::<16>().0.iter())
-        .map(|chunk| u128::from_le_bytes(*chunk))
-        .collect();
+    let damaged = || IndexError::format("corrupt spill file");
+    let mut at = 0usize;
+    while at < bytes.len() {
+        let header = bytes.get(at..at + 8).ok_or_else(damaged)?;
+        at += 8;
+        let entry = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let raw_count = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        let (key_prefix, count) = if overflow {
+            let sub4 = u64::from(raw_count >> 28);
+            let count = (raw_count & 0x0fff_ffff) as usize;
+            (((part_idx as u64) << 36) | (sub4 << 32), count)
+        } else {
+            ((part_idx as u64) << 32, raw_count as usize)
+        };
+        let payload_bytes = count.checked_mul(8).ok_or_else(damaged)?;
+        let payload_end = at
+            .checked_add(payload_bytes)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(damaged)?;
+        out.reserve(count);
+        for chunk in bytes[at..payload_end].chunks_exact(8) {
+            let packed = u64::from_le_bytes(chunk.try_into().unwrap());
+            out.push(SpillRecord {
+                key: key_prefix | (packed >> 32),
+                entry,
+                location: packed as u32,
+            });
+        }
+        at = payload_end;
+    }
+    Ok(())
+}
+
+fn read_path_records(
+    path: &Path,
+    part_idx: usize,
+    overflow: bool,
+) -> Result<Vec<SpillRecord>, IndexError> {
+    let mut records = Vec::new();
+    read_spill_file(path, part_idx, overflow, &mut records)?;
     records.sort_unstable();
     records.dedup();
     Ok(records)
 }
 
 fn for_each_key(
-    records: &[u128],
-    mut visit: impl FnMut(u64, &[u32], &[u128]) -> Result<(), IndexError>,
+    records: &[SpillRecord],
+    mut visit: impl FnMut(u64, &[u32], &[SpillRecord]) -> Result<(), IndexError>,
 ) -> Result<(), IndexError> {
     let mut entries = Vec::new();
-    for group in records.chunk_by(|a, b| a >> 64 == b >> 64) {
+    for group in records.chunk_by(|a, b| a.key == b.key) {
         entries.clear();
-        entries.extend(group.iter().map(|record| (record >> 32) as u32));
+        entries.extend(group.iter().map(|record| record.entry));
         entries.dedup();
-        visit(tier_key((group[0] >> 64) as u64), &entries, group)?;
+        visit(group[0].key, &entries, group)?;
     }
     Ok(())
 }
 
-/// Counts distinct multi-entry color sets across main and overflow partitions, plus exact
-/// distinct seed counts per tier.
+/// Counts distinct multi-entry color sets across main and overflow partitions, exact distinct
+/// seed counts per tier, and globally deduplicated seed location counts per entry.
 fn count_color_sets(
     main_paths: &[PathBuf],
     overflow_paths: &[PathBuf],
-    base_id: u32,
-) -> Result<(ColorTable, u64, u64), IndexError> {
+    entries: u64,
+) -> Result<(ColorTable, u64, u64, Vec<u64>), IndexError> {
     let counter = ColorCounter::new();
     let main_seeds = AtomicU64::new(0);
     let overflow_seeds = AtomicU64::new(0);
-    let count_paths = |paths: &[PathBuf], seed_counter: &AtomicU64| -> Result<(), IndexError> {
-        paths.par_iter().with_max_len(1).try_for_each(|path| {
-            let records = read_path_records(path)?;
-            if records.is_empty() {
-                return Ok(());
-            }
-            let mut local = LocalColorCounter::default();
-            let mut encoded = Vec::new();
-            let mut seeds = 0u64;
-            for_each_key(&records, |_, entries, _| {
-                seeds += 1;
-                if entries.len() > 1 {
-                    encoded.clear();
-                    encode_color_set(entries, &mut encoded);
-                    local.add(&encoded, 1);
-                }
-                Ok(())
-            })?;
-            seed_counter.fetch_add(seeds, Ordering::Relaxed);
-            counter.merge_local(local);
-            Ok(())
-        })
-    };
-    count_paths(main_paths, &main_seeds)?;
-    count_paths(overflow_paths, &overflow_seeds)?;
+    let entry_locations: Vec<AtomicU64> =
+        (0..entries as usize).map(|_| AtomicU64::new(0)).collect();
+    let count_paths =
+        |paths: &[PathBuf], overflow: bool, seed_counter: &AtomicU64| -> Result<(), IndexError> {
+            paths
+                .par_iter()
+                .enumerate()
+                .with_max_len(1)
+                .try_for_each(|(part_idx, path)| {
+                    let records = read_path_records(path, part_idx, overflow)?;
+                    if records.is_empty() {
+                        return Ok(());
+                    }
+                    let mut local = LocalColorCounter::default();
+                    let mut local_entries: FxHashMap<u32, u64> = FxHashMap::default();
+                    let mut encoded = Vec::new();
+                    let mut seeds = 0u64;
+                    for_each_key(&records, |_, set_entries, group| {
+                        seeds += 1;
+                        if set_entries.len() > 1 {
+                            encoded.clear();
+                            encode_color_set(set_entries, &mut encoded);
+                            local.add(&encoded, 1);
+                        }
+                        for rec in group {
+                            *local_entries.entry(rec.entry).or_default() += 1;
+                        }
+                        Ok(())
+                    })?;
+                    seed_counter.fetch_add(seeds, Ordering::Relaxed);
+                    for (entry, count) in local_entries {
+                        if let Some(slot) = entry_locations.get(entry as usize) {
+                            slot.fetch_add(count, Ordering::Relaxed);
+                        }
+                    }
+                    counter.merge_local(local);
+                    Ok(())
+                })
+        };
+    count_paths(main_paths, false, &main_seeds)?;
+    count_paths(overflow_paths, true, &overflow_seeds)?;
+    let per_entry: Vec<u64> = entry_locations
+        .into_iter()
+        .map(AtomicU64::into_inner)
+        .collect();
     Ok((
-        counter.finish(base_id),
+        counter.finish(entries as u32),
         main_seeds.load(Ordering::Relaxed),
         overflow_seeds.load(Ordering::Relaxed),
+        per_entry,
     ))
 }
 
@@ -391,7 +513,7 @@ fn encode_unit(
 ) -> Result<Vec<EncodedBucket>, IndexError> {
     let records = units.read(unit)?;
     let check_bits = TIER_KEY_BITS - units.bucket_bits;
-    let bucket_of = |record: &u128| (tier_key((*record >> 64) as u64) >> check_bits) as usize;
+    let bucket_of = |record: &SpillRecord| (record.key >> check_bits) as usize;
     let mut encoded = Vec::new();
     let mut set = Vec::new();
     for group in records.chunk_by(|a, b| bucket_of(a) == bucket_of(b)) {
@@ -413,9 +535,9 @@ fn encode_unit(
                 keys.push(key);
             }
             seed_pairs.push(entries.len() as u32);
-            for pair in records.chunk_by(|a, b| a >> 32 == b >> 32) {
+            for pair in records.chunk_by(|a, b| a.entry == b.entry) {
                 pair_locations.push(pair.len() as u32);
-                values.extend(pair.iter().map(|record| *record as u32));
+                values.extend(pair.iter().map(|record| record.location));
             }
             Ok(())
         })?;

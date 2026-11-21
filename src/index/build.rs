@@ -15,7 +15,7 @@ use super::seed_writer::WrittenSeeds;
 use super::sequence_file::{
     INDEX_EXTENSION, Piece, Place, place_entries, sequence_file_names, write_sequence_files,
 };
-use super::spill::{SeedSpill, SeedTotals, seed_record};
+use super::spill::{SeedSpill, SeedTotals};
 use super::{AtPath, IndexError};
 use crate::seeds::Seeder;
 use crate::storage::lock;
@@ -252,7 +252,6 @@ struct Seeds {
     written: WrittenSeeds,
     totals: SeedTotals,
     parameters: Parameters,
-    seed_locations: u64,
 }
 
 /// Writes the seeds of the index file `path` from the seed records in `spill`, up to the manifest
@@ -270,7 +269,6 @@ fn write_seeds(
             "a shard holds at most 2^32 - 1 entries".into(),
         ));
     }
-    let locations = entries.iter().map(|entry| entry.seed_locations).sum();
     if let Some(bits) = bucket_bits {
         Parameters {
             bucket_bits: bits,
@@ -293,17 +291,21 @@ fn write_seeds(
         written,
         totals,
         parameters,
-        seed_locations: locations,
     })
 }
 
 /// Appends the manifest of these entries and sequence files to the seeds of an index file.
 fn finish_index(
     seeds: Seeds,
-    entries: Vec<EntryRecord>,
+    mut entries: Vec<EntryRecord>,
     sequence_files: Vec<FileRecord>,
 ) -> Result<Manifest, IndexError> {
     let written = seeds.written;
+    let mut seed_locations = 0u64;
+    for (entry, &count) in entries.iter_mut().zip(&seeds.totals.entry_seed_locations) {
+        entry.seed_locations = count;
+        seed_locations += count;
+    }
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
         parameters: seeds.parameters,
@@ -314,7 +316,7 @@ fn finish_index(
         locator_part: written.locator_part.clone(),
         stored_seeds: seeds.totals.seeds,
         color_sets: seeds.totals.color_sets,
-        seed_locations: seeds.seed_locations,
+        seed_locations,
     };
     written.append_manifest(&manifest.to_bytes()?)?;
     Ok(manifest)
@@ -406,32 +408,33 @@ impl Drop for AllTaken<'_> {
     }
 }
 
-/// The entry of one file.
+/// The entry of one file: streams 16 Mbp batches directly to the spill without accumulating
+/// per-entry seed arrays in RAM.
 fn index_file(
     input: &EntryInput,
     index: usize,
     context: &Context,
 ) -> Result<BuiltEntry, IndexError> {
     let mut entry = EntryBuilder::new(context, index);
-    let handed = HandedBatches::default();
+    let batch_error = BatchError::default();
     rayon::in_place_scope(|scope| {
         for_each_record(&input.path, |name, sequence| {
             if let Some(batch) = entry.add_contig(name, sequence)? {
-                entry.hand_off(batch, scope, &handed);
+                entry.hand_off(batch, scope, &batch_error)?;
             }
             Ok(())
         })?;
         let last = std::mem::take(&mut entry.batch);
         entry.seed_batch(&last);
+        entry.flush_records()?;
         Ok::<_, IndexError>(())
     })?;
-    let handed = handed.records.into_inner();
-    let handed = handed.unwrap_or_else(PoisonError::into_inner);
-    entry
-        .records
-        .reserve_exact(handed.iter().map(Vec::len).sum());
-    for records in handed {
-        entry.records.extend_from_slice(&records);
+    if let Some(error) = batch_error
+        .0
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+    {
+        return Err(error);
     }
     entry.finish(input.name.clone())
 }
@@ -514,18 +517,16 @@ struct Batch {
     contigs: Vec<(u64, usize)>,
 }
 
-/// The seed records of the batches an entry handed to other threads.
+/// First spill error seen by a handed-off batch worker.
 #[derive(Default)]
-struct HandedBatches {
-    records: Mutex<Vec<Vec<u128>>>,
-}
+struct BatchError(Mutex<Option<IndexError>>);
 
-/// Collects the contigs of one entry: its packed sequence and its seed records.
+/// Collects the contigs of one entry: its packed sequence and its current seed batch.
 struct EntryBuilder<'a> {
     context: &'a Context,
     entry: u32,
     packed: PackedWriter,
-    records: Vec<u128>,
+    records: Vec<(u64, u32)>,
     batch: Batch,
 }
 
@@ -553,7 +554,7 @@ impl<'a> EntryBuilder<'a> {
         }
         if start < SEED_BATCH {
             let records = &mut self.records;
-            seed_contig(self.context, self.entry, start, sequence, records);
+            seed_contig(self.context, start, sequence, records);
             return Ok(None);
         }
         self.batch.bases.extend_from_slice(sequence);
@@ -561,39 +562,53 @@ impl<'a> EntryBuilder<'a> {
         Ok((self.batch.bases.len() as u64 >= SEED_BATCH).then(|| std::mem::take(&mut self.batch)))
     }
 
-    /// Seeds a batch on another thread of `scope`, or on this one when too many bases wait.
-    fn hand_off<'s>(&mut self, batch: Batch, scope: &rayon::Scope<'s>, handed: &'s HandedBatches)
+    /// Spills any buffered inline seed records of this entry and frees their buffer.
+    fn flush_records(&mut self) -> Result<(), IndexError> {
+        self.context.spill.push_entry(self.entry, &mut self.records)
+    }
+
+    /// Seeds and spills a batch on another thread of `scope`, or on this one when too many bases
+    /// wait.
+    fn hand_off<'s>(
+        &mut self,
+        batch: Batch,
+        scope: &rayon::Scope<'s>,
+        error: &'s BatchError,
+    ) -> Result<(), IndexError>
     where
         'a: 's,
     {
+        if !self.records.is_empty() {
+            self.flush_records()?;
+        }
         let bases = batch.bases.len() as u64;
         let waiting = &self.context.waiting;
         if waiting.fetch_add(bases, Ordering::Relaxed) + bases > WAITING_BASES {
             waiting.fetch_sub(bases, Ordering::Relaxed);
             self.seed_batch(&batch);
-            return;
+            return self.flush_records();
         }
         let (context, entry) = (self.context, self.entry);
         scope.spawn(move |_| {
             let mut records = Vec::new();
-            seed_batch(context, entry, &batch, &mut records);
-            lock(&handed.records).push(records);
+            seed_batch(context, &batch, &mut records);
+            if let Err(failure) = context.spill.push_entry(entry, &mut records) {
+                lock(&error.0).get_or_insert(failure);
+            }
             context.waiting.fetch_sub(bases, Ordering::Relaxed);
         });
+        Ok(())
     }
 
     /// Seeds a batch on this thread.
     fn seed_batch(&mut self, batch: &Batch) {
-        seed_batch(self.context, self.entry, batch, &mut self.records);
+        seed_batch(self.context, batch, &mut self.records);
     }
 
-    /// Writes the packed sequence of the entry into a file named by its entry id and spills its
-    /// seed records; returns its record and its encoded contig table.
+    /// Flushes any remaining seed records and writes the packed sequence of the entry.
+    /// Exact globally deduplicated `seed_locations` are filled in after Pass 1 of the spill.
     fn finish(mut self, name: String) -> Result<BuiltEntry, IndexError> {
-        self.records.par_sort_unstable();
-        self.records.dedup();
-        let seed_locations = self.records.len() as u64;
-        self.context.spill.push(&mut self.records)?;
+        self.flush_records()?;
         self.records = Vec::new();
         let (contigs, bases, shortest_contig) = (
             self.packed.contig_count(),
@@ -613,29 +628,23 @@ impl<'a> EntryBuilder<'a> {
             bases,
             shortest_contig,
             sequence,
-            seed_locations,
+            seed_locations: 0,
         })
     }
 }
 
 /// Adds the seed records of the contigs of a batch.
-fn seed_batch(context: &Context, entry: u32, batch: &Batch, records: &mut Vec<u128>) {
+fn seed_batch(context: &Context, batch: &Batch, records: &mut Vec<(u64, u32)>) {
     let mut at = 0;
     for &(start, length) in &batch.contigs {
         let sequence = &batch.bases[at..at + length];
-        seed_contig(context, entry, start, sequence, records);
+        seed_contig(context, start, sequence, records);
         at += length;
     }
 }
 
 /// Adds the seed records of a contig that starts at `start` in the entry.
-fn seed_contig(
-    context: &Context,
-    entry: u32,
-    start: u64,
-    sequence: &[u8],
-    records: &mut Vec<u128>,
-) {
+fn seed_contig(context: &Context, start: u64, sequence: &[u8], records: &mut Vec<(u64, u32)>) {
     let bin_bits = context.parameters.bin_bits;
     context.seeder.seeds(sequence, |seed| {
         let bin = ((start + seed.position) >> bin_bits) as u32;
@@ -643,7 +652,7 @@ fn seed_contig(
             bin,
             reverse: seed.reverse,
         };
-        records.push(seed_record(seed_key(seed.hash), entry, location.value()));
+        records.push((seed_key(seed.hash), location.value()));
     });
 }
 
