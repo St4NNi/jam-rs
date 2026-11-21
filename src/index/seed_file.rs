@@ -113,7 +113,36 @@ pub(crate) const MANIFEST_AT: usize = CRCS_AT + 4 * SECTIONS;
 /// Where the CRC-32 of the header bytes before it lies.
 pub(crate) const HEADER_CRC_AT: usize = SEED_HEADER_BYTES - 4;
 /// The most bytes that one mapping of a source lends to the reads of buckets and color sets.
-const MAP_BYTES: u64 = 64 << 20;
+/// Persistent whole-file mappings (`LocalFile`, `MappedFile`) slice in O(1), so lending an entire
+/// section in one call lets hardware prefetching span the full batch. Tests override this via
+/// `with_map_bytes` to exercise multi-span splitting and oversized-span copies.
+const MAP_BYTES: u64 = u64::MAX;
+
+/// Number of mapped buckets or overflow filter blocks to prefetch ahead on x86_64 so DRAM misses
+/// overlap on multi-hundred-GiB in-RAM sketches.
+const PREFETCH_AHEAD: usize = 12;
+
+/// Maximum coalesced groups submitted in one `read_ranges_at` batch (matches Linux `io_uring`
+/// batch queue depth).
+const IO_BATCH_GROUPS: usize = 64;
+
+/// Maximum scratch buffer bytes read per `read_ranges_at` batch before processing and reusing the
+/// buffer (always allowing at least one group).
+const IO_BATCH_BYTES: usize = 16 << 20;
+
+/// Issues a non-faulting L1/L2/L3 read prefetch hint for `ptr` on x86_64.
+#[inline(always)]
+fn prefetch_read(ptr: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `_mm_prefetch` is an SSE non-faulting hint available on all x86_64 CPUs.
+        unsafe {
+            std::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
 
 /// Bits of the in-RAM split-block Bloom filter per overflow seed (1.75 bytes per overflow seed).
 const OVERFLOW_FILTER_BITS_PER_SEED: u64 = 14;
@@ -176,6 +205,17 @@ impl OverflowFilter {
         }
     }
 
+    /// Issues a hardware prefetch hint for the 256-bit block that holds `raw_key`.
+    #[inline]
+    pub(crate) fn prefetch(&self, raw_key: u64) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let block = bloom_block(raw_key, self.blocks.len());
+        // SAFETY: `bloom_block` always returns a value `< self.blocks.len()`.
+        prefetch_read(unsafe { self.blocks.as_ptr().add(block).cast::<u8>() });
+    }
+
     /// Returns whether `raw_key` may be in the overflow tier; never returns false for a stored key.
     #[inline]
     pub(crate) fn may_hold(&self, raw_key: u64) -> bool {
@@ -184,11 +224,16 @@ impl OverflowFilter {
         }
         let (block, bits) = bloom_place(raw_key, self.blocks.len());
         let words = &self.blocks[block];
-        let mut ok = true;
-        for index in 0..8 {
-            ok &= (words[index] & bits[index]) != 0;
-        }
-        ok
+        // Each `bits[i]` has a single bit set, so `(!words[i] & bits[i]) == 0` iff that bit is 1.
+        let missing = (!words[0] & bits[0])
+            | (!words[1] & bits[1])
+            | (!words[2] & bits[2])
+            | (!words[3] & bits[3])
+            | (!words[4] & bits[4])
+            | (!words[5] & bits[5])
+            | (!words[6] & bits[6])
+            | (!words[7] & bits[7]);
+        missing == 0
     }
 
     /// Streams the encoded filter words to `write` without building an intermediate byte vector.
@@ -240,6 +285,12 @@ impl OverflowFilter {
         }
         Ok(Self { blocks })
     }
+}
+
+#[inline]
+fn bloom_block(raw_key: u64, blocks: usize) -> usize {
+    let mixed = raw_key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((u128::from(mixed) * u128::from(blocks as u64)) >> 64) as usize
 }
 
 #[inline]
@@ -679,6 +730,14 @@ impl SeedFile {
         }
     }
 
+    /// Prefetches the in-RAM overflow filter block for `key` if it is an overflow-tier key.
+    #[inline]
+    pub fn prefetch_key(&self, key: u64) {
+        if is_overflow_key(key) {
+            self.overflow_filter.prefetch(tier_key(key));
+        }
+    }
+
     /// Whether the file has the locator part, which stage 2 needs.
     pub fn has_locators(&self) -> bool {
         self.locators.is_some()
@@ -707,14 +766,16 @@ impl SeedFile {
     /// Finds the stored seed of each 64-bit hash in `hashes`, in input order.
     pub fn find_hashes(&self, hashes: &[u64]) -> Result<Vec<Option<StoredSeed>>, IndexError> {
         let mut results = vec![None; hashes.len()];
-        let mut active: Vec<(u64, usize)> = hashes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, &hash)| {
-                let key = seed_key(hash);
-                self.may_hold_key(key).then_some((key, index))
-            })
-            .collect();
+        let mut active: Vec<(u64, usize)> = Vec::with_capacity(hashes.len());
+        for (index, &hash) in hashes.iter().enumerate() {
+            if let Some(&ahead) = hashes.get(index + PREFETCH_AHEAD) {
+                self.prefetch_key(seed_key(ahead));
+            }
+            let key = seed_key(hash);
+            if self.may_hold_key(key) {
+                active.push((key, index));
+            }
+        }
         if active.is_empty() {
             return Ok(results);
         }
@@ -766,6 +827,9 @@ impl SeedFile {
         if !overflow_keys.is_empty() && self.overflow_sketch.is_some() {
             let mut candidates: Vec<(usize, u64)> = Vec::new();
             for (offset, &key) in overflow_keys.iter().enumerate() {
+                if let Some(&ahead) = overflow_keys.get(offset + PREFETCH_AHEAD) {
+                    self.overflow_filter.prefetch(tier_key(ahead));
+                }
                 let raw = tier_key(key);
                 if self.overflow_filter.may_hold(raw) {
                     candidates.push((split + offset, raw));
@@ -1152,10 +1216,17 @@ impl SeedFile {
     }
 
     /// Reads `ranges` (ascending by start, all inside `section`), verifies every touched page's
-    /// CRC-32, and calls `visit(index, bytes)` in input order. For mapped immutable sources
-    /// (`with_mapped`), each page is verified once and recorded in `check.verified` so subsequent
-    /// reads slice only the exact bucket bytes with zero 64 KiB expansion and zero CRC re-hashing.
-    /// Non-mapped/remote sources always verify full pages on every read.
+    /// CRC-32, and calls `visit(index, bytes)` in input order.
+    ///
+    /// - For mapped RAM/tmpfs sources or already-verified warm pages, `with_mapped` slices
+    ///   directly into the persistent mapping with zero copies, zero syscalls, and hardware
+    ///   prefetching `PREFETCH_AHEAD` buckets ahead.
+    /// - For non-tmpfs block storage (`prefers_batched_reads`) with 2+ unverified spans, cold
+    ///   spans are coalesced and submitted concurrently via `read_ranges_at` (Linux `io_uring`),
+    ///   CRC-verified, and recorded in `check.verified` so subsequent reads hit the warm mapped
+    ///   path.
+    /// - Non-mapped/remote sources batch coalesced groups through `read_ranges_at` and always
+    ///   verify full pages on every read.
     #[allow(clippy::too_many_arguments)]
     fn read_checked_ranges(
         &self,
@@ -1169,8 +1240,13 @@ impl SeedFile {
         if ranges.is_empty() {
             return Ok(());
         }
+        struct CheckedSpan {
+            range: Range<u64>,
+            members: Range<usize>,
+            has_unverified: bool,
+        }
         let page_bytes = 1u64 << self.page_bits;
-        let mut spans: Vec<(Range<u64>, Range<usize>)> = Vec::new();
+        let mut spans: Vec<CheckedSpan> = Vec::new();
         let mut non_empty: Vec<usize> = Vec::new();
         for (index, range) in ranges.iter().enumerate() {
             if range.is_empty() {
@@ -1180,12 +1256,23 @@ impl SeedFile {
             let rel_end = range.end - section.start;
             let first_page = (rel_start >> self.page_bits) as usize;
             let last_page = ((rel_end - 1) >> self.page_bits) as usize;
-            let span_start = if check.verified.is_verified(first_page) {
+            let first_verified = check.verified.is_verified(first_page);
+            let last_verified = if last_page == first_page {
+                first_verified
+            } else {
+                check.verified.is_verified(last_page)
+            };
+            let mut has_unverified = !first_verified || !last_verified;
+            if !has_unverified && last_page > first_page + 1 {
+                has_unverified =
+                    (first_page + 1..last_page).any(|p| !check.verified.is_verified(p));
+            }
+            let span_start = if first_verified {
                 range.start
             } else {
                 section.start + ((first_page as u64) << self.page_bits)
             };
-            let span_end = if check.verified.is_verified(last_page) {
+            let span_end = if last_verified {
                 range.end
             } else {
                 (section.start + (((last_page as u64) + 1) << self.page_bits)).min(section.end)
@@ -1193,11 +1280,16 @@ impl SeedFile {
             let item = non_empty.len();
             non_empty.push(index);
             match spans.last_mut() {
-                Some((prev, members)) if span_start < prev.end => {
-                    prev.end = prev.end.max(span_end);
-                    members.end = item + 1;
+                Some(prev) if span_start < prev.range.end => {
+                    prev.range.end = prev.range.end.max(span_end);
+                    prev.members.end = item + 1;
+                    prev.has_unverified |= has_unverified;
                 }
-                _ => spans.push((span_start..span_end, item..item + 1)),
+                _ => spans.push(CheckedSpan {
+                    range: span_start..span_end,
+                    members: item..item + 1,
+                    has_unverified,
+                }),
             }
         }
         if non_empty.is_empty() {
@@ -1206,17 +1298,184 @@ impl SeedFile {
             }
             return Ok(());
         }
+
+        let cold_spans = spans.iter().filter(|span| span.has_unverified).count();
+        let use_batched_cold = cold_spans >= 2
+            && self
+                .source
+                .prefers_batched_reads(section.start, section.end - section.start);
+
+        if use_batched_cold {
+            let cost = self.source.read_cost();
+            let (gap, limit) = (cost.join_gap(), cost.join_limit());
+            let mut buffer = Vec::new();
+            let mut warm_buf = Vec::new();
+            let mut cold_groups: Vec<Range<u64>> = Vec::new();
+            let mut cold_group_offsets: Vec<usize> = Vec::new();
+            let mut cold_map: Vec<Option<(usize, usize)>> = Vec::new();
+            let mut next_index = 0usize;
+            let mut span_idx = 0usize;
+            while span_idx < spans.len() {
+                cold_groups.clear();
+                cold_group_offsets.clear();
+                cold_map.clear();
+                let mut total_cold_bytes = 0usize;
+                let window_start = span_idx;
+                let mut window_end = span_idx;
+                while window_end < spans.len() {
+                    let span = &spans[window_end];
+                    if !span.has_unverified {
+                        cold_map.push(None);
+                        window_end += 1;
+                        continue;
+                    }
+                    let span_len = (span.range.end - span.range.start) as usize;
+                    let merged = if let Some(last) = cold_groups.last_mut() {
+                        let new_end = last.end.max(span.range.end);
+                        let delta = (new_end - last.end) as usize;
+                        if span.range.start <= last.end.saturating_add(gap)
+                            && new_end - last.start <= limit
+                            && total_cold_bytes.saturating_add(delta) <= IO_BATCH_BYTES
+                        {
+                            last.end = new_end;
+                            total_cold_bytes += delta;
+                            let group_buf_start = *cold_group_offsets.last().unwrap();
+                            let span_buf_off =
+                                group_buf_start + (span.range.start - last.start) as usize;
+                            cold_map.push(Some((span_buf_off, span_len)));
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if merged {
+                        window_end += 1;
+                        continue;
+                    }
+                    if !cold_groups.is_empty()
+                        && (cold_groups.len() >= IO_BATCH_GROUPS
+                            || total_cold_bytes.saturating_add(span_len) > IO_BATCH_BYTES)
+                    {
+                        break;
+                    }
+                    let group_buf_start = total_cold_bytes;
+                    cold_groups.push(span.range.clone());
+                    cold_group_offsets.push(group_buf_start);
+                    total_cold_bytes += span_len;
+                    cold_map.push(Some((group_buf_start, span_len)));
+                    window_end += 1;
+                }
+                if total_cold_bytes > 0 {
+                    if buffer.len() < total_cold_bytes {
+                        buffer.resize(total_cold_bytes, 0);
+                    }
+                    let mut rem = &mut buffer[..total_cold_bytes];
+                    let mut io_ranges: Vec<(u64, &mut [u8])> =
+                        Vec::with_capacity(cold_groups.len());
+                    for group in &cold_groups {
+                        let len = (group.end - group.start) as usize;
+                        let (head, tail) = rem.split_at_mut(len);
+                        rem = tail;
+                        io_ranges.push((group.start, head));
+                    }
+                    self.source.read_ranges_at(&mut io_ranges)?;
+                }
+                for (offset_in_window, s_idx) in (window_start..window_end).enumerate() {
+                    let span = &spans[s_idx];
+                    if let Some((buf_off, span_len)) = cold_map[offset_in_window] {
+                        let span_bytes = &buffer[buf_off..buf_off + span_len];
+                        for &range_idx in &non_empty[span.members.clone()] {
+                            let range = &ranges[range_idx];
+                            let first_page =
+                                ((range.start - section.start) >> self.page_bits) as usize;
+                            let last_page =
+                                ((range.end - 1 - section.start) >> self.page_bits) as usize;
+                            for page in first_page..=last_page {
+                                if !check.verified.is_verified(page) {
+                                    let p_start = section.start + ((page as u64) << self.page_bits);
+                                    let p_end = (p_start + page_bytes).min(section.end);
+                                    let at = (p_start - span.range.start) as usize;
+                                    let len = (p_end - p_start) as usize;
+                                    self.check_page_crc(
+                                        check,
+                                        page,
+                                        &span_bytes[at..at + len],
+                                        what,
+                                    )?;
+                                    check.verified.mark_verified(page);
+                                }
+                            }
+                            while next_index < range_idx {
+                                visit(next_index, &[])?;
+                                next_index += 1;
+                            }
+                            let at = (range.start - span.range.start) as usize;
+                            let len = (range.end - range.start) as usize;
+                            visit(range_idx, &span_bytes[at..at + len])?;
+                            next_index = range_idx + 1;
+                        }
+                    } else {
+                        let span_len = span.range.end - span.range.start;
+                        let mut visited: Result<(), IndexError> = Ok(());
+                        let mut visit_warm = |span_bytes: &[u8]| {
+                            visited =
+                                non_empty[span.members.clone()]
+                                    .iter()
+                                    .try_for_each(|&range_idx| {
+                                        while next_index < range_idx {
+                                            visit(next_index, &[])?;
+                                            next_index += 1;
+                                        }
+                                        let range = &ranges[range_idx];
+                                        let at = (range.start - span.range.start) as usize;
+                                        let len = (range.end - range.start) as usize;
+                                        visit(range_idx, &span_bytes[at..at + len])?;
+                                        next_index = range_idx + 1;
+                                        Ok(())
+                                    });
+                        };
+                        if self
+                            .source
+                            .with_mapped(span.range.start, span_len, &mut visit_warm)
+                        {
+                            visited?;
+                        } else {
+                            let len = span_len as usize;
+                            if warm_buf.len() < len {
+                                warm_buf.resize(len, 0);
+                            }
+                            self.source
+                                .read_exact_at(span.range.start, &mut warm_buf[..len])?;
+                            visit_warm(&warm_buf[..len]);
+                            visited?;
+                        }
+                    }
+                }
+                span_idx = window_end;
+            }
+            while next_index < ranges.len() {
+                visit(next_index, &[])?;
+                next_index += 1;
+            }
+            return Ok(());
+        }
+
         if hint {
-            let mut hints: Vec<(u64, u64)> = spans.iter().map(|(r, _)| (r.start, r.end)).collect();
+            let mut hints: Vec<(u64, u64)> = spans
+                .iter()
+                .map(|span| (span.range.start, span.range.end))
+                .collect();
             will_need_ranges(self.source.as_ref(), &mut hints);
         }
 
         let mut buffer = Vec::new();
         let mut next_index = 0usize;
         let mut span_idx = 0usize;
-        while let Some((first_span, _)) = spans.get(span_idx) {
-            if first_span.end - first_span.start > self.map_bytes {
-                let members = spans[span_idx].1.clone();
+        while let Some(first_span) = spans.get(span_idx) {
+            if first_span.range.end - first_span.range.start > self.map_bytes {
+                let members = first_span.members.clone();
                 let first_r = &ranges[non_empty[members.start]];
                 let max_end = non_empty[members.clone()]
                     .iter()
@@ -1251,24 +1510,48 @@ impl SeedFile {
                 span_idx += 1;
                 continue;
             }
-            let (mut end, mut next_span) = (first_span.end, span_idx + 1);
-            let fits = |end: u64, span: &Range<u64>| {
-                span.end.max(end) - first_span.start <= self.map_bytes
+            let (mut end, mut next_span) = (first_span.range.end, span_idx + 1);
+            let fits = |end: u64, span: &CheckedSpan| {
+                span.range.end.max(end) - first_span.range.start <= self.map_bytes
             };
-            while let Some((span, _)) = spans.get(next_span).filter(|(s, _)| fits(end, s)) {
-                end = end.max(span.end);
+            while let Some(span) = spans.get(next_span).filter(|s| fits(end, s)) {
+                end = end.max(span.range.end);
                 next_span += 1;
             }
             let group = span_idx..next_span;
-            let base = first_span.start;
+            let base = first_span.range.start;
             let length = end - base;
+            let items_start = spans[span_idx].members.start;
+            let items_end = spans[next_span - 1].members.end;
             let mut visited: Result<(), IndexError> = Ok(());
             let mut lent = |bytes: &[u8]| {
+                let prefetch_item = |item_pos: usize| {
+                    let r = &ranges[non_empty[item_pos]];
+                    let rel = (r.start - base) as usize;
+                    if rel < bytes.len() {
+                        // SAFETY: `rel < bytes.len()`.
+                        prefetch_read(unsafe { bytes.as_ptr().add(rel) });
+                        if r.end - r.start > 64 && rel + 64 < bytes.len() {
+                            // SAFETY: `rel + 64 < bytes.len()`.
+                            prefetch_read(unsafe { bytes.as_ptr().add(rel + 64) });
+                        }
+                    }
+                };
+                if items_end - items_start > 1 {
+                    for item_pos in items_start..(items_start + PREFETCH_AHEAD).min(items_end) {
+                        prefetch_item(item_pos);
+                    }
+                }
                 visited = group.clone().try_for_each(|s_idx| {
-                    let (span, members) = &spans[s_idx];
-                    let span_off = (span.start - base) as usize;
-                    let span_bytes = &bytes[span_off..span_off + (span.end - span.start) as usize];
-                    for &range_idx in &non_empty[members.clone()] {
+                    let span = &spans[s_idx];
+                    let span_off = (span.range.start - base) as usize;
+                    let span_bytes =
+                        &bytes[span_off..span_off + (span.range.end - span.range.start) as usize];
+                    for item_pos in span.members.clone() {
+                        if item_pos + PREFETCH_AHEAD < items_end {
+                            prefetch_item(item_pos + PREFETCH_AHEAD);
+                        }
+                        let range_idx = non_empty[item_pos];
                         let range = &ranges[range_idx];
                         let first_page = ((range.start - section.start) >> self.page_bits) as usize;
                         let last_page =
@@ -1277,7 +1560,7 @@ impl SeedFile {
                             if !check.verified.is_verified(page) {
                                 let p_start = section.start + ((page as u64) << self.page_bits);
                                 let p_end = (p_start + page_bytes).min(section.end);
-                                let at = (p_start - span.start) as usize;
+                                let at = (p_start - span.range.start) as usize;
                                 let len = (p_end - p_start) as usize;
                                 self.check_page_crc(check, page, &span_bytes[at..at + len], what)?;
                                 check.verified.mark_verified(page);
@@ -1287,7 +1570,7 @@ impl SeedFile {
                             visit(next_index, &[])?;
                             next_index += 1;
                         }
-                        let at = (range.start - span.start) as usize;
+                        let at = (range.start - span.range.start) as usize;
                         let len = (range.end - range.start) as usize;
                         visit(range_idx, &span_bytes[at..at + len])?;
                         next_index = range_idx + 1;
@@ -1303,7 +1586,7 @@ impl SeedFile {
         }
         if span_idx < spans.len() {
             let mut full_spans: Vec<(Range<u64>, Range<usize>)> = Vec::new();
-            let start_item = spans[span_idx].1.start;
+            let start_item = spans[span_idx].members.start;
             for item in start_item..non_empty.len() {
                 let range = &ranges[non_empty[item]];
                 let first_page = (range.start - section.start) >> self.page_bits;
@@ -1334,32 +1617,67 @@ impl SeedFile {
                     _ => groups.push((span.clone(), index..index + 1)),
                 }
             }
-            for (joined, members) in groups {
-                let length = (joined.end - joined.start) as usize;
-                if buffer.len() < length {
-                    buffer.resize(length, 0);
-                }
-                let read = &mut buffer[..length];
-                self.source.read_exact_at(joined.start, read)?;
-                for fs_idx in members {
-                    let (full_span, items) = &full_spans[fs_idx];
-                    let fs_at = (full_span.start - joined.start) as usize;
-                    let fs_len = (full_span.end - full_span.start) as usize;
-                    let span_bytes = &read[fs_at..fs_at + fs_len];
-                    let first_page = ((full_span.start - section.start) >> self.page_bits) as usize;
-                    for (offset, page_slice) in span_bytes.chunks(page_bytes as usize).enumerate() {
-                        self.check_page_crc(check, first_page + offset, page_slice, what)?;
+            let mut group_idx = 0usize;
+            while group_idx < groups.len() {
+                let batch_start = group_idx;
+                let mut batch_bytes = 0usize;
+                while group_idx < groups.len() {
+                    let len = (groups[group_idx].0.end - groups[group_idx].0.start) as usize;
+                    if group_idx > batch_start
+                        && (group_idx - batch_start >= IO_BATCH_GROUPS
+                            || batch_bytes.saturating_add(len) > IO_BATCH_BYTES)
+                    {
+                        break;
                     }
-                    for &range_idx in &non_empty[items.clone()] {
-                        while next_index < range_idx {
-                            visit(next_index, &[])?;
-                            next_index += 1;
+                    batch_bytes += len;
+                    group_idx += 1;
+                }
+                let batch = &groups[batch_start..group_idx];
+                if buffer.len() < batch_bytes {
+                    buffer.resize(batch_bytes, 0);
+                }
+                if batch.len() == 1 {
+                    self.source
+                        .read_exact_at(batch[0].0.start, &mut buffer[..batch_bytes])?;
+                } else {
+                    let mut rem = &mut buffer[..batch_bytes];
+                    let mut io_ranges: Vec<(u64, &mut [u8])> = Vec::with_capacity(batch.len());
+                    for (joined, _) in batch {
+                        let len = (joined.end - joined.start) as usize;
+                        let (head, tail) = rem.split_at_mut(len);
+                        rem = tail;
+                        io_ranges.push((joined.start, head));
+                    }
+                    self.source.read_ranges_at(&mut io_ranges)?;
+                }
+                let mut offset_in_buf = 0usize;
+                for (joined, members) in batch {
+                    let length = (joined.end - joined.start) as usize;
+                    let read = &buffer[offset_in_buf..offset_in_buf + length];
+                    offset_in_buf += length;
+                    for fs_idx in members.clone() {
+                        let (full_span, items) = &full_spans[fs_idx];
+                        let fs_at = (full_span.start - joined.start) as usize;
+                        let fs_len = (full_span.end - full_span.start) as usize;
+                        let span_bytes = &read[fs_at..fs_at + fs_len];
+                        let first_page =
+                            ((full_span.start - section.start) >> self.page_bits) as usize;
+                        for (offset, page_slice) in
+                            span_bytes.chunks(page_bytes as usize).enumerate()
+                        {
+                            self.check_page_crc(check, first_page + offset, page_slice, what)?;
                         }
-                        let range = &ranges[range_idx];
-                        let at = (range.start - full_span.start) as usize;
-                        let len = (range.end - range.start) as usize;
-                        visit(range_idx, &span_bytes[at..at + len])?;
-                        next_index = range_idx + 1;
+                        for &range_idx in &non_empty[items.clone()] {
+                            while next_index < range_idx {
+                                visit(next_index, &[])?;
+                                next_index += 1;
+                            }
+                            let range = &ranges[range_idx];
+                            let at = (range.start - full_span.start) as usize;
+                            let len = (range.end - range.start) as usize;
+                            visit(range_idx, &span_bytes[at..at + len])?;
+                            next_index = range_idx + 1;
+                        }
                     }
                 }
             }
