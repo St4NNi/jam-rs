@@ -157,22 +157,38 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
             } else {
                 _mm256_setzero_si256()
             },
-            check_low: rebase.check_low,
         };
+        if rebase.check_low {
+            fill_span_blocks::<TRACEBACK, BEST, true>(&span, start, end, &mut stats, best);
+            rebase.vector_low = rebase.vector_low.min(horizontal_min(stats.wave_low));
+        } else {
+            fill_span_blocks::<TRACEBACK, BEST, false>(&span, start, end, &mut stats, best);
+        }
+        rebase.vector_max = rebase.vector_max.max(horizontal_max(stats.wave_max));
+        end + 1
+    }
+}
+
+/// Fills all 16-lane blocks of `start..=end`, specialized on `CHECK_LOW` so common waves avoid
+/// tracking `wave_low` and keeping `states.raw` live across the recurrence.
+#[inline(always)]
+unsafe fn fill_span_blocks<const TRACEBACK: bool, const BEST: bool, const CHECK_LOW: bool>(
+    span: &SpanPlanes,
+    start: usize,
+    end: usize,
+    stats: &mut SpanStats,
+    best: &mut BestCell,
+) {
+    unsafe {
         let last_block = end + 1 - 16;
         let mut row = start;
         while row <= last_block {
-            fill_block::<TRACEBACK, BEST>(&span, row, &mut stats, best);
+            fill_block::<TRACEBACK, BEST, CHECK_LOW>(span, row, stats, best);
             row += 16;
         }
         if row <= end {
-            fill_block::<TRACEBACK, BEST>(&span, last_block, &mut stats, best);
+            fill_block::<TRACEBACK, BEST, CHECK_LOW>(span, last_block, stats, best);
         }
-        rebase.vector_max = rebase.vector_max.max(horizontal_max(stats.wave_max));
-        if stats.check_low {
-            rebase.vector_low = rebase.vector_low.min(horizontal_min(stats.wave_low));
-        }
-        end + 1
     }
 }
 
@@ -201,7 +217,6 @@ struct SpanStats {
     wave_max: __m256i,
     wave_low: __m256i,
     threshold: __m256i,
-    check_low: bool,
 }
 
 /// The three states of one block: the winning candidates, the offsets kept after the floor, and
@@ -215,7 +230,7 @@ struct BlockStates {
 /// Fills the sixteen cells from `row` on. Callers must enable AVX2 and keep the block inside
 /// the span that `fill_span16_rebased` checks.
 #[inline(always)]
-unsafe fn fill_block<const TRACEBACK: bool, const BEST: bool>(
+unsafe fn fill_block<const TRACEBACK: bool, const BEST: bool, const CHECK_LOW: bool>(
     span: &SpanPlanes,
     row: usize,
     stats: &mut SpanStats,
@@ -248,7 +263,7 @@ unsafe fn fill_block<const TRACEBACK: bool, const BEST: bool>(
         stats.wave_max = _mm256_max_epi16(stats.wave_max, lane_best);
         // Under a sentinel-range base the smallest winning candidate reveals values that the
         // offsets cannot hold.
-        if stats.check_low {
+        if CHECK_LOW {
             let [matched, deleted, inserted] = states.raw;
             let low = _mm256_min_epi16(matched, _mm256_min_epi16(deleted, inserted));
             stats.wave_low = _mm256_min_epi16(stats.wave_low, low);
