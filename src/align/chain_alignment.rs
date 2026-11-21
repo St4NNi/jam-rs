@@ -36,7 +36,7 @@ impl Default for BandConfig {
 
 /// Diagonals and bases kept beyond a drift, so that an alignment that follows the drift still
 /// has room for the indels around it.
-const DRIFT_MARGIN: u32 = 64;
+pub(crate) const DRIFT_MARGIN: u32 = 64;
 
 impl BandConfig {
     /// The widest band a chain or walk alignment uses: the configured band or the drift margin.
@@ -52,7 +52,7 @@ impl BandConfig {
 }
 
 /// The query bases beyond a chain that its first alignment may use on each side.
-const FIRST_EXTENSION: u64 = 128;
+pub(crate) const FIRST_EXTENSION: u64 = 128;
 
 /// Aligns one chain of `window` (the contig bases `offset..offset + window.len()`), allowing the
 /// alignment to reach `reach` query bases beyond the chain on each side. `None` when no positive

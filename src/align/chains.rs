@@ -202,7 +202,7 @@ struct AnchorBudget {
 
 /// Bytes of `count` anchors and of the chaining arrays, traceback and chain headers that can
 /// coexist with them.
-fn anchor_bytes(count: usize, table: &QueryTable) -> usize {
+pub(crate) fn anchor_bytes_for(count: usize, min_anchors: u32) -> usize {
     use std::mem::size_of;
     count
         .saturating_mul(
@@ -213,9 +213,12 @@ fn anchor_bytes(count: usize, table: &QueryTable) -> usize {
                 + size_of::<u32>(),
         )
         .saturating_add(
-            (2 * count / table.chains().min_anchors as usize + 4)
-                .saturating_mul(size_of::<Chain>()),
+            (2 * count / (min_anchors.max(1) as usize) + 4).saturating_mul(size_of::<Chain>()),
         )
+}
+
+fn anchor_bytes(count: usize, table: &QueryTable) -> usize {
+    anchor_bytes_for(count, table.chains().min_anchors)
 }
 
 /// The chains of a linear periodic query in a window that is a copy of its repeat: one chain on

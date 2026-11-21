@@ -18,7 +18,7 @@ const LEFTOVER_REACH: u64 = 64;
 
 /// Initial drift-split chain parts from which independent batches align in parallel across worker
 /// threads while committing results in exact chain order.
-const PARALLEL_CHAINS_FROM: usize = 16;
+pub(crate) const PARALLEL_CHAINS_FROM: usize = 16;
 
 /// Chain parts per thread in one speculative parallel batch.
 const CHAINS_PER_THREAD: usize = 8;

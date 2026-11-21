@@ -22,7 +22,9 @@ mod tests;
 mod walks;
 mod window;
 
+pub(crate) use chains::PARALLEL_CHAINS_FROM;
 pub use config::{AlignStageConfig, Limit};
+pub(crate) use place::fragment_bytes;
 pub use query::PreparedQuery;
 
 use super::{LocatedEntry, SearchControl, Stopped};

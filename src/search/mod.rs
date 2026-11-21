@@ -22,6 +22,7 @@ pub use align_stage::{
     AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, AlignedEntry, EntryRequest,
     Limit, Limited, PreparedQuery, entry_fragments,
 };
+pub(crate) use align_stage::{PARALLEL_CHAINS_FROM, fragment_bytes};
 pub use bound::CoverageBound;
 pub use control::{SearchControl, Stopped};
 pub use driver::{

@@ -149,7 +149,7 @@ impl Best {
 }
 
 /// The bytes that a fragment holds.
-pub(super) fn fragment_bytes(fragment: &Fragment) -> usize {
+pub(crate) fn fragment_bytes(fragment: &Fragment) -> usize {
     size_of::<Fragment>()
         + fragment.query_segments.capacity() * size_of::<Interval>()
         + fragment.alignment.runs.capacity() * size_of::<EditRun>()

@@ -12,8 +12,11 @@ mod cigar;
 mod kernel;
 mod walk;
 
+pub(crate) use anchors::SINGLE_ANCHOR_BASES;
 pub use anchors::{Anchor, AnchorConfig, QueryTable};
 pub use chain_alignment::{BandConfig, align_chain};
+pub(crate) use chain_alignment::{DRIFT_MARGIN, FIRST_EXTENSION};
+pub(crate) use chains::anchor_bytes_for;
 pub use chains::{
     CHAINING_BYTES, Chain, ChainConfig, MAX_EXAMINED, WindowChains, forward_extent, split_by_drift,
     window_chains,

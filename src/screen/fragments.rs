@@ -6,11 +6,11 @@
 use super::ScreenError;
 use super::batch::{Batch, Piece};
 use super::dedup::{
-    DedupPlan, LocatedCandidate, MemoryAdmission, MemoryPermit, WindowPlan, anchor_bytes,
-    build_dedup_plan, prepared_bytes_upper, verify_trimmed_projection,
+    DedupPlan, LocatedCandidate, MemoryAdmission, MemoryPermit, WindowPlan, build_dedup_plan,
+    prepared_bytes_upper, verify_trimmed_projection,
 };
 use super::turn::{slice_alignment, swap_roles};
-use crate::align::{Alignment, AlignmentConfig, CHAINING_BYTES, EditRun, Interval};
+use crate::align::{Alignment, AlignmentConfig, CHAINING_BYTES, Interval, anchor_bytes_for};
 use crate::decide::{DecisionRule, Fragment};
 use crate::index::{SeedLocation, Shard};
 use crate::loss::{MaxMiss, MissModel};
@@ -18,11 +18,11 @@ use crate::search::{
     AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, ContigWindows,
     CoverageBound, EntryRequest, FoundSeeds, Limit, Limited, LocateOutcome, LocateRequest,
     LocateWork, LocateWorkspace, LocatedEntry, PossibleEntry, PreparedQuery, QueryKmers,
-    SearchControl, Searcher, entry_fragments, install, locate_entry, read_entry_locations,
+    SearchControl, Searcher, entry_fragments, fragment_bytes, install, locate_entry,
+    read_entry_locations,
 };
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::mem::size_of;
 
 /// An entry contig, the query of the screen: the entry and the contig within it.
 pub(super) type EntryContig = (u32, u32);
@@ -609,7 +609,7 @@ impl BatchAlignment<'_> {
             && plan.kmer_set.as_ref().is_some_and(|ks| {
                 let bound = (window_len / plan.params.stride as usize + 1)
                     .saturating_mul(ks.max_occurrences());
-                anchor_bytes(bound, plan.params.min_anchors) <= CHAINING_BYTES
+                anchor_bytes_for(bound, plan.params.min_anchors) <= CHAINING_BYTES
             });
         Ok(SingleWindowOutcome::Ok {
             fragments,
@@ -1113,13 +1113,6 @@ impl BatchAlignment<'_> {
         }
         Ok(turned)
     }
-}
-
-/// Exact byte footprint of a `Fragment` matching `align_stage::place::fragment_bytes`.
-fn fragment_bytes(fragment: &Fragment) -> usize {
-    size_of::<Fragment>()
-        + fragment.query_segments.capacity() * size_of::<Interval>()
-        + fragment.alignment.runs.capacity() * size_of::<EditRun>()
 }
 
 /// The parts of a batch alignment on each piece of the batch, in the coordinates of the assembly

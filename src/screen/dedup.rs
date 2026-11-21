@@ -4,11 +4,15 @@
 // SPDX-License-Identifier: MIT
 
 use super::ScreenError;
-use crate::align::{Anchor, AnchorConfig, CHAINING_BYTES, Chain};
+use crate::align::{
+    Anchor, AnchorConfig, CHAINING_BYTES, Chain, DRIFT_MARGIN, FIRST_EXTENSION,
+    SINGLE_ANCHOR_BASES, anchor_bytes_for,
+};
 use crate::decide::Fragment;
 use crate::index::PackedSequence;
 use crate::search::{
-    AlignStageConfig, AlignWork, Limited, LocatedEntry, PreparedQuery, SearchControl, Stopped,
+    AlignStageConfig, AlignWork, Limited, LocatedEntry, PARALLEL_CHAINS_FROM, PreparedQuery,
+    SearchControl, Stopped,
 };
 use crate::seeds::{base_code, kmers};
 use crate::storage::lock;
@@ -31,18 +35,6 @@ const MAX_DEDUP_REP_BYTES: usize = 32 << 20;
 /// bounded even when callers pass very large `batch_bases`). Larger batches still use exact
 /// all-window deduplication without flank trimming.
 const MAX_KMER_SET_QUERY_BASES: u64 = 2 << 20;
-
-/// Drift margin constant matching `align::chain_alignment::DRIFT_MARGIN`.
-const DRIFT_MARGIN: u64 = 64;
-
-/// Initial chain extension matching `align::chain_alignment::FIRST_EXTENSION`.
-const FIRST_EXTENSION: u64 = 128;
-
-/// Parallel chain speculative threshold matching `search::align_stage::chains::PARALLEL_CHAINS_FROM`.
-const PARALLEL_CHAINS_FROM: u64 = 16;
-
-/// Query length threshold for single-anchor chains matching `align::anchors::SINGLE_ANCHOR_BASES`.
-const SINGLE_ANCHOR_BASES: u64 = 1_000;
 
 /// Empty sentinel key in `BatchKmerSet` (valid because `a <= 31`, so 2-bit k-mers use <= 62 bits).
 const EMPTY_KEY: u64 = u64::MAX;
@@ -571,7 +563,7 @@ impl DedupParams {
         let max_gap = config.chains.max_gap;
         let min_anchors = config.chains.min_anchors;
         let max_drift = u64::from(config.band.max_drift);
-        let drift_margin = max_drift.saturating_add(DRIFT_MARGIN);
+        let drift_margin = max_drift.saturating_add(u64::from(DRIFT_MARGIN));
         let band_width = u64::from(config.band.alignment.band_width);
         let max_band = u64::from(config.band.max_band());
         let edge_reach = u64::from(max_gap)
@@ -711,21 +703,6 @@ pub(super) struct DedupPlan {
     pub kmer_set: Option<BatchKmerSet>,
 }
 
-/// Exact anchor/chaining byte pricing matching `align::chains::anchor_bytes`.
-pub(super) fn anchor_bytes(count: usize, min_anchors: u32) -> usize {
-    count
-        .saturating_mul(
-            2 * size_of::<Anchor>()
-                + 2 * size_of::<i64>()
-                + 4 * size_of::<usize>()
-                + size_of::<bool>()
-                + size_of::<u32>(),
-        )
-        .saturating_add(
-            (2 * count / (min_anchors.max(1) as usize) + 4).saturating_mul(size_of::<Chain>()),
-        )
-}
-
 /// Conservative upper bound on `PreparedWindow::bytes()` for a window that produced `anchors`
 /// anchors and no dense walks.
 pub(super) fn prepared_bytes_upper(window_len: usize, anchors: u64) -> usize {
@@ -757,7 +734,7 @@ fn single_chain_needed_margin(
     anchors: &[Anchor],
     frag: &Fragment,
 ) -> Option<u64> {
-    let fewest = if params.query_len <= SINGLE_ANCHOR_BASES {
+    let fewest = if params.query_len <= u64::from(SINGLE_ANCHOR_BASES) {
         1
     } else {
         params.min_anchors
@@ -776,7 +753,7 @@ fn single_chain_needed_margin(
     }
     // All anchors lie on one diagonal (`total_drift == 0`), so `ChainGeometry::new` sets
     // `margin = DRIFT_MARGIN`, `centre = 0`, and `band = band_width.max(DRIFT_MARGIN)`.
-    let c_margin = DRIFT_MARGIN;
+    let c_margin = u64::from(DRIFT_MARGIN);
     let c_band = params.band_width.max(c_margin);
     let mut narrow = FIRST_EXTENSION;
     while narrow <= c_margin {
@@ -837,14 +814,14 @@ pub(super) fn verify_trimmed_projection(
     } else if let Some(ks) = kmer_set {
         let hit_span = rep.hit_hi.saturating_sub(rep.hit_lo);
         let bound = (hit_span / params.stride as usize + 1).saturating_mul(ks.max_occurrences);
-        if anchor_bytes(bound, params.min_anchors) <= CHAINING_BYTES {
+        if anchor_bytes_for(bound, params.min_anchors) <= CHAINING_BYTES {
             true
         } else {
             let stats = match &cached_stats {
                 Some(stats) => stats,
                 None => cached_stats.insert(load_hit_stats(ks)?),
             };
-            anchor_bytes(stats.0, params.min_anchors) <= CHAINING_BYTES
+            anchor_bytes_for(stats.0, params.min_anchors) <= CHAINING_BYTES
         }
     } else {
         false
@@ -887,7 +864,7 @@ pub(super) fn verify_trimmed_projection(
         && align_work
             .chains
             .saturating_add(align_work.redundant_chains)
-            >= PARALLEL_CHAINS_FROM
+            >= PARALLEL_CHAINS_FROM as u64
     {
         return Ok((false, no_walks));
     }

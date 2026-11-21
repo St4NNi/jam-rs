@@ -60,7 +60,7 @@ pub struct Anchor {
 
 /// Queries of at most this many bases align chains of a single anchor: a short or low-identity
 /// copy may hold fewer than three anchors, and the alignments of a short query are cheap.
-const SINGLE_ANCHOR_BASES: u32 = 1_000;
+pub(crate) const SINGLE_ANCHOR_BASES: u32 = 1_000;
 
 /// Every k-mer of the query on both strands, keyed by its 2-bit code. The forward occurrences of
 /// a k-mer come first, ordered by the code of the query base before them (4 for none or another

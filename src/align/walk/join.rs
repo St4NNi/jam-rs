@@ -473,13 +473,15 @@ impl JoinScratch {
             };
             let mut max_total_cols: u64 =
                 self.parts[..n].iter().map(|p| p[0].counts.columns()).sum();
+            let mut cached = vec![false; n - 1];
             #[cfg(test)]
             let mut uncached = 0usize;
-            for i in 0..n - 1 {
+            for (i, is_cached) in cached.iter_mut().enumerate() {
                 let before_idx = self.linked[i];
                 let next_idx = self.linked[i + 1];
                 if let Some(part) = self.cached_part(prepared, before_idx, next_idx) {
                     self.parts[i][1] = part;
+                    *is_cached = true;
                     max_total_cols = max_total_cols.saturating_add(part.counts.columns());
                 } else {
                     #[cfg(test)]
@@ -501,10 +503,10 @@ impl JoinScratch {
                 }
                 return Ok(None);
             }
-            for i in 0..n - 1 {
-                let before_idx = self.linked[i];
-                let next_idx = self.linked[i + 1];
-                if self.cached_part(prepared, before_idx, next_idx).is_none() {
+            for (i, &is_cached) in cached.iter().enumerate() {
+                if !is_cached {
+                    let before_idx = self.linked[i];
+                    let next_idx = self.linked[i + 1];
                     self.parts[i][1] =
                         self.piece_part(prepared, walks, before_idx, next_idx, oriented, context)?;
                 }

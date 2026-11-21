@@ -38,6 +38,7 @@ pub fn walk_alignment(
         let mut step = 0;
         while step < piece {
             let equal = step;
+            let mut swar_mismatch = false;
             while step + 8 <= piece {
                 let cw = u64::from_ne_bytes(contig_piece[step..step + 8].try_into().unwrap());
                 let qw = u64::from_ne_bytes(query_piece[step..step + 8].try_into().unwrap());
@@ -46,10 +47,11 @@ pub fn walk_alignment(
                     step += 8;
                 } else {
                     step += first_high_bit_byte(mismatch);
+                    swar_mismatch = true;
                     break;
                 }
             }
-            if step + 8 > piece {
+            if !swar_mismatch {
                 while step < piece && bases_match(contig_piece[step], query_piece[step]) {
                     step += 1;
                 }
