@@ -6,7 +6,7 @@
 use super::ScreenError;
 use crate::align::{
     Anchor, AnchorConfig, CHAINING_BYTES, Chain, DRIFT_MARGIN, FIRST_EXTENSION, Strand,
-    anchor_bytes_for, chain_anchor_slice, split_by_drift,
+    anchor_bytes_for, chain_anchor_slice, find_anchors_in_subslice, split_by_drift,
 };
 use crate::decide::Fragment;
 use crate::index::PackedSequence;
@@ -154,16 +154,12 @@ pub(super) struct LocatedCandidate {
     pub packed: PackedSequence,
 }
 
-/// Per-k-mer query span, occurrence count, and canonical strand orientation (exact when
-/// `count == 1`) stored parallel to `BatchKmerSet::keys`.
+/// Per-k-mer query span and occurrence count stored parallel to `BatchKmerSet::keys`.
 #[derive(Clone, Copy, Default)]
 struct KmerMeta {
     min_q: u32,
     max_q: u32,
     count: u32,
-    /// For the first (and unique when `count == 1`) occurrence in `query.bases()`: whether its
-    /// reverse complement was the canonical 2-bit value (`q_rev < q_fwd`).
-    first_rev_canon: bool,
 }
 
 /// Exact base-composition entropy filter matching `align::anchors::EntropyLimit`.
@@ -226,15 +222,11 @@ fn query_is_periodic(query: &[u8], circular: bool, a: usize) -> bool {
     })
 }
 
-/// Per-strand unique-occurrence anchors reconstructed from a window's hit slice.
-type UniqueStrandAnchors = (Vec<Anchor>, Vec<Anchor>);
-
 /// Summary of matching `a`-mers inside a window's `[hit_lo..hit_hi]` slice.
 struct HitSliceStats {
     anchor_count: usize,
     q_hit_lo: u64,
     q_hit_hi: u64,
-    unique_anchors: Option<UniqueStrandAnchors>,
 }
 
 /// Fast L2-filtered open-addressing set of all canonical anchor `a`-mers of a batch query
@@ -338,7 +330,6 @@ impl BatchKmerSet {
                                 min_q: abs_q,
                                 max_q: abs_q,
                                 count: weight,
-                                first_rev_canon: kmer.reverse < kmer.forward,
                             };
                             max_occurrences = max_occurrences.max(weight as usize);
                             break;
@@ -470,22 +461,14 @@ impl BatchKmerSet {
         Some((hit_lo, hit_lo + a))
     }
 
-    /// Scans `hit_slice` (window slice `hit_lo..hit_hi`) to compute:
-    /// - exact strided anchor count,
-    /// - exact `[q_hit_lo..q_hit_hi]` query span covered by matching `a`-mers, and
-    /// - exact reconstructed `(forward_anchors, reverse_anchors)` sorted ascending by `(contig,
-    ///   query)` when every matching strided `a`-mer has `count == 1` (unique non-palindromic
-    ///   query occurrence), or `None` otherwise.
-    fn hit_slice_stats(&self, hit_slice: &[u8], hit_lo: usize, window_len: usize) -> HitSliceStats {
+    /// Scans `hit_slice` (window slice `hit_lo..hit_hi`) to compute the exact strided anchor count
+    /// and `[q_hit_lo..q_hit_hi]` query span covered by matching `a`-mers.
+    fn hit_slice_stats(&self, hit_slice: &[u8], hit_lo: usize) -> HitSliceStats {
         let stride = usize::from(self.stride);
         let a = u64::from(self.a);
-        let a_u32 = u32::from(self.a);
-        let len_u32 = u32::try_from(window_len).ok();
         let mut anchor_count = 0usize;
         let mut q_hit_lo = u64::MAX;
         let mut q_hit_hi = 0u64;
-        let mut unique_anchors: Option<UniqueStrandAnchors> =
-            len_u32.map(|_| (Vec::new(), Vec::new()));
 
         kmers(hit_slice, self.a, |kmer| {
             if let Some(m) = self.lookup(kmer.canonical()) {
@@ -494,38 +477,13 @@ impl BatchKmerSet {
                 let start = hit_lo + kmer.position;
                 if start.is_multiple_of(stride) {
                     anchor_count = anchor_count.saturating_add(m.count as usize);
-                    if let Some((fwd, rev)) = unique_anchors.as_mut() {
-                        if m.count != 1 {
-                            unique_anchors = None;
-                        } else {
-                            let w_rev_canon = kmer.reverse < kmer.forward;
-                            let is_rev = w_rev_canon != m.first_rev_canon;
-                            if is_rev {
-                                rev.push(Anchor {
-                                    strand: Strand::Reverse,
-                                    contig: len_u32.unwrap() - a_u32 - start as u32,
-                                    query: m.min_q,
-                                });
-                            } else {
-                                fwd.push(Anchor {
-                                    strand: Strand::Forward,
-                                    contig: start as u32,
-                                    query: m.min_q,
-                                });
-                            }
-                        }
-                    }
                 }
             }
         });
-        if let Some((_, rev)) = unique_anchors.as_mut() {
-            rev.reverse();
-        }
         HitSliceStats {
             anchor_count,
             q_hit_lo,
             q_hit_hi,
-            unique_anchors,
         }
     }
 }
@@ -786,21 +744,32 @@ fn chain_part_needed_margin(params: &DedupParams, part: &Chain, frag: &Fragment)
     Some(needed)
 }
 
-/// Exact indel-tolerant Case 4B reach proof using `chain_anchor_slice` + `split_by_drift` on
-/// `rep`'s complete unique-occurrence anchor slices (`fwd`, `rev`). Because callers guarantee
-/// `no_walks == true` (`dense_above == None`, `low == None`), `align_work.widenings == 0`,
-/// `align_work.redundant_chains == 0`, and `align_work.chains == align_work.alignments ==
-/// fragments.len()`, matching `parts.len() == fragments.len()` (with `min_chain_identity <= 0.0`
+/// Exact indel-tolerant Case 4B reach proof using `find_anchors_in_subslice`, `chain_anchor_slice`,
+/// and `split_by_drift` on `rep`'s `[hit_lo..hit_hi]` slice (handling both unique and repeated
+/// batch `a`-mers). Because callers guarantee `no_walks == true` (`dense_above == None`,
+/// `low == None`), `align_work.widenings == 0`, `align_work.redundant_chains == 0`, and
+/// `align_work.chains == align_work.alignments == fragments.len()`, matching `anchors.len() ==
+/// align_work.anchors` and `parts.len() == fragments.len()` (with `min_chain_identity <= 0.0`
 /// whenever `parts.len() > 1`) proves every `parts[i]` aligned 1-to-1 to `fragments[i]` with zero
 /// leftover re-alignments.
 fn exact_chains_needed_margin(
     query: &PreparedQuery,
     params: &DedupParams,
-    fwd: &[Anchor],
-    rev: &[Anchor],
+    hit_slice: &[u8],
+    hit_lo: usize,
+    window_len: usize,
+    expected_anchors: u64,
     fragments: &[Fragment],
 ) -> Option<u64> {
     let table = query.table();
+    let mut anchors = Vec::new();
+    if !find_anchors_in_subslice(table, hit_slice, hit_lo, window_len, &mut anchors)
+        || anchors.len() as u64 != expected_anchors
+    {
+        return None;
+    }
+    let split = anchors.partition_point(|anchor| anchor.strand == Strand::Forward);
+    let (fwd, rev) = anchors.split_at(split);
     let mut raw_chains = Vec::new();
     if !fwd.is_empty() {
         raw_chains.extend(chain_anchor_slice(table, fwd, params.max_examined).ok()?);
@@ -844,13 +813,17 @@ pub(super) fn verify_trimmed_projection(
 ) -> Result<(bool, bool), ScreenError> {
     let params = &plan.params;
     let kmer_set = plan.kmer_set.as_ref();
+    let mut cached_hit_buf: Option<Vec<u8>> = None;
     let mut cached_stats: Option<HitSliceStats> = None;
-    let load_hit_stats = |ks: &BatchKmerSet| -> Result<HitSliceStats, ScreenError> {
-        let mut hit_buf = Vec::new();
-        let abs_lo = rep.range_start + rep.hit_lo as u64;
-        let abs_hi = rep.range_start + rep.hit_hi as u64;
-        rep_packed.read(rep.contig as usize, abs_lo..abs_hi, &mut hit_buf)?;
-        Ok(ks.hit_slice_stats(&hit_buf, rep.hit_lo, rep.window_len()))
+    let load_hit_buf = |slot: &mut Option<Vec<u8>>| -> Result<(), ScreenError> {
+        if slot.is_none() {
+            let mut buf = Vec::new();
+            let abs_lo = rep.range_start + rep.hit_lo as u64;
+            let abs_hi = rep.range_start + rep.hit_hi as u64;
+            rep_packed.read(rep.contig as usize, abs_lo..abs_hi, &mut buf)?;
+            *slot = Some(buf);
+        }
+        Ok(())
     };
 
     // Determine whether dense walks are guaranteed absent (`query.low == None` and
@@ -863,10 +836,9 @@ pub(super) fn verify_trimmed_projection(
         if anchor_bytes_for(bound, params.min_anchors) <= CHAINING_BYTES {
             true
         } else {
-            let stats = match &cached_stats {
-                Some(stats) => stats,
-                None => cached_stats.insert(load_hit_stats(ks)?),
-            };
+            load_hit_buf(&mut cached_hit_buf)?;
+            let hit_buf = cached_hit_buf.as_deref().unwrap_or(&[]);
+            let stats = cached_stats.get_or_insert_with(|| ks.hit_slice_stats(hit_buf, rep.hit_lo));
             anchor_bytes_for(stats.anchor_count, params.min_anchors) <= CHAINING_BYTES
         }
     } else {
@@ -917,29 +889,33 @@ pub(super) fn verify_trimmed_projection(
     let Some(ks) = kmer_set else {
         return Ok((false, no_walks));
     };
-    let stats = match &cached_stats {
-        Some(stats) => stats,
-        None => cached_stats.insert(load_hit_stats(ks)?),
-    };
-    let HitSliceStats {
-        q_hit_lo,
-        q_hit_hi,
-        ref unique_anchors,
-        ..
-    } = *stats;
-    if q_hit_lo >= q_hit_hi {
-        return Ok((false, no_walks));
-    }
+    load_hit_buf(&mut cached_hit_buf)?;
+    let hit_buf = cached_hit_buf.as_deref().unwrap_or(&[]);
 
-    // Exact indel-tolerant proof: replay `chain_anchor_slice` + `split_by_drift` on `rep`'s
-    // unique-occurrence anchor slices to get each chain part's exact `ChainGeometry` and reach.
+    // Exact indel-tolerant proof: replay `find_anchors_in_subslice` + `chain_anchor_slice` +
+    // `split_by_drift` on `rep`'s hit slice to get each chain part's exact geometry and reach,
+    // even when batch k-mers occur multiple times across a large metagenomic assembly.
     if align_work.redundant_chains == 0
-        && let Some((fwd, rev)) = unique_anchors.as_ref()
-        && (fwd.len() + rev.len()) as u64 == align_work.anchors
-        && let Some(needed) = exact_chains_needed_margin(query, params, fwd, rev, fragments)
+        && let Some(needed) = exact_chains_needed_margin(
+            query,
+            params,
+            hit_buf,
+            rep.hit_lo,
+            rep.window_len(),
+            align_work.anchors,
+            fragments,
+        )
         && params.core_margin >= needed
     {
         return Ok((true, no_walks));
+    }
+
+    let stats = cached_stats.get_or_insert_with(|| ks.hit_slice_stats(hit_buf, rep.hit_lo));
+    let HitSliceStats {
+        q_hit_lo, q_hit_hi, ..
+    } = *stats;
+    if q_hit_lo >= q_hit_hi {
+        return Ok((false, no_walks));
     }
 
     // General multi-chain / multi-occurrence query-span proof.

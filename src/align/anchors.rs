@@ -329,15 +329,49 @@ pub(super) fn find_anchors(
     above: Option<usize>,
     expected: usize,
 ) {
+    find_anchors_range(table, window, 0, window.len(), anchors, above, expected);
+}
+
+/// Appends every anchor of `subslice` (located at `base_offset..base_offset + subslice.len()`
+/// inside a full window of `window_len` bases) in exact full-window coordinates and sorted order.
+/// Returns `false` if `window_len` exceeds `u32::MAX` or the subslice falls out of bounds.
+pub(crate) fn find_anchors_in_subslice(
+    table: &QueryTable,
+    subslice: &[u8],
+    base_offset: usize,
+    window_len: usize,
+    anchors: &mut Vec<Anchor>,
+) -> bool {
+    if u32::try_from(window_len).is_err()
+        || base_offset
+            .checked_add(subslice.len())
+            .is_none_or(|end| end > window_len)
+    {
+        return false;
+    }
+    find_anchors_range(table, subslice, base_offset, window_len, anchors, None, 0);
+    true
+}
+
+fn find_anchors_range(
+    table: &QueryTable,
+    slice: &[u8],
+    base_offset: usize,
+    window_len: usize,
+    anchors: &mut Vec<Anchor>,
+    above: Option<usize>,
+    expected: usize,
+) {
     let a = u32::from(table.anchors.a);
-    let length = window.len() as u32;
+    let length = window_len as u32;
     let first = anchors.len();
     if anchors.capacity() < first + expected {
         anchors.reserve_exact(expected);
     }
     let mut rev_anchors: Vec<Anchor> = Vec::new();
-    scan_forward_strided_kmers(
-        window,
+    scan_forward_strided_kmers_offset(
+        slice,
+        base_offset,
         table.anchors.a,
         table.anchors.stride,
         |start, forward| {
@@ -532,30 +566,44 @@ unsafe fn find_non_acgt_avx2(bytes: &[u8]) -> usize {
 
 /// Forward-only strided k-mer scanner over `window`: skips reverse-complement shifts completely
 /// and visits only valid `a`-mers (`8..=31`) starting at multiples of power-of-two `stride`.
-fn scan_forward_strided_kmers(window: &[u8], a: u8, stride: u8, mut visit: impl FnMut(usize, u64)) {
+fn scan_forward_strided_kmers(window: &[u8], a: u8, stride: u8, visit: impl FnMut(usize, u64)) {
+    scan_forward_strided_kmers_offset(window, 0, a, stride, visit);
+}
+
+/// Forward-only strided k-mer scanner over `slice` located at `base_offset` within a window.
+/// Visits only valid `a`-mers whose full-window position `base_offset + rel_pos` is a multiple of
+/// power-of-two `stride`, passing the full-window position to `visit`.
+fn scan_forward_strided_kmers_offset(
+    slice: &[u8],
+    base_offset: usize,
+    a: u8,
+    stride: u8,
+    mut visit: impl FnMut(usize, u64),
+) {
     let a = usize::from(a);
     let stride = usize::from(stride);
     debug_assert!((8..=31).contains(&a));
     debug_assert!(stride > 0 && stride.is_power_of_two());
-    if window.len() < a {
+    if slice.len() < a {
         return;
     }
     let mask = (1u64 << (2 * a)) - 1;
     let mut run_start = 0usize;
-    while run_start < window.len() {
-        let rel_end = find_non_acgt(&window[run_start..]);
+    while run_start < slice.len() {
+        let rel_end = find_non_acgt(&slice[run_start..]);
         let run_end = run_start + rel_end;
         if rel_end >= a {
-            let first_start = (run_start + stride - 1) & !(stride - 1);
+            let abs_run_start = base_offset + run_start;
+            let first_start = ((abs_run_start + stride - 1) & !(stride - 1)) - base_offset;
             let last_start = run_end - a;
             if first_start <= last_start {
                 let mut forward = 0u64;
-                for &byte in &window[first_start..first_start + a] {
+                for &byte in &slice[first_start..first_start + a] {
                     forward = (forward << 2) | clean_base_code(byte);
                 }
-                visit(first_start, forward);
-                let tail = &window[first_start + a..last_start + a];
-                let mut pos = first_start;
+                visit(base_offset + first_start, forward);
+                let tail = &slice[first_start + a..last_start + a];
+                let mut pos = base_offset + first_start;
                 match stride {
                     4 => {
                         for chunk in tail.as_chunks::<4>().0 {
@@ -611,14 +659,14 @@ fn scan_forward_strided_kmers(window: &[u8], a: u8, stride: u8, mut visit: impl 
                         }
                     }
                     _ => {
-                        pos += stride;
-                        while pos <= last_start {
+                        let mut rel_pos = first_start + stride;
+                        while rel_pos <= last_start {
                             let mut code = 0u64;
-                            for &byte in &window[pos..pos + a] {
+                            for &byte in &slice[rel_pos..rel_pos + a] {
                                 code = (code << 2) | clean_base_code(byte);
                             }
-                            visit(pos, code);
-                            pos += stride;
+                            visit(base_offset + rel_pos, code);
+                            rel_pos += stride;
                         }
                     }
                 }

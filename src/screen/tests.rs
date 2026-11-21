@@ -2601,6 +2601,156 @@ fn dedup_indel_mosaic_case4b_reused_and_parity() {
     );
 }
 
+/// Verifies that exact indel-tolerant Case 4B (`find_anchors_in_subslice` + `chain_anchor_slice`)
+/// succeeds and reuses followers even when random or repeated `a`-mers from the cassette occur
+/// multiple times (`m.count >= 2`) elsewhere in the same assembly batch.
+#[test]
+fn dedup_indel_case4b_multi_occurrence_query_reused_and_parity() {
+    use super::dedup::{LocatedCandidate, build_dedup_plan, verify_trimmed_projection};
+    use crate::search::{
+        AlignStageConfig, AlignStageWorkspace, ContigWindows, EntryRequest, LocatedEntry,
+        PreparedQuery, entry_fragments,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = rng(0xca55_024b);
+    let cassette = random_bases(&mut r, 6_000);
+    let shared_left = random_bases(&mut r, 3_600);
+    let shared_right = random_bases(&mut r, 3_600);
+
+    // Mutate cassette with both SNPs and indels so Pass 2's substitution-only fallback rejects it.
+    let mut query_cassette = Vec::with_capacity(cassette.len() + 32);
+    for (i, &b) in cassette.iter().enumerate() {
+        if i == 1_200 || i == 3_600 {
+            query_cassette.extend_from_slice(b"ACGTA");
+        }
+        if (2_400..2_404).contains(&i) {
+            continue;
+        }
+        if i % 113 == 0 {
+            query_cassette.push(match b {
+                b'A' => b'C',
+                b'C' => b'G',
+                b'G' => b'T',
+                _ => b'A',
+            });
+        } else {
+            query_cassette.push(b);
+        }
+    }
+    // Deliberately plant 20-bp copies of cassette k-mers inside a separate background contig in the
+    // same batch so `m.count >= 2` on multiple strided anchor positions!
+    let mut bg = random_bases(&mut r, 12_000);
+    for slot in 0..8usize {
+        let src_off = 500 + slot * 600;
+        let dst_off = 1_000 + slot * 1_200;
+        bg[dst_off..dst_off + 20].copy_from_slice(&cassette[src_off..src_off + 20]);
+    }
+    let hit_contig = [
+        random_bases(&mut r, 2_000),
+        query_cassette,
+        random_bases(&mut r, 2_000),
+    ]
+    .concat();
+
+    // 6 mosaic plasmids sharing `shared_left + cassette + shared_right` with distinct outer flanks.
+    let entries: Vec<(String, Vec<u8>)> = (0..6usize)
+        .map(|i| {
+            let seq = [
+                random_bases(&mut r, 5_000 + i * 300),
+                shared_left.clone(),
+                cassette.clone(),
+                shared_right.clone(),
+                random_bases(&mut r, 5_000 + i * 300),
+            ]
+            .concat();
+            (format!("mos_multi_{i}"), seq)
+        })
+        .collect();
+    let entry_refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_slice()))
+        .collect();
+    let shard = plasmids(dir.path(), &entry_refs);
+
+    let dedup_cfg = ScreenConfig {
+        flank: 8_192,
+        dedup_windows: true,
+        rule: DecisionRule {
+            min_identity: 0.85,
+            min_fragment_identity: 0.85,
+            min_query_coverage: QueryCoverage::Bases(1_000),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..dedup_cfg.clone()
+    };
+    let contigs = [("bg", bg.clone()), ("hit", hit_contig.clone())];
+    let (res_d, sum_d) = screen(&shard, dir.path(), &contigs, &dedup_cfg);
+    let (res_r, sum_r) = screen(&shard, dir.path(), &contigs, &raw_cfg);
+    assert_eq!(res_d.len(), 6);
+    assert_eq!(
+        serde_json::to_string(&res_d).unwrap(),
+        serde_json::to_string(&res_r).unwrap(),
+        "multi-occurrence indel Case 4B parity mismatch"
+    );
+    assert!(
+        sum_d.alignments + 4 <= sum_r.alignments,
+        "expected >=4 followers reused despite multi-occurrence batch k-mers (dedup={} raw={})",
+        sum_d.alignments,
+        sum_r.alignments
+    );
+
+    // Directly assert `verify_trimmed_projection` returns `(true, true)` on the multi-occurrence batch.
+    let batch_query = [bg, vec![b'N'; 64], hit_contig].concat();
+    let align_cfg = AlignStageConfig::default();
+    let pq = PreparedQuery::new_for_walks(&batch_query, false, &align_cfg, false).unwrap();
+    let cands: Vec<LocatedCandidate> = (0..6u32)
+        .map(|i| LocatedCandidate {
+            located: LocatedEntry {
+                entry: i,
+                coverage_bound: 6_000,
+                containment_estimate: 0.5,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: std::iter::once(0..entries[i as usize].1.len() as u64).collect(),
+                }],
+            },
+            packed: shard.packed(i).unwrap(),
+        })
+        .collect();
+    let plan = build_dedup_plan(&cands, &pq, &align_cfg, false, true, no_stop()).unwrap();
+    assert_eq!(plan.groups.len(), 1);
+    assert!(plan.params.core_margin < plan.params.m_static);
+    let rep = &plan.groups[0].rep;
+    let ws = AlignStageWorkspace::default();
+    let (frags, work, limited) = entry_fragments(&EntryRequest {
+        packed: &cands[rep.cand_index].packed,
+        query: &pq,
+        located: &cands[rep.cand_index].located,
+        config: &align_cfg,
+        rule: &dedup_cfg.rule,
+        workspace: &ws,
+        control: no_stop(),
+    })
+    .unwrap();
+    let (verified, no_walks) = verify_trimmed_projection(
+        &plan,
+        &pq,
+        rep,
+        &cands[rep.cand_index].packed,
+        &frags,
+        &work,
+        limited.as_ref(),
+        true,
+    )
+    .unwrap();
+    assert!(verified && no_walks);
+}
+
 /// Regression test 4 (`keep_within_limits = true` on a multi-window candidate): `Collected::keeping_best`
 /// uses `limit - limit / 8` and charges `HELD_BYTES` per fragment; dedup must match direct
 /// `entry_fragments` bit-for-bit across tight fragment limits.
