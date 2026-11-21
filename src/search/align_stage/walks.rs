@@ -234,9 +234,10 @@ fn mismatched(walked: WalkAlignment<'_>, oriented: &[u8], query: &[u8]) -> bool 
     let mut at = 0usize;
     walked.alignment.runs.iter().any(|run| {
         let from = at;
-        at += run.length as usize;
-        run.operation == EditOperation::Substitution
-            && (run.length > 1
+        let run_length = run.length();
+        at += run_length as usize;
+        run.operation() == EditOperation::Substitution
+            && (run_length > 1
                 || (from..at).any(|at| {
                     base_code(oriented[walk.contig as usize + at]).is_some()
                         && base_code(query[(walk.query as usize + at) % query.len()]).is_some()
@@ -668,10 +669,7 @@ mod held_tests {
                     strand: strand(random.random_range(0..2) == 1),
                     query_interval: Interval::new(query, query + span).unwrap(),
                     contig_interval: Interval::new(contig, contig + span).unwrap(),
-                    runs: vec![EditRun {
-                        operation: EditOperation::Match,
-                        length: span as u32,
-                    }],
+                    runs: vec![EditRun::new(EditOperation::Match, span as u32)],
                 };
                 Fragment::place(0, alignment, query_length, true).unwrap()
             })
@@ -737,10 +735,7 @@ mod held_tests {
                 strand: strand(random.random_range(0..2) == 1),
                 query_interval: Interval::new(query, query + span).unwrap(),
                 contig_interval: Interval::new(contig, contig + span).unwrap(),
-                runs: vec![EditRun {
-                    operation: EditOperation::Match,
-                    length: span as u32,
-                }],
+                runs: vec![EditRun::new(EditOperation::Match, span as u32)],
             };
             joined.push(Fragment::place(0, alignment, query_length, true).unwrap());
             index.grow(&joined);

@@ -216,11 +216,11 @@ fn long_insert_splits() {
     let runs = &found[0].runs;
     assert!(
         runs.iter()
-            .any(|run| run.operation == EditOperation::Insertion)
+            .any(|run| run.operation() == EditOperation::Insertion)
     );
     assert!(
         runs.iter()
-            .any(|run| run.operation == EditOperation::Deletion)
+            .any(|run| run.operation() == EditOperation::Deletion)
     );
     assert_eq!(found[0].query_interval, Interval::new(0, 4000).unwrap());
     let inserted = [

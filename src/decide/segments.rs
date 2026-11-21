@@ -40,22 +40,23 @@ impl RunOffsets {
         let mut total = Totals::default();
         totals.push(total);
         for run in runs {
-            let length = u64::from(run.length);
-            match run.operation {
+            let run_length = run.length();
+            let length = u64::from(run_length);
+            match run.operation() {
                 EditOperation::Match => {
-                    total.score += (SCALE - step) * i128::from(run.length);
+                    total.score += (SCALE - step) * i128::from(run_length);
                     total.counts.matches += length;
                 }
                 EditOperation::Substitution => {
-                    total.score -= step * i128::from(run.length);
+                    total.score -= step * i128::from(run_length);
                     total.counts.substitutions += length;
                 }
                 EditOperation::Insertion => {
-                    total.score -= step * i128::from(run.length);
+                    total.score -= step * i128::from(run_length);
                     total.counts.insertions += length;
                 }
                 EditOperation::Deletion => {
-                    total.score -= step * i128::from(run.length);
+                    total.score -= step * i128::from(run_length);
                     total.counts.deletions += length;
                 }
             }
@@ -83,7 +84,7 @@ pub(super) fn maximal_segments(runs: &[EditRun], offsets: &RunOffsets) -> Vec<(u
     let totals = &offsets.0;
     let mut list: Vec<Candidate> = Vec::new();
     for (index, run) in runs.iter().enumerate() {
-        if run.operation != EditOperation::Match {
+        if run.operation() != EditOperation::Match {
             continue;
         }
         let mut item = Candidate {
@@ -224,7 +225,7 @@ mod tests {
     fn plain_scan(runs: &[EditRun], offsets: &RunOffsets) -> Vec<(usize, usize)> {
         let mut list: Vec<(usize, usize, i128, i128)> = Vec::new();
         for (index, run) in runs.iter().enumerate() {
-            if run.operation != EditOperation::Match {
+            if run.operation() != EditOperation::Match {
                 continue;
             }
             let (before, after) = (offsets.0[index].score, offsets.0[index + 1].score);

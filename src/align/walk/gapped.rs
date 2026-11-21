@@ -612,8 +612,8 @@ fn path_diagonals(
     let first = contig_at as i64 - query_at as i64;
     let mut diagonals = (first, first);
     for run in &alignment.runs {
-        let length = u64::from(run.length);
-        match run.operation {
+        let length = u64::from(run.length());
+        match run.operation() {
             EditOperation::Deletion => contig_at += length,
             EditOperation::Insertion => query_at += length,
             EditOperation::Match | EditOperation::Substitution => {

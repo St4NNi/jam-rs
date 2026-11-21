@@ -4,6 +4,7 @@
 
 use super::endpoints::AffinePath;
 use super::{AlignmentConfig, RawAlignment};
+use crate::align::cigar::push_run_len;
 use crate::align::{AlignmentError, EditOperation, EditRun};
 use std::mem::size_of;
 
@@ -218,16 +219,7 @@ fn extend_lcp(fq: &[u8], fc: &[u8], mut qi: usize, mut ci: usize) -> usize {
 
 #[inline(always)]
 fn push_run_rev(runs: &mut Vec<EditRun>, operation: EditOperation, length: u32) {
-    if length == 0 {
-        return;
-    }
-    if let Some(last) = runs.last_mut()
-        && last.operation == operation
-    {
-        last.length += length;
-    } else {
-        runs.push(EditRun { operation, length });
-    }
+    push_run_len(runs, operation, u64::from(length));
 }
 
 fn diagonal_span(slices: &[WfSlice], shift: i32, (b_lo, b_hi): (i32, i32)) -> Option<(i32, i32)> {
@@ -367,11 +359,11 @@ pub(in crate::align) fn wfa_global(
         } else {
             (EditOperation::Insertion, m)
         };
-        let length = u32::try_from(bases).map_err(|_| AlignmentError::RunTooLong)?;
         let ext = config
             .gap_extend_score
             .saturating_mul(i32::try_from(bases).unwrap_or(i32::MAX));
-        let runs = vec![EditRun { operation, length }];
+        let mut runs = Vec::new();
+        push_run_len(&mut runs, operation, bases as u64);
         return Ok(Some(AffinePath::new(
             runs,
             config.gap_open_score.saturating_add(ext),
@@ -405,11 +397,9 @@ pub(in crate::align) fn wfa_global(
         return Ok(None);
     };
     let runs = if opt_s == 0 {
-        let length = u32::try_from(n).map_err(|_| AlignmentError::RunTooLong)?;
-        vec![EditRun {
-            operation: EditOperation::Match,
-            length,
-        }]
+        let mut runs = Vec::new();
+        push_run_len(&mut runs, EditOperation::Match, n as u64);
+        runs
     } else {
         traceback_global(&workspace.tables, p, opt_s, n_i32 - m_i32, n_i32)?
     };
@@ -876,18 +866,17 @@ fn normalize_local_runs(
     runs: &[EditRun],
     config: AlignmentConfig,
 ) -> Option<Vec<EditRun>> {
-    if runs.iter().all(|r| r.operation == EditOperation::Match) {
+    if runs.iter().all(|r| r.operation() == EditOperation::Match) {
         return Some(runs.to_vec());
     }
-    if runs
-        .windows(2)
-        .any(|w| w[0].operation != EditOperation::Match && w[1].operation != EditOperation::Match)
-    {
+    if runs.windows(2).any(|w| {
+        w[0].operation() != EditOperation::Match && w[1].operation() != EditOperation::Match
+    }) {
         return None;
     }
     let edit_runs = runs
         .iter()
-        .filter(|r| r.operation != EditOperation::Match)
+        .filter(|r| r.operation() != EditOperation::Match)
         .count();
     let m_score = i64::from(config.match_score);
     let x_score = i64::from(config.mismatch_score);
@@ -896,10 +885,11 @@ fn normalize_local_runs(
     let (mut q, mut c, mut score) = (start_i, start_j, 0i64);
     let mut out: Vec<EditRun> = Vec::with_capacity(runs.len());
     for &run in runs {
-        let len = run.length as usize;
-        match run.operation {
+        let operation = run.operation();
+        let len = run.length() as usize;
+        match operation {
             EditOperation::Match => {
-                push_run_rev(&mut out, EditOperation::Match, run.length);
+                push_run_rev(&mut out, EditOperation::Match, run.length());
                 score += len as i64 * m_score;
                 (q, c) = (q + len, c + len);
             }
@@ -912,11 +902,11 @@ fn normalize_local_runs(
                 (q, c) = (q + len, c + len);
             }
             EditOperation::Insertion | EditOperation::Deletion => {
-                let is_ins = run.operation == EditOperation::Insertion;
+                let is_ins = operation == EditOperation::Insertion;
                 let gap_cost = o_score + len as i64 * e_score;
                 let mut shifted = 0u32;
                 while let Some(prev) = out.last_mut()
-                    && prev.operation == EditOperation::Match
+                    && prev.operation() == EditOperation::Match
                 {
                     let same = if is_ins {
                         fq[q - 1] == fq[q + len - 1]
@@ -929,10 +919,11 @@ fn normalize_local_runs(
                     if edit_runs > 1 {
                         return None;
                     }
-                    prev.length -= 1;
+                    let next_len = prev.length() - 1;
+                    *prev = EditRun::new(EditOperation::Match, next_len);
                     score -= m_score;
                     (q, c, shifted) = (q - 1, c - 1, shifted + 1);
-                    if prev.length == 0 {
+                    if next_len == 0 {
                         // Shifted gap met a preceding substitution or start; let DP decide.
                         return None;
                     }

@@ -11,32 +11,46 @@ use rand::RngExt;
 
 fn verify_runs(query: &[u8], contig: &[u8], runs: &[EditRun], config: AlignmentConfig) -> i32 {
     let (mut qi, mut ci, mut score) = (0usize, 0usize, 0i32);
+    let mut previous: Option<EditOperation> = None;
     for run in runs {
-        assert!(run.length > 0);
-        match run.operation {
+        let operation = run.operation();
+        let length = run.length();
+        assert!(length > 0);
+        match operation {
             EditOperation::Match => {
-                for _ in 0..run.length {
+                for _ in 0..length {
                     assert!(bases_match(query[qi], contig[ci]));
                     (qi, ci) = (qi + 1, ci + 1);
                 }
-                score += config.match_score * run.length as i32;
+                score += config.match_score * length as i32;
             }
             EditOperation::Substitution => {
-                for _ in 0..run.length {
+                for _ in 0..length {
                     assert!(!bases_match(query[qi], contig[ci]));
                     (qi, ci) = (qi + 1, ci + 1);
                 }
-                score += config.mismatch_score * run.length as i32;
+                score += config.mismatch_score * length as i32;
             }
             EditOperation::Insertion => {
-                qi += run.length as usize;
-                score += config.gap_open_score + config.gap_extend_score * run.length as i32;
+                qi += length as usize;
+                let open = if previous == Some(operation) {
+                    0
+                } else {
+                    config.gap_open_score
+                };
+                score += open + config.gap_extend_score * length as i32;
             }
             EditOperation::Deletion => {
-                ci += run.length as usize;
-                score += config.gap_open_score + config.gap_extend_score * run.length as i32;
+                ci += length as usize;
+                let open = if previous == Some(operation) {
+                    0
+                } else {
+                    config.gap_open_score
+                };
+                score += open + config.gap_extend_score * length as i32;
             }
         }
+        previous = Some(operation);
     }
     assert_eq!((qi, ci), (query.len(), contig.len()));
     score

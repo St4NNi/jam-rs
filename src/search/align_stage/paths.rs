@@ -28,8 +28,8 @@ impl AlignedPath {
         let mut query_at = alignment.query_interval.start;
         let mut paired = Vec::new();
         for run in &alignment.runs {
-            let length = u64::from(run.length);
-            match run.operation {
+            let length = u64::from(run.length());
+            match run.operation() {
                 EditOperation::Deletion => window_at += length,
                 EditOperation::Insertion => query_at += length,
                 EditOperation::Match | EditOperation::Substitution => {

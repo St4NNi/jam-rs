@@ -8,10 +8,11 @@
 
 use super::anchors::{Anchor, QueryTable};
 use super::chains::Chain;
+use super::cigar::push_run_len;
 use super::kernel::AlignmentInput;
 use super::{
-    Alignment, AlignmentConfig, AlignmentError, AlignmentWorkspace, EditOperation, EditRun,
-    Interval, bases_match, known_bases,
+    Alignment, AlignmentConfig, AlignmentError, AlignmentWorkspace, EditOperation, Interval,
+    bases_match, known_bases,
 };
 use crate::seeds::complement;
 
@@ -238,6 +239,8 @@ fn exact_alignment(
     } else {
         (contig_start, contig_start + paired)
     };
+    let mut runs = Vec::new();
+    push_run_len(&mut runs, EditOperation::Match, paired);
     let alignment = Alignment {
         score: config
             .alignment
@@ -247,10 +250,7 @@ fn exact_alignment(
         strand: chain.strand,
         query_interval: Interval::new(query_start, query_start + paired)?,
         contig_interval: Interval::new(offset + low, offset + high)?,
-        runs: vec![EditRun {
-            operation: EditOperation::Match,
-            length: u32::try_from(paired).map_err(|_| AlignmentError::RunTooLong)?,
-        }],
+        runs,
     };
     Ok(Some(alignment))
 }
