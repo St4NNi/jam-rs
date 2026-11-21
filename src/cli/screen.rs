@@ -163,58 +163,70 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
         .install(|| Screener::new_with(&shard, config, filter))?
         .with_pool(&pool);
     let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
     let mut writer = output_writer(args.output.as_deref())?;
     let (sender, receiver) = sync_channel(RECORD_QUEUE);
     let failed = std::thread::scope(|scope| {
-        let (screener, assemblies, next) = (&screener, &assemblies, &next);
+        let (screener, assemblies, next, stop) = (&screener, &assemblies, &next, &stop);
         let take = move || assemblies.get(next.fetch_add(1, Ordering::Relaxed));
         // Each feeder thread runs outside the unified pool and dispatches batches into it, so a
         // worker thread inside the pool never blocks waiting on another assembly.
         for _ in 0..at_once {
             let sender = sender.clone();
             scope.spawn(move || {
-                while let Some(path) = take() {
-                    screen_one(screener, path, &sender);
+                while !stop.load(Ordering::Relaxed) {
+                    let Some(path) = take() else {
+                        break;
+                    };
+                    screen_one(screener, path, stop, &sender);
                 }
             });
         }
         drop(sender);
-        // A write error returns at once; the dropped receiver then stops the screens.
-        let mut failed = 0;
-        match format {
-            ScreenFormat::Bin => {
-                let mut bin = BinaryScreenWriter::new(&mut writer)
-                    .map_err(|e| CliError::Output(std::io::Error::other(e)))?;
-                for line in receiver {
-                    let is_failure = matches!(line, Line::Failure(_));
-                    let result = match line {
-                        Line::Entry(entry) => bin.write_entry(&entry).map(|_| ()),
-                        Line::Summary(summary) => bin.write_summary(&summary),
-                        Line::Failure(failure) => bin.write_failure(&failure),
-                    };
-                    result.map_err(|e| CliError::Output(std::io::Error::other(e)))?;
-                    failed += usize::from(is_failure);
+        // Any write error raises the run-wide stop flag immediately and drops the receiver so
+        // every running assembly cancels promptly instead of waiting for its next emit.
+        let write_result: Result<usize, CliError> = (|| {
+            let mut failed = 0;
+            match format {
+                ScreenFormat::Bin => {
+                    let mut bin = BinaryScreenWriter::new(&mut writer)
+                        .map_err(|e| CliError::Output(std::io::Error::other(e)))?;
+                    for line in &receiver {
+                        let is_failure = matches!(line, Line::Failure(_));
+                        let result = match line {
+                            Line::Entry(entry) => bin.write_entry(&entry).map(|_| ()),
+                            Line::Summary(summary) => bin.write_summary(&summary),
+                            Line::Failure(failure) => bin.write_failure(&failure),
+                        };
+                        result.map_err(|e| CliError::Output(std::io::Error::other(e)))?;
+                        failed += usize::from(is_failure);
+                    }
+                    bin.finish()
+                        .map_err(|e| CliError::Output(std::io::Error::other(e)))?;
                 }
-                bin.finish()
-                    .map_err(|e| CliError::Output(std::io::Error::other(e)))?;
-            }
-            ScreenFormat::Json | ScreenFormat::Compact => {
-                for line in receiver {
-                    let is_failure = matches!(line, Line::Failure(_));
-                    let text = match line {
-                        Line::Entry(entry) if format == ScreenFormat::Compact => {
-                            serde_json::to_string(&CompactEntry::from(entry))?
-                        }
-                        Line::Entry(entry) => serde_json::to_string(&entry)?,
-                        Line::Summary(summary) => serde_json::to_string(&summary)?,
-                        Line::Failure(failure) => serde_json::to_string(&failure)?,
-                    };
-                    writeln!(writer, "{text}")?;
-                    failed += usize::from(is_failure);
+                ScreenFormat::Json | ScreenFormat::Compact => {
+                    for line in &receiver {
+                        let is_failure = matches!(line, Line::Failure(_));
+                        let text = match line {
+                            Line::Entry(entry) if format == ScreenFormat::Compact => {
+                                serde_json::to_string(&CompactEntry::from(entry))?
+                            }
+                            Line::Entry(entry) => serde_json::to_string(&entry)?,
+                            Line::Summary(summary) => serde_json::to_string(&summary)?,
+                            Line::Failure(failure) => serde_json::to_string(&failure)?,
+                        };
+                        writeln!(writer, "{text}")?;
+                        failed += usize::from(is_failure);
+                    }
                 }
             }
+            Ok(failed)
+        })();
+        if write_result.is_err() {
+            stop.store(true, Ordering::Relaxed);
         }
-        Ok::<_, CliError>(failed)
+        drop(receiver);
+        write_result
     })?;
     writer.flush()?;
     match failed {
@@ -253,14 +265,18 @@ fn check_names(assemblies: &[PathBuf], contig_dir: bool) -> Result<(), CliError>
 }
 
 /// Screens one assembly and sends its entry records and its summary, or its failure record.
-fn screen_one(screener: &Screener<'_>, path: &Path, lines: &SyncSender<Line>) {
+fn screen_one(screener: &Screener<'_>, path: &Path, stop: &AtomicBool, lines: &SyncSender<Line>) {
     let name = assembly_name(path);
-    let stop = AtomicBool::new(false);
     let control = SearchControl {
         deadline: None,
-        stop: &stop,
+        stop,
     };
-    let mut emit = |entry| (lines.send(Line::Entry(entry))).map_err(|_| Stopped::Asked.into());
+    let mut emit = |entry| {
+        lines.send(Line::Entry(entry)).map_err(|_| {
+            stop.store(true, Ordering::Relaxed);
+            Stopped::Asked.into()
+        })
+    };
     let line = match screener.screen_assembly(path, &name, control, &mut emit) {
         Ok(summary) => Line::Summary(summary),
         Err(error) => Line::Failure(AssemblyFailure::new(&name, &error)),

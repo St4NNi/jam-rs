@@ -126,15 +126,22 @@ pub(super) struct DedupGroup {
     pub members: Vec<DedupMember>,
 }
 
-/// Metadata of an eligible single-contig, single-window candidate for exact lossless dedup.
-struct SingleWindowKey {
+/// Maximum bytes of unique representative window bases retained while grouping exact duplicates.
+/// Once reached, additional non-matching windows fall back to singleton groups.
+const MAX_DEDUP_REP_BYTES: usize = 32 << 20;
+
+/// Metadata of an eligible single-contig, single-window candidate for exact lossless dedup
+/// (without holding window bases across all candidates simultaneously).
+struct SingleWindowMeta {
     contig: u32,
     range: Range<u64>,
     cut_left: bool,
     cut_right: bool,
+    len: usize,
     hash: u64,
-    bases: Vec<u8>,
 }
+
+type BucketKey = (usize, bool, bool, u64);
 
 /// Groups single-contig, single-window candidates whose window bases and contig-edge cut flags
 /// match byte-for-byte. When `enabled` is false or there is at most one candidate, each candidate
@@ -144,7 +151,17 @@ pub(super) fn build_dedup_groups(
     enabled: bool,
     control: SearchControl<'_>,
 ) -> Result<Vec<DedupGroup>, ScreenError> {
-    if !enabled || located.len() <= 1 {
+    build_dedup_groups_with_cap(located, enabled, MAX_DEDUP_REP_BYTES, control)
+}
+
+/// As `build_dedup_groups`, capping cached representative window bases at `max_rep_bytes`.
+pub(super) fn build_dedup_groups_with_cap(
+    located: &[LocatedCandidate],
+    enabled: bool,
+    max_rep_bytes: usize,
+    control: SearchControl<'_>,
+) -> Result<Vec<DedupGroup>, ScreenError> {
+    if !enabled || located.len() <= 1 || max_rep_bytes == 0 {
         return Ok((0..located.len())
             .map(|index| DedupGroup {
                 rep_index: index,
@@ -153,57 +170,99 @@ pub(super) fn build_dedup_groups(
             })
             .collect());
     }
-    let keys: Vec<Result<Option<SingleWindowKey>, ScreenError>> = located
+    // Pass 1: hash each single-window candidate using one reused scratch buffer per worker thread,
+    // without retaining candidate bases in memory.
+    let metas: Vec<Result<Option<SingleWindowMeta>, ScreenError>> = located
         .par_iter()
-        .map(|candidate| single_window_key(candidate, control))
+        .map_init(Vec::<u8>::new, |scratch, candidate| {
+            single_window_meta(candidate, scratch, control)
+        })
         .collect();
-    let mut buckets: HashMap<(usize, bool, bool, u64), Vec<usize>> = HashMap::new();
-    let mut groups: Vec<DedupGroup> = Vec::new();
-    let mut rep_bases: Vec<Option<Vec<u8>>> = Vec::new();
-    for (index, key) in keys.into_iter().enumerate() {
-        let Some(key) = key? else {
+    let mut parsed: Vec<Option<SingleWindowMeta>> = Vec::with_capacity(metas.len());
+    let mut freq: HashMap<BucketKey, usize> = HashMap::new();
+    for meta in metas {
+        let meta = meta?;
+        if let Some(m) = &meta {
+            *freq
+                .entry((m.len, m.cut_left, m.cut_right, m.hash))
+                .or_default() += 1;
+        }
+        parsed.push(meta);
+    }
+
+    // Pass 2: only buckets with >= 2 candidates re-read bases to verify byte-for-byte equality;
+    // bases are retained at most once per unique representative up to `max_rep_bytes`.
+    let mut buckets: HashMap<BucketKey, Vec<usize>> = HashMap::new();
+    let mut rep_bases: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut retained_rep_bytes: usize = 0;
+    let mut cand_buf: Vec<u8> = Vec::new();
+    let mut groups: Vec<DedupGroup> = Vec::with_capacity(located.len());
+
+    for (index, meta) in parsed.into_iter().enumerate() {
+        let Some(meta) = meta else {
             groups.push(DedupGroup {
                 rep_index: index,
                 rep_window: None,
                 members: Vec::new(),
             });
-            rep_bases.push(None);
             continue;
         };
-        let bucket_key = (key.bases.len(), key.cut_left, key.cut_right, key.hash);
+        let bucket_key = (meta.len, meta.cut_left, meta.cut_right, meta.hash);
+        if freq.get(&bucket_key).copied().unwrap_or(0) <= 1 || meta.len > max_rep_bytes {
+            groups.push(DedupGroup {
+                rep_index: index,
+                rep_window: None,
+                members: Vec::new(),
+            });
+            continue;
+        }
+        control.check()?;
+        cand_buf.clear();
+        located[index]
+            .packed
+            .read(meta.contig as usize, meta.range.clone(), &mut cand_buf)?;
         let matched_group = buckets.get(&bucket_key).and_then(|group_ids| {
             group_ids.iter().copied().find(|&gid| {
-                rep_bases[gid]
-                    .as_deref()
-                    .is_some_and(|bases| bases == key.bases.as_slice())
+                rep_bases
+                    .get(&gid)
+                    .is_some_and(|bases| bases.as_slice() == cand_buf.as_slice())
             })
         });
         if let Some(gid) = matched_group {
             groups[gid].members.push(DedupMember {
                 index,
-                contig: key.contig,
-                start: key.range.start,
+                contig: meta.contig,
+                start: meta.range.start,
             });
-        } else {
+        } else if retained_rep_bytes.saturating_add(cand_buf.len()) <= max_rep_bytes {
             let gid = groups.len();
+            retained_rep_bytes = retained_rep_bytes.saturating_add(cand_buf.len());
             buckets.entry(bucket_key).or_default().push(gid);
+            rep_bases.insert(gid, cand_buf.clone());
             groups.push(DedupGroup {
                 rep_index: index,
-                rep_window: Some((key.contig, key.range)),
+                rep_window: Some((meta.contig, meta.range)),
                 members: Vec::new(),
             });
-            rep_bases.push(Some(key.bases));
+        } else {
+            // Over representative cache cap: fall back to a singleton group with zero loss.
+            groups.push(DedupGroup {
+                rep_index: index,
+                rep_window: None,
+                members: Vec::new(),
+            });
         }
     }
     Ok(groups)
 }
 
-/// Extracts the exact single-window dedup key for a located candidate, or `None` if it has
-/// multiple contigs or multiple windows.
-fn single_window_key(
+/// Extracts and hashes the exact single-window dedup metadata for a located candidate using
+/// `scratch`, or `None` if it has multiple contigs or multiple windows.
+fn single_window_meta(
     candidate: &LocatedCandidate,
+    scratch: &mut Vec<u8>,
     control: SearchControl<'_>,
-) -> Result<Option<SingleWindowKey>, ScreenError> {
+) -> Result<Option<SingleWindowMeta>, ScreenError> {
     control.check()?;
     let [contig_windows] = candidate.located.alignment_windows.as_slice() else {
         return Ok(None);
@@ -217,20 +276,20 @@ fn single_window_key(
     let contig_len = contig_range.end - contig_range.start;
     let cut_left = range.start > 0;
     let cut_right = range.end < contig_len;
-    let mut bases = Vec::with_capacity((range.end - range.start) as usize);
+    scratch.clear();
     candidate
         .packed
-        .read(contig_windows.contig as usize, range.clone(), &mut bases)?;
+        .read(contig_windows.contig as usize, range.clone(), scratch)?;
     let mut hasher = rustc_hash::FxHasher::default();
-    bases.hash(&mut hasher);
+    scratch.as_slice().hash(&mut hasher);
     cut_left.hash(&mut hasher);
     cut_right.hash(&mut hasher);
-    Ok(Some(SingleWindowKey {
+    Ok(Some(SingleWindowMeta {
         contig: contig_windows.contig,
         range: range.clone(),
         cut_left,
         cut_right,
+        len: scratch.len(),
         hash: hasher.finish(),
-        bases,
     }))
 }

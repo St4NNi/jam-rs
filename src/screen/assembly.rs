@@ -29,6 +29,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::time::Instant;
 
+/// Maximum retained or streamed batches aligned concurrently per assembly so peak `PreparedQuery`
+/// and located-candidate memory stays strictly bounded.
+const MAX_CONCURRENT_BATCHES: usize = 4;
+
+/// Atomically reserves `add` bytes out of `max` from a shared `AtomicUsize` retention budget.
+fn try_reserve_bytes(used: &AtomicUsize, add: usize, max: usize) -> bool {
+    used.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        let next = current.checked_add(add)?;
+        (next <= max).then_some(next)
+    })
+    .is_ok()
+}
+
 /// Screens assemblies against the entries of one shard, several at once from different threads.
 /// The contigs of an assembly are joined into batches, surveyed (stage 1), and the batches that
 /// reached a kept entry are located and aligned (stages 2 and 3), with the batch as the query.
@@ -339,14 +352,12 @@ impl<'a> Screener<'a> {
             let retained = if max_retained > 0 {
                 let subset = batch.subset(&pieces);
                 let size = subset.bases.len();
-                let previous = retained_bytes.fetch_add(size, Ordering::Relaxed);
-                if previous.saturating_add(size) <= max_retained {
+                if try_reserve_bytes(&retained_bytes, size, max_retained) {
                     Some(RetainedBatch {
                         original_pieces: pieces,
                         batch: subset,
                     })
                 } else {
-                    retained_bytes.fetch_sub(size, Ordering::Relaxed);
                     None
                 }
             } else {
@@ -360,17 +371,21 @@ impl<'a> Screener<'a> {
         let mut contig_sink =
             |id: u32, header: &[u8], sequence: &[u8]| -> Result<(), ScreenError> {
                 let mut guard = lock(&contig_buffer);
-                if let Some((list, used)) = guard.as_mut() {
-                    let bytes = header.len() + sequence.len();
-                    if used.saturating_add(bytes) <= max_retained {
-                        *used += bytes;
+                if let Some((list, contig_used)) = guard.as_mut() {
+                    let bytes = header.len().saturating_add(sequence.len());
+                    if try_reserve_bytes(&retained_bytes, bytes, max_retained) {
+                        *contig_used = contig_used.saturating_add(bytes);
                         list.push(RetainedContig {
                             id,
                             header: header.to_vec(),
                             sequence: sequence.to_vec(),
                         });
                     } else {
+                        let prev = *contig_used;
                         *guard = None;
+                        if prev > 0 {
+                            retained_bytes.fetch_sub(prev, Ordering::Relaxed);
+                        }
                     }
                 }
                 Ok(())
@@ -503,16 +518,25 @@ impl<'a> Screener<'a> {
                 }
                 Ok(())
             };
-        let retained_results: Vec<(usize, BatchFirstPass)> = install(self.pool, || {
-            ready
-                .into_par_iter()
-                .map(|(index, batch, kept_map, batch_seeds)| {
-                    let result = self.align_batch(&aligner, batch, &kept_map, batch_seeds)?;
-                    Ok::<_, ScreenError>((index, result))
-                })
-                .collect::<Result<Vec<_>, ScreenError>>()
-        })?;
-        finish_pass(retained_results)?;
+        // Align retained batches in bounded waves so peak concurrent `PreparedQuery` and
+        // located-candidate RAM does not scale linearly with total retained batches.
+        let wave_size = threads.clamp(1, MAX_CONCURRENT_BATCHES);
+        let mut ready = ready.into_iter();
+        loop {
+            let wave: Vec<_> = ready.by_ref().take(wave_size).collect();
+            if wave.is_empty() {
+                break;
+            }
+            let wave_results: Vec<(usize, BatchFirstPass)> = install(self.pool, || {
+                wave.into_par_iter()
+                    .map(|(index, batch, kept_map, batch_seeds)| {
+                        let result = self.align_batch(&aligner, batch, &kept_map, batch_seeds)?;
+                        Ok::<_, ScreenError>((index, result))
+                    })
+                    .collect::<Result<Vec<_>, ScreenError>>()
+            })?;
+            finish_pass(wave_results)?;
+        }
         if !missing.is_empty() {
             let (_, streamed) = self.streamed_batches(
                 path,
@@ -582,7 +606,8 @@ impl<'a> Screener<'a> {
         let threads = self.pool.map_or_else(rayon::current_num_threads, |pool| {
             pool.current_num_threads()
         });
-        let (sender, receiver) = sync_channel::<(usize, T)>(threads.max(2));
+        let (sender, receiver) =
+            sync_channel::<(usize, T)>(threads.clamp(2, MAX_CONCURRENT_BATCHES));
         std::thread::scope(|scope| {
             let reader = scope.spawn(move || {
                 let mut sent = 0;

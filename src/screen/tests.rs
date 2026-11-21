@@ -852,6 +852,60 @@ fn dedup_windows_matches_undeduplicated_bit_for_bit() {
     );
 }
 
+#[test]
+fn dedup_groups_cap_falls_back_to_singletons() {
+    use super::dedup::{LocatedCandidate, build_dedup_groups_with_cap};
+    use crate::search::{ContigWindows, LocatedEntry, SearchControl};
+    use std::sync::atomic::AtomicBool;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xded1);
+    let seq_a = random_bases(&mut r, 2_000);
+    let seq_b = random_bases(&mut r, 2_000);
+    let shard = plasmids(
+        directory.path(),
+        &[
+            ("a1", &seq_a),
+            ("a2", &seq_a),
+            ("b1", &seq_b),
+            ("b2", &seq_b),
+        ],
+    );
+    let candidates: Vec<LocatedCandidate> = (0..4)
+        .map(|entry| LocatedCandidate {
+            located: LocatedEntry {
+                entry,
+                coverage_bound: 2_000,
+                containment_estimate: 1.0,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: std::iter::once(0..2_000).collect(),
+                }],
+            },
+            packed: shard.packed(entry).unwrap(),
+        })
+        .collect();
+    let stop = AtomicBool::new(false);
+    let control = SearchControl {
+        deadline: None,
+        stop: &stop,
+    };
+
+    // Uncapped groups both duplicate pairs (2 representatives, 2 followers).
+    let grouped = build_dedup_groups_with_cap(&candidates, true, 16_384, control).unwrap();
+    assert_eq!(grouped.len(), 2);
+    assert_eq!(grouped[0].members.len(), 1);
+    assert_eq!(grouped[1].members.len(), 1);
+
+    // Cap allowing only one 2 kb representative keeps the first pair deduplicated and falls back
+    // to singleton groups for the second pair without losing any candidate.
+    let capped = build_dedup_groups_with_cap(&candidates, true, 2_000, control).unwrap();
+    assert_eq!(capped.len(), 3);
+    assert_eq!(capped[0].members.len(), 1);
+    assert!(capped[1].members.is_empty());
+    assert!(capped[2].members.is_empty());
+}
+
 /// Multi-contig entries hitting a fragment-byte limit reuse completed contigs across raises and
 /// match the unconstrained output bit-for-bit.
 #[test]
