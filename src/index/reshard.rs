@@ -8,6 +8,7 @@
 //! depends only on the inputs and the split, never on the thread count.
 
 use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
+use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
 use super::index_file::{INDEX_FILE, INDEX_FORMAT_VERSION, IndexFile, ShardRecord};
 use super::manifest::{
     FORMAT_VERSION, FileRecord, Manifest, Parameters, check_names, choose_bucket_bits, sha256_hex,
@@ -19,18 +20,15 @@ use super::sequence_file::{
 };
 use super::sources::Location;
 use super::{AtPath, IndexError};
-use crate::storage::{LocalFile, lock};
+use crate::storage::LocalFile;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 
-/// Lock stripes of the multi-entry color set counts during Pass 1.
-const COUNT_STRIPES: usize = 64;
 /// Slices encoded per parallel round in Pass 2.
 const WRITE_ROUND: usize = 64;
 
@@ -308,11 +306,8 @@ fn write_shard(
         }
     }
     let active = build_active_inputs(shards, part);
-    let (ranked, main_seeds, overflow_seeds) = count_and_rank(&active)?;
     let entry_count = entries.len() as u64;
-    let ids: FxHashMap<&[u8], u32> = (ranked.iter().enumerate())
-        .map(|(id, set)| (&set[..], entry_count as u32 + id as u32))
-        .collect();
+    let (colors, main_seeds, overflow_seeds) = count_and_rank(&active, entry_count as u32)?;
     let parameters = shards[0].manifest.parameters;
     let bucket_bits = choose_bucket_bits(main_seeds);
     let overflow_bucket_bits = if overflow_seeds == 0 {
@@ -333,7 +328,7 @@ fn write_shard(
         &active,
         false,
         u32::from(bucket_bits),
-        &ids,
+        &colors,
         locators,
         writer,
     )?;
@@ -343,7 +338,7 @@ fn write_shard(
         let (count, filter, returned_writer) = stream_merge_overflow(
             &active,
             u32::from(overflow_bucket_bits),
-            &ids,
+            &colors,
             locators,
             writer,
             overflow_seeds,
@@ -352,7 +347,7 @@ fn write_shard(
         overflow_filter = filter;
         writer = returned_writer;
     }
-    let written = writer.finish(&overflow_filter, &ranked)?;
+    let written = writer.finish(&overflow_filter, colors.sets())?;
     let seed_locations = entries.iter().map(|entry| entry.seed_locations).sum();
     let manifest = Manifest {
         format_version: FORMAT_VERSION,
@@ -366,7 +361,7 @@ fn write_shard(
         sketch_part: written.sketch_part.clone(),
         locator_part: written.locator_part.clone(),
         stored_seeds: written_main + written_overflow,
-        color_sets: entry_count + ranked.len() as u64,
+        color_sets: entry_count + colors.len() as u64,
         seed_locations,
     };
     written.append_manifest(&manifest.to_bytes()?)?;
@@ -407,9 +402,11 @@ fn build_active_inputs<'a>(shards: &'a [InputShard], part: &[EntrySource]) -> Ve
 
 /// Pass 1: sketch-only parallel k-way merge across key-range slices to count exact main and
 /// overflow distinct seeds and frequency-rank shared multi-entry color sets.
-fn count_and_rank(active: &[ActiveInput<'_>]) -> Result<(Vec<Box<[u8]>>, u64, u64), IndexError> {
-    let stripes: Vec<Mutex<FxHashMap<Box<[u8]>, u64>>> =
-        (0..COUNT_STRIPES).map(|_| Mutex::default()).collect();
+fn count_and_rank(
+    active: &[ActiveInput<'_>],
+    base_id: u32,
+) -> Result<(ColorTable, u64, u64), IndexError> {
+    let counter = ColorCounter::new();
     let main_seeds = AtomicU64::new(0);
     let overflow_seeds = AtomicU64::new(0);
     let main_bits = active
@@ -418,7 +415,7 @@ fn count_and_rank(active: &[ActiveInput<'_>]) -> Result<(Vec<Box<[u8]>>, u64, u6
         .max()
         .unwrap_or(8)
         .clamp(8, 12);
-    count_tier(active, false, main_bits, &main_seeds, &stripes)?;
+    count_tier(active, false, main_bits, &main_seeds, &counter)?;
     let max_ov_bits = active
         .iter()
         .map(|input| input.seeds.overflow_bucket_bits())
@@ -426,22 +423,10 @@ fn count_and_rank(active: &[ActiveInput<'_>]) -> Result<(Vec<Box<[u8]>>, u64, u6
         .unwrap_or(0);
     if max_ov_bits > 0 {
         let ov_bits = max_ov_bits.clamp(8, 10);
-        count_tier(active, true, ov_bits, &overflow_seeds, &stripes)?;
+        count_tier(active, true, ov_bits, &overflow_seeds, &counter)?;
     }
-    let mut sets: Vec<(u64, Box<[u8]>)> = stripes
-        .into_iter()
-        .flat_map(|stripe| {
-            stripe
-                .into_inner()
-                .unwrap_or_else(PoisonError::into_inner)
-                .into_iter()
-                .map(|(set, count)| (count, set))
-        })
-        .collect();
-    sets.par_sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let ranked = sets.into_iter().map(|(_, set)| set).collect();
     Ok((
-        ranked,
+        counter.finish(base_id),
         main_seeds.load(Ordering::Relaxed),
         overflow_seeds.load(Ordering::Relaxed),
     ))
@@ -451,8 +436,8 @@ fn count_tier(
     active: &[ActiveInput<'_>],
     overflow: bool,
     slice_bits: u32,
-    counter: &AtomicU64,
-    stripes: &[Mutex<FxHashMap<Box<[u8]>, u64>>],
+    seed_counter: &AtomicU64,
+    counter: &ColorCounter,
 ) -> Result<(), IndexError> {
     let slices = 1usize << slice_bits;
     let shift = TIER_KEY_BITS - slice_bits;
@@ -463,7 +448,7 @@ fn count_tier(
             .iter()
             .map(|input| read_input_slice(input, overflow, key_start..key_end, false))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut local: FxHashMap<Box<[u8]>, u64> = FxHashMap::default();
+        let mut local = LocalColorCounter::default();
         let mut encoded = Vec::new();
         let mut merged_entries = Vec::new();
         let mut seeds = 0u64;
@@ -479,18 +464,12 @@ fn count_tier(
             if merged_entries.len() > 1 {
                 encoded.clear();
                 encode_color_set(&merged_entries, &mut encoded);
-                match local.get_mut(&encoded[..]) {
-                    Some(count) => *count += 1,
-                    None => drop(local.insert(encoded[..].into(), 1)),
-                }
+                local.add(&encoded, 1);
             }
             Ok(())
         })?;
-        counter.fetch_add(seeds, Ordering::Relaxed);
-        for (set, count) in local {
-            let stripe = jamhash::jamhash_bytes(&set) as usize % COUNT_STRIPES;
-            *lock(&stripes[stripe]).entry(set).or_default() += count;
-        }
+        seed_counter.fetch_add(seeds, Ordering::Relaxed);
+        counter.merge_local(local);
         Ok(())
     })
 }
@@ -500,7 +479,7 @@ fn stream_merge_tier(
     active: &[ActiveInput<'_>],
     overflow: bool,
     out_bucket_bits: u32,
-    ids: &FxHashMap<&[u8], u32>,
+    colors: &ColorTable,
     locators: bool,
     mut writer: SeedWriter,
 ) -> Result<(u64, SeedWriter), IndexError> {
@@ -529,7 +508,7 @@ fn stream_merge_tier(
                         slice,
                         slice_bits,
                         out_bucket_bits,
-                        ids,
+                        colors,
                         locators,
                         false,
                     )
@@ -559,7 +538,7 @@ fn stream_merge_tier(
 fn stream_merge_overflow(
     active: &[ActiveInput<'_>],
     out_bucket_bits: u32,
-    ids: &FxHashMap<&[u8], u32>,
+    colors: &ColorTable,
     locators: bool,
     mut writer: SeedWriter,
     overflow_seeds: u64,
@@ -593,7 +572,7 @@ fn stream_merge_overflow(
                         slice,
                         slice_bits,
                         out_bucket_bits,
-                        ids,
+                        colors,
                         locators,
                         true,
                     )
@@ -625,7 +604,7 @@ fn encode_merged_slice(
     slice: usize,
     slice_bits: u32,
     out_bucket_bits: u32,
-    ids: &FxHashMap<&[u8], u32>,
+    colors: &ColorTable,
     locators: bool,
     record_keys: bool,
 ) -> Result<Vec<EncodedBucket>, IndexError> {
@@ -709,7 +688,8 @@ fn encode_merged_slice(
         } else {
             set_bytes.clear();
             encode_color_set(&merged_entries, &mut set_bytes);
-            *ids.get(&set_bytes[..])
+            colors
+                .lookup(&set_bytes)
                 .ok_or_else(|| IndexError::format("a color set changed between two reads"))?
         };
         seeds.push((key & check_mask, id));

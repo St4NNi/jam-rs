@@ -358,10 +358,10 @@ impl SeedWriter {
     /// Writes the overflow filter, Elias-Fano multi-entry color-set offsets, multi-entry color
     /// sets, sketch directory, optional locator buckets and locator directory, and returns the
     /// handle to append the manifest and write the real header.
-    pub(crate) fn finish(
+    pub(crate) fn finish<'a>(
         mut self,
         overflow_filter: &OverflowFilter,
-        multi_color_sets: &[impl AsRef<[u8]>],
+        multi_color_sets: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
     ) -> Result<WrittenSeeds, IndexError> {
         self.finish_main_tier()?;
         if self.shape.overflow_bucket_bits > 0 {
@@ -403,10 +403,8 @@ impl SeedWriter {
             sections[2] = (self.out.written, 0);
         }
         // Section 3: Elias-Fano multi-entry color-set offsets.
-        let lengths: Vec<usize> = multi_color_sets
-            .iter()
-            .map(|set| set.as_ref().len())
-            .collect();
+        let multi_count = multi_color_sets.len() as u64;
+        let lengths: Vec<usize> = multi_color_sets.clone().map(<[u8]>::len).collect();
         let ef_offsets = encode_color_offsets(&lengths);
         let mut offsets_page_crcs = Vec::new();
         if !ef_offsets.is_empty() {
@@ -423,14 +421,13 @@ impl SeedWriter {
         }
         // Section 4: multi-entry color sets.
         let mut color_sets_page_crcs = Vec::new();
-        if !multi_color_sets.is_empty() {
+        if multi_count > 0 {
             let at = self.out.written.next_multiple_of(page);
             self.out.pad_to(at).at(&path)?;
             let mut hasher = crc32fast::Hasher::new();
             let mut page_acc = PageCrcAccumulator::new(self.shape.page_bits);
             let mut set_bytes = 0u64;
-            for set in multi_color_sets {
-                let bytes = set.as_ref();
+            for bytes in multi_color_sets {
                 hasher.update(bytes);
                 page_acc.update(bytes);
                 self.out.write_bytes(bytes).at(&path)?;
@@ -535,7 +532,7 @@ impl SeedWriter {
             main_seeds: self.main_seeds,
             overflow_seeds: self.overflow_seeds,
             locations: self.locations,
-            multi_color_sets: multi_color_sets.len() as u64,
+            multi_color_sets: multi_count,
         };
         let header = header_fields.encode(&sections, &crcs, pages);
         let file = (self.out.file.into_inner())
@@ -831,7 +828,7 @@ mod tests {
                 bytes
             })
             .collect();
-        let written = writer.finish(&filter, &encoded);
+        let written = writer.finish(&filter, encoded.iter().map(Vec::as_slice));
         written.unwrap().append_manifest(b"{}").unwrap();
         SeedFile::open(Arc::new(std::fs::read(&path).unwrap())).unwrap()
     }

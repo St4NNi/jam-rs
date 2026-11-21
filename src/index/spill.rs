@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
+use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
 use super::manifest::choose_bucket_bits;
 use super::seed_file::{
     OverflowFilter, TIER_KEY_BITS, encode_color_set, is_overflow_key, tier_key,
@@ -12,7 +13,6 @@ use super::seed_writer::{SeedFileShape, SeedWriter, WrittenSeeds};
 use super::{AtPath, IndexError};
 use crate::storage::lock;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,13 +23,8 @@ use std::sync::{Mutex, PoisonError};
 const PARTITION_BITS: u32 = 12;
 /// Overflow tier spill partitions: 2^8 = 256 files.
 const OVERFLOW_PARTITION_BITS: u32 = 8;
-/// Lock stripes of the color set counts, so threads rarely wait for each other.
-const COUNT_STRIPES: usize = 64;
 /// Units encoded per parallel round, so encoded buckets wait in memory only briefly.
 const WRITE_ROUND: usize = 64;
-
-/// Keys per distinct color set (encoded), in lock stripes.
-type SetCounts = Vec<FxHashMap<Box<[u8]>, u64>>;
 
 /// One seed location of one entry: the tagged seed key in bits 64 and up, then the entry, then
 /// the seed location value. Sorting records sorts by tier, key, entry and seed location.
@@ -145,12 +140,8 @@ impl SeedSpill {
                 .map_err(|error| error.into_error())
                 .at(path)?;
         }
-        let (counts, main_seeds, overflow_seeds) =
-            count_color_sets(&self.main_paths, &self.overflow_paths)?;
-        let ranked = rank(counts);
-        let ids: FxHashMap<&[u8], u32> = (ranked.iter().enumerate())
-            .map(|(id, set)| (&set[..], entries as u32 + id as u32))
-            .collect();
+        let (colors, main_seeds, overflow_seeds) =
+            count_color_sets(&self.main_paths, &self.overflow_paths, entries as u32)?;
         let bucket_bits =
             u32::from(forced_bucket_bits.unwrap_or_else(|| choose_bucket_bits(main_seeds)));
         let overflow_bucket_bits = if overflow_seeds == 0 {
@@ -171,7 +162,8 @@ impl SeedSpill {
             partition_bits: PARTITION_BITS,
             bucket_bits,
         };
-        let (written_main, mut writer) = stream_tier(&main_units, &ids, locators, writer, false)?;
+        let (written_main, mut writer) =
+            stream_tier(&main_units, &colors, locators, writer, false)?;
         let mut overflow_filter = OverflowFilter::new(overflow_seeds);
         let mut written_overflow = 0u64;
         if overflow_bucket_bits > 0 {
@@ -181,15 +173,15 @@ impl SeedSpill {
                 bucket_bits: overflow_bucket_bits,
             };
             let (count, filter, returned_writer) =
-                stream_overflow(&overflow_units, &ids, locators, writer, overflow_seeds)?;
+                stream_overflow(&overflow_units, &colors, locators, writer, overflow_seeds)?;
             written_overflow = count;
             overflow_filter = filter;
             writer = returned_writer;
         }
-        let written = writer.finish(&overflow_filter, &ranked)?;
+        let written = writer.finish(&overflow_filter, colors.sets())?;
         let totals = SeedTotals {
             seeds: written_main + written_overflow,
-            color_sets: entries + ranked.len() as u64,
+            color_sets: entries + colors.len() as u64,
             bucket_bits: bucket_bits as u8,
         };
         Ok((totals, written))
@@ -252,23 +244,23 @@ fn for_each_key(
     Ok(())
 }
 
-/// Counts distinct color sets across main and overflow partitions, plus exact distinct seed
-/// counts per tier.
+/// Counts distinct multi-entry color sets across main and overflow partitions, plus exact
+/// distinct seed counts per tier.
 fn count_color_sets(
     main_paths: &[PathBuf],
     overflow_paths: &[PathBuf],
-) -> Result<(SetCounts, u64, u64), IndexError> {
-    let stripes: Vec<Mutex<FxHashMap<Box<[u8]>, u64>>> =
-        (0..COUNT_STRIPES).map(|_| Mutex::default()).collect();
+    base_id: u32,
+) -> Result<(ColorTable, u64, u64), IndexError> {
+    let counter = ColorCounter::new();
     let main_seeds = AtomicU64::new(0);
     let overflow_seeds = AtomicU64::new(0);
-    let count_paths = |paths: &[PathBuf], counter: &AtomicU64| -> Result<(), IndexError> {
+    let count_paths = |paths: &[PathBuf], seed_counter: &AtomicU64| -> Result<(), IndexError> {
         paths.par_iter().with_max_len(1).try_for_each(|path| {
             let records = read_path_records(path)?;
             if records.is_empty() {
                 return Ok(());
             }
-            let mut local: FxHashMap<Box<[u8]>, u64> = FxHashMap::default();
+            let mut local = LocalColorCounter::default();
             let mut encoded = Vec::new();
             let mut seeds = 0u64;
             for_each_key(&records, |_, entries, _| {
@@ -276,41 +268,22 @@ fn count_color_sets(
                 if entries.len() > 1 {
                     encoded.clear();
                     encode_color_set(entries, &mut encoded);
-                    match local.get_mut(&encoded[..]) {
-                        Some(count) => *count += 1,
-                        None => drop(local.insert(encoded[..].into(), 1)),
-                    }
+                    local.add(&encoded, 1);
                 }
                 Ok(())
             })?;
-            counter.fetch_add(seeds, Ordering::Relaxed);
-            for (set, count) in local {
-                let stripe = jamhash::jamhash_bytes(&set) as usize % COUNT_STRIPES;
-                *lock(&stripes[stripe]).entry(set).or_default() += count;
-            }
+            seed_counter.fetch_add(seeds, Ordering::Relaxed);
+            counter.merge_local(local);
             Ok(())
         })
     };
     count_paths(main_paths, &main_seeds)?;
     count_paths(overflow_paths, &overflow_seeds)?;
-    let counts = stripes
-        .into_iter()
-        .map(|stripe| stripe.into_inner().unwrap_or_else(PoisonError::into_inner))
-        .collect();
     Ok((
-        counts,
+        counter.finish(base_id),
         main_seeds.load(Ordering::Relaxed),
         overflow_seeds.load(Ordering::Relaxed),
     ))
-}
-
-fn rank(counts: SetCounts) -> Vec<Box<[u8]>> {
-    let mut sets: Vec<(u64, Box<[u8]>)> = counts
-        .into_iter()
-        .flat_map(|stripe| stripe.into_iter().map(|(set, count)| (count, set)))
-        .collect();
-    sets.par_sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    sets.into_iter().map(|(_, set)| set).collect()
 }
 
 struct EncodedBucket {
@@ -323,7 +296,7 @@ struct EncodedBucket {
 
 fn stream_tier(
     units: &Units,
-    ids: &FxHashMap<&[u8], u32>,
+    colors: &ColorTable,
     locators: bool,
     mut writer: SeedWriter,
     record_keys: bool,
@@ -344,7 +317,7 @@ fn stream_tier(
         let mut encoded = Ok(());
         for round in all.chunks(WRITE_ROUND) {
             let round = (round.par_iter())
-                .map(|&unit| encode_unit(units, unit, ids, locators, record_keys))
+                .map(|&unit| encode_unit(units, unit, colors, locators, record_keys))
                 .collect::<Result<Vec<_>, IndexError>>();
             match round.map(|round| send.send(round)) {
                 Ok(Ok(())) => {}
@@ -365,7 +338,7 @@ fn stream_tier(
 
 fn stream_overflow(
     units: &Units,
-    ids: &FxHashMap<&[u8], u32>,
+    colors: &ColorTable,
     locators: bool,
     mut writer: SeedWriter,
     overflow_seeds: u64,
@@ -390,7 +363,7 @@ fn stream_overflow(
         let mut encoded = Ok(());
         for round in all.chunks(WRITE_ROUND) {
             let round = (round.par_iter())
-                .map(|&unit| encode_unit(units, unit, ids, locators, true))
+                .map(|&unit| encode_unit(units, unit, colors, locators, true))
                 .collect::<Result<Vec<_>, IndexError>>();
             match round.map(|round| send.send(round)) {
                 Ok(Ok(())) => {}
@@ -412,7 +385,7 @@ fn stream_overflow(
 fn encode_unit(
     units: &Units,
     unit: usize,
-    ids: &FxHashMap<&[u8], u32>,
+    colors: &ColorTable,
     locators: bool,
     record_keys: bool,
 ) -> Result<Vec<EncodedBucket>, IndexError> {
@@ -431,7 +404,8 @@ fn encode_unit(
             } else {
                 set.clear();
                 encode_color_set(entries, &mut set);
-                *ids.get(&set[..])
+                colors
+                    .lookup(&set)
                     .ok_or_else(|| IndexError::format("a color set changed between two reads"))?
             };
             seeds.push((key & ((1 << check_bits) - 1), id));
