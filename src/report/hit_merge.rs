@@ -434,3 +434,41 @@ fn merge_reverse_slice(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reverse_multi_wave_merge_over_64_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut runs = Vec::new();
+        for i in 0..75u32 {
+            let mut stubs = vec![ReverseStub {
+                assembly_id: i % 5,
+                plasmid_id: i,
+                identity: 0.80 + (i % 20) as f64 * 0.01,
+                query_coverage: 0.9,
+                covered_bases: 900,
+                matches: 850,
+                edits: 50,
+                contig_count: 1,
+                fragment_count: 1,
+                align_block: 0,
+                align_pair_offset: i,
+            }];
+            runs.push(spill_reverse_run(&mut stubs, dir.path()).unwrap());
+        }
+        assert!(runs.len() > MAX_MERGE_FANIN);
+        let mut out = Vec::new();
+        merge_reverse_runs(&mut Vec::new(), runs, dir.path(), |stub| {
+            out.push(stub);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(out.len(), 75);
+        for pair in out.windows(2) {
+            assert_ne!(pair[0].cmp_reverse(&pair[1]), Ordering::Greater);
+        }
+    }
+}

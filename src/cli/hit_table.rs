@@ -275,4 +275,270 @@ mod tests {
             decode_pgcopy_rows(File::open(out_dir.join("hits_narrow.pgbin")).unwrap()).unwrap();
         assert_eq!(narrow_rows.len(), 45);
     }
+
+    #[test]
+    fn hit_table_rejects_oversized_page_size_and_preserves_u32_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_path = dir.path().join("many.jambin");
+        let out_dir = dir.path().join("out");
+
+        // Reject page_size > u16::MAX in both CLI and library API.
+        let bad_args = HitTableArgs {
+            inputs: vec![bin_path.clone()],
+            output_dir: out_dir.clone(),
+            memory: ByteSize::mib(4),
+            page_size: usize::from(u16::MAX) + 1,
+            block_records: Some(4),
+            postgres_mode: PostgresMode::Both,
+        };
+        assert!(matches!(run(&bad_args), Err(CliError::Usage(_))));
+        let bad_cfg = HitTableConfig {
+            inputs: vec![bin_path.clone()],
+            output_dir: out_dir.clone(),
+            page_size: usize::from(u16::MAX) + 1,
+            ..HitTableConfig::default()
+        };
+        assert!(build_hit_table(&bad_cfg).is_err());
+
+        // > 65,535 contigs and fragments must round-trip in alignments.jambin and write exact
+        // INT4 counts into hits_narrow.pgbin without clamping to u16::MAX.
+        let count = 66_000usize;
+        let contigs: Vec<ScreenContig> = (0..count)
+            .map(|i| ScreenContig {
+                id: i as u32,
+                name: format!("c{i}"),
+                length: 100,
+                aligned: 1,
+                identity: 1.0,
+                score: 0.01,
+                best_score: 0.01,
+                entries: 1,
+            })
+            .collect();
+        let primary: Vec<SelectedFragment> = (0..count)
+            .map(|i| {
+                let q = Interval::new(i as u64, i as u64 + 1).unwrap();
+                let c = Interval::new(0, 1).unwrap();
+                SelectedFragment {
+                    new_bases: 1,
+                    fragment: Fragment {
+                        contig_index: i as u32,
+                        query_segments: vec![q],
+                        alignment: Alignment {
+                            score: 2,
+                            strand: Strand::Forward,
+                            query_interval: q,
+                            contig_interval: c,
+                            runs: parse_cigar("1=").unwrap(),
+                        },
+                    },
+                }
+            })
+            .collect();
+        let big = ScreenEntry {
+            kind: "entry",
+            entry: "huge_plasmid".into(),
+            entry_length: count as u64,
+            assembly: "asm_big.fa".into(),
+            covered_bases: count as u64,
+            query_coverage: 1.0,
+            identity: 1.0,
+            matches: count as u64,
+            substitutions: 0,
+            insertions: 0,
+            deletions: 0,
+            contigs,
+            primary,
+            alternatives: Vec::new(),
+            gaps: Vec::new(),
+        };
+        let mut bw = BinaryScreenWriter::new(File::create(&bin_path).unwrap()).unwrap();
+        bw.write_entry(&big).unwrap();
+        bw.finish().unwrap();
+
+        let cfg = HitTableConfig {
+            inputs: vec![bin_path],
+            output_dir: out_dir.clone(),
+            memory_budget: 64 << 20,
+            page_size: 64,
+            block_records: 64,
+            postgres_mode: PostgresMode::Both,
+        };
+        let census = build_hit_table(&cfg).unwrap();
+        assert_eq!(census.total_pairs, 1);
+
+        let narrow_rows =
+            decode_pgcopy_rows(File::open(out_dir.join("hits_narrow.pgbin")).unwrap()).unwrap();
+        assert_eq!(narrow_rows.len(), 1);
+        let contig_count = i32::from_be_bytes(
+            narrow_rows[0][9]
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap(),
+        );
+        let fragment_count = i32::from_be_bytes(
+            narrow_rows[0][10]
+                .as_ref()
+                .unwrap()
+                .as_slice()
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(contig_count, count as i32);
+        assert_eq!(fragment_count, count as i32);
+
+        let mut reader =
+            BinaryScreenReader::open(File::open(out_dir.join("alignments.jambin")).unwrap())
+                .unwrap();
+        let back = reader.read_entry(0, 0).unwrap();
+        assert_eq!(back.contigs.len(), count);
+        assert_eq!(back.primary.len(), count);
+    }
+
+    #[test]
+    fn hit_table_deduplicates_pairs_merges_over_64_runs_and_handles_compact_indels() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Overlapping inputs with duplicate (plasmid, assembly) keys (both identical and
+        // non-consecutive differing-identity duplicates) keep only the highest-closeness record.
+        let dup_a = dir.path().join("dup_a.jsonl");
+        let dup_b = dir.path().join("dup_b.jsonl");
+        let dup_out = dir.path().join("dup_out");
+        {
+            let mut fa = File::create(&dup_a).unwrap();
+            writeln!(
+                fa,
+                "{}",
+                serde_json::to_string(&make_entry("p0", "asm0", 0.95, 0.9)).unwrap()
+            )
+            .unwrap();
+            writeln!(
+                fa,
+                "{}",
+                serde_json::to_string(&make_entry("p0", "asm1", 0.91, 0.8)).unwrap()
+            )
+            .unwrap();
+            writeln!(
+                fa,
+                "{}",
+                serde_json::to_string(&make_entry("p0", "asm2", 0.96, 0.9)).unwrap()
+            )
+            .unwrap();
+            let mut fb = File::create(&dup_b).unwrap();
+            writeln!(
+                fb,
+                "{}",
+                serde_json::to_string(&make_entry("p0", "asm0", 0.95, 0.9)).unwrap()
+            )
+            .unwrap();
+            writeln!(
+                fb,
+                "{}",
+                serde_json::to_string(&make_entry("p0", "asm1", 0.99, 0.95)).unwrap()
+            )
+            .unwrap();
+        }
+        let dup_census = build_hit_table(&HitTableConfig {
+            inputs: vec![dup_a, dup_b],
+            output_dir: dup_out.clone(),
+            memory_budget: 1_024,
+            page_size: 8,
+            block_records: 8,
+            postgres_mode: PostgresMode::Both,
+        })
+        .unwrap();
+        assert_eq!(dup_census.total_pairs, 3);
+        assert_eq!(dup_census.narrow_rows, 3);
+        let narrow_rows =
+            decode_pgcopy_rows(File::open(dup_out.join("hits_narrow.pgbin")).unwrap()).unwrap();
+        assert_eq!(narrow_rows.len(), 3);
+        let identities: Vec<f64> = narrow_rows
+            .iter()
+            .map(|r| {
+                f64::from_bits(u64::from_be_bytes(
+                    r[2].as_ref().unwrap().as_slice().try_into().unwrap(),
+                ))
+            })
+            .collect();
+        assert_eq!(identities, vec![0.99, 0.96, 0.95]);
+
+        // 2. Bounded multi-wave external merge (> 64 spill runs in forward pass and reverse pass).
+        let wave_in = dir.path().join("wave.jambin");
+        let wave_out = dir.path().join("wave_out");
+        let mut bw = BinaryScreenWriter::new(File::create(&wave_in).unwrap()).unwrap();
+        for a in 0..80 {
+            for p in 0..2 {
+                let id = 0.85 + ((a * 13 + p * 5) % 15) as f64 * 0.01;
+                bw.write_entry(&make_entry(
+                    &format!("p{p}"),
+                    &format!("s{a:03}.fa"),
+                    id,
+                    0.9,
+                ))
+                .unwrap();
+            }
+        }
+        bw.finish().unwrap();
+        let wave_census = build_hit_table(&HitTableConfig {
+            inputs: vec![wave_in],
+            output_dir: wave_out.clone(),
+            // 1 KiB forces > 70 forward spill runs and multi-wave merge (> MAX_MERGE_FANIN=64).
+            memory_budget: 1_024,
+            page_size: 16,
+            block_records: 16,
+            postgres_mode: PostgresMode::Both,
+        })
+        .unwrap();
+        assert!(
+            wave_census.forward_spill_runs > 64,
+            "expected > 64 forward spill runs, got {}",
+            wave_census.forward_spill_runs
+        );
+        assert_eq!(wave_census.total_pairs, 160);
+        assert_eq!(wave_census.narrow_rows, 160);
+
+        // 3. Compact `pair` input with insertions (q_len > c_len) and deletions (c_len > q_len)
+        // synthesizes valid CIGAR runs passing `Alignment::validate()`.
+        let compact_in = dir.path().join("compact_indels.jsonl");
+        let compact_out = dir.path().join("compact_out");
+        let pair_json = serde_json::json!({
+            "type": "pair",
+            "entry": "p_indel",
+            "entry_length": 1000,
+            "assembly": "asm_indel.fa",
+            "covered_bases": 1000,
+            "query_coverage": 1.0,
+            "identity": 0.96,
+            "matches": 960,
+            "substitutions": 20,
+            "insertions": 20,
+            "deletions": 20,
+            "contigs": [[0, "ctg0", 5000, 1000, 0.96, 0.19, 0.19, 1]],
+            "fragments": [
+                [0, 100, 600, "+", 0, 520, 0.94, 490, 1],
+                [0, 1000, 1500, "-", 520, 1000, 0.94, 470, 0]
+            ]
+        });
+        std::fs::write(&compact_in, format!("{pair_json}\n")).unwrap();
+        let compact_census = build_hit_table(&HitTableConfig {
+            inputs: vec![compact_in],
+            output_dir: compact_out.clone(),
+            memory_budget: 1 << 20,
+            page_size: 16,
+            block_records: 16,
+            postgres_mode: PostgresMode::Both,
+        })
+        .unwrap();
+        assert_eq!(compact_census.total_pairs, 1);
+        let mut align_reader =
+            BinaryScreenReader::open(File::open(compact_out.join("alignments.jambin")).unwrap())
+                .unwrap();
+        let entry = align_reader.read_entry(0, 0).unwrap();
+        assert_eq!(entry.primary.len(), 1);
+        assert_eq!(entry.alternatives.len(), 1);
+        entry.primary[0].fragment.alignment.validate().unwrap();
+        entry.alternatives[0].alignment.validate().unwrap();
+    }
 }
