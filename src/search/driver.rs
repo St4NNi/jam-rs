@@ -1302,6 +1302,17 @@ impl Searcher<'static> {
         Self::with_ref(ShardRef::Owned(shard))
     }
 
+    /// Builds a `Limit::FragmentBytes` overflow error so screen retries can raise
+    /// `max_fragment_bytes` cleanly across cached per-contig results.
+    pub fn fragment_bytes_too_large(needed: u64, limit: u64) -> AlignStageError {
+        AlignStageError::TooLarge {
+            what: "the fragments of one entry",
+            needed,
+            limit,
+            kind: Limit::FragmentBytes,
+        }
+    }
+
     /// Prepares a query with identical low-complexity masking to `Searcher::search`, for peers
     /// executing stolen stage-3 alignment tasks.
     pub fn prepare_remote_query(

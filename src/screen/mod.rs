@@ -6,6 +6,7 @@ mod assembly;
 mod batch;
 mod contig_output;
 mod decision;
+mod dedup;
 #[cfg(test)]
 mod forward_tests;
 mod fragments;
@@ -87,6 +88,9 @@ pub struct ScreenConfig {
     /// Byte cap for retaining hit batch pieces (and contigs for `--contig-dir`) in RAM during
     /// pass 1 to avoid re-reading and re-decompressing assembly files in pass 2.
     pub retained_bytes: usize,
+    /// Deduplicate stage-3 alignments across candidate entries in the same batch whose located
+    /// alignment windows have byte-for-byte identical bases and identical contig-edge flags.
+    pub dedup_windows: bool,
 }
 
 /// Default per-assembly RAM cap for single-pass hit piece retention (128 MiB).
@@ -112,6 +116,7 @@ impl ScreenConfig {
             survey_only: false,
             low_complexity_walks: false,
             retained_bytes: DEFAULT_RETAINED_BYTES,
+            dedup_windows: true,
         }
     }
 
