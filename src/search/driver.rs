@@ -612,7 +612,31 @@ impl<'a> Searcher<'a> {
         events: &SyncSender<EntryEvent>,
     ) -> Result<SearchSummary, SearchError> {
         let parts = (None, None, BatchParts::default());
-        self.search_prepared(query, circular, config, control, events, parts)
+        self.search_prepared_with_stealer(query, circular, config, control, events, parts, None)
+    }
+
+    /// As `search`, allowing an optional stage-3 work stealer to offload located entries when
+    /// remaining slice backlog warrants it. Returning `None` from `stealer` falls back cleanly
+    /// to local stage-3 alignment.
+    pub fn search_with_stealer(
+        &self,
+        query: &[u8],
+        circular: bool,
+        config: &SearchConfig,
+        control: SearchControl<'_>,
+        events: &SyncSender<EntryEvent>,
+        stealer: &(dyn Fn(&LocatedEntry, usize) -> Option<(AlignStageWork, bool)> + Sync),
+    ) -> Result<SearchSummary, SearchError> {
+        let parts = (None, None, BatchParts::default());
+        self.search_prepared_with_stealer(
+            query,
+            circular,
+            config,
+            control,
+            events,
+            parts,
+            Some(stealer),
+        )
     }
 
     /// As `search`, with the held seed keys from `prepare_kmers` when given. The query's share
@@ -627,7 +651,20 @@ impl<'a> Searcher<'a> {
         config: &SearchConfig,
         control: SearchControl<'_>,
         events: &SyncSender<EntryEvent>,
+        parts: (Option<PreparedKmers>, Option<&SharedQuery>, BatchParts<'_>),
+    ) -> Result<SearchSummary, SearchError> {
+        self.search_prepared_with_stealer(query, circular, config, control, events, parts, None)
+    }
+
+    fn search_prepared_with_stealer(
+        &self,
+        query: &[u8],
+        circular: bool,
+        config: &SearchConfig,
+        control: SearchControl<'_>,
+        events: &SyncSender<EntryEvent>,
         (prepared, shared, parts): (Option<PreparedKmers>, Option<&SharedQuery>, BatchParts<'_>),
+        stealer: Option<&(dyn Fn(&LocatedEntry, usize) -> Option<(AlignStageWork, bool)> + Sync)>,
     ) -> Result<SearchSummary, SearchError> {
         config.validate()?;
         if config.last_stage != SearchStage::Sketch && !self.shard.seed_file().has_locators() {
@@ -744,6 +781,7 @@ impl<'a> Searcher<'a> {
                 shared,
                 parts,
                 passed: &passed,
+                stealer,
             };
             let known = (held, own_known);
             let run = (&query_kmers, circular, &plan, budget);
@@ -878,9 +916,17 @@ impl<'a> Searcher<'a> {
                     continue;
                 }
             };
-            let finish = |index: usize, possible: &PossibleEntry, worker: &mut Worker| {
-                self.finish_entry(possible, &locations[index], &locate, request, worker)
-            };
+            let finish =
+                |index: usize, backlog: usize, possible: &PossibleEntry, worker: &mut Worker| {
+                    self.finish_entry(
+                        possible,
+                        &locations[index],
+                        backlog,
+                        &locate,
+                        request,
+                        worker,
+                    )
+                };
             let prefetch = |index: usize, possible: &PossibleEntry| {
                 will_need_entry(&self.shard, possible.entry, &locations[index], reach);
             };
@@ -1118,6 +1164,7 @@ impl<'a> Searcher<'a> {
         &self,
         possible: &PossibleEntry,
         locations: &[(u32, SeedLocation)],
+        backlog: usize,
         locate: &LocateRequest<'_>,
         request: &Request<'_>,
         worker: &mut Worker,
@@ -1166,6 +1213,13 @@ impl<'a> Searcher<'a> {
         };
         let event = EntryEvent::Located(located.clone(), BTreeMap::new());
         emit(events, event, SearchStage::Locate)?;
+        if let Some(stealer) = request.stealer
+            && let Some((stolen_work, resource_incomplete)) = stealer(&located, backlog)
+        {
+            worker.align.add(&stolen_work);
+            worker.resource_incomplete |= resource_incomplete;
+            return Ok(());
+        }
         let prepared = lazy.get().map_err(|error| Halt {
             stage: SearchStage::Align,
             error: error.into(),
@@ -1247,6 +1301,137 @@ impl Searcher<'static> {
     pub fn from_arc(shard: Arc<Shard>) -> Result<Self, SearchError> {
         Self::with_ref(ShardRef::Owned(shard))
     }
+
+    /// Prepares a query with identical low-complexity masking to `Searcher::search`, for peers
+    /// executing stolen stage-3 alignment tasks.
+    pub fn prepare_remote_query(
+        query: &[u8],
+        circular: bool,
+        config: &AlignStageConfig,
+    ) -> Result<PreparedQuery, SearchError> {
+        let mut prepared = PreparedQuery::new(query, circular, config)?;
+        prepared.low_complexity = masked_stretches(query);
+        Ok(prepared)
+    }
+
+    /// Aligns and decides one already-located entry against an open `PackedSequence` (used by
+    /// cross-shard stage-3 work stealing), including limit raises and last-resort within-limits
+    /// handling matching `Searcher::align_again`. Returns `(event, work, resource_incomplete)`.
+    pub fn align_remote_entry(
+        packed: &PackedSequence,
+        prepared: &PreparedQuery,
+        located: &LocatedEntry,
+        config: &SearchConfig,
+        control: SearchControl<'_>,
+    ) -> Result<(EntryEvent, AlignStageWork, bool), SearchError> {
+        let workspace = AlignStageWorkspace::default();
+        let mut align_work = AlignStageWork {
+            entries: 1,
+            ..AlignStageWork::default()
+        };
+        let started = Instant::now();
+        let run_one = |align: &AlignStageConfig,
+                       align_work: &mut AlignStageWork,
+                       kept: Option<&mut KeptContigs>|
+         -> Result<
+            Result<(EntryEvent, Option<Limited>), AlignStageError>,
+            SearchError,
+        > {
+            let windows = located.alignment_windows.iter();
+            packed.will_need(windows.flat_map(|w| w.ranges.iter().map(|r| (w.contig as usize, r))));
+            let aligned = align_packed_entry(
+                &EntryRequest {
+                    packed,
+                    query: prepared,
+                    located,
+                    config: align,
+                    rule: &config.rule,
+                    workspace: &workspace,
+                    control,
+                },
+                kept,
+            );
+            let aligned = match aligned {
+                Ok(aligned) => aligned,
+                Err(error) if error.passed_limit().is_some() => return Ok(Err(error)),
+                Err(error) => return Err(error.into()),
+            };
+            align_work.counts.add(&aligned.work);
+            let limited = aligned.limited.clone();
+            if !aligned.decision.qualifies {
+                return Ok(Ok((
+                    EntryEvent::Dropped {
+                        entry: located.entry,
+                        stage: SearchStage::Align,
+                        reason: DropReason::Decision,
+                    },
+                    limited,
+                )));
+            }
+            align_work.confirmed_entries += 1;
+            let mosaic = &aligned.decision.mosaic;
+            let primary = mosaic.primary.iter().map(|selected| &selected.fragment);
+            let fragments = primary.chain(&mosaic.alternatives);
+            let contigs = packed.contigs(fragments.map(|fragment| fragment.contig_index))?;
+            Ok(Ok((
+                EntryEvent::Confirmed {
+                    aligned: Box::new(aligned),
+                    contigs,
+                },
+                limited,
+            )))
+        };
+
+        let first = run_one(&config.align, &mut align_work, None)?;
+        let (event, resource_incomplete) = match first {
+            Ok((event, limited)) => {
+                align_work.limited_entries += u64::from(limited.is_some());
+                (event, false)
+            }
+            Err(error) => {
+                let threads = rayon::current_num_threads();
+                let mut kept = KeptContigs::new();
+                let passed = |last: &Result<Result<_, AlignStageError>, _>| match last {
+                    Ok(Err(err)) => err.passed_limit(),
+                    _ => None,
+                };
+                let again = |align: &AlignStageConfig, limit| {
+                    if limit == Limit::Cells {
+                        kept.clear();
+                    }
+                    run_one(align, &mut align_work, Some(&mut kept))
+                };
+                let (mut raised_align, mut last) =
+                    config
+                        .align
+                        .align_with_raises(threads, Ok(Err(error)), passed, again);
+                if matches!(last, Ok(Err(_))) && !raised_align.keep_within_limits {
+                    raised_align.keep_within_limits = true;
+                    kept.clear();
+                    last = run_one(&raised_align, &mut align_work, None);
+                }
+                match last? {
+                    Ok((event, limited)) => {
+                        align_work.limited_entries += u64::from(limited.is_some());
+                        (event, false)
+                    }
+                    Err(_) => {
+                        align_work.limited_entries += 1;
+                        (
+                            EntryEvent::Dropped {
+                                entry: located.entry,
+                                stage: SearchStage::Align,
+                                reason: DropReason::ResourceLimit,
+                            },
+                            true,
+                        )
+                    }
+                }
+            }
+        };
+        align_work.seconds += started.elapsed().as_secs_f64();
+        Ok((event, align_work, resource_incomplete))
+    }
 }
 
 #[cfg(test)]
@@ -1278,6 +1463,8 @@ struct Request<'a> {
     parts: BatchParts<'a>,
     /// The entries that passed a limit of stage 3, with the error of the limit.
     passed: &'a Mutex<Vec<(LocatedEntry, AlignStageError)>>,
+    /// Optional stage-3 work stealer invoked after stage 2 locates a candidate entry.
+    stealer: Option<&'a (dyn Fn(&LocatedEntry, usize) -> Option<(AlignStageWork, bool)> + Sync)>,
 }
 
 /// What one worker thread keeps across entries: its buffers and its share of the work.
@@ -1286,6 +1473,7 @@ struct Worker {
     locate_workspace: LocateWorkspace,
     locate: LocateWork,
     align: AlignStageWork,
+    resource_incomplete: bool,
 }
 
 /// Why a worker stopped taking entries: the error, and the stage the entry was in.
@@ -1332,7 +1520,7 @@ impl<'a> EntryQueue<'a> {
     /// reads are in flight while the workers compute.
     fn run<F, P>(&self, finish: F, prefetch: P, summary: &mut SearchSummary)
     where
-        F: Fn(usize, &PossibleEntry, &mut Worker) -> Result<(), Halt> + Sync,
+        F: Fn(usize, usize, &PossibleEntry, &mut Worker) -> Result<(), Halt> + Sync,
         P: Fn(usize, &PossibleEntry) + Sync,
     {
         let workers = rayon::current_num_threads().min(self.candidates.len());
@@ -1343,18 +1531,23 @@ impl<'a> EntryQueue<'a> {
             .into_par_iter()
             .map(|_| self.work_on(&finish, &prefetch, ENTRIES_AHEAD))
             .collect();
+        let mut resource_incomplete = false;
         for end in ends {
             summary.locate.add(&end.worker.locate);
             summary.align.add(&end.worker.align);
+            resource_incomplete |= end.worker.resource_incomplete;
             if let (Completion::Complete, Err(error)) = (&summary.completion, end.result) {
                 summary.completion = error.into();
             }
+        }
+        if resource_incomplete && matches!(summary.completion, Completion::Complete) {
+            summary.completion = Completion::ResourceIncomplete;
         }
     }
 
     fn work_on<F, P>(&self, finish: &F, prefetch: &P, ahead: usize) -> WorkerEnd
     where
-        F: Fn(usize, &PossibleEntry, &mut Worker) -> Result<(), Halt>,
+        F: Fn(usize, usize, &PossibleEntry, &mut Worker) -> Result<(), Halt>,
         P: Fn(usize, &PossibleEntry),
     {
         let mut worker = Worker::default();
@@ -1366,12 +1559,13 @@ impl<'a> EntryQueue<'a> {
             if let Some(later) = self.candidates.get(index + ahead) {
                 prefetch(index + ahead, later);
             }
+            let backlog = self.candidates.len().saturating_sub(index + 1);
             let result = match self.control.check() {
                 Err(stopped) => Err(Halt {
                     stage: SearchStage::Locate,
                     error: SearchError::Stopped(stopped),
                 }),
-                Ok(()) => finish(index, possible, &mut worker),
+                Ok(()) => finish(index, backlog, possible, &mut worker),
             };
             if let Err(Halt { stage, error }) = result {
                 self.halted.store(true, Ordering::Relaxed);
