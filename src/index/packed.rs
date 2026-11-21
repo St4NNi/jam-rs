@@ -27,8 +27,8 @@ const BLOCK_DATA: u64 = BLOCK_BYTES - 4;
 const NAME_BLOCK: u64 = 256;
 /// Name blocks whose ends fit the header page after the header fields.
 const INDEX_SLOTS: u64 = (BASES_AT - HEADER_BYTES) / 8;
-/// The zstd level of name blocks: they are written once and read rarely.
-const NAME_LEVEL: i32 = 12;
+/// The zstd level of name blocks: level 3 compresses fast with near-optimal ratio on contig names.
+const NAME_LEVEL: i32 = 3;
 
 /// Collects the contigs of one entry and encodes its packed sequence file.
 #[derive(Default)]
@@ -39,6 +39,7 @@ pub struct PackedWriter {
     runs: Vec<Run>,
     packed: Vec<u8>,
     bases: u64,
+    shortest: u64,
 }
 
 impl PackedWriter {
@@ -55,6 +56,12 @@ impl PackedWriter {
                 String::from_utf8_lossy(name)
             )));
         }
+        let length = sequence.len() as u64;
+        self.shortest = if self.starts.is_empty() {
+            length
+        } else {
+            self.shortest.min(length)
+        };
         self.starts.push(self.bases);
         self.names.extend_from_slice(name);
         self.names.push(b'\n');
@@ -107,6 +114,11 @@ impl PackedWriter {
     /// Contigs added so far.
     pub fn contig_count(&self) -> u64 {
         self.starts.len() as u64
+    }
+
+    /// Bases of the shortest contig added so far (0 when no contig has been added).
+    pub fn shortest_contig(&self) -> u64 {
+        self.shortest
     }
 
     /// The contig table of the contigs added so far.

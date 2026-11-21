@@ -136,9 +136,14 @@ impl Plan {
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|error| IndexError::format(format!("plan: {error}")))?;
         let path = directory.join(PLAN_FILE);
-        let partial = directory.join(format!("{PLAN_FILE}.partial"));
-        std::fs::write(&partial, bytes).at(&partial)?;
-        std::fs::rename(&partial, &path).at(&path)
+        let mut temp = tempfile::Builder::new()
+            .prefix(".plan-")
+            .tempfile_in(&directory)
+            .at(&directory)?;
+        std::io::Write::write_all(&mut temp, &bytes).at(temp.path())?;
+        temp.as_file().sync_all().at(temp.path())?;
+        temp.persist(&path).map_err(|error| error.error).at(&path)?;
+        Ok(())
     }
 
     /// The plan for the shard of `head` within `memory` and `disk` bytes: `parts`, or else by

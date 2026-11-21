@@ -10,7 +10,7 @@ use super::{AtPath, IndexError};
 use crate::storage::{LocalFile, ReadAt};
 use rayon::prelude::*;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 /// Bytes of one ranged read while downloading.
@@ -103,22 +103,23 @@ fn copy_file(
         return Ok(());
     }
     let path = target.local_path(name).unwrap_or_default();
-    let parent = path.parent().unwrap_or(Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).at(parent)?;
-    let partial = PathBuf::from(format!("{}.partial-{}", path.display(), std::process::id()));
-    let written = download(source, &partial).and_then(|()| check(&partial));
-    match written {
-        Ok(()) => std::fs::rename(&partial, &path).at(&path),
-        Err(error) => {
-            let _ = std::fs::remove_file(&partial);
-            Err(error)
-        }
-    }
+    let temp = tempfile::Builder::new()
+        .prefix(".jam-copy-")
+        .tempfile_in(parent)
+        .at(parent)?;
+    download(source, temp.as_file(), temp.path())?;
+    check(temp.path())?;
+    temp.persist(&path).map_err(|error| error.error).at(&path)?;
+    Ok(())
 }
 
-/// Writes all bytes of `source` into a new file at `path`, with ranged reads at once.
-fn download(source: &dyn ReadAt, path: &Path) -> Result<(), IndexError> {
-    let file = std::fs::File::create_new(path).at(path)?;
+/// Writes all bytes of `source` into `file` (at `path`), with ranged reads at once.
+fn download(source: &dyn ReadAt, file: &std::fs::File, path: &Path) -> Result<(), IndexError> {
     file.set_len(source.size()).at(path)?;
     let parts = source.size().div_ceil(DOWNLOAD_PART);
     (0..parts).into_par_iter().try_for_each(|part| {
@@ -136,6 +137,7 @@ mod tests {
     use crate::index::Shard;
     use crate::storage::{S3Config, S3Limits};
     use crate::test_support::{random_bases, rng, runtime, serve_store, test_shard};
+    use std::path::PathBuf;
 
     /// A config for the store at `address`.
     fn config(address: &str) -> S3Config {

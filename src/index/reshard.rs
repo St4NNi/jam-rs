@@ -326,23 +326,23 @@ fn in_partial_directory<T>(
             output.display()
         )));
     }
-    let name = output
-        .file_name()
-        .ok_or_else(|| IndexError::Input("the output needs a directory name".into()))?
-        .to_string_lossy()
-        .into_owned();
-    let partial = output.with_file_name(format!("{name}.partial-{}", std::process::id()));
-    std::fs::create_dir(&partial).at(&partial)?;
-    match build(&partial) {
-        Ok(built) => {
-            std::fs::rename(&partial, output).at(output)?;
-            Ok(built)
-        }
-        Err(error) => {
-            let _ = std::fs::remove_dir_all(&partial);
-            Err(error)
-        }
+    if output.file_name().is_none() {
+        return Err(IndexError::Input(
+            "the output needs a directory name".into(),
+        ));
     }
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let partial = tempfile::Builder::new()
+        .prefix(".jam-reshard-")
+        .tempdir_in(parent)
+        .at(parent)?;
+    let built = build(partial.path())?;
+    std::fs::rename(partial.path(), output).at(output)?;
+    let _ = partial.keep();
+    Ok(built)
 }
 
 /// Buckets of an input that one parallel step reads.

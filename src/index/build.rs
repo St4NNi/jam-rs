@@ -221,27 +221,31 @@ fn in_partial_files<T>(
             output.display()
         )));
     }
-    let partial: Vec<PathBuf> = (outputs.iter())
-        .map(|output| {
-            PathBuf::from(format!(
-                "{}.partial-{}",
-                output.display(),
-                std::process::id()
-            ))
+    let parent = outputs
+        .first()
+        .and_then(|path| path.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let partial_dir = tempfile::Builder::new()
+        .prefix(".jam-build-")
+        .tempdir_in(parent)
+        .at(parent)?;
+    let partial: Vec<PathBuf> = outputs
+        .iter()
+        .enumerate()
+        .map(|(index, output)| {
+            let name = output
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("out-{index}"));
+            partial_dir.path().join(name)
         })
         .collect();
-    let built = build(&partial).and_then(|built| {
-        for (from, to) in partial.iter().zip(outputs) {
-            std::fs::rename(from, to).at(to)?;
-        }
-        Ok(built)
-    });
-    if built.is_err() {
-        for path in &partial {
-            drop(std::fs::remove_file(path));
-        }
+    let built = build(&partial)?;
+    for (from, to) in partial.iter().zip(outputs) {
+        std::fs::rename(from, to).at(to)?;
     }
-    built
+    Ok(built)
 }
 
 /// Writes the index file `path` from the seed records in `spill` (with the locator part when there
@@ -618,7 +622,11 @@ impl<'a> EntryBuilder<'a> {
         let seed_locations = self.records.len() as u64;
         self.context.spill.push(&mut self.records)?;
         self.records = Vec::new();
-        let (contigs, bases) = (self.packed.contig_count(), self.packed.bases());
+        let (contigs, bases, shortest_contig) = (
+            self.packed.contig_count(),
+            self.packed.bases(),
+            self.packed.shortest_contig(),
+        );
         let mut table = Vec::new();
         self.packed.contig_table().encode(&mut table);
         let sequence = match &self.context.packed {
@@ -632,8 +640,9 @@ impl<'a> EntryBuilder<'a> {
             name,
             contigs,
             bases,
-            seed_locations,
+            shortest_contig,
             sequence,
+            seed_locations,
         };
         Ok((record, table))
     }

@@ -1,5 +1,5 @@
-//! The manifest at the end of the seeds file of a shard (JSON): parameters, entries, where each
-//! packed sequence lies, and the size and SHA-256 digest of every sequence file.
+//! The manifest at the end of the seeds file of a shard (postcard): parameters, entries, where
+//! each packed sequence lies, and the size and SHA-256 digest of every sequence file.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -19,7 +19,6 @@ pub(crate) const FORMAT_VERSION: u32 = 2;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Parameters {
     /// How seeds are chosen: k, w and the entropy limit.
-    #[serde(flatten)]
     pub scheme: SeedScheme,
     /// Bases per bin, as a power of two.
     pub bin_bits: u8,
@@ -33,7 +32,7 @@ impl Default for Parameters {
     fn default() -> Self {
         Self {
             scheme: SeedScheme::default(),
-            bin_bits: 10,
+            bin_bits: 14,
             bucket_bits: 24,
             page_bits: 16,
         }
@@ -79,6 +78,8 @@ pub struct EntryRecord {
     pub contigs: u64,
     /// Bases of all contigs.
     pub bases: u64,
+    /// Bases of the shortest contig of the entry (0 when the entry has no contigs).
+    pub shortest_contig: u64,
     /// Seed locations of the entry: its distinct pairs of seed and seed location.
     pub seed_locations: u64,
     /// Where the packed sequence lies; none in a shard built with the sketch part only.
@@ -133,7 +134,7 @@ pub struct Manifest {
 impl Manifest {
     /// Parses and checks the bytes of a manifest.
     pub fn parse(bytes: &[u8]) -> Result<Self, IndexError> {
-        let manifest: Self = serde_json::from_slice(bytes)
+        let manifest: Self = postcard::from_bytes(bytes)
             .map_err(|error| IndexError::format(format!("manifest: {error}")))?;
         if manifest.format_version != FORMAT_VERSION {
             return Err(IndexError::format(format!(
@@ -161,7 +162,7 @@ impl Manifest {
 
     /// The bytes of the manifest.
     pub fn to_bytes(&self) -> Result<Vec<u8>, IndexError> {
-        serde_json::to_vec_pretty(self)
+        postcard::to_allocvec(self)
             .map_err(|error| IndexError::format(format!("manifest: {error}")))
     }
 
@@ -285,6 +286,7 @@ mod tests {
                 name: "entry_1".into(),
                 contigs: 2,
                 bases: 1000,
+                shortest_contig: 400,
                 seed_locations: 90,
                 sequence: Some(sequence),
             }],
@@ -301,6 +303,8 @@ mod tests {
         };
         let bytes = manifest.to_bytes().unwrap();
         assert_eq!(Manifest::parse(&bytes).unwrap(), manifest);
+        assert_eq!(Parameters::default().bin_bits, 14);
+        assert!(bytes.len() < serde_json::to_vec(&manifest).unwrap().len());
         let record = file("abc");
         assert_eq!(
             record.sha256,

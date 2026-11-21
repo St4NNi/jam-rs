@@ -19,11 +19,9 @@ use crate::loss::MissModel;
 use crate::search::QueryKmers;
 use crate::search::{SearchControl, Stopped, install};
 use crate::seeds::Seeder;
-use crate::storage::lock;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::mpsc::sync_channel;
 use std::time::Instant;
 
@@ -38,8 +36,6 @@ pub struct Screener<'a> {
     model: MissModel,
     /// The stored seed keys of the shard, so that most k-mers skip the sketch buckets.
     filter: KeyFilter,
-    /// The shortest contig of each entry with more than one contig, once read.
-    shortest: Mutex<HashMap<u32, u64>>,
     /// The threads that survey and align the batches, when the caller is not one of them.
     pool: Option<&'a rayon::ThreadPool>,
 }
@@ -114,7 +110,6 @@ impl<'a> Screener<'a> {
             seeder,
             model,
             filter,
-            shortest: Mutex::new(HashMap::new()),
             pool: None,
         })
     }
@@ -257,7 +252,7 @@ impl<'a> Screener<'a> {
         let identity = rule.min_identity.max(rule.min_contig_identity);
         let mut kept = HashSet::new();
         for (entry, seeds) in shared {
-            let length = self.query_length(entry)?;
+            let length = self.query_length(entry);
             let required = rule.min_query_coverage.required_bases(length) as f64;
             // Rounded down, so that a short entry is kept with one seed fewer than its share.
             let needed = (SEEDS_PART * expected_seeds(&self.seeder, required, identity)).floor();
@@ -394,23 +389,8 @@ impl<'a> Screener<'a> {
 
     /// The length the survey compares an entry with: its bases, or for an entry with more than
     /// one contig its shortest contig, as each contig is a query of its own.
-    fn query_length(&self, entry: u32) -> Result<u64, ScreenError> {
-        let record = &self.shard.manifest().entries[entry as usize];
-        if record.contigs <= 1 {
-            return Ok(record.bases);
-        }
-        let mut shortest = lock(&self.shortest);
-        if let Some(&length) = shortest.get(&entry) {
-            return Ok(length);
-        }
-        let packed = self.shard.packed(entry)?;
-        let mut length = u64::MAX;
-        for contig in 0..packed.contig_count() {
-            let range = packed.contig_range(contig)?;
-            length = length.min(range.end - range.start);
-        }
-        shortest.insert(entry, length);
-        Ok(length)
+    fn query_length(&self, entry: u32) -> u64 {
+        self.shard.manifest().entries[entry as usize].shortest_contig
     }
 
     /// The name and length of an entry contig: the entry name, with the contig name when the
