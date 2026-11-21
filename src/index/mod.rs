@@ -28,6 +28,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
+pub use buckets::{LocatorBucket, SketchBucket};
 pub use build::{BuildOptions, EntryInput, build_shard, index_file_path};
 pub use contig_table::ContigTable;
 pub use copy::{CopySummary, copy_index};
@@ -37,7 +38,8 @@ pub use packed::{Contig, PackedSequence};
 pub use plan::{Part, Pin, Place, Plan, part_pins};
 pub use reshard::{ReshardOptions, Split, reshard};
 pub use seed_file::{
-    ColorSetId, ColorSets, SEED_KEY_BITS, SeedFile, SeedLocation, StoredSeed, seed_key,
+    ColorSetId, ColorSets, SEED_HEADER_BYTES, SEED_KEY_BITS, SeedFile, SeedLocation, StoredSeed,
+    TIER_KEY_BITS, is_overflow_hash, is_overflow_key, seed_key, tagged_key, tier_key,
 };
 pub use shard::{ContigTables, Shard, ShardStats};
 pub use sources::{IndexHead, Location, ShardOptions};

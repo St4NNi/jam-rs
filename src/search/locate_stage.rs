@@ -320,7 +320,7 @@ pub fn read_entry_locations(
         .into_iter()
         .filter_map(|seed| Some((found.stored(seed)?, seed)))
         .collect();
-    stored.par_sort_unstable_by_key(|(seed, _)| (seed.bucket, seed.place));
+    stored.par_sort_unstable_by_key(|(seed, _)| (seed.overflow, seed.bucket, seed.place));
     let chunks = stored
         .par_chunks(CHUNK_SEEDS)
         .map(|chunk| {
@@ -353,32 +353,46 @@ fn read_chunk(
     chunk: &[(StoredSeed, u32)],
     slots: &[u32],
 ) -> Result<(u64, CandidateLocations), SearchError> {
-    let mut buckets: Vec<u32> = chunk.iter().map(|(seed, _)| seed.bucket).collect();
-    buckets.dedup();
+    let split = chunk.partition_point(|(seed, _)| !seed.overflow);
     let mut read = Vec::new();
     let mut values = Vec::new();
     let mut lookups = 0u64;
-    let mut next = 0;
-    seed_file.read_locator_buckets(&buckets, |bucket, part| {
-        while let Some(&(stored, seed)) = chunk.get(next).filter(|(s, _)| s.bucket == bucket) {
-            next += 1;
-            let entries = found
-                .color_sets
-                .entries(stored.color_set)
-                .unwrap_or_default();
-            let slot_of = |entry: u32| slots.get(entry as usize).filter(|&&slot| slot != u32::MAX);
-            let ranks = (entries.iter().enumerate())
-                .filter(|&(_, &entry)| slot_of(entry).is_some())
-                .map(|(rank, _)| rank as u32);
-            part.seed_locations(stored.place, ranks, &mut values, |rank, values| {
-                let slot = *slot_of(entries[rank as usize]).unwrap_or(&u32::MAX);
-                lookups += 1;
-                let locations = values.iter().map(|&value| SeedLocation::from_value(value));
-                read.extend(locations.map(|location| (slot, seed, location)));
-            })?;
+    for (overflow, part_chunk) in [(false, &chunk[..split]), (true, &chunk[split..])] {
+        if part_chunk.is_empty() {
+            continue;
         }
-        Ok(())
-    })?;
+        let mut buckets: Vec<u32> = part_chunk.iter().map(|(seed, _)| seed.bucket).collect();
+        buckets.dedup();
+        let mut next = 0;
+        let mut visit = |bucket: u32, part: crate::index::LocatorBucket<'_>| {
+            while let Some(&(stored, seed)) =
+                part_chunk.get(next).filter(|(s, _)| s.bucket == bucket)
+            {
+                next += 1;
+                let entries = found
+                    .color_sets
+                    .entries(stored.color_set)
+                    .unwrap_or_default();
+                let slot_of =
+                    |entry: u32| slots.get(entry as usize).filter(|&&slot| slot != u32::MAX);
+                let ranks = (entries.iter().enumerate())
+                    .filter(|&(_, &entry)| slot_of(entry).is_some())
+                    .map(|(rank, _)| rank as u32);
+                part.seed_locations(stored.place, ranks, &mut values, |rank, values| {
+                    let slot = *slot_of(entries[rank as usize]).unwrap_or(&u32::MAX);
+                    lookups += 1;
+                    let locations = values.iter().map(|&value| SeedLocation::from_value(value));
+                    read.extend(locations.map(|location| (slot, seed, location)));
+                })?;
+            }
+            Ok(())
+        };
+        if overflow {
+            seed_file.read_overflow_locator_buckets(&buckets, &mut visit)?;
+        } else {
+            seed_file.read_locator_buckets(&buckets, &mut visit)?;
+        }
+    }
     Ok((lookups, read))
 }
 

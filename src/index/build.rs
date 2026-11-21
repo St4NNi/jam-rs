@@ -7,11 +7,11 @@
 
 use super::manifest::{
     EntryRecord, FORMAT_VERSION, FileRecord, Manifest, Parameters, SequenceRecord, check_names,
-    choose_bucket_bits, sha256_hex,
+    sha256_hex,
 };
 use super::packed::PackedWriter;
 use super::seed_file::{SeedLocation, seed_key};
-use super::seed_writer::{SeedFileShape, WrittenSeeds};
+use super::seed_writer::WrittenSeeds;
 use super::sequence_file::{
     INDEX_EXTENSION, Piece, Place, place_entries, sequence_file_names, write_sequence_files,
 };
@@ -291,19 +291,27 @@ fn write_seeds(
         ));
     }
     let locations = entries.iter().map(|entry| entry.seed_locations).sum();
+    if let Some(bits) = bucket_bits {
+        Parameters {
+            bucket_bits: bits,
+            ..parameters
+        }
+        .validate()?;
+    }
+    let has_locators = contig_tables.is_some();
+    let tables = contig_tables.unwrap_or_default();
+    let (totals, written) = spill.write(
+        path,
+        bucket_bits,
+        u32::from(parameters.page_bits),
+        entries.len() as u64,
+        has_locators,
+        &tables,
+    )?;
     let parameters = Parameters {
-        bucket_bits: bucket_bits.unwrap_or_else(|| choose_bucket_bits(locations)),
+        bucket_bits: totals.bucket_bits,
         ..parameters
     };
-    parameters.validate()?;
-    let shape = SeedFileShape {
-        bucket_bits: u32::from(parameters.bucket_bits),
-        page_bits: u32::from(parameters.page_bits),
-        entries: entries.len() as u64,
-        locators: contig_tables.is_some(),
-    };
-    let tables = contig_tables.unwrap_or_default();
-    let (totals, written) = spill.write(path, shape, &tables)?;
     Ok(Seeds {
         written,
         totals,

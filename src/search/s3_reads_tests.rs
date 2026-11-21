@@ -254,7 +254,7 @@ fn part_of(local: &[Shard], key: &str, start: u64, end: u64) -> &'static str {
         let tables = local[number].seed_file().contig_tables();
         let locators = manifest.locator_part.clone().unwrap_or_default();
         return match start {
-            0 if end <= 256 => "seeds header",
+            0 if end <= crate::index::SEED_HEADER_BYTES as u64 => "seeds header",
             _ if start < manifest.sketch_part.end => "sketch",
             _ if tables.contains(&start) => "contig tables",
             _ if start < locators.end => "locators",

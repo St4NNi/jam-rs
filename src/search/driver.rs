@@ -1362,6 +1362,7 @@ mod tests {
             bucket: 0,
             place: 0,
             color_set: ColorSetId(0),
+            overflow: false,
         };
         let held: Vec<(u64, StoredSeed)> = keys(10_000).into_iter().map(|k| (k, stored)).collect();
         let bits = HeldBits::new(&held);

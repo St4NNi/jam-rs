@@ -80,15 +80,24 @@ fn check_every_seed(shard: &Shard, entries: &[Vec<Vec<u8>>]) {
 
 /// Checks that the seeds file holds a seed in an entry at a seed location.
 fn check_seed_file(file: &SeedFile, hash: u64, entry: u32, expected: SeedLocation) {
-    let stored = file.find_seeds(&[seed_key(hash)]).unwrap()[0].expect("seed in the seeds file");
+    let stored = file
+        .find_hash(hash)
+        .unwrap()
+        .expect("seed in the seeds file");
+    assert_eq!(stored.overflow, is_overflow_hash(hash));
     let sets = file.read_color_sets([stored.color_set]).unwrap();
     let set = sets.entries(stored.color_set).unwrap();
     let rank = set.binary_search(&entry).expect("entry in the color set") as u32;
     let mut values = Vec::new();
-    file.read_locator_buckets(&[stored.bucket], |_, bucket| {
-        bucket.locations(stored.place, rank, &mut values)
-    })
-    .unwrap();
+    let mut visit =
+        |_, bucket: buckets::LocatorBucket<'_>| bucket.locations(stored.place, rank, &mut values);
+    if stored.overflow {
+        file.read_overflow_locator_buckets(&[stored.bucket], &mut visit)
+            .unwrap();
+    } else {
+        file.read_locator_buckets(&[stored.bucket], &mut visit)
+            .unwrap();
+    }
     assert!(values.contains(&expected.value()));
 }
 
@@ -589,4 +598,39 @@ fn tables_share_budget() {
         shard.packed(entry).unwrap();
     }
     assert_eq!(small.usage(), 0);
+}
+
+/// Default assembly parameters (k=25, w=100) preserve every main-tier seed, overflow-tier seed,
+/// salted low-complexity seed, and short clean run seed with zero loss.
+#[test]
+fn two_tier_salted_and_short_runs_found() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x271e);
+    let mut seq = random_bases(&mut random, 40_000);
+    // Low-complexity homopolymer and dinucleotide runs produce salted seeds.
+    seq.extend(std::iter::repeat_n(b'A', 600));
+    seq.extend(b"AT".repeat(200));
+    // Short clean runs separated by N produce seeds whose hashes often have top 4 bits != 0.
+    for _ in 0..40 {
+        seq.push(b'N');
+        seq.extend(random_bases(&mut random, 28));
+    }
+    let entries = vec![vec![seq]];
+    let inputs = write_entries(directory.path(), &entries);
+    let output = directory.path().join("default.jam");
+    let options = BuildOptions {
+        parameters: Parameters::default(),
+        bucket_bits: None,
+        threads: 2,
+        temporary_directory: directory.path().to_path_buf(),
+        singleton: false,
+        sketch_only: false,
+        chunks: 1,
+    };
+    build_shard(&inputs, &output, &options).unwrap();
+    let shard = Shard::open(&output).unwrap();
+    shard.verify().unwrap();
+    let file = shard.seed_file();
+    assert!(file.main_seed_count() > 0 && file.overflow_seed_count() > 0);
+    check_every_seed(&shard, &entries);
 }

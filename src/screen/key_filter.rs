@@ -8,7 +8,9 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use crate::index::{IndexError, SEED_KEY_BITS, SeedFile};
+use crate::index::{
+    IndexError, SEED_HEADER_BYTES, SEED_KEY_BITS, SeedFile, TIER_KEY_BITS, tagged_key,
+};
 use rayon::prelude::*;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -49,7 +51,7 @@ const VERSION: u32 = 3;
 const HEADER_BYTES: usize = 64;
 /// Bytes of the seeds file header of the index: the size and CRC-32 of every section, the counts,
 /// and its own CRC-32.
-const INDEX_HEADER_BYTES: usize = 256;
+const INDEX_HEADER_BYTES: usize = SEED_HEADER_BYTES;
 /// Where the table of filters starts.
 const TABLE_AT: usize = HEADER_BYTES + INDEX_HEADER_BYTES;
 const TABLE_ENTRY_BYTES: usize = 16;
@@ -330,34 +332,70 @@ fn size_warning(bytes: u64, limit: u64) -> Option<String> {
     })
 }
 
-/// The blocks of filter `filter`: the keys of the stored seeds of its buckets.
+/// The blocks of filter `filter`: the keys of the stored seeds of its buckets across both tiers.
 fn build_filter(
     seed_file: &SeedFile,
     layout: &Layout,
     filter: u64,
 ) -> Result<Vec<[u32; 8]>, IndexError> {
     let blocks: Vec<[AtomicU32; 8]> = (0..layout.blocks).map(|_| Default::default()).collect();
-    let bucket_bits = seed_file.bucket_bits();
-    let check_bits = SEED_KEY_BITS - bucket_bits;
-    let per_filter = ((1u64 << bucket_bits) / layout.filters) as u32;
-    let first = filter as u32 * per_filter;
-    (0..per_filter.div_ceil(CHUNK_BUCKETS))
-        .into_par_iter()
-        .try_for_each(|chunk| {
-            let start = first + chunk * CHUNK_BUCKETS;
-            let end = (first + per_filter).min(start + CHUNK_BUCKETS);
-            let list: Vec<u32> = (start..end).collect();
-            seed_file.read_sketch_buckets(&list, |bucket, part| {
-                for place in 0..part.len() {
-                    let key = (u64::from(bucket) << check_bits) | part.check(place);
-                    let (block, bits) = place_of(key, layout.blocks);
-                    for (word, bit) in blocks[block as usize].iter().zip(bits) {
-                        word.fetch_or(bit, Ordering::Relaxed);
+    let insert_tier =
+        |overflow: bool, tier_filters: u64, tier_index: u64| -> Result<(), IndexError> {
+            let bucket_bits = if overflow {
+                seed_file.overflow_bucket_bits()
+            } else {
+                seed_file.bucket_bits()
+            };
+            if bucket_bits == 0 {
+                return Ok(());
+            }
+            let check_bits = TIER_KEY_BITS - bucket_bits;
+            let total_buckets = 1u64 << bucket_bits;
+            let (first, count) = if total_buckets >= tier_filters {
+                let per = (total_buckets / tier_filters) as u32;
+                (tier_index as u32 * per, per)
+            } else {
+                let ratio = tier_filters / total_buckets;
+                ((tier_index / ratio) as u32, 1)
+            };
+            (0..count.div_ceil(CHUNK_BUCKETS))
+                .into_par_iter()
+                .try_for_each(|chunk| {
+                    let start = first + chunk * CHUNK_BUCKETS;
+                    let end = (first + count).min(start + CHUNK_BUCKETS);
+                    let list: Vec<u32> = (start..end).collect();
+                    let mut visit = |bucket: u32, part: crate::index::SketchBucket<'_>| {
+                        for place in 0..part.len() {
+                            let raw = (u64::from(bucket) << check_bits) | part.check(place);
+                            let key = tagged_key(overflow, raw);
+                            if (key >> layout.shift) != filter {
+                                continue;
+                            }
+                            let (block, bits) = place_of(key, layout.blocks);
+                            for (word, bit) in blocks[block as usize].iter().zip(bits) {
+                                word.fetch_or(bit, Ordering::Relaxed);
+                            }
+                        }
+                        Ok(())
+                    };
+                    if overflow {
+                        seed_file.read_overflow_sketch_buckets(&list, &mut visit)
+                    } else {
+                        seed_file.read_sketch_buckets(&list, &mut visit)
                     }
-                }
-                Ok(())
-            })
-        })?;
+                })
+        };
+    if layout.filters == 1 {
+        insert_tier(false, 1, 0)?;
+        insert_tier(true, 1, 0)?;
+    } else {
+        let half = layout.filters / 2;
+        if filter < half {
+            insert_tier(false, half, filter)?;
+        } else {
+            insert_tier(true, half, filter - half)?;
+        }
+    }
     Ok((blocks.into_iter())
         .map(|block| block.map(AtomicU32::into_inner))
         .collect())

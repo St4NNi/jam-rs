@@ -10,7 +10,7 @@
 use super::build::complete_shard;
 use super::index_file::{INDEX_FILE, INDEX_FORMAT_VERSION, IndexFile, ShardRecord};
 use super::manifest::{FileRecord, Manifest, Parameters, check_names, sha256_hex};
-use super::seed_file::{ColorSetId, SEED_KEY_BITS, SeedFile};
+use super::seed_file::{ColorSetId, SeedFile, TIER_KEY_BITS, tagged_key};
 use super::sequence_file::{
     INDEX_EXTENSION, Piece, place_entries, sequence_file_names, write_sequence_files,
 };
@@ -351,26 +351,48 @@ const CHUNK_BUCKETS: u32 = 1 << 12;
 /// Spills the seed records of the entries of an input seeds file that `new_entries` maps to an
 /// entry of the output shard (others are `u32::MAX`).
 fn spill_input(file: &SeedFile, new_entries: &[u32], spill: &SeedSpill) -> Result<(), IndexError> {
-    let buckets = 1u32 << file.bucket_bits();
-    let check_bits = SEED_KEY_BITS - file.bucket_bits();
+    spill_tier(file, new_entries, spill, false)?;
+    if file.overflow_bucket_bits() > 0 {
+        spill_tier(file, new_entries, spill, true)?;
+    }
+    Ok(())
+}
+
+fn spill_tier(
+    file: &SeedFile,
+    new_entries: &[u32],
+    spill: &SeedSpill,
+    overflow: bool,
+) -> Result<(), IndexError> {
+    let bucket_bits = if overflow {
+        file.overflow_bucket_bits()
+    } else {
+        file.bucket_bits()
+    };
+    let buckets = 1u32 << bucket_bits;
+    let check_bits = TIER_KEY_BITS - bucket_bits;
     (0..buckets.div_ceil(CHUNK_BUCKETS))
         .into_par_iter()
         .try_for_each(|chunk| {
             let first = chunk * CHUNK_BUCKETS;
             let list: Vec<u32> = (first..buckets.min(first + CHUNK_BUCKETS)).collect();
-            // Every stored seed of the chunk: its bucket, key and color set.
             let mut seeds: Vec<(u32, u64, ColorSetId)> = Vec::new();
-            file.read_sketch_buckets(&list, |bucket, part| {
+            let mut collect = |bucket: u32, part: super::buckets::SketchBucket<'_>| {
                 for place in 0..part.len() {
-                    let key = (u64::from(bucket) << check_bits) | part.check(place);
+                    let raw = (u64::from(bucket) << check_bits) | part.check(place);
+                    let key = tagged_key(overflow, raw);
                     seeds.push((bucket, key, ColorSetId(part.color_set(place))));
                 }
                 Ok(())
-            })?;
+            };
+            if overflow {
+                file.read_overflow_sketch_buckets(&list, &mut collect)?;
+            } else {
+                file.read_sketch_buckets(&list, &mut collect)?;
+            }
             let sets = file.read_color_sets(seeds.iter().map(|seed| seed.2))?;
             let mut records = Vec::new();
             if !file.has_locators() {
-                // Without seed locations, each pair of seed and entry is one record.
                 for &(_, key, id) in &seeds {
                     for &entry in sets.entries(id).unwrap_or_default() {
                         if let Some(&new) = new_entries
@@ -383,7 +405,7 @@ fn spill_input(file: &SeedFile, new_entries: &[u32], spill: &SeedSpill) -> Resul
                 }
                 return spill.push(&mut records);
             }
-            file.read_locator_buckets(&list, |bucket, part| {
+            let mut read_loc = |bucket: u32, part: super::buckets::LocatorBucket<'_>| {
                 let first = seeds.partition_point(|seed| seed.0 < bucket);
                 part.for_each(|place, rank, location| {
                     let damaged = || IndexError::format("seeds locator bucket");
@@ -398,7 +420,12 @@ fn spill_input(file: &SeedFile, new_entries: &[u32], spill: &SeedSpill) -> Resul
                     }
                     Ok(())
                 })
-            })?;
+            };
+            if overflow {
+                file.read_overflow_locator_buckets(&list, &mut read_loc)?;
+            } else {
+                file.read_locator_buckets(&list, &mut read_loc)?;
+            }
             spill.push(&mut records)
         })
 }
