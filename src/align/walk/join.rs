@@ -12,8 +12,7 @@ use crate::align::anchors::QueryTable;
 use crate::align::cigar::{append_runs, counts};
 use crate::align::kernel::{EndpointWorkspace, PathEnd, WfaWorkspace, affine_path, wfa_global};
 use crate::align::{
-    Alignment, AlignmentError, EditCounts, EditOperation, EditRun, bases_match,
-    bases_match_mask_u64,
+    Alignment, AlignmentError, EditCounts, EditRun, bases_match, bases_match_mask_u64,
 };
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
@@ -140,14 +139,13 @@ impl JoinScratch {
         let reach = reach(context) as usize;
         walks * 2 * size_of::<u32>()
             + walks.min(most_linked(context)) * (size_of::<u32>() + size_of::<[Part; 2]>())
-            + (reach + 1) * (reach + 1)
-            + 2 * (reach + 1) * size_of::<[i32; 3]>()
+            + EndpointWorkspace::budget_bytes(reach + 1)
             + WfaWorkspace::budget_bytes(reach, WFA_MAX_PENALTY, wfa_pool_cells(reach))
             + map_budget::<u64, CachedLink>(LINK_CACHE_MAX_BUCKETS)
             + map_budget::<(u32, u32), CachedPiece>(GAP_CACHE_MAX_BUCKETS)
             + GAP_RUNS_MAX_LEN * size_of::<EditRun>()
             + reach
-            + 2 * reach * (size_of::<EditOperation>() + size_of::<EditRun>())
+            + 2 * reach * size_of::<EditRun>()
     }
 
     /// Orders `walks` by strand and contig start and end. The piece matrix holds exactly what
@@ -475,6 +473,7 @@ impl JoinScratch {
             };
             let mut max_total_cols: u64 =
                 self.parts[..n].iter().map(|p| p[0].counts.columns()).sum();
+            #[cfg(test)]
             let mut uncached = 0usize;
             for i in 0..n - 1 {
                 let before_idx = self.linked[i];
@@ -483,7 +482,10 @@ impl JoinScratch {
                     self.parts[i][1] = part;
                     max_total_cols = max_total_cols.saturating_add(part.counts.columns());
                 } else {
-                    uncached += 1;
+                    #[cfg(test)]
+                    {
+                        uncached += 1;
+                    }
                     let (q_gap, c_gap) = gap_lengths(
                         walks[before_idx as usize],
                         walks[next_idx as usize],

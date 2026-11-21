@@ -14,11 +14,33 @@ const NEGATIVE: i32 = i32::MIN / 4;
 /// The previous states of a cell before any is known: two bits per state, the top two zero.
 const INITIAL_PREVIOUS: u8 = START | (START << 2) | (START << 4);
 
+/// Minimum matrix side (rows and columns) to dispatch the AVX2 anti-diagonal kernel.
+#[cfg(target_arch = "x86_64")]
+const AVX2_MIN_SIDE: usize = 16;
+
+/// Folded sentinel bytes for unknown query and contig bases in the AVX2 endpoint kernel.
+#[cfg(target_arch = "x86_64")]
+const QUERY_UNKNOWN: u8 = 0;
+#[cfg(target_arch = "x86_64")]
+const CONTIG_UNKNOWN: u8 = 5;
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn wave_stride(side: usize) -> usize {
+    side.next_multiple_of(8)
+}
+
 /// Reusable buffers of the endpoint matrices.
 #[derive(Debug, Default)]
 pub(in crate::align) struct EndpointWorkspace {
-    /// Two rows of the three state scores.
+    /// Two rows of the three state scores (scalar path).
     rows: [Vec<[i32; 3]>; 2],
+    /// Three anti-diagonal waves of the three state scores (AVX2 path), each `3 * stride` i32s.
+    #[cfg(target_arch = "x86_64")]
+    waves: [Vec<i32>; 3],
+    /// Folded query and reversed folded contig bytes (AVX2 path).
+    #[cfg(target_arch = "x86_64")]
+    folded: Vec<u8>,
     /// The previous state of each state of each cell, two bits each.
     previous: Vec<u8>,
     operations: Vec<EditOperation>,
@@ -27,11 +49,28 @@ pub(in crate::align) struct EndpointWorkspace {
 }
 
 impl EndpointWorkspace {
+    /// Exact byte budget held after `fit(side)` for matrices up to `side x side`.
+    pub(in crate::align) fn budget_bytes(side: usize) -> usize {
+        let base = side * side
+            + 2 * side * size_of::<[i32; 3]>()
+            + 2 * side.saturating_sub(1) * size_of::<EditOperation>();
+        #[cfg(target_arch = "x86_64")]
+        {
+            base + 3 * 3 * wave_stride(side) * size_of::<i32>() + 2 * side.saturating_sub(1)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            base
+        }
+    }
+
     /// Holds exactly the buffers of `affine_path` matrices of at most `side` rows and columns,
     /// so they never grow past them and keep nothing more from larger matrices before. All
     /// buffers of another size are freed before any new one is taken.
     pub(in crate::align) fn fit(&mut self, side: usize) {
         let (cells, operations) = (side * side, 2 * side.saturating_sub(1));
+        #[cfg(target_arch = "x86_64")]
+        let (wave_len, folded_len) = (3 * wave_stride(side), 2 * side.saturating_sub(1));
         fn free<T>(buffer: &mut Vec<T>, capacity: usize) {
             if buffer.capacity() != capacity {
                 *buffer = Vec::new();
@@ -44,22 +83,41 @@ impl EndpointWorkspace {
         }
         free(&mut self.previous, cells);
         self.rows.iter_mut().for_each(|row| free(row, side));
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.waves.iter_mut().for_each(|wave| free(wave, wave_len));
+            free(&mut self.folded, folded_len);
+        }
         free(&mut self.operations, operations);
         free(&mut self.left_query, 0);
         free(&mut self.left_contig, 0);
         take(&mut self.previous, cells);
         self.rows.iter_mut().for_each(|row| take(row, side));
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.waves.iter_mut().for_each(|wave| take(wave, wave_len));
+            take(&mut self.folded, folded_len);
+        }
         take(&mut self.operations, operations);
     }
 
     /// The bytes all buffers hold now.
     #[cfg(test)]
     pub(in crate::align) fn held_bytes(&self) -> usize {
-        self.previous.capacity()
+        let base = self.previous.capacity()
             + self.rows.iter().map(Vec::capacity).sum::<usize>() * size_of::<[i32; 3]>()
             + self.operations.capacity() * size_of::<EditOperation>()
             + self.left_query.capacity()
-            + self.left_contig.capacity()
+            + self.left_contig.capacity();
+        #[cfg(target_arch = "x86_64")]
+        {
+            base + self.waves.iter().map(Vec::capacity).sum::<usize>() * size_of::<i32>()
+                + self.folded.capacity()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            base
+        }
     }
 }
 
@@ -360,6 +418,44 @@ pub(in crate::align) fn affine_path(
             max_cells: config.max_cells,
         });
     }
+    #[cfg(target_arch = "x86_64")]
+    if rows >= AVX2_MIN_SIDE
+        && columns >= AVX2_MIN_SIDE
+        && can_avoid_overflow(rows, columns, config)
+        && is_x86_feature_detected!("avx2")
+    {
+        // SAFETY: AVX2 support was verified at runtime above.
+        return unsafe { affine_path_avx2(workspace, query, contig, config, end) };
+    }
+    affine_path_scalar(workspace, query, contig, config, end)
+}
+
+/// Scalar row-major implementation of `affine_path`, used as fallback and test oracle.
+fn affine_path_scalar(
+    workspace: &mut EndpointWorkspace,
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+    end: PathEnd,
+) -> Result<AffinePath, AlignmentError> {
+    if end == PathEnd::Free && (query.is_empty() || contig.is_empty()) {
+        return Ok(AffinePath {
+            runs: Vec::new(),
+            score: 0,
+            query_bases: 0,
+            contig_bases: 0,
+        });
+    }
+    let (rows, columns) = (query.len() + 1, contig.len() + 1);
+    let matrix_cells = rows
+        .checked_mul(columns)
+        .ok_or(AlignmentError::LengthOverflow)?;
+    if matrix_cells > config.max_cells {
+        return Err(AlignmentError::MatrixTooLarge {
+            cells: matrix_cells,
+            max_cells: config.max_cells,
+        });
+    }
     workspace.previous.clear();
     workspace.previous.resize(matrix_cells, INITIAL_PREVIOUS);
     for row in &mut workspace.rows {
@@ -404,6 +500,391 @@ pub(in crate::align) fn affine_path(
         return Err(AlignmentError::NoAlignment);
     }
     trace_endpoint(workspace, query, contig, best)
+}
+
+/// Checks in O(1) that no `i32` addition inside the `rows x columns` matrix can saturate,
+/// so plain 32-bit vector additions match scalar `saturating_add` bit-for-bit.
+#[cfg(target_arch = "x86_64")]
+fn can_avoid_overflow(rows: usize, columns: usize, config: AlignmentConfig) -> bool {
+    let Some(steps) = i64::try_from(rows)
+        .ok()
+        .zip(i64::try_from(columns).ok())
+        .and_then(|(r, c)| r.checked_add(c))
+    else {
+        return false;
+    };
+    let gap_open = config.gap_open();
+    if i64::from(config.gap_open_score) + i64::from(config.gap_extend_score) != i64::from(gap_open)
+    {
+        return false;
+    }
+    let max_step = i64::from(config.match_score).max(0);
+    let min_term = i64::from(config.mismatch_score)
+        .min(i64::from(gap_open))
+        .min(i64::from(config.gap_extend_score));
+    let Some(max_pos) = steps.checked_add(2).and_then(|s| s.checked_mul(max_step)) else {
+        return false;
+    };
+    let Some(min_neg) = steps
+        .checked_add(2)
+        .and_then(|s| s.checked_mul(min_term))
+        .and_then(|v| v.checked_add(i64::from(config.gap_open_score)))
+        .and_then(|v| v.checked_add(i64::from(NEGATIVE)))
+    else {
+        return false;
+    };
+    max_pos < i64::from(i32::MAX) && min_neg > i64::from(i32::MIN)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn fold_base(byte: u8, unknown: u8) -> u8 {
+    match byte & !0x20 {
+        b'A' => 1,
+        b'C' => 2,
+        b'G' => 3,
+        b'T' => 4,
+        _ => unknown,
+    }
+}
+
+/// Start offset of anti-diagonal wave `w = row + column` in the packed `rows * columns` array.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn wave_offset(w: usize, rows: usize, columns: usize) -> usize {
+    let a = rows.min(columns);
+    let b = rows.max(columns);
+    if w < a {
+        w * (w + 1) / 2
+    } else if w < b {
+        a * w - a * (a - 1) / 2
+    } else {
+        let rem = rows + columns - 1 - w;
+        rows * columns - rem * (rem + 1) / 2
+    }
+}
+
+/// 8-lane `i32` maximum with exact scalar tie-breaking (`0 < 1 < 2`), returning `(score, state << SHIFT)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn choose_avx2<const SHIFT: i32>(
+    m: std::arch::x86_64::__m256i,
+    d: std::arch::x86_64::__m256i,
+    i: std::arch::x86_64::__m256i,
+) -> (std::arch::x86_64::__m256i, std::arch::x86_64::__m256i) {
+    use std::arch::x86_64::*;
+    let d_better = _mm256_cmpgt_epi32(d, m);
+    let md = _mm256_max_epi32(m, d);
+    let i_better = _mm256_cmpgt_epi32(i, md);
+    let score = _mm256_max_epi32(md, i);
+    let state = _mm256_blendv_epi8(
+        _mm256_and_si256(d_better, _mm256_set1_epi32(1 << SHIFT)),
+        _mm256_set1_epi32(2 << SHIFT),
+        i_better,
+    );
+    (score, state)
+}
+
+/// Runtime-dispatched x86_64 AVX2 8-lane `i32` anti-diagonal implementation of `affine_path`.
+/// Stores traceback bytes contiguously by anti-diagonal wave (`rows * columns` total) so each
+/// 8-lane block writes a single sequential 8-byte word. Preserves exact scalar tie-breaking.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn affine_path_avx2(
+    workspace: &mut EndpointWorkspace,
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+    end: PathEnd,
+) -> Result<AffinePath, AlignmentError> {
+    use std::arch::x86_64::*;
+
+    let (rows, columns) = (query.len() + 1, contig.len() + 1);
+    let matrix_cells = rows * columns;
+    let min_dim = rows.min(columns);
+    let stride = wave_stride(min_dim);
+    let wave_len = 3 * stride;
+
+    workspace.previous.clear();
+    workspace.previous.resize(matrix_cells, INITIAL_PREVIOUS);
+    for wave in &mut workspace.waves {
+        wave.resize(wave_len, NEGATIVE);
+    }
+
+    let folded_len = query.len() + contig.len();
+    workspace.folded.clear();
+    if folded_len > workspace.folded.capacity() {
+        workspace
+            .folded
+            .reserve_exact(folded_len - workspace.folded.len());
+    }
+    workspace
+        .folded
+        .extend(query.iter().map(|&b| fold_base(b, QUERY_UNKNOWN)));
+    workspace
+        .folded
+        .extend(contig.iter().rev().map(|&b| fold_base(b, CONTIG_UNKNOWN)));
+    let (fq, fc_rev) = workspace.folded.split_at(query.len());
+
+    let gap_open = config.gap_open();
+    let gap_extend = config.gap_extend_score;
+    let v_match = _mm256_set1_epi32(config.match_score);
+    let v_mismatch = _mm256_set1_epi32(config.mismatch_score);
+    let v_gap_open = _mm256_set1_epi32(gap_open);
+    let v_gap_extend = _mm256_set1_epi32(gap_extend);
+
+    let [w0, w1, w2] = &mut workspace.waves;
+    let (mut older, mut prev, mut cur) = (
+        &mut w0[..wave_len],
+        &mut w1[..wave_len],
+        &mut w2[..wave_len],
+    );
+    let (mut older_r_min, mut prev_r_min) = (0usize, 0usize);
+    let mut wave_off = 0usize;
+
+    let mut best = EndCell {
+        score: NEGATIVE,
+        row: 0,
+        column: 0,
+        state: START,
+    };
+
+    let last_wave = rows + columns - 2;
+    for w in 0..=last_wave {
+        let r_min = w.saturating_sub(columns - 1);
+        let r_max = w.min(rows - 1);
+        let width = r_max - r_min + 1;
+        let tb_wave = &mut workspace.previous[wave_off..wave_off + width];
+
+        // Boundary cell `(0, w)` when `w < columns`.
+        if w < columns {
+            if w == 0 {
+                cur[0] = 0;
+                cur[stride] = NEGATIVE;
+                cur[2 * stride] = NEGATIVE;
+                tb_wave[0] = INITIAL_PREVIOUS;
+            } else {
+                cur[0] = NEGATIVE;
+                cur[stride] = gap_score(config, w);
+                cur[2 * stride] = NEGATIVE;
+                let state = if w == 1 { MATCH } else { DELETION };
+                tb_wave[0] = (INITIAL_PREVIOUS & !(3 << 2)) | (state << 2);
+            }
+        }
+        // Boundary cell `(w, 0)` when `1 <= w < rows`.
+        if w >= 1 && w < rows {
+            let idx = w - r_min;
+            cur[idx] = NEGATIVE;
+            cur[stride + idx] = NEGATIVE;
+            cur[2 * stride + idx] = gap_score(config, w);
+            let state = if w == 1 { MATCH } else { INSERTION };
+            tb_wave[idx] = (INITIAL_PREVIOUS & !(3 << 4)) | (state << 4);
+        }
+
+        // Interior cells `r in max(r_min, 1) ..= min(r_max, w - 1)`.
+        let int_start = r_min.max(1);
+        let int_end = r_max.min(w.saturating_sub(1));
+        if int_start <= int_end {
+            let int_len = int_end + 1 - int_start;
+            if int_len >= 8 {
+                let older_ptr = older.as_ptr();
+                let prev_ptr = prev.as_ptr();
+                let cur_ptr = cur.as_mut_ptr();
+                let tb_ptr = tb_wave.as_mut_ptr();
+                let fq_ptr = fq.as_ptr();
+                let fc_rev_ptr = fc_rev.as_ptr();
+                let fc_base = (columns - 1).wrapping_sub(w);
+
+                let fill_block = |r: usize| {
+                    let cur_off = r - r_min;
+                    let diag_off = (r - 1) - older_r_min;
+                    let above_off = (r - 1) - prev_r_min;
+                    let left_off = r - prev_r_min;
+                    let fc_rev_off = fc_base.wrapping_add(r);
+                    debug_assert!(cur_off + 8 <= width && cur_off + 8 <= stride);
+                    debug_assert!(diag_off + 8 <= stride);
+                    debug_assert!(above_off + 8 <= stride && left_off + 8 <= stride);
+                    debug_assert!(r >= 1 && r + 7 <= fq.len());
+                    debug_assert!(fc_rev_off + 8 <= fc_rev.len());
+
+                    // SAFETY: all 8-lane offsets are strictly within the current, previous,
+                    // older wave planes, traceback wave slice, and folded sequence slices.
+                    unsafe {
+                        let q_bytes = _mm_loadl_epi64(fq_ptr.add(r - 1).cast());
+                        let c_bytes = _mm_loadl_epi64(fc_rev_ptr.add(fc_rev_off).cast());
+                        let eq = _mm256_cvtepi8_epi32(_mm_cmpeq_epi8(q_bytes, c_bytes));
+                        let sub = _mm256_blendv_epi8(v_mismatch, v_match, eq);
+
+                        let diag_m = _mm256_loadu_si256(older_ptr.add(diag_off).cast());
+                        let diag_d = _mm256_loadu_si256(older_ptr.add(stride + diag_off).cast());
+                        let diag_i =
+                            _mm256_loadu_si256(older_ptr.add(2 * stride + diag_off).cast());
+                        let (diag_score, prev_m) = choose_avx2::<0>(diag_m, diag_d, diag_i);
+                        let cur_m = _mm256_add_epi32(diag_score, sub);
+
+                        let left_m = _mm256_loadu_si256(prev_ptr.add(left_off).cast());
+                        let left_d = _mm256_loadu_si256(prev_ptr.add(stride + left_off).cast());
+                        let left_i = _mm256_loadu_si256(prev_ptr.add(2 * stride + left_off).cast());
+                        let (cur_d, prev_d) = choose_avx2::<2>(
+                            _mm256_add_epi32(left_m, v_gap_open),
+                            _mm256_add_epi32(left_d, v_gap_extend),
+                            _mm256_add_epi32(left_i, v_gap_open),
+                        );
+
+                        let above_m = _mm256_loadu_si256(prev_ptr.add(above_off).cast());
+                        let above_d = _mm256_loadu_si256(prev_ptr.add(stride + above_off).cast());
+                        let above_i =
+                            _mm256_loadu_si256(prev_ptr.add(2 * stride + above_off).cast());
+                        let (cur_i, prev_i) = choose_avx2::<4>(
+                            _mm256_add_epi32(above_m, v_gap_open),
+                            _mm256_add_epi32(above_d, v_gap_open),
+                            _mm256_add_epi32(above_i, v_gap_extend),
+                        );
+
+                        _mm256_storeu_si256(cur_ptr.add(cur_off).cast(), cur_m);
+                        _mm256_storeu_si256(cur_ptr.add(stride + cur_off).cast(), cur_d);
+                        _mm256_storeu_si256(cur_ptr.add(2 * stride + cur_off).cast(), cur_i);
+
+                        let packed32 = _mm256_or_si256(prev_m, _mm256_or_si256(prev_d, prev_i));
+                        let lo128 = _mm256_castsi256_si128(packed32);
+                        let hi128 = _mm256_extracti128_si256::<1>(packed32);
+                        let p16 = _mm_packus_epi32(lo128, hi128);
+                        let p8 = _mm_packus_epi16(p16, p16);
+                        _mm_storel_epi64(tb_ptr.add(cur_off).cast(), p8);
+                    }
+                };
+
+                let last_block = int_end + 1 - 8;
+                let mut r = int_start;
+                while r <= last_block {
+                    fill_block(r);
+                    r += 8;
+                }
+                if r <= int_end {
+                    fill_block(last_block);
+                }
+            } else {
+                for r in int_start..=int_end {
+                    let cur_off = r - r_min;
+                    let diag_off = (r - 1) - older_r_min;
+                    let above_off = (r - 1) - prev_r_min;
+                    let left_off = r - prev_r_min;
+                    let fc_rev_off = (columns - 1) + r - w;
+
+                    let (d_score, prev_m) = maximum([
+                        older[diag_off],
+                        older[stride + diag_off],
+                        older[2 * stride + diag_off],
+                    ]);
+                    let sub = if fq[r - 1] == fc_rev[fc_rev_off] {
+                        config.match_score
+                    } else {
+                        config.mismatch_score
+                    };
+                    cur[cur_off] = d_score + sub;
+
+                    let (del_score, prev_d) = maximum([
+                        prev[left_off] + gap_open,
+                        prev[stride + left_off] + gap_extend,
+                        prev[2 * stride + left_off] + gap_open,
+                    ]);
+                    cur[stride + cur_off] = del_score;
+
+                    let (ins_score, prev_i) = maximum([
+                        prev[above_off] + gap_open,
+                        prev[stride + above_off] + gap_open,
+                        prev[2 * stride + above_off] + gap_extend,
+                    ]);
+                    cur[2 * stride + cur_off] = ins_score;
+
+                    tb_wave[cur_off] = prev_m | (prev_d << 2) | (prev_i << 4);
+                }
+            }
+        }
+
+        if end == PathEnd::Free {
+            if w >= columns - 1 {
+                best.consider(r_min, columns - 1, [cur[0], cur[stride], cur[2 * stride]]);
+            }
+            if w >= rows - 1 {
+                let idx = width - 1;
+                best.consider(
+                    rows - 1,
+                    w - (rows - 1),
+                    [cur[idx], cur[stride + idx], cur[2 * stride + idx]],
+                );
+            }
+        } else if w == last_wave {
+            let (score, state) = maximum([cur[0], cur[stride], cur[2 * stride]]);
+            best = EndCell {
+                score,
+                row: rows - 1,
+                column: columns - 1,
+                state,
+            };
+        }
+
+        (older, prev, cur) = (prev, cur, older);
+        older_r_min = prev_r_min;
+        prev_r_min = r_min;
+        wave_off += width;
+    }
+
+    if best.state > INSERTION {
+        return Err(AlignmentError::NoAlignment);
+    }
+    trace_endpoint_wave(workspace, query, contig, best)
+}
+
+/// Traces the runs from `(0, 0)` to `best` through the wave-packed `workspace.previous`.
+#[cfg(target_arch = "x86_64")]
+fn trace_endpoint_wave(
+    workspace: &mut EndpointWorkspace,
+    query: &[u8],
+    contig: &[u8],
+    best: EndCell,
+) -> Result<AffinePath, AlignmentError> {
+    let (rows, columns) = (query.len() + 1, contig.len() + 1);
+    let (mut row, mut column, mut state) = (best.row, best.column, best.state);
+    let operations = &mut workspace.operations;
+    operations.clear();
+    while row > 0 || column > 0 {
+        let w = row + column;
+        let r_min = w.saturating_sub(columns - 1);
+        let packed = workspace.previous[wave_offset(w, rows, columns) + (row - r_min)];
+        let previous = (packed >> (2 * state)) & 3;
+        match state {
+            MATCH if row > 0 && column > 0 => {
+                operations.push(
+                    if crate::align::bases_match(query[row - 1], contig[column - 1]) {
+                        EditOperation::Match
+                    } else {
+                        EditOperation::Substitution
+                    },
+                );
+                row -= 1;
+                column -= 1;
+            }
+            DELETION if column > 0 => {
+                operations.push(EditOperation::Deletion);
+                column -= 1;
+            }
+            INSERTION if row > 0 => {
+                operations.push(EditOperation::Insertion);
+                row -= 1;
+            }
+            _ => return Err(AlignmentError::InvalidTraceback),
+        }
+        state = previous;
+    }
+    operations.reverse();
+    Ok(AffinePath {
+        runs: runs_of(operations)?,
+        score: best.score,
+        query_bases: best.row,
+        contig_bases: best.column,
+    })
 }
 
 /// Fills row `row` of the endpoint matrix into `rows[1]` from `rows[0]`.
@@ -527,4 +1008,178 @@ fn score_runs(runs: &[EditRun], config: AlignmentConfig) -> i32 {
         previous = Some(operation);
     }
     score
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod avx2_tests {
+    use super::*;
+    use crate::test_support::{random_bases, rng};
+    use rand::RngExt;
+
+    #[test]
+    fn avx2_affine_path_matches_scalar_exhaustive() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut random = rng(0xa7c2_e1d0);
+        let configs = [
+            AlignmentConfig::default(),
+            AlignmentConfig {
+                match_score: 1,
+                mismatch_score: -1,
+                gap_open_score: -2,
+                gap_extend_score: -1,
+                ..AlignmentConfig::default()
+            },
+            // Heavy tie-inducing config: gap_open = 0, symmetric match/mismatch/extend.
+            AlignmentConfig {
+                match_score: 2,
+                mismatch_score: -2,
+                gap_open_score: 0,
+                gap_extend_score: -2,
+                ..AlignmentConfig::default()
+            },
+            AlignmentConfig {
+                match_score: 3,
+                mismatch_score: -4,
+                gap_open_score: -6,
+                gap_extend_score: -1,
+                ..AlignmentConfig::default()
+            },
+            AlignmentConfig {
+                match_score: 2,
+                mismatch_score: -1,
+                gap_open_score: -1,
+                gap_extend_score: 0,
+                ..AlignmentConfig::default()
+            },
+        ];
+        let alphabet = b"ACGTacgtNnRy-";
+        let mut scalar_ws = EndpointWorkspace::default();
+        let mut avx2_ws = EndpointWorkspace::default();
+
+        for case in 0..320usize {
+            let config = configs[case % configs.len()];
+            let (qlen, clen) = match case % 8 {
+                0 => (15, 15),
+                1 => (15, 16),
+                2 => (16, 15),
+                3 => (16, 47),
+                4 => (47, 16),
+                5 => (random.random_range(15..40), random.random_range(15..90)),
+                6 => (random.random_range(50..180), random.random_range(50..180)),
+                _ => (random.random_range(15..120), random.random_range(15..120)),
+            };
+            let query: Vec<u8> = match case % 5 {
+                0 => random_bases(&mut random, qlen),
+                1 => (0..qlen)
+                    .map(|_| alphabet[random.random_range(0..alphabet.len())])
+                    .collect(),
+                2 => {
+                    let unit = [b"A".as_slice(), b"AT", b"ACG"][case % 3];
+                    unit.iter().copied().cycle().take(qlen).collect()
+                }
+                3 => {
+                    let mut s = random_bases(&mut random, qlen);
+                    for b in &mut s {
+                        if random.random_bool(0.3) {
+                            *b = b.to_ascii_lowercase();
+                        }
+                        if random.random_bool(0.1) {
+                            *b = b'N';
+                        }
+                    }
+                    s
+                }
+                _ => random_bases(&mut random, qlen),
+            };
+            let contig: Vec<u8> = if case % 3 == 0 {
+                (0..clen)
+                    .map(|_| {
+                        if case % 5 == 1 {
+                            alphabet[random.random_range(0..alphabet.len())]
+                        } else {
+                            b"ACGT"[random.random_range(0..4)]
+                        }
+                    })
+                    .collect()
+            } else {
+                let mut mutated = Vec::with_capacity(clen + 8);
+                let rate = [0u32, 30, 120, 350][case % 4];
+                for &b in &query {
+                    let roll = random.random_range(0..1000u32);
+                    if roll < rate {
+                        mutated.push(alphabet[random.random_range(0..alphabet.len())]);
+                    } else if roll < rate + rate / 4 {
+                        // deletion
+                    } else if roll < rate + rate / 2 {
+                        mutated.push(b);
+                        mutated.push(b"ACGTN"[random.random_range(0..5)]);
+                    } else {
+                        mutated.push(if random.random_bool(0.2) {
+                            b.to_ascii_lowercase()
+                        } else {
+                            b
+                        });
+                    }
+                }
+                while mutated.len() < 15 {
+                    mutated.push(b'A');
+                }
+                mutated
+            };
+            for end in [PathEnd::Corner, PathEnd::Free] {
+                let expected =
+                    affine_path_scalar(&mut scalar_ws, &query, &contig, config, end).unwrap();
+                let actual = affine_path(&mut avx2_ws, &query, &contig, config, end).unwrap();
+                assert_eq!(
+                    (
+                        actual.score,
+                        actual.query_bases,
+                        actual.contig_bases,
+                        &actual.runs
+                    ),
+                    (
+                        expected.score,
+                        expected.query_bases,
+                        expected.contig_bases,
+                        &expected.runs
+                    ),
+                    "case {case} end {end:?} qlen {} clen {} cfg {config:?}",
+                    query.len(),
+                    contig.len()
+                );
+            }
+        }
+
+        // Verify overflow-risk config safely falls back to scalar and matches bit-for-bit.
+        let extreme = AlignmentConfig {
+            match_score: i32::MAX / 16,
+            mismatch_score: -10_000_000,
+            gap_open_score: -10_000_000,
+            gap_extend_score: -5_000_000,
+            ..AlignmentConfig::default()
+        };
+        assert!(!can_avoid_overflow(25, 25, extreme));
+        let q = random_bases(&mut random, 24);
+        let c = random_bases(&mut random, 24);
+        for end in [PathEnd::Corner, PathEnd::Free] {
+            let expected = affine_path_scalar(&mut scalar_ws, &q, &c, extreme, end).unwrap();
+            let actual = affine_path(&mut avx2_ws, &q, &c, extreme, end).unwrap();
+            assert_eq!(
+                (
+                    actual.score,
+                    actual.query_bases,
+                    actual.contig_bases,
+                    actual.runs
+                ),
+                (
+                    expected.score,
+                    expected.query_bases,
+                    expected.contig_bases,
+                    expected.runs
+                )
+            );
+        }
+    }
 }
