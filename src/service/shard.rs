@@ -3,12 +3,14 @@
 // SPDX-License-Identifier: MIT
 
 use super::ServiceError;
-use super::protocol::{AlignCompleted, AlignReply, AlignTask, OutboundFrame, Reply, SearchRequest};
+use super::protocol::{
+    AlignCompleted, AlignReply, AlignTask, OutboundFrame, Reply, SearchRequest, WireLimitNote,
+};
 use crate::index::{IndexError, Location, PackedSequence, Shard};
 use crate::report::{Record, ReportError};
 use crate::search::{
-    AlignStageWork, ContigWindows, EntryEvent, LocatedEntry, PreparedQuery, SearchConfig,
-    SearchControl, SearchStage, Searcher, install,
+    AlignStageWork, ContigWindows, EntryEvent, LimitNote, LocatedEntry, PreparedQuery,
+    SearchConfig, SearchControl, SearchStage, Searcher, install,
 };
 use crate::storage::{ReadAt, S3Config, S3Limits, S3Object, SliceSource, lock};
 use std::sync::atomic::Ordering;
@@ -28,8 +30,14 @@ pub type Reopen = Box<dyn Fn() -> Option<Shard> + Send + Sync>;
 
 /// Stage-3 work stealer callback passed from the coordinator into `Searcher`, receiving the exact
 /// active `&Shard` snapshot being searched.
-pub(super) type Stage3Stealer<'a> =
-    dyn Fn(&Shard, &LocatedEntry, usize) -> Option<(AlignStageWork, bool)> + Sync + 'a;
+#[allow(clippy::type_complexity)]
+pub(super) type Stage3Stealer<'a> = dyn Fn(
+        &Shard,
+        &LocatedEntry,
+        usize,
+    ) -> Option<(AlignStageWork, bool, Vec<LimitNote>, Vec<LimitNote>)>
+    + Sync
+    + 'a;
 
 /// Everything a peer needs to read an entry's packed sequence directly from shared/S3 storage.
 pub(super) struct SequenceTarget {
@@ -184,8 +192,14 @@ impl ServedShard {
                 })
                 .collect(),
         };
-        let (event, work, resource_incomplete) =
-            Searcher::align_remote_entry(&packed, prepared, &located, config, control)?;
+        let (event, work, resource_incomplete, raised, limited) = Searcher::align_remote_entry(
+            &packed,
+            prepared,
+            &located,
+            &task.entry_name,
+            config,
+            control,
+        )?;
         let (confirmed, dropped) = match &event {
             EntryEvent::Confirmed { .. } => {
                 match Record::from_event(&task.query_name, &task.entry_name, &event)? {
@@ -201,6 +215,8 @@ impl ServedShard {
             dropped,
             work,
             resource_incomplete,
+            raised: raised.iter().map(WireLimitNote::from).collect(),
+            limited: limited.iter().map(WireLimitNote::from).collect(),
         })))
     }
 

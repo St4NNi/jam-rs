@@ -80,26 +80,6 @@ const LOCATE_SLICE: usize = 4096;
 /// The least frequent-seed limit that `SearchConfig::frequent_seed_entries` takes by default.
 pub const MIN_FREQUENT_LIMIT: u64 = 32;
 
-/// Scales stage-3 edge-reach extension and widening step for short queries when the initial
-/// stage-2 flank is capped below `config.flank`:
-/// - `extension` is clamped to `query_len` (lossless: `ChainGeometry::new` already clamps
-///   alignment extension to `query_len`, and `align_round` widens any alignment reaching a cut
-///   edge).
-/// - `widening` is clamped to the resulting `edge_reach` (`max_gap + extension + a`), avoiding an
-///   extra full-step overshoot on round-1 widening while remaining strictly lossless.
-fn scaled_align_config(align: AlignStageConfig, query_len: u64) -> AlignStageConfig {
-    let extension = align
-        .extension
-        .min(query_len.min(u64::from(u32::MAX)).max(1) as u32);
-    let edge_reach =
-        u64::from(align.chains.max_gap) + u64::from(extension) + u64::from(align.anchors.a);
-    AlignStageConfig {
-        extension,
-        widening: align.widening.min(edge_reach),
-        ..align
-    }
-}
-
 impl Default for SearchConfig {
     fn default() -> Self {
         Self {
@@ -795,18 +775,8 @@ impl<'a> Searcher<'a> {
             };
             let workspace = AlignStageWorkspace::default();
             let passed = Mutex::new(Vec::new());
-            let scaled_config = if config.last_stage == SearchStage::Align
-                && config.flank > (query.len() as u64).saturating_add(1_024)
-            {
-                SearchConfig {
-                    align: scaled_align_config(config.align, query.len() as u64),
-                    ..*config
-                }
-            } else {
-                *config
-            };
             let request = Request {
-                config: &scaled_config,
+                config,
                 prepared,
                 workspace: &workspace,
                 control,
@@ -918,24 +888,15 @@ impl<'a> Searcher<'a> {
         if config.last_stage == SearchStage::Sketch {
             return summary;
         }
-        // When Stage 3 runs, `align_stage::window::widen` automatically widens any window whose
-        // chain or walk reaches an edge, so capping the initial Stage-2 flank to
-        // `query_len + 1_024` cuts packed-sequence I/O and anchoring on short queries with zero
-        // loss. Locate-only searches keep `config.flank` exact.
-        let initial_flank = if config.last_stage == SearchStage::Align {
-            config.flank.min(length.saturating_add(1_024))
-        } else {
-            config.flank
-        };
         let locate = LocateRequest {
             query: query_kmers,
             bound: &bound,
             frequent_seeds: &sketch.frequent_seeds,
-            flank: initial_flank,
+            flank: config.flank,
             verify: Some(&self.seeder),
         };
         let start = PartStart::now();
-        let reach = initial_flank.max(u64::from(self.seeder.scheme().k));
+        let reach = config.flank.max(u64::from(self.seeder.scheme().k));
         let seed_file = self.shard.seed_file();
         let groups = frequent_slice_groups(
             &sketch.candidates,
@@ -1314,10 +1275,13 @@ impl<'a> Searcher<'a> {
         let event = EntryEvent::Located(located.clone(), BTreeMap::new());
         emit(events, event, SearchStage::Locate)?;
         if let Some(stealer) = request.stealer
-            && let Some((stolen_work, resource_incomplete)) = stealer(&located, backlog)
+            && let Some((stolen_work, resource_incomplete, raised, limited)) =
+                stealer(&located, backlog)
         {
             worker.align.add(&stolen_work);
             worker.resource_incomplete |= resource_incomplete;
+            worker.raised.extend(raised);
+            worker.limited.extend(limited);
             return Ok(());
         }
         let prepared = lazy.get().map_err(|error| Halt {
@@ -1426,15 +1390,26 @@ impl Searcher<'static> {
     }
 
     /// Aligns and decides one already-located entry against an open `PackedSequence` (used by
-    /// cross-shard stage-3 work stealing), including limit raises and last-resort within-limits
-    /// handling matching `Searcher::align_again`. Returns `(event, work, resource_incomplete)`.
+    /// cross-shard stage-3 work stealing), including limit raises, last-resort within-limits
+    /// handling, and `LimitNote` recording matching `Searcher::align_again`.
+    #[allow(clippy::type_complexity)]
     pub fn align_remote_entry(
         packed: &PackedSequence,
         prepared: &PreparedQuery,
         located: &LocatedEntry,
+        entry_name: &str,
         config: &SearchConfig,
         control: SearchControl<'_>,
-    ) -> Result<(EntryEvent, AlignStageWork, bool), SearchError> {
+    ) -> Result<
+        (
+            EntryEvent,
+            AlignStageWork,
+            bool,
+            Vec<LimitNote>,
+            Vec<LimitNote>,
+        ),
+        SearchError,
+    > {
         let workspace = AlignStageWorkspace::default();
         let mut align_work = AlignStageWork {
             entries: 1,
@@ -1493,18 +1468,13 @@ impl Searcher<'static> {
             )))
         };
 
-        let align = if config.flank > prepared.length().saturating_add(1_024) {
-            scaled_align_config(config.align, prepared.length())
-        } else {
-            config.align
-        };
-        let first = run_one(&align, &mut align_work, None)?;
+        let mut raised_notes = Vec::new();
+        let mut limited_notes = Vec::new();
+        let first = run_one(&config.align, &mut align_work, None)?;
         let (event, resource_incomplete) = match first {
-            Ok((event, limited)) => {
-                align_work.limited_entries += u64::from(limited.is_some());
-                (event, false)
-            }
+            Ok((event, _)) => (event, false),
             Err(error) => {
+                let first_error = error.to_string();
                 let threads = rayon::current_num_threads();
                 let mut kept = KeptContigs::new();
                 let passed = |last: &Result<Result<_, AlignStageError>, _>| match last {
@@ -1518,19 +1488,39 @@ impl Searcher<'static> {
                     run_one(align, &mut align_work, Some(&mut kept))
                 };
                 let (mut raised_align, mut last) =
-                    align.align_with_raises(threads, Ok(Err(error)), passed, again);
+                    config
+                        .align
+                        .align_with_raises(threads, Ok(Err(error)), passed, again);
                 if matches!(last, Ok(Err(_))) && !raised_align.keep_within_limits {
                     raised_align.keep_within_limits = true;
                     kept.clear();
                     last = run_one(&raised_align, &mut align_work, None);
                 }
+                let budget = raised_align.memory_budget;
                 match last? {
-                    Ok((event, limited)) => {
-                        align_work.limited_entries += u64::from(limited.is_some());
+                    Ok((event, None)) => {
+                        raised_notes.push(LimitNote::Raised {
+                            entry: entry_name.to_string(),
+                            first: first_error,
+                        });
                         (event, false)
                     }
-                    Err(_) => {
+                    Ok((event, Some(limited))) => {
                         align_work.limited_entries += 1;
+                        limited_notes.push(LimitNote::Within {
+                            entry: entry_name.to_string(),
+                            budget,
+                            limited,
+                        });
+                        (event, false)
+                    }
+                    Err(err) => {
+                        align_work.limited_entries += 1;
+                        limited_notes.push(LimitNote::Undecided {
+                            entry: entry_name.to_string(),
+                            budget,
+                            error: err,
+                        });
                         (
                             EntryEvent::Dropped {
                                 entry: located.entry,
@@ -1544,7 +1534,13 @@ impl Searcher<'static> {
             }
         };
         align_work.seconds += started.elapsed().as_secs_f64();
-        Ok((event, align_work, resource_incomplete))
+        Ok((
+            event,
+            align_work,
+            resource_incomplete,
+            raised_notes,
+            limited_notes,
+        ))
     }
 }
 
@@ -1588,8 +1584,10 @@ struct Request<'a> {
 }
 
 /// Callback that can offload a located entry's stage-3 alignment when backlog is high.
-pub type Stage3StealerFn<'a> =
-    dyn Fn(&LocatedEntry, usize) -> Option<(AlignStageWork, bool)> + Sync + 'a;
+#[allow(clippy::type_complexity)]
+pub type Stage3StealerFn<'a> = dyn Fn(&LocatedEntry, usize) -> Option<(AlignStageWork, bool, Vec<LimitNote>, Vec<LimitNote>)>
+    + Sync
+    + 'a;
 
 /// What one worker thread keeps across entries: its buffers and its share of the work.
 #[derive(Default)]
@@ -1598,6 +1596,8 @@ struct Worker {
     locate: LocateWork,
     align: AlignStageWork,
     resource_incomplete: bool,
+    raised: Vec<LimitNote>,
+    limited: Vec<LimitNote>,
 }
 
 /// Why a worker stopped taking entries: the error, and the stage the entry was in.
@@ -1659,6 +1659,8 @@ impl<'a> EntryQueue<'a> {
         for end in ends {
             summary.locate.add(&end.worker.locate);
             summary.align.add(&end.worker.align);
+            summary.raised.extend(end.worker.raised);
+            summary.limited.extend(end.worker.limited);
             resource_incomplete |= end.worker.resource_incomplete;
             if let (Completion::Complete, Err(error)) = (&summary.completion, end.result) {
                 summary.completion = error.into();

@@ -14,7 +14,9 @@ use super::server::{ActiveGuard, BUSY, Server};
 use super::shard::ServedShard;
 use crate::index::Shard;
 use crate::report::Dropped;
-use crate::search::{AlignStageWork, LocatedEntry, SearchConfig, SearchControl, SearchStage};
+use crate::search::{
+    AlignStageWork, LimitNote, LocatedEntry, SearchConfig, SearchControl, SearchStage,
+};
 use crate::storage::lock;
 use iroh::{Endpoint, EndpointAddr};
 use std::collections::{HashMap, VecDeque};
@@ -37,6 +39,23 @@ const STEAL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Brief backoff before re-trying a worker that returned a transient `BUSY` refusal to a stolen
 /// alignment task, avoiding spin-hammering while never permanently dropping the worker.
 const BUSY_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Backoff before re-trying a worker after a timeout or transport error so healthy workers are
+/// never leaked while slow or dead peers are not hammered continuously.
+const ERROR_BACKOFF: Duration = Duration::from_millis(200);
+
+/// Bounded grace window for flushing the peer command stream FIN on normal completion before
+/// aborting the writer task, preventing stalled/blackholed peers from hanging past `PEER_GRACE`.
+const WRITER_FLUSH_GRACE: Duration = Duration::from_millis(500);
+
+/// Maximum encoded bytes of one `Reply::StealOffer` frame so both the offer and the resulting
+/// `WireRequest::Align` (which adds up to `MAX_MESSAGE_BYTES / 2` query bases) stay strictly
+/// below `MAX_MESSAGE_BYTES`. Pathological entries fall back locally without failing the stream.
+const MAX_STEAL_OFFER_BYTES: usize = MAX_MESSAGE_BYTES / 4;
+
+/// Fast pre-check on total window ranges in one `StealOffer` (each range encodes to >= 2 bytes)
+/// to avoid allocating pathological offers before checking exact encoded byte length.
+const MAX_STEAL_OFFER_RANGES: usize = MAX_STEAL_OFFER_BYTES / 4;
 
 /// Owned server capacity guards held inside the blocking local search until compute stops even if
 /// the client disconnects early.
@@ -113,6 +132,36 @@ struct IdleWorkers {
     available_tx: watch::Sender<bool>,
 }
 
+/// RAII lease for one popped `IdleWorker`. Returns the worker to `IdleWorkers` on drop (either
+/// immediately or after a configured backoff delay) so refusals, timeouts, errors, and cancelled
+/// `JoinSet` tasks can never permanently leak healthy workers.
+struct WorkerLease {
+    pool: Arc<IdleWorkers>,
+    worker: Option<IdleWorker>,
+    backoff: Option<Duration>,
+}
+
+impl WorkerLease {
+    fn worker(&self) -> &IdleWorker {
+        self.worker.as_ref().expect("worker lease active")
+    }
+
+    fn set_backoff(&mut self, delay: Duration) {
+        self.backoff = Some(delay);
+    }
+}
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            match self.backoff {
+                Some(delay) => self.pool.push_backoff(worker, delay),
+                None => self.pool.push(worker),
+            }
+        }
+    }
+}
+
 impl IdleWorkers {
     fn new() -> (Arc<Self>, watch::Receiver<bool>) {
         let (available_tx, available_rx) = watch::channel(false);
@@ -132,13 +181,18 @@ impl IdleWorkers {
         lock(&self.queue).push_back((worker, Some(Instant::now() + delay)));
     }
 
-    fn pop(&self) -> Option<IdleWorker> {
+    fn pop(self: &Arc<Self>) -> Option<WorkerLease> {
         let mut queue = lock(&self.queue);
         let now = Instant::now();
         let pos = queue
             .iter()
             .position(|(_, ready_at)| ready_at.is_none_or(|t| now >= t))?;
-        queue.remove(pos).map(|(worker, _)| worker)
+        let (worker, _) = queue.remove(pos)?;
+        Some(WorkerLease {
+            pool: Arc::clone(self),
+            worker: Some(worker),
+            backoff: None,
+        })
     }
 }
 
@@ -225,20 +279,21 @@ pub(super) fn start(
             stop: &search.stop,
         };
         if let Some(bridge) = peer_bridge {
-            let stealer = |active_shard: &Shard,
-                           located: &LocatedEntry,
-                           backlog: usize|
-             -> Option<(AlignStageWork, bool)> {
-                offer_to_coordinator(
-                    &shard,
-                    active_shard,
-                    &search,
-                    &replies,
-                    &bridge,
-                    located,
-                    backlog,
-                )
-            };
+            let stealer =
+                |active_shard: &Shard,
+                 located: &LocatedEntry,
+                 backlog: usize|
+                 -> Option<(AlignStageWork, bool, Vec<LimitNote>, Vec<LimitNote>)> {
+                    offer_to_coordinator(
+                        &shard,
+                        active_shard,
+                        &search,
+                        &replies,
+                        &bridge,
+                        located,
+                        backlog,
+                    )
+                };
             shard.search_frames_with_stealer(
                 &search.request,
                 &search.config,
@@ -253,7 +308,7 @@ pub(super) fn start(
         let stealer = |active_shard: &Shard,
                        located: &LocatedEntry,
                        backlog: usize|
-         -> Option<(AlignStageWork, bool)> {
+         -> Option<(AlignStageWork, bool, Vec<LimitNote>, Vec<LimitNote>)> {
             steal_own_entry(
                 &handle,
                 &steal_ctx,
@@ -284,7 +339,9 @@ pub(super) fn start(
 }
 
 /// Runs on a peer Rayon worker handling a `PeerSearch`: offers an overflow stage-3 entry to the
-/// coordinator when idle cluster workers exist, and falls back locally on decline or disconnect.
+/// coordinator when idle cluster workers exist, and falls back locally on decline, oversize, or
+/// disconnect.
+#[allow(clippy::type_complexity)]
 fn offer_to_coordinator(
     shard: &ServedShard,
     active_shard: &Shard,
@@ -293,12 +350,20 @@ fn offer_to_coordinator(
     bridge: &PeerStealBridge,
     located: &LocatedEntry,
     backlog: usize,
-) -> Option<(AlignStageWork, bool)> {
+) -> Option<(AlignStageWork, bool, Vec<LimitNote>, Vec<LimitNote>)> {
     if backlog < shard.steal_threshold()
         || search.stop.load(Ordering::Relaxed)
         || !bridge.available.load(Ordering::Acquire)
         || bridge.closed.load(Ordering::Acquire)
     {
+        return None;
+    }
+    let total_ranges: usize = located
+        .alignment_windows
+        .iter()
+        .map(|window| window.ranges.len())
+        .sum();
+    if total_ranges > MAX_STEAL_OFFER_RANGES {
         return None;
     }
     let target = shard.sequence_target(active_shard, located.entry)?;
@@ -326,8 +391,16 @@ fn offer_to_coordinator(
             })
             .collect(),
     };
+    let Ok(bytes) = postcard::to_allocvec(&Reply::StealOffer(Box::new(offer))) else {
+        bridge.cancel(offer_id);
+        return None;
+    };
+    if bytes.len() > MAX_STEAL_OFFER_BYTES {
+        bridge.cancel(offer_id);
+        return None;
+    }
     if replies
-        .blocking_send(OutboundFrame::Message(Reply::StealOffer(Box::new(offer))))
+        .blocking_send(OutboundFrame::Raw(bytes.into()))
         .is_err()
     {
         bridge.cancel(offer_id);
@@ -338,14 +411,22 @@ fn offer_to_coordinator(
         Ok(StealOutcome::Completed {
             work,
             resource_incomplete,
-        }) => Some((work, resource_incomplete)),
+            raised,
+            limited,
+        }) => Some((
+            work,
+            resource_incomplete,
+            raised.into_iter().map(LimitNote::from).collect(),
+            limited.into_iter().map(LimitNote::from).collect(),
+        )),
         Ok(StealOutcome::Declined) | Err(_) => None,
     }
 }
 
 /// Attempts to steal stage-3 alignment for `located` from the coordinator's own shard onto an
-/// idle peer. Returns `None` on any refusal, error, or lack of idle peer so the coordinator falls
-/// back locally with zero loss.
+/// idle peer. Returns `None` on any refusal, error, oversize offer, or lack of idle peer so the
+/// coordinator falls back locally with zero loss.
+#[allow(clippy::type_complexity)]
 fn steal_own_entry(
     handle: &tokio::runtime::Handle,
     ctx: &StealContext,
@@ -354,18 +435,20 @@ fn steal_own_entry(
     replies: &mpsc::Sender<OutboundFrame>,
     located: &LocatedEntry,
     backlog: usize,
-) -> Option<(AlignStageWork, bool)> {
+) -> Option<(AlignStageWork, bool, Vec<LimitNote>, Vec<LimitNote>)> {
     if backlog < shard.steal_threshold() || ctx.search.stop.load(Ordering::Relaxed) {
         return None;
     }
+    let total_ranges: usize = located
+        .alignment_windows
+        .iter()
+        .map(|window| window.ranges.len())
+        .sum();
+    if total_ranges > MAX_STEAL_OFFER_RANGES {
+        return None;
+    }
     let worker = ctx.idle_workers.pop()?;
-    let target = match shard.sequence_target(active_shard, located.entry) {
-        Some(target) => target,
-        None => {
-            ctx.idle_workers.push(worker);
-            return None;
-        }
-    };
+    let target = shard.sequence_target(active_shard, located.entry)?;
     let offer = StealOffer {
         offer_id: 0,
         shard: shard.name().to_string(),
@@ -389,21 +472,34 @@ fn steal_own_entry(
             })
             .collect(),
     };
+    let Ok(offer_bytes) = postcard::to_allocvec(&offer) else {
+        return None;
+    };
+    if offer_bytes.len() > MAX_STEAL_OFFER_BYTES {
+        return None;
+    }
     match handle.block_on(execute_steal_offer(worker, offer, ctx, replies)) {
         StealOutcome::Completed {
             work,
             resource_incomplete,
-        } => Some((work, resource_incomplete)),
+            raised,
+            limited,
+        } => Some((
+            work,
+            resource_incomplete,
+            raised.into_iter().map(LimitNote::from).collect(),
+            limited.into_iter().map(LimitNote::from).collect(),
+        )),
         StealOutcome::Declined => None,
     }
 }
 
 /// Dispatches `offer` to `first_worker` (retrying immediately on another ready idle worker if a
 /// worker returns `BUSY`), forwards any `Confirmed`/`Dropped` record to `replies`, and returns
-/// `Completed` or `Declined`. On timeout or error, the remote/local task future is cancelled
-/// before returning `Declined` so no duplicate record can ever be emitted.
+/// `Completed` or `Declined`. Every popped worker is held in a `WorkerLease` RAII guard so
+/// refusals, timeouts, transport errors, and cancelled futures never leak idle workers.
 async fn execute_steal_offer(
-    first_worker: IdleWorker,
+    first_worker: WorkerLease,
     offer: StealOffer,
     ctx: &StealContext,
     replies: &mpsc::Sender<OutboundFrame>,
@@ -414,14 +510,13 @@ async fn execute_steal_offer(
         .deadline
         .map_or(cap, |deadline| deadline.min(cap));
     let mut worker = Some(first_worker);
-    while let Some(current) = worker.take() {
-        if ctx.search.stop.load(Ordering::Relaxed) {
-            ctx.idle_workers.push(current);
+    while let Some(mut current) = worker.take() {
+        if ctx.search.stop.load(Ordering::Relaxed) || replies.is_closed() {
+            ctx.search.stop.store(true, Ordering::Relaxed);
             return StealOutcome::Declined;
         }
         let now = Instant::now();
         if now >= wait_until {
-            ctx.idle_workers.push(current);
             return StealOutcome::Declined;
         }
         let left = wait_until.saturating_duration_since(now);
@@ -444,27 +539,40 @@ async fn execute_steal_offer(
             sequence_table_bytes: offer.sequence_table_bytes,
             alignment_windows: offer.alignment_windows.clone(),
         };
-        let reply = match &current {
+        let reply = match current.worker() {
             IdleWorker::Peer(peer) => {
-                within(
+                let peer = peer.clone();
+                let work = within(
                     Some(wait_until),
-                    ctx.peer_pool.align_task(&ctx.endpoint, peer.clone(), &task),
-                )
-                .await
+                    ctx.peer_pool.align_task(&ctx.endpoint, peer, &task),
+                );
+                tokio::select! {
+                    biased;
+                    _ = replies.closed() => {
+                        ctx.search.stop.store(true, Ordering::Relaxed);
+                        return StealOutcome::Declined;
+                    }
+                    res = work => res,
+                }
             }
             IdleWorker::Local => {
-                within(Some(wait_until), async {
-                    Ok(ctx
-                        .local
-                        .execute_local_steal(task, Some(Arc::clone(&ctx.search.stop)))
-                        .await)
-                })
-                .await
+                let work = within(Some(wait_until), async {
+                    Ok(ctx.local.execute_local_steal(task).await)
+                });
+                tokio::select! {
+                    biased;
+                    _ = replies.closed() => {
+                        ctx.search.stop.store(true, Ordering::Relaxed);
+                        return StealOutcome::Declined;
+                    }
+                    res = work => res,
+                }
             }
         };
         match reply {
             Ok(AlignReply::Completed(done)) => {
-                ctx.idle_workers.push(current);
+                // Return the idle worker immediately before awaiting backpressure on `replies`.
+                drop(current);
                 if let Some(record) = done.confirmed {
                     let frame = OutboundFrame::Message(Reply::Confirmed {
                         shard: offer.shard,
@@ -492,17 +600,26 @@ async fn execute_steal_offer(
                 return StealOutcome::Completed {
                     work: done.work,
                     resource_incomplete: done.resource_incomplete,
+                    raised: done.raised,
+                    limited: done.limited,
                 };
             }
             Ok(AlignReply::Refused { reason }) => {
                 if reason == BUSY {
-                    ctx.idle_workers.push_backoff(current, BUSY_BACKOFF);
+                    current.set_backoff(BUSY_BACKOFF);
+                    drop(current);
                     worker = ctx.idle_workers.pop();
                     continue;
                 }
+                // Non-BUSY refusal pertains to this task; drop returns the worker immediately.
                 return StealOutcome::Declined;
             }
-            Err(_) => return StealOutcome::Declined,
+            Err(_) => {
+                // Timeout or transport error: return worker with brief backoff so healthy peers
+                // are never permanently leaked while unhealthy ones are not hammered.
+                current.set_backoff(ERROR_BACKOFF);
+                return StealOutcome::Declined;
+            }
         }
     }
     StealOutcome::Declined
@@ -555,6 +672,10 @@ async fn relay_steal_capable(
     request.local_only = true;
     let mut retried = false;
     loop {
+        if ctx.search.stop.load(Ordering::Relaxed) || replies.is_closed() {
+            ctx.search.stop.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
         request.deadline_ms = ctx.search.deadline.map(|deadline| {
             let left = deadline.saturating_duration_since(Instant::now());
             u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
@@ -564,10 +685,17 @@ async fn relay_steal_capable(
         let connect = ctx
             .peer_pool
             .search_peer(&ctx.endpoint, peer.clone(), &request);
-        let stream = within(Some(connect_limit), connect).await?;
+        let stream = tokio::select! {
+            biased;
+            _ = replies.closed() => {
+                ctx.search.stop.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+            res = within(Some(connect_limit), connect) => res?,
+        };
         let mut answer = stream.answer;
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PeerCommand>();
-        let writer_task = tokio::spawn(async move {
+        let mut writer_task = tokio::spawn(async move {
             let mut writer = stream.writer;
             while let Some(cmd) = cmd_rx.recv().await {
                 if send(&mut writer, &cmd).await.is_err() {
@@ -585,8 +713,17 @@ async fn relay_steal_capable(
         let mut received_any = false;
         let mut retry_dead = false;
         let result = loop {
+            if ctx.search.stop.load(Ordering::Relaxed) || replies.is_closed() {
+                ctx.search.stop.store(true, Ordering::Relaxed);
+                break Ok(());
+            }
             let next = if !notified_idle {
                 tokio::select! {
+                    biased;
+                    _ = replies.closed() => {
+                        ctx.search.stop.store(true, Ordering::Relaxed);
+                        break Ok(());
+                    }
                     res = within(limit, answer.next_raw()) => res,
                     changed = idle_rx.changed() => {
                         if changed.is_ok() && *idle_rx.borrow() {
@@ -597,7 +734,14 @@ async fn relay_steal_capable(
                     }
                 }
             } else {
-                within(limit, answer.next_raw()).await
+                tokio::select! {
+                    biased;
+                    _ = replies.closed() => {
+                        ctx.search.stop.store(true, Ordering::Relaxed);
+                        break Ok(());
+                    }
+                    res = within(limit, answer.next_raw()) => res,
+                }
             };
             match next {
                 Ok(Some((RawReplyKind::StealOffer, frame))) => {
@@ -628,6 +772,7 @@ async fn relay_steal_capable(
                     received_any = true;
                     summarized |= kind == RawReplyKind::Summary;
                     if replies.send(OutboundFrame::Raw(frame)).await.is_err() {
+                        ctx.search.stop.store(true, Ordering::Relaxed);
                         break Ok(());
                     }
                 }
@@ -650,11 +795,20 @@ async fn relay_steal_capable(
                 Err(error) => break Err(error),
             }
         };
-        // Cancel any stray in-flight steal tasks if we exited early (disconnect/error) and close
-        // the coordinator-to-peer command stream cleanly.
+        // Cancel any in-flight steal tasks immediately (dropping their `WorkerLease`s and firing
+        // `StopOnDrop` for local steals) and avoid hanging on a stalled peer's writer task.
         drop(in_flight);
         drop(cmd_tx);
-        let _ = writer_task.await;
+        if result.is_ok() && !retry_dead && !ctx.search.stop.load(Ordering::Relaxed) {
+            if tokio::time::timeout(WRITER_FLUSH_GRACE, &mut writer_task)
+                .await
+                .is_err()
+            {
+                writer_task.abort();
+            }
+        } else {
+            writer_task.abort();
+        }
         if retry_dead {
             retried = true;
             continue;
@@ -675,6 +829,10 @@ async fn relay_plain(
     request.local_only = true;
     let mut retried = false;
     loop {
+        if ctx.search.stop.load(Ordering::Relaxed) || replies.is_closed() {
+            ctx.search.stop.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
         request.deadline_ms = ctx.search.deadline.map(|deadline| {
             let left = deadline.saturating_duration_since(Instant::now());
             u64::try_from(left.as_millis()).unwrap_or(u64::MAX)
@@ -682,15 +840,35 @@ async fn relay_plain(
         let connected = Instant::now() + PEER_CONNECT;
         let connect_limit = limit.map_or(connected, |limit| limit.min(connected));
         let connect = ctx.peer_pool.search(&ctx.endpoint, peer.clone(), &request);
-        let mut answer = within(Some(connect_limit), connect).await?;
+        let mut answer = tokio::select! {
+            biased;
+            _ = replies.closed() => {
+                ctx.search.stop.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+            res = within(Some(connect_limit), connect) => res?,
+        };
         let mut summarized = false;
         let mut received_any = false;
         let retry_dead = loop {
-            match within(limit, answer.next_raw()).await {
+            if ctx.search.stop.load(Ordering::Relaxed) || replies.is_closed() {
+                ctx.search.stop.store(true, Ordering::Relaxed);
+                return Ok(());
+            }
+            let next = tokio::select! {
+                biased;
+                _ = replies.closed() => {
+                    ctx.search.stop.store(true, Ordering::Relaxed);
+                    return Ok(());
+                }
+                res = within(limit, answer.next_raw()) => res,
+            };
+            match next {
                 Ok(Some((kind, frame))) => {
                     received_any = true;
                     summarized |= kind == RawReplyKind::Summary;
                     if replies.send(OutboundFrame::Raw(frame)).await.is_err() {
+                        ctx.search.stop.store(true, Ordering::Relaxed);
                         return Ok(());
                     }
                 }
@@ -728,5 +906,71 @@ async fn within<T>(
     match limit {
         Some(limit) => tokio::time::timeout_at(limit.into(), work).await?,
         None => work.await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Verifies that `WorkerLease` returns idle workers on normal drop, busy/error backoff,
+    /// and aborted `JoinSet` futures so healthy workers are never leaked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn worker_lease_returns_on_drop_backoff_and_abort() {
+        let (pool, rx) = IdleWorkers::new();
+        assert!(!*rx.borrow());
+        pool.push(IdleWorker::Local);
+        assert!(*rx.borrow());
+
+        // 1. Immediate return on normal drop (e.g. non-BUSY refusal or completion).
+        {
+            let lease = pool.pop().expect("worker available");
+            assert!(pool.pop().is_none());
+            drop(lease);
+        }
+        assert!(pool.pop().is_some());
+
+        // 2. Backoff return on BUSY / error / timeout (unavailable until delay elapses, then back).
+        {
+            let mut lease = pool.pop().expect("worker available");
+            lease.set_backoff(Duration::from_millis(30));
+            drop(lease);
+            assert!(
+                pool.pop().is_none(),
+                "worker should respect backoff window before becoming ready"
+            );
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            assert!(
+                pool.pop().is_some(),
+                "worker should return to pool once backoff elapses"
+            );
+        }
+
+        // 3. Aborted JoinSet task owning a lease returns the worker cleanly on drop.
+        let mut set: JoinSet<()> = JoinSet::new();
+        let lease = pool.pop().expect("worker available");
+        assert!(pool.pop().is_none());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_clone = Arc::clone(&started);
+        set.spawn(async move {
+            let _held = lease;
+            started_clone.notify_one();
+            std::future::pending::<()>().await;
+        });
+        started.notified().await;
+        drop(set);
+        // Yield briefly so the aborted task's future drops on the runtime.
+        let mut recovered = false;
+        for _ in 0..20 {
+            if pool.pop().is_some() {
+                recovered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            recovered,
+            "aborted JoinSet steal task must return its WorkerLease to IdleWorkers"
+        );
     }
 }

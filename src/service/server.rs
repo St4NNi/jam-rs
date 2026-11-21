@@ -342,19 +342,9 @@ impl Server {
     /// Executes one stolen stage-3 alignment task locally on `steal_pool` only when idle
     /// general-lane capacity is available (never taking the reserved fast lane). Used both for
     /// inbound `WireRequest::Align` RPCs and when an idle coordinator steals from a skewed peer.
-    pub(super) async fn execute_local_steal(
-        &self,
-        task: AlignTask,
-        external_stop: Option<Arc<AtomicBool>>,
-    ) -> AlignReply {
-        if external_stop
-            .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
-        {
-            return AlignReply::Refused {
-                reason: "search stopped".into(),
-            };
-        }
+    /// Dropping the returned future immediately cancels the blocking compute via `StopOnDrop`
+    /// without mutating any shared search stop flag.
+    pub(super) async fn execute_local_steal(&self, task: AlignTask) -> AlignReply {
         let Ok(place) = self.state.places.clone().try_acquire_owned() else {
             return AlignReply::Refused {
                 reason: BUSY.to_string(),
@@ -429,7 +419,7 @@ impl Server {
     ) -> Result<(), ServiceError> {
         let gone = writer.get_ref().stopped();
         let reply = tokio::select! {
-            reply = self.execute_local_steal(task, None) => reply,
+            reply = self.execute_local_steal(task) => reply,
             _ = gone => return Ok(()),
         };
         send(&mut writer, &reply).await?;

@@ -1173,58 +1173,55 @@ fn frequent_seeds_deduplicated_across_slices() {
     );
 }
 
-/// Short queries in Align mode cap the initial Stage-2 flank to `query_len + 1_024` (cutting
-/// packed-sequence reads with zero loss), while Locate-only searches keep `config.flank` exact.
+/// Both Locate and Align modes preserve `config.flank` exactly (no silent flank capping), so a
+/// split fragment placed beyond `query_len + 1_024` across a 16 KiB bin boundary is still found
+/// losslessly.
 #[test]
-fn query_scaled_initial_flank_zero_loss() {
+fn align_preserves_configured_flank_zero_loss() {
     let directory = tempfile::tempdir().unwrap();
     let mut random = rng(0xf1a4);
     let query = random_bases(&mut random, 1_300);
-    let copy = diverged(&mut random, &query, 0.99);
+    // Split the query across a 16 KiB bin boundary with a 5,000 bp insertion so the second piece
+    // lies outside `query_len + 1_024` (= 2,324 bp) of bin 0 yet inside `config.flank = 8_192`.
+    let left_piece = diverged(&mut random, &query[..900], 0.99);
+    let right_piece = diverged(&mut random, &query[900..], 0.99);
     let contig = [
-        random_bases(&mut random, 12_000),
-        copy,
-        random_bases(&mut random, 12_000),
+        random_bases(&mut random, 15_000),
+        left_piece,
+        random_bases(&mut random, 5_000),
+        right_piece,
+        random_bases(&mut random, 10_000),
     ]
     .concat();
     let shard = test_shard(directory.path(), &[vec![contig]]);
 
-    let mut locate_cfg = SearchConfig {
+    let mut cfg = SearchConfig {
         last_stage: SearchStage::Locate,
         flank: 8_192,
         ..search_config(2)
     };
-    let (_, locate_events) = search_events(&shard, &query, false, &locate_cfg, false);
+    let (_, locate_events) = search_events(&shard, &query, false, &cfg, false);
     let EntryEvent::Located(locate_only, _) = &locate_events[&0][1] else {
         panic!("expected Located event");
     };
-    let locate_window = &locate_only.alignment_windows[0].ranges[0];
-    // Locate-only uses full 8_192 flank on each side (~17.7 kb window).
-    assert!(
-        locate_window.end - locate_window.start >= 16_000,
-        "locate-only should preserve exact config.flank: {locate_window:?}"
-    );
+    let locate_windows = &locate_only.alignment_windows[0].ranges;
 
-    locate_cfg.last_stage = SearchStage::Align;
-    let (align_summary, align_events) = search_events(&shard, &query, false, &locate_cfg, false);
+    cfg.last_stage = SearchStage::Align;
+    let (align_summary, align_events) = search_events(&shard, &query, false, &cfg, false);
     assert_eq!(align_summary.align.confirmed_entries, 1);
     let EntryEvent::Located(align_located, _) = &align_events[&0][1] else {
         panic!("expected Located event in Align search");
     };
-    let align_window = &align_located.alignment_windows[0].ranges[0];
-    // Align mode caps initial flank to 1_300 + 1_024 = 2_324 (~6 kb window instead of ~18 kb).
-    assert!(
-        align_window.end - align_window.start < 7_000,
-        "align mode should cap initial flank to query_len + 1_024: {align_window:?}"
-    );
-    // Confirmed alignment is exact and lossless.
+    // Stage 2 windows in Align mode match Locate mode identically (no silent flank reduction).
+    assert_eq!(&align_located.alignment_windows[0].ranges, locate_windows);
+    // Both split pieces are recovered with full coverage.
     let frags = fragments(last_event(&align_events, 0));
-    assert_eq!(frags.len(), 1);
-    assert_eq!(
-        (
-            frags[0].alignment.contig_interval.start,
-            frags[0].alignment.contig_interval.end
-        ),
-        (12_000, 13_300)
+    let total_query_covered: u64 = frags
+        .iter()
+        .map(|f| f.alignment.query_interval.end - f.alignment.query_interval.start)
+        .sum();
+    assert!(
+        total_query_covered >= 1_250,
+        "split fragment across bin boundary should be recovered losslessly: {frags:?}"
     );
 }

@@ -24,7 +24,7 @@ pub use coordinator::{PEER_CONNECT, PEER_GRACE};
 pub use endpoint::{bind, parse_address};
 pub use protocol::{
     ALPN, AlignCompleted, AlignReply, AlignTask, MAX_MESSAGE_BYTES, PeerCommand, Reply,
-    SearchRequest, StealOffer, StealOutcome, WireRequest,
+    SearchRequest, StealOffer, StealOutcome, WireLimitError, WireLimitNote, WireRequest,
 };
 pub use server::{FAST_QUERY_MAX_BASES, MemoryBudgetFn, Server, ServerLimits};
 pub use settings::SearchSettings;

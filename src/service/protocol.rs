@@ -5,10 +5,11 @@
 
 use super::ServiceError;
 use super::settings::SearchSettings;
+use crate::align::{AlignmentError, Budgeted};
 use crate::report::{
     Confirmed, Dropped, Located, Possible, Record, ShardRecord, Summary, Unfinished,
 };
-use crate::search::{AlignStageWork, DropReason};
+use crate::search::{AlignStageError, AlignStageWork, DropReason, Limit, LimitNote, Limited};
 use futures_util::{SinkExt, StreamExt};
 use iroh::endpoint::{RecvStream, SendStream};
 use serde::de::DeserializeOwned;
@@ -125,6 +126,204 @@ pub struct StealOffer {
     pub alignment_windows: Vec<(u32, Vec<(u64, u64)>)>,
 }
 
+/// Serializable form of a limit-exceeded `AlignStageError` carried inside `WireLimitNote::Undecided`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum WireLimitError {
+    WindowBases { needed: u64, limit: u64 },
+    PreparedBytes { needed: u64, limit: u64 },
+    JoinPreparedBytes { needed: u64, limit: u64 },
+    FragmentBytes { needed: u64, limit: u64 },
+    MatrixTooLarge { cells: u64, max_cells: u64 },
+    PeriodicChains { needed: Option<u64> },
+    MatchStarts { needed: Option<u64> },
+    PeriodicWalks { needed: Option<u64> },
+    ChainingWork { needed: Option<u64> },
+}
+
+impl WireLimitError {
+    fn from_stage_error(error: &AlignStageError) -> Self {
+        match error {
+            AlignStageError::TooLarge {
+                what,
+                needed,
+                limit,
+                kind,
+            } => match kind {
+                Limit::WindowBases => Self::WindowBases {
+                    needed: *needed,
+                    limit: *limit,
+                },
+                Limit::PreparedBytes if *what == "the joins of one window" => {
+                    Self::JoinPreparedBytes {
+                        needed: *needed,
+                        limit: *limit,
+                    }
+                }
+                Limit::PreparedBytes => Self::PreparedBytes {
+                    needed: *needed,
+                    limit: *limit,
+                },
+                Limit::FragmentBytes | Limit::Cells | Limit::DenseBytes | Limit::Examined => {
+                    Self::FragmentBytes {
+                        needed: *needed,
+                        limit: *limit,
+                    }
+                }
+            },
+            AlignStageError::Alignment(AlignmentError::MatrixTooLarge { cells, max_cells }) => {
+                Self::MatrixTooLarge {
+                    cells: *cells as u64,
+                    max_cells: *max_cells as u64,
+                }
+            }
+            AlignStageError::Alignment(AlignmentError::ChainingBudget(budgeted, needed)) => {
+                match budgeted {
+                    Budgeted::PeriodicChains => Self::PeriodicChains { needed: *needed },
+                    Budgeted::MatchStarts => Self::MatchStarts { needed: *needed },
+                    Budgeted::PeriodicWalks => Self::PeriodicWalks { needed: *needed },
+                    Budgeted::ChainingWork => Self::ChainingWork { needed: *needed },
+                }
+            }
+            _ => Self::PreparedBytes {
+                needed: 0,
+                limit: 0,
+            },
+        }
+    }
+
+    fn into_stage_error(self) -> AlignStageError {
+        match self {
+            Self::WindowBases { needed, limit } => AlignStageError::TooLarge {
+                what: "the alignment windows of one contig",
+                needed,
+                limit,
+                kind: Limit::WindowBases,
+            },
+            Self::PreparedBytes { needed, limit } => AlignStageError::TooLarge {
+                what: "the prepared windows of one contig",
+                needed,
+                limit,
+                kind: Limit::PreparedBytes,
+            },
+            Self::JoinPreparedBytes { needed, limit } => AlignStageError::TooLarge {
+                what: "the joins of one window",
+                needed,
+                limit,
+                kind: Limit::PreparedBytes,
+            },
+            Self::FragmentBytes { needed, limit } => AlignStageError::TooLarge {
+                what: "the fragments of one entry",
+                needed,
+                limit,
+                kind: Limit::FragmentBytes,
+            },
+            Self::MatrixTooLarge { cells, max_cells } => {
+                AlignStageError::Alignment(AlignmentError::MatrixTooLarge {
+                    cells: usize::try_from(cells).unwrap_or(usize::MAX),
+                    max_cells: usize::try_from(max_cells).unwrap_or(usize::MAX),
+                })
+            }
+            Self::PeriodicChains { needed } => AlignStageError::Alignment(
+                AlignmentError::ChainingBudget(Budgeted::PeriodicChains, needed),
+            ),
+            Self::MatchStarts { needed } => AlignStageError::Alignment(
+                AlignmentError::ChainingBudget(Budgeted::MatchStarts, needed),
+            ),
+            Self::PeriodicWalks { needed } => AlignStageError::Alignment(
+                AlignmentError::ChainingBudget(Budgeted::PeriodicWalks, needed),
+            ),
+            Self::ChainingWork { needed } => AlignStageError::Alignment(
+                AlignmentError::ChainingBudget(Budgeted::ChainingWork, needed),
+            ),
+        }
+    }
+}
+
+/// Serializable wire form of `LimitNote` carried across stolen stage-3 alignment results so
+/// `SearchSummary.raised` and `SearchSummary.limited` stay identical to local alignment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum WireLimitNote {
+    Raised {
+        entry: String,
+        first: String,
+    },
+    Within {
+        entry: String,
+        budget: u64,
+        limit: String,
+        kept: f64,
+        left_out_contigs: u32,
+    },
+    Undecided {
+        entry: String,
+        budget: u64,
+        error: WireLimitError,
+    },
+}
+
+impl From<&LimitNote> for WireLimitNote {
+    fn from(note: &LimitNote) -> Self {
+        match note {
+            LimitNote::Raised { entry, first } => Self::Raised {
+                entry: entry.clone(),
+                first: first.clone(),
+            },
+            LimitNote::Within {
+                entry,
+                budget,
+                limited,
+            } => Self::Within {
+                entry: entry.clone(),
+                budget: *budget,
+                limit: limited.limit.clone(),
+                kept: limited.kept,
+                left_out_contigs: limited.left_out_contigs,
+            },
+            LimitNote::Undecided {
+                entry,
+                budget,
+                error,
+            } => Self::Undecided {
+                entry: entry.clone(),
+                budget: *budget,
+                error: WireLimitError::from_stage_error(error),
+            },
+        }
+    }
+}
+
+impl From<WireLimitNote> for LimitNote {
+    fn from(note: WireLimitNote) -> Self {
+        match note {
+            WireLimitNote::Raised { entry, first } => Self::Raised { entry, first },
+            WireLimitNote::Within {
+                entry,
+                budget,
+                limit,
+                kept,
+                left_out_contigs,
+            } => Self::Within {
+                entry,
+                budget,
+                limited: Limited {
+                    limit,
+                    kept,
+                    left_out_contigs,
+                },
+            },
+            WireLimitNote::Undecided {
+                entry,
+                budget,
+                error,
+            } => Self::Undecided {
+                entry,
+                budget,
+                error: error.into_stage_error(),
+            },
+        }
+    }
+}
+
 /// Outcome of a peer's `Reply::StealOffer`, returned by the coordinator.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum StealOutcome {
@@ -132,6 +331,8 @@ pub enum StealOutcome {
     Completed {
         work: AlignStageWork,
         resource_incomplete: bool,
+        raised: Vec<WireLimitNote>,
+        limited: Vec<WireLimitNote>,
     },
     /// No idle worker completed the task; the owning peer must align locally (zero loss).
     Declined,
@@ -156,6 +357,8 @@ pub struct AlignCompleted {
     pub dropped: Option<DropReason>,
     pub work: AlignStageWork,
     pub resource_incomplete: bool,
+    pub raised: Vec<WireLimitNote>,
+    pub limited: Vec<WireLimitNote>,
 }
 
 /// A peer's response to one `AlignTask`.

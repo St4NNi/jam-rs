@@ -1140,3 +1140,503 @@ async fn skewed_peer_offloads_stage3_to_idle_sibling_and_coordinator() {
     heavy_router.shutdown().await.unwrap();
     sibling_router.shutdown().await.unwrap();
 }
+
+/// Every `LimitNote` variant (including all `AlignStageError` limit variants inside `Undecided`)
+/// round-trips through `WireLimitNote` and postcard with byte-identical `Display` output.
+#[test]
+fn wire_limit_note_round_trips_all_variants() {
+    use super::protocol::WireLimitNote;
+    use crate::align::{AlignmentError, Budgeted};
+    use crate::search::{AlignStageError, Limit, LimitNote, Limited};
+
+    let notes = vec![
+        LimitNote::Raised {
+            entry: "e0".into(),
+            first: "the fragments of one entry need 120 bytes or bases, more than the limit of 1"
+                .into(),
+        },
+        LimitNote::Within {
+            entry: "e1".into(),
+            budget: 4_096,
+            limited: Limited {
+                limit:
+                    "the fragments of one entry need 120 bytes or bases, more than the limit of 65"
+                        .into(),
+                kept: 0.25,
+                left_out_contigs: 2,
+            },
+        },
+        LimitNote::Undecided {
+            entry: "e2".into(),
+            budget: 0,
+            error: AlignStageError::TooLarge {
+                what: "the alignment windows of one contig",
+                needed: 9_000,
+                limit: 1_000,
+                kind: Limit::WindowBases,
+            },
+        },
+        LimitNote::Undecided {
+            entry: "e3".into(),
+            budget: 1024,
+            error: AlignStageError::TooLarge {
+                what: "the prepared windows of one contig",
+                needed: 8_192,
+                limit: 512,
+                kind: Limit::PreparedBytes,
+            },
+        },
+        LimitNote::Undecided {
+            entry: "e4".into(),
+            budget: 1024,
+            error: AlignStageError::TooLarge {
+                what: "the joins of one window",
+                needed: 4_096,
+                limit: 256,
+                kind: Limit::PreparedBytes,
+            },
+        },
+        LimitNote::Undecided {
+            entry: "e5".into(),
+            budget: 0,
+            error: AlignStageError::TooLarge {
+                what: "the fragments of one entry",
+                needed: 500,
+                limit: 64,
+                kind: Limit::FragmentBytes,
+            },
+        },
+        LimitNote::Undecided {
+            entry: "e6".into(),
+            budget: 0,
+            error: AlignStageError::Alignment(AlignmentError::MatrixTooLarge {
+                cells: 9_000,
+                max_cells: 1_000,
+            }),
+        },
+        LimitNote::Undecided {
+            entry: "e7".into(),
+            budget: 0,
+            error: AlignStageError::Alignment(AlignmentError::ChainingBudget(
+                Budgeted::PeriodicChains,
+                Some(12_345),
+            )),
+        },
+        LimitNote::Undecided {
+            entry: "e8".into(),
+            budget: 0,
+            error: AlignStageError::Alignment(AlignmentError::ChainingBudget(
+                Budgeted::MatchStarts,
+                Some(6_789),
+            )),
+        },
+        LimitNote::Undecided {
+            entry: "e9".into(),
+            budget: 0,
+            error: AlignStageError::Alignment(AlignmentError::ChainingBudget(
+                Budgeted::PeriodicWalks,
+                None,
+            )),
+        },
+        LimitNote::Undecided {
+            entry: "e10".into(),
+            budget: 0,
+            error: AlignStageError::Alignment(AlignmentError::ChainingBudget(
+                Budgeted::ChainingWork,
+                None,
+            )),
+        },
+    ];
+
+    for note in &notes {
+        let wire = WireLimitNote::from(note);
+        let bytes = postcard::to_allocvec(&wire).unwrap();
+        let decoded: WireLimitNote = postcard::from_bytes(&bytes).unwrap();
+        let round_tripped = LimitNote::from(decoded);
+        assert_eq!(round_tripped.to_string(), note.to_string());
+    }
+}
+
+/// Verifies that stolen stage-3 entries hitting stage-3 limits preserve `LimitNote`s (`raised`
+/// and `limited`), `limited_entries`, and `Summary` output matching local execution.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn stolen_entry_preserves_limit_notes_and_summary_error() {
+    use crate::index::{Location, ShardOptions};
+    use crate::search::{Completion, LimitNote, SearchSummary, Searcher};
+    use crate::storage::{S3Config, S3Limits};
+    use crate::test_support::{runtime, serve_directory};
+
+    let served = tempfile::tempdir().unwrap();
+    let mut random = rng(0x1117_0001);
+    let q = query();
+
+    let mut write_shard = |name: &str, copies: usize| {
+        let inputs: Vec<EntryInput> = (0..copies)
+            .map(|i| {
+                let contig = [
+                    random_bases(&mut random, 4_000),
+                    q.clone(),
+                    random_bases(&mut random, 4_000),
+                ]
+                .concat();
+                let path = served.path().join(format!("{name}_e{i}.fa"));
+                std::fs::write(&path, [b">c\n".as_slice(), &contig, b"\n"].concat()).unwrap();
+                EntryInput {
+                    name: format!("{name}_e{i}"),
+                    path,
+                }
+            })
+            .collect();
+        build_shard(
+            &inputs,
+            &served.path().join(format!("{name}.jam")),
+            &build_options(served.path(), 2),
+        )
+        .unwrap();
+    };
+    write_shard("heavy", 8);
+    write_shard("light", 1);
+
+    let (mock_s3, _) = serve_directory(served.path());
+    let s3 = S3Config::new(
+        "local",
+        Some(mock_s3.address.as_str()),
+        true,
+        S3Limits::default(),
+        runtime(),
+    )
+    .unwrap()
+    .unsigned();
+    let heavy_loc = Location::s3("s3://bucket/heavy.jam", &s3).unwrap();
+    let light_loc = Location::s3("s3://bucket/light.jam", &s3).unwrap();
+
+    // 1. Direct `Searcher::align_remote_entry` preserves `Raised` and `Within` notes cleanly.
+    let (raised_notes, within_notes) = tokio::task::block_in_place(|| {
+        let shard = Shard::open_with(&heavy_loc, &ShardOptions::default()).unwrap();
+        let mut locate_cfg = search_config(1);
+        locate_cfg.last_stage = SearchStage::Locate;
+        let searcher = Searcher::new(&shard).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let stop = AtomicBool::new(false);
+        let control = SearchControl {
+            deadline: None,
+            stop: &stop,
+        };
+        let _ = searcher
+            .search(&q, false, &locate_cfg, control, &tx)
+            .unwrap();
+        drop(tx);
+        let located = rx
+            .into_iter()
+            .find_map(|event| match event {
+                crate::search::EntryEvent::Located(loc, _) => Some(loc),
+                _ => None,
+            })
+            .expect("located entry");
+        let packed = shard.packed(located.entry).unwrap();
+
+        let mut raise_cfg = search_config(1);
+        raise_cfg.align.max_fragment_bytes = 1;
+        let prepared = Searcher::prepare_remote_query(&q, false, &raise_cfg.align).unwrap();
+        let (_, _, incomplete_raise, raised, limited_raise) = Searcher::align_remote_entry(
+            &packed, &prepared, &located, "heavy_e0", &raise_cfg, control,
+        )
+        .unwrap();
+        assert!(!incomplete_raise);
+        assert!(limited_raise.is_empty());
+
+        let mut within_cfg = search_config(1);
+        within_cfg.align.max_fragment_bytes = 1;
+        within_cfg.align.memory_budget = 0;
+        let (_, work_within, incomplete_within, raised_within, limited_within) =
+            Searcher::align_remote_entry(
+                &packed,
+                &prepared,
+                &located,
+                "heavy_e0",
+                &within_cfg,
+                control,
+            )
+            .unwrap();
+        assert!(!incomplete_within);
+        assert_eq!(work_within.limited_entries, 1);
+        assert!(raised_within.is_empty());
+        (raised, limited_within)
+    });
+    assert_eq!(raised_notes.len(), 1);
+    assert!(
+        matches!(&raised_notes[0], LimitNote::Raised { entry, .. } if entry == "heavy_e0"),
+        "{raised_notes:?}"
+    );
+    assert_eq!(within_notes.len(), 1);
+    assert!(
+        matches!(&within_notes[0], LimitNote::Within { entry, budget: 0, .. } if entry == "heavy_e0"),
+        "{within_notes:?}"
+    );
+
+    // 2. End-to-end cluster stealing with tight `max_fragment_bytes = 1, memory_budget = 0`:
+    // both coordinator-stolen and peer-stolen entries preserve `limited_entries` and match local.
+    let mut limited_cfg = search_config(1);
+    limited_cfg.align.max_fragment_bytes = 1;
+    limited_cfg.align.memory_budget = 0;
+
+    let (expected_lines, heavy_served, light_served) = tokio::task::block_in_place(|| {
+        let open = |name: &str, loc: &Location, threshold: Option<usize>| {
+            let mut served = ServedShard::new(
+                name.into(),
+                Shard::open_with(loc, &ShardOptions::default()).unwrap(),
+            )
+            .unwrap()
+            .with_location(loc.clone());
+            if let Some(t) = threshold {
+                served = served.with_steal_threshold(t);
+            }
+            served
+        };
+        let mut expected = Vec::new();
+        for (name, loc) in [("heavy", &heavy_loc), ("light", &light_loc)] {
+            let shard = open(name, loc, None);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            let stop = AtomicBool::new(false);
+            let control = SearchControl {
+                deadline: None,
+                stop: &stop,
+            };
+            shard.search(&request(None), &limited_cfg, control, &tx);
+            drop(tx);
+            while let Some(reply) = rx.blocking_recv() {
+                expected.push(line(reply));
+            }
+        }
+        expected.sort();
+        (
+            expected,
+            open("heavy", &heavy_loc, Some(1)),
+            open("light", &light_loc, Some(1)),
+        )
+    });
+
+    let heavy_server = Server::new(
+        endpoint().await,
+        heavy_served,
+        Vec::new(),
+        limited_cfg,
+        ServerLimits::default(),
+    );
+    let heavy_router = heavy_server.spawn();
+
+    let coordinator_server = Server::new(
+        endpoint().await,
+        light_served,
+        vec![address(heavy_router.endpoint())],
+        limited_cfg,
+        ServerLimits::default(),
+    );
+    let coord_handle = coordinator_server.clone();
+    let coordinator_router = coordinator_server.spawn();
+
+    let client = endpoint().await;
+    let actual_lines = remote_lines(&client, &coordinator_router, &request(None)).await;
+    assert_eq!(actual_lines, expected_lines);
+    assert!(
+        coord_handle.stolen_completed() >= 2,
+        "coordinator should have stolen limited entries from heavy peer (got {})",
+        coord_handle.stolen_completed()
+    );
+
+    // 3. Verify `Summary.error` reflects propagated `LimitNote::Undecided` on `ResourceIncomplete`.
+    let fake_summary = SearchSummary {
+        query_length: q.len() as u64,
+        seed_mismatches: 0,
+        completion: Completion::ResourceIncomplete,
+        sketch: Default::default(),
+        locate: Default::default(),
+        align: Default::default(),
+        times: Default::default(),
+        raised: Vec::new(),
+        limited: vec![LimitNote::Undecided {
+            entry: "heavy_e0".into(),
+            budget: 0,
+            error: crate::search::AlignStageError::TooLarge {
+                what: "the alignment windows of one contig",
+                needed: 9_000,
+                limit: 1,
+                kind: crate::search::Limit::WindowBases,
+            },
+        }],
+    };
+    let summary_record = Record::summary("q", &fake_summary);
+    let Record::Summary(summary) = summary_record else {
+        panic!("expected summary record");
+    };
+    assert_eq!(summary.status, crate::report::Status::Incomplete);
+    assert_eq!(summary.reason, Some(crate::report::Reason::ResourceLimit));
+    assert!(
+        summary
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("heavy_e0") && msg.contains("was not decided")),
+        "{summary:?}"
+    );
+
+    coordinator_router.shutdown().await.unwrap();
+    heavy_router.shutdown().await.unwrap();
+}
+
+/// Verifies that dropping the client search stream mid-search or expiring a short deadline
+/// promptly cancels cluster-wide work stealing and frees server places/lanes without hanging.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn disconnect_and_deadline_cancel_cluster_stealing_promptly() {
+    use crate::index::{Location, ShardOptions};
+    use crate::storage::{S3Config, S3Limits};
+    use crate::test_support::{runtime, serve_directory};
+
+    let served = tempfile::tempdir().unwrap();
+    let mut random = rng(0xca0c_e101);
+    let q = query();
+
+    let mut write_shard = |name: &str, copies: usize| {
+        let inputs: Vec<EntryInput> = (0..copies)
+            .map(|i| {
+                let contig = [
+                    random_bases(&mut random, 4_000),
+                    q.clone(),
+                    random_bases(&mut random, 4_000),
+                ]
+                .concat();
+                let path = served.path().join(format!("{name}_e{i}.fa"));
+                std::fs::write(&path, [b">c\n".as_slice(), &contig, b"\n"].concat()).unwrap();
+                EntryInput {
+                    name: format!("{name}_e{i}"),
+                    path,
+                }
+            })
+            .collect();
+        build_shard(
+            &inputs,
+            &served.path().join(format!("{name}.jam")),
+            &build_options(served.path(), 2),
+        )
+        .unwrap();
+    };
+    write_shard("coord", 1);
+    write_shard("peer_heavy", 12);
+    write_shard("peer_idle", 1);
+
+    let (mock_s3, _) = serve_directory(served.path());
+    let s3 = S3Config::new(
+        "local",
+        Some(mock_s3.address.as_str()),
+        true,
+        S3Limits::default(),
+        runtime(),
+    )
+    .unwrap()
+    .unsigned();
+    let coord_loc = Location::s3("s3://bucket/coord.jam", &s3).unwrap();
+    let heavy_loc = Location::s3("s3://bucket/peer_heavy.jam", &s3).unwrap();
+    let idle_loc = Location::s3("s3://bucket/peer_idle.jam", &s3).unwrap();
+
+    let (coord_served, heavy_served, idle_served) = tokio::task::block_in_place(|| {
+        let open = |name: &str, loc: &Location| {
+            ServedShard::new(
+                name.into(),
+                Shard::open_with(loc, &ShardOptions::default()).unwrap(),
+            )
+            .unwrap()
+            .with_location(loc.clone())
+            .with_steal_threshold(1)
+        };
+        (
+            open("coord", &coord_loc),
+            open("peer_heavy", &heavy_loc),
+            open("peer_idle", &idle_loc),
+        )
+    });
+
+    let heavy_router = Server::new(
+        endpoint().await,
+        heavy_served,
+        Vec::new(),
+        search_config(2),
+        ServerLimits::default(),
+    )
+    .spawn();
+    let idle_router = Server::new(
+        endpoint().await,
+        idle_served,
+        Vec::new(),
+        search_config(2),
+        ServerLimits::default(),
+    )
+    .spawn();
+    let coord_router = Server::new(
+        endpoint().await,
+        coord_served,
+        vec![
+            address(heavy_router.endpoint()),
+            address(idle_router.endpoint()),
+        ],
+        search_config(2),
+        ServerLimits {
+            searches: 1,
+            queue: 0,
+        },
+    )
+    .spawn();
+
+    let client = endpoint().await;
+    // 1. Drop client stream after receiving the first message; coordinator must cancel peer
+    // relays and in-flight steals and free its single search slot promptly.
+    let mut answer = search(&client, address(coord_router.endpoint()), &request(None))
+        .await
+        .unwrap();
+    let _ = answer.next().await;
+    drop(answer);
+
+    // Retry briefly for QUIC close + blocking unwind; must free well under 2 seconds.
+    let started = std::time::Instant::now();
+    let mut recovered = false;
+    while started.elapsed() < Duration::from_secs(2) {
+        match search(&client, address(coord_router.endpoint()), &request(None)).await {
+            Ok(mut follow_up) => {
+                let mut records = Vec::new();
+                let mut busy = false;
+                while let Some(item) = follow_up.next().await.transpose() {
+                    match item {
+                        Ok(record) => records.push(record),
+                        Err(ServiceError::Refused(_)) => {
+                            busy = true;
+                            break;
+                        }
+                        Err(err) => panic!("unexpected follow-up error: {err}"),
+                    }
+                }
+                if !busy && !records.is_empty() {
+                    recovered = true;
+                    break;
+                }
+            }
+            Err(ServiceError::Refused(_)) => {}
+            Err(err) => panic!("unexpected follow-up connect error: {err}"),
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        recovered,
+        "coordinator failed to cancel and free capacity promptly after client disconnect"
+    );
+
+    // 2. Tiny deadline completes promptly (never hangs past deadline + PEER_GRACE).
+    let deadline_start = std::time::Instant::now();
+    let _ = remote_lines(&client, &coord_router, &request(Some(10))).await;
+    assert!(
+        deadline_start.elapsed() < Duration::from_secs(3),
+        "short-deadline cluster stealing search took {:?}",
+        deadline_start.elapsed()
+    );
+
+    coord_router.shutdown().await.unwrap();
+    heavy_router.shutdown().await.unwrap();
+    idle_router.shutdown().await.unwrap();
+}
