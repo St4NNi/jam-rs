@@ -667,3 +667,29 @@ fn seeds_match_queue_selection() {
         "{seeds} seeds, {salted} salted"
     );
 }
+
+#[test]
+fn branchless_base_helpers_match_table() {
+    for byte in 0..=u8::MAX {
+        let valid = CODE[usize::from(byte)] != OTHER;
+        assert_eq!(is_acgt(byte), valid, "byte {byte}");
+        if valid {
+            assert_eq!(
+                clean_base_code(byte),
+                u64::from(CODE[usize::from(byte)]),
+                "byte {byte}"
+            );
+        }
+    }
+    for len in 0..80 {
+        let mut bases = vec![b'A'; len];
+        assert_eq!(find_non_acgt(&bases), len);
+        if len > 0 {
+            for pos in [0, len / 2, len - 1] {
+                bases[pos] = b'N';
+                assert_eq!(find_non_acgt(&bases), pos);
+                bases[pos] = b'a';
+            }
+        }
+    }
+}

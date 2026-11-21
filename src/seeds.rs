@@ -71,8 +71,8 @@ pub struct Kmer {
 /// Chooses seeds and query k-mers with one seed scheme.
 pub struct Seeder {
     scheme: SeedScheme,
-    /// Whether a k-mer passes the entropy limit, by its count of A, C and G (T is the rest).
-    passes: Vec<bool>,
+    /// Bitset of whether a k-mer passes the entropy limit, by its count of A, C and G (T is the rest).
+    passes: Vec<u64>,
 }
 
 impl Seeder {
@@ -81,12 +81,16 @@ impl Seeder {
         scheme.validate()?;
         let k = usize::from(scheme.k);
         let side = k + 1;
-        let mut passes = vec![false; side * side * side];
+        let total = side * side * side;
+        let mut passes = vec![0u64; total.div_ceil(64)];
         for a in 0..=k {
             for c in 0..=k - a {
                 for g in 0..=k - a - c {
                     let entropy = shannon_entropy([a, c, g, k - a - c - g], k);
-                    passes[(a * side + c) * side + g] = entropy >= scheme.min_entropy;
+                    if entropy >= scheme.min_entropy {
+                        let idx = (a * side + c) * side + g;
+                        passes[idx >> 6] |= 1u64 << (idx & 63);
+                    }
                 }
             }
         }
@@ -98,6 +102,14 @@ impl Seeder {
         self.scheme
     }
 
+    /// Whether a k-mer with counts `a`, `c`, `g` reaches the entropy limit.
+    #[inline(always)]
+    fn passes_counts(&self, a: usize, c: usize, g: usize) -> bool {
+        let side = usize::from(self.scheme.k) + 1;
+        let idx = (a * side + c) * side + g;
+        (self.passes[idx >> 6] >> (idx & 63)) & 1 != 0
+    }
+
     /// Whether a 2-bit k-mer reaches the entropy limit.
     fn passes_entropy(&self, kmer: u64) -> bool {
         let k = u32::from(self.scheme.k);
@@ -107,8 +119,7 @@ impl Seeder {
         let g = (high & !low).count_ones();
         let c = (!high & low & mask).count_ones();
         let a = k - t - g - c;
-        let side = k as usize + 1;
-        self.passes[(a as usize * side + c as usize) * side + g as usize]
+        self.passes_counts(a as usize, c as usize, g as usize)
     }
 
     /// Calls `emit` for every seed of a contig: the smallest hash (leftmost on ties) of each
@@ -116,72 +127,123 @@ impl Seeder {
     /// below the entropy limit give no seed; their runs select salted seeds of their own.
     pub fn seeds(&self, contig: &[u8], mut emit: impl FnMut(Kmer)) {
         let (k, w) = (usize::from(self.scheme.k), usize::from(self.scheme.w));
-        let mut run = RunKmers::default();
+        let mut all_min = StreamingMinimizer::new(w);
+        let mut low_min = StreamingMinimizer::new(w);
         let mut low_seeds = Vec::new();
         let mut start = 0;
-        let breaks = (0..contig.len()).filter(|&at| CODE[usize::from(contig[at])] == OTHER);
-        for end in breaks.chain([contig.len()]) {
-            if end - start >= k {
-                self.run_kmers(&contig[start..end], start, &mut run);
-                minimizers(&run.hashes, w, |at| {
-                    if run.passes(at) {
-                        emit(run.kmer(at));
-                    }
-                });
-                let mut at = 0;
-                while at < run.hashes.len() {
-                    let first = at;
-                    while at < run.hashes.len() && !run.passes(at) {
-                        at += 1;
-                    }
-                    minimizers(&run.hashes[first..at], w, |low| {
-                        let kmer = run.kmer(first + low);
-                        let hash = kmer.hash ^ LOW_COMPLEXITY_SALT;
-                        low_seeds.push(Kmer { hash, ..kmer });
-                    });
-                    at += 1;
-                }
+        while start < contig.len() {
+            let rel_end = find_non_acgt(&contig[start..]);
+            let end = start + rel_end;
+            if rel_end >= k {
+                self.seed_run(
+                    &contig[start..end],
+                    start,
+                    &mut all_min,
+                    &mut low_min,
+                    &mut emit,
+                    &mut low_seeds,
+                );
             }
             start = end + 1;
         }
         low_seeds.into_iter().for_each(emit);
     }
 
-    /// Fills `kmers` with the hash, strand and entropy test of every k-mer of a clean run that
-    /// starts at `offset` of its contig; the base counts of each k-mer follow it along the run.
-    fn run_kmers(&self, run: &[u8], offset: usize, kmers: &mut RunKmers) {
+    /// Streams one clean run (all bytes in ACGTacgt, length at least `k`) through the two-stack
+    /// minimizers, emitting ordinary seeds directly and recording salted low-complexity seeds.
+    fn seed_run(
+        &self,
+        run: &[u8],
+        offset: usize,
+        all_min: &mut StreamingMinimizer,
+        low_min: &mut StreamingMinimizer,
+        emit: &mut impl FnMut(Kmer),
+        low_seeds: &mut Vec<Kmer>,
+    ) {
         let k = usize::from(self.scheme.k);
         let mask = kmer_mask(k as u32);
-        let side = k + 1;
-        let (mut forward, mut reverse, mut counts) = (0u64, 0u64, [0usize; 4]);
-        kmers.hashes.clear();
-        kmers.flags.clear();
-        kmers.offset = offset;
-        kmers.k = k;
-        for (index, &byte) in run.iter().enumerate() {
-            let code = CODE[usize::from(byte)];
-            counts[usize::from(code)] += 1;
-            if index >= k {
-                counts[usize::from(CODE[usize::from(run[index - k])])] -= 1;
-            }
-            let code = u64::from(code);
+        let rev_shift = 2 * (k - 1);
+        let (mut forward, mut reverse, mut counts) = (0u64, 0u64, 0u32);
+
+        // Warm up the first k - 1 bases without emitting k-mers or subtracting outgoing bases.
+        for &byte in &run[..k - 1] {
+            let code = clean_base_code(byte);
+            counts += 1u32 << (code * 8);
+            forward = (forward << 2) | code;
+            reverse = (reverse >> 2) | ((3 - code) << rev_shift);
+        }
+
+        // First complete k-mer at run[k - 1], starting at `offset`.
+        let mut pos = offset as u64;
+        let first_code = clean_base_code(run[k - 1]);
+        counts += 1u32 << (first_code * 8);
+        forward = ((forward << 2) | first_code) & mask;
+        reverse = (reverse >> 2) | ((3 - first_code) << rev_shift);
+        let first_entry = self.make_entry(forward, reverse, counts, pos);
+        Self::feed_entry(first_entry, all_min, low_min, emit, low_seeds);
+
+        // Hot loop: every base replaces the outgoing base from the high two bits of `forward`.
+        for &byte in &run[k..] {
+            pos += 1;
+            let outgoing = (forward >> rev_shift) & 3;
+            let code = clean_base_code(byte);
+            counts = counts + (1u32 << (code * 8)) - (1u32 << (outgoing * 8));
             forward = ((forward << 2) | code) & mask;
-            reverse = (reverse >> 2) | ((3 - code) << (2 * (k - 1)));
-            if index + 1 < k {
-                continue;
+            reverse = (reverse >> 2) | ((3 - code) << rev_shift);
+            let entry = self.make_entry(forward, reverse, counts, pos);
+            Self::feed_entry(entry, all_min, low_min, emit, low_seeds);
+        }
+
+        if let Some(best) = all_min.finish()
+            && best.passes()
+        {
+            emit(best.kmer());
+        }
+        if let Some(best) = low_min.finish() {
+            low_seeds.push(best.salted_kmer());
+        }
+    }
+
+    #[inline(always)]
+    fn make_entry(&self, forward: u64, reverse: u64, counts: u32, position: u64) -> MinEntry {
+        debug_assert!(position <= POS_MASK);
+        // The canonical k-mer is the reverse complement when it is the smaller: its A, C and
+        // G are the T, G and C of the k-mer read on the run.
+        let backward = reverse < forward;
+        let canonical = if backward { reverse } else { forward };
+        let a = (counts & 0xff) as usize;
+        let c = ((counts >> 8) & 0xff) as usize;
+        let g = ((counts >> 16) & 0xff) as usize;
+        let t = (counts >> 24) as usize;
+        let (c0, c1, c2) = if backward { (t, g, c) } else { (a, c, g) };
+        let passes = self.passes_counts(c0, c1, c2);
+        let pos_flags =
+            position | (u64::from(backward) << REVERSE_SHIFT) | (u64::from(passes) << PASSES_SHIFT);
+        MinEntry {
+            hash: jamhash::jamhash_u64(canonical),
+            pos_flags,
+        }
+    }
+
+    #[inline(always)]
+    fn feed_entry(
+        entry: MinEntry,
+        all_min: &mut StreamingMinimizer,
+        low_min: &mut StreamingMinimizer,
+        emit: &mut impl FnMut(Kmer),
+        low_seeds: &mut Vec<Kmer>,
+    ) {
+        if let Some(best) = all_min.push(entry)
+            && best.passes()
+        {
+            emit(best.kmer());
+        }
+        if entry.passes() {
+            if let Some(best) = low_min.finish() {
+                low_seeds.push(best.salted_kmer());
             }
-            // The canonical k-mer is the reverse complement when it is the smaller: its A, C and
-            // G are the T, G and C of the k-mer read on the run.
-            let backward = reverse < forward;
-            let [a, c, g, t] = counts;
-            let counted = if backward { (t, g, c) } else { (a, c, g) };
-            let passes = self.passes[(counted.0 * side + counted.1) * side + counted.2];
-            kmers
-                .hashes
-                .push(jamhash::jamhash_u64(forward.min(reverse)));
-            kmers
-                .flags
-                .push(u8::from(backward) | (u8::from(passes) << 1));
+        } else if let Some(best) = low_min.push(entry) {
+            low_seeds.push(best.salted_kmer());
         }
     }
 
@@ -503,62 +565,175 @@ fn scan(sequence: &[u8], k: u8, mut visit: impl FnMut(Step)) {
     }
 }
 
-/// The k-mers of one clean run, in order: their hashes, and per k-mer whether the canonical
-/// k-mer is the reverse complement (bit 0) and whether it reaches the entropy limit (bit 1).
-#[derive(Default)]
-struct RunKmers {
-    hashes: Vec<u64>,
-    flags: Vec<u8>,
-    /// Start of the run in its contig.
-    offset: usize,
-    k: usize,
+/// Position and flags packed into one `u64`: position in bits 0..62, reverse in bit 62,
+/// entropy-pass in bit 63.
+const POS_MASK: u64 = (1u64 << 62) - 1;
+const REVERSE_SHIFT: u32 = 62;
+const PASSES_SHIFT: u32 = 63;
+const REVERSE_BIT: u64 = 1u64 << REVERSE_SHIFT;
+const PASSES_BIT: u64 = 1u64 << PASSES_SHIFT;
+
+/// Whether `byte` is an ASCII DNA base (`ACGTacgt`).
+#[inline(always)]
+fn is_acgt(byte: u8) -> bool {
+    let upper = byte & !0x20;
+    upper == b'A' || upper == b'C' || upper == b'G' || upper == b'T'
 }
 
-impl RunKmers {
-    fn passes(&self, at: usize) -> bool {
-        self.flags[at] & 2 != 0
+/// Returns the index of the first byte in `bytes` that is not `ACGTacgt`, or `bytes.len()`.
+/// Scans 32-byte chunks so LLVM auto-vectorizes clean stretches without per-byte branches.
+#[inline]
+fn find_non_acgt(bytes: &[u8]) -> usize {
+    const CHUNK: usize = 32;
+    let mut offset = 0;
+    for chunk in bytes.chunks_exact(CHUNK) {
+        let mut all_valid = true;
+        for &byte in chunk {
+            all_valid &= is_acgt(byte);
+        }
+        if !all_valid {
+            for (index, &byte) in chunk.iter().enumerate() {
+                if !is_acgt(byte) {
+                    return offset + index;
+                }
+            }
+        }
+        offset += CHUNK;
+    }
+    for (index, &byte) in bytes[offset..].iter().enumerate() {
+        if !is_acgt(byte) {
+            return offset + index;
+        }
+    }
+    bytes.len()
+}
+
+/// Branchless 2-bit code (A 0, C 1, G 2, T 3) for a byte already known to be in `ACGTacgt`.
+#[inline(always)]
+fn clean_base_code(byte: u8) -> u64 {
+    let shifted = (byte >> 1) & 3;
+    u64::from(shifted ^ (shifted >> 1))
+}
+
+/// One k-mer candidate in a streaming minimizer window (16 bytes).
+#[derive(Clone, Copy, Default)]
+struct MinEntry {
+    hash: u64,
+    pos_flags: u64,
+}
+
+impl MinEntry {
+    #[inline(always)]
+    fn passes(self) -> bool {
+        self.pos_flags & PASSES_BIT != 0
     }
 
-    /// The k-mer at index `at` of the run.
-    fn kmer(&self, at: usize) -> Kmer {
+    #[inline(always)]
+    fn kmer(self) -> Kmer {
         Kmer {
-            hash: self.hashes[at],
-            position: (self.offset + at) as u64,
-            reverse: self.flags[at] & 1 != 0,
+            hash: self.hash,
+            position: self.pos_flags & POS_MASK,
+            reverse: self.pos_flags & REVERSE_BIT != 0,
+        }
+    }
+
+    #[inline(always)]
+    fn salted_kmer(self) -> Kmer {
+        Kmer {
+            hash: self.hash ^ LOW_COMPLEXITY_SALT,
+            position: self.pos_flags & POS_MASK,
+            reverse: self.pos_flags & REVERSE_BIT != 0,
         }
     }
 }
 
-/// Calls `select` with the index of the smallest hash (leftmost on ties) of every window of `w`
-/// hashes, once per index and in order; with fewer hashes than `w`, of all of them. The minimum
-/// is searched for again only when it leaves the window.
-fn minimizers(hashes: &[u64], w: usize, mut select: impl FnMut(usize)) {
-    if hashes.is_empty() {
-        return;
-    }
-    let mut best = leftmost_minimum(&hashes[..hashes.len().min(w)]);
-    select(best);
-    for end in w..hashes.len() {
-        if best + w <= end {
-            let start = end + 1 - w;
-            best = start + leftmost_minimum(&hashes[start..=end]);
-            select(best);
-        } else if hashes[end] < hashes[best] {
-            best = end;
-            select(best);
-        }
-    }
+/// Fixed-memory two-stack (block prefix/suffix) sliding-window minimizer.
+/// Selects the smallest hash (leftmost on ties) of every window of `w` items, or of the entire
+/// run when shorter than `w`, with zero per-run allocations and L1-resident working storage.
+struct StreamingMinimizer {
+    w: usize,
+    ring: Vec<MinEntry>,
+    suffix_min: Vec<MinEntry>,
+    prefix_min: MinEntry,
+    count: usize,
+    slot: usize,
+    last_emitted: u64,
 }
 
-/// The index of the smallest of some hashes, leftmost on ties.
-fn leftmost_minimum(hashes: &[u64]) -> usize {
-    let (mut best, mut lowest) = (0, u64::MAX);
-    for (index, &hash) in hashes.iter().enumerate() {
-        if index == 0 || hash < lowest {
-            (best, lowest) = (index, hash);
+impl StreamingMinimizer {
+    fn new(w: usize) -> Self {
+        Self {
+            w,
+            ring: Vec::new(),
+            suffix_min: Vec::new(),
+            prefix_min: MinEntry::default(),
+            count: 0,
+            slot: 0,
+            last_emitted: u64::MAX,
         }
     }
-    best
+
+    #[inline(always)]
+    fn push(&mut self, entry: MinEntry) -> Option<MinEntry> {
+        if self.w == 1 {
+            return Some(entry);
+        }
+        if self.slot == 0 {
+            if self.count > 0 {
+                let last = self.w - 1;
+                let mut min = self.ring[last];
+                self.suffix_min[last] = min;
+                for s in (1..last).rev() {
+                    let cur = self.ring[s];
+                    if cur.hash <= min.hash {
+                        min = cur;
+                    }
+                    self.suffix_min[s] = min;
+                }
+            } else if self.ring.is_empty() {
+                self.ring.resize(self.w, MinEntry::default());
+                self.suffix_min.resize(self.w, MinEntry::default());
+            }
+            self.prefix_min = entry;
+        } else if entry.hash < self.prefix_min.hash {
+            self.prefix_min = entry;
+        }
+        let cur_slot = self.slot;
+        self.ring[cur_slot] = entry;
+        self.count += 1;
+        let next_slot = cur_slot + 1;
+        self.slot = if next_slot == self.w { 0 } else { next_slot };
+        if self.count < self.w {
+            return None;
+        }
+        let best = if next_slot == self.w {
+            self.prefix_min
+        } else {
+            let left = self.suffix_min[next_slot];
+            if left.hash <= self.prefix_min.hash {
+                left
+            } else {
+                self.prefix_min
+            }
+        };
+        if best.pos_flags == self.last_emitted {
+            return None;
+        }
+        self.last_emitted = best.pos_flags;
+        Some(best)
+    }
+
+    #[inline(always)]
+    fn finish(&mut self) -> Option<MinEntry> {
+        if self.count == 0 {
+            return None;
+        }
+        let short = (self.count < self.w).then_some(self.prefix_min);
+        self.count = 0;
+        self.slot = 0;
+        self.last_emitted = u64::MAX;
+        short
+    }
 }
 
 #[cfg(test)]
