@@ -10,7 +10,7 @@ use crate::align::{
     Alignment, AlignmentError, EditOperation, EditRun, HIGH_BITS, Interval, bases_match,
     bases_match_mask_u64, first_high_bit_byte, known_bases,
 };
-use crate::seeds::kmers;
+use crate::seeds::base_code;
 use rustc_hash::FxHashMap;
 
 /// The ungapped alignment of one walk. `oriented` is the window on the walk's strand (the
@@ -106,15 +106,22 @@ pub fn gap_continuation(
             continue;
         }
         // The bases beyond the end, in query order; a k-mer's distance from the end counts the
-        // bases between them.
+        // bases between them. Borrow directly when the slice does not wrap across a circular
+        // origin to avoid per-walk heap allocations.
         let query_from = if right {
             edge
         } else {
             edge + query.len() - query_bases
         };
-        let mut query_side = Vec::with_capacity(query_bases);
-        let from = (query_from % query.len()) as u64;
-        table.copy_bases(from, query_bases as u64, &mut query_side)?;
+        let from = query_from % query.len();
+        let mut wrapped = Vec::new();
+        let query_side: &[u8] = if from + query_bases <= query.len() {
+            &query[from..from + query_bases]
+        } else {
+            wrapped.reserve_exact(query_bases);
+            table.copy_bases(from as u64, query_bases as u64, &mut wrapped)?;
+            &wrapped
+        };
         let contig_side = if right {
             &oriented[contig..contig + contig_bases]
         } else {
@@ -129,23 +136,40 @@ pub fn gap_continuation(
         if query_end == contig_end && known_bases(query_end) {
             continue;
         }
+        let mask = (1u64 << (2 * a)) - 1;
         distances.clear();
-        kmers(&query_side, table.anchors().a, |kmer| {
-            let at = distance(kmer.position, query_bases) as u32;
-            let span = distances.entry(kmer.forward).or_insert((at, at));
-            *span = (span.0.min(at), span.1.max(at));
-        });
-        let mut found = false;
-        kmers(contig_side, table.anchors().a, |kmer| {
-            let at = distance(kmer.position, contig_bases) as u32;
-            // Another distance of the code exists when the nearest or the farthest differs.
-            found = found
-                || distances
-                    .get(&kmer.forward)
-                    .is_some_and(|&(nearest, farthest)| nearest != at || farthest != at);
-        });
-        if found {
-            return Ok(true);
+        let (mut code, mut run) = (0u64, 0usize);
+        for (pos, &byte) in query_side.iter().enumerate() {
+            if let Some(base) = base_code(byte) {
+                code = ((code << 2) | u64::from(base)) & mask;
+                run += 1;
+                if run >= a {
+                    let at = distance(pos + 1 - a, query_bases) as u32;
+                    let span = distances.entry(code).or_insert((at, at));
+                    *span = (span.0.min(at), span.1.max(at));
+                }
+            } else {
+                (code, run) = (0, 0);
+            }
+        }
+        (code, run) = (0, 0);
+        for (pos, &byte) in contig_side.iter().enumerate() {
+            if let Some(base) = base_code(byte) {
+                code = ((code << 2) | u64::from(base)) & mask;
+                run += 1;
+                if run >= a {
+                    let at = distance(pos + 1 - a, contig_bases) as u32;
+                    // Another distance of the code exists when the nearest or the farthest differs.
+                    if distances
+                        .get(&code)
+                        .is_some_and(|&(nearest, farthest)| nearest != at || farthest != at)
+                    {
+                        return Ok(true);
+                    }
+                }
+            } else {
+                (code, run) = (0, 0);
+            }
         }
     }
     Ok(false)
