@@ -1128,3 +1128,253 @@ fn acceptance_filter_preserves_raw_and_accepted_counts() {
     assert_eq!(sum_share.reported_entries, 0);
     assert_eq!(sum_share.filtered_entries, 2);
 }
+
+#[test]
+fn acceptance_filter_exact_ratios_and_mosaic_rebuilding() {
+    use super::records::ScreenContig;
+    use crate::align::{Alignment, Interval, Strand, parse_cigar};
+    use crate::decide::{Fragment, SelectedFragment};
+
+    let make_frag = |contig: u32, q: (u64, u64), c: (u64, u64), cigar: &str, score: i32| Fragment {
+        contig_index: contig,
+        query_segments: vec![Interval::new(q.0, q.1).unwrap()],
+        alignment: Alignment {
+            score,
+            strand: Strand::Forward,
+            query_interval: Interval::new(q.0, q.1).unwrap(),
+            contig_interval: Interval::new(c.0, c.1).unwrap(),
+            runs: parse_cigar(cigar).unwrap(),
+        },
+    };
+
+    // 1. Exact scaled integer boundary checks (55/100 at 0.55 and 243/300 at 0.81).
+    for (matches, mismatches, len, limit) in [
+        (55u64, 45u64, 100u64, 0.55f64),
+        (56, 44, 100, 0.56),
+        (67, 33, 100, 0.67),
+        (68, 32, 100, 0.68),
+        (243, 57, 300, 0.81),
+    ] {
+        let cigar = format!("{matches}={mismatches}X");
+        let frag = make_frag(0, (0, len), (0, len), &cigar, matches as i32);
+        let entry = ScreenEntry {
+            kind: "entry",
+            entry: "p".into(),
+            entry_length: len,
+            assembly: "a".into(),
+            covered_bases: len,
+            query_coverage: 1.0,
+            identity: matches as f64 / len as f64,
+            matches,
+            substitutions: mismatches,
+            insertions: 0,
+            deletions: 0,
+            contigs: vec![ScreenContig {
+                id: 0,
+                name: "c0".into(),
+                length: len,
+                aligned: len,
+                identity: matches as f64 / len as f64,
+                score: matches as f64 / len as f64,
+                best_score: 1.0,
+                entries: 1,
+            }],
+            primary: vec![SelectedFragment {
+                new_bases: len,
+                fragment: frag,
+            }],
+            alternatives: Vec::new(),
+            gaps: Vec::new(),
+        };
+        let rule = DecisionRule {
+            min_identity: limit,
+            min_fragment_identity: limit,
+            min_query_coverage: "0.5".parse().unwrap(),
+            ..DecisionRule::default()
+        };
+        let filter = AcceptFilter {
+            min_fragment_identity: Some(limit),
+            min_pooled_identity: Some(limit),
+            min_contig_share: Some(1.0),
+        };
+        assert!(
+            filter.apply(entry, &rule).is_some(),
+            "exact ratio {matches}/{len} must pass {limit}"
+        );
+    }
+
+    // Exact contig-share boundary (55/100 at 0.55 and 243/300 at 0.81).
+    for (aligned, contig_len, share) in [(55u64, 100u64, 0.55f64), (243, 300, 0.81)] {
+        let frag = make_frag(0, (0, aligned), (0, aligned), &format!("{aligned}="), 100);
+        let entry = ScreenEntry {
+            kind: "entry",
+            entry: "p".into(),
+            entry_length: aligned,
+            assembly: "a".into(),
+            covered_bases: aligned,
+            query_coverage: 1.0,
+            identity: 1.0,
+            matches: aligned,
+            substitutions: 0,
+            insertions: 0,
+            deletions: 0,
+            contigs: vec![ScreenContig {
+                id: 0,
+                name: "c0".into(),
+                length: contig_len,
+                aligned,
+                identity: 1.0,
+                score: aligned as f64 / contig_len as f64,
+                best_score: 1.0,
+                entries: 1,
+            }],
+            primary: vec![SelectedFragment {
+                new_bases: aligned,
+                fragment: frag,
+            }],
+            alternatives: Vec::new(),
+            gaps: Vec::new(),
+        };
+        let filter = AcceptFilter {
+            min_contig_share: Some(share),
+            ..AcceptFilter::default()
+        };
+        assert!(filter.apply(entry, &DecisionRule::default()).is_some());
+    }
+
+    // 2. Dropped primary + surviving covering alternative promotes alternative into `primary`,
+    // refreshes `contigs`, and keeps mosaic counts exact.
+    let dropped_primary = make_frag(0, (0, 1_000), (0, 1_000), "1000=", 2_000);
+    let surviving_alt = make_frag(1, (0, 1_000), (0, 1_000), "980=20X", 1_900);
+    let promoted_entry = ScreenEntry {
+        kind: "entry",
+        entry: "p".into(),
+        entry_length: 1_000,
+        assembly: "a".into(),
+        covered_bases: 1_000,
+        query_coverage: 1.0,
+        identity: 1.0,
+        matches: 1_000,
+        substitutions: 0,
+        insertions: 0,
+        deletions: 0,
+        contigs: vec![
+            ScreenContig {
+                id: 0,
+                name: "low_share".into(),
+                length: 10_000,
+                aligned: 1_000,
+                identity: 1.0,
+                score: 0.1,
+                best_score: 0.1,
+                entries: 1,
+            },
+            ScreenContig {
+                id: 1,
+                name: "pure".into(),
+                length: 1_000,
+                aligned: 1_000,
+                identity: 0.98,
+                score: 0.98,
+                best_score: 0.98,
+                entries: 1,
+            },
+        ],
+        primary: vec![SelectedFragment {
+            new_bases: 1_000,
+            fragment: dropped_primary,
+        }],
+        alternatives: vec![surviving_alt],
+        gaps: Vec::new(),
+    };
+    let share_filter = AcceptFilter {
+        min_contig_share: Some(0.5),
+        ..AcceptFilter::default()
+    };
+    let rebuilt = share_filter
+        .apply(promoted_entry, &DecisionRule::default())
+        .expect("surviving alternative should be promoted to primary");
+    assert_eq!(rebuilt.primary.len(), 1);
+    assert!(rebuilt.alternatives.is_empty());
+    assert_eq!(rebuilt.primary[0].fragment.contig_index, 1);
+    assert_eq!(rebuilt.primary[0].new_bases, 1_000);
+    assert_eq!(
+        (
+            rebuilt.covered_bases,
+            rebuilt.matches,
+            rebuilt.substitutions
+        ),
+        (1_000, 980, 20)
+    );
+    assert_eq!(rebuilt.contigs.len(), 1);
+    assert_eq!(rebuilt.contigs[0].id, 1);
+    assert!((rebuilt.contigs[0].identity - 0.98).abs() < 1e-12);
+    assert!((rebuilt.contigs[0].score - 0.98).abs() < 1e-12);
+
+    // 3. Per-contig `min_pooled_identity` drops weak contig even when overall pooled identity
+    // passes, AND surviving multi-copy alternatives do not double-count mosaic matches.
+    let copy_a = make_frag(0, (0, 1_000), (0, 1_000), "1000=", 2_000);
+    let copy_b = make_frag(0, (0, 1_000), (1_000, 2_000), "990=10X", 1_950);
+    let weak_contig_frag = make_frag(1, (0, 200), (0, 200), "160=40X", 200);
+    let multi_entry = ScreenEntry {
+        kind: "entry",
+        entry: "p".into(),
+        entry_length: 1_000,
+        assembly: "a".into(),
+        covered_bases: 1_000,
+        query_coverage: 1.0,
+        identity: 1.0,
+        matches: 1_000,
+        substitutions: 0,
+        insertions: 0,
+        deletions: 0,
+        contigs: vec![
+            ScreenContig {
+                id: 0,
+                name: "tandem".into(),
+                length: 2_000,
+                aligned: 2_000,
+                identity: 0.995,
+                score: 0.995,
+                best_score: 0.995,
+                entries: 1,
+            },
+            ScreenContig {
+                id: 1,
+                name: "weak".into(),
+                length: 200,
+                aligned: 200,
+                identity: 0.8,
+                score: 0.8,
+                best_score: 0.8,
+                entries: 1,
+            },
+        ],
+        primary: vec![SelectedFragment {
+            new_bases: 1_000,
+            fragment: copy_a,
+        }],
+        alternatives: vec![copy_b, weak_contig_frag],
+        gaps: Vec::new(),
+    };
+    let pooled_filter = AcceptFilter {
+        min_pooled_identity: Some(0.95),
+        ..AcceptFilter::default()
+    };
+    let rebuilt_multi = pooled_filter
+        .apply(multi_entry, &DecisionRule::default())
+        .expect("tandem contig should survive while weak contig is dropped");
+    assert_eq!(rebuilt_multi.contigs.len(), 1);
+    assert_eq!(rebuilt_multi.contigs[0].id, 0);
+    assert_eq!(rebuilt_multi.primary.len(), 1);
+    assert_eq!(rebuilt_multi.alternatives.len(), 1);
+    // Mosaic counts only the primary non-overlapping coverage (1000 matches, NOT 1990).
+    assert_eq!(
+        (
+            rebuilt_multi.covered_bases,
+            rebuilt_multi.matches,
+            rebuilt_multi.substitutions
+        ),
+        (1_000, 1_000, 0)
+    );
+}
