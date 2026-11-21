@@ -8,7 +8,7 @@
 
 use super::anchors::{Anchor, QueryTable};
 use super::chains::Chain;
-use super::cigar::push_run_len;
+use super::cigar::{MAX_RUN_LENGTH, push_run_len};
 use super::kernel::AlignmentInput;
 use super::{
     Alignment, AlignmentConfig, AlignmentError, AlignmentWorkspace, EditOperation, Interval,
@@ -239,7 +239,8 @@ fn exact_alignment(
     } else {
         (contig_start, contig_start + paired)
     };
-    let mut runs = Vec::new();
+    let chunks = paired.div_ceil(u64::from(MAX_RUN_LENGTH)) as usize;
+    let mut runs = Vec::with_capacity(chunks);
     push_run_len(&mut runs, EditOperation::Match, paired);
     let alignment = Alignment {
         score: config

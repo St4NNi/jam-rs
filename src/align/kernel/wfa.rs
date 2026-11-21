@@ -4,7 +4,7 @@
 
 use super::endpoints::AffinePath;
 use super::{AlignmentConfig, RawAlignment};
-use crate::align::cigar::push_run_len;
+use crate::align::cigar::{MAX_RUN_LENGTH, push_run_len};
 use crate::align::{AlignmentError, EditOperation, EditRun};
 use std::mem::size_of;
 
@@ -364,7 +364,8 @@ pub(in crate::align) fn wfa_global(
         let ext = config
             .gap_extend_score
             .saturating_mul(i32::try_from(bases).unwrap_or(i32::MAX));
-        let mut runs = Vec::new();
+        let chunks = (bases as u64).div_ceil(u64::from(MAX_RUN_LENGTH)) as usize;
+        let mut runs = Vec::with_capacity(chunks);
         push_run_len(&mut runs, operation, bases as u64);
         return Ok(Some(AffinePath::new(
             runs,
@@ -399,7 +400,8 @@ pub(in crate::align) fn wfa_global(
         return Ok(None);
     };
     let runs = if opt_s == 0 {
-        let mut runs = Vec::new();
+        let chunks = (n as u64).div_ceil(u64::from(MAX_RUN_LENGTH)) as usize;
+        let mut runs = Vec::with_capacity(chunks);
         push_run_len(&mut runs, EditOperation::Match, n as u64);
         runs
     } else {
