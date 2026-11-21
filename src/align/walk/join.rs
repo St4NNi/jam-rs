@@ -10,7 +10,7 @@ use super::ungapped::{oriented_alignment, walk_alignment};
 use crate::align::BandConfig;
 use crate::align::anchors::QueryTable;
 use crate::align::cigar::{append_runs, counts};
-use crate::align::kernel::{EndpointWorkspace, PathEnd, affine_path};
+use crate::align::kernel::{EndpointWorkspace, PathEnd, WfaWorkspace, affine_path, wfa_global};
 use crate::align::{Alignment, AlignmentError, EditCounts, EditOperation, EditRun, bases_match};
 use std::mem::size_of;
 
@@ -34,6 +34,14 @@ pub struct JoinContext<'a> {
     pub limits: JoinLimits,
 }
 
+/// Maximum scaled WFA penalty attempted on a gap piece before falling back to scalar DP.
+const WFA_MAX_PENALTY: i32 = 512;
+
+/// Maximum wavefront pool entries budgeted per window for gap pieces.
+fn wfa_pool_cells(reach: usize) -> usize {
+    ((reach + 1) * (reach + 1) / 16).max(4_096)
+}
+
 /// Reusable buffers of the joins of one window's walks.
 #[derive(Default)]
 pub struct JoinScratch {
@@ -43,6 +51,7 @@ pub struct JoinScratch {
     linked: Vec<u32>,
     parts: Vec<[Part; 2]>,
     matrix: EndpointWorkspace,
+    wfa: WfaWorkspace,
     piece: Vec<u8>,
 }
 
@@ -55,6 +64,7 @@ impl JoinScratch {
             + walks.min(most_linked(context)) * (size_of::<u32>() + size_of::<[Part; 2]>())
             + (reach + 1) * (reach + 1)
             + 2 * (reach + 1) * size_of::<[i32; 3]>()
+            + WfaWorkspace::budget_bytes(reach, WFA_MAX_PENALTY, wfa_pool_cells(reach))
             + reach
             + 2 * reach * (size_of::<EditOperation>() + size_of::<EditRun>())
     }
@@ -71,6 +81,7 @@ impl JoinScratch {
         // matrix, at most the reach on each side, keeps buffers that already fit and frees the
         // others before it takes new ones.
         (self.starts, self.ends, self.linked, self.parts, self.piece) = Default::default();
+        self.wfa.reset();
         self.matrix.fit(reach(context) as usize + 1);
         self.starts = (0..walks.len() as u32).collect();
         self.starts.sort_unstable_by_key(|&index| key(index, false));
@@ -103,7 +114,7 @@ impl JoinScratch {
     /// The bytes all buffers hold now, the piece matrix too.
     #[cfg(test)]
     pub(crate) fn held_bytes(&self) -> usize {
-        self.walk_bytes() + self.piece.capacity() + self.matrix.held_bytes()
+        self.walk_bytes() + self.piece.capacity() + self.matrix.held_bytes() + self.wfa.held_bytes()
     }
 
     /// The best qualifying join through walk `at`, of at least two walks, from the oriented
@@ -352,13 +363,24 @@ impl JoinScratch {
             .copy_bases(end as u64, query_gap as u64, &mut self.piece)?;
         let contig = &oriented[(before.contig + before.length) as usize..next.contig as usize];
         let alignment = context.band.alignment;
-        let path = affine_path(
-            &mut self.matrix,
+        let max_pool = wfa_pool_cells(reach(context) as usize);
+        let path = match wfa_global(
+            &mut self.wfa,
             &self.piece,
             contig,
             alignment,
-            PathEnd::Corner,
-        )?;
+            WFA_MAX_PENALTY,
+            max_pool,
+        )? {
+            Some(path) => path,
+            None => affine_path(
+                &mut self.matrix,
+                &self.piece,
+                contig,
+                alignment,
+                PathEnd::Corner,
+            )?,
+        };
         let part = Part {
             score: i64::from(path.score),
             counts: counts(&path.runs),

@@ -472,3 +472,7 @@ fn traceback_global(
     runs.reverse();
     Ok(runs)
 }
+
+#[cfg(test)]
+#[path = "wfa_tests.rs"]
+mod tests;
