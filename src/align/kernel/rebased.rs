@@ -187,15 +187,12 @@ pub(super) struct RebaseState {
     /// Whether the current wave tracks its smallest winning candidate: only a base in the
     /// sentinel range can meet an unrepresentable one.
     pub(super) check_low: bool,
+    #[cfg(test)]
     limits: RebaseLimits,
 }
 
 impl RebaseState {
     pub(super) fn new(base: i32) -> Self {
-        #[cfg(test)]
-        let limits = TEST_HOOKS.get().limits.unwrap_or(LIMITS);
-        #[cfg(not(test))]
-        let limits = LIMITS;
         Self {
             base,
             vector_max: i32::from(i16::MIN),
@@ -203,7 +200,20 @@ impl RebaseState {
             scalar_max: i32::MIN,
             violation: false,
             check_low: false,
-            limits,
+            #[cfg(test)]
+            limits: TEST_HOOKS.get().limits.unwrap_or(LIMITS),
+        }
+    }
+
+    #[inline(always)]
+    fn limits(&self) -> RebaseLimits {
+        #[cfg(test)]
+        {
+            self.limits
+        }
+        #[cfg(not(test))]
+        {
+            LIMITS
         }
     }
 
@@ -254,7 +264,7 @@ impl RebaseState {
         if self.violation || wave_max == i32::MIN {
             return;
         }
-        let limits = self.limits;
+        let limits = self.limits();
         let delta = if wave_max > limits.high {
             wave_max - limits.settle
         } else if self.base > 0 && wave_max < limits.low {

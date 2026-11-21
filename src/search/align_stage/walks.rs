@@ -45,6 +45,19 @@ pub(crate) static AHEAD: std::sync::atomic::AtomicU8 = std::sync::atomic::Atomic
 pub(crate) static COMPUTED_AHEAD: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Whether test hooks disable indexed lookups so tests can compare against full scans.
+#[inline(always)]
+fn same_off() -> bool {
+    #[cfg(test)]
+    {
+        crate::align::SAME_OFF.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// Whether the results of `items` items of a window are computed ahead on the threads of the
 /// current pool: from `from` items, when the pool has several threads.
 fn ahead(items: usize, from: usize) -> bool {
@@ -361,11 +374,7 @@ pub(super) fn join_short_walks(
         fragments.iter().any(|fragment| holds(fragment, walk))
     };
     // A window with many fragments looks up the fragments that can hold a walk on the contig.
-    #[cfg(test)]
-    let off = crate::align::SAME_OFF.load(std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(test))]
-    let off = false;
-    let index = (held_index_from(aligned.len()) && !off).then(|| HeldIndex::new(aligned));
+    let index = (held_index_from(aligned.len()) && !same_off()).then(|| HeldIndex::new(aligned));
     let held_aligned = |walk: &Walk| match &index {
         Some(index) => index
             .near_entries(walk, window.bases.len() as u64, window.start)
@@ -417,11 +426,11 @@ pub(super) fn join_short_walks(
     let mut made_before = JoinedIndex::default();
     let length = window.bases.len() as u64;
     let is_held = |joined: &[Fragment], made_before: &JoinedIndex, walk: &Walk| {
-        if off {
-            held(joined, walk)
-        } else {
-            made_before.holds(joined, walk, length, window.start, &holds)
+        #[cfg(test)]
+        if same_off() {
+            return held(joined, walk);
         }
+        made_before.holds(joined, walk, length, window.start, &holds)
     };
     // In blocks: the joins of a block are computed ahead on all threads, then taken in order.
     let compute = ahead(short.len(), JOINS_AHEAD_FROM);

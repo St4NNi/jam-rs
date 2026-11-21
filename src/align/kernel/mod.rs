@@ -169,6 +169,7 @@ impl AlignmentWorkspace {
     /// The best local alignment of the query window to the contig window on `strand`, within the
     /// band of `config`. On the reverse strand the band's diagonals count positions in the
     /// reverse complement of the contig window.
+    #[cfg(test)]
     pub(in crate::align) fn align(
         &mut self,
         input: AlignmentInput<'_>,
