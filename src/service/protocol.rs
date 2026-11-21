@@ -12,7 +12,7 @@ use crate::report::{
 use crate::search::{AlignStageError, AlignStageWork, DropReason, Limit, LimitNote, Limited};
 use futures_util::{SinkExt, StreamExt};
 use iroh::endpoint::{RecvStream, SendStream};
-use serde::de::DeserializeOwned;
+use serde::de::{self, DeserializeOwned, Deserializer, Visitor};
 use serde::{Deserialize, Serialize};
 use tokio_util::bytes::Bytes;
 use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
@@ -34,6 +34,10 @@ pub const MAX_STEAL_OFFER_BYTES: usize = MAX_MESSAGE_BYTES / 4;
 /// `AlignTask` to prevent memory amplification on decode or oversized frames.
 pub const MAX_STEAL_OFFER_RANGES: usize = MAX_STEAL_OFFER_BYTES / 4;
 
+/// Upper cap on initial `Vec::with_capacity` during untrusted deserialization so a hostile
+/// `size_hint` cannot trigger a large pre-allocation before validation fails.
+const MAX_INITIAL_WINDOW_CAPACITY: usize = 4_096;
+
 /// Checks that `windows` stays within `MAX_STEAL_OFFER_RANGES` both in contig entry count and
 /// in overflow-safe total range count.
 pub(crate) fn alignment_windows_within_limits<T>(windows: &[(u32, Vec<T>)]) -> bool {
@@ -47,6 +51,167 @@ pub(crate) fn alignment_windows_within_limits<T>(windows: &[(u32, Vec<T>)]) -> b
             (next <= MAX_STEAL_OFFER_RANGES).then_some(next)
         })
         .is_some()
+}
+
+type WireAlignmentWindows = Vec<(u32, Vec<(u64, u64)>)>;
+
+struct BoundedRangesSeed {
+    remaining: usize,
+}
+
+impl<'de> de::DeserializeSeed<'de> for BoundedRangesSeed {
+    type Value = Vec<(u64, u64)>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RangesVisitor {
+            remaining: usize,
+        }
+
+        impl<'de> Visitor<'de> for RangesVisitor {
+            type Value = Vec<(u64, u64)>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "at most {} alignment ranges", self.remaining)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                if let Some(hint) = seq.size_hint()
+                    && hint > self.remaining
+                {
+                    return Err(de::Error::custom(
+                        "steal offer exceeds maximum alignment windows",
+                    ));
+                }
+                let cap = seq
+                    .size_hint()
+                    .unwrap_or(0)
+                    .min(self.remaining)
+                    .min(MAX_INITIAL_WINDOW_CAPACITY);
+                let mut ranges = Vec::with_capacity(cap);
+                while let Some(range) = seq.next_element::<(u64, u64)>()? {
+                    if ranges.len() >= self.remaining {
+                        return Err(de::Error::custom(
+                            "steal offer exceeds maximum alignment windows",
+                        ));
+                    }
+                    ranges.push(range);
+                }
+                Ok(ranges)
+            }
+        }
+
+        deserializer.deserialize_seq(RangesVisitor {
+            remaining: self.remaining,
+        })
+    }
+}
+
+struct BoundedContigSeed {
+    remaining_ranges: usize,
+}
+
+impl<'de> de::DeserializeSeed<'de> for BoundedContigSeed {
+    type Value = (u32, Vec<(u64, u64)>);
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct ContigVisitor {
+            remaining_ranges: usize,
+        }
+
+        impl<'de> Visitor<'de> for ContigVisitor {
+            type Value = (u32, Vec<(u64, u64)>);
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a (contig, ranges) alignment window entry")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::SeqAccess<'de>,
+            {
+                let contig = seq
+                    .next_element::<u32>()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let ranges = seq
+                    .next_element_seed(BoundedRangesSeed {
+                        remaining: self.remaining_ranges,
+                    })?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                Ok((contig, ranges))
+            }
+        }
+
+        deserializer.deserialize_tuple(
+            2,
+            ContigVisitor {
+                remaining_ranges: self.remaining_ranges,
+            },
+        )
+    }
+}
+
+/// Deserializes `Vec<(u32, Vec<(u64, u64)>)>` while enforcing `MAX_STEAL_OFFER_RANGES` on both
+/// contig count and total range count during decode, preventing memory amplification from hostile
+/// wire frames.
+fn deserialize_bounded_windows<'de, D>(deserializer: D) -> Result<WireAlignmentWindows, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct WindowsVisitor;
+
+    impl<'de> Visitor<'de> for WindowsVisitor {
+        type Value = WireAlignmentWindows;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "at most {MAX_STEAL_OFFER_RANGES} contig alignment window entries"
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: de::SeqAccess<'de>,
+        {
+            if let Some(hint) = seq.size_hint()
+                && hint > MAX_STEAL_OFFER_RANGES
+            {
+                return Err(de::Error::custom(
+                    "steal offer exceeds maximum alignment windows",
+                ));
+            }
+            let cap = seq
+                .size_hint()
+                .unwrap_or(0)
+                .min(MAX_STEAL_OFFER_RANGES)
+                .min(MAX_INITIAL_WINDOW_CAPACITY);
+            let mut windows = Vec::with_capacity(cap);
+            let mut total_ranges = 0usize;
+            while let Some((contig, ranges)) = seq.next_element_seed(BoundedContigSeed {
+                remaining_ranges: MAX_STEAL_OFFER_RANGES - total_ranges,
+            })? {
+                if windows.len() >= MAX_STEAL_OFFER_RANGES {
+                    return Err(de::Error::custom(
+                        "steal offer exceeds maximum alignment windows",
+                    ));
+                }
+                total_ranges += ranges.len();
+                windows.push((contig, ranges));
+            }
+            Ok(windows)
+        }
+    }
+
+    deserializer.deserialize_seq(WindowsVisitor)
 }
 
 /// A search: the only message a client sends on its stream.
@@ -105,6 +270,7 @@ pub struct AlignTask {
     /// Expected encoded byte length of the contig table stored in the entry's packed sequence.
     pub sequence_table_bytes: u64,
     /// Alignment windows per contig as `(contig_index, Vec<(start, end)>)`.
+    #[serde(deserialize_with = "deserialize_bounded_windows")]
     pub alignment_windows: Vec<(u32, Vec<(u64, u64)>)>,
 }
 
@@ -147,6 +313,7 @@ pub struct StealOffer {
     /// Expected encoded byte length of the contig table stored in the entry's packed sequence.
     pub sequence_table_bytes: u64,
     /// Alignment windows per contig as `(contig_index, Vec<(start, end)>)`.
+    #[serde(deserialize_with = "deserialize_bounded_windows")]
     pub alignment_windows: Vec<(u32, Vec<(u64, u64)>)>,
 }
 

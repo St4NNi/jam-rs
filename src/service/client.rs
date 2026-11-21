@@ -223,13 +223,13 @@ impl Answer {
             kind @ (RawReplyKind::Record | RawReplyKind::Summary | RawReplyKind::StealOffer) => {
                 Ok(Some((kind, frame)))
             }
-            RawReplyKind::Unknown => match postcard::from_bytes::<Reply>(&frame)? {
-                Reply::End => Ok(None),
-                Reply::Refused { reason } => Err(ServiceError::Refused(reason)),
-                Reply::Summary { .. } => Ok(Some((RawReplyKind::Summary, frame))),
-                Reply::StealOffer(_) => Ok(Some((RawReplyKind::StealOffer, frame))),
-                _ => Ok(Some((RawReplyKind::Record, frame))),
-            },
+            // All 9 `Reply` variants (0..=8) canonically encode as a single leading byte.
+            // Reject unknown or non-canonical varint discriminants without decoding the payload
+            // so a hostile frame like `[0x88, 0x00, ...]` cannot bypass `MAX_STEAL_OFFER_BYTES`.
+            RawReplyKind::Unknown => Err(ServiceError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unknown or non-canonical reply discriminant",
+            ))),
         }
     }
 }

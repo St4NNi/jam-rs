@@ -1349,6 +1349,10 @@ fn stolen_resource_incomplete_does_not_abort_later_slices_or_mask_stop() {
         .unwrap();
     drop(tx2);
     let _ = rx2.into_iter().count();
+    assert_eq!(
+        summary2.align.limited_entries, 1,
+        "entry 0 must have been stolen with resource_incomplete before the later stop"
+    );
     assert!(
         matches!(summary2.completion, Completion::Stopped(Stopped::Asked)),
         "later stop must take precedence over stolen ResourceIncomplete, got {:?}",

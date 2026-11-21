@@ -1663,13 +1663,15 @@ async fn oversize_align_task_and_corrupt_steal_offer_rejected_cleanly() {
         search_config(2),
         ServerLimits::default(),
     );
+    let server_handle = server.clone();
     let router = server.spawn();
     let addr = address(router.endpoint());
     let client = endpoint().await;
     let pool = PeerPool::new();
 
-    // 1. Oversize AlignTask with too many empty contig entries (> MAX_STEAL_OFFER_RANGES) is
-    // refused by the receiver without allocating windows or touching S3.
+    // 1. Oversize AlignTask with too many empty contig entries (> MAX_STEAL_OFFER_RANGES):
+    // rejected DURING serde deserialization over QUIC (never materializes > MAX_STEAL_OFFER_RANGES
+    // elements) and also refused cleanly by in-process `execute_local_steal` as defense in depth.
     let amplified_task = AlignTask {
         shard: "alpha".into(),
         query_name: "q".into(),
@@ -1686,17 +1688,28 @@ async fn oversize_align_task_and_corrupt_steal_offer_rejected_cleanly() {
         sequence_offset: 0,
         sequence_bytes: 100,
         sequence_table_bytes: 0,
-        alignment_windows: (0..=MAX_STEAL_OFFER_RANGES as u32)
-            .map(|c| (c, Vec::new()))
+        alignment_windows: (0..=MAX_STEAL_OFFER_RANGES)
+            .map(|_| (0u32, Vec::new()))
             .collect(),
     };
-    let reply = pool
-        .align_task(&client, addr.clone(), &amplified_task)
-        .await
-        .unwrap();
+    let wire_bytes = postcard::to_allocvec(&WireRequest::Align(amplified_task.clone())).unwrap();
     assert!(
-        matches!(reply, AlignReply::Refused { ref reason } if reason.contains("alignment windows")),
-        "{reply:?}"
+        postcard::from_bytes::<WireRequest>(&wire_bytes).is_err(),
+        "amplified AlignTask must fail during serde deserialization"
+    );
+    let quic_result = pool
+        .align_task(&client, addr.clone(), &amplified_task)
+        .await;
+    assert!(
+        quic_result.is_err(),
+        "server should reject amplified AlignTask during wire decode: {quic_result:?}"
+    );
+    let local_reply = server_handle
+        .execute_local_steal(amplified_task.clone())
+        .await;
+    assert!(
+        matches!(local_reply, AlignReply::Refused { ref reason } if reason.contains("alignment windows")),
+        "{local_reply:?}"
     );
 
     // 2. Oversize AlignTask with bases > MAX_MESSAGE_BYTES / 2 is refused cleanly.
@@ -1716,9 +1729,10 @@ async fn oversize_align_task_and_corrupt_steal_offer_rejected_cleanly() {
 
     router.shutdown().await.unwrap();
 
-    // 3. Rogue peer sending a corrupt `StealOffer` frame and an oversize `StealOffer` frame on a
-    // `PeerSearch` stream: coordinator returns a failed summary for the peer cleanly and promptly
-    // without hanging or detaching `writer_task`.
+    // 3. Rogue peer sending corrupt, oversize, and non-canonical varint (`[0x88, 0x00, ...]`)
+    // `StealOffer` frames on a `PeerSearch` stream: coordinator rejects them immediately (without
+    // decoding unknown/non-canonical discriminants or >MAX_STEAL_OFFER_BYTES frames) and returns a
+    // failed summary for the peer cleanly without hanging or detaching `writer_task`.
     #[derive(Clone, Debug)]
     struct RoguePeer {
         payload: Bytes,
@@ -1739,6 +1753,34 @@ async fn oversize_align_task_and_corrupt_steal_offer_rejected_cleanly() {
         }
     }
 
+    let valid_offer = StealOffer {
+        offer_id: 1,
+        shard: "rogue".into(),
+        entry: 0,
+        entry_name: "e0".into(),
+        coverage_bound: 100,
+        containment_estimate: 1.0,
+        sequence_location: "s3://bucket/rogue.jamseq".into(),
+        sequence_file_bytes: 1_000,
+        sequence_offset: 0,
+        sequence_bytes: 100,
+        sequence_table_bytes: 0,
+        alignment_windows: Vec::new(),
+    };
+    let canonical_offer_bytes =
+        postcard::to_allocvec(&Reply::StealOffer(Box::new(valid_offer))).unwrap();
+    assert_eq!(canonical_offer_bytes[0], 8);
+    // Replace single-byte varint `8` with non-canonical 2-byte varint `[0x88, 0x00]`: postcard
+    // would decode this as Reply::StealOffer, so `Answer::next_raw` must reject it as Unknown
+    // before decoding.
+    let mut non_canonical_offer = Vec::with_capacity(canonical_offer_bytes.len() + 1);
+    non_canonical_offer.extend_from_slice(&[0x88, 0x00]);
+    non_canonical_offer.extend_from_slice(&canonical_offer_bytes[1..]);
+    assert!(matches!(
+        postcard::from_bytes::<Reply>(&non_canonical_offer),
+        Ok(Reply::StealOffer(_))
+    ));
+
     for (label, payload) in [
         ("corrupt", Bytes::from_static(&[8u8, 0xff, 0xff, 0xff])),
         ("oversize", {
@@ -1746,6 +1788,7 @@ async fn oversize_align_task_and_corrupt_steal_offer_rejected_cleanly() {
             raw[0] = 8; // Reply::StealOffer discriminant
             Bytes::from(raw)
         }),
+        ("non_canonical", Bytes::from(non_canonical_offer)),
     ] {
         let rogue_ep = endpoint().await;
         let rogue_router = Router::builder(rogue_ep)
