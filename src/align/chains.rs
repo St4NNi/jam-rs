@@ -289,6 +289,21 @@ fn periodic_chains(
     Ok(Some(chains))
 }
 
+/// Chains a caller-provided single-strand slice of anchors sorted by `(contig, query)` using the
+/// exact same scoring and traceback rules as `window_chains`, returning chains best-score first.
+pub(crate) fn chain_anchor_slice(
+    table: &QueryTable,
+    anchors: &[Anchor],
+    max_examined: u64,
+) -> Result<Vec<Chain>, AlignmentError> {
+    let mut out = Vec::new();
+    let never = || false;
+    let mut examined = Examined::new(max_examined, &never);
+    examined.window_anchors = anchors.len();
+    chain_anchors(table, anchors, &mut out, &mut examined)?;
+    Ok(out)
+}
+
 /// Chains the anchors of one strand (sorted by contig, then query position), best score first.
 /// Every anchor joins at most one chain. A chain of a circular query may cross the origin but
 /// never covers more than the query length.

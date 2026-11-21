@@ -1844,6 +1844,7 @@ dependencies = [
  "futures-util",
  "hex",
  "integer-encoding",
+ "io-uring",
  "iroh",
  "jamhash",
  "libc",

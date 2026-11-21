@@ -66,6 +66,11 @@ impl PreparedQuery {
         self.table.query()
     }
 
+    /// The anchor and chaining table built for this query.
+    pub(crate) fn table(&self) -> &QueryTable {
+        &self.table
+    }
+
     /// The number of query bases.
     pub fn length(&self) -> u64 {
         u64::from(self.table.query_length())

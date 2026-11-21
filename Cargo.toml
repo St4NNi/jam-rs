@@ -67,6 +67,9 @@ rlimit = "0.11.0"
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 tikv-jemallocator = "0.7.0"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+io-uring = "0.7.15"
+
 # Tests run the alignment kernel; unoptimized it is about fifty times slower.
 [profile.dev]
 opt-level = 1
