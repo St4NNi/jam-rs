@@ -61,6 +61,20 @@ const PAGE: u64 = 4096;
 pub struct KeyFilter {
     blocks: Blocks,
     layout: Layout,
+    use_avx2: bool,
+}
+
+/// Detects whether this CPU supports AVX2 at runtime.
+#[inline(always)]
+fn has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 enum Blocks {
@@ -146,6 +160,7 @@ impl KeyFilter {
         Ok(Self {
             blocks: Blocks::Built(filters.concat()),
             layout,
+            use_avx2: has_avx2(),
         })
     }
 
@@ -248,11 +263,24 @@ impl KeyFilter {
         Ok(Some(Self {
             blocks: Blocks::Mapped(map),
             layout,
+            use_avx2: has_avx2(),
         }))
     }
 
     /// Whether the shard may store `key`; `false` only for keys it does not store.
+    #[inline]
     pub fn may_hold(&self, key: u64) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if self.use_avx2 {
+            // SAFETY: `self.use_avx2` is set only when `is_x86_feature_detected!("avx2")` holds.
+            return unsafe { self.may_hold_avx2(key) };
+        }
+        self.may_hold_scalar(key)
+    }
+
+    /// Scalar reference block test used on non-AVX2 hosts and in parity tests.
+    #[inline]
+    fn may_hold_scalar(&self, key: u64) -> bool {
         let layout = &self.layout;
         let filter = tier_key(key) >> layout.shift;
         let (block, bits) = place_of(key, layout.blocks);
@@ -269,10 +297,194 @@ impl KeyFilter {
         }
     }
 
+    /// Appends every `(key, hash)` pair in `batch` whose `key` may be held by this filter to
+    /// `hits`, overlapping DRAM cache fills with software prefetching and testing 256-bit blocks
+    /// with AVX2 when available.
+    pub(crate) fn filter_batch(&self, batch: &[(u64, u64)], hits: &mut Vec<(u64, u64)>) {
+        if batch.is_empty() {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if self.use_avx2 {
+                // SAFETY: `self.use_avx2` is set only when `is_x86_feature_detected!("avx2")` holds.
+                unsafe { self.filter_batch_avx2(batch, hits) };
+            } else {
+                self.filter_batch_prefetch_scalar(batch, hits);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        for &pair in batch {
+            if self.may_hold_scalar(pair.0) {
+                hits.push(pair);
+            }
+        }
+    }
+
+    /// Base byte pointer of filter 0 and byte stride between consecutive filters on little-endian
+    /// x86_64 where `[u32; 8]` and mapped little-endian filter bytes share identical layout.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn raw_blocks(&self) -> (*const u8, usize) {
+        match &self.blocks {
+            Blocks::Built(blocks) => (
+                blocks.as_ptr().cast::<u8>(),
+                (self.layout.blocks as usize) * BLOCK_BYTES,
+            ),
+            Blocks::Mapped(map) => (
+                // SAFETY: `KeyFilter::open` verifies `map.len() as u64 == layout.file_bytes >= layout.data_start`.
+                unsafe { map.as_ptr().add(self.layout.data_start as usize) },
+                self.layout.stride as usize,
+            ),
+        }
+    }
+
+    /// Single-key AVX2 256-bit split-block Bloom test for both built and mapped filters.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn may_hold_avx2(&self, key: u64) -> bool {
+        use std::arch::x86_64::*;
+
+        let layout = &self.layout;
+        let (base, filter_stride) = self.raw_blocks();
+        let filter = (tier_key(key) >> layout.shift) as usize;
+        let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let block = (((u128::from(mixed) * u128::from(layout.blocks)) >> 64) as u64) as usize;
+        let low = (mixed as u32) ^ ((mixed >> 32) as u32);
+        // SAFETY: `filter < layout.filters` (since `tier_key(key) < 2^TIER_KEY_BITS` and
+        // `shift = TIER_KEY_BITS - filters.trailing_zeros()`) and `block < layout.blocks`, so
+        // `ptr..ptr + BLOCK_BYTES` lies strictly within the backing buffer.
+        let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
+        let salts = unsafe { _mm256_loadu_si256(SALTS.as_ptr().cast()) };
+        let ones = _mm256_set1_epi32(1);
+        unsafe { test_block_avx2(ptr, low, salts, ones) }
+    }
+
+    /// Batched software-prefetched AVX2 filter probe overlapping DRAM cache fills across chunks.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn filter_batch_avx2(&self, batch: &[(u64, u64)], hits: &mut Vec<(u64, u64)>) {
+        use std::arch::x86_64::*;
+
+        const PROBE_CHUNK: usize = 64;
+        const PREFETCH_AHEAD: usize = 20;
+
+        let layout = &self.layout;
+        let (base, filter_stride) = self.raw_blocks();
+        let blocks = layout.blocks;
+        let shift = layout.shift;
+        // SAFETY: `SALTS` is `[u32; 8]` (32 readable bytes).
+        let salts = unsafe { _mm256_loadu_si256(SALTS.as_ptr().cast()) };
+        let ones = _mm256_set1_epi32(1);
+
+        let mut ptrs = [std::ptr::null::<u8>(); PROBE_CHUNK];
+        let mut lows = [0u32; PROBE_CHUNK];
+
+        for chunk in batch.chunks(PROBE_CHUNK) {
+            let len = chunk.len();
+            let prime = len.min(PREFETCH_AHEAD);
+            for (i, &(key, _)) in chunk.iter().enumerate() {
+                let filter = (tier_key(key) >> shift) as usize;
+                let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
+                // SAFETY: `filter < layout.filters` and `block < layout.blocks`, keeping
+                // `ptr..ptr + BLOCK_BYTES` in bounds of `self.blocks`.
+                let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
+                ptrs[i] = ptr;
+                lows[i] = (mixed as u32) ^ ((mixed >> 32) as u32);
+                if i < prime {
+                    _mm_prefetch::<_MM_HINT_T0>(ptr.cast());
+                }
+            }
+            for (i, &pair) in chunk.iter().enumerate() {
+                let next = i + PREFETCH_AHEAD;
+                if next < len {
+                    _mm_prefetch::<_MM_HINT_T0>(ptrs[next].cast());
+                }
+                // SAFETY: `ptrs[i]` points to 32 readable bytes within `self.blocks`.
+                if unsafe { test_block_avx2(ptrs[i], lows[i], salts, ones) } {
+                    hits.push(pair);
+                }
+            }
+        }
+    }
+
+    /// Batched software-prefetched scalar fallback for non-AVX2 x86_64 CPUs.
+    #[cfg(target_arch = "x86_64")]
+    fn filter_batch_prefetch_scalar(&self, batch: &[(u64, u64)], hits: &mut Vec<(u64, u64)>) {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+
+        const PROBE_CHUNK: usize = 64;
+        const PREFETCH_AHEAD: usize = 20;
+
+        let layout = &self.layout;
+        let (base, filter_stride) = self.raw_blocks();
+        let blocks = layout.blocks;
+        let shift = layout.shift;
+        let mut ptrs = [std::ptr::null::<u8>(); PROBE_CHUNK];
+        let mut lows = [0u32; PROBE_CHUNK];
+
+        for chunk in batch.chunks(PROBE_CHUNK) {
+            let len = chunk.len();
+            let prime = len.min(PREFETCH_AHEAD);
+            for (i, &(key, _)) in chunk.iter().enumerate() {
+                let filter = (tier_key(key) >> shift) as usize;
+                let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
+                // SAFETY: `filter < layout.filters` and `block < layout.blocks`.
+                let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
+                ptrs[i] = ptr;
+                lows[i] = (mixed as u32) ^ ((mixed >> 32) as u32);
+                if i < prime {
+                    // SAFETY: SSE is baseline on x86_64 and `_mm_prefetch` accepts any pointer.
+                    unsafe { _mm_prefetch::<_MM_HINT_T0>(ptr.cast()) };
+                }
+            }
+            for (i, &pair) in chunk.iter().enumerate() {
+                let next = i + PREFETCH_AHEAD;
+                if next < len {
+                    // SAFETY: SSE is baseline on x86_64 and `_mm_prefetch` accepts any pointer.
+                    unsafe { _mm_prefetch::<_MM_HINT_T0>(ptrs[next].cast()) };
+                }
+                // SAFETY: `ptrs[i]` points to 32 readable bytes on little-endian x86_64.
+                let bytes = unsafe { std::slice::from_raw_parts(ptrs[i], BLOCK_BYTES) };
+                let (words, _) = bytes.as_chunks::<4>();
+                let low = lows[i];
+                let hit = words.iter().zip(SALTS).all(|(word, salt)| {
+                    u32::from_le_bytes(*word) & (1u32 << (low.wrapping_mul(salt) >> 27)) != 0
+                });
+                if hit {
+                    hits.push(pair);
+                }
+            }
+        }
+    }
+
     /// Whether the filter is mapped from a filter file.
     pub fn is_mapped(&self) -> bool {
         matches!(self.blocks, Blocks::Mapped(_))
     }
+}
+
+/// Tests all 8 words of one 32-byte Bloom block at `block_ptr` against `low` in one `vptest`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn test_block_avx2(
+    block_ptr: *const u8,
+    low: u32,
+    salts: std::arch::x86_64::__m256i,
+    ones: std::arch::x86_64::__m256i,
+) -> bool {
+    use std::arch::x86_64::*;
+
+    let low_v = _mm256_set1_epi32(low as i32);
+    let prod = _mm256_mullo_epi32(low_v, salts);
+    let shift = _mm256_srli_epi32::<27>(prod);
+    let mask = _mm256_sllv_epi32(ones, shift);
+    // SAFETY: caller guarantees `block_ptr` points to 32 readable bytes.
+    let block = unsafe { _mm256_loadu_si256(block_ptr.cast()) };
+    _mm256_testc_si256(block, mask) != 0
 }
 
 /// The warning for a filter file of `bytes` bytes above `limit`.
@@ -637,6 +849,128 @@ mod tests {
             if let Some(text) = warned {
                 assert!(text.contains("GiB") && text.contains("not for assemblies"));
             }
+        }
+    }
+
+    /// AVX2 `may_hold` and prefetched `filter_batch` match scalar `may_hold_scalar` across
+    /// 120,000+ keys (stored seeds, both tiers, random misses, and boundary batch lengths) on
+    /// both `Blocks::Built` and `Blocks::Mapped`, as well as single-missing-lane blocks.
+    #[test]
+    fn avx2_may_hold_and_filter_batch_match_scalar() {
+        use crate::index::seed_key;
+        use crate::seeds::Seeder;
+
+        let mut r = rng(0xbf11_2026);
+        let directory = tempfile::tempdir().unwrap();
+        let entry0 = random_bases(&mut r, 35_000);
+        let entry1 = random_bases(&mut r, 25_000);
+        let shard = test_shard(
+            directory.path(),
+            &[vec![entry0.clone()], vec![entry1.clone()]],
+        );
+        let index = directory.path().join("shard.jam");
+        let seed_file = shard.seed_file();
+        KeyFilter::write(&index, seed_file, u64::MAX, drop).unwrap();
+        let built = KeyFilter::new(seed_file).unwrap();
+        let mapped = KeyFilter::open(&index, seed_file, u64::MAX, drop)
+            .unwrap()
+            .unwrap();
+        assert!(!built.is_mapped() && mapped.is_mapped());
+
+        // Collect true stored keys from both entries plus 120,000 pseudo-random keys spanning
+        // main and overflow tiers.
+        let seeder = Seeder::new(shard.manifest().parameters.scheme).unwrap();
+        let mut stored_keys = Vec::new();
+        for seq in [&entry0, &entry1] {
+            seeder.seeds(seq, |kmer| {
+                stored_keys.push((seed_key(kmer.hash), kmer.hash));
+            });
+        }
+        assert!(!stored_keys.is_empty());
+
+        let mut probe_pairs = stored_keys.clone();
+        probe_pairs.reserve(120_000);
+        for i in 0..120_000u64 {
+            let hash = i
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(0x517c_c1b7_2722_0a95);
+            let raw = hash >> (64 - TIER_KEY_BITS);
+            let key = tagged_key((i & 7) == 0, raw);
+            probe_pairs.push((key, hash));
+        }
+
+        for filter in [&built, &mapped] {
+            // Every stored seed must be reported as held by both scalar and dispatched paths.
+            for &(key, _) in &stored_keys {
+                assert!(filter.may_hold_scalar(key));
+                assert!(filter.may_hold(key));
+            }
+            // Exact scalar vs dispatched parity over all 120,000+ keys.
+            let mut expected_all = Vec::new();
+            for &(key, hash) in &probe_pairs {
+                let s = filter.may_hold_scalar(key);
+                let d = filter.may_hold(key);
+                assert_eq!(d, s, "may_hold mismatch key={key:#x}");
+                if s {
+                    expected_all.push((key, hash));
+                }
+            }
+            // Exact parity for `filter_batch` across empty, tiny, prefetch-boundary, exact-chunk,
+            // partial-tail, and full-set batch sizes.
+            for &len in &[0usize, 1, 2, 7, 19, 20, 21, 31, 63, 64, 65, 100, 128, 257] {
+                let slice = &probe_pairs[..len];
+                let expected: Vec<(u64, u64)> = slice
+                    .iter()
+                    .copied()
+                    .filter(|&(key, _)| filter.may_hold_scalar(key))
+                    .collect();
+                let mut got = Vec::new();
+                filter.filter_batch(slice, &mut got);
+                assert_eq!(got, expected, "filter_batch len={len}");
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let mut got_scalar_pf = Vec::new();
+                    filter.filter_batch_prefetch_scalar(slice, &mut got_scalar_pf);
+                    assert_eq!(got_scalar_pf, expected, "scalar_prefetch len={len}");
+                }
+            }
+            let mut got_all = Vec::new();
+            filter.filter_batch(&probe_pairs, &mut got_all);
+            assert_eq!(got_all, expected_all);
+        }
+
+        // Single-missing-lane check: verify that clearing any 1 of the 8 bits in a key's block
+        // causes both `may_hold` and `filter_batch` to return false (catches lane-order or
+        // testc argument-order bugs).
+        let layout = Layout::of(100, 8).unwrap();
+        let test_key = tagged_key(false, 0x0123_4567_89ab);
+        let filter_idx = (tier_key(test_key) >> layout.shift) as usize;
+        let (block_idx, bits) = place_of(test_key, layout.blocks);
+        let flat = filter_idx * layout.blocks as usize + block_idx as usize;
+        let mut full_blocks = vec![[0u32; 8]; (layout.filters * layout.blocks) as usize];
+        full_blocks[flat] = bits;
+        let full_filter = KeyFilter {
+            blocks: Blocks::Built(full_blocks.clone()),
+            layout,
+            use_avx2: has_avx2(),
+        };
+        assert!(full_filter.may_hold(test_key));
+        assert!(full_filter.may_hold_scalar(test_key));
+        for drop_lane in 0..8 {
+            let mut partial = full_blocks.clone();
+            partial[flat][drop_lane] = 0;
+            let partial_filter = KeyFilter {
+                blocks: Blocks::Built(partial),
+                layout,
+                use_avx2: has_avx2(),
+            };
+            assert!(
+                !partial_filter.may_hold(test_key),
+                "missing lane {drop_lane} must return false"
+            );
+            let mut hits = Vec::new();
+            partial_filter.filter_batch(&[(test_key, 42)], &mut hits);
+            assert!(hits.is_empty(), "batch missing lane {drop_lane}");
         }
     }
 }

@@ -2183,6 +2183,424 @@ fn dedup_dropped_c0_interleaved_diagonals_case4b_parity() {
     );
 }
 
+/// Exact indel-tolerant Case 4B dedup via `chain_anchor_slice`: shared cassettes carrying both
+/// SNPs (~1.5%) and indels (~0.3%, non-zero anchor drift) inside unique flanks in a >24 kb batch
+/// (where `core_margin < m_static`) must deduplicate cleanly on BOTH forward and reverse strands
+/// (`alignments` strictly reduced and `post_verified_trimmed == true`), while staying 100%
+/// bit-identical to `dedup_windows = false` (including an indel-bearing `min_anchors = 5`
+/// interleaved-diagonals counterexample).
+#[test]
+fn dedup_indel_mosaic_case4b_reused_and_parity() {
+    use super::dedup::{LocatedCandidate, build_dedup_plan, verify_trimmed_projection};
+    use crate::search::{
+        AlignStageConfig, AlignStageWorkspace, ContigWindows, EntryRequest, LocatedEntry,
+        PreparedQuery, entry_fragments,
+    };
+    use crate::seeds::reverse_complement;
+    use rand::RngExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0xca55_003c);
+    let flip = |b: u8| match b {
+        b'A' => b'C',
+        b'C' => b'G',
+        b'G' => b'T',
+        _ => b'A',
+    };
+    // Mutate `src` with ~1.5% SNPs and ~0.3% indels (mix of 1-3 bp insertions and deletions)
+    // so the resulting shared cassette produces genuine non-zero anchor drift (`total_drift > 0`).
+    let mutate_snp_indel = |rng: &mut rand::rngs::StdRng, src: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(src.len() + 64);
+        let mut i = 0usize;
+        while i < src.len() {
+            let draw = rng.random_range(0..1000u32);
+            if i > 100 && i + 100 < src.len() && draw < 3 {
+                if rng.random_bool(0.5) {
+                    // Insertion of 1..=3 bases.
+                    let ins = rng.random_range(1..=3usize);
+                    for _ in 0..ins {
+                        out.push(b"ACGT"[rng.random_range(0..4)]);
+                    }
+                    out.push(src[i]);
+                    i += 1;
+                } else {
+                    // Deletion of 1..=3 bases.
+                    let del = rng.random_range(1..=3usize).min(src.len() - i - 1);
+                    i += del;
+                }
+            } else if draw < 18 {
+                out.push(flip(src[i]));
+                i += 1;
+            } else {
+                out.push(src[i]);
+                i += 1;
+            }
+        }
+        out
+    };
+
+    // Build a single 28 kb contig (`core_margin = 3_152 < m_static ~ 29_104`, guaranteeing Case 4B
+    // even after Stage-1 `kept_subset`) containing two distinct 4 kb cassette targets (forward and
+    // reverse) plus a two-part target pair separated by 6 kb (exceeding `max_gap = 5_000` so one
+    // window produces 2 chains and exercises multi-chain `exact_chains_needed_margin`).
+    let bg_left = random_bases(&mut r, 4_000);
+    let fwd_target = random_bases(&mut r, 4_000);
+    let bg_mid1 = random_bases(&mut r, 2_000);
+    let rev_target = random_bases(&mut r, 4_000);
+    let bg_mid2 = random_bases(&mut r, 2_000);
+    let multi_a = random_bases(&mut r, 2_000);
+    let bg_gap = random_bases(&mut r, 6_000);
+    let multi_b = random_bases(&mut r, 2_000);
+    let bg_right = random_bases(&mut r, 2_000);
+    let query_28kb = [
+        bg_left,
+        fwd_target.clone(),
+        bg_mid1,
+        rev_target.clone(),
+        bg_mid2,
+        multi_a.clone(),
+        bg_gap,
+        multi_b.clone(),
+        bg_right,
+    ]
+    .concat();
+    assert!(query_28kb.len() > 24_000);
+
+    let mut q15_main = rustc_hash::FxHashSet::default();
+    crate::seeds::kmers(&query_28kb, 15, |km| {
+        q15_main.insert(km.canonical());
+    });
+    let scrub_main = |buf: &mut [u8]| {
+        for _ in 0..4 {
+            let mut hits = Vec::new();
+            crate::seeds::kmers(buf, 15, |km| {
+                if q15_main.contains(&km.canonical()) {
+                    hits.push(km.position + 7);
+                }
+            });
+            if hits.is_empty() {
+                break;
+            }
+            for pos in hits {
+                buf[pos] = flip(buf[pos]);
+            }
+        }
+    };
+
+    let fwd_cassette = mutate_snp_indel(&mut r, &fwd_target);
+    let rev_cassette = reverse_complement(&mutate_snp_indel(&mut r, &rev_target));
+    let mut multi_sep = random_bases(&mut r, 800);
+    scrub_main(&mut multi_sep);
+    let multi_cassette = [
+        mutate_snp_indel(&mut r, &multi_a),
+        multi_sep,
+        mutate_snp_indel(&mut r, &multi_b),
+    ]
+    .concat();
+    assert_ne!(fwd_cassette.len(), fwd_target.len());
+    assert_ne!(rev_cassette.len(), rev_target.len());
+
+    // Shared 3.6 kb scrubbed flanking context (> `core_margin = 3_152`) around each indel-bearing
+    // cassette plus scrubbed unique outer backbones so every plasmid pair shares an identical
+    // trimmed Case 4B core without accidental background 15-mer collisions.
+    let mut shared_flank_l = random_bases(&mut r, 3_600);
+    let mut shared_flank_r = random_bases(&mut r, 3_600);
+    scrub_main(&mut shared_flank_l);
+    scrub_main(&mut shared_flank_r);
+    let fwd_core = [shared_flank_l.clone(), fwd_cassette, shared_flank_r.clone()].concat();
+    let rev_core = [shared_flank_l.clone(), rev_cassette, shared_flank_r.clone()].concat();
+    let multi_core = [shared_flank_l, multi_cassette, shared_flank_r].concat();
+
+    let mk_plasmid = |rng: &mut rand::rngs::StdRng, core: &[u8], l: usize, r_len: usize| {
+        let mut left = random_bases(rng, l);
+        let mut right = random_bases(rng, r_len);
+        scrub_main(&mut left);
+        scrub_main(&mut right);
+        let mut seq = [left, core.to_vec(), right].concat();
+        scrub_main(&mut seq[..l + 32]);
+        let right_splice = l + core.len();
+        scrub_main(&mut seq[right_splice - 32..]);
+        seq
+    };
+    let entries_data = [
+        ("fwd_rep", mk_plasmid(&mut r, &fwd_core, 200, 200)),
+        ("fwd_f1", mk_plasmid(&mut r, &fwd_core, 12_000, 14_000)),
+        ("fwd_f2", mk_plasmid(&mut r, &fwd_core, 16_000, 10_000)),
+        ("fwd_f3", mk_plasmid(&mut r, &fwd_core, 18_400, 12_400)),
+        ("rev_rep", mk_plasmid(&mut r, &rev_core, 200, 200)),
+        ("rev_f1", mk_plasmid(&mut r, &rev_core, 12_000, 14_000)),
+        ("rev_f2", mk_plasmid(&mut r, &rev_core, 16_000, 10_000)),
+        ("rev_f3", mk_plasmid(&mut r, &rev_core, 18_400, 12_400)),
+        ("mul_rep", mk_plasmid(&mut r, &multi_core, 200, 200)),
+        ("mul_f1", mk_plasmid(&mut r, &multi_core, 12_000, 14_000)),
+    ];
+    let refs: Vec<(&str, &[u8])> = entries_data
+        .iter()
+        .map(|(n, s)| (*n, s.as_slice()))
+        .collect();
+    let shard = plasmids(directory.path(), &refs);
+
+    let contigs = [("q_28kb", query_28kb.clone())];
+    let dedup_cfg = ScreenConfig {
+        flank: 8_192,
+        dedup_windows: true,
+        rule: DecisionRule {
+            min_identity: 0.85,
+            min_fragment_identity: 0.85,
+            min_query_coverage: QueryCoverage::Bases(1_000),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..dedup_cfg.clone()
+    };
+
+    let (rep_d, sum_d) = screen(&shard, directory.path(), &contigs, &dedup_cfg);
+    let (rep_r, sum_r) = screen(&shard, directory.path(), &contigs, &raw_cfg);
+    assert_eq!(rep_d.len(), 10);
+    assert_eq!(
+        serde_json::to_string(&rep_d).unwrap(),
+        serde_json::to_string(&rep_r).unwrap(),
+        "indel-bearing forward/reverse/multi-chain mosaic Case 4B parity mismatch"
+    );
+    // Confirm indels actually occurred in the reported alignments across all groups.
+    for entry in &rep_d {
+        assert!(
+            entry.insertions + entry.deletions > 0,
+            "{} should have non-zero indels",
+            entry.entry
+        );
+    }
+    // 10 entries -> 3 group reps (1 forward single-chain, 1 reverse single-chain, 1 multi-chain
+    // with 2 chains), so dedup must save at least 8 alignments (3+3+2)!
+    assert!(
+        sum_d.alignments + 8 <= sum_r.alignments,
+        "expected indel-bearing Case 4B followers to be reused (dedup={} raw={})",
+        sum_d.alignments,
+        sum_r.alignments
+    );
+
+    // Directly verify `verify_trimmed_projection` returns `post_verified_trimmed == true` for all
+    // three indel-bearing Case 4B groups (forward, reverse, and multi-chain)!
+    let align_cfg = AlignStageConfig::default();
+    let pq = PreparedQuery::new_for_walks(&query_28kb, false, &align_cfg, false).unwrap();
+    let ws = AlignStageWorkspace::default();
+    for (rep_idx, fol_idx, core_len, exp_chains) in [
+        (0u32, 1u32, fwd_core.len() as u64, 1u64),
+        (4u32, 5u32, rev_core.len() as u64, 1u64),
+        (8u32, 9u32, multi_core.len() as u64, 2u64),
+    ] {
+        let rep_len = entries_data[rep_idx as usize].1.len() as u64;
+        let fol_start = 12_000u64 - 4_000;
+        let fol_end = 12_000u64 + core_len + 4_000;
+        let cands = vec![
+            LocatedCandidate {
+                located: LocatedEntry {
+                    entry: rep_idx,
+                    coverage_bound: 3_000,
+                    containment_estimate: 0.5,
+                    alignment_windows: vec![ContigWindows {
+                        contig: 0,
+                        ranges: std::iter::once(0..rep_len).collect(),
+                    }],
+                },
+                packed: shard.packed(rep_idx).unwrap(),
+            },
+            LocatedCandidate {
+                located: LocatedEntry {
+                    entry: fol_idx,
+                    coverage_bound: 3_000,
+                    containment_estimate: 0.5,
+                    alignment_windows: vec![ContigWindows {
+                        contig: 0,
+                        ranges: std::iter::once(fol_start..fol_end).collect(),
+                    }],
+                },
+                packed: shard.packed(fol_idx).unwrap(),
+            },
+        ];
+        let plan = build_dedup_plan(&cands, &pq, &align_cfg, false, true, no_stop()).unwrap();
+        assert_eq!(
+            plan.groups.len(),
+            1,
+            "rep_idx={rep_idx} should form 1 group"
+        );
+        assert!(plan.params.core_margin < plan.params.m_static);
+        assert!(plan.groups[0].any_trimmed);
+        let rep = &plan.groups[0].rep;
+        let (frags, work, limited) = entry_fragments(&EntryRequest {
+            packed: &cands[rep.cand_index].packed,
+            query: &pq,
+            located: &cands[rep.cand_index].located,
+            config: &align_cfg,
+            rule: &dedup_cfg.rule,
+            workspace: &ws,
+            control: no_stop(),
+        })
+        .unwrap();
+        assert_eq!(work.chains, exp_chains, "rep_idx={rep_idx}");
+        let (verified, no_walks) = verify_trimmed_projection(
+            &plan,
+            &pq,
+            rep,
+            &cands[rep.cand_index].packed,
+            &frags,
+            &work,
+            limited.as_ref(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            verified && no_walks,
+            "rep_idx={rep_idx}: expected post_verified_trimmed=true and no_walks=true"
+        );
+    }
+
+    // Also test an indel-bearing `min_anchors = 5` interleaved-diagonals counterexample where `C_1`
+    // itself has internal anchor drift (not just zero drift), confirming `chain_anchor_slice`
+    // rejects unsafe trimmed projection and preserves 100% parity with `dedup_windows = false`.
+    let drift_dir = tempfile::tempdir().unwrap();
+    let mut rd = rng(0xca55_013c);
+    let mut q_drift = random_bases(&mut rd, 26_000);
+    let q0 = 12_000usize;
+    let mutate_every = |src: &[u8], step: usize| -> Vec<u8> {
+        src.iter()
+            .enumerate()
+            .map(|(i, &b)| if i % step == step / 2 { flip(b) } else { b })
+            .collect()
+    };
+    let scheme = crate::test_support::parameters().scheme;
+    let seeder = crate::seeds::Seeder::new(scheme).unwrap();
+    let mut best_23 = random_bases(&mut rd, 23);
+    let mut best_hash = u64::MAX;
+    for _ in 0..20_000 {
+        let cand = random_bases(&mut rd, 23);
+        let mut h = u64::MAX;
+        seeder.query_kmers(&cand[..21], |km| h = km.hash);
+        if h < best_hash {
+            best_hash = h;
+            best_23 = cand;
+            if h < u64::MAX / 5_000 {
+                break;
+            }
+        }
+    }
+    q_drift[q0 + 500..q0 + 523].copy_from_slice(&best_23);
+
+    let mut q15 = rustc_hash::FxHashSet::default();
+    crate::seeds::kmers(&q_drift, 15, |km| {
+        q15.insert(km.canonical());
+    });
+    let scrub_15 = |buf: &mut [u8]| {
+        for _ in 0..4 {
+            let mut hits = Vec::new();
+            crate::seeds::kmers(buf, 15, |km| {
+                if q15.contains(&km.canonical()) {
+                    hits.push(km.position + 7);
+                }
+            });
+            if hits.is_empty() {
+                break;
+            }
+            for pos in hits {
+                buf[pos] = flip(buf[pos]);
+            }
+        }
+    };
+
+    let c0_in_core = 3_152usize;
+    let mut core = random_bases(&mut rd, c0_in_core + 2_440 + c0_in_core);
+    let mut left_ext = mutate_every(&q_drift[q0 - 1_550..q0 + 500], 10);
+    let last = left_ext.len() - 1;
+    left_ext[last] = flip(left_ext[last]);
+    core[c0_in_core - 1_650..c0_in_core + 400].copy_from_slice(&left_ext);
+    scrub_15(&mut core);
+
+    // Plant 9 strided anchors where `C_0` has 4 anchors (`rel_d = 0`) dropped by `min_anchors = 5`
+    // and `C_1` has 5 anchors with a +12 bp insertion drift between anchor 5 and anchor 7.
+    core[c0_in_core + 400..c0_in_core + 423].copy_from_slice(&best_23);
+    core[c0_in_core + 399] = flip(q_drift[q0 + 499]);
+    core[c0_in_core + 423] = flip(q_drift[q0 + 523]);
+    for (c_off, q_off) in [
+        (0usize, 0usize),
+        (808, 808),
+        (1_208, 1_308),
+        (1_608, 1_608),
+        (2_020, 2_108),
+        (2_420, 2_420),
+    ] {
+        core[c0_in_core + c_off..c0_in_core + c_off + 15]
+            .copy_from_slice(&q_drift[q0 + q_off..q0 + q_off + 15]);
+        core[c0_in_core + c_off - 1] = flip(q_drift[q0 + q_off - 1]);
+        core[c0_in_core + c_off + 15] = flip(q_drift[q0 + q_off + 15]);
+    }
+    let mut rep_l = random_bases(&mut rd, 48);
+    let mut rep_r = random_bases(&mut rd, 48);
+    scrub_15(&mut rep_l);
+    scrub_15(&mut rep_r);
+    let rep_seq = [rep_l, core.clone(), rep_r].concat();
+
+    let mut outer_block = mutate_every(&q_drift[q0 - 7_400..q0 - 3_400], 10);
+    scrub_15(&mut outer_block);
+    let mut fol_l = random_bases(&mut rd, 8_000);
+    let mut fol_mid = random_bases(&mut rd, 348);
+    let mut fol_r = random_bases(&mut rd, 8_000);
+    scrub_15(&mut fol_l);
+    scrub_15(&mut fol_mid);
+    scrub_15(&mut fol_r);
+    let mut fol_seq = [fol_l, outer_block, fol_mid, core, fol_r].concat();
+    scrub_15(&mut fol_seq[..15_500 - c0_in_core]);
+    scrub_15(&mut fol_seq[15_500 + 2_440 + c0_in_core..]);
+
+    let drift_shard = plasmids(
+        drift_dir.path(),
+        &[("dc_rep", &rep_seq), ("dc_fol", &fol_seq)],
+    );
+    let mut d_align = AlignStageConfig::default();
+    d_align.chains.min_anchors = 5;
+    let d_cfg = ScreenConfig {
+        flank: 8_192,
+        dedup_windows: true,
+        align: d_align,
+        rule: DecisionRule {
+            min_identity: 0.70,
+            min_fragment_identity: 0.70,
+            min_query_coverage: QueryCoverage::Bases(1_000),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let r_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..d_cfg.clone()
+    };
+    let d_contigs = [("q_dc", q_drift)];
+    let (dr_d, _) = screen(&drift_shard, drift_dir.path(), &d_contigs, &d_cfg);
+    let (dr_r, _) = screen(&drift_shard, drift_dir.path(), &d_contigs, &r_cfg);
+    assert_eq!(dr_d.len(), 2);
+    assert_eq!(
+        serde_json::to_string(&dr_d).unwrap(),
+        serde_json::to_string(&dr_r).unwrap(),
+        "drifting interleaved-diagonals Case 4B parity mismatch"
+    );
+    let cov_rep = dr_d
+        .iter()
+        .find(|e| e.entry == "dc_rep")
+        .unwrap()
+        .covered_bases;
+    let cov_fol = dr_d
+        .iter()
+        .find(|e| e.entry == "dc_fol")
+        .unwrap()
+        .covered_bases;
+    assert!(
+        cov_fol > cov_rep + 1_000,
+        "dc_fol must recover outer-flank block ({cov_fol} vs {cov_rep})"
+    );
+}
+
 /// Regression test 4 (`keep_within_limits = true` on a multi-window candidate): `Collected::keeping_best`
 /// uses `limit - limit / 8` and charges `HELD_BYTES` per fragment; dedup must match direct
 /// `entry_fragments` bit-for-bit across tight fragment limits.

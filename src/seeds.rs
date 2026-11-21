@@ -503,6 +503,125 @@ impl Seeder {
         }
     }
 
+    /// Streams the salted canonical hashes of every k-mer of `query` in order, invoking `emit`
+    /// with non-empty slices of up to 64 hashes so callers can probe filters in prefetched batches
+    /// without per-k-mer position/strand packing or closure branches.
+    pub(crate) fn query_kmer_hashes(&self, query: &[u8], mut emit: impl FnMut(&[u64])) {
+        const HASH_BATCH: usize = 64;
+        let k = usize::from(self.scheme.k);
+        let mask = kmer_mask(k as u32);
+        let rev_shift = 2 * (k - 1);
+        let rev_base = [
+            3u64 << rev_shift,
+            2u64 << rev_shift,
+            1u64 << rev_shift,
+            0u64,
+        ];
+        let use_avx2 = simd::has_avx2();
+        let mut codes = [0u8; CODE_BLOCK];
+        let mut batch = [0u64; HASH_BATCH];
+        let mut n = 0usize;
+        let mut start = 0usize;
+
+        while start < query.len() {
+            let rel_end = simd::find_non_acgt_with(&query[start..], use_avx2);
+            let end = start + rel_end;
+            if rel_end >= k {
+                let run = &query[start..end];
+                let (mut forward, mut reverse, mut counts) = (0u64, 0u64, 0u32);
+                for &byte in &run[..k - 1] {
+                    let code = clean_base_code(byte);
+                    counts += COUNT_DELTA[code as usize];
+                    forward = (forward << 2) | code;
+                    reverse = (reverse >> 2) | rev_base[code as usize];
+                }
+                let first_code = clean_base_code(run[k - 1]);
+                counts += COUNT_DELTA[first_code as usize];
+                forward = ((forward << 2) | first_code) & mask;
+                reverse = (reverse >> 2) | rev_base[first_code as usize];
+                let (canon, salt) = self.canon_and_salt(forward, reverse, counts);
+                batch[n] = jamhash::jamhash_u64(canon) ^ salt;
+                n += 1;
+                if n == HASH_BATCH {
+                    emit(&batch);
+                    n = 0;
+                }
+
+                for chunk in run[k..].chunks(CODE_BLOCK) {
+                    let len = chunk.len();
+                    simd::ascii_to_2bit_with(chunk, &mut codes[..len], use_avx2);
+                    let (octets, rem) = codes[..len].as_chunks::<8>();
+                    for &octet in octets {
+                        if n > HASH_BATCH - 8 {
+                            emit(&batch[..n]);
+                            n = 0;
+                        }
+                        let mut canons = [0u64; 8];
+                        let mut salts = [0u64; 8];
+                        for lane in 0..8 {
+                            let code = usize::from(octet[lane]);
+                            let out = ((forward >> rev_shift) & 3) as usize;
+                            counts = counts + COUNT_DELTA[code] - COUNT_DELTA[out];
+                            forward = ((forward << 2) | code as u64) & mask;
+                            reverse = (reverse >> 2) | rev_base[code];
+                            let (canon, salt) = self.canon_and_salt(forward, reverse, counts);
+                            canons[lane] = canon;
+                            salts[lane] = salt;
+                        }
+                        batch[n] = jamhash::jamhash_u64(canons[0]) ^ salts[0];
+                        batch[n + 1] = jamhash::jamhash_u64(canons[1]) ^ salts[1];
+                        batch[n + 2] = jamhash::jamhash_u64(canons[2]) ^ salts[2];
+                        batch[n + 3] = jamhash::jamhash_u64(canons[3]) ^ salts[3];
+                        batch[n + 4] = jamhash::jamhash_u64(canons[4]) ^ salts[4];
+                        batch[n + 5] = jamhash::jamhash_u64(canons[5]) ^ salts[5];
+                        batch[n + 6] = jamhash::jamhash_u64(canons[6]) ^ salts[6];
+                        batch[n + 7] = jamhash::jamhash_u64(canons[7]) ^ salts[7];
+                        n += 8;
+                        if n == HASH_BATCH {
+                            emit(&batch);
+                            n = 0;
+                        }
+                    }
+                    for &c in rem {
+                        let out = ((forward >> rev_shift) & 3) as usize;
+                        let code = usize::from(c);
+                        counts = counts + COUNT_DELTA[code] - COUNT_DELTA[out];
+                        forward = ((forward << 2) | code as u64) & mask;
+                        reverse = (reverse >> 2) | rev_base[code];
+                        let (canon, salt) = self.canon_and_salt(forward, reverse, counts);
+                        batch[n] = jamhash::jamhash_u64(canon) ^ salt;
+                        n += 1;
+                        if n == HASH_BATCH {
+                            emit(&batch);
+                            n = 0;
+                        }
+                    }
+                }
+            }
+            start = end + 1;
+        }
+        if n > 0 {
+            emit(&batch[..n]);
+        }
+    }
+
+    #[inline(always)]
+    fn canon_and_salt(&self, forward: u64, reverse: u64, counts: u32) -> (u64, u64) {
+        let backward = reverse < forward;
+        let canonical = if backward { reverse } else { forward };
+        let a = (counts & 0xff) as usize;
+        let c = ((counts >> 8) & 0xff) as usize;
+        let g = ((counts >> 16) & 0xff) as usize;
+        let t = (counts >> 24) as usize;
+        let (c0, c1, c2) = if backward { (t, g, c) } else { (a, c, g) };
+        let salt = if self.passes_counts(c0, c1, c2) {
+            0
+        } else {
+            LOW_COMPLEXITY_SALT
+        };
+        (canonical, salt)
+    }
+
     /// Calls `emit` for every k-mer with one substitution against a k-mer of the query (3 k per
     /// query k-mer), at the start of the query k-mer, so a seed with one mismatch is found too.
     pub fn query_neighbours(&self, query: &[u8], mut emit: impl FnMut(Kmer)) {
@@ -746,6 +865,11 @@ pub fn kmers(sequence: &[u8], k: u8, mut visit: impl FnMut(KmerCode)) {
         }
         start = end + 1;
     }
+}
+
+/// Counts ASCII DNA bases (`ACGTacgt`) in `bytes` using runtime-dispatched AVX2 or 8-byte SWAR.
+pub(crate) fn count_acgt(bytes: &[u8]) -> usize {
+    simd::count_acgt_with(bytes, simd::has_avx2())
 }
 
 /// The 2-bit code of a base (A 0, C 1, G 2, T 3, either case), `None` for any other byte.

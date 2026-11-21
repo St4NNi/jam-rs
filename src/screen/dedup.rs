@@ -6,7 +6,7 @@
 use super::ScreenError;
 use crate::align::{
     Anchor, AnchorConfig, CHAINING_BYTES, Chain, DRIFT_MARGIN, FIRST_EXTENSION,
-    SINGLE_ANCHOR_BASES, anchor_bytes_for,
+    SINGLE_ANCHOR_BASES, Strand, anchor_bytes_for, chain_anchor_slice, split_by_drift,
 };
 use crate::decide::Fragment;
 use crate::index::PackedSequence;
@@ -17,7 +17,7 @@ use crate::search::{
 use crate::seeds::{base_code, kmers};
 use crate::storage::lock;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use std::ops::Range;
@@ -224,6 +224,17 @@ fn query_is_periodic(query: &[u8], circular: bool, a: usize) -> bool {
                 .enumerate()
                 .all(|(at, base)| base.eq_ignore_ascii_case(&query[at % candidate]))
     })
+}
+
+/// Per-strand unique-occurrence anchors reconstructed from a window's hit slice.
+type UniqueStrandAnchors = (Vec<Anchor>, Vec<Anchor>);
+
+/// Summary of matching `a`-mers inside a window's `[hit_lo..hit_hi]` slice.
+struct HitSliceStats {
+    anchor_count: usize,
+    q_hit_lo: u64,
+    q_hit_hi: u64,
+    unique_anchors: Option<UniqueStrandAnchors>,
 }
 
 /// Fast L2-filtered open-addressing set of all canonical anchor `a`-mers of a batch query
@@ -462,23 +473,19 @@ impl BatchKmerSet {
     /// Scans `hit_slice` (window slice `hit_lo..hit_hi`) to compute:
     /// - exact strided anchor count,
     /// - exact `[q_hit_lo..q_hit_hi]` query span covered by matching `a`-mers, and
-    /// - exact reconstructed `Vec<Anchor>` when every matching strided `a`-mer has `count == 1`
-    ///   (unique non-palindromic query occurrence) and lies on one strand (`None` otherwise).
-    fn hit_slice_stats(
-        &self,
-        hit_slice: &[u8],
-        hit_lo: usize,
-        window_len: usize,
-    ) -> (usize, u64, u64, Option<Vec<Anchor>>) {
+    /// - exact reconstructed `(forward_anchors, reverse_anchors)` sorted ascending by `(contig,
+    ///   query)` when every matching strided `a`-mer has `count == 1` (unique non-palindromic
+    ///   query occurrence), or `None` otherwise.
+    fn hit_slice_stats(&self, hit_slice: &[u8], hit_lo: usize, window_len: usize) -> HitSliceStats {
         let stride = usize::from(self.stride);
         let a = u64::from(self.a);
         let a_u32 = u32::from(self.a);
-        let len_u32 = window_len as u32;
+        let len_u32 = u32::try_from(window_len).ok();
         let mut anchor_count = 0usize;
         let mut q_hit_lo = u64::MAX;
         let mut q_hit_hi = 0u64;
-        let mut unique_anchors: Option<Vec<Anchor>> = Some(Vec::new());
-        let mut seen_strand: Option<crate::align::Strand> = None;
+        let mut unique_anchors: Option<UniqueStrandAnchors> =
+            len_u32.map(|_| (Vec::new(), Vec::new()));
 
         kmers(hit_slice, self.a, |kmer| {
             if let Some(m) = self.lookup(kmer.canonical()) {
@@ -487,29 +494,22 @@ impl BatchKmerSet {
                 let start = hit_lo + kmer.position;
                 if start.is_multiple_of(stride) {
                     anchor_count = anchor_count.saturating_add(m.count as usize);
-                    if let Some(list) = unique_anchors.as_mut() {
+                    if let Some((fwd, rev)) = unique_anchors.as_mut() {
                         if m.count != 1 {
                             unique_anchors = None;
                         } else {
                             let w_rev_canon = kmer.reverse < kmer.forward;
                             let is_rev = w_rev_canon != m.first_rev_canon;
-                            let strand = if is_rev {
-                                crate::align::Strand::Reverse
+                            if is_rev {
+                                rev.push(Anchor {
+                                    strand: Strand::Reverse,
+                                    contig: len_u32.unwrap() - a_u32 - start as u32,
+                                    query: m.min_q,
+                                });
                             } else {
-                                crate::align::Strand::Forward
-                            };
-                            if seen_strand.is_some_and(|s| s != strand) {
-                                unique_anchors = None;
-                            } else {
-                                seen_strand = Some(strand);
-                                let contig = if is_rev {
-                                    len_u32 - a_u32 - start as u32
-                                } else {
-                                    start as u32
-                                };
-                                list.push(Anchor {
-                                    strand,
-                                    contig,
+                                fwd.push(Anchor {
+                                    strand: Strand::Forward,
+                                    contig: start as u32,
                                     query: m.min_q,
                                 });
                             }
@@ -518,12 +518,15 @@ impl BatchKmerSet {
                 }
             }
         });
-        if let Some(list) = unique_anchors.as_mut()
-            && seen_strand.is_some_and(crate::align::Strand::is_reverse)
-        {
-            list.reverse();
+        if let Some((_, rev)) = unique_anchors.as_mut() {
+            rev.reverse();
         }
-        (anchor_count, q_hit_lo, q_hit_hi, unique_anchors)
+        HitSliceStats {
+            anchor_count,
+            q_hit_lo,
+            q_hit_hi,
+            unique_anchors,
+        }
     }
 }
 
@@ -534,7 +537,6 @@ pub(super) struct DedupParams {
     pub a: u64,
     pub stride: u64,
     pub query_len: u64,
-    pub max_gap: u32,
     pub min_anchors: u32,
     pub max_drift: u64,
     pub drift_margin: u64,
@@ -545,6 +547,7 @@ pub(super) struct DedupParams {
     pub m_static: u64,
     pub core_margin: u64,
     pub max_silent_acgt_run: u64,
+    pub max_examined: u64,
     pub min_chain_identity: f64,
     pub low_complexity_walks: bool,
     pub allow_trim_and_empty: bool,
@@ -599,7 +602,6 @@ impl DedupParams {
             a,
             stride,
             query_len,
-            max_gap,
             min_anchors,
             max_drift,
             drift_margin,
@@ -610,6 +612,7 @@ impl DedupParams {
             m_static,
             core_margin,
             max_silent_acgt_run,
+            max_examined: config.max_examined,
             min_chain_identity: config.min_chain_identity,
             low_complexity_walks,
             allow_trim_and_empty,
@@ -722,52 +725,53 @@ pub(super) fn prepared_bytes_upper(window_len: usize, anchors: u64) -> usize {
     bases_upper.saturating_add(chain_upper)
 }
 
-/// Exact single-chain reach check: when `anchors` is the complete single-strand unique-occurrence
-/// anchor list of `rep` and every consecutive step lies on the exact same diagonal (`drift == 0`)
-/// within `max_gap`, descending predecessor scan with strict `>` and subadditivity of
-/// `min(step, a)` guarantees `links[i].previous == i - 1` and strictly increasing scores for all
-/// `i >= 1`. Thus `C_0` provably equals the entire slice `anchors[0..]` (never dropped for
-/// `path.len() < fewest` and never split by `split_by_drift`), giving an exact tight upper bound
-/// on `align_chain_kernel`'s final `narrow` and required margin.
-fn single_chain_needed_margin(
-    params: &DedupParams,
-    anchors: &[Anchor],
-    frag: &Fragment,
-) -> Option<u64> {
-    let fewest = if params.query_len <= u64::from(SINGLE_ANCHOR_BASES) {
-        1
-    } else {
-        params.min_anchors
-    };
-    if anchors.is_empty() || anchors.len() < fewest as usize {
+/// Exact per-chain-part margin bound replicating `ChainGeometry::new` and `align_chain_kernel`'s
+/// `narrow` widening schedule for a drift-split chain part and its corresponding aligned fragment.
+fn chain_part_needed_margin(params: &DedupParams, part: &Chain, frag: &Fragment) -> Option<u64> {
+    if part.anchors.is_empty()
+        || part.anchors.len() != part.offsets.len()
+        || part.strand != frag.alignment.strand
+    {
         return None;
     }
-    let max_gap = i64::from(params.max_gap);
-    for pair in anchors.windows(2) {
-        let (prev, curr) = (pair[0], pair[1]);
-        let contig_step = i64::from(curr.contig) - i64::from(prev.contig);
-        let query_step = i64::from(curr.query) - i64::from(prev.query);
-        if contig_step <= 0 || contig_step > max_gap || query_step != contig_step {
-            return None;
-        }
-    }
-    // All anchors lie on one diagonal (`total_drift == 0`), so `ChainGeometry::new` sets
-    // `margin = DRIFT_MARGIN`, `centre = 0`, and `band = band_width.max(DRIFT_MARGIN)`.
-    let c_margin = u64::from(DRIFT_MARGIN);
-    let c_band = params.band_width.max(c_margin);
+    let first_contig = u64::from(part.anchors[0].contig);
+    let (low, high) = part.anchors.iter().zip(&part.offsets).fold(
+        (0i64, 0i64),
+        |(low, high), (anchor, &offset)| {
+            let diagonal = i64::from(anchor.contig) - first_contig as i64 - i64::from(offset);
+            (low.min(diagonal), high.max(diagonal))
+        },
+    );
+    let drift = low.unsigned_abs().max(high.unsigned_abs());
+    let c_margin = drift.saturating_add(u64::from(DRIFT_MARGIN));
+    let c_band = if c_margin > params.band_width {
+        let centre = low + (high - low) / 2;
+        let half = (high - centre)
+            .max(centre - low)
+            .unsigned_abs()
+            .saturating_add(u64::from(DRIFT_MARGIN));
+        params.band_width.max(half)
+    } else {
+        params.band_width.max(c_margin)
+    };
+
     let mut narrow = FIRST_EXTENSION;
     while narrow <= c_margin {
         narrow = narrow.saturating_mul(4);
     }
     narrow = narrow.min(params.query_len);
 
-    let first_q = u64::from(anchors[0].query);
-    let last_q_end = u64::from(anchors[anchors.len() - 1].query).saturating_add(params.a);
+    let first_q = u64::from(part.anchors[0].query);
+    let last_q_end = u64::from(part.anchors[part.anchors.len() - 1].query).saturating_add(params.a);
     let qi = frag.alignment.query_interval;
     let max_ext = first_q
         .saturating_sub(qi.start)
         .max(qi.end.saturating_sub(last_q_end));
-    let threshold = max_ext.saturating_add(c_band);
+    // `runs_into_edge` checks `aligned_start <= c_margin` / `query_span - aligned_end <= c_margin`,
+    // while diagonal-band contig clipping inside `B_N` is strictly bounded by `max_ext + c_band`.
+    // Using `c_margin.max(c_band)` is sound both when `c_band > c_margin` (wide custom band) and
+    // when `c_margin > c_band` (drifting chain centered on `(low + high) / 2`).
+    let threshold = max_ext.saturating_add(c_margin.max(c_band));
     while narrow <= threshold && narrow < params.query_len {
         narrow = narrow.saturating_mul(4).min(params.query_len);
     }
@@ -782,12 +786,60 @@ fn single_chain_needed_margin(
     Some(needed)
 }
 
+/// Exact indel-tolerant Case 4B reach proof using `chain_anchor_slice` + `split_by_drift` on
+/// `rep`'s complete unique-occurrence anchor slices (`fwd`, `rev`). Because callers guarantee
+/// `no_walks == true` (`dense_above == None`, `low == None`), `align_work.widenings == 0`,
+/// `align_work.redundant_chains == 0`, and `align_work.chains == align_work.alignments ==
+/// fragments.len()`, matching `parts.len() == fragments.len()` (with `min_chain_identity <= 0.0`
+/// whenever `parts.len() > 1`) proves every `parts[i]` aligned 1-to-1 to `fragments[i]` with zero
+/// leftover re-alignments.
+fn exact_chains_needed_margin(
+    query: &PreparedQuery,
+    params: &DedupParams,
+    fwd: &[Anchor],
+    rev: &[Anchor],
+    fragments: &[Fragment],
+) -> Option<u64> {
+    let table = query.table();
+    let mut raw_chains = Vec::new();
+    if !fwd.is_empty() {
+        raw_chains.extend(chain_anchor_slice(table, fwd, params.max_examined).ok()?);
+    }
+    if !rev.is_empty() {
+        raw_chains.extend(chain_anchor_slice(table, rev, params.max_examined).ok()?);
+    }
+    let fewest = if params.query_len <= u64::from(SINGLE_ANCHOR_BASES) {
+        1
+    } else {
+        params.min_anchors
+    };
+    debug_assert_eq!(fewest, table.fewest_anchors());
+    let max_drift = u32::try_from(params.max_drift).ok()?;
+    let parts: Vec<Chain> = raw_chains
+        .iter()
+        .flat_map(|chain| split_by_drift(chain, max_drift, fewest))
+        .collect();
+    if parts.is_empty() || parts.len() != fragments.len() {
+        return None;
+    }
+    if parts.len() > 1 && params.min_chain_identity > 0.0 {
+        return None;
+    }
+    let mut needed = 0u64;
+    for (part, frag) in parts.iter().zip(fragments) {
+        needed = needed.max(chain_part_needed_margin(params, part, frag)?);
+    }
+    Some(needed)
+}
+
 /// Verifies after aligning a group representative `rep` whether:
 /// 1. `post_verified_trimmed`: every flank-trimmed projection from `rep` is 100% mathematically
 ///    guaranteed to match independent alignment bit-for-bit, and
 /// 2. `no_walks`: `rep` (and every follower with identical core) provably executes zero dense walks.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn verify_trimmed_projection(
     plan: &DedupPlan,
+    query: &PreparedQuery,
     rep: &WindowRef,
     rep_packed: &PackedSequence,
     fragments: &[Fragment],
@@ -797,9 +849,8 @@ pub(super) fn verify_trimmed_projection(
 ) -> Result<(bool, bool), ScreenError> {
     let params = &plan.params;
     let kmer_set = plan.kmer_set.as_ref();
-    type HitStats = (usize, u64, u64, Option<Vec<Anchor>>);
-    let mut cached_stats: Option<HitStats> = None;
-    let load_hit_stats = |ks: &BatchKmerSet| -> Result<HitStats, ScreenError> {
+    let mut cached_stats: Option<HitSliceStats> = None;
+    let load_hit_stats = |ks: &BatchKmerSet| -> Result<HitSliceStats, ScreenError> {
         let mut hit_buf = Vec::new();
         let abs_lo = rep.range_start + rep.hit_lo as u64;
         let abs_hi = rep.range_start + rep.hit_hi as u64;
@@ -821,7 +872,7 @@ pub(super) fn verify_trimmed_projection(
                 Some(stats) => stats,
                 None => cached_stats.insert(load_hit_stats(ks)?),
             };
-            anchor_bytes_for(stats.0, params.min_anchors) <= CHAINING_BYTES
+            anchor_bytes_for(stats.anchor_count, params.min_anchors) <= CHAINING_BYTES
         }
     } else {
         false
@@ -875,19 +926,22 @@ pub(super) fn verify_trimmed_projection(
         Some(stats) => stats,
         None => cached_stats.insert(load_hit_stats(ks)?),
     };
-    let &(_, q_hit_lo, q_hit_hi, ref unique_anchors) = stats;
+    let HitSliceStats {
+        q_hit_lo,
+        q_hit_hi,
+        ref unique_anchors,
+        ..
+    } = *stats;
     if q_hit_lo >= q_hit_hi {
         return Ok((false, no_walks));
     }
 
-    // Tight single-chain proof: exact chain boundaries and drift when all strided anchors have
-    // unique query occurrences on one strand and form a single positive-gain unsplit chain.
-    if align_work.chains == 1
-        && align_work.redundant_chains == 0
-        && params.min_chain_identity <= 0.0
-        && let Some(anchors) = unique_anchors.as_deref()
-        && anchors.len() as u64 == align_work.anchors
-        && let Some(needed) = single_chain_needed_margin(params, anchors, &fragments[0])
+    // Exact indel-tolerant proof: replay `chain_anchor_slice` + `split_by_drift` on `rep`'s
+    // unique-occurrence anchor slices to get each chain part's exact `ChainGeometry` and reach.
+    if align_work.redundant_chains == 0
+        && let Some((fwd, rev)) = unique_anchors.as_ref()
+        && (fwd.len() + rev.len()) as u64 == align_work.anchors
+        && let Some(needed) = exact_chains_needed_margin(query, params, fwd, rev, fragments)
         && params.core_margin >= needed
     {
         return Ok((true, no_walks));
@@ -1091,7 +1145,7 @@ pub(super) fn build_dedup_plan_with_cap(
         .collect();
 
     let mut parsed: Vec<WindowScan> = Vec::with_capacity(scanned.len());
-    let mut freq: HashMap<CoreBucketKey, usize> = HashMap::new();
+    let mut freq: FxHashMap<CoreBucketKey, usize> = FxHashMap::default();
     for item in scanned {
         let item = item?;
         if let WindowScan::HasHits {
@@ -1133,8 +1187,8 @@ pub(super) fn build_dedup_plan_with_cap(
     struct PendingGroup {
         members: Vec<WindowRef>,
     }
-    let mut buckets: HashMap<CoreBucketKey, Vec<usize>> = HashMap::new();
-    let mut rep_bases: HashMap<usize, Vec<u8>> = HashMap::new();
+    let mut buckets: FxHashMap<CoreBucketKey, Vec<usize>> = FxHashMap::default();
+    let mut rep_bases: FxHashMap<usize, Vec<u8>> = FxHashMap::default();
     let mut pending_groups: Vec<PendingGroup> = Vec::new();
     let mut retained_rep_bytes = 0usize;
     let mut cand_buf: Vec<u8> = Vec::new();
