@@ -715,6 +715,7 @@ mod tests {
     use rand::RngExt;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+    use std::sync::atomic::Ordering;
 
     const MAP_BYTES: u64 = 4 << 10;
     const TEST_ENTRIES: u32 = 5_000;
@@ -1258,5 +1259,179 @@ mod tests {
         shared.reset_page_crc_checks();
         assert_eq!(shared.find_seeds(&keys).unwrap(), first_found);
         assert_eq!(shared.page_crc_checks(), 0);
+    }
+
+    /// Simulates a non-tmpfs block device (e.g. OpenStack Cinder PVC) supporting both batched
+    /// `read_ranges_at` (cold multi-span I/O) and persistent `with_mapped` (warm page-cache I/O).
+    struct BatchedMapped {
+        bytes: Vec<u8>,
+        batched_calls: std::sync::atomic::AtomicU64,
+        batched_ranges: std::sync::atomic::AtomicU64,
+        mapped_calls: std::sync::atomic::AtomicU64,
+    }
+
+    impl BatchedMapped {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                bytes,
+                batched_calls: Default::default(),
+                batched_ranges: Default::default(),
+                mapped_calls: Default::default(),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.batched_calls.store(0, Ordering::Relaxed);
+            self.batched_ranges.store(0, Ordering::Relaxed);
+            self.mapped_calls.store(0, Ordering::Relaxed);
+        }
+    }
+
+    impl ReadAt for BatchedMapped {
+        fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+            self.bytes.read_exact_at(offset, buffer)
+        }
+
+        fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
+            self.batched_calls.fetch_add(1, Ordering::Relaxed);
+            self.batched_ranges
+                .fetch_add(ranges.len() as u64, Ordering::Relaxed);
+            for (offset, buffer) in ranges {
+                self.bytes.read_exact_at(*offset, buffer)?;
+            }
+            Ok(())
+        }
+
+        fn size(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+            self.mapped_calls.fetch_add(1, Ordering::Relaxed);
+            let start = offset as usize;
+            let end = start + length as usize;
+            if end > self.bytes.len() {
+                return false;
+            }
+            visit(&self.bytes[start..end]);
+            true
+        }
+
+        fn prefers_batched_reads(&self, offset: u64, length: u64) -> bool {
+            offset
+                .checked_add(length)
+                .is_some_and(|end| end <= self.size())
+        }
+    }
+
+    #[test]
+    fn hybrid_cold_batched_then_warm_mapped_and_mixed_batches() {
+        let directory = tempfile::tempdir().unwrap();
+        let (seeds, multi_sets) = random_seeds(10);
+        let shape = SeedFileShape {
+            bucket_bits: 10,
+            overflow_bucket_bits: 8,
+            page_bits: 10,
+            entries: u64::from(TEST_ENTRIES),
+            locators: true,
+        };
+        let reference = write(directory.path(), &seeds, &multi_sets, shape);
+        let bytes = std::fs::read(directory.path().join("seeds-10")).unwrap();
+        let keys: Vec<u64> = seeds.keys().copied().collect();
+        let expected = reference.find_seeds(&keys).unwrap();
+
+        let source = Arc::new(BatchedMapped::new(bytes.clone()));
+        let file = SeedFile::open(source.clone()).unwrap();
+        source.reset_counts();
+
+        // 1. First read of widely spaced sparse main keys (gaps > 8 KiB join_gap) is cold ->
+        // submits multiple non-contiguous ranges in `read_ranges_at`, verifies CRCs, and marks
+        // pages verified.
+        let main_count = keys.partition_point(|&k| !is_overflow_key(k));
+        let stride = (main_count / 5).max(1);
+        let sparse_idx: Vec<usize> = (0..main_count).step_by(stride).collect();
+        let sparse_keys: Vec<u64> = sparse_idx.iter().map(|&i| keys[i]).collect();
+        let sparse_expected: Vec<_> = sparse_idx.iter().map(|&i| expected[i]).collect();
+        let sparse_got = file.find_seeds(&sparse_keys).unwrap();
+        assert_eq!(sparse_got, sparse_expected);
+        assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
+        assert!(source.batched_ranges.load(Ordering::Relaxed) >= 2);
+        assert!(file.page_crc_checks() > 0);
+
+        // 2. Repeat read of the exact same verified sparse keys is warm -> zero `read_ranges_at`,
+        // zero CRC re-hashing, served via persistent `with_mapped`.
+        source.reset_counts();
+        file.reset_page_crc_checks();
+        assert_eq!(file.find_seeds(&sparse_keys).unwrap(), sparse_expected);
+        assert_eq!(source.batched_calls.load(Ordering::Relaxed), 0);
+        assert!(source.mapped_calls.load(Ordering::Relaxed) >= 1);
+        assert_eq!(file.page_crc_checks(), 0);
+
+        // 3. Mixed batch over ALL keys (already-verified sparse pages + unverified remaining
+        // pages) uses `read_ranges_at` for cold spans and `with_mapped` for warm spans, preserving
+        // exact output order.
+        source.reset_counts();
+        file.reset_page_crc_checks();
+        assert_eq!(file.find_seeds(&keys).unwrap(), expected);
+        assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
+        assert!(source.mapped_calls.load(Ordering::Relaxed) >= 1);
+        assert!(file.page_crc_checks() > 0);
+
+        // 4. Subsequent full read is 100% warm via `with_mapped` with zero CRC checks.
+        source.reset_counts();
+        file.reset_page_crc_checks();
+        assert_eq!(file.find_seeds(&keys).unwrap(), expected);
+        assert_eq!(source.batched_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(file.page_crc_checks(), 0);
+
+        // 5. Locator buckets follow the exact same cold-batched -> warm-mapped transition.
+        let mut main_buckets: Vec<u32> = expected
+            .iter()
+            .flatten()
+            .filter(|s| !s.overflow)
+            .map(|s| s.bucket)
+            .collect();
+        main_buckets.sort_unstable();
+        main_buckets.dedup();
+        source.reset_counts();
+        file.reset_page_crc_checks();
+        let mut locs_cold = Vec::new();
+        file.read_locator_buckets(&main_buckets, |bucket, part| {
+            part.for_each(|place, rank, value| {
+                locs_cold.push((bucket, place, rank, value));
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
+        assert!(file.page_crc_checks() > 0);
+
+        source.reset_counts();
+        file.reset_page_crc_checks();
+        let mut locs_warm = Vec::new();
+        file.read_locator_buckets(&main_buckets, |bucket, part| {
+            part.for_each(|place, rank, value| {
+                locs_warm.push((bucket, place, rank, value));
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert_eq!(locs_warm, locs_cold);
+        assert_eq!(source.batched_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(file.page_crc_checks(), 0);
+
+        // 6. Corrupted page on cold batched path fails CRC and stays unverified on retry.
+        let mut bad_bytes = bytes;
+        bad_bytes[file.sketch_part().start as usize + 5] ^= 0xff;
+        let bad_source = Arc::new(BatchedMapped::new(bad_bytes));
+        let bad_file = SeedFile::open(bad_source).unwrap();
+        assert!(matches!(
+            bad_file.find_seeds(&keys),
+            Err(IndexError::Checksum(_))
+        ));
+        assert!(matches!(
+            bad_file.find_seeds(&keys),
+            Err(IndexError::Checksum(_))
+        ));
     }
 }

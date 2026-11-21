@@ -56,6 +56,23 @@ pub trait ReadAt: Send + Sync {
     fn with_mapped(&self, _offset: u64, _length: u64, _visit: &mut dyn FnMut(&[u8])) -> bool {
         false
     }
+
+    /// Fills each `(offset, buffer)` range from the source, failing if any range lies past the
+    /// end or fails to read. Sources backed by asynchronous local I/O may submit ranges in
+    /// concurrent batches; the default reads each range in order with `read_exact_at`.
+    fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
+        for (offset, buffer) in ranges {
+            self.read_exact_at(*offset, buffer)?;
+        }
+        Ok(())
+    }
+
+    /// Whether cold multi-span reads within `offset..offset + length` should use batched
+    /// `read_ranges_at` (for example Linux `io_uring` on block storage) rather than synchronous
+    /// page faults through `with_mapped`.
+    fn prefers_batched_reads(&self, _offset: u64, _length: u64) -> bool {
+        false
+    }
 }
 
 /// What one read of a source costs beyond its bytes. Two ranges are read as one when the bytes
@@ -125,6 +142,48 @@ impl<T: ReadAt + ?Sized> ReadAt for Box<T> {
 
     fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
         (**self).with_mapped(offset, length, visit)
+    }
+
+    fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
+        (**self).read_ranges_at(ranges)
+    }
+
+    fn prefers_batched_reads(&self, offset: u64, length: u64) -> bool {
+        (**self).prefers_batched_reads(offset, length)
+    }
+}
+
+impl<T: ReadAt + ?Sized> ReadAt for std::sync::Arc<T> {
+    fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        (**self).read_exact_at(offset, buffer)
+    }
+
+    fn size(&self) -> u64 {
+        (**self).size()
+    }
+
+    fn will_need(&self, offset: u64, length: u64) {
+        (**self).will_need(offset, length)
+    }
+
+    fn version(&self) -> io::Result<u64> {
+        (**self).version()
+    }
+
+    fn read_cost(&self) -> ReadCost {
+        (**self).read_cost()
+    }
+
+    fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        (**self).with_mapped(offset, length, visit)
+    }
+
+    fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
+        (**self).read_ranges_at(ranges)
+    }
+
+    fn prefers_batched_reads(&self, offset: u64, length: u64) -> bool {
+        (**self).prefers_batched_reads(offset, length)
     }
 }
 
@@ -319,5 +378,29 @@ mod tests {
         );
         assert!(data.read_exact_at(u64::MAX, &mut buffer).is_err());
         assert_eq!(data.size(), 100);
+
+        // Default `read_ranges_at` plus `Box<T>` and `Arc<T>` forwarding.
+        let mut a = [0u8; 5];
+        let mut b = [0u8; 7];
+        data.read_ranges_at(&mut [(10, &mut a), (90, &mut b)])
+            .unwrap();
+        assert_eq!(a, [10, 11, 12, 13, 14]);
+        assert_eq!(b, [90, 91, 92, 93, 94, 95, 96]);
+
+        let boxed: Box<dyn ReadAt> = Box::new(data.clone());
+        let arc = std::sync::Arc::new(data);
+        let (mut ba, mut bb) = ([0u8; 4], [0u8; 6]);
+        boxed
+            .read_ranges_at(&mut [(0, &mut ba), (94, &mut bb)])
+            .unwrap();
+        assert_eq!(ba, [0, 1, 2, 3]);
+        assert_eq!(bb, [94, 95, 96, 97, 98, 99]);
+        let (mut aa, mut ab) = ([0u8; 4], [0u8; 6]);
+        arc.read_ranges_at(&mut [(0, &mut aa), (94, &mut ab)])
+            .unwrap();
+        assert_eq!(aa, ba);
+        assert_eq!(ab, bb);
+        assert!(!boxed.prefers_batched_reads(0, 10));
+        assert!(!arc.prefers_batched_reads(0, 10));
     }
 }

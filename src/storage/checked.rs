@@ -84,4 +84,40 @@ impl ReadAt for Checked {
         }
         self.inner.with_mapped(offset, length, visit)
     }
+
+    fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
+        if self.object.changes() != self.changes {
+            return Err(changed_error());
+        }
+        if self.passed.load(Ordering::Acquire) {
+            return self.inner.read_ranges_at(ranges);
+        }
+        let latch = match self.object.begin_check() {
+            Start::Passed => {
+                self.passed.store(true, Ordering::Release);
+                return self.inner.read_ranges_at(ranges);
+            }
+            Start::Run(latch) => {
+                self.object.run_check(&latch);
+                latch
+            }
+            Start::Wait(latch) => {
+                if !self.object.is_known() {
+                    latch.wait()?;
+                }
+                latch
+            }
+        };
+        let read = self.inner.read_ranges_at(ranges);
+        latch.wait()?;
+        self.passed.store(true, Ordering::Release);
+        read
+    }
+
+    fn prefers_batched_reads(&self, offset: u64, length: u64) -> bool {
+        if self.object.changes() != self.changes || !self.passed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.inner.prefers_batched_reads(offset, length)
+    }
 }

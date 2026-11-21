@@ -269,3 +269,152 @@ fn quads_match_bases() {
     assert_eq!(quads.runs, bases.runs);
     assert!(quads.runs.len() > 100);
 }
+
+/// AVX2 2-bit packing and unpacking match scalar bit-for-bit across all starting phases (0..4),
+/// lengths up to 50_000, mixed ASCII cases, all 256 byte values in every lane, and dense/sparse
+/// non-ACGT runs (`N`, IUPAC codes).
+#[test]
+fn avx2_pack_and_unpack_match_scalar_exhaustively() {
+    let mut draws = rng(0x51a0_2b17);
+
+    // 1. Exhaustive byte validation across all 256 byte values at every lane 0..32.
+    let clean_base = b"ACGTacgtTgCaACgtCGtaAtGcGCTAacgt";
+    assert_eq!(clean_base.len(), 32);
+    for lane in 0..32 {
+        for byte in 0..=u8::MAX {
+            let mut seq = *clean_base;
+            seq[lane] = byte;
+            let mut fast = PackedWriter::new();
+            fast.add_contig(b"c", &seq).unwrap();
+            let mut scalar = PackedWriter::new();
+            scalar.starts.push(0);
+            for &b in &seq {
+                scalar.push_base(b);
+            }
+            assert_eq!(fast.bases, scalar.bases, "lane={lane} byte={byte:#x}");
+            assert_eq!(fast.packed, scalar.packed, "lane={lane} byte={byte:#x}");
+            assert_eq!(fast.runs, scalar.runs, "lane={lane} byte={byte:#x}");
+        }
+    }
+
+    // 2. Randomized packing across all 4 starting phases, lengths 0..=50_000, clean, sparse
+    // runs, and dense IUPAC/N runs.
+    let lengths = [
+        0usize, 1, 2, 3, 4, 31, 32, 33, 63, 64, 65, 127, 128, 257, 4_095, 16_368, 16_369, 50_000,
+    ];
+    for phase in 0..4usize {
+        for (idx, &len) in lengths.iter().enumerate() {
+            let mut fast = PackedWriter::new();
+            let mut scalar = PackedWriter::new();
+            if phase > 0 {
+                let prefix = &b"ACG"[..phase];
+                fast.add_contig(b"p", prefix).unwrap();
+                scalar.starts.push(0);
+                for &b in prefix {
+                    scalar.push_base(b);
+                }
+            }
+            let mode = idx % 3;
+            let seq: Vec<u8> = (0..len)
+                .map(|pos| match mode {
+                    0 => b"ACGTacgt"[draws.random_range(0..8)],
+                    1 => {
+                        if pos % 1_009 == 500 {
+                            b"NnRySwKmBdHv"[draws.random_range(0..12)]
+                        } else {
+                            b"ACGTacgt"[draws.random_range(0..8)]
+                        }
+                    }
+                    _ => b"ACGTacgtACGTNnRySwKm-"[draws.random_range(0..21)],
+                })
+                .collect();
+            fast.add_contig(b"c", &seq).unwrap();
+            scalar.starts.push(scalar.bases);
+            for &b in &seq {
+                scalar.push_base(b);
+            }
+            assert_eq!(fast.bases, scalar.bases, "phase={phase} len={len}");
+            assert_eq!(fast.packed, scalar.packed, "phase={phase} len={len}");
+            assert_eq!(fast.runs, scalar.runs, "phase={phase} len={len}");
+
+            // Unpack parity: AVX2-dispatched `unpack_2bit_slice` vs `unpack_2bit_slice_scalar`
+            // across aligned and unaligned start/end phases and non-zero `first_byte`.
+            let total = fast.bases;
+            let mut out_fast = Vec::new();
+            let mut out_scalar = Vec::new();
+            unpack_2bit_slice(&fast.packed, 0, 0..total, &mut out_fast);
+            unpack_2bit_slice_scalar(&fast.packed, 0, 0..total, &mut out_scalar);
+            assert_eq!(out_fast, out_scalar, "full unpack phase={phase} len={len}");
+
+            if total >= 40 {
+                for s_phase in 0..4u64 {
+                    for e_phase in 0..4u64 {
+                        let start = s_phase;
+                        let end = total - e_phase;
+                        if start <= end {
+                            out_fast.clear();
+                            out_scalar.clear();
+                            unpack_2bit_slice(&fast.packed, 0, start..end, &mut out_fast);
+                            unpack_2bit_slice_scalar(&fast.packed, 0, start..end, &mut out_scalar);
+                            assert_eq!(
+                                out_fast, out_scalar,
+                                "slice {start}..{end} phase={phase} len={len}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Full `.jamseq` round-trip (including non-ACGT run overlays) across 50_000 bases and both
+    // mapped (`MappedFile`) and unmapped (`Vec<u8>`) sources, plus `read_entry_bases`.
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("avx2_large.packed");
+    let mut seq = Vec::with_capacity(50_000);
+    for pos in 0..50_000usize {
+        let base = if (10_000..10_250).contains(&pos) {
+            b'N'
+        } else if pos % 4_099 == 7 {
+            b"rYsWkMbDhV"[pos % 10]
+        } else {
+            b"ACGTacgt"[draws.random_range(0..8)]
+        };
+        seq.push(base);
+    }
+    let expected = seq.to_ascii_uppercase();
+    let contigs = vec![
+        (b"c0".to_vec(), b"acg".to_vec()),
+        (b"c1".to_vec(), seq),
+        (b"c2".to_vec(), b"TtAaGgCcN".to_vec()),
+    ];
+    let table = write(&path, &contigs);
+    let raw_bytes = std::fs::read(&path).unwrap();
+    let mapped_seq = open(&path, &table);
+    let unmapped_seq = PackedSequence::open(Arc::new(raw_bytes.clone()), table);
+
+    let (mut out_mapped, mut out_unmapped, mut out_direct) = (Vec::new(), Vec::new(), Vec::new());
+    for range in [
+        0..50_000u64,
+        1..49_999,
+        2..35,
+        3..67,
+        9_990..10_270,
+        16_360..32_750,
+    ] {
+        mapped_seq.read(1, range.clone(), &mut out_mapped).unwrap();
+        unmapped_seq
+            .read(1, range.clone(), &mut out_unmapped)
+            .unwrap();
+        read_entry_bases(
+            &raw_bytes,
+            (range.start + 3)..(range.end + 3),
+            &mut out_direct,
+        )
+        .unwrap();
+        let want = &expected[range.start as usize..range.end as usize];
+        assert_eq!(out_mapped, want, "mapped {range:?}");
+        assert_eq!(out_unmapped, want, "unmapped {range:?}");
+        assert_eq!(out_direct, want, "direct {range:?}");
+    }
+}

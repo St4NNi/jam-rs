@@ -65,14 +65,36 @@ impl PackedWriter {
         self.starts.push(self.bases);
         self.names.extend_from_slice(name);
         self.names.push(b'\n');
-        self.packed.reserve((sequence.len() / 4).saturating_sub(1));
+        self.packed.reserve(sequence.len().div_ceil(4));
         let fill = (4 - (self.bases & 3) as usize) & 3;
         let (head, rest) = sequence.split_at(fill.min(sequence.len()));
         for &byte in head {
             self.push_base(byte);
         }
-        // From a byte boundary on, four bases of A, C, G or T fill one byte at once.
-        let (quads, remainder) = rest.as_chunks::<4>();
+        // From a byte boundary on, pack 32 clean bases at once via AVX2 when available, falling
+        // back to scalar quads/bases for any chunk containing non-ACGT bytes or the final tail.
+        let mut pos = 0usize;
+        #[cfg(target_arch = "x86_64")]
+        if rest.len() >= 32 && has_avx2() {
+            while pos + 32 <= rest.len() {
+                // SAFETY: `has_avx2()` was verified above and `self.bases & 3 == 0` holds.
+                let consumed = unsafe { pack_clean_avx2(&rest[pos..], &mut self.packed) };
+                pos += consumed;
+                self.bases += consumed as u64;
+                if pos + 32 <= rest.len() {
+                    self.push_aligned_scalar(&rest[pos..pos + 32]);
+                    pos += 32;
+                }
+            }
+        }
+        self.push_aligned_scalar(&rest[pos..]);
+        Ok(())
+    }
+
+    /// Packs `slice` starting from a 4-base byte boundary (`self.bases & 3 == 0`) using scalar
+    /// four-base chunks and falling back to `push_base` on any non-ACGT byte or tail.
+    fn push_aligned_scalar(&mut self, slice: &[u8]) {
+        let (quads, remainder) = slice.as_chunks::<4>();
         for quad in quads {
             match quad.map(base_code) {
                 [Some(one), Some(two), Some(three), Some(four)] => {
@@ -86,7 +108,6 @@ impl PackedWriter {
         for &byte in remainder {
             self.push_base(byte);
         }
-        Ok(())
     }
 
     /// Adds one base: its code in the last byte, or a run for a byte other than A, C, G or T.
@@ -456,22 +477,31 @@ impl PackedSequence {
         Ok(found)
     }
 
-    /// Reads byte ranges, hinting all of them before the first read.
+    /// Reads byte ranges, hinting all of them before reading and batching multi-range reads
+    /// through `read_ranges_at`.
     fn read_ranges(
         &self,
         ranges: impl Iterator<Item = Range<u64>>,
     ) -> Result<Vec<Vec<u8>>, IndexError> {
         let ranges: Vec<Range<u64>> = ranges.collect();
+        if ranges.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut hints: Vec<(u64, u64)> = ranges.iter().map(|r| (r.start, r.end)).collect();
         will_need_ranges(self.source.as_ref(), &mut hints);
-        ranges
-            .into_iter()
-            .map(|range| {
-                let mut bytes = vec![0u8; (range.end - range.start) as usize];
-                self.source.read_exact_at(range.start, &mut bytes)?;
-                Ok(bytes)
-            })
-            .collect()
+        let mut buffers: Vec<Vec<u8>> = ranges
+            .iter()
+            .map(|range| vec![0u8; (range.end - range.start) as usize])
+            .collect();
+        {
+            let mut io_ranges: Vec<(u64, &mut [u8])> = ranges
+                .iter()
+                .zip(buffers.iter_mut())
+                .map(|(range, buf)| (range.start, buf.as_mut_slice()))
+                .collect();
+            self.source.read_ranges_at(&mut io_ranges)?;
+        }
+        Ok(buffers)
     }
 
     /// Checks a name block of `size` contigs against its CRC-32, unpacks it and splits it into
@@ -571,17 +601,16 @@ pub(crate) fn read_entry_bases(
     let Some(stored) = stored_range(header.bases, header.table_bytes, range.clone()) else {
         return Ok(());
     };
-    unpack_stored(
-        source,
-        stored,
-        BASES_AT + header.table_bytes,
-        range.clone(),
-        out,
-    )?;
+    let bases_at = BASES_AT + header.table_bytes;
     if header.runs_offset < header.table_bytes {
         let runs_len = (header.table_bytes - header.runs_offset) as usize;
+        let mut base_bytes = vec![0u8; (stored.end - stored.start) as usize];
         let mut run_bytes = vec![0u8; runs_len];
-        source.read_exact_at(BASES_AT + header.runs_offset, &mut run_bytes)?;
+        source.read_ranges_at(&mut [
+            (stored.start, &mut base_bytes),
+            (BASES_AT + header.runs_offset, &mut run_bytes),
+        ])?;
+        unpack_stored_bytes(&base_bytes, &stored, bases_at, &range, out)?;
         let runs = ContigTable::decode_runs(&run_bytes, header.bases)?;
         let first = runs.partition_point(|run| run.start + u64::from(run.length) <= range.start);
         for run in runs[first..].iter().take_while(|run| run.start < range.end) {
@@ -589,6 +618,8 @@ pub(crate) fn read_entry_bases(
             let to = (run.start + u64::from(run.length)).min(range.end) - range.start;
             out[from as usize..to as usize].fill(run.byte);
         }
+    } else {
+        unpack_stored(source, stored, bases_at, range, out)?;
     }
     Ok(())
 }
@@ -602,18 +633,161 @@ fn unpack_stored(
     range: Range<u64>,
     out: &mut Vec<u8>,
 ) -> Result<(), IndexError> {
+    let mut result: Result<(), IndexError> = Ok(());
+    let lent = source.with_mapped(stored.start, stored.end - stored.start, &mut |bytes| {
+        result = unpack_stored_bytes(bytes, &stored, bases_at, &range, out);
+    });
+    if lent {
+        return result;
+    }
     let mut bytes = vec![0u8; (stored.end - stored.start) as usize];
     source.read_exact_at(stored.start, &mut bytes)?;
-    let mut packed = Vec::with_capacity(bytes.len());
+    unpack_stored_bytes(&bytes, &stored, bases_at, &range, out)
+}
+
+/// Verifies every stored block's CRC-32 in `bytes` and unpacks entry coordinates `range` into
+/// `out` without allocating an intermediate packed buffer.
+fn unpack_stored_bytes(
+    bytes: &[u8],
+    stored: &Range<u64>,
+    bases_at: u64,
+    range: &Range<u64>,
+    out: &mut Vec<u8>,
+) -> Result<(), IndexError> {
     for block in bytes.chunks(BLOCK_BYTES as usize) {
         let (data, crc) = block.split_at(block.len().saturating_sub(4));
         if u32_at(crc, 0) != Some(crc32fast::hash(data)) {
             return Err(IndexError::Checksum("packed bases".into()));
         }
-        packed.extend_from_slice(data);
     }
     let first_byte = (stored.start - bases_at) / BLOCK_BYTES * BLOCK_DATA;
     out.reserve((range.end - range.start) as usize);
+    for (block_idx, block) in bytes.chunks(BLOCK_BYTES as usize).enumerate() {
+        let data = &block[..block.len().saturating_sub(4)];
+        let block_first_byte = first_byte + block_idx as u64 * BLOCK_DATA;
+        let block_base_start = 4 * block_first_byte;
+        let block_base_end = 4 * (block_first_byte + data.len() as u64);
+        let sub_start = range.start.max(block_base_start);
+        let sub_end = range.end.min(block_base_end);
+        if sub_start < sub_end {
+            unpack_2bit_slice(data, block_first_byte, sub_start..sub_end, out);
+        }
+    }
+    Ok(())
+}
+
+/// Runtime detection of x86_64 AVX2 for 2-bit sequence packing and unpacking.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn has_avx2() -> bool {
+    std::arch::is_x86_feature_detected!("avx2")
+}
+
+/// Scans `src` in 32-byte chunks for clean `ACGTacgt` ASCII bases, packing each 32-byte chunk
+/// into 8 little-endian 2-bit bytes (`A=0, C=1, G=2, T=3`, LSB-first `b0 | b1<<2 | b2<<4 | b3<<6`)
+/// appended to `out`. Stops at the first chunk containing any non-ACGT byte or the `< 32` tail
+/// and returns the number of input bases consumed (a multiple of 32).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_clean_avx2(src: &[u8], out: &mut Vec<u8>) -> usize {
+    use std::arch::x86_64::*;
+
+    let mask_df = _mm256_set1_epi8(!0x20u8 as i8);
+    // Low nibbles of uppercased valid bases: 'A'(0x41->1), 'C'(0x43->3), 'T'(0x54->4),
+    // 'G'(0x47->7). All other nibbles map to 0xFF (which cannot equal `byte & 0xDF`). Bytes with
+    // bit 7 set cause `vpshufb` to emit 0x00, which never equals a byte with bit 7 set.
+    let valid_lut = _mm256_setr_epi8(
+        -1, b'A' as i8, -1, b'C' as i8, b'T' as i8, -1, -1, b'G' as i8, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, b'A' as i8, -1, b'C' as i8, b'T' as i8, -1, -1, b'G' as i8, -1, -1, -1, -1, -1, -1,
+        -1, -1,
+    );
+    // Low nibble -> 2-bit code: A/a(1)->0, C/c(3)->1, T/t(4)->3, G/g(7)->2.
+    let code_lut = _mm256_setr_epi8(
+        0, 0, 0, 1, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 3, 0, 0, 2, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    );
+    let mult_pair = _mm256_set1_epi16(0x0401);
+    let mult_quad = _mm256_set1_epi32(0x0010_0001);
+    let pack_shuf = _mm256_setr_epi8(
+        0, 4, 8, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 0, 4, 8, 12, -1, -1, -1, -1,
+        -1, -1, -1, -1, -1, -1, -1, -1,
+    );
+
+    let len = src.len();
+    let ptr = src.as_ptr();
+    let mut pos = 0usize;
+    while pos + 32 <= len {
+        // SAFETY: `pos + 32 <= len`.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(pos).cast()) };
+        let u = _mm256_and_si256(v, mask_df);
+        let eq = _mm256_cmpeq_epi8(u, _mm256_shuffle_epi8(valid_lut, u));
+        if _mm256_movemask_epi8(eq) as u32 != u32::MAX {
+            break;
+        }
+        let codes = _mm256_shuffle_epi8(code_lut, v);
+        let pairs = _mm256_maddubs_epi16(codes, mult_pair);
+        let quads = _mm256_madd_epi16(pairs, mult_quad);
+        let packed = _mm256_shuffle_epi8(quads, pack_shuf);
+        let lo = _mm256_cvtsi256_si32(packed) as u32;
+        let hi = _mm256_extract_epi32(packed, 4) as u32;
+        let word = u64::from(lo) | (u64::from(hi) << 32);
+        out.extend_from_slice(&word.to_le_bytes());
+        pos += 32;
+    }
+    pos
+}
+
+/// Unpacks a slice of whole packed 2-bit bytes into ASCII `A`, `C`, `G`, `T` using AVX2
+/// (8 packed bytes -> 32 ASCII bytes per iteration via `_mm256_shuffle_epi8`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_full_bytes_avx2(packed: &[u8], out: &mut Vec<u8>) {
+    use std::arch::x86_64::*;
+
+    let dup_shuf = _mm256_setr_epi8(
+        0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7,
+        7, 7,
+    );
+    let even_mask = _mm256_set1_epi32(0x0000_0C03);
+    let odd_mask = _mm256_set1_epi32(0x0C03_0000);
+    // Low 2-bit codes use indices {0, 1, 2, 3}; bits 3:2 codes use indices {0, 4, 8, 12}.
+    // They overlap only at 0, which maps to 'A' for both positions.
+    let acgt_lut = _mm256_setr_epi8(
+        b'A' as i8, b'C' as i8, b'G' as i8, b'T' as i8, b'C' as i8, 0, 0, 0, b'G' as i8, 0, 0, 0,
+        b'T' as i8, 0, 0, 0, b'A' as i8, b'C' as i8, b'G' as i8, b'T' as i8, b'C' as i8, 0, 0, 0,
+        b'G' as i8, 0, 0, 0, b'T' as i8, 0, 0, 0,
+    );
+
+    let full_chunks = packed.len() / 8;
+    out.reserve(packed.len() * 4);
+    let start_len = out.len();
+    // SAFETY: `out.reserve(packed.len() * 4)` guarantees space for `full_chunks * 32` bytes.
+    let dst = unsafe { out.as_mut_ptr().add(start_len) };
+    let (chunks, tail) = packed.as_chunks::<8>();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let word = u64::from_le_bytes(*chunk);
+        let v64 = _mm256_set1_epi64x(word as i64);
+        let dup = _mm256_shuffle_epi8(v64, dup_shuf);
+        let shr4 = _mm256_srli_epi16(dup, 4);
+        let even_half = _mm256_and_si256(dup, even_mask);
+        let odd_half = _mm256_and_si256(shr4, odd_mask);
+        let idx = _mm256_or_si256(even_half, odd_half);
+        let ascii = _mm256_shuffle_epi8(acgt_lut, idx);
+        // SAFETY: `i * 32 + 32 <= full_chunks * 32 <= out.capacity() - start_len`.
+        unsafe { _mm256_storeu_si256(dst.add(i * 32).cast(), ascii) };
+    }
+    // SAFETY: all `full_chunks * 32` bytes after `start_len` were initialized above.
+    unsafe { out.set_len(start_len + full_chunks * 32) };
+    for &byte in tail {
+        out.extend_from_slice(&UNPACKED[usize::from(byte)]);
+    }
+}
+
+/// Scalar reference 2-bit unpacker for `range` within `packed` starting at packed byte `first_byte`.
+fn unpack_2bit_slice_scalar(packed: &[u8], first_byte: u64, range: Range<u64>, out: &mut Vec<u8>) {
+    if range.is_empty() {
+        return;
+    }
     let (first, last) = (range.start / 4, range.end.div_ceil(4));
     for at in first..last {
         let bases = &UNPACKED[usize::from(packed[(at - first_byte) as usize])];
@@ -621,7 +795,42 @@ fn unpack_stored(
         let to = (range.end.min(4 * at + 4) - 4 * at) as usize;
         out.extend_from_slice(&bases[from..to]);
     }
-    Ok(())
+}
+
+/// Unpacks 2-bit bases for `range` from `packed` (which starts at packed byte `first_byte`) into
+/// `out`, dispatching the byte-aligned middle to AVX2 on x86_64 when available.
+fn unpack_2bit_slice(packed: &[u8], first_byte: u64, range: Range<u64>, out: &mut Vec<u8>) {
+    if range.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if range.end - range.start >= 32 && has_avx2() {
+        let mut pos = range.start;
+        let head_rem = (pos & 3) as usize;
+        if head_rem != 0 {
+            let byte_idx = (pos / 4 - first_byte) as usize;
+            let bases = &UNPACKED[usize::from(packed[byte_idx])];
+            let take = (4 - head_rem).min((range.end - pos) as usize);
+            out.extend_from_slice(&bases[head_rem..head_rem + take]);
+            pos += take as u64;
+        }
+        let aligned_end = range.end & !3;
+        if aligned_end > pos {
+            let start_byte = (pos / 4 - first_byte) as usize;
+            let end_byte = (aligned_end / 4 - first_byte) as usize;
+            // SAFETY: `has_avx2()` was verified above.
+            unsafe { unpack_full_bytes_avx2(&packed[start_byte..end_byte], out) };
+            pos = aligned_end;
+        }
+        if pos < range.end {
+            let byte_idx = (pos / 4 - first_byte) as usize;
+            let bases = &UNPACKED[usize::from(packed[byte_idx])];
+            let take = (range.end - pos) as usize;
+            out.extend_from_slice(&bases[..take]);
+        }
+        return;
+    }
+    unpack_2bit_slice_scalar(packed, first_byte, range, out);
 }
 
 /// The file range of the stored blocks that hold bases `range` (entry coordinates) of an entry

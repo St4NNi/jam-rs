@@ -100,6 +100,54 @@ impl ReadAt for PinnedSource {
         }
         false
     }
+
+    fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
+        let size = self.rest.size();
+        for (offset, buffer) in ranges.iter() {
+            checked_end(*offset, buffer.len(), size)?;
+        }
+        let mut pinned_ranges: Vec<(u64, &mut [u8])> = Vec::new();
+        let mut rest_ranges: Vec<(u64, &mut [u8])> = Vec::new();
+        for (offset, buffer) in ranges.iter_mut() {
+            let offset = *offset;
+            let end = offset + buffer.len() as u64;
+            let inside = self.inside(offset, end);
+            let (head, tail) = buffer.split_at_mut((inside.start - offset) as usize);
+            let (middle, tail) = tail.split_at_mut((inside.end - inside.start) as usize);
+            if !head.is_empty() {
+                rest_ranges.push((offset, head));
+            }
+            if !middle.is_empty() {
+                count_pinned();
+                pinned_ranges.push((inside.start - self.range.start, middle));
+            }
+            if !tail.is_empty() {
+                rest_ranges.push((inside.end, tail));
+            }
+        }
+        if !pinned_ranges.is_empty() {
+            self.pinned.read_ranges_at(&mut pinned_ranges)?;
+        }
+        if !rest_ranges.is_empty() {
+            self.rest.read_ranges_at(&mut rest_ranges)?;
+        }
+        Ok(())
+    }
+
+    fn prefers_batched_reads(&self, offset: u64, length: u64) -> bool {
+        let Some(end) = offset.checked_add(length) else {
+            return false;
+        };
+        if self.range.start <= offset && end <= self.range.end {
+            return self
+                .pinned
+                .prefers_batched_reads(offset - self.range.start, length);
+        }
+        if end <= self.range.start || offset >= self.range.end {
+            return self.rest.prefers_batched_reads(offset, length);
+        }
+        false
+    }
 }
 
 /// A source whose pages of `page` bytes at `starts` come from a local copy that holds them one
@@ -190,6 +238,58 @@ impl ReadAt for PinnedPages {
     fn read_cost(&self) -> ReadCost {
         self.rest.read_cost()
     }
+
+    fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
+        let size = self.rest.size();
+        for (offset, buffer) in ranges.iter() {
+            checked_end(*offset, buffer.len(), size)?;
+        }
+        let mut pinned_ranges: Vec<(u64, &mut [u8])> = Vec::new();
+        let mut rest_ranges: Vec<(u64, &mut [u8])> = Vec::new();
+        for (offset, buffer) in ranges.iter_mut() {
+            let mut at = *offset;
+            let end = at + buffer.len() as u64;
+            let mut rem: &mut [u8] = buffer;
+            while at < end {
+                let (stop, place) = self.piece(at, end);
+                let (part, tail) = rem.split_at_mut((stop - at) as usize);
+                rem = tail;
+                match place {
+                    Some(place) => {
+                        count_pinned();
+                        pinned_ranges.push((place, part));
+                    }
+                    None => rest_ranges.push((at, part)),
+                }
+                at = stop;
+            }
+        }
+        if !pinned_ranges.is_empty() {
+            self.pinned.read_ranges_at(&mut pinned_ranges)?;
+        }
+        if !rest_ranges.is_empty() {
+            self.rest.read_ranges_at(&mut rest_ranges)?;
+        }
+        Ok(())
+    }
+
+    fn prefers_batched_reads(&self, offset: u64, length: u64) -> bool {
+        let Some(end) = offset.checked_add(length) else {
+            return false;
+        };
+        if end > self.rest.size() {
+            return false;
+        }
+        let (stop, place) = self.piece(offset, end);
+        if stop == end {
+            match place {
+                Some(place) => self.pinned.prefers_batched_reads(place, length),
+                None => self.rest.prefers_batched_reads(offset, length),
+            }
+        } else {
+            self.rest.prefers_batched_reads(offset, length)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -238,6 +338,25 @@ mod tests {
         assert!(source.read_exact_at(9_999, &mut [0; 2]).is_err());
         source.will_need(0, 10_000);
         source.will_need(9_000, u64::MAX);
+
+        // Batched reads split cleanly across pinned and rest ranges.
+        let mut b0 = vec![0; 100];
+        let mut b1 = vec![0; 200];
+        let mut b2 = vec![0; 500];
+        let mut b3 = vec![0; 150];
+        source
+            .read_ranges_at(&mut [
+                (0, &mut b0),
+                (2_900, &mut b1),
+                (4_000, &mut b2),
+                (6_950, &mut b3),
+            ])
+            .unwrap();
+        assert_eq!(b0, data[0..100]);
+        assert_eq!(b1, data[2_900..3_100]);
+        assert_eq!(b2, data[4_000..4_500]);
+        assert_eq!(b3, data[6_950..7_100]);
+        assert!(source.read_ranges_at(&mut [(9_950, &mut b0)]).is_err());
     }
 
     #[test]
@@ -271,5 +390,17 @@ mod tests {
         assert!(source.read_exact_at(9_999, &mut [0; 2]).is_err());
         source.will_need(0, 10_000);
         source.will_need(9_000, u64::MAX);
+
+        // Batched reads split cleanly across pinned pages (1_000, 4_000, 4_100) and rest ranges.
+        let mut p0 = vec![0; 120];
+        let mut p1 = vec![0; 3_100];
+        let mut p2 = vec![0; 50];
+        source
+            .read_ranges_at(&mut [(990, &mut p0), (1_050, &mut p1), (4_150, &mut p2)])
+            .unwrap();
+        assert_eq!(p0, data[990..1_110]);
+        assert_eq!(p1, data[1_050..4_150]);
+        assert_eq!(p2, data[4_150..4_200]);
+        assert!(source.read_ranges_at(&mut [(9_980, &mut p2)]).is_err());
     }
 }
