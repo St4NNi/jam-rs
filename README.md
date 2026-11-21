@@ -322,8 +322,9 @@ Advanced options:
   identity across kept fragments (total matches over total aligned columns) to reach at least I.
 - `--min-contig-share S` (0 to 1): post-decision acceptance filter requiring each counted contig
   to have a union aligned share of at least S across kept fragments. When any post-decision
-  acceptance filter is enabled, the `assembly` summary preserves both raw (`reported_entries`)
-  and filtered (`accepted_entries`, `accepted_contigs`, `accepted_bases`) counts.
+  acceptance filter is enabled, the `assembly` summary records `raw_reported_entries` (before
+  filtering) and `filtered_entries` (dropped by the filter) alongside the accepted
+  `reported_entries`, `reported_contigs`, and `reported_bases` counts.
 - `--batch-bases N` (default 500000): number of contig bases searched together in one batch.
 - `--contig-dir DIR`: write contigs that share enough with an entry into this directory, as one
   gzipped FASTA file per assembly.

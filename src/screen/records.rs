@@ -207,6 +207,52 @@ pub struct AcceptFilter {
     pub min_contig_share: Option<f64>,
 }
 
+/// Fixed-point denominator matching `decide::segments::SCALE` so threshold checks at 9 decimal
+/// places never suffer IEEE-754 rounding rejections (e.g. 55/100 vs 0.55 or 243/300 vs 0.81).
+const RATIO_SCALE: i128 = 1_000_000_000;
+
+fn limit_steps(limit: f64) -> i128 {
+    (limit.clamp(0.0, 1.0) * RATIO_SCALE as f64).round() as i128
+}
+
+/// Exact integer comparison for `numerator / denominator >= limit` (rounded to 1e-9 steps).
+fn reaches_ratio(numerator: u64, denominator: u64, limit: f64) -> bool {
+    denominator > 0
+        && i128::from(numerator) * RATIO_SCALE >= limit_steps(limit) * i128::from(denominator)
+}
+
+type FragDedupKey = (u32, u64, u64, bool, Vec<(u64, u64)>, Vec<(u8, u32)>);
+
+fn fragment_dedup_key(fragment: &Fragment) -> FragDedupKey {
+    let aln = &fragment.alignment;
+    let segments = fragment
+        .query_segments
+        .iter()
+        .map(|s| (s.start, s.end))
+        .collect();
+    let runs = aln
+        .runs
+        .iter()
+        .map(|r| {
+            let op = match r.operation {
+                EditOperation::Match => 0u8,
+                EditOperation::Substitution => 1,
+                EditOperation::Insertion => 2,
+                EditOperation::Deletion => 3,
+            };
+            (op, r.length)
+        })
+        .collect();
+    (
+        fragment.contig_index,
+        aln.contig_interval.start,
+        aln.contig_interval.end,
+        aln.strand.is_reverse(),
+        segments,
+        runs,
+    )
+}
+
 impl AcceptFilter {
     /// Whether any acceptance threshold is configured.
     pub fn is_active(self) -> bool {
@@ -234,54 +280,59 @@ impl AcceptFilter {
         Ok(())
     }
 
-    /// Applies exact fragment deduplication, per-fragment identity filtering, counted-contig union
-    /// share filtering, pooled identity, and paired plasmid coverage validation to `entry`.
+    /// Applies exact fragment deduplication, per-fragment identity filtering, per-contig union
+    /// share and pooled identity filtering, overall pooled identity, and mosaic recomputation to
+    /// `entry`.
     pub fn apply(self, mut entry: ScreenEntry, rule: &DecisionRule) -> Option<ScreenEntry> {
         if !self.is_active() {
             return Some(entry);
         }
         let original_count = entry.primary.len() + entry.alternatives.len();
-        // 1. Exact fragment deduplication, preferring primary status when identical fragments exist.
+        // 1. O(N) exact fragment deduplication via HashSet, visiting primary before alternatives.
+        let mut seen: HashSet<FragDedupKey> = HashSet::with_capacity(original_count);
         let mut deduped: Vec<(bool, u64, Fragment)> = Vec::with_capacity(original_count);
-        let mut push_dedup = |is_primary: bool, new_bases: u64, fragment: Fragment| {
-            if let Some(existing) = deduped.iter_mut().find(|(_, _, f)| *f == fragment) {
-                if is_primary {
-                    existing.0 = true;
-                    existing.1 = existing.1.max(new_bases);
-                }
-            } else {
-                deduped.push((is_primary, new_bases, fragment));
-            }
-        };
         for selected in std::mem::take(&mut entry.primary) {
-            push_dedup(true, selected.new_bases, selected.fragment);
+            if seen.insert(fragment_dedup_key(&selected.fragment)) {
+                deduped.push((true, selected.new_bases, selected.fragment));
+            }
         }
         for alt in std::mem::take(&mut entry.alternatives) {
-            push_dedup(false, 0, alt);
+            if seen.insert(fragment_dedup_key(&alt)) {
+                deduped.push((false, 0, alt));
+            }
         }
 
-        // 2. Per-fragment identity check.
+        // 2. Per-fragment identity check using exact scaled integer math.
         if let Some(min_frag) = self.min_fragment_identity {
             deduped.retain(|(_, _, fragment)| {
                 let counts = fragment.alignment.counts();
-                counts.columns() > 0 && counts.reaches_identity(min_frag)
+                reaches_ratio(counts.matches, counts.columns(), min_frag)
             });
         }
         if deduped.is_empty() {
             return None;
         }
 
-        // 3. Counted-contig union share check.
+        // 3. Per-contig union share AND per-contig pooled identity check.
         let contig_lengths: HashMap<u32, u64> =
             entry.contigs.iter().map(|c| (c.id, c.length)).collect();
-        let union_aligned = contig_union_aligned(deduped.iter().map(|(_, _, f)| f));
-        if let Some(min_share) = self.min_contig_share {
+        if self.min_contig_share.is_some() || self.min_pooled_identity.is_some() {
+            let union_aligned = contig_union_aligned(deduped.iter().map(|(_, _, f)| f));
+            let per_contig = contig_edit_counts(deduped.iter().map(|(_, _, f)| f));
             let allowed: HashSet<u32> = union_aligned
                 .iter()
                 .filter(|&(&contig, &aligned)| {
-                    contig_lengths
-                        .get(&contig)
-                        .is_some_and(|&len| len > 0 && aligned as f64 >= min_share * len as f64)
+                    let share_ok = self.min_contig_share.is_none_or(|min_share| {
+                        contig_lengths
+                            .get(&contig)
+                            .is_some_and(|&len| reaches_ratio(aligned, len, min_share))
+                    });
+                    let id_ok = self.min_pooled_identity.is_none_or(|min_pooled| {
+                        per_contig.get(&contig).is_some_and(|counts| {
+                            reaches_ratio(counts.matches, counts.columns(), min_pooled)
+                        })
+                    });
+                    share_ok && id_ok
                 })
                 .map(|(&contig, _)| contig)
                 .collect();
@@ -291,54 +342,87 @@ impl AcceptFilter {
             return None;
         }
 
-        // 4. Pooled identity over all kept deduplicated fragments.
-        let mut pooled = EditCounts::default();
-        for (_, _, fragment) in &deduped {
-            pooled += fragment.alignment.counts();
-        }
-        if let Some(min_pooled) = self.min_pooled_identity
-            && (pooled.columns() == 0 || !pooled.reaches_identity(min_pooled))
-        {
-            return None;
-        }
-
-        // 5. Paired plasmid coverage over kept fragments.
-        let covered = covered_query_union(deduped.iter().map(|(_, _, f)| f));
-        let covered_bases = Interval::total_length(&covered);
-        let required = rule.min_query_coverage.required_bases(entry.entry_length);
-        if covered_bases < required {
-            return None;
-        }
-
-        let kept_aligned = contig_union_aligned(deduped.iter().map(|(_, _, f)| f));
-        let dropped_any = deduped.len() != original_count;
-        for (is_primary, new_bases, fragment) in deduped {
-            if is_primary {
-                entry.primary.push(SelectedFragment {
-                    new_bases,
-                    fragment,
-                });
-            } else {
-                entry.alternatives.push(fragment);
+        // 4. Overall pooled identity across kept deduplicated fragments.
+        if let Some(min_pooled) = self.min_pooled_identity {
+            let mut pooled = EditCounts::default();
+            for (_, _, fragment) in &deduped {
+                pooled += fragment.alignment.counts();
+            }
+            if !reaches_ratio(pooled.matches, pooled.columns(), min_pooled) {
+                return None;
             }
         }
+
+        let dropped_any = deduped.len() != original_count;
+        if !dropped_any {
+            if !rule
+                .min_query_coverage
+                .accepts(entry.covered_bases, entry.entry_length)
+            {
+                return None;
+            }
+            for (is_primary, new_bases, fragment) in deduped {
+                if is_primary {
+                    entry.primary.push(SelectedFragment {
+                        new_bases,
+                        fragment,
+                    });
+                } else {
+                    entry.alternatives.push(fragment);
+                }
+            }
+            return Some(entry);
+        }
+
+        // 5. Rebuild the mosaic over surviving fragments so primary promotion, alternatives, gaps,
+        // non-overlapping mosaic counts, and contig stats remain strictly consistent.
+        let kept_fragments: Vec<Fragment> = deduped.into_iter().map(|(_, _, f)| f).collect();
+        let rebuild_rule = DecisionRule {
+            min_query_coverage: rule.min_query_coverage,
+            min_identity: rule.min_identity,
+            min_fragment_identity: 0.0,
+            min_fragment_columns: 1,
+            min_contig_coverage: 0.0,
+            min_contig_identity: 0.0,
+        };
+        let decision = rebuild_rule
+            .decide(entry.entry_length, kept_fragments, &[], || false, |_| 0)
+            .ok()?;
+        if !decision.qualifies || decision.mosaic.primary.is_empty() {
+            return None;
+        }
+        let mosaic = decision.mosaic;
+        let counts = decision.counts;
+        entry.primary = mosaic.primary;
+        entry.alternatives = mosaic.alternatives;
+        entry.covered_bases = mosaic.covered_bases;
+        entry.query_coverage = mosaic.covered_bases as f64 / entry.entry_length.max(1) as f64;
+        entry.matches = counts.matches;
+        entry.substitutions = counts.substitutions;
+        entry.insertions = counts.insertions;
+        entry.deletions = counts.deletions;
+        entry.identity = counts.identity();
+        entry.gaps = mosaic.gaps;
+
+        let all_frags = || {
+            entry
+                .primary
+                .iter()
+                .map(|selected| &selected.fragment)
+                .chain(&entry.alternatives)
+        };
+        let kept_aligned = contig_union_aligned(all_frags());
+        let kept_counts = contig_edit_counts(all_frags());
         entry.contigs.retain_mut(|contig| {
             let Some(&aligned) = kept_aligned.get(&contig.id) else {
                 return false;
             };
+            let contig_counts = kept_counts.get(&contig.id).copied().unwrap_or_default();
             contig.aligned = aligned;
+            contig.identity = contig_counts.identity();
+            contig.score = (aligned as f64 / contig.length.max(1) as f64) * contig.identity;
             true
         });
-        if dropped_any {
-            entry.covered_bases = covered_bases;
-            entry.query_coverage = covered_bases as f64 / entry.entry_length.max(1) as f64;
-            entry.matches = pooled.matches;
-            entry.substitutions = pooled.substitutions;
-            entry.insertions = pooled.insertions;
-            entry.deletions = pooled.deletions;
-            entry.identity = pooled.identity();
-            entry.gaps = query_gaps(&covered, entry.entry_length);
-        }
         Some(entry)
     }
 }
@@ -357,60 +441,14 @@ fn contig_union_aligned<'a>(fragments: impl Iterator<Item = &'a Fragment>) -> Ha
         .collect()
 }
 
-fn covered_query_union<'a>(fragments: impl Iterator<Item = &'a Fragment>) -> Vec<Interval> {
-    let mut intervals = Vec::new();
+fn contig_edit_counts<'a>(
+    fragments: impl Iterator<Item = &'a Fragment>,
+) -> HashMap<u32, EditCounts> {
+    let mut by_contig: HashMap<u32, EditCounts> = HashMap::new();
     for fragment in fragments {
-        let segments = &fragment.query_segments;
-        let mut offset = 0u64;
-        for run in &fragment.alignment.runs {
-            let length = u64::from(run.length);
-            match run.operation {
-                EditOperation::Match | EditOperation::Substitution => {
-                    let mut rem_off = offset;
-                    let mut rem_len = length;
-                    for segment in segments {
-                        if rem_off >= segment.len() {
-                            rem_off -= segment.len();
-                            continue;
-                        }
-                        let take = rem_len.min(segment.len() - rem_off);
-                        let start = segment.start + rem_off;
-                        if let Ok(span) = Interval::new(start, start + take) {
-                            intervals.push(span);
-                        }
-                        rem_len -= take;
-                        rem_off = 0;
-                        if rem_len == 0 {
-                            break;
-                        }
-                    }
-                    offset += length;
-                }
-                EditOperation::Insertion => offset += length,
-                EditOperation::Deletion => {}
-            }
-        }
+        *by_contig.entry(fragment.contig_index).or_default() += fragment.alignment.counts();
     }
-    Interval::union(intervals)
-}
-
-fn query_gaps(covered: &[Interval], query_length: u64) -> Vec<Interval> {
-    let mut gaps = Vec::new();
-    let mut cursor = 0u64;
-    for span in covered {
-        if span.start > cursor
-            && let Ok(gap) = Interval::new(cursor, span.start)
-        {
-            gaps.push(gap);
-        }
-        cursor = cursor.max(span.end);
-    }
-    if cursor < query_length
-        && let Ok(gap) = Interval::new(cursor, query_length)
-    {
-        gaps.push(gap);
-    }
-    gaps
+    by_contig
 }
 
 fn is_zero(count: &u64) -> bool {
