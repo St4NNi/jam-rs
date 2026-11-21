@@ -1,12 +1,16 @@
-//! The seeds of an index file (stages 1 and 2), before its manifest: a bucket table and overflow
-//! filter in RAM, the sketch part with main and overflow tiers and color sets, and the optional
-//! locator part with seed locations.
+//! The seeds of an index file (stages 1 and 2), before its manifest: main and overflow tiers of
+//! sketch buckets, an in-RAM overflow Bloom filter, fixed singleton color-set ids (`0..entries`)
+//! plus Elias-Fano indexed multi-entry color sets, page-level CRC-32 directories at the end of
+//! each part, and optional locator buckets.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use super::buckets::{LocatorBucket, SketchBucket};
+use super::color_offsets::{
+    EF_BLOCK, EF_DIR_ENTRY_BYTES, decode_dir_pair, decode_ef_block, directory_bytes,
+};
 use super::pages::PartTable;
 use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
 use crate::storage::{ReadAt, read_exact_ahead, will_need_ranges};
@@ -80,15 +84,16 @@ pub(crate) const HEADER_BYTES: u64 = SEED_HEADER_BYTES as u64;
 /// Pages from 64 bytes (for tests) to 64 KiB, so a start within a page fits 16 bits.
 pub(crate) const PAGE_BITS: Range<u32> = 6..17;
 /// Sections in file order:
-/// 0: bucket tables
-/// 1: main sketch buckets
-/// 2: overflow sketch buckets
-/// 3: overflow Bloom filter
-/// 4: color set offsets
-/// 5: color sets
+/// 0: main sketch buckets
+/// 1: overflow sketch buckets
+/// 2: overflow Bloom filter
+/// 3: multi-entry color-set Elias-Fano offsets
+/// 4: multi-entry color sets
+/// 5: sketch directory (main & overflow sketch tables + page CRCs for sections 0, 1, 3, 4)
 /// 6: main locator buckets
 /// 7: overflow locator buckets
-pub(crate) const SECTIONS: usize = 8;
+/// 8: locator directory (main & overflow locator tables + page CRCs for sections 6, 7)
+pub(crate) const SECTIONS: usize = 9;
 pub(crate) const VERSION_AT: usize = 16;
 pub(crate) const BUCKET_BITS_AT: usize = 20;
 pub(crate) const OVERFLOW_BUCKET_BITS_AT: usize = 21;
@@ -97,7 +102,7 @@ pub(crate) const PAGE_BITS_AT: usize = 23;
 pub(crate) const ENTRIES_AT: usize = 24;
 const MAIN_SEEDS_AT: usize = 32;
 const OVERFLOW_SEEDS_AT: usize = 40;
-const COLOR_SETS_AT: usize = 48;
+const MULTI_COLOR_SETS_AT: usize = 48;
 pub(crate) const PAGES_AT: usize = 64;
 pub(crate) const SECTIONS_AT: usize = 80;
 /// Where the CRC-32 of each section lies in the header.
@@ -108,8 +113,6 @@ pub(crate) const MANIFEST_AT: usize = CRCS_AT + 4 * SECTIONS;
 pub(crate) const HEADER_CRC_AT: usize = SEED_HEADER_BYTES - 4;
 /// The most bytes that one mapping of a source lends to the reads of buckets and color sets.
 const MAP_BYTES: u64 = 64 << 20;
-/// Bytes of the CRC-32 that ends every non-empty bucket, color set and contig table.
-pub(crate) const UNIT_CHECK_BYTES: usize = 4;
 
 /// Bits of the in-RAM split-block Bloom filter per overflow seed (1.75 bytes per overflow seed).
 const OVERFLOW_FILTER_BITS_PER_SEED: u64 = 14;
@@ -154,6 +157,11 @@ impl OverflowFilter {
         }
     }
 
+    /// Encoded size in bytes.
+    pub(crate) fn byte_len(&self) -> u64 {
+        (self.blocks.len() * BLOOM_BLOCK_BYTES) as u64
+    }
+
     /// Inserts a 44-bit overflow tier key.
     #[inline]
     pub(crate) fn insert(&mut self, raw_key: u64) {
@@ -182,28 +190,52 @@ impl OverflowFilter {
         ok
     }
 
-    /// Encodes the filter as little-endian words.
-    pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.blocks.len() * BLOOM_BLOCK_BYTES);
-        for block in &self.blocks {
-            for word in block {
-                out.extend_from_slice(&word.to_le_bytes());
+    /// Streams the encoded filter words to `write` without building an intermediate byte vector.
+    pub(crate) fn write_with<E>(
+        &self,
+        mut write: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        #[cfg(target_endian = "little")]
+        {
+            write(bytemuck::cast_slice(&self.blocks))?;
+        }
+        #[cfg(target_endian = "big")]
+        {
+            for block in &self.blocks {
+                for word in block {
+                    write(&word.to_le_bytes())?;
+                }
             }
         }
-        out
+        Ok(())
     }
 
-    /// Decodes a filter for `overflow_seeds` keys from `bytes`.
-    pub(crate) fn decode(bytes: &[u8], overflow_seeds: u64) -> Result<Self, IndexError> {
+    /// Reads the filter directly from `source` into its final block buffer and verifies its CRC-32.
+    pub(crate) fn read_from(
+        source: &dyn ReadAt,
+        section: &Range<u64>,
+        overflow_seeds: u64,
+        expected_crc: u32,
+    ) -> Result<Self, IndexError> {
         let expected = Self::block_count(overflow_seeds);
-        if bytes.len() != expected * BLOOM_BLOCK_BYTES {
+        let expected_bytes = (expected * BLOOM_BLOCK_BYTES) as u64;
+        if section.end - section.start != expected_bytes {
             return Err(IndexError::format("seeds overflow filter"));
         }
-        let mut blocks = Vec::with_capacity(expected);
-        for chunk in bytes.chunks_exact(BLOOM_BLOCK_BYTES) {
-            let (words, _) = chunk.as_chunks::<4>();
-            let block = std::array::from_fn(|i| u32::from_le_bytes(words[i]));
-            blocks.push(block);
+        if expected == 0 {
+            return Ok(Self { blocks: Vec::new() });
+        }
+        let mut blocks = vec![[0u32; 8]; expected];
+        let raw = bytemuck::cast_slice_mut::<[u32; 8], u8>(&mut blocks);
+        read_exact_ahead(source, section.start, raw)?;
+        if crc32fast::hash(raw) != expected_crc {
+            return Err(IndexError::Checksum("seeds overflow filter".into()));
+        }
+        #[cfg(target_endian = "big")]
+        for block in &mut blocks {
+            for word in block {
+                *word = u32::from_le(*word);
+            }
         }
         Ok(Self { blocks })
     }
@@ -218,7 +250,8 @@ fn bloom_place(raw_key: u64, blocks: usize) -> (usize, [u32; 8]) {
     (block, bits)
 }
 
-/// The id of a distinct color set; small ids belong to frequent sets.
+/// The id of a distinct color set: `0..entries` are fixed singletons `{id}`, and `entries..` are
+/// frequency-ranked multi-entry color sets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct ColorSetId(pub u32);
 
@@ -300,10 +333,11 @@ pub struct SeedFile {
     header: [u8; SEED_HEADER_BYTES],
     bucket_bits: u32,
     overflow_bucket_bits: u32,
+    page_bits: u32,
     entries: u64,
     main_seeds: u64,
     overflow_seeds: u64,
-    color_sets: u64,
+    multi_color_sets: u64,
     sections: [Range<u64>; SECTIONS],
     #[cfg(test)]
     crcs: [u32; SECTIONS],
@@ -312,14 +346,21 @@ pub struct SeedFile {
     sketch: PartTable,
     overflow_sketch: Option<PartTable>,
     overflow_filter: OverflowFilter,
+    sketch_page_crcs: Vec<u32>,
+    overflow_sketch_page_crcs: Vec<u32>,
+    offsets_page_crcs: Vec<u32>,
+    color_sets_page_crcs: Vec<u32>,
     locators: Option<PartTable>,
     overflow_locators: Option<PartTable>,
+    locator_page_crcs: Vec<u32>,
+    overflow_locator_page_crcs: Vec<u32>,
     /// The most bytes of one lent span, `MAP_BYTES`.
     map_bytes: u64,
 }
 
 impl SeedFile {
-    /// Reads and checks the header, and reads the bucket tables and overflow filter into RAM.
+    /// Reads and checks the header, and reads the bucket tables, page CRCs and overflow filter
+    /// directly into their final RAM allocations without intermediate copies.
     pub fn open(source: Arc<dyn ReadAt>) -> Result<Self, IndexError> {
         let mut header = [0u8; SEED_HEADER_BYTES];
         source.read_exact_at(0, &mut header)?;
@@ -345,11 +386,6 @@ impl SeedFile {
             return Err(IndexError::format("seeds file parameters"));
         }
         check_sections(&sections, page_bits, &manifest.0, source.size())?;
-        let mut table = vec![0u8; (sections[0].end - sections[0].start) as usize];
-        read_exact_ahead(source.as_ref(), sections[0].start, &mut table)?;
-        if crc32fast::hash(&table) != crcs[0] {
-            return Err(IndexError::Checksum("seeds bucket table".into()));
-        }
         let buckets = 1usize << bucket_bits;
         let overflow_buckets = if overflow_bucket_bits == 0 {
             0
@@ -358,82 +394,159 @@ impl SeedFile {
         };
         let (sketch_pages, overflow_sketch_pages, locator_pages, overflow_locator_pages) =
             (page_count(0), page_count(1), page_count(2), page_count(3));
-        let mut at = 0usize;
-        let sketch = PartTable::decode(
-            &table[at..],
+        let page_bytes = 1u64 << page_bits;
+        let section_pages =
+            |idx: usize| (sections[idx].end - sections[idx].start).div_ceil(page_bytes) as usize;
+        // Read Section 5 (sketch directory) directly into PartTables and page CRC vectors.
+        let mut sketch_hasher = crc32fast::Hasher::new();
+        let mut at = sections[5].start;
+        let expected_sketch_dir = PartTable::encoded_bytes(buckets, sketch_pages)
+            + if overflow_bucket_bits > 0 {
+                PartTable::encoded_bytes(overflow_buckets, overflow_sketch_pages)
+            } else {
+                0
+            }
+            + 4 * (section_pages(0) + section_pages(1) + section_pages(3) + section_pages(4));
+        if sections[5].end - sections[5].start != expected_sketch_dir as u64 {
+            return Err(IndexError::format("seeds sketch directory"));
+        }
+        let sketch = PartTable::read_from(
+            source.as_ref(),
+            at,
             page_bits,
             buckets,
             sketch_pages,
-            sections[1].end - sections[1].start,
+            sections[0].end - sections[0].start,
+            &mut sketch_hasher,
         )?;
-        at += PartTable::encoded_bytes(buckets, sketch_pages);
+        at += PartTable::encoded_bytes(buckets, sketch_pages) as u64;
         let overflow_sketch = if overflow_bucket_bits > 0 {
-            let part = PartTable::decode(
-                table.get(at..).unwrap_or_default(),
+            let part = PartTable::read_from(
+                source.as_ref(),
+                at,
                 page_bits,
                 overflow_buckets,
                 overflow_sketch_pages,
-                sections[2].end - sections[2].start,
+                sections[1].end - sections[1].start,
+                &mut sketch_hasher,
             )?;
-            at += PartTable::encoded_bytes(overflow_buckets, overflow_sketch_pages);
+            at += PartTable::encoded_bytes(overflow_buckets, overflow_sketch_pages) as u64;
             Some(part)
         } else {
-            if overflow_sketch_pages != 0 || !sections[2].is_empty() {
+            if overflow_sketch_pages != 0 || !sections[1].is_empty() {
                 return Err(IndexError::format("seeds overflow sketch"));
             }
             None
         };
-        let locators = if locator_pages > 0 {
-            let part = PartTable::decode(
-                table.get(at..).unwrap_or_default(),
-                page_bits,
-                buckets,
-                locator_pages,
-                sections[6].end - sections[6].start,
-            )?;
-            at += PartTable::encoded_bytes(buckets, locator_pages);
-            Some(part)
-        } else {
-            None
-        };
-        let overflow_locators = if locators.is_some() && overflow_bucket_bits > 0 {
-            let part = PartTable::decode(
-                table.get(at..).unwrap_or_default(),
-                page_bits,
-                overflow_buckets,
-                overflow_locator_pages,
-                sections[7].end - sections[7].start,
-            )?;
-            at += PartTable::encoded_bytes(overflow_buckets, overflow_locator_pages);
-            Some(part)
-        } else {
-            if overflow_locator_pages != 0 || !sections[7].is_empty() {
-                return Err(IndexError::format("seeds overflow locators"));
-            }
-            None
-        };
-        if at != table.len() {
-            return Err(IndexError::format("seeds bucket table"));
+        let sketch_page_crcs = read_u32_vec(
+            source.as_ref(),
+            &mut at,
+            section_pages(0),
+            &mut sketch_hasher,
+        )?;
+        let overflow_sketch_page_crcs = read_u32_vec(
+            source.as_ref(),
+            &mut at,
+            section_pages(1),
+            &mut sketch_hasher,
+        )?;
+        let offsets_page_crcs = read_u32_vec(
+            source.as_ref(),
+            &mut at,
+            section_pages(3),
+            &mut sketch_hasher,
+        )?;
+        let color_sets_page_crcs = read_u32_vec(
+            source.as_ref(),
+            &mut at,
+            section_pages(4),
+            &mut sketch_hasher,
+        )?;
+        if at != sections[5].end || sketch_hasher.finalize() != crcs[5] {
+            return Err(IndexError::Checksum("seeds sketch directory".into()));
         }
-        let overflow_filter = if sections[3].is_empty() {
-            OverflowFilter::decode(&[], overflow_seeds)?
-        } else {
-            let mut filter_bytes = vec![0u8; (sections[3].end - sections[3].start) as usize];
-            read_exact_ahead(source.as_ref(), sections[3].start, &mut filter_bytes)?;
-            if crc32fast::hash(&filter_bytes) != crcs[3] {
-                return Err(IndexError::Checksum("seeds overflow filter".into()));
-            }
-            OverflowFilter::decode(&filter_bytes, overflow_seeds)?
-        };
+        let overflow_filter =
+            OverflowFilter::read_from(source.as_ref(), &sections[2], overflow_seeds, crcs[2])?;
+        // Read Section 8 (locator directory) when locators are present.
+        let (locators, overflow_locators, locator_page_crcs, overflow_locator_page_crcs) =
+            if locator_pages > 0 {
+                let mut loc_hasher = crc32fast::Hasher::new();
+                let mut at = sections[8].start;
+                let expected_loc_dir = PartTable::encoded_bytes(buckets, locator_pages)
+                    + if overflow_bucket_bits > 0 {
+                        PartTable::encoded_bytes(overflow_buckets, overflow_locator_pages)
+                    } else {
+                        0
+                    }
+                    + 4 * (section_pages(6) + section_pages(7));
+                if sections[8].end - sections[8].start != expected_loc_dir as u64 {
+                    return Err(IndexError::format("seeds locator directory"));
+                }
+                let loc = PartTable::read_from(
+                    source.as_ref(),
+                    at,
+                    page_bits,
+                    buckets,
+                    locator_pages,
+                    sections[6].end - sections[6].start,
+                    &mut loc_hasher,
+                )?;
+                at += PartTable::encoded_bytes(buckets, locator_pages) as u64;
+                let ov_loc = if overflow_bucket_bits > 0 {
+                    let part = PartTable::read_from(
+                        source.as_ref(),
+                        at,
+                        page_bits,
+                        overflow_buckets,
+                        overflow_locator_pages,
+                        sections[7].end - sections[7].start,
+                        &mut loc_hasher,
+                    )?;
+                    at += PartTable::encoded_bytes(overflow_buckets, overflow_locator_pages) as u64;
+                    Some(part)
+                } else {
+                    if overflow_locator_pages != 0 || !sections[7].is_empty() {
+                        return Err(IndexError::format("seeds overflow locators"));
+                    }
+                    None
+                };
+                let loc_crcs =
+                    read_u32_vec(source.as_ref(), &mut at, section_pages(6), &mut loc_hasher)?;
+                let ov_loc_crcs =
+                    read_u32_vec(source.as_ref(), &mut at, section_pages(7), &mut loc_hasher)?;
+                if at != sections[8].end || loc_hasher.finalize() != crcs[8] {
+                    return Err(IndexError::Checksum("seeds locator directory".into()));
+                }
+                (Some(loc), ov_loc, loc_crcs, ov_loc_crcs)
+            } else {
+                if !sections[6].is_empty()
+                    || !sections[7].is_empty()
+                    || !sections[8].is_empty()
+                    || overflow_locator_pages != 0
+                {
+                    return Err(IndexError::format("seeds locator directory"));
+                }
+                (None, None, Vec::new(), Vec::new())
+            };
+        let multi_color_sets = field(MULTI_COLOR_SETS_AT);
+        if multi_color_sets == 0 && (!sections[3].is_empty() || !sections[4].is_empty()) {
+            return Err(IndexError::format("seeds color sets"));
+        }
+        if multi_color_sets > 0
+            && (sections[3].end - sections[3].start) < directory_bytes(multi_color_sets)
+        {
+            return Err(IndexError::format("seeds color set offsets"));
+        }
         Ok(Self {
             source,
             header,
             bucket_bits,
             overflow_bucket_bits,
+            page_bits,
             entries: field(ENTRIES_AT),
             main_seeds: field(MAIN_SEEDS_AT),
             overflow_seeds,
-            color_sets: field(COLOR_SETS_AT),
+            multi_color_sets,
             sections,
             #[cfg(test)]
             crcs,
@@ -441,8 +554,14 @@ impl SeedFile {
             sketch,
             overflow_sketch,
             overflow_filter,
+            sketch_page_crcs,
+            overflow_sketch_page_crcs,
+            offsets_page_crcs,
+            color_sets_page_crcs,
             locators,
             overflow_locators,
+            locator_page_crcs,
+            overflow_locator_page_crcs,
             map_bytes: MAP_BYTES,
         })
     }
@@ -517,12 +636,12 @@ impl SeedFile {
 
     /// The bytes of the sketch part in the file.
     pub fn sketch_part(&self) -> Range<u64> {
-        self.sections[1].start..self.sections[5].end
+        self.sections[0].start..self.sections[5].end
     }
 
     /// The bytes of the locator part in the file, if it has one.
     pub fn locator_part(&self) -> Option<Range<u64>> {
-        (self.locators.as_ref()).map(|_| self.sections[6].start..self.sections[7].end)
+        (self.locators.as_ref()).map(|_| self.sections[6].start..self.sections[8].end)
     }
 
     /// Finds the stored seed of a single 64-bit hash, checking the in-RAM overflow filter first
@@ -563,9 +682,9 @@ impl SeedFile {
         Ok(results)
     }
 
-    /// Finds the stored seed of each tagged seed key; `keys` must ascend. Every bucket is read
-    /// once, and overflow keys are tested against the in-RAM overflow filter before any overflow
-    /// bucket read.
+    /// Finds the stored seed of each tagged seed key; `keys` must ascend. Every touched page is
+    /// verified once, and overflow keys are tested against the in-RAM overflow filter before any
+    /// overflow bucket read.
     pub fn find_seeds(&self, keys: &[u64]) -> Result<Vec<Option<StoredSeed>>, IndexError> {
         if !keys.is_sorted() {
             return Err(IndexError::Input("seed keys to look up must ascend".into()));
@@ -639,11 +758,14 @@ impl SeedFile {
         mut visit: impl FnMut(u32, SketchBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         let check_bits = TIER_KEY_BITS - self.bucket_bits;
-        let ranges = Self::bucket_ranges(&self.sketch, self.sections[1].start, buckets)?;
-        self.read_ranges(&ranges, |index, bytes| {
-            let bytes = checked_unit(bytes, buckets[index], "sketch bucket")?;
-            visit(buckets[index], SketchBucket::decode(bytes, check_bits)?)
-        })
+        let ranges = Self::bucket_ranges(&self.sketch, self.sections[0].start, buckets)?;
+        self.read_checked_ranges(
+            &self.sections[0],
+            &self.sketch_page_crcs,
+            &ranges,
+            "sketch",
+            |index, bytes| visit(buckets[index], SketchBucket::decode(bytes, check_bits)?),
+        )
     }
 
     /// Reads the overflow sketch buckets `buckets` (ascending and distinct) and calls `visit`.
@@ -660,11 +782,14 @@ impl SeedFile {
             };
         };
         let check_bits = TIER_KEY_BITS - self.overflow_bucket_bits;
-        let ranges = Self::bucket_ranges(table, self.sections[2].start, buckets)?;
-        self.read_ranges(&ranges, |index, bytes| {
-            let bytes = checked_unit(bytes, buckets[index], "overflow sketch bucket")?;
-            visit(buckets[index], SketchBucket::decode(bytes, check_bits)?)
-        })
+        let ranges = Self::bucket_ranges(table, self.sections[1].start, buckets)?;
+        self.read_checked_ranges(
+            &self.sections[1],
+            &self.overflow_sketch_page_crcs,
+            &ranges,
+            "overflow sketch",
+            |index, bytes| visit(buckets[index], SketchBucket::decode(bytes, check_bits)?),
+        )
     }
 
     /// Reads the main locator buckets `buckets` (ascending and distinct) and calls `visit`.
@@ -676,10 +801,13 @@ impl SeedFile {
     ) -> Result<(), IndexError> {
         let table = self.locators.as_ref().ok_or(IndexError::SketchOnly)?;
         let ranges = Self::bucket_ranges(table, self.sections[6].start, buckets)?;
-        self.read_ranges(&ranges, |index, bytes| {
-            let bytes = checked_unit(bytes, buckets[index], "locator bucket")?;
-            visit(buckets[index], LocatorBucket::decode(bytes)?)
-        })
+        self.read_checked_ranges(
+            &self.sections[6],
+            &self.locator_page_crcs,
+            &ranges,
+            "locator",
+            |index, bytes| visit(buckets[index], LocatorBucket::decode(bytes)?),
+        )
     }
 
     /// Reads the overflow locator buckets `buckets` (ascending and distinct) and calls `visit`.
@@ -700,13 +828,17 @@ impl SeedFile {
             };
         };
         let ranges = Self::bucket_ranges(table, self.sections[7].start, buckets)?;
-        self.read_ranges(&ranges, |index, bytes| {
-            let bytes = checked_unit(bytes, buckets[index], "overflow locator bucket")?;
-            visit(buckets[index], LocatorBucket::decode(bytes)?)
-        })
+        self.read_checked_ranges(
+            &self.sections[7],
+            &self.overflow_locator_page_crcs,
+            &ranges,
+            "overflow locator",
+            |index, bytes| visit(buckets[index], LocatorBucket::decode(bytes)?),
+        )
     }
 
-    /// Reads the color sets with these ids.
+    /// Reads the color sets with these ids. Singletons (`id < entries`) are answered directly in
+    /// RAM with zero I/O; multi-entry sets are located via Elias-Fano block offsets.
     pub fn read_color_sets(
         &self,
         ids: impl IntoIterator<Item = ColorSetId>,
@@ -716,37 +848,99 @@ impl SeedFile {
         ids.dedup();
         if ids
             .last()
-            .is_some_and(|id| u64::from(id.0) >= self.color_sets)
+            .is_some_and(|id| u64::from(id.0) >= self.entries + self.multi_color_sets)
         {
             return Err(IndexError::format("color set id past the last set"));
         }
-        let offsets = self.sections[4].start;
-        let ranges: Vec<Range<u64>> = (ids.iter())
-            .map(|id| offsets + 8 * u64::from(id.0)..offsets + 8 * u64::from(id.0) + 16)
-            .collect();
-        let mut set_ranges = Vec::with_capacity(ids.len());
-        let sets = self.sections[5].clone();
-        self.read_ranges(&ranges, |_, bytes| {
-            let (start, end) = (u64_at(bytes, 0), u64_at(bytes, 8));
-            let range = start
-                .zip(end)
-                .map(|(start, end)| sets.start + start..sets.start + end);
-            let range = range.filter(|range| range.start <= range.end && range.end <= sets.end);
-            set_ranges.push(range.ok_or_else(|| IndexError::format("color set offsets"))?);
-            Ok(())
-        })?;
+        let split = ids.partition_point(|id| u64::from(id.0) < self.entries);
         let mut read = ColorSets {
-            ids,
-            starts: vec![0],
-            entries: Vec::new(),
+            ids: Vec::with_capacity(ids.len()),
+            starts: Vec::with_capacity(ids.len() + 1),
+            entries: Vec::with_capacity(ids.len()),
         };
-        self.read_ranges(&set_ranges, |index, bytes| {
-            let bytes = checked_unit(bytes, read.ids[index].0, "color set")?;
-            decode_color_set(bytes, self.entries, &mut read.entries)
-                .ok_or_else(|| IndexError::format("color set"))?;
+        read.starts.push(0);
+        for &id in &ids[..split] {
+            read.ids.push(id);
+            read.entries.push(id.0);
             read.starts.push(read.entries.len());
-            Ok(())
-        })?;
+        }
+        let multis = &ids[split..];
+        if multis.is_empty() {
+            return Ok(read);
+        }
+        let mut blocks: Vec<u64> = multis
+            .iter()
+            .map(|id| (u64::from(id.0) - self.entries) / EF_BLOCK as u64)
+            .collect();
+        blocks.dedup();
+        let sec3 = &self.sections[3];
+        let sec4 = &self.sections[4];
+        let sec3_len = sec3.end - sec3.start;
+        let sec4_len = sec4.end - sec4.start;
+        let dir_bytes = directory_bytes(self.multi_color_sets);
+        let dir_ranges: Vec<Range<u64>> = blocks
+            .iter()
+            .map(|&block| {
+                let start = sec3.start + block * EF_DIR_ENTRY_BYTES;
+                start..start + 2 * EF_DIR_ENTRY_BYTES
+            })
+            .collect();
+        let mut dir_entries = Vec::with_capacity(blocks.len());
+        self.read_checked_ranges(
+            sec3,
+            &self.offsets_page_crcs,
+            &dir_ranges,
+            "color set offsets",
+            |_, bytes| {
+                dir_entries.push(decode_dir_pair(bytes, sec3_len, sec4_len, dir_bytes)?);
+                Ok(())
+            },
+        )?;
+        let block_ranges: Vec<Range<u64>> = dir_entries
+            .iter()
+            .map(|&(_, start, end)| sec3.start + start..sec3.start + end)
+            .collect();
+        let mut set_ranges = Vec::with_capacity(multis.len());
+        let mut decoded_block = Vec::with_capacity(EF_BLOCK + 1);
+        let mut cursor = 0usize;
+        self.read_checked_ranges(
+            sec3,
+            &self.offsets_page_crcs,
+            &block_ranges,
+            "color set offsets",
+            |block_idx, bytes| {
+                let block = blocks[block_idx];
+                let base_offset = dir_entries[block_idx].0;
+                let count =
+                    (self.multi_color_sets - block * EF_BLOCK as u64).min(EF_BLOCK as u64) as usize;
+                decode_ef_block(bytes, base_offset, count, sec4_len, &mut decoded_block)?;
+                while let Some(&id) = multis.get(cursor) {
+                    let multi_idx = u64::from(id.0) - self.entries;
+                    if multi_idx / EF_BLOCK as u64 != block {
+                        break;
+                    }
+                    let slot = (multi_idx % EF_BLOCK as u64) as usize;
+                    let start = sec4.start + decoded_block[slot];
+                    let end = sec4.start + decoded_block[slot + 1];
+                    set_ranges.push(start..end);
+                    cursor += 1;
+                }
+                Ok(())
+            },
+        )?;
+        read.ids.extend_from_slice(multis);
+        self.read_checked_ranges(
+            sec4,
+            &self.color_sets_page_crcs,
+            &set_ranges,
+            "color set",
+            |_, bytes| {
+                decode_color_set(bytes, self.entries, &mut read.entries)
+                    .ok_or_else(|| IndexError::format("color set"))?;
+                read.starts.push(read.entries.len());
+                Ok(())
+            },
+        )?;
         Ok(read)
     }
 
@@ -772,6 +966,73 @@ impl SeedFile {
                 Ok(start + range.start..start + range.end)
             })
             .collect()
+    }
+
+    /// Reads `ranges` (ascending by start, all inside `section`), verifies every touched page's
+    /// CRC-32 once, and calls `visit(index, bytes)` in input order.
+    fn read_checked_ranges(
+        &self,
+        section: &Range<u64>,
+        page_crcs: &[u32],
+        ranges: &[Range<u64>],
+        what: &str,
+        mut visit: impl FnMut(usize, &[u8]) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let page_bytes = 1u64 << self.page_bits;
+        let mut spans: Vec<(Range<u64>, Range<usize>)> = Vec::new();
+        let mut non_empty: Vec<usize> = Vec::new();
+        for (index, range) in ranges.iter().enumerate() {
+            if range.is_empty() {
+                continue;
+            }
+            let rel_start = range.start - section.start;
+            let rel_end = range.end - section.start;
+            let first_page = rel_start >> self.page_bits;
+            let last_page = (rel_end - 1) >> self.page_bits;
+            let span_start = section.start + (first_page << self.page_bits);
+            let span_end = (section.start + ((last_page + 1) << self.page_bits)).min(section.end);
+            let item = non_empty.len();
+            non_empty.push(index);
+            match spans.last_mut() {
+                Some((prev, members)) if span_start < prev.end => {
+                    prev.end = prev.end.max(span_end);
+                    members.end = item + 1;
+                }
+                _ => spans.push((span_start..span_end, item..item + 1)),
+            }
+        }
+        let span_ranges: Vec<Range<u64>> = spans.iter().map(|(r, _)| r.clone()).collect();
+        let mut next_index = 0usize;
+        self.read_ranges(&span_ranges, |span_idx, span_bytes| {
+            let (span, members) = &spans[span_idx];
+            let first_page = ((span.start - section.start) >> self.page_bits) as usize;
+            for (offset, page_slice) in span_bytes.chunks(page_bytes as usize).enumerate() {
+                let page = first_page + offset;
+                if page_crcs.get(page).copied() != Some(crc32fast::hash(page_slice)) {
+                    return Err(IndexError::Checksum(format!("seeds {what} page {page}")));
+                }
+            }
+            for &range_idx in &non_empty[members.clone()] {
+                while next_index < range_idx {
+                    visit(next_index, &[])?;
+                    next_index += 1;
+                }
+                let range = &ranges[range_idx];
+                let at = (range.start - span.start) as usize;
+                let len = (range.end - range.start) as usize;
+                visit(range_idx, &span_bytes[at..at + len])?;
+                next_index = range_idx + 1;
+            }
+            Ok(())
+        })?;
+        while next_index < ranges.len() {
+            visit(next_index, &[])?;
+            next_index += 1;
+        }
+        Ok(())
     }
 
     /// Reads `ranges` (ascending by start) and calls `visit(index, bytes)` for each.
@@ -895,6 +1156,29 @@ impl SeedFile {
     }
 }
 
+/// Reads `count` little-endian u32 values directly from `source` at `*offset`, advancing `*offset`
+/// and updating `hasher`.
+fn read_u32_vec(
+    source: &dyn ReadAt,
+    offset: &mut u64,
+    count: usize,
+    hasher: &mut crc32fast::Hasher,
+) -> Result<Vec<u32>, IndexError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut values = vec![0u32; count];
+    let bytes = bytemuck::cast_slice_mut::<u32, u8>(&mut values);
+    read_exact_ahead(source, *offset, bytes)?;
+    hasher.update(bytes);
+    *offset += bytes.len() as u64;
+    #[cfg(target_endian = "big")]
+    for value in &mut values {
+        *value = u32::from_le(*value);
+    }
+    Ok(values)
+}
+
 /// The byte range and the CRC-32 of each section, from a seeds file header.
 pub(crate) fn header_sections(
     header: &[u8; SEED_HEADER_BYTES],
@@ -952,34 +1236,14 @@ fn crc_of(source: &dyn ReadAt, range: Range<u64>) -> Result<u32, IndexError> {
     Ok(hasher.finalize())
 }
 
-/// The CRC-32 that follows the stored unit `bytes` with index `index`.
-pub(crate) fn unit_check(index: u32, bytes: &[u8]) -> [u8; UNIT_CHECK_BYTES] {
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(&index.to_le_bytes());
-    hasher.update(bytes);
-    hasher.finalize().to_le_bytes()
-}
-
-fn checked_unit<'a>(stored: &'a [u8], index: u32, what: &str) -> Result<&'a [u8], IndexError> {
-    if stored.is_empty() {
-        return Ok(stored);
-    }
-    let damaged = || IndexError::Checksum(format!("seeds {what} {index}"));
-    let split = (stored.len().checked_sub(UNIT_CHECK_BYTES)).ok_or_else(damaged)?;
-    let (bytes, check) = stored.split_at(split);
-    if unit_check(index, bytes) != check {
-        return Err(damaged());
-    }
-    Ok(bytes)
-}
-
 fn check_sections(
     sections: &[Range<u64>; SECTIONS],
     page_bits: u32,
     manifest: &Range<u64>,
     size: u64,
 ) -> Result<(), IndexError> {
-    let on_page = |offset: u64| offset.is_multiple_of(1 << page_bits);
+    let page = 1u64 << page_bits;
+    let on_page = |offset: u64| offset.is_multiple_of(page);
     let mut end = HEADER_BYTES;
     for section in sections {
         if section.start < end || section.end < section.start {
@@ -987,9 +1251,10 @@ fn check_sections(
         }
         end = section.end;
     }
-    let ordered = sections[0].start == HEADER_BYTES
-        && on_page(sections[1].start)
-        && (sections[2].is_empty() || on_page(sections[2].start))
+    let ordered = sections[0].start == HEADER_BYTES.next_multiple_of(page)
+        && (sections[1].is_empty() || on_page(sections[1].start))
+        && (sections[3].is_empty() || on_page(sections[3].start))
+        && (sections[4].is_empty() || on_page(sections[4].start))
         && (sections[6].is_empty() || on_page(sections[6].start))
         && (sections[7].is_empty() || on_page(sections[7].start))
         && manifest.start == end
@@ -1001,8 +1266,8 @@ fn check_sections(
     Ok(())
 }
 
-/// Appends a color set (entries ascending and distinct) in its file encoding: the count, then
-/// the gap before each entry, all varints.
+/// Appends a multi-entry color set (entries ascending and distinct) in its file encoding: the
+/// count, then the gap before each entry, all varints.
 pub(crate) fn encode_color_set(entries: &[u32], out: &mut Vec<u8>) {
     let mut buffer = [0u8; 10];
     let mut put = |value: u64| {

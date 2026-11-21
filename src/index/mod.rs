@@ -6,6 +6,7 @@
 mod bits;
 mod buckets;
 mod build;
+mod color_offsets;
 mod contig_table;
 mod copy;
 mod index_file;

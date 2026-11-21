@@ -149,7 +149,7 @@ impl SeedSpill {
             count_color_sets(&self.main_paths, &self.overflow_paths)?;
         let ranked = rank(counts);
         let ids: FxHashMap<&[u8], u32> = (ranked.iter().enumerate())
-            .map(|(id, set)| (&set[..], id as u32))
+            .map(|(id, set)| (&set[..], entries as u32 + id as u32))
             .collect();
         let bucket_bits =
             u32::from(forced_bucket_bits.unwrap_or_else(|| choose_bucket_bits(main_seeds)));
@@ -189,7 +189,7 @@ impl SeedSpill {
         let written = writer.finish(&overflow_filter, &ranked)?;
         let totals = SeedTotals {
             seeds: written_main + written_overflow,
-            color_sets: ranked.len() as u64,
+            color_sets: entries + ranked.len() as u64,
             bucket_bits: bucket_bits as u8,
         };
         Ok((totals, written))
@@ -273,11 +273,13 @@ fn count_color_sets(
             let mut seeds = 0u64;
             for_each_key(&records, |_, entries, _| {
                 seeds += 1;
-                encoded.clear();
-                encode_color_set(entries, &mut encoded);
-                match local.get_mut(&encoded[..]) {
-                    Some(count) => *count += 1,
-                    None => drop(local.insert(encoded[..].into(), 1)),
+                if entries.len() > 1 {
+                    encoded.clear();
+                    encode_color_set(entries, &mut encoded);
+                    match local.get_mut(&encoded[..]) {
+                        Some(count) => *count += 1,
+                        None => drop(local.insert(encoded[..].into(), 1)),
+                    }
                 }
                 Ok(())
             })?;
@@ -424,12 +426,15 @@ fn encode_unit(
         let (mut seed_pairs, mut pair_locations, mut values) = (Vec::new(), Vec::new(), Vec::new());
         let mut keys = Vec::new();
         for_each_key(group, |key, entries, records| {
-            set.clear();
-            encode_color_set(entries, &mut set);
-            let id = ids
-                .get(&set[..])
-                .ok_or_else(|| IndexError::format("a color set changed between two reads"))?;
-            seeds.push((key & ((1 << check_bits) - 1), *id));
+            let id = if entries.len() == 1 {
+                entries[0]
+            } else {
+                set.clear();
+                encode_color_set(entries, &mut set);
+                *ids.get(&set[..])
+                    .ok_or_else(|| IndexError::format("a color set changed between two reads"))?
+            };
+            seeds.push((key & ((1 << check_bits) - 1), id));
             if record_keys {
                 keys.push(key);
             }

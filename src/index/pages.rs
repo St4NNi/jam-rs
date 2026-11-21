@@ -4,14 +4,18 @@
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
+#[cfg(test)]
 use super::bits::{u16_at, u32_at};
+use crate::storage::{ReadAt, read_exact_ahead};
+use bytemuck::{Pod, Zeroable};
 use std::ops::Range;
 
 /// Bytes of one page row: buckets that start before the page (u32), data end in the page (u32).
 pub(crate) const PAGE_ROW_BYTES: usize = 8;
 
 /// One page of a part.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Pod, Zeroable)]
 struct PageRow {
     /// Buckets that start in earlier pages, so the first bucket that may start in this page.
     starts_before: u32,
@@ -29,8 +33,42 @@ pub(crate) struct PartTable {
 }
 
 impl PartTable {
+    /// Reads a part table directly from `source` at `offset` into exact-sized `pages` and
+    /// `starts` buffers without an intermediate byte vector, updating `hasher` with the raw bytes.
+    pub(crate) fn read_from(
+        source: &dyn ReadAt,
+        offset: u64,
+        page_bits: u32,
+        buckets: usize,
+        pages: usize,
+        part_bytes: u64,
+        hasher: &mut crc32fast::Hasher,
+    ) -> Result<Self, IndexError> {
+        let mut rows = vec![PageRow::zeroed(); pages];
+        let mut starts = vec![0u16; buckets + 1];
+        let row_bytes = bytemuck::cast_slice_mut::<PageRow, u8>(&mut rows);
+        read_exact_ahead(source, offset, row_bytes)?;
+        hasher.update(row_bytes);
+        let starts_offset = offset + row_bytes.len() as u64;
+        let start_bytes = bytemuck::cast_slice_mut::<u16, u8>(&mut starts);
+        read_exact_ahead(source, starts_offset, start_bytes)?;
+        hasher.update(start_bytes);
+        #[cfg(target_endian = "big")]
+        {
+            for row in &mut rows {
+                row.starts_before = u32::from_le(row.starts_before);
+                row.data_end = u32::from_le(row.data_end);
+            }
+            for start in &mut starts {
+                *start = u16::from_le(*start);
+            }
+        }
+        Self::validated(rows, starts, page_bits, buckets, part_bytes)
+    }
+
     /// Decodes the table of a part of `buckets` buckets with `pages` page rows from `bytes`: the
     /// page rows, then the starts. Checks that the rows ascend and fit `part_bytes`.
+    #[cfg(test)]
     pub(crate) fn decode(
         bytes: &[u8],
         page_bits: u32,
@@ -54,6 +92,17 @@ impl PartTable {
             .map(|bucket| u16_at(bytes, at + 2 * bucket))
             .collect::<Option<Vec<_>>>()
             .ok_or_else(damaged)?;
+        Self::validated(rows, starts, page_bits, buckets, part_bytes)
+    }
+
+    fn validated(
+        rows: Vec<PageRow>,
+        starts: Vec<u16>,
+        page_bits: u32,
+        buckets: usize,
+        part_bytes: u64,
+    ) -> Result<Self, IndexError> {
+        let damaged = || IndexError::format("seeds bucket table");
         let page_bytes = 1u64 << page_bits;
         let ordered = rows.first().is_some_and(|row| row.starts_before == 0)
             && rows.is_sorted_by_key(|row| row.starts_before)
@@ -101,6 +150,7 @@ impl PartTable {
     }
 
     /// Writes the table: the page rows, then the starts.
+    #[cfg(test)]
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         for row in &self.pages {
             out.extend_from_slice(&row.starts_before.to_le_bytes());
@@ -109,6 +159,29 @@ impl PartTable {
         for start in &self.starts {
             out.extend_from_slice(&start.to_le_bytes());
         }
+    }
+
+    /// Streams the encoded table to `write` without building an intermediate byte vector.
+    pub(crate) fn write_with<E>(
+        &self,
+        mut write: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        #[cfg(target_endian = "little")]
+        {
+            write(bytemuck::cast_slice(&self.pages))?;
+            write(bytemuck::cast_slice(&self.starts))?;
+        }
+        #[cfg(target_endian = "big")]
+        {
+            for row in &self.pages {
+                write(&row.starts_before.to_le_bytes())?;
+                write(&row.data_end.to_le_bytes())?;
+            }
+            for start in &self.starts {
+                write(&start.to_le_bytes())?;
+            }
+        }
+        Ok(())
     }
 
     /// The page that `bucket` starts in: the last page whose earlier pages hold no later bucket.
