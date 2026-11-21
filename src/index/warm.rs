@@ -146,19 +146,19 @@ fn download(location: &Location, pinned: &Pinned<'_>, path: &Path) -> Result<(),
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).at(parent)?;
-    let temp = tempfile::Builder::new()
+    let stage = tempfile::Builder::new()
         .prefix(".jam-warm-")
-        .tempfile_in(parent)
+        .tempdir_in(parent)
         .at(parent)?;
-    let file = temp.as_file();
-    let partial = temp.path();
-    file.set_len(pin.bytes()).at(partial)?;
+    let partial = stage.path().join("pin");
+    let file = std::fs::File::create_new(&partial).at(&partial)?;
+    file.set_len(pin.bytes()).at(&partial)?;
     if let Some(starts) = &pinned.pages {
         (starts.par_iter().enumerate()).try_for_each(|(index, &start)| {
             let mut page = vec![0; BASES_AT as usize];
             source.read_exact_at(start, &mut page)?;
             file.write_all_at(&page, index as u64 * BASES_AT)
-                .at(partial)
+                .at(&partial)
         })?;
     }
     let chunks = match pinned.pages {
@@ -169,11 +169,12 @@ fn download(location: &Location, pinned: &Pinned<'_>, path: &Path) -> Result<(),
         let at = chunk * DOWNLOAD_CHUNK as u64;
         let mut buffer = vec![0; (pin.bytes() - at).min(DOWNLOAD_CHUNK as u64) as usize];
         source.read_exact_at(pin.start + at, &mut buffer)?;
-        file.write_all_at(&buffer, at).at(partial)
+        file.write_all_at(&buffer, at).at(&partial)
     })?;
-    file.sync_all().at(partial)?;
-    verify_pin(location, &LocalFile::open(partial)?, pinned)?;
-    temp.persist(path).map_err(|error| error.error).at(path)?;
+    file.sync_all().at(&partial)?;
+    drop(file);
+    verify_pin(location, &LocalFile::open(&partial)?, pinned)?;
+    std::fs::rename(&partial, path).at(path)?;
     match etag {
         Some(etag) => std::fs::write(&etag_path, etag).at(&etag_path),
         None => Ok(()),

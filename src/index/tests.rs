@@ -681,3 +681,63 @@ fn reshard_merges_mismatched_bucket_bits_without_spill() {
     check_every_seed(&shard, &entries);
     assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
 }
+
+/// Resharding splits mismatched-bucket-bits inputs across multiple shards with copied sequences
+/// and publishes outputs whose permissions match normal umask creation rather than 0700/0600.
+#[test]
+fn reshard_splits_mismatched_bucket_bits_and_honors_umask() {
+    let directory = tempfile::tempdir().unwrap();
+    let entries = generated_entries(6);
+    let inputs = write_entries(directory.path(), &entries);
+    let base_opts = options(directory.path(), 2);
+    let part_a = directory.path().join("part_a.jam");
+    let part_b = directory.path().join("part_b.jam");
+    build_shard(
+        &inputs[0..3],
+        &part_a,
+        &BuildOptions {
+            bucket_bits: Some(8),
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    build_shard(
+        &inputs[3..6],
+        &part_b,
+        &BuildOptions {
+            bucket_bits: Some(12),
+            ..base_opts
+        },
+    )
+    .unwrap();
+    let temp = directory.path().join("reshard-split-tmp");
+    std::fs::create_dir(&temp).unwrap();
+    let split_dir = directory.path().join("split");
+    let index = reshard(
+        &[part_a, part_b],
+        &split_dir,
+        &reshard_options(&temp, Split::Shards(2), true),
+    )
+    .unwrap();
+    assert_eq!(index.shards.len(), 2);
+    let mut covered = 0usize;
+    for record in &index.shards {
+        let shard_path = split_dir.join(&record.file);
+        let shard = Shard::open(&shard_path).unwrap();
+        shard.verify().unwrap();
+        let start = record.first_entry as usize;
+        let end = start + record.entries as usize;
+        check_every_seed(&shard, &entries[start..end]);
+        covered += record.entries as usize;
+    }
+    assert_eq!(covered, entries.len());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let probe = directory.path().join("umask-probe-dir");
+        std::fs::create_dir(&probe).unwrap();
+        let expected_mode = std::fs::metadata(&probe).unwrap().permissions().mode() & 0o777;
+        let actual_mode = std::fs::metadata(&split_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(actual_mode, expected_mode);
+    }
+}

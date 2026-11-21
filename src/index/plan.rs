@@ -136,13 +136,16 @@ impl Plan {
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|error| IndexError::format(format!("plan: {error}")))?;
         let path = directory.join(PLAN_FILE);
-        let mut temp = tempfile::Builder::new()
+        let stage = tempfile::Builder::new()
             .prefix(".plan-")
-            .tempfile_in(&directory)
+            .tempdir_in(&directory)
             .at(&directory)?;
-        std::io::Write::write_all(&mut temp, &bytes).at(temp.path())?;
-        temp.as_file().sync_all().at(temp.path())?;
-        temp.persist(&path).map_err(|error| error.error).at(&path)?;
+        let staged = stage.path().join(PLAN_FILE);
+        let mut file = std::fs::File::create_new(&staged).at(&staged)?;
+        std::io::Write::write_all(&mut file, &bytes).at(&staged)?;
+        file.sync_all().at(&staged)?;
+        drop(file);
+        std::fs::rename(&staged, &path).at(&path)?;
         Ok(())
     }
 

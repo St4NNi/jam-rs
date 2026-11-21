@@ -108,13 +108,16 @@ fn copy_file(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent).at(parent)?;
-    let temp = tempfile::Builder::new()
+    let stage = tempfile::Builder::new()
         .prefix(".jam-copy-")
-        .tempfile_in(parent)
+        .tempdir_in(parent)
         .at(parent)?;
-    download(source, temp.as_file(), temp.path())?;
-    check(temp.path())?;
-    temp.persist(&path).map_err(|error| error.error).at(&path)?;
+    let staged = stage.path().join("data");
+    let file = std::fs::File::create_new(&staged).at(&staged)?;
+    download(source, &file, &staged)?;
+    drop(file);
+    check(&staged)?;
+    std::fs::rename(&staged, &path).at(&path)?;
     Ok(())
 }
 

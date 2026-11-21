@@ -324,14 +324,8 @@ fn write_shard(
     };
     let path = directory.join(format!("{name}.{INDEX_EXTENSION}"));
     let writer = SeedWriter::create(&path, &options.temporary_directory, shape)?;
-    let (written_main, mut writer) = stream_merge_tier(
-        &active,
-        false,
-        u32::from(bucket_bits),
-        &colors,
-        locators,
-        writer,
-    )?;
+    let (written_main, mut writer) =
+        stream_merge_tier(&active, u32::from(bucket_bits), &colors, locators, writer)?;
     let mut overflow_filter = OverflowFilter::new(overflow_seeds);
     let mut written_overflow = 0u64;
     if overflow_bucket_bits > 0 {
@@ -426,7 +420,7 @@ fn count_and_rank(
         count_tier(active, true, ov_bits, &overflow_seeds, &counter)?;
     }
     Ok((
-        counter.finish(base_id),
+        counter.finish(base_id)?,
         main_seeds.load(Ordering::Relaxed),
         overflow_seeds.load(Ordering::Relaxed),
     ))
@@ -477,7 +471,6 @@ fn count_tier(
 /// Pass 2 (main tier): parallel streaming k-way merge directly into `SeedWriter`.
 fn stream_merge_tier(
     active: &[ActiveInput<'_>],
-    overflow: bool,
     out_bucket_bits: u32,
     colors: &ColorTable,
     locators: bool,
@@ -504,7 +497,7 @@ fn stream_merge_tier(
                 .map(|&slice| {
                     encode_merged_slice(
                         active,
-                        overflow,
+                        false,
                         slice,
                         slice_bits,
                         out_bucket_bits,
@@ -929,13 +922,14 @@ fn in_partial_directory<T>(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let partial = tempfile::Builder::new()
+    let stage = tempfile::Builder::new()
         .prefix(".jam-reshard-")
         .tempdir_in(parent)
         .at(parent)?;
-    let built = build(partial.path())?;
-    std::fs::rename(partial.path(), output).at(output)?;
-    let _ = partial.keep();
+    let staged = stage.path().join("out");
+    std::fs::create_dir(&staged).at(&staged)?;
+    let built = build(&staged)?;
+    std::fs::rename(&staged, output).at(output)?;
     Ok(built)
 }
 

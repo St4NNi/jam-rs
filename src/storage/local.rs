@@ -25,8 +25,9 @@ const CEPH_SUPER_MAGIC: i64 = 0x00c3_6400;
 
 /// Whether a Linux `statfs::f_type` value names tmpfs.
 #[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
 pub(crate) fn is_tmpfs_magic(f_type: i64) -> bool {
-    f_type == libc::TMPFS_MAGIC
+    f_type == libc::TMPFS_MAGIC as i64
 }
 
 /// The Linux filesystem magic of an open file descriptor, if `fstatfs` succeeds.
@@ -172,7 +173,9 @@ mod tests {
     fn tmpfs_detection_matches_magic() {
         #[cfg(target_os = "linux")]
         {
-            assert!(is_tmpfs_magic(libc::TMPFS_MAGIC));
+            #[allow(clippy::unnecessary_cast)]
+            let tmpfs_magic = libc::TMPFS_MAGIC as i64;
+            assert!(is_tmpfs_magic(tmpfs_magic));
             assert!(!is_tmpfs_magic(CEPH_SUPER_MAGIC));
             assert!(!is_tmpfs_magic(0));
             if let Ok(shm) = File::open("/dev/shm")

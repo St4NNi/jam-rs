@@ -222,8 +222,7 @@ impl SeedSpill {
             bucket_bits,
             overflow: false,
         };
-        let (written_main, mut writer) =
-            stream_tier(&main_units, &colors, locators, writer, false)?;
+        let (written_main, mut writer) = stream_tier(&main_units, &colors, locators, writer)?;
         let mut overflow_filter = OverflowFilter::new(overflow_seeds);
         let mut written_overflow = 0u64;
         if overflow_bucket_bits > 0 {
@@ -402,7 +401,7 @@ fn count_color_sets(
         .map(AtomicU64::into_inner)
         .collect();
     Ok((
-        counter.finish(entries as u32),
+        counter.finish(entries as u32)?,
         main_seeds.load(Ordering::Relaxed),
         overflow_seeds.load(Ordering::Relaxed),
         per_entry,
@@ -422,7 +421,6 @@ fn stream_tier(
     colors: &ColorTable,
     locators: bool,
     mut writer: SeedWriter,
-    record_keys: bool,
 ) -> Result<(u64, SeedWriter), IndexError> {
     let all: Vec<usize> = (0..units.count()).collect();
     let (send, receive) = std::sync::mpsc::sync_channel::<Vec<Vec<EncodedBucket>>>(1);
@@ -440,7 +438,7 @@ fn stream_tier(
         let mut encoded = Ok(());
         for round in all.chunks(WRITE_ROUND) {
             let round = (round.par_iter())
-                .map(|&unit| encode_unit(units, unit, colors, locators, record_keys))
+                .map(|&unit| encode_unit(units, unit, colors, locators, false))
                 .collect::<Result<Vec<_>, IndexError>>();
             match round.map(|round| send.send(round)) {
                 Ok(Ok(())) => {}

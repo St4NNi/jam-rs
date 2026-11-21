@@ -900,6 +900,9 @@ impl SeedFile {
             .iter()
             .map(|&(_, start, end)| sec3.start + start..sec3.start + end)
             .collect();
+        if block_ranges.windows(2).any(|w| w[0].start > w[1].start) {
+            return Err(IndexError::format("color set offset blocks out of order"));
+        }
         let mut set_ranges = Vec::with_capacity(multis.len());
         let mut decoded_block = Vec::with_capacity(EF_BLOCK + 1);
         let mut cursor = 0usize;
@@ -928,6 +931,9 @@ impl SeedFile {
                 Ok(())
             },
         )?;
+        if set_ranges.windows(2).any(|w| w[0].start > w[1].start) {
+            return Err(IndexError::format("color set ranges out of order"));
+        }
         read.ids.extend_from_slice(multis);
         self.read_checked_ranges(
             sec4,

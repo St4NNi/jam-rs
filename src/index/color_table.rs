@@ -145,13 +145,20 @@ impl ColorCounter {
 
     /// Frequency-ranks all counted multi-entry color sets (descending count, then ascending bytes)
     /// into one compact arena-backed lookup table whose ids start at `base_id`.
-    pub(crate) fn finish(self, base_id: u32) -> ColorTable {
+    pub(crate) fn finish(self, base_id: u32) -> Result<ColorTable, super::IndexError> {
         let stripes: Vec<LocalColorCounter> = self
             .stripes
             .into_iter()
             .map(|stripe| stripe.into_inner().unwrap_or_else(PoisonError::into_inner))
             .collect();
         let total: usize = stripes.iter().map(|s| s.entries.len()).sum();
+        if total as u64 >= u64::from(EMPTY)
+            || u64::from(base_id).saturating_add(total as u64) > u64::from(u32::MAX)
+        {
+            return Err(super::IndexError::Input(format!(
+                "color set ids exceed 32 bits ({base_id} singletons plus {total} shared sets)"
+            )));
+        }
         let total_bytes: usize = stripes.iter().map(|s| s.arena.len()).sum();
         let mut order: Vec<(u64, u16, u32)> = Vec::with_capacity(total);
         for (stripe_idx, stripe) in stripes.iter().enumerate() {
@@ -195,13 +202,13 @@ impl ColorCounter {
             }
             slots
         };
-        ColorTable {
+        Ok(ColorTable {
             base_id,
             arena,
             offsets,
             hashes,
             slots,
-        }
+        })
     }
 }
 
@@ -304,7 +311,7 @@ mod tests {
             }
             counter.merge_local(local);
         });
-        let table = counter.finish(100);
+        let table = counter.finish(100).unwrap();
         assert_eq!(table.len(), 201);
         // "hot" has count 4 * 50 = 200, highest of all -> rank 0 -> id 100.
         assert_eq!(table.get(0), b"hot");
@@ -317,9 +324,15 @@ mod tests {
             assert_eq!(table.lookup(bytes), Some(100 + rank as u32));
         }
         // Empty counter produces an empty table cleanly.
-        let empty = ColorCounter::new().finish(5);
+        let empty = ColorCounter::new().finish(5).unwrap();
         assert_eq!(empty.len(), 0);
         assert_eq!(empty.lookup(b"x"), None);
         assert_eq!(empty.sets().len(), 0);
+        // Overflowing 32-bit color-set id space returns an error instead of wrapping.
+        let overflow = ColorCounter::new();
+        let mut local = LocalColorCounter::default();
+        local.add(b"s1", 1);
+        overflow.merge_local(local);
+        assert!(overflow.finish(u32::MAX).is_err());
     }
 }
