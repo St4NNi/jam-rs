@@ -11,6 +11,9 @@ use std::mem::size_of;
 const UNSET: i32 = i32::MIN;
 const QUERY_UNKNOWN: u8 = 0;
 const CONTIG_UNKNOWN: u8 = 5;
+/// Sequence length and penalty cap keeping all `i32` diagonal and span arithmetic overflow-free.
+const MAX_WFA_LEN: usize = (i32::MAX / 4) as usize;
+const MAX_WFA_PENALTY: i32 = i32::MAX / 4;
 
 #[derive(Clone, Copy, Debug)]
 struct WfSlice(i32, i32, u32);
@@ -201,10 +204,11 @@ fn fold_pair(query: &[u8], contig: &[u8], output: &mut Vec<u8>) {
 #[inline(always)]
 fn extend_lcp(fq: &[u8], fc: &[u8], mut qi: usize, mut ci: usize) -> usize {
     let (start, end) = (qi, qi + (fq.len() - qi).min(fc.len() - ci));
-    while qi + 8 <= end {
-        let a = u64::from_ne_bytes(fq[qi..qi + 8].try_into().unwrap());
-        let b = u64::from_ne_bytes(fc[ci..ci + 8].try_into().unwrap());
-        let diff = a ^ b;
+    while let (Some(&a_bytes), Some(&b_bytes)) = (
+        fq.get(qi..end).and_then(<[u8]>::first_chunk::<8>),
+        fc.get(ci..).and_then(<[u8]>::first_chunk::<8>),
+    ) {
+        let diff = u64::from_ne_bytes(a_bytes) ^ u64::from_ne_bytes(b_bytes);
         if diff != 0 {
             #[cfg(target_endian = "little")]
             return (qi - start) + (diff.trailing_zeros() / 8) as usize;
@@ -374,15 +378,16 @@ pub(in crate::align) fn wfa_global(
             n,
         )));
     }
-    let Some(p) = (max_penalty >= 0 && max_pool_cells > 0)
+    let Some(p) = ((0..=MAX_WFA_PENALTY).contains(&max_penalty) && max_pool_cells > 0)
         .then(|| GlobalPenalties::from_config(config))
         .flatten()
     else {
         return Ok(None);
     };
-    let (Ok(m_i32), Ok(n_i32)) = (i32::try_from(m), i32::try_from(n)) else {
+    if m > MAX_WFA_LEN || n > MAX_WFA_LEN {
         return Ok(None);
-    };
+    }
+    let (m_i32, n_i32) = (m as i32, n as i32);
     let diff = m.abs_diff(n) as i64;
     if diff > 0 && i64::from(p.gap_open) + diff * i64::from(p.gap_extend) > i64::from(max_penalty) {
         return Ok(None);
@@ -405,18 +410,24 @@ pub(in crate::align) fn wfa_global(
         push_run_len(&mut runs, EditOperation::Match, n as u64);
         runs
     } else {
-        traceback_global(&workspace.tables, p, opt_s, n_i32 - m_i32, n_i32)?
+        let Some(runs) =
+            traceback_global(&workspace.tables, (fq, fc), p, opt_s, n_i32 - m_i32, n_i32)
+        else {
+            return Ok(None);
+        };
+        runs
     };
     Ok(Some(AffinePath::new(runs, p.score(m, n, opt_s)?, m, n)))
 }
 
 fn traceback_global(
     t: &WfaTables,
+    (fq, fc): (&[u8], &[u8]),
     p: GlobalPenalties,
     opt_s: i32,
     tk: i32,
     n: i32,
-) -> Result<Vec<EditRun>, AlignmentError> {
+) -> Option<Vec<EditRun>> {
     let (pool, mut runs) = (&t.pool, Vec::new());
     let (mut s, mut k, mut j, mut state) = (opt_s, tk, n, 0u8);
     loop {
@@ -431,21 +442,42 @@ fn traceback_global(
             } else {
                 UNSET
             };
-            let (d_j, i_j) = (
-                t.d_wf[s as usize].get(pool, k),
-                t.i_wf[s as usize].get(pool, k),
-            );
-            let raw = sub_j.max(d_j).max(i_j);
-            if raw == UNSET || raw > j {
-                return Err(AlignmentError::InvalidTraceback);
+            let d_val = t.d_wf[s as usize].get(pool, k);
+            let d_j = if d_val != UNSET && d_val <= j {
+                d_val
+            } else {
+                UNSET
+            };
+            let i_val = t.i_wf[s as usize].get(pool, k);
+            let i_j = if i_val != UNSET && i_val <= j {
+                i_val
+            } else {
+                UNSET
+            };
+            let reaches_j = |v: i32| {
+                v != UNSET
+                    && (v == j
+                        || (v < j
+                            && v + extend_lcp(fq, fc, (v - k) as usize, v as usize) as i32 >= j))
+            };
+            let (sub_ok, d_ok, i_ok) = (reaches_j(sub_j), reaches_j(d_j), reaches_j(i_j));
+            if usize::from(sub_ok) + usize::from(d_ok) + usize::from(i_ok) != 1 {
+                return None;
             }
+            let raw = if sub_ok {
+                sub_j
+            } else if d_ok {
+                d_j
+            } else {
+                i_j
+            };
             push_run_rev(&mut runs, EditOperation::Match, (j - raw) as u32);
             j = raw;
-            if sub_j == j {
+            if sub_ok {
                 push_run_rev(&mut runs, EditOperation::Substitution, 1);
                 (s, j) = (s - p.mismatch, j - 1);
             } else {
-                state = if d_j == j { 1 } else { 2 };
+                state = if d_ok { 1 } else { 2 };
             }
         } else {
             let (op, pk, pj, wf) = if state == 1 {
@@ -453,18 +485,74 @@ fn traceback_global(
             } else {
                 (EditOperation::Insertion, k + 1, j, &t.i_wf)
             };
+            let m_val = wf_at(&t.m_wf, s, p.gap_first).get(pool, pk);
+            let g_val = wf_at(wf, s, p.gap_extend).get(pool, pk);
+            let from_m = m_val == pj;
+            let from_g = g_val == pj;
+            let alt_reaches = |val: i32| {
+                if val == UNSET {
+                    return false;
+                }
+                let next = val + i32::from(state == 1);
+                next >= j
+                    || (next >= k.max(0)
+                        && next < j
+                        && next + extend_lcp(fq, fc, (next - k) as usize, next as usize) as i32
+                            >= j)
+            };
+            if from_m == from_g || (from_g && alt_reaches(m_val)) || (from_m && alt_reaches(g_val))
+            {
+                return None;
+            }
             push_run_rev(&mut runs, op, 1);
-            if wf_at(&t.m_wf, s, p.gap_first).get(pool, pk) == pj {
+            if from_m {
                 (s, k, j, state) = (s - p.gap_first, pk, pj, 0);
-            } else if wf_at(wf, s, p.gap_extend).get(pool, pk) == pj {
-                (s, k, j) = (s - p.gap_extend, pk, pj);
             } else {
-                return Err(AlignmentError::InvalidTraceback);
+                (s, k, j) = (s - p.gap_extend, pk, pj);
             }
         }
     }
     runs.reverse();
-    Ok(runs)
+    global_runs_unambiguous(fq, fc, &runs).then_some(runs)
+}
+
+/// Checks that a traced global path has no adjacent non-match runs or shiftable indels where
+/// `affine_path` tie-breaking could choose a different equal-score run sequence.
+fn global_runs_unambiguous(fq: &[u8], fc: &[u8], runs: &[EditRun]) -> bool {
+    if runs.iter().all(|r| r.operation() == EditOperation::Match) {
+        return true;
+    }
+    if runs.windows(2).any(|w| {
+        w[0].operation() != EditOperation::Match && w[1].operation() != EditOperation::Match
+    }) {
+        return false;
+    }
+    let (mut q, mut c) = (0usize, 0usize);
+    for &run in runs {
+        let len = run.length() as usize;
+        match run.operation() {
+            EditOperation::Match | EditOperation::Substitution => {
+                (q, c) = (q + len, c + len);
+            }
+            EditOperation::Insertion => {
+                if (q > 0 && fq[q - 1] == fq[q + len - 1])
+                    || (q + len < fq.len() && fq[q] == fq[q + len])
+                {
+                    return false;
+                }
+                q += len;
+            }
+            EditOperation::Deletion => {
+                if (c > 0 && fc[c - 1] == fc[c + len - 1])
+                    || (c + len < fc.len() && fc[c] == fc[c + len])
+                {
+                    return false;
+                }
+                c += len;
+            }
+        }
+    }
+    true
 }
 
 /// Scaled positive penalties for local banded alignment using query-row deficit
@@ -662,9 +750,13 @@ fn expand_local(
         } else {
             k_hi
         };
-        if b_lo > b_hi {
-            proven = best.score > 0;
+        if best.score > 0 && k_lo > b_hi {
+            proven = true;
             break;
+        }
+        if b_lo > b_hi {
+            t.push_wfs(WfSlice::EMPTY, WfSlice::EMPTY, WfSlice::EMPTY, wf_cap);
+            continue;
         }
         let b = (b_lo, b_hi);
         let (i_s, d_s) = if s == 0 {
@@ -698,7 +790,7 @@ pub(in crate::align) fn wfa_local(
     if config.validate().is_err()
         || query.is_empty()
         || contig.is_empty()
-        || max_penalty < 0
+        || !(0..=MAX_WFA_PENALTY).contains(&max_penalty)
         || max_pool_cells == 0
         || config.max_cells <= config.band_width as usize
     {
@@ -708,9 +800,10 @@ pub(in crate::align) fn wfa_local(
         return Ok(None);
     };
     let (m, n) = (query.len(), contig.len());
-    let (Ok(m_i32), Ok(_)) = (i32::try_from(m), i32::try_from(n)) else {
+    if m > MAX_WFA_LEN || n > MAX_WFA_LEN {
         return Ok(None);
-    };
+    }
+    let m_i32 = m as i32;
     if i64::from(p.sm) * i64::from(m_i32) > i64::from(i32::MAX / 2)
         || i64::from(p.scale) * i64::from(p.sm) * i64::from(m_i32) > i64::from(i32::MAX)
     {
@@ -786,42 +879,46 @@ fn traceback_local(
             } else {
                 UNSET
             };
-            let raw = sub_i.max(d_i).max(i_i);
+            let reaches_i = |v: i32| {
+                v != UNSET
+                    && (v == i
+                        || (v < i
+                            && v + extend_lcp(fq, fc, v as usize, (v + k) as usize) as i32 >= i))
+            };
             let fresh_reaches = s % p.sm == 0 && {
                 let st = s / p.sm;
                 st >= (-k).max(0)
                     && st < i
                     && st + extend_lcp(fq, fc, st as usize, (st + k) as usize) as i32 >= i
             };
-            if raw == UNSET || fresh_reaches {
-                if !fresh_reaches {
-                    return None;
-                }
+            let (sub_ok, d_ok, i_ok) = (reaches_i(sub_i), reaches_i(d_i), reaches_i(i_i));
+            let ways = usize::from(sub_ok)
+                + usize::from(d_ok)
+                + usize::from(i_ok)
+                + usize::from(fresh_reaches);
+            if ways != 1 {
+                return None;
+            }
+            if fresh_reaches {
                 let st = s / p.sm;
                 push_run_rev(&mut runs, EditOperation::Match, (i - st) as u32);
                 runs.reverse();
                 return Some((st as usize, (st + k) as usize, runs));
             }
-            let reaches_i = |v: i32| {
-                v != UNSET
-                    && (v == raw
-                        || (v < i
-                            && v + extend_lcp(fq, fc, v as usize, (v + k) as usize) as i32 >= i))
+            let raw = if sub_ok {
+                sub_i
+            } else if d_ok {
+                d_i
+            } else {
+                i_i
             };
-            if usize::from(reaches_i(sub_i))
-                + usize::from(reaches_i(d_i))
-                + usize::from(reaches_i(i_i))
-                != 1
-            {
-                return None;
-            }
             push_run_rev(&mut runs, EditOperation::Match, (i - raw) as u32);
             i = raw;
-            if sub_i == raw {
+            if sub_ok {
                 push_run_rev(&mut runs, EditOperation::Substitution, 1);
                 (s, i) = (s - p.sub, i - 1);
             } else {
-                state = if d_i == raw { 1 } else { 2 };
+                state = if d_ok { 1 } else { 2 };
             }
         } else {
             let (op, pk, pi, first_cost, ext_cost, wf) = if state == 1 {
@@ -844,9 +941,22 @@ fn traceback_local(
                 )
             };
             let m_val = wf_at(&t.m_wf, s, first_cost).get(pool, pk);
+            let g_val = wf_at(wf, s, ext_cost).get(pool, pk);
             let from_m = m_val == pi;
-            let from_g = wf_at(wf, s, ext_cost).get(pool, pk) == pi;
-            if from_m == from_g || (from_g && m_val >= pi) {
+            let from_g = g_val == pi;
+            let alt_reaches = |val: i32| {
+                if val == UNSET {
+                    return false;
+                }
+                let next = val + i32::from(state == 2);
+                next >= i
+                    || (next >= (-k).max(0)
+                        && next < i
+                        && next + extend_lcp(fq, fc, next as usize, (next + k) as usize) as i32
+                            >= i)
+            };
+            if from_m == from_g || (from_g && alt_reaches(m_val)) || (from_m && alt_reaches(g_val))
+            {
                 return None;
             }
             push_run_rev(&mut runs, op, 1);
@@ -859,9 +969,9 @@ fn traceback_local(
     }
 }
 
-/// Left-aligns isolated indels across matching bases while preserving strictly positive local
-/// prefix scores, matching `waves.rs` tie-breaking. Falls back (`None`) on adjacent non-match runs
-/// or boundary interactions where DP tie-breaking can differ.
+/// Validates that a local WFA path has strictly positive prefix scores, no adjacent non-match
+/// runs, and no shiftable indels where the banded DP kernel could select a different equal-score
+/// transition or fresh-start path.
 fn normalize_local_runs(
     fq: &[u8],
     fc: &[u8],
@@ -878,62 +988,40 @@ fn normalize_local_runs(
     }) {
         return None;
     }
-    let edit_runs = runs
-        .iter()
-        .filter(|r| r.operation() != EditOperation::Match)
-        .count();
     let m_score = i64::from(config.match_score);
     let x_score = i64::from(config.mismatch_score);
     let o_score = i64::from(config.gap_open_score);
     let e_score = i64::from(config.gap_extend_score);
     let (mut q, mut c, mut score) = (start_i, start_j, 0i64);
-    let mut out: Vec<EditRun> = Vec::with_capacity(runs.len());
+    let mut prev_match = false;
     for &run in runs {
         let operation = run.operation();
         let len = run.length() as usize;
         match operation {
             EditOperation::Match => {
-                push_run_rev(&mut out, EditOperation::Match, run.length());
                 score += len as i64 * m_score;
-                (q, c) = (q + len, c + len);
+                (q, c, prev_match) = (q + len, c + len, true);
             }
             EditOperation::Substitution => {
-                out.push(run);
                 score += len as i64 * x_score;
                 if score <= 0 {
                     return None;
                 }
-                (q, c) = (q + len, c + len);
+                (q, c, prev_match) = (q + len, c + len, false);
             }
             EditOperation::Insertion | EditOperation::Deletion => {
                 let is_ins = operation == EditOperation::Insertion;
-                let gap_cost = o_score + len as i64 * e_score;
-                let mut shifted = 0u32;
-                while let Some(prev) = out.last_mut()
-                    && prev.operation() == EditOperation::Match
-                {
+                if prev_match {
                     let same = if is_ins {
                         fq[q - 1] == fq[q + len - 1]
                     } else {
                         fc[c - 1] == fc[c + len - 1]
                     };
-                    if !same || score - m_score + gap_cost <= 0 {
-                        break;
-                    }
-                    if edit_runs > 1 {
-                        return None;
-                    }
-                    let next_len = prev.length() - 1;
-                    *prev = EditRun::new(EditOperation::Match, next_len);
-                    score -= m_score;
-                    (q, c, shifted) = (q - 1, c - 1, shifted + 1);
-                    if next_len == 0 {
-                        // Shifted gap met a preceding substitution or start; let DP decide.
+                    if same {
                         return None;
                     }
                 }
-                out.push(run);
-                score += gap_cost;
+                score += o_score + len as i64 * e_score;
                 if score <= 0 {
                     return None;
                 }
@@ -942,15 +1030,11 @@ fn normalize_local_runs(
                 } else {
                     c += len;
                 }
-                if shifted > 0 {
-                    push_run_rev(&mut out, EditOperation::Match, shifted);
-                    score += i64::from(shifted) * m_score;
-                    (q, c) = (q + shifted as usize, c + shifted as usize);
-                }
+                prev_match = false;
             }
         }
     }
-    Some(out)
+    Some(runs.to_vec())
 }
 
 #[cfg(test)]
