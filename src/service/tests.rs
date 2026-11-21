@@ -673,3 +673,141 @@ async fn fast_lane_and_dynamic_memory_budget() {
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     router.shutdown().await.unwrap();
 }
+
+/// Over S3-backed shards, a peer that finishes its own shard early steals stage-3 alignment
+/// entries from an overloaded coordinator shard and produces identical output to local search.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn s3_work_stealing_matches_local() {
+    use crate::index::{Location, ShardOptions};
+    use crate::storage::{S3Config, S3Limits};
+    use crate::test_support::{runtime, serve_directory};
+
+    let served = tempfile::tempdir().unwrap();
+    let mut random = rng(0x57ea1);
+    let q = query();
+    // Heavy shard: 12 entries all containing the planted query so stage-3 backlog triggers stealing.
+    let heavy_inputs: Vec<EntryInput> = (0..12)
+        .map(|index| {
+            let mut planted = random_bases(&mut random, 20_000);
+            let copy = with_substitutions(&mut random, &q, 0.99);
+            planted.splice(6_000..6_000 + QUERY_LENGTH, copy);
+            let path = served.path().join(format!("heavy_entry{index}.fa"));
+            let mut text = format!(">heavy_contig{index}\n").into_bytes();
+            text.extend_from_slice(&planted);
+            std::fs::write(&path, text).unwrap();
+            EntryInput {
+                name: format!("heavy_entry{index}"),
+                path,
+            }
+        })
+        .collect();
+    build_shard(
+        &heavy_inputs,
+        &served.path().join("heavy.jam"),
+        &build_options(served.path(), 2),
+    )
+    .unwrap();
+
+    // Light shard: 2 unrelated entries, finishes stage 1 immediately and becomes an idle peer.
+    let light_inputs: Vec<EntryInput> = (0..2)
+        .map(|index| {
+            let path = served.path().join(format!("light_entry{index}.fa"));
+            let mut text = format!(">light_contig{index}\n").into_bytes();
+            text.extend_from_slice(&random_bases(&mut random, 12_000));
+            std::fs::write(&path, text).unwrap();
+            EntryInput {
+                name: format!("light_entry{index}"),
+                path,
+            }
+        })
+        .collect();
+    build_shard(
+        &light_inputs,
+        &served.path().join("light.jam"),
+        &build_options(served.path(), 2),
+    )
+    .unwrap();
+
+    let (mock_s3, asked) = serve_directory(served.path());
+    let s3 = S3Config::new(
+        "local",
+        Some(mock_s3.address.as_str()),
+        true,
+        S3Limits::default(),
+        runtime(),
+    )
+    .unwrap()
+    .unsigned();
+    let heavy_loc = Location::s3("s3://bucket/heavy.jam", &s3).unwrap();
+    let light_loc = Location::s3("s3://bucket/light.jam", &s3).unwrap();
+
+    let (expected, heavy_served, light_served) = tokio::task::block_in_place(|| {
+        let heavy_local = ServedShard::new(
+            "heavy".into(),
+            Shard::open_with(&heavy_loc, &ShardOptions::default()).unwrap(),
+        )
+        .unwrap();
+        let light_local = ServedShard::new(
+            "light".into(),
+            Shard::open_with(&light_loc, &ShardOptions::default()).unwrap(),
+        )
+        .unwrap();
+        let mut expected = local_lines(&heavy_local);
+        expected.extend(local_lines(&light_local));
+        expected.sort();
+
+        let heavy_served = ServedShard::new(
+            "heavy".into(),
+            Shard::open_with(&heavy_loc, &ShardOptions::default()).unwrap(),
+        )
+        .unwrap()
+        .with_location(heavy_loc)
+        .with_steal_threshold(1);
+        let light_served = ServedShard::new(
+            "light".into(),
+            Shard::open_with(&light_loc, &ShardOptions::default()).unwrap(),
+        )
+        .unwrap()
+        .with_location(light_loc);
+        (expected, heavy_served, light_served)
+    });
+
+    let light_server = Server::new(
+        endpoint().await,
+        light_served,
+        Vec::new(),
+        search_config(2),
+        ServerLimits::default(),
+    );
+    let light_handle = light_server.clone();
+    let light_router = light_server.spawn();
+
+    let mut heavy_config = search_config(1);
+    heavy_config.threads = 1;
+    let coordinator = Server::new(
+        endpoint().await,
+        heavy_served,
+        vec![address(light_router.endpoint())],
+        heavy_config,
+        ServerLimits::default(),
+    )
+    .spawn();
+
+    let client = endpoint().await;
+    let actual = remote_lines(&client, &coordinator, &request(None)).await;
+    assert_eq!(actual, expected);
+    assert!(
+        light_handle.stolen_completed() > 0,
+        "idle peer should have stolen at least one stage-3 entry"
+    );
+    let seq_reads = asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|key| *key == "heavy.jamseq")
+        .count();
+    assert!(seq_reads > 0, "expected S3 reads against heavy.jamseq");
+
+    coordinator.shutdown().await.unwrap();
+    light_router.shutdown().await.unwrap();
+}
