@@ -4,6 +4,7 @@
 
 use super::ScreenError;
 use crate::search::SearchControl;
+use crate::seeds::count_acgt;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
@@ -146,11 +147,7 @@ pub(super) fn read_batches(
         control.check()?;
         let record = record.map_err(|error| failed(&error))?;
         let sequence = record.seq();
-        let known = sequence
-            .iter()
-            .filter(|base| matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T'))
-            .count();
-        if sequence.len() < min_bases || known < min_bases {
+        if sequence.len() < min_bases || count_acgt(&sequence) < min_bases {
             contigs.skipped += 1;
             continue;
         }
@@ -203,11 +200,7 @@ pub(super) fn visit_contigs(
         control.check()?;
         let record = record.map_err(|error| failed(&error))?;
         let sequence = record.seq();
-        let known = sequence
-            .iter()
-            .filter(|base| matches!(base.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T'))
-            .count();
-        if sequence.len() < min_bases || known < min_bases {
+        if sequence.len() < min_bases || count_acgt(&sequence) < min_bases {
             continue;
         }
         visit(contig, record.id(), &sequence)?;

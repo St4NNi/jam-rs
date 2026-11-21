@@ -210,6 +210,101 @@ unsafe fn ascii_to_2bit_avx2(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// Counts ASCII DNA bases (`ACGTacgt`) in `bytes`, using a hoisted runtime AVX2 witness token.
+#[inline]
+pub(super) fn count_acgt_with(bytes: &[u8], use_avx2: Avx2Flag) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2.0 && bytes.len() >= 32 {
+        // SAFETY: `Avx2Flag` is only constructed by `has_avx2()`, which checks
+        // `is_x86_feature_detected!("avx2")`.
+        return unsafe { count_acgt_avx2(bytes) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2.0;
+    count_acgt_swar(bytes)
+}
+
+/// Portable 8-byte SWAR count of ASCII DNA bases (`ACGTacgt`) in `bytes`.
+#[inline]
+pub(super) fn count_acgt_swar(bytes: &[u8]) -> usize {
+    let mut total = 0usize;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
+        let upper = word & 0xDFDF_DFDF_DFDF_DFDF;
+        let valid = eq_byte_swar(upper, b'A')
+            | eq_byte_swar(upper, b'C')
+            | eq_byte_swar(upper, b'G')
+            | eq_byte_swar(upper, b'T');
+        // Each byte of `valid` is either 0x80 or 0x00, so `valid >> 7` has 0x01 or 0x00 per lane
+        // and multiplying by 0x0101... places their sum (0..=8) in the top byte.
+        total += (((valid >> 7).wrapping_mul(0x0101_0101_0101_0101)) >> 56) as usize;
+    }
+    for &byte in tail {
+        total += usize::from(is_acgt(byte));
+    }
+    total
+}
+
+/// AVX2 count of ASCII DNA bases (`ACGTacgt`) using `vpshufb` classification and batched `vpsadbw`
+/// accumulation at 64 bytes per iteration without relying on `popcnt`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn count_acgt_avx2(bytes: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+
+    let mask_df = _mm256_set1_epi8(!0x20u8 as i8);
+    let lut = _mm256_setr_epi8(
+        -1, b'A' as i8, -1, b'C' as i8, b'T' as i8, -1, -1, b'G' as i8, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, b'A' as i8, -1, b'C' as i8, b'T' as i8, -1, -1, b'G' as i8, -1, -1, -1, -1, -1, -1,
+        -1, -1,
+    );
+    let zero = _mm256_setzero_si256();
+    let mut vsum = zero;
+    let mut offset = 0usize;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+
+    // Process 64 bytes per inner step, flushing every 120 steps (at most 240 <= 255 per byte lane).
+    const INNER_LIMIT: usize = 120;
+    while offset + 64 <= len {
+        let mut acc = zero;
+        let steps = ((len - offset) / 64).min(INNER_LIMIT);
+        for _ in 0..steps {
+            // SAFETY: `offset + 64 <= len`.
+            let (v0, v1) = unsafe {
+                (
+                    _mm256_loadu_si256(ptr.add(offset).cast()),
+                    _mm256_loadu_si256(ptr.add(offset + 32).cast()),
+                )
+            };
+            let u0 = _mm256_and_si256(v0, mask_df);
+            let u1 = _mm256_and_si256(v1, mask_df);
+            let eq0 = _mm256_cmpeq_epi8(u0, _mm256_shuffle_epi8(lut, u0));
+            let eq1 = _mm256_cmpeq_epi8(u1, _mm256_shuffle_epi8(lut, u1));
+            acc = _mm256_sub_epi8(acc, eq0);
+            acc = _mm256_sub_epi8(acc, eq1);
+            offset += 64;
+        }
+        vsum = _mm256_add_epi64(vsum, _mm256_sad_epu8(acc, zero));
+    }
+    if offset + 32 <= len {
+        // SAFETY: `offset + 32 <= len`.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(offset).cast()) };
+        let u = _mm256_and_si256(v, mask_df);
+        let eq = _mm256_cmpeq_epi8(u, _mm256_shuffle_epi8(lut, u));
+        let ones = _mm256_sub_epi8(zero, eq);
+        vsum = _mm256_add_epi64(vsum, _mm256_sad_epu8(ones, zero));
+        offset += 32;
+    }
+
+    let mut lanes = [0u64; 4];
+    // SAFETY: `lanes` is 32 bytes writable.
+    unsafe { _mm256_storeu_si256(lanes.as_mut_ptr().cast(), vsum) };
+    let total = (lanes[0] + lanes[1] + lanes[2] + lanes[3]) as usize;
+    total + count_acgt_swar(&bytes[offset..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,8 +504,93 @@ mod tests {
                         "query_kmers k={k} min_entropy={min_entropy} len={}",
                         seq.len()
                     );
+                    let mut got_hashes = Vec::new();
+                    seeder.query_kmer_hashes(seq, |chunk| {
+                        assert!(!chunk.is_empty() && chunk.len() <= 64);
+                        got_hashes.extend_from_slice(chunk);
+                    });
+                    let exp_hashes: Vec<u64> = exp_qk.iter().map(|km| km.hash).collect();
+                    assert_eq!(
+                        got_hashes,
+                        exp_hashes,
+                        "query_kmer_hashes k={k} min_entropy={min_entropy} len={}",
+                        seq.len()
+                    );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn count_acgt_swar_and_avx2_match_scalar_exhaustively() {
+        let scalar = |bytes: &[u8]| -> usize {
+            bytes
+                .iter()
+                .filter(|b| matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T'))
+                .count()
+        };
+
+        // Every single byte value 0..=255 individually and together.
+        let all_bytes: Vec<u8> = (0..=u8::MAX).collect();
+        for b in 0..=u8::MAX {
+            let expected = scalar(&[b]);
+            assert_eq!(count_acgt_swar(&[b]), expected, "swar byte={b:#04x}");
+            assert_eq!(
+                count_acgt_with(&[b], has_avx2()),
+                expected,
+                "dispatch byte={b:#04x}"
+            );
+        }
+        assert_eq!(count_acgt_swar(&all_bytes), 8);
+        assert_eq!(count_acgt_with(&all_bytes, has_avx2()), 8);
+        assert_eq!(crate::seeds::count_acgt(&all_bytes), 8);
+
+        // Every length 0..=260 with mixed ACGT, lowercase, IUPAC, N, and high-bit bytes.
+        let mut r = rng(0xac67_0001);
+        for len in 0..=260 {
+            let seq: Vec<u8> = (0..len)
+                .map(|i| match i % 5 {
+                    0 => b"ACGTacgt"[r.random_range(0..8)],
+                    1 => b"NRYSWKMBDHV-.\n "[r.random_range(0..15)],
+                    _ => r.random::<u8>(),
+                })
+                .collect();
+            let expected = scalar(&seq);
+            assert_eq!(count_acgt_swar(&seq), expected, "swar len={len}");
+            assert_eq!(
+                count_acgt_with(&seq, has_avx2()),
+                expected,
+                "avx2/dispatch len={len}"
+            );
+        }
+
+        // Large sequences crossing multiple 120 * 64 = 7_680-byte accumulator flushes (all valid,
+        // all invalid, and random mixtures) to verify zero u8-lane overflow.
+        for len in [7_679usize, 7_680, 7_681, 7_712, 15_360, 20_003] {
+            let all_a = vec![b'A'; len];
+            assert_eq!(count_acgt_swar(&all_a), len);
+            assert_eq!(count_acgt_with(&all_a, has_avx2()), len);
+
+            let all_n = vec![b'N'; len];
+            assert_eq!(count_acgt_swar(&all_n), 0);
+            assert_eq!(count_acgt_with(&all_n, has_avx2()), 0);
+
+            let mixed: Vec<u8> = (0..len)
+                .map(|_| {
+                    if r.random_range(0..4) == 0 {
+                        r.random::<u8>()
+                    } else {
+                        b"ACGTacgt"[r.random_range(0..8)]
+                    }
+                })
+                .collect();
+            let expected = scalar(&mixed);
+            assert_eq!(count_acgt_swar(&mixed), expected, "swar large len={len}");
+            assert_eq!(
+                count_acgt_with(&mixed, has_avx2()),
+                expected,
+                "avx2 large len={len}"
+            );
         }
     }
 
