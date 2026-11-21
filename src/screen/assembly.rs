@@ -6,7 +6,7 @@
 use super::batch::{AssemblyContigs, Batch, ContigSink, read_batches};
 use super::decision::decide_entries;
 use super::dedup::MemoryAdmission;
-use super::fragments::{BatchAlignment, EntryContig, FragmentWork, ScreenFragment};
+use super::fragments::{BatchAlignment, BatchFirstPass, EntryContig, FragmentWork, ScreenFragment};
 use super::key_filter::KeyFilter;
 use super::records::{AssemblySummary, ScreenEntry};
 use super::survey::{
@@ -486,16 +486,33 @@ impl<'a> Screener<'a> {
                 missing.insert(index);
             }
         }
-        let mut done: Vec<(usize, (Vec<ScreenFragment>, FragmentWork))> =
-            install(self.pool, || {
-                ready
-                    .into_par_iter()
-                    .map(|(index, batch, kept_map, batch_seeds)| {
-                        let result = self.align_batch(&aligner, &batch, &kept_map, batch_seeds)?;
-                        Ok::<_, ScreenError>((index, result))
-                    })
-                    .collect::<Result<Vec<_>, ScreenError>>()
-            })?;
+        let threads = self.pool.map_or_else(rayon::current_num_threads, |pool| {
+            pool.current_num_threads()
+        });
+        let mut done: Vec<(usize, Vec<ScreenFragment>, FragmentWork)> = Vec::new();
+        let mut finish_pass =
+            |batch_results: Vec<(usize, BatchFirstPass)>| -> Result<(), ScreenError> {
+                for (index, mut first) in batch_results {
+                    if let Some(pending) = first.pending {
+                        let (retry_frags, retry_work) =
+                            aligner.retry_pending(pending, threads, self.pool)?;
+                        first.fragments.extend(retry_frags);
+                        first.work.add(&retry_work);
+                    }
+                    done.push((index, first.fragments, first.work));
+                }
+                Ok(())
+            };
+        let retained_results: Vec<(usize, BatchFirstPass)> = install(self.pool, || {
+            ready
+                .into_par_iter()
+                .map(|(index, batch, kept_map, batch_seeds)| {
+                    let result = self.align_batch(&aligner, batch, &kept_map, batch_seeds)?;
+                    Ok::<_, ScreenError>((index, result))
+                })
+                .collect::<Result<Vec<_>, ScreenError>>()
+        })?;
+        finish_pass(retained_results)?;
         if !missing.is_empty() {
             let (_, streamed) = self.streamed_batches(
                 path,
@@ -510,16 +527,16 @@ impl<'a> Screener<'a> {
                     Some((index, kept_subset(batch, kept_map, batch_seeds)))
                 },
                 |(index, (batch, kept_map, batch_seeds))| {
-                    let result = self.align_batch(&aligner, &batch, &kept_map, batch_seeds)?;
+                    let result = self.align_batch(&aligner, batch, &kept_map, batch_seeds)?;
                     Ok((index, result))
                 },
             )?;
-            done.extend(streamed);
+            finish_pass(streamed)?;
         }
-        done.sort_unstable_by_key(|&(index, _)| index);
+        done.sort_unstable_by_key(|&(index, _, _)| index);
         let mut work = FragmentWork::default();
         // In batch order, so that the fragments of an entry contig keep their order.
-        for (_, (turned, part)) in done {
+        for (_, turned, part) in done {
             work.add(&part);
             for turned in turned {
                 found
@@ -535,19 +552,19 @@ impl<'a> Screener<'a> {
         Ok(found)
     }
 
-    /// Aligns the pieces of a batch that are kept for some entry, joined into a smaller batch by
-    /// `kept_subset`, with their found seeds. Returns the turned fragments and the work.
+    /// Runs stage 2 and the first stage-3 pass for one batch; any limit-hitting candidates are
+    /// returned in `BatchFirstPass::pending` to retry outside the Rayon pool.
     fn align_batch(
         &self,
         aligner: &BatchAlignment<'_>,
-        batch: &Batch,
+        batch: Batch,
         kept: &HashMap<u32, Vec<u32>>,
         (seeds, color_sets): BatchSeeds,
-    ) -> Result<(Vec<ScreenFragment>, FragmentWork), ScreenError> {
+    ) -> Result<BatchFirstPass, ScreenError> {
         let kmers = QueryKmers::new(&self.seeder, &batch.bases, false);
         let seed_hits = kept_seed_hits(&kmers, &seeds, &color_sets, kept);
         let query_seeds = query_seeds(&kmers, &seeds, color_sets);
-        aligner.fragments(batch, &kmers, seed_hits, &query_seeds)
+        aligner.first_pass(batch, &kmers, seed_hits, &query_seeds)
     }
 
     /// Reads the batches of the assembly on another thread, which turns each into an item with

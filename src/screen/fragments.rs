@@ -5,7 +5,9 @@
 
 use super::ScreenError;
 use super::batch::{Batch, Piece};
-use super::dedup::{DedupGroup, LocatedCandidate, MemoryAdmission, build_dedup_groups};
+use super::dedup::{
+    DedupGroup, LocatedCandidate, MemoryAdmission, MemoryPermit, build_dedup_groups,
+};
 use super::turn::{slice_alignment, swap_roles};
 use crate::align::{Alignment, AlignmentConfig, EditRun, Interval};
 use crate::decide::{DecisionRule, Fragment};
@@ -14,7 +16,7 @@ use crate::loss::{MaxMiss, MissModel};
 use crate::search::{
     AlignStageConfig, AlignStageWorkspace, AlignWork, CoverageBound, EntryRequest, FoundSeeds,
     Limited, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace, LocatedEntry,
-    PossibleEntry, PreparedQuery, QueryKmers, SearchControl, Searcher, entry_fragments,
+    PossibleEntry, PreparedQuery, QueryKmers, SearchControl, Searcher, entry_fragments, install,
     locate_entry, read_entry_locations,
 };
 use rayon::prelude::*;
@@ -86,16 +88,40 @@ enum FirstPass {
     Fallback(usize),
 }
 
+/// One candidate entry that hit a stage-3 limit during the first pass and awaits retry outside the
+/// Rayon pool under `MemoryAdmission`.
+pub(super) struct PendingRetry {
+    candidate: LocatedCandidate,
+    error: ScreenError,
+    align: AlignWork,
+}
+
+/// Retries deferred out of the Rayon pool for one batch, holding its prepared batch query until
+/// the outer feeder thread runs them under `MemoryAdmission`.
+pub(super) struct PendingBatchRetries {
+    batch: Batch,
+    query: PreparedQuery,
+    retries: Vec<PendingRetry>,
+}
+
+/// Result of running stage 2 and the first stage-3 pass for one batch inside the Rayon pool.
+pub(super) struct BatchFirstPass {
+    pub fragments: Vec<ScreenFragment>,
+    pub work: FragmentWork,
+    pub pending: Option<PendingBatchRetries>,
+}
+
 impl BatchAlignment<'_> {
-    /// Locates and aligns each entry with its seed hits in the batch, and turns its fragments.
-    /// `found` holds the stored seeds of the k-mers of the batch.
-    pub fn fragments(
+    /// Locates and runs the first stage-3 pass for each entry with seed hits in `batch`.
+    /// Entries that hit a stage-3 limit are returned in `pending` so the outer feeder thread can
+    /// acquire `MemoryAdmission` permits and retry them outside the Rayon pool.
+    pub fn first_pass(
         &self,
-        batch: &Batch,
+        batch: Batch,
         kmers: &QueryKmers,
         seed_hits: Vec<(u32, Vec<u32>)>,
         found: &FoundSeeds,
-    ) -> Result<(Vec<ScreenFragment>, FragmentWork), ScreenError> {
+    ) -> Result<BatchFirstPass, ScreenError> {
         // The screen decides an entry by its own coverage, not by the coverage of the batch, so
         // the bound of stage 2 keeps every entry.
         let bound = CoverageBound::new(
@@ -153,7 +179,11 @@ impl BatchAlignment<'_> {
             }
         }
         if located.is_empty() {
-            return Ok((Vec::new(), work));
+            return Ok(BatchFirstPass {
+                fragments: Vec::new(),
+                work,
+                pending: None,
+            });
         }
 
         // Exact lossless alignment deduplication across single-window candidates with identical
@@ -162,7 +192,7 @@ impl BatchAlignment<'_> {
         let group_results: Vec<Result<Vec<(usize, FirstPass)>, ScreenError>> = groups
             .par_iter()
             .map_init(AlignStageWorkspace::default, |workspace, group| {
-                self.align_group(batch, &query, &located, group, workspace)
+                self.align_group(&batch, &query, &located, group, workspace)
             })
             .collect();
 
@@ -187,7 +217,7 @@ impl BatchAlignment<'_> {
                 .par_iter()
                 .map_init(AlignStageWorkspace::default, |workspace, &index| {
                     let outcome = self.align_single_first_pass(
-                        batch,
+                        &batch,
                         &query,
                         &located[index],
                         index,
@@ -203,8 +233,8 @@ impl BatchAlignment<'_> {
         }
 
         let mut turned = Vec::new();
-        let threads = rayon::current_num_threads();
-        let align_workspace = AlignStageWorkspace::default();
+        let mut slots: Vec<Option<LocatedCandidate>> = located.into_iter().map(Some).collect();
+        let mut retries = Vec::new();
         for outcome in outcomes.into_iter().flatten() {
             match outcome {
                 FirstPass::Done {
@@ -220,24 +250,64 @@ impl BatchAlignment<'_> {
                 FirstPass::NeedsRetry {
                     index,
                     error,
-                    align: first_align,
+                    align,
                 } => {
-                    let (fragments, retry_align, limited) = self.retry_located(
-                        batch,
-                        &query,
-                        &located[index],
+                    let candidate = slots[index]
+                        .take()
+                        .expect("each located candidate produces one outcome");
+                    retries.push(PendingRetry {
+                        candidate,
                         error,
-                        first_align,
-                        threads,
-                        &align_workspace,
-                    )?;
-                    turned.extend(fragments);
-                    work.align.add(&retry_align);
-                    work.aligned_entries += 1;
-                    work.limited_entries += u64::from(limited);
+                        align,
+                    });
                 }
                 FirstPass::Fallback(_) => unreachable!("fallbacks resolved above"),
             }
+        }
+        let pending = (!retries.is_empty()).then_some(PendingBatchRetries {
+            batch,
+            query,
+            retries,
+        });
+        Ok(BatchFirstPass {
+            fragments: turned,
+            work,
+            pending,
+        })
+    }
+
+    /// Runs deferred limit-raising retries for one batch on the outer feeder thread (outside
+    /// `pool`), acquiring exact per-raise `MemoryAdmission` permits before dispatching alignment
+    /// work into `pool`.
+    pub fn retry_pending(
+        &self,
+        pending: PendingBatchRetries,
+        threads: usize,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<(Vec<ScreenFragment>, FragmentWork), ScreenError> {
+        let PendingBatchRetries {
+            batch,
+            query,
+            retries,
+        } = pending;
+        let mut turned = Vec::new();
+        let mut work = FragmentWork::default();
+        let align_workspace = AlignStageWorkspace::default();
+        for retry in retries {
+            let (fragments, retry_align, limited) = self.retry_located(
+                &batch,
+                &query,
+                &retry.candidate,
+                retry.error,
+                retry.align,
+                threads,
+                pool,
+                &align_workspace,
+            )?;
+            turned.extend(fragments);
+            work.align.add(&retry_align);
+            work.aligned_entries += 1;
+            work.limited_entries += u64::from(limited);
         }
         Ok((turned, work))
     }
@@ -411,8 +481,8 @@ impl BatchAlignment<'_> {
     }
 
     /// Retries one already-located candidate entry that passed a stage-3 limit, bounded by
-    /// process-wide `MemoryAdmission` and reusing completed contigs across raises for
-    /// multi-contig entries.
+    /// process-wide `MemoryAdmission` (acquired outside `pool` for each raised footprint) and
+    /// reusing completed contigs across raises for multi-contig entries.
     #[allow(clippy::too_many_arguments)]
     fn retry_located(
         &self,
@@ -422,10 +492,10 @@ impl BatchAlignment<'_> {
         first_error: ScreenError,
         mut total_align: AlignWork,
         threads: usize,
+        pool: Option<&rayon::ThreadPool>,
         workspace: &AlignStageWorkspace,
     ) -> Result<(Vec<ScreenFragment>, AlignWork, bool), ScreenError> {
-        let _permit = self.admission.acquire(self.align.footprint(threads).max(1));
-        let _paused = (self.align.memory_budget > 0).then(|| self.shard.paused_tables());
+        let total_budget = self.admission.budget();
         let multi_contig = candidate.located.alignment_windows.len() > 1;
         let mut kept_contigs: Vec<Option<(Vec<Fragment>, usize)>> =
             vec![None; candidate.located.alignment_windows.len()];
@@ -435,83 +505,122 @@ impl BatchAlignment<'_> {
             Err(ScreenError::AlignStage(error)) => error.passed_limit(),
             _ => None,
         };
-        let again = |config: &AlignStageConfig, _| {
-            if config.band.alignment.max_cells != prev_cells {
-                kept_contigs.fill(None);
-                prev_cells = config.band.alignment.max_cells;
+        let mut run_try =
+            |config: &AlignStageConfig| -> Result<(Vec<Fragment>, Option<Limited>), ScreenError> {
+                if config.band.alignment.max_cells != prev_cells {
+                    kept_contigs.fill(None);
+                    prev_cells = config.band.alignment.max_cells;
+                }
+                if !multi_contig {
+                    let (fragments, align_work, limited) = install(pool, || {
+                        entry_fragments(&EntryRequest {
+                            packed: &candidate.packed,
+                            query,
+                            located: &candidate.located,
+                            config,
+                            rule: self.rule,
+                            workspace,
+                            control: self.control,
+                        })
+                    })?;
+                    total_align.add(&align_work);
+                    return Ok((fragments, limited));
+                }
+                let mut total_bytes: usize = kept_contigs
+                    .iter()
+                    .map(|slot| slot.as_ref().map_or(0, |(_, bytes)| *bytes))
+                    .sum();
+                if total_bytes > config.max_fragment_bytes {
+                    return Err(ScreenError::AlignStage(Searcher::fragment_bytes_too_large(
+                        total_bytes as u64,
+                        config.max_fragment_bytes as u64,
+                    )));
+                }
+                // Align only contigs not yet completed in an earlier try, checking the running
+                // fragment-byte limit after each contig completes.
+                for (slot, contig_windows) in kept_contigs
+                    .iter_mut()
+                    .zip(&candidate.located.alignment_windows)
+                {
+                    if slot.is_some() {
+                        continue;
+                    }
+                    let single_located = LocatedEntry {
+                        entry: candidate.located.entry,
+                        coverage_bound: candidate.located.coverage_bound,
+                        containment_estimate: candidate.located.containment_estimate,
+                        alignment_windows: vec![contig_windows.clone()],
+                    };
+                    let (fragments, align_work, _) = install(pool, || {
+                        entry_fragments(&EntryRequest {
+                            packed: &candidate.packed,
+                            query,
+                            located: &single_located,
+                            config,
+                            rule: self.rule,
+                            workspace,
+                            control: self.control,
+                        })
+                    })?;
+                    total_align.add(&align_work);
+                    let bytes: usize = fragments.iter().map(fragment_bytes).sum();
+                    *slot = Some((fragments, bytes));
+                    total_bytes = total_bytes.saturating_add(bytes);
+                    if total_bytes > config.max_fragment_bytes {
+                        return Err(ScreenError::AlignStage(Searcher::fragment_bytes_too_large(
+                            total_bytes as u64,
+                            config.max_fragment_bytes as u64,
+                        )));
+                    }
+                }
+                let all = kept_contigs
+                    .iter_mut()
+                    .flat_map(|slot| slot.take().map(|(list, _)| list).unwrap_or_default())
+                    .collect();
+                Ok((all, None))
+            };
+
+        let mut config = *self.align;
+        let mut result: Result<(Vec<Fragment>, Option<Limited>), ScreenError> = Err(first_error);
+        let mut permit: Option<MemoryPermit<'_>> = None;
+
+        while let Some((limit, needed)) = passed(&result) {
+            config.memory_budget = total_budget;
+            let Some(mut raised) = config.raised(limit, needed, threads) else {
+                break;
+            };
+            let reserve = raised.footprint(threads).min(total_budget);
+            // Release any prior smaller reservation before waiting on a larger one to avoid
+            // hold-and-wait deadlocks across concurrent retries.
+            drop(permit.take());
+            permit = self.admission.acquire(reserve, self.control)?;
+            raised.memory_budget = permit.as_ref().map_or(0, MemoryPermit::bytes);
+            let _paused = (raised.memory_budget > 0).then(|| self.shard.paused_tables());
+            result = run_try(&raised);
+            config = raised;
+        }
+
+        // The last resort: align all contigs within the limits it has.
+        if passed(&result).is_some() {
+            let reserve = config.footprint(threads).min(total_budget);
+            if permit.as_ref().is_none_or(|p| p.bytes() < reserve) {
+                drop(permit.take());
+                permit = self.admission.acquire(reserve, self.control)?;
             }
-            if !multi_contig {
-                let (fragments, align_work, limited) = entry_fragments(&EntryRequest {
+            config.memory_budget = permit.as_ref().map_or(0, MemoryPermit::bytes);
+            config.keep_within_limits = true;
+            kept_contigs.clear();
+            let _paused = (config.memory_budget > 0).then(|| self.shard.paused_tables());
+            result = install(pool, || {
+                entry_fragments(&EntryRequest {
                     packed: &candidate.packed,
                     query,
                     located: &candidate.located,
-                    config,
+                    config: &config,
                     rule: self.rule,
                     workspace,
                     control: self.control,
-                })?;
-                total_align.add(&align_work);
-                return Ok((fragments, limited));
-            }
-            // Align only contigs not yet completed in an earlier try, retaining succeeded contigs
-            // across raises.
-            for (slot, contig_windows) in kept_contigs
-                .iter_mut()
-                .zip(&candidate.located.alignment_windows)
-            {
-                if slot.is_some() {
-                    continue;
-                }
-                let single_located = LocatedEntry {
-                    entry: candidate.located.entry,
-                    coverage_bound: candidate.located.coverage_bound,
-                    containment_estimate: candidate.located.containment_estimate,
-                    alignment_windows: vec![contig_windows.clone()],
-                };
-                let (fragments, align_work, _) = entry_fragments(&EntryRequest {
-                    packed: &candidate.packed,
-                    query,
-                    located: &single_located,
-                    config,
-                    rule: self.rule,
-                    workspace,
-                    control: self.control,
-                })?;
-                total_align.add(&align_work);
-                let bytes: usize = fragments.iter().map(fragment_bytes).sum();
-                *slot = Some((fragments, bytes));
-            }
-            let total_bytes: usize = kept_contigs
-                .iter()
-                .map(|slot| slot.as_ref().map_or(0, |(_, bytes)| *bytes))
-                .sum();
-            if total_bytes > config.max_fragment_bytes {
-                return Err(ScreenError::AlignStage(Searcher::fragment_bytes_too_large(
-                    total_bytes as u64,
-                    config.max_fragment_bytes as u64,
-                )));
-            }
-            let all = kept_contigs
-                .iter_mut()
-                .flat_map(|slot| slot.take().map(|(list, _)| list).unwrap_or_default())
-                .collect();
-            Ok((all, None))
-        };
-        let (mut config, mut result) =
-            self.align
-                .align_with_raises(threads, Err(first_error), passed, again);
-        // The last resort: align all contigs within the limits it has.
-        if passed(&result).is_some() {
-            config.keep_within_limits = true;
-            kept_contigs.clear();
-            result = entry_fragments(&EntryRequest {
-                packed: &candidate.packed,
-                query,
-                located: &candidate.located,
-                config: &config,
-                rule: self.rule,
-                workspace,
-                control: self.control,
+                })
             })
             .map(|(fragments, align_work, limited)| {
                 total_align.add(&align_work);
@@ -519,6 +628,7 @@ impl BatchAlignment<'_> {
             })
             .map_err(ScreenError::AlignStage);
         }
+        drop(permit);
         let (fragments, limited) = result?;
         let turned = self.turn_fragments(batch, candidate.located.entry, &fragments)?;
         Ok((turned, total_align, limited.is_some()))

@@ -5,13 +5,17 @@
 
 use super::ScreenError;
 use crate::index::PackedSequence;
-use crate::search::{LocatedEntry, SearchControl};
+use crate::search::{LocatedEntry, SearchControl, Stopped};
 use crate::storage::lock;
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::{Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// Poll interval while waiting on `MemoryAdmission` so cancellation flags wake waiters promptly.
+const ADMISSION_POLL: Duration = Duration::from_millis(20);
 
 /// Process-wide admission controller bounding concurrent stage-3 limit-raising retries across all
 /// assemblies and batches in a `Screener`.
@@ -30,26 +34,46 @@ impl MemoryAdmission {
         }
     }
 
+    /// Total process-wide retry memory budget governed by this controller.
+    pub fn budget(&self) -> u64 {
+        self.budget
+    }
+
     /// Reserves up to `bytes` (clamped to the total budget) for one limit-raising retry. Waits
-    /// until enough budget is free, guaranteeing deadlock-free admission even for full-budget
-    /// raises. Returns `None` when the budget is 0.
-    pub fn acquire(&self, bytes: u64) -> Option<MemoryPermit<'_>> {
+    /// until enough budget is free while observing `control` cancellation and deadlines. Must only
+    /// be called outside the Rayon worker pool so workers never deadlock waiting on sibling tasks.
+    /// Returns `Ok(None)` when the budget is 0.
+    pub fn acquire(
+        &self,
+        bytes: u64,
+        control: SearchControl<'_>,
+    ) -> Result<Option<MemoryPermit<'_>>, Stopped> {
+        control.check()?;
         if self.budget == 0 {
-            return None;
+            return Ok(None);
         }
         let need = bytes.max(1).min(self.budget);
         let mut used = lock(&self.used);
         while *used > 0 && used.saturating_add(need) > self.budget {
-            used = self
+            control.check()?;
+            let wait_for = match control.deadline {
+                Some(deadline) => deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(ADMISSION_POLL),
+                None => ADMISSION_POLL,
+            };
+            let (guard, _) = self
                 .changed
-                .wait(used)
+                .wait_timeout(used, wait_for)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            used = guard;
         }
+        control.check()?;
         *used = used.saturating_add(need);
-        Some(MemoryPermit {
+        Ok(Some(MemoryPermit {
             admission: self,
             bytes: need,
-        })
+        }))
     }
 
     /// Bytes currently reserved by active limit-raising retries (for tests).
@@ -63,6 +87,13 @@ impl MemoryAdmission {
 pub(super) struct MemoryPermit<'a> {
     admission: &'a MemoryAdmission,
     bytes: u64,
+}
+
+impl MemoryPermit<'_> {
+    /// Bytes reserved by this permit.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
 }
 
 impl Drop for MemoryPermit<'_> {
