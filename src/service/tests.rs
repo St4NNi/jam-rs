@@ -772,13 +772,19 @@ async fn s3_work_stealing_matches_local() {
         (expected, heavy_served, light_served)
     });
 
+    let budget_tick = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let tick_clone = std::sync::Arc::clone(&budget_tick);
     let light_server = Server::new(
         endpoint().await,
         light_served,
         Vec::new(),
         search_config(2),
         ServerLimits::default(),
-    );
+    )
+    .with_memory_budget(std::sync::Arc::new(move |_| {
+        let step = tick_clone.fetch_add(1, Ordering::Relaxed);
+        (64 << 20) + step * (1 << 20)
+    }));
     let light_handle = light_server.clone();
     let light_router = light_server.spawn();
 
@@ -797,8 +803,13 @@ async fn s3_work_stealing_matches_local() {
     let actual = remote_lines(&client, &coordinator, &request(None)).await;
     assert_eq!(actual, expected);
     assert!(
-        light_handle.stolen_completed() > 0,
-        "idle peer should have stolen at least one stage-3 entry"
+        light_handle.stolen_completed() >= 2,
+        "idle peer should have stolen multiple stage-3 entries (got {})",
+        light_handle.stolen_completed()
+    );
+    assert!(
+        light_handle.prepared_cache_hits() > 0,
+        "CachedPrepared should hit even when dynamic memory_budget varies per task"
     );
     let seq_reads = asked
         .lock()
@@ -810,4 +821,109 @@ async fn s3_work_stealing_matches_local() {
 
     coordinator.shutdown().await.unwrap();
     light_router.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn align_remote_security_and_fast_lane_isolation() {
+    use super::protocol::{ALPN, AlignReply, AlignTask};
+    use super::server::BUSY;
+    use crate::index::Location;
+
+    assert_eq!(ALPN, b"jam/3");
+
+    let directory = tempfile::tempdir().unwrap();
+    let local_shard = build(directory.path(), "alpha", 11)
+        .with_location(Location::File(directory.path().join("alpha.jam")));
+    assert!(
+        !local_shard.can_steal(),
+        "local file shards must not enable cross-shard stealing"
+    );
+
+    let server = Server::new(
+        endpoint().await,
+        local_shard,
+        Vec::new(),
+        search_config(2),
+        ServerLimits {
+            searches: 2,
+            queue: 4,
+        },
+    );
+    let handle = server.clone();
+    let router = server.spawn();
+    let addr = address(router.endpoint());
+    let client = endpoint().await;
+    let pool = PeerPool::new();
+
+    let base_task = |loc: &str, offset: u64, bytes: u64| AlignTask {
+        shard: "alpha".into(),
+        query_name: "q".into(),
+        bases: query(),
+        circular: false,
+        settings: super::SearchSettings::of(&search_config(2)),
+        deadline_ms: Some(5_000),
+        entry: 0,
+        entry_name: "e0".into(),
+        coverage_bound: 1_000,
+        containment_estimate: 1.0,
+        sequence_location: loc.into(),
+        sequence_file_bytes: 1_000,
+        sequence_offset: offset,
+        sequence_bytes: bytes,
+        contig_table_bytes: Vec::new(),
+        alignment_windows: Vec::new(),
+    };
+
+    // 1. Non-s3:// sequence_location must be refused (never open arbitrary local files).
+    let local_reply = pool
+        .align_task(
+            &client,
+            addr.clone(),
+            &base_task(
+                &directory.path().join("alpha.jamseq").to_string_lossy(),
+                0,
+                100,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(local_reply, AlignReply::Refused { .. }),
+        "{local_reply:?}"
+    );
+
+    // 2. Overflowing sequence_offset + sequence_bytes must be refused cleanly.
+    let overflow_reply = pool
+        .align_task(
+            &client,
+            addr.clone(),
+            &base_task("s3://bucket/alpha.jamseq", u64::MAX, 16),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(overflow_reply, AlignReply::Refused { .. }),
+        "{overflow_reply:?}"
+    );
+
+    // 3. When general lane is full, answer_align must return BUSY without taking the reserved
+    // fast lane, and a small interactive search must still succeed on the fast lane.
+    let held_general = handle.hold_general_permit().await;
+    let busy_reply = pool
+        .align_task(
+            &client,
+            addr.clone(),
+            &base_task("s3://bucket/alpha.jamseq", 0, 100),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(busy_reply, AlignReply::Refused { ref reason } if reason == BUSY),
+        "{busy_reply:?}"
+    );
+    let fast_lines = remote_lines(&client, &router, &request(None)).await;
+    assert!(confirms(&fast_lines, "alpha"), "{fast_lines:?}");
+    drop(held_general);
+
+    router.shutdown().await.unwrap();
 }
