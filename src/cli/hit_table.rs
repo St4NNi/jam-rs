@@ -464,11 +464,11 @@ mod tests {
             .collect();
         assert_eq!(identities, vec![0.99, 0.96, 0.95]);
 
-        // 2. Bounded multi-wave external merge (> 64 spill runs in forward pass and reverse pass).
+        // 2. Bounded multi-wave external merge (> 64 spill runs in forward pass).
         let wave_in = dir.path().join("wave.jambin");
         let wave_out = dir.path().join("wave_out");
         let mut bw = BinaryScreenWriter::new(File::create(&wave_in).unwrap()).unwrap();
-        for a in 0..80 {
+        for a in 0..200 {
             for p in 0..2 {
                 let id = 0.85 + ((a * 13 + p * 5) % 15) as f64 * 0.01;
                 bw.write_entry(&make_entry(
@@ -484,7 +484,7 @@ mod tests {
         let wave_census = build_hit_table(&HitTableConfig {
             inputs: vec![wave_in],
             output_dir: wave_out.clone(),
-            // 1 KiB forces > 70 forward spill runs and multi-wave merge (> MAX_MERGE_FANIN=64).
+            // 1 KiB forces ~80 forward spill runs and multi-wave merge (> MAX_MERGE_FANIN=64).
             memory_budget: 1_024,
             page_size: 16,
             block_records: 16,
@@ -496,8 +496,8 @@ mod tests {
             "expected > 64 forward spill runs, got {}",
             wave_census.forward_spill_runs
         );
-        assert_eq!(wave_census.total_pairs, 160);
-        assert_eq!(wave_census.narrow_rows, 160);
+        assert_eq!(wave_census.total_pairs, 400);
+        assert_eq!(wave_census.narrow_rows, 400);
 
         // 3. Compact `pair` input with insertions (q_len > c_len) and deletions (c_len > q_len)
         // synthesizes valid CIGAR runs passing `Alignment::validate()`.
