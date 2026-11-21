@@ -17,17 +17,17 @@ fn contigs() -> BTreeMap<u32, Contig> {
 fn fragment(strand: Strand, cigar: &str) -> Fragment {
     let runs = parse_cigar(cigar).unwrap();
     let query_end = 8;
-    Fragment {
-        contig_index: 0,
-        query_segments: vec![Interval::new(0, query_end).unwrap()],
-        alignment: Alignment {
+    Fragment::new(
+        0,
+        vec![Interval::new(0, query_end).unwrap()],
+        Alignment {
             score: 20,
             strand,
             query_interval: Interval::new(0, query_end).unwrap(),
             contig_interval: Interval::new(100, 109).unwrap(),
             runs,
         },
-    }
+    )
 }
 
 fn decision(fragment: Fragment) -> Decision {

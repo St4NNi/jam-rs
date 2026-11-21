@@ -318,11 +318,7 @@ pub fn fragment(contig_index: u32, segments: &[(u64, u64)], cigar: &str) -> Frag
     alignment.contig_interval = Interval::new(0, counts.contig_bases()).unwrap();
     let segments = segments.iter();
     let segments = segments.map(|&(start, end)| Interval::new(start, end).unwrap());
-    Fragment {
-        contig_index,
-        query_segments: segments.collect(),
-        alignment,
-    }
+    Fragment::new(contig_index, segments.collect(), alignment)
 }
 
 /// A request as the server saw it.

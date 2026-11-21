@@ -19,6 +19,15 @@ pub struct Fragment {
 }
 
 impl Fragment {
+    /// A fragment on `contig_index` spanning `query_segments` with `alignment`.
+    pub fn new(contig_index: u32, query_segments: Vec<Interval>, alignment: Alignment) -> Self {
+        Self {
+            contig_index,
+            query_segments,
+            alignment,
+        }
+    }
+
     /// The fragment of `alignment` on contig `contig_index`. A circular alignment may start one
     /// or more query lengths on; it is moved back to start inside the query, and an alignment
     /// over the query end gets two query segments.

@@ -200,11 +200,7 @@ impl BatchAlignment<'_> {
                 turned.push(ScreenFragment {
                     entry: possible.entry,
                     entry_contig: fragment.contig_index,
-                    fragment: Fragment {
-                        contig_index: contig,
-                        query_segments: vec![alignment.query_interval],
-                        alignment,
-                    },
+                    fragment: Fragment::new(contig, vec![alignment.query_interval], alignment),
                 });
             }
         }
