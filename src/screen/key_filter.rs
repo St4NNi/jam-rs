@@ -12,7 +12,7 @@ use crate::index::{IndexError, SEED_KEY_BITS, SeedFile};
 use rayon::prelude::*;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Bits of the filter per stored seed: about one false hit in 185 missing keys.
 const BITS_PER_SEED: u64 = 12;
@@ -177,7 +177,14 @@ impl KeyFilter {
         }
         let identity = identity(seed_file);
         let path = Self::path_of(index);
-        let (file, mut partial) = Partial::create(&path)?;
+        let directory = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let temp = tempfile::Builder::new()
+            .prefix(&format!(".{EXTENSION}.partial-"))
+            .tempfile_in(directory)?;
+        let file = temp.as_file();
         file.set_len(layout.file_bytes)?;
         let crcs = (0..layout.filters)
             .into_par_iter()
@@ -193,13 +200,8 @@ impl KeyFilter {
             .collect::<Result<Vec<u32>, IndexError>>()?;
         file.write_all_at(&header(identity, &layout, &crcs), 0)?;
         file.sync_all()?;
-        std::fs::rename(&partial.path, &path)?;
-        partial.renamed = true;
+        temp.persist(&path).map_err(|error| error.error)?;
         // The new name lasts only once the directory that holds it is on disk.
-        let directory = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        };
         std::fs::File::open(directory)?.sync_all()?;
         Ok(path)
     }
@@ -268,54 +270,6 @@ impl KeyFilter {
     /// Whether the filter is mapped from a filter file.
     pub fn is_mapped(&self) -> bool {
         matches!(self.blocks, Blocks::Mapped(_))
-    }
-}
-
-/// Temporary files created by this process, so each name is new.
-static PARTIALS: AtomicU64 = AtomicU64::new(0);
-
-/// A temporary filter file of one writer, removed when dropped unless it was renamed.
-struct Partial {
-    path: PathBuf,
-    renamed: bool,
-}
-
-impl Partial {
-    /// Creates a new temporary file next to `path`, never one that exists already.
-    fn create(path: &Path) -> std::io::Result<(std::fs::File, Self)> {
-        loop {
-            let count = PARTIALS.fetch_add(1, Ordering::Relaxed);
-            let nanos = (std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH))
-                .map_or(0, |since| since.subsec_nanos());
-            let name = format!("{EXTENSION}.partial-{}-{count}-{nanos}", std::process::id());
-            let partial = path.with_extension(name);
-            let opened = (std::fs::OpenOptions::new())
-                .write(true)
-                .create_new(true)
-                .open(&partial);
-            match opened {
-                Ok(file) => {
-                    let renamed = false;
-                    return Ok((
-                        file,
-                        Self {
-                            path: partial,
-                            renamed,
-                        },
-                    ));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error),
-            }
-        }
-    }
-}
-
-impl Drop for Partial {
-    fn drop(&mut self) {
-        if !self.renamed {
-            let _ = std::fs::remove_file(&self.path);
-        }
     }
 }
 

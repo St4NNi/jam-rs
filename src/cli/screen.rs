@@ -17,11 +17,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 
-/// Threads of one pool at most; more threads are split into several pools. On 64 cores, pools
-/// of 4, 8 and 16 threads screen many assemblies about equally fast and 2.4 times faster than one
-/// pool, but with a few large assemblies against a large index, pools of 8 wait 1.7 times longer
-/// for the largest one than pools of 16.
-const POOL_THREADS: usize = 16;
+/// Maximum assemblies kept open concurrently to feed batches into the unified thread pool.
+/// Bounding concurrent assemblies avoids contention while allowing a single tail assembly to
+/// use every core in the unified pool.
+const MAX_CONCURRENT_ASSEMBLIES: usize = 8;
 
 /// Records held between the screening threads and the writer.
 const RECORD_QUEUE: usize = 64;
@@ -113,71 +112,52 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
     let assemblies = read_list(&args.assemblies)?;
     check_names(&assemblies, args.contig_dir.is_some())?;
     let threads = super::thread_count(args.threads)?;
-    let pool_of = |threads: usize| {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .build()
-            .map_err(crate::search::SearchError::from)
-    };
-    // Above POOL_THREADS threads, each pool of at most that many threads screens one assembly at a
-    // time, as one large pool loses much of its time to threads that wait for each other.
-    let pools = (0..threads.div_ceil(POOL_THREADS))
-        .map(|at| pool_of((threads - at * POOL_THREADS).min(POOL_THREADS)))
-        .collect::<Result<Vec<_>, _>>()?;
-    // One assembly at a time per pool, or one per thread of a single pool.
-    let at_once = match &pools[..] {
-        [pool] => pool.current_num_threads().min(assemblies.len()).max(1),
-        pools => pools.len(),
-    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()
+        .map_err(crate::search::SearchError::from)?;
+    // Keep bounded concurrent assemblies open to feed the single unified pool; when only one
+    // large tail assembly remains, it uses all `threads` cores instead of idling sibling pools.
+    let at_once = threads
+        .div_ceil(8)
+        .clamp(1, MAX_CONCURRENT_ASSEMBLIES)
+        .min(assemblies.len().max(1));
     config.align.memory_budget = align_budget(storage.ram_budget(), at_once);
-    // The key filter of the shard is built on all threads and shared by all pools.
-    let screener = match &pools[..] {
-        [pool] => pool
-            .install(|| Screener::new_with(&shard, config, filter))?
-            .with_pool(pool),
-        _ => pool_of(threads)?.install(|| Screener::new_with(&shard, config, filter))?,
-    };
+    // The key filter of the shard is built on all threads and shared by all assemblies.
+    let screener = pool
+        .install(|| Screener::new_with(&shard, config, filter))?
+        .with_pool(&pool);
     let next = AtomicUsize::new(0);
     let mut writer = output_writer(args.output.as_deref())?;
     let (sender, receiver) = sync_channel(RECORD_QUEUE);
     let failed = std::thread::scope(|scope| {
         let (screener, assemblies, next) = (&screener, &assemblies, &next);
         let take = move || assemblies.get(next.fetch_add(1, Ordering::Relaxed));
-        if let [_] = &pools[..] {
-            // Each assembly runs on a thread of its own outside the pool, which waits for its
-            // batches, so a thread of the pool never takes up a whole other assembly meanwhile.
-            for _ in 0..at_once {
-                let sender = sender.clone();
-                scope.spawn(move || {
-                    while let Some(path) = take() {
-                        screen_one(screener, path, &sender);
-                    }
-                });
-            }
-        } else {
-            for pool in &pools {
-                let sender = sender.clone();
-                scope.spawn(move || {
-                    while let Some(path) = take() {
-                        pool.install(|| screen_one(screener, path, &sender));
-                    }
-                });
-            }
+        // Each feeder thread runs outside the unified pool and dispatches batches into it, so a
+        // worker thread inside the pool never blocks waiting on another assembly.
+        for _ in 0..at_once {
+            let sender = sender.clone();
+            scope.spawn(move || {
+                while let Some(path) = take() {
+                    screen_one(screener, path, &sender);
+                }
+            });
         }
         drop(sender);
         // A write error returns at once; the dropped receiver then stops the screens.
         let mut failed = 0;
         for line in receiver {
-            let text = match &line {
+            let is_failure = matches!(line, Line::Failure(_));
+            let text = match line {
                 Line::Entry(entry) if args.compact => {
-                    serde_json::to_string(&CompactEntry::from(entry.clone()))?
+                    serde_json::to_string(&CompactEntry::from(entry))?
                 }
-                Line::Entry(entry) => serde_json::to_string(entry)?,
-                Line::Summary(summary) => serde_json::to_string(summary)?,
-                Line::Failure(failure) => serde_json::to_string(failure)?,
+                Line::Entry(entry) => serde_json::to_string(&entry)?,
+                Line::Summary(summary) => serde_json::to_string(&summary)?,
+                Line::Failure(failure) => serde_json::to_string(&failure)?,
             };
             writeln!(writer, "{text}")?;
-            failed += usize::from(matches!(line, Line::Failure(_)));
+            failed += usize::from(is_failure);
         }
         Ok::<_, CliError>(failed)
     })?;
