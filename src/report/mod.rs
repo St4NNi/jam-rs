@@ -9,7 +9,11 @@ mod binary_reader;
 mod compact;
 mod decision;
 mod event;
+pub mod hit_input;
+mod hit_merge;
+pub mod hit_store;
 mod paf;
+pub mod pgcopy;
 
 pub use binary::{
     BinaryError, BinaryScreenReader, BinaryScreenWriter, BlockIndexEntry, BlockKind,
@@ -22,7 +26,17 @@ pub use event::{
     Confirmed, Dropped, LimitedRecord, Located, Possible, Reason, Record, ShardRecord, Status,
     Summary, Unfinished, Window,
 };
+pub use hit_input::stream_screen_entries;
+pub use hit_store::{
+    HitTableCensus, HitTableConfig, PlasmidBlockRange, PostgresMode, build_hit_table,
+    read_lookup_index,
+};
 pub use paf::paf_lines;
+pub use pgcopy::{
+    DEFAULT_PAGE_SIZE, ORIENTATION_BY_PLASMID, ORIENTATION_BY_SAMPLE, PACKED_PAIR_BYTES,
+    PackedPageEntry, PgCopyWriter, decode_packed_page, decode_pgcopy_rows, encode_packed_page,
+    postgres_schema_sql,
+};
 
 use thiserror::Error;
 
