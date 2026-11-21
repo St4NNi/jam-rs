@@ -573,10 +573,11 @@ mod tests {
                 ranges: vec![1_000..19_000, 22_000..38_500],
             }],
         };
+        let whole_span = 0..contig.len() as u64;
         let whole = LocatedEntry {
             alignment_windows: vec![ContigWindows {
                 contig: 0,
-                ranges: vec![0..contig.len() as u64],
+                ranges: vec![whole_span],
             }],
             ..located.clone()
         };

@@ -30,9 +30,11 @@ impl WfSlice {
 
 #[inline(always)]
 fn wf_at(wf: &[WfSlice], s: i32, delta: i32) -> WfSlice {
-    (s >= delta)
-        .then(|| wf[(s - delta) as usize])
-        .unwrap_or(WfSlice::EMPTY)
+    if s >= delta {
+        wf[(s - delta) as usize]
+    } else {
+        WfSlice::EMPTY
+    }
 }
 
 #[derive(Debug, Default)]
@@ -252,7 +254,7 @@ fn fill_gap(
         let (k, pk) = (lo + idx as i32, lo + idx as i32 - shift);
         let mut best = UNSET;
         for val in [from_m.get(&t.pool, pk), from_g.get(&t.pool, pk)] {
-            if val != UNSET && ((ins && val - k <= m) || (!ins && val + 1 <= n)) {
+            if val != UNSET && ((ins && val - k <= m) || (!ins && val < n)) {
                 best = best.max(val + i32::from(!ins));
             }
         }
@@ -282,7 +284,7 @@ fn fill_match(
     for idx in 0..len {
         let k = lo + idx as i32;
         let vs = from_sub.get(&t.pool, k);
-        let sub = if vs != UNSET && vs + 1 <= n && vs + 1 - k <= m {
+        let sub = if vs != UNSET && vs < n && vs + 1 - k <= m {
             vs + 1
         } else {
             UNSET
@@ -422,7 +424,7 @@ fn traceback_global(
                 break;
             }
             let sub = wf_at(&t.m_wf, s, p.mismatch).get(pool, k);
-            let sub_j = if sub != UNSET && sub + 1 <= j {
+            let sub_j = if sub != UNSET && sub < j {
                 sub + 1
             } else {
                 UNSET
@@ -605,7 +607,7 @@ fn fill_local_match(
         let k = lo + idx as i32;
         let i_max = m.min(n - k);
         let vs = from_sub.get(&t.pool, k);
-        let sub = if vs != UNSET && vs + 1 >= min_i && vs + 1 <= i_max {
+        let sub = if vs != UNSET && vs + 1 >= min_i && vs < i_max {
             vs + 1
         } else {
             UNSET
@@ -765,7 +767,7 @@ fn traceback_local(
         if state == 0 {
             let min_i = s / p.sm + 1;
             let sub = wf_at(&t.m_wf, s, p.sub).get(pool, k);
-            let sub_i = if sub != UNSET && sub + 1 >= min_i && sub + 1 <= i {
+            let sub_i = if sub != UNSET && sub + 1 >= min_i && sub < i {
                 sub + 1
             } else {
                 UNSET
