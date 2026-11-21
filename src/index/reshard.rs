@@ -1,27 +1,38 @@
 //! Reshards an index: input shards into output shards of contiguous entry groups, balanced by their
-//! seed locations.
+//! seed locations, using a zero-spill streaming key-order merge over sorted input buckets.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-//! Entries keep their packed sequences; each output shard writes its seeds file from the seed
-//! records of its entries, read from the seeds files of the inputs. The groups depend only on the
-//! inputs and the split, never on the thread count.
+//! Entries keep their packed sequences; each output shard streams its seeds file directly from the
+//! sorted sketch and locator buckets of the input shards without writing spill files. The output
+//! depends only on the inputs and the split, never on the thread count.
 
-use super::build::complete_shard;
+use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
 use super::index_file::{INDEX_FILE, INDEX_FORMAT_VERSION, IndexFile, ShardRecord};
-use super::manifest::{FileRecord, Manifest, Parameters, check_names, sha256_hex};
-use super::seed_file::{ColorSetId, SeedFile, TIER_KEY_BITS, tagged_key};
+use super::manifest::{
+    FORMAT_VERSION, FileRecord, Manifest, Parameters, check_names, choose_bucket_bits, sha256_hex,
+};
+use super::seed_file::{ColorSetId, OverflowFilter, SeedFile, TIER_KEY_BITS, encode_color_set};
+use super::seed_writer::{SeedFileShape, SeedWriter};
 use super::sequence_file::{
     INDEX_EXTENSION, Piece, place_entries, sequence_file_names, write_sequence_files,
 };
 use super::sources::Location;
-use super::spill::{SeedSpill, seed_record};
 use super::{AtPath, IndexError};
-use crate::storage::LocalFile;
+use crate::storage::{LocalFile, lock};
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Lock stripes of the multi-entry color set counts during Pass 1.
+const COUNT_STRIPES: usize = 64;
+/// Slices encoded per parallel round in Pass 2.
+const WRITE_ROUND: usize = 64;
 
 /// How the entries are split into output shards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +102,7 @@ pub fn reshard(
     })
 }
 
-/// One input index file, opened for copying its entries.
+/// One input index file, opened for streaming its entries.
 struct InputShard {
     path: PathBuf,
     manifest: Manifest,
@@ -112,6 +123,38 @@ struct EntrySource {
     shard: usize,
     /// The entry in that shard.
     entry: u32,
+}
+
+/// An input shard contributing at least one entry to the current output shard.
+struct ActiveInput<'a> {
+    seeds: &'a SeedFile,
+    /// Maps input entry id to output entry id, or `u32::MAX` if not in this output shard.
+    new_entries: Vec<u32>,
+    /// True when every entry of this input maps contiguously starting at `entry_offset`.
+    keep_all: bool,
+    entry_offset: u32,
+}
+
+/// Surviving seeds of one active input shard within a key-range slice, strictly ascending by key.
+#[derive(Default)]
+struct InputSlice {
+    keys: Vec<u64>,
+    /// Entry slice bounds in `entries` per surviving seed (length `keys.len() + 1`).
+    entry_offsets: Vec<usize>,
+    /// Mapped output entry ids for surviving seeds, strictly ascending per seed.
+    entries: Vec<u32>,
+    /// Location slice bounds in `loc_values` per kept `(seed, entry)` pair (empty in Pass 1).
+    loc_pair_offsets: Vec<usize>,
+    /// Stored location values (empty in Pass 1 or sketch-only).
+    loc_values: Vec<u32>,
+}
+
+struct EncodedBucket {
+    bucket: usize,
+    seeds: u64,
+    sketch: Vec<u8>,
+    locators: Vec<u8>,
+    keys: Vec<u64>,
 }
 
 /// Opens every input index file, expanding index directories, and checks that they fit
@@ -208,8 +251,8 @@ fn output_shard(
 }
 
 /// Writes the index file `NAME.jam` of the entries `part` into `directory`, the partial output
-/// directory whose final path is `target`. It points into the sequence files of the inputs, or
-/// with `copy_sequences` copies the packed sequences into its own sequence file `NAME.jamseq`.
+/// directory whose final path is `target`, by streaming a key-order merge directly from the
+/// active input shards with zero spill files.
 fn write_shard(
     shards: &[InputShard],
     part: &[EntrySource],
@@ -217,6 +260,11 @@ fn write_shard(
     name: &str,
     options: &ReshardOptions,
 ) -> Result<Manifest, IndexError> {
+    if u32::try_from(part.len()).is_err() {
+        return Err(IndexError::Input(
+            "a shard holds at most 2^32 - 1 entries".into(),
+        ));
+    }
     let locators = shards[0].seeds.has_locators();
     let mut entries = Vec::with_capacity(part.len());
     let mut files: Vec<FileRecord> = Vec::new();
@@ -227,7 +275,6 @@ fn write_shard(
         if let Some(sequence) = &mut record.sequence {
             let file = &input.manifest.sequence_files[sequence.file];
             let source = normalized(&input.path.with_file_name("").join(&file.path));
-            // The path from the output directory to the input's sequence file.
             let path = relative_path(target, &source)?;
             pieces.push(Piece {
                 path: source,
@@ -260,22 +307,594 @@ fn write_shard(
             (sequence.file, sequence.offset) = (0, place.offset);
         }
     }
-    let spill = SeedSpill::create(&options.temporary_directory)?;
+    let active = build_active_inputs(shards, part);
+    let (ranked, main_seeds, overflow_seeds) = count_and_rank(&active)?;
+    let entry_count = entries.len() as u64;
+    let ids: FxHashMap<&[u8], u32> = (ranked.iter().enumerate())
+        .map(|(id, set)| (&set[..], entry_count as u32 + id as u32))
+        .collect();
+    let parameters = shards[0].manifest.parameters;
+    let bucket_bits = choose_bucket_bits(main_seeds);
+    let overflow_bucket_bits = if overflow_seeds == 0 {
+        0
+    } else {
+        choose_bucket_bits(overflow_seeds)
+    };
+    let shape = SeedFileShape {
+        bucket_bits: u32::from(bucket_bits),
+        overflow_bucket_bits: u32::from(overflow_bucket_bits),
+        page_bits: u32::from(parameters.page_bits),
+        entries: entry_count,
+        locators,
+    };
+    let path = directory.join(format!("{name}.{INDEX_EXTENSION}"));
+    let writer = SeedWriter::create(&path, &options.temporary_directory, shape)?;
+    let (written_main, mut writer) = stream_merge_tier(
+        &active,
+        false,
+        u32::from(bucket_bits),
+        &ids,
+        locators,
+        writer,
+    )?;
+    let mut overflow_filter = OverflowFilter::new(overflow_seeds);
+    let mut written_overflow = 0u64;
+    if overflow_bucket_bits > 0 {
+        let (count, filter, returned_writer) = stream_merge_overflow(
+            &active,
+            u32::from(overflow_bucket_bits),
+            &ids,
+            locators,
+            writer,
+            overflow_seeds,
+        )?;
+        written_overflow = count;
+        overflow_filter = filter;
+        writer = returned_writer;
+    }
+    let written = writer.finish(&overflow_filter, &ranked)?;
+    let seed_locations = entries.iter().map(|entry| entry.seed_locations).sum();
+    let manifest = Manifest {
+        format_version: FORMAT_VERSION,
+        parameters: Parameters {
+            bucket_bits,
+            ..parameters
+        },
+        entries,
+        sequence_files: files,
+        seeds_sha256: written.sha256.clone(),
+        sketch_part: written.sketch_part.clone(),
+        locator_part: written.locator_part.clone(),
+        stored_seeds: written_main + written_overflow,
+        color_sets: entry_count + ranked.len() as u64,
+        seed_locations,
+    };
+    written.append_manifest(&manifest.to_bytes()?)?;
+    Ok(manifest)
+}
+
+fn build_active_inputs<'a>(shards: &'a [InputShard], part: &[EntrySource]) -> Vec<ActiveInput<'a>> {
+    let mut active = Vec::new();
     for (shard, input) in shards.iter().enumerate() {
-        // The new entry of each input entry that this output shard holds.
         let mut new_entries = vec![u32::MAX; input.manifest.entries.len()];
+        let mut kept = 0usize;
+        let mut first_new = u32::MAX;
         for (new, source) in part.iter().enumerate() {
             if source.shard == shard {
                 new_entries[source.entry as usize] = new as u32;
+                if kept == 0 {
+                    first_new = new as u32;
+                }
+                kept += 1;
             }
         }
-        if new_entries.iter().any(|&new| new != u32::MAX) {
-            spill_input(&input.seeds, &new_entries, &spill)?;
+        if kept > 0 {
+            let keep_all = kept == input.manifest.entries.len()
+                && new_entries
+                    .iter()
+                    .enumerate()
+                    .all(|(index, &new)| new == first_new + index as u32);
+            active.push(ActiveInput {
+                seeds: &input.seeds,
+                new_entries,
+                keep_all,
+                entry_offset: first_new,
+            });
         }
     }
-    let parameters = shards[0].manifest.parameters;
-    let path = directory.join(format!("{name}.{INDEX_EXTENSION}"));
-    complete_shard(&path, parameters, entries, files, spill, None, locators)
+    active
+}
+
+/// Pass 1: sketch-only parallel k-way merge across key-range slices to count exact main and
+/// overflow distinct seeds and frequency-rank shared multi-entry color sets.
+fn count_and_rank(active: &[ActiveInput<'_>]) -> Result<(Vec<Box<[u8]>>, u64, u64), IndexError> {
+    let stripes: Vec<Mutex<FxHashMap<Box<[u8]>, u64>>> =
+        (0..COUNT_STRIPES).map(|_| Mutex::default()).collect();
+    let main_seeds = AtomicU64::new(0);
+    let overflow_seeds = AtomicU64::new(0);
+    let main_bits = active
+        .iter()
+        .map(|input| input.seeds.bucket_bits())
+        .max()
+        .unwrap_or(8)
+        .clamp(8, 12);
+    count_tier(active, false, main_bits, &main_seeds, &stripes)?;
+    let max_ov_bits = active
+        .iter()
+        .map(|input| input.seeds.overflow_bucket_bits())
+        .max()
+        .unwrap_or(0);
+    if max_ov_bits > 0 {
+        let ov_bits = max_ov_bits.clamp(8, 10);
+        count_tier(active, true, ov_bits, &overflow_seeds, &stripes)?;
+    }
+    let mut sets: Vec<(u64, Box<[u8]>)> = stripes
+        .into_iter()
+        .flat_map(|stripe| {
+            stripe
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+                .into_iter()
+                .map(|(set, count)| (count, set))
+        })
+        .collect();
+    sets.par_sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let ranked = sets.into_iter().map(|(_, set)| set).collect();
+    Ok((
+        ranked,
+        main_seeds.load(Ordering::Relaxed),
+        overflow_seeds.load(Ordering::Relaxed),
+    ))
+}
+
+fn count_tier(
+    active: &[ActiveInput<'_>],
+    overflow: bool,
+    slice_bits: u32,
+    counter: &AtomicU64,
+    stripes: &[Mutex<FxHashMap<Box<[u8]>, u64>>],
+) -> Result<(), IndexError> {
+    let slices = 1usize << slice_bits;
+    let shift = TIER_KEY_BITS - slice_bits;
+    (0..slices).into_par_iter().try_for_each(|slice| {
+        let key_start = (slice as u64) << shift;
+        let key_end = ((slice as u64) + 1) << shift;
+        let inputs: Vec<InputSlice> = active
+            .iter()
+            .map(|input| read_input_slice(input, overflow, key_start..key_end, false))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut local: FxHashMap<Box<[u8]>, u64> = FxHashMap::default();
+        let mut encoded = Vec::new();
+        let mut merged_entries = Vec::new();
+        let mut seeds = 0u64;
+        merge_slices(&inputs, |_, members| {
+            seeds += 1;
+            merged_entries.clear();
+            for &(input_idx, seed_idx) in members {
+                let s = &inputs[input_idx];
+                merged_entries.extend_from_slice(
+                    &s.entries[s.entry_offsets[seed_idx]..s.entry_offsets[seed_idx + 1]],
+                );
+            }
+            if merged_entries.len() > 1 {
+                encoded.clear();
+                encode_color_set(&merged_entries, &mut encoded);
+                match local.get_mut(&encoded[..]) {
+                    Some(count) => *count += 1,
+                    None => drop(local.insert(encoded[..].into(), 1)),
+                }
+            }
+            Ok(())
+        })?;
+        counter.fetch_add(seeds, Ordering::Relaxed);
+        for (set, count) in local {
+            let stripe = jamhash::jamhash_bytes(&set) as usize % COUNT_STRIPES;
+            *lock(&stripes[stripe]).entry(set).or_default() += count;
+        }
+        Ok(())
+    })
+}
+
+/// Pass 2 (main tier): parallel streaming k-way merge directly into `SeedWriter`.
+fn stream_merge_tier(
+    active: &[ActiveInput<'_>],
+    overflow: bool,
+    out_bucket_bits: u32,
+    ids: &FxHashMap<&[u8], u32>,
+    locators: bool,
+    mut writer: SeedWriter,
+) -> Result<(u64, SeedWriter), IndexError> {
+    let slice_bits = out_bucket_bits.min(12);
+    let slices: Vec<usize> = (0..1usize << slice_bits).collect();
+    let (send, receive) = std::sync::mpsc::sync_channel::<Vec<Vec<EncodedBucket>>>(1);
+    let (encoded, pushed) = std::thread::scope(|scope| {
+        let pushing = scope.spawn(move || {
+            let mut seeds = 0u64;
+            for unit in receive.into_iter().flatten() {
+                for bucket in unit {
+                    writer.push_bucket(bucket.bucket, &bucket.sketch, &bucket.locators)?;
+                    seeds += bucket.seeds;
+                }
+            }
+            Ok::<_, IndexError>((seeds, writer))
+        });
+        let mut encoded = Ok(());
+        for round in slices.chunks(WRITE_ROUND) {
+            let round = round
+                .par_iter()
+                .map(|&slice| {
+                    encode_merged_slice(
+                        active,
+                        overflow,
+                        slice,
+                        slice_bits,
+                        out_bucket_bits,
+                        ids,
+                        locators,
+                        false,
+                    )
+                })
+                .collect::<Result<Vec<_>, IndexError>>();
+            match round.map(|round| send.send(round)) {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                Err(error) => {
+                    encoded = Err(error);
+                    break;
+                }
+            }
+        }
+        drop(send);
+        let pushed = pushing
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (encoded, pushed)
+    });
+    encoded?;
+    pushed
+}
+
+/// Pass 2 (overflow tier): parallel streaming k-way merge directly into `SeedWriter` +
+/// `OverflowFilter`.
+fn stream_merge_overflow(
+    active: &[ActiveInput<'_>],
+    out_bucket_bits: u32,
+    ids: &FxHashMap<&[u8], u32>,
+    locators: bool,
+    mut writer: SeedWriter,
+    overflow_seeds: u64,
+) -> Result<(u64, OverflowFilter, SeedWriter), IndexError> {
+    let slice_bits = out_bucket_bits.min(10);
+    let slices: Vec<usize> = (0..1usize << slice_bits).collect();
+    let (send, receive) = std::sync::mpsc::sync_channel::<Vec<Vec<EncodedBucket>>>(1);
+    let (encoded, pushed) = std::thread::scope(|scope| {
+        let pushing = scope.spawn(move || {
+            let mut seeds = 0u64;
+            let mut filter = OverflowFilter::new(overflow_seeds);
+            for unit in receive.into_iter().flatten() {
+                for bucket in unit {
+                    for &key in &bucket.keys {
+                        filter.insert(key);
+                    }
+                    writer.push_overflow_bucket(bucket.bucket, &bucket.sketch, &bucket.locators)?;
+                    seeds += bucket.seeds;
+                }
+            }
+            Ok::<_, IndexError>((seeds, filter, writer))
+        });
+        let mut encoded = Ok(());
+        for round in slices.chunks(WRITE_ROUND) {
+            let round = round
+                .par_iter()
+                .map(|&slice| {
+                    encode_merged_slice(
+                        active,
+                        true,
+                        slice,
+                        slice_bits,
+                        out_bucket_bits,
+                        ids,
+                        locators,
+                        true,
+                    )
+                })
+                .collect::<Result<Vec<_>, IndexError>>();
+            match round.map(|round| send.send(round)) {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                Err(error) => {
+                    encoded = Err(error);
+                    break;
+                }
+            }
+        }
+        drop(send);
+        let pushed = pushing
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        (encoded, pushed)
+    });
+    encoded?;
+    pushed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_merged_slice(
+    active: &[ActiveInput<'_>],
+    overflow: bool,
+    slice: usize,
+    slice_bits: u32,
+    out_bucket_bits: u32,
+    ids: &FxHashMap<&[u8], u32>,
+    locators: bool,
+    record_keys: bool,
+) -> Result<Vec<EncodedBucket>, IndexError> {
+    let shift = TIER_KEY_BITS - slice_bits;
+    let key_start = (slice as u64) << shift;
+    let key_end = ((slice as u64) + 1) << shift;
+    let inputs: Vec<InputSlice> = active
+        .iter()
+        .map(|input| read_input_slice(input, overflow, key_start..key_end, locators))
+        .collect::<Result<Vec<_>, _>>()?;
+    let check_bits = TIER_KEY_BITS - out_bucket_bits;
+    let check_mask = (1u64 << check_bits) - 1;
+    let mut encoded_buckets = Vec::new();
+    let mut cur_bucket: Option<usize> = None;
+    let mut seeds: Vec<(u64, u32)> = Vec::new();
+    let mut keys: Vec<u64> = Vec::new();
+    let mut seed_pairs: Vec<u32> = Vec::new();
+    let mut pair_locations: Vec<u32> = Vec::new();
+    let mut values: Vec<u32> = Vec::new();
+    let mut merged_entries: Vec<u32> = Vec::new();
+    let mut set_bytes: Vec<u8> = Vec::new();
+    let flush = |bucket: usize,
+                 seeds: &mut Vec<(u64, u32)>,
+                 keys: &mut Vec<u64>,
+                 seed_pairs: &mut Vec<u32>,
+                 pair_locations: &mut Vec<u32>,
+                 values: &mut Vec<u32>,
+                 out: &mut Vec<EncodedBucket>| {
+        if seeds.is_empty() {
+            return;
+        }
+        let mut sketch = Vec::new();
+        encode_sketch_bucket(seeds, check_bits, &mut sketch);
+        let mut loc = Vec::new();
+        if locators {
+            encode_locator_bucket(seed_pairs, pair_locations, values, &mut loc);
+        }
+        out.push(EncodedBucket {
+            bucket,
+            seeds: seeds.len() as u64,
+            sketch,
+            locators: loc,
+            keys: std::mem::take(keys),
+        });
+        seeds.clear();
+        seed_pairs.clear();
+        pair_locations.clear();
+        values.clear();
+    };
+    merge_slices(&inputs, |key, members| {
+        let bucket = (key >> check_bits) as usize;
+        if let Some(prev) = cur_bucket
+            && prev != bucket
+        {
+            flush(
+                prev,
+                &mut seeds,
+                &mut keys,
+                &mut seed_pairs,
+                &mut pair_locations,
+                &mut values,
+                &mut encoded_buckets,
+            );
+        }
+        cur_bucket = Some(bucket);
+        merged_entries.clear();
+        for &(input_idx, seed_idx) in members {
+            let s = &inputs[input_idx];
+            let range = s.entry_offsets[seed_idx]..s.entry_offsets[seed_idx + 1];
+            merged_entries.extend_from_slice(&s.entries[range.clone()]);
+            if locators {
+                for pair_idx in range {
+                    let loc_range = s.loc_pair_offsets[pair_idx]..s.loc_pair_offsets[pair_idx + 1];
+                    pair_locations.push((loc_range.end - loc_range.start) as u32);
+                    values.extend_from_slice(&s.loc_values[loc_range]);
+                }
+            }
+        }
+        let id = if merged_entries.len() == 1 {
+            merged_entries[0]
+        } else {
+            set_bytes.clear();
+            encode_color_set(&merged_entries, &mut set_bytes);
+            *ids.get(&set_bytes[..])
+                .ok_or_else(|| IndexError::format("a color set changed between two reads"))?
+        };
+        seeds.push((key & check_mask, id));
+        if record_keys {
+            keys.push(key);
+        }
+        if locators {
+            seed_pairs.push(merged_entries.len() as u32);
+        }
+        Ok(())
+    })?;
+    if let Some(prev) = cur_bucket {
+        flush(
+            prev,
+            &mut seeds,
+            &mut keys,
+            &mut seed_pairs,
+            &mut pair_locations,
+            &mut values,
+            &mut encoded_buckets,
+        );
+    }
+    Ok(encoded_buckets)
+}
+
+/// Reads the surviving seeds (and optionally locators) of `input` whose raw tier key lies in
+/// `key_range`.
+fn read_input_slice(
+    input: &ActiveInput<'_>,
+    overflow: bool,
+    key_range: Range<u64>,
+    with_locators: bool,
+) -> Result<InputSlice, IndexError> {
+    let bucket_bits = if overflow {
+        input.seeds.overflow_bucket_bits()
+    } else {
+        input.seeds.bucket_bits()
+    };
+    if bucket_bits == 0 || key_range.is_empty() {
+        return Ok(InputSlice::default());
+    }
+    let check_bits = TIER_KEY_BITS - bucket_bits;
+    let first_bucket = (key_range.start >> check_bits) as u32;
+    let last_bucket = ((key_range.end - 1) >> check_bits) as u32;
+    let buckets: Vec<u32> = (first_bucket..=last_bucket).collect();
+    let mut raw_seeds: Vec<(u64, u32, u32, ColorSetId)> = Vec::new();
+    let mut collect = |bucket: u32, part: super::buckets::SketchBucket<'_>| {
+        let prefix = u64::from(bucket) << check_bits;
+        for place in 0..part.len() {
+            let key = prefix | part.check(place);
+            if key >= key_range.start && key < key_range.end {
+                raw_seeds.push((key, bucket, place, ColorSetId(part.color_set(place))));
+            }
+        }
+        Ok(())
+    };
+    if overflow {
+        input
+            .seeds
+            .read_overflow_sketch_buckets(&buckets, &mut collect)?;
+    } else {
+        input.seeds.read_sketch_buckets(&buckets, &mut collect)?;
+    }
+    if raw_seeds.is_empty() {
+        return Ok(InputSlice::default());
+    }
+    let sets = input.seeds.read_color_sets(raw_seeds.iter().map(|s| s.3))?;
+    let mut out = InputSlice {
+        entry_offsets: vec![0],
+        loc_pair_offsets: if with_locators { vec![0] } else { Vec::new() },
+        ..InputSlice::default()
+    };
+    // Surviving seed metadata needed only when reading locators: (bucket, place, kept ranks range).
+    let mut loc_meta: Vec<(u32, u32, usize, usize)> = Vec::new();
+    let mut kept_ranks: Vec<u32> = Vec::new();
+    for &(key, bucket, place, id) in &raw_seeds {
+        let Some(entries) = sets.entries(id) else {
+            return Err(IndexError::format("missing color set in input shard"));
+        };
+        let start_entries = out.entries.len();
+        let start_ranks = kept_ranks.len();
+        if input.keep_all {
+            out.entries
+                .extend(entries.iter().map(|&e| input.entry_offset + e));
+            if with_locators {
+                kept_ranks.extend(0..entries.len() as u32);
+            }
+        } else {
+            for (rank, &entry) in entries.iter().enumerate() {
+                if let Some(&new) = input
+                    .new_entries
+                    .get(entry as usize)
+                    .filter(|&&new| new != u32::MAX)
+                {
+                    out.entries.push(new);
+                    if with_locators {
+                        kept_ranks.push(rank as u32);
+                    }
+                }
+            }
+        }
+        if out.entries.len() > start_entries {
+            out.keys.push(key);
+            out.entry_offsets.push(out.entries.len());
+            if with_locators {
+                loc_meta.push((bucket, place, start_ranks, kept_ranks.len()));
+            }
+        }
+    }
+    if with_locators && !loc_meta.is_empty() {
+        let mut loc_buckets: Vec<u32> = loc_meta.iter().map(|m| m.0).collect();
+        loc_buckets.dedup();
+        let mut next = 0usize;
+        let mut scratch = Vec::new();
+        let mut read_loc = |bucket: u32, part: super::buckets::LocatorBucket<'_>| {
+            while let Some(&(_, place, r_start, r_end)) =
+                loc_meta.get(next).filter(|m| m.0 == bucket)
+            {
+                next += 1;
+                let ranks = kept_ranks[r_start..r_end].iter().copied();
+                part.seed_locations(place, ranks, &mut scratch, |_, locs| {
+                    out.loc_values.extend_from_slice(locs);
+                    out.loc_pair_offsets.push(out.loc_values.len());
+                })?;
+            }
+            Ok(())
+        };
+        if overflow {
+            input
+                .seeds
+                .read_overflow_locator_buckets(&loc_buckets, &mut read_loc)?;
+        } else {
+            input
+                .seeds
+                .read_locator_buckets(&loc_buckets, &mut read_loc)?;
+        }
+        if next != loc_meta.len() {
+            return Err(IndexError::format("seeds locator bucket count mismatch"));
+        }
+    }
+    Ok(out)
+}
+
+/// K-way merges strictly ascending `InputSlice`s, calling `visit(raw_key, members)` where
+/// `members` holds `(input_idx, seed_idx)` pairs in strictly ascending `input_idx` order.
+fn merge_slices(
+    inputs: &[InputSlice],
+    mut visit: impl FnMut(u64, &[(usize, usize)]) -> Result<(), IndexError>,
+) -> Result<(), IndexError> {
+    if inputs.len() == 1 {
+        let slice = &inputs[0];
+        for (seed_idx, &key) in slice.keys.iter().enumerate() {
+            visit(key, &[(0, seed_idx)])?;
+        }
+        return Ok(());
+    }
+    let mut heap: BinaryHeap<Reverse<(u64, usize, usize)>> =
+        BinaryHeap::with_capacity(inputs.len());
+    for (input_idx, slice) in inputs.iter().enumerate() {
+        if let Some(&key) = slice.keys.first() {
+            heap.push(Reverse((key, input_idx, 0)));
+        }
+    }
+    let mut members: Vec<(usize, usize)> = Vec::with_capacity(inputs.len());
+    while let Some(Reverse((key, input_idx, seed_idx))) = heap.pop() {
+        members.clear();
+        members.push((input_idx, seed_idx));
+        let next = seed_idx + 1;
+        if let Some(&next_key) = inputs[input_idx].keys.get(next) {
+            heap.push(Reverse((next_key, input_idx, next)));
+        }
+        while let Some(&Reverse((peek_key, _, _))) = heap.peek() {
+            if peek_key != key {
+                break;
+            }
+            let Reverse((_, other_idx, other_seed)) = heap.pop().unwrap();
+            members.push((other_idx, other_seed));
+            let next = other_seed + 1;
+            if let Some(&next_key) = inputs[other_idx].keys.get(next) {
+                heap.push(Reverse((next_key, other_idx, next)));
+            }
+        }
+        visit(key, &members)?;
+    }
+    Ok(())
 }
 
 /// `path` with its `.` and `..` parts resolved, without following links.
@@ -309,7 +928,7 @@ fn relative_path(directory: &Path, file: &Path) -> Result<String, IndexError> {
     Ok(parts.join("/"))
 }
 
-/// Runs `build` on a fresh partial directory next to `output`, and moves it to `output` when
+/// Runs `build` on a fresh temporary directory next to `output`, and moves it to `output` when
 /// it succeeds; a failed build leaves nothing behind.
 fn in_partial_directory<T>(
     output: &Path,
@@ -338,91 +957,6 @@ fn in_partial_directory<T>(
     std::fs::rename(partial.path(), output).at(output)?;
     let _ = partial.keep();
     Ok(built)
-}
-
-/// Buckets of an input that one parallel step reads.
-const CHUNK_BUCKETS: u32 = 1 << 12;
-
-/// Spills the seed records of the entries of an input seeds file that `new_entries` maps to an
-/// entry of the output shard (others are `u32::MAX`).
-fn spill_input(file: &SeedFile, new_entries: &[u32], spill: &SeedSpill) -> Result<(), IndexError> {
-    spill_tier(file, new_entries, spill, false)?;
-    if file.overflow_bucket_bits() > 0 {
-        spill_tier(file, new_entries, spill, true)?;
-    }
-    Ok(())
-}
-
-fn spill_tier(
-    file: &SeedFile,
-    new_entries: &[u32],
-    spill: &SeedSpill,
-    overflow: bool,
-) -> Result<(), IndexError> {
-    let bucket_bits = if overflow {
-        file.overflow_bucket_bits()
-    } else {
-        file.bucket_bits()
-    };
-    let buckets = 1u32 << bucket_bits;
-    let check_bits = TIER_KEY_BITS - bucket_bits;
-    (0..buckets.div_ceil(CHUNK_BUCKETS))
-        .into_par_iter()
-        .try_for_each(|chunk| {
-            let first = chunk * CHUNK_BUCKETS;
-            let list: Vec<u32> = (first..buckets.min(first + CHUNK_BUCKETS)).collect();
-            let mut seeds: Vec<(u32, u64, ColorSetId)> = Vec::new();
-            let mut collect = |bucket: u32, part: super::buckets::SketchBucket<'_>| {
-                for place in 0..part.len() {
-                    let raw = (u64::from(bucket) << check_bits) | part.check(place);
-                    let key = tagged_key(overflow, raw);
-                    seeds.push((bucket, key, ColorSetId(part.color_set(place))));
-                }
-                Ok(())
-            };
-            if overflow {
-                file.read_overflow_sketch_buckets(&list, &mut collect)?;
-            } else {
-                file.read_sketch_buckets(&list, &mut collect)?;
-            }
-            let sets = file.read_color_sets(seeds.iter().map(|seed| seed.2))?;
-            let mut records = Vec::new();
-            if !file.has_locators() {
-                for &(_, key, id) in &seeds {
-                    for &entry in sets.entries(id).unwrap_or_default() {
-                        if let Some(&new) = new_entries
-                            .get(entry as usize)
-                            .filter(|&&new| new != u32::MAX)
-                        {
-                            records.push(seed_record(key, new, 0));
-                        }
-                    }
-                }
-                return spill.push(&mut records);
-            }
-            let mut read_loc = |bucket: u32, part: super::buckets::LocatorBucket<'_>| {
-                let first = seeds.partition_point(|seed| seed.0 < bucket);
-                part.for_each(|place, rank, location| {
-                    let damaged = || IndexError::format("seeds locator bucket");
-                    let (_, key, id) = *seeds.get(first + place as usize).ok_or_else(damaged)?;
-                    let entries = sets.entries(id).ok_or_else(damaged)?;
-                    let entry = *entries.get(rank as usize).ok_or_else(damaged)?;
-                    match new_entries.get(entry as usize) {
-                        Some(&new) if new != u32::MAX => {
-                            records.push(seed_record(key, new, location));
-                        }
-                        _ => {}
-                    }
-                    Ok(())
-                })
-            };
-            if overflow {
-                file.read_overflow_locator_buckets(&list, &mut read_loc)?;
-            } else {
-                file.read_locator_buckets(&list, &mut read_loc)?;
-            }
-            spill.push(&mut records)
-        })
 }
 
 /// Cuts entries with these weights, in order, into contiguous non-empty groups by `split`.

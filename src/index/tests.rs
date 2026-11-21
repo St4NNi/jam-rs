@@ -634,3 +634,50 @@ fn two_tier_salted_and_short_runs_found() {
     assert!(file.main_seed_count() > 0 && file.overflow_seed_count() > 0);
     check_every_seed(&shard, &entries);
 }
+
+/// Resharding merges inputs with different bucket bits using zero spill files and matches a
+/// direct single-shard build bit-for-bit.
+#[test]
+fn reshard_merges_mismatched_bucket_bits_without_spill() {
+    let directory = tempfile::tempdir().unwrap();
+    let entries = generated_entries(6);
+    let inputs = write_entries(directory.path(), &entries);
+    let base_opts = options(directory.path(), 2);
+    let whole = directory.path().join("whole.jam");
+    build_shard(&inputs, &whole, &base_opts).unwrap();
+    let part_a = directory.path().join("part_a.jam");
+    let part_b = directory.path().join("part_b.jam");
+    build_shard(
+        &inputs[0..3],
+        &part_a,
+        &BuildOptions {
+            bucket_bits: Some(8),
+            ..base_opts.clone()
+        },
+    )
+    .unwrap();
+    build_shard(
+        &inputs[3..6],
+        &part_b,
+        &BuildOptions {
+            bucket_bits: Some(12),
+            ..base_opts
+        },
+    )
+    .unwrap();
+    let temp = directory.path().join("reshard-tmp");
+    std::fs::create_dir(&temp).unwrap();
+    let merged = directory.path().join("merged");
+    let index = reshard(
+        &[part_a, part_b],
+        &merged,
+        &reshard_options(&temp, Split::Shards(1), false),
+    )
+    .unwrap();
+    let path = merged.join(&index.shards[0].file);
+    assert_same_shard(&whole, &path);
+    let shard = Shard::open(&path).unwrap();
+    shard.verify().unwrap();
+    check_every_seed(&shard, &entries);
+    assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
+}

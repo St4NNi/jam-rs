@@ -247,21 +247,6 @@ fn in_partial_files<T>(
     Ok(built)
 }
 
-/// Writes the index file `path` from the seed records in `spill` and the manifest of these
-/// entries and sequence files; the build chooses the bucket bits unless `bucket_bits` is given.
-pub(crate) fn complete_shard(
-    path: &Path,
-    parameters: Parameters,
-    entries: Vec<EntryRecord>,
-    sequence_files: Vec<FileRecord>,
-    spill: SeedSpill,
-    bucket_bits: Option<u8>,
-    locators: bool,
-) -> Result<Manifest, IndexError> {
-    let seeds = write_seeds(path, parameters, &entries, spill, bucket_bits, locators)?;
-    finish_index(seeds, entries, sequence_files)
-}
-
 /// The seeds of an index file, written up to the manifest.
 struct Seeds {
     written: WrittenSeeds,
