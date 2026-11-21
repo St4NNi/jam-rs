@@ -912,6 +912,7 @@ impl<'a> Searcher<'a> {
         };
         // Seed locations are read per candidate slice so memory stays bounded; across multi-slice
         // groups, frequent-seed locator buckets are read once per group instead of once per slice.
+        let mut stolen_resource_incomplete = false;
         for slice_range in groups {
             let cand_start = slice_range.start * self.locate_slice;
             let cand_end = (slice_range.end * self.locate_slice).min(sketch.candidates.len());
@@ -990,11 +991,14 @@ impl<'a> Searcher<'a> {
                 let prefetch = |index: usize, possible: &PossibleEntry| {
                     will_need_entry(&self.shard, possible.entry, &locations[index], reach);
                 };
-                queue.run(finish, prefetch, &mut summary);
+                stolen_resource_incomplete |= queue.run(finish, prefetch, &mut summary);
             }
         }
         let passed = std::mem::take(&mut *lock(request.passed));
         self.align_again(passed, request, &mut summary);
+        if stolen_resource_incomplete && matches!(summary.completion, Completion::Complete) {
+            summary.completion = Completion::ResourceIncomplete;
+        }
         summary.times.entries = start.finish();
         summary
     }
@@ -1284,6 +1288,10 @@ impl<'a> Searcher<'a> {
             worker.limited.extend(limited);
             return Ok(());
         }
+        request.control.check().map_err(|stopped| Halt {
+            stage: SearchStage::Align,
+            error: SearchError::Stopped(stopped),
+        })?;
         let prepared = lazy.get().map_err(|error| Halt {
             stage: SearchStage::Align,
             error: error.into(),
@@ -1639,10 +1647,12 @@ impl<'a> EntryQueue<'a> {
     }
 
     /// Runs `finish` for every entry on the workers of the current thread pool, then adds their
-    /// work to `summary`. The first error, by worker, decides how the search ended. Taking an
-    /// entry calls `prefetch` (with its place) for the entry `ENTRIES_AHEAD` later, so many
-    /// reads are in flight while the workers compute.
-    fn run<F, P>(&self, finish: F, prefetch: P, summary: &mut SearchSummary)
+    /// work to `summary`. The first error, by worker, decides how the search ended. Returns
+    /// whether any stolen entry ended `ResourceIncomplete`, which the caller applies only after
+    /// all slices and `align_again` finish so fatal errors/stops keep precedence and later slices
+    /// are never aborted. Taking an entry calls `prefetch` (with its place) for the entry
+    /// `ENTRIES_AHEAD` later, so many reads are in flight while the workers compute.
+    fn run<F, P>(&self, finish: F, prefetch: P, summary: &mut SearchSummary) -> bool
     where
         F: Fn(usize, usize, &PossibleEntry, &mut Worker) -> Result<(), Halt> + Sync,
         P: Fn(usize, &PossibleEntry) + Sync,
@@ -1666,9 +1676,7 @@ impl<'a> EntryQueue<'a> {
                 summary.completion = error.into();
             }
         }
-        if resource_incomplete && matches!(summary.completion, Completion::Complete) {
-            summary.completion = Completion::ResourceIncomplete;
-        }
+        resource_incomplete
     }
 
     fn work_on<F, P>(&self, finish: &F, prefetch: &P, ahead: usize) -> WorkerEnd

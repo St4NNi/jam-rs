@@ -1225,3 +1225,133 @@ fn align_preserves_configured_flank_zero_loss() {
         "split fragment across bin boundary should be recovered losslessly: {frags:?}"
     );
 }
+
+/// A stolen stage-3 entry returning `resource_incomplete: true` in an early candidate slice must
+/// NOT abort later candidate slices or locally `passed` entries in `align_again`, must still set
+/// `Completion::ResourceIncomplete` when no fatal error/stop occurred, and must still yield
+/// precedence to any later stop or error.
+#[test]
+fn stolen_resource_incomplete_does_not_abort_later_slices_or_mask_stop() {
+    use super::AlignStageError;
+    use super::LocatedEntry;
+    use super::align_stage::Limit;
+    use super::driver::AlignStageWork;
+    use super::events::LimitNote;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x5701_e10c);
+    let query = random_bases(&mut random, 1_500);
+    // 6 entries across 3 slices of 2 entries each.
+    let entries: Vec<Vec<Vec<u8>>> = (0..6)
+        .map(|_| {
+            let copy = diverged(&mut random, &query, 0.99);
+            vec![
+                [
+                    random_bases(&mut random, 1_000),
+                    copy,
+                    random_bases(&mut random, 1_000),
+                ]
+                .concat(),
+            ]
+        })
+        .collect();
+    let shard = test_shard(directory.path(), &entries);
+    // Force every locally aligned entry through `align_again` via `max_fragment_bytes = 1`.
+    let mut cfg = search_config(1);
+    cfg.align.max_fragment_bytes = 1;
+
+    // 1. Steal entry 0 in slice 0 with `resource_incomplete = true`; entries 1..6 across slices
+    // 0, 1, and 2 run locally and are raised in `align_again` without any `Unfinished` events.
+    let searcher = Searcher::new(&shard).unwrap().with_locate_slice(2);
+    let stop = AtomicBool::new(false);
+    let control = SearchControl {
+        deadline: None,
+        stop: &stop,
+    };
+    let (tx, rx) = sync_channel(256);
+    let stolen_count = std::sync::atomic::AtomicUsize::new(0);
+    let stealer = |located: &LocatedEntry, _backlog: usize| {
+        if located.entry == 0 {
+            stolen_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let work = AlignStageWork {
+                entries: 1,
+                limited_entries: 1,
+                ..AlignStageWork::default()
+            };
+            let note = LimitNote::Undecided {
+                entry: "entry0".into(),
+                budget: 0,
+                error: AlignStageError::TooLarge {
+                    what: "the alignment windows of one contig",
+                    needed: 9_000,
+                    limit: 1,
+                    kind: Limit::WindowBases,
+                },
+            };
+            return Some((work, true, Vec::new(), vec![note]));
+        }
+        None
+    };
+    let summary = searcher
+        .search_with_stealer(&query, false, &cfg, control, &tx, &stealer)
+        .unwrap();
+    drop(tx);
+    let collected: Vec<EntryEvent> = rx.into_iter().collect();
+
+    assert_eq!(stolen_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(
+        !collected
+            .iter()
+            .any(|event| matches!(event, EntryEvent::Unfinished { .. })),
+        "no later slice or passed entry may be abandoned as Unfinished: {collected:?}"
+    );
+    let confirmed: usize = collected
+        .iter()
+        .filter(|event| matches!(event, EntryEvent::Confirmed { .. }))
+        .count();
+    assert_eq!(confirmed, 5, "all 5 non-stolen entries must be confirmed");
+    assert_eq!(
+        summary.raised.len(),
+        5,
+        "all 5 local entries raised in align_again"
+    );
+    assert_eq!(summary.limited.len(), 1, "stolen LimitNote preserved");
+    assert!(
+        matches!(summary.completion, Completion::ResourceIncomplete),
+        "expected ResourceIncomplete, got {:?}",
+        summary.completion
+    );
+
+    // 2. A later stop takes precedence over an earlier stolen `resource_incomplete = true`.
+    let stop2 = AtomicBool::new(false);
+    let control2 = SearchControl {
+        deadline: None,
+        stop: &stop2,
+    };
+    let (tx2, rx2) = sync_channel(256);
+    let stealer_then_stop = |located: &LocatedEntry, _backlog: usize| {
+        if located.entry == 0 {
+            let work = AlignStageWork {
+                entries: 1,
+                limited_entries: 1,
+                ..AlignStageWork::default()
+            };
+            return Some((work, true, Vec::new(), Vec::new()));
+        }
+        // Trigger stop on a later slice so `Stopped::Asked` must supersede `ResourceIncomplete`.
+        if located.entry >= 2 {
+            stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        None
+    };
+    let summary2 = searcher
+        .search_with_stealer(&query, false, &cfg, control2, &tx2, &stealer_then_stop)
+        .unwrap();
+    drop(tx2);
+    let _ = rx2.into_iter().count();
+    assert!(
+        matches!(summary2.completion, Completion::Stopped(Stopped::Asked)),
+        "later stop must take precedence over stolen ResourceIncomplete, got {:?}",
+        summary2.completion
+    );
+}
