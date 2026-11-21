@@ -8,7 +8,7 @@ use std::collections::{BinaryHeap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 /// Maximum spilled run files opened simultaneously per external-merge wave to stay well below
 /// OS open-file limits (`EMFILE`) and bound concurrent zstd decoder memory.
@@ -123,7 +123,7 @@ impl ReverseStub {
 pub(super) fn spill_forward_run(
     records: &mut Vec<ForwardRecord>,
     dir: &Path,
-) -> Result<NamedTempFile, BinaryError> {
+) -> Result<TempPath, BinaryError> {
     records.sort_by(ForwardRecord::cmp_closeness);
     let temp = NamedTempFile::new_in(dir)?;
     let mut enc = zstd::stream::write::Encoder::new(BufWriter::new(temp.as_file()), 1)?;
@@ -131,7 +131,7 @@ pub(super) fn spill_forward_run(
         write_forward_spill_record(&mut enc, &rec)?;
     }
     enc.finish()?.flush()?;
-    Ok(temp)
+    Ok(temp.into_temp_path())
 }
 
 fn write_forward_spill_record(w: &mut impl Write, r: &ForwardRecord) -> std::io::Result<()> {
@@ -216,7 +216,7 @@ impl Ord for HeapForward {
 /// repeated `(plasmid_id, assembly_id)` pairs by keeping the highest-closeness record.
 pub(super) fn merge_forward_runs(
     in_mem: &mut Vec<ForwardRecord>,
-    mut runs: Vec<NamedTempFile>,
+    mut runs: Vec<TempPath>,
     temp_dir: &Path,
     mut emit: impl FnMut(ForwardRecord) -> Result<(), BinaryError>,
 ) -> Result<(), BinaryError> {
@@ -224,7 +224,7 @@ pub(super) fn merge_forward_runs(
         let mut next_runs = Vec::with_capacity(runs.len().div_ceil(MAX_MERGE_FANIN));
         let mut iter = runs.into_iter();
         loop {
-            let wave: Vec<NamedTempFile> = iter.by_ref().take(MAX_MERGE_FANIN).collect();
+            let wave: Vec<TempPath> = iter.by_ref().take(MAX_MERGE_FANIN).collect();
             if wave.is_empty() {
                 break;
             }
@@ -240,7 +240,7 @@ pub(super) fn merge_forward_runs(
             })?;
             enc.finish()?.flush()?;
             drop(wave);
-            next_runs.push(temp);
+            next_runs.push(temp.into_temp_path());
         }
         runs = next_runs;
     }
@@ -249,7 +249,7 @@ pub(super) fn merge_forward_runs(
 
 fn merge_forward_dedup(
     in_mem: &mut Vec<ForwardRecord>,
-    runs: &[NamedTempFile],
+    runs: &[TempPath],
     mut emit: impl FnMut(ForwardRecord) -> Result<(), BinaryError>,
 ) -> Result<(), BinaryError> {
     let mut current_plasmid: Option<u32> = None;
@@ -268,7 +268,7 @@ fn merge_forward_dedup(
 
 fn merge_forward_slice(
     in_mem: &mut Vec<ForwardRecord>,
-    runs: &[NamedTempFile],
+    runs: &[TempPath],
     mut emit: impl FnMut(ForwardRecord) -> Result<(), BinaryError>,
 ) -> Result<(), BinaryError> {
     if runs.is_empty() {
@@ -280,7 +280,7 @@ fn merge_forward_slice(
     let mut mem_iter = std::mem::take(in_mem).into_iter();
     let mut readers = runs
         .iter()
-        .map(|f| zstd::stream::read::Decoder::new(File::open(f.path())?))
+        .map(|path| zstd::stream::read::Decoder::new(File::open(path)?))
         .collect::<std::io::Result<Vec<_>>>()?;
     let mut heap = BinaryHeap::new();
     if let Some(first) = mem_iter.next() {
@@ -317,7 +317,7 @@ fn merge_forward_slice(
 pub(super) fn spill_reverse_run(
     stubs: &mut Vec<ReverseStub>,
     dir: &Path,
-) -> Result<NamedTempFile, BinaryError> {
+) -> Result<TempPath, BinaryError> {
     stubs.sort_by(ReverseStub::cmp_reverse);
     let temp = NamedTempFile::new_in(dir)?;
     let mut enc = zstd::stream::write::Encoder::new(BufWriter::new(temp.as_file()), 1)?;
@@ -325,7 +325,7 @@ pub(super) fn spill_reverse_run(
         stub.write_to(&mut enc)?;
     }
     enc.finish()?.flush()?;
-    Ok(temp)
+    Ok(temp.into_temp_path())
 }
 
 struct HeapReverse {
@@ -356,7 +356,7 @@ impl Ord for HeapReverse {
 /// Multi-pass bounded-fan-in (`<= MAX_MERGE_FANIN`) reverse external merge.
 pub(super) fn merge_reverse_runs(
     in_mem: &mut Vec<ReverseStub>,
-    mut runs: Vec<NamedTempFile>,
+    mut runs: Vec<TempPath>,
     temp_dir: &Path,
     mut emit: impl FnMut(ReverseStub) -> Result<(), BinaryError>,
 ) -> Result<(), BinaryError> {
@@ -364,7 +364,7 @@ pub(super) fn merge_reverse_runs(
         let mut next_runs = Vec::with_capacity(runs.len().div_ceil(MAX_MERGE_FANIN));
         let mut iter = runs.into_iter();
         loop {
-            let wave: Vec<NamedTempFile> = iter.by_ref().take(MAX_MERGE_FANIN).collect();
+            let wave: Vec<TempPath> = iter.by_ref().take(MAX_MERGE_FANIN).collect();
             if wave.is_empty() {
                 break;
             }
@@ -380,7 +380,7 @@ pub(super) fn merge_reverse_runs(
             })?;
             enc.finish()?.flush()?;
             drop(wave);
-            next_runs.push(temp);
+            next_runs.push(temp.into_temp_path());
         }
         runs = next_runs;
     }
@@ -389,7 +389,7 @@ pub(super) fn merge_reverse_runs(
 
 fn merge_reverse_slice(
     in_mem: &mut Vec<ReverseStub>,
-    runs: &[NamedTempFile],
+    runs: &[TempPath],
     mut emit: impl FnMut(ReverseStub) -> Result<(), BinaryError>,
 ) -> Result<(), BinaryError> {
     if runs.is_empty() {
@@ -401,7 +401,7 @@ fn merge_reverse_slice(
     let mut mem_iter = std::mem::take(in_mem).into_iter();
     let mut readers = runs
         .iter()
-        .map(|f| zstd::stream::read::Decoder::new(File::open(f.path())?))
+        .map(|path| zstd::stream::read::Decoder::new(File::open(path)?))
         .collect::<std::io::Result<Vec<_>>>()?;
     let mut heap = BinaryHeap::new();
     if let Some(first) = mem_iter.next() {

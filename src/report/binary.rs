@@ -321,7 +321,7 @@ impl<W: Write> BinaryScreenWriter<W> {
         self.entry_blocks_written + u32::from(self.entry_count > 0)
     }
 
-    /// Flushes all pending blocks, writes the seekable block index and 24-byte footer, and
+    /// Flushes all pending blocks, writes the seekable block index and 28-byte footer, and
     /// flushes the underlying writer.
     pub fn finish(mut self) -> Result<W, BinaryError> {
         self.finish_in_place()?;

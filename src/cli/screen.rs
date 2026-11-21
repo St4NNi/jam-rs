@@ -56,7 +56,7 @@ pub struct ScreenArgs {
     /// Post-decision acceptance filter: minimum per-fragment identity (0 to 1)
     #[arg(long)]
     min_fragment_identity: Option<f64>,
-    /// Post-decision acceptance filter: minimum pooled identity across kept fragments (0 to 1)
+    /// Post-decision acceptance filter: minimum pooled identity per counted contig and overall (0 to 1)
     #[arg(long)]
     min_pooled_identity: Option<f64>,
     /// Post-decision acceptance filter: minimum counted-contig union aligned share (0 to 1)

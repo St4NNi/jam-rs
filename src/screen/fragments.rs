@@ -14,10 +14,10 @@ use crate::decide::{DecisionRule, Fragment};
 use crate::index::{SeedLocation, Shard};
 use crate::loss::{MaxMiss, MissModel};
 use crate::search::{
-    AlignStageConfig, AlignStageWorkspace, AlignWork, CoverageBound, EntryRequest, FoundSeeds,
-    Limited, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace, LocatedEntry,
-    PossibleEntry, PreparedQuery, QueryKmers, SearchControl, Searcher, entry_fragments, install,
-    locate_entry, read_entry_locations,
+    AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, CoverageBound, EntryRequest,
+    FoundSeeds, Limit, Limited, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace,
+    LocatedEntry, PossibleEntry, PreparedQuery, QueryKmers, SearchControl, Searcher,
+    entry_fragments, install, locate_entry, read_entry_locations,
 };
 use rayon::prelude::*;
 use std::mem::size_of;
@@ -505,80 +505,96 @@ impl BatchAlignment<'_> {
             Err(ScreenError::AlignStage(error)) => error.passed_limit(),
             _ => None,
         };
-        let mut run_try =
-            |config: &AlignStageConfig| -> Result<(Vec<Fragment>, Option<Limited>), ScreenError> {
-                if config.band.alignment.max_cells != prev_cells {
-                    kept_contigs.fill(None);
-                    prev_cells = config.band.alignment.max_cells;
+        let mut run_try = |config: &AlignStageConfig,
+                           kept_contigs: &mut [Option<(Vec<Fragment>, usize)>]|
+         -> Result<(Vec<Fragment>, Option<Limited>), ScreenError> {
+            if config.band.alignment.max_cells != prev_cells {
+                kept_contigs.fill(None);
+                prev_cells = config.band.alignment.max_cells;
+            }
+            if !multi_contig {
+                let (fragments, align_work, limited) = install(pool, || {
+                    entry_fragments(&EntryRequest {
+                        packed: &candidate.packed,
+                        query,
+                        located: &candidate.located,
+                        config,
+                        rule: self.rule,
+                        workspace,
+                        control: self.control,
+                    })
+                })?;
+                total_align.add(&align_work);
+                return Ok((fragments, limited));
+            }
+            let mut total_bytes: usize = kept_contigs
+                .iter()
+                .map(|slot| slot.as_ref().map_or(0, |(_, bytes)| *bytes))
+                .sum();
+            if total_bytes > config.max_fragment_bytes {
+                return Err(ScreenError::AlignStage(Searcher::fragment_bytes_too_large(
+                    total_bytes as u64,
+                    config.max_fragment_bytes as u64,
+                )));
+            }
+            // Align only contigs not yet completed in an earlier try, bounding each contig by
+            // the remaining fragment-byte allowance so live fragments never exceed the limit.
+            for (slot, contig_windows) in kept_contigs
+                .iter_mut()
+                .zip(&candidate.located.alignment_windows)
+            {
+                if slot.is_some() {
+                    continue;
                 }
-                if !multi_contig {
-                    let (fragments, align_work, limited) = install(pool, || {
-                        entry_fragments(&EntryRequest {
-                            packed: &candidate.packed,
-                            query,
-                            located: &candidate.located,
-                            config,
-                            rule: self.rule,
-                            workspace,
-                            control: self.control,
-                        })
-                    })?;
-                    total_align.add(&align_work);
-                    return Ok((fragments, limited));
-                }
-                let mut total_bytes: usize = kept_contigs
-                    .iter()
-                    .map(|slot| slot.as_ref().map_or(0, |(_, bytes)| *bytes))
-                    .sum();
-                if total_bytes > config.max_fragment_bytes {
+                let remaining = config.max_fragment_bytes.saturating_sub(total_bytes);
+                let mut contig_config = *config;
+                contig_config.max_fragment_bytes = remaining.max(1);
+                let single_located = LocatedEntry {
+                    entry: candidate.located.entry,
+                    coverage_bound: candidate.located.coverage_bound,
+                    containment_estimate: candidate.located.containment_estimate,
+                    alignment_windows: vec![contig_windows.clone()],
+                };
+                let (fragments, align_work, _) = install(pool, || {
+                    entry_fragments(&EntryRequest {
+                        packed: &candidate.packed,
+                        query,
+                        located: &single_located,
+                        config: &contig_config,
+                        rule: self.rule,
+                        workspace,
+                        control: self.control,
+                    })
+                })
+                .map_err(|error| match error {
+                    AlignStageError::TooLarge {
+                        kind: Limit::FragmentBytes,
+                        needed,
+                        ..
+                    } => ScreenError::AlignStage(Searcher::fragment_bytes_too_large(
+                        (total_bytes as u64).saturating_add(needed),
+                        config.max_fragment_bytes as u64,
+                    )),
+                    other => ScreenError::AlignStage(other),
+                })?;
+                total_align.add(&align_work);
+                let bytes: usize = fragments.iter().map(fragment_bytes).sum();
+                let next_bytes = total_bytes.saturating_add(bytes);
+                if next_bytes > config.max_fragment_bytes {
                     return Err(ScreenError::AlignStage(Searcher::fragment_bytes_too_large(
-                        total_bytes as u64,
+                        next_bytes as u64,
                         config.max_fragment_bytes as u64,
                     )));
                 }
-                // Align only contigs not yet completed in an earlier try, checking the running
-                // fragment-byte limit after each contig completes.
-                for (slot, contig_windows) in kept_contigs
-                    .iter_mut()
-                    .zip(&candidate.located.alignment_windows)
-                {
-                    if slot.is_some() {
-                        continue;
-                    }
-                    let single_located = LocatedEntry {
-                        entry: candidate.located.entry,
-                        coverage_bound: candidate.located.coverage_bound,
-                        containment_estimate: candidate.located.containment_estimate,
-                        alignment_windows: vec![contig_windows.clone()],
-                    };
-                    let (fragments, align_work, _) = install(pool, || {
-                        entry_fragments(&EntryRequest {
-                            packed: &candidate.packed,
-                            query,
-                            located: &single_located,
-                            config,
-                            rule: self.rule,
-                            workspace,
-                            control: self.control,
-                        })
-                    })?;
-                    total_align.add(&align_work);
-                    let bytes: usize = fragments.iter().map(fragment_bytes).sum();
-                    *slot = Some((fragments, bytes));
-                    total_bytes = total_bytes.saturating_add(bytes);
-                    if total_bytes > config.max_fragment_bytes {
-                        return Err(ScreenError::AlignStage(Searcher::fragment_bytes_too_large(
-                            total_bytes as u64,
-                            config.max_fragment_bytes as u64,
-                        )));
-                    }
-                }
-                let all = kept_contigs
-                    .iter_mut()
-                    .flat_map(|slot| slot.take().map(|(list, _)| list).unwrap_or_default())
-                    .collect();
-                Ok((all, None))
-            };
+                *slot = Some((fragments, bytes));
+                total_bytes = next_bytes;
+            }
+            let all = kept_contigs
+                .iter_mut()
+                .flat_map(|slot| slot.take().map(|(list, _)| list).unwrap_or_default())
+                .collect();
+            Ok((all, None))
+        };
 
         let mut config = *self.align;
         let mut result: Result<(Vec<Fragment>, Option<Limited>), ScreenError> = Err(first_error);
@@ -590,26 +606,36 @@ impl BatchAlignment<'_> {
                 break;
             };
             let reserve = raised.footprint(threads).min(total_budget);
-            // Release any prior smaller reservation before waiting on a larger one to avoid
-            // hold-and-wait deadlocks across concurrent retries.
-            drop(permit.take());
-            permit = self.admission.acquire(reserve, self.control)?;
+            // Upgrade the held permit in place when headroom allows so completed contigs stay
+            // cached; otherwise drop cached fragments and the smaller permit before waiting so
+            // waiting threads hold zero unpermitted memory and cannot hold-and-wait deadlock.
+            let upgraded = permit
+                .as_mut()
+                .is_some_and(|held| self.admission.try_upgrade(held, reserve));
+            if !upgraded {
+                kept_contigs.fill(None);
+                drop(permit.take());
+                permit = self.admission.acquire(reserve, self.control)?;
+            }
             raised.memory_budget = permit.as_ref().map_or(0, MemoryPermit::bytes);
             let _paused = (raised.memory_budget > 0).then(|| self.shard.paused_tables());
-            result = run_try(&raised);
+            result = run_try(&raised, &mut kept_contigs);
             config = raised;
         }
 
         // The last resort: align all contigs within the limits it has.
         if passed(&result).is_some() {
+            kept_contigs.clear();
             let reserve = config.footprint(threads).min(total_budget);
-            if permit.as_ref().is_none_or(|p| p.bytes() < reserve) {
+            let upgraded = permit
+                .as_mut()
+                .is_some_and(|held| self.admission.try_upgrade(held, reserve));
+            if !upgraded {
                 drop(permit.take());
                 permit = self.admission.acquire(reserve, self.control)?;
             }
             config.memory_budget = permit.as_ref().map_or(0, MemoryPermit::bytes);
             config.keep_within_limits = true;
-            kept_contigs.clear();
             let _paused = (config.memory_budget > 0).then(|| self.shard.paused_tables());
             result = install(pool, || {
                 entry_fragments(&EntryRequest {

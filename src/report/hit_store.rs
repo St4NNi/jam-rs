@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use tempfile::NamedTempFile;
+use tempfile::TempPath;
 
 /// Which PostgreSQL COPY BINARY table outputs to generate.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
@@ -138,7 +138,7 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
     // runs when RAM hits `budget`. Contig names stay block-local inside each encoded entry.
     let mut run_buf: Vec<ForwardRecord> = Vec::new();
     let mut run_bytes = 0usize;
-    let mut forward_runs: Vec<NamedTempFile> = Vec::new();
+    let mut forward_runs: Vec<TempPath> = Vec::new();
     for path in &config.inputs {
         stream_screen_entries(path, |entry| {
             let plasmid_id = plasmids.intern(&entry.entry);
@@ -223,7 +223,7 @@ pub fn build_hit_table(config: &HitTableConfig) -> Result<HitTableCensus, Binary
     let mut lookup: Vec<PlasmidBlockRange> = Vec::new();
     let mut fwd_pager = PageAccumulator::new(ORIENTATION_BY_PLASMID, page_size);
     let mut rev_buf: Vec<ReverseStub> = Vec::new();
-    let mut rev_runs: Vec<NamedTempFile> = Vec::new();
+    let mut rev_runs: Vec<TempPath> = Vec::new();
     let rev_cap = (budget / REVERSE_STUB_BYTES).max(16);
 
     merge_forward_runs(&mut run_buf, forward_runs, &config.output_dir, |rec| {

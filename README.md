@@ -319,7 +319,8 @@ Advanced options:
   primary fragment to have at least this sequence identity before re-evaluating coverage and
   identity.
 - `--min-pooled-identity I` (0 to 1): post-decision acceptance filter requiring the pooled
-  identity across kept fragments (total matches over total aligned columns) to reach at least I.
+  identity across kept fragments (total matches over total aligned columns) to reach at least I
+  both per counted contig and overall.
 - `--min-contig-share S` (0 to 1): post-decision acceptance filter requiring each counted contig
   to have a union aligned share of at least S across kept fragments. When any post-decision
   acceptance filter is enabled, the `assembly` summary records `raw_reported_entries` (before

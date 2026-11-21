@@ -76,6 +76,27 @@ impl MemoryAdmission {
         }))
     }
 
+    /// Attempts an in-place non-blocking upgrade of `permit` to `bytes` (clamped to the total
+    /// budget). Returns `true` when upgraded without releasing `permit`, or `false` when waiting
+    /// is required so the caller can drop any unpermitted working buffers first.
+    pub fn try_upgrade(&self, permit: &mut MemoryPermit<'_>, bytes: u64) -> bool {
+        if self.budget == 0 {
+            return true;
+        }
+        let need = bytes.max(1).min(self.budget);
+        if need <= permit.bytes {
+            return true;
+        }
+        let delta = need - permit.bytes;
+        let mut used = lock(&self.used);
+        if used.saturating_add(delta) <= self.budget {
+            *used = used.saturating_add(delta);
+            permit.bytes = need;
+            return true;
+        }
+        false
+    }
+
     /// Bytes currently reserved by active limit-raising retries (for tests).
     #[cfg(test)]
     pub fn in_use(&self) -> u64 {

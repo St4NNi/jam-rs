@@ -535,24 +535,70 @@ impl<'a> Screener<'a> {
             finish_pass(wave_results)?;
         }
         if !missing.is_empty() {
-            let (_, streamed) = self.streamed_batches(
-                path,
-                control,
-                None,
-                |index, batch| {
-                    if !missing.contains(&index) {
-                        return None;
+            let (sender, receiver) =
+                sync_channel::<(usize, Batch, HashMap<u32, Vec<u32>>, BatchSeeds)>(wave_size);
+            let missing_ref = &missing;
+            let pieces_ref = &pieces;
+            let mut seeds_slot = seeds;
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(move || {
+                    read_batches(
+                        path,
+                        self.config.batch_bases,
+                        self.config.overlap(),
+                        self.config.rule.min_fragment_columns as usize,
+                        control,
+                        &mut |index, batch| {
+                            if !missing_ref.contains(&index) {
+                                return Ok(());
+                            }
+                            let Some(kept_map) =
+                                pieces_ref.get(index).filter(|kept| !kept.is_empty())
+                            else {
+                                return Ok(());
+                            };
+                            let batch_seeds = std::mem::take(&mut seeds_slot[index]);
+                            let (subset, kept_sub, sub_seeds) =
+                                kept_subset(batch, kept_map, batch_seeds);
+                            sender
+                                .send((index, subset, kept_sub, sub_seeds))
+                                .map_err(|_| Stopped::Asked.into())
+                        },
+                        None,
+                    )
+                });
+                let stream_result: Result<(), ScreenError> = (|| {
+                    let mut incoming = receiver.into_iter();
+                    loop {
+                        let wave: Vec<_> = incoming.by_ref().take(wave_size).collect();
+                        if wave.is_empty() {
+                            break;
+                        }
+                        let wave_results: Vec<(usize, BatchFirstPass)> =
+                            install(self.pool, || {
+                                wave.into_par_iter()
+                                    .map(|(index, batch, kept_map, batch_seeds)| {
+                                        let result = self.align_batch(
+                                            &aligner,
+                                            batch,
+                                            &kept_map,
+                                            batch_seeds,
+                                        )?;
+                                        Ok::<_, ScreenError>((index, result))
+                                    })
+                                    .collect::<Result<Vec<_>, ScreenError>>()
+                            })?;
+                        finish_pass(wave_results)?;
                     }
-                    let kept_map = pieces.get(index).filter(|kept| !kept.is_empty())?;
-                    let batch_seeds = std::mem::take(&mut seeds[index]);
-                    Some((index, kept_subset(batch, kept_map, batch_seeds)))
-                },
-                |(index, (batch, kept_map, batch_seeds))| {
-                    let result = self.align_batch(&aligner, batch, &kept_map, batch_seeds)?;
-                    Ok((index, result))
-                },
-            )?;
-            finish_pass(streamed)?;
+                    Ok(())
+                })();
+                let read_result = reader
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+                stream_result?;
+                read_result?;
+                Ok::<_, ScreenError>(())
+            })?;
         }
         done.sort_unstable_by_key(|&(index, _, _)| index);
         let mut work = FragmentWork::default();

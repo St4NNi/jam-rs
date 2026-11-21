@@ -337,8 +337,9 @@ impl Server {
                 deadline,
                 stop: &stop_flag,
             };
-            let prepared = get_or_prepare_query(&state, &task.bases, task.circular, &config.align)?;
             install(Some(&steal_pool), || {
+                let prepared =
+                    get_or_prepare_query(&state, &task.bases, task.circular, &config.align)?;
                 state
                     .shard
                     .align_remote(&task, &prepared, &config, control, &runtime)

@@ -20,7 +20,7 @@ mod times;
 pub use align_stage::align_entry;
 pub use align_stage::{
     AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, AlignedEntry, EntryRequest,
-    Limited, PreparedQuery, entry_fragments,
+    Limit, Limited, PreparedQuery, entry_fragments,
 };
 pub use bound::CoverageBound;
 pub use control::{SearchControl, Stopped};
