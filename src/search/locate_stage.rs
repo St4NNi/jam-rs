@@ -180,22 +180,35 @@ fn locate(
     bins.dedup();
     let bin_bits = u32::from(shard.manifest().parameters.bin_bits);
     let hit_starts = positions.len() as u64;
-    let packed = shard.packed(possible.entry)?;
-    if let Some(seeder) = request
+    let entry_bases = shard
+        .manifest()
+        .entries
+        .get(possible.entry as usize)
+        .ok_or(crate::index::IndexError::NoEntry(possible.entry))?
+        .bases;
+    let packed = if let Some(seeder) = request
         .verify
         .filter(|_| hit_starts as usize <= WEAK_HIT_STARTS)
     {
-        let checked = Check {
-            packed: &packed,
+        match verify_weak(
+            shard,
+            possible.entry,
+            entry_bases,
             seeder,
-            query: request.query,
+            request.query,
             bin_bits,
-        };
-        if !checked.any_on_sequence(locations, workspace)? {
-            workspace.unverified = true;
-            return Ok(LocateOutcome::Dropped(DropReason::NoSeedHits));
+            locations,
+            workspace,
+        )? {
+            Some(packed) => packed,
+            None => {
+                workspace.unverified = true;
+                return Ok(LocateOutcome::Dropped(DropReason::NoSeedHits));
+            }
         }
-    }
+    } else {
+        shard.packed(possible.entry)?
+    };
     let alignment_windows = alignment_windows(
         packed.contig_starts(),
         &workspace.bins,
@@ -244,11 +257,53 @@ pub(crate) fn ahead_bytes(cache_ram: Option<u64>) -> u64 {
     cache_ram.map_or(u64::MAX, |ram| (ram / AHEAD_SHARE).max(MIN_AHEAD))
 }
 
+/// Checks whether any seed hit of a weak entry lies on its sequence, clamping bins by the entry
+/// base count from the manifest before opening the packed sequence. Returns the opened packed
+/// sequence when verified, or `None` when none of the seed hits check out.
+#[allow(clippy::too_many_arguments)]
+fn verify_weak(
+    shard: &Shard,
+    entry: u32,
+    entry_bases: u64,
+    seeder: &Seeder,
+    query: &QueryKmers,
+    bin_bits: u32,
+    locations: &[(u32, SeedLocation)],
+    workspace: &mut LocateWorkspace,
+) -> Result<Option<PackedSequence>, SearchError> {
+    let k = u64::from(seeder.scheme().k);
+    let mut by_bin: Vec<(u32, u64)> = (locations.iter())
+        .map(|(seed, location)| (location.bin, query.distinct()[*seed as usize].hash))
+        .collect();
+    by_bin.sort_unstable();
+    by_bin.dedup();
+    let any_in_range = by_bin.chunk_by(|a, b| a.0 == b.0).any(|same| {
+        let start = u64::from(same[0].0) << bin_bits;
+        let end = (start + (1 << bin_bits) + k).min(entry_bases);
+        start.saturating_sub(k) < end
+    });
+    if !any_in_range {
+        return Ok(None);
+    }
+    let packed = shard.packed(entry)?;
+    let checked = Check {
+        packed: &packed,
+        entry_bases,
+        seeder,
+        bin_bits,
+    };
+    if checked.any_on_sequence(&by_bin, workspace)? {
+        Ok(Some(packed))
+    } else {
+        Ok(None)
+    }
+}
+
 /// What checking the seed hits of one weak entry on its sequence needs.
 struct Check<'a> {
     packed: &'a PackedSequence,
+    entry_bases: u64,
     seeder: &'a Seeder,
-    query: &'a QueryKmers,
     bin_bits: u32,
 }
 
@@ -259,19 +314,14 @@ impl Check<'_> {
     /// Bins are read one by one until a seed hit checks out.
     fn any_on_sequence(
         &self,
-        locations: &[(u32, SeedLocation)],
+        by_bin: &[(u32, u64)],
         workspace: &mut LocateWorkspace,
     ) -> Result<bool, SearchError> {
         let (k, packed) = (u64::from(self.seeder.scheme().k), self.packed);
-        let mut by_bin: Vec<(u32, u64)> = (locations.iter())
-            .map(|(seed, location)| (location.bin, self.query.distinct()[*seed as usize].hash))
-            .collect();
-        by_bin.sort_unstable();
-        by_bin.dedup();
         let mut hashes = Vec::new();
         for same in by_bin.chunk_by(|a, b| a.0 == b.0) {
             let start = u64::from(same[0].0) << self.bin_bits;
-            let end = (start + (1 << self.bin_bits) + k).min(packed.bases());
+            let end = (start + (1 << self.bin_bits) + k).min(self.entry_bases);
             let start = start.saturating_sub(k);
             if start >= end {
                 continue;

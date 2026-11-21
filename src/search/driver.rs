@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 /// The settings of one search.
@@ -224,6 +224,56 @@ impl HeldBits {
     }
 }
 
+/// Lazily built stage 3 query tables, shared across threads and across shards via `SharedQuery`.
+#[derive(Default)]
+struct PreparedSlot {
+    built: OnceLock<PreparedQuery>,
+    init: Mutex<()>,
+}
+
+impl PreparedSlot {
+    fn get_or_build(
+        &self,
+        query: &[u8],
+        circular: bool,
+        config: &AlignStageConfig,
+        masked: &[Interval],
+    ) -> Result<&PreparedQuery, AlignStageError> {
+        if let Some(prepared) = self.built.get() {
+            return Ok(prepared);
+        }
+        let _guard = lock(&self.init);
+        if let Some(prepared) = self.built.get() {
+            return Ok(prepared);
+        }
+        let mut prepared = PreparedQuery::new(query, circular, config)?;
+        prepared.low_complexity = masked.to_vec();
+        Ok(self.built.get_or_init(|| prepared))
+    }
+
+    #[cfg(test)]
+    fn is_built(&self) -> bool {
+        self.built.get().is_some()
+    }
+}
+
+/// Stage 3 query preparation handle for one search, built on demand on the first located entry.
+#[derive(Clone, Copy)]
+struct LazyPrepared<'a> {
+    query: &'a [u8],
+    circular: bool,
+    config: &'a AlignStageConfig,
+    masked: &'a [Interval],
+    slot: &'a PreparedSlot,
+}
+
+impl<'a> LazyPrepared<'a> {
+    fn get(&self) -> Result<&'a PreparedQuery, AlignStageError> {
+        self.slot
+            .get_or_build(self.query, self.circular, self.config, self.masked)
+    }
+}
+
 /// The parts of the search of one query that depend only on the query, its settings and the
 /// seed scheme, made by `Searcher::share_query` once for all shards of that scheme.
 pub struct SharedQuery {
@@ -233,9 +283,9 @@ pub struct SharedQuery {
     /// The settings it was made with, without the entry to leave out.
     config: SearchConfig,
     masked: Vec<Interval>,
-    /// The query prepared for stage 3, which depends on the query and the align settings only,
-    /// so the parts of all seed schemes of the query share it.
-    prepared: Option<Arc<PreparedQuery>>,
+    /// The query prepared lazily for stage 3, which depends on the query and the align settings
+    /// only, so the parts of all seed schemes of the query share it.
+    prepared: Option<Arc<PreparedSlot>>,
     /// All lookups of the plan with their query starts, and the query k-mers, until a search of
     /// the query raises a limit of stage 3 and lets them go.
     lookups: SharedLookups,
@@ -251,7 +301,13 @@ impl SharedQuery {
         lock(&self.lookups).is_some()
     }
 
-    /// Whether both parts hold the same prepared query, in tests.
+    /// Whether stage 3 query tables have been built, in tests.
+    #[cfg(test)]
+    pub(super) fn is_prepared(&self) -> bool {
+        self.prepared.as_ref().is_some_and(|slot| slot.is_built())
+    }
+
+    /// Whether both parts hold the same prepared query slot, in tests.
     #[cfg(test)]
     pub(super) fn same_prepared(&self, other: &SharedQuery) -> bool {
         match (&self.prepared, &other.prepared) {
@@ -417,12 +473,9 @@ impl<'a> Searcher<'a> {
         let make = || {
             let prepared = match (config.last_stage, other) {
                 (SearchStage::Align, Some(other)) => other.prepared.clone(),
-                (SearchStage::Align, None) => (PreparedQuery::new(query, circular, &config.align))
-                    .ok()
-                    .map(|mut prepared| {
-                        prepared.low_complexity = masked.clone();
-                        Arc::new(prepared)
-                    }),
+                (SearchStage::Align, None) => {
+                    (!query.is_empty()).then(|| Arc::new(PreparedSlot::default()))
+                }
                 _ => None,
             };
             let lookups = searchable.then(|| {
@@ -573,76 +626,67 @@ impl<'a> Searcher<'a> {
         };
         let search = || {
             let start = PartStart::now();
-            let shared_prepared = shared.and_then(|shared| shared.prepared.as_deref());
-            let (prepared, query_kmers) = rayon::join(
-                || match config.last_stage {
-                    SearchStage::Align if shared_prepared.is_some() => Ok(None),
-                    SearchStage::Align => {
-                        let prepared = PreparedQuery::new(query, circular, &config.align);
-                        prepared.map(|mut prepared| {
-                            prepared.low_complexity = masked.clone();
-                            Some(prepared)
-                        })
-                    }
-                    _ => Ok(None),
-                },
-                || {
-                    let seeds = self.shard.seed_file();
-                    // The stored seeds of the held keys, so stage 1 reads no bucket again.
-                    let mut known = Vec::new();
-                    let is_held = |held: &HeldSeeds, key| {
-                        let found = |held: &[(u64, StoredSeed)]| {
-                            held.binary_search_by_key(&key, |&(k, _)| k).is_ok()
-                        };
-                        held.bits.may_hold(key) && found(&held.held)
+            let own_slot = PreparedSlot::default();
+            let shared_slot = shared.and_then(|shared| shared.prepared.as_deref());
+            let prepared = (config.last_stage == SearchStage::Align).then(|| LazyPrepared {
+                query,
+                circular,
+                config: &config.align,
+                masked: &masked,
+                slot: shared_slot.unwrap_or(&own_slot),
+            });
+            let query_kmers = {
+                let seeds = self.shard.seed_file();
+                // The stored seeds of the held keys, so stage 1 reads no bucket again.
+                let mut known = Vec::new();
+                let is_held = |held: &HeldSeeds, key| {
+                    let found = |held: &[(u64, StoredSeed)]| {
+                        held.binary_search_by_key(&key, |&(k, _)| k).is_ok()
                     };
-                    let shared_lookups = shared.and_then(|shared| lock(&shared.lookups).clone());
-                    let kmers = match shared_lookups.as_deref() {
-                        // The lookups made once for all shards, of which this one keeps its own.
-                        Some((all, exact)) => (|| {
-                            control.check()?;
-                            let kept = match &held {
-                                Some(held) => (all.iter())
-                                    .filter(|l| is_held(held, seed_key(l.0)))
+                    held.bits.may_hold(key) && found(&held.held)
+                };
+                let shared_lookups = shared.and_then(|shared| lock(&shared.lookups).clone());
+                let kmers = match shared_lookups.as_deref() {
+                    // The lookups made once for all shards, of which this one keeps its own.
+                    Some((all, exact)) => (|| {
+                        control.check()?;
+                        let kept = match &held {
+                            Some(held) => (all.iter())
+                                .filter(|l| is_held(held, seed_key(l.0)))
+                                .copied()
+                                .collect(),
+                            None => {
+                                let keys = all.iter().map(|l| seed_key(l.0)).collect();
+                                let found = held_seeds(seeds, keys)?;
+                                let is_found =
+                                    |key| found.binary_search_by_key(&key, |&(k, _)| k).is_ok();
+                                let kept = (all.iter())
+                                    .filter(|l| is_found(seed_key(l.0)))
                                     .copied()
-                                    .collect(),
-                                None => {
-                                    let keys = all.iter().map(|l| seed_key(l.0)).collect();
-                                    let found = held_seeds(seeds, keys)?;
-                                    let is_found =
-                                        |key| found.binary_search_by_key(&key, |&(k, _)| k).is_ok();
-                                    let kept = (all.iter())
-                                        .filter(|l| is_found(seed_key(l.0)))
-                                        .copied()
-                                        .collect();
-                                    known.extend(found);
-                                    kept
-                                }
-                            };
-                            let (length, made) = (query.len(), all.len() as u64);
-                            let seeder = &self.seeder;
-                            Ok(QueryKmers::from_kept(seeder, length, *exact, made, kept))
-                        })(),
-                        None => {
-                            QueryKmers::filtered(&self.seeder, query, circular, &plan, |lookups| {
-                                control.check()?;
-                                match &held {
-                                    Some(held) => {
-                                        lookups.retain(|&(hash, _)| is_held(held, seed_key(hash)))
-                                    }
-                                    None => known.extend(keep_found_seeds(seeds, lookups)?),
-                                }
-                                Ok::<(), SearchError>(())
-                            })
+                                    .collect();
+                                known.extend(found);
+                                kept
+                            }
+                        };
+                        let (length, made) = (query.len(), all.len() as u64);
+                        let seeder = &self.seeder;
+                        Ok(QueryKmers::from_kept(seeder, length, *exact, made, kept))
+                    })(),
+                    None => QueryKmers::filtered(&self.seeder, query, circular, &plan, |lookups| {
+                        control.check()?;
+                        match &held {
+                            Some(held) => {
+                                lookups.retain(|&(hash, _)| is_held(held, seed_key(hash)))
+                            }
+                            None => known.extend(keep_found_seeds(seeds, lookups)?),
                         }
-                    };
-                    known.sort_unstable_by_key(|&(key, _)| key);
-                    known.dedup_by_key(|&mut (key, _)| key);
-                    kmers.map(|kmers| (kmers, known))
-                },
-            );
-            let prepared = prepared?;
-            let prepared = prepared.as_ref().or(shared_prepared);
+                        Ok::<(), SearchError>(())
+                    }),
+                };
+                known.sort_unstable_by_key(|&(key, _)| key);
+                known.dedup_by_key(|&mut (key, _)| key);
+                kmers.map(|kmers| (kmers, known))
+            };
             let (query_kmers, own_known) = match query_kmers {
                 Ok(found) => found,
                 Err(error) => {
@@ -706,15 +750,18 @@ impl<'a> Searcher<'a> {
         summary.times.prepare_query = start.finish();
         let (miss_upper_bound, total_miss) = (bound.seed_miss_bound(), bound.total_miss());
         let miss_over_budget = !bound.prunes();
-        summary.sketch = SketchWork {
+        let sketch_work = |base: SketchWork| SketchWork {
             low_complexity_bases: low_complexity,
             sampled_kmers: plan.sampled,
             miss_upper_bound,
             total_miss,
             miss_over_budget,
+            ..base
+        };
+        summary.sketch = sketch_work(SketchWork {
             min_hit_starts: bound.min_hits(),
             ..SketchWork::default()
-        };
+        });
         // Half of the required coverage must be normal bases, so a query with fewer normal bases
         // has no answer, and nothing is looked up.
         if length - low_complexity < rule.min_query_coverage.required_normal_bases(length) {
@@ -741,14 +788,7 @@ impl<'a> Searcher<'a> {
                 return summary;
             }
         };
-        summary.sketch = SketchWork {
-            low_complexity_bases: low_complexity,
-            sampled_kmers: plan.sampled,
-            miss_upper_bound,
-            total_miss,
-            miss_over_budget,
-            ..sketch.work
-        };
+        summary.sketch = sketch_work(sketch.work);
         summary.times.sketch = start.finish();
         if let Some(skipped) = config.skip_entry {
             sketch
@@ -827,8 +867,24 @@ impl<'a> Searcher<'a> {
         request: &Request<'_>,
         summary: &mut SearchSummary,
     ) {
-        let Some(prepared) = request.prepared else {
+        let Some(lazy) = request.prepared else {
             return;
+        };
+        if passed.is_empty() {
+            return;
+        }
+        let prepared = match lazy.get() {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                summary.completion = SearchError::from(error).into();
+                for (located, _) in passed {
+                    let _ = request.events.send(EntryEvent::Unfinished {
+                        entry: located.entry,
+                        stage: SearchStage::Align,
+                    });
+                }
+                return;
+            }
         };
         let threads = rayon::current_num_threads();
         let mut worker = Worker::default();
@@ -1059,7 +1115,7 @@ impl<'a> Searcher<'a> {
                 error: error.into(),
             })?,
         };
-        let Some(prepared) = request.prepared else {
+        let Some(lazy) = request.prepared else {
             let windows = located.alignment_windows.iter().map(|w| w.contig);
             let contigs = (packed.contigs(windows)).map_err(|error| Halt {
                 stage: SearchStage::Locate,
@@ -1070,6 +1126,10 @@ impl<'a> Searcher<'a> {
         };
         let event = EntryEvent::Located(located.clone(), BTreeMap::new());
         emit(events, event, SearchStage::Locate)?;
+        let prepared = lazy.get().map_err(|error| Halt {
+            stage: SearchStage::Align,
+            error: error.into(),
+        })?;
         let started = Instant::now();
         let last = self.align(prepared, &packed, &located, request, worker, None);
         worker.align.entries += 1;
@@ -1155,8 +1215,8 @@ impl Searcher<'_> {
 #[derive(Clone, Copy)]
 struct Request<'a> {
     config: &'a SearchConfig,
-    /// The query prepared for stage 3, when the search goes that far.
-    prepared: Option<&'a PreparedQuery>,
+    /// The query prepared lazily for stage 3, when the search goes that far.
+    prepared: Option<LazyPrepared<'a>>,
     /// The buffers of stage 3, lent to the threads that align windows.
     workspace: &'a AlignStageWorkspace,
     control: SearchControl<'a>,
