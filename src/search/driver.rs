@@ -58,6 +58,9 @@ pub struct SearchConfig {
     /// An entry that is left out after stage 1 and gets no events, such as the indexed record
     /// of the query itself.
     pub skip_entry: Option<u32>,
+    /// Whether raising a limit in stage 3 flushes the shared contig-table cache. Disabled when
+    /// concurrent server requests share the cache so one raise does not evict active searches.
+    pub pause_tables_on_raise: bool,
     /// The settings of stage 3.
     pub align: AlignStageConfig,
 }
@@ -88,6 +91,7 @@ impl Default for SearchConfig {
             flank: 8_192,
             threads: 0,
             skip_entry: None,
+            pause_tables_on_raise: true,
             align: AlignStageConfig::default(),
         }
     }
@@ -372,9 +376,26 @@ impl AlignStageWork {
     }
 }
 
+/// Either a borrowed shard or a shared owned shard so servers can keep one `Searcher` alive.
+enum ShardRef<'a> {
+    Borrowed(&'a Shard),
+    Owned(Arc<Shard>),
+}
+
+impl std::ops::Deref for ShardRef<'_> {
+    type Target = Shard;
+
+    fn deref(&self) -> &Shard {
+        match self {
+            Self::Borrowed(shard) => shard,
+            Self::Owned(shard) => shard,
+        }
+    }
+}
+
 /// Searches one shard.
 pub struct Searcher<'a> {
-    shard: &'a Shard,
+    shard: ShardRef<'a>,
     /// The miss models of the shard's k and w, for seeds hit with 0, 1 and 2 mismatches.
     models: [MissModel; 3],
     seeder: Seeder,
@@ -390,6 +411,10 @@ type Plans = HashMap<(u64, bool), (DecisionRule, MaxMiss, LookupPlan)>;
 impl<'a> Searcher<'a> {
     /// A searcher of `shard`.
     pub fn new(shard: &'a Shard) -> Result<Self, SearchError> {
+        Self::with_ref(ShardRef::Borrowed(shard))
+    }
+
+    fn with_ref(shard: ShardRef<'a>) -> Result<Self, SearchError> {
         let scheme = shard.manifest().parameters.scheme;
         let seeder = Seeder::new(scheme)?;
         let model = |mismatches| {
@@ -403,6 +428,17 @@ impl<'a> Searcher<'a> {
             plans: Mutex::default(),
             locate_slice: LOCATE_SLICE,
         })
+    }
+
+    /// The underlying shard searched by this searcher.
+    pub fn shard(&self) -> &Shard {
+        &self.shard
+    }
+
+    /// Number of cached lookup plans (for testing plan cache reuse).
+    #[cfg(test)]
+    pub(crate) fn cached_plans(&self) -> usize {
+        lock(&self.plans).len()
     }
 
     /// The lookup plan of a query of `length` bases with the rule and target of `config`.
@@ -846,7 +882,7 @@ impl<'a> Searcher<'a> {
                 self.finish_entry(possible, &locations[index], &locate, request, worker)
             };
             let prefetch = |index: usize, possible: &PossibleEntry| {
-                will_need_entry(self.shard, possible.entry, &locations[index], reach);
+                will_need_entry(&self.shard, possible.entry, &locations[index], reach);
             };
             queue.run(finish, prefetch, &mut summary);
         }
@@ -889,8 +925,12 @@ impl<'a> Searcher<'a> {
         let threads = rayon::current_num_threads();
         let mut worker = Worker::default();
         let mut undecided = false;
-        // The contig tables kept for later entries give back their memory to the raises.
-        let _paused = (!passed.is_empty()).then(|| self.shard.paused_tables());
+        // The contig tables kept for later entries give back their memory to the raises unless
+        // disabled to avoid flushing concurrent server searches.
+        let _paused = (!passed.is_empty()
+            && request.config.align.memory_budget > 0
+            && request.config.pause_tables_on_raise)
+            .then(|| self.shard.paused_tables());
         // A raise has the memory of the held seeds of the batch and of the lookups made once for
         // the shards: the later searches look up their own keys.
         if !passed.is_empty() && request.config.align.memory_budget > 0 {
@@ -1085,7 +1125,7 @@ impl<'a> Searcher<'a> {
         let entry = possible.entry;
         let events = request.events;
         let outcome = locate_entry(
-            self.shard,
+            &self.shard,
             locate,
             possible,
             locations,
@@ -1199,6 +1239,13 @@ impl<'a> Searcher<'a> {
             contigs,
         };
         Ok(Ok((confirmed, limited)))
+    }
+}
+
+impl Searcher<'static> {
+    /// An owned searcher of `shard`, keeping its lookup plan cache alive across requests.
+    pub fn from_arc(shard: Arc<Shard>) -> Result<Self, SearchError> {
+        Self::with_ref(ShardRef::Owned(shard))
     }
 }
 

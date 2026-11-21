@@ -56,6 +56,7 @@ fn request(deadline_ms: Option<u64>) -> SearchRequest {
         settings: SearchSettings::of(&search_config(2)),
         deadline_ms,
         local_only: false,
+        include_debug: false,
     }
 }
 
@@ -370,7 +371,9 @@ fn records_cross_postcard() {
         deadline: None,
         stop: &stop,
     };
-    shard.search(&request(None), &search_config(2), control, &replies);
+    let mut debug_request = request(None);
+    debug_request.include_debug = true;
+    shard.search(&debug_request, &search_config(2), control, &replies);
     drop(replies);
     let mut records = Vec::new();
     while let Some(reply) = received.blocking_recv() {
@@ -454,4 +457,104 @@ fn replaced_shard_reopened() {
     let failed = local_lines(&shard).concat();
     assert!(failed.contains("retry"), "{failed}");
     assert_eq!(local_lines(&shard), expected);
+}
+
+#[test]
+fn searcher_plan_cache_reused() {
+    let directory = tempfile::tempdir().unwrap();
+    let shard = build(directory.path(), "alpha", 11);
+    assert_eq!(shard.cached_plans(), 0);
+    let first = local_lines(&shard);
+    assert_eq!(shard.cached_plans(), 1);
+    let second = local_lines(&shard);
+    assert_eq!(shard.cached_plans(), 1);
+    assert_eq!(first, second);
+}
+
+#[test]
+fn align_omits_debug_records_by_default() {
+    let directory = tempfile::tempdir().unwrap();
+    let shard = build(directory.path(), "alpha", 11);
+    let default_lines = local_lines(&shard);
+    assert!(confirms(&default_lines, "alpha"), "{default_lines:?}");
+    assert!(
+        !default_lines.iter().any(|l| {
+            l.contains("\"kind\":\"possible\"")
+                || l.contains("\"kind\":\"located\"")
+                || l.contains("\"kind\":\"dropped\"")
+        }),
+        "debug events should be omitted by default: {default_lines:?}"
+    );
+    let (replies, mut received) = mpsc::channel(1_024);
+    let stop = AtomicBool::new(false);
+    let control = SearchControl {
+        deadline: None,
+        stop: &stop,
+    };
+    let mut debug_request = request(None);
+    debug_request.include_debug = true;
+    shard.search(&debug_request, &search_config(2), control, &replies);
+    drop(replies);
+    let mut debug_lines = Vec::new();
+    while let Some(reply) = received.blocking_recv() {
+        debug_lines.push(line(reply));
+    }
+    assert!(
+        debug_lines
+            .iter()
+            .any(|l| l.contains("\"kind\":\"possible\""))
+            && debug_lines
+                .iter()
+                .any(|l| l.contains("\"kind\":\"located\"")),
+        "include_debug=true should emit possible and located events: {debug_lines:?}"
+    );
+}
+
+#[test]
+fn raw_reply_classification_matches_postcard() {
+    use super::protocol::{RawReplyKind, classify_reply_frame};
+    let directory = tempfile::tempdir().unwrap();
+    let shard = build(directory.path(), "alpha", 11);
+    let (replies, mut received) = mpsc::channel(1_024);
+    let stop = AtomicBool::new(false);
+    let control = SearchControl {
+        deadline: None,
+        stop: &stop,
+    };
+    let mut debug_request = request(None);
+    debug_request.include_debug = true;
+    shard.search(&debug_request, &search_config(2), control, &replies);
+    drop(replies);
+    let mut seen_record = 0usize;
+    let mut seen_summary = 0usize;
+    while let Some(reply) = received.blocking_recv() {
+        let bytes = postcard::to_allocvec(&reply).unwrap();
+        let kind = classify_reply_frame(&bytes);
+        match reply {
+            Reply::Summary { .. } => {
+                assert_eq!(kind, RawReplyKind::Summary);
+                seen_summary += 1;
+            }
+            Reply::Possible { .. }
+            | Reply::Located { .. }
+            | Reply::Confirmed { .. }
+            | Reply::Dropped { .. }
+            | Reply::Unfinished { .. } => {
+                assert_eq!(kind, RawReplyKind::Record);
+                seen_record += 1;
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert!(seen_record >= 3 && seen_summary == 1);
+    assert_eq!(
+        classify_reply_frame(
+            &postcard::to_allocvec(&Reply::Refused { reason: "x".into() }).unwrap()
+        ),
+        RawReplyKind::Refused
+    );
+    assert_eq!(
+        classify_reply_frame(&postcard::to_allocvec(&Reply::End).unwrap()),
+        RawReplyKind::End
+    );
 }

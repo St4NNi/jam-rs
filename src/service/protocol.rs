@@ -39,6 +39,11 @@ pub struct SearchRequest {
     /// Search the server's own shard only. A coordinator sets it for its peers, so peers that
     /// name each other do not loop.
     pub local_only: bool,
+    /// Include `Possible`, `Located`, and `Dropped` events in the reply stream for align-level
+    /// searches. When false (default), only `Confirmed`, `Unfinished`, `Summary`, and `End` are
+    /// sent for align searches.
+    #[serde(default)]
+    pub include_debug: bool,
 }
 
 /// A message from the server: the records of every shard, each shard ending with one summary,
@@ -115,6 +120,36 @@ pub fn framed(send: SendStream, receive: RecvStream) -> (MessageWriter, MessageR
     )
 }
 
+/// Either a pre-encoded postcard frame forwarded verbatim from a peer, or a local `Reply`.
+#[derive(Clone, Debug)]
+pub enum OutboundFrame {
+    Raw(Bytes),
+    Message(Reply),
+}
+
+/// Classification of a raw postcard-encoded `Reply` frame from its discriminant byte alone.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RawReplyKind {
+    Record,
+    Summary,
+    Refused,
+    End,
+    Unknown,
+}
+
+/// Classifies a raw postcard `Reply` frame by its first varint byte without decoding the body.
+/// Variant order in `Reply`: 0=Possible, 1=Located, 2=Confirmed, 3=Dropped, 4=Unfinished,
+/// 5=Summary, 6=Refused, 7=End.
+pub fn classify_reply_frame(bytes: &[u8]) -> RawReplyKind {
+    match bytes.first().copied() {
+        Some(0..=4) => RawReplyKind::Record,
+        Some(5) => RawReplyKind::Summary,
+        Some(6) => RawReplyKind::Refused,
+        Some(7) => RawReplyKind::End,
+        _ => RawReplyKind::Unknown,
+    }
+}
+
 /// Writes one message.
 pub async fn send(
     writer: &mut MessageWriter,
@@ -123,6 +158,20 @@ pub async fn send(
     let bytes = postcard::to_allocvec(message)?;
     writer.send(Bytes::from(bytes)).await?;
     Ok(())
+}
+
+/// Writes a pre-encoded postcard frame without re-encoding.
+pub async fn send_raw(writer: &mut MessageWriter, bytes: Bytes) -> Result<(), ServiceError> {
+    writer.send(bytes).await?;
+    Ok(())
+}
+
+/// Reads the next raw frame without decoding, or `None` when the other side finished its stream.
+pub async fn receive_raw(reader: &mut MessageReader) -> Result<Option<Bytes>, ServiceError> {
+    match reader.next().await {
+        Some(frame) => Ok(Some(frame?.freeze())),
+        None => Ok(None),
+    }
 }
 
 /// Reads the next message, or `None` when the other side finished its stream.

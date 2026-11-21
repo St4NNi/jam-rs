@@ -3,10 +3,10 @@
 // SPDX-License-Identifier: MIT
 
 use super::ServiceError;
-use super::protocol::{Reply, SearchRequest};
+use super::protocol::{OutboundFrame, Reply, SearchRequest};
 use crate::index::Shard;
 use crate::report::{Record, ReportError};
-use crate::search::{EntryEvent, SearchConfig, SearchControl, Searcher};
+use crate::search::{EntryEvent, SearchConfig, SearchControl, SearchStage, Searcher, install};
 use crate::storage::lock;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::sync_channel;
@@ -19,10 +19,11 @@ const EVENT_QUEUE: usize = 64;
 /// Opens the shard again; `None` when it cannot be opened.
 pub type Reopen = Box<dyn Fn() -> Option<Shard> + Send + Sync>;
 
-/// An open shard with its name.
+/// An open shard with its name and a persistent `Searcher` whose lookup plan cache is reused
+/// across requests.
 pub struct ServedShard {
     name: String,
-    shard: Mutex<Arc<Shard>>,
+    searcher: Mutex<Arc<Searcher<'static>>>,
     /// How to open the shard again once an S3 object of it was replaced.
     reopen: Option<Reopen>,
 }
@@ -31,10 +32,10 @@ impl ServedShard {
     /// Serves `shard` under `name`, the name its records carry. Fails when the shard's seed
     /// scheme is invalid.
     pub fn new(name: String, shard: Shard) -> Result<Self, ServiceError> {
-        Searcher::new(&shard)?;
+        let searcher = Searcher::from_arc(Arc::new(shard))?;
         Ok(Self {
             name,
-            shard: Mutex::new(Arc::new(shard)),
+            searcher: Mutex::new(Arc::new(searcher)),
             reopen: None,
         })
     }
@@ -46,26 +47,27 @@ impl ServedShard {
         self
     }
 
-    /// The shard that searches use now.
-    fn current(&self) -> Arc<Shard> {
-        let shard = lock(&self.shard);
-        Arc::clone(&shard)
+    /// The searcher that requests use now.
+    pub(super) fn current(&self) -> Arc<Searcher<'static>> {
+        let searcher = lock(&self.searcher);
+        Arc::clone(&searcher)
     }
 
     /// Opens the shard again if `searched` is stale and no search did it yet. Searches that
     /// fail for the replaced object end with a retryable error; the next one finds the new shard.
-    fn refresh(&self, searched: &Arc<Shard>) {
+    fn refresh(&self, searched: &Arc<Searcher<'static>>) {
         let Some(reopen) = &self.reopen else {
             return;
         };
-        if !searched.is_stale() {
+        if !searched.shard().is_stale() {
             return;
         }
-        let mut shard = lock(&self.shard);
-        if Arc::ptr_eq(&shard, searched)
+        let mut current = lock(&self.searcher);
+        if Arc::ptr_eq(&current, searched)
             && let Some(opened) = reopen()
+            && let Ok(fresh) = Searcher::from_arc(Arc::new(opened))
         {
-            *shard = Arc::new(opened);
+            *current = Arc::new(fresh);
         }
     }
 
@@ -74,7 +76,13 @@ impl ServedShard {
         &self.name
     }
 
-    /// Searches the shard and sends one message per entry event, then the summary; a search
+    /// Number of cached lookup plans in the current searcher (for tests).
+    #[cfg(test)]
+    pub(crate) fn cached_plans(&self) -> usize {
+        self.current().cached_plans()
+    }
+
+    /// Searches the shard and sends one message per kept entry event, then the summary; a search
     /// that cannot run sends a failed summary. It blocks, so it runs off the async threads. When
     /// `replies` is closed (the client left), it sets the stop flag and the search ends.
     pub fn search(
@@ -84,38 +92,72 @@ impl ServedShard {
         control: SearchControl<'_>,
         replies: &mpsc::Sender<Reply>,
     ) {
-        let shard = self.current();
-        let summary = match self.search_events(&shard, request, config, control, replies) {
+        self.search_with_pool(request, config, None, control, |reply| {
+            replies.blocking_send(reply).is_ok()
+        });
+    }
+
+    /// As `search`, running inside `pool` when given and sending `OutboundFrame::Message`s.
+    pub(super) fn search_frames(
+        &self,
+        request: &SearchRequest,
+        config: &SearchConfig,
+        pool: Option<&rayon::ThreadPool>,
+        control: SearchControl<'_>,
+        replies: &mpsc::Sender<OutboundFrame>,
+    ) {
+        self.search_with_pool(request, config, pool, control, |reply| {
+            replies.blocking_send(OutboundFrame::Message(reply)).is_ok()
+        });
+    }
+
+    fn search_with_pool(
+        &self,
+        request: &SearchRequest,
+        config: &SearchConfig,
+        pool: Option<&rayon::ThreadPool>,
+        control: SearchControl<'_>,
+        mut emit: impl FnMut(Reply) -> bool,
+    ) {
+        let searcher = self.current();
+        let summary = match self.search_events(&searcher, request, config, pool, control, &mut emit)
+        {
             Ok(summary) => Reply::record(self.name.clone(), summary),
             Err(error) => Reply::failed(self.name.clone(), request, &error),
         };
-        self.refresh(&shard);
-        if replies.blocking_send(summary).is_err() {
+        self.refresh(&searcher);
+        if !emit(summary) {
             control.stop.store(true, Ordering::Relaxed);
         }
     }
 
-    /// Runs the search on a scoped thread and turns its events into messages. Leaving the loop
-    /// drops the event receiver, which also stops the search.
+    /// Runs the search on a scoped thread and turns its kept events into messages. Leaving the
+    /// loop drops the event receiver, which also stops the search.
     fn search_events(
         &self,
-        shard: &Shard,
+        searcher: &Searcher<'_>,
         request: &SearchRequest,
         config: &SearchConfig,
+        pool: Option<&rayon::ThreadPool>,
         control: SearchControl<'_>,
-        replies: &mpsc::Sender<Reply>,
+        emit: &mut impl FnMut(Reply) -> bool,
     ) -> Result<Record, ServiceError> {
-        // A searcher borrows the shard, so each search builds its own; that is cheap.
-        let searcher = Searcher::new(shard)?;
+        let shard = searcher.shard();
         let (events, received) = sync_channel(EVENT_QUEUE);
         let query = &request.query_name;
+        let skip_debug = !request.include_debug && config.last_stage == SearchStage::Align;
         std::thread::scope(|scope| {
             let search = scope.spawn(move || {
-                searcher.search(&request.bases, request.circular, config, control, &events)
+                install(pool, || {
+                    searcher.search(&request.bases, request.circular, config, control, &events)
+                })
             });
             for event in received {
+                if skip_debug && is_debug_event(&event) {
+                    continue;
+                }
                 let reply = Reply::record(self.name.clone(), Self::record(shard, query, &event)?);
-                if replies.blocking_send(reply).is_err() {
+                if !emit(reply) {
                     control.stop.store(true, Ordering::Relaxed);
                     break;
                 }
@@ -131,4 +173,12 @@ impl ServedShard {
             .ok_or(ReportError::UnknownEntry(index))?;
         Ok(Record::from_event(query, &entry.name, event)?)
     }
+}
+
+/// Whether `event` is omitted on normal align-level searches when `include_debug` is false.
+fn is_debug_event(event: &EntryEvent) -> bool {
+    matches!(
+        event,
+        EntryEvent::Possible { .. } | EntryEvent::Located(..) | EntryEvent::Dropped { .. }
+    )
 }

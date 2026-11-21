@@ -772,6 +772,7 @@ fn run_remote(args: &SearchArgs, server: &EndpointAddr) -> Result<(), CliError> 
             settings: settings.clone(),
             deadline_ms,
             local_only: false,
+            include_debug: args.verbose >= 2 || args.level != SearchStage::Align,
         };
         runtime.block_on(search_remote(&endpoint, server, &request, &mut sink))
     })?;
