@@ -54,7 +54,7 @@ pub struct Fragment {
     /// The alignment, with its query interval moved to start inside the query.
     pub alignment: Alignment,
     /// Cached base counts of `alignment.runs`, avoiding repeated CIGAR scans.
-    #[serde(skip)]
+    #[serde(skip_serializing)]
     counts: CompactCounts,
 }
 

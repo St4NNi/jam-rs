@@ -178,6 +178,9 @@ fn exact_alignment(
         let first = chain.anchors[0];
         let first_contig = i64::from(first.contig);
         let first_offset = chain.offsets[0];
+        if first_offset != 0 {
+            return Ok(None);
+        }
         let same_diagonal = chain
             .anchors
             .iter()
