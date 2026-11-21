@@ -64,14 +64,21 @@ fn assert_agrees(
     config: AlignmentConfig,
     max_penalty: i32,
     expect_hit: bool,
-) {
+) -> bool {
     let dp = affine_path(dp_ws, query, contig, config, PathEnd::Corner).unwrap();
     let wfa = wfa_global(wfa_ws, query, contig, config, max_penalty, 1 << 20).unwrap();
     if expect_hit {
-        let path = wfa.expect("expected WFA to succeed within penalty cap");
+        let path = wfa.unwrap_or_else(|| {
+            panic!(
+                "expected WFA hit for q={} c={} cfg={config:?} dp={}",
+                String::from_utf8_lossy(query),
+                String::from_utf8_lossy(contig),
+                format_cigar(&dp.runs),
+            )
+        });
         assert_eq!(
-            path.score,
-            dp.score,
+            (path.score, &path.runs),
+            (dp.score, &dp.runs),
             "wfa={} dp={}",
             format_cigar(&path.runs),
             format_cigar(&dp.runs)
@@ -79,9 +86,21 @@ fn assert_agrees(
         assert_eq!(verify_runs(query, contig, &path.runs, config), path.score);
         assert_eq!(counts(&path.runs).query_bases(), query.len() as u64);
         assert_eq!(counts(&path.runs).contig_bases(), contig.len() as u64);
+        true
     } else if let Some(path) = wfa {
-        assert_eq!(path.score, dp.score);
+        assert_eq!(
+            (path.score, &path.runs),
+            (dp.score, &dp.runs),
+            "wfa={} dp={}",
+            format_cigar(&path.runs),
+            format_cigar(&dp.runs)
+        );
         assert_eq!(verify_runs(query, contig, &path.runs, config), path.score);
+        assert_eq!(counts(&path.runs).query_bases(), query.len() as u64);
+        assert_eq!(counts(&path.runs).contig_bases(), contig.len() as u64);
+        true
+    } else {
+        false
     }
 }
 
@@ -115,19 +134,23 @@ fn wfa_global_matches_affine_path_randomized() {
     ];
 
     for config in configs {
-        for (q, c) in [
-            (&b""[..], &b""[..]),
-            (b"ACGT", b""),
-            (b"", b"TGCA"),
-            (b"acgtACGT", b"ACGTacgt"),
-            (b"AANNA", b"AANNA"),
-            (b"AAAAAA", b"AAAAAAAAA"),
-            (b"GGGAAAAGGG", b"GGGAAAAAGGG"),
+        let sub_beats_indels = config.mismatch_score > 2 * config.gap_open();
+        for (q, c, expect_hit) in [
+            (&b""[..], &b""[..], true),
+            (b"ACGT", b"", true),
+            (b"", b"TGCA", true),
+            (b"acgtACGT", b"ACGTacgt", true),
+            (b"AANNA", b"AANNA", sub_beats_indels),
+            (b"TTTTGGGG", b"TTTTACGGGG", config.gap_open_score < 0),
+            (b"ACGTTGC", b"ACGATAGC", false),
+            (b"AAAAAA", b"AAAAAAAAA", false),
+            (b"GGGAAAAGGG", b"GGGAAAAAGGG", false),
         ] {
-            assert_agrees(&mut wfa_ws, &mut dp_ws, q, c, config, 200, true);
+            assert_agrees(&mut wfa_ws, &mut dp_ws, q, c, config, 200, expect_hit);
         }
     }
 
+    let mut wfa_hits = 0usize;
     for case in 0..400u64 {
         let config = configs[case as usize % configs.len()];
         let len = generator.random_range(1..140usize);
@@ -166,17 +189,22 @@ fn wfa_global_matches_affine_path_randomized() {
         if case % 13 == 0 {
             contig.make_ascii_lowercase();
         }
-        let expect_hit = case % 7 != 0 && case % 4 < 2;
-        assert_agrees(
+        if assert_agrees(
             &mut wfa_ws,
             &mut dp_ws,
             &query,
             &contig,
             config,
             1200,
-            expect_hit,
-        );
+            false,
+        ) {
+            wfa_hits += 1;
+        }
     }
+    assert!(
+        wfa_hits > 80,
+        "expected unambiguous WFA hits, got {wfa_hits}"
+    );
 
     wfa_ws.reset();
     let a = random_bases(&mut generator, 200);
@@ -187,6 +215,70 @@ fn wfa_global_matches_affine_path_randomized() {
             .is_none()
     );
     assert!(wfa_ws.held_bytes() <= WfaWorkspace::budget_bytes(200, 20, 1 << 16));
+}
+
+#[test]
+fn wfa_global_regression_tie_parity() {
+    let mut generator = rng(0x610b_a101);
+    let (mut wfa_ws, mut dp_ws) = (WfaWorkspace::default(), EndpointWorkspace::default());
+    let config = AlignmentConfig::default();
+
+    // Concrete tie counterexample: equal optimal score -19 has divergent run identities.
+    let q = b"TGGTCTGTCACA";
+    let c = b"ACCCTGAGTCG";
+    let dp = affine_path(&mut dp_ws, q, c, config, PathEnd::Corner).unwrap();
+    assert_eq!(dp.score, -19);
+    assert_eq!(format_cigar(&dp.runs), "1I3X3=3X1=1X");
+    assert_agrees(&mut wfa_ws, &mut dp_ws, q, c, config, 200, false);
+
+    // 2,000 random default-config pairs covering short ties, repeats, and high-identity pieces.
+    let mut hits = 0usize;
+    for case in 0..2_000usize {
+        let len = match case % 5 {
+            0 => generator.random_range(1..20),
+            1 => generator.random_range(10..40),
+            _ => generator.random_range(20..120),
+        };
+        let query: Vec<u8> = if case % 9 == 0 {
+            let mlen = generator.random_range(1..=4usize);
+            let motif = random_bases(&mut generator, mlen);
+            motif.iter().copied().cycle().take(len).collect()
+        } else {
+            random_bases(&mut generator, len)
+        };
+        let contig: Vec<u8> = match case % 4 {
+            0 => {
+                let clen = generator.random_range(1..len + 8);
+                random_bases(&mut generator, clen)
+            }
+            _ => {
+                let mut mutated = Vec::with_capacity(len + 8);
+                let rate = [0u32, 15, 60, 180][case % 4];
+                for &base in &query {
+                    let roll = generator.random_range(0..1000u32);
+                    if roll < rate {
+                        mutated.push(b"ACGT"[generator.random_range(0..4)]);
+                    } else if roll < rate + rate / 4 {
+                        // Delete query base.
+                    } else if roll < rate + rate / 2 {
+                        let extra = generator.random_range(1..=4usize);
+                        mutated.push(base);
+                        mutated.extend(random_bases(&mut generator, extra));
+                    } else {
+                        mutated.push(base);
+                    }
+                }
+                mutated
+            }
+        };
+        if assert_agrees(&mut wfa_ws, &mut dp_ws, &query, &contig, config, 400, false) {
+            hits += 1;
+        }
+    }
+    assert!(
+        hits > 500,
+        "expected substantial WFA global hits, got {hits}"
+    );
 }
 
 #[test]
@@ -389,4 +481,184 @@ fn wfa_local_matches_scalar_and_avx2() {
         );
     }
     assert_eq!(long_hits, 20);
+}
+
+#[test]
+fn wfa_local_regression_pruning_and_tandem_indels() {
+    use super::super::{AlignmentInput, AlignmentWorkspace, Strand};
+
+    let mut wfa_ws = WfaWorkspace::default();
+    let mut scalar_ws = AlignmentWorkspace::scalar();
+    let mut avx2_ws = AlignmentWorkspace::default();
+    let mut fast_ws = AlignmentWorkspace::default();
+
+    // Counterexample 1: floor/ceil band-bound crossing with match_score >= 3 must not break early.
+    let cfg_pruning = AlignmentConfig {
+        match_score: 3,
+        mismatch_score: -2,
+        gap_open_score: 0,
+        gap_extend_score: -1,
+        band_width: 10,
+        diagonal_offset: 0,
+        ..AlignmentConfig::default()
+    };
+    let mut q1 = b"AC".to_vec();
+    q1.extend(std::iter::repeat_n(b'A', 60));
+    q1.extend_from_slice(b"TT");
+    let c1 = vec![b'A'; 60];
+    let dp1 = scalar_ws.align_raw(&q1, &c1, cfg_pruning).unwrap();
+    assert_eq!(
+        (dp1.score, dp1.query_interval, dp1.contig_interval),
+        (180, (2, 62), (0, 60))
+    );
+    assert_eq!(format_cigar(&dp1.runs), "60=");
+    let got1 = wfa_local(&mut wfa_ws, &q1, &c1, cfg_pruning, 256, 1 << 18)
+        .unwrap()
+        .expect("exact match at diagonal -2 should hit WFA");
+    assert_eq!(
+        (
+            got1.score,
+            got1.query_interval,
+            got1.contig_interval,
+            &got1.runs
+        ),
+        (
+            dp1.score,
+            dp1.query_interval,
+            dp1.contig_interval,
+            &dp1.runs
+        )
+    );
+    let inp1 = AlignmentInput {
+        query: &q1,
+        query_offset: 0,
+        contig: &c1,
+        contig_offset: 0,
+    };
+    assert_eq!(
+        fast_ws
+            .align_fast(inp1, Strand::Forward, cfg_pruning)
+            .unwrap(),
+        avx2_ws.align(inp1, Strand::Forward, cfg_pruning).unwrap()
+    );
+
+    // Negative-only band (`k_hi < 0`) must advance past `s = 0` when `best.score == 0`.
+    let cfg_neg = AlignmentConfig {
+        band_width: 3,
+        diagonal_offset: -5,
+        ..AlignmentConfig::default()
+    };
+    let q_neg = [b"TTTTT".as_slice(), &b"ACGT".repeat(16)].concat();
+    let c_neg = b"ACGT".repeat(16);
+    let dp_neg = scalar_ws.align_raw(&q_neg, &c_neg, cfg_neg).unwrap();
+    let got_neg = wfa_local(&mut wfa_ws, &q_neg, &c_neg, cfg_neg, 256, 1 << 18)
+        .unwrap()
+        .expect("negative-only band exact match should hit WFA");
+    assert_eq!(
+        (
+            got_neg.score,
+            got_neg.query_interval,
+            got_neg.contig_interval,
+            &got_neg.runs
+        ),
+        (
+            dp_neg.score,
+            dp_neg.query_interval,
+            dp_neg.contig_interval,
+            &dp_neg.runs
+        )
+    );
+
+    // Counterexample 2: shiftable tandem-repeat insertion must fall back to DP rather than
+    // left-shifting past an equal-score shorter-indel start.
+    let cfg_def = AlignmentConfig::default();
+    let q2 = [b"TAGAG".as_slice(), &b"AGC".repeat(5), &b"TTCG".repeat(15)].concat();
+    let c2 = [b"TAGAG".as_slice(), &b"AGC".repeat(4), &b"TTCG".repeat(15)].concat();
+    let dp2 = scalar_ws.align_raw(&q2, &c2, cfg_def).unwrap();
+    assert_eq!(
+        (dp2.score, dp2.query_interval, dp2.contig_interval),
+        (146, (3, 80), (1, 77))
+    );
+    assert_eq!(format_cigar(&dp2.runs), "4=1I72=");
+    if let Some(got2) = wfa_local(&mut wfa_ws, &q2, &c2, cfg_def, 256, 1 << 18).unwrap() {
+        assert_eq!(
+            (
+                got2.score,
+                got2.query_interval,
+                got2.contig_interval,
+                &got2.runs
+            ),
+            (
+                dp2.score,
+                dp2.query_interval,
+                dp2.contig_interval,
+                &dp2.runs
+            )
+        );
+    }
+    let inp2 = AlignmentInput {
+        query: &q2,
+        query_offset: 0,
+        contig: &c2,
+        contig_offset: 0,
+    };
+    assert_eq!(
+        fast_ws.align_fast(inp2, Strand::Forward, cfg_def).unwrap(),
+        scalar_ws.align(inp2, Strand::Forward, cfg_def).unwrap()
+    );
+    assert_eq!(
+        fast_ws.align_fast(inp2, Strand::Forward, cfg_def).unwrap(),
+        avx2_ws.align(inp2, Strand::Forward, cfg_def).unwrap()
+    );
+
+    // Randomized tandem/repeat indel stress under AlignmentConfig::default().
+    let mut generator = rng(0x7a4d_e311);
+    for case in 0..400usize {
+        let prefix_len = generator.random_range(2..12usize);
+        let prefix = random_bases(&mut generator, prefix_len);
+        let motif_len = generator.random_range(1..=5usize);
+        let motif = random_bases(&mut generator, motif_len);
+        let reps_q: usize = generator.random_range(3..10usize);
+        let delta: usize = generator.random_range(1..=2usize);
+        let reps_c = if case % 2 == 0 {
+            reps_q.saturating_sub(delta)
+        } else {
+            reps_q + delta
+        };
+        let suffix_len = generator.random_range(40..90usize);
+        let suffix = random_bases(&mut generator, suffix_len);
+        let q = [prefix.as_slice(), &motif.repeat(reps_q), suffix.as_slice()].concat();
+        let c = [prefix.as_slice(), &motif.repeat(reps_c), suffix.as_slice()].concat();
+        let expected = scalar_ws.align_raw(&q, &c, cfg_def).unwrap();
+        if let Some(got) = wfa_local(&mut wfa_ws, &q, &c, cfg_def, 256, 1 << 18).unwrap() {
+            assert_eq!(
+                (
+                    got.score,
+                    got.query_interval,
+                    got.contig_interval,
+                    &got.runs
+                ),
+                (
+                    expected.score,
+                    expected.query_interval,
+                    expected.contig_interval,
+                    &expected.runs
+                ),
+                "tandem case {case}: got={} exp={}",
+                format_cigar(&got.runs),
+                format_cigar(&expected.runs)
+            );
+        }
+        let inp = AlignmentInput {
+            query: &q,
+            query_offset: 5,
+            contig: &c,
+            contig_offset: 11,
+        };
+        assert_eq!(
+            fast_ws.align_fast(inp, Strand::Forward, cfg_def).unwrap(),
+            scalar_ws.align(inp, Strand::Forward, cfg_def).unwrap(),
+            "tandem fast vs scalar case {case}"
+        );
+    }
 }
