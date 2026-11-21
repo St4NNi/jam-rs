@@ -14,9 +14,11 @@ use crate::align::kernel::{EndpointWorkspace, PathEnd, WfaWorkspace, affine_path
 use crate::align::{
     Alignment, AlignmentError, EditCounts, EditRun, bases_match, bases_match_mask_u64,
 };
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The least columns and identity a join must reach to be kept.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -46,42 +48,20 @@ fn wfa_pool_cells(reach: usize) -> usize {
     ((reach + 1) * (reach + 1) / 16).max(4_096)
 }
 
-/// Bounded per-window cache limits so repeated roots avoid re-searching links and re-aligning gaps
-/// while keeping memory strictly capped independent of walk count.
-const LINK_CACHE_MAX_CAP: usize = 7_168;
-const LINK_CACHE_MAX_BUCKETS: usize = 8_192;
+/// Bounded per-window cache limits so repeated roots avoid re-aligning gaps while keeping memory
+/// strictly capped independent of walk count.
 const GAP_CACHE_MAX_CAP: usize = 3_584;
 const GAP_CACHE_MAX_BUCKETS: usize = 4_096;
 const GAP_RUNS_MAX_LEN: usize = 32_768;
 const NO_LINK: u32 = u32::MAX;
+/// Walk count threshold from which `JoinScratch::prepare` sorts and precomputes links in parallel.
+const PARALLEL_PREPARE_FROM: usize = 1_024;
+/// Stack buffer capacity for small linked chains in `score_and_select` and `shrink_range`.
+const STACK_CHAIN: usize = 64;
 
-#[derive(Clone, Copy)]
-struct CachedLink {
-    walk: u32,
-    query_gap: u32,
-}
-
-impl CachedLink {
-    fn from_link(link: Option<Link>) -> Option<Self> {
-        match link {
-            None => Some(Self {
-                walk: NO_LINK,
-                query_gap: 0,
-            }),
-            Some(Link { walk, query_gap }) => {
-                let walk = u32::try_from(walk).ok().filter(|&w| w != NO_LINK)?;
-                let query_gap = u32::try_from(query_gap).ok()?;
-                Some(Self { walk, query_gap })
-            }
-        }
-    }
-
-    fn into_link(self) -> Option<Link> {
-        (self.walk != NO_LINK).then_some(Link {
-            walk: self.walk as usize,
-            query_gap: u64::from(self.query_gap),
-        })
-    }
+#[inline(always)]
+fn limits_match(a: JoinLimits, b: JoinLimits) -> bool {
+    a.min_columns == b.min_columns && a.min_identity.to_bits() == b.min_identity.to_bits()
 }
 
 #[derive(Clone, Copy)]
@@ -112,16 +92,18 @@ fn map_held_bytes<K, V>(cap: usize) -> usize {
 /// Reusable buffers of the joins of one window's walks.
 #[derive(Default)]
 pub struct JoinScratch {
-    starts: Vec<u32>,
-    ends: Vec<u32>,
+    /// Precomputed `[backward, forward]` nearest walk index per walk (`NO_LINK` when none).
+    links: Vec<[u32; 2]>,
+    /// Monotonic atomic bitset marking walks in closed mutually linked components proven to have
+    /// no qualifying run under `prepared_limits`.
+    dead_walks: Vec<AtomicU64>,
+    prepared_limits: JoinLimits,
     /// The walks linked through one walk, in contig order.
     linked: Vec<u32>,
     parts: Vec<[Part; 2]>,
     matrix: EndpointWorkspace,
     wfa: WfaWorkspace,
     piece: Vec<u8>,
-    /// Memoized nearest links `(walk << 1) | after` within the prepared window.
-    link_cache: FxHashMap<u64, CachedLink>,
     /// Memoized gap piece alignments `(before_idx, next_idx)` within the prepared window.
     gap_cache: FxHashMap<(u32, u32), CachedPiece>,
     /// Flat edit runs referenced by `gap_cache`.
@@ -130,69 +112,160 @@ pub struct JoinScratch {
     gap_alignments: u64,
     #[cfg(test)]
     gap_skipped: u64,
+    #[cfg(test)]
+    dead_skips: u64,
 }
 
 impl JoinScratch {
-    /// The bytes `prepare` holds for `walks` walks: walk orders, one set of linked walks, and one piece
-    /// alignment of at most the reach on each side with its operations.
+    /// The peak bytes `prepare` holds for `walks` walks: precomputed backward/forward link table
+    /// plus temporary sort order during `prepare`, dead-component bitset, one set of linked walks,
+    /// and one piece alignment of at most the reach on each side with its operations.
     pub fn bytes(walks: usize, context: &JoinContext<'_>) -> usize {
         let reach = reach(context) as usize;
-        walks * 2 * size_of::<u32>()
+        walks * 3 * size_of::<u32>()
+            + walks.div_ceil(64) * size_of::<AtomicU64>()
             + walks.min(most_linked(context)) * (size_of::<u32>() + size_of::<[Part; 2]>())
             + EndpointWorkspace::budget_bytes(reach + 1)
             + WfaWorkspace::budget_bytes(reach, WFA_MAX_PENALTY, wfa_pool_cells(reach))
-            + map_budget::<u64, CachedLink>(LINK_CACHE_MAX_BUCKETS)
             + map_budget::<(u32, u32), CachedPiece>(GAP_CACHE_MAX_BUCKETS)
             + GAP_RUNS_MAX_LEN * size_of::<EditRun>()
             + reach
             + 2 * reach * size_of::<EditRun>()
     }
 
-    /// Orders `walks` by strand and contig start and end. The piece matrix holds exactly what
-    /// `bytes` priced.
+    /// Precomputes every walk's nearest backward and forward links once for the window, in
+    /// parallel for large windows. The piece matrix holds exactly what `bytes` priced.
     pub fn prepare(&mut self, walks: &[Walk], context: &JoinContext<'_>) {
-        let key = |index: u32, end: bool| {
+        let key_start = |index: u32| {
             let walk = walks[index as usize];
-            let contig = walk.contig + if end { walk.length } else { 0 };
-            (walk.strand.is_reverse(), contig, index)
+            (walk.strand.is_reverse(), walk.contig, index)
+        };
+        let key_end = |index: u32| {
+            let walk = walks[index as usize];
+            (walk.strand.is_reverse(), walk.contig + walk.length, index)
         };
         // The buffers of the last window go first, so a window never holds two sets. The piece
         // matrix, at most the reach on each side, keeps buffers that already fit and frees the
         // others before it takes new ones.
-        (self.starts, self.ends, self.linked, self.parts, self.piece) = Default::default();
-        (self.link_cache, self.gap_cache, self.gap_runs) = Default::default();
+        (
+            self.links,
+            self.dead_walks,
+            self.linked,
+            self.parts,
+            self.piece,
+        ) = Default::default();
+        (self.gap_cache, self.gap_runs) = Default::default();
         self.wfa.reset();
+        self.prepared_limits = context.limits;
         #[cfg(test)]
         {
             self.gap_alignments = 0;
             self.gap_skipped = 0;
+            self.dead_skips = 0;
         }
         self.matrix.fit(reach(context) as usize + 1);
-        self.starts = (0..walks.len() as u32).collect();
-        self.starts.sort_unstable_by_key(|&index| key(index, false));
-        self.ends = (0..walks.len() as u32).collect();
-        self.ends.sort_unstable_by_key(|&index| key(index, true));
+        let len = walks.len();
+        self.links = vec![[NO_LINK; 2]; len];
+        let words = len.div_ceil(64);
+        self.dead_walks = Vec::with_capacity(words);
+        self.dead_walks.resize_with(words, || AtomicU64::new(0));
+        if len > 1 {
+            let parallel = len >= PARALLEL_PREPARE_FROM && rayon::current_num_threads() > 1;
+            let mut order: Vec<u32> = (0..len as u32).collect();
+            if parallel {
+                order.par_sort_unstable_by_key(|&index| key_start(index));
+                self.links
+                    .par_chunks_mut(256)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * 256;
+                        for (off, slot) in chunk.iter_mut().enumerate() {
+                            slot[1] = compute_link_forward(&order, walks, base + off, context);
+                        }
+                    });
+                for (i, slot) in order.iter_mut().enumerate() {
+                    *slot = i as u32;
+                }
+                order.par_sort_unstable_by_key(|&index| key_end(index));
+                self.links
+                    .par_chunks_mut(256)
+                    .enumerate()
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base = chunk_idx * 256;
+                        for (off, slot) in chunk.iter_mut().enumerate() {
+                            slot[0] = compute_link_backward(&order, walks, base + off, context);
+                        }
+                    });
+            } else {
+                order.sort_unstable_by_key(|&index| key_start(index));
+                for (at, slot) in self.links.iter_mut().enumerate() {
+                    slot[1] = compute_link_forward(&order, walks, at, context);
+                }
+                for (i, slot) in order.iter_mut().enumerate() {
+                    *slot = i as u32;
+                }
+                order.sort_unstable_by_key(|&index| key_end(index));
+                for (at, slot) in self.links.iter_mut().enumerate() {
+                    slot[0] = compute_link_backward(&order, walks, at, context);
+                }
+            }
+            drop(order);
+        }
         // Exactly the linked walks priced, so neither grows past them nor keeps more from an
         // earlier window.
-        let linked = walks.len().min(most_linked(context));
+        let linked = len.min(most_linked(context));
         self.linked = Vec::with_capacity(linked);
         self.parts = Vec::with_capacity(linked);
         self.piece = Vec::with_capacity(reach(context) as usize);
     }
 
-    /// Buffers that join the walks of a window on another thread, with the walk orders of the
-    /// buffers that prepared it: the piece matrix, and the linked walks and parts as the joins
-    /// need them.
+    /// Buffers that join the walks of a window on another thread, sharing the precomputed links
+    /// and dead-component bitset of the prepared scratch.
     pub fn sharing(context: &JoinContext<'_>) -> Self {
         let mut scratch = Self::default();
         scratch.matrix.fit(reach(context) as usize + 1);
         scratch
     }
 
-    /// The bytes the walk orders, linked walks and parts hold now.
+    /// Whether walk `at` links to at least one neighbour on either side.
+    #[inline(always)]
+    pub fn has_any_link(&self, at: usize) -> bool {
+        let pair = self.links[at];
+        pair[0] != NO_LINK || pair[1] != NO_LINK
+    }
+
+    /// Whether walk `at` belongs to a closed mutually linked component already proven to contain
+    /// no qualifying join under `context.limits`.
+    #[inline(always)]
+    pub fn is_dead(&self, at: usize, context: &JoinContext<'_>) -> bool {
+        if !limits_match(self.prepared_limits, context.limits) {
+            return false;
+        }
+        let word = at >> 6;
+        word < self.dead_walks.len()
+            && (self.dead_walks[word].load(Ordering::Relaxed) >> (at & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn mark_dead_slice(&self, walks: &[u32], context: &JoinContext<'_>) {
+        if !limits_match(self.prepared_limits, context.limits) {
+            return;
+        }
+        for &walk in walks {
+            let at = walk as usize;
+            let word = at >> 6;
+            if word < self.dead_walks.len() {
+                self.dead_walks[word].fetch_or(1u64 << (at & 63), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The bytes the precomputed links, dead-component bitset, linked walks and parts hold now.
     #[cfg(test)]
     pub(crate) fn walk_bytes(&self) -> usize {
-        (self.starts.capacity() + self.ends.capacity() + self.linked.capacity()) * size_of::<u32>()
+        self.links.capacity() * size_of::<[u32; 2]>()
+            + self.dead_walks.capacity() * size_of::<AtomicU64>()
+            + self.linked.capacity() * size_of::<u32>()
             + self.parts.capacity() * size_of::<[Part; 2]>()
     }
 
@@ -203,7 +276,6 @@ impl JoinScratch {
             + self.piece.capacity()
             + self.matrix.held_bytes()
             + self.wfa.held_bytes()
-            + map_held_bytes::<u64, CachedLink>(self.link_cache.capacity())
             + map_held_bytes::<(u32, u32), CachedPiece>(self.gap_cache.capacity())
             + self.gap_runs.capacity() * size_of::<EditRun>()
     }
@@ -261,7 +333,7 @@ impl JoinScratch {
         self.assemble_selection(None, walks, oriented, offset, context, selection)
     }
 
-    /// The join through walk `at`, with the walk orders of `prepared`, or its own without.
+    /// The join through walk `at`, with the precomputed links of `prepared`, or its own without.
     fn join_ordered(
         &mut self,
         prepared: Option<&JoinScratch>,
@@ -271,7 +343,18 @@ impl JoinScratch {
         offset: u64,
         context: &JoinContext<'_>,
     ) -> Result<Option<Alignment>, AlignmentError> {
-        self.link_walks(prepared, walks, at, context);
+        let owner = prepared.unwrap_or(self);
+        if owner.is_dead(at, context) {
+            #[cfg(test)]
+            {
+                self.dead_skips += 1;
+            }
+            return Ok(None);
+        }
+        if !owner.has_any_link(at) {
+            return Ok(None);
+        }
+        let mutual_closed = self.link_walks(prepared, walks, at, context);
         if self.linked.len() < 2 {
             return Ok(None);
         }
@@ -280,8 +363,14 @@ impl JoinScratch {
             .iter()
             .position(|&index| index as usize == at)
             .unwrap_or(0);
-        let Some(selection) = self.score_and_select(prepared, walks, middle, oriented, context)?
-        else {
+        let (selection, component_dead) =
+            self.score_and_select(prepared, walks, middle, mutual_closed, oriented, context)?;
+        let Some(selection) = selection else {
+            if mutual_closed && component_dead {
+                prepared
+                    .unwrap_or(self)
+                    .mark_dead_slice(&self.linked, context);
+            }
             return Ok(None);
         };
         self.assemble_selection(prepared, walks, oriented, offset, context, selection)
@@ -314,64 +403,65 @@ impl JoinScratch {
         oriented_alignment(runs, score, &first, oriented.len(), offset).map(Some)
     }
 
-    /// Links walks to walk `at` on both sides; a circular join covers the query at most once.
+    /// Links walks to walk `at` on both sides via O(1) precomputed array lookups; a circular join
+    /// covers the query at most once. Returns `true` iff the resulting chain is a closed, mutually
+    /// linked component whose total span stays within `query_length`, meaning every member walk
+    /// produces the exact same `self.linked` sequence.
     fn link_walks(
         &mut self,
         prepared: Option<&JoinScratch>,
         walks: &[Walk],
         at: usize,
         context: &JoinContext<'_>,
-    ) {
+    ) -> bool {
         let length = u64::from(context.table.query_length());
+        let circular = context.table.circular();
+        let links: &[[u32; 2]] = match prepared {
+            Some(shared) => &shared.links,
+            None => &self.links,
+        };
         self.linked.clear();
         self.linked.push(at as u32);
         let mut span = u64::from(walks[at].length);
+        let mut capped = false;
         for after in [false, true] {
+            let dir = usize::from(after);
             let mut current = at;
-            while let Some(Link {
-                walk: next,
-                query_gap,
-            }) = self.link(prepared, walks, current, after, context)
-            {
-                span += query_gap + u64::from(walks[next].length);
-                if span > length {
+            loop {
+                let next = links[current][dir];
+                if next == NO_LINK {
                     break;
                 }
-                self.linked.push(next as u32);
-                current = next;
+                let next_idx = next as usize;
+                let (before, after_walk) = if after {
+                    (walks[current], walks[next_idx])
+                } else {
+                    (walks[next_idx], walks[current])
+                };
+                let query_gap = query_gap_between(before, after_walk, length, circular);
+                span += query_gap + u64::from(walks[next_idx].length);
+                if span > length {
+                    capped = true;
+                    break;
+                }
+                self.linked.push(next);
+                current = next_idx;
             }
             if !after {
                 self.linked.reverse();
             }
         }
-    }
-
-    /// The nearest walk after (or before) walk `at` on its strand, memoized per window.
-    fn link(
-        &mut self,
-        prepared: Option<&JoinScratch>,
-        walks: &[Walk],
-        at: usize,
-        after: bool,
-        context: &JoinContext<'_>,
-    ) -> Option<Link> {
-        let key = ((at as u64) << 1) | u64::from(after);
-        if let Some(&cached) = prepared
-            .and_then(|shared| shared.link_cache.get(&key))
-            .or_else(|| self.link_cache.get(&key))
-        {
-            return cached.into_link();
+        if capped || self.linked.len() < 2 {
+            return false;
         }
-        let found = compute_link(prepared.unwrap_or(self), walks, at, after, context);
-        if let Some(cached) = CachedLink::from_link(found) {
-            if self.link_cache.len() == self.link_cache.capacity()
-                && self.link_cache.capacity() >= LINK_CACHE_MAX_CAP
-            {
-                self.link_cache.clear();
-            }
-            self.link_cache.insert(key, cached);
+        let first = self.linked[0] as usize;
+        let last = self.linked[self.linked.len() - 1] as usize;
+        if links[first][0] != NO_LINK || links[last][1] != NO_LINK {
+            return false;
         }
-        found
+        self.linked.windows(2).all(|pair| {
+            links[pair[0] as usize][1] == pair[1] && links[pair[1] as usize][0] == pair[0]
+        })
     }
 
     /// The parts of every linked walk and of the piece after it (unpruned path).
@@ -402,15 +492,18 @@ impl JoinScratch {
 
     /// Scores walk parts first, derives sound per-gap edit/column upper bounds for uncached gaps,
     /// skips any gap proven unreachable by every qualifying run through `middle`, and aligns only
-    /// surviving gaps outward from `middle`.
+    /// surviving gaps outward from `middle`. Returns `(selection, component_dead)` where
+    /// `component_dead` is true only when `mutual_closed` holds and no sub-run anywhere in
+    /// `self.linked` can qualify.
     fn score_and_select(
         &mut self,
         prepared: Option<&JoinScratch>,
         walks: &[Walk],
         middle: usize,
+        mutual_closed: bool,
         oriented: &[u8],
         context: &JoinContext<'_>,
-    ) -> Result<Option<Selection>, AlignmentError> {
+    ) -> Result<(Option<Selection>, bool), AlignmentError> {
         let n = self.linked.len();
         let limits = context.limits;
         let limit = limits.min_identity;
@@ -425,7 +518,7 @@ impl JoinScratch {
                     .count();
                 self.gap_skipped += uncached as u64;
             }
-            return Ok(None);
+            return Ok((None, true));
         }
 
         let query = context.table.query();
@@ -450,7 +543,9 @@ impl JoinScratch {
                         .count();
                     self.gap_skipped += uncached as u64;
                 }
-                return Ok(None);
+                let dead = limits.min_columns > 0
+                    || (mutual_closed && self.parts[..n].iter().all(|p| p[0].counts.columns() > 0));
+                return Ok((None, dead));
             }
             for i in 0..n - 1 {
                 self.parts[i][1] = self.piece_part(
@@ -462,7 +557,7 @@ impl JoinScratch {
                     context,
                 )?;
             }
-            return Ok(self.best_run(middle, limits));
+            return Ok((self.best_run(middle, limits), false));
         }
 
         if limit <= 0.0 {
@@ -501,7 +596,7 @@ impl JoinScratch {
                 {
                     self.gap_skipped += uncached as u64;
                 }
-                return Ok(None);
+                return Ok((None, true));
             }
             for (i, &is_cached) in cached.iter().enumerate() {
                 if !is_cached {
@@ -511,34 +606,51 @@ impl JoinScratch {
                         self.piece_part(prepared, walks, before_idx, next_idx, oriented, context)?;
                 }
             }
-            return Ok(self.best_run(middle, limits));
+            let sel = self.best_run(middle, limits);
+            return Ok((sel, sel.is_none() && mutual_closed && n == 2));
         }
 
-        // General case: `0.0 < limit <= 1.0`.
-        let mut walk_surplus = Vec::with_capacity(n);
-        let mut walk_cols = Vec::with_capacity(n);
-        for p in &self.parts[..n] {
+        // General case: `0.0 < limit <= 1.0`. Use stack buffers for common short chains (<= 64).
+        let mut ws_stack = [0.0f64; STACK_CHAIN];
+        let mut wc_stack = [0u64; STACK_CHAIN];
+        let mut gap_stack = [GapState::default(); STACK_CHAIN];
+        let mut ws_heap = Vec::new();
+        let mut wc_heap = Vec::new();
+        let mut gap_heap = Vec::new();
+        let (walk_surplus, walk_cols, gaps): (&mut [f64], &mut [u64], &mut [GapState]) =
+            if n <= STACK_CHAIN {
+                (
+                    &mut ws_stack[..n],
+                    &mut wc_stack[..n],
+                    &mut gap_stack[..n - 1],
+                )
+            } else {
+                ws_heap.resize(n, 0.0);
+                wc_heap.resize(n, 0);
+                gap_heap.resize(n - 1, GapState::default());
+                (&mut ws_heap, &mut wc_heap, &mut gap_heap)
+            };
+        for (idx, p) in self.parts[..n].iter().enumerate() {
             let cols = p[0].counts.columns();
-            walk_cols.push(cols);
-            walk_surplus.push(p[0].counts.matches as f64 - limit * cols as f64);
+            walk_cols[idx] = cols;
+            walk_surplus[idx] = p[0].counts.matches as f64 - limit * cols as f64;
         }
 
-        let mut gaps = Vec::with_capacity(n - 1);
         #[cfg(test)]
         let mut unaligned_total = 0usize;
         #[cfg(test)]
         let mut aligned_now = 0usize;
-        for i in 0..n - 1 {
+        for (i, gap_slot) in gaps.iter_mut().enumerate() {
             let before_idx = self.linked[i];
             let next_idx = self.linked[i + 1];
             if let Some(part) = self.cached_part(prepared, before_idx, next_idx) {
                 self.parts[i][1] = part;
                 let cols = part.counts.columns();
-                gaps.push(GapState {
+                *gap_slot = GapState {
                     surplus: part.counts.matches as f64 - limit * cols as f64,
                     cols,
                     aligned: true,
-                });
+                };
             } else {
                 #[cfg(test)]
                 {
@@ -556,11 +668,11 @@ impl JoinScratch {
                 let contig =
                     &oriented[(before.contig + before.length) as usize..next.contig as usize];
                 let bounds = gap_edit_bounds(&self.piece, contig);
-                gaps.push(GapState {
+                *gap_slot = GapState {
                     surplus: bounds.max_surplus(limit),
                     cols: bounds.max_columns,
                     aligned: false,
-                });
+                };
             }
         }
 
@@ -568,16 +680,23 @@ impl JoinScratch {
             0,
             n - 1,
             middle,
-            &walk_surplus,
-            &walk_cols,
-            &gaps,
+            walk_surplus,
+            walk_cols,
+            gaps,
             limits.min_columns,
         ) else {
             #[cfg(test)]
             {
                 self.gap_skipped += unaligned_total as u64;
             }
-            return Ok(None);
+            let dead = mutual_closed
+                && component_has_no_qualifying_run(
+                    walk_surplus,
+                    walk_cols,
+                    gaps,
+                    limits.min_columns,
+                );
+            return Ok((None, dead));
         };
 
         // Align surviving uncached gaps outward from `middle`, re-shrinking whenever an aligned
@@ -646,16 +765,23 @@ impl JoinScratch {
                     min_first,
                     max_last,
                     middle,
-                    &walk_surplus,
-                    &walk_cols,
-                    &gaps,
+                    walk_surplus,
+                    walk_cols,
+                    gaps,
                     limits.min_columns,
                 ) else {
                     #[cfg(test)]
                     {
                         self.gap_skipped += (unaligned_total - aligned_now) as u64;
                     }
-                    return Ok(None);
+                    let dead = mutual_closed
+                        && component_has_no_qualifying_run(
+                            walk_surplus,
+                            walk_cols,
+                            gaps,
+                            limits.min_columns,
+                        );
+                    return Ok((None, dead));
                 };
                 (min_first, max_last) = (nf, nl);
             }
@@ -665,7 +791,7 @@ impl JoinScratch {
         {
             self.gap_skipped += (unaligned_total - aligned_now) as u64;
         }
-        Ok(best_run_parts(
+        let sel = best_run_parts(
             &self.parts[min_first..=max_last],
             middle - min_first,
             limits,
@@ -674,7 +800,17 @@ impl JoinScratch {
             score: sel.score,
             first: sel.first + min_first,
             last: sel.last + min_first,
-        }))
+        });
+        let dead = sel.is_none()
+            && mutual_closed
+            && (n == 2
+                || component_has_no_qualifying_run(
+                    walk_surplus,
+                    walk_cols,
+                    gaps,
+                    limits.min_columns,
+                ));
+        Ok((sel, dead))
     }
 
     fn cached_part(
@@ -1009,11 +1145,48 @@ fn gap_edit_bounds(q: &[u8], c: &[u8]) -> GapBounds {
 }
 
 /// Per-gap optimistic or exact identity surplus and column upper bound.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct GapState {
     surplus: f64,
     cols: u64,
     aligned: bool,
+}
+
+/// Returns `true` iff no sub-run of at least two walks anywhere inside `0..walk_surplus.len()`
+/// can reach both `min_columns` and `min_identity` under the sound gap upper bounds in `gaps`.
+fn component_has_no_qualifying_run(
+    walk_surplus: &[f64],
+    walk_cols: &[u64],
+    gaps: &[GapState],
+    min_columns: u64,
+) -> bool {
+    let n = walk_surplus.len();
+    if n < 2 {
+        return true;
+    }
+    let mut max_total_cols = 0u64;
+    for &c in walk_cols {
+        max_total_cols = max_total_cols.saturating_add(c);
+    }
+    for g in gaps {
+        max_total_cols = max_total_cols.saturating_add(g.cols);
+    }
+    if max_total_cols < min_columns {
+        return true;
+    }
+    let tol = ((8 * n + 32) as f64) * f64::EPSILON * (max_total_cols as f64 + 1.0);
+    if !tol.is_finite() || tol >= 0.5 {
+        return false;
+    }
+    let mut best_ending = walk_surplus[0];
+    for i in 1..n {
+        let crossing = best_ending + gaps[i - 1].surplus + walk_surplus[i];
+        if (crossing + tol).partial_cmp(&0.0) != Some(std::cmp::Ordering::Less) {
+            return false;
+        }
+        best_ending = crossing.max(walk_surplus[i]);
+    }
+    true
 }
 
 /// Shrinks `[min_first..=max_last]` (containing `middle`) to a fixed point by eliminating barrier
@@ -1029,8 +1202,17 @@ fn shrink_range(
     min_columns: u64,
 ) -> Option<(usize, usize)> {
     let n = walk_surplus.len();
-    let mut best_left_to = vec![0.0f64; n];
-    let mut best_right_from = vec![0.0f64; n];
+    let mut left_stack = [0.0f64; STACK_CHAIN];
+    let mut right_stack = [0.0f64; STACK_CHAIN];
+    let mut left_heap = Vec::new();
+    let mut right_heap = Vec::new();
+    let (best_left_to, best_right_from): (&mut [f64], &mut [f64]) = if n <= STACK_CHAIN {
+        (&mut left_stack[..n], &mut right_stack[..n])
+    } else {
+        left_heap.resize(n, 0.0);
+        right_heap.resize(n, 0.0);
+        (&mut left_heap, &mut right_heap)
+    };
     loop {
         if min_first >= max_last {
             return None;
@@ -1112,61 +1294,131 @@ fn shrink_range(
     }
 }
 
-/// The nearest walk after (or before) walk `at` on its strand, ordered on query and contig,
-/// with both pieces between them within the reach and drift, and the query piece length.
-fn compute_link(
-    orders: &JoinScratch,
+/// Query distance between two validly linked walks `before` and `next`.
+#[inline(always)]
+fn query_gap_between(before: Walk, next: Walk, length: u64, circular: bool) -> u64 {
+    let end = i64::from(before.query) + i64::from(before.length);
+    let query_gap = i64::from(next.query) - end;
+    let query_gap = if circular {
+        query_gap.rem_euclid(length as i64)
+    } else {
+        query_gap
+    };
+    debug_assert!(query_gap >= 0);
+    query_gap as u64
+}
+
+/// Nearest walk after `at` on its strand using `starts` sorted by `(strand, contig, index)`.
+/// Stops scanning as soon as `contig_gap >= best_sum` because `contig_gap` is non-decreasing and
+/// equal-`contig` entries appear in increasing `index` order.
+fn compute_link_forward(
+    starts: &[u32],
     walks: &[Walk],
     at: usize,
-    after: bool,
     context: &JoinContext<'_>,
-) -> Option<Link> {
+) -> u32 {
     let reach = reach(context);
+    let max_drift = u64::from(context.band.max_drift);
     let length = u64::from(context.table.query_length());
+    let circular = context.table.circular();
     let walk = walks[at];
-    let (order, low, high) = if after {
-        let end = u64::from(walk.contig + walk.length);
-        (&orders.starts, end, end + reach)
-    } else {
-        let start = u64::from(walk.contig);
-        (&orders.ends, start.saturating_sub(reach), start)
-    };
-    let key = |other: &Walk| {
-        let contig = u64::from(other.contig) + if after { 0 } else { u64::from(other.length) };
-        (other.strand.is_reverse(), contig)
-    };
-    let first = order
-        .partition_point(|&index| key(&walks[index as usize]) < (walk.strand.is_reverse(), low));
-    let mut best: Option<((u64, u64, u32), u64)> = None;
-    for &index in &order[first..] {
+    let reverse = walk.strand.is_reverse();
+    let end = u64::from(walk.contig + walk.length);
+    let high = end + reach;
+    let first = starts.partition_point(|&index| {
         let other = walks[index as usize];
-        if key(&other) > (walk.strand.is_reverse(), high) {
+        (other.strand.is_reverse(), u64::from(other.contig)) < (reverse, end)
+    });
+    let walk_q_end = i64::from(walk.query) + i64::from(walk.length);
+    let mut best: Option<(u64, u64, u32)> = None;
+    for &index in &starts[first..] {
+        let other = walks[index as usize];
+        let other_contig = u64::from(other.contig);
+        if other.strand.is_reverse() != reverse || other_contig > high {
             break;
         }
-        let (before, next) = if after { (walk, other) } else { (other, walk) };
-        let contig_gap = u64::from(next.contig) - u64::from(before.contig + before.length);
-        let end = i64::from(before.query) + i64::from(before.length);
-        let query_gap = i64::from(next.query) - end;
-        let query_gap = if context.table.circular() {
-            query_gap.rem_euclid(length as i64)
+        let contig_gap = other_contig - end;
+        if let Some((best_sum, _, _)) = best
+            && contig_gap >= best_sum
+        {
+            break;
+        }
+        let raw_q = i64::from(other.query) - walk_q_end;
+        let query_gap = if circular {
+            raw_q.rem_euclid(length as i64)
         } else {
-            query_gap
+            raw_q
         };
         let Ok(query_gap) = u64::try_from(query_gap) else {
             continue;
         };
-        if query_gap > reach || query_gap.abs_diff(contig_gap) > u64::from(context.band.max_drift) {
+        if query_gap > reach || query_gap.abs_diff(contig_gap) > max_drift {
             continue;
         }
         let rank = (query_gap + contig_gap, contig_gap, index);
-        if best.is_none_or(|(saved, _)| rank < saved) {
-            best = Some((rank, query_gap));
+        if best.is_none_or(|saved| rank < saved) {
+            best = Some(rank);
         }
     }
-    best.map(|((_, _, index), query_gap)| Link {
-        walk: index as usize,
-        query_gap,
-    })
+    best.map_or(NO_LINK, |(_, _, index)| index)
+}
+
+/// Nearest walk before `at` on its strand using `ends` sorted by `(strand, contig + length, index)`.
+/// Scans backwards from `walk.contig` so `contig_gap` is non-decreasing and stops as soon as
+/// `contig_gap > best_sum`.
+fn compute_link_backward(
+    ends: &[u32],
+    walks: &[Walk],
+    at: usize,
+    context: &JoinContext<'_>,
+) -> u32 {
+    let reach = reach(context);
+    let max_drift = u64::from(context.band.max_drift);
+    let length = u64::from(context.table.query_length());
+    let circular = context.table.circular();
+    let walk = walks[at];
+    let reverse = walk.strand.is_reverse();
+    let high = u64::from(walk.contig);
+    let low = high.saturating_sub(reach);
+    let end_pos = ends.partition_point(|&index| {
+        let other = walks[index as usize];
+        (
+            other.strand.is_reverse(),
+            u64::from(other.contig) + u64::from(other.length),
+        ) <= (reverse, high)
+    });
+    let walk_q = i64::from(walk.query);
+    let mut best: Option<(u64, u64, u32)> = None;
+    for &index in ends[..end_pos].iter().rev() {
+        let other = walks[index as usize];
+        let other_end = u64::from(other.contig) + u64::from(other.length);
+        if other.strand.is_reverse() != reverse || other_end < low {
+            break;
+        }
+        let contig_gap = high - other_end;
+        if let Some((best_sum, _, _)) = best
+            && contig_gap > best_sum
+        {
+            break;
+        }
+        let raw_q = walk_q - (i64::from(other.query) + i64::from(other.length));
+        let query_gap = if circular {
+            raw_q.rem_euclid(length as i64)
+        } else {
+            raw_q
+        };
+        let Ok(query_gap) = u64::try_from(query_gap) else {
+            continue;
+        };
+        if query_gap > reach || query_gap.abs_diff(contig_gap) > max_drift {
+            continue;
+        }
+        let rank = (query_gap + contig_gap, contig_gap, index);
+        if best.is_none_or(|saved| rank < saved) {
+            best = Some(rank);
+        }
+    }
+    best.map_or(NO_LINK, |(_, _, index)| index)
 }
 
 /// Score and base counts of a walk or of the piece between two linked walks.
@@ -1183,13 +1435,6 @@ impl std::ops::Add for Part {
         self.counts += other.counts;
         self
     }
-}
-
-/// The walk that a walk links to, and the query bases between them.
-#[derive(Clone, Copy)]
-struct Link {
-    walk: usize,
-    query_gap: u64,
 }
 
 /// The linked walks `first..=last` of the best join, and its score.
@@ -2030,6 +2275,190 @@ mod tests {
         assert!(
             total_found > 50,
             "expected many valid joins, got {total_found}"
+        );
+    }
+
+    #[test]
+    fn precomputed_links_match_bruteforce_and_dead_components_skip() {
+        use crate::align::{AnchorConfig, ChainConfig, Strand};
+        use crate::test_support::random_bases;
+
+        let mut random = rng(0x114c_5a1e);
+        // Brute-force O(W^2) link oracle matching original `compute_link` semantics.
+        let oracle_link = |walks: &[Walk], at: usize, after: bool, ctx: &JoinContext<'_>| -> u32 {
+            let reach = reach(ctx);
+            let max_drift = u64::from(ctx.band.max_drift);
+            let length = u64::from(ctx.table.query_length());
+            let walk = walks[at];
+            let mut best: Option<(u64, u64, u32)> = None;
+            for (idx, &other) in walks.iter().enumerate() {
+                if other.strand != walk.strand {
+                    continue;
+                }
+                let (before, next) = if after { (walk, other) } else { (other, walk) };
+                let b_end = u64::from(before.contig) + u64::from(before.length);
+                let n_start = u64::from(next.contig);
+                if n_start < b_end || n_start - b_end > reach {
+                    continue;
+                }
+                let contig_gap = n_start - b_end;
+                let end = i64::from(before.query) + i64::from(before.length);
+                let raw_q = i64::from(next.query) - end;
+                let qg = if ctx.table.circular() {
+                    raw_q.rem_euclid(length as i64)
+                } else {
+                    raw_q
+                };
+                let Ok(query_gap) = u64::try_from(qg) else {
+                    continue;
+                };
+                if query_gap > reach || query_gap.abs_diff(contig_gap) > max_drift {
+                    continue;
+                }
+                let rank = (query_gap + contig_gap, contig_gap, idx as u32);
+                if best.is_none_or(|saved| rank < saved) {
+                    best = Some(rank);
+                }
+            }
+            best.map_or(NO_LINK, |(_, _, idx)| idx)
+        };
+
+        // Test both sequential (< 1_024) and parallel (>= 1_024) prepare, linear & circular,
+        // heavy ties (same contig_start and contig_end), and both strands.
+        let query = random_bases(&mut random, 1_500);
+        for circular in [false, true] {
+            let table = QueryTable::new(
+                &query,
+                circular,
+                AnchorConfig::default(),
+                ChainConfig::default(),
+            )
+            .unwrap();
+            let ctx = JoinContext {
+                table: &table,
+                band: BandConfig {
+                    max_drift: 32,
+                    ..BandConfig::default()
+                },
+                limits: JoinLimits {
+                    min_columns: 80,
+                    min_identity: 0.9,
+                },
+            };
+            // Dense small set with intentional ties at identical contig starts/ends.
+            let mut small_walks = Vec::new();
+            for i in 0..180u32 {
+                let strand = if i % 2 == 0 {
+                    Strand::Forward
+                } else {
+                    Strand::Reverse
+                };
+                let contig = (i / 4) * 15 + (i % 3) * 2;
+                let length = 15 + (i % 4) * 3;
+                let query_pos = (contig + (i % 7) * 5) % 1_400;
+                small_walks.push(Walk {
+                    strand,
+                    contig,
+                    query: query_pos,
+                    length,
+                });
+            }
+            let mut scratch = JoinScratch::default();
+            scratch.prepare(&small_walks, &ctx);
+            for at in 0..small_walks.len() {
+                assert_eq!(
+                    scratch.links[at][1],
+                    oracle_link(&small_walks, at, true, &ctx),
+                    "forward circular={circular} at={at}"
+                );
+                assert_eq!(
+                    scratch.links[at][0],
+                    oracle_link(&small_walks, at, false, &ctx),
+                    "backward circular={circular} at={at}"
+                );
+            }
+
+            // Parallel prepare (>= 1_024 walks) matches oracle on sampled positions.
+            let large_walks: Vec<Walk> = (0..1_300u32)
+                .map(|i| Walk {
+                    strand: if i % 3 == 0 {
+                        Strand::Reverse
+                    } else {
+                        Strand::Forward
+                    },
+                    contig: (i / 3) * 18 + (i % 5),
+                    query: ((i / 3) * 18 + (i % 7) * 3) % 1_450,
+                    length: 15 + (i % 5),
+                })
+                .collect();
+            scratch.prepare(&large_walks, &ctx);
+            for at in (0..large_walks.len()).step_by(17) {
+                assert_eq!(
+                    scratch.links[at][1],
+                    oracle_link(&large_walks, at, true, &ctx),
+                    "parallel forward circular={circular} at={at}"
+                );
+                assert_eq!(
+                    scratch.links[at][0],
+                    oracle_link(&large_walks, at, false, &ctx),
+                    "parallel backward circular={circular} at={at}"
+                );
+            }
+        }
+
+        // Dead closed component skips all remaining walks after the first visit and matches
+        // unpruned reference on every walk.
+        let table = QueryTable::new(
+            &query,
+            false,
+            AnchorConfig::default(),
+            ChainConfig::default(),
+        )
+        .unwrap();
+        let mut contig = Vec::new();
+        let mut dead_walks = Vec::new();
+        let mut qpos = 0u32;
+        for idx in 0..6u32 {
+            let cstart = contig.len() as u32;
+            contig.extend_from_slice(&query[qpos as usize..(qpos + 16) as usize]);
+            dead_walks.push(Walk {
+                strand: Strand::Forward,
+                contig: cstart,
+                query: qpos,
+                length: 16,
+            });
+            qpos += 16;
+            if idx + 1 < 6 {
+                // 40bp all-N gap: impossible at 0.95 identity.
+                contig.extend(std::iter::repeat_n(b'N', 40));
+                qpos += 40;
+            }
+        }
+        let ctx = JoinContext {
+            table: &table,
+            band: BandConfig::default(),
+            limits: JoinLimits {
+                min_columns: 80,
+                min_identity: 0.95,
+            },
+        };
+        let mut scratch = JoinScratch::default();
+        scratch.prepare(&dead_walks, &ctx);
+        let mut unpruned = JoinScratch::default();
+        unpruned.prepare(&dead_walks, &ctx);
+        for at in 0..dead_walks.len() {
+            let got = scratch
+                .join_through(&dead_walks, at, &contig, 0, &ctx)
+                .unwrap();
+            let exp = unpruned
+                .join_through_unpruned(&dead_walks, at, &contig, 0, &ctx)
+                .unwrap();
+            assert_eq!(got, exp, "dead component walk {at}");
+            assert!(got.is_none());
+        }
+        assert_eq!(
+            scratch.dead_skips, 5,
+            "expected 5 subsequent walks in dead component to skip immediately"
         );
     }
 }

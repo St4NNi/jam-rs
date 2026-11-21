@@ -269,24 +269,26 @@ fn match_starts(
         if !table.may_hold(kmer.forward) {
             return;
         }
-        if table.multiplicity(kmer.forward) > above {
-            let left = start
+        if let Some(starts) = table.match_starts_above(kmer.forward, above, || {
+            start
                 .checked_sub(1)
                 .and_then(|at| base_code(window[at]))
-                .unwrap_or(4);
-            for query in table.match_starts(kmer.forward, left) {
+                .unwrap_or(4)
+        }) {
+            for query in starts {
                 visit(Strand::Forward, start as u32, query);
             }
         }
-        if table.multiplicity(kmer.reverse) > above {
+        if let Some(starts) = table.match_starts_above(kmer.reverse, above, || {
             // In the reverse complement this k-mer starts at `len - start - a`, after the
             // complement of the base that follows it here.
-            let left = window
+            window
                 .get(start + a)
                 .and_then(|&base| base_code(base))
-                .map_or(4, |code| 3 - code);
+                .map_or(4, |code| 3 - code)
+        }) {
             let contig = (window.len() - start - a) as u32;
-            for query in table.match_starts(kmer.reverse, left) {
+            for query in starts {
                 visit(Strand::Reverse, contig, query);
             }
         }

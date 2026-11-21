@@ -180,11 +180,20 @@ impl QueryTable {
         self.occurrence_range(key).len()
     }
 
-    /// Forward query positions of `key` that do not follow a base of code `left`, so a match
-    /// with a window position whose preceding base has that code cannot extend to the left.
-    /// Code 4 (none or another byte) excludes nothing.
-    pub(super) fn match_starts(&self, key: u64, left: u8) -> impl Iterator<Item = u32> + '_ {
+    /// Forward query positions of `key` that do not follow a base of code `left`, when `key` has
+    /// more than `above` query occurrences across both strands. Uses a single table probe and
+    /// computes `left` lazily only on hits.
+    pub(super) fn match_starts_above(
+        &self,
+        key: u64,
+        above: usize,
+        left: impl FnOnce() -> u8,
+    ) -> Option<impl Iterator<Item = u32> + '_> {
         let range = self.occurrence_range(key);
+        if range.len() <= above {
+            return None;
+        }
+        let left = left();
         let codes = &self.left[range.clone()];
         let forward = codes.partition_point(|code| *code < 5);
         let (low, high) = if left < 4 {
@@ -196,10 +205,12 @@ impl QueryTable {
             (forward, forward)
         };
         let occurrences = &self.occurrences[range];
-        occurrences[..low]
-            .iter()
-            .chain(&occurrences[high..forward])
-            .copied()
+        Some(
+            occurrences[..low]
+                .iter()
+                .chain(&occurrences[high..forward])
+                .copied(),
+        )
     }
 
     /// The query as scanned: for a circular query, followed by its first a - 1 bases.
@@ -319,47 +330,95 @@ pub(super) fn find_anchors(
     expected: usize,
 ) {
     let a = u32::from(table.anchors.a);
-    let stride = u32::from(table.anchors.stride);
     let length = window.len() as u32;
     let first = anchors.len();
     if anchors.capacity() < first + expected {
         anchors.reserve_exact(expected);
     }
-    kmers(window, table.anchors.a, |kmer| {
-        let (start, forward) = (kmer.position, kmer.forward);
-        let start = start as u32;
-        if !start.is_multiple_of(stride) {
-            return;
-        }
-        let occurrences = table.get(forward);
-        if above.is_some_and(|threshold| occurrences.len() > threshold) {
-            return;
-        }
-        for &occurrence in occurrences {
-            let (strand, contig) = match occurrence & REVERSE {
-                0 => (Strand::Forward, start),
-                _ => (Strand::Reverse, length - a - start),
-            };
-            anchors.push(Anchor {
-                strand,
-                contig,
-                query: occurrence & !REVERSE,
-            });
-        }
-    });
-    anchors[first..].sort_unstable();
+    let mut rev_anchors: Vec<Anchor> = Vec::new();
+    scan_forward_strided_kmers(
+        window,
+        table.anchors.a,
+        table.anchors.stride,
+        |start, forward| {
+            let occurrences = table.get(forward);
+            if occurrences.is_empty()
+                || above.is_some_and(|threshold| occurrences.len() > threshold)
+            {
+                return;
+            }
+            let start = start as u32;
+            if occurrences.len() == 1 {
+                let occurrence = occurrences[0];
+                if occurrence & REVERSE == 0 {
+                    anchors.push(Anchor {
+                        strand: Strand::Forward,
+                        contig: start,
+                        query: occurrence,
+                    });
+                } else {
+                    rev_anchors.push(Anchor {
+                        strand: Strand::Reverse,
+                        contig: length - a - start,
+                        query: occurrence & !REVERSE,
+                    });
+                }
+                return;
+            }
+            // Forward occurrences precede reverse occurrences in `table.occurrences`.
+            let fwd_begin = anchors.len();
+            let mut rev_at = occurrences.len();
+            for (idx, &occurrence) in occurrences.iter().enumerate() {
+                if occurrence & REVERSE == 0 {
+                    anchors.push(Anchor {
+                        strand: Strand::Forward,
+                        contig: start,
+                        query: occurrence,
+                    });
+                } else {
+                    rev_at = idx;
+                    break;
+                }
+            }
+            let fwd_count = anchors.len() - fwd_begin;
+            if fwd_count == 2 {
+                if anchors[fwd_begin].query > anchors[fwd_begin + 1].query {
+                    anchors.swap(fwd_begin, fwd_begin + 1);
+                }
+            } else if fwd_count > 2 {
+                anchors[fwd_begin..].sort_unstable_by_key(|anchor| anchor.query);
+            }
+            if rev_at < occurrences.len() {
+                let rev_contig = length - a - start;
+                // Reverse occurrences in `table` share `left == 5` and are strictly ascending by
+                // `query`; pushing them in reverse order produces non-increasing `(contig, query)`
+                // so a single O(A) reverse append yields exact sorted order without any sort.
+                for &occurrence in occurrences[rev_at..].iter().rev() {
+                    debug_assert!(occurrence & REVERSE != 0);
+                    rev_anchors.push(Anchor {
+                        strand: Strand::Reverse,
+                        contig: rev_contig,
+                        query: occurrence & !REVERSE,
+                    });
+                }
+            }
+        },
+    );
+    anchors.extend(rev_anchors.into_iter().rev());
+    debug_assert!(anchors[first..].is_sorted());
 }
 
 /// The anchors that the looked-up positions of `window` give.
 pub(super) fn count_anchors(table: &QueryTable, window: &[u8]) -> usize {
-    let stride = usize::from(table.anchors.stride);
     let mut count = 0usize;
-    kmers(window, table.anchors.a, |kmer| {
-        let (start, forward) = (kmer.position, kmer.forward);
-        if start % stride == 0 {
+    scan_forward_strided_kmers(
+        window,
+        table.anchors.a,
+        table.anchors.stride,
+        |_, forward| {
             count = count.saturating_add(table.multiplicity(forward));
-        }
-    });
+        },
+    );
     count
 }
 
@@ -368,18 +427,205 @@ pub(super) fn occurrence_counts(
     table: &QueryTable,
     window: &[u8],
 ) -> std::collections::BTreeMap<usize, usize> {
-    let stride = usize::from(table.anchors.stride);
     let mut positions = std::collections::BTreeMap::<usize, usize>::new();
-    kmers(window, table.anchors.a, |kmer| {
-        let (start, forward) = (kmer.position, kmer.forward);
-        if start % stride == 0 {
+    scan_forward_strided_kmers(
+        window,
+        table.anchors.a,
+        table.anchors.stride,
+        |_, forward| {
             let occurrences = table.multiplicity(forward);
             if occurrences > 0 {
                 *positions.entry(occurrences).or_default() += 1;
             }
-        }
-    });
+        },
+    );
     positions
+}
+
+/// Branchless 2-bit code (A 0, C 1, G 2, T 3) for a byte known to be in `ACGTacgt`.
+#[inline(always)]
+fn clean_base_code(byte: u8) -> u64 {
+    let shifted = (byte >> 1) & 3;
+    u64::from(shifted ^ (shifted >> 1))
+}
+
+/// First index in `bytes` that is not an ASCII DNA base (`ACGTacgt`), or `bytes.len()`.
+#[inline]
+fn find_non_acgt(bytes: &[u8]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len() >= 32 && is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified at runtime above.
+        return unsafe { find_non_acgt_avx2(bytes) };
+    }
+    find_non_acgt_swar(bytes)
+}
+
+#[inline]
+fn find_non_acgt_swar(bytes: &[u8]) -> usize {
+    let mut offset = 0usize;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_ne_bytes(chunk) & 0xdfdf_dfdf_dfdf_dfdf;
+        let invalid = super::known_upper_mask_u64(word) ^ super::HIGH_BITS;
+        if invalid != 0 {
+            return offset + super::first_high_bit_byte(invalid);
+        }
+        offset += 8;
+    }
+    for (idx, &byte) in tail.iter().enumerate() {
+        let upper = byte & !0x20;
+        if upper != b'A' && upper != b'C' && upper != b'G' && upper != b'T' {
+            return offset + idx;
+        }
+    }
+    bytes.len()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_non_acgt_avx2(bytes: &[u8]) -> usize {
+    use std::arch::x86_64::*;
+    let mask_df = _mm256_set1_epi8(!0x20u8 as i8);
+    let lut = _mm256_setr_epi8(
+        -1, b'A' as i8, -1, b'C' as i8, b'T' as i8, -1, -1, b'G' as i8, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, b'A' as i8, -1, b'C' as i8, b'T' as i8, -1, -1, b'G' as i8, -1, -1, -1, -1, -1, -1,
+        -1, -1,
+    );
+    let mut offset = 0usize;
+    let len = bytes.len();
+    let ptr = bytes.as_ptr();
+    while offset + 64 <= len {
+        // SAFETY: `offset + 64 <= len`.
+        let (v0, v1) = unsafe {
+            (
+                _mm256_loadu_si256(ptr.add(offset).cast()),
+                _mm256_loadu_si256(ptr.add(offset + 32).cast()),
+            )
+        };
+        let u0 = _mm256_and_si256(v0, mask_df);
+        let u1 = _mm256_and_si256(v1, mask_df);
+        let eq0 = _mm256_cmpeq_epi8(u0, _mm256_shuffle_epi8(lut, u0));
+        let eq1 = _mm256_cmpeq_epi8(u1, _mm256_shuffle_epi8(lut, u1));
+        if _mm256_movemask_epi8(_mm256_and_si256(eq0, eq1)) as u32 != u32::MAX {
+            let m0 = _mm256_movemask_epi8(eq0) as u32;
+            if m0 != u32::MAX {
+                return offset + (!m0).trailing_zeros() as usize;
+            }
+            let m1 = _mm256_movemask_epi8(eq1) as u32;
+            return offset + 32 + (!m1).trailing_zeros() as usize;
+        }
+        offset += 64;
+    }
+    while offset + 32 <= len {
+        // SAFETY: `offset + 32 <= len`.
+        let v = unsafe { _mm256_loadu_si256(ptr.add(offset).cast()) };
+        let u = _mm256_and_si256(v, mask_df);
+        let eq = _mm256_cmpeq_epi8(u, _mm256_shuffle_epi8(lut, u));
+        let m = _mm256_movemask_epi8(eq) as u32;
+        if m != u32::MAX {
+            return offset + (!m).trailing_zeros() as usize;
+        }
+        offset += 32;
+    }
+    offset + find_non_acgt_swar(&bytes[offset..])
+}
+
+/// Forward-only strided k-mer scanner over `window`: skips reverse-complement shifts completely
+/// and visits only valid `a`-mers (`8..=31`) starting at multiples of power-of-two `stride`.
+fn scan_forward_strided_kmers(window: &[u8], a: u8, stride: u8, mut visit: impl FnMut(usize, u64)) {
+    let a = usize::from(a);
+    let stride = usize::from(stride);
+    debug_assert!((8..=31).contains(&a));
+    debug_assert!(stride > 0 && stride.is_power_of_two());
+    if window.len() < a {
+        return;
+    }
+    let mask = (1u64 << (2 * a)) - 1;
+    let mut run_start = 0usize;
+    while run_start < window.len() {
+        let rel_end = find_non_acgt(&window[run_start..]);
+        let run_end = run_start + rel_end;
+        if rel_end >= a {
+            let first_start = (run_start + stride - 1) & !(stride - 1);
+            let last_start = run_end - a;
+            if first_start <= last_start {
+                let mut forward = 0u64;
+                for &byte in &window[first_start..first_start + a] {
+                    forward = (forward << 2) | clean_base_code(byte);
+                }
+                visit(first_start, forward);
+                let tail = &window[first_start + a..last_start + a];
+                let mut pos = first_start;
+                match stride {
+                    4 => {
+                        for chunk in tail.as_chunks::<4>().0 {
+                            let c0 = clean_base_code(chunk[0]);
+                            let c1 = clean_base_code(chunk[1]);
+                            let c2 = clean_base_code(chunk[2]);
+                            let c3 = clean_base_code(chunk[3]);
+                            forward =
+                                ((forward << 8) | (c0 << 6) | (c1 << 4) | (c2 << 2) | c3) & mask;
+                            pos += 4;
+                            visit(pos, forward);
+                        }
+                    }
+                    1 => {
+                        for &byte in tail {
+                            forward = ((forward << 2) | clean_base_code(byte)) & mask;
+                            pos += 1;
+                            visit(pos, forward);
+                        }
+                    }
+                    2 => {
+                        for chunk in tail.as_chunks::<2>().0 {
+                            let c0 = clean_base_code(chunk[0]);
+                            let c1 = clean_base_code(chunk[1]);
+                            forward = ((forward << 4) | (c0 << 2) | c1) & mask;
+                            pos += 2;
+                            visit(pos, forward);
+                        }
+                    }
+                    8 => {
+                        for chunk in tail.as_chunks::<8>().0 {
+                            let packed = (clean_base_code(chunk[0]) << 14)
+                                | (clean_base_code(chunk[1]) << 12)
+                                | (clean_base_code(chunk[2]) << 10)
+                                | (clean_base_code(chunk[3]) << 8)
+                                | (clean_base_code(chunk[4]) << 6)
+                                | (clean_base_code(chunk[5]) << 4)
+                                | (clean_base_code(chunk[6]) << 2)
+                                | clean_base_code(chunk[7]);
+                            forward = ((forward << 16) | packed) & mask;
+                            pos += 8;
+                            visit(pos, forward);
+                        }
+                    }
+                    _ if stride < a => {
+                        for chunk in tail.chunks_exact(stride) {
+                            for &byte in chunk {
+                                forward = (forward << 2) | clean_base_code(byte);
+                            }
+                            forward &= mask;
+                            pos += stride;
+                            visit(pos, forward);
+                        }
+                    }
+                    _ => {
+                        pos += stride;
+                        while pos <= last_start {
+                            let mut code = 0u64;
+                            for &byte in &window[pos..pos + a] {
+                                code = (code << 2) | clean_base_code(byte);
+                            }
+                            visit(pos, code);
+                            pos += stride;
+                        }
+                    }
+                }
+            }
+        }
+        run_start = run_end + 1;
+    }
 }
 
 /// A query that repeats a short period, and an alignment window that copies the repeat.
@@ -646,4 +892,168 @@ fn period(query: &[u8], circular: bool, a: usize) -> Option<usize> {
                 .enumerate()
                 .all(|(at, base)| base.eq_ignore_ascii_case(&query[at % candidate]))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::seeds::reverse_complement;
+    use crate::test_support::{random_bases, rng};
+    use rand::RngExt;
+
+    fn reference_find_anchors(
+        table: &QueryTable,
+        window: &[u8],
+        anchors: &mut Vec<Anchor>,
+        above: Option<usize>,
+    ) {
+        let a = u32::from(table.anchors.a);
+        let stride = u32::from(table.anchors.stride);
+        let length = window.len() as u32;
+        let first = anchors.len();
+        kmers(window, table.anchors.a, |kmer| {
+            let start = kmer.position as u32;
+            if !start.is_multiple_of(stride) {
+                return;
+            }
+            let occurrences = table.get(kmer.forward);
+            if above.is_some_and(|threshold| occurrences.len() > threshold) {
+                return;
+            }
+            for &occurrence in occurrences {
+                let (strand, contig) = match occurrence & REVERSE {
+                    0 => (Strand::Forward, start),
+                    _ => (Strand::Reverse, length - a - start),
+                };
+                anchors.push(Anchor {
+                    strand,
+                    contig,
+                    query: occurrence & !REVERSE,
+                });
+            }
+        });
+        anchors[first..].sort_unstable();
+    }
+
+    fn reference_count_anchors(table: &QueryTable, window: &[u8]) -> usize {
+        let stride = usize::from(table.anchors.stride);
+        let mut count = 0usize;
+        kmers(window, table.anchors.a, |kmer| {
+            if kmer.position % stride == 0 {
+                count = count.saturating_add(table.multiplicity(kmer.forward));
+            }
+        });
+        count
+    }
+
+    fn reference_occurrence_counts(
+        table: &QueryTable,
+        window: &[u8],
+    ) -> std::collections::BTreeMap<usize, usize> {
+        let stride = usize::from(table.anchors.stride);
+        let mut positions = std::collections::BTreeMap::<usize, usize>::new();
+        kmers(window, table.anchors.a, |kmer| {
+            if kmer.position % stride == 0 {
+                let occ = table.multiplicity(kmer.forward);
+                if occ > 0 {
+                    *positions.entry(occ).or_default() += 1;
+                }
+            }
+        });
+        positions
+    }
+
+    #[test]
+    fn fast_strided_find_anchors_matches_reference_bit_for_bit() {
+        let mut random = rng(0xa4c4_0001);
+        let unit_a = random_bases(&mut random, 40);
+        let unit_b = random_bases(&mut random, 25);
+
+        // Query containing unique regions, exact repeats (both strands), palindromes, and
+        // low-complexity motifs so single-contig ties hit fwd_count == 1, 2, >2 and reverse ties.
+        let mut query = Vec::new();
+        query.extend(random_bases(&mut random, 120));
+        for _ in 0..4 {
+            query.extend_from_slice(&unit_a);
+            query.push(b"ACGT"[random.random_range(0..4)]);
+            query.extend(reverse_complement(&unit_a));
+            query.push(b"ACGT"[random.random_range(0..4)]);
+        }
+        query.extend(b"AT".repeat(30));
+        query.extend(vec![b'G'; 35]);
+        for _ in 0..5 {
+            query.extend_from_slice(&unit_b);
+            query.push(b'N');
+        }
+        query.extend(random_bases(&mut random, 150));
+
+        // Build diverse test windows: random, repetitive, low-complexity, mixed-case, N/IUPAC,
+        // empty, and short boundary lengths.
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(&query[50..350]);
+        mixed.extend(b"NNnR-Y");
+        mixed.extend(reverse_complement(&query[100..450]).to_ascii_lowercase());
+        mixed.push(b'N');
+        mixed.extend_from_slice(&unit_a);
+        mixed.push(b'X');
+        mixed.extend(b"atAT".repeat(25));
+        mixed.extend(vec![b'g'; 40]);
+        mixed.extend(random_bases(&mut random, 200));
+
+        let windows: Vec<Vec<u8>> = vec![
+            vec![],
+            b"ACGT".to_vec(),
+            vec![b'N'; 64],
+            query.clone(),
+            reverse_complement(&query),
+            mixed,
+            [&unit_a[..], &reverse_complement(&unit_a), &unit_b[..]].concat(),
+            random_bases(&mut random, 333),
+        ];
+
+        let mut total_anchors = 0usize;
+        for &a in &[8u8, 15, 21, 31] {
+            for &stride in &[1u8, 2, 4, 8, 16, 32] {
+                for &circular in &[false, true] {
+                    let config = AnchorConfig {
+                        a,
+                        stride,
+                        min_entropy: if stride == 4 { 0.0 } else { 1.0 },
+                    };
+                    let table =
+                        QueryTable::new(&query, circular, config, ChainConfig::default()).unwrap();
+                    for (w_idx, window) in windows.iter().enumerate() {
+                        assert_eq!(
+                            count_anchors(&table, window),
+                            reference_count_anchors(&table, window),
+                            "count_anchors a={a} stride={stride} circular={circular} w={w_idx}"
+                        );
+                        assert_eq!(
+                            occurrence_counts(&table, window),
+                            reference_occurrence_counts(&table, window),
+                            "occurrence_counts a={a} stride={stride} circular={circular} w={w_idx}"
+                        );
+                        for above in [None, Some(2), Some(8)] {
+                            // Seed both vecs with a prefix anchor to verify `first` preservation.
+                            let prefix = Anchor {
+                                strand: Strand::Reverse,
+                                contig: 999_999,
+                                query: 7,
+                            };
+                            let mut got = vec![prefix];
+                            let mut expected = vec![prefix];
+                            find_anchors(&table, window, &mut got, above, 16);
+                            reference_find_anchors(&table, window, &mut expected, above);
+                            assert_eq!(
+                                got, expected,
+                                "find_anchors a={a} stride={stride} circular={circular} w={w_idx} above={above:?}"
+                            );
+                            total_anchors += got.len() - 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(total_anchors > 10_000, "{total_anchors}");
+    }
 }

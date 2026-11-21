@@ -22,17 +22,17 @@ use std::cmp::Reverse;
 const SHORT_WALK_LENGTH: u64 = 100;
 
 /// Short walks of a window from which their joins are computed ahead on all threads.
-const JOINS_AHEAD_FROM: usize = 4_096;
+const JOINS_AHEAD_FROM: usize = 512;
 
-/// Short walks per thread in one block of joins computed ahead, and in one task of a block.
+/// Short walks per thread in one block of joins computed ahead, and maximum walks in one task.
 const JOINS_PER_THREAD: usize = 1_024;
 const JOINS_PER_TASK: usize = 64;
 
 /// Walks of a window from which the kernel results of their gapped alignments are computed
 /// ahead on all threads.
-const WALKS_AHEAD_FROM: usize = 4_096;
+const WALKS_AHEAD_FROM: usize = 512;
 
-/// Walks per thread in one block of kernel results computed ahead, and in one task of a block.
+/// Walks per thread in one block of kernel results computed ahead, and maximum walks in one task.
 const WALKS_PER_THREAD: usize = 1_024;
 const WALKS_PER_TASK: usize = 128;
 
@@ -208,8 +208,9 @@ fn kernels_ahead(
         }
         results.take_made()
     };
+    let task_size = (walks.len() / (rayon::current_num_threads() * 4)).clamp(16, WALKS_PER_TASK);
     let tasks: Vec<Vec<_>> = walks
-        .par_chunks(WALKS_PER_TASK)
+        .par_chunks(task_size)
         .map(|task| pool.lend(|buffers| run(task, buffers)))
         .collect();
     #[cfg(test)]
@@ -420,6 +421,11 @@ pub(super) fn join_short_walks(
         });
     }
     scratch.prepare(walks, &context);
+    // Drop isolated walks that have no neighbour on either side before sorting or parallel joins.
+    short.retain(|&index| scratch.has_any_link(index));
+    if short.is_empty() {
+        return Ok(joined);
+    }
     // Longer walks first, so shifted copies inside a kept join are not joined again.
     short.sort_unstable_by_key(|&index| (Reverse(walks[index].length), index));
     // No fragment of `aligned` holds a short walk, so only the joins made before are asked.
@@ -435,20 +441,28 @@ pub(super) fn join_short_walks(
     // In blocks: the joins of a block are computed ahead on all threads, then taken in order.
     let compute = ahead(short.len(), JOINS_AHEAD_FROM);
     let block = if compute {
-        JOINS_PER_THREAD * rayon::current_num_threads()
+        let max_block = JOINS_PER_THREAD * rayon::current_num_threads();
+        if short.len() < max_block {
+            (short.len() / 2).clamp(256, max_block).min(short.len())
+        } else {
+            max_block
+        }
     } else {
         short.len()
     };
+    // Reuse worker `JoinScratch` instances (with warm `gap_cache` and matrices) across blocks of
+    // this window, freeing them immediately when `join_short_walks` returns.
+    let workers = std::sync::Mutex::new(Vec::<JoinScratch>::new());
     for part in short.chunks(block) {
         let unheld = |&index: &usize| !is_held(&joined, &made_before, &walks[index]);
         let mut computed = if compute {
-            joins_ahead(job, window, part, &unheld, &*scratch, &context)
+            joins_ahead(job, window, part, &unheld, &*scratch, &context, &workers)
         } else {
             Vec::new()
         };
         for (at, &index) in part.iter().enumerate() {
             job.control.check()?;
-            if is_held(&joined, &made_before, &walks[index]) {
+            if scratch.is_dead(index, &context) || is_held(&joined, &made_before, &walks[index]) {
                 continue;
             }
             let oriented = window.oriented(&walks[index]);
@@ -470,9 +484,23 @@ pub(super) fn join_short_walks(
     Ok(joined)
 }
 
+/// RAII guard returning a worker's warm `JoinScratch` to the window-local pool after each block.
+struct PooledJoin<'a> {
+    pool: &'a std::sync::Mutex<Vec<JoinScratch>>,
+    scratch: Option<JoinScratch>,
+}
+
+impl Drop for PooledJoin<'_> {
+    fn drop(&mut self) {
+        if let Some(scratch) = self.scratch.take() {
+            crate::storage::lock(self.pool).push(scratch);
+        }
+    }
+}
+
 /// The join through each short walk of `part` (indexes into the walks of `window`) that is
-/// `unheld`, computed on all threads with buffers that share the walk orders of `prepared`.
-/// `None` for the walks left out and after a stop.
+/// `unheld`, computed on all threads with pooled worker buffers sharing the precomputed links of
+/// `prepared`. `None` for the walks left out and after a stop.
 fn joins_ahead(
     job: &ContigJob<'_>,
     window: &PreparedWindow,
@@ -480,18 +508,35 @@ fn joins_ahead(
     unheld: &(dyn Fn(&usize) -> bool + Sync),
     prepared: &JoinScratch,
     context: &JoinContext<'_>,
+    workers: &std::sync::Mutex<Vec<JoinScratch>>,
 ) -> Vec<Option<Result<Option<Alignment>, AlignmentError>>> {
     let walks = &window.walks;
+    let task_size = (part.len() / (rayon::current_num_threads() * 4)).clamp(16, JOINS_PER_TASK);
     let tasks: Vec<Vec<_>> = part
-        .par_chunks(JOINS_PER_TASK)
+        .par_chunks(task_size)
         .map_init(
-            || JoinScratch::sharing(context),
-            |scratch, task| {
+            || {
+                let scratch = crate::storage::lock(workers)
+                    .pop()
+                    .unwrap_or_else(|| JoinScratch::sharing(context));
+                PooledJoin {
+                    pool: workers,
+                    scratch: Some(scratch),
+                }
+            },
+            |pooled, task| {
+                let scratch = pooled.scratch.as_mut().expect("pooled join scratch");
                 let join = |index: &usize| {
-                    let oriented = window.oriented(&walks[*index]);
-                    let (at, offset) = (*index, window.start);
-                    (job.control.check().is_ok() && unheld(index)).then(|| {
-                        scratch.join_shared(prepared, walks, at, oriented, offset, context)
+                    let at = *index;
+                    if job.control.check().is_err() {
+                        return None;
+                    }
+                    if prepared.is_dead(at, context) {
+                        return Some(Ok(None));
+                    }
+                    unheld(index).then(|| {
+                        let oriented = window.oriented(&walks[at]);
+                        scratch.join_shared(prepared, walks, at, oriented, window.start, context)
                     })
                 };
                 task.iter().map(join).collect()
