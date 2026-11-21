@@ -9,9 +9,9 @@ use super::plan::{PLAN_FILE, Pin, Plan, etag_file, header_starts};
 use super::seed_file::{HEADER_BYTES, verify_part};
 use super::sources::{IndexHead, Location};
 use super::{AtPath, IndexError};
+use crate::RandomSet;
 use crate::storage::{LocalFile, ReadAt};
 use rayon::prelude::*;
-use std::collections::HashSet;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
@@ -189,7 +189,7 @@ fn remove_obsolete(plan: &Plan, cache: &Path) -> Result<(), IndexError> {
     };
     let path = cache.join(&plan.shard).join(PLAN_FILE);
     std::fs::remove_file(&path).at(&path)?;
-    let planned: HashSet<PathBuf> = (plan.pins.iter())
+    let planned: RandomSet<PathBuf> = (plan.pins.iter())
         .map(|pin| plan.pin_path(cache, pin))
         .collect();
     for pin in &previous.pins {

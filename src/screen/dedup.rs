@@ -5,8 +5,8 @@
 
 use super::ScreenError;
 use crate::align::{
-    Anchor, AnchorConfig, CHAINING_BYTES, Chain, DRIFT_MARGIN, FIRST_EXTENSION,
-    SINGLE_ANCHOR_BASES, Strand, anchor_bytes_for, chain_anchor_slice, split_by_drift,
+    Anchor, AnchorConfig, CHAINING_BYTES, Chain, DRIFT_MARGIN, FIRST_EXTENSION, Strand,
+    anchor_bytes_for, chain_anchor_slice, split_by_drift,
 };
 use crate::decide::Fragment;
 use crate::index::PackedSequence;
@@ -16,8 +16,8 @@ use crate::search::{
 };
 use crate::seeds::{base_code, kmers};
 use crate::storage::lock;
+use crate::{FastMap, fast_hasher};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use std::ops::Range;
@@ -808,12 +808,7 @@ fn exact_chains_needed_margin(
     if !rev.is_empty() {
         raw_chains.extend(chain_anchor_slice(table, rev, params.max_examined).ok()?);
     }
-    let fewest = if params.query_len <= u64::from(SINGLE_ANCHOR_BASES) {
-        1
-    } else {
-        params.min_anchors
-    };
-    debug_assert_eq!(fewest, table.fewest_anchors());
+    let fewest = table.fewest_anchors();
     let max_drift = u32::try_from(params.max_drift).ok()?;
     let parts: Vec<Chain> = raw_chains
         .iter()
@@ -1145,7 +1140,7 @@ pub(super) fn build_dedup_plan_with_cap(
         .collect();
 
     let mut parsed: Vec<WindowScan> = Vec::with_capacity(scanned.len());
-    let mut freq: FxHashMap<CoreBucketKey, usize> = FxHashMap::default();
+    let mut freq: FastMap<CoreBucketKey, usize> = FastMap::default();
     for item in scanned {
         let item = item?;
         if let WindowScan::HasHits {
@@ -1187,8 +1182,8 @@ pub(super) fn build_dedup_plan_with_cap(
     struct PendingGroup {
         members: Vec<WindowRef>,
     }
-    let mut buckets: FxHashMap<CoreBucketKey, Vec<usize>> = FxHashMap::default();
-    let mut rep_bases: FxHashMap<usize, Vec<u8>> = FxHashMap::default();
+    let mut buckets: FastMap<CoreBucketKey, Vec<usize>> = FastMap::default();
+    let mut rep_bases: FastMap<usize, Vec<u8>> = FastMap::default();
     let mut pending_groups: Vec<PendingGroup> = Vec::new();
     let mut retained_rep_bytes = 0usize;
     let mut cand_buf: Vec<u8> = Vec::new();
@@ -1402,7 +1397,7 @@ fn scan_window(
     };
 
     let core = &scratch[win_ref.core_lo..win_ref.core_hi];
-    let mut hasher = rustc_hash::FxHasher::default();
+    let mut hasher = fast_hasher();
     core.hash(&mut hasher);
     eff_cut_left.hash(&mut hasher);
     eff_cut_right.hash(&mut hasher);

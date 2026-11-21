@@ -5,8 +5,8 @@
 
 use super::batch::visit_contigs;
 use super::{ScreenConfig, ScreenError};
+use crate::FastSet;
 use crate::search::SearchControl;
-use rustc_hash::FxHashSet;
 use std::io::Write;
 use std::path::Path;
 
@@ -25,7 +25,7 @@ pub(super) fn write_contigs(
     name: &str,
     config: &ScreenConfig,
     directory: &Path,
-    chosen: &FxHashSet<u32>,
+    chosen: &FastSet<u32>,
     control: SearchControl<'_>,
 ) -> Result<(), ScreenError> {
     if chosen.is_empty() {
@@ -51,7 +51,7 @@ pub(super) fn write_contigs(
 pub(super) fn write_retained_contigs(
     name: &str,
     directory: &Path,
-    chosen: &FxHashSet<u32>,
+    chosen: &FastSet<u32>,
     retained: &[RetainedContig],
     control: SearchControl<'_>,
 ) -> Result<(), ScreenError> {

@@ -81,6 +81,9 @@ pub struct Seeder {
     passes: Vec<u64>,
 }
 
+/// Batch size emitted by [`Seeder::query_kmer_hashes`].
+pub(crate) const HASH_BATCH: usize = 64;
+
 impl Seeder {
     /// Prepares the entropy table of a valid scheme.
     pub fn new(scheme: SeedScheme) -> Result<Self, SeedError> {
@@ -507,7 +510,6 @@ impl Seeder {
     /// with non-empty slices of up to 64 hashes so callers can probe filters in prefetched batches
     /// without per-k-mer position/strand packing or closure branches.
     pub(crate) fn query_kmer_hashes(&self, query: &[u8], mut emit: impl FnMut(&[u64])) {
-        const HASH_BATCH: usize = 64;
         let k = usize::from(self.scheme.k);
         let mask = kmer_mask(k as u32);
         let rev_shift = 2 * (k - 1);

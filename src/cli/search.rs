@@ -7,6 +7,7 @@ use super::memory::{MemoryPlan, align_budget_from, free_room};
 use super::rule::RuleArgs;
 use super::storage::{CacheArgs, ShardStorage, is_s3, shard_name};
 use super::{CliError, output_writer};
+use crate::RandomMap;
 use crate::index::Shard;
 use crate::loss::MaxMiss;
 use crate::report::{
@@ -21,7 +22,6 @@ use crate::service::{SearchRequest, SearchSettings, ServiceError, bind, parse_ad
 use crate::storage::lock;
 use clap::{Args, ValueEnum};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
-use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -330,7 +330,7 @@ struct LocalRun<'a> {
     pool: Option<&'a rayon::ThreadPool>,
     shards: &'a [NamedShard],
     searchers: &'a [Searcher<'a>],
-    names: Vec<HashMap<&'a str, u32>>,
+    names: Vec<RandomMap<&'a str, u32>>,
     first_of: Vec<usize>,
     parts_of: Vec<(bool, bool)>,
     plan: MemoryPlan,

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::dense::Walk;
+use crate::FastMap;
 use crate::align::BandConfig;
 use crate::align::anchors::QueryTable;
 use crate::align::cigar::{counts, push_run_len};
@@ -11,7 +12,6 @@ use crate::align::{
     bases_match_mask_u64, first_high_bit_byte, known_bases,
 };
 use crate::seeds::base_code;
-use rustc_hash::FxHashMap;
 
 /// The ungapped alignment of one walk. `oriented` is the window on the walk's strand (the
 /// reverse complement for the reverse strand); the window starts `offset` bases into the contig.
@@ -80,7 +80,7 @@ pub fn gap_continuation(
     oriented: &[u8],
     table: &QueryTable,
     config: BandConfig,
-    distances: &mut FxHashMap<u64, (u32, u32)>,
+    distances: &mut FastMap<u64, (u32, u32)>,
 ) -> Result<bool, AlignmentError> {
     let query = table.query();
     let a = usize::from(table.anchors().a);

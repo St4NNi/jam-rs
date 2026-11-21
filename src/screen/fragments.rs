@@ -10,6 +10,7 @@ use super::dedup::{
     prepared_bytes_upper, verify_trimmed_projection,
 };
 use super::turn::{slice_alignment, swap_roles};
+use crate::FastMap;
 use crate::align::{Alignment, AlignmentConfig, CHAINING_BYTES, Interval, anchor_bytes_for};
 use crate::decide::{DecisionRule, Fragment};
 use crate::index::{SeedLocation, Shard};
@@ -22,7 +23,6 @@ use crate::search::{
     read_entry_locations,
 };
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 
 /// An entry contig, the query of the screen: the entry and the contig within it.
 pub(super) type EntryContig = (u32, u32);
@@ -310,8 +310,8 @@ impl BatchAlignment<'_> {
         let mut outcomes: Vec<Option<FirstPass>> = (0..located.len()).map(|_| None).collect();
         let mut group_outcomes: Vec<Option<GroupOutcome>> =
             (0..plan.groups.len()).map(|_| None).collect();
-        let mut unique_outcomes: FxHashMap<(usize, usize, usize), SingleWindowOutcome> =
-            FxHashMap::default();
+        let mut unique_outcomes: FastMap<(usize, usize, usize), SingleWindowOutcome> =
+            FastMap::default();
         for res in job_results {
             match res? {
                 Stage3JobOut::Direct(index, outcome) => outcomes[index] = Some(outcome),
@@ -631,7 +631,7 @@ impl BatchAlignment<'_> {
         cand_index: usize,
         plan: &DedupPlan,
         group_outcomes: &[Option<GroupOutcome>],
-        unique_outcomes: &FxHashMap<(usize, usize, usize), SingleWindowOutcome>,
+        unique_outcomes: &FastMap<(usize, usize, usize), SingleWindowOutcome>,
     ) -> Result<FirstPass, ScreenError> {
         let entry = candidate.located.entry;
         let is_single_window = candidate.located.alignment_windows.len() == 1

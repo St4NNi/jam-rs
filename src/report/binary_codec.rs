@@ -205,7 +205,7 @@ pub(super) fn encode_single_entry_block(
     plasmid_id: u32,
     assembly_id: u32,
 ) -> Vec<u8> {
-    let mut local_map: std::collections::HashMap<&str, u32> = std::collections::HashMap::new();
+    let mut local_map: crate::RandomMap<&str, u32> = crate::RandomMap::new();
     let mut local_names: Vec<&str> = Vec::with_capacity(entry.contigs.len());
     let mut contig_ids = Vec::with_capacity(entry.contigs.len());
     for c in &entry.contigs {

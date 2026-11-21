@@ -8,11 +8,11 @@ use super::packed::{BASES_AT, BLOCK_BYTES};
 use super::plan::{Pin, Place, Plan, etag_file, header_starts};
 use super::shard::ContigTables;
 use super::{AtPath, IndexError};
+use crate::RandomMap;
 use crate::storage::{
     BlockCache, ChangeHook, Checked, LocalFile, MappedFile, PinnedPages, PinnedSource, ReadAt,
     S3Config, S3Object,
 };
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -237,10 +237,10 @@ pub(crate) struct ShardFiles {
     files: Vec<FileRecord>,
     cache: Option<Arc<BlockCache>>,
     /// The pins of the plan with their local files, by file name relative to the shard.
-    pins: HashMap<String, Vec<(Pin, PathBuf)>>,
+    pins: RandomMap<String, Vec<(Pin, PathBuf)>>,
     /// Where the header pages of the manifest's entries start, by sequence file name, for the
     /// files whose headers are pinned.
-    header_pages: HashMap<String, Vec<u64>>,
+    header_pages: RandomMap<String, Vec<u64>>,
     /// The seeds file as a record: its size, and the manifest digest as its key.
     seeds: FileRecord,
     /// The sequence files, each opened at its first use.
@@ -256,7 +256,7 @@ impl ShardFiles {
         options: &ShardOptions,
         head: &IndexHead,
     ) -> Result<Self, IndexError> {
-        let mut pins: HashMap<String, Vec<(Pin, PathBuf)>> = HashMap::new();
+        let mut pins: RandomMap<String, Vec<(Pin, PathBuf)>> = RandomMap::new();
         if let Some(cache) = &options.pins
             && let Some(plan) = Plan::read(cache, &head.digest)?
         {

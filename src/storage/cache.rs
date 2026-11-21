@@ -4,12 +4,12 @@
 
 use super::counts::count_blocks;
 use super::{ReadAt, ReadCost, StorageError, checked_end, lock};
+use crate::FastMap;
 use foyer::{
     BlockEngineConfig, Code, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder,
     HybridCacheEntry, HybridCachePolicy, PsyncIoEngineConfig, RecoverMode, Spawner,
 };
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use hashbrown::hash_map::Entry;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::ops::RangeInclusive;
@@ -107,7 +107,7 @@ pub struct BlockCache {
     /// Room for the bytes of fetches in flight, and all of it.
     fetch_room: (Arc<Semaphore>, u32),
     /// Blocks being fetched now, so another read waits for them instead of asking again.
-    in_flight: Mutex<HashMap<BlockKey, Arc<Fetch>>>,
+    in_flight: Mutex<FastMap<BlockKey, Arc<Fetch>>>,
     runtime: Handle,
 }
 

@@ -7,6 +7,7 @@
 
 use super::dense::Walk;
 use super::ungapped::{oriented_alignment, walk_alignment};
+use crate::FastMap;
 use crate::align::BandConfig;
 use crate::align::anchors::QueryTable;
 use crate::align::cigar::{append_runs, counts};
@@ -15,7 +16,6 @@ use crate::align::{
     Alignment, AlignmentError, EditCounts, EditRun, bases_match, bases_match_mask_u64,
 };
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -105,7 +105,7 @@ pub struct JoinScratch {
     wfa: WfaWorkspace,
     piece: Vec<u8>,
     /// Memoized gap piece alignments `(before_idx, next_idx)` within the prepared window.
-    gap_cache: FxHashMap<(u32, u32), CachedPiece>,
+    gap_cache: FastMap<(u32, u32), CachedPiece>,
     /// Flat edit runs referenced by `gap_cache`.
     gap_runs: Vec<EditRun>,
     #[cfg(test)]

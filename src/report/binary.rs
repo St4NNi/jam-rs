@@ -5,9 +5,9 @@
 // SPDX-License-Identifier: MIT
 
 use super::binary_codec::{encode_entry, put_var_u64};
+use crate::RandomMap;
 use crate::screen::{AssemblyFailure, AssemblySummary, ScreenEntry};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::io::Write;
 use thiserror::Error;
 
@@ -173,22 +173,19 @@ pub(super) struct WireFailure {
 
 #[derive(Default)]
 struct StringTable {
-    by_name: HashMap<String, u32>,
+    by_name: RandomMap<String, u32>,
     pending: Vec<String>,
     total: u32,
 }
 
 impl StringTable {
     fn intern(&mut self, value: &str) -> u32 {
-        if let Some(&id) = self.by_name.get(value) {
-            return id;
-        }
-        let id = self.total;
-        self.total += 1;
-        let owned = value.to_string();
-        self.by_name.insert(owned.clone(), id);
-        self.pending.push(owned);
-        id
+        *self.by_name.entry_ref(value).or_insert_with(|| {
+            let id = self.total;
+            self.total += 1;
+            self.pending.push(value.to_string());
+            id
+        })
     }
 
     fn has_pending(&self) -> bool {
@@ -204,7 +201,7 @@ pub struct BinaryScreenWriter<W: Write> {
     max_block_raw_bytes: usize,
     entries_dict: StringTable,
     assemblies_dict: StringTable,
-    block_contigs_map: HashMap<String, u32>,
+    block_contigs_map: RandomMap<String, u32>,
     block_contigs: Vec<String>,
     entry_buf: Vec<u8>,
     entry_count: u32,
@@ -229,7 +226,7 @@ impl<W: Write> BinaryScreenWriter<W> {
             max_block_raw_bytes: DEFAULT_MAX_BLOCK_RAW_BYTES,
             entries_dict: StringTable::default(),
             assemblies_dict: StringTable::default(),
-            block_contigs_map: HashMap::new(),
+            block_contigs_map: RandomMap::new(),
             block_contigs: Vec::new(),
             entry_buf: Vec::new(),
             entry_count: 0,
@@ -254,14 +251,11 @@ impl<W: Write> BinaryScreenWriter<W> {
     }
 
     fn intern_block_contig(&mut self, name: &str) -> u32 {
-        if let Some(&id) = self.block_contigs_map.get(name) {
-            return id;
-        }
-        let id = self.block_contigs.len() as u32;
-        let owned = name.to_string();
-        self.block_contigs_map.insert(owned.clone(), id);
-        self.block_contigs.push(owned);
-        id
+        *self.block_contigs_map.entry_ref(name).or_insert_with(|| {
+            let id = self.block_contigs.len() as u32;
+            self.block_contigs.push(name.to_string());
+            id
+        })
     }
 
     /// Appends one `ScreenEntry` losslessly and returns `(entry_block_index, pair_offset)` so

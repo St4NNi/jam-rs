@@ -10,7 +10,7 @@ use super::records::{ScreenContig, ScreenEntry};
 use crate::align::Interval;
 use crate::decide::{DecisionRule, Fragment};
 use crate::search::SearchControl;
-use rustc_hash::{FxHashMap, FxHashSet};
+use crate::{FastMap, FastSet};
 
 /// How an entry contig aligns to one assembly contig.
 #[derive(Clone, Copy, Debug)]
@@ -23,17 +23,17 @@ struct ContigScore {
 /// The contig rule and the closest margin applied to the fragments of every entry contig.
 struct ContigScores {
     /// The assembly contigs that count for each entry contig; `None` when every contig counts.
-    allowed: Option<FxHashMap<EntryContig, FxHashSet<u32>>>,
-    scores: FxHashMap<(EntryContig, u32), ContigScore>,
+    allowed: Option<FastMap<EntryContig, FastSet<u32>>>,
+    scores: FastMap<(EntryContig, u32), ContigScore>,
     /// The best score any entry contig reaches for an assembly contig.
-    best: FxHashMap<u32, f64>,
+    best: FastMap<u32, f64>,
     /// For how many entry contigs each assembly contig counts.
-    entries: FxHashMap<u32, u32>,
+    entries: FastMap<u32, u32>,
 }
 
 /// The bases of each assembly contig that the fragments align, counted once.
-fn aligned_bases<'a>(fragments: impl Iterator<Item = &'a Fragment>) -> FxHashMap<u32, u64> {
-    let mut intervals: FxHashMap<u32, Vec<Interval>> = FxHashMap::default();
+fn aligned_bases<'a>(fragments: impl Iterator<Item = &'a Fragment>) -> FastMap<u32, u64> {
+    let mut intervals: FastMap<u32, Vec<Interval>> = FastMap::default();
     for fragment in fragments {
         let interval = fragment.alignment.contig_interval;
         intervals
@@ -51,16 +51,16 @@ fn aligned_bases<'a>(fragments: impl Iterator<Item = &'a Fragment>) -> FxHashMap
 /// enough identity (the contig rule) and, with a margin, when no other entry contig is closer to
 /// it by more than the margin.
 fn contig_scores(
-    found: &FxHashMap<EntryContig, Vec<Fragment>>,
+    found: &FastMap<EntryContig, Vec<Fragment>>,
     contigs: &[AssemblyContig],
     rule: &DecisionRule,
     closest_margin: Option<f64>,
 ) -> ContigScores {
-    let mut scores = FxHashMap::default();
-    let mut best: FxHashMap<u32, f64> = FxHashMap::default();
+    let mut scores = FastMap::default();
+    let mut best: FastMap<u32, f64> = FastMap::default();
     for (&key, fragments) in found {
         let aligned = aligned_bases(fragments.iter());
-        let mut pairing: FxHashMap<u32, (u64, u64)> = FxHashMap::default();
+        let mut pairing: FastMap<u32, (u64, u64)> = FastMap::default();
         for fragment in fragments {
             let counts = fragment.counts();
             let total = pairing.entry(fragment.contig_index).or_default();
@@ -85,7 +85,7 @@ fn contig_scores(
         || closest_margin.is_some();
     let allowed = restricted.then(|| {
         let margin = closest_margin.unwrap_or(f64::INFINITY);
-        let mut allowed: FxHashMap<EntryContig, FxHashSet<u32>> = FxHashMap::default();
+        let mut allowed: FastMap<EntryContig, FastSet<u32>> = FastMap::default();
         for (&(key, contig), found) in &scores {
             if found.score >= best[&contig] - margin {
                 allowed.entry(key).or_default().insert(contig);
@@ -93,7 +93,7 @@ fn contig_scores(
         }
         allowed
     });
-    let mut entries: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut entries: FastMap<u32, u32> = FastMap::default();
     for &(key, contig) in scores.keys() {
         let counts = allowed
             .as_ref()
@@ -117,7 +117,7 @@ pub(super) type EntryContigName<'a> =
 /// Decides every entry contig from its fragments over the contigs of the assembly and returns
 /// those that are reported, by entry and contig.
 pub(super) fn decide_entries(
-    mut found: FxHashMap<EntryContig, Vec<Fragment>>,
+    mut found: FastMap<EntryContig, Vec<Fragment>>,
     contigs: &[AssemblyContig],
     rule: &DecisionRule,
     closest_margin: Option<f64>,

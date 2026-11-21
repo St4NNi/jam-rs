@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: MIT
 
 use super::binary::BinaryError;
+use crate::FastSet;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
@@ -253,7 +254,7 @@ fn merge_forward_dedup(
     mut emit: impl FnMut(ForwardRecord) -> Result<(), BinaryError>,
 ) -> Result<(), BinaryError> {
     let mut current_plasmid: Option<u32> = None;
-    let mut seen_assemblies: HashSet<u32> = HashSet::new();
+    let mut seen_assemblies: FastSet<u32> = FastSet::default();
     merge_forward_slice(in_mem, runs, |rec| {
         if current_plasmid != Some(rec.plasmid_id) {
             current_plasmid = Some(rec.plasmid_id);

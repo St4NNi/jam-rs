@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::lock;
+use crate::RandomMap;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -86,9 +86,9 @@ enum Check {
 
 #[derive(Default)]
 struct Inner {
-    checks: HashMap<String, Check>,
+    checks: RandomMap<String, Check>,
     /// Each ETag with its version number.
-    etags: HashMap<String, (String, u64)>,
+    etags: RandomMap<String, (String, u64)>,
     log: Option<(PathBuf, File)>,
 }
 
@@ -206,7 +206,7 @@ impl EtagBook {
         std::fs::create_dir_all(directory)?;
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let mut loaded = HashMap::new();
+        let mut loaded = RandomMap::new();
         for line in text.lines() {
             match line.split_once('\t') {
                 Some((location, "")) => loaded.remove(location),

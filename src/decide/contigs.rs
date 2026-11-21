@@ -4,7 +4,7 @@
 
 use super::Fragment;
 use crate::align::{EditCounts, Interval};
-use std::collections::{HashMap, HashSet};
+use crate::{FastMap, FastSet};
 
 /// The fragments of the contigs that count: `min_coverage` of their bases lie in fragments that
 /// reach `min_identity` together. A contig that only shares a gene or a repeat with the query
@@ -15,8 +15,8 @@ pub(super) fn counted_contig_fragments(
     min_identity: f64,
     contig_length: impl Fn(u32) -> u64,
 ) -> Vec<Fragment> {
-    let mut spans: HashMap<u32, Vec<Interval>> = HashMap::new();
-    let mut contig_counts: HashMap<u32, EditCounts> = HashMap::new();
+    let mut spans: FastMap<u32, Vec<Interval>> = FastMap::default();
+    let mut contig_counts: FastMap<u32, EditCounts> = FastMap::default();
     for fragment in &fragments {
         let contig = fragment.contig_index;
         spans
@@ -25,7 +25,7 @@ pub(super) fn counted_contig_fragments(
             .push(fragment.alignment.contig_interval);
         *contig_counts.entry(contig).or_default() += fragment.counts();
     }
-    let counted: HashSet<u32> = contig_counts
+    let counted: FastSet<u32> = contig_counts
         .into_iter()
         .filter(|&(contig, counts)| {
             let union = Interval::union(spans.remove(&contig).unwrap_or_default());

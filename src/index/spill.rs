@@ -12,9 +12,9 @@ use super::seed_file::{
 };
 use super::seed_writer::{SeedFileShape, SeedWriter, WrittenSeeds};
 use super::{AtPath, IndexError};
+use crate::FastMap;
 use crate::storage::lock;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -369,7 +369,7 @@ fn count_color_sets(
                         return Ok(());
                     }
                     let mut local = LocalColorCounter::default();
-                    let mut local_entries: FxHashMap<u32, u64> = FxHashMap::default();
+                    let mut local_entries: FastMap<u32, u64> = FastMap::default();
                     let mut encoded = Vec::new();
                     let mut seeds = 0u64;
                     for_each_key(&records, |_, set_entries, group| {

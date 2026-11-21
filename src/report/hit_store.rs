@@ -16,8 +16,8 @@ use super::pgcopy::{
     DEFAULT_PAGE_SIZE, ORIENTATION_BY_PLASMID, ORIENTATION_BY_SAMPLE, PackedPageEntry,
     PgCopyWriter, encode_packed_page, postgres_schema_sql,
 };
+use crate::RandomMap;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -98,20 +98,17 @@ pub struct PlasmidBlockRange {
 
 #[derive(Default)]
 struct Interner {
-    map: HashMap<String, u32>,
+    map: RandomMap<String, u32>,
     list: Vec<String>,
 }
 
 impl Interner {
     fn intern(&mut self, value: &str) -> u32 {
-        if let Some(&id) = self.map.get(value) {
-            return id;
-        }
-        let id = self.list.len() as u32;
-        let owned = value.to_string();
-        self.map.insert(owned.clone(), id);
-        self.list.push(owned);
-        id
+        *self.map.entry_ref(value).or_insert_with(|| {
+            let id = self.list.len() as u32;
+            self.list.push(value.to_string());
+            id
+        })
     }
 }
 

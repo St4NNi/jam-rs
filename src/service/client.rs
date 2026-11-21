@@ -7,10 +7,10 @@ use super::protocol::{
     ALPN, AlignReply, AlignTask, MessageReader, MessageWriter, RawReplyKind, Reply, SearchRequest,
     WireRequest, classify_reply_frame, framed, receive, receive_raw, send,
 };
+use crate::RandomMap;
 use crate::storage::lock;
 use iroh::endpoint::Connection;
 use iroh::{Endpoint, EndpointAddr, EndpointId};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio_util::bytes::Bytes;
 
@@ -30,7 +30,7 @@ pub(super) struct PeerStream {
 /// Persistent QUIC connection pool to peer servers, keyed by peer `EndpointId`.
 #[derive(Default)]
 pub struct PeerPool {
-    slots: Mutex<HashMap<EndpointId, Arc<tokio::sync::Mutex<Option<Connection>>>>>,
+    slots: Mutex<RandomMap<EndpointId, Arc<tokio::sync::Mutex<Option<Connection>>>>>,
 }
 
 impl PeerPool {

@@ -5,11 +5,11 @@
 use super::counts::{count_failed, count_in_flight, count_s3};
 use super::etags::{EtagBook, Latch, Start, changed_error, version_of};
 use super::{ReadAt, ReadCost, StorageError, checked_end, lock};
+use crate::RandomMap;
 use opendal::Operator;
 use opendal::layers::{ConcurrentLimitLayer, RetryEvent, RetryLayer, TimeoutLayer};
 use opendal::services::S3;
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
@@ -54,7 +54,7 @@ pub struct S3Config {
     in_flight: ConcurrentLimitLayer,
     runtime: Handle,
     /// One operator per bucket, built at the first open.
-    operators: Arc<Mutex<HashMap<String, Operator>>>,
+    operators: Arc<Mutex<RandomMap<String, Operator>>>,
     /// The ETags of the objects read so far.
     etags: Arc<EtagBook>,
     /// Sends requests without signing them (tests against a local store).

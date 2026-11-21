@@ -5,12 +5,12 @@
 use super::ScreenError;
 use super::batch::Batch;
 use super::key_filter::KeyFilter;
+use crate::FastMap;
 use crate::index::{ColorSets, SeedFile, StoredSeed, seed_key};
 use crate::search::SearchControl;
 use crate::search::{FoundSeeds, QueryKmers};
-use crate::seeds::Seeder;
+use crate::seeds::{HASH_BATCH, Seeder};
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
 
 /// The part of the expected seeds that a contig or a set of contigs must share with an entry to
 /// go on: seeds spread unevenly, some differences are insertions, and a contig may end inside a
@@ -75,7 +75,7 @@ pub(super) fn found_seeds(
         .map(|(index, piece)| {
             control.check()?;
             let mut hashes = Vec::new();
-            let mut buf = [(0u64, 0u64); 64];
+            let mut buf = [(0u64, 0u64); HASH_BATCH];
             let bases = &batch.bases[piece.start as usize..piece.end() as usize];
             seeder.query_kmer_hashes(bases, |chunk| {
                 for (dst, &hash) in buf.iter_mut().zip(chunk) {
@@ -141,8 +141,8 @@ pub(super) fn survey(
 
 /// The seeds of one piece that each entry holds, by the color sets of the stored seeds. Their
 /// keys keep enough hash bits that false seed hits are rare.
-fn shared_seeds(color_sets: &ColorSets, found: &[PieceSeed]) -> FxHashMap<u32, u64> {
-    let mut shared: FxHashMap<u32, u64> = FxHashMap::default();
+fn shared_seeds(color_sets: &ColorSets, found: &[PieceSeed]) -> FastMap<u32, u64> {
+    let mut shared: FastMap<u32, u64> = FastMap::default();
     for same in found.chunk_by(|a, b| a.stored.color_set == b.stored.color_set) {
         for &entry in color_sets
             .entries(same[0].stored.color_set)
@@ -157,7 +157,7 @@ fn shared_seeds(color_sets: &ColorSets, found: &[PieceSeed]) -> FxHashMap<u32, u
 /// The entries that a piece of `length` bases counts for, from the seeds it shares with each.
 fn counted_entries(
     seeder: &Seeder,
-    shared: FxHashMap<u32, u64>,
+    shared: FastMap<u32, u64>,
     length: f64,
     limits: SurveyLimits,
 ) -> Vec<(u32, u64)> {
@@ -191,7 +191,7 @@ pub(super) fn kept_seed_hits(
     kmers: &QueryKmers,
     found: &[PieceSeed],
     color_sets: &ColorSets,
-    kept: &FxHashMap<u32, Vec<u32>>,
+    kept: &FastMap<u32, Vec<u32>>,
 ) -> Vec<(u32, Vec<u32>)> {
     let seed_of = |hash: u64| {
         kmers
@@ -202,7 +202,7 @@ pub(super) fn kept_seed_hits(
     };
     let mut by_color_set: Vec<&PieceSeed> = found.iter().collect();
     by_color_set.sort_unstable_by_key(|seed| seed.stored.color_set.0);
-    let mut seed_hits: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    let mut seed_hits: FastMap<u32, Vec<u32>> = FastMap::default();
     for same in by_color_set.chunk_by(|a, b| a.stored.color_set == b.stored.color_set) {
         let entries: Vec<u32> = color_sets
             .entries(same[0].stored.color_set)

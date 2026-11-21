@@ -7,10 +7,10 @@ use super::bound::CoverageBound;
 use super::control::SearchControl;
 use super::error::SearchError;
 use super::query::QueryKmers;
+use crate::FastMap;
 use crate::index::{ColorSetId, ColorSets, SeedFile, StoredSeed, seed_key};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::time::Instant;
 
 /// Distinct query k-mers that one parallel step looks up or expands.
@@ -448,7 +448,7 @@ fn frequent_starts(
             }
         }
     }
-    let mut ids: HashMap<Vec<u32>, u32> = HashMap::new();
+    let mut ids: FastMap<Vec<u32>, u32> = FastMap::default();
     let mut held_starts: Vec<Vec<u32>> = Vec::new();
     let held = sets
         .into_iter()

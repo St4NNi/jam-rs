@@ -579,7 +579,7 @@ fn get_or_prepare_query(
     circular: bool,
     config: &AlignStageConfig,
 ) -> Result<Arc<PreparedQuery>, ServiceError> {
-    let mut hasher = rustc_hash::FxHasher::default();
+    let mut hasher = crate::fast_hasher();
     bases.hash(&mut hasher);
     let hash = hasher.finish();
     {

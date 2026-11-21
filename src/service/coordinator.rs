@@ -13,6 +13,7 @@ use super::protocol::{
 };
 use super::server::{ActiveGuard, BUSY, Server};
 use super::shard::ServedShard;
+use crate::FastMap;
 use crate::index::Shard;
 use crate::report::Dropped;
 use crate::search::{
@@ -21,7 +22,7 @@ use crate::search::{
 };
 use crate::storage::lock;
 use iroh::{Endpoint, EndpointAddr};
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -150,7 +151,7 @@ pub(super) struct PeerStealBridge {
     available: AtomicBool,
     closed: AtomicBool,
     next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, std::sync::mpsc::SyncSender<StealOutcome>>>,
+    pending: Mutex<FastMap<u64, std::sync::mpsc::SyncSender<StealOutcome>>>,
 }
 
 impl PeerStealBridge {

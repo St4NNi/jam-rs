@@ -197,7 +197,7 @@ pub(crate) fn choose_bucket_bits(seeds: u64) -> u8 {
 
 /// Checks that entry names are valid file names and distinct.
 pub(crate) fn check_names<'a>(names: impl Iterator<Item = &'a str>) -> Result<(), IndexError> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = crate::RandomSet::new();
     for name in names {
         let valid = !name.is_empty()
             && name != "."

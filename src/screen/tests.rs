@@ -1840,11 +1840,11 @@ fn dedup_custom_band_width_case4b_parity() {
         }
         query_d[q_idx] = b;
     }
-    let mut q15_d = rustc_hash::FxHashSet::default();
+    let mut q15_d = crate::FastSet::default();
     crate::seeds::kmers(&query_d, 15, |km| {
         q15_d.insert(km.canonical());
     });
-    let scrub_15 = |buf: &mut [u8], q15: &rustc_hash::FxHashSet<u64>| {
+    let scrub_15 = |buf: &mut [u8], q15: &crate::FastSet<u64>| {
         for _ in 0..4 {
             let mut hits = Vec::new();
             crate::seeds::kmers(buf, 15, |km| {
@@ -2011,7 +2011,7 @@ fn dedup_dropped_c0_interleaved_diagonals_case4b_parity() {
     }
     query_bases[q0 + 500..q0 + 523].copy_from_slice(&best_23);
 
-    let mut q15 = rustc_hash::FxHashSet::default();
+    let mut q15 = crate::FastSet::default();
     crate::seeds::kmers(&query_bases, 15, |km| {
         q15.insert(km.canonical());
     });
@@ -2266,7 +2266,7 @@ fn dedup_indel_mosaic_case4b_reused_and_parity() {
     .concat();
     assert!(query_28kb.len() > 24_000);
 
-    let mut q15_main = rustc_hash::FxHashSet::default();
+    let mut q15_main = crate::FastSet::default();
     crate::seeds::kmers(&query_28kb, 15, |km| {
         q15_main.insert(km.canonical());
     });
@@ -2489,7 +2489,7 @@ fn dedup_indel_mosaic_case4b_reused_and_parity() {
     }
     q_drift[q0 + 500..q0 + 523].copy_from_slice(&best_23);
 
-    let mut q15 = rustc_hash::FxHashSet::default();
+    let mut q15 = crate::FastSet::default();
     crate::seeds::kmers(&q_drift, 15, |km| {
         q15.insert(km.canonical());
     });

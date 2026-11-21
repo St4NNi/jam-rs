@@ -21,8 +21,8 @@ use crate::search::QueryKmers;
 use crate::search::{SearchControl, Stopped, install};
 use crate::seeds::Seeder;
 use crate::storage::lock;
+use crate::{FastMap, FastSet};
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -88,9 +88,9 @@ type BatchSeeds = (Vec<PieceSeed>, ColorSets);
 /// renumbered to it.
 fn kept_subset(
     batch: &Batch,
-    kept: &FxHashMap<u32, Vec<u32>>,
+    kept: &FastMap<u32, Vec<u32>>,
     (seeds, color_sets): BatchSeeds,
-) -> (Batch, FxHashMap<u32, Vec<u32>>, BatchSeeds) {
+) -> (Batch, FastMap<u32, Vec<u32>>, BatchSeeds) {
     let mut pieces: Vec<u32> = kept.values().flatten().copied().collect();
     pieces.sort_unstable();
     pieces.dedup();
@@ -110,9 +110,9 @@ fn kept_subset(
 /// As `kept_subset`, built directly from a `RetainedBatch` captured during pass 1.
 fn kept_subset_retained(
     retained: &RetainedBatch,
-    kept: &FxHashMap<u32, Vec<u32>>,
+    kept: &FastMap<u32, Vec<u32>>,
     (seeds, color_sets): BatchSeeds,
-) -> (Batch, FxHashMap<u32, Vec<u32>>, BatchSeeds) {
+) -> (Batch, FastMap<u32, Vec<u32>>, BatchSeeds) {
     let mut orig_pieces: Vec<u32> = kept.values().flatten().copied().collect();
     orig_pieces.sort_unstable();
     orig_pieces.dedup();
@@ -221,7 +221,7 @@ impl<'a> Screener<'a> {
         };
         let kept = self.kept_entries(&surveyed)?;
         summary.surveyed_entries = kept.len() as u64;
-        let matched: FxHashSet<u32> = surveyed
+        let matched: FastSet<u32> = surveyed
             .iter()
             .flatten()
             .filter(|found| kept.contains(&found.entry))
@@ -270,7 +270,7 @@ impl<'a> Screener<'a> {
         if self.config.accept.is_active() {
             summary.raw_reported_entries = Some(raw_reported);
         }
-        let mut reported_contigs = FxHashSet::default();
+        let mut reported_contigs = FastSet::default();
         for found in reported {
             let Some(found) = self.config.accept.apply(found, &self.config.rule) else {
                 summary.filtered_entries += 1;
@@ -304,7 +304,7 @@ impl<'a> Screener<'a> {
         path: &Path,
         name: &str,
         directory: &Path,
-        chosen: &FxHashSet<u32>,
+        chosen: &FastSet<u32>,
         retained: Option<&[RetainedContig]>,
         control: SearchControl<'_>,
     ) -> Result<(), ScreenError> {
@@ -423,14 +423,14 @@ impl<'a> Screener<'a> {
 
     /// The entries that the surveyed contigs of the assembly share enough seeds with to cover the
     /// query coverage that is asked for.
-    fn kept_entries(&self, surveyed: &[Vec<Surveyed>]) -> Result<FxHashSet<u32>, ScreenError> {
-        let mut shared: FxHashMap<u32, u64> = FxHashMap::default();
+    fn kept_entries(&self, surveyed: &[Vec<Surveyed>]) -> Result<FastSet<u32>, ScreenError> {
+        let mut shared: FastMap<u32, u64> = FastMap::default();
         for found in surveyed.iter().flatten() {
             *shared.entry(found.entry).or_default() += found.seeds;
         }
         let rule = &self.config.rule;
         let identity = rule.min_identity.max(rule.min_contig_identity);
-        let mut kept = FxHashSet::default();
+        let mut kept = FastSet::default();
         for (entry, seeds) in shared {
             let length = self.query_length(entry);
             let required = rule.min_query_coverage.required_bases(length) as f64;
@@ -454,22 +454,22 @@ impl<'a> Screener<'a> {
         surveyed: &[Vec<Surveyed>],
         mut seeds: Vec<BatchSeeds>,
         mut retained_batches: Vec<Option<RetainedBatch>>,
-        kept: &FxHashSet<u32>,
+        kept: &FastSet<u32>,
         control: SearchControl<'_>,
         summary: &mut AssemblySummary,
-    ) -> Result<FxHashMap<EntryContig, Vec<Fragment>>, ScreenError> {
-        let pieces: Vec<FxHashMap<u32, Vec<u32>>> = surveyed
+    ) -> Result<FastMap<EntryContig, Vec<Fragment>>, ScreenError> {
+        let pieces: Vec<FastMap<u32, Vec<u32>>> = surveyed
             .iter()
             .map(|batch| {
-                let mut pieces: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+                let mut pieces: FastMap<u32, Vec<u32>> = FastMap::default();
                 for found in batch.iter().filter(|found| kept.contains(&found.entry)) {
                     pieces.entry(found.entry).or_default().push(found.piece);
                 }
                 pieces
             })
             .collect();
-        let mut found: FxHashMap<EntryContig, Vec<Fragment>> = FxHashMap::default();
-        if pieces.iter().all(FxHashMap::is_empty) {
+        let mut found: FastMap<EntryContig, Vec<Fragment>> = FastMap::default();
+        if pieces.iter().all(FastMap::is_empty) {
             return Ok(found);
         }
         let aligner = BatchAlignment {
@@ -484,7 +484,7 @@ impl<'a> Screener<'a> {
             control,
         };
         let mut ready = Vec::new();
-        let mut missing = FxHashSet::default();
+        let mut missing = FastSet::default();
         for (index, kept_pieces) in pieces.iter().enumerate() {
             if kept_pieces.is_empty() {
                 continue;
@@ -536,7 +536,7 @@ impl<'a> Screener<'a> {
         }
         if !missing.is_empty() {
             let (sender, receiver) =
-                sync_channel::<(usize, Batch, FxHashMap<u32, Vec<u32>>, BatchSeeds)>(wave_size);
+                sync_channel::<(usize, Batch, FastMap<u32, Vec<u32>>, BatchSeeds)>(wave_size);
             let missing_ref = &missing;
             let pieces_ref = &pieces;
             let mut seeds_slot = seeds;
@@ -625,7 +625,7 @@ impl<'a> Screener<'a> {
         &self,
         aligner: &BatchAlignment<'_>,
         batch: Batch,
-        kept: &FxHashMap<u32, Vec<u32>>,
+        kept: &FastMap<u32, Vec<u32>>,
         (seeds, color_sets): BatchSeeds,
     ) -> Result<BatchFirstPass, ScreenError> {
         let kmers = QueryKmers::new(&self.seeder, &batch.bases, false);

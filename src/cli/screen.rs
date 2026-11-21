@@ -6,6 +6,7 @@ use super::memory::align_budget;
 use super::rule::RuleArgs;
 use super::storage::{CacheArgs, ShardStorage, is_s3};
 use super::{CliError, output_writer, read_list};
+use crate::RandomMap;
 use crate::report::BinaryScreenWriter;
 use crate::screen::{
     AcceptFilter, AssemblyFailure, AssemblySummary, CompactEntry, FILTER_WARNING_BYTES, KeyFilter,
@@ -13,7 +14,6 @@ use crate::screen::{
 };
 use crate::search::{SearchControl, Stopped};
 use clap::{Args, ValueEnum};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -246,7 +246,7 @@ fn assembly_name(path: &Path) -> String {
 /// Fails when two assemblies have the same name, or, with a contig folder, the same contig
 /// file there (`x.fa` and `x.fa.gz` both write `x.fa.gz`), as one would replace the other.
 fn check_names(assemblies: &[PathBuf], contig_dir: bool) -> Result<(), CliError> {
-    let mut seen: HashMap<String, &Path> = HashMap::new();
+    let mut seen: RandomMap<String, &Path> = RandomMap::new();
     for path in assemblies {
         let name = assembly_name(path);
         let key = match name.strip_suffix(".gz") {

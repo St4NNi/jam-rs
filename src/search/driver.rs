@@ -22,6 +22,7 @@ use super::sketch_stage::{
     PossibleEntry, SketchLimits, SketchWork, held_seeds, keep_found_seeds, sketch_stage_known,
 };
 use super::times::{PartStart, PartTime, SearchTimes};
+use crate::FastMap;
 use crate::align::Interval;
 use crate::decide::DecisionRule;
 use crate::index::{PackedSequence, SEED_KEY_BITS, SeedLocation, Shard, StoredSeed, seed_key};
@@ -30,7 +31,7 @@ use crate::seeds::{SeedScheme, Seeder, low_complexity_mask};
 use crate::storage::lock;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -409,7 +410,7 @@ pub struct Searcher<'a> {
 }
 
 /// Lookup plans by query length and form, with the rule and target each is for.
-type Plans = HashMap<(u64, bool), (DecisionRule, MaxMiss, LookupPlan)>;
+type Plans = FastMap<(u64, bool), (DecisionRule, MaxMiss, LookupPlan)>;
 
 impl<'a> Searcher<'a> {
     /// A searcher of `shard`.

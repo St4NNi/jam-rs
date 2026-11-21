@@ -9,7 +9,7 @@ use crate::align::kernel::AlignmentInput;
 use crate::align::{
     Alignment, AlignmentConfig, AlignmentError, AlignmentWorkspace, EditOperation, Interval, Strand,
 };
-use rustc_hash::{FxHashMap, FxHasher};
+use crate::{FastMap, fast_hasher};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
@@ -34,10 +34,10 @@ pub struct DenseResults {
     /// Aligned cell boxes and their best alignment; `None` when no cell scores positive.
     kernels: Vec<(KernelBox, Option<Alignment>)>,
     /// The boxes of `kernels` by a hash of their kernel input, from the `SAME_FROM`th box on.
-    same: FxHashMap<u64, Vec<usize>>,
+    same: FastMap<u64, Vec<usize>>,
     /// Kernel results computed ahead on other threads, by their input; one is taken in place of
     /// running the kernel on that input.
-    ahead: FxHashMap<KernelInput, Option<Alignment>>,
+    ahead: FastMap<KernelInput, Option<Alignment>>,
     /// Whether the kernel results made are kept in `made`, for another loop to take.
     keep_made: bool,
     made: Vec<(KernelInput, Option<Alignment>)>,
@@ -335,7 +335,7 @@ fn box_kernel(
     let (window, offset) = (input.window, input.offset);
     let (aligned, scores) = cells.kernel_input(bases, window, offset, config);
     let key = (results.kernels.len() >= SAME_FROM && !same_off()).then(|| {
-        let mut hasher = FxHasher::default();
+        let mut hasher = fast_hasher();
         (
             cells.strand.is_reverse(),
             scores.band_width,

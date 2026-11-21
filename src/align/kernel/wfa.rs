@@ -19,16 +19,22 @@ const MAX_WFA_PENALTY: i32 = i32::MAX / 4;
 #[cfg(target_arch = "x86_64")]
 const AVX2_WFA_MIN_SPAN: usize = 16;
 
-/// Test hook forcing scalar WFA transitions so tests can verify bit-identical AVX2 parity.
 #[cfg(test)]
-pub(super) static FORCE_SCALAR_WFA: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Test hook forcing scalar WFA transitions so tests can verify bit-identical AVX2 parity.
+    static FORCE_SCALAR_WFA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn set_force_scalar_wfa(force: bool) {
+    FORCE_SCALAR_WFA.with(|flag| flag.set(force));
+}
 
 /// Runtime check for AVX2 WFA transitions (respecting `FORCE_SCALAR_WFA` in tests).
 #[inline(always)]
 fn use_avx2_wfa() -> bool {
     #[cfg(test)]
-    if FORCE_SCALAR_WFA.load(std::sync::atomic::Ordering::Relaxed) {
+    if FORCE_SCALAR_WFA.with(std::cell::Cell::get) {
         return false;
     }
     #[cfg(target_arch = "x86_64")]

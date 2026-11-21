@@ -6,8 +6,8 @@
 use super::ScreenError;
 use crate::align::{EditCounts, EditOperation, Interval};
 use crate::decide::{DecisionRule, Fragment, SelectedFragment};
+use crate::{FastMap, FastSet};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
 
 /// An entry contig (the query of the screen) found in an assembly.
 #[derive(Clone, Debug, Serialize)]
@@ -288,8 +288,9 @@ impl AcceptFilter {
             return Some(entry);
         }
         let original_count = entry.primary.len() + entry.alternatives.len();
-        // 1. O(N) exact fragment deduplication via HashSet, visiting primary before alternatives.
-        let mut seen: HashSet<FragDedupKey> = HashSet::with_capacity(original_count);
+        // 1. O(N) exact fragment deduplication via FastSet, visiting primary before alternatives.
+        let mut seen: FastSet<FragDedupKey> =
+            FastSet::with_capacity_and_hasher(original_count, Default::default());
         let mut deduped: Vec<(bool, u64, Fragment)> = Vec::with_capacity(original_count);
         for selected in std::mem::take(&mut entry.primary) {
             if seen.insert(fragment_dedup_key(&selected.fragment)) {
@@ -314,12 +315,12 @@ impl AcceptFilter {
         }
 
         // 3. Per-contig union share AND per-contig pooled identity check.
-        let contig_lengths: HashMap<u32, u64> =
+        let contig_lengths: FastMap<u32, u64> =
             entry.contigs.iter().map(|c| (c.id, c.length)).collect();
         if self.min_contig_share.is_some() || self.min_pooled_identity.is_some() {
             let union_aligned = contig_union_aligned(deduped.iter().map(|(_, _, f)| f));
             let per_contig = contig_edit_counts(deduped.iter().map(|(_, _, f)| f));
-            let allowed: HashSet<u32> = union_aligned
+            let allowed: FastSet<u32> = union_aligned
                 .iter()
                 .filter(|&(&contig, &aligned)| {
                     let share_ok = self.min_contig_share.is_none_or(|min_share| {
@@ -427,8 +428,8 @@ impl AcceptFilter {
     }
 }
 
-fn contig_union_aligned<'a>(fragments: impl Iterator<Item = &'a Fragment>) -> HashMap<u32, u64> {
-    let mut by_contig: HashMap<u32, Vec<Interval>> = HashMap::new();
+fn contig_union_aligned<'a>(fragments: impl Iterator<Item = &'a Fragment>) -> FastMap<u32, u64> {
+    let mut by_contig: FastMap<u32, Vec<Interval>> = FastMap::default();
     for fragment in fragments {
         by_contig
             .entry(fragment.contig_index)
@@ -443,8 +444,8 @@ fn contig_union_aligned<'a>(fragments: impl Iterator<Item = &'a Fragment>) -> Ha
 
 fn contig_edit_counts<'a>(
     fragments: impl Iterator<Item = &'a Fragment>,
-) -> HashMap<u32, EditCounts> {
-    let mut by_contig: HashMap<u32, EditCounts> = HashMap::new();
+) -> FastMap<u32, EditCounts> {
+    let mut by_contig: FastMap<u32, EditCounts> = FastMap::default();
     for fragment in fragments {
         *by_contig.entry(fragment.contig_index).or_default() += fragment.counts();
     }

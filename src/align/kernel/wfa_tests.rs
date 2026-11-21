@@ -703,7 +703,6 @@ fn align_fast_high_identity_chain_parity() {
 #[test]
 fn wfa_avx2_transitions_match_scalar_and_dp_wide_wavefronts() {
     use super::super::AlignmentWorkspace;
-    use std::sync::atomic::Ordering;
 
     let mut generator = rng(0x57fa_a7c2);
     let (mut wfa_avx2, mut wfa_scalar) = (WfaWorkspace::default(), WfaWorkspace::default());
@@ -756,12 +755,12 @@ fn wfa_avx2_transitions_match_scalar_and_dp_wide_wavefronts() {
                 contig.push(b);
             }
         }
-        FORCE_SCALAR_WFA.store(false, Ordering::Relaxed);
+        set_force_scalar_wfa(false);
         let got_avx2 = wfa_global(&mut wfa_avx2, &query, &contig, config, 800, 1 << 20).unwrap();
-        FORCE_SCALAR_WFA.store(true, Ordering::Relaxed);
+        set_force_scalar_wfa(true);
         let got_scalar =
             wfa_global(&mut wfa_scalar, &query, &contig, config, 800, 1 << 20).unwrap();
-        FORCE_SCALAR_WFA.store(false, Ordering::Relaxed);
+        set_force_scalar_wfa(false);
         assert_eq!(
             got_avx2.as_ref().map(|p| (p.score, &p.runs)),
             got_scalar.as_ref().map(|p| (p.score, &p.runs)),
@@ -821,11 +820,11 @@ fn wfa_avx2_transitions_match_scalar_and_dp_wide_wavefronts() {
             diagonal_offset: 24 + (case as i64 % 7 - 3),
             ..base_cfg
         };
-        FORCE_SCALAR_WFA.store(false, Ordering::Relaxed);
+        set_force_scalar_wfa(false);
         let got_avx2 = wfa_local(&mut wfa_avx2, &query, &contig, config, 220, 1 << 19).unwrap();
-        FORCE_SCALAR_WFA.store(true, Ordering::Relaxed);
+        set_force_scalar_wfa(true);
         let got_scalar = wfa_local(&mut wfa_scalar, &query, &contig, config, 220, 1 << 19).unwrap();
-        FORCE_SCALAR_WFA.store(false, Ordering::Relaxed);
+        set_force_scalar_wfa(false);
         assert_eq!(
             got_avx2
                 .as_ref()
