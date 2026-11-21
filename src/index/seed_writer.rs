@@ -21,7 +21,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// Static zero page for padding writes without per-bucket heap allocations.
-const ZERO_PAGE: [u8; 65_536] = [0u8; 65_536];
+static ZERO_PAGE: [u8; 65_536] = [0u8; 65_536];
 
 /// The shape of a seeds file, fixed before its first bucket.
 #[derive(Clone, Copy, Debug)]
@@ -767,10 +767,9 @@ mod tests {
         (seeds, multi_sets)
     }
 
-    fn encode_group(
-        group: &[(&u64, &(u32, Vec<Vec<u32>>))],
-        check_bits: u32,
-    ) -> (Vec<u8>, Vec<u8>) {
+    type GroupedSeed<'a> = (&'a u64, &'a (u32, Vec<Vec<u32>>));
+
+    fn encode_group(group: &[GroupedSeed<'_>], check_bits: u32) -> (Vec<u8>, Vec<u8>) {
         let mut sketch = Vec::new();
         let checks: Vec<(u64, u32)> = (group.iter())
             .map(|(key, (id, _))| (tier_key(**key) & ((1 << check_bits) - 1), *id))

@@ -15,6 +15,7 @@ pub(crate) fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
 }
 
 /// The u16 at `offset`, or `None` past the end.
+#[cfg(test)]
 pub(crate) fn u16_at(bytes: &[u8], offset: usize) -> Option<u16> {
     let field = bytes.get(offset..offset.checked_add(2)?)?;
     Some(u16::from_le_bytes(field.try_into().ok()?))

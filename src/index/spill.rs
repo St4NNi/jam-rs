@@ -306,8 +306,9 @@ fn read_spill_file(
             .filter(|&end| end <= bytes.len())
             .ok_or_else(damaged)?;
         out.reserve(count);
-        for chunk in bytes[at..payload_end].chunks_exact(8) {
-            let packed = u64::from_le_bytes(chunk.try_into().unwrap());
+        let (chunks, _) = bytes[at..payload_end].as_chunks::<8>();
+        for &chunk in chunks {
+            let packed = u64::from_le_bytes(chunk);
             out.push(SpillRecord {
                 key: key_prefix | (packed >> 32),
                 entry,

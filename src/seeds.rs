@@ -586,7 +586,8 @@ fn is_acgt(byte: u8) -> bool {
 fn find_non_acgt(bytes: &[u8]) -> usize {
     const CHUNK: usize = 32;
     let mut offset = 0;
-    for chunk in bytes.chunks_exact(CHUNK) {
+    let (chunks, tail) = bytes.as_chunks::<CHUNK>();
+    for chunk in chunks {
         let mut all_valid = true;
         for &byte in chunk {
             all_valid &= is_acgt(byte);
@@ -600,7 +601,7 @@ fn find_non_acgt(bytes: &[u8]) -> usize {
         }
         offset += CHUNK;
     }
-    for (index, &byte) in bytes[offset..].iter().enumerate() {
+    for (index, &byte) in tail.iter().enumerate() {
         if !is_acgt(byte) {
             return offset + index;
         }

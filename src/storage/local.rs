@@ -26,7 +26,7 @@ const CEPH_SUPER_MAGIC: i64 = 0x00c3_6400;
 /// Whether a Linux `statfs::f_type` value names tmpfs.
 #[cfg(target_os = "linux")]
 pub(crate) fn is_tmpfs_magic(f_type: i64) -> bool {
-    f_type == libc::TMPFS_MAGIC as i64
+    f_type == libc::TMPFS_MAGIC
 }
 
 /// The Linux filesystem magic of an open file descriptor, if `fstatfs` succeeds.
@@ -172,13 +172,13 @@ mod tests {
     fn tmpfs_detection_matches_magic() {
         #[cfg(target_os = "linux")]
         {
-            assert!(is_tmpfs_magic(libc::TMPFS_MAGIC as i64));
+            assert!(is_tmpfs_magic(libc::TMPFS_MAGIC));
             assert!(!is_tmpfs_magic(CEPH_SUPER_MAGIC));
             assert!(!is_tmpfs_magic(0));
-            if let Ok(shm) = File::open("/dev/shm") {
-                if let Some(magic) = fs_type(&shm) {
-                    assert_eq!(is_tmpfs_file(&shm), is_tmpfs_magic(magic));
-                }
+            if let Ok(shm) = File::open("/dev/shm")
+                && let Some(magic) = fs_type(&shm)
+            {
+                assert_eq!(is_tmpfs_file(&shm), is_tmpfs_magic(magic));
             }
         }
         let directory = tempfile::tempdir().unwrap();
