@@ -12,6 +12,7 @@ use crate::align::anchors::QueryTable;
 use crate::align::cigar::{append_runs, counts};
 use crate::align::kernel::{EndpointWorkspace, PathEnd, WfaWorkspace, affine_path, wfa_global};
 use crate::align::{Alignment, AlignmentError, EditCounts, EditOperation, EditRun, bases_match};
+use std::cmp::Reverse;
 use std::mem::size_of;
 
 /// The least columns and identity a join must reach to be kept.
@@ -312,36 +313,7 @@ impl JoinScratch {
     /// The best run of walks `first..=last` around position `middle` that meets the limits, by
     /// score, then the first found.
     fn best_run(&self, middle: usize, limits: JoinLimits) -> Option<Selection> {
-        let mut best: Option<Selection> = None;
-        let mut left = Part::default();
-        for first in (0..=middle).rev() {
-            left = left
-                + self.parts[first][0]
-                + if first < middle {
-                    self.parts[first][1]
-                } else {
-                    Part::default()
-                };
-            let mut whole = left;
-            for last in middle..self.linked.len() {
-                if last > middle {
-                    whole = whole + self.parts[last - 1][1] + self.parts[last][0];
-                }
-                let qualifies = whole.counts.columns() >= limits.min_columns
-                    && whole.counts.reaches_identity(limits.min_identity);
-                if first < last
-                    && qualifies
-                    && best.as_ref().is_none_or(|saved| whole.score > saved.score)
-                {
-                    best = Some(Selection {
-                        score: whole.score,
-                        first,
-                        last,
-                    });
-                }
-            }
-        }
-        best
+        best_run_parts(&self.parts[..self.linked.len()], middle, limits)
     }
 
     /// The global alignment of the piece between linked walks: a gap of n bases scores the gap
@@ -415,10 +387,279 @@ struct Link {
 }
 
 /// The linked walks `first..=last` of the best join, and its score.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Selection {
     score: i64,
     first: usize,
     last: usize,
+}
+
+/// Exact O(H log H) prefix-sum selection of the best qualifying run `first..=last` with
+/// `first <= middle <= last` and `first < last`. Ties break by largest `first`, then smallest
+/// `last`, matching the quadratic scan order.
+fn best_run_parts(parts: &[[Part; 2]], middle: usize, limits: JoinLimits) -> Option<Selection> {
+    let n = parts.len();
+    if n < 2 || middle >= n {
+        return None;
+    }
+    let limit = limits.min_identity;
+    if limit.is_nan() || limit == f64::INFINITY {
+        return None;
+    }
+    // Check `first == middle` (`last > middle`) first so its tie-break priority matches the scan.
+    let mut best: Option<Selection> = None;
+    let mut whole = parts[middle][0];
+    for last in middle + 1..n {
+        whole = whole + parts[last - 1][1] + parts[last][0];
+        if whole.counts.columns() >= limits.min_columns
+            && whole.counts.reaches_identity(limit)
+            && best.as_ref().is_none_or(|saved| whole.score > saved.score)
+        {
+            best = Some(Selection {
+                score: whole.score,
+                first: middle,
+                last,
+            });
+        }
+    }
+    if middle == 0 {
+        return best;
+    }
+
+    // Build prefix sums of the right side `middle..n` (`right[r]` covers `(middle+1)..=(middle+r)`).
+    let r_len = n - middle;
+    let mut right = Vec::with_capacity(r_len);
+    let mut acc = Part::default();
+    right.push(acc);
+    for last in middle + 1..n {
+        acc = acc + parts[last - 1][1] + parts[last][0];
+        right.push(acc);
+    }
+
+    // Fast O(H) path when identity does not constrain qualifying runs.
+    if limit <= 0.0 {
+        let min_cols = if limit == f64::NEG_INFINITY {
+            limits.min_columns.max(1)
+        } else {
+            limits.min_columns
+        };
+        let mut r_active = r_len;
+        let mut best_r: Option<(i64, Reverse<usize>)> = None;
+        let mut left = parts[middle][0];
+        for first in (0..middle).rev() {
+            left = left + parts[first][0] + parts[first][1];
+            let left_cols = left.counts.columns();
+            while r_active > 0 && left_cols + right[r_active - 1].counts.columns() >= min_cols {
+                r_active -= 1;
+                let cand = (right[r_active].score, Reverse(r_active));
+                if best_r.is_none_or(|saved| cand > saved) {
+                    best_r = Some(cand);
+                }
+            }
+            if let Some((r_score, Reverse(r))) = best_r {
+                let score = left.score + r_score;
+                if best.as_ref().is_none_or(|saved| score > saved.score) {
+                    best = Some(Selection {
+                        score,
+                        first,
+                        last: middle + r,
+                    });
+                }
+            }
+        }
+        return best;
+    }
+
+    // For finite `limit > 1.0`, `matches <= columns` only satisfies `reaches_identity` at 0 columns.
+    if limit > 1.0 {
+        if limits.min_columns > 0 {
+            return best;
+        }
+        let mut best_zero: Option<(i64, Reverse<usize>)> = None;
+        for (r, part) in right.iter().enumerate() {
+            if part.counts.columns() > 0 {
+                break;
+            }
+            let cand = (part.score, Reverse(r));
+            if best_zero.is_none_or(|saved| cand > saved) {
+                best_zero = Some(cand);
+            }
+        }
+        if let Some((r_score, Reverse(r))) = best_zero {
+            let mut left = parts[middle][0];
+            for first in (0..middle).rev() {
+                left = left + parts[first][0] + parts[first][1];
+                if left.counts.columns() > 0 {
+                    break;
+                }
+                let score = left.score + r_score;
+                if best.as_ref().is_none_or(|saved| score > saved.score) {
+                    best = Some(Selection {
+                        score,
+                        first,
+                        last: middle + r,
+                    });
+                }
+            }
+        }
+        return best;
+    }
+
+    // General case `0.0 < limit <= 1.0`: sort right endpoints by `matches - limit * columns`.
+    let keys: Vec<f64> = right
+        .iter()
+        .map(|part| part.counts.matches as f64 - limit * part.counts.columns() as f64)
+        .collect();
+    let mut order: Vec<usize> = (0..r_len).collect();
+    order.sort_unstable_by(|&a, &b| keys[a].total_cmp(&keys[b]).then_with(|| a.cmp(&b)));
+    let mut sorted_keys = Vec::with_capacity(r_len);
+    let mut pos_of = vec![0usize; r_len];
+    for (pos, &r) in order.iter().enumerate() {
+        sorted_keys.push(keys[r]);
+        pos_of[r] = pos;
+    }
+
+    let max_right_cols = right[r_len - 1].counts.columns() as f64;
+    let mut tree = MaxRunTree::new(r_len);
+    let mut r_active = r_len;
+    let mut left = parts[middle][0];
+    for first in (0..middle).rev() {
+        left = left + parts[first][0] + parts[first][1];
+        let left_cols = left.counts.columns();
+        while r_active > 0 && left_cols + right[r_active - 1].counts.columns() >= limits.min_columns
+        {
+            r_active -= 1;
+            tree.activate(pos_of[r_active], (right[r_active].score, Reverse(r_active)));
+        }
+        if r_active == r_len {
+            continue;
+        }
+        let need = limit * left_cols as f64 - left.counts.matches as f64;
+        let tol = 32.0 * f64::EPSILON * (left_cols as f64 + max_right_cols + 1.0);
+        let hi_idx = sorted_keys.partition_point(|&key| key < need + tol);
+        let lo_idx = sorted_keys[..hi_idx].partition_point(|&key| key < need - tol);
+        let mut cand = tree.query_range(hi_idx, r_len);
+        if lo_idx < hi_idx {
+            let ctx = BoundaryCtx {
+                left_score: left.score,
+                left_counts: left.counts,
+                right: &right,
+                limit,
+                best_total: best.map(|saved| saved.score),
+            };
+            tree.query_boundary(1, 0, tree.size, lo_idx, hi_idx, &ctx, &mut cand);
+        }
+        if let Some((r_score, Reverse(r))) = cand {
+            let score = left.score + r_score;
+            if best.as_ref().is_none_or(|saved| score > saved.score) {
+                best = Some(Selection {
+                    score,
+                    first,
+                    last: middle + r,
+                });
+            }
+        }
+    }
+    best
+}
+
+struct BoundaryCtx<'a> {
+    left_score: i64,
+    left_counts: EditCounts,
+    right: &'a [Part],
+    limit: f64,
+    best_total: Option<i64>,
+}
+
+/// Segment tree storing the best active `(right_score, Reverse(r))` over compressed identity keys.
+struct MaxRunTree {
+    size: usize,
+    nodes: Vec<Option<(i64, Reverse<usize>)>>,
+}
+
+impl MaxRunTree {
+    fn new(len: usize) -> Self {
+        let size = len.next_power_of_two();
+        Self {
+            size,
+            nodes: vec![None; 2 * size],
+        }
+    }
+
+    fn activate(&mut self, pos: usize, value: (i64, Reverse<usize>)) {
+        let mut idx = self.size + pos;
+        self.nodes[idx] = Some(value);
+        idx >>= 1;
+        while idx > 0 {
+            self.nodes[idx] = self.nodes[2 * idx].max(self.nodes[2 * idx + 1]);
+            idx >>= 1;
+        }
+    }
+
+    fn query_range(&self, mut l: usize, mut r: usize) -> Option<(i64, Reverse<usize>)> {
+        let mut best = None;
+        l += self.size;
+        r += self.size;
+        while l < r {
+            if l & 1 == 1 {
+                best = best.max(self.nodes[l]);
+                l += 1;
+            }
+            if r & 1 == 1 {
+                r -= 1;
+                best = best.max(self.nodes[r]);
+            }
+            l >>= 1;
+            r >>= 1;
+        }
+        best
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_boundary(
+        &self,
+        node: usize,
+        nl: usize,
+        nr: usize,
+        ql: usize,
+        qr: usize,
+        ctx: &BoundaryCtx<'_>,
+        cand: &mut Option<(i64, Reverse<usize>)>,
+    ) {
+        if qr <= nl || nr <= ql {
+            return;
+        }
+        let Some(val) = self.nodes[node] else {
+            return;
+        };
+        if ctx
+            .best_total
+            .is_some_and(|saved| ctx.left_score + val.0 <= saved)
+            || cand.is_some_and(|saved| val <= saved)
+        {
+            return;
+        }
+        if ql <= nl && nr <= qr {
+            let mut combined = ctx.left_counts;
+            combined += ctx.right[val.1.0].counts;
+            if combined.reaches_identity(ctx.limit) {
+                *cand = Some(val);
+                return;
+            }
+            if nr - nl == 1 {
+                return;
+            }
+        }
+        let mid = nl + (nr - nl) / 2;
+        let (left_node, right_node) = (2 * node, 2 * node + 1);
+        if self.nodes[left_node] >= self.nodes[right_node] {
+            self.query_boundary(left_node, nl, mid, ql, qr, ctx, cand);
+            self.query_boundary(right_node, mid, nr, ql, qr, ctx, cand);
+        } else {
+            self.query_boundary(right_node, mid, nr, ql, qr, ctx, cand);
+            self.query_boundary(left_node, nl, mid, ql, qr, ctx, cand);
+        }
+    }
 }
 
 /// The most walks one join links: each walk starts with an exact anchor of a bases, and the
@@ -430,4 +671,149 @@ fn most_linked(context: &JoinContext<'_>) -> usize {
 /// The query and contig bases a link may cross, as for `gap_continuation`.
 fn reach(context: &JoinContext<'_>) -> u64 {
     u64::from(context.band.max_drift) + u64::from(context.table.anchors().a)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::rng;
+    use rand::RngExt;
+
+    fn best_run_quadratic(
+        parts: &[[Part; 2]],
+        middle: usize,
+        limits: JoinLimits,
+    ) -> Option<Selection> {
+        let mut best: Option<Selection> = None;
+        let mut left = Part::default();
+        for first in (0..=middle).rev() {
+            left = left
+                + parts[first][0]
+                + if first < middle {
+                    parts[first][1]
+                } else {
+                    Part::default()
+                };
+            let mut whole = left;
+            for last in middle..parts.len() {
+                if last > middle {
+                    whole = whole + parts[last - 1][1] + parts[last][0];
+                }
+                let qualifies = whole.counts.columns() >= limits.min_columns
+                    && whole.counts.reaches_identity(limits.min_identity);
+                if first < last
+                    && qualifies
+                    && best.as_ref().is_none_or(|saved| whole.score > saved.score)
+                {
+                    best = Some(Selection {
+                        score: whole.score,
+                        first,
+                        last,
+                    });
+                }
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn best_run_matches_quadratic_randomized() {
+        let mut random = rng(0xbe57_7001);
+        let identities = [0.0, 0.5, 0.8, 0.9, 0.95, 0.99, 1.0, 1.05, -0.1, f64::NAN];
+        for case in 0..500usize {
+            let len = match case % 8 {
+                0 => 2,
+                1 => 3,
+                2 => random.random_range(4..16),
+                3 => random.random_range(16..64),
+                4 => random.random_range(64..160),
+                _ => random.random_range(2..40),
+            };
+            let middle = match case % 5 {
+                0 => 0,
+                1 => len - 1,
+                _ => random.random_range(0..len),
+            };
+            let parts: Vec<[Part; 2]> = (0..len)
+                .map(|idx| {
+                    let make = |is_gap: bool, rng: &mut rand::rngs::StdRng| {
+                        if case % 7 == 0 {
+                            // Exact rational boundary stress: 19=1X blocks with tied scores.
+                            let matches = if is_gap { 0 } else { 19 };
+                            let subs = if is_gap { 1 } else { 0 };
+                            let score = if rng.random_bool(0.3) {
+                                0
+                            } else {
+                                rng.random_range(-5..=5)
+                            };
+                            Part {
+                                score,
+                                counts: EditCounts {
+                                    matches,
+                                    substitutions: subs,
+                                    insertions: 0,
+                                    deletions: 0,
+                                },
+                            }
+                        } else if case % 11 == 0 {
+                            // Zero-column edge cases and negative scores.
+                            Part {
+                                score: rng.random_range(-10..=10),
+                                counts: EditCounts::default(),
+                            }
+                        } else {
+                            let matches = rng.random_range(0..60u64);
+                            let substitutions = rng.random_range(0..12u64);
+                            let insertions = if is_gap { rng.random_range(0..8u64) } else { 0 };
+                            let deletions = if is_gap { rng.random_range(0..8u64) } else { 0 };
+                            let score = if rng.random_bool(0.2) {
+                                rng.random_range(-4..=4)
+                            } else {
+                                2 * matches as i64
+                                    - 3 * substitutions as i64
+                                    - 2 * (insertions + deletions) as i64
+                            };
+                            Part {
+                                score,
+                                counts: EditCounts {
+                                    matches,
+                                    substitutions,
+                                    insertions,
+                                    deletions,
+                                },
+                            }
+                        }
+                    };
+                    let walk = make(false, &mut random);
+                    let gap = if idx + 1 < len {
+                        make(true, &mut random)
+                    } else {
+                        Part::default()
+                    };
+                    [walk, gap]
+                })
+                .collect();
+            let min_identity = identities[case % identities.len()];
+            let total_cols: u64 = parts
+                .iter()
+                .map(|p| p[0].counts.columns() + p[1].counts.columns())
+                .sum();
+            let min_columns = match case % 4 {
+                0 => 0,
+                1 => total_cols / 3,
+                2 => total_cols.saturating_add(1),
+                _ => random.random_range(0..=total_cols.max(1)),
+            };
+            let limits = JoinLimits {
+                min_columns,
+                min_identity,
+            };
+            let expected = best_run_quadratic(&parts, middle, limits);
+            let actual = best_run_parts(&parts, middle, limits);
+            assert_eq!(
+                actual, expected,
+                "case {case} len {len} middle {middle} limits {limits:?}"
+            );
+        }
+    }
 }
