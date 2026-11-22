@@ -231,87 +231,108 @@ fn gcd(mut a: i64, mut b: i64) -> i64 {
     a.max(1)
 }
 
-fn fold_pair(query: &[u8], contig: &[u8], output: &mut Vec<u8>) {
-    let fold = |b: u8, u: u8| match b & !0x20 {
+#[inline(always)]
+fn fold_base_scalar(b: u8, unknown: u8) -> u8 {
+    match b & !0x20 {
         b'A' => 1,
         b'C' => 2,
         b'G' => 3,
         b'T' => 4,
-        _ => u,
-    };
-    output.clear();
-    let total = query.len() + contig.len();
-    if total > output.capacity() {
-        output.reserve_exact(total - output.len());
+        _ => unknown,
     }
-    output.extend(query.iter().map(|&b| fold(b, QUERY_UNKNOWN)));
-    output.extend(contig.iter().map(|&b| fold(b, CONTIG_UNKNOWN)));
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn extend_lcp_avx2(a: &[u8], b: &[u8]) -> usize {
+unsafe fn fold_slice_avx2(src: &[u8], dst: *mut u8, unknown: u8) {
     use std::arch::x86_64::*;
-    let limit = a.len().min(b.len());
+    let len = src.len();
+    let sp = src.as_ptr();
     let mut i = 0usize;
-    let ap = a.as_ptr();
-    let bp = b.as_ptr();
-    while i + 32 <= limit {
-        // SAFETY: `i + 32 <= limit <= a.len().min(b.len())`.
-        let va = unsafe { _mm256_loadu_si256(ap.add(i).cast()) };
-        let vb = unsafe { _mm256_loadu_si256(bp.add(i).cast()) };
-        let eq = _mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) as u32;
-        if eq != u32::MAX {
-            return i + (!eq).trailing_zeros() as usize;
+    if len >= 32 {
+        // Low nibbles of uppercase A(0x41), C(0x43), T(0x54), G(0x47) are distinct (1, 3, 4, 7).
+        // `upper = b & 0xDF` clears bit 5, so 0xFF can never match; high-bit bytes (bit 7 = 1)
+        // zero out under `pshufb`, which also never equals a high-bit `upper`.
+        const XX: i8 = -1;
+        let v_upper_mask = _mm256_set1_epi8(!0x20u8 as i8);
+        let v_unknown = _mm256_set1_epi8(unknown as i8);
+        let v_expect_lut = _mm256_setr_epi8(
+            XX, b'A' as i8, XX, b'C' as i8, b'T' as i8, XX, XX, b'G' as i8, XX, XX, XX, XX, XX, XX,
+            XX, XX, XX, b'A' as i8, XX, b'C' as i8, b'T' as i8, XX, XX, b'G' as i8, XX, XX, XX, XX,
+            XX, XX, XX, XX,
+        );
+        let v_code_lut = _mm256_setr_epi8(
+            0, 1, 0, 2, 4, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 4, 0, 0, 3, 0, 0, 0, 0, 0,
+            0, 0, 0,
+        );
+        while i + 32 <= len {
+            // SAFETY: `i + 32 <= len == src.len()` and caller guarantees `dst` has `len` writable bytes.
+            let v = unsafe { _mm256_loadu_si256(sp.add(i).cast()) };
+            let upper = _mm256_and_si256(v, v_upper_mask);
+            let expected = _mm256_shuffle_epi8(v_expect_lut, upper);
+            let is_valid = _mm256_cmpeq_epi8(upper, expected);
+            let code = _mm256_shuffle_epi8(v_code_lut, upper);
+            let out = _mm256_blendv_epi8(v_unknown, code, is_valid);
+            unsafe { _mm256_storeu_si256(dst.add(i).cast(), out) };
+            i += 32;
         }
-        i += 32;
     }
-    while i + 8 <= limit {
-        let diff = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap())
-            ^ u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
-        if diff != 0 {
-            return i + (diff.trailing_zeros() >> 3) as usize;
-        }
-        i += 8;
-    }
-    while i < limit && a[i] == b[i] {
+    while i < len {
+        // SAFETY: `i < len` and `dst` has `len` writable bytes.
+        unsafe { *dst.add(i) = fold_base_scalar(*sp.add(i), unknown) };
         i += 1;
     }
-    i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fold_pair_avx2(query: &[u8], contig: &[u8], output: &mut Vec<u8>) {
+    let qlen = query.len();
+    let total = qlen + contig.len();
+    debug_assert!(output.capacity() >= total);
+    let dst = output.as_mut_ptr();
+    // SAFETY: `output` has capacity >= `qlen + contig.len()`; both ranges are disjoint and cover `0..total`.
+    unsafe {
+        fold_slice_avx2(query, dst, QUERY_UNKNOWN);
+        fold_slice_avx2(contig, dst.add(qlen), CONTIG_UNKNOWN);
+        output.set_len(total);
+    }
+}
+
+fn fold_pair(query: &[u8], contig: &[u8], output: &mut Vec<u8>, use_avx2: bool) {
+    output.clear();
+    let total = query.len() + contig.len();
+    if total > output.capacity() {
+        output.reserve_exact(total);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        // SAFETY: `use_avx2` verified AVX2 support at runtime.
+        unsafe { fold_pair_avx2(query, contig, output) };
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
+    output.extend(query.iter().map(|&b| fold_base_scalar(b, QUERY_UNKNOWN)));
+    output.extend(contig.iter().map(|&b| fold_base_scalar(b, CONTIG_UNKNOWN)));
 }
 
 #[inline(always)]
-fn extend_lcp(fq: &[u8], fc: &[u8], qi: usize, ci: usize) -> usize {
+fn extend_lcp_scalar(fq: &[u8], fc: &[u8], qi: usize, ci: usize) -> usize {
     let limit = (fq.len() - qi).min(fc.len() - ci);
     let a = &fq[qi..qi + limit];
     let b = &fc[ci..ci + limit];
     let mut i = 0usize;
-    if limit >= 8 {
-        let diff = u64::from_ne_bytes(a[..8].try_into().unwrap())
-            ^ u64::from_ne_bytes(b[..8].try_into().unwrap());
+    while i + 8 <= limit {
+        let diff = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap())
+            ^ u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
         if diff != 0 {
             #[cfg(target_endian = "little")]
-            return (diff.trailing_zeros() >> 3) as usize;
+            return i + (diff.trailing_zeros() >> 3) as usize;
             #[cfg(target_endian = "big")]
-            return (diff.leading_zeros() >> 3) as usize;
+            return i + (diff.leading_zeros() >> 3) as usize;
         }
-        i = 8;
-        #[cfg(target_arch = "x86_64")]
-        if limit >= 40 && is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 availability verified at runtime above.
-            return 8 + unsafe { extend_lcp_avx2(&a[8..], &b[8..]) };
-        }
-        while i + 8 <= limit {
-            let diff = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap())
-                ^ u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
-            if diff != 0 {
-                #[cfg(target_endian = "little")]
-                return i + (diff.trailing_zeros() >> 3) as usize;
-                #[cfg(target_endian = "big")]
-                return i + (diff.leading_zeros() >> 3) as usize;
-            }
-            i += 8;
-        }
+        i += 8;
     }
     while i < limit && a[i] == b[i] {
         i += 1;
@@ -323,31 +344,49 @@ fn extend_lcp(fq: &[u8], fc: &[u8], qi: usize, ci: usize) -> usize {
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn extend_lcp_with_avx2(fq: &[u8], fc: &[u8], qi: usize, ci: usize) -> usize {
+    use std::arch::x86_64::*;
     let limit = (fq.len() - qi).min(fc.len() - ci);
     let a = &fq[qi..qi + limit];
     let b = &fc[ci..ci + limit];
+    let ap = a.as_ptr();
+    let bp = b.as_ptr();
     let mut i = 0usize;
     if limit >= 8 {
-        let diff = u64::from_ne_bytes(a[..8].try_into().unwrap())
-            ^ u64::from_ne_bytes(b[..8].try_into().unwrap());
+        // SAFETY: `limit >= 8` guarantees 8 readable bytes at `ap` and `bp`.
+        let diff = unsafe {
+            std::ptr::read_unaligned(ap.cast::<u64>()) ^ std::ptr::read_unaligned(bp.cast::<u64>())
+        };
         if diff != 0 {
             return (diff.trailing_zeros() >> 3) as usize;
         }
         i = 8;
-        if limit >= 40 {
-            // SAFETY: caller enables AVX2.
-            return 8 + unsafe { extend_lcp_avx2(&a[8..], &b[8..]) };
+        while i + 32 <= limit {
+            // SAFETY: `i + 32 <= limit == a.len() == b.len()`.
+            let va = unsafe { _mm256_loadu_si256(ap.add(i).cast()) };
+            let vb = unsafe { _mm256_loadu_si256(bp.add(i).cast()) };
+            let eq = _mm256_movemask_epi8(_mm256_cmpeq_epi8(va, vb)) as u32;
+            if eq != u32::MAX {
+                return i + (!eq).trailing_zeros() as usize;
+            }
+            i += 32;
         }
         while i + 8 <= limit {
-            let diff = u64::from_ne_bytes(a[i..i + 8].try_into().unwrap())
-                ^ u64::from_ne_bytes(b[i..i + 8].try_into().unwrap());
+            // SAFETY: `i + 8 <= limit == a.len() == b.len()`.
+            let diff = unsafe {
+                std::ptr::read_unaligned(ap.add(i).cast::<u64>())
+                    ^ std::ptr::read_unaligned(bp.add(i).cast::<u64>())
+            };
             if diff != 0 {
                 return i + (diff.trailing_zeros() >> 3) as usize;
             }
             i += 8;
         }
     }
-    while i < limit && a[i] == b[i] {
+    while i < limit {
+        // SAFETY: `i < limit == a.len() == b.len()`.
+        if unsafe { *ap.add(i) != *bp.add(i) } {
+            break;
+        }
         i += 1;
     }
     i
@@ -837,12 +876,14 @@ fn diagonal_span(slices: &[WfSlice], shift: i32, (b_lo, b_hi): (i32, i32)) -> Op
     (lo <= hi).then_some((lo, hi))
 }
 
-fn fill_gap(
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn fill_gap_in_avx2(
     t: &mut WfaTables,
     p: GlobalPenalties,
     (m, n, max_pool): (i32, i32, usize),
     (s, ins, b): (i32, bool, (i32, i32)),
-    use_avx2: bool,
 ) -> Option<WfSlice> {
     let from_m = wf_at(&t.m_wf, s, p.gap_first);
     let from_g = wf_at(if ins { &t.i_wf } else { &t.d_wf }, s, p.gap_extend);
@@ -860,16 +901,10 @@ fn fill_gap(
         &mut heap
     };
     let pool = &t.pool;
-    #[cfg(target_arch = "x86_64")]
-    let (first_idx, last_idx) = if use_avx2 && span_len >= AVX2_WFA_MIN_SPAN {
-        // SAFETY: `use_avx2` verified AVX2 support at runtime.
+    let (first_idx, last_idx) = if span_len >= AVX2_WFA_MIN_SPAN {
+        // SAFETY: caller enables AVX2.
         unsafe { fill_gap_avx2(pool, from_m, from_g, m, n, lo, hi, ins, buf) }
     } else {
-        fill_gap_scalar(pool, from_m, from_g, m, n, lo, hi, ins, buf)
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let (first_idx, last_idx) = {
-        let _ = use_avx2;
         fill_gap_scalar(pool, from_m, from_g, m, n, lo, hi, ins, buf)
     };
     if first_idx == usize::MAX {
@@ -879,6 +914,36 @@ fn fill_gap(
     Some(WfSlice(lo + first_idx as i32, lo + last_idx as i32, off))
 }
 
+fn fill_gap_in_scalar(
+    t: &mut WfaTables,
+    p: GlobalPenalties,
+    (m, n, max_pool): (i32, i32, usize),
+    (s, ins, b): (i32, bool, (i32, i32)),
+) -> Option<WfSlice> {
+    let from_m = wf_at(&t.m_wf, s, p.gap_first);
+    let from_g = wf_at(if ins { &t.i_wf } else { &t.d_wf }, s, p.gap_extend);
+    let shift = if ins { -1 } else { 1 };
+    let Some((lo, hi)) = diagonal_span(&[from_m, from_g], shift, b) else {
+        return Some(WfSlice::EMPTY);
+    };
+    let span_len = (hi - lo + 1) as usize;
+    let mut stack = [UNSET; STACK_SPAN];
+    let mut heap = Vec::new();
+    let buf: &mut [i32] = if span_len <= STACK_SPAN {
+        &mut stack[..span_len]
+    } else {
+        heap.resize(span_len, UNSET);
+        &mut heap
+    };
+    let (first_idx, last_idx) = fill_gap_scalar(&t.pool, from_m, from_g, m, n, lo, hi, ins, buf);
+    if first_idx == usize::MAX {
+        return Some(WfSlice::EMPTY);
+    }
+    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
+    Some(WfSlice(lo + first_idx as i32, lo + last_idx as i32, off))
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn fill_gap_scalar(
     pool: &[i32],
@@ -915,12 +980,57 @@ fn fill_gap_scalar(
     (first_idx, last_idx)
 }
 
-fn fill_match(
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_match_narrow_avx2(
+    pool: &[i32],
+    fq: &[u8],
+    fc: &[u8],
+    from_sub: WfSlice,
+    from_i: WfSlice,
+    from_d: WfSlice,
+    lo: i32,
+    hi: i32,
+    buf: &mut [i32],
+) -> (usize, usize, bool) {
+    let (m, n) = (fq.len() as i32, fc.len() as i32);
+    let (mut first_idx, mut last_idx, mut reached) = (usize::MAX, 0usize, false);
+    for (idx, k) in (lo..=hi).enumerate() {
+        let vs = from_sub.get(pool, k);
+        let sub = if vs != UNSET && vs < n && vs + 1 - k <= m {
+            vs + 1
+        } else {
+            UNSET
+        };
+        let raw = sub.max(from_d.get(pool, k)).max(from_i.get(pool, k));
+        if raw != UNSET {
+            // SAFETY: caller enables AVX2.
+            let j = raw
+                + unsafe { extend_lcp_with_avx2(fq, fc, (raw - k) as usize, raw as usize) } as i32;
+            buf[idx] = j;
+            if first_idx == usize::MAX {
+                first_idx = idx;
+            }
+            last_idx = idx;
+            if k == n - m && j == n {
+                reached = true;
+                break;
+            }
+        }
+    }
+    (first_idx, last_idx, reached)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn fill_match_in_avx2(
     t: &mut WfaTables,
     (fq, fc): (&[u8], &[u8]),
     (p, max_pool): (GlobalPenalties, usize),
     (s, from_i, from_d, b): (i32, WfSlice, WfSlice, (i32, i32)),
-    use_avx2: bool,
 ) -> Option<(WfSlice, bool)> {
     let from_sub = wf_at(&t.m_wf, s, p.mismatch);
     let Some((lo, hi)) = diagonal_span(&[from_sub, from_i, from_d], 0, b) else {
@@ -936,18 +1046,44 @@ fn fill_match(
         &mut heap
     };
     let pool = &t.pool;
-    #[cfg(target_arch = "x86_64")]
-    let (first_idx, last_idx, reached) = if use_avx2 && span_len >= AVX2_WFA_MIN_SPAN {
-        // SAFETY: `use_avx2` verified AVX2 support at runtime.
+    let (first_idx, last_idx, reached) = if span_len >= AVX2_WFA_MIN_SPAN {
+        // SAFETY: caller enables AVX2.
         unsafe { fill_match_avx2(pool, fq, fc, from_sub, from_i, from_d, lo, hi, buf) }
     } else {
-        fill_match_scalar(pool, fq, fc, from_sub, from_i, from_d, lo, hi, buf)
+        // SAFETY: caller enables AVX2.
+        unsafe { fill_match_narrow_avx2(pool, fq, fc, from_sub, from_i, from_d, lo, hi, buf) }
     };
-    #[cfg(not(target_arch = "x86_64"))]
-    let (first_idx, last_idx, reached) = {
-        let _ = use_avx2;
-        fill_match_scalar(pool, fq, fc, from_sub, from_i, from_d, lo, hi, buf)
+    if first_idx == usize::MAX {
+        return Some((WfSlice::EMPTY, false));
+    }
+    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
+    Some((
+        WfSlice(lo + first_idx as i32, lo + last_idx as i32, off),
+        reached,
+    ))
+}
+
+fn fill_match_in_scalar(
+    t: &mut WfaTables,
+    (fq, fc): (&[u8], &[u8]),
+    (p, max_pool): (GlobalPenalties, usize),
+    (s, from_i, from_d, b): (i32, WfSlice, WfSlice, (i32, i32)),
+) -> Option<(WfSlice, bool)> {
+    let from_sub = wf_at(&t.m_wf, s, p.mismatch);
+    let Some((lo, hi)) = diagonal_span(&[from_sub, from_i, from_d], 0, b) else {
+        return Some((WfSlice::EMPTY, false));
     };
+    let span_len = (hi - lo + 1) as usize;
+    let mut stack = [UNSET; STACK_SPAN];
+    let mut heap = Vec::new();
+    let buf: &mut [i32] = if span_len <= STACK_SPAN {
+        &mut stack[..span_len]
+    } else {
+        heap.resize(span_len, UNSET);
+        &mut heap
+    };
+    let (first_idx, last_idx, reached) =
+        fill_match_scalar(&t.pool, fq, fc, from_sub, from_i, from_d, lo, hi, buf);
     if first_idx == usize::MAX {
         return Some((WfSlice::EMPTY, false));
     }
@@ -981,7 +1117,7 @@ fn fill_match_scalar(
         };
         let raw = sub.max(from_d.get(pool, k)).max(from_i.get(pool, k));
         if raw != UNSET {
-            let j = raw + extend_lcp(fq, fc, (raw - k) as usize, raw as usize) as i32;
+            let j = raw + extend_lcp_scalar(fq, fc, (raw - k) as usize, raw as usize) as i32;
             buf[idx] = j;
             if first_idx == usize::MAX {
                 first_idx = idx;
@@ -996,7 +1132,9 @@ fn fill_match_scalar(
     (first_idx, last_idx, reached)
 }
 
-fn expand_global(
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn expand_global_avx2(
     t: &mut WfaTables,
     fq: &[u8],
     fc: &[u8],
@@ -1007,7 +1145,8 @@ fn expand_global(
     let (m, n) = (fq.len() as i32, fc.len() as i32);
     let target_k = n - m;
     t.clear();
-    let j0 = extend_lcp(fq, fc, 0, 0) as i32;
+    // SAFETY: caller enables AVX2.
+    let j0 = unsafe { extend_lcp_with_avx2(fq, fc, 0, 0) } as i32;
     if target_k == 0 && j0 == n {
         return Some(0);
     }
@@ -1015,15 +1154,51 @@ fn expand_global(
     if max_pen <= 0 {
         return None;
     }
-    let use_avx2 = use_avx2_wfa();
     t.push_pool(j0, max_pool)?;
     t.push_wfs(WfSlice(0, 0, 0), WfSlice::EMPTY, WfSlice::EMPTY, wf_cap);
     for s in 1..=max_pen {
         let dist = (max_pen - s) / p.gap_extend;
         let b = ((target_k - dist).max(-m), (target_k + dist).min(n));
-        let i_s = fill_gap(t, p, (m, n, max_pool), (s, true, b), use_avx2)?;
-        let d_s = fill_gap(t, p, (m, n, max_pool), (s, false, b), use_avx2)?;
-        let (m_s, reached) = fill_match(t, (fq, fc), (p, max_pool), (s, i_s, d_s, b), use_avx2)?;
+        // SAFETY: caller enables AVX2.
+        let i_s = unsafe { fill_gap_in_avx2(t, p, (m, n, max_pool), (s, true, b)) }?;
+        let d_s = unsafe { fill_gap_in_avx2(t, p, (m, n, max_pool), (s, false, b)) }?;
+        let (m_s, reached) =
+            unsafe { fill_match_in_avx2(t, (fq, fc), (p, max_pool), (s, i_s, d_s, b)) }?;
+        t.push_wfs(m_s, i_s, d_s, wf_cap);
+        if reached {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn expand_global_scalar(
+    t: &mut WfaTables,
+    fq: &[u8],
+    fc: &[u8],
+    p: GlobalPenalties,
+    max_pen: i32,
+    max_pool: usize,
+) -> Option<i32> {
+    let (m, n) = (fq.len() as i32, fc.len() as i32);
+    let target_k = n - m;
+    t.clear();
+    let j0 = extend_lcp_scalar(fq, fc, 0, 0) as i32;
+    if target_k == 0 && j0 == n {
+        return Some(0);
+    }
+    let wf_cap = max_pen as usize + 1;
+    if max_pen <= 0 {
+        return None;
+    }
+    t.push_pool(j0, max_pool)?;
+    t.push_wfs(WfSlice(0, 0, 0), WfSlice::EMPTY, WfSlice::EMPTY, wf_cap);
+    for s in 1..=max_pen {
+        let dist = (max_pen - s) / p.gap_extend;
+        let b = ((target_k - dist).max(-m), (target_k + dist).min(n));
+        let i_s = fill_gap_in_scalar(t, p, (m, n, max_pool), (s, true, b))?;
+        let d_s = fill_gap_in_scalar(t, p, (m, n, max_pool), (s, false, b))?;
+        let (m_s, reached) = fill_match_in_scalar(t, (fq, fc), (p, max_pool), (s, i_s, d_s, b))?;
         t.push_wfs(m_s, i_s, d_s, wf_cap);
         if reached {
             return Some(s);
@@ -1081,21 +1256,47 @@ pub(in crate::align) fn wfa_global(
     if diff > 0 && i64::from(p.gap_open) + diff * i64::from(p.gap_extend) > i64::from(max_penalty) {
         return Ok(None);
     }
+    let use_avx2 = use_avx2_wfa();
     let (fq, fc): (&[u8], &[u8]) = if known_bases(query) && known_bases(contig) {
         (query, contig)
     } else {
-        fold_pair(query, contig, &mut workspace.folded);
+        fold_pair(query, contig, &mut workspace.folded, use_avx2);
         workspace.folded.split_at(m)
     };
     let max_pool_cells = max_pool_cells.min(u32::MAX as usize);
-    let Some(opt_s) = expand_global(
+    #[cfg(target_arch = "x86_64")]
+    let opt_s = if use_avx2 {
+        // SAFETY: `use_avx2` verified AVX2 support once at entry.
+        unsafe {
+            expand_global_avx2(
+                &mut workspace.tables,
+                fq,
+                fc,
+                p,
+                max_penalty,
+                max_pool_cells,
+            )
+        }
+    } else {
+        expand_global_scalar(
+            &mut workspace.tables,
+            fq,
+            fc,
+            p,
+            max_penalty,
+            max_pool_cells,
+        )
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let opt_s = expand_global_scalar(
         &mut workspace.tables,
         fq,
         fc,
         p,
         max_penalty,
         max_pool_cells,
-    ) else {
+    );
+    let Some(opt_s) = opt_s else {
         return Ok(None);
     };
     let runs = if opt_s == 0 {
@@ -1104,9 +1305,19 @@ pub(in crate::align) fn wfa_global(
         push_run_len(&mut runs, EditOperation::Match, n as u64);
         runs
     } else {
-        let Some(runs) =
-            traceback_global(&workspace.tables, (fq, fc), p, opt_s, n_i32 - m_i32, n_i32)
-        else {
+        #[cfg(target_arch = "x86_64")]
+        let traced = if use_avx2 {
+            // SAFETY: `use_avx2` verified AVX2 support once at entry.
+            unsafe {
+                traceback_global_avx2(&workspace.tables, (fq, fc), p, opt_s, n_i32 - m_i32, n_i32)
+            }
+        } else {
+            traceback_global_scalar(&workspace.tables, (fq, fc), p, opt_s, n_i32 - m_i32, n_i32)
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let traced =
+            traceback_global_scalar(&workspace.tables, (fq, fc), p, opt_s, n_i32 - m_i32, n_i32);
+        let Some(runs) = traced else {
             return Ok(None);
         };
         runs
@@ -1114,7 +1325,119 @@ pub(in crate::align) fn wfa_global(
     Ok(Some(AffinePath::new(runs, p.score(m, n, opt_s)?, m, n)))
 }
 
-fn traceback_global(
+macro_rules! traceback_global_body {
+    ($lcp:ident, $t:expr, $fq:expr, $fc:expr, $p:expr, $opt_s:expr, $tk:expr, $n:expr) => {{
+        let (t, fq, fc, p) = ($t, $fq, $fc, $p);
+        let (pool, mut runs) = (&t.pool, Vec::new());
+        let (mut s, mut k, mut j, mut state) = ($opt_s, $tk, $n, 0u8);
+        loop {
+            if state == 0 {
+                if s == 0 {
+                    push_run_rev(&mut runs, EditOperation::Match, j as u32);
+                    break;
+                }
+                let sub = wf_at(&t.m_wf, s, p.mismatch).get(pool, k);
+                let sub_j = if sub != UNSET && sub < j {
+                    sub + 1
+                } else {
+                    UNSET
+                };
+                let d_val = t.d_wf[s as usize].get(pool, k);
+                let d_j = if d_val != UNSET && d_val <= j {
+                    d_val
+                } else {
+                    UNSET
+                };
+                let i_val = t.i_wf[s as usize].get(pool, k);
+                let i_j = if i_val != UNSET && i_val <= j {
+                    i_val
+                } else {
+                    UNSET
+                };
+                let sub_ok = sub_j != UNSET
+                    && (sub_j == j
+                        || (sub_j < j
+                            && sub_j + $lcp!(fq, fc, (sub_j - k) as usize, sub_j as usize) as i32
+                                >= j));
+                let d_ok = d_j != UNSET
+                    && (d_j == j
+                        || (d_j < j
+                            && d_j + $lcp!(fq, fc, (d_j - k) as usize, d_j as usize) as i32 >= j));
+                let i_ok = i_j != UNSET
+                    && (i_j == j
+                        || (i_j < j
+                            && i_j + $lcp!(fq, fc, (i_j - k) as usize, i_j as usize) as i32 >= j));
+                if usize::from(sub_ok) + usize::from(d_ok) + usize::from(i_ok) != 1 {
+                    return None;
+                }
+                let raw = if sub_ok {
+                    sub_j
+                } else if d_ok {
+                    d_j
+                } else {
+                    i_j
+                };
+                push_run_rev(&mut runs, EditOperation::Match, (j - raw) as u32);
+                j = raw;
+                if sub_ok {
+                    push_run_rev(&mut runs, EditOperation::Substitution, 1);
+                    (s, j) = (s - p.mismatch, j - 1);
+                } else {
+                    state = if d_ok { 1 } else { 2 };
+                }
+            } else {
+                let (op, pk, pj, wf) = if state == 1 {
+                    (EditOperation::Deletion, k - 1, j - 1, &t.d_wf)
+                } else {
+                    (EditOperation::Insertion, k + 1, j, &t.i_wf)
+                };
+                let m_val = wf_at(&t.m_wf, s, p.gap_first).get(pool, pk);
+                let g_val = wf_at(wf, s, p.gap_extend).get(pool, pk);
+                let from_m = m_val == pj;
+                let from_g = g_val == pj;
+                let alt_val = if from_g { m_val } else { g_val };
+                let alt_reaches = if alt_val == UNSET {
+                    false
+                } else {
+                    let next = alt_val + i32::from(state == 1);
+                    next >= j
+                        || (next >= k.max(0)
+                            && next < j
+                            && next + $lcp!(fq, fc, (next - k) as usize, next as usize) as i32 >= j)
+                };
+                if from_m == from_g || alt_reaches {
+                    return None;
+                }
+                push_run_rev(&mut runs, op, 1);
+                if from_m {
+                    (s, k, j, state) = (s - p.gap_first, pk, pj, 0);
+                } else {
+                    (s, k, j) = (s - p.gap_extend, pk, pj);
+                }
+            }
+        }
+        runs.reverse();
+        global_runs_unambiguous(fq, fc, &runs).then_some(runs)
+    }};
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! call_lcp_avx2 {
+    ($fq:expr, $fc:expr, $qi:expr, $ci:expr) => {
+        // SAFETY: invoked only inside `#[target_feature(enable = "avx2")]` functions.
+        unsafe { extend_lcp_with_avx2($fq, $fc, $qi, $ci) }
+    };
+}
+
+macro_rules! call_lcp_scalar {
+    ($fq:expr, $fc:expr, $qi:expr, $ci:expr) => {
+        extend_lcp_scalar($fq, $fc, $qi, $ci)
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn traceback_global_avx2(
     t: &WfaTables,
     (fq, fc): (&[u8], &[u8]),
     p: GlobalPenalties,
@@ -1122,92 +1445,18 @@ fn traceback_global(
     tk: i32,
     n: i32,
 ) -> Option<Vec<EditRun>> {
-    let (pool, mut runs) = (&t.pool, Vec::new());
-    let (mut s, mut k, mut j, mut state) = (opt_s, tk, n, 0u8);
-    loop {
-        if state == 0 {
-            if s == 0 {
-                push_run_rev(&mut runs, EditOperation::Match, j as u32);
-                break;
-            }
-            let sub = wf_at(&t.m_wf, s, p.mismatch).get(pool, k);
-            let sub_j = if sub != UNSET && sub < j {
-                sub + 1
-            } else {
-                UNSET
-            };
-            let d_val = t.d_wf[s as usize].get(pool, k);
-            let d_j = if d_val != UNSET && d_val <= j {
-                d_val
-            } else {
-                UNSET
-            };
-            let i_val = t.i_wf[s as usize].get(pool, k);
-            let i_j = if i_val != UNSET && i_val <= j {
-                i_val
-            } else {
-                UNSET
-            };
-            let reaches_j = |v: i32| {
-                v != UNSET
-                    && (v == j
-                        || (v < j
-                            && v + extend_lcp(fq, fc, (v - k) as usize, v as usize) as i32 >= j))
-            };
-            let (sub_ok, d_ok, i_ok) = (reaches_j(sub_j), reaches_j(d_j), reaches_j(i_j));
-            if usize::from(sub_ok) + usize::from(d_ok) + usize::from(i_ok) != 1 {
-                return None;
-            }
-            let raw = if sub_ok {
-                sub_j
-            } else if d_ok {
-                d_j
-            } else {
-                i_j
-            };
-            push_run_rev(&mut runs, EditOperation::Match, (j - raw) as u32);
-            j = raw;
-            if sub_ok {
-                push_run_rev(&mut runs, EditOperation::Substitution, 1);
-                (s, j) = (s - p.mismatch, j - 1);
-            } else {
-                state = if d_ok { 1 } else { 2 };
-            }
-        } else {
-            let (op, pk, pj, wf) = if state == 1 {
-                (EditOperation::Deletion, k - 1, j - 1, &t.d_wf)
-            } else {
-                (EditOperation::Insertion, k + 1, j, &t.i_wf)
-            };
-            let m_val = wf_at(&t.m_wf, s, p.gap_first).get(pool, pk);
-            let g_val = wf_at(wf, s, p.gap_extend).get(pool, pk);
-            let from_m = m_val == pj;
-            let from_g = g_val == pj;
-            let alt_reaches = |val: i32| {
-                if val == UNSET {
-                    return false;
-                }
-                let next = val + i32::from(state == 1);
-                next >= j
-                    || (next >= k.max(0)
-                        && next < j
-                        && next + extend_lcp(fq, fc, (next - k) as usize, next as usize) as i32
-                            >= j)
-            };
-            if from_m == from_g || (from_g && alt_reaches(m_val)) || (from_m && alt_reaches(g_val))
-            {
-                return None;
-            }
-            push_run_rev(&mut runs, op, 1);
-            if from_m {
-                (s, k, j, state) = (s - p.gap_first, pk, pj, 0);
-            } else {
-                (s, k, j) = (s - p.gap_extend, pk, pj);
-            }
-        }
-    }
-    runs.reverse();
-    global_runs_unambiguous(fq, fc, &runs).then_some(runs)
+    traceback_global_body!(call_lcp_avx2, t, fq, fc, p, opt_s, tk, n)
+}
+
+fn traceback_global_scalar(
+    t: &WfaTables,
+    (fq, fc): (&[u8], &[u8]),
+    p: GlobalPenalties,
+    opt_s: i32,
+    tk: i32,
+    n: i32,
+) -> Option<Vec<EditRun>> {
+    traceback_global_body!(call_lcp_scalar, t, fq, fc, p, opt_s, tk, n)
 }
 
 /// Checks that a traced global path has no adjacent non-match runs or shiftable indels where
@@ -1313,12 +1562,14 @@ impl LocalBest {
     }
 }
 
-fn fill_local_gap(
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn fill_local_gap_in_avx2(
     t: &mut WfaTables,
     p: LocalPenalties,
     (m, n, max_pool): (i32, i32, usize),
     (s, ins, b): (i32, bool, (i32, i32)),
-    use_avx2: bool,
 ) -> Option<WfSlice> {
     let (first_cost, ext_cost, shift) = if ins {
         (p.ins_first, p.ins_ext, -1)
@@ -1341,16 +1592,10 @@ fn fill_local_gap(
     };
     let pool = &t.pool;
     let min_i = s / p.sm + 1;
-    #[cfg(target_arch = "x86_64")]
-    let (first_idx, last_idx) = if use_avx2 && span_len >= AVX2_WFA_MIN_SPAN {
-        // SAFETY: `use_avx2` verified AVX2 support at runtime.
+    let (first_idx, last_idx) = if span_len >= AVX2_WFA_MIN_SPAN {
+        // SAFETY: caller enables AVX2.
         unsafe { fill_local_gap_avx2(pool, from_m, from_g, m, n, min_i, lo, hi, ins, buf) }
     } else {
-        fill_local_gap_scalar(pool, from_m, from_g, m, n, min_i, lo, hi, ins, buf)
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let (first_idx, last_idx) = {
-        let _ = use_avx2;
         fill_local_gap_scalar(pool, from_m, from_g, m, n, min_i, lo, hi, ins, buf)
     };
     if first_idx == usize::MAX {
@@ -1360,6 +1605,42 @@ fn fill_local_gap(
     Some(WfSlice(lo + first_idx as i32, lo + last_idx as i32, off))
 }
 
+fn fill_local_gap_in_scalar(
+    t: &mut WfaTables,
+    p: LocalPenalties,
+    (m, n, max_pool): (i32, i32, usize),
+    (s, ins, b): (i32, bool, (i32, i32)),
+) -> Option<WfSlice> {
+    let (first_cost, ext_cost, shift) = if ins {
+        (p.ins_first, p.ins_ext, -1)
+    } else {
+        (p.del_first, p.del_ext, 1)
+    };
+    let from_m = wf_at(&t.m_wf, s, first_cost);
+    let from_g = wf_at(if ins { &t.i_wf } else { &t.d_wf }, s, ext_cost);
+    let Some((lo, hi)) = diagonal_span(&[from_m, from_g], shift, b) else {
+        return Some(WfSlice::EMPTY);
+    };
+    let span_len = (hi - lo + 1) as usize;
+    let mut stack = [UNSET; STACK_SPAN];
+    let mut heap = Vec::new();
+    let buf: &mut [i32] = if span_len <= STACK_SPAN {
+        &mut stack[..span_len]
+    } else {
+        heap.resize(span_len, UNSET);
+        &mut heap
+    };
+    let min_i = s / p.sm + 1;
+    let (first_idx, last_idx) =
+        fill_local_gap_scalar(&t.pool, from_m, from_g, m, n, min_i, lo, hi, ins, buf);
+    if first_idx == usize::MAX {
+        return Some(WfSlice::EMPTY);
+    }
+    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
+    Some(WfSlice(lo + first_idx as i32, lo + last_idx as i32, off))
+}
+
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn fill_local_gap_scalar(
     pool: &[i32],
@@ -1404,8 +1685,72 @@ fn fill_local_gap_scalar(
     (first_idx, last_idx)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
 #[allow(clippy::too_many_arguments)]
-fn fill_local_match(
+unsafe fn fill_local_match_narrow_avx2(
+    pool: &[i32],
+    fq: &[u8],
+    fc: &[u8],
+    sm: i32,
+    s: i32,
+    min_i: i32,
+    start_row: Option<i32>,
+    from_sub: WfSlice,
+    from_i: WfSlice,
+    from_d: WfSlice,
+    lo: i32,
+    hi: i32,
+    buf: &mut [i32],
+    best: &mut LocalBest,
+) -> (usize, usize) {
+    let (m, n) = (fq.len() as i32, fc.len() as i32);
+    let (mut first_idx, mut last_idx) = (usize::MAX, 0usize);
+    for (idx, k) in (lo..=hi).enumerate() {
+        let i_max = m.min(n - k);
+        let vs = from_sub.get(pool, k);
+        let sub = if vs != UNSET && vs + 1 >= min_i && vs < i_max {
+            vs + 1
+        } else {
+            UNSET
+        };
+        let raw = sub.max(from_d.get(pool, k)).max(from_i.get(pool, k));
+        let i_end = if raw != UNSET {
+            // SAFETY: caller enables AVX2.
+            raw + unsafe { extend_lcp_with_avx2(fq, fc, raw as usize, (raw + k) as usize) } as i32
+        } else if let Some(i_start) = start_row
+            && i_start >= (-k).max(0)
+            && i_start < i_max
+            && fq[i_start as usize] == fc[(i_start + k) as usize]
+        {
+            // SAFETY: caller enables AVX2.
+            i_start
+                + 1
+                + unsafe {
+                    extend_lcp_with_avx2(fq, fc, i_start as usize + 1, (i_start + k) as usize + 1)
+                } as i32
+        } else {
+            UNSET
+        };
+        if i_end != UNSET {
+            buf[idx] = i_end;
+            if first_idx == usize::MAX {
+                first_idx = idx;
+            }
+            last_idx = idx;
+            let score = sm * i_end - s;
+            best.consider(score, i_end, i_end + k, s, k);
+        }
+    }
+    (first_idx, last_idx)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn fill_local_match_in_avx2(
     t: &mut WfaTables,
     (fq, fc): (&[u8], &[u8]),
     p: LocalPenalties,
@@ -1414,7 +1759,6 @@ fn fill_local_match(
     (from_i, from_d): (WfSlice, WfSlice),
     b: (i32, i32),
     best: &mut LocalBest,
-    use_avx2: bool,
 ) -> Option<WfSlice> {
     let (m, n) = (fq.len() as i32, fc.len() as i32);
     let from_sub = wf_at(&t.m_wf, s, p.sub);
@@ -1444,9 +1788,8 @@ fn fill_local_match(
     };
     let pool = &t.pool;
     let min_i = s / p.sm + 1;
-    #[cfg(target_arch = "x86_64")]
-    let (first_idx, last_idx) = if use_avx2 && span_len >= AVX2_WFA_MIN_SPAN {
-        // SAFETY: `use_avx2` verified AVX2 support at runtime.
+    let (first_idx, last_idx) = if span_len >= AVX2_WFA_MIN_SPAN {
+        // SAFETY: caller enables AVX2.
         unsafe {
             fill_local_match_avx2(
                 pool, fq, fc, p.sm, s, min_i, start_row, from_sub, from_i, from_d, lo, hi, buf,
@@ -1454,17 +1797,62 @@ fn fill_local_match(
             )
         }
     } else {
-        fill_local_match_scalar(
-            pool, fq, fc, p.sm, s, min_i, start_row, from_sub, from_i, from_d, lo, hi, buf, best,
-        )
+        // SAFETY: caller enables AVX2.
+        unsafe {
+            fill_local_match_narrow_avx2(
+                pool, fq, fc, p.sm, s, min_i, start_row, from_sub, from_i, from_d, lo, hi, buf,
+                best,
+            )
+        }
     };
-    #[cfg(not(target_arch = "x86_64"))]
-    let (first_idx, last_idx) = {
-        let _ = use_avx2;
-        fill_local_match_scalar(
-            pool, fq, fc, p.sm, s, min_i, start_row, from_sub, from_i, from_d, lo, hi, buf, best,
-        )
+    if first_idx == usize::MAX {
+        return Some(WfSlice::EMPTY);
+    }
+    let off = t.extend_pool(&buf[first_idx..=last_idx], max_pool)?;
+    Some(WfSlice(lo + first_idx as i32, lo + last_idx as i32, off))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_local_match_in_scalar(
+    t: &mut WfaTables,
+    (fq, fc): (&[u8], &[u8]),
+    p: LocalPenalties,
+    max_pool: usize,
+    s: i32,
+    (from_i, from_d): (WfSlice, WfSlice),
+    b: (i32, i32),
+    best: &mut LocalBest,
+) -> Option<WfSlice> {
+    let (m, n) = (fq.len() as i32, fc.len() as i32);
+    let from_sub = wf_at(&t.m_wf, s, p.sub);
+    let start_row = (s % p.sm == 0).then_some(s / p.sm).filter(|&row| row < m);
+    let mut span = diagonal_span(&[from_sub, from_i, from_d], 0, b);
+    if let Some(i_start) = start_row {
+        let s_lo = b.0.max(-i_start);
+        let s_hi = b.1.min(n - i_start - 1);
+        if s_lo <= s_hi {
+            span = Some(match span {
+                Some((lo, hi)) => (lo.min(s_lo), hi.max(s_hi)),
+                None => (s_lo, s_hi),
+            });
+        }
+    }
+    let Some((lo, hi)) = span else {
+        return Some(WfSlice::EMPTY);
     };
+    let span_len = (hi - lo + 1) as usize;
+    let mut stack = [UNSET; STACK_SPAN];
+    let mut heap = Vec::new();
+    let buf: &mut [i32] = if span_len <= STACK_SPAN {
+        &mut stack[..span_len]
+    } else {
+        heap.resize(span_len, UNSET);
+        &mut heap
+    };
+    let min_i = s / p.sm + 1;
+    let (first_idx, last_idx) = fill_local_match_scalar(
+        &t.pool, fq, fc, p.sm, s, min_i, start_row, from_sub, from_i, from_d, lo, hi, buf, best,
+    );
     if first_idx == usize::MAX {
         return Some(WfSlice::EMPTY);
     }
@@ -1501,7 +1889,7 @@ fn fill_local_match_scalar(
         };
         let raw = sub.max(from_d.get(pool, k)).max(from_i.get(pool, k));
         let i_end = if raw != UNSET {
-            raw + extend_lcp(fq, fc, raw as usize, (raw + k) as usize) as i32
+            raw + extend_lcp_scalar(fq, fc, raw as usize, (raw + k) as usize) as i32
         } else if let Some(i_start) = start_row
             && i_start >= (-k).max(0)
             && i_start < i_max
@@ -1509,7 +1897,7 @@ fn fill_local_match_scalar(
         {
             i_start
                 + 1
-                + extend_lcp(fq, fc, i_start as usize + 1, (i_start + k) as usize + 1) as i32
+                + extend_lcp_scalar(fq, fc, i_start as usize + 1, (i_start + k) as usize + 1) as i32
         } else {
             UNSET
         };
@@ -1526,7 +1914,142 @@ fn fill_local_match_scalar(
     (first_idx, last_idx)
 }
 
-fn expand_local(
+macro_rules! expand_local_body {
+    (
+        $fill_gap:ident,
+        $fill_match:ident,
+        $t:expr,
+        $fq:expr,
+        $fc:expr,
+        $p:expr,
+        $k_lo:expr,
+        $k_hi:expr,
+        $max_pen:expr,
+        $max_pool:expr,
+        $early_abort:expr
+    ) => {{
+        let (t, fq, fc, p, k_lo, k_hi, max_pen, max_pool, early_abort) = (
+            $t,
+            $fq,
+            $fc,
+            $p,
+            $k_lo,
+            $k_hi,
+            $max_pen,
+            $max_pool,
+            $early_abort,
+        );
+        let (m, n) = (fq.len() as i32, fc.len() as i32);
+        if k_hi < 0 && i64::from(max_pen) < i64::from(p.sm) * i64::from(-k_hi) {
+            return None;
+        }
+        t.clear();
+        let wf_cap = max_pen as usize + 1;
+        let probe_1 = if early_abort && m >= 256 && max_pen >= 20 {
+            10.min(max_pen / 2)
+        } else {
+            -1
+        };
+        let probe_2 = if early_abort && m >= 256 && max_pen >= 60 {
+            24.min(max_pen / 2)
+        } else {
+            -1
+        };
+        let probe_3 = if early_abort && m >= 256 && max_pen >= 48 {
+            max_pen / 2
+        } else {
+            -1
+        };
+        let (mut best, mut proven) = (LocalBest::default(), false);
+        for s in 0..=max_pen {
+            if i64::from(p.sm) * i64::from(m) - i64::from(s) < i64::from(best.score) {
+                proven = best.score > 0;
+                break;
+            }
+            if best.score == 0 && i64::from(s) >= i64::from(p.sm) * i64::from(m) {
+                break;
+            }
+            let b_lo = k_lo.max(-(s / p.sm));
+            let b_hi = if best.score > 0 {
+                let need =
+                    (i64::from(best.score) + i64::from(s) + i64::from(p.sm) - 1) / i64::from(p.sm);
+                k_hi.min((i64::from(n) - need).max(i64::from(k_lo) - 1) as i32)
+            } else {
+                k_hi
+            };
+            if best.score > 0 && k_lo > b_hi {
+                proven = true;
+                break;
+            }
+            if b_lo > b_hi {
+                t.push_wfs(WfSlice::EMPTY, WfSlice::EMPTY, WfSlice::EMPTY, wf_cap);
+                continue;
+            }
+            let b = (b_lo, b_hi);
+            let (i_s, d_s) = if s == 0 {
+                (WfSlice::EMPTY, WfSlice::EMPTY)
+            } else {
+                (
+                    $fill_gap!(t, p, (m, n, max_pool), (s, true, b))?,
+                    $fill_gap!(t, p, (m, n, max_pool), (s, false, b))?,
+                )
+            };
+            let m_s = $fill_match!(t, (fq, fc), p, max_pool, s, (i_s, d_s), b, &mut best)?;
+            t.push_wfs(m_s, i_s, d_s, wf_cap);
+            if s == probe_1 || s == probe_2 || s == probe_3 {
+                // Zero-loss pace check: if the best alignment after `s` deficit lags behind the rate
+                // required to finish within `max_pen`, abort early and let banded DP handle it.
+                let target = (i64::from(p.sm) * i64::from(m) - i64::from(max_pen)).max(0);
+                let (num, den) = if s == probe_1 {
+                    (1, 2)
+                } else if s == probe_2 {
+                    (3, 5)
+                } else {
+                    (3, 4)
+                };
+                if i64::from(best.score) * i64::from(max_pen) * den < target * i64::from(s) * num {
+                    return None;
+                }
+            }
+        }
+        let complete = proven
+            || (best.score > 0
+                && i64::from(p.sm) * i64::from(m) - i64::from(max_pen) - 1 < i64::from(best.score));
+        (complete && best.score > 0).then_some(best)
+    }};
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! call_local_gap_avx2 {
+    ($t:expr, $p:expr, $dims:expr, $args:expr) => {
+        // SAFETY: invoked only inside `#[target_feature(enable = "avx2")]` functions.
+        unsafe { fill_local_gap_in_avx2($t, $p, $dims, $args) }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! call_local_match_avx2 {
+    ($t:expr, $seqs:expr, $p:expr, $max_pool:expr, $s:expr, $gaps:expr, $b:expr, $best:expr) => {
+        // SAFETY: invoked only inside `#[target_feature(enable = "avx2")]` functions.
+        unsafe { fill_local_match_in_avx2($t, $seqs, $p, $max_pool, $s, $gaps, $b, $best) }
+    };
+}
+
+macro_rules! call_local_gap_scalar {
+    ($t:expr, $p:expr, $dims:expr, $args:expr) => {
+        fill_local_gap_in_scalar($t, $p, $dims, $args)
+    };
+}
+
+macro_rules! call_local_match_scalar {
+    ($t:expr, $seqs:expr, $p:expr, $max_pool:expr, $s:expr, $gaps:expr, $b:expr, $best:expr) => {
+        fill_local_match_in_scalar($t, $seqs, $p, $max_pool, $s, $gaps, $b, $best)
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn expand_local_avx2(
     t: &mut WfaTables,
     (fq, fc): (&[u8], &[u8]),
     p: LocalPenalties,
@@ -1535,94 +2058,43 @@ fn expand_local(
     max_pool: usize,
     early_abort: bool,
 ) -> Option<LocalBest> {
-    let (m, n) = (fq.len() as i32, fc.len() as i32);
-    if k_hi < 0 && i64::from(max_pen) < i64::from(p.sm) * i64::from(-k_hi) {
-        return None;
-    }
-    t.clear();
-    let wf_cap = max_pen as usize + 1;
-    let use_avx2 = use_avx2_wfa();
-    let probe_1 = if early_abort && m >= 256 && max_pen >= 20 {
-        10.min(max_pen / 2)
-    } else {
-        -1
-    };
-    let probe_2 = if early_abort && m >= 256 && max_pen >= 60 {
-        24.min(max_pen / 2)
-    } else {
-        -1
-    };
-    let probe_3 = if early_abort && m >= 256 && max_pen >= 48 {
-        max_pen / 2
-    } else {
-        -1
-    };
-    let (mut best, mut proven) = (LocalBest::default(), false);
-    for s in 0..=max_pen {
-        if i64::from(p.sm) * i64::from(m) - i64::from(s) < i64::from(best.score) {
-            proven = best.score > 0;
-            break;
-        }
-        if best.score == 0 && i64::from(s) >= i64::from(p.sm) * i64::from(m) {
-            break;
-        }
-        let b_lo = k_lo.max(-(s / p.sm));
-        let b_hi = if best.score > 0 {
-            let need =
-                (i64::from(best.score) + i64::from(s) + i64::from(p.sm) - 1) / i64::from(p.sm);
-            k_hi.min((i64::from(n) - need).max(i64::from(k_lo) - 1) as i32)
-        } else {
-            k_hi
-        };
-        if best.score > 0 && k_lo > b_hi {
-            proven = true;
-            break;
-        }
-        if b_lo > b_hi {
-            t.push_wfs(WfSlice::EMPTY, WfSlice::EMPTY, WfSlice::EMPTY, wf_cap);
-            continue;
-        }
-        let b = (b_lo, b_hi);
-        let (i_s, d_s) = if s == 0 {
-            (WfSlice::EMPTY, WfSlice::EMPTY)
-        } else {
-            (
-                fill_local_gap(t, p, (m, n, max_pool), (s, true, b), use_avx2)?,
-                fill_local_gap(t, p, (m, n, max_pool), (s, false, b), use_avx2)?,
-            )
-        };
-        let m_s = fill_local_match(
-            t,
-            (fq, fc),
-            p,
-            max_pool,
-            s,
-            (i_s, d_s),
-            b,
-            &mut best,
-            use_avx2,
-        )?;
-        t.push_wfs(m_s, i_s, d_s, wf_cap);
-        if s == probe_1 || s == probe_2 || s == probe_3 {
-            // Zero-loss pace check: if the best alignment after `s` deficit lags behind the rate
-            // required to finish within `max_pen`, abort early and let banded DP handle it.
-            let target = (i64::from(p.sm) * i64::from(m) - i64::from(max_pen)).max(0);
-            let (num, den) = if s == probe_1 {
-                (1, 2)
-            } else if s == probe_2 {
-                (3, 5)
-            } else {
-                (3, 4)
-            };
-            if i64::from(best.score) * i64::from(max_pen) * den < target * i64::from(s) * num {
-                return None;
-            }
-        }
-    }
-    let complete = proven
-        || (best.score > 0
-            && i64::from(p.sm) * i64::from(m) - i64::from(max_pen) - 1 < i64::from(best.score));
-    (complete && best.score > 0).then_some(best)
+    expand_local_body!(
+        call_local_gap_avx2,
+        call_local_match_avx2,
+        t,
+        fq,
+        fc,
+        p,
+        k_lo,
+        k_hi,
+        max_pen,
+        max_pool,
+        early_abort
+    )
+}
+
+fn expand_local_scalar(
+    t: &mut WfaTables,
+    (fq, fc): (&[u8], &[u8]),
+    p: LocalPenalties,
+    (k_lo, k_hi): (i32, i32),
+    max_pen: i32,
+    max_pool: usize,
+    early_abort: bool,
+) -> Option<LocalBest> {
+    expand_local_body!(
+        call_local_gap_scalar,
+        call_local_match_scalar,
+        t,
+        fq,
+        fc,
+        p,
+        k_lo,
+        k_hi,
+        max_pen,
+        max_pool,
+        early_abort
+    )
 }
 
 /// Computes the exact banded local affine alignment matching the DP kernel, or returns `Ok(None)`
@@ -1711,13 +2183,40 @@ fn wfa_local_impl(
     if k_lo > k_hi {
         return Ok(None);
     }
+    let use_avx2 = use_avx2_wfa();
     let (fq, fc): (&[u8], &[u8]) = if known_bases(query) && known_bases(contig) {
         (query, contig)
     } else {
-        fold_pair(query, contig, &mut workspace.folded);
+        fold_pair(query, contig, &mut workspace.folded, use_avx2);
         workspace.folded.split_at(m)
     };
-    let Some(best) = expand_local(
+    #[cfg(target_arch = "x86_64")]
+    let best = if use_avx2 {
+        // SAFETY: `use_avx2` verified AVX2 support once at entry.
+        unsafe {
+            expand_local_avx2(
+                &mut workspace.tables,
+                (fq, fc),
+                p,
+                (k_lo, k_hi),
+                max_penalty,
+                max_pool_cells,
+                early_abort,
+            )
+        }
+    } else {
+        expand_local_scalar(
+            &mut workspace.tables,
+            (fq, fc),
+            p,
+            (k_lo, k_hi),
+            max_penalty,
+            max_pool_cells,
+            early_abort,
+        )
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let best = expand_local_scalar(
         &mut workspace.tables,
         (fq, fc),
         p,
@@ -1725,11 +2224,20 @@ fn wfa_local_impl(
         max_penalty,
         max_pool_cells,
         early_abort,
-    ) else {
+    );
+    let Some(best) = best else {
         return Ok(None);
     };
-    let Some((start_i, start_j, runs)) = traceback_local(&workspace.tables, (fq, fc), p, best)
-    else {
+    #[cfg(target_arch = "x86_64")]
+    let traced = if use_avx2 {
+        // SAFETY: `use_avx2` verified AVX2 support once at entry.
+        unsafe { traceback_local_avx2(&workspace.tables, (fq, fc), p, best) }
+    } else {
+        traceback_local_scalar(&workspace.tables, (fq, fc), p, best)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let traced = traceback_local_scalar(&workspace.tables, (fq, fc), p, best);
+    let Some((start_i, start_j, runs)) = traced else {
         return Ok(None);
     };
     let Some(runs) = normalize_local_runs(fq, fc, start_i, start_j, &runs, config) else {
@@ -1747,123 +2255,145 @@ fn wfa_local_impl(
     }))
 }
 
-fn traceback_local(
+macro_rules! traceback_local_body {
+    ($lcp:ident, $t:expr, $fq:expr, $fc:expr, $p:expr, $best:expr) => {{
+        let (t, fq, fc, p, best) = ($t, $fq, $fc, $p, $best);
+        let (pool, mut runs) = (&t.pool, Vec::new());
+        let (mut s, mut k, mut i, mut state) = (best.s, best.k, best.i, 0u8);
+        loop {
+            if state == 0 {
+                let min_i = s / p.sm + 1;
+                let sub = wf_at(&t.m_wf, s, p.sub).get(pool, k);
+                let sub_i = if sub != UNSET && sub + 1 >= min_i && sub < i {
+                    sub + 1
+                } else {
+                    UNSET
+                };
+                let d_val = t.d_wf[s as usize].get(pool, k);
+                let d_i = if d_val != UNSET && d_val <= i {
+                    d_val
+                } else {
+                    UNSET
+                };
+                let i_val = t.i_wf[s as usize].get(pool, k);
+                let i_i = if i_val != UNSET && i_val <= i {
+                    i_val
+                } else {
+                    UNSET
+                };
+                let sub_ok = sub_i != UNSET
+                    && (sub_i == i
+                        || (sub_i < i
+                            && sub_i + $lcp!(fq, fc, sub_i as usize, (sub_i + k) as usize) as i32
+                                >= i));
+                let d_ok = d_i != UNSET
+                    && (d_i == i
+                        || (d_i < i
+                            && d_i + $lcp!(fq, fc, d_i as usize, (d_i + k) as usize) as i32 >= i));
+                let i_ok = i_i != UNSET
+                    && (i_i == i
+                        || (i_i < i
+                            && i_i + $lcp!(fq, fc, i_i as usize, (i_i + k) as usize) as i32 >= i));
+                let fresh_reaches = s % p.sm == 0 && {
+                    let st = s / p.sm;
+                    st >= (-k).max(0)
+                        && st < i
+                        && st + $lcp!(fq, fc, st as usize, (st + k) as usize) as i32 >= i
+                };
+                let ways = usize::from(sub_ok)
+                    + usize::from(d_ok)
+                    + usize::from(i_ok)
+                    + usize::from(fresh_reaches);
+                if ways != 1 {
+                    return None;
+                }
+                if fresh_reaches {
+                    let st = s / p.sm;
+                    push_run_rev(&mut runs, EditOperation::Match, (i - st) as u32);
+                    runs.reverse();
+                    return Some((st as usize, (st + k) as usize, runs));
+                }
+                let raw = if sub_ok {
+                    sub_i
+                } else if d_ok {
+                    d_i
+                } else {
+                    i_i
+                };
+                push_run_rev(&mut runs, EditOperation::Match, (i - raw) as u32);
+                i = raw;
+                if sub_ok {
+                    push_run_rev(&mut runs, EditOperation::Substitution, 1);
+                    (s, i) = (s - p.sub, i - 1);
+                } else {
+                    state = if d_ok { 1 } else { 2 };
+                }
+            } else {
+                let (op, pk, pi, first_cost, ext_cost, wf) = if state == 1 {
+                    (
+                        EditOperation::Deletion,
+                        k - 1,
+                        i,
+                        p.del_first,
+                        p.del_ext,
+                        &t.d_wf,
+                    )
+                } else {
+                    (
+                        EditOperation::Insertion,
+                        k + 1,
+                        i - 1,
+                        p.ins_first,
+                        p.ins_ext,
+                        &t.i_wf,
+                    )
+                };
+                let m_val = wf_at(&t.m_wf, s, first_cost).get(pool, pk);
+                let g_val = wf_at(wf, s, ext_cost).get(pool, pk);
+                let from_m = m_val == pi;
+                let from_g = g_val == pi;
+                let alt_val = if from_g { m_val } else { g_val };
+                let alt_reaches = if alt_val == UNSET {
+                    false
+                } else {
+                    let next = alt_val + i32::from(state == 2);
+                    next >= i
+                        || (next >= (-k).max(0)
+                            && next < i
+                            && next + $lcp!(fq, fc, next as usize, (next + k) as usize) as i32 >= i)
+                };
+                if from_m == from_g || alt_reaches {
+                    return None;
+                }
+                push_run_rev(&mut runs, op, 1);
+                if from_m {
+                    (s, k, i, state) = (s - first_cost, pk, pi, 0);
+                } else {
+                    (s, k, i) = (s - ext_cost, pk, pi);
+                }
+            }
+        }
+    }};
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn traceback_local_avx2(
     t: &WfaTables,
     (fq, fc): (&[u8], &[u8]),
     p: LocalPenalties,
     best: LocalBest,
 ) -> Option<(usize, usize, Vec<EditRun>)> {
-    let (pool, mut runs) = (&t.pool, Vec::new());
-    let (mut s, mut k, mut i, mut state) = (best.s, best.k, best.i, 0u8);
-    loop {
-        if state == 0 {
-            let min_i = s / p.sm + 1;
-            let sub = wf_at(&t.m_wf, s, p.sub).get(pool, k);
-            let sub_i = if sub != UNSET && sub + 1 >= min_i && sub < i {
-                sub + 1
-            } else {
-                UNSET
-            };
-            let d_val = t.d_wf[s as usize].get(pool, k);
-            let d_i = if d_val != UNSET && d_val <= i {
-                d_val
-            } else {
-                UNSET
-            };
-            let i_val = t.i_wf[s as usize].get(pool, k);
-            let i_i = if i_val != UNSET && i_val <= i {
-                i_val
-            } else {
-                UNSET
-            };
-            let reaches_i = |v: i32| {
-                v != UNSET
-                    && (v == i
-                        || (v < i
-                            && v + extend_lcp(fq, fc, v as usize, (v + k) as usize) as i32 >= i))
-            };
-            let fresh_reaches = s % p.sm == 0 && {
-                let st = s / p.sm;
-                st >= (-k).max(0)
-                    && st < i
-                    && st + extend_lcp(fq, fc, st as usize, (st + k) as usize) as i32 >= i
-            };
-            let (sub_ok, d_ok, i_ok) = (reaches_i(sub_i), reaches_i(d_i), reaches_i(i_i));
-            let ways = usize::from(sub_ok)
-                + usize::from(d_ok)
-                + usize::from(i_ok)
-                + usize::from(fresh_reaches);
-            if ways != 1 {
-                return None;
-            }
-            if fresh_reaches {
-                let st = s / p.sm;
-                push_run_rev(&mut runs, EditOperation::Match, (i - st) as u32);
-                runs.reverse();
-                return Some((st as usize, (st + k) as usize, runs));
-            }
-            let raw = if sub_ok {
-                sub_i
-            } else if d_ok {
-                d_i
-            } else {
-                i_i
-            };
-            push_run_rev(&mut runs, EditOperation::Match, (i - raw) as u32);
-            i = raw;
-            if sub_ok {
-                push_run_rev(&mut runs, EditOperation::Substitution, 1);
-                (s, i) = (s - p.sub, i - 1);
-            } else {
-                state = if d_ok { 1 } else { 2 };
-            }
-        } else {
-            let (op, pk, pi, first_cost, ext_cost, wf) = if state == 1 {
-                (
-                    EditOperation::Deletion,
-                    k - 1,
-                    i,
-                    p.del_first,
-                    p.del_ext,
-                    &t.d_wf,
-                )
-            } else {
-                (
-                    EditOperation::Insertion,
-                    k + 1,
-                    i - 1,
-                    p.ins_first,
-                    p.ins_ext,
-                    &t.i_wf,
-                )
-            };
-            let m_val = wf_at(&t.m_wf, s, first_cost).get(pool, pk);
-            let g_val = wf_at(wf, s, ext_cost).get(pool, pk);
-            let from_m = m_val == pi;
-            let from_g = g_val == pi;
-            let alt_reaches = |val: i32| {
-                if val == UNSET {
-                    return false;
-                }
-                let next = val + i32::from(state == 2);
-                next >= i
-                    || (next >= (-k).max(0)
-                        && next < i
-                        && next + extend_lcp(fq, fc, next as usize, (next + k) as usize) as i32
-                            >= i)
-            };
-            if from_m == from_g || (from_g && alt_reaches(m_val)) || (from_m && alt_reaches(g_val))
-            {
-                return None;
-            }
-            push_run_rev(&mut runs, op, 1);
-            if from_m {
-                (s, k, i, state) = (s - first_cost, pk, pi, 0);
-            } else {
-                (s, k, i) = (s - ext_cost, pk, pi);
-            }
-        }
-    }
+    traceback_local_body!(call_lcp_avx2, t, fq, fc, p, best)
+}
+
+fn traceback_local_scalar(
+    t: &WfaTables,
+    (fq, fc): (&[u8], &[u8]),
+    p: LocalPenalties,
+    best: LocalBest,
+) -> Option<(usize, usize, Vec<EditRun>)> {
+    traceback_local_body!(call_lcp_scalar, t, fq, fc, p, best)
 }
 
 /// Validates that a local WFA path has strictly positive prefix scores, no adjacent non-match

@@ -866,6 +866,174 @@ fn wfa_avx2_transitions_match_scalar_and_dp_wide_wavefronts() {
 }
 
 #[test]
+fn fold_pair_avx2_matches_scalar_exhaustive() {
+    let mut all_bytes: Vec<u8> = (0u8..=255u8).collect();
+    let mut rev_bytes: Vec<u8> = (0u8..=255u8).rev().collect();
+    let (mut out_avx2, mut out_scalar) = (Vec::new(), Vec::new());
+    let avx2_ready = use_avx2_wfa();
+
+    // Exhaustive all-256 byte values in both query and contig, plus all lengths 0..=100.
+    for len in 0..=100usize {
+        let q = &all_bytes[..len];
+        let c = &rev_bytes[..len];
+        fold_pair(q, c, &mut out_avx2, avx2_ready);
+        fold_pair(q, c, &mut out_scalar, false);
+        assert_eq!(out_avx2, out_scalar, "fold_pair mismatch at len {len}");
+        assert_eq!(out_avx2.len(), 2 * len);
+    }
+
+    // Full 256-byte sweep shifted across every byte alignment modulo 32.
+    all_bytes.extend_from_slice(&[b'A', b'c', b'G', b't', b'N', b'U', 0x00, 0x20, 0x80, 0xFF]);
+    rev_bytes.extend_from_slice(&[b'a', b'C', b'g', b'T', b'n', b'u', 0x41, 0x61, 0xC1, 0xE1]);
+    for shift in 0..32usize {
+        let q = &all_bytes[shift..];
+        let c = &rev_bytes[shift..];
+        fold_pair(q, c, &mut out_avx2, avx2_ready);
+        fold_pair(q, c, &mut out_scalar, false);
+        assert_eq!(out_avx2, out_scalar, "fold_pair mismatch at shift {shift}");
+    }
+}
+
+#[test]
+fn wfa_avx2_inlined_narrow_and_mixed_case_match_scalar() {
+    use super::super::AlignmentWorkspace;
+
+    let mut generator = rng(0x57fa_1411);
+    let (mut wfa_avx2, mut wfa_scalar) = (WfaWorkspace::default(), WfaWorkspace::default());
+    let mut dp_ws = EndpointWorkspace::default();
+    let mut banded_ws = AlignmentWorkspace::scalar();
+    let config = AlignmentConfig::default();
+
+    // High-identity long pairs (200..600 bp, 1..4 edits) exercise narrow wavefronts
+    // (`span_len < 16`) with long LCP extensions (>= 40 bp) plus lowercase and N/IUPAC bytes.
+    let mut narrow_global_hits = 0usize;
+    let mut narrow_local_hits = 0usize;
+    let mut narrow_global_waves = 0usize;
+    let mut narrow_local_waves = 0usize;
+    for case in 0..120usize {
+        let len = generator.random_range(160..520usize);
+        let mut query = random_bases(&mut generator, len);
+        let mut contig = query.clone();
+        // Inject 1..3 isolated edits separated by > 45 bp match runs. Pick non-shiftable indels
+        // on most cases so unambiguous WFA hits dominate, while keeping some raw indels too.
+        let edits = 1 + (case % 3);
+        for e in 0..edits {
+            let pos = (e + 1) * (len / (edits + 1));
+            match (case + e) % 3 {
+                0 => contig[pos] = if contig[pos] == b'A' { b'C' } else { b'A' },
+                1 if pos > 0 && pos + 1 < contig.len() => {
+                    if case % 5 == 0
+                        || (contig[pos - 1] != contig[pos] && contig[pos] != contig[pos + 1])
+                    {
+                        contig.remove(pos);
+                    } else {
+                        contig[pos] = if contig[pos] == b'G' { b'T' } else { b'G' };
+                    }
+                }
+                _ => {
+                    let left = contig[pos.saturating_sub(1)];
+                    let right = contig[pos];
+                    let ins = if case % 5 == 0 {
+                        b'G'
+                    } else {
+                        *b"ACGT"
+                            .iter()
+                            .find(|&&b| b != left && b != right)
+                            .unwrap_or(&b'G')
+                    };
+                    contig.insert(pos, ins);
+                }
+            }
+        }
+        if case % 3 == 0 {
+            query.make_ascii_lowercase();
+            let npos = (case * 17) % query.len();
+            query[npos] = b'N';
+            let rpos = (case * 23) % contig.len();
+            contig[rpos] = b'R';
+        }
+
+        set_force_scalar_wfa(false);
+        let g_avx2 = wfa_global(&mut wfa_avx2, &query, &contig, config, 400, 1 << 18).unwrap();
+        set_force_scalar_wfa(true);
+        let g_scalar = wfa_global(&mut wfa_scalar, &query, &contig, config, 400, 1 << 18).unwrap();
+        set_force_scalar_wfa(false);
+        assert_eq!(
+            g_avx2.as_ref().map(|p| (p.score, &p.runs)),
+            g_scalar.as_ref().map(|p| (p.score, &p.runs)),
+            "narrow global AVX2 vs scalar case {case}"
+        );
+        assert_eq!(
+            wfa_avx2.tables.pool, wfa_scalar.tables.pool,
+            "narrow global pool mismatch case {case}"
+        );
+        if wfa_avx2
+            .tables
+            .m_wf
+            .iter()
+            .any(|wf| wf.0 <= wf.1 && (wf.1 - wf.0 + 1) < 16)
+        {
+            narrow_global_waves += 1;
+        }
+        if let Some(path) = g_avx2 {
+            narrow_global_hits += 1;
+            let dp = affine_path(&mut dp_ws, &query, &contig, config, PathEnd::Corner).unwrap();
+            assert_eq!((path.score, path.runs), (dp.score, dp.runs));
+        }
+
+        let local_cfg = AlignmentConfig {
+            band_width: if case % 2 == 0 { 6 } else { 32 },
+            diagonal_offset: 0,
+            ..config
+        };
+        set_force_scalar_wfa(false);
+        let l_avx2 = wfa_local(&mut wfa_avx2, &query, &contig, local_cfg, 180, 1 << 18).unwrap();
+        set_force_scalar_wfa(true);
+        let l_scalar =
+            wfa_local(&mut wfa_scalar, &query, &contig, local_cfg, 180, 1 << 18).unwrap();
+        set_force_scalar_wfa(false);
+        assert_eq!(
+            l_avx2
+                .as_ref()
+                .map(|r| (r.score, r.query_interval, r.contig_interval, &r.runs)),
+            l_scalar
+                .as_ref()
+                .map(|r| (r.score, r.query_interval, r.contig_interval, &r.runs)),
+            "narrow local AVX2 vs scalar case {case}"
+        );
+        assert_eq!(
+            wfa_avx2.tables.pool, wfa_scalar.tables.pool,
+            "narrow local pool mismatch case {case}"
+        );
+        if wfa_avx2
+            .tables
+            .m_wf
+            .iter()
+            .any(|wf| wf.0 <= wf.1 && (wf.1 - wf.0 + 1) < 16)
+        {
+            narrow_local_waves += 1;
+        }
+        if let Some(raw) = l_avx2 {
+            narrow_local_hits += 1;
+            let expected = banded_ws.align_raw(&query, &contig, local_cfg).unwrap();
+            assert_eq!(
+                (raw.score, raw.query_interval, raw.contig_interval, raw.runs),
+                (
+                    expected.score,
+                    expected.query_interval,
+                    expected.contig_interval,
+                    expected.runs
+                )
+            );
+        }
+    }
+    assert!(narrow_global_waves > 100, "got {narrow_global_waves}");
+    assert!(narrow_local_waves > 100, "got {narrow_local_waves}");
+    assert!(narrow_global_hits > 80, "got {narrow_global_hits}");
+    assert!(narrow_local_hits > 80, "got {narrow_local_hits}");
+}
+
+#[test]
 #[ignore = "timing: run with --ignored --nocapture"]
 fn align_fast_crossover_timed() {
     use super::super::{AlignmentInput, AlignmentWorkspace, Strand};

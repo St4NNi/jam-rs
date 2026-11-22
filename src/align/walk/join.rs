@@ -7,18 +7,21 @@
 
 use super::dense::Walk;
 use super::ungapped::{oriented_alignment, walk_alignment};
-use crate::FastMap;
 use crate::align::BandConfig;
 use crate::align::anchors::QueryTable;
 use crate::align::cigar::{append_runs, counts};
 use crate::align::kernel::{EndpointWorkspace, PathEnd, WfaWorkspace, affine_path, wfa_global};
 use crate::align::{
-    Alignment, AlignmentError, EditCounts, EditRun, bases_match, bases_match_mask_u64,
+    Alignment, AlignmentConfig, AlignmentError, EditCounts, EditRun, bases_match,
+    bases_match_mask_u64,
 };
+use crate::{FastMap, fast_hasher};
 use rayon::prelude::*;
 use std::cmp::Reverse;
+use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// The least columns and identity a join must reach to be kept.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -48,11 +51,15 @@ fn wfa_pool_cells(reach: usize) -> usize {
     ((reach + 1) * (reach + 1) / 16).max(4_096)
 }
 
-/// Bounded per-window cache limits so repeated roots avoid re-aligning gaps while keeping memory
-/// strictly capped independent of walk count.
-const GAP_CACHE_MAX_CAP: usize = 3_584;
-const GAP_CACHE_MAX_BUCKETS: usize = 4_096;
-const GAP_RUNS_MAX_LEN: usize = 32_768;
+/// Bounded per-window lock-striped cache limits so parallel `joins_ahead` workers and the main
+/// thread share aligned gaps while keeping memory strictly capped independent of walk count.
+const GAP_CACHE_SHARDS: usize = 32;
+const GAP_PAIR_SHARD_MAX_CAP: usize = 56;
+const GAP_PAIR_SHARD_MAX_BUCKETS: usize = 64;
+const GAP_PAIR_SHARD_RUNS_MAX: usize = 768;
+const GAP_CONTENT_SHARD_MAX_CAP: usize = 28;
+const GAP_CONTENT_SHARD_MAX_BUCKETS: usize = 32;
+const GAP_CONTENT_SHARD_RUNS_MAX: usize = 512;
 const NO_LINK: u32 = u32::MAX;
 /// Walk count threshold from which `JoinScratch::prepare` sorts and precomputes links in parallel.
 const PARALLEL_PREPARE_FROM: usize = 1_024;
@@ -69,6 +76,324 @@ struct CachedPiece {
     part: Part,
     runs_start: u32,
     runs_len: u32,
+}
+
+#[derive(Clone, Copy)]
+struct CachedContent {
+    part: Part,
+    before_idx: u32,
+    next_idx: u32,
+    runs_start: u32,
+    /// Low 31 bits store `runs_len`; bit 31 stores the strand (`reverse`).
+    runs_len_and_strand: u32,
+}
+
+impl CachedContent {
+    #[inline(always)]
+    fn new(
+        part: Part,
+        reverse: bool,
+        before_idx: u32,
+        next_idx: u32,
+        runs_start: u32,
+        runs_len: u32,
+    ) -> Self {
+        debug_assert!(runs_len < (1u32 << 31));
+        Self {
+            part,
+            before_idx,
+            next_idx,
+            runs_start,
+            runs_len_and_strand: runs_len | (u32::from(reverse) << 31),
+        }
+    }
+
+    #[inline(always)]
+    fn is_reverse(self) -> bool {
+        (self.runs_len_and_strand >> 31) != 0
+    }
+
+    #[inline(always)]
+    fn runs_len(self) -> usize {
+        (self.runs_len_and_strand & 0x7fff_ffff) as usize
+    }
+}
+
+#[derive(Default)]
+struct PairShard {
+    map: FastMap<(u32, u32), CachedPiece>,
+    runs: Vec<EditRun>,
+}
+
+#[derive(Default)]
+struct ContentShard {
+    map: FastMap<u64, CachedContent>,
+    runs: Vec<EditRun>,
+}
+
+#[inline(always)]
+fn read_rw<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[inline(always)]
+fn write_rw<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[inline(always)]
+fn pair_shard_index((before_idx, next_idx): (u32, u32)) -> usize {
+    let packed = (u64::from(before_idx) << 32) | u64::from(next_idx);
+    ((packed.wrapping_mul(0x9e37_79b9_7f4a_7c15)) >> 59) as usize
+}
+
+#[inline(always)]
+fn content_shard_index(hash: u64) -> usize {
+    ((hash >> 32) as usize) & (GAP_CACHE_SHARDS - 1)
+}
+
+#[inline(always)]
+fn hash_gap_content(reverse: bool, query_piece: &[u8], contig_piece: &[u8]) -> u64 {
+    let mut hasher = fast_hasher();
+    reverse.hash(&mut hasher);
+    query_piece.hash(&mut hasher);
+    contig_piece.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Checks whether the query bases of `table` starting at `start` equal `expected` with zero copies.
+fn query_bases_eq(table: &QueryTable, start: u64, expected: &[u8]) -> bool {
+    let query = table.query();
+    let span = expected.len();
+    if !table.circular() {
+        let Some(start) = usize::try_from(start).ok() else {
+            return false;
+        };
+        let Some(end) = start.checked_add(span) else {
+            return false;
+        };
+        return query.get(start..end) == Some(expected);
+    }
+    if query.is_empty() {
+        return false;
+    }
+    let mut pos = (start % query.len() as u64) as usize;
+    let mut done = 0usize;
+    while done < span {
+        let count = (span - done).min(query.len() - pos);
+        if query[pos..pos + count] != expected[done..done + count] {
+            return false;
+        }
+        done += count;
+        pos = 0;
+    }
+    true
+}
+
+/// Lock-striped window-shared bounded concurrent gap cache shared across `joins_ahead` workers
+/// and the main thread. Stores both `(before_idx, next_idx)` pair entries and content-hashed
+/// entries (verified byte-for-byte against `table` and `oriented`) within a fixed byte budget.
+struct SharedGapCache {
+    pairs: [RwLock<PairShard>; GAP_CACHE_SHARDS],
+    content: [RwLock<ContentShard>; GAP_CACHE_SHARDS],
+}
+
+impl Default for SharedGapCache {
+    fn default() -> Self {
+        Self {
+            pairs: std::array::from_fn(|_| RwLock::new(PairShard::default())),
+            content: std::array::from_fn(|_| RwLock::new(ContentShard::default())),
+        }
+    }
+}
+
+impl SharedGapCache {
+    fn budget_bytes() -> usize {
+        GAP_CACHE_SHARDS
+            * (map_budget::<(u32, u32), CachedPiece>(GAP_PAIR_SHARD_MAX_BUCKETS)
+                + GAP_PAIR_SHARD_RUNS_MAX * size_of::<EditRun>()
+                + map_budget::<u64, CachedContent>(GAP_CONTENT_SHARD_MAX_BUCKETS)
+                + GAP_CONTENT_SHARD_RUNS_MAX * size_of::<EditRun>())
+    }
+
+    fn clear(&mut self) {
+        for shard in &mut self.pairs {
+            *shard.get_mut().unwrap_or_else(PoisonError::into_inner) = PairShard::default();
+        }
+        for shard in &mut self.content {
+            *shard.get_mut().unwrap_or_else(PoisonError::into_inner) = ContentShard::default();
+        }
+    }
+
+    #[cfg(test)]
+    fn held_bytes(&self) -> usize {
+        let pair_bytes: usize = self
+            .pairs
+            .iter()
+            .map(|shard| {
+                let s = read_rw(shard);
+                map_held_bytes::<(u32, u32), CachedPiece>(s.map.capacity())
+                    + s.runs.capacity() * size_of::<EditRun>()
+            })
+            .sum();
+        let content_bytes: usize = self
+            .content
+            .iter()
+            .map(|shard| {
+                let s = read_rw(shard);
+                map_held_bytes::<u64, CachedContent>(s.map.capacity())
+                    + s.runs.capacity() * size_of::<EditRun>()
+            })
+            .sum();
+        pair_bytes + content_bytes
+    }
+
+    #[inline]
+    fn get_pair_part(&self, key: (u32, u32)) -> Option<Part> {
+        let shard = read_rw(&self.pairs[pair_shard_index(key)]);
+        shard.map.get(&key).map(|cached| cached.part)
+    }
+
+    fn append_pair_runs(
+        &self,
+        key: (u32, u32),
+        runs: &mut Vec<EditRun>,
+    ) -> Result<bool, AlignmentError> {
+        let shard = read_rw(&self.pairs[pair_shard_index(key)]);
+        let Some(&cached) = shard.map.get(&key) else {
+            return Ok(false);
+        };
+        let start = cached.runs_start as usize;
+        let end = start + cached.runs_len as usize;
+        append_runs(runs, shard.runs[start..end].iter().copied())?;
+        Ok(true)
+    }
+
+    fn insert_pair(&self, key: (u32, u32), part: Part, piece_runs: &[EditRun]) {
+        if piece_runs.len() > GAP_PAIR_SHARD_RUNS_MAX {
+            return;
+        }
+        let mut shard = write_rw(&self.pairs[pair_shard_index(key)]);
+        if shard.map.contains_key(&key) {
+            return;
+        }
+        let map_full = shard.map.len() == shard.map.capacity()
+            && shard.map.capacity() >= GAP_PAIR_SHARD_MAX_CAP;
+        if map_full || shard.runs.len() + piece_runs.len() > GAP_PAIR_SHARD_RUNS_MAX {
+            shard.map.clear();
+            shard.runs.clear();
+        }
+        let runs_start = shard.runs.len();
+        let needed = runs_start + piece_runs.len();
+        if needed > shard.runs.capacity() {
+            let grow = shard
+                .runs
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .min(GAP_PAIR_SHARD_RUNS_MAX);
+            shard.runs.reserve_exact(grow - runs_start);
+        }
+        shard.runs.extend_from_slice(piece_runs);
+        shard.map.insert(
+            key,
+            CachedPiece {
+                part,
+                runs_start: runs_start as u32,
+                runs_len: piece_runs.len() as u32,
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_content(
+        &self,
+        hash: u64,
+        reverse: bool,
+        walks: &[Walk],
+        oriented: &[u8],
+        table: &QueryTable,
+        query_piece: &[u8],
+        contig_piece: &[u8],
+    ) -> Option<(Part, Vec<EditRun>)> {
+        let shard = read_rw(&self.content[content_shard_index(hash)]);
+        let &entry = shard.map.get(&hash)?;
+        if entry.is_reverse() != reverse {
+            return None;
+        }
+        let orig_before = *walks.get(entry.before_idx as usize)?;
+        let orig_next = *walks.get(entry.next_idx as usize)?;
+        if orig_before.strand.is_reverse() != reverse || orig_next.strand.is_reverse() != reverse {
+            return None;
+        }
+        let orig_c_start =
+            (orig_before.contig as usize).checked_add(orig_before.length as usize)?;
+        let orig_c_end = orig_next.contig as usize;
+        let orig_contig = oriented.get(orig_c_start..orig_c_end)?;
+        if orig_contig != contig_piece {
+            return None;
+        }
+        let qlen = table.query().len();
+        if qlen == 0 {
+            return None;
+        }
+        let orig_q_end = orig_before.query as usize + orig_before.length as usize;
+        let orig_q_gap = (orig_next.query as usize + qlen - orig_q_end % qlen) % qlen;
+        if orig_q_gap != query_piece.len() || !query_bases_eq(table, orig_q_end as u64, query_piece)
+        {
+            return None;
+        }
+        let start = entry.runs_start as usize;
+        let end = start + entry.runs_len();
+        Some((entry.part, shard.runs[start..end].to_vec()))
+    }
+
+    fn insert_content(
+        &self,
+        hash: u64,
+        reverse: bool,
+        before_idx: u32,
+        next_idx: u32,
+        part: Part,
+        piece_runs: &[EditRun],
+    ) {
+        if piece_runs.len() > GAP_CONTENT_SHARD_RUNS_MAX {
+            return;
+        }
+        let mut shard = write_rw(&self.content[content_shard_index(hash)]);
+        if shard.map.contains_key(&hash) {
+            return;
+        }
+        let map_full = shard.map.len() == shard.map.capacity()
+            && shard.map.capacity() >= GAP_CONTENT_SHARD_MAX_CAP;
+        if map_full || shard.runs.len() + piece_runs.len() > GAP_CONTENT_SHARD_RUNS_MAX {
+            shard.map.clear();
+            shard.runs.clear();
+        }
+        let runs_start = shard.runs.len();
+        let needed = runs_start + piece_runs.len();
+        if needed > shard.runs.capacity() {
+            let grow = shard
+                .runs
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .min(GAP_CONTENT_SHARD_RUNS_MAX);
+            shard.runs.reserve_exact(grow - runs_start);
+        }
+        shard.runs.extend_from_slice(piece_runs);
+        shard.map.insert(
+            hash,
+            CachedContent::new(
+                part,
+                reverse,
+                before_idx,
+                next_idx,
+                runs_start as u32,
+                piece_runs.len() as u32,
+            ),
+        );
+    }
 }
 
 fn map_budget<K, V>(max_buckets: usize) -> usize {
@@ -98,16 +423,15 @@ pub struct JoinScratch {
     /// no qualifying run under `prepared_limits`.
     dead_walks: Vec<AtomicU64>,
     prepared_limits: JoinLimits,
+    prepared_alignment: AlignmentConfig,
     /// The walks linked through one walk, in contig order.
     linked: Vec<u32>,
     parts: Vec<[Part; 2]>,
     matrix: EndpointWorkspace,
     wfa: WfaWorkspace,
     piece: Vec<u8>,
-    /// Memoized gap piece alignments `(before_idx, next_idx)` within the prepared window.
-    gap_cache: FastMap<(u32, u32), CachedPiece>,
-    /// Flat edit runs referenced by `gap_cache`.
-    gap_runs: Vec<EditRun>,
+    /// Window-shared concurrent bounded cache of aligned gap pieces and edit runs.
+    shared_gaps: SharedGapCache,
     #[cfg(test)]
     gap_alignments: u64,
     #[cfg(test)]
@@ -127,8 +451,7 @@ impl JoinScratch {
             + walks.min(most_linked(context)) * (size_of::<u32>() + size_of::<[Part; 2]>())
             + EndpointWorkspace::budget_bytes(reach + 1)
             + WfaWorkspace::budget_bytes(reach, WFA_MAX_PENALTY, wfa_pool_cells(reach))
-            + map_budget::<(u32, u32), CachedPiece>(GAP_CACHE_MAX_BUCKETS)
-            + GAP_RUNS_MAX_LEN * size_of::<EditRun>()
+            + SharedGapCache::budget_bytes()
             + reach
             + 2 * reach * size_of::<EditRun>()
     }
@@ -154,9 +477,10 @@ impl JoinScratch {
             self.parts,
             self.piece,
         ) = Default::default();
-        (self.gap_cache, self.gap_runs) = Default::default();
+        self.shared_gaps.clear();
         self.wfa.reset();
         self.prepared_limits = context.limits;
+        self.prepared_alignment = context.band.alignment;
         #[cfg(test)]
         {
             self.gap_alignments = 0;
@@ -276,8 +600,7 @@ impl JoinScratch {
             + self.piece.capacity()
             + self.matrix.held_bytes()
             + self.wfa.held_bytes()
-            + map_held_bytes::<(u32, u32), CachedPiece>(self.gap_cache.capacity())
-            + self.gap_runs.capacity() * size_of::<EditRun>()
+            + self.shared_gaps.held_bytes()
     }
 
     /// The best qualifying join through walk `at`, of at least two walks, from the oriented
@@ -512,7 +835,7 @@ impl JoinScratch {
             {
                 let uncached = (0..n - 1)
                     .filter(|&i| {
-                        self.cached_part(prepared, self.linked[i], self.linked[i + 1])
+                        self.cached_part(prepared, self.linked[i], self.linked[i + 1], context)
                             .is_none()
                     })
                     .count();
@@ -537,7 +860,7 @@ impl JoinScratch {
                 {
                     let uncached = (0..n - 1)
                         .filter(|&i| {
-                            self.cached_part(prepared, self.linked[i], self.linked[i + 1])
+                            self.cached_part(prepared, self.linked[i], self.linked[i + 1], context)
                                 .is_none()
                         })
                         .count();
@@ -574,7 +897,7 @@ impl JoinScratch {
             for (i, is_cached) in cached.iter_mut().enumerate() {
                 let before_idx = self.linked[i];
                 let next_idx = self.linked[i + 1];
-                if let Some(part) = self.cached_part(prepared, before_idx, next_idx) {
+                if let Some(part) = self.cached_part(prepared, before_idx, next_idx, context) {
                     self.parts[i][1] = part;
                     *is_cached = true;
                     max_total_cols = max_total_cols.saturating_add(part.counts.columns());
@@ -643,7 +966,7 @@ impl JoinScratch {
         for (i, gap_slot) in gaps.iter_mut().enumerate() {
             let before_idx = self.linked[i];
             let next_idx = self.linked[i + 1];
-            if let Some(part) = self.cached_part(prepared, before_idx, next_idx) {
+            if let Some(part) = self.cached_part(prepared, before_idx, next_idx, context) {
                 self.parts[i][1] = part;
                 let cols = part.counts.columns();
                 *gap_slot = GapState {
@@ -818,12 +1141,13 @@ impl JoinScratch {
         prepared: Option<&JoinScratch>,
         before_idx: u32,
         next_idx: u32,
+        context: &JoinContext<'_>,
     ) -> Option<Part> {
-        let key = (before_idx, next_idx);
-        prepared
-            .and_then(|shared| shared.gap_cache.get(&key))
-            .or_else(|| self.gap_cache.get(&key))
-            .map(|cached| cached.part)
+        let owner = prepared.unwrap_or(self);
+        if owner.prepared_alignment != context.band.alignment {
+            return None;
+        }
+        owner.shared_gaps.get_pair_part((before_idx, next_idx))
     }
 
     /// The best run of walks `first..=last` around position `middle` that meets the limits, by
@@ -832,8 +1156,27 @@ impl JoinScratch {
         best_run_parts(&self.parts[..self.linked.len()], middle, limits)
     }
 
-    /// The score and counts of the gap piece between `before_idx` and `next_idx`, memoized per
-    /// window together with its edit runs so winning joins never re-align gaps.
+    /// Copies the query gap bases into `self.piece` and returns the contig gap slice.
+    fn prepare_gap_bases<'a>(
+        &mut self,
+        before: Walk,
+        next: Walk,
+        oriented: &'a [u8],
+        context: &JoinContext<'_>,
+    ) -> Result<&'a [u8], AlignmentError> {
+        let query = context.table.query();
+        let end = before.query as usize + before.length as usize;
+        let query_gap = (next.query as usize + query.len() - end % query.len()) % query.len();
+        self.piece.clear();
+        context
+            .table
+            .copy_bases(end as u64, query_gap as u64, &mut self.piece)?;
+        Ok(&oriented[(before.contig + before.length) as usize..next.contig as usize])
+    }
+
+    /// The score and counts of the gap piece between `before_idx` and `next_idx`, memoized in the
+    /// window-shared concurrent cache (both by walk pair and by exact gap base content) together
+    /// with its edit runs so parallel workers and winning joins never re-align identical gaps.
     fn piece_part(
         &mut self,
         prepared: Option<&JoinScratch>,
@@ -844,24 +1187,51 @@ impl JoinScratch {
         context: &JoinContext<'_>,
     ) -> Result<Part, AlignmentError> {
         let key = (before_idx, next_idx);
-        if let Some(&cached) = prepared
-            .and_then(|shared| shared.gap_cache.get(&key))
-            .or_else(|| self.gap_cache.get(&key))
-        {
-            return Ok(cached.part);
+        let can_cache = prepared.unwrap_or(self).prepared_alignment == context.band.alignment;
+        if can_cache && let Some(part) = prepared.unwrap_or(self).shared_gaps.get_pair_part(key) {
+            return Ok(part);
         }
-        let (part, piece_runs) = self.align_piece(
-            walks[before_idx as usize],
-            walks[next_idx as usize],
-            oriented,
-            context,
-        )?;
-        self.cache_piece(key, part, &piece_runs);
+        let before = walks[before_idx as usize];
+        let next = walks[next_idx as usize];
+        let contig = self.prepare_gap_bases(before, next, oriented, context)?;
+        let reverse = before.strand.is_reverse();
+        let content_key = (can_cache && !(self.piece.is_empty() && contig.is_empty()))
+            .then(|| hash_gap_content(reverse, &self.piece, contig));
+        if let Some(ckey) = content_key {
+            let owner = prepared.unwrap_or(self);
+            if let Some((part, copied_runs)) = owner.shared_gaps.get_content(
+                ckey,
+                reverse,
+                walks,
+                oriented,
+                context.table,
+                &self.piece,
+                contig,
+            ) {
+                owner.shared_gaps.insert_pair(key, part, &copied_runs);
+                return Ok(part);
+            }
+        }
+        let (part, piece_runs) = self.align_prepared_piece(contig, context)?;
+        if can_cache {
+            let owner = prepared.unwrap_or(self);
+            owner.shared_gaps.insert_pair(key, part, &piece_runs);
+            if let Some(ckey) = content_key {
+                owner.shared_gaps.insert_content(
+                    ckey,
+                    reverse,
+                    before_idx,
+                    next_idx,
+                    part,
+                    &piece_runs,
+                );
+            }
+        }
         Ok(part)
     }
 
     /// Appends the edit runs of the gap piece between `before_idx` and `next_idx`, reading from
-    /// the window cache whenever available.
+    /// the window-shared concurrent cache whenever available.
     #[allow(clippy::too_many_arguments)]
     fn append_piece_runs(
         &mut self,
@@ -874,81 +1244,65 @@ impl JoinScratch {
         runs: &mut Vec<EditRun>,
     ) -> Result<(), AlignmentError> {
         let key = (before_idx, next_idx);
-        if let Some((shared, cached)) =
-            prepared.and_then(|shared| shared.gap_cache.get(&key).map(|&cached| (shared, cached)))
+        let can_cache = prepared.unwrap_or(self).prepared_alignment == context.band.alignment;
+        if can_cache
+            && prepared
+                .unwrap_or(self)
+                .shared_gaps
+                .append_pair_runs(key, runs)?
         {
-            let start = cached.runs_start as usize;
-            let end = start + cached.runs_len as usize;
-            return append_runs(runs, shared.gap_runs[start..end].iter().copied());
+            return Ok(());
         }
-        if let Some(&cached) = self.gap_cache.get(&key) {
-            let start = cached.runs_start as usize;
-            let end = start + cached.runs_len as usize;
-            return append_runs(runs, self.gap_runs[start..end].iter().copied());
+        let before = walks[before_idx as usize];
+        let next = walks[next_idx as usize];
+        let contig = self.prepare_gap_bases(before, next, oriented, context)?;
+        let reverse = before.strand.is_reverse();
+        let content_key = (can_cache && !(self.piece.is_empty() && contig.is_empty()))
+            .then(|| hash_gap_content(reverse, &self.piece, contig));
+        if let Some(ckey) = content_key {
+            let owner = prepared.unwrap_or(self);
+            if let Some((part, copied_runs)) = owner.shared_gaps.get_content(
+                ckey,
+                reverse,
+                walks,
+                oriented,
+                context.table,
+                &self.piece,
+                contig,
+            ) {
+                owner.shared_gaps.insert_pair(key, part, &copied_runs);
+                return append_runs(runs, copied_runs);
+            }
         }
-        let (part, piece_runs) = self.align_piece(
-            walks[before_idx as usize],
-            walks[next_idx as usize],
-            oriented,
-            context,
-        )?;
-        self.cache_piece(key, part, &piece_runs);
+        let (part, piece_runs) = self.align_prepared_piece(contig, context)?;
+        if can_cache {
+            let owner = prepared.unwrap_or(self);
+            owner.shared_gaps.insert_pair(key, part, &piece_runs);
+            if let Some(ckey) = content_key {
+                owner.shared_gaps.insert_content(
+                    ckey,
+                    reverse,
+                    before_idx,
+                    next_idx,
+                    part,
+                    &piece_runs,
+                );
+            }
+        }
         append_runs(runs, piece_runs)
     }
 
-    fn cache_piece(&mut self, key: (u32, u32), part: Part, piece_runs: &[EditRun]) {
-        if piece_runs.len() > GAP_RUNS_MAX_LEN {
-            return;
-        }
-        let cache_full = self.gap_cache.len() == self.gap_cache.capacity()
-            && self.gap_cache.capacity() >= GAP_CACHE_MAX_CAP;
-        if cache_full || self.gap_runs.len() + piece_runs.len() > GAP_RUNS_MAX_LEN {
-            self.gap_cache.clear();
-            self.gap_runs.clear();
-        }
-        let runs_start = self.gap_runs.len();
-        let needed = runs_start + piece_runs.len();
-        if needed > self.gap_runs.capacity() {
-            let grow = self
-                .gap_runs
-                .capacity()
-                .saturating_mul(2)
-                .max(needed)
-                .min(GAP_RUNS_MAX_LEN);
-            self.gap_runs.reserve_exact(grow - runs_start);
-        }
-        self.gap_runs.extend_from_slice(piece_runs);
-        self.gap_cache.insert(
-            key,
-            CachedPiece {
-                part,
-                runs_start: runs_start as u32,
-                runs_len: piece_runs.len() as u32,
-            },
-        );
-    }
-
-    /// The global alignment of the piece between linked walks: a gap of n bases scores the gap
-    /// open score plus n gap extend scores.
-    fn align_piece(
+    /// The global alignment of the piece already loaded in `self.piece` against `contig`: a gap
+    /// of n bases scores the gap open score plus n gap extend scores.
+    fn align_prepared_piece(
         &mut self,
-        before: Walk,
-        next: Walk,
-        oriented: &[u8],
+        contig: &[u8],
         context: &JoinContext<'_>,
     ) -> Result<(Part, Vec<EditRun>), AlignmentError> {
         #[cfg(test)]
         {
             self.gap_alignments += 1;
         }
-        let query = context.table.query();
-        let end = before.query as usize + before.length as usize;
-        let query_gap = (next.query as usize + query.len() - end % query.len()) % query.len();
-        self.piece.clear();
-        context
-            .table
-            .copy_bases(end as u64, query_gap as u64, &mut self.piece)?;
-        let contig = &oriented[(before.contig + before.length) as usize..next.contig as usize];
         let alignment = context.band.alignment;
         let max_pool = wfa_pool_cells(reach(context) as usize);
         let path = match wfa_global(
@@ -2459,6 +2813,206 @@ mod tests {
         assert_eq!(
             scratch.dead_skips, 5,
             "expected 5 subsequent walks in dead component to skip immediately"
+        );
+    }
+
+    #[test]
+    fn shared_concurrent_gap_cache_parallel_parity_content_dedup_and_budget() {
+        use crate::align::{AnchorConfig, ChainConfig, Strand};
+        use crate::test_support::random_bases;
+
+        let mut random = rng(0x6a95_c0de);
+        let query = random_bases(&mut random, 1_600);
+        let table = QueryTable::new(
+            &query,
+            false,
+            AnchorConfig::default(),
+            ChainConfig::default(),
+        )
+        .unwrap();
+        let context = JoinContext {
+            table: &table,
+            band: BandConfig::default(),
+            limits: JoinLimits {
+                min_columns: 80,
+                min_identity: 0.75,
+            },
+        };
+
+        // 1. Tandem-repeat identical gaps across 24 separate components (different walk indices
+        //    with identical `(query_gap_bytes, contig_gap_bytes)`) on both Forward and Reverse
+        //    strands: content dedup must align each unique gap content only once and match
+        //    unpruned serial reference bit-for-bit.
+        let mut gap_c = query[40..58].to_vec();
+        gap_c[3] = if gap_c[3] == b'A' { b'C' } else { b'A' };
+        gap_c[10] = if gap_c[10] == b'G' { b'T' } else { b'G' };
+        gap_c.insert(14, b'A');
+
+        for strand in [Strand::Forward, Strand::Reverse] {
+            let mut oriented = Vec::new();
+            let mut walks = Vec::new();
+            let copies = 24usize;
+            for _ in 0..copies {
+                let c0 = oriented.len() as u32;
+                oriented.extend_from_slice(&query[15..40]);
+                walks.push(Walk {
+                    strand,
+                    contig: c0,
+                    query: 15,
+                    length: 25,
+                });
+                oriented.extend_from_slice(&gap_c);
+                let c1 = oriented.len() as u32;
+                oriented.extend_from_slice(&query[58..118]);
+                walks.push(Walk {
+                    strand,
+                    contig: c1,
+                    query: 58,
+                    length: 60,
+                });
+                // Spacer far beyond `reach` so copies remain distinct components.
+                oriented.extend(std::iter::repeat_n(b'N', 1_200));
+            }
+            let mut prepared = JoinScratch::default();
+            prepared.prepare(&walks, &context);
+            let mut unpruned = JoinScratch::default();
+            unpruned.prepare(&walks, &context);
+            let expected: Vec<Option<Alignment>> = (0..walks.len())
+                .map(|at| {
+                    unpruned
+                        .join_through_unpruned(&walks, at, &oriented, 123, &context)
+                        .unwrap()
+                })
+                .collect();
+            assert!(expected.iter().all(Option::is_some));
+
+            // Serial pass over all 48 walks across 24 identical repeat copies must align the gap
+            // content exactly once!
+            let mut serial = JoinScratch::default();
+            serial.prepare(&walks, &context);
+            let got_serial: Vec<Option<Alignment>> = (0..walks.len())
+                .map(|at| {
+                    serial
+                        .join_through(&walks, at, &oriented, 123, &context)
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(got_serial, expected, "serial content dedup {strand:?}");
+            assert_eq!(
+                serial.gap_alignments, 1,
+                "expected 24 identical tandem gaps to align once, got {}",
+                serial.gap_alignments
+            );
+            assert!(
+                serial.held_bytes() <= JoinScratch::bytes(walks.len(), &context),
+                "serial held {} > budget {}",
+                serial.held_bytes(),
+                JoinScratch::bytes(walks.len(), &context)
+            );
+
+            // Parallel Rayon pass sharing `&prepared`: all workers populate and reuse
+            // `prepared.shared_gaps` concurrently, matching `expected` bit-for-bit, with worker
+            // caches staying empty and `prepared.held_bytes()` strictly within budget.
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(4)
+                .build()
+                .unwrap();
+            let indices: Vec<usize> = (0..walks.len()).collect();
+            let (got_par, total_worker_aligns, max_worker_cache_bytes) = pool.install(|| {
+                let results: Vec<(Option<Alignment>, u64, usize)> = indices
+                    .par_chunks(4)
+                    .map(|chunk| {
+                        let mut worker = JoinScratch::sharing(&context);
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for &at in chunk {
+                            let aligned = worker
+                                .join_shared(&prepared, &walks, at, &oriented, 123, &context)
+                                .unwrap();
+                            out.push((
+                                aligned,
+                                worker.gap_alignments,
+                                worker.shared_gaps.held_bytes(),
+                            ));
+                        }
+                        out
+                    })
+                    .flatten()
+                    .collect();
+                let aligns = results.iter().map(|(_, a, _)| *a).max().unwrap_or(0);
+                let worker_cache = results.iter().map(|(_, _, b)| *b).max().unwrap_or(0);
+                let alignments: Vec<Option<Alignment>> =
+                    results.into_iter().map(|(a, _, _)| a).collect();
+                (alignments, aligns, worker_cache)
+            });
+            assert_eq!(got_par, expected, "parallel shared gap cache {strand:?}");
+            assert_eq!(
+                max_worker_cache_bytes, 0,
+                "workers must store gaps in prepared.shared_gaps, not private caches"
+            );
+            // At most 4 threads can race on the single cold content entry; far below 24 copies.
+            assert!(
+                total_worker_aligns <= 4,
+                "expected heavy cross-worker sharing, got {total_worker_aligns}"
+            );
+            assert!(
+                prepared.held_bytes() <= JoinScratch::bytes(walks.len(), &context),
+                "prepared held {} > budget {}",
+                prepared.held_bytes(),
+                JoinScratch::bytes(walks.len(), &context)
+            );
+
+            // A follow-up sequential call on `prepared` sees 0 new gap alignments (100% warm).
+            let got_after: Vec<Option<Alignment>> = (0..walks.len())
+                .map(|at| {
+                    prepared
+                        .join_through(&walks, at, &oriented, 123, &context)
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(got_after, expected);
+            assert_eq!(prepared.gap_alignments, 0);
+        }
+
+        // 2. Eviction / shard-cap stress: inserting thousands of distinct gap pairs and contents
+        //    must keep `held_bytes()` strictly within `JoinScratch::bytes(...)`.
+        let mut stress = JoinScratch::default();
+        let dummy_walks = vec![
+            Walk {
+                strand: Strand::Forward,
+                contig: 0,
+                query: 0,
+                length: 20,
+            };
+            4
+        ];
+        stress.prepare(&dummy_walks, &context);
+        let budget = JoinScratch::bytes(dummy_walks.len(), &context);
+        let dummy_runs = vec![
+            EditRun::new(crate::align::EditOperation::Match, 5),
+            EditRun::new(crate::align::EditOperation::Substitution, 2),
+        ];
+        for i in 0..8_000u32 {
+            let part = Part {
+                score: i as i64,
+                counts: EditCounts {
+                    matches: 5,
+                    substitutions: 2,
+                    insertions: 0,
+                    deletions: 0,
+                },
+            };
+            stress
+                .shared_gaps
+                .insert_pair((i, i + 1), part, &dummy_runs);
+            let h = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            stress
+                .shared_gaps
+                .insert_content(h, false, 0, 1, part, &dummy_runs);
+        }
+        assert!(
+            stress.held_bytes() <= budget,
+            "stress held {} > budget {budget}",
+            stress.held_bytes()
         );
     }
 }

@@ -99,15 +99,20 @@ fn walk_fragments(
     pool: &AlignStageWorkspace,
 ) -> Result<Vec<(Alignment, usize)>, AlignStageError> {
     let (query, config) = (job.query, job.config);
-    let mut results = DenseResults::default();
-    let mut gapped = Vec::new();
     let compute = ahead(window.walks.len(), WALKS_AHEAD_FROM);
+    let mut results = if compute {
+        DenseResults::with_shared_cache()
+    } else {
+        DenseResults::default()
+    };
+    let mut gapped = Vec::new();
     let block = WALKS_PER_THREAD * rayon::current_num_threads();
     for (index, walk) in window.walks.iter().enumerate() {
         job.control.check()?;
         if compute && index % block == 0 {
             let walks = index..(index + block).min(window.walks.len());
-            results.set_ahead(kernels_ahead(job, window, walks, &output.paths, pool));
+            let made = kernels_ahead(job, window, walks, &output.paths, &results, pool);
+            results.set_ahead(made);
         }
         // A walk shorter than a chain is only joined. A gapped alignment around it would fill
         // a box of millions of cells, mostly to find a few dozen matching bases.
@@ -145,13 +150,14 @@ fn walk_fragments(
 
 /// The kernel results that the gapped alignments of the walks `range` of `window` may need,
 /// computed on all threads. Each task runs the steps of `walk_fragments` that lead to a kernel
-/// over a run of walks, with its own buffers and box results, and skips the walks that `paths`
-/// or its own alignments cover.
+/// over a run of walks, with its own buffers and box results sharing the window's concurrent
+/// identical-box cache in `shared`, and skips the walks that `paths` or its own alignments cover.
 fn kernels_ahead(
     job: &ContigJob<'_>,
     window: &PreparedWindow,
     range: std::ops::Range<usize>,
     paths: &PathIndex,
+    shared: &DenseResults,
     pool: &AlignStageWorkspace,
 ) -> Vec<(KernelInput, Option<Alignment>)> {
     let (query, config) = (job.query, job.config);
@@ -159,7 +165,7 @@ fn kernels_ahead(
     let band = i64::from(config.band.max_band());
     let walks: Vec<usize> = range.collect();
     let run = |task: &[usize], buffers: &mut WindowWorkspace| {
-        let (mut results, mut own) = (DenseResults::keeping_made(), PathIndex::default());
+        let (mut results, mut own) = (shared.keeping_made_sharing(), PathIndex::default());
         for &index in task {
             let walk = &window.walks[index];
             let covered = |paths: &PathIndex| paths.covers_walk(walk, length, circular);
@@ -450,8 +456,9 @@ pub(super) fn join_short_walks(
     } else {
         short.len()
     };
-    // Reuse worker `JoinScratch` instances (with warm `gap_cache` and matrices) across blocks of
-    // this window, freeing them immediately when `join_short_walks` returns.
+    // Reuse worker `JoinScratch` instances (their matrices and WFA buffers) across blocks of this
+    // window while all workers share `scratch`'s concurrent bounded gap cache; freed immediately
+    // when `join_short_walks` returns.
     let workers = std::sync::Mutex::new(Vec::<JoinScratch>::new());
     for part in short.chunks(block) {
         let unheld = |&index: &usize| !is_held(&joined, &made_before, &walks[index]);
