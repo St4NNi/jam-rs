@@ -12,7 +12,7 @@ mod simd;
 use serde::{Deserialize, Serialize};
 use simd::clean_base_code;
 #[cfg(test)]
-use simd::{find_non_acgt, is_acgt};
+use simd::is_acgt;
 use std::ops::Range;
 use thiserror::Error;
 
@@ -81,8 +81,8 @@ pub struct Seeder {
     passes: Vec<u64>,
 }
 
-/// Batch size emitted by [`Seeder::query_kmer_hashes`].
-pub(crate) const HASH_BATCH: usize = 64;
+/// Batch size emitted by [`Seeder::query_kmer_hashes_batched`].
+pub(crate) const HASH_BATCH: usize = 256;
 
 impl Seeder {
     /// Prepares the entropy table of a valid scheme.
@@ -507,9 +507,14 @@ impl Seeder {
     }
 
     /// Streams the salted canonical hashes of every k-mer of `query` in order, invoking `emit`
-    /// with non-empty slices of up to 64 hashes so callers can probe filters in prefetched batches
-    /// without per-k-mer position/strand packing or closure branches.
-    pub(crate) fn query_kmer_hashes(&self, query: &[u8], mut emit: impl FnMut(&[u64])) {
+    /// with non-empty slices of up to `BATCH` hashes so callers can probe filters in prefetched
+    /// batches without per-k-mer position/strand packing or closure branches.
+    pub(crate) fn query_kmer_hashes_batched<const BATCH: usize>(
+        &self,
+        query: &[u8],
+        mut emit: impl FnMut(&[u64]),
+    ) {
+        const { assert!(BATCH >= 8) };
         let k = usize::from(self.scheme.k);
         let mask = kmer_mask(k as u32);
         let rev_shift = 2 * (k - 1);
@@ -521,7 +526,7 @@ impl Seeder {
         ];
         let use_avx2 = simd::has_avx2();
         let mut codes = [0u8; CODE_BLOCK];
-        let mut batch = [0u64; HASH_BATCH];
+        let mut batch = [0u64; BATCH];
         let mut n = 0usize;
         let mut start = 0usize;
 
@@ -544,7 +549,7 @@ impl Seeder {
                 let (canon, salt) = self.canon_and_salt(forward, reverse, counts);
                 batch[n] = jamhash::jamhash_u64(canon) ^ salt;
                 n += 1;
-                if n == HASH_BATCH {
+                if n == BATCH {
                     emit(&batch);
                     n = 0;
                 }
@@ -554,7 +559,7 @@ impl Seeder {
                     simd::ascii_to_2bit_with(chunk, &mut codes[..len], use_avx2);
                     let (octets, rem) = codes[..len].as_chunks::<8>();
                     for &octet in octets {
-                        if n > HASH_BATCH - 8 {
+                        if n > BATCH - 8 {
                             emit(&batch[..n]);
                             n = 0;
                         }
@@ -579,7 +584,7 @@ impl Seeder {
                         batch[n + 6] = jamhash::jamhash_u64(canons[6]) ^ salts[6];
                         batch[n + 7] = jamhash::jamhash_u64(canons[7]) ^ salts[7];
                         n += 8;
-                        if n == HASH_BATCH {
+                        if n == BATCH {
                             emit(&batch);
                             n = 0;
                         }
@@ -593,7 +598,7 @@ impl Seeder {
                         let (canon, salt) = self.canon_and_salt(forward, reverse, counts);
                         batch[n] = jamhash::jamhash_u64(canon) ^ salt;
                         n += 1;
-                        if n == HASH_BATCH {
+                        if n == BATCH {
                             emit(&batch);
                             n = 0;
                         }
@@ -607,6 +612,12 @@ impl Seeder {
         }
     }
 
+    /// Streams salted canonical hashes in slices of up to 64 hashes for legacy SIMD parity tests.
+    #[cfg(test)]
+    pub(crate) fn query_kmer_hashes(&self, query: &[u8], emit: impl FnMut(&[u64])) {
+        self.query_kmer_hashes_batched::<64>(query, emit);
+    }
+
     #[inline(always)]
     fn canon_and_salt(&self, forward: u64, reverse: u64, counts: u32) -> (u64, u64) {
         let backward = reverse < forward;
@@ -616,11 +627,8 @@ impl Seeder {
         let g = ((counts >> 16) & 0xff) as usize;
         let t = (counts >> 24) as usize;
         let (c0, c1, c2) = if backward { (t, g, c) } else { (a, c, g) };
-        let salt = if self.passes_counts(c0, c1, c2) {
-            0
-        } else {
-            LOW_COMPLEXITY_SALT
-        };
+        let fails = u64::from(!self.passes_counts(c0, c1, c2));
+        let salt = fails.wrapping_neg() & LOW_COMPLEXITY_SALT;
         (canonical, salt)
     }
 
@@ -872,6 +880,11 @@ pub fn kmers(sequence: &[u8], k: u8, mut visit: impl FnMut(KmerCode)) {
 /// Counts ASCII DNA bases (`ACGTacgt`) in `bytes` using runtime-dispatched AVX2 or 8-byte SWAR.
 pub(crate) fn count_acgt(bytes: &[u8]) -> usize {
     simd::count_acgt_with(bytes, simd::has_avx2())
+}
+
+/// First index in `bytes` that is not an ASCII DNA base (`ACGTacgt`), or `bytes.len()`.
+pub(crate) fn find_non_acgt(bytes: &[u8]) -> usize {
+    simd::find_non_acgt_with(bytes, simd::has_avx2())
 }
 
 /// The 2-bit code of a base (A 0, C 1, G 2, T 3, either case), `None` for any other byte.

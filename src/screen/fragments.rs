@@ -554,7 +554,7 @@ impl BatchAlignment<'_> {
             &fragments,
             &align_work,
             limited.as_ref(),
-            group.any_trimmed,
+            group.any_trimmed || group.any_chain_isolated,
         )?;
         Ok(GroupOutcome::Ok {
             fragments,
@@ -796,7 +796,11 @@ impl BatchAlignment<'_> {
                             || follower.is_trimmed_or_masked()
                             || follower.cut_left != rep.cut_left
                             || follower.cut_right != rep.cut_right;
-                        if pair_trimmed && !*post_verified_trimmed {
+                        let pair_chain_isolated = rep.chain_isolated || follower.chain_isolated;
+                        if (pair_trimmed || pair_chain_isolated) && !*post_verified_trimmed {
+                            return Ok(FirstPass::Fallback(cand_index));
+                        }
+                        if pair_chain_isolated && !*no_walks {
                             return Ok(FirstPass::Fallback(cand_index));
                         }
                         // When dense/low-complexity walks may run, ungapped walk extension
