@@ -3332,3 +3332,505 @@ fn acceptance_filter_exact_ratios_and_mosaic_rebuilding() {
         (1_000, 1_000, 0)
     );
 }
+
+/// Realistic multi-Mbp bacterial assembly test (1.6 Mbp single batch) where random stray 15-mer
+/// matches hit every unique outer flank of a mosaic plasmid family (both forward and reverse
+/// strands), causing raw `BatchKmerSet::find_hit_bounds` to fail to trim flanks while
+/// chain-isolated flank dedup trims both flanks, verifies `(true, true)`, reuses followers, and
+/// produces 100% byte-identical output to `dedup_windows = false`.
+#[test]
+fn dedup_chain_isolated_flanks_multi_mbp_bacterial_batch_reused_and_parity() {
+    use super::dedup::{LocatedCandidate, build_dedup_plan, verify_trimmed_projection};
+    use crate::search::{
+        AlignStageConfig, AlignStageWorkspace, ContigWindows, EntryRequest, LocatedEntry,
+        PreparedQuery, entry_fragments,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = rng(0x1600_4a01);
+
+    let cassette_fwd = random_bases(&mut r, 6_000);
+    let shared_left_fwd = random_bases(&mut r, 3_600);
+    let shared_right_fwd = random_bases(&mut r, 3_600);
+
+    let cassette_rev = random_bases(&mut r, 6_000);
+    let shared_left_rev = random_bases(&mut r, 3_600);
+    let shared_right_rev = random_bases(&mut r, 3_600);
+
+    let mutate_indel = |src: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(src.len() + 32);
+        for (i, &b) in src.iter().enumerate() {
+            if i == 1_200 || i == 3_800 {
+                out.extend_from_slice(b"ACGTA");
+            }
+            if (2_500..2_504).contains(&i) {
+                continue;
+            }
+            if i % 109 == 0 {
+                out.push(match b {
+                    b'A' => b'C',
+                    b'C' => b'G',
+                    b'G' => b'T',
+                    _ => b'A',
+                });
+            } else {
+                out.push(b);
+            }
+        }
+        out
+    };
+
+    // 1.56 Mbp of bacterial background contigs plus forward and reverse indel-bearing cassette
+    // contigs inside one 1.6 Mbp batch (< MAX_KMER_SET_QUERY_BASES = 2 MiB).
+    let bg0 = random_bases(&mut r, 520_000);
+    let bg1 = random_bases(&mut r, 520_000);
+    let bg2 = random_bases(&mut r, 520_000);
+    let hit_fwd = [
+        random_bases(&mut r, 2_000),
+        mutate_indel(&cassette_fwd),
+        random_bases(&mut r, 2_000),
+    ]
+    .concat();
+    let hit_rev = [
+        random_bases(&mut r, 2_000),
+        reverse_complement(&mutate_indel(&cassette_rev)),
+        random_bases(&mut r, 2_000),
+    ]
+    .concat();
+
+    // 6 forward mosaic plasmids and 6 reverse mosaic plasmids with unique 9-10.5 kb outer flanks.
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::with_capacity(12);
+    for i in 0..6usize {
+        let seq = [
+            random_bases(&mut r, 9_000 + i * 300),
+            shared_left_fwd.clone(),
+            cassette_fwd.clone(),
+            shared_right_fwd.clone(),
+            random_bases(&mut r, 9_000 + i * 300),
+        ]
+        .concat();
+        entries.push((format!("mos_fwd_{i}"), seq));
+    }
+    for i in 0..6usize {
+        let seq = [
+            random_bases(&mut r, 9_000 + i * 300),
+            shared_left_rev.clone(),
+            cassette_rev.clone(),
+            shared_right_rev.clone(),
+            random_bases(&mut r, 9_000 + i * 300),
+        ]
+        .concat();
+        entries.push((format!("mos_rev_{i}"), seq));
+    }
+    let entry_refs: Vec<(&str, &[u8])> = entries
+        .iter()
+        .map(|(name, seq)| (name.as_str(), seq.as_slice()))
+        .collect();
+    let shard = plasmids(dir.path(), &entry_refs);
+
+    let dedup_cfg = ScreenConfig {
+        batch_bases: 2_000_000,
+        flank: 8_192,
+        dedup_windows: true,
+        rule: DecisionRule {
+            min_identity: 0.85,
+            min_fragment_identity: 0.85,
+            min_query_coverage: QueryCoverage::Bases(1_000),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..dedup_cfg.clone()
+    };
+
+    // White-box check on the exact 1.6 Mbp batch query: raw `find_hit_bounds` hits random stray
+    // 15-mers in the outer flanks, yet chain-isolated `build_dedup_plan` groups both families and
+    // `verify_trimmed_projection` returns `(true, true)`.
+    let spacer = vec![b'N'; 64];
+    let batch_query = [
+        bg0.as_slice(),
+        &spacer,
+        &bg1,
+        &spacer,
+        &bg2,
+        &spacer,
+        &hit_fwd,
+        &spacer,
+        &hit_rev,
+    ]
+    .concat();
+    assert!(batch_query.len() > 1_550_000 && batch_query.len() < (2 << 20));
+    let align_cfg = AlignStageConfig::default();
+    let pq = PreparedQuery::new_for_walks(&batch_query, false, &align_cfg, false).unwrap();
+    let cands: Vec<LocatedCandidate> = (0..12u32)
+        .map(|i| LocatedCandidate {
+            located: LocatedEntry {
+                entry: i,
+                coverage_bound: 6_000,
+                containment_estimate: 0.3,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: std::iter::once(0..entries[i as usize].1.len() as u64).collect(),
+                }],
+            },
+            packed: shard.packed(i).unwrap(),
+        })
+        .collect();
+    let plan = build_dedup_plan(&cands, &pq, &align_cfg, false, true, no_stop()).unwrap();
+    let ks = plan.kmer_set.as_ref().expect("batch fits BatchKmerSet");
+    let core_margin = plan.params.core_margin as usize;
+    assert!(plan.params.core_margin < plan.params.m_static);
+
+    // Confirm raw `find_hit_bounds` fails to trim flanks due to random background 15-mer noise.
+    let mut raw_untrimmed_flanks = 0usize;
+    for (_, seq) in &entries {
+        let (hit_lo, hit_hi) = ks.find_hit_bounds(seq).expect("window has hits");
+        if hit_lo < core_margin || seq.len() - hit_hi < core_margin {
+            raw_untrimmed_flanks += 1;
+        }
+    }
+    assert_eq!(
+        raw_untrimmed_flanks, 12,
+        "expected random 15-mer noise in outer flanks on 1.6 Mbp batch"
+    );
+
+    assert_eq!(
+        plan.groups.len(),
+        2,
+        "chain-isolated dedup must group both 6-member families"
+    );
+    let ws = AlignStageWorkspace::default();
+    let mut total_followers = 0usize;
+    for group in &plan.groups {
+        assert!(
+            group.followers.len() >= 4,
+            "expected >=4 followers per 6-member family on 1.6 Mbp batch, got {}",
+            group.followers.len()
+        );
+        total_followers += group.followers.len();
+        assert!(group.any_chain_isolated);
+        assert!(group.rep.chain_isolated);
+        assert!(
+            group.rep.outer_noise_anchors > 0
+                || group.followers.iter().any(|f| f.outer_noise_anchors > 0),
+            "expected isolated outer noise strided anchors"
+        );
+        let rep = &group.rep;
+        let (frags, work, limited) = entry_fragments(&EntryRequest {
+            packed: &cands[rep.cand_index].packed,
+            query: &pq,
+            located: &cands[rep.cand_index].located,
+            config: &align_cfg,
+            rule: &dedup_cfg.rule,
+            workspace: &ws,
+            control: no_stop(),
+        })
+        .unwrap();
+        let (verified, no_walks) = verify_trimmed_projection(
+            &plan,
+            &pq,
+            rep,
+            &cands[rep.cand_index].packed,
+            &frags,
+            &work,
+            limited.as_ref(),
+            true,
+        )
+        .unwrap();
+        assert!(verified && no_walks, "expected verified=(true, true)");
+    }
+    assert!(
+        total_followers >= 9,
+        "expected >=9/10 followers grouped on 1.6 Mbp batch, got {total_followers}"
+    );
+
+    // End-to-end screening parity and follower reuse check.
+    let contigs = [
+        ("bg0", bg0),
+        ("bg1", bg1),
+        ("bg2", bg2),
+        ("hit_fwd", hit_fwd),
+        ("hit_rev", hit_rev),
+    ];
+    let (res_d, sum_d) = screen(&shard, dir.path(), &contigs, &dedup_cfg);
+    let (res_r, sum_r) = screen(&shard, dir.path(), &contigs, &raw_cfg);
+    assert_eq!(res_d.len(), 12);
+    assert_eq!(
+        serde_json::to_string(&res_d).unwrap(),
+        serde_json::to_string(&res_r).unwrap(),
+        "chain-isolated multi-Mbp dedup parity mismatch"
+    );
+    assert!(
+        sum_d.alignments + 8 <= sum_r.alignments,
+        "expected >=8 followers reused on 1.6 Mbp batch (dedup={} raw={})",
+        sum_d.alignments,
+        sum_r.alignments
+    );
+}
+
+/// Adversarial counterexample: when a follower's outer flank contains TWO linkable anchors
+/// within `max_gap` in both contig and query (able to form a chain when `min_anchors = 2` and
+/// `min_score = 25`), chain-isolated flank dedup must NOT trim past them and must preserve 100%
+/// bit-identical output against `dedup_windows = false`.
+#[test]
+fn dedup_chain_isolated_adversarial_linkable_outer_anchors_preserved() {
+    use super::dedup::{LocatedCandidate, build_dedup_plan};
+    use crate::search::{AlignStageConfig, ContigWindows, LocatedEntry, PreparedQuery};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = rng(0xad7e_25a1);
+
+    let cassette = random_bases(&mut r, 5_000);
+    let shared_left = random_bases(&mut r, 3_600);
+    let shared_right = random_bases(&mut r, 3_600);
+
+    // Build a 300 kb background contig and a hit contig carrying both `outer_target` (so Stage 1
+    // retains `outer_target` in the batch query via `cassette`'s seeds) and `cassette`.
+    let bg = random_bases(&mut r, 300_000);
+    let outer_target = random_bases(&mut r, 1_200);
+    let hit = [
+        outer_target.clone(),
+        random_bases(&mut r, 2_000),
+        cassette.clone(),
+        random_bases(&mut r, 2_000),
+    ]
+    .concat();
+
+    // `rep` carries isolated non-linkable 15-mers from distant positions of `bg` in its outer
+    // flanks so raw `find_hit_bounds` cannot trim it while chain-isolated dedup trims both flanks.
+    let mut rep_left = random_bases(&mut r, 9_000);
+    let mut rep_right = random_bases(&mut r, 9_000);
+    rep_left[200..215].copy_from_slice(&bg[10_000..10_015]);
+    rep_right[8_600..8_615].copy_from_slice(&bg[250_000..250_015]);
+    let rep_seq = [
+        rep_left,
+        shared_left.clone(),
+        cassette.clone(),
+        shared_right.clone(),
+        rep_right,
+    ]
+    .concat();
+
+    // `fol_pair` shares the exact same `shared_left + cassette + shared_right` core, AND plants
+    // two strided 15-mers from `outer_target` separated by 200 bp in BOTH contig and query
+    // (strided positions 4_000 and 4_200, inside Stage-2 `flank = 12_000` around `cassette` at
+    // 12_600..17_600 while well outside `rep`'s trimmed core `9_448..20_752`, matching
+    // `outer_target[100..115]` and `outer_target[300..315]`, with intermediate high-identity bases
+    // so the 2-anchor chain yields a real alignment when `min_anchors = 2, min_score = 25` ->
+    // `lowest = 25 - 6 = 19 > 15 = a`).
+    let mut fol_left = random_bases(&mut r, 9_000);
+    let mut fol_right = random_bases(&mut r, 9_000);
+    fol_right[8_600..8_615].copy_from_slice(&bg[260_000..260_015]);
+    let mut island = outer_target[100..315].to_vec();
+    // Mutate every 10th interior base outside the two 15-mer anchor ends so ONLY the two exact
+    // 15-mer anchors at offsets 4_000 and 4_200 survive as strided anchors (a minimal 2-anchor pair!).
+    for pos in (16..198).step_by(10) {
+        island[pos] = match island[pos] {
+            b'A' => b'C',
+            b'C' => b'G',
+            b'G' => b'T',
+            _ => b'A',
+        };
+    }
+    fol_left[4_000..4_215].copy_from_slice(&island);
+    let fol_pair_seq = [
+        fol_left,
+        shared_left.clone(),
+        cassette.clone(),
+        shared_right.clone(),
+        fol_right,
+    ]
+    .concat();
+
+    // Also include a third plasmid `fol_clean` with only isolated noise in its outer flanks to
+    // confirm `rep` and `fol_clean` DO group while `fol_pair` stays unmerged!
+    let mut clean_left = random_bases(&mut r, 9_300);
+    let mut clean_right = random_bases(&mut r, 9_300);
+    clean_left[160..175].copy_from_slice(&bg[40_000..40_015]);
+    clean_right[8_900..8_915].copy_from_slice(&bg[210_000..210_015]);
+    let fol_clean_seq = [clean_left, shared_left, cassette, shared_right, clean_right].concat();
+
+    let shard = plasmids(
+        dir.path(),
+        &[
+            ("rep", &rep_seq),
+            ("fol_pair", &fol_pair_seq),
+            ("fol_clean", &fol_clean_seq),
+        ],
+    );
+
+    let mut align_cfg = AlignStageConfig::default();
+    align_cfg.chains.min_anchors = 2;
+    align_cfg.chains.min_score = 25;
+
+    let spacer = vec![b'N'; 64];
+    let batch_query = [bg.as_slice(), &spacer, &hit].concat();
+    let pq = PreparedQuery::new_for_walks(&batch_query, false, &align_cfg, false).unwrap();
+    let seqs = [&rep_seq, &fol_pair_seq, &fol_clean_seq];
+    let cands: Vec<LocatedCandidate> = (0..3u32)
+        .map(|i| LocatedCandidate {
+            located: LocatedEntry {
+                entry: i,
+                coverage_bound: 5_000,
+                containment_estimate: 0.3,
+                alignment_windows: vec![ContigWindows {
+                    contig: 0,
+                    ranges: std::iter::once(0..seqs[i as usize].len() as u64).collect(),
+                }],
+            },
+            packed: shard.packed(i).unwrap(),
+        })
+        .collect();
+    let plan = build_dedup_plan(&cands, &pq, &align_cfg, false, true, no_stop()).unwrap();
+    assert!(plan.params.allow_chain_isolated_flanks);
+    // `rep` (0) and `fol_clean` (2) share the trimmed core; `fol_pair` (1) MUST NOT trim past
+    // its linkable pair at `[400..615]` and MUST remain outside their group.
+    assert_eq!(plan.groups.len(), 1);
+    let grp = &plan.groups[0];
+    let mut members = vec![grp.rep.cand_index];
+    members.extend(grp.followers.iter().map(|f| f.cand_index));
+    members.sort_unstable();
+    assert_eq!(
+        members,
+        vec![0, 2],
+        "fol_pair with two linkable outer anchors must not merge into rep's trimmed group"
+    );
+    assert!(
+        plan.direct_candidates[1],
+        "fol_pair must execute independently without trimming past its linkable outer anchors"
+    );
+
+    // End-to-end bit-identical parity and confirmation that `fol_pair` recovers the outer island.
+    let dedup_cfg = ScreenConfig {
+        batch_bases: 500_000,
+        flank: 12_000,
+        dedup_windows: true,
+        align: align_cfg,
+        rule: DecisionRule {
+            min_identity: 0.80,
+            min_fragment_identity: 0.80,
+            min_query_coverage: QueryCoverage::Bases(1_000),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..dedup_cfg.clone()
+    };
+    let contigs = [("bg", bg), ("hit", hit)];
+    let (res_d, _) = screen(&shard, dir.path(), &contigs, &dedup_cfg);
+    let (res_r, _) = screen(&shard, dir.path(), &contigs, &raw_cfg);
+    assert_eq!(res_d.len(), 3);
+    assert_eq!(
+        serde_json::to_string(&res_d).unwrap(),
+        serde_json::to_string(&res_r).unwrap(),
+        "adversarial linkable outer anchors parity mismatch"
+    );
+    let cov_rep = res_d
+        .iter()
+        .find(|e| e.entry == "rep")
+        .unwrap()
+        .covered_bases;
+    let cov_pair = res_d
+        .iter()
+        .find(|e| e.entry == "fol_pair")
+        .unwrap()
+        .covered_bases;
+    assert!(
+        cov_pair >= cov_rep + 150,
+        "fol_pair must preserve the two-anchor outer-flank alignment ({cov_pair} vs {cov_rep})"
+    );
+}
+
+/// Verifies that windows with only isolated non-linkable stray `a`-mers (so raw
+/// `BatchKmerSet::find_hit_bounds` returns `Some`) are classified as `WindowPlan::Empty` by
+/// chain-isolated scanning and match `dedup_windows = false` bit-for-bit.
+#[test]
+fn dedup_chain_isolated_zero_linkable_window_skipped_with_exact_parity() {
+    use super::dedup::{LocatedCandidate, WindowPlan, build_dedup_plan};
+    use crate::search::{AlignStageConfig, ContigWindows, LocatedEntry, PreparedQuery};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = rng(0x0011_4c00);
+
+    let bg = random_bases(&mut r, 250_000);
+    let cassette = random_bases(&mut r, 4_000);
+
+    // Multi-window entry: window 0 holds `cassette`; window 1 holds only isolated stray 15-mers
+    // drawn from distant positions of `bg` (> 50 kb apart in query so zero pairs are linkable).
+    let mut noise_win = random_bases(&mut r, 6_000);
+    for slot in 0..4usize {
+        let dst = 400 + slot * 1_200;
+        let src = 10_000 + slot * 60_000;
+        noise_win[dst..dst + 15].copy_from_slice(&bg[src..src + 15]);
+    }
+    let entry_seq = [
+        random_bases(&mut r, 2_000),
+        cassette.clone(),
+        random_bases(&mut r, 25_000),
+        noise_win.clone(),
+        random_bases(&mut r, 2_000),
+    ]
+    .concat();
+    let shard = plasmids(dir.path(), &[("multi", &entry_seq)]);
+
+    let spacer = vec![b'N'; 64];
+    let batch_query = [bg.as_slice(), &spacer, &cassette].concat();
+    let align_cfg = AlignStageConfig::default();
+    let pq = PreparedQuery::new_for_walks(&batch_query, false, &align_cfg, false).unwrap();
+    let noise_start = 2_000 + 4_000 + 25_000;
+    let cands = vec![LocatedCandidate {
+        located: LocatedEntry {
+            entry: 0,
+            coverage_bound: 4_000,
+            containment_estimate: 0.5,
+            alignment_windows: vec![ContigWindows {
+                contig: 0,
+                ranges: vec![
+                    0..(2_000 + 4_000 + 2_000),
+                    noise_start..(noise_start + noise_win.len() as u64),
+                ],
+            }],
+        },
+        packed: shard.packed(0).unwrap(),
+    }];
+    let plan = build_dedup_plan(&cands, &pq, &align_cfg, false, true, no_stop()).unwrap();
+    let ks = plan.kmer_set.as_ref().unwrap();
+    assert!(
+        ks.find_hit_bounds(&noise_win).is_some(),
+        "raw find_hit_bounds must see the planted stray 15-mers"
+    );
+    assert!(!plan.direct_candidates[0]);
+    assert!(
+        matches!(plan.candidate_windows[0][0][1], WindowPlan::Empty),
+        "zero-linkable-anchor window must be classified as WindowPlan::Empty"
+    );
+
+    let dedup_cfg = ScreenConfig {
+        batch_bases: 500_000,
+        flank: 4_096,
+        dedup_windows: true,
+        rule: DecisionRule {
+            min_identity: 0.85,
+            min_fragment_identity: 0.85,
+            min_query_coverage: QueryCoverage::Bases(1_000),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let raw_cfg = ScreenConfig {
+        dedup_windows: false,
+        ..dedup_cfg.clone()
+    };
+    let contigs = [("bg", bg), ("cassette", cassette)];
+    let (res_d, _) = screen(&shard, dir.path(), &contigs, &dedup_cfg);
+    let (res_r, _) = screen(&shard, dir.path(), &contigs, &raw_cfg);
+    assert_eq!(res_d.len(), 1);
+    assert_eq!(
+        serde_json::to_string(&res_d).unwrap(),
+        serde_json::to_string(&res_r).unwrap()
+    );
+}
