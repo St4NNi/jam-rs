@@ -104,7 +104,8 @@ struct ReshardArgs {
     /// The index directory to create; it must not exist yet
     #[arg(short, long)]
     output: PathBuf,
-    /// Index files NAME.jam, or index directories of earlier reshards; entries keep this order
+    /// Index files NAME.jam, index directories of earlier reshards, or s3://bucket/prefix/NAME.jam
+    /// (or s3:// index directories with index.json); entries keep this order
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
     /// Number of output shards, balanced by seed locations
@@ -116,6 +117,11 @@ struct ReshardArgs {
     /// Write a sequence file for each output shard instead of pointing into those of the inputs
     #[arg(long)]
     copy_sequences: bool,
+    /// S3 directory prefix where output shards will be uploaded (for example
+    /// s3://bucket/prefix/shards/s00), used to compute relative sequence paths for s3:// inputs
+    /// when --copy-sequences is not set
+    #[arg(long, value_name = "S3_PREFIX")]
+    sequence_base: Option<String>,
     #[command(flatten)]
     common: CommonArgs,
 }
@@ -341,7 +347,33 @@ fn run_reshard(args: &ReshardArgs) -> Result<(), CliError> {
         threads,
         temporary_directory: temp_dir,
     };
-    let index = reshard(&args.inputs, &args.output, &options)?;
+    let any_s3 = args.inputs.iter().any(|path| super::storage::is_s3(path));
+    let index = if any_s3 || args.sequence_base.is_some() {
+        let storage = ShardStorage::new()?;
+        let mut locations = Vec::with_capacity(args.inputs.len());
+        for input in &args.inputs {
+            if super::storage::is_s3(input) {
+                let text = input.to_string_lossy();
+                let rest = text
+                    .strip_prefix("s3://")
+                    .unwrap_or(&text)
+                    .trim_end_matches('/');
+                let resolved = if rest.is_empty() {
+                    "s3://".to_string()
+                } else if rest.ends_with(".jam") || rest.ends_with("/index.json") {
+                    format!("s3://{rest}")
+                } else {
+                    format!("s3://{rest}/index.json")
+                };
+                locations.push(storage.location(Path::new(&resolved))?);
+            } else {
+                locations.push(Location::File(input.clone()));
+            }
+        }
+        options.reshard_locations(&locations, &args.output, args.sequence_base.as_deref())?
+    } else {
+        reshard(&args.inputs, &args.output, &options)?
+    };
     println!(
         "wrote {}: {} entries in {} shards",
         args.output.display(),
@@ -495,5 +527,42 @@ mod tests {
         };
         assert_eq!(warm.pin.len(), 2);
         assert_eq!(warm.pin[0].0, [Part::Sketch, Part::Locators]);
+    }
+
+    #[test]
+    fn reshard_sequence_base_parsed() {
+        let parsed = Cli::try_parse_from([
+            "jam",
+            "index",
+            "reshard",
+            "-o",
+            "/tmp/out",
+            "--shards",
+            "4",
+            "--sequence-base",
+            "s3://pt-indexes/indexes/spire-300k/shards/s00",
+            "s3://pt-indexes/indexes/spire-300k/batches/b0000/b0000.jam",
+        ]);
+        let Ok(Cli {
+            command: Command::Index(args),
+        }) = parsed
+        else {
+            panic!("reshard --sequence-base did not parse");
+        };
+        let IndexCommand::Reshard(reshard) = args.command else {
+            panic!("not reshard");
+        };
+        assert_eq!(
+            reshard.sequence_base.as_deref(),
+            Some("s3://pt-indexes/indexes/spire-300k/shards/s00")
+        );
+        assert_eq!(reshard.shards, Some(4));
+        assert!(!reshard.copy_sequences);
+        assert_eq!(
+            reshard.inputs,
+            [PathBuf::from(
+                "s3://pt-indexes/indexes/spire-300k/batches/b0000/b0000.jam"
+            )]
+        );
     }
 }

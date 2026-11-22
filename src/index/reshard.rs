@@ -16,21 +16,30 @@ use super::manifest::{
 use super::seed_file::{ColorSetId, OverflowFilter, SeedFile, TIER_KEY_BITS, encode_color_set};
 use super::seed_writer::{SeedFileShape, SeedWriter};
 use super::sequence_file::{
-    INDEX_EXTENSION, Piece, place_entries, sequence_file_names, write_sequence_files,
+    INDEX_EXTENSION, Piece, Place, place_entries, sequence_file_names, write_sequence_files,
 };
 use super::sources::Location;
 use super::{AtPath, IndexError};
-use crate::storage::LocalFile;
+use crate::FastMap;
+use crate::storage::{LocalFile, ReadAt, ReadCost, checked_end, lock};
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Slices encoded per parallel round in Pass 2.
 const WRITE_ROUND: usize = 64;
+/// Bytes read ahead per LRU window in `SequentialReader` (1 MiB).
+const SEQUENTIAL_WINDOW_BYTES: usize = 1 << 20;
+/// Number of LRU windows in `SequentialReader` (4 x 1 MiB = 4 MiB hard cap per active S3 input
+/// shard, keeping sketch, color-set offsets, color-set payloads, and locators resident without
+/// evicting one another).
+const SEQUENTIAL_MAX_WINDOWS: usize = 4;
 
 /// How the entries are split into output shards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,14 +64,246 @@ pub struct ReshardOptions {
     pub temporary_directory: PathBuf,
 }
 
-/// Reshards `inputs`, in order, into the new index directory `output`. An input is an index file
-/// or an index directory (with `index.json`), whose index files are taken in order.
+/// One cached read-ahead window inside [`SequentialReader`].
+struct WindowSlot {
+    start: u64,
+    data: Vec<u8>,
+    last_used: u64,
+}
+
+/// LRU window table guarded by [`SequentialReader`]'s mutex.
+struct SequentialState {
+    slots: Vec<WindowSlot>,
+    tick: u64,
+}
+
+/// Bounded sequential read-ahead `ReadAt` wrapper used for streaming S3 inputs during resharding.
+/// Keeps up to `max_windows` reusable LRU buffers of `window_bytes` each (default 4 x 1 MiB = 4
+/// MiB total) so sketch, color-set offset, color-set payload, and locator sections advance
+/// monotonically without evicting one another.
+struct SequentialReader {
+    inner: Arc<dyn ReadAt>,
+    size: u64,
+    window_bytes: usize,
+    max_windows: usize,
+    state: Mutex<SequentialState>,
+}
+
+impl SequentialReader {
+    fn new(inner: Arc<dyn ReadAt>) -> Self {
+        Self::with_windows(inner, SEQUENTIAL_WINDOW_BYTES, SEQUENTIAL_MAX_WINDOWS)
+    }
+
+    fn with_windows(inner: Arc<dyn ReadAt>, window_bytes: usize, max_windows: usize) -> Self {
+        let size = inner.size();
+        Self {
+            inner,
+            size,
+            window_bytes: window_bytes.max(1),
+            max_windows: max_windows.max(1),
+            state: Mutex::new(SequentialState {
+                slots: Vec::new(),
+                tick: 0,
+            }),
+        }
+    }
+}
+
+impl ReadAt for SequentialReader {
+    fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        let _end = checked_end(offset, buffer.len(), self.size)?;
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        let mut cur = offset;
+        let mut rem = buffer;
+        while !rem.is_empty() {
+            let mut state = lock(&self.state);
+            let hit = state
+                .slots
+                .iter()
+                .enumerate()
+                .find(|(_, slot)| {
+                    !slot.data.is_empty()
+                        && slot.start <= cur
+                        && cur < slot.start + slot.data.len() as u64
+                })
+                .map(|(idx, _)| idx);
+            if let Some(idx) = hit {
+                state.tick += 1;
+                let tick = state.tick;
+                let slot = &mut state.slots[idx];
+                slot.last_used = tick;
+                let rel = (cur - slot.start) as usize;
+                let avail = slot.data.len() - rel;
+                let take = rem.len().min(avail);
+                rem[..take].copy_from_slice(&slot.data[rel..rel + take]);
+                cur += take as u64;
+                rem = &mut rem[take..];
+                continue;
+            }
+            if rem.len() >= self.window_bytes {
+                drop(state);
+                return self.inner.read_exact_at(cur, rem);
+            }
+            let fetch_len = (self.size - cur).min(self.window_bytes as u64) as usize;
+            // Reuse a window whose end meets `cur` so advancing one sequential section does not
+            // evict another active section's window.
+            let slot_idx = if let Some((idx, _)) =
+                state.slots.iter().enumerate().find(|(_, slot)| {
+                    !slot.data.is_empty() && slot.start + slot.data.len() as u64 == cur
+                }) {
+                idx
+            } else if state.slots.len() < self.max_windows {
+                state.slots.push(WindowSlot {
+                    start: 0,
+                    data: Vec::new(),
+                    last_used: 0,
+                });
+                state.slots.len() - 1
+            } else {
+                state
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, slot)| slot.last_used)
+                    .map_or(0, |(idx, _)| idx)
+            };
+            state.tick += 1;
+            let tick = state.tick;
+            let slot = &mut state.slots[slot_idx];
+            // Detach the slot buffer before reading so an error or panic unwind can never leave
+            // zero-filled bytes visible through lock poison recovery.
+            let mut buf = std::mem::take(&mut slot.data);
+            slot.start = 0;
+            slot.last_used = 0;
+            buf.resize(fetch_len, 0);
+            self.inner.read_exact_at(cur, &mut buf)?;
+            slot.start = cur;
+            slot.data = buf;
+            slot.last_used = tick;
+            let take = rem.len();
+            rem.copy_from_slice(&slot.data[..take]);
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+
+    fn version(&self) -> io::Result<u64> {
+        self.inner.version()
+    }
+
+    fn read_cost(&self) -> ReadCost {
+        self.inner.read_cost()
+    }
+}
+
+/// Reshards `inputs`, in order, into the new index directory `output`. An input is a local index
+/// file, a local index directory (with `index.json`), an `s3://bucket/prefix/NAME.jam` object, or
+/// an `s3://` index directory (with `index.json`), whose index files are taken in order.
 pub fn reshard(
     inputs: &[PathBuf],
     output: &Path,
     options: &ReshardOptions,
 ) -> Result<IndexFile, IndexError> {
-    let shards = open_inputs(inputs)?;
+    let mut _runtime = None;
+    let mut s3_config = None;
+    let mut locations = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let text = input.to_string_lossy();
+        if text.starts_with("s3://") {
+            let config = match &s3_config {
+                Some(config) => config,
+                None => {
+                    let rt = tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(IndexError::Io)?;
+                    let cfg = crate::storage::S3Config::from_environment(
+                        crate::storage::S3Limits::default(),
+                        rt.handle().clone(),
+                    )?;
+                    _runtime = Some(rt);
+                    s3_config = Some(cfg);
+                    s3_config.as_ref().unwrap()
+                }
+            };
+            locations.push(s3_input_location(&text, config)?);
+        } else {
+            locations.push(Location::File(input.clone()));
+        }
+    }
+    options.reshard_locations(&locations, output, None)
+}
+
+impl ReshardOptions {
+    /// Reshards pre-resolved local or S3 [`Location`] inputs into the new local index directory
+    /// `output`. When any S3 input holds packed sequences and `copy_sequences` is false,
+    /// `sequence_base` must name the destination S3 directory prefix (for example
+    /// `s3://bucket/prefix/shards/s00`) so relative sequence paths are computed accurately.
+    pub fn reshard_locations(
+        &self,
+        inputs: &[Location],
+        output: &Path,
+        sequence_base: Option<&str>,
+    ) -> Result<IndexFile, IndexError> {
+        if let Some(base) = sequence_base {
+            let (_, prefix) = split_s3_url(base)?;
+            let _ = normalize_s3_segments(prefix)?;
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(self.threads.max(1))
+            .build()?;
+        let shards = pool.install(|| open_input_locations(inputs))?;
+        reshard_opened_shards(&shards, output, self, sequence_base, &pool)
+    }
+}
+
+/// Validates S3 sequence-base constraints and reshards already-opened input shards into `output`.
+fn reshard_opened_shards(
+    shards: &[InputShard],
+    output: &Path,
+    options: &ReshardOptions,
+    sequence_base: Option<&str>,
+    pool: &rayon::ThreadPool,
+) -> Result<IndexFile, IndexError> {
+    if !options.copy_sequences {
+        let has_local_seq = shards.iter().any(|shard| {
+            matches!(shard.origin, InputOrigin::Local(_))
+                && !shard.manifest.sequence_files.is_empty()
+        });
+        let has_s3_seq = shards.iter().any(|shard| {
+            matches!(shard.origin, InputOrigin::S3 { .. })
+                && !shard.manifest.sequence_files.is_empty()
+        });
+        if has_local_seq && has_s3_seq {
+            return Err(IndexError::Input(
+                "mixing local and s3:// inputs with sequence files requires --copy-sequences"
+                    .into(),
+            ));
+        }
+        for shard in shards {
+            if let InputOrigin::S3 { url, .. } = &shard.origin
+                && !shard.manifest.sequence_files.is_empty()
+            {
+                let base = sequence_base.ok_or_else(|| {
+                    IndexError::Input(
+                        "s3:// inputs without --copy-sequences require --sequence-base \
+                         <s3://bucket/prefix> (or pass --copy-sequences)"
+                            .into(),
+                    )
+                })?;
+                for file in &shard.manifest.sequence_files {
+                    let (bucket, key) = resolve_s3_sequence_url(url, &file.path)?;
+                    let _ = relative_s3_url(base, &bucket, &key)?;
+                }
+            }
+        }
+    }
     let mut sources = Vec::new();
     for (shard, input) in shards.iter().enumerate() {
         let entries = 0..input.manifest.entries.len() as u32;
@@ -72,9 +313,6 @@ pub fn reshard(
         .map(|source| shards[source.shard].manifest.entries[source.entry as usize].seed_locations)
         .collect();
     let groups = split_groups(&weights, options.split)?;
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(options.threads.max(1))
-        .build()?;
     // Sequence files are named relative to where the output directory will be.
     let parent = (output.parent().filter(|p| !p.as_os_str().is_empty())).unwrap_or(Path::new("."));
     let parent = std::fs::canonicalize(parent).at(parent)?;
@@ -88,7 +326,7 @@ pub fn reshard(
                     sources: &sources[group.clone()],
                 };
                 let place = (directory, target.as_path());
-                pool.install(|| output_shard(&shards, &part, place, options))
+                pool.install(|| output_shard(shards, &part, place, options, sequence_base))
             })
             .collect::<Result<Vec<_>, IndexError>>()?;
         let index = IndexFile {
@@ -100,11 +338,23 @@ pub fn reshard(
     })
 }
 
+/// Where an opened input shard lives.
+enum InputOrigin {
+    Local(PathBuf),
+    S3 { location: Location, url: String },
+}
+
 /// One input index file, opened for streaming its entries.
 struct InputShard {
-    path: PathBuf,
+    origin: InputOrigin,
     manifest: Manifest,
     seeds: SeedFile,
+}
+
+impl InputShard {
+    fn is_s3(&self) -> bool {
+        matches!(self.origin, InputOrigin::S3 { .. })
+    }
 }
 
 /// The entries of one output shard, in index order.
@@ -126,6 +376,7 @@ struct EntrySource {
 /// An input shard contributing at least one entry to the current output shard.
 struct ActiveInput<'a> {
     seeds: &'a SeedFile,
+    is_s3: bool,
     /// Maps input entry id to output entry id, or `u32::MAX` if not in this output shard.
     new_entries: Vec<u32>,
     /// True when every entry of this input maps contiguously starting at `entry_offset`.
@@ -155,45 +406,155 @@ struct EncodedBucket {
     keys: Vec<u64>,
 }
 
-/// Opens every input index file, expanding index directories, and checks that they fit
-/// together.
-fn open_inputs(inputs: &[PathBuf]) -> Result<Vec<InputShard>, IndexError> {
-    let mut files = Vec::new();
+/// Normalizes a raw `s3://...` CLI input string into an S3 object [`Location`], turning directory
+/// prefixes (without `.jam` or `/index.json`) into `.../index.json`.
+fn s3_input_location(raw: &str, config: &crate::storage::S3Config) -> Result<Location, IndexError> {
+    let rest = raw
+        .strip_prefix("s3://")
+        .unwrap_or(raw)
+        .trim_end_matches('/');
+    if rest.is_empty() {
+        Location::s3("s3://", config)
+    } else if rest.ends_with(".jam") || rest.ends_with(&format!("/{INDEX_FILE}")) {
+        Location::s3(&format!("s3://{rest}"), config)
+    } else {
+        Location::s3(&format!("s3://{rest}/{INDEX_FILE}"), config)
+    }
+}
+
+/// Parses and validates an `index.json` payload (matching [`IndexFile::read`]).
+fn parse_index_file(bytes: &[u8]) -> Result<IndexFile, IndexError> {
+    let index: IndexFile = serde_json::from_slice(bytes)
+        .map_err(|error| IndexError::format(format!("index file: {error}")))?;
+    if index.format_version != INDEX_FORMAT_VERSION {
+        return Err(IndexError::format(format!(
+            "index file format version {} is not {INDEX_FORMAT_VERSION}",
+            index.format_version
+        )));
+    }
+    let mut next = 0u64;
+    for shard in &index.shards {
+        let plain = Path::new(&shard.file)
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)));
+        if shard.first_entry != next || shard.entries == 0 || !plain {
+            return Err(IndexError::format("index file shard list"));
+        }
+        next += shard.entries;
+    }
+    Ok(index)
+}
+
+/// Reads an S3 `index.json` object with a single plain GET request (never HEAD) through `config`.
+fn read_s3_bytes(location: &str, config: &crate::storage::S3Config) -> Result<Vec<u8>, IndexError> {
+    Ok(crate::storage::S3Object::read_whole(config, location)?)
+}
+
+/// Opens every input index file, expanding local and S3 index directories, and checks that they
+/// fit together.
+fn open_input_locations(inputs: &[Location]) -> Result<Vec<InputShard>, IndexError> {
+    let mut expanded: Vec<(Location, Option<String>)> = Vec::new();
     for input in inputs {
-        if input.join(INDEX_FILE).exists() {
-            let index = IndexFile::read(input)?;
-            index.verify(input)?;
-            files.extend(index.shard_files(input));
-        } else {
-            files.push(input.clone());
+        match input {
+            Location::File(path) => {
+                if path.join(INDEX_FILE).exists() {
+                    let index = IndexFile::read(path)?;
+                    index.verify(path)?;
+                    for shard_path in index.shard_files(path) {
+                        expanded.push((Location::File(shard_path), None));
+                    }
+                } else {
+                    expanded.push((Location::File(path.clone()), None));
+                }
+            }
+            Location::S3 { location, config } => {
+                let trimmed = location.trim_end_matches('/');
+                let is_index_dir = !trimmed.ends_with(".jam");
+                if is_index_dir {
+                    let (dir_prefix, index_url) =
+                        if let Some(prefix) = trimmed.strip_suffix(&format!("/{INDEX_FILE}")) {
+                            (prefix, trimmed.to_string())
+                        } else {
+                            (trimmed, format!("{trimmed}/{INDEX_FILE}"))
+                        };
+                    let bytes = read_s3_bytes(&index_url, config)?;
+                    let index = parse_index_file(&bytes)?;
+                    for shard in &index.shards {
+                        let shard_url = format!("{dir_prefix}/{}", shard.file);
+                        expanded.push((
+                            Location::s3(&shard_url, config)?,
+                            Some(shard.manifest_sha256.clone()),
+                        ));
+                    }
+                } else {
+                    expanded.push((input.clone(), None));
+                }
+            }
         }
     }
-    let shards = files
-        .into_iter()
-        .map(|path| {
-            let manifest = Location::File(path.clone()).head()?.manifest;
+    let shards = expanded
+        .into_par_iter()
+        .map(|(location, expected_digest)| open_one_input(location, expected_digest.as_deref()))
+        .collect::<Result<Vec<_>, IndexError>>()?;
+    validate_input_shards(&shards)?;
+    Ok(shards)
+}
+
+/// Opens one local or S3 shard input, wrapping S3 sources in a 4 MiB [`SequentialReader`].
+fn open_one_input(
+    location: Location,
+    expected_digest: Option<&str>,
+) -> Result<InputShard, IndexError> {
+    let head = location.head()?;
+    if let Some(expected) = expected_digest
+        && head.digest != expected
+    {
+        return Err(IndexError::Checksum(format!(
+            "the manifest of {} differs from the list",
+            head.file
+        )));
+    }
+    let manifest = head.manifest;
+    let (origin, seeds) = match location {
+        Location::File(path) => {
             let file = LocalFile::open(&path)?;
             let seeds = SeedFile::open(Arc::new(file))?;
-            let packed = manifest
-                .entries
-                .iter()
-                .all(|entry| entry.sequence.is_some());
-            if seeds.entry_count() != manifest.entries.len() as u64
-                || (seeds.has_locators() && !packed)
-            {
-                return Err(IndexError::format(format!(
-                    "the seeds of {} differ from its manifest",
-                    path.display()
-                )));
-            }
-            let path = std::fs::canonicalize(&path).at(&path)?;
-            Ok(InputShard {
-                path,
-                manifest,
-                seeds,
-            })
-        })
-        .collect::<Result<Vec<_>, IndexError>>()?;
+            let canonical = std::fs::canonicalize(&path).at(&path)?;
+            (InputOrigin::Local(canonical), seeds)
+        }
+        Location::S3 {
+            location: ref url, ..
+        } => {
+            let url = url.clone();
+            let source = location.open(&head.file, head.bytes)?;
+            let reader: Arc<dyn ReadAt> = Arc::new(SequentialReader::new(source));
+            let seeds = SeedFile::open(reader)?;
+            (InputOrigin::S3 { location, url }, seeds)
+        }
+    };
+    let packed = manifest
+        .entries
+        .iter()
+        .all(|entry| entry.sequence.is_some());
+    if seeds.entry_count() != manifest.entries.len() as u64 || (seeds.has_locators() && !packed) {
+        let display = match &origin {
+            InputOrigin::Local(path) => path.display().to_string(),
+            InputOrigin::S3 { url, .. } => url.clone(),
+        };
+        return Err(IndexError::format(format!(
+            "the seeds of {display} differ from its manifest"
+        )));
+    }
+    Ok(InputShard {
+        origin,
+        manifest,
+        seeds,
+    })
+}
+
+/// Checks that all opened input shards share compatible parameters, locator presence, and unique
+/// entry names.
+fn validate_input_shards(shards: &[InputShard]) -> Result<(), IndexError> {
     let first = shards
         .first()
         .ok_or_else(|| IndexError::Input("no shard to reshard".into()))?;
@@ -226,7 +587,7 @@ fn open_inputs(inputs: &[PathBuf]) -> Result<Vec<InputShard>, IndexError> {
             .iter()
             .map(|entry| entry.name.as_str())
     }))?;
-    Ok(shards)
+    Ok(())
 }
 
 /// Writes the index file of output shard `part` into `directory` and returns its record.
@@ -235,9 +596,10 @@ fn output_shard(
     part: &Part<'_>,
     place: (&Path, &Path),
     options: &ReshardOptions,
+    sequence_base: Option<&str>,
 ) -> Result<ShardRecord, IndexError> {
     let name = format!("shard-{:04}", part.number);
-    let manifest = write_shard(shards, part.sources, place, &name, options)?;
+    let manifest = write_shard(shards, part.sources, place, &name, options, sequence_base)?;
     let manifest_digest = sha256_hex(&[&manifest.to_bytes()?]);
     Ok(ShardRecord {
         file: format!("{name}.{INDEX_EXTENSION}"),
@@ -246,6 +608,97 @@ fn output_shard(
         seed_locations: manifest.seed_locations,
         manifest_sha256: manifest_digest,
     })
+}
+
+/// Source of one packed sequence piece when `--copy-sequences` copies entries from local or S3
+/// inputs.
+enum PieceOrigin {
+    Local(PathBuf),
+    S3 { shard: usize, file_idx: usize },
+}
+
+struct ReshardPiece {
+    origin: PieceOrigin,
+    offset: u64,
+    bytes: u64,
+}
+
+/// Streams packed sequence pieces from local files and/or S3 sequence objects into a single output
+/// `.jamseq` chunk, matching `write_sequence_files` byte for byte.
+fn write_sequence_file_from_sources(
+    path: &Path,
+    name: &str,
+    shards: &[InputShard],
+    pieces: &[ReshardPiece],
+    places: &[Place],
+) -> Result<Vec<FileRecord>, IndexError> {
+    let file = std::fs::File::create_new(path).at(path)?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+    let mut digest = Sha256::new();
+    let mut buffer = vec![0u8; 1 << 20];
+    let mut written = 0u64;
+    let mut active_s3_shard: Option<usize> = None;
+    let mut s3_sources: FastMap<(usize, usize), Arc<dyn ReadAt>> = FastMap::default();
+    let mut local_sources: FastMap<PathBuf, Arc<dyn ReadAt>> = FastMap::default();
+    for (piece, place) in pieces.iter().zip(places) {
+        let pad_len = (place.offset - written) as usize;
+        if pad_len > 0 {
+            let padding = vec![0u8; pad_len];
+            digest.update(&padding);
+            out.write_all(&padding).at(path)?;
+        }
+        let source: Arc<dyn ReadAt> = match &piece.origin {
+            PieceOrigin::Local(src_path) => {
+                if let Some(opened) = local_sources.get(src_path) {
+                    Arc::clone(opened)
+                } else {
+                    let opened: Arc<dyn ReadAt> = Arc::new(LocalFile::open(src_path)?);
+                    local_sources.insert(src_path.clone(), Arc::clone(&opened));
+                    opened
+                }
+            }
+            PieceOrigin::S3 { shard, file_idx } => {
+                if active_s3_shard != Some(*shard) {
+                    s3_sources.clear();
+                    active_s3_shard = Some(*shard);
+                }
+                if let Some(opened) = s3_sources.get(&(*shard, *file_idx)) {
+                    Arc::clone(opened)
+                } else {
+                    let input = &shards[*shard];
+                    let InputOrigin::S3 { location, .. } = &input.origin else {
+                        return Err(IndexError::Input("expected S3 shard for S3 piece".into()));
+                    };
+                    let rec = &input.manifest.sequence_files[*file_idx];
+                    let raw = location.open(&rec.path, rec.bytes)?;
+                    let opened: Arc<dyn ReadAt> = Arc::new(SequentialReader::new(raw));
+                    s3_sources.insert((*shard, *file_idx), Arc::clone(&opened));
+                    opened
+                }
+            }
+        };
+        let mut left = piece.bytes;
+        let mut at = piece.offset;
+        while left > 0 {
+            let length = left.min(buffer.len() as u64) as usize;
+            source.read_exact_at(at, &mut buffer[..length])?;
+            digest.update(&buffer[..length]);
+            out.write_all(&buffer[..length]).at(path)?;
+            at += length as u64;
+            left -= length as u64;
+        }
+        written = place.offset + piece.bytes;
+    }
+    let file = out
+        .into_inner()
+        .map_err(|error| error.into_error())
+        .at(path)?;
+    file.sync_all().at(path)?;
+    Ok(vec![FileRecord {
+        path: name.to_string(),
+        bytes: written,
+        sha256: hex::encode(digest.finalize()),
+    }])
 }
 
 /// Writes the index file `NAME.jam` of the entries `part` into `directory`, the partial output
@@ -257,6 +710,7 @@ fn write_shard(
     (directory, target): (&Path, &Path),
     name: &str,
     options: &ReshardOptions,
+    sequence_base: Option<&str>,
 ) -> Result<Manifest, IndexError> {
     if u32::try_from(part.len()).is_err() {
         return Err(IndexError::Input(
@@ -267,28 +721,63 @@ fn write_shard(
     let mut entries = Vec::with_capacity(part.len());
     let mut files: Vec<FileRecord> = Vec::new();
     let mut pieces = Vec::new();
+    let mut any_s3_piece = false;
     for &EntrySource { shard, entry } in part {
         let input = &shards[shard];
         let mut record = input.manifest.entries[entry as usize].clone();
         if let Some(sequence) = &mut record.sequence {
-            let file = &input.manifest.sequence_files[sequence.file];
-            let source = normalized(&input.path.with_file_name("").join(&file.path));
-            let path = relative_path(target, &source)?;
-            pieces.push(Piece {
-                path: source,
-                offset: sequence.offset,
-                bytes: sequence.bytes,
-            });
-            sequence.file = match files.iter().position(|known| known.path == path) {
-                Some(known) => known,
-                None => {
-                    files.push(FileRecord {
-                        path,
-                        ..file.clone()
+            let file_idx = sequence.file;
+            let file = &input.manifest.sequence_files[file_idx];
+            match &input.origin {
+                InputOrigin::Local(input_path) => {
+                    let source = normalized(&input_path.with_file_name("").join(&file.path));
+                    let path = relative_path(target, &source)?;
+                    pieces.push(ReshardPiece {
+                        origin: PieceOrigin::Local(source),
+                        offset: sequence.offset,
+                        bytes: sequence.bytes,
                     });
-                    files.len() - 1
+                    sequence.file = match files.iter().position(|known| known.path == path) {
+                        Some(known) => known,
+                        None => {
+                            files.push(FileRecord {
+                                path,
+                                ..file.clone()
+                            });
+                            files.len() - 1
+                        }
+                    };
                 }
-            };
+                InputOrigin::S3 { url, .. } => {
+                    any_s3_piece = true;
+                    pieces.push(ReshardPiece {
+                        origin: PieceOrigin::S3 { shard, file_idx },
+                        offset: sequence.offset,
+                        bytes: sequence.bytes,
+                    });
+                    if !options.copy_sequences {
+                        let base = sequence_base.ok_or_else(|| {
+                            IndexError::Input(
+                                "s3:// inputs without --copy-sequences require --sequence-base \
+                                 <s3://bucket/prefix> (or pass --copy-sequences)"
+                                    .into(),
+                            )
+                        })?;
+                        let (bucket, key) = resolve_s3_sequence_url(url, &file.path)?;
+                        let path = relative_s3_url(base, &bucket, &key)?;
+                        sequence.file = match files.iter().position(|known| known.path == path) {
+                            Some(known) => known,
+                            None => {
+                                files.push(FileRecord {
+                                    path,
+                                    ..file.clone()
+                                });
+                                files.len() - 1
+                            }
+                        };
+                    }
+                }
+            }
         }
         entries.push(record);
     }
@@ -297,7 +786,22 @@ fn write_shard(
         let places = place_entries(&sizes, 1)?.0;
         let names = sequence_file_names(name, 1);
         let paths = [directory.join(&names[0])];
-        files = write_sequence_files(&paths, &names, &pieces, &places, false)?;
+        files = if any_s3_piece {
+            write_sequence_file_from_sources(&paths[0], &names[0], shards, &pieces, &places)?
+        } else {
+            let local_pieces: Vec<Piece> = pieces
+                .into_iter()
+                .map(|piece| match piece.origin {
+                    PieceOrigin::Local(path) => Piece {
+                        path,
+                        offset: piece.offset,
+                        bytes: piece.bytes,
+                    },
+                    PieceOrigin::S3 { .. } => unreachable!(),
+                })
+                .collect();
+            write_sequence_files(&paths, &names, &local_pieces, &places, false)?
+        };
         let sequences = entries
             .iter_mut()
             .filter_map(|entry| entry.sequence.as_mut());
@@ -391,6 +895,7 @@ fn build_active_inputs<'a>(shards: &'a [InputShard], part: &[EntrySource]) -> Ve
                     .all(|(index, &new)| new == first_new + index as u32);
             active.push(ActiveInput {
                 seeds: &input.seeds,
+                is_s3: input.is_s3(),
                 new_entries,
                 keep_all,
                 entry_offset: first_new,
@@ -456,6 +961,14 @@ fn count_and_rank(
     ))
 }
 
+fn slice_round_size(active: &[ActiveInput<'_>]) -> usize {
+    if active.iter().any(|input| input.is_s3) {
+        rayon::current_num_threads().clamp(4, 16)
+    } else {
+        WRITE_ROUND
+    }
+}
+
 fn count_tier(
     active: &[ActiveInput<'_>],
     overflow: bool,
@@ -465,37 +978,44 @@ fn count_tier(
 ) -> Result<(), IndexError> {
     let slices = 1usize << slice_bits;
     let shift = TIER_KEY_BITS - slice_bits;
-    (0..slices).into_par_iter().try_for_each(|slice| {
-        let key_start = (slice as u64) << shift;
-        let key_end = ((slice as u64) + 1) << shift;
-        let inputs: Vec<InputSlice> = active
-            .iter()
-            .map(|input| read_input_slice(input, overflow, key_start..key_end, false))
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut local = LocalColorCounter::default();
-        let mut encoded = Vec::new();
-        let mut merged_entries = Vec::new();
-        let mut seeds = 0u64;
-        merge_slices(&inputs, |_, members| {
-            seeds += 1;
-            merged_entries.clear();
-            for &(input_idx, seed_idx) in members {
-                let s = &inputs[input_idx];
-                merged_entries.extend_from_slice(
-                    &s.entries[s.entry_offsets[seed_idx]..s.entry_offsets[seed_idx + 1]],
-                );
-            }
-            if merged_entries.len() > 1 {
-                encoded.clear();
-                encode_color_set(&merged_entries, &mut encoded);
-                local.add(&encoded, 1);
-            }
-            Ok(())
-        })?;
-        seed_counter.fetch_add(seeds, Ordering::Relaxed);
-        counter.merge_local(local);
-        Ok(())
-    })
+    let round_size = slice_round_size(active);
+    for round_start in (0..slices).step_by(round_size) {
+        let round_end = (round_start + round_size).min(slices);
+        (round_start..round_end)
+            .into_par_iter()
+            .try_for_each(|slice| {
+                let key_start = (slice as u64) << shift;
+                let key_end = ((slice as u64) + 1) << shift;
+                let inputs: Vec<InputSlice> = active
+                    .iter()
+                    .map(|input| read_input_slice(input, overflow, key_start..key_end, false))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut local = LocalColorCounter::default();
+                let mut encoded = Vec::new();
+                let mut merged_entries = Vec::new();
+                let mut seeds = 0u64;
+                merge_slices(&inputs, |_, members| {
+                    seeds += 1;
+                    merged_entries.clear();
+                    for &(input_idx, seed_idx) in members {
+                        let s = &inputs[input_idx];
+                        merged_entries.extend_from_slice(
+                            &s.entries[s.entry_offsets[seed_idx]..s.entry_offsets[seed_idx + 1]],
+                        );
+                    }
+                    if merged_entries.len() > 1 {
+                        encoded.clear();
+                        encode_color_set(&merged_entries, &mut encoded);
+                        local.add(&encoded, 1);
+                    }
+                    Ok(())
+                })?;
+                seed_counter.fetch_add(seeds, Ordering::Relaxed);
+                counter.merge_local(local);
+                Ok::<(), IndexError>(())
+            })?;
+    }
+    Ok(())
 }
 
 /// Pass 2 (main tier): parallel streaming k-way merge directly into `SeedWriter`.
@@ -509,6 +1029,7 @@ fn stream_merge_tier(
 ) -> Result<(u64, SeedWriter), IndexError> {
     let slice_bits = choose_slice_bits(main_seeds, out_bucket_bits.min(12));
     let slices: Vec<usize> = (0..1usize << slice_bits).collect();
+    let round_size = slice_round_size(active);
     let (send, receive) = std::sync::mpsc::sync_channel::<Vec<Vec<EncodedBucket>>>(1);
     let (encoded, pushed) = std::thread::scope(|scope| {
         let pushing = scope.spawn(move || {
@@ -522,7 +1043,7 @@ fn stream_merge_tier(
             Ok::<_, IndexError>((seeds, writer))
         });
         let mut encoded = Ok(());
-        for round in slices.chunks(WRITE_ROUND) {
+        for round in slices.chunks(round_size) {
             let round = round
                 .par_iter()
                 .map(|&slice| {
@@ -569,6 +1090,7 @@ fn stream_merge_overflow(
 ) -> Result<(u64, OverflowFilter, SeedWriter), IndexError> {
     let slice_bits = choose_slice_bits(overflow_seeds, out_bucket_bits.min(10));
     let slices: Vec<usize> = (0..1usize << slice_bits).collect();
+    let round_size = slice_round_size(active);
     let (send, receive) = std::sync::mpsc::sync_channel::<Vec<Vec<EncodedBucket>>>(1);
     let (encoded, pushed) = std::thread::scope(|scope| {
         let pushing = scope.spawn(move || {
@@ -586,7 +1108,7 @@ fn stream_merge_overflow(
             Ok::<_, IndexError>((seeds, filter, writer))
         });
         let mut encoded = Ok(());
-        for round in slices.chunks(WRITE_ROUND) {
+        for round in slices.chunks(round_size) {
             let round = round
                 .par_iter()
                 .map(|&slice| {
@@ -932,6 +1454,103 @@ fn relative_path(directory: &Path, file: &Path) -> Result<String, IndexError> {
     Ok(parts.join("/"))
 }
 
+/// Splits `s3://bucket[/prefix]` into `(bucket, prefix)`.
+fn split_s3_url(url: &str) -> Result<(&str, &str), IndexError> {
+    let rest = url.strip_prefix("s3://").ok_or_else(|| {
+        IndexError::Input(format!("{url:?} is not an S3 URL like s3://bucket/prefix"))
+    })?;
+    let (bucket, prefix) = rest.split_once('/').unwrap_or((rest, ""));
+    if bucket.is_empty() {
+        return Err(IndexError::Input(format!(
+            "{url:?} is missing an S3 bucket name"
+        )));
+    }
+    Ok((bucket, prefix))
+}
+
+/// Resolves `.` and `..` in an S3 key prefix, rejecting paths that escape above the bucket root.
+fn normalize_s3_segments(path: &str) -> Result<Vec<&str>, IndexError> {
+    let mut parts = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(IndexError::Input(format!(
+                        "S3 path {path:?} escapes above the bucket root"
+                    )));
+                }
+            }
+            seg => parts.push(seg),
+        }
+    }
+    Ok(parts)
+}
+
+/// Resolves a sequence file path `relative` (from the manifest of `shard_s3_url`) into its
+/// `(bucket, normalized_key)` pair on S3.
+fn resolve_s3_sequence_url(
+    shard_s3_url: &str,
+    relative: &str,
+) -> Result<(String, String), IndexError> {
+    let (bucket, shard_key) = split_s3_url(shard_s3_url)?;
+    let mut parts = normalize_s3_segments(shard_key)?;
+    parts.pop();
+    for segment in relative.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Err(IndexError::Input(format!(
+                        "sequence path {relative:?} escapes S3 bucket {bucket:?}"
+                    )));
+                }
+            }
+            seg => parts.push(seg),
+        }
+    }
+    if parts.is_empty() {
+        return Err(IndexError::Input(format!(
+            "sequence path {relative:?} resolves to an empty S3 key"
+        )));
+    }
+    Ok((bucket.to_string(), parts.join("/")))
+}
+
+/// Computes the relative S3 path from directory prefix `base_prefix` to object key `target_key`
+/// within the same bucket.
+fn relative_s3_path(base_prefix: &str, target_key: &str) -> Result<String, IndexError> {
+    let from = normalize_s3_segments(base_prefix)?;
+    let to = normalize_s3_segments(target_key)?;
+    if to.is_empty() {
+        return Err(IndexError::Input(format!(
+            "target S3 key {target_key:?} must not be empty"
+        )));
+    }
+    let to_dir = &to[..to.len() - 1];
+    let common = from.iter().zip(to_dir).take_while(|(a, b)| a == b).count();
+    let mut parts = vec![".."; from.len() - common];
+    parts.extend_from_slice(&to[common..]);
+    Ok(parts.join("/"))
+}
+
+/// Computes the relative S3 path from `sequence_base` (`s3://bucket/prefix`) to
+/// `(target_bucket, target_key)`, failing cleanly when buckets differ.
+fn relative_s3_url(
+    sequence_base: &str,
+    target_bucket: &str,
+    target_key: &str,
+) -> Result<String, IndexError> {
+    let (base_bucket, base_prefix) = split_s3_url(sequence_base)?;
+    if base_bucket != target_bucket {
+        return Err(IndexError::Input(format!(
+            "--sequence-base bucket {base_bucket:?} does not match input S3 bucket \
+             {target_bucket:?}; use --copy-sequences to copy across buckets"
+        )));
+    }
+    relative_s3_path(base_prefix, target_key)
+}
+
 /// Runs `build` on a fresh temporary directory next to `output`, and moves it to `output` when
 /// it succeeds; a failed build leaves nothing behind.
 fn in_partial_directory<T>(
@@ -1016,6 +1635,13 @@ fn cut(weights: &[u64], limit: u64, groups: usize) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::{BuildOptions, Shard, ShardOptions, build_shard};
+    use crate::storage::{S3Config, S3Limits};
+    use crate::test_support::{
+        build_options, random_bases, random_bytes, rng, runtime, serve_seen, write_entries,
+    };
+    use rand::RngExt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     fn weights_of(weights: &[u64], groups: &[Range<usize>]) -> Vec<u64> {
         groups
@@ -1045,5 +1671,552 @@ mod tests {
         assert!(split_groups(&weights, Split::Shards(0)).is_err());
         assert!(split_groups(&weights, Split::MaxSeedLocations(0)).is_err());
         assert!(split_groups(&[], Split::Shards(1)).is_err());
+    }
+
+    struct CountingSource {
+        data: Vec<u8>,
+        reads: AtomicUsize,
+        fail_next: AtomicBool,
+    }
+
+    impl CountingSource {
+        fn new(data: Vec<u8>) -> Arc<Self> {
+            Arc::new(Self {
+                data,
+                reads: AtomicUsize::new(0),
+                fail_next: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl ReadAt for CountingSource {
+        fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(io::Error::other("injected transient read failure"));
+            }
+            let end = checked_end(offset, buffer.len(), self.data.len() as u64)?;
+            buffer.copy_from_slice(&self.data[offset as usize..end as usize]);
+            Ok(())
+        }
+
+        fn size(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn read_cost(&self) -> ReadCost {
+            ReadCost::Request
+        }
+    }
+
+    #[test]
+    fn sequential_reader_correctness_and_coalescing() {
+        let mut random = rng(0x5ec0_1234);
+        let data = random_bytes(&mut random, 10_000);
+        let backing = CountingSource::new(data.clone());
+        let reader = Arc::new(SequentialReader::with_windows(
+            Arc::clone(&backing) as Arc<dyn ReadAt>,
+            512,
+            4,
+        ));
+        assert_eq!(reader.size(), data.len() as u64);
+        assert_eq!(reader.read_cost(), ReadCost::Request);
+
+        // 1. Sequential small reads coalesce into ~512-byte fetches.
+        let mut buf = [0u8; 64];
+        for at in (0..4_096).step_by(64) {
+            reader.read_exact_at(at as u64, &mut buf).unwrap();
+            assert_eq!(buf, data[at..at + 64]);
+        }
+        let seq_reads = backing.reads.load(Ordering::SeqCst);
+        assert_eq!(seq_reads, 8, "64x 64B reads should coalesce into 8x 512B");
+
+        // 2. Straddling reads (both smaller and larger than window_bytes).
+        let mut straddle_small = vec![0u8; 200];
+        reader.read_exact_at(450, &mut straddle_small).unwrap();
+        assert_eq!(straddle_small, data[450..650]);
+
+        let mut straddle_large = vec![0u8; 1_400];
+        reader.read_exact_at(1_000, &mut straddle_large).unwrap();
+        assert_eq!(straddle_large, data[1_000..2_400]);
+
+        // 3. Backward read and 4-section interleaved reads stay cached across sections.
+        let mut back = vec![0u8; 128];
+        reader.read_exact_at(12, &mut back).unwrap();
+        assert_eq!(back, data[12..140]);
+
+        let before_interleaved = backing.reads.load(Ordering::SeqCst);
+        let sections = [0usize, 2_500, 5_000, 7_500];
+        let mut small = [0u8; 64];
+        // Advance each of 4 sections across >2 full 512-byte windows (24 * 64 = 1,536 B/section):
+        // reusing each exhausted window in place prevents cross-section eviction.
+        for step in 0..24 {
+            for &base in &sections {
+                let off = base + step * 64;
+                reader.read_exact_at(off as u64, &mut small).unwrap();
+                assert_eq!(small, data[off..off + 64]);
+            }
+        }
+        let interleaved_reads = backing.reads.load(Ordering::SeqCst) - before_interleaved;
+        assert_eq!(
+            interleaved_reads, 12,
+            "4 sections x 3 windows (1536 B / 512 B) should take 12 reads with zero evictions, took {interleaved_reads}"
+        );
+
+        // 4. EOF, zero-length, and out-of-bounds reads.
+        let mut tail = vec![0u8; 100];
+        reader.read_exact_at(9_900, &mut tail).unwrap();
+        assert_eq!(tail, data[9_900..10_000]);
+        reader.read_exact_at(10_000, &mut []).unwrap();
+        assert_eq!(
+            reader.read_exact_at(9_901, &mut tail).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            reader.read_exact_at(10_001, &mut []).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            reader
+                .read_exact_at(u64::MAX, &mut [0; 1])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        // 5. Failed underlying read must not poison the cache with zeroed data.
+        backing.fail_next.store(true, Ordering::SeqCst);
+        let mut retry_buf = [0u8; 50];
+        assert!(reader.read_exact_at(4_500, &mut retry_buf).is_err());
+        reader.read_exact_at(4_500, &mut retry_buf).unwrap();
+        assert_eq!(retry_buf, data[4_500..4_550]);
+
+        // 6. Tiny source smaller than window_bytes.
+        let tiny_data = b"hello world".to_vec();
+        let tiny = SequentialReader::with_windows(
+            CountingSource::new(tiny_data.clone()) as Arc<dyn ReadAt>,
+            4096,
+            2,
+        );
+        let mut tiny_out = vec![0u8; tiny_data.len()];
+        tiny.read_exact_at(0, &mut tiny_out).unwrap();
+        assert_eq!(tiny_out, tiny_data);
+
+        // 7. Parallel reads across 8 threads (sequential, straddling, and random).
+        std::thread::scope(|scope| {
+            for tid in 0..8usize {
+                let reader = Arc::clone(&reader);
+                let data = &data;
+                scope.spawn(move || {
+                    let mut thread_rng = rng(0x7000 + tid as u64);
+                    for _ in 0..120 {
+                        let len = thread_rng.random_range(1..900usize);
+                        let off = thread_rng.random_range(0..=data.len() - len);
+                        let mut out = vec![0u8; len];
+                        reader.read_exact_at(off as u64, &mut out).unwrap();
+                        assert_eq!(out, data[off..off + len]);
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn relative_s3_path_and_url_cases() {
+        // Sibling directory layout matching spire-300k resharding.
+        assert_eq!(
+            relative_s3_path(
+                "indexes/spire-300k/shards/s00",
+                "indexes/spire-300k/batches/b0000/b0000.jamseq"
+            )
+            .unwrap(),
+            "../../batches/b0000/b0000.jamseq"
+        );
+        // Trailing slash on base behaves identically.
+        assert_eq!(
+            relative_s3_path(
+                "indexes/spire-300k/shards/s00/",
+                "indexes/spire-300k/batches/b0000/b0000.jamseq"
+            )
+            .unwrap(),
+            "../../batches/b0000/b0000.jamseq"
+        );
+        // Same directory.
+        assert_eq!(
+            relative_s3_path("indexes/s00", "indexes/s00/b0000.jamseq").unwrap(),
+            "b0000.jamseq"
+        );
+        // Nested target under base.
+        assert_eq!(
+            relative_s3_path("indexes", "indexes/batches/b0000/b0000.jamseq").unwrap(),
+            "batches/b0000/b0000.jamseq"
+        );
+        // Shared string prefix that is NOT a shared path component.
+        assert_eq!(
+            relative_s3_path("indexes/shard-1", "indexes/shard-10/b0000.jamseq").unwrap(),
+            "../shard-10/b0000.jamseq"
+        );
+        // Bucket root as base, and object directly at bucket root.
+        assert_eq!(
+            relative_s3_path("", "batches/b0000.jamseq").unwrap(),
+            "batches/b0000.jamseq"
+        );
+        assert_eq!(
+            relative_s3_path("shards/s00", "b0000.jamseq").unwrap(),
+            "../../b0000.jamseq"
+        );
+        // Resolving a relative manifest path containing `..` from an earlier reshard.
+        let (bucket, key) = resolve_s3_sequence_url(
+            "s3://pt-indexes/indexes/stage1/shard-0000.jam",
+            "../batches/b0000/b0000.jamseq",
+        )
+        .unwrap();
+        assert_eq!(bucket, "pt-indexes");
+        assert_eq!(key, "indexes/batches/b0000/b0000.jamseq");
+        assert_eq!(
+            relative_s3_url("s3://pt-indexes/indexes/shards/s00", &bucket, &key).unwrap(),
+            "../../batches/b0000/b0000.jamseq"
+        );
+        // Cross-bucket error and malformed URLs.
+        assert!(relative_s3_url("s3://other-bucket/indexes/shards/s00", &bucket, &key).is_err());
+        assert!(relative_s3_url("/local/path", &bucket, &key).is_err());
+        assert!(relative_s3_url("s3:///no-bucket", &bucket, &key).is_err());
+        assert!(resolve_s3_sequence_url("s3://pt-indexes/shard.jam", "../escape.jamseq").is_err());
+    }
+
+    fn sample_entries(count: usize) -> Vec<Vec<Vec<u8>>> {
+        let mut random = rng(0x53_2e54);
+        let shared = random_bases(&mut random, 16_000);
+        (0..count)
+            .map(|entry| {
+                (0..1 + entry % 2)
+                    .map(|contig| {
+                        let mut seq = random_bases(&mut random, 2_500 + 1_500 * contig);
+                        let from = random.random_range(0..12_000);
+                        seq.extend_from_slice(&shared[from..from + 3_000]);
+                        seq.extend(std::iter::repeat_n(b'A', 200));
+                        seq[80..110].fill(b'N');
+                        seq
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn reshard_parity_sequential_reader_and_s3_streaming() {
+        let directory = tempfile::tempdir().unwrap();
+        let entries = sample_entries(6);
+        let inputs = write_entries(directory.path(), &entries);
+        let store = directory.path().join("store");
+        let b0_dir = store.join("indexes/batches/b0000");
+        let b1_dir = store.join("indexes/batches/b0001");
+        std::fs::create_dir_all(&b0_dir).unwrap();
+        std::fs::create_dir_all(&b1_dir).unwrap();
+
+        let base_opts = build_options(directory.path(), 2);
+        let part0 = b0_dir.join("b0000.jam");
+        let part1 = b1_dir.join("b0001.jam");
+        build_shard(
+            &inputs[0..3],
+            &part0,
+            &BuildOptions {
+                bucket_bits: Some(8),
+                ..base_opts.clone()
+            },
+        )
+        .unwrap();
+        build_shard(
+            &inputs[3..6],
+            &part1,
+            &BuildOptions {
+                bucket_bits: Some(11),
+                ..base_opts
+            },
+        )
+        .unwrap();
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let reshard_opts = |copy_sequences| ReshardOptions {
+            split: Split::Shards(2),
+            copy_sequences,
+            threads: 2,
+            temporary_directory: directory.path().to_path_buf(),
+        };
+
+        // 1. Direct LocalFile vs SequentialReader-wrapped InputShards (small 2 KiB windows):
+        // output .jam and .jamseq files must be 100% byte-identical.
+        let local_out = directory.path().join("local-copy");
+        let local_index = reshard(
+            &[part0.clone(), part1.clone()],
+            &local_out,
+            &reshard_opts(true),
+        )
+        .unwrap();
+
+        let seq_shards: Vec<InputShard> = [&part0, &part1]
+            .into_iter()
+            .map(|path| {
+                let head = Location::File(path.clone()).head().unwrap();
+                let raw: Arc<dyn ReadAt> = Arc::new(LocalFile::open(path).unwrap());
+                let wrapped: Arc<dyn ReadAt> =
+                    Arc::new(SequentialReader::with_windows(raw, 2048, 4));
+                let seeds = SeedFile::open(wrapped).unwrap();
+                InputShard {
+                    origin: InputOrigin::Local(std::fs::canonicalize(path).unwrap()),
+                    manifest: head.manifest,
+                    seeds,
+                }
+            })
+            .collect();
+        let seq_out = directory.path().join("seq-copy");
+        let seq_index =
+            reshard_opened_shards(&seq_shards, &seq_out, &reshard_opts(true), None, &pool).unwrap();
+        assert_eq!(seq_index, local_index);
+        for record in &local_index.shards {
+            let local_jam = std::fs::read(local_out.join(&record.file)).unwrap();
+            let seq_jam = std::fs::read(seq_out.join(&record.file)).unwrap();
+            assert_eq!(seq_jam, local_jam, "{}", record.file);
+            let jamseq = record.file.replace(".jam", ".jamseq");
+            assert_eq!(
+                std::fs::read(seq_out.join(&jamseq)).unwrap(),
+                std::fs::read(local_out.join(&jamseq)).unwrap(),
+                "{jamseq}"
+            );
+        }
+
+        // 2. End-to-end S3 streaming reshard against mock HTTP S3 server (refuses HEAD with 403).
+        let (server, seen) = serve_seen(&store);
+        let s3 = S3Config::new(
+            "local",
+            Some(&server.address),
+            true,
+            S3Limits::default(),
+            runtime(),
+        )
+        .unwrap()
+        .unsigned();
+        let s3_inputs = [
+            Location::s3("s3://bucket/indexes/batches/b0000/b0000.jam", &s3).unwrap(),
+            Location::s3("s3://bucket/indexes/batches/b0001/b0001.jam", &s3).unwrap(),
+        ];
+
+        // 2a. S3 inputs without --sequence-base and with --copy-sequences OFF must fail cleanly.
+        let err = reshard_opts(false)
+            .reshard_locations(&s3_inputs, &directory.path().join("s3-missing-base"), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--sequence-base") && err.contains("--copy-sequences"),
+            "{err}"
+        );
+
+        // 2b. S3 inputs with --copy-sequences ON produce 100% byte-identical output to local.
+        let s3_copy_out = directory.path().join("s3-copy");
+        let s3_copy_index = reshard_opts(true)
+            .reshard_locations(&s3_inputs, &s3_copy_out, None)
+            .unwrap();
+        assert_eq!(s3_copy_index, local_index);
+        for record in &local_index.shards {
+            let local_jam = std::fs::read(local_out.join(&record.file)).unwrap();
+            let s3_jam = std::fs::read(s3_copy_out.join(&record.file)).unwrap();
+            assert_eq!(s3_jam, local_jam, "S3 copy {}", record.file);
+            let jamseq = record.file.replace(".jam", ".jamseq");
+            assert_eq!(
+                std::fs::read(s3_copy_out.join(&jamseq)).unwrap(),
+                std::fs::read(local_out.join(&jamseq)).unwrap(),
+                "S3 copy {jamseq}"
+            );
+        }
+
+        // 2c. S3 inputs with --copy-sequences OFF and --sequence-base write exact relative S3
+        // paths and verify cleanly when placed at that S3 prefix.
+        let s3_ref_out = directory.path().join("s3-ref");
+        let s3_ref_index = reshard_opts(false)
+            .reshard_locations(
+                &s3_inputs,
+                &s3_ref_out,
+                Some("s3://bucket/indexes/shards/s00"),
+            )
+            .unwrap();
+        assert_eq!(s3_ref_index.shards.len(), 2);
+        let published = store.join("indexes/shards/s00");
+        std::fs::create_dir_all(&published).unwrap();
+        std::fs::copy(s3_ref_out.join(INDEX_FILE), published.join(INDEX_FILE)).unwrap();
+        for record in &s3_ref_index.shards {
+            std::fs::copy(s3_ref_out.join(&record.file), published.join(&record.file)).unwrap();
+            let loc = Location::s3(
+                &format!("s3://bucket/indexes/shards/s00/{}", record.file),
+                &s3,
+            )
+            .unwrap();
+            let shard = Shard::open_with(&loc, &ShardOptions::default()).unwrap();
+            for seq_file in &shard.manifest().sequence_files {
+                assert!(
+                    seq_file.path == "../../batches/b0000/b0000.jamseq"
+                        || seq_file.path == "../../batches/b0001/b0001.jamseq",
+                    "unexpected relative S3 path: {}",
+                    seq_file.path
+                );
+            }
+            shard.verify().unwrap();
+        }
+
+        // 2d. S3 index directory input (with index.json) expands shards and reshards identically.
+        let s3_dir_in = [Location::s3("s3://bucket/indexes/shards/s00/index.json", &s3).unwrap()];
+        let s3_dir_out = directory.path().join("s3-from-dir");
+        let s3_dir_index = reshard_opts(true)
+            .reshard_locations(&s3_dir_in, &s3_dir_out, None)
+            .unwrap();
+        assert_eq!(s3_dir_index, local_index);
+        for record in &local_index.shards {
+            assert_eq!(
+                std::fs::read(s3_dir_out.join(&record.file)).unwrap(),
+                std::fs::read(local_out.join(&record.file)).unwrap()
+            );
+        }
+
+        // Verify ZERO HEAD requests were issued across all S3 operations.
+        let requests = seen.lock().unwrap();
+        assert!(!requests.is_empty());
+        assert!(
+            requests.iter().all(|req| req.method == "GET"),
+            "unexpected non-GET S3 requests: {requests:?}"
+        );
+    }
+
+    #[test]
+    fn sequential_reader_panic_unwind_does_not_serve_zeroes() {
+        struct PanicOnceSource {
+            data: Vec<u8>,
+            panic_next: AtomicBool,
+        }
+
+        impl ReadAt for PanicOnceSource {
+            fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+                if self.panic_next.swap(false, Ordering::SeqCst) {
+                    panic!("injected panic mid-read");
+                }
+                let end = checked_end(offset, buffer.len(), self.data.len() as u64)?;
+                buffer.copy_from_slice(&self.data[offset as usize..end as usize]);
+                Ok(())
+            }
+
+            fn size(&self) -> u64 {
+                self.data.len() as u64
+            }
+        }
+
+        let data: Vec<u8> = (0..4_096u32).map(|i| ((i % 250) + 1) as u8).collect();
+        let backing = Arc::new(PanicOnceSource {
+            data: data.clone(),
+            panic_next: AtomicBool::new(true),
+        });
+        let reader = SequentialReader::with_windows(backing, 512, 2);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut buf = [0u8; 64];
+            let _ = reader.read_exact_at(1_024, &mut buf);
+        }));
+        assert!(panicked.is_err());
+
+        // After poison recovery, the detached slot must not serve zeroed bytes; it must refetch.
+        let mut after = [0u8; 64];
+        reader.read_exact_at(1_024, &mut after).unwrap();
+        assert_eq!(after, data[1_024..1_088]);
+    }
+
+    #[test]
+    fn mixed_local_and_s3_without_copy_sequences_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let entries = sample_entries(4);
+        let inputs = write_entries(directory.path(), &entries);
+        let store = directory.path().join("store");
+        let s3_dir = store.join("batches/b0001");
+        std::fs::create_dir_all(&s3_dir).unwrap();
+
+        let base_opts = build_options(directory.path(), 2);
+        let local_part = directory.path().join("local.jam");
+        let s3_part = s3_dir.join("b0001.jam");
+        build_shard(&inputs[0..2], &local_part, &base_opts).unwrap();
+        build_shard(&inputs[2..4], &s3_part, &base_opts).unwrap();
+
+        let (server, seen) = serve_seen(&store);
+        let s3 = S3Config::new(
+            "local",
+            Some(&server.address),
+            true,
+            S3Limits::default(),
+            runtime(),
+        )
+        .unwrap()
+        .unsigned();
+        let mixed = [
+            Location::File(local_part.clone()),
+            Location::s3("s3://bucket/batches/b0001/b0001.jam", &s3).unwrap(),
+        ];
+        let opts = |copy_sequences| ReshardOptions {
+            split: Split::Shards(1),
+            copy_sequences,
+            threads: 2,
+            temporary_directory: directory.path().to_path_buf(),
+        };
+
+        // Mixed local + S3 with sequence files and copy_sequences = false must be rejected even
+        // when --sequence-base is provided.
+        let err = opts(false)
+            .reshard_locations(
+                &mixed,
+                &directory.path().join("mixed-rejected"),
+                Some("s3://bucket/shards/s00"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--copy-sequences"), "{err}");
+
+        // Mixed local + S3 with copy_sequences = true succeeds and matches local-only byte for byte.
+        let mixed_copy_out = directory.path().join("mixed-copy");
+        let local_copy_out = directory.path().join("local-only-copy");
+        opts(true)
+            .reshard_locations(&mixed, &mixed_copy_out, None)
+            .unwrap();
+        reshard(&[local_part, s3_part], &local_copy_out, &opts(true)).unwrap();
+        assert_eq!(
+            std::fs::read(mixed_copy_out.join("shard-0000.jam")).unwrap(),
+            std::fs::read(local_copy_out.join("shard-0000.jam")).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(mixed_copy_out.join("shard-0000.jamseq")).unwrap(),
+            std::fs::read(local_copy_out.join("shard-0000.jamseq")).unwrap()
+        );
+
+        // Mixed local + S3 sketch-only shards (no sequence files) stay allowed without copying.
+        let sketch_opts = BuildOptions {
+            sketch_only: true,
+            ..base_opts
+        };
+        let local_sk = directory.path().join("local_sk.jam");
+        let s3_sk = s3_dir.join("s3_sk.jam");
+        build_shard(&inputs[0..2], &local_sk, &sketch_opts).unwrap();
+        build_shard(&inputs[2..4], &s3_sk, &sketch_opts).unwrap();
+        let mixed_sk = [
+            Location::File(local_sk),
+            Location::s3("s3://bucket/batches/b0001/s3_sk.jam", &s3).unwrap(),
+        ];
+        let sk_out = directory.path().join("mixed-sketch");
+        let sk_index = opts(false)
+            .reshard_locations(&mixed_sk, &sk_out, None)
+            .unwrap();
+        assert_eq!(sk_index.entries(), 4);
+
+        // Malformed "s3://" input must fail as invalid S3 URL rather than trimming to "s3:".
+        assert!(s3_input_location("s3://", &s3).is_err());
+        assert!(s3_input_location("s3:///", &s3).is_err());
+
+        let requests = seen.lock().unwrap();
+        assert!(requests.iter().all(|req| req.method == "GET"));
     }
 }

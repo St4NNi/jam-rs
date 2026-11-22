@@ -354,11 +354,12 @@ fn index_files(inputs: &[EntryInput], context: &Context) -> Result<Vec<BuiltEntr
     let built = Mutex::new(Vec::with_capacity(inputs.len()));
     let error = Mutex::new(None);
     let work = || {
+        let mut spill_scratch = Vec::new();
         while !failed.load(Ordering::Relaxed) {
             let Some(&(_, index)) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
                 return;
             };
-            match index_file(&inputs[index], index, context) {
+            match index_file(&inputs[index], index, context, &mut spill_scratch) {
                 Ok(entry) => lock(&built).push((index, entry)),
                 Err(failure) => {
                     failed.store(true, Ordering::Relaxed);
@@ -414,19 +415,20 @@ fn index_file(
     input: &EntryInput,
     index: usize,
     context: &Context,
+    spill_scratch: &mut Vec<(u64, u32)>,
 ) -> Result<BuiltEntry, IndexError> {
     let mut entry = EntryBuilder::new(context, index);
     let batch_error = BatchError::default();
     rayon::in_place_scope(|scope| {
         for_each_record(&input.path, |name, sequence| {
             if let Some(batch) = entry.add_contig(name, sequence)? {
-                entry.hand_off(batch, scope, &batch_error)?;
+                entry.hand_off(batch, scope, &batch_error, spill_scratch)?;
             }
             Ok(())
         })?;
         let last = std::mem::take(&mut entry.batch);
         entry.seed_batch(&last);
-        entry.flush_records()?;
+        entry.flush_records(spill_scratch)?;
         Ok::<_, IndexError>(())
     })?;
     if let Some(error) = batch_error
@@ -436,7 +438,7 @@ fn index_file(
     {
         return Err(error);
     }
-    entry.finish(input.name.clone())
+    entry.finish(input.name.clone(), spill_scratch)
 }
 
 /// Reads the files of `order` that reader `reader` of `readers` takes, while they are among the
@@ -482,12 +484,12 @@ fn index_records(inputs: &[EntryInput], context: &Context) -> Result<Vec<BuiltEn
             .par_iter()
             .enumerate()
             .with_max_len(1)
-            .map(|(offset, (name, sequence))| {
+            .map_init(Vec::new, |spill_scratch, (offset, (name, sequence))| {
                 let mut entry = EntryBuilder::new(context, first + offset);
                 if let Some(batch) = entry.add_contig(name, sequence)? {
                     entry.seed_batch(&batch);
                 }
-                entry.finish(String::from_utf8_lossy(name).into_owned())
+                entry.finish(String::from_utf8_lossy(name).into_owned(), spill_scratch)
             })
             .collect::<Result<Vec<_>, IndexError>>()?;
         built.extend(entries);
@@ -563,8 +565,10 @@ impl<'a> EntryBuilder<'a> {
     }
 
     /// Spills any buffered inline seed records of this entry and frees their buffer.
-    fn flush_records(&mut self) -> Result<(), IndexError> {
-        self.context.spill.push_entry(self.entry, &mut self.records)
+    fn flush_records(&mut self, spill_scratch: &mut Vec<(u64, u32)>) -> Result<(), IndexError> {
+        self.context
+            .spill
+            .push_entry_with_scratch(self.entry, &mut self.records, spill_scratch)
     }
 
     /// Seeds and spills a batch on another thread of `scope`, or on this one when too many bases
@@ -574,19 +578,20 @@ impl<'a> EntryBuilder<'a> {
         batch: Batch,
         scope: &rayon::Scope<'s>,
         error: &'s BatchError,
+        spill_scratch: &mut Vec<(u64, u32)>,
     ) -> Result<(), IndexError>
     where
         'a: 's,
     {
         if !self.records.is_empty() {
-            self.flush_records()?;
+            self.flush_records(spill_scratch)?;
         }
         let bases = batch.bases.len() as u64;
         let waiting = &self.context.waiting;
         if waiting.fetch_add(bases, Ordering::Relaxed) + bases > WAITING_BASES {
             waiting.fetch_sub(bases, Ordering::Relaxed);
             self.seed_batch(&batch);
-            return self.flush_records();
+            return self.flush_records(spill_scratch);
         }
         let (context, entry) = (self.context, self.entry);
         scope.spawn(move |_| {
@@ -607,8 +612,12 @@ impl<'a> EntryBuilder<'a> {
 
     /// Flushes any remaining seed records and writes the packed sequence of the entry.
     /// Exact globally deduplicated `seed_locations` are filled in after Pass 1 of the spill.
-    fn finish(mut self, name: String) -> Result<BuiltEntry, IndexError> {
-        self.flush_records()?;
+    fn finish(
+        mut self,
+        name: String,
+        spill_scratch: &mut Vec<(u64, u32)>,
+    ) -> Result<BuiltEntry, IndexError> {
+        self.flush_records(spill_scratch)?;
         self.records = Vec::new();
         let (contigs, bases, shortest_contig) = (
             self.packed.contig_count(),
