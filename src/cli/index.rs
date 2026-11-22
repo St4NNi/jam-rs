@@ -354,11 +354,16 @@ fn run_reshard(args: &ReshardArgs) -> Result<(), CliError> {
         for input in &args.inputs {
             if super::storage::is_s3(input) {
                 let text = input.to_string_lossy();
-                let trimmed = text.trim_end_matches('/');
-                let resolved = if trimmed.ends_with(".jam") || trimmed.ends_with("/index.json") {
-                    trimmed.to_string()
+                let rest = text
+                    .strip_prefix("s3://")
+                    .unwrap_or(&text)
+                    .trim_end_matches('/');
+                let resolved = if rest.is_empty() {
+                    "s3://".to_string()
+                } else if rest.ends_with(".jam") || rest.ends_with("/index.json") {
+                    format!("s3://{rest}")
                 } else {
-                    format!("{trimmed}/index.json")
+                    format!("s3://{rest}/index.json")
                 };
                 locations.push(storage.location(Path::new(&resolved))?);
             } else {

@@ -146,7 +146,7 @@ impl ReadAt for SequentialReader {
                 drop(state);
                 return self.inner.read_exact_at(cur, rem);
             }
-            let fetch_len = self.window_bytes.min((self.size - cur) as usize);
+            let fetch_len = (self.size - cur).min(self.window_bytes as u64) as usize;
             // Reuse a window whose end meets `cur` so advancing one sequential section does not
             // evict another active section's window.
             let slot_idx = if let Some((idx, _)) =
@@ -172,14 +172,15 @@ impl ReadAt for SequentialReader {
             state.tick += 1;
             let tick = state.tick;
             let slot = &mut state.slots[slot_idx];
+            // Detach the slot buffer before reading so an error or panic unwind can never leave
+            // zero-filled bytes visible through lock poison recovery.
+            let mut buf = std::mem::take(&mut slot.data);
+            slot.start = 0;
+            slot.last_used = 0;
+            buf.resize(fetch_len, 0);
+            self.inner.read_exact_at(cur, &mut buf)?;
             slot.start = cur;
-            slot.data.resize(fetch_len, 0);
-            if let Err(error) = self.inner.read_exact_at(cur, &mut slot.data) {
-                slot.start = 0;
-                slot.data.clear();
-                slot.last_used = 0;
-                return Err(error);
-            }
+            slot.data = buf;
             slot.last_used = tick;
             let take = rem.len();
             rem.copy_from_slice(&slot.data[..take]);
@@ -271,6 +272,20 @@ fn reshard_opened_shards(
     pool: &rayon::ThreadPool,
 ) -> Result<IndexFile, IndexError> {
     if !options.copy_sequences {
+        let has_local_seq = shards.iter().any(|shard| {
+            matches!(shard.origin, InputOrigin::Local(_))
+                && !shard.manifest.sequence_files.is_empty()
+        });
+        let has_s3_seq = shards.iter().any(|shard| {
+            matches!(shard.origin, InputOrigin::S3 { .. })
+                && !shard.manifest.sequence_files.is_empty()
+        });
+        if has_local_seq && has_s3_seq {
+            return Err(IndexError::Input(
+                "mixing local and s3:// inputs with sequence files requires --copy-sequences"
+                    .into(),
+            ));
+        }
         for shard in shards {
             if let InputOrigin::S3 { url, .. } = &shard.origin
                 && !shard.manifest.sequence_files.is_empty()
@@ -394,11 +409,16 @@ struct EncodedBucket {
 /// Normalizes a raw `s3://...` CLI input string into an S3 object [`Location`], turning directory
 /// prefixes (without `.jam` or `/index.json`) into `.../index.json`.
 fn s3_input_location(raw: &str, config: &crate::storage::S3Config) -> Result<Location, IndexError> {
-    let trimmed = raw.trim_end_matches('/');
-    if trimmed.ends_with(".jam") || trimmed.ends_with(&format!("/{INDEX_FILE}")) {
-        Location::s3(trimmed, config)
+    let rest = raw
+        .strip_prefix("s3://")
+        .unwrap_or(raw)
+        .trim_end_matches('/');
+    if rest.is_empty() {
+        Location::s3("s3://", config)
+    } else if rest.ends_with(".jam") || rest.ends_with(&format!("/{INDEX_FILE}")) {
+        Location::s3(&format!("s3://{rest}"), config)
     } else {
-        Location::s3(&format!("{trimmed}/{INDEX_FILE}"), config)
+        Location::s3(&format!("s3://{rest}/{INDEX_FILE}"), config)
     }
 }
 
@@ -425,58 +445,7 @@ fn parse_index_file(bytes: &[u8]) -> Result<IndexFile, IndexError> {
     Ok(index)
 }
 
-/// Reads an S3 `index.json` object with a single plain GET request (never HEAD).
-#[cfg(not(test))]
-fn read_s3_bytes(
-    location: &str,
-    _config: &crate::storage::S3Config,
-) -> Result<Vec<u8>, IndexError> {
-    let (bucket, key) = split_s3_url(location)?;
-    if key.is_empty() {
-        return Err(IndexError::Input(format!("{location} is not an S3 object")));
-    }
-    opendal::install_default();
-    let variable = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
-    let region = variable("AWS_REGION").unwrap_or_else(|| "us-east-1".into());
-    let endpoint = variable("AWS_ENDPOINT_URL");
-    let mut service = opendal::services::S3::default()
-        .bucket(bucket)
-        .region(&region)
-        .disable_ec2_metadata();
-    if let Some(endpoint) = &endpoint {
-        service = service.endpoint(endpoint);
-    } else {
-        service = service.enable_virtual_host_style();
-    }
-    let retry = opendal::layers::RetryLayer::new()
-        .with_max_times(3)
-        .with_min_delay(std::time::Duration::from_millis(200))
-        .with_factor(3.0)
-        .with_max_delay(std::time::Duration::from_secs(60))
-        .with_jitter();
-    let timeout = opendal::layers::TimeoutLayer::new()
-        .with_timeout(std::time::Duration::from_secs(60))
-        .with_io_timeout(std::time::Duration::from_secs(60));
-    let operator = opendal::Operator::new(service)
-        .map_err(|error| IndexError::Input(format!("S3 configuration failed: {error}")))?
-        .layer(timeout)
-        .layer(retry);
-    let read = async { operator.read(key).await };
-    let bytes = match tokio::runtime::Handle::try_current() {
-        Ok(handle) => tokio::task::block_in_place(|| handle.block_on(read)),
-        Err(_) => {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .map_err(IndexError::Io)?;
-            runtime.block_on(read)
-        }
-    }
-    .map_err(|error| IndexError::Io(error.into()))?;
-    Ok(bytes.to_vec())
-}
-
-#[cfg(test)]
+/// Reads an S3 `index.json` object with a single plain GET request (never HEAD) through `config`.
 fn read_s3_bytes(location: &str, config: &crate::storage::S3Config) -> Result<Vec<u8>, IndexError> {
     Ok(crate::storage::S3Object::read_whole(config, location)?)
 }
@@ -668,6 +637,7 @@ fn write_sequence_file_from_sources(
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut written = 0u64;
+    let mut active_s3_shard: Option<usize> = None;
     let mut s3_sources: FastMap<(usize, usize), Arc<dyn ReadAt>> = FastMap::default();
     let mut local_sources: FastMap<PathBuf, Arc<dyn ReadAt>> = FastMap::default();
     for (piece, place) in pieces.iter().zip(places) {
@@ -688,6 +658,10 @@ fn write_sequence_file_from_sources(
                 }
             }
             PieceOrigin::S3 { shard, file_idx } => {
+                if active_s3_shard != Some(*shard) {
+                    s3_sources.clear();
+                    active_s3_shard = Some(*shard);
+                }
                 if let Some(opened) = s3_sources.get(&(*shard, *file_idx)) {
                     Arc::clone(opened)
                 } else {
@@ -2112,5 +2086,137 @@ mod tests {
             requests.iter().all(|req| req.method == "GET"),
             "unexpected non-GET S3 requests: {requests:?}"
         );
+    }
+
+    #[test]
+    fn sequential_reader_panic_unwind_does_not_serve_zeroes() {
+        struct PanicOnceSource {
+            data: Vec<u8>,
+            panic_next: AtomicBool,
+        }
+
+        impl ReadAt for PanicOnceSource {
+            fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+                if self.panic_next.swap(false, Ordering::SeqCst) {
+                    panic!("injected panic mid-read");
+                }
+                let end = checked_end(offset, buffer.len(), self.data.len() as u64)?;
+                buffer.copy_from_slice(&self.data[offset as usize..end as usize]);
+                Ok(())
+            }
+
+            fn size(&self) -> u64 {
+                self.data.len() as u64
+            }
+        }
+
+        let data: Vec<u8> = (0..4_096u32).map(|i| ((i % 250) + 1) as u8).collect();
+        let backing = Arc::new(PanicOnceSource {
+            data: data.clone(),
+            panic_next: AtomicBool::new(true),
+        });
+        let reader = SequentialReader::with_windows(backing, 512, 2);
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut buf = [0u8; 64];
+            let _ = reader.read_exact_at(1_024, &mut buf);
+        }));
+        assert!(panicked.is_err());
+
+        // After poison recovery, the detached slot must not serve zeroed bytes; it must refetch.
+        let mut after = [0u8; 64];
+        reader.read_exact_at(1_024, &mut after).unwrap();
+        assert_eq!(after, data[1_024..1_088]);
+    }
+
+    #[test]
+    fn mixed_local_and_s3_without_copy_sequences_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let entries = sample_entries(4);
+        let inputs = write_entries(directory.path(), &entries);
+        let store = directory.path().join("store");
+        let s3_dir = store.join("batches/b0001");
+        std::fs::create_dir_all(&s3_dir).unwrap();
+
+        let base_opts = build_options(directory.path(), 2);
+        let local_part = directory.path().join("local.jam");
+        let s3_part = s3_dir.join("b0001.jam");
+        build_shard(&inputs[0..2], &local_part, &base_opts).unwrap();
+        build_shard(&inputs[2..4], &s3_part, &base_opts).unwrap();
+
+        let (server, seen) = serve_seen(&store);
+        let s3 = S3Config::new(
+            "local",
+            Some(&server.address),
+            true,
+            S3Limits::default(),
+            runtime(),
+        )
+        .unwrap()
+        .unsigned();
+        let mixed = [
+            Location::File(local_part.clone()),
+            Location::s3("s3://bucket/batches/b0001/b0001.jam", &s3).unwrap(),
+        ];
+        let opts = |copy_sequences| ReshardOptions {
+            split: Split::Shards(1),
+            copy_sequences,
+            threads: 2,
+            temporary_directory: directory.path().to_path_buf(),
+        };
+
+        // Mixed local + S3 with sequence files and copy_sequences = false must be rejected even
+        // when --sequence-base is provided.
+        let err = opts(false)
+            .reshard_locations(
+                &mixed,
+                &directory.path().join("mixed-rejected"),
+                Some("s3://bucket/shards/s00"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--copy-sequences"), "{err}");
+
+        // Mixed local + S3 with copy_sequences = true succeeds and matches local-only byte for byte.
+        let mixed_copy_out = directory.path().join("mixed-copy");
+        let local_copy_out = directory.path().join("local-only-copy");
+        opts(true)
+            .reshard_locations(&mixed, &mixed_copy_out, None)
+            .unwrap();
+        reshard(&[local_part, s3_part], &local_copy_out, &opts(true)).unwrap();
+        assert_eq!(
+            std::fs::read(mixed_copy_out.join("shard-0000.jam")).unwrap(),
+            std::fs::read(local_copy_out.join("shard-0000.jam")).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(mixed_copy_out.join("shard-0000.jamseq")).unwrap(),
+            std::fs::read(local_copy_out.join("shard-0000.jamseq")).unwrap()
+        );
+
+        // Mixed local + S3 sketch-only shards (no sequence files) stay allowed without copying.
+        let sketch_opts = BuildOptions {
+            sketch_only: true,
+            ..base_opts
+        };
+        let local_sk = directory.path().join("local_sk.jam");
+        let s3_sk = s3_dir.join("s3_sk.jam");
+        build_shard(&inputs[0..2], &local_sk, &sketch_opts).unwrap();
+        build_shard(&inputs[2..4], &s3_sk, &sketch_opts).unwrap();
+        let mixed_sk = [
+            Location::File(local_sk),
+            Location::s3("s3://bucket/batches/b0001/s3_sk.jam", &s3).unwrap(),
+        ];
+        let sk_out = directory.path().join("mixed-sketch");
+        let sk_index = opts(false)
+            .reshard_locations(&mixed_sk, &sk_out, None)
+            .unwrap();
+        assert_eq!(sk_index.entries(), 4);
+
+        // Malformed "s3://" input must fail as invalid S3 URL rather than trimming to "s3:".
+        assert!(s3_input_location("s3://", &s3).is_err());
+        assert!(s3_input_location("s3:///", &s3).is_err());
+
+        let requests = seen.lock().unwrap();
+        assert!(requests.iter().all(|req| req.method == "GET"));
     }
 }
