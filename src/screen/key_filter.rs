@@ -8,7 +8,9 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use crate::index::{IndexError, SEED_HEADER_BYTES, SeedFile, TIER_KEY_BITS, tagged_key, tier_key};
+use crate::index::{
+    IndexError, SEED_HEADER_BYTES, SeedFile, TIER_KEY_BITS, seed_key, tagged_key, tier_key,
+};
 use rayon::prelude::*;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -297,9 +299,35 @@ impl KeyFilter {
         }
     }
 
+    /// Appends every `(seed_key(hash), hash)` pair from `hashes` whose key may be held by this
+    /// filter to `hits`, computing `seed_key` inline inside the prefetched probe loop without an
+    /// intermediate staging copy.
+    pub(crate) fn filter_hashes(&self, hashes: &[u64], hits: &mut Vec<(u64, u64)>) {
+        if hashes.is_empty() {
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if self.use_avx2 {
+                // SAFETY: `self.use_avx2` is set only when `is_x86_feature_detected!("avx2")` holds.
+                unsafe { self.filter_hashes_avx2(hashes, hits) };
+            } else {
+                self.filter_hashes_prefetch_scalar(hashes, hits);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        for &hash in hashes {
+            let key = seed_key(hash);
+            if self.may_hold_scalar(key) {
+                hits.push((key, hash));
+            }
+        }
+    }
+
     /// Appends every `(key, hash)` pair in `batch` whose `key` may be held by this filter to
     /// `hits`, overlapping DRAM cache fills with software prefetching and testing 256-bit blocks
     /// with AVX2 when available.
+    #[cfg(test)]
     pub(crate) fn filter_batch(&self, batch: &[(u64, u64)], hits: &mut Vec<(u64, u64)>) {
         if batch.is_empty() {
             return;
@@ -360,8 +388,151 @@ impl KeyFilter {
         unsafe { test_block_avx2(ptr, low, salts, ones) }
     }
 
-    /// Batched software-prefetched AVX2 filter probe overlapping DRAM cache fills across chunks.
+    /// Fused direct-hash software-prefetched AVX2 filter probe (`PROBE_CHUNK = 256`,
+    /// `PREFETCH_AHEAD = 24`) computing `seed_key(hash)` inline in a compact 32-slot prefetch ring.
     #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn filter_hashes_avx2(&self, hashes: &[u64], hits: &mut Vec<(u64, u64)>) {
+        use std::arch::x86_64::*;
+
+        const PROBE_CHUNK: usize = 256;
+        const PREFETCH_AHEAD: usize = 24;
+        const RING: usize = 32;
+        const RING_MASK: usize = RING - 1;
+
+        let layout = &self.layout;
+        let (base, filter_stride) = self.raw_blocks();
+        let blocks = layout.blocks;
+        let shift = layout.shift;
+        // SAFETY: `SALTS` is `[u32; 8]` (32 readable bytes).
+        let salts = unsafe { _mm256_loadu_si256(SALTS.as_ptr().cast()) };
+        let ones = _mm256_set1_epi32(1);
+
+        let mut ptrs = [std::ptr::null::<u8>(); RING];
+        let mut lows = [0u32; RING];
+
+        for chunk in hashes.chunks(PROBE_CHUNK) {
+            let len = chunk.len();
+            let prime = len.min(PREFETCH_AHEAD);
+            for (i, &hash) in chunk[..prime].iter().enumerate() {
+                let key = seed_key(hash);
+                let filter = (tier_key(key) >> shift) as usize;
+                let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
+                // SAFETY: `filter < layout.filters` and `block < layout.blocks`, keeping
+                // `ptr..ptr + BLOCK_BYTES` in bounds of `self.blocks`.
+                let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
+                ptrs[i & RING_MASK] = ptr;
+                lows[i & RING_MASK] = (mixed as u32) ^ ((mixed >> 32) as u32);
+                _mm_prefetch::<_MM_HINT_T0>(ptr.cast());
+            }
+            let steady = len.saturating_sub(PREFETCH_AHEAD);
+            for i in 0..steady {
+                let next = i + PREFETCH_AHEAD;
+                let next_key = seed_key(chunk[next]);
+                let filter = (tier_key(next_key) >> shift) as usize;
+                let mixed = next_key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
+                // SAFETY: `filter < layout.filters` and `block < layout.blocks`.
+                let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
+                ptrs[next & RING_MASK] = ptr;
+                lows[next & RING_MASK] = (mixed as u32) ^ ((mixed >> 32) as u32);
+                _mm_prefetch::<_MM_HINT_T0>(ptr.cast());
+
+                let slot = i & RING_MASK;
+                // SAFETY: `ptrs[slot]` points to 32 readable bytes within `self.blocks`.
+                if unsafe { test_block_avx2(ptrs[slot], lows[slot], salts, ones) } {
+                    let hash = chunk[i];
+                    hits.push((seed_key(hash), hash));
+                }
+            }
+            for (offset, &hash) in chunk[steady..].iter().enumerate() {
+                let slot = (steady + offset) & RING_MASK;
+                // SAFETY: `ptrs[slot]` points to 32 readable bytes within `self.blocks`.
+                if unsafe { test_block_avx2(ptrs[slot], lows[slot], salts, ones) } {
+                    hits.push((seed_key(hash), hash));
+                }
+            }
+        }
+    }
+
+    /// Fused direct-hash software-prefetched scalar fallback for non-AVX2 x86_64 CPUs.
+    #[cfg(target_arch = "x86_64")]
+    fn filter_hashes_prefetch_scalar(&self, hashes: &[u64], hits: &mut Vec<(u64, u64)>) {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+
+        const PROBE_CHUNK: usize = 256;
+        const PREFETCH_AHEAD: usize = 24;
+        const RING: usize = 32;
+        const RING_MASK: usize = RING - 1;
+
+        let layout = &self.layout;
+        let (base, filter_stride) = self.raw_blocks();
+        let blocks = layout.blocks;
+        let shift = layout.shift;
+        let mut ptrs = [std::ptr::null::<u8>(); RING];
+        let mut lows = [0u32; RING];
+
+        for chunk in hashes.chunks(PROBE_CHUNK) {
+            let len = chunk.len();
+            let prime = len.min(PREFETCH_AHEAD);
+            for (i, &hash) in chunk[..prime].iter().enumerate() {
+                let key = seed_key(hash);
+                let filter = (tier_key(key) >> shift) as usize;
+                let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
+                // SAFETY: `filter < layout.filters` and `block < layout.blocks`.
+                let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
+                ptrs[i & RING_MASK] = ptr;
+                lows[i & RING_MASK] = (mixed as u32) ^ ((mixed >> 32) as u32);
+                // SAFETY: SSE is baseline on x86_64 and `_mm_prefetch` accepts any pointer.
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(ptr.cast()) };
+            }
+            let steady = len.saturating_sub(PREFETCH_AHEAD);
+            for i in 0..steady {
+                let next = i + PREFETCH_AHEAD;
+                let next_key = seed_key(chunk[next]);
+                let filter = (tier_key(next_key) >> shift) as usize;
+                let mixed = next_key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
+                // SAFETY: `filter < layout.filters` and `block < layout.blocks`.
+                let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
+                ptrs[next & RING_MASK] = ptr;
+                lows[next & RING_MASK] = (mixed as u32) ^ ((mixed >> 32) as u32);
+                // SAFETY: SSE is baseline on x86_64 and `_mm_prefetch` accepts any pointer.
+                unsafe { _mm_prefetch::<_MM_HINT_T0>(ptr.cast()) };
+
+                let slot = i & RING_MASK;
+                // SAFETY: `ptrs[slot]` points to 32 readable bytes on little-endian x86_64.
+                let bytes = unsafe { std::slice::from_raw_parts(ptrs[slot], BLOCK_BYTES) };
+                let (words, _) = bytes.as_chunks::<4>();
+                let low = lows[slot];
+                let hit = words.iter().zip(SALTS).all(|(word, salt)| {
+                    u32::from_le_bytes(*word) & (1u32 << (low.wrapping_mul(salt) >> 27)) != 0
+                });
+                if hit {
+                    let hash = chunk[i];
+                    hits.push((seed_key(hash), hash));
+                }
+            }
+            for (offset, &hash) in chunk[steady..].iter().enumerate() {
+                let slot = (steady + offset) & RING_MASK;
+                // SAFETY: `ptrs[slot]` points to 32 readable bytes on little-endian x86_64.
+                let bytes = unsafe { std::slice::from_raw_parts(ptrs[slot], BLOCK_BYTES) };
+                let (words, _) = bytes.as_chunks::<4>();
+                let low = lows[slot];
+                let hit = words.iter().zip(SALTS).all(|(word, salt)| {
+                    u32::from_le_bytes(*word) & (1u32 << (low.wrapping_mul(salt) >> 27)) != 0
+                });
+                if hit {
+                    hits.push((seed_key(hash), hash));
+                }
+            }
+        }
+    }
+
+    /// Batched software-prefetched AVX2 filter probe overlapping DRAM cache fills across chunks.
+    #[cfg(all(test, target_arch = "x86_64"))]
     #[target_feature(enable = "avx2")]
     unsafe fn filter_batch_avx2(&self, batch: &[(u64, u64)], hits: &mut Vec<(u64, u64)>) {
         use std::arch::x86_64::*;
@@ -410,7 +581,7 @@ impl KeyFilter {
     }
 
     /// Batched software-prefetched scalar fallback for non-AVX2 x86_64 CPUs.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(test, target_arch = "x86_64"))]
     fn filter_batch_prefetch_scalar(&self, batch: &[(u64, u64)], hits: &mut Vec<(u64, u64)>) {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 
@@ -971,6 +1142,96 @@ mod tests {
             let mut hits = Vec::new();
             partial_filter.filter_batch(&[(test_key, 42)], &mut hits);
             assert!(hits.is_empty(), "batch missing lane {drop_lane}");
+        }
+    }
+
+    /// Fused `filter_hashes` matches `filter_batch` and scalar `may_hold_scalar` across built and
+    /// mapped filters for edge, prefetch-ring, chunk-boundary, and multi-chunk lengths, and
+    /// `Seeder::query_kmer_hashes_batched::<HASH_BATCH>` emits exact 256-hash batches.
+    #[test]
+    fn filter_hashes_matches_filter_batch_and_scalar() {
+        use crate::seeds::{HASH_BATCH, Seeder};
+
+        let mut r = rng(0xfa57_2560);
+        let directory = tempfile::tempdir().unwrap();
+        let entry0 = random_bases(&mut r, 35_000);
+        let entry1 = random_bases(&mut r, 25_000);
+        let shard = test_shard(
+            directory.path(),
+            &[vec![entry0.clone()], vec![entry1.clone()]],
+        );
+        let index = directory.path().join("shard.jam");
+        let seed_file = shard.seed_file();
+        KeyFilter::write(&index, seed_file, u64::MAX, drop).unwrap();
+        let built = KeyFilter::new(seed_file).unwrap();
+        let mapped = KeyFilter::open(&index, seed_file, u64::MAX, drop)
+            .unwrap()
+            .unwrap();
+
+        let seeder = Seeder::new(shard.manifest().parameters.scheme).unwrap();
+        let mut raw_hashes = Vec::new();
+        for seq in [&entry0, &entry1] {
+            seeder.seeds(seq, |kmer| raw_hashes.push(kmer.hash));
+        }
+        for i in 0..2_000u64 {
+            raw_hashes.push(
+                i.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                    .wrapping_add(0x517c_c1b7_2722_0a95),
+            );
+        }
+
+        // Verify `query_kmer_hashes_batched::<HASH_BATCH>` (256) matches `query_kmers` bit-for-bit
+        // including low-complexity salted runs and N breaks.
+        let probe_seq = [
+            entry0[..700].to_vec(),
+            vec![b'A'; 80],
+            vec![b'N'; 10],
+            entry1[..700].to_ascii_lowercase(),
+        ]
+        .concat();
+        let mut exp_qhashes = Vec::new();
+        seeder.query_kmers(&probe_seq, |kmer| exp_qhashes.push(kmer.hash));
+        let mut got_qhashes = Vec::new();
+        let mut saw_full_batch = false;
+        seeder.query_kmer_hashes_batched::<HASH_BATCH>(&probe_seq, |chunk| {
+            assert!(!chunk.is_empty() && chunk.len() <= HASH_BATCH);
+            saw_full_batch |= chunk.len() == HASH_BATCH;
+            got_qhashes.extend_from_slice(chunk);
+        });
+        assert!(saw_full_batch);
+        assert_eq!(got_qhashes, exp_qhashes);
+
+        let lengths = [
+            0usize, 1, 2, 7, 23, 24, 25, 31, 32, 33, 64, 128, 255, 256, 257, 512, 513,
+        ];
+        for filter in [&built, &mapped] {
+            for &len in &lengths {
+                let slice = &raw_hashes[..len];
+                let pairs: Vec<(u64, u64)> = slice.iter().map(|&h| (seed_key(h), h)).collect();
+                let expected_scalar: Vec<(u64, u64)> = pairs
+                    .iter()
+                    .copied()
+                    .filter(|&(key, _)| filter.may_hold_scalar(key))
+                    .collect();
+                let mut got_batch = Vec::new();
+                filter.filter_batch(&pairs, &mut got_batch);
+                let mut got_hashes = Vec::new();
+                filter.filter_hashes(slice, &mut got_hashes);
+                assert_eq!(
+                    got_hashes, expected_scalar,
+                    "filter_hashes scalar len={len}"
+                );
+                assert_eq!(got_hashes, got_batch, "filter_hashes batch len={len}");
+                #[cfg(target_arch = "x86_64")]
+                {
+                    let mut got_scalar_pf = Vec::new();
+                    filter.filter_hashes_prefetch_scalar(slice, &mut got_scalar_pf);
+                    assert_eq!(
+                        got_scalar_pf, expected_scalar,
+                        "filter_hashes_prefetch_scalar len={len}"
+                    );
+                }
+            }
         }
     }
 }

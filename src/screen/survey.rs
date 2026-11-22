@@ -6,7 +6,7 @@ use super::ScreenError;
 use super::batch::Batch;
 use super::key_filter::KeyFilter;
 use crate::FastMap;
-use crate::index::{ColorSets, SeedFile, StoredSeed, seed_key};
+use crate::index::{ColorSets, SeedFile, StoredSeed};
 use crate::search::SearchControl;
 use crate::search::{FoundSeeds, QueryKmers};
 use crate::seeds::{HASH_BATCH, Seeder};
@@ -75,13 +75,9 @@ pub(super) fn found_seeds(
         .map(|(index, piece)| {
             control.check()?;
             let mut hashes = Vec::new();
-            let mut buf = [(0u64, 0u64); HASH_BATCH];
             let bases = &batch.bases[piece.start as usize..piece.end() as usize];
-            seeder.query_kmer_hashes(bases, |chunk| {
-                for (dst, &hash) in buf.iter_mut().zip(chunk) {
-                    *dst = (seed_key(hash), hash);
-                }
-                filter.filter_batch(&buf[..chunk.len()], &mut hashes);
+            seeder.query_kmer_hashes_batched::<HASH_BATCH>(bases, |chunk| {
+                filter.filter_hashes(chunk, &mut hashes);
             });
             hashes.sort_unstable();
             hashes.dedup();
