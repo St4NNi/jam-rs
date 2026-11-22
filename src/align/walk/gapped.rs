@@ -839,9 +839,6 @@ fn box_kernel(
         }
         None => {
             let found = kernel(workspace, aligned, cells.strand, scores)?;
-            if let (true, Some(ki)) = (results.keep_made, ahead_input) {
-                results.made.push((ki, found.clone()));
-            }
             if let Some(key) = key {
                 results
                     .same
@@ -864,6 +861,9 @@ fn box_kernel(
             found
         }
     };
+    if let (true, Some(ki)) = (results.keep_made, ahead_input) {
+        results.made.push((ki, found.clone()));
+    }
     results.push_kernel(cells.clone(), found.clone());
     Ok(found)
 }

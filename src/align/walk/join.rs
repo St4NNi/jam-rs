@@ -54,12 +54,12 @@ fn wfa_pool_cells(reach: usize) -> usize {
 /// Bounded per-window lock-striped cache limits so parallel `joins_ahead` workers and the main
 /// thread share aligned gaps while keeping memory strictly capped independent of walk count.
 const GAP_CACHE_SHARDS: usize = 32;
-const GAP_PAIR_SHARD_MAX_CAP: usize = 56;
-const GAP_PAIR_SHARD_MAX_BUCKETS: usize = 64;
-const GAP_PAIR_SHARD_RUNS_MAX: usize = 768;
-const GAP_CONTENT_SHARD_MAX_CAP: usize = 28;
-const GAP_CONTENT_SHARD_MAX_BUCKETS: usize = 32;
-const GAP_CONTENT_SHARD_RUNS_MAX: usize = 512;
+const GAP_PAIR_SHARD_MAX_CAP: usize = 112;
+const GAP_PAIR_SHARD_MAX_BUCKETS: usize = 128;
+const GAP_PAIR_SHARD_RUNS_MAX: usize = 2_048;
+const GAP_CONTENT_SHARD_MAX_CAP: usize = 56;
+const GAP_CONTENT_SHARD_MAX_BUCKETS: usize = 64;
+const GAP_CONTENT_SHARD_RUNS_MAX: usize = 1_024;
 const NO_LINK: u32 = u32::MAX;
 /// Walk count threshold from which `JoinScratch::prepare` sorts and precomputes links in parallel.
 const PARALLEL_PREPARE_FROM: usize = 1_024;
