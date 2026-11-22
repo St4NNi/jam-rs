@@ -131,6 +131,11 @@ impl FoundSeeds {
     pub fn is_empty(&self) -> bool {
         self.seeds.is_empty()
     }
+
+    /// The stored `(seed, StoredSeed)` pairs, ascending by `seed`.
+    pub(crate) fn entries(&self) -> &[(u32, StoredSeed)] {
+        &self.seeds
+    }
 }
 
 /// A distinct query k-mer that the sketch part holds.
@@ -194,28 +199,70 @@ pub fn sketch_stage_known(
     let frequent = Frequent { held, held_starts };
     let mut candidates: Vec<(PossibleEntry, u64)> = seed_hits
         .par_chunk_by(|a, b| a.0 == b.0)
-        .filter_map(|hits| {
-            let (entry, seeds) = (hits[0].0, hits.iter().map(|&(_, seed)| seed).collect());
-            possible_entry(entry, seeds, query, bound, &frequent)
+        .map_init(Vec::new, |positions, hits| {
+            possible_seeded_entry(hits, query, bound, &frequent, positions)
         })
+        .flatten()
         .collect();
-    let with_hits: Vec<u32> = seed_hits
-        .chunk_by(|a, b| a.0 == b.0)
-        .map(|h| h[0].0)
-        .collect();
-    work.seeded_entries = with_hits.len() as u64;
-    // An entry in a frequent color set without an expanded seed hit has only the frequent seeds.
-    // Entries in neither are left out.
-    let only_frequent: Vec<u32> = (0..entries)
-        .filter(|&entry| frequent.holds(entry) && with_hits.binary_search(&entry).is_err())
-        .collect();
-    work.unseeded_entries =
-        u64::from(entries) - with_hits.len() as u64 - only_frequent.len() as u64;
-    candidates.extend(
-        only_frequent
-            .into_iter()
-            .filter_map(|entry| possible_entry(entry, Vec::new(), query, bound, &frequent)),
-    );
+    if frequent.is_empty() {
+        let seeded = seed_hits.chunk_by(|a, b| a.0 == b.0).count() as u64;
+        work.seeded_entries = seeded;
+        work.unseeded_entries = u64::from(entries) - seeded;
+    } else {
+        let with_hits: Vec<u32> = seed_hits
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|h| h[0].0)
+            .collect();
+        work.seeded_entries = with_hits.len() as u64;
+        // Precompute the bound and estimate once per distinct frequent-start set rather than
+        // recomputing them for every entry that shares the same frequent color sets.
+        let frequent_eval: Vec<Option<(u64, f64, u64)>> = frequent
+            .held_starts
+            .iter()
+            .map(|starts| {
+                let hit_starts = starts.len() as u64;
+                let coverage_bound = bound.bound(starts);
+                bound.keeps(coverage_bound).then(|| {
+                    (
+                        coverage_bound,
+                        query.containment_estimate(hit_starts),
+                        hit_starts,
+                    )
+                })
+            })
+            .collect();
+        // An entry in a frequent color set without an expanded seed hit has only the frequent
+        // seeds. Entries in neither are left out.
+        let mut only_frequent = 0u64;
+        let mut hit_cursor = 0usize;
+        for (entry, &held_id) in frequent.held.iter().enumerate() {
+            let entry = entry as u32;
+            while hit_cursor < with_hits.len() && with_hits[hit_cursor] < entry {
+                hit_cursor += 1;
+            }
+            if held_id == NOT_HELD {
+                continue;
+            }
+            if hit_cursor < with_hits.len() && with_hits[hit_cursor] == entry {
+                continue;
+            }
+            only_frequent += 1;
+            if let Some((coverage_bound, containment_estimate, hit_starts)) =
+                frequent_eval[held_id as usize]
+            {
+                candidates.push((
+                    PossibleEntry {
+                        entry,
+                        coverage_bound,
+                        containment_estimate,
+                        seed_hits: Vec::new(),
+                    },
+                    hit_starts,
+                ));
+            }
+        }
+        work.unseeded_entries = u64::from(entries) - with_hits.len() as u64 - only_frequent;
+    }
     // Entries with fewer hit starts are left out only when there are more than
     // `FEW_HIT_ENTRIES` of them: a few cost little to check, and dropping them saves nothing.
     let few = (candidates.iter())
@@ -292,11 +339,17 @@ fn find_known_seeds(
             let mut ascending: Vec<u64> = chunk.iter().map(|&(key, _)| key).collect();
             ascending.dedup();
             let stored = seed_file.find_seeds(&ascending)?;
-            let found = chunk.iter().filter_map(|&(key, seed)| {
-                let index = ascending.binary_search(&key).ok()?;
-                Some((seed, stored[index]?))
-            });
-            Ok(found.collect::<Vec<_>>())
+            let mut cursor = 0usize;
+            let mut found = Vec::new();
+            for &(key, seed) in chunk {
+                while ascending[cursor] < key {
+                    cursor += 1;
+                }
+                if let Some(stored_seed) = stored[cursor] {
+                    found.push((seed, stored_seed));
+                }
+            }
+            Ok(found)
         })
         .collect::<Result<Vec<_>, SearchError>>()?;
     seeds.extend(chunks.into_iter().flatten());
@@ -409,6 +462,10 @@ struct Frequent {
 const NOT_HELD: u32 = u32::MAX;
 
 impl Frequent {
+    fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
     fn holds(&self, entry: u32) -> bool {
         self.held
             .get(entry as usize)
@@ -432,11 +489,25 @@ fn frequent_starts(
     query: &QueryKmers,
     entries: u32,
 ) -> (Vec<u32>, Vec<Vec<u32>>) {
+    if frequent.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
     let mut by_color_set: Vec<(ColorSetId, u32)> = frequent
         .iter()
         .map(|found| (found.color_set, found.seed))
         .collect();
     by_color_set.sort_unstable();
+    if by_color_set[0].0 == by_color_set[by_color_set.len() - 1].0 {
+        let seeds: Vec<u32> = by_color_set.iter().map(|&(_, seed)| seed).collect();
+        let starts = query.sorted_positions(&seeds);
+        let mut held = vec![NOT_HELD; entries as usize];
+        for &entry in color_sets.entries(by_color_set[0].0).into_iter().flatten() {
+            if let Some(slot) = held.get_mut(entry as usize) {
+                *slot = 0;
+            }
+        }
+        return (held, vec![starts]);
+    }
     let mut sets: Vec<Vec<u32>> = vec![Vec::new(); entries as usize];
     let mut starts_of_set: Vec<Vec<u32>> = Vec::new();
     for (index, group) in by_color_set.chunk_by(|a, b| a.0 == b.0).enumerate() {
@@ -494,37 +565,36 @@ fn expand(
     Ok(hits)
 }
 
-/// The candidate entry for `entry` with seed hits `seeds` and its distinct hit starts, or `None`
-/// when its bound is too low or it has no seed hit and is in no frequent color set (then stage 2
-/// could build no alignment window, though at low identities the bound is the whole query).
-/// A query start that several looked-up k-mers share counts once.
-fn possible_entry(
-    entry: u32,
-    seeds: Vec<u32>,
+/// The candidate entry for one seeded entry's `(entry, seed)` slice and its distinct hit starts,
+/// or `None` when its bound is too low. Reuses `positions` across entries on the same worker
+/// thread and allocates `seed_hits` only for entries kept by the bound.
+fn possible_seeded_entry(
+    hits: &[(u32, u32)],
     query: &QueryKmers,
     bound: &CoverageBound,
     frequent: &Frequent,
+    positions: &mut Vec<u32>,
 ) -> Option<(PossibleEntry, u64)> {
-    let in_frequent = frequent.holds(entry);
-    if seeds.is_empty() && !in_frequent {
+    let entry = hits[0].0;
+    positions.clear();
+    for &(_, seed) in hits {
+        positions.extend_from_slice(query.positions(seed));
+    }
+    if frequent.holds(entry) {
+        positions.extend_from_slice(frequent.starts(entry));
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    let hit_starts = positions.len() as u64;
+    let coverage_bound = bound.bound(positions);
+    if !bound.keeps(coverage_bound) {
         return None;
     }
-    let mut positions = query.sorted_positions(&seeds);
-    let mut hit_starts = positions.len() as u64;
-    if in_frequent {
-        positions.extend_from_slice(frequent.starts(entry));
-        positions.sort_unstable();
-        positions.dedup();
-        hit_starts = positions.len() as u64;
-    }
-    let coverage_bound = bound.bound(&positions);
     let candidate = PossibleEntry {
         entry,
         coverage_bound,
         containment_estimate: query.containment_estimate(hit_starts),
-        seed_hits: seeds,
+        seed_hits: hits.iter().map(|&(_, seed)| seed).collect(),
     };
-    bound
-        .keeps(coverage_bound)
-        .then_some((candidate, hit_starts))
+    Some((candidate, hit_starts))
 }
