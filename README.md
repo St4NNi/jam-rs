@@ -128,8 +128,9 @@ Advanced options:
 
 Merges and splits existing indexes into a new directory `DIR` containing shard files named
 `shard-0000.jam` and so on. Output shards are balanced so that each holds a similar number of
-seed locations. Inputs can be individual index files or directories produced by an earlier
-reshard. Entries stay in the same order as the inputs.
+seed locations. Inputs can be individual index files, directories produced by an earlier reshard,
+or `s3://bucket/prefix/NAME.jam` / `s3://` reshard directories. Entries stay in the same order as
+the inputs.
 
 - `-o, --output DIR`: the output directory to create. This directory must not already exist.
 - `--shards N`: number of output shards to create.
@@ -137,6 +138,9 @@ reshard. Entries stay in the same order as the inputs.
   size of each index file. Specify either this option or `--shards`.
 - `--copy-sequences`: write a new sequence file for each output shard. Without this option, the
   new index files point to the original sequence files without copying them.
+- `--sequence-base S3_PREFIX`: S3 directory prefix where output shards will be uploaded (for
+  example `s3://bucket/prefix/shards/s00`), used to compute relative sequence paths for `s3://`
+  inputs when `--copy-sequences` is not set.
 - `-t, --threads N` (default: all cores): number of threads to use.
 - `--temp-dir DIR` (default: the output directory): directory for temporary files.
 

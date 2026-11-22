@@ -612,8 +612,7 @@ impl Seeder {
         }
     }
 
-    /// Streams salted canonical hashes in slices of up to 64 hashes for legacy SIMD parity tests.
-    #[cfg(test)]
+    /// Streams salted canonical hashes in non-empty slices of up to 64 hashes.
     pub(crate) fn query_kmer_hashes(&self, query: &[u8], emit: impl FnMut(&[u64])) {
         self.query_kmer_hashes_batched::<64>(query, emit);
     }
