@@ -36,10 +36,10 @@ use std::sync::{Arc, Mutex};
 const WRITE_ROUND: usize = 64;
 /// Bytes read ahead per LRU window in `SequentialReader` (1 MiB).
 const SEQUENTIAL_WINDOW_BYTES: usize = 1 << 20;
-/// Number of LRU windows in `SequentialReader` (4 x 1 MiB = 4 MiB hard cap per active S3 input
-/// shard, keeping sketch, color-set offsets, color-set payloads, and locators resident without
-/// evicting one another).
-const SEQUENTIAL_MAX_WINDOWS: usize = 4;
+/// Number of LRU windows in `SequentialReader`: the four sections of each of up to 16 slices that
+/// one parallel S3 round reads, twice over (128 x 1 MiB = 128 MiB cap per active S3 input shard),
+/// so concurrent slices do not evict one another's windows.
+const SEQUENTIAL_MAX_WINDOWS: usize = 4 * 16 * 2;
 
 /// How the entries are split into output shards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,9 +78,9 @@ struct SequentialState {
 }
 
 /// Bounded sequential read-ahead `ReadAt` wrapper used for streaming S3 inputs during resharding.
-/// Keeps up to `max_windows` reusable LRU buffers of `window_bytes` each (default 4 x 1 MiB = 4
-/// MiB total) so sketch, color-set offset, color-set payload, and locator sections advance
-/// monotonically without evicting one another.
+/// Keeps up to `max_windows` reusable LRU buffers of `window_bytes` each (default 128 x 1 MiB) so
+/// sketch, color-set offset, color-set payload, and locator sections advance monotonically
+/// without evicting one another.
 struct SequentialReader {
     inner: Arc<dyn ReadAt>,
     size: u64,
@@ -1819,6 +1819,26 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn concurrent_slices_cached() {
+        // 16 slices x 4 sections read in turns, as one parallel S3 round does: each stream must keep
+        // its 1 MiB window, so every stream is fetched once. A gap keeps streams from meeting.
+        let streams = 4 * 16;
+        let stride = SEQUENTIAL_WINDOW_BYTES + 4096;
+        let data: Vec<u8> = (0..streams * stride).map(|i| (i % 251) as u8).collect();
+        let backing = CountingSource::new(data.clone());
+        let reader = SequentialReader::new(Arc::clone(&backing) as Arc<dyn ReadAt>);
+        let mut buf = [0u8; 512];
+        for step in 0..16 {
+            for stream in 0..streams {
+                let off = stream * stride + step * 60_000;
+                reader.read_exact_at(off as u64, &mut buf).unwrap();
+                assert_eq!(buf, data[off..off + buf.len()]);
+            }
+        }
+        assert_eq!(backing.reads.load(Ordering::SeqCst), streams);
     }
 
     #[test]
