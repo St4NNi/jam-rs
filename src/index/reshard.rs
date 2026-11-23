@@ -21,7 +21,7 @@ use super::sequence_file::{
 use super::sources::Location;
 use super::{AtPath, IndexError};
 use crate::FastMap;
-use crate::storage::{LocalFile, ReadAt, ReadCost, checked_end, lock};
+use crate::storage::{LocalFile, PinnedSource, ReadAt, ReadCost, checked_end, lock};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
@@ -500,7 +500,19 @@ fn open_input_locations(inputs: &[Location]) -> Result<Vec<InputShard>, IndexErr
     Ok(shards)
 }
 
-/// Opens one local or S3 shard input, wrapping S3 sources in a 4 MiB [`SequentialReader`].
+/// Holds the color sets of an S3 input in memory: slices look them up all over the section, which
+/// would fetch a read-ahead window per lookup. One read takes them all.
+fn pin_color_sets(seeds: SeedFile, reader: Arc<dyn ReadAt>) -> Result<SeedFile, IndexError> {
+    let Some(range) = seeds.color_set_bytes() else {
+        return Ok(seeds);
+    };
+    let mut bytes = vec![0u8; (range.end - range.start) as usize];
+    reader.read_exact_at(range.start, &mut bytes)?;
+    let pinned = PinnedSource::new(Arc::new(bytes), range, reader);
+    SeedFile::open(Arc::new(pinned))
+}
+
+/// Opens one local or S3 shard input, wrapping S3 sources in a [`SequentialReader`].
 fn open_one_input(
     location: Location,
     expected_digest: Option<&str>,
@@ -528,8 +540,11 @@ fn open_one_input(
             let url = url.clone();
             let source = location.open(&head.file, head.bytes)?;
             let reader: Arc<dyn ReadAt> = Arc::new(SequentialReader::new(source));
-            let seeds = SeedFile::open(reader)?;
-            (InputOrigin::S3 { location, url }, seeds)
+            let seeds = SeedFile::open(Arc::clone(&reader))?;
+            (
+                InputOrigin::S3 { location, url },
+                pin_color_sets(seeds, reader)?,
+            )
         }
     };
     let packed = manifest
@@ -1921,6 +1936,41 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn color_sets_read_once() {
+        // Pinned color sets answer every lookup from memory: no read reaches the source after
+        // the one that pins them.
+        let directory = tempfile::tempdir().unwrap();
+        let inputs = write_entries(directory.path(), &sample_entries(6));
+        let path = directory.path().join("b0000.jam");
+        build_shard(&inputs, &path, &build_options(directory.path(), 2)).unwrap();
+        let backing = CountingSource::new(std::fs::read(&path).unwrap());
+        let reader: Arc<dyn ReadAt> = Arc::new(SequentialReader::with_windows(
+            Arc::clone(&backing) as Arc<dyn ReadAt>,
+            64,
+            1,
+        ));
+        let seeds = SeedFile::open(Arc::clone(&reader)).unwrap();
+        assert!(
+            seeds
+                .color_set_bytes()
+                .is_some_and(|range| range.end - range.start > 64)
+        );
+        let seeds = pin_color_sets(seeds, reader).unwrap();
+        let first = Location::File(path).head().unwrap().manifest.entries.len() as u32;
+        let last = (first..).find(|&id| seeds.read_color_sets([ColorSetId(id)]).is_err());
+        let multi: Vec<ColorSetId> = (first..last.unwrap()).map(ColorSetId).collect();
+        assert!(multi.len() > 1, "the fixture needs multi-entry color sets");
+        let before = backing.reads.load(Ordering::SeqCst);
+        let sets = seeds.read_color_sets(multi.iter().rev().copied()).unwrap();
+        assert!(
+            multi
+                .iter()
+                .all(|&id| sets.entries(id).is_some_and(|e| e.len() > 1))
+        );
+        assert_eq!(backing.reads.load(Ordering::SeqCst), before);
     }
 
     #[test]

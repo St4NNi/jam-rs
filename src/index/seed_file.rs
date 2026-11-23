@@ -1059,6 +1059,14 @@ impl SeedFile {
         )
     }
 
+    /// The bytes of the multi-entry color sets and their offsets (sections 3 and 4), or `None`
+    /// when both are empty.
+    pub(crate) fn color_set_bytes(&self) -> Option<Range<u64>> {
+        let parts = [&self.sections[3], &self.sections[4]];
+        let present = || parts.into_iter().filter(|part| !part.is_empty());
+        Some(present().map(|p| p.start).min()?..present().map(|p| p.end).max()?)
+    }
+
     /// Reads the color sets with these ids. Singletons (`id < entries`) are answered directly in
     /// RAM with zero I/O; multi-entry sets are located via Elias-Fano block offsets.
     pub fn read_color_sets(
