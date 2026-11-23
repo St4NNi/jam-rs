@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, BinaryHeap};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 /// Sliding-window depth for local inputs.
@@ -141,16 +141,27 @@ struct PrefetchReader {
     state: Mutex<PrefetchState>,
 }
 
-/// RAII cleanup guard ensuring an error or panic unwind while fetching a chunk removes the
+/// RAII cleanup guard ensuring an error, panic unwind, or dropped background task removes the
 /// `Loading` entry and wakes all waiting threads instead of deadlocking or serving zeroed bytes.
-struct FlightGuard<'a> {
-    reader: &'a PrefetchReader,
+struct FlightGuard {
+    reader: Arc<PrefetchReader>,
     chunk_idx: u64,
     pending: Arc<PendingChunk>,
     finished: bool,
 }
 
-impl Drop for FlightGuard<'_> {
+impl FlightGuard {
+    fn new(reader: Arc<PrefetchReader>, chunk_idx: u64, pending: Arc<PendingChunk>) -> Self {
+        Self {
+            reader,
+            chunk_idx,
+            pending,
+            finished: false,
+        }
+    }
+}
+
+impl Drop for FlightGuard {
     fn drop(&mut self) {
         if self.finished {
             return;
@@ -235,7 +246,7 @@ impl PrefetchReader {
         if !self.same_bound(chunk_idx, next_idx) {
             return;
         }
-        let pending = {
+        let guard = {
             let mut state = lock(&self.state);
             if state.slots.iter().any(|slot| slot.chunk_idx == next_idx) {
                 return;
@@ -251,25 +262,16 @@ impl PrefetchReader {
                 state: ChunkState::Loading(Arc::clone(&pending)),
                 last_used: tick,
             });
-            pending
+            FlightGuard::new(Arc::clone(self), next_idx, pending)
         };
         let reader = Arc::clone(self);
         drop(rt.spawn_blocking(move || {
-            let _ = reader.fetch_into_slot(next_idx, pending);
+            let _ = reader.fetch_into_slot(guard);
         }));
     }
 
-    fn fetch_into_slot(
-        &self,
-        chunk_idx: u64,
-        pending: Arc<PendingChunk>,
-    ) -> io::Result<Arc<Vec<u8>>> {
-        let mut guard = FlightGuard {
-            reader: self,
-            chunk_idx,
-            pending: Arc::clone(&pending),
-            finished: false,
-        };
+    fn fetch_into_slot(&self, mut guard: FlightGuard) -> io::Result<Arc<Vec<u8>>> {
+        let chunk_idx = guard.chunk_idx;
         let start = chunk_idx * self.chunk_bytes as u64;
         let len = (self.size - start).min(self.chunk_bytes as u64) as usize;
         let mut buf = vec![0u8; len];
@@ -281,7 +283,7 @@ impl PrefetchReader {
                 let tick = state.tick;
                 if let Some(slot) = state.slots.iter_mut().find(|slot| match &slot.state {
                     ChunkState::Loading(p) => {
-                        slot.chunk_idx == chunk_idx && Arc::ptr_eq(p, &pending)
+                        slot.chunk_idx == chunk_idx && Arc::ptr_eq(p, &guard.pending)
                     }
                     ChunkState::Ready(_) => false,
                 }) {
@@ -289,7 +291,7 @@ impl PrefetchReader {
                     slot.last_used = tick;
                 }
                 drop(state);
-                pending.complete(Ok(Arc::clone(&data)));
+                guard.pending.complete(Ok(Arc::clone(&data)));
                 guard.finished = true;
                 Ok(data)
             }
@@ -297,12 +299,12 @@ impl PrefetchReader {
                 let mut state = lock(&self.state);
                 state.slots.retain(|slot| match &slot.state {
                     ChunkState::Loading(p) => {
-                        !(slot.chunk_idx == chunk_idx && Arc::ptr_eq(p, &pending))
+                        !(slot.chunk_idx == chunk_idx && Arc::ptr_eq(p, &guard.pending))
                     }
                     ChunkState::Ready(_) => true,
                 });
                 drop(state);
-                pending.complete(Err((err.kind(), err.to_string())));
+                guard.pending.complete(Err((err.kind(), err.to_string())));
                 guard.finished = true;
                 Err(err)
             }
@@ -313,7 +315,7 @@ impl PrefetchReader {
         enum Action {
             Hit(Arc<Vec<u8>>),
             Wait(Arc<PendingChunk>),
-            Fetch(Arc<PendingChunk>),
+            Fetch(FlightGuard),
         }
         let action = {
             let mut state = lock(&self.state);
@@ -337,14 +339,14 @@ impl PrefetchReader {
                     state: ChunkState::Loading(Arc::clone(&pending)),
                     last_used: tick,
                 });
-                Action::Fetch(pending)
+                Action::Fetch(FlightGuard::new(Arc::clone(self), chunk_idx, pending))
             }
         };
         self.maybe_prefetch_next(chunk_idx);
         match action {
             Action::Hit(data) => Ok(data),
             Action::Wait(pending) => pending.wait(),
-            Action::Fetch(pending) => self.fetch_into_slot(chunk_idx, pending),
+            Action::Fetch(guard) => self.fetch_into_slot(guard),
         }
     }
 }
@@ -1394,10 +1396,48 @@ fn slice_window_size(active: &[ActiveInput<'_>]) -> usize {
     }
 }
 
+struct FrontierState {
+    next_slice: usize,
+    floor: usize,
+    stopped: bool,
+}
+
+struct StopGuard<'a> {
+    frontier: &'a (Mutex<FrontierState>, Condvar),
+    armed: bool,
+}
+
+impl<'a> StopGuard<'a> {
+    fn new(frontier: &'a (Mutex<FrontierState>, Condvar)) -> Self {
+        Self {
+            frontier,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StopGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = lock(&self.frontier.0);
+            state.stopped = true;
+            self.frontier.1.notify_all();
+        }
+    }
+}
+
 /// Runs `0..slices` through `produce` on `pool` with at most `window` slices in flight ahead of
 /// `next_consume`, calling `consume(slice, item)` strictly in ascending `0..slices` order on a
-/// dedicated OS thread. Eliminates hard round barriers while keeping memory strictly bounded and
-/// deadlock-free for any thread count (including 1).
+/// dedicated OS thread.
+///
+/// The producer loops run on dedicated OS driver threads outside `pool` and dispatch each slice
+/// via `pool.install(|| produce(slice))`. Keeping the `frontier` condvar wait off Rayon worker
+/// threads prevents Rayon work-stealing from nesting an outer slice-driver loop on top of an
+/// in-progress inner `par_iter()` and deadlocking on `frontier`.
 fn run_sliding_slices<T: Send>(
     slices: usize,
     window: usize,
@@ -1416,14 +1456,20 @@ fn run_sliding_slices<T: Send>(
         }
         return Ok(());
     }
-    let next_slice = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let frontier = (Mutex::new(0usize), Condvar::new());
+    let frontier = (
+        Mutex::new(FrontierState {
+            next_slice: 0,
+            floor: 0,
+            stopped: false,
+        }),
+        Condvar::new(),
+    );
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<T, IndexError>)>();
     std::thread::scope(|scope| {
-        let stop_ref = &stop;
         let frontier_ref = &frontier;
+        let produce_ref = &produce;
         let consumer = scope.spawn(move || {
+            let mut stop_guard = StopGuard::new(frontier_ref);
             let mut next_consume = 0usize;
             let mut ready: BTreeMap<usize, T> = BTreeMap::new();
             let mut first_err: Option<IndexError> = None;
@@ -1437,70 +1483,91 @@ fn run_sliding_slices<T: Send>(
                             ready.insert(slice, item);
                             while let Some(ordered) = ready.remove(&next_consume) {
                                 if let Err(err) = consume(next_consume, ordered) {
-                                    stop_ref.store(true, Ordering::Release);
                                     first_err = Some(err);
+                                    let mut state = lock(&frontier_ref.0);
+                                    state.stopped = true;
+                                    frontier_ref.1.notify_all();
                                     break;
                                 }
                                 next_consume += 1;
-                                let mut floor = lock(&frontier_ref.0);
-                                *floor = next_consume;
+                                let mut state = lock(&frontier_ref.0);
+                                state.floor = next_consume;
                                 frontier_ref.1.notify_all();
                             }
                             if first_err.is_some() {
-                                frontier_ref.1.notify_all();
                                 break;
                             }
                         }
                     }
                     Err(err) => {
-                        stop_ref.store(true, Ordering::Release);
                         if first_err.is_none() {
                             first_err = Some(err);
                         }
+                        let mut state = lock(&frontier_ref.0);
+                        state.stopped = true;
                         frontier_ref.1.notify_all();
                         break;
                     }
                 }
             }
-            frontier_ref.1.notify_all();
+            if first_err.is_none() {
+                stop_guard.disarm();
+            }
             first_err
         });
-        pool.install(|| {
-            (0..workers).into_par_iter().for_each(|_| {
+        let mut drivers = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let tx = tx.clone();
+            drivers.push(scope.spawn(move || {
+                let mut stop_guard = StopGuard::new(frontier_ref);
                 loop {
-                    if stop.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let slice = next_slice.fetch_add(1, Ordering::AcqRel);
-                    if slice >= slices {
-                        break;
-                    }
-                    {
-                        let mut floor = lock(&frontier.0);
-                        while slice >= *floor + window && !stop.load(Ordering::Acquire) {
-                            floor = frontier
+                    let slice = {
+                        let mut state = lock(&frontier_ref.0);
+                        loop {
+                            if state.stopped || state.next_slice >= slices {
+                                break None;
+                            }
+                            if state.next_slice < state.floor + window {
+                                let s = state.next_slice;
+                                state.next_slice += 1;
+                                break Some(s);
+                            }
+                            state = frontier_ref
                                 .1
-                                .wait(floor)
+                                .wait(state)
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
-                    }
-                    if stop.load(Ordering::Acquire) {
+                    };
+                    let Some(slice) = slice else {
                         break;
-                    }
-                    let res = produce(slice);
+                    };
+                    let res = pool.install(|| produce_ref(slice));
                     if res.is_err() {
-                        stop.store(true, Ordering::Release);
+                        let mut state = lock(&frontier_ref.0);
+                        state.stopped = true;
+                        frontier_ref.1.notify_all();
                     }
                     if tx.send((slice, res)).is_err() {
                         break;
                     }
                 }
-            });
-        });
+                stop_guard.disarm();
+            }));
+        }
         drop(tx);
-        let err = consumer
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        let mut driver_panic = None;
+        for driver in drivers {
+            if let Err(panic) = driver.join()
+                && driver_panic.is_none()
+            {
+                driver_panic = Some(panic);
+            }
+        }
+        let consumer_result = consumer.join();
+        if let Some(panic) = driver_panic {
+            std::panic::resume_unwind(panic);
+        }
+        let err = consumer_result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         match err {
             Some(e) => Err(e),
             None => Ok(()),
@@ -2527,6 +2594,7 @@ mod tests {
     };
     use rand::RngExt;
     use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     fn weights_of(weights: &[u64], groups: &[Range<usize>]) -> Vec<u64> {
         groups
@@ -3249,5 +3317,179 @@ mod tests {
 
         let requests = seen.lock().unwrap();
         assert!(requests.iter().all(|req| req.method == "GET"));
+    }
+
+    #[test]
+    fn run_sliding_slices_nested_par_iter_never_deadlocks() {
+        // Reproduce the s00 hang shape: nested `par_iter` over 84 inputs inside
+        // `run_sliding_slices` with `S3_SLICE_WINDOW` (8) across multiple pool sizes.
+        for threads in [1usize, 2, 4, 8, 20] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let slices = 64usize;
+            let mut seen = Vec::with_capacity(slices);
+            run_sliding_slices(
+                slices,
+                S3_SLICE_WINDOW,
+                &pool,
+                |slice| {
+                    let sum: usize = (0..84usize)
+                        .into_par_iter()
+                        .map(|input| {
+                            if (slice + input) % 19 == 0 {
+                                std::thread::sleep(std::time::Duration::from_micros(300));
+                            }
+                            slice * 100 + input
+                        })
+                        .sum();
+                    Ok(sum)
+                },
+                |slice, sum| {
+                    seen.push((slice, sum));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(seen.len(), slices);
+            for (slice, &(got_slice, sum)) in seen.iter().enumerate() {
+                assert_eq!(got_slice, slice);
+                let expected: usize = (0..84usize).map(|i| slice * 100 + i).sum();
+                assert_eq!(sum, expected);
+            }
+        }
+
+        // Producer error, consumer error, and producer panic must wake blocked drivers cleanly.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let prod_err = run_sliding_slices(
+            32,
+            S3_SLICE_WINDOW,
+            &pool,
+            |slice| {
+                if slice == 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    return Err(IndexError::Input("injected producer error".into()));
+                }
+                Ok(slice)
+            },
+            |_, _| Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(prod_err.contains("injected producer error"), "{prod_err}");
+
+        let cons_err = run_sliding_slices(32, S3_SLICE_WINDOW, &pool, Ok, |slice, _| {
+            if slice == 2 {
+                return Err(IndexError::Input("injected consumer error".into()));
+            }
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(cons_err.contains("injected consumer error"), "{cons_err}");
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = run_sliding_slices(
+                32,
+                S3_SLICE_WINDOW,
+                &pool,
+                |slice| {
+                    if slice == 1 {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        panic!("injected producer panic");
+                    }
+                    Ok(slice)
+                },
+                |_, _| Ok(()),
+            );
+        }));
+        assert!(panicked.is_err());
+    }
+
+    #[test]
+    fn reshard_many_s3_inputs_few_threads_matches_single_thread() {
+        let directory = tempfile::tempdir().unwrap();
+        let entries = sample_entries(24);
+        let inputs = write_entries(directory.path(), &entries);
+        let store = directory.path().join("store");
+        let base_opts = BuildOptions {
+            bucket_bits: Some(8),
+            ..build_options(directory.path(), 2)
+        };
+        let mut s3_urls = Vec::with_capacity(inputs.len());
+        for (idx, input) in inputs.iter().enumerate() {
+            let batch_dir = store.join(format!("batches/b{idx:04}"));
+            std::fs::create_dir_all(&batch_dir).unwrap();
+            let path = batch_dir.join(format!("b{idx:04}.jam"));
+            build_shard(std::slice::from_ref(input), &path, &base_opts).unwrap();
+            s3_urls.push(format!("s3://bucket/batches/b{idx:04}/b{idx:04}.jam"));
+        }
+        let (server, _) = serve_store(&store);
+        let s3 = S3Config::new(
+            "local",
+            Some(&server.address),
+            true,
+            S3Limits::default(),
+            runtime(),
+        )
+        .unwrap()
+        .unsigned();
+        let s3_inputs: Vec<Location> = s3_urls
+            .iter()
+            .map(|url| Location::s3(url, &s3).unwrap())
+            .collect();
+        let make_opts = |threads| ReshardOptions {
+            split: Split::Shards(1),
+            copy_sequences: false,
+            threads,
+            temporary_directory: directory.path().to_path_buf(),
+        };
+        let out_1 = directory.path().join("out-t1");
+        let out_4 = directory.path().join("out-t4");
+        let idx_1 = make_opts(1)
+            .reshard_locations(&s3_inputs, &out_1, Some("s3://bucket/shards/s00"))
+            .unwrap();
+        let idx_4 = make_opts(4)
+            .reshard_locations(&s3_inputs, &out_4, Some("s3://bucket/shards/s00"))
+            .unwrap();
+        assert_eq!(idx_4, idx_1);
+        assert_eq!(
+            std::fs::read(out_4.join("shard-0000.jam")).unwrap(),
+            std::fs::read(out_1.join("shard-0000.jam")).unwrap()
+        );
+
+        // Also force `slice_bits = 4` (16 slices > S3_SLICE_WINDOW = 8) directly through
+        // `count_tier` over the 24 S3 PrefetchReader inputs with a 4-thread pool.
+        let pool_1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let pool_4 = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let opened = pool_4.install(|| open_input_locations(&s3_inputs)).unwrap();
+        let sources: Vec<EntrySource> = (0..opened.len())
+            .map(|shard| EntrySource { shard, entry: 0 })
+            .collect();
+        let active = build_active_inputs(&opened, &sources);
+        let seeds_1 = AtomicU64::new(0);
+        let seeds_4 = AtomicU64::new(0);
+        let counter_1 = ColorCounter::new();
+        let counter_4 = ColorCounter::new();
+        count_tier(&active, false, 4, &seeds_1, &counter_1, &pool_1).unwrap();
+        count_tier(&active, false, 4, &seeds_4, &counter_4, &pool_4).unwrap();
+        assert_eq!(
+            seeds_4.load(Ordering::Relaxed),
+            seeds_1.load(Ordering::Relaxed)
+        );
+        assert!(seeds_4.load(Ordering::Relaxed) > 0);
+        let c1 = counter_1.finish(24).unwrap();
+        let c4 = counter_4.finish(24).unwrap();
+        assert_eq!(c4.len(), c1.len());
     }
 }
