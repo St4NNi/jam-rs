@@ -169,21 +169,29 @@ impl ReadAt for SequentialReader {
                     .min_by_key(|(_, slot)| slot.last_used)
                     .map_or(0, |(idx, _)| idx)
             };
-            state.tick += 1;
-            let tick = state.tick;
             let slot = &mut state.slots[slot_idx];
             // Detach the slot buffer before reading so an error or panic unwind can never leave
             // zero-filled bytes visible through lock poison recovery.
             let mut buf = std::mem::take(&mut slot.data);
             slot.start = 0;
             slot.last_used = 0;
+            // The fetch runs unlocked, so other reads of this input go on meanwhile.
+            drop(state);
             buf.resize(fetch_len, 0);
             self.inner.read_exact_at(cur, &mut buf)?;
-            slot.start = cur;
-            slot.data = buf;
-            slot.last_used = tick;
             let take = rem.len();
-            rem.copy_from_slice(&slot.data[..take]);
+            rem.copy_from_slice(&buf[..take]);
+            let mut state = lock(&self.state);
+            state.tick += 1;
+            let tick = state.tick;
+            let slot = &mut state.slots[slot_idx];
+            if slot.data.is_empty() {
+                *slot = WindowSlot {
+                    start: cur,
+                    data: buf,
+                    last_used: tick,
+                };
+            }
             return Ok(());
         }
         Ok(())
@@ -1835,6 +1843,62 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// A source whose reads end only once two of them run at the same time (or after a minute).
+    struct Rendezvous {
+        data: Vec<u8>,
+        running: std::sync::Mutex<usize>,
+        met: std::sync::Condvar,
+        both: AtomicBool,
+    }
+
+    impl ReadAt for Rendezvous {
+        fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+            let mut running = self.running.lock().unwrap();
+            *running += 1;
+            if *running >= 2 {
+                self.both.store(true, Ordering::SeqCst);
+            }
+            self.met.notify_all();
+            let wait = std::time::Duration::from_secs(60);
+            let alone = |_: &mut usize| !self.both.load(Ordering::SeqCst);
+            let (mut running, _) = self.met.wait_timeout_while(running, wait, alone).unwrap();
+            *running -= 1;
+            let start = offset as usize;
+            buffer.copy_from_slice(&self.data[start..start + buffer.len()]);
+            Ok(())
+        }
+
+        fn size(&self) -> u64 {
+            self.data.len() as u64
+        }
+    }
+
+    #[test]
+    fn fetches_run_unlocked() {
+        // Two misses on one input fetch at the same time: the window table is not locked while a
+        // fetch waits for the source.
+        let data: Vec<u8> = (0..1 << 16).map(|i| (i % 251) as u8).collect();
+        let source = Arc::new(Rendezvous {
+            data: data.clone(),
+            running: std::sync::Mutex::new(0),
+            met: std::sync::Condvar::new(),
+            both: AtomicBool::new(false),
+        });
+        let reader =
+            SequentialReader::with_windows(Arc::clone(&source) as Arc<dyn ReadAt>, 1024, 4);
+        std::thread::scope(|scope| {
+            for at in [0usize, 32_768] {
+                let (reader, data) = (&reader, &data);
+                scope.spawn(move || {
+                    let mut buf = [0u8; 100];
+                    reader.read_exact_at(at as u64, &mut buf).unwrap();
+                    assert_eq!(buf, data[at..at + 100]);
+                });
+            }
+        });
+        assert!(source.both.load(Ordering::SeqCst));
     }
 
     #[test]
