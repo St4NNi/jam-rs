@@ -1001,8 +1001,9 @@ fn count_tier(
             .try_for_each(|slice| {
                 let key_start = (slice as u64) << shift;
                 let key_end = ((slice as u64) + 1) << shift;
+                // Inputs of a slice are read at once: on S3 each read waits for its own request.
                 let inputs: Vec<InputSlice> = active
-                    .iter()
+                    .par_iter()
                     .map(|input| read_input_slice(input, overflow, key_start..key_end, false))
                     .collect::<Result<Vec<_>, _>>()?;
                 let mut local = LocalColorCounter::default();
@@ -1173,7 +1174,7 @@ fn encode_merged_slice(
     let key_start = (slice as u64) << shift;
     let key_end = ((slice as u64) + 1) << shift;
     let inputs: Vec<InputSlice> = active
-        .iter()
+        .par_iter()
         .map(|input| read_input_slice(input, overflow, key_start..key_end, locators))
         .collect::<Result<Vec<_>, _>>()?;
     let check_bits = TIER_KEY_BITS - out_bucket_bits;
