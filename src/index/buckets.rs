@@ -263,6 +263,39 @@ impl<'a> SketchBucket<'a> {
         let at = SKETCH_HEADER_BYTES + escape_bytes * (value - direct) as usize;
         read_le_var(self.bytes, at, u32::from(self.escape_bytes))
     }
+
+    /// Walks every seed in the bucket in ascending order in `O(seeds)` time, calling
+    /// `visit(place, check, color_set_id)`.
+    pub fn for_each_seed(&self, mut visit: impl FnMut(u32, u64, u32)) {
+        self.for_each_check(|place, check| visit(place, check, self.color_set(place)));
+    }
+
+    /// Walks every seed check value in the bucket in ascending order in `O(seeds)` time without
+    /// decoding color-set ids.
+    pub fn for_each_check(&self, mut visit: impl FnMut(u32, u64)) {
+        if self.seeds == 0 {
+            return;
+        }
+        let mut place = 0u32;
+        let mut bit_pos = 0u64;
+        while bit_pos < self.upper_bits && place < self.seeds {
+            let byte_idx = (bit_pos / 8) as usize;
+            let shift = (bit_pos % 8) as u32;
+            let avail = (self.upper_bits - bit_pos).min(u64::from(64 - shift)) as u32;
+            let mut word = (read_word_padded(self.bits, byte_idx) >> shift) & mask_bits(avail);
+            while word != 0 && place < self.seeds {
+                let tz = word.trailing_zeros();
+                let pos = bit_pos + u64::from(tz);
+                let high = pos - u64::from(place);
+                let check = (high << self.low_bits) | self.low_part(u64::from(place));
+                visit(place, check);
+                place += 1;
+                word &= word - 1;
+            }
+            bit_pos += u64::from(avail);
+        }
+        debug_assert_eq!(place, self.seeds);
+    }
 }
 
 /// The high and low bits of the check values of a bucket of `seeds` seeds: about log2(seeds)
@@ -529,6 +562,152 @@ impl<'a> LocatorBucket<'a> {
                 }
                 pair += 1;
             }
+        }
+        Ok(())
+    }
+
+    /// Streams all pairs and locations of seeds in `place_start..place_end` in a single `O(N)`
+    /// forward pass (no per-seed `select` from bit 0). Appends each pair's location values into
+    /// `out_values`, pushes the new `out_values.len()` to `out_pair_offsets` after each pair, and
+    /// pushes the pair count of each seed in `place_start..place_end` to `out_seed_pairs`.
+    pub(crate) fn decode_all_range(
+        &self,
+        place_start: u32,
+        place_end: u32,
+        out_seed_pairs: &mut Vec<u32>,
+        out_pair_offsets: &mut Vec<usize>,
+        out_values: &mut Vec<u32>,
+    ) -> Result<(), IndexError> {
+        if place_start >= place_end {
+            return Ok(());
+        }
+        let missing = || IndexError::format("seeds locator bucket misses a seed location");
+        let first_pair = match place_start.checked_sub(1) {
+            None => 0,
+            Some(before) => {
+                select(self.bits, 0, self.pairs, u64::from(before), true).ok_or_else(missing)? + 1
+            }
+        };
+        let mut loc = match first_pair.checked_sub(1) {
+            None => 0,
+            Some(before) => {
+                select(self.bits, self.pairs, self.locations, before, true).ok_or_else(missing)? + 1
+            }
+        };
+        let mut pair = first_pair;
+        let flags = self.pairs;
+        for _ in place_start..place_end {
+            let mut pairs_in_seed = 0u32;
+            loop {
+                if pair >= self.pairs {
+                    return Err(missing());
+                }
+                pairs_in_seed += 1;
+                loop {
+                    if loc >= self.locations {
+                        return Err(missing());
+                    }
+                    out_values.push(self.location_at(loc));
+                    let end_pair = read_bits(self.bits, flags + loc, 1) == 1;
+                    loc += 1;
+                    if end_pair {
+                        out_pair_offsets.push(out_values.len());
+                        break;
+                    }
+                }
+                let end_seed = read_bits(self.bits, pair, 1) == 1;
+                pair += 1;
+                if end_seed {
+                    break;
+                }
+            }
+            out_seed_pairs.push(pairs_in_seed);
+        }
+        Ok(())
+    }
+
+    /// Streams selected `(place, kept_ranks)` seeds (strictly ascending `place` and ascending
+    /// `ranks` per seed) in a single `O(N)` forward cursor pass, appending kept pair locations to
+    /// `out_values` and `out_pair_offsets`.
+    pub(crate) fn decode_selected_cursor(
+        &self,
+        items: &[(u32, usize, usize)],
+        kept_ranks: &[u32],
+        out_pair_offsets: &mut Vec<usize>,
+        out_values: &mut Vec<u32>,
+    ) -> Result<(), IndexError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let missing = || IndexError::format("seeds locator bucket misses a seed location");
+        let flags = self.pairs;
+        let mut cur_place = 0u32;
+        let mut cur_pair = 0u64;
+        let mut cur_loc = 0u64;
+        for &(place, r_start, r_end) in items {
+            if place > cur_place {
+                let skip_seeds = u64::from(place - cur_place - 1);
+                let rest_pairs = self.pairs.checked_sub(cur_pair).ok_or_else(missing)?;
+                let seed_end_pair = cur_pair
+                    + select(self.bits, cur_pair, rest_pairs, skip_seeds, true)
+                        .ok_or_else(missing)?;
+                let pairs_to_skip = seed_end_pair + 1 - cur_pair;
+                let rest_locs = self.locations.checked_sub(cur_loc).ok_or_else(missing)?;
+                cur_loc = cur_loc
+                    + select(
+                        self.bits,
+                        flags + cur_loc,
+                        rest_locs,
+                        pairs_to_skip - 1,
+                        true,
+                    )
+                    .ok_or_else(missing)?
+                    + 1;
+                cur_pair = seed_end_pair + 1;
+            }
+            let rest_pairs = self.pairs.checked_sub(cur_pair).ok_or_else(missing)?;
+            let seed_end_pair =
+                cur_pair + select(self.bits, cur_pair, rest_pairs, 0, true).ok_or_else(missing)?;
+            let first_pair = cur_pair;
+            let mut next_pair = first_pair;
+            let mut next_loc = cur_loc;
+            for &rank in &kept_ranks[r_start..r_end] {
+                let wanted = first_pair + u64::from(rank);
+                if wanted > seed_end_pair || wanted < next_pair {
+                    return Err(missing());
+                }
+                if wanted > next_pair {
+                    let skip = wanted - next_pair - 1;
+                    let rest_locs = self.locations.checked_sub(next_loc).ok_or_else(missing)?;
+                    next_loc = next_loc
+                        + select(self.bits, flags + next_loc, rest_locs, skip, true)
+                            .ok_or_else(missing)?
+                        + 1;
+                }
+                let rest_locs = self.locations.checked_sub(next_loc).ok_or_else(missing)?;
+                let last_loc = next_loc
+                    + select(self.bits, flags + next_loc, rest_locs, 0, true)
+                        .ok_or_else(missing)?;
+                for index in next_loc..=last_loc {
+                    out_values.push(self.location_at(index));
+                }
+                out_pair_offsets.push(out_values.len());
+                next_pair = wanted + 1;
+                next_loc = last_loc + 1;
+            }
+            // Advance cursor to the end of `place` so the next item stays strictly O(N).
+            if next_pair <= seed_end_pair {
+                let skip = seed_end_pair - next_pair;
+                let rest_locs = self.locations.checked_sub(next_loc).ok_or_else(missing)?;
+                cur_loc = next_loc
+                    + select(self.bits, flags + next_loc, rest_locs, skip, true)
+                        .ok_or_else(missing)?
+                    + 1;
+            } else {
+                cur_loc = next_loc;
+            }
+            cur_pair = seed_end_pair + 1;
+            cur_place = place + 1;
         }
         Ok(())
     }

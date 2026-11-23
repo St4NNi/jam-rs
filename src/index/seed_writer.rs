@@ -13,6 +13,7 @@ use super::seed_file::{
     SECTIONS, SECTIONS_AT, SEED_HEADER_BYTES, TIER_KEY_BITS, VERSION, VERSION_AT,
 };
 use super::{AtPath, IndexError};
+use crate::storage::S3MultipartUpload;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -579,6 +580,582 @@ impl WrittenSeeds {
         self.header[HEADER_CRC_AT..].copy_from_slice(&header_crc.to_le_bytes());
         self.file.write_all_at(&self.header, 0).at(path)?;
         self.file.sync_all().at(path)
+    }
+}
+
+/// Metadata produced by [`StreamingSeedWriter`] before the manifest is appended.
+pub(crate) struct WrittenMeta {
+    /// The SHA-256 digest of the bytes after the header, lower case hex.
+    pub(crate) sha256: String,
+    pub(crate) sketch_part: Range<u64>,
+    pub(crate) locator_part: Option<Range<u64>>,
+}
+
+/// Destination byte stream for [`StreamingSeedWriter`].
+pub(crate) enum SeedSink {
+    File {
+        file: BufWriter<File>,
+        path: PathBuf,
+    },
+    S3 {
+        upload: Box<S3MultipartUpload>,
+    },
+}
+
+struct StreamOutput {
+    sink: SeedSink,
+    written: u64,
+    digest: Sha256,
+}
+
+impl StreamOutput {
+    fn write_raw(&mut self, bytes: &[u8]) -> Result<(), IndexError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        match &mut self.sink {
+            SeedSink::File { file, path } => file.write_all(bytes).at(path)?,
+            SeedSink::S3 { upload } => upload.write_all(bytes)?,
+        }
+        self.written += bytes.len() as u64;
+        Ok(())
+    }
+
+    fn write_header_placeholder(&mut self) -> Result<(), IndexError> {
+        self.write_raw(&ZERO_PAGE[..SEED_HEADER_BYTES])
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), IndexError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.digest.update(bytes);
+        self.write_raw(bytes)
+    }
+
+    fn pad_to(&mut self, at: u64) -> Result<(), IndexError> {
+        let padding = at.saturating_sub(self.written);
+        write_zeros(padding, |zeros| self.write_bytes(zeros))
+    }
+
+    fn finish_with_header(self, header: &[u8]) -> Result<Option<String>, IndexError> {
+        match self.sink {
+            SeedSink::File { file, path } => {
+                let file = file
+                    .into_inner()
+                    .map_err(|error| error.into_error())
+                    .at(&path)?;
+                file.write_all_at(header, 0).at(&path)?;
+                file.sync_all().at(&path)?;
+                Ok(None)
+            }
+            SeedSink::S3 { upload } => Ok(Some(upload.finish(header)?)),
+        }
+    }
+}
+
+struct StreamDirectPart {
+    start: u64,
+    layout: PartLayout,
+    crc: crc32fast::Hasher,
+    page_crcs: PageCrcAccumulator,
+}
+
+impl StreamDirectPart {
+    fn new(start: u64, page_bits: u32) -> Self {
+        Self {
+            start,
+            layout: PartLayout::new(page_bits),
+            crc: crc32fast::Hasher::new(),
+            page_crcs: PageCrcAccumulator::new(page_bits),
+        }
+    }
+
+    fn push(&mut self, bucket: &[u8], out: &mut StreamOutput) -> Result<(), IndexError> {
+        let padding = self.layout.place(bucket.len() as u64);
+        write_zeros(padding, |zeros| {
+            self.crc.update(zeros);
+            self.page_crcs.update(zeros);
+            out.write_bytes(zeros)
+        })?;
+        if !bucket.is_empty() {
+            self.crc.update(bucket);
+            self.page_crcs.update(bucket);
+            out.write_bytes(bucket)?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> FinishedDirectPart {
+        FinishedDirectPart {
+            start: self.start,
+            bytes: self.layout.written(),
+            table: self.layout.finish(),
+            crc: self.crc.finalize(),
+            page_crcs: self.page_crcs.finish(),
+        }
+    }
+}
+
+/// Two-stage zero-temp seeds writer that streams Sections 0..5 (Pass 2A) directly to `SeedSink`
+/// and then streams optional Sections 6..8 (Pass 2B) directly to `SeedSink` without any temporary
+/// locator `PartFile`. Produces bytes bit-for-bit identical to [`SeedWriter`].
+pub(crate) struct StreamingSeedWriter {
+    shape: SeedFileShape,
+    out: StreamOutput,
+    sections: [(u64, u64); SECTIONS],
+    crcs: [u32; SECTIONS],
+    main_sketch: Option<StreamDirectPart>,
+    finished_main_sketch: Option<FinishedDirectPart>,
+    overflow_sketch: Option<StreamDirectPart>,
+    main_sketch_pages: u32,
+    overflow_sketch_pages: u32,
+    sketch_finished: bool,
+    main_locators: Option<StreamDirectPart>,
+    finished_main_locators: Option<FinishedDirectPart>,
+    overflow_locators: Option<StreamDirectPart>,
+    next_sketch_bucket: usize,
+    next_overflow_sketch_bucket: usize,
+    next_locator_bucket: usize,
+    next_overflow_locator_bucket: usize,
+    main_seeds: u64,
+    overflow_seeds: u64,
+    locations: u64,
+    multi_color_sets: u64,
+}
+
+impl StreamingSeedWriter {
+    /// Creates a streaming writer targeting a new local file at `path` (zero temporary files).
+    pub(crate) fn create_file(path: &Path, shape: SeedFileShape) -> Result<Self, IndexError> {
+        let file = File::create_new(path).at(path)?;
+        let sink = SeedSink::File {
+            file: BufWriter::with_capacity(1 << 20, file),
+            path: path.to_path_buf(),
+        };
+        Self::create(sink, shape)
+    }
+
+    /// Creates a streaming writer targeting an S3 multipart upload (zero local disk/tmpfs).
+    pub(crate) fn create_s3(
+        upload: S3MultipartUpload,
+        shape: SeedFileShape,
+    ) -> Result<Self, IndexError> {
+        Self::create(
+            SeedSink::S3 {
+                upload: Box::new(upload),
+            },
+            shape,
+        )
+    }
+
+    fn create(sink: SeedSink, shape: SeedFileShape) -> Result<Self, IndexError> {
+        if !PAGE_BITS.contains(&shape.page_bits) {
+            return Err(IndexError::Input("pages must be 64 bytes to 64 KiB".into()));
+        }
+        let mut out = StreamOutput {
+            sink,
+            written: 0,
+            digest: Sha256::new(),
+        };
+        out.write_header_placeholder()?;
+        let page = 1u64 << shape.page_bits;
+        let main_start = HEADER_BYTES.next_multiple_of(page);
+        out.pad_to(main_start)?;
+        Ok(Self {
+            shape,
+            out,
+            sections: [(0, 0); SECTIONS],
+            crcs: [0; SECTIONS],
+            main_sketch: Some(StreamDirectPart::new(main_start, shape.page_bits)),
+            finished_main_sketch: None,
+            overflow_sketch: None,
+            main_sketch_pages: 0,
+            overflow_sketch_pages: 0,
+            sketch_finished: false,
+            main_locators: None,
+            finished_main_locators: None,
+            overflow_locators: None,
+            next_sketch_bucket: 0,
+            next_overflow_sketch_bucket: 0,
+            next_locator_bucket: 0,
+            next_overflow_locator_bucket: 0,
+            main_seeds: 0,
+            overflow_seeds: 0,
+            locations: 0,
+            multi_color_sets: 0,
+        })
+    }
+
+    /// Streams main sketch bucket `bucket` directly to output; skipped buckets are empty.
+    pub(crate) fn push_sketch_bucket(
+        &mut self,
+        bucket: usize,
+        sketch: &[u8],
+    ) -> Result<(), IndexError> {
+        if self.sketch_finished
+            || self.finished_main_sketch.is_some()
+            || bucket < self.next_sketch_bucket
+            || bucket >= 1 << self.shape.bucket_bits
+        {
+            return Err(IndexError::format("seeds buckets out of order"));
+        }
+        while self.next_sketch_bucket < bucket {
+            self.push_one_sketch(&[])?;
+        }
+        self.push_one_sketch(sketch)
+    }
+
+    /// Streams overflow sketch bucket `bucket` directly to output; skipped buckets are empty.
+    pub(crate) fn push_overflow_sketch_bucket(
+        &mut self,
+        bucket: usize,
+        sketch: &[u8],
+    ) -> Result<(), IndexError> {
+        if self.sketch_finished
+            || self.shape.overflow_bucket_bits == 0
+            || bucket < self.next_overflow_sketch_bucket
+            || bucket >= 1 << self.shape.overflow_bucket_bits
+        {
+            return Err(IndexError::format("seeds overflow buckets out of order"));
+        }
+        if self.finished_main_sketch.is_none() {
+            self.finish_main_sketch_tier()?;
+        }
+        while self.next_overflow_sketch_bucket < bucket {
+            self.push_one_overflow_sketch(&[])?;
+        }
+        self.push_one_overflow_sketch(sketch)
+    }
+
+    fn push_one_sketch(&mut self, sketch: &[u8]) -> Result<(), IndexError> {
+        self.main_seeds += u64::from(u32_at(sketch, 0).unwrap_or_default());
+        if let Some(part) = &mut self.main_sketch {
+            part.push(sketch, &mut self.out)?;
+        }
+        self.next_sketch_bucket += 1;
+        Ok(())
+    }
+
+    fn finish_main_sketch_tier(&mut self) -> Result<(), IndexError> {
+        if self.finished_main_sketch.is_some() {
+            return Ok(());
+        }
+        while self.next_sketch_bucket < 1 << self.shape.bucket_bits {
+            self.push_one_sketch(&[])?;
+        }
+        if let Some(main) = self.main_sketch.take() {
+            self.finished_main_sketch = Some(main.finish());
+        }
+        if self.shape.overflow_bucket_bits > 0 {
+            let page = 1u64 << self.shape.page_bits;
+            let ov_start = self.out.written.next_multiple_of(page);
+            self.out.pad_to(ov_start)?;
+            self.overflow_sketch = Some(StreamDirectPart::new(ov_start, self.shape.page_bits));
+        }
+        Ok(())
+    }
+
+    fn push_one_overflow_sketch(&mut self, sketch: &[u8]) -> Result<(), IndexError> {
+        self.overflow_seeds += u64::from(u32_at(sketch, 0).unwrap_or_default());
+        if let Some(part) = &mut self.overflow_sketch {
+            part.push(sketch, &mut self.out)?;
+        }
+        self.next_overflow_sketch_bucket += 1;
+        Ok(())
+    }
+
+    /// Writes Sections 2..5 (overflow filter, Elias-Fano offsets, multi-entry color sets, sketch
+    /// directory) and prepares Section 6 for locator streaming if `shape.locators` is true.
+    /// After this returns, the caller may immediately drop `ColorTable` and pinned color sets.
+    pub(crate) fn finish_sketch_part<'a>(
+        &mut self,
+        overflow_filter: &OverflowFilter,
+        multi_color_sets: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
+    ) -> Result<(), IndexError> {
+        if self.sketch_finished {
+            return Err(IndexError::format("sketch part already finished"));
+        }
+        self.finish_main_sketch_tier()?;
+        if self.shape.overflow_bucket_bits > 0 {
+            while self.next_overflow_sketch_bucket < 1 << self.shape.overflow_bucket_bits {
+                self.push_one_overflow_sketch(&[])?;
+            }
+        }
+        let main_sketch = self
+            .finished_main_sketch
+            .take()
+            .ok_or_else(|| IndexError::format("missing main sketch"))?;
+        let overflow_sketch = self.overflow_sketch.take().map(StreamDirectPart::finish);
+        let page = 1u64 << self.shape.page_bits;
+        self.sections[0] = (main_sketch.start, main_sketch.bytes);
+        self.crcs[0] = main_sketch.crc;
+        self.sections[1] = match &overflow_sketch {
+            Some(part) => (part.start, part.bytes),
+            None => (self.out.written, 0),
+        };
+        self.crcs[1] = overflow_sketch.as_ref().map_or(0, |part| part.crc);
+        // Section 2: overflow Bloom filter.
+        let filter_len = overflow_filter.byte_len();
+        if filter_len > 0 {
+            let at = self.out.written.next_multiple_of(8);
+            self.out.pad_to(at)?;
+            let mut hasher = crc32fast::Hasher::new();
+            overflow_filter.write_with(|bytes| {
+                hasher.update(bytes);
+                self.out.write_bytes(bytes)
+            })?;
+            self.sections[2] = (at, filter_len);
+            self.crcs[2] = hasher.finalize();
+        } else {
+            self.sections[2] = (self.out.written, 0);
+        }
+        // Section 3: Elias-Fano multi-entry color-set offsets.
+        let multi_count = multi_color_sets.len() as u64;
+        self.multi_color_sets = multi_count;
+        let lengths: Vec<usize> = multi_color_sets.clone().map(<[u8]>::len).collect();
+        let ef_offsets = encode_color_offsets(&lengths);
+        let mut offsets_page_crcs = Vec::new();
+        if !ef_offsets.is_empty() {
+            let at = self.out.written.next_multiple_of(page);
+            self.out.pad_to(at)?;
+            let mut page_acc = PageCrcAccumulator::new(self.shape.page_bits);
+            page_acc.update(&ef_offsets);
+            offsets_page_crcs = page_acc.finish();
+            self.out.write_bytes(&ef_offsets)?;
+            self.sections[3] = (at, ef_offsets.len() as u64);
+            self.crcs[3] = crc32fast::hash(&ef_offsets);
+        } else {
+            self.sections[3] = (self.out.written, 0);
+        }
+        // Section 4: multi-entry color sets.
+        let mut color_sets_page_crcs = Vec::new();
+        if multi_count > 0 {
+            let at = self.out.written.next_multiple_of(page);
+            self.out.pad_to(at)?;
+            let mut hasher = crc32fast::Hasher::new();
+            let mut page_acc = PageCrcAccumulator::new(self.shape.page_bits);
+            let mut set_bytes = 0u64;
+            for bytes in multi_color_sets {
+                hasher.update(bytes);
+                page_acc.update(bytes);
+                self.out.write_bytes(bytes)?;
+                set_bytes += bytes.len() as u64;
+            }
+            color_sets_page_crcs = page_acc.finish();
+            self.sections[4] = (at, set_bytes);
+            self.crcs[4] = hasher.finalize();
+        } else {
+            self.sections[4] = (self.out.written, 0);
+        }
+        // Section 5: sketch directory.
+        {
+            let at = self.out.written.next_multiple_of(8);
+            self.out.pad_to(at)?;
+            let mut hasher = crc32fast::Hasher::new();
+            let mut write_dir = |bytes: &[u8]| -> Result<(), IndexError> {
+                hasher.update(bytes);
+                self.out.write_bytes(bytes)
+            };
+            main_sketch.table.write_with(&mut write_dir)?;
+            if let Some(part) = &overflow_sketch {
+                part.table.write_with(&mut write_dir)?;
+            }
+            write_u32_slice(&main_sketch.page_crcs, &mut write_dir)?;
+            if let Some(part) = &overflow_sketch {
+                write_u32_slice(&part.page_crcs, &mut write_dir)?;
+            }
+            write_u32_slice(&offsets_page_crcs, &mut write_dir)?;
+            write_u32_slice(&color_sets_page_crcs, &mut write_dir)?;
+            self.sections[5] = (at, self.out.written - at);
+            self.crcs[5] = hasher.finalize();
+        }
+        self.main_sketch_pages = main_sketch.table.page_count() as u32;
+        self.overflow_sketch_pages = overflow_sketch
+            .as_ref()
+            .map_or(0, |part| part.table.page_count() as u32);
+        self.sketch_finished = true;
+        if self.shape.locators {
+            let loc_at = self.out.written.next_multiple_of(page);
+            self.out.pad_to(loc_at)?;
+            self.main_locators = Some(StreamDirectPart::new(loc_at, self.shape.page_bits));
+        }
+        Ok(())
+    }
+
+    /// Streams main locator bucket `bucket` directly to output; skipped buckets are empty.
+    pub(crate) fn push_locator_bucket(
+        &mut self,
+        bucket: usize,
+        locators: &[u8],
+    ) -> Result<(), IndexError> {
+        if !self.sketch_finished
+            || !self.shape.locators
+            || self.finished_main_locators.is_some()
+            || bucket < self.next_locator_bucket
+            || bucket >= 1 << self.shape.bucket_bits
+        {
+            return Err(IndexError::format("seeds locator buckets out of order"));
+        }
+        while self.next_locator_bucket < bucket {
+            self.push_one_locator(&[])?;
+        }
+        self.push_one_locator(locators)
+    }
+
+    /// Streams overflow locator bucket `bucket` directly to output; skipped buckets are empty.
+    pub(crate) fn push_overflow_locator_bucket(
+        &mut self,
+        bucket: usize,
+        locators: &[u8],
+    ) -> Result<(), IndexError> {
+        if !self.sketch_finished
+            || !self.shape.locators
+            || self.shape.overflow_bucket_bits == 0
+            || bucket < self.next_overflow_locator_bucket
+            || bucket >= 1 << self.shape.overflow_bucket_bits
+        {
+            return Err(IndexError::format(
+                "seeds overflow locator buckets out of order",
+            ));
+        }
+        if self.finished_main_locators.is_none() {
+            self.finish_main_locator_tier()?;
+        }
+        while self.next_overflow_locator_bucket < bucket {
+            self.push_one_overflow_locator(&[])?;
+        }
+        self.push_one_overflow_locator(locators)
+    }
+
+    fn push_one_locator(&mut self, locators: &[u8]) -> Result<(), IndexError> {
+        self.locations += u64::from(u32_at(locators, 4).unwrap_or_default());
+        if let Some(part) = &mut self.main_locators {
+            part.push(locators, &mut self.out)?;
+        }
+        self.next_locator_bucket += 1;
+        Ok(())
+    }
+
+    fn finish_main_locator_tier(&mut self) -> Result<(), IndexError> {
+        if self.finished_main_locators.is_some() {
+            return Ok(());
+        }
+        while self.next_locator_bucket < 1 << self.shape.bucket_bits {
+            self.push_one_locator(&[])?;
+        }
+        if let Some(main) = self.main_locators.take() {
+            self.finished_main_locators = Some(main.finish());
+        }
+        if self.shape.overflow_bucket_bits > 0 {
+            let page = 1u64 << self.shape.page_bits;
+            let ov_at = self.out.written.next_multiple_of(page);
+            self.out.pad_to(ov_at)?;
+            self.overflow_locators = Some(StreamDirectPart::new(ov_at, self.shape.page_bits));
+        }
+        Ok(())
+    }
+
+    fn push_one_overflow_locator(&mut self, locators: &[u8]) -> Result<(), IndexError> {
+        self.locations += u64::from(u32_at(locators, 4).unwrap_or_default());
+        if let Some(part) = &mut self.overflow_locators {
+            part.push(locators, &mut self.out)?;
+        }
+        self.next_overflow_locator_bucket += 1;
+        Ok(())
+    }
+
+    /// Finishes optional locator sections, invokes `build_manifest` with the finalized seed
+    /// metadata, appends the manifest, patches the 384-byte header at offset 0, and completes the
+    /// underlying file or S3 multipart upload. Returns the S3 ETag when targeting S3.
+    pub(crate) fn finish_all(
+        mut self,
+        build_manifest: impl FnOnce(WrittenMeta) -> Result<Vec<u8>, IndexError>,
+    ) -> Result<Option<String>, IndexError> {
+        if !self.sketch_finished {
+            return Err(IndexError::format(
+                "sketch part not finished before finish_all",
+            ));
+        }
+        let (loc_pages, ov_loc_pages) = if self.shape.locators {
+            self.finish_main_locator_tier()?;
+            if self.shape.overflow_bucket_bits > 0 {
+                while self.next_overflow_locator_bucket < 1 << self.shape.overflow_bucket_bits {
+                    self.push_one_overflow_locator(&[])?;
+                }
+            }
+            let loc = self
+                .finished_main_locators
+                .take()
+                .ok_or_else(|| IndexError::format("missing main locators"))?;
+            self.sections[6] = (loc.start, loc.bytes);
+            self.crcs[6] = loc.crc;
+            let ov_loc = self.overflow_locators.take().map(StreamDirectPart::finish);
+            if let Some(ov) = &ov_loc {
+                self.sections[7] = (ov.start, ov.bytes);
+                self.crcs[7] = ov.crc;
+            } else {
+                self.sections[7] = (self.out.written, 0);
+            }
+            let dir_at = self.out.written.next_multiple_of(8);
+            self.out.pad_to(dir_at)?;
+            let mut hasher = crc32fast::Hasher::new();
+            let mut write_dir = |bytes: &[u8]| -> Result<(), IndexError> {
+                hasher.update(bytes);
+                self.out.write_bytes(bytes)
+            };
+            loc.table.write_with(&mut write_dir)?;
+            if let Some(ov) = &ov_loc {
+                ov.table.write_with(&mut write_dir)?;
+            }
+            write_u32_slice(&loc.page_crcs, &mut write_dir)?;
+            if let Some(ov) = &ov_loc {
+                write_u32_slice(&ov.page_crcs, &mut write_dir)?;
+            }
+            self.sections[8] = (dir_at, self.out.written - dir_at);
+            self.crcs[8] = hasher.finalize();
+            (
+                loc.table.page_count() as u32,
+                ov_loc.as_ref().map_or(0, |ov| ov.table.page_count() as u32),
+            )
+        } else {
+            self.sections[6] = (self.out.written, 0);
+            self.sections[7] = (self.out.written, 0);
+            self.sections[8] = (self.out.written, 0);
+            (0, 0)
+        };
+        let pages = [
+            self.main_sketch_pages,
+            self.overflow_sketch_pages,
+            loc_pages,
+            ov_loc_pages,
+        ];
+        let header_fields = HeaderFields {
+            shape: self.shape,
+            main_seeds: self.main_seeds,
+            overflow_seeds: self.overflow_seeds,
+            locations: self.locations,
+            multi_color_sets: self.multi_color_sets,
+        };
+        let mut header = header_fields.encode(&self.sections, &self.crcs, pages);
+        let part = |at: usize| self.sections[at].0..self.sections[at].0 + self.sections[at].1;
+        let meta = WrittenMeta {
+            sha256: hex::encode(self.out.digest.clone().finalize()),
+            sketch_part: part(0).start..part(5).end,
+            locator_part: self.shape.locators.then(|| part(6).start..part(8).end),
+        };
+        let manifest = build_manifest(meta)?;
+        let manifest_start = self.out.written;
+        self.out.write_raw(&manifest)?;
+        let fields = [manifest_start, manifest.len() as u64];
+        for (index, value) in fields.into_iter().enumerate() {
+            let at = MANIFEST_AT + 8 * index;
+            header[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let crc = crc32fast::hash(&manifest).to_le_bytes();
+        header[MANIFEST_AT + 16..MANIFEST_AT + 20].copy_from_slice(&crc);
+        let header_crc = crc32fast::hash(&header[..HEADER_CRC_AT]);
+        header[HEADER_CRC_AT..].copy_from_slice(&header_crc.to_le_bytes());
+        self.out.finish_with_header(&header)
     }
 }
 
@@ -1191,19 +1768,37 @@ mod tests {
         assert_eq!(mapped.page_crc_checks(), 0);
         assert_eq!(second_locs, first_locs);
 
-        // 2. Non-mapped source (`Vec<u8>`) keeps per-read page CRC checks intact.
+        // 2. Non-mapped source keeps per-read page CRC checks intact, while mapped `Vec<u8>`
+        // caches verified pages like any in-memory mapping.
+        struct UnmappedBytes(Vec<u8>);
+        impl ReadAt for UnmappedBytes {
+            fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+                self.0.read_exact_at(offset, buffer)
+            }
+            fn size(&self) -> u64 {
+                self.0.size()
+            }
+        }
+        let remote_like = SeedFile::open(Arc::new(UnmappedBytes(bytes.clone()))).unwrap();
+        remote_like.reset_page_crc_checks();
+        assert_eq!(
+            remote_like.find_seeds(&[sample_key]).unwrap()[0],
+            first_found[0]
+        );
+        assert!(remote_like.page_crc_checks() > 0);
+        remote_like.reset_page_crc_checks();
+        assert_eq!(
+            remote_like.find_seeds(&[sample_key]).unwrap()[0],
+            first_found[0]
+        );
+        assert!(remote_like.page_crc_checks() > 0);
+        // `unmapped` (`Vec<u8>` returned by `write`) is mapped in RAM, so repeat lookups skip CRC.
         unmapped.reset_page_crc_checks();
         assert_eq!(
             unmapped.find_seeds(&[sample_key]).unwrap()[0],
             first_found[0]
         );
-        assert!(unmapped.page_crc_checks() > 0);
-        unmapped.reset_page_crc_checks();
-        assert_eq!(
-            unmapped.find_seeds(&[sample_key]).unwrap()[0],
-            first_found[0]
-        );
-        assert!(unmapped.page_crc_checks() > 0);
+        assert_eq!(unmapped.page_crc_checks(), 0);
 
         // 3. Corrupted page on a mapped source is rejected on first read and remains unverified
         // so subsequent reads also reject it.
@@ -1433,5 +2028,155 @@ mod tests {
             bad_file.find_seeds(&keys),
             Err(IndexError::Checksum(_))
         ));
+    }
+
+    #[test]
+    fn streaming_writer_matches_seed_writer_bit_for_bit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (seeds, multi_sets) = random_seeds(4);
+        let encoded_sets: Vec<Vec<u8>> = multi_sets
+            .iter()
+            .map(|set| {
+                let mut bytes = Vec::new();
+                encode_color_set(set, &mut bytes);
+                bytes
+            })
+            .collect();
+        let main: Vec<_> = seeds
+            .iter()
+            .filter(|(k, _)| !is_overflow_key(**k))
+            .collect();
+        let overflow: Vec<_> = seeds.iter().filter(|(k, _)| is_overflow_key(**k)).collect();
+        let mut filter = OverflowFilter::new(overflow.len() as u64);
+        for (key, _) in &overflow {
+            filter.insert(tier_key(**key));
+        }
+        let manifest = b"sample-manifest-payload-for-parity-check";
+        let (server, _) = crate::test_support::serve_store(dir.path());
+        let s3_cfg = crate::storage::S3Config::new(
+            "test",
+            Some(server.address.as_str()),
+            true,
+            crate::storage::S3Limits::default(),
+            crate::test_support::runtime(),
+        )
+        .unwrap()
+        .unsigned();
+
+        for (case_idx, (locators, has_ov)) in
+            [(true, true), (true, false), (false, true), (false, false)]
+                .into_iter()
+                .enumerate()
+        {
+            let ov_bits = if has_ov { 3 } else { 0 };
+            let shape = SeedFileShape {
+                bucket_bits: 4,
+                overflow_bucket_bits: ov_bits,
+                page_bits: 8,
+                entries: u64::from(TEST_ENTRIES),
+                locators,
+            };
+            let ref_path = dir.path().join(format!("ref-{case_idx}.jam"));
+            let mut ref_w = SeedWriter::create(&ref_path, dir.path(), shape).unwrap();
+            let check_bits = TIER_KEY_BITS - shape.bucket_bits;
+            let mut main_buckets = Vec::new();
+            for bucket in 0..(1usize << shape.bucket_bits) {
+                let group: Vec<_> = main
+                    .iter()
+                    .copied()
+                    .filter(|(k, _)| (tier_key(**k) >> check_bits) as usize == bucket)
+                    .collect();
+                let (sk, loc) = encode_group(&group, check_bits);
+                ref_w.push_bucket(bucket, &sk, &loc).unwrap();
+                main_buckets.push((bucket, sk, loc));
+            }
+            let mut ov_buckets = Vec::new();
+            if has_ov {
+                let ov_check = TIER_KEY_BITS - ov_bits;
+                for bucket in 0..(1usize << ov_bits) {
+                    let group: Vec<_> = overflow
+                        .iter()
+                        .copied()
+                        .filter(|(k, _)| (tier_key(**k) >> ov_check) as usize == bucket)
+                        .collect();
+                    let (sk, loc) = encode_group(&group, ov_check);
+                    ref_w.push_overflow_bucket(bucket, &sk, &loc).unwrap();
+                    ov_buckets.push((bucket, sk, loc));
+                }
+            }
+            let active_filter = if has_ov {
+                filter.clone()
+            } else {
+                OverflowFilter::new(0)
+            };
+            let ref_written = ref_w
+                .finish(&active_filter, encoded_sets.iter().map(Vec::as_slice))
+                .unwrap();
+            let ref_sha = ref_written.sha256.clone();
+            ref_written.append_manifest(manifest).unwrap();
+            let ref_bytes = std::fs::read(&ref_path).unwrap();
+
+            // 1. StreamingSeedWriter -> local file (zero temp files).
+            let file_path = dir.path().join(format!("stream-{case_idx}.jam"));
+            let mut sw = StreamingSeedWriter::create_file(&file_path, shape).unwrap();
+            for (bucket, sk, _) in &main_buckets {
+                sw.push_sketch_bucket(*bucket, sk).unwrap();
+            }
+            for (bucket, sk, _) in &ov_buckets {
+                sw.push_overflow_sketch_bucket(*bucket, sk).unwrap();
+            }
+            sw.finish_sketch_part(&active_filter, encoded_sets.iter().map(Vec::as_slice))
+                .unwrap();
+            if locators {
+                for (bucket, _, loc) in &main_buckets {
+                    sw.push_locator_bucket(*bucket, loc).unwrap();
+                }
+                for (bucket, _, loc) in &ov_buckets {
+                    sw.push_overflow_locator_bucket(*bucket, loc).unwrap();
+                }
+            }
+            let mut stream_sha = String::new();
+            let etag = sw
+                .finish_all(|meta| {
+                    stream_sha = meta.sha256;
+                    Ok(manifest.to_vec())
+                })
+                .unwrap();
+            assert!(etag.is_none());
+            assert_eq!(stream_sha, ref_sha);
+            assert_eq!(std::fs::read(&file_path).unwrap(), ref_bytes);
+
+            // 2. StreamingSeedWriter -> S3 multipart upload (small 4 KiB parts to exercise
+            // multi-part streaming + Part 1 header patching).
+            let key = format!("stream-s3-{case_idx}.jam");
+            let upload = s3_cfg
+                .start_multipart_upload_with_part_bytes(&format!("s3://bucket/{key}"), 4096)
+                .unwrap();
+            let mut s3w = StreamingSeedWriter::create_s3(upload, shape).unwrap();
+            for (bucket, sk, _) in &main_buckets {
+                s3w.push_sketch_bucket(*bucket, sk).unwrap();
+            }
+            for (bucket, sk, _) in &ov_buckets {
+                s3w.push_overflow_sketch_bucket(*bucket, sk).unwrap();
+            }
+            s3w.finish_sketch_part(&active_filter, encoded_sets.iter().map(Vec::as_slice))
+                .unwrap();
+            if locators {
+                for (bucket, _, loc) in &main_buckets {
+                    s3w.push_locator_bucket(*bucket, loc).unwrap();
+                }
+                for (bucket, _, loc) in &ov_buckets {
+                    s3w.push_overflow_locator_bucket(*bucket, loc).unwrap();
+                }
+            }
+            let s3_etag = s3w
+                .finish_all(|meta| {
+                    assert_eq!(meta.sha256, ref_sha);
+                    Ok(manifest.to_vec())
+                })
+                .unwrap();
+            assert!(s3_etag.is_some());
+            assert_eq!(std::fs::read(dir.path().join(&key)).unwrap(), ref_bytes);
+        }
     }
 }

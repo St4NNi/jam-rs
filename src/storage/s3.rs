@@ -1,4 +1,5 @@
-//! Objects on S3 and compatible stores, read with exact byte ranges through Apache OpenDAL.
+//! Objects on S3 and compatible stores, read with exact byte ranges through Apache OpenDAL over
+//! pooled HTTP/1.1 connections and written via streaming multipart uploads.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -6,16 +7,25 @@ use super::counts::{count_failed, count_in_flight, count_s3};
 use super::etags::{EtagBook, Latch, Start, changed_error, version_of};
 use super::{ReadAt, ReadCost, StorageError, checked_end, lock};
 use crate::RandomMap;
+use base64::Engine as _;
+use md5::{Digest as _, Md5};
+use opendal::HttpTransporter;
 use opendal::Operator;
 use opendal::layers::{ConcurrentLimitLayer, RetryEvent, RetryLayer, TimeoutLayer};
 use opendal::services::S3;
+use opendal_http_transport_reqwest::ReqwestTransport;
 use rayon::prelude::*;
+use reqsign_aws_v4::{DefaultCredentialProvider, RequestSigner as AwsV4Signer};
+use reqsign_core::{Context as SignContext, OsEnv, ProvideCredentialChain, Signer};
+use reqsign_file_read_tokio::TokioFileRead;
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Handle;
+use tokio::task::JoinSet;
 
 /// Limits on requests to the store.
 #[derive(Clone, Copy, Debug)]
@@ -53,6 +63,9 @@ pub struct S3Config {
     limits: S3Limits,
     in_flight: ConcurrentLimitLayer,
     runtime: Handle,
+    /// Shared HTTP/1.1 client used by OpenDAL operators and streaming multipart uploads so large
+    /// transfers use multiple pooled connections instead of multiplexing over one HTTP/2 socket.
+    http: reqwest::Client,
     /// One operator per bucket, built at the first open.
     operators: Arc<Mutex<RandomMap<String, Operator>>>,
     /// The ETags of the objects read so far.
@@ -88,6 +101,14 @@ impl S3Config {
             )));
         }
         opendal::install_default();
+        let http = reqwest::Client::builder()
+            .http1_only()
+            .connect_timeout(Duration::from_secs(10))
+            .read_timeout(limits.request_timeout)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(limits.max_in_flight.clamp(1, 128))
+            .build()
+            .map_err(|error| StorageError::Config(error.to_string()))?;
         Ok(Self {
             region: region.to_string(),
             endpoint: endpoint.map(str::to_string),
@@ -95,6 +116,7 @@ impl S3Config {
             limits,
             in_flight: ConcurrentLimitLayer::new(limits.max_in_flight.max(1)),
             runtime,
+            http,
             operators: Arc::default(),
             etags: Arc::default(),
             #[cfg(test)]
@@ -117,6 +139,11 @@ impl S3Config {
         )
     }
 
+    /// The tokio runtime handle backing S3 requests on this config.
+    pub(crate) fn runtime(&self) -> &Handle {
+        &self.runtime
+    }
+
     /// Keeps the ETags of the objects in `directory` as well, so a later run knows which version
     /// its cached blocks belong to. Call it before the first read.
     pub fn keep_etags(&self, directory: &Path) -> Result<(), StorageError> {
@@ -136,6 +163,26 @@ impl S3Config {
     /// How often an object was found replaced while it was read.
     pub fn changes(&self) -> u64 {
         self.etags.changes()
+    }
+
+    /// Uploads a small byte buffer as `s3://bucket/key` in a single request and returns its ETag.
+    pub fn put_bytes(&self, location: &str, bytes: Vec<u8>) -> Result<String, StorageError> {
+        let (bucket, key) = split_location(location)?;
+        let operator = self.operator(bucket)?;
+        let failed = |source: io::Error| StorageError::Upload {
+            location: location.to_string(),
+            source,
+        };
+        let meta = self
+            .runtime
+            .block_on(operator.write(key, bytes))
+            .map_err(|e| failed(e.into()))?;
+        let etag = meta
+            .etag()
+            .ok_or_else(|| failed(invalid("the store sent no ETag")))?;
+        self.etags.forget(location);
+        let _ = self.etags.settle(location, etag);
+        Ok(etag.to_string())
     }
 
     /// Uploads all bytes of `source` as the object `s3://bucket/key`, in parts that go up several
@@ -179,6 +226,46 @@ impl S3Config {
         Ok(etag.to_string())
     }
 
+    /// Starts a streaming multipart upload to `s3://bucket/key` that buffers only Part 1 (default
+    /// `64 MiB`) in RAM so the caller can patch the object header at offset 0 once all body bytes
+    /// have streamed to S3 in Parts `2..N`.
+    pub fn start_multipart_upload(
+        &self,
+        location: &str,
+    ) -> Result<S3MultipartUpload, StorageError> {
+        self.start_multipart_upload_with_part_bytes(location, STREAMING_PART_BYTES)
+    }
+
+    /// Like [`S3Config::start_multipart_upload`], with an explicit part size (minimum 5 MiB on
+    /// real S3; smaller values are accepted for local mock-store tests).
+    pub fn start_multipart_upload_with_part_bytes(
+        &self,
+        location: &str,
+        part_bytes: usize,
+    ) -> Result<S3MultipartUpload, StorageError> {
+        let (bucket, key) = split_location(location)?;
+        let object_url = self.object_url(bucket, key)?;
+        let part_bytes = part_bytes.max(1);
+        let signer = self.make_signer();
+        Ok(S3MultipartUpload {
+            config: self.clone(),
+            location: location.to_string(),
+            object_url,
+            signer,
+            part_bytes,
+            concurrency: STREAMING_UPLOAD_CONCURRENCY.min(self.limits.max_in_flight.max(1)),
+            part1: Vec::new(),
+            part1_sealed: false,
+            current: Vec::new(),
+            upload_id: None,
+            next_part: 2,
+            completed: Vec::new(),
+            tasks: JoinSet::new(),
+            #[cfg(test)]
+            unsigned: self.unsigned,
+        })
+    }
+
     /// The same config, sending requests without signatures.
     #[cfg(test)]
     pub(crate) fn unsigned(mut self) -> Self {
@@ -186,7 +273,45 @@ impl S3Config {
         self
     }
 
-    /// The operator of `bucket`, built once.
+    fn object_url(&self, bucket: &str, key: &str) -> Result<String, StorageError> {
+        let encoded_key = percent_encode_path(key);
+        match (&self.endpoint, self.path_style) {
+            (Some(endpoint), true) => {
+                let base = endpoint.trim_end_matches('/');
+                Ok(format!("{base}/{bucket}/{encoded_key}"))
+            }
+            (Some(endpoint), false) => {
+                let base = endpoint.trim_end_matches('/');
+                let (scheme, rest) = base.split_once("://").ok_or_else(|| {
+                    StorageError::Config(format!("{endpoint:?} is not an http or https endpoint"))
+                })?;
+                Ok(format!("{scheme}://{bucket}.{rest}/{encoded_key}"))
+            }
+            (None, true) => Ok(format!(
+                "https://s3.{}.amazonaws.com/{bucket}/{encoded_key}",
+                self.region
+            )),
+            (None, false) => Ok(format!(
+                "https://{bucket}.s3.{}.amazonaws.com/{encoded_key}",
+                self.region
+            )),
+        }
+    }
+
+    fn make_signer(&self) -> Arc<Signer<reqsign_aws_v4::Credential>> {
+        let ctx = SignContext::new()
+            .with_file_read(TokioFileRead)
+            .with_env(OsEnv);
+        let provider = ProvideCredentialChain::new()
+            .push(DefaultCredentialProvider::builder().no_imds().build());
+        Arc::new(Signer::new(
+            ctx,
+            provider,
+            AwsV4Signer::new("s3", &self.region),
+        ))
+    }
+
+    /// The operator of `bucket`, built once with our pooled HTTP/1.1 transport.
     fn operator(&self, bucket: &str) -> Result<Operator, StorageError> {
         let mut operators = lock(&self.operators);
         if let Some(operator) = operators.get(bucket) {
@@ -218,15 +343,491 @@ impl S3Config {
         let timeout = TimeoutLayer::new()
             .with_timeout(limits.request_timeout)
             .with_io_timeout(limits.request_timeout);
+        let transport = HttpTransporter::new(ReqwestTransport::new(self.http.clone()));
+        let base =
+            Operator::new(service).map_err(|error| StorageError::Config(error.to_string()))?;
+        let ctx = base.base_context().with_http_transport(transport);
         // Each try waits for a place in flight and is timed alone; the backoff runs outside.
-        let operator = Operator::new(service)
-            .map_err(|error| StorageError::Config(error.to_string()))?
+        let operator = base
+            .with_context(ctx)
             .layer(timeout)
             .layer(self.in_flight.clone())
             .layer(retry);
         operators.insert(bucket.to_string(), operator.clone());
         Ok(operator)
     }
+}
+
+/// Parts of one `S3Config::upload` in flight.
+const UPLOAD_PARTS: usize = 8;
+/// The smallest part of `S3Config::upload`; an object of many parts gets larger ones.
+const PART_BYTES: u64 = 16 << 20;
+/// Part size for streaming multipart uploads (`64 MiB` fits up to `~640 GiB` within S3's 10,000
+/// part limit while keeping Part 1 buffering small).
+const STREAMING_PART_BYTES: usize = 64 << 20;
+/// Maximum concurrent `UploadPart` requests for one streaming multipart upload (`<= 1 GiB` RAM at
+/// `64 MiB` parts).
+const STREAMING_UPLOAD_CONCURRENCY: usize = 16;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct InitiateMultipartXml {
+    upload_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename = "CompleteMultipartUpload")]
+struct CompleteMultipartXml {
+    #[serde(rename = "Part")]
+    parts: Vec<CompletePartXml>,
+}
+
+#[derive(Serialize)]
+struct CompletePartXml {
+    #[serde(rename = "PartNumber")]
+    part_number: usize,
+    #[serde(rename = "ETag")]
+    etag: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CompleteMultipartRespXml {
+    #[serde(rename = "ETag", default)]
+    etag: String,
+}
+
+/// Streaming S3 multipart uploader that keeps only Part 1 (`part_bytes`) in RAM while uploading
+/// Parts `2..N` concurrently to S3. On [`S3MultipartUpload::finish`], the caller supplies the final
+/// header bytes to patch at offset 0 of Part 1, Part 1 is uploaded last, and S3 assembles Parts
+/// `1..=N` atomically. Aborts the multipart upload on error or drop before completion.
+pub struct S3MultipartUpload {
+    config: S3Config,
+    location: String,
+    object_url: String,
+    signer: Arc<Signer<reqsign_aws_v4::Credential>>,
+    part_bytes: usize,
+    concurrency: usize,
+    part1: Vec<u8>,
+    part1_sealed: bool,
+    current: Vec<u8>,
+    upload_id: Option<String>,
+    next_part: usize,
+    completed: Vec<(usize, String)>,
+    tasks: JoinSet<Result<(usize, String), StorageError>>,
+    #[cfg(test)]
+    unsigned: bool,
+}
+
+impl S3MultipartUpload {
+    /// Streams `bytes` into the upload.
+    pub fn write_all(&mut self, mut bytes: &[u8]) -> Result<(), StorageError> {
+        while !bytes.is_empty() {
+            if !self.part1_sealed {
+                let space = self.part_bytes - self.part1.len();
+                let take = bytes.len().min(space);
+                self.part1.extend_from_slice(&bytes[..take]);
+                bytes = &bytes[take..];
+                if !bytes.is_empty() {
+                    self.part1_sealed = true;
+                    self.initiate()?;
+                }
+                continue;
+            }
+            if self.current.is_empty() {
+                self.current.reserve(self.part_bytes);
+            }
+            let space = self.part_bytes - self.current.len();
+            let take = bytes.len().min(space);
+            self.current.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.current.len() == self.part_bytes {
+                let body = std::mem::take(&mut self.current);
+                let part_number = self.next_part;
+                self.next_part += 1;
+                self.spawn_part(part_number, body)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Patches `header_patch` at offset `0` of Part 1, flushes the final part and Part 1, and
+    /// completes the S3 object. Returns the object's ETag.
+    pub fn finish(mut self, header_patch: &[u8]) -> Result<String, StorageError> {
+        if header_patch.len() > self.part1.len() {
+            self.abort_now();
+            return Err(self.upload_error(invalid("header patch is longer than the bytes written")));
+        }
+        self.part1[..header_patch.len()].copy_from_slice(header_patch);
+        let Some(upload_id) = self.upload_id.clone() else {
+            let body = std::mem::take(&mut self.part1);
+            return self.config.put_bytes(&self.location, body);
+        };
+        if !self.current.is_empty() {
+            let body = std::mem::take(&mut self.current);
+            let part_number = self.next_part;
+            self.next_part += 1;
+            if let Err(err) = self.spawn_part(part_number, body) {
+                self.abort_now();
+                return Err(err);
+            }
+        }
+        let part1 = std::mem::take(&mut self.part1);
+        if let Err(err) = self.spawn_part(1, part1) {
+            self.abort_now();
+            return Err(err);
+        }
+        while let Some(joined) = self.config.runtime.block_on(self.tasks.join_next()) {
+            match joined {
+                Ok(Ok(part)) => self.completed.push(part),
+                Ok(Err(err)) => {
+                    self.abort_now();
+                    return Err(err);
+                }
+                Err(err) => {
+                    self.abort_now();
+                    return Err(self.upload_error(io::Error::other(err.to_string())));
+                }
+            }
+        }
+        self.completed.sort_unstable_by_key(|(num, _)| *num);
+        let xml = CompleteMultipartXml {
+            parts: self
+                .completed
+                .iter()
+                .map(|(part_number, etag)| CompletePartXml {
+                    part_number: *part_number,
+                    etag: etag.clone(),
+                })
+                .collect(),
+        };
+        let body = quick_xml::se::to_string(&xml)
+            .map_err(|e| self.upload_error(io::Error::other(e.to_string())))?;
+        let url = format!(
+            "{}?uploadId={}",
+            self.object_url,
+            percent_encode_query(&upload_id)
+        );
+        let resp = match self.send_with_retries(
+            http::Method::POST,
+            &url,
+            body.into_bytes(),
+            Some("application/xml"),
+            false,
+        ) {
+            Ok(resp) => resp,
+            Err(err) => {
+                self.abort_now();
+                return Err(err);
+            }
+        };
+        // Object is now committed on S3; clear upload_id so Drop does not abort.
+        self.upload_id = None;
+        let etag = resp
+            .etag
+            .or_else(|| {
+                let text = String::from_utf8_lossy(&resp.body);
+                quick_xml::de::from_str::<CompleteMultipartRespXml>(&text)
+                    .ok()
+                    .map(|parsed| parsed.etag)
+                    .filter(|s| !s.is_empty())
+            })
+            .ok_or_else(|| self.upload_error(invalid("the store sent no ETag")))?;
+        self.config.etags.forget(&self.location);
+        let _ = self.config.etags.settle(&self.location, &etag);
+        Ok(etag)
+    }
+
+    fn initiate(&mut self) -> Result<(), StorageError> {
+        let url = format!("{}?uploads", self.object_url);
+        let resp = self.send_with_retries(http::Method::POST, &url, Vec::new(), None, false)?;
+        let text = String::from_utf8(resp.body)
+            .map_err(|e| self.upload_error(invalid(&format!("invalid upload response: {e}"))))?;
+        let parsed: InitiateMultipartXml = quick_xml::de::from_str(&text).map_err(|e| {
+            self.upload_error(invalid(&format!(
+                "invalid InitiateMultipartUpload XML: {e}"
+            )))
+        })?;
+        if parsed.upload_id.is_empty() {
+            return Err(self.upload_error(invalid("empty UploadId from S3")));
+        }
+        self.upload_id = Some(parsed.upload_id);
+        Ok(())
+    }
+
+    fn spawn_part(&mut self, part_number: usize, body: Vec<u8>) -> Result<(), StorageError> {
+        if part_number > 10_000 {
+            return Err(self.upload_error(invalid(
+                "S3 multipart upload exceeds 10,000 parts; increase part size",
+            )));
+        }
+        while self.tasks.len() >= self.concurrency {
+            let joined = self
+                .config
+                .runtime
+                .block_on(self.tasks.join_next())
+                .expect("non-empty JoinSet");
+            match joined {
+                Ok(Ok(part)) => self.completed.push(part),
+                Ok(Err(err)) => {
+                    self.abort_now();
+                    return Err(err);
+                }
+                Err(err) => {
+                    self.abort_now();
+                    return Err(self.upload_error(io::Error::other(err.to_string())));
+                }
+            }
+        }
+        let upload_id = self
+            .upload_id
+            .clone()
+            .ok_or_else(|| self.upload_error(invalid("multipart upload not initiated")))?;
+        let url = format!(
+            "{}?partNumber={part_number}&uploadId={}",
+            self.object_url,
+            percent_encode_query(&upload_id)
+        );
+        let config = self.config.clone();
+        let location = self.location.clone();
+        let signer = Arc::clone(&self.signer);
+        #[cfg(test)]
+        let unsigned = self.unsigned;
+        self.tasks.spawn_on(
+            async move {
+                let resp = send_s3_request_with_retries(
+                    &config,
+                    &location,
+                    &signer,
+                    http::Method::PUT,
+                    &url,
+                    body,
+                    None,
+                    true,
+                    #[cfg(test)]
+                    unsigned,
+                )
+                .await?;
+                let etag = resp.etag.ok_or_else(|| StorageError::Upload {
+                    location: location.clone(),
+                    source: invalid("UploadPart response missing ETag"),
+                })?;
+                Ok((part_number, etag))
+            },
+            &self.config.runtime,
+        );
+        Ok(())
+    }
+
+    fn send_with_retries(
+        &self,
+        method: http::Method,
+        url: &str,
+        body: Vec<u8>,
+        content_type: Option<&str>,
+        with_content_md5: bool,
+    ) -> Result<S3HttpResponse, StorageError> {
+        self.config.runtime.block_on(send_s3_request_with_retries(
+            &self.config,
+            &self.location,
+            &self.signer,
+            method,
+            url,
+            body,
+            content_type,
+            with_content_md5,
+            #[cfg(test)]
+            self.unsigned,
+        ))
+    }
+
+    fn abort_now(&mut self) {
+        self.tasks.abort_all();
+        let Some(upload_id) = self.upload_id.take() else {
+            return;
+        };
+        let url = format!(
+            "{}?uploadId={}",
+            self.object_url,
+            percent_encode_query(&upload_id)
+        );
+        let _ = self.config.runtime.block_on(send_s3_request_with_retries(
+            &self.config,
+            &self.location,
+            &self.signer,
+            http::Method::DELETE,
+            &url,
+            Vec::new(),
+            None,
+            false,
+            #[cfg(test)]
+            self.unsigned,
+        ));
+    }
+
+    fn upload_error(&self, source: io::Error) -> StorageError {
+        StorageError::Upload {
+            location: self.location.clone(),
+            source,
+        }
+    }
+}
+
+impl Drop for S3MultipartUpload {
+    fn drop(&mut self) {
+        if self.upload_id.is_some() {
+            self.abort_now();
+        }
+    }
+}
+
+struct S3HttpResponse {
+    etag: Option<String>,
+    body: Vec<u8>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_s3_request_with_retries(
+    config: &S3Config,
+    location: &str,
+    signer: &Signer<reqsign_aws_v4::Credential>,
+    method: http::Method,
+    url: &str,
+    body: Vec<u8>,
+    content_type: Option<&str>,
+    with_content_md5: bool,
+    #[cfg(test)] unsigned: bool,
+) -> Result<S3HttpResponse, StorageError> {
+    let md5_b64 = with_content_md5
+        .then(|| base64::engine::general_purpose::STANDARD.encode(Md5::digest(&body)));
+    let limits = config.limits;
+    let mut delay = limits.backoff;
+    for attempt in 0..limits.tries {
+        let mut req_builder = http::Request::builder()
+            .method(method.clone())
+            .uri(url)
+            .header(http::header::CONTENT_LENGTH, body.len());
+        if let Some(ct) = content_type {
+            req_builder = req_builder.header(http::header::CONTENT_TYPE, ct);
+        }
+        if let Some(ref md5) = md5_b64 {
+            req_builder = req_builder.header("content-md5", md5.as_str());
+        }
+        let mut parts = req_builder
+            .body(())
+            .map_err(|e| StorageError::Upload {
+                location: location.to_string(),
+                source: io::Error::other(e.to_string()),
+            })?
+            .into_parts()
+            .0;
+        #[cfg(test)]
+        let skip_sign = unsigned;
+        #[cfg(not(test))]
+        let skip_sign = false;
+        if !skip_sign {
+            signer
+                .sign(&mut parts, None)
+                .await
+                .map_err(|e| StorageError::Upload {
+                    location: location.to_string(),
+                    source: io::Error::other(format!("S3 request signing failed: {e}")),
+                })?;
+            parts.headers.remove(http::header::HOST);
+        }
+        let mut send_req = config.http.request(method.clone(), url);
+        for (name, value) in &parts.headers {
+            send_req = send_req.header(name, value);
+        }
+        if !body.is_empty() {
+            send_req = send_req.body(body.clone());
+        }
+        let flight = count_in_flight(limits.max_in_flight);
+        let result = tokio::time::timeout(limits.request_timeout, send_req.send()).await;
+        drop(flight);
+        let outcome: Result<S3HttpResponse, (bool, io::Error)> = match result {
+            Err(_) => Err((
+                true,
+                io::Error::new(io::ErrorKind::TimedOut, "S3 upload timed out"),
+            )),
+            Ok(Err(err)) => Err((true, io::Error::other(err.to_string()))),
+            Ok(Ok(resp)) => {
+                let status = resp.status();
+                let etag = resp
+                    .headers()
+                    .get(http::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                match tokio::time::timeout(limits.request_timeout, resp.bytes()).await {
+                    Err(_) => Err((
+                        true,
+                        io::Error::new(io::ErrorKind::TimedOut, "S3 response body timed out"),
+                    )),
+                    Ok(Err(err)) => Err((true, io::Error::other(err.to_string()))),
+                    Ok(Ok(resp_bytes)) => {
+                        if status.is_success() {
+                            count_s3(body.len() as u64);
+                            Ok(S3HttpResponse {
+                                etag,
+                                body: resp_bytes.to_vec(),
+                            })
+                        } else {
+                            let retryable = status.is_server_error()
+                                || status == http::StatusCode::TOO_MANY_REQUESTS
+                                || status == http::StatusCode::REQUEST_TIMEOUT;
+                            let snippet = String::from_utf8_lossy(&resp_bytes);
+                            let snippet = &snippet[..snippet.len().min(200)];
+                            Err((
+                                retryable,
+                                io::Error::other(format!("S3 HTTP {status}: {snippet}")),
+                            ))
+                        }
+                    }
+                }
+            }
+        };
+        match outcome {
+            Ok(ok) => return Ok(ok),
+            Err((retryable, err)) => {
+                count_failed();
+                if !retryable || attempt + 1 == limits.tries {
+                    return Err(StorageError::Upload {
+                        location: location.to_string(),
+                        source: err,
+                    });
+                }
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(3).min(Duration::from_secs(60));
+            }
+        }
+    }
+    unreachable!("limits.tries >= 1")
+}
+
+/// Percent-encodes an S3 key path, leaving `/` and AWS SigV4 unreserved characters untouched.
+fn percent_encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b'/') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Percent-encodes an S3 query parameter value (`uploadId`).
+fn percent_encode_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// An object `s3://bucket/key` of a known size. Every read is one ranged GET; the first learns
@@ -244,11 +845,6 @@ pub struct S3Object {
     /// Requests in flight at once over the config.
     limit: usize,
 }
-
-/// Parts of one upload in flight.
-const UPLOAD_PARTS: usize = 8;
-/// The smallest part of an upload; an object of many parts gets larger ones.
-const PART_BYTES: u64 = 16 << 20;
 
 /// What to do when an object is found replaced.
 pub type ChangeHook = Arc<dyn Fn(u64) + Send + Sync>;

@@ -296,3 +296,155 @@ fn bad_settings_rejected() {
     let no_tries = S3Limits { tries: 0, ..limits };
     assert!(S3Config::new("r", None, true, no_tries, runtime()).is_err());
 }
+
+#[test]
+fn streaming_multipart_patches_part1_and_matches_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, seen) = crate::test_support::serve_store(dir.path());
+    let cfg = config(&server, quick());
+
+    // 1. Small object (<= part_bytes): patches header in memory and writes via single PutObject.
+    let small_loc = "s3://bucket/out/small.jam";
+    let mut small = cfg
+        .start_multipart_upload_with_part_bytes(small_loc, 4096)
+        .unwrap();
+    let expected_small = pattern(1500);
+    let mut body_small = expected_small.clone();
+    body_small[..64].fill(0);
+    small.write_all(&body_small).unwrap();
+    let etag = small.finish(&expected_small[..64]).unwrap();
+    assert_eq!(etag, etag_of(&expected_small));
+    assert_eq!(
+        std::fs::read(dir.path().join("out/small.jam")).unwrap(),
+        expected_small
+    );
+
+    // 2. Large object (> part_bytes): streams Parts 2..N, patches & uploads Part 1 last, assembles
+    // byte-identical object with zero temp files.
+    let big_loc = "s3://bucket/out/big.jam";
+    let mut big = cfg
+        .start_multipart_upload_with_part_bytes(big_loc, 4096)
+        .unwrap();
+    let expected_big = pattern(18_500);
+    let mut body_big = expected_big.clone();
+    body_big[..384].fill(0);
+    for chunk in body_big.chunks(777) {
+        big.write_all(chunk).unwrap();
+    }
+    let big_etag = big.finish(&expected_big[..384]).unwrap();
+    assert_eq!(big_etag, etag_of(&expected_big));
+    assert_eq!(
+        std::fs::read(dir.path().join("out/big.jam")).unwrap(),
+        expected_big
+    );
+    let methods: Vec<String> = lock(&seen)
+        .iter()
+        .filter(|s| s.key == "out/big.jam")
+        .map(|s| s.method.clone())
+        .collect();
+    // Initiate (POST) + 5 parts (PUT) + Complete (POST).
+    assert_eq!(methods.iter().filter(|m| *m == "POST").count(), 2);
+    assert_eq!(methods.iter().filter(|m| *m == "PUT").count(), 5);
+
+    // 3. put_bytes writes small objects like index.json directly.
+    let idx_loc = "s3://bucket/out/index.json";
+    let idx_bytes = b"{\"ok\":true}".to_vec();
+    let idx_etag = cfg.put_bytes(idx_loc, idx_bytes.clone()).unwrap();
+    assert_eq!(idx_etag, etag_of(&idx_bytes));
+    assert_eq!(
+        std::fs::read(dir.path().join("out/index.json")).unwrap(),
+        idx_bytes
+    );
+}
+
+#[test]
+fn streaming_multipart_retries_503_and_aborts_on_403() {
+    // Transient 503 on first UploadPart attempt recovers on retry.
+    let failed_once = Arc::new(AtomicBool::new(false));
+    let parts_store: Arc<Mutex<std::collections::HashMap<u32, Vec<u8>>>> = Arc::default();
+    let server = serve({
+        let (failed_once, parts_store) = (Arc::clone(&failed_once), Arc::clone(&parts_store));
+        move |_, request| {
+            let (_, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
+            let part_num = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("partNumber="))
+                .and_then(|v| v.parse::<u32>().ok());
+            match (request.method.as_str(), part_num) {
+                ("POST", None) if query.starts_with("uploads") => Reply::text(
+                    "<InitiateMultipartUploadResult><UploadId>u1</UploadId></InitiateMultipartUploadResult>"
+                        .into(),
+                ),
+                ("PUT", Some(n)) => {
+                    if n == 2 && !failed_once.swap(true, Ordering::SeqCst) {
+                        return Reply::status(503);
+                    }
+                    assert!(
+                        request.headers.contains_key("content-md5"),
+                        "UploadPart must send Content-MD5"
+                    );
+                    lock(&parts_store).insert(n, request.body.clone());
+                    let mut reply = Reply::status(200);
+                    reply.headers.push(("ETag".into(), format!("\"e{n}\"")));
+                    reply
+                }
+                ("POST", None) => {
+                    let mut reply = Reply::text(
+                        "<CompleteMultipartUploadResult><ETag>&quot;done&quot;</ETag></CompleteMultipartUploadResult>"
+                            .into(),
+                    );
+                    reply.headers.push(("ETag".into(), "\"done\"".into()));
+                    reply
+                }
+                _ => Reply::status(403),
+            }
+        }
+    });
+    let cfg = config(&server, quick());
+    let mut up = cfg
+        .start_multipart_upload_with_part_bytes("s3://bucket/retry.jam", 1024)
+        .unwrap();
+    let expected = pattern(3500);
+    let mut body = expected.clone();
+    body[..64].fill(0);
+    up.write_all(&body).unwrap();
+    assert_eq!(up.finish(&expected[..64]).unwrap(), "\"done\"");
+    let map = lock(&parts_store);
+    let mut assembled = Vec::new();
+    for n in 1..=4u32 {
+        assembled.extend_from_slice(&map[&n]);
+    }
+    assert_eq!(assembled, expected);
+
+    // Permanent 403 on UploadPart aborts the multipart upload via DELETE.
+    let aborted = Arc::new(AtomicBool::new(false));
+    let fail_server = serve({
+        let aborted = Arc::clone(&aborted);
+        move |_, request| {
+            let (_, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
+            match request.method.as_str() {
+                "POST" if query.starts_with("uploads") => Reply::text(
+                    "<InitiateMultipartUploadResult><UploadId>u2</UploadId></InitiateMultipartUploadResult>"
+                        .into(),
+                ),
+                "DELETE" if query.contains("uploadId=u2") => {
+                    aborted.store(true, Ordering::SeqCst);
+                    Reply::status(204)
+                }
+                _ => Reply::status(403),
+            }
+        }
+    });
+    let fail_cfg = config(&fail_server, quick());
+    let mut fail_up = fail_cfg
+        .start_multipart_upload_with_part_bytes("s3://bucket/fail.jam", 1024)
+        .unwrap();
+    let res = fail_up
+        .write_all(&pattern(3000))
+        .and_then(|()| fail_up.finish(&[1; 16]));
+    assert!(res.is_err());
+    assert!(
+        aborted.load(Ordering::SeqCst),
+        "failed multipart must send DELETE abort"
+    );
+}

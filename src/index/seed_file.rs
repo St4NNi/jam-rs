@@ -375,6 +375,59 @@ impl ColorSets {
     }
 }
 
+enum ColorOffsetTable {
+    U32(Vec<u32>),
+    U64(Vec<u64>),
+}
+
+impl ColorOffsetTable {
+    #[inline]
+    fn range(&self, multi_idx: usize) -> Option<Range<usize>> {
+        match self {
+            Self::U32(offsets) => {
+                let start = *offsets.get(multi_idx)? as usize;
+                let end = *offsets.get(multi_idx + 1)? as usize;
+                Some(start..end)
+            }
+            Self::U64(offsets) => {
+                let start = *offsets.get(multi_idx)? as usize;
+                let end = *offsets.get(multi_idx + 1)? as usize;
+                Some(start..end)
+            }
+        }
+    }
+}
+
+/// Pre-decoded multi-entry color-set offset table plus page-verified raw section 4 bytes for O(1)
+/// zero-allocation color-set lookups during resharding.
+pub(crate) struct PinnedColors {
+    entries: u64,
+    offsets: ColorOffsetTable,
+    data: Vec<u8>,
+}
+
+impl PinnedColors {
+    /// Decodes the entries of `id` (singleton or multi-entry) directly into `out`.
+    #[inline]
+    pub(crate) fn decode_into(&self, id: ColorSetId, out: &mut Vec<u32>) -> Result<(), IndexError> {
+        let raw = u64::from(id.0);
+        if raw < self.entries {
+            out.push(id.0);
+            return Ok(());
+        }
+        let multi_idx = (raw - self.entries) as usize;
+        let range = self
+            .offsets
+            .range(multi_idx)
+            .ok_or_else(|| IndexError::format("color set id past the last set"))?;
+        let bytes = self
+            .data
+            .get(range)
+            .ok_or_else(|| IndexError::format("color set offset past section end"))?;
+        decode_color_set(bytes, self.entries, out).ok_or_else(|| IndexError::format("color set"))
+    }
+}
+
 /// Lock-free bitset tracking which pages of an immutable mapped section have already passed
 /// CRC-32 verification in this `SeedFile`.
 struct VerifiedPages {
@@ -1061,10 +1114,109 @@ impl SeedFile {
 
     /// The bytes of the multi-entry color sets and their offsets (sections 3 and 4), or `None`
     /// when both are empty.
+    #[cfg(test)]
     pub(crate) fn color_set_bytes(&self) -> Option<Range<u64>> {
         let parts = [&self.sections[3], &self.sections[4]];
         let present = || parts.into_iter().filter(|part| !part.is_empty());
         Some(present().map(|p| p.start).min()?..present().map(|p| p.end).max()?)
+    }
+
+    /// Reads and page-CRC-verifies the multi-entry color sets (sections 3 and 4) once, decodes all
+    /// Elias-Fano offsets into a compact flat array, and drops section 3 so resharding decodes
+    /// every color set in O(1) without per-slice sorting, EF decoding, or repeat CRC checks.
+    pub(crate) fn extract_pinned_colors(&self) -> Result<PinnedColors, IndexError> {
+        if self.multi_color_sets == 0 {
+            return Ok(PinnedColors {
+                entries: self.entries,
+                offsets: ColorOffsetTable::U32(Vec::new()),
+                data: Vec::new(),
+            });
+        }
+        let sec3 = &self.sections[3];
+        let sec4 = &self.sections[4];
+        let sec3_len = (sec3.end - sec3.start) as usize;
+        let sec4_len = (sec4.end - sec4.start) as usize;
+        let page_bytes = 1usize << self.page_bits;
+        // Read sections 3 and 4 together in one contiguous forward read when adjacent/contiguous.
+        let mut combined = vec![0u8; (sec4.end - sec3.start) as usize];
+        read_exact_ahead(self.source.as_ref(), sec3.start, &mut combined)?;
+        let sec3_bytes = &combined[..sec3_len];
+        let sec4_start = (sec4.start - sec3.start) as usize;
+        let sec4_slice = &combined[sec4_start..sec4_start + sec4_len];
+        for (page, chunk) in sec3_bytes.chunks(page_bytes).enumerate() {
+            self.check_page_crc(&self.offsets_pages, page, chunk, "color set offsets")?;
+            self.offsets_pages.verified.mark_verified(page);
+        }
+        for (page, chunk) in sec4_slice.chunks(page_bytes).enumerate() {
+            self.check_page_crc(&self.color_sets_pages, page, chunk, "color set")?;
+            self.color_sets_pages.verified.mark_verified(page);
+        }
+        let multi = self.multi_color_sets as usize;
+        let dir_bytes = directory_bytes(self.multi_color_sets);
+        let blocks = multi.div_ceil(EF_BLOCK);
+        let use_u32 = sec4_len <= u32::MAX as usize;
+        let mut off32 = if use_u32 {
+            let mut v = Vec::with_capacity(multi + 1);
+            v.push(0u32);
+            v
+        } else {
+            Vec::new()
+        };
+        let mut off64 = if !use_u32 {
+            let mut v = Vec::with_capacity(multi + 1);
+            v.push(0u64);
+            v
+        } else {
+            Vec::new()
+        };
+        let mut decoded_block = Vec::with_capacity(EF_BLOCK + 1);
+        for block in 0..blocks {
+            let dir_at = block * EF_DIR_ENTRY_BYTES as usize;
+            let (base_offset, b_start, b_end) = decode_dir_pair(
+                sec3_bytes
+                    .get(dir_at..dir_at + 2 * EF_DIR_ENTRY_BYTES as usize)
+                    .ok_or_else(|| IndexError::format("color set offsets"))?,
+                sec3_len as u64,
+                sec4_len as u64,
+                dir_bytes,
+            )?;
+            let count = (multi - block * EF_BLOCK).min(EF_BLOCK);
+            decode_ef_block(
+                &sec3_bytes[b_start as usize..b_end as usize],
+                base_offset,
+                count,
+                sec4_len as u64,
+                &mut decoded_block,
+            )?;
+            if use_u32 {
+                off32.extend(decoded_block[1..].iter().map(|&v| v as u32));
+            } else {
+                off64.extend_from_slice(&decoded_block[1..]);
+            }
+        }
+        // Keep only section 4 payload bytes; section 3 is dropped immediately.
+        let data = if sec4_start == 0 {
+            combined.truncate(sec4_len);
+            combined.shrink_to_fit();
+            combined
+        } else {
+            sec4_slice.to_vec()
+        };
+        let offsets = if use_u32 {
+            ColorOffsetTable::U32(off32)
+        } else {
+            ColorOffsetTable::U64(off64)
+        };
+        Ok(PinnedColors {
+            entries: self.entries,
+            offsets,
+            data,
+        })
+    }
+
+    /// The byte range of one section (`0..9`) in the seeds file.
+    pub(crate) fn section_range(&self, index: usize) -> Range<u64> {
+        self.sections[index].clone()
     }
 
     /// Reads the color sets with these ids. Singletons (`id < entries`) are answered directly in

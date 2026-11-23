@@ -22,7 +22,7 @@ pub use etags::{ChangedError, is_changed};
 pub use local::LocalFile;
 pub use mapped::MappedFile;
 pub use pinned::{PinnedPages, PinnedSource};
-pub use s3::{ChangeHook, S3Config, S3Limits, S3Object};
+pub use s3::{ChangeHook, S3Config, S3Limits, S3MultipartUpload, S3Object};
 pub use slice::SliceSource;
 
 use std::io;
@@ -194,6 +194,14 @@ impl ReadAt for Vec<u8> {
 
     fn size(&self) -> u64 {
         self.len() as u64
+    }
+
+    fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        let Some(slice) = slice_at(self, offset, length) else {
+            return false;
+        };
+        visit(slice);
+        true
     }
 }
 
@@ -402,5 +410,9 @@ mod tests {
         assert_eq!(ab, bb);
         assert!(!boxed.prefers_batched_reads(0, 10));
         assert!(!arc.prefers_batched_reads(0, 10));
+        let mut mapped = Vec::new();
+        assert!(arc.with_mapped(10, 5, &mut |bytes| mapped = bytes.to_vec()));
+        assert_eq!(mapped, [10, 11, 12, 13, 14]);
+        assert!(!arc.with_mapped(96, 5, &mut |_| {}));
     }
 }

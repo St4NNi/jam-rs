@@ -282,7 +282,7 @@ impl ShardStorage {
         Ok(BlockCache::open(&config, self.runtime.handle().clone())?)
     }
 
-    fn s3(&self) -> Result<&S3Config, CliError> {
+    pub(super) fn s3(&self) -> Result<&S3Config, CliError> {
         if let Some(config) = self.s3.get() {
             return Ok(config);
         }

@@ -529,6 +529,10 @@ pub fn serve_store(root: &Path) -> (Server, Arc<Mutex<Vec<Seen>>>) {
                 reply.headers.push(("ETag".into(), etag_of(&request.body)));
                 reply
             }
+            ("DELETE", _) if query.contains("uploadId=") => {
+                parts.lock().unwrap().retain(|(of, _), _| *of != key);
+                Reply::status(204)
+            }
             _ => Reply::status(403),
         }
     });

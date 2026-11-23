@@ -101,7 +101,8 @@ struct BuildArgs {
 #[derive(Debug, Args)]
 #[command(group = clap::ArgGroup::new("split").required(true))]
 struct ReshardArgs {
-    /// The index directory to create; it must not exist yet
+    /// The index directory to create (must not exist yet), or an s3://bucket/prefix destination
+    /// for zero-temp streaming multipart upload
     #[arg(short, long)]
     output: PathBuf,
     /// Index files NAME.jam, index directories of earlier reshards, or s3://bucket/prefix/NAME.jam
@@ -331,7 +332,18 @@ fn write_filter_file(index: &Path, threads: usize) -> Result<(), CliError> {
 
 fn run_reshard(args: &ReshardArgs) -> Result<(), CliError> {
     raise_open_files()?;
-    let (threads, temp_dir) = args.common.resolve(&args.output)?;
+    let output_is_s3 = super::storage::is_s3(&args.output);
+    let (threads, temp_dir) = if output_is_s3 {
+        let threads = super::thread_count(args.common.threads)?;
+        let temp_dir = args
+            .common
+            .temp_dir
+            .clone()
+            .unwrap_or_else(std::env::temp_dir);
+        (threads, temp_dir)
+    } else {
+        args.common.resolve(&args.output)?
+    };
     let split = match (args.shards, args.max_seed_locations) {
         (Some(shards), _) => Split::Shards(shards),
         (None, Some(limit)) => Split::MaxSeedLocations(limit),
@@ -347,8 +359,8 @@ fn run_reshard(args: &ReshardArgs) -> Result<(), CliError> {
         threads,
         temporary_directory: temp_dir,
     };
-    let any_s3 = args.inputs.iter().any(|path| super::storage::is_s3(path));
-    let index = if any_s3 || args.sequence_base.is_some() {
+    let any_s3_input = args.inputs.iter().any(|path| super::storage::is_s3(path));
+    let index = if output_is_s3 || any_s3_input || args.sequence_base.is_some() {
         let storage = ShardStorage::new()?;
         let mut locations = Vec::with_capacity(args.inputs.len());
         for input in &args.inputs {
@@ -370,7 +382,18 @@ fn run_reshard(args: &ReshardArgs) -> Result<(), CliError> {
                 locations.push(Location::File(input.clone()));
             }
         }
-        options.reshard_locations(&locations, &args.output, args.sequence_base.as_deref())?
+        if output_is_s3 {
+            let out_s3 = args.output.to_string_lossy();
+            let s3_cfg = storage.s3()?;
+            options.reshard_locations_to_s3(
+                &locations,
+                &out_s3,
+                s3_cfg,
+                args.sequence_base.as_deref(),
+            )?
+        } else {
+            options.reshard_locations(&locations, &args.output, args.sequence_base.as_deref())?
+        }
     } else {
         reshard(&args.inputs, &args.output, &options)?
     };
@@ -564,5 +587,30 @@ mod tests {
                 "s3://pt-indexes/indexes/spire-300k/batches/b0000/b0000.jam"
             )]
         );
+
+        let direct = Cli::try_parse_from([
+            "jam",
+            "index",
+            "reshard",
+            "-o",
+            "s3://pt-spire-v3-indexes/shards/s00",
+            "--shards",
+            "1",
+            "s3://pt-spire-v3-indexes/batches/b0000/b0000.jam",
+        ]);
+        let Ok(Cli {
+            command: Command::Index(args),
+        }) = direct
+        else {
+            panic!("reshard -o s3:// did not parse");
+        };
+        let IndexCommand::Reshard(reshard) = args.command else {
+            panic!("not reshard");
+        };
+        assert_eq!(
+            reshard.output.to_string_lossy(),
+            "s3://pt-spire-v3-indexes/shards/s00"
+        );
+        assert!(reshard.sequence_base.is_none());
     }
 }

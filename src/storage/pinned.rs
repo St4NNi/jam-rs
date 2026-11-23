@@ -305,14 +305,33 @@ mod tests {
         rest[3_000..7_000].fill(0);
         let source = PinnedSource::new(pinned, 3_000..7_000, Arc::new(rest.clone()));
         assert_eq!(source.size(), 10_000);
-        // A pin in memory lends the bytes that lie wholly inside it.
+        // In-memory Vec<u8> pins lend their mapped bytes directly; unmapped sources do not.
+        let mut seen_vec = Vec::new();
+        assert!(source.with_mapped(3_100, 50, &mut |bytes| seen_vec = bytes.to_vec()));
+        assert_eq!(seen_vec, data[3_100..3_150]);
+        assert!(!source.with_mapped(2_990, 20, &mut |_| {}));
+        struct Unmapped(Vec<u8>);
+        impl ReadAt for Unmapped {
+            fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+                self.0.read_exact_at(offset, buffer)
+            }
+            fn size(&self) -> u64 {
+                self.0.size()
+            }
+        }
+        let unmapped = PinnedSource::new(
+            Arc::new(Unmapped(data[3_000..7_000].to_vec())),
+            3_000..7_000,
+            Arc::new(Unmapped(rest.clone())),
+        );
+        assert!(!unmapped.with_mapped(3_100, 50, &mut |_| {}));
+        // A MappedFile pin also lends the bytes that lie wholly inside it.
         let lent = super::super::MappedFile::read_from(&data[3_000..7_000].to_vec()).unwrap();
         let lent = PinnedSource::new(Arc::new(lent), 3_000..7_000, Arc::new(rest));
         let mut seen = Vec::new();
         assert!(lent.with_mapped(3_100, 50, &mut |bytes| seen = bytes.to_vec()));
         assert_eq!(seen, data[3_100..3_150]);
         assert!(!lent.with_mapped(2_990, 20, &mut |_| {}));
-        assert!(!source.with_mapped(3_100, 50, &mut |_| {}));
         // Stacked mapped pins (e.g., sketch in RAM underneath locators on SSD) lend both ranges.
         let second = super::super::MappedFile::read_from(&data[7_000..9_000].to_vec()).unwrap();
         let stacked = PinnedSource::new(Arc::new(second), 7_000..9_000, Arc::new(lent));

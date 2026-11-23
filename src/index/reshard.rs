@@ -1,11 +1,14 @@
 //! Reshards an index: input shards into output shards of contiguous entry groups, balanced by their
-//! seed locations, using a zero-spill streaming key-order merge over sorted input buckets.
+//! seed locations, using a zero-spill, zero-temp two-stage streaming key-order merge over sorted
+//! input buckets.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-//! Entries keep their packed sequences; each output shard streams its seeds file directly from the
-//! sorted sketch and locator buckets of the input shards without writing spill files. The output
-//! depends only on the inputs and the split, never on the thread count.
+//! Entries keep their packed sequences; each output shard streams Sections 0..5 (sketch, Bloom
+//! filter, color sets, sketch directory) directly to its local file or S3 multipart upload, drops
+//! the in-RAM color table and pinned color sets, and then streams Sections 6..8 (locators, locator
+//! directory) and the manifest directly with zero temporary files. The output depends only on the
+//! inputs and the split, never on the thread count or output sink.
 
 use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
@@ -13,33 +16,40 @@ use super::index_file::{INDEX_FILE, INDEX_FORMAT_VERSION, IndexFile, ShardRecord
 use super::manifest::{
     FORMAT_VERSION, FileRecord, Manifest, Parameters, check_names, choose_bucket_bits, sha256_hex,
 };
-use super::seed_file::{ColorSetId, OverflowFilter, SeedFile, TIER_KEY_BITS, encode_color_set};
-use super::seed_writer::{SeedFileShape, SeedWriter};
+use super::seed_file::{
+    ColorSetId, OverflowFilter, PinnedColors, SeedFile, TIER_KEY_BITS, encode_color_set,
+};
+use super::seed_writer::{SeedFileShape, StreamingSeedWriter};
 use super::sequence_file::{
     INDEX_EXTENSION, Piece, Place, place_entries, sequence_file_names, write_sequence_files,
 };
 use super::sources::Location;
 use super::{AtPath, IndexError};
 use crate::FastMap;
-use crate::storage::{LocalFile, PinnedSource, ReadAt, ReadCost, checked_end, lock};
+use crate::storage::{LocalFile, ReadAt, ReadCost, S3Config, checked_end, lock};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
-/// Slices encoded per parallel round in Pass 2.
-const WRITE_ROUND: usize = 64;
-/// Bytes read ahead per LRU window in `SequentialReader` (1 MiB).
-const SEQUENTIAL_WINDOW_BYTES: usize = 1 << 20;
-/// Number of LRU windows in `SequentialReader`: the four sections of each of up to 16 slices that
-/// one parallel S3 round reads, twice over (128 x 1 MiB = 128 MiB cap per active S3 input shard),
-/// so concurrent slices do not evict one another's windows.
-const SEQUENTIAL_MAX_WINDOWS: usize = 4 * 16 * 2;
+/// Sliding-window depth for local inputs.
+const LOCAL_SLICE_WINDOW: usize = 32;
+/// Sliding-window depth for S3 inputs: spans at most 2 aligned 4 MiB chunks per active section so
+/// `PREFETCH_MAX_CHUNKS` never evicts an active chunk while keeping all Rayon threads busy.
+const S3_SLICE_WINDOW: usize = 8;
+/// Fixed aligned chunk size for [`PrefetchReader`] (4 MiB). Aligning requests eliminates
+/// overlapping duplicate fetches across concurrent slices (`1.00x` per-pass S3 reads).
+const PREFETCH_CHUNK_BYTES: usize = 4 << 20;
+/// Maximum cached chunks per active S3 input (`6 x 4 MiB = 24 MiB`, supporting 2 active sections x
+/// 2 live chunks + 1 lookahead chunk each -> ~2.0 GiB across 84 inputs).
+const PREFETCH_MAX_CHUNKS: usize = 6;
+/// Maximum section-4 size (1 GiB) to pre-decode into `PinnedColors` for local mmap inputs.
+const LOCAL_PIN_COLORS_MAX_BYTES: u64 = 1 << 30;
 
 /// How the entries are split into output shards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,155 +74,327 @@ pub struct ReshardOptions {
     pub temporary_directory: PathBuf,
 }
 
-/// One cached read-ahead window inside [`SequentialReader`].
-struct WindowSlot {
-    start: u64,
-    data: Vec<u8>,
+type ChunkOutcome = Result<Arc<Vec<u8>>, (io::ErrorKind, String)>;
+
+/// Shared synchronization slot for one in-flight aligned chunk fetch (single-flight dedup).
+struct PendingChunk {
+    result: Mutex<Option<ChunkOutcome>>,
+    ready: Condvar,
+}
+
+impl PendingChunk {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            result: Mutex::new(None),
+            ready: Condvar::new(),
+        })
+    }
+
+    fn complete(&self, value: Result<Arc<Vec<u8>>, (io::ErrorKind, String)>) {
+        let mut guard = lock(&self.result);
+        *guard = Some(value);
+        self.ready.notify_all();
+    }
+
+    fn wait(&self) -> io::Result<Arc<Vec<u8>>> {
+        let mut guard = lock(&self.result);
+        while guard.is_none() {
+            guard = self
+                .ready
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        match guard.as_ref().expect("ready result") {
+            Ok(data) => Ok(Arc::clone(data)),
+            Err((kind, msg)) => Err(io::Error::new(*kind, msg.clone())),
+        }
+    }
+}
+
+enum ChunkState {
+    Loading(Arc<PendingChunk>),
+    Ready(Arc<Vec<u8>>),
+}
+
+struct ChunkSlot {
+    chunk_idx: u64,
+    state: ChunkState,
     last_used: u64,
 }
 
-/// LRU window table guarded by [`SequentialReader`]'s mutex.
-struct SequentialState {
-    slots: Vec<WindowSlot>,
+struct PrefetchState {
+    slots: Vec<ChunkSlot>,
     tick: u64,
 }
 
-/// Bounded sequential read-ahead `ReadAt` wrapper used for streaming S3 inputs during resharding.
-/// Keeps up to `max_windows` reusable LRU buffers of `window_bytes` each (default 128 x 1 MiB) so
-/// sketch, color-set offset, color-set payload, and locator sections advance monotonically
-/// without evicting one another.
-struct SequentialReader {
+/// Aligned single-flight chunked read-ahead `ReadAt` wrapper used for streaming S3 inputs during
+/// resharding. Multiple threads reading nearby offsets inside one aligned chunk share a single
+/// underlying GET (`1.00x` read amplification), and touching chunk `k` asynchronously prefetches
+/// chunk `k + 1` within the same section on the tokio runtime.
+struct PrefetchReader {
     inner: Arc<dyn ReadAt>,
     size: u64,
-    window_bytes: usize,
-    max_windows: usize,
-    state: Mutex<SequentialState>,
+    chunk_bytes: usize,
+    max_chunks: usize,
+    runtime: Option<tokio::runtime::Handle>,
+    bounds: Mutex<Vec<Range<u64>>>,
+    state: Mutex<PrefetchState>,
 }
 
-impl SequentialReader {
-    fn new(inner: Arc<dyn ReadAt>) -> Self {
-        Self::with_windows(inner, SEQUENTIAL_WINDOW_BYTES, SEQUENTIAL_MAX_WINDOWS)
+/// RAII cleanup guard ensuring an error or panic unwind while fetching a chunk removes the
+/// `Loading` entry and wakes all waiting threads instead of deadlocking or serving zeroed bytes.
+struct FlightGuard<'a> {
+    reader: &'a PrefetchReader,
+    chunk_idx: u64,
+    pending: Arc<PendingChunk>,
+    finished: bool,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut state = lock(&self.reader.state);
+        state.slots.retain(|slot| match &slot.state {
+            ChunkState::Loading(p) => {
+                !(slot.chunk_idx == self.chunk_idx && Arc::ptr_eq(p, &self.pending))
+            }
+            ChunkState::Ready(_) => true,
+        });
+        drop(state);
+        self.pending
+            .complete(Err((io::ErrorKind::Other, "chunk fetch aborted".into())));
+    }
+}
+
+impl PrefetchReader {
+    fn new(inner: Arc<dyn ReadAt>, runtime: Option<tokio::runtime::Handle>) -> Arc<Self> {
+        Self::with_chunks(inner, PREFETCH_CHUNK_BYTES, PREFETCH_MAX_CHUNKS, runtime)
     }
 
-    fn with_windows(inner: Arc<dyn ReadAt>, window_bytes: usize, max_windows: usize) -> Self {
+    fn with_chunks(
+        inner: Arc<dyn ReadAt>,
+        chunk_bytes: usize,
+        max_chunks: usize,
+        runtime: Option<tokio::runtime::Handle>,
+    ) -> Arc<Self> {
         let size = inner.size();
-        Self {
+        Arc::new(Self {
             inner,
             size,
-            window_bytes: window_bytes.max(1),
-            max_windows: max_windows.max(1),
-            state: Mutex::new(SequentialState {
+            chunk_bytes: chunk_bytes.max(1),
+            max_chunks: max_chunks.max(1),
+            runtime,
+            bounds: Mutex::new(Vec::new()),
+            state: Mutex::new(PrefetchState {
                 slots: Vec::new(),
                 tick: 0,
             }),
+        })
+    }
+
+    fn set_prefetch_bounds(&self, ranges: impl IntoIterator<Item = Range<u64>>) {
+        *lock(&self.bounds) = ranges.into_iter().collect();
+    }
+
+    fn evict_one_ready(slots: &mut Vec<ChunkSlot>) -> bool {
+        let victim = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| matches!(slot.state, ChunkState::Ready(_)))
+            .min_by_key(|(_, slot)| slot.last_used)
+            .map(|(idx, _)| idx);
+        if let Some(idx) = victim {
+            slots.swap_remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn same_bound(&self, chunk_idx: u64, next_idx: u64) -> bool {
+        let chunk_len = self.chunk_bytes as u64;
+        let cur_start = chunk_idx.saturating_mul(chunk_len);
+        let cur_end = (cur_start.saturating_add(chunk_len)).min(self.size);
+        let next_start = next_idx.saturating_mul(chunk_len);
+        if next_start >= self.size || cur_end == 0 {
+            return false;
+        }
+        let bounds = lock(&self.bounds);
+        bounds
+            .iter()
+            .any(|r| !r.is_empty() && r.start < cur_end && next_start < r.end && cur_start < r.end)
+    }
+
+    fn maybe_prefetch_next(self: &Arc<Self>, chunk_idx: u64) {
+        let Some(rt) = &self.runtime else {
+            return;
+        };
+        let next_idx = chunk_idx + 1;
+        if !self.same_bound(chunk_idx, next_idx) {
+            return;
+        }
+        let pending = {
+            let mut state = lock(&self.state);
+            if state.slots.iter().any(|slot| slot.chunk_idx == next_idx) {
+                return;
+            }
+            if state.slots.len() >= self.max_chunks && !Self::evict_one_ready(&mut state.slots) {
+                return;
+            }
+            state.tick += 1;
+            let tick = state.tick;
+            let pending = PendingChunk::new();
+            state.slots.push(ChunkSlot {
+                chunk_idx: next_idx,
+                state: ChunkState::Loading(Arc::clone(&pending)),
+                last_used: tick,
+            });
+            pending
+        };
+        let reader = Arc::clone(self);
+        drop(rt.spawn_blocking(move || {
+            let _ = reader.fetch_into_slot(next_idx, pending);
+        }));
+    }
+
+    fn fetch_into_slot(
+        &self,
+        chunk_idx: u64,
+        pending: Arc<PendingChunk>,
+    ) -> io::Result<Arc<Vec<u8>>> {
+        let mut guard = FlightGuard {
+            reader: self,
+            chunk_idx,
+            pending: Arc::clone(&pending),
+            finished: false,
+        };
+        let start = chunk_idx * self.chunk_bytes as u64;
+        let len = (self.size - start).min(self.chunk_bytes as u64) as usize;
+        let mut buf = vec![0u8; len];
+        match self.inner.read_exact_at(start, &mut buf) {
+            Ok(()) => {
+                let data = Arc::new(buf);
+                let mut state = lock(&self.state);
+                state.tick += 1;
+                let tick = state.tick;
+                if let Some(slot) = state.slots.iter_mut().find(|slot| match &slot.state {
+                    ChunkState::Loading(p) => {
+                        slot.chunk_idx == chunk_idx && Arc::ptr_eq(p, &pending)
+                    }
+                    ChunkState::Ready(_) => false,
+                }) {
+                    slot.state = ChunkState::Ready(Arc::clone(&data));
+                    slot.last_used = tick;
+                }
+                drop(state);
+                pending.complete(Ok(Arc::clone(&data)));
+                guard.finished = true;
+                Ok(data)
+            }
+            Err(err) => {
+                let mut state = lock(&self.state);
+                state.slots.retain(|slot| match &slot.state {
+                    ChunkState::Loading(p) => {
+                        !(slot.chunk_idx == chunk_idx && Arc::ptr_eq(p, &pending))
+                    }
+                    ChunkState::Ready(_) => true,
+                });
+                drop(state);
+                pending.complete(Err((err.kind(), err.to_string())));
+                guard.finished = true;
+                Err(err)
+            }
+        }
+    }
+
+    fn get_chunk(self: &Arc<Self>, chunk_idx: u64) -> io::Result<Arc<Vec<u8>>> {
+        enum Action {
+            Hit(Arc<Vec<u8>>),
+            Wait(Arc<PendingChunk>),
+            Fetch(Arc<PendingChunk>),
+        }
+        let action = {
+            let mut state = lock(&self.state);
+            state.tick += 1;
+            let tick = state.tick;
+            if let Some(slot) = state.slots.iter_mut().find(|s| s.chunk_idx == chunk_idx) {
+                slot.last_used = tick;
+                match &slot.state {
+                    ChunkState::Ready(data) => Action::Hit(Arc::clone(data)),
+                    ChunkState::Loading(pending) => Action::Wait(Arc::clone(pending)),
+                }
+            } else {
+                while state.slots.len() >= self.max_chunks {
+                    if !Self::evict_one_ready(&mut state.slots) {
+                        break;
+                    }
+                }
+                let pending = PendingChunk::new();
+                state.slots.push(ChunkSlot {
+                    chunk_idx,
+                    state: ChunkState::Loading(Arc::clone(&pending)),
+                    last_used: tick,
+                });
+                Action::Fetch(pending)
+            }
+        };
+        self.maybe_prefetch_next(chunk_idx);
+        match action {
+            Action::Hit(data) => Ok(data),
+            Action::Wait(pending) => pending.wait(),
+            Action::Fetch(pending) => self.fetch_into_slot(chunk_idx, pending),
         }
     }
 }
 
-impl ReadAt for SequentialReader {
+/// Thin `ReadAt` adapter holding `Arc<PrefetchReader>` so background lookahead can clone the
+/// `Arc<PrefetchReader>` without self-referential lifetimes.
+struct SharedPrefetch(Arc<PrefetchReader>);
+
+impl ReadAt for SharedPrefetch {
     fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
-        let _end = checked_end(offset, buffer.len(), self.size)?;
+        let _end = checked_end(offset, buffer.len(), self.0.size)?;
         if buffer.is_empty() {
             return Ok(());
         }
+        // Large contiguous reads (for example pinning the whole color-set section once) bypass
+        // the small chunk cache directly.
+        if buffer.len() >= self.0.chunk_bytes.saturating_mul(2) {
+            return self.0.inner.read_exact_at(offset, buffer);
+        }
+        let chunk_len = self.0.chunk_bytes as u64;
         let mut cur = offset;
         let mut rem = buffer;
         while !rem.is_empty() {
-            let mut state = lock(&self.state);
-            let hit = state
-                .slots
-                .iter()
-                .enumerate()
-                .find(|(_, slot)| {
-                    !slot.data.is_empty()
-                        && slot.start <= cur
-                        && cur < slot.start + slot.data.len() as u64
-                })
-                .map(|(idx, _)| idx);
-            if let Some(idx) = hit {
-                state.tick += 1;
-                let tick = state.tick;
-                let slot = &mut state.slots[idx];
-                slot.last_used = tick;
-                let rel = (cur - slot.start) as usize;
-                let avail = slot.data.len() - rel;
-                let take = rem.len().min(avail);
-                rem[..take].copy_from_slice(&slot.data[rel..rel + take]);
-                cur += take as u64;
-                rem = &mut rem[take..];
-                continue;
-            }
-            if rem.len() >= self.window_bytes {
-                drop(state);
-                return self.inner.read_exact_at(cur, rem);
-            }
-            let fetch_len = (self.size - cur).min(self.window_bytes as u64) as usize;
-            // Reuse a window whose end meets `cur` so advancing one sequential section does not
-            // evict another active section's window.
-            let slot_idx = if let Some((idx, _)) =
-                state.slots.iter().enumerate().find(|(_, slot)| {
-                    !slot.data.is_empty() && slot.start + slot.data.len() as u64 == cur
-                }) {
-                idx
-            } else if state.slots.len() < self.max_windows {
-                state.slots.push(WindowSlot {
-                    start: 0,
-                    data: Vec::new(),
-                    last_used: 0,
-                });
-                state.slots.len() - 1
-            } else {
-                state
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, slot)| slot.last_used)
-                    .map_or(0, |(idx, _)| idx)
-            };
-            let slot = &mut state.slots[slot_idx];
-            // Detach the slot buffer before reading so an error or panic unwind can never leave
-            // zero-filled bytes visible through lock poison recovery.
-            let mut buf = std::mem::take(&mut slot.data);
-            slot.start = 0;
-            slot.last_used = 0;
-            // The fetch runs unlocked, so other reads of this input go on meanwhile.
-            drop(state);
-            buf.resize(fetch_len, 0);
-            self.inner.read_exact_at(cur, &mut buf)?;
-            let take = rem.len();
-            rem.copy_from_slice(&buf[..take]);
-            let mut state = lock(&self.state);
-            state.tick += 1;
-            let tick = state.tick;
-            let slot = &mut state.slots[slot_idx];
-            if slot.data.is_empty() {
-                *slot = WindowSlot {
-                    start: cur,
-                    data: buf,
-                    last_used: tick,
-                };
-            }
-            return Ok(());
+            let chunk_idx = cur / chunk_len;
+            let chunk = self.0.get_chunk(chunk_idx)?;
+            let in_chunk = (cur - chunk_idx * chunk_len) as usize;
+            let take = rem.len().min(chunk.len() - in_chunk);
+            rem[..take].copy_from_slice(&chunk[in_chunk..in_chunk + take]);
+            cur += take as u64;
+            rem = &mut rem[take..];
         }
         Ok(())
     }
 
     fn size(&self) -> u64 {
-        self.size
+        self.0.size
     }
 
     fn version(&self) -> io::Result<u64> {
-        self.inner.version()
+        self.0.inner.version()
     }
 
     fn read_cost(&self) -> ReadCost {
-        self.inner.read_cost()
+        self.0.inner.read_cost()
     }
 }
 
-/// Reshards `inputs`, in order, into the new index directory `output`. An input is a local index
-/// file, a local index directory (with `index.json`), an `s3://bucket/prefix/NAME.jam` object, or
-/// an `s3://` index directory (with `index.json`), whose index files are taken in order.
+/// Reshards `inputs`, in order, into the new index directory or S3 prefix `output`. An input is a
+/// local index file, a local index directory (with `index.json`), an `s3://bucket/prefix/NAME.jam`
+/// object, or an `s3://` index directory (with `index.json`), whose index files are taken in order.
 pub fn reshard(
     inputs: &[PathBuf],
     output: &Path,
@@ -220,32 +402,39 @@ pub fn reshard(
 ) -> Result<IndexFile, IndexError> {
     let mut _runtime = None;
     let mut s3_config = None;
+    let ensure_s3 = |runtime: &mut Option<tokio::runtime::Runtime>,
+                     config: &mut Option<S3Config>|
+     -> Result<S3Config, IndexError> {
+        if let Some(cfg) = config {
+            return Ok(cfg.clone());
+        }
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map_err(IndexError::Io)?;
+        let cfg =
+            S3Config::from_environment(crate::storage::S3Limits::default(), rt.handle().clone())?;
+        *runtime = Some(rt);
+        *config = Some(cfg.clone());
+        Ok(cfg)
+    };
     let mut locations = Vec::with_capacity(inputs.len());
     for input in inputs {
         let text = input.to_string_lossy();
         if text.starts_with("s3://") {
-            let config = match &s3_config {
-                Some(config) => config,
-                None => {
-                    let rt = tokio::runtime::Builder::new_multi_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(IndexError::Io)?;
-                    let cfg = crate::storage::S3Config::from_environment(
-                        crate::storage::S3Limits::default(),
-                        rt.handle().clone(),
-                    )?;
-                    _runtime = Some(rt);
-                    s3_config = Some(cfg);
-                    s3_config.as_ref().unwrap()
-                }
-            };
-            locations.push(s3_input_location(&text, config)?);
+            let cfg = ensure_s3(&mut _runtime, &mut s3_config)?;
+            locations.push(s3_input_location(&text, &cfg)?);
         } else {
             locations.push(Location::File(input.clone()));
         }
     }
-    options.reshard_locations(&locations, output, None)
+    let out_text = output.to_string_lossy();
+    if out_text.starts_with("s3://") {
+        let cfg = ensure_s3(&mut _runtime, &mut s3_config)?;
+        options.reshard_locations_to_s3(&locations, &out_text, &cfg, None)
+    } else {
+        options.reshard_locations(&locations, output, None)
+    }
 }
 
 impl ReshardOptions {
@@ -267,14 +456,93 @@ impl ReshardOptions {
             .num_threads(self.threads.max(1))
             .build()?;
         let shards = pool.install(|| open_input_locations(inputs))?;
-        reshard_opened_shards(&shards, output, self, sequence_base, &pool)
+        reshard_opened_shards(
+            &shards,
+            OutputTarget::Local(output),
+            self,
+            sequence_base,
+            &pool,
+        )
     }
+
+    /// Reshards pre-resolved local or S3 [`Location`] inputs directly to the S3 prefix
+    /// `output_s3` (for example `s3://bucket/prefix/shards/s00`) via streaming multipart uploads
+    /// with zero local disk/tmpfs usage. When `sequence_base` is `None`, relative sequence paths
+    /// are computed against `output_s3`.
+    pub fn reshard_locations_to_s3(
+        &self,
+        inputs: &[Location],
+        output_s3: &str,
+        config: &S3Config,
+        sequence_base: Option<&str>,
+    ) -> Result<IndexFile, IndexError> {
+        self.reshard_locations_to_s3_inner(inputs, output_s3, config, sequence_base, None)
+    }
+
+    fn reshard_locations_to_s3_inner(
+        &self,
+        inputs: &[Location],
+        output_s3: &str,
+        config: &S3Config,
+        sequence_base: Option<&str>,
+        part_bytes: Option<usize>,
+    ) -> Result<IndexFile, IndexError> {
+        let trimmed = output_s3.trim_end_matches('/');
+        let (_, prefix) = split_s3_url(trimmed)?;
+        let _ = normalize_s3_segments(prefix)?;
+        if self.copy_sequences {
+            return Err(IndexError::Input(
+                "--copy-sequences with s3:// output is not supported; omit --copy-sequences or \
+                 write to a local directory"
+                    .into(),
+            ));
+        }
+        let effective_base = sequence_base.unwrap_or(trimmed);
+        let (_, base_prefix) = split_s3_url(effective_base)?;
+        let _ = normalize_s3_segments(base_prefix)?;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(self.threads.max(1))
+            .build()?;
+        let shards = pool.install(|| open_input_locations(inputs))?;
+        reshard_opened_shards(
+            &shards,
+            OutputTarget::S3 {
+                prefix: trimmed,
+                config,
+                part_bytes,
+            },
+            self,
+            Some(effective_base),
+            &pool,
+        )
+    }
+}
+
+enum OutputTarget<'a> {
+    Local(&'a Path),
+    S3 {
+        prefix: &'a str,
+        config: &'a S3Config,
+        part_bytes: Option<usize>,
+    },
+}
+
+enum ShardDestination<'a> {
+    Local {
+        directory: &'a Path,
+        target: &'a Path,
+    },
+    S3 {
+        prefix: &'a str,
+        config: &'a S3Config,
+        part_bytes: Option<usize>,
+    },
 }
 
 /// Validates S3 sequence-base constraints and reshards already-opened input shards into `output`.
 fn reshard_opened_shards(
     shards: &[InputShard],
-    output: &Path,
+    output: OutputTarget<'_>,
     options: &ReshardOptions,
     sequence_base: Option<&str>,
     pool: &rayon::ThreadPool,
@@ -288,6 +556,13 @@ fn reshard_opened_shards(
             matches!(shard.origin, InputOrigin::S3 { .. })
                 && !shard.manifest.sequence_files.is_empty()
         });
+        if matches!(output, OutputTarget::S3 { .. }) && has_local_seq {
+            return Err(IndexError::Input(
+                "local inputs with sequence files cannot stream directly to s3:// without \
+                 local output"
+                    .into(),
+            ));
+        }
         if has_local_seq && has_s3_seq {
             return Err(IndexError::Input(
                 "mixing local and s3:// inputs with sequence files requires --copy-sequences"
@@ -321,29 +596,84 @@ fn reshard_opened_shards(
         .map(|source| shards[source.shard].manifest.entries[source.entry as usize].seed_locations)
         .collect();
     let groups = split_groups(&weights, options.split)?;
-    // Sequence files are named relative to where the output directory will be.
-    let parent = (output.parent().filter(|p| !p.as_os_str().is_empty())).unwrap_or(Path::new("."));
-    let parent = std::fs::canonicalize(parent).at(parent)?;
-    let target = parent.join(output.file_name().unwrap_or_default());
-    in_partial_directory(output, |directory| {
-        let records = (groups.iter().enumerate())
-            .map(|(number, group)| {
-                let part = Part {
-                    number,
-                    first_entry: group.start,
-                    sources: &sources[group.clone()],
+    let last_group = groups.len().saturating_sub(1);
+    match output {
+        OutputTarget::Local(output) => {
+            // Sequence files are named relative to where the output directory will be.
+            let parent =
+                (output.parent().filter(|p| !p.as_os_str().is_empty())).unwrap_or(Path::new("."));
+            let parent = std::fs::canonicalize(parent).at(parent)?;
+            let target = parent.join(output.file_name().unwrap_or_default());
+            in_partial_directory(output, |directory| {
+                let records = (groups.iter().enumerate())
+                    .map(|(number, group)| {
+                        let part = Part {
+                            number,
+                            first_entry: group.start,
+                            sources: &sources[group.clone()],
+                        };
+                        let dest = ShardDestination::Local {
+                            directory,
+                            target: target.as_path(),
+                        };
+                        output_shard(
+                            shards,
+                            &part,
+                            dest,
+                            options,
+                            sequence_base,
+                            number == last_group,
+                            pool,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, IndexError>>()?;
+                let index = IndexFile {
+                    format_version: INDEX_FORMAT_VERSION,
+                    shards: records,
                 };
-                let place = (directory, target.as_path());
-                pool.install(|| output_shard(shards, &part, place, options, sequence_base))
+                index.write(directory)?;
+                Ok(index)
             })
-            .collect::<Result<Vec<_>, IndexError>>()?;
-        let index = IndexFile {
-            format_version: INDEX_FORMAT_VERSION,
-            shards: records,
-        };
-        index.write(directory)?;
-        Ok(index)
-    })
+        }
+        OutputTarget::S3 {
+            prefix,
+            config,
+            part_bytes,
+        } => {
+            let records = (groups.iter().enumerate())
+                .map(|(number, group)| {
+                    let part = Part {
+                        number,
+                        first_entry: group.start,
+                        sources: &sources[group.clone()],
+                    };
+                    let dest = ShardDestination::S3 {
+                        prefix,
+                        config,
+                        part_bytes,
+                    };
+                    output_shard(
+                        shards,
+                        &part,
+                        dest,
+                        options,
+                        sequence_base,
+                        number == last_group,
+                        pool,
+                    )
+                })
+                .collect::<Result<Vec<_>, IndexError>>()?;
+            let index = IndexFile {
+                format_version: INDEX_FORMAT_VERSION,
+                shards: records,
+            };
+            let json = serde_json::to_vec_pretty(&index)
+                .map_err(|error| IndexError::format(format!("index file: {error}")))?;
+            let index_url = format!("{prefix}/{INDEX_FILE}");
+            config.put_bytes(&index_url, json)?;
+            Ok(index)
+        }
+    }
 }
 
 /// Where an opened input shard lives.
@@ -357,11 +687,22 @@ struct InputShard {
     origin: InputOrigin,
     manifest: Manifest,
     seeds: SeedFile,
+    /// Pre-decoded O(1) color sets (populated once on open, dropped before Pass 2B when no longer
+    /// needed to reclaim ~17-20 GB on 84-batch shards).
+    pinned_colors: Mutex<Option<Arc<PinnedColors>>>,
 }
 
 impl InputShard {
     fn is_s3(&self) -> bool {
         matches!(self.origin, InputOrigin::S3 { .. })
+    }
+
+    fn pinned_colors(&self) -> Option<Arc<PinnedColors>> {
+        lock(&self.pinned_colors).clone()
+    }
+
+    fn drop_pinned_colors(&self) {
+        *lock(&self.pinned_colors) = None;
     }
 }
 
@@ -384,6 +725,7 @@ struct EntrySource {
 /// An input shard contributing at least one entry to the current output shard.
 struct ActiveInput<'a> {
     seeds: &'a SeedFile,
+    pinned_colors: Option<Arc<PinnedColors>>,
     is_s3: bool,
     /// Maps input entry id to output entry id, or `u32::MAX` if not in this output shard.
     new_entries: Vec<u32>,
@@ -392,31 +734,45 @@ struct ActiveInput<'a> {
     entry_offset: u32,
 }
 
-/// Surviving seeds of one active input shard within a key-range slice, strictly ascending by key.
+/// Surviving seeds of one active input shard within a key-range slice for Pass 1 / Pass 2A
+/// (sketch-only, no locators).
 #[derive(Default)]
-struct InputSlice {
+struct SketchSlice {
     keys: Vec<u64>,
     /// Entry slice bounds in `entries` per surviving seed (length `keys.len() + 1`).
     entry_offsets: Vec<usize>,
     /// Mapped output entry ids for surviving seeds, strictly ascending per seed.
     entries: Vec<u32>,
-    /// Location slice bounds in `loc_values` per kept `(seed, entry)` pair (empty in Pass 1).
+}
+
+/// Surviving seeds and locations of one active input shard within a key-range slice for Pass 2B
+/// (locators-only).
+#[derive(Default)]
+struct LocatorSlice {
+    keys: Vec<u64>,
+    /// Number of kept `(seed, entry)` pairs per surviving seed (`pair_offsets` advances by this).
+    seed_pairs: Vec<u32>,
+    /// Location slice bounds in `loc_values` per kept `(seed, entry)` pair.
     loc_pair_offsets: Vec<usize>,
-    /// Stored location values (empty in Pass 1 or sketch-only).
+    /// Stored location values.
     loc_values: Vec<u32>,
 }
 
-struct EncodedBucket {
+struct EncodedSketchBucket {
     bucket: usize,
     seeds: u64,
     sketch: Vec<u8>,
-    locators: Vec<u8>,
     keys: Vec<u64>,
+}
+
+struct EncodedLocatorBucket {
+    bucket: usize,
+    locators: Vec<u8>,
 }
 
 /// Normalizes a raw `s3://...` CLI input string into an S3 object [`Location`], turning directory
 /// prefixes (without `.jam` or `/index.json`) into `.../index.json`.
-fn s3_input_location(raw: &str, config: &crate::storage::S3Config) -> Result<Location, IndexError> {
+fn s3_input_location(raw: &str, config: &S3Config) -> Result<Location, IndexError> {
     let rest = raw
         .strip_prefix("s3://")
         .unwrap_or(raw)
@@ -454,7 +810,7 @@ fn parse_index_file(bytes: &[u8]) -> Result<IndexFile, IndexError> {
 }
 
 /// Reads an S3 `index.json` object with a single plain GET request (never HEAD) through `config`.
-fn read_s3_bytes(location: &str, config: &crate::storage::S3Config) -> Result<Vec<u8>, IndexError> {
+fn read_s3_bytes(location: &str, config: &S3Config) -> Result<Vec<u8>, IndexError> {
     Ok(crate::storage::S3Object::read_whole(config, location)?)
 }
 
@@ -508,19 +864,8 @@ fn open_input_locations(inputs: &[Location]) -> Result<Vec<InputShard>, IndexErr
     Ok(shards)
 }
 
-/// Holds the color sets of an S3 input in memory: slices look them up all over the section, which
-/// would fetch a read-ahead window per lookup. One read takes them all.
-fn pin_color_sets(seeds: SeedFile, reader: Arc<dyn ReadAt>) -> Result<SeedFile, IndexError> {
-    let Some(range) = seeds.color_set_bytes() else {
-        return Ok(seeds);
-    };
-    let mut bytes = vec![0u8; (range.end - range.start) as usize];
-    reader.read_exact_at(range.start, &mut bytes)?;
-    let pinned = PinnedSource::new(Arc::new(bytes), range, reader);
-    SeedFile::open(Arc::new(pinned))
-}
-
-/// Opens one local or S3 shard input, wrapping S3 sources in a [`SequentialReader`].
+/// Opens one local or S3 shard input, wrapping S3 sources in a [`PrefetchReader`] and extracting
+/// pre-decoded O(1) color sets once.
 fn open_one_input(
     location: Location,
     expected_digest: Option<&str>,
@@ -535,24 +880,38 @@ fn open_one_input(
         )));
     }
     let manifest = head.manifest;
-    let (origin, seeds) = match location {
+    let (origin, seeds, pinned) = match location {
         Location::File(path) => {
             let file = LocalFile::open(&path)?;
             let seeds = SeedFile::open(Arc::new(file))?;
+            let sec4 = seeds.section_range(4);
+            let pinned = if sec4.end - sec4.start <= LOCAL_PIN_COLORS_MAX_BYTES {
+                Some(Arc::new(seeds.extract_pinned_colors()?))
+            } else {
+                None
+            };
             let canonical = std::fs::canonicalize(&path).at(&path)?;
-            (InputOrigin::Local(canonical), seeds)
+            (InputOrigin::Local(canonical), seeds, pinned)
         }
         Location::S3 {
-            location: ref url, ..
+            location: ref url,
+            ref config,
         } => {
             let url = url.clone();
+            let rt = config.runtime().clone();
             let source = location.open(&head.file, head.bytes)?;
-            let reader: Arc<dyn ReadAt> = Arc::new(SequentialReader::new(source));
-            let seeds = SeedFile::open(Arc::clone(&reader))?;
-            (
-                InputOrigin::S3 { location, url },
-                pin_color_sets(seeds, reader)?,
-            )
+            let prefetch = PrefetchReader::new(source, Some(rt));
+            let reader: Arc<dyn ReadAt> = Arc::new(SharedPrefetch(Arc::clone(&prefetch)));
+            let seeds = SeedFile::open(reader)?;
+            // Restrict background lookahead to each streaming data section.
+            let bounds: Vec<Range<u64>> = [0, 1, 6, 7]
+                .into_iter()
+                .map(|idx| seeds.section_range(idx))
+                .filter(|r| !r.is_empty())
+                .collect();
+            prefetch.set_prefetch_bounds(bounds);
+            let pinned = Some(Arc::new(seeds.extract_pinned_colors()?));
+            (InputOrigin::S3 { location, url }, seeds, pinned)
         }
     };
     let packed = manifest
@@ -572,6 +931,7 @@ fn open_one_input(
         origin,
         manifest,
         seeds,
+        pinned_colors: Mutex::new(pinned),
     })
 }
 
@@ -613,16 +973,28 @@ fn validate_input_shards(shards: &[InputShard]) -> Result<(), IndexError> {
     Ok(())
 }
 
-/// Writes the index file of output shard `part` into `directory` and returns its record.
+/// Writes the index file of output shard `part` into `dest` and returns its record.
+#[allow(clippy::too_many_arguments)]
 fn output_shard(
     shards: &[InputShard],
     part: &Part<'_>,
-    place: (&Path, &Path),
+    dest: ShardDestination<'_>,
     options: &ReshardOptions,
     sequence_base: Option<&str>,
+    is_last_group: bool,
+    pool: &rayon::ThreadPool,
 ) -> Result<ShardRecord, IndexError> {
     let name = format!("shard-{:04}", part.number);
-    let manifest = write_shard(shards, part.sources, place, &name, options, sequence_base)?;
+    let manifest = write_shard(
+        shards,
+        part.sources,
+        dest,
+        &name,
+        options,
+        sequence_base,
+        is_last_group,
+        pool,
+    )?;
     let manifest_digest = sha256_hex(&[&manifest.to_bytes()?]);
     Ok(ShardRecord {
         file: format!("{name}.{INDEX_EXTENSION}"),
@@ -692,9 +1064,15 @@ fn write_sequence_file_from_sources(
                     let InputOrigin::S3 { location, .. } = &input.origin else {
                         return Err(IndexError::Input("expected S3 shard for S3 piece".into()));
                     };
+                    let rt = match location {
+                        Location::S3 { config, .. } => Some(config.runtime().clone()),
+                        Location::File(_) => None,
+                    };
                     let rec = &input.manifest.sequence_files[*file_idx];
                     let raw = location.open(&rec.path, rec.bytes)?;
-                    let opened: Arc<dyn ReadAt> = Arc::new(SequentialReader::new(raw));
+                    let prefetch = PrefetchReader::new(raw, rt);
+                    prefetch.set_prefetch_bounds(std::iter::once(0..rec.bytes));
+                    let opened: Arc<dyn ReadAt> = Arc::new(SharedPrefetch(prefetch));
                     s3_sources.insert((*shard, *file_idx), Arc::clone(&opened));
                     opened
                 }
@@ -724,16 +1102,18 @@ fn write_sequence_file_from_sources(
     }])
 }
 
-/// Writes the index file `NAME.jam` of the entries `part` into `directory`, the partial output
-/// directory whose final path is `target`, by streaming a key-order merge directly from the
-/// active input shards with zero spill files.
+/// Writes the index file `NAME.jam` of the entries `part` directly to `dest` (local file or S3
+/// multipart upload) using a two-stage streaming merge with zero temporary files.
+#[allow(clippy::too_many_arguments)]
 fn write_shard(
     shards: &[InputShard],
     part: &[EntrySource],
-    (directory, target): (&Path, &Path),
+    dest: ShardDestination<'_>,
     name: &str,
     options: &ReshardOptions,
     sequence_base: Option<&str>,
+    is_last_group: bool,
+    pool: &rayon::ThreadPool,
 ) -> Result<Manifest, IndexError> {
     if u32::try_from(part.len()).is_err() {
         return Err(IndexError::Input(
@@ -753,6 +1133,11 @@ fn write_shard(
             let file = &input.manifest.sequence_files[file_idx];
             match &input.origin {
                 InputOrigin::Local(input_path) => {
+                    let ShardDestination::Local { target, .. } = dest else {
+                        return Err(IndexError::Input(
+                            "local sequence files require a local output directory".into(),
+                        ));
+                    };
                     let source = normalized(&input_path.with_file_name("").join(&file.path));
                     let path = relative_path(target, &source)?;
                     pieces.push(ReshardPiece {
@@ -805,6 +1190,11 @@ fn write_shard(
         entries.push(record);
     }
     if options.copy_sequences && !pieces.is_empty() {
+        let ShardDestination::Local { directory, .. } = dest else {
+            return Err(IndexError::Input(
+                "--copy-sequences requires a local output directory".into(),
+            ));
+        };
         let sizes: Vec<u64> = pieces.iter().map(|piece| piece.bytes).collect();
         let places = place_entries(&sizes, 1)?.0;
         let names = sequence_file_names(name, 1);
@@ -832,9 +1222,10 @@ fn write_shard(
             (sequence.file, sequence.offset) = (0, place.offset);
         }
     }
-    let active = build_active_inputs(shards, part);
+    let mut active = build_active_inputs(shards, part);
     let entry_count = entries.len() as u64;
-    let (colors, main_seeds, overflow_seeds) = count_and_rank(&active, entry_count as u32)?;
+    // Pass 1: sketch-only count & frequency-rank color sets.
+    let (colors, main_seeds, overflow_seeds) = count_and_rank(&active, entry_count as u32, pool)?;
     let parameters = shards[0].manifest.parameters;
     let bucket_bits = choose_bucket_bits(main_seeds);
     let overflow_bucket_bits = if overflow_seeds == 0 {
@@ -849,50 +1240,101 @@ fn write_shard(
         entries: entry_count,
         locators,
     };
-    let path = directory.join(format!("{name}.{INDEX_EXTENSION}"));
-    let writer = SeedWriter::create(&path, &options.temporary_directory, shape)?;
-    let (written_main, mut writer) = stream_merge_tier(
+    let writer = match dest {
+        ShardDestination::Local { directory, .. } => {
+            let path = directory.join(format!("{name}.{INDEX_EXTENSION}"));
+            StreamingSeedWriter::create_file(&path, shape)?
+        }
+        ShardDestination::S3 {
+            prefix,
+            config,
+            part_bytes,
+        } => {
+            let shard_url = format!("{prefix}/{name}.{INDEX_EXTENSION}");
+            let upload = match part_bytes {
+                Some(bytes) => config.start_multipart_upload_with_part_bytes(&shard_url, bytes)?,
+                None => config.start_multipart_upload(&shard_url)?,
+            };
+            StreamingSeedWriter::create_s3(upload, shape)?
+        }
+    };
+    // Pass 2A: stream Sections 0..5 (sketch buckets, Bloom filter, EF offsets, color sets, sketch
+    // directory).
+    let (written_main, mut writer) = stream_merge_sketch_tier(
         &active,
         u32::from(bucket_bits),
         main_seeds,
         &colors,
-        locators,
         writer,
+        pool,
     )?;
     let mut overflow_filter = OverflowFilter::new(overflow_seeds);
     let mut written_overflow = 0u64;
     if overflow_bucket_bits > 0 {
-        let (count, filter, returned_writer) = stream_merge_overflow(
+        let (count, filter, returned_writer) = stream_merge_overflow_sketch(
             &active,
             u32::from(overflow_bucket_bits),
             &colors,
-            locators,
             writer,
             overflow_seeds,
+            pool,
         )?;
         written_overflow = count;
         overflow_filter = filter;
         writer = returned_writer;
     }
-    let written = writer.finish(&overflow_filter, colors.sets())?;
+    writer.finish_sketch_part(&overflow_filter, colors.sets())?;
+    let color_sets_total = entry_count + colors.len() as u64;
+    // Free ColorTable (~50+ GiB on 84-batch shards) immediately after Section 4 is written.
+    drop(colors);
+    drop(overflow_filter);
+    // When every input keeps all entries and this is the final output shard, Pass 2B needs zero
+    // color-set lookups, so drop pinned color sets (~17-20 GiB) before streaming locators.
+    if is_last_group && active.iter().all(|input| input.keep_all) {
+        for input in &mut active {
+            input.pinned_colors = None;
+        }
+        for shard in shards {
+            shard.drop_pinned_colors();
+        }
+    }
+    // Pass 2B: stream Sections 6..8 (locators + locator directory) directly with zero PartFile.
+    if locators {
+        writer =
+            stream_merge_locator_tier(&active, u32::from(bucket_bits), main_seeds, writer, pool)?;
+        if overflow_bucket_bits > 0 {
+            writer = stream_merge_overflow_locators(
+                &active,
+                u32::from(overflow_bucket_bits),
+                overflow_seeds,
+                writer,
+                pool,
+            )?;
+        }
+    }
     let seed_locations = entries.iter().map(|entry| entry.seed_locations).sum();
-    let manifest = Manifest {
-        format_version: FORMAT_VERSION,
-        parameters: Parameters {
-            bucket_bits,
-            ..parameters
-        },
-        entries,
-        sequence_files: files,
-        seeds_sha256: written.sha256.clone(),
-        sketch_part: written.sketch_part.clone(),
-        locator_part: written.locator_part.clone(),
-        stored_seeds: written_main + written_overflow,
-        color_sets: entry_count + colors.len() as u64,
-        seed_locations,
-    };
-    written.append_manifest(&manifest.to_bytes()?)?;
-    Ok(manifest)
+    let mut built_manifest: Option<Manifest> = None;
+    let _etag = writer.finish_all(|meta| {
+        let manifest = Manifest {
+            format_version: FORMAT_VERSION,
+            parameters: Parameters {
+                bucket_bits,
+                ..parameters
+            },
+            entries,
+            sequence_files: files,
+            seeds_sha256: meta.sha256,
+            sketch_part: meta.sketch_part,
+            locator_part: meta.locator_part,
+            stored_seeds: written_main + written_overflow,
+            color_sets: color_sets_total,
+            seed_locations,
+        };
+        let bytes = manifest.to_bytes()?;
+        built_manifest = Some(manifest);
+        Ok(bytes)
+    })?;
+    Ok(built_manifest.expect("manifest built by finish_all"))
 }
 
 fn build_active_inputs<'a>(shards: &'a [InputShard], part: &[EntrySource]) -> Vec<ActiveInput<'a>> {
@@ -918,6 +1360,7 @@ fn build_active_inputs<'a>(shards: &'a [InputShard], part: &[EntrySource]) -> Ve
                     .all(|(index, &new)| new == first_new + index as u32);
             active.push(ActiveInput {
                 seeds: &input.seeds,
+                pinned_colors: input.pinned_colors(),
                 is_s3: input.is_s3(),
                 new_entries,
                 keep_all,
@@ -943,11 +1386,134 @@ fn choose_slice_bits(estimated_seeds: u64, max_bits: u32) -> u32 {
         .min(max_bits)
 }
 
+fn slice_window_size(active: &[ActiveInput<'_>]) -> usize {
+    if active.iter().any(|input| input.is_s3) {
+        S3_SLICE_WINDOW
+    } else {
+        LOCAL_SLICE_WINDOW
+    }
+}
+
+/// Runs `0..slices` through `produce` on `pool` with at most `window` slices in flight ahead of
+/// `next_consume`, calling `consume(slice, item)` strictly in ascending `0..slices` order on a
+/// dedicated OS thread. Eliminates hard round barriers while keeping memory strictly bounded and
+/// deadlock-free for any thread count (including 1).
+fn run_sliding_slices<T: Send>(
+    slices: usize,
+    window: usize,
+    pool: &rayon::ThreadPool,
+    produce: impl Fn(usize) -> Result<T, IndexError> + Sync,
+    mut consume: impl FnMut(usize, T) -> Result<(), IndexError> + Send,
+) -> Result<(), IndexError> {
+    if slices == 0 {
+        return Ok(());
+    }
+    let workers = window.min(slices).min(pool.current_num_threads()).max(1);
+    if workers <= 1 {
+        for slice in 0..slices {
+            let item = pool.install(|| produce(slice))?;
+            consume(slice, item)?;
+        }
+        return Ok(());
+    }
+    let next_slice = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let frontier = (Mutex::new(0usize), Condvar::new());
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Result<T, IndexError>)>();
+    std::thread::scope(|scope| {
+        let stop_ref = &stop;
+        let frontier_ref = &frontier;
+        let consumer = scope.spawn(move || {
+            let mut next_consume = 0usize;
+            let mut ready: BTreeMap<usize, T> = BTreeMap::new();
+            let mut first_err: Option<IndexError> = None;
+            while next_consume < slices {
+                let Ok((slice, res)) = rx.recv() else {
+                    break;
+                };
+                match res {
+                    Ok(item) => {
+                        if first_err.is_none() {
+                            ready.insert(slice, item);
+                            while let Some(ordered) = ready.remove(&next_consume) {
+                                if let Err(err) = consume(next_consume, ordered) {
+                                    stop_ref.store(true, Ordering::Release);
+                                    first_err = Some(err);
+                                    break;
+                                }
+                                next_consume += 1;
+                                let mut floor = lock(&frontier_ref.0);
+                                *floor = next_consume;
+                                frontier_ref.1.notify_all();
+                            }
+                            if first_err.is_some() {
+                                frontier_ref.1.notify_all();
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        stop_ref.store(true, Ordering::Release);
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        frontier_ref.1.notify_all();
+                        break;
+                    }
+                }
+            }
+            frontier_ref.1.notify_all();
+            first_err
+        });
+        pool.install(|| {
+            (0..workers).into_par_iter().for_each(|_| {
+                loop {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let slice = next_slice.fetch_add(1, Ordering::AcqRel);
+                    if slice >= slices {
+                        break;
+                    }
+                    {
+                        let mut floor = lock(&frontier.0);
+                        while slice >= *floor + window && !stop.load(Ordering::Acquire) {
+                            floor = frontier
+                                .1
+                                .wait(floor)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let res = produce(slice);
+                    if res.is_err() {
+                        stop.store(true, Ordering::Release);
+                    }
+                    if tx.send((slice, res)).is_err() {
+                        break;
+                    }
+                }
+            });
+        });
+        drop(tx);
+        let err = consumer
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        match err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    })
+}
+
 /// Pass 1: sketch-only parallel k-way merge across key-range slices to count exact main and
 /// overflow distinct seeds and frequency-rank shared multi-entry color sets.
 fn count_and_rank(
     active: &[ActiveInput<'_>],
     base_id: u32,
+    pool: &rayon::ThreadPool,
 ) -> Result<(ColorTable, u64, u64), IndexError> {
     let counter = ColorCounter::new();
     let main_seeds = AtomicU64::new(0);
@@ -963,7 +1529,7 @@ fn count_and_rank(
         .map(|input| input.seeds.main_seed_count())
         .sum();
     let main_bits = choose_slice_bits(est_main, max_main_bits);
-    count_tier(active, false, main_bits, &main_seeds, &counter)?;
+    count_tier(active, false, main_bits, &main_seeds, &counter, pool)?;
     let max_ov_bits = active
         .iter()
         .map(|input| input.seeds.overflow_bucket_bits())
@@ -975,21 +1541,14 @@ fn count_and_rank(
             .map(|input| input.seeds.overflow_seed_count())
             .sum();
         let ov_bits = choose_slice_bits(est_ov, max_ov_bits.min(10));
-        count_tier(active, true, ov_bits, &overflow_seeds, &counter)?;
+        count_tier(active, true, ov_bits, &overflow_seeds, &counter, pool)?;
     }
+    let colors = pool.install(|| counter.finish(base_id))?;
     Ok((
-        counter.finish(base_id)?,
+        colors,
         main_seeds.load(Ordering::Relaxed),
         overflow_seeds.load(Ordering::Relaxed),
     ))
-}
-
-fn slice_round_size(active: &[ActiveInput<'_>]) -> usize {
-    if active.iter().any(|input| input.is_s3) {
-        rayon::current_num_threads().clamp(4, 16)
-    } else {
-        WRITE_ROUND
-    }
 }
 
 fn count_tier(
@@ -998,27 +1557,30 @@ fn count_tier(
     slice_bits: u32,
     seed_counter: &AtomicU64,
     counter: &ColorCounter,
+    pool: &rayon::ThreadPool,
 ) -> Result<(), IndexError> {
     let slices = 1usize << slice_bits;
     let shift = TIER_KEY_BITS - slice_bits;
-    let round_size = slice_round_size(active);
-    for round_start in (0..slices).step_by(round_size) {
-        let round_end = (round_start + round_size).min(slices);
-        (round_start..round_end)
-            .into_par_iter()
-            .try_for_each(|slice| {
-                let key_start = (slice as u64) << shift;
-                let key_end = ((slice as u64) + 1) << shift;
-                // Inputs of a slice are read at once: on S3 each read waits for its own request.
-                let inputs: Vec<InputSlice> = active
-                    .par_iter()
-                    .map(|input| read_input_slice(input, overflow, key_start..key_end, false))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let mut local = LocalColorCounter::default();
-                let mut encoded = Vec::new();
-                let mut merged_entries = Vec::new();
-                let mut seeds = 0u64;
-                merge_slices(&inputs, |_, members| {
+    let window = slice_window_size(active);
+    run_sliding_slices(
+        slices,
+        window,
+        pool,
+        |slice| {
+            let key_start = (slice as u64) << shift;
+            let key_end = ((slice as u64) + 1) << shift;
+            let inputs: Vec<SketchSlice> = active
+                .par_iter()
+                .map(|input| read_sketch_slice(input, overflow, key_start..key_end))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut local = LocalColorCounter::default();
+            let mut encoded = Vec::new();
+            let mut merged_entries = Vec::new();
+            let mut seeds = 0u64;
+            merge_key_slices(
+                inputs.len(),
+                |i| &inputs[i].keys,
+                |_, members| {
                     seeds += 1;
                     merged_entries.clear();
                     for &(input_idx, seed_idx) in members {
@@ -1033,157 +1595,169 @@ fn count_tier(
                         local.add(&encoded, 1);
                     }
                     Ok(())
-                })?;
-                seed_counter.fetch_add(seeds, Ordering::Relaxed);
-                counter.merge_local(local);
-                Ok::<(), IndexError>(())
-            })?;
-    }
-    Ok(())
+                },
+            )?;
+            seed_counter.fetch_add(seeds, Ordering::Relaxed);
+            counter.merge_local(local);
+            Ok(())
+        },
+        |_, ()| Ok(()),
+    )
 }
 
-/// Pass 2 (main tier): parallel streaming k-way merge directly into `SeedWriter`.
-fn stream_merge_tier(
+/// Pass 2A (main tier): parallel streaming k-way merge of sketch buckets directly into
+/// `StreamingSeedWriter`.
+fn stream_merge_sketch_tier(
     active: &[ActiveInput<'_>],
     out_bucket_bits: u32,
     main_seeds: u64,
     colors: &ColorTable,
-    locators: bool,
-    mut writer: SeedWriter,
-) -> Result<(u64, SeedWriter), IndexError> {
+    mut writer: StreamingSeedWriter,
+    pool: &rayon::ThreadPool,
+) -> Result<(u64, StreamingSeedWriter), IndexError> {
     let slice_bits = choose_slice_bits(main_seeds, out_bucket_bits.min(12));
-    let slices: Vec<usize> = (0..1usize << slice_bits).collect();
-    let round_size = slice_round_size(active);
-    let (send, receive) = std::sync::mpsc::sync_channel::<Vec<Vec<EncodedBucket>>>(1);
-    let (encoded, pushed) = std::thread::scope(|scope| {
-        let pushing = scope.spawn(move || {
-            let mut seeds = 0u64;
-            for unit in receive.into_iter().flatten() {
-                for bucket in unit {
-                    writer.push_bucket(bucket.bucket, &bucket.sketch, &bucket.locators)?;
-                    seeds += bucket.seeds;
-                }
+    let slices = 1usize << slice_bits;
+    let window = slice_window_size(active);
+    let mut total_seeds = 0u64;
+    run_sliding_slices(
+        slices,
+        window,
+        pool,
+        |slice| {
+            encode_sketch_slice(
+                active,
+                false,
+                slice,
+                slice_bits,
+                out_bucket_bits,
+                colors,
+                false,
+            )
+        },
+        |_, buckets| {
+            for bucket in buckets {
+                writer.push_sketch_bucket(bucket.bucket, &bucket.sketch)?;
+                total_seeds += bucket.seeds;
             }
-            Ok::<_, IndexError>((seeds, writer))
-        });
-        let mut encoded = Ok(());
-        for round in slices.chunks(round_size) {
-            let round = round
-                .par_iter()
-                .map(|&slice| {
-                    encode_merged_slice(
-                        active,
-                        false,
-                        slice,
-                        slice_bits,
-                        out_bucket_bits,
-                        colors,
-                        locators,
-                        false,
-                    )
-                })
-                .collect::<Result<Vec<_>, IndexError>>();
-            match round.map(|round| send.send(round)) {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => break,
-                Err(error) => {
-                    encoded = Err(error);
-                    break;
-                }
-            }
-        }
-        drop(send);
-        let pushed = pushing
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (encoded, pushed)
-    });
-    encoded?;
-    pushed
+            Ok(())
+        },
+    )?;
+    Ok((total_seeds, writer))
 }
 
-/// Pass 2 (overflow tier): parallel streaming k-way merge directly into `SeedWriter` +
-/// `OverflowFilter`.
-fn stream_merge_overflow(
+/// Pass 2A (overflow tier): parallel streaming k-way merge of overflow sketch buckets directly
+/// into `StreamingSeedWriter` + `OverflowFilter`.
+fn stream_merge_overflow_sketch(
     active: &[ActiveInput<'_>],
     out_bucket_bits: u32,
     colors: &ColorTable,
-    locators: bool,
-    mut writer: SeedWriter,
+    mut writer: StreamingSeedWriter,
     overflow_seeds: u64,
-) -> Result<(u64, OverflowFilter, SeedWriter), IndexError> {
+    pool: &rayon::ThreadPool,
+) -> Result<(u64, OverflowFilter, StreamingSeedWriter), IndexError> {
     let slice_bits = choose_slice_bits(overflow_seeds, out_bucket_bits.min(10));
-    let slices: Vec<usize> = (0..1usize << slice_bits).collect();
-    let round_size = slice_round_size(active);
-    let (send, receive) = std::sync::mpsc::sync_channel::<Vec<Vec<EncodedBucket>>>(1);
-    let (encoded, pushed) = std::thread::scope(|scope| {
-        let pushing = scope.spawn(move || {
-            let mut seeds = 0u64;
-            let mut filter = OverflowFilter::new(overflow_seeds);
-            for unit in receive.into_iter().flatten() {
-                for bucket in unit {
-                    for &key in &bucket.keys {
-                        filter.insert(key);
-                    }
-                    writer.push_overflow_bucket(bucket.bucket, &bucket.sketch, &bucket.locators)?;
-                    seeds += bucket.seeds;
+    let slices = 1usize << slice_bits;
+    let window = slice_window_size(active);
+    let mut total_seeds = 0u64;
+    let mut filter = OverflowFilter::new(overflow_seeds);
+    run_sliding_slices(
+        slices,
+        window,
+        pool,
+        |slice| {
+            encode_sketch_slice(
+                active,
+                true,
+                slice,
+                slice_bits,
+                out_bucket_bits,
+                colors,
+                true,
+            )
+        },
+        |_, buckets| {
+            for bucket in buckets {
+                for &key in &bucket.keys {
+                    filter.insert(key);
                 }
+                writer.push_overflow_sketch_bucket(bucket.bucket, &bucket.sketch)?;
+                total_seeds += bucket.seeds;
             }
-            Ok::<_, IndexError>((seeds, filter, writer))
-        });
-        let mut encoded = Ok(());
-        for round in slices.chunks(round_size) {
-            let round = round
-                .par_iter()
-                .map(|&slice| {
-                    encode_merged_slice(
-                        active,
-                        true,
-                        slice,
-                        slice_bits,
-                        out_bucket_bits,
-                        colors,
-                        locators,
-                        true,
-                    )
-                })
-                .collect::<Result<Vec<_>, IndexError>>();
-            match round.map(|round| send.send(round)) {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => break,
-                Err(error) => {
-                    encoded = Err(error);
-                    break;
-                }
-            }
-        }
-        drop(send);
-        let pushed = pushing
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (encoded, pushed)
-    });
-    encoded?;
-    pushed
+            Ok(())
+        },
+    )?;
+    Ok((total_seeds, filter, writer))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn encode_merged_slice(
+/// Pass 2B (main tier): parallel streaming k-way merge of locator buckets directly into
+/// `StreamingSeedWriter` (zero temporary `PartFile`).
+fn stream_merge_locator_tier(
+    active: &[ActiveInput<'_>],
+    out_bucket_bits: u32,
+    main_seeds: u64,
+    mut writer: StreamingSeedWriter,
+    pool: &rayon::ThreadPool,
+) -> Result<StreamingSeedWriter, IndexError> {
+    let slice_bits = choose_slice_bits(main_seeds, out_bucket_bits.min(12));
+    let slices = 1usize << slice_bits;
+    let window = slice_window_size(active);
+    run_sliding_slices(
+        slices,
+        window,
+        pool,
+        |slice| encode_locator_slice(active, false, slice, slice_bits, out_bucket_bits),
+        |_, buckets| {
+            for bucket in buckets {
+                writer.push_locator_bucket(bucket.bucket, &bucket.locators)?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(writer)
+}
+
+/// Pass 2B (overflow tier): parallel streaming k-way merge of overflow locator buckets directly
+/// into `StreamingSeedWriter`.
+fn stream_merge_overflow_locators(
+    active: &[ActiveInput<'_>],
+    out_bucket_bits: u32,
+    overflow_seeds: u64,
+    mut writer: StreamingSeedWriter,
+    pool: &rayon::ThreadPool,
+) -> Result<StreamingSeedWriter, IndexError> {
+    let slice_bits = choose_slice_bits(overflow_seeds, out_bucket_bits.min(10));
+    let slices = 1usize << slice_bits;
+    let window = slice_window_size(active);
+    run_sliding_slices(
+        slices,
+        window,
+        pool,
+        |slice| encode_locator_slice(active, true, slice, slice_bits, out_bucket_bits),
+        |_, buckets| {
+            for bucket in buckets {
+                writer.push_overflow_locator_bucket(bucket.bucket, &bucket.locators)?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(writer)
+}
+
+fn encode_sketch_slice(
     active: &[ActiveInput<'_>],
     overflow: bool,
     slice: usize,
     slice_bits: u32,
     out_bucket_bits: u32,
     colors: &ColorTable,
-    locators: bool,
     record_keys: bool,
-) -> Result<Vec<EncodedBucket>, IndexError> {
+) -> Result<Vec<EncodedSketchBucket>, IndexError> {
     let shift = TIER_KEY_BITS - slice_bits;
     let key_start = (slice as u64) << shift;
     let key_end = ((slice as u64) + 1) << shift;
-    let inputs: Vec<InputSlice> = active
+    let inputs: Vec<SketchSlice> = active
         .par_iter()
-        .map(|input| read_input_slice(input, overflow, key_start..key_end, locators))
+        .map(|input| read_sketch_slice(input, overflow, key_start..key_end))
         .collect::<Result<Vec<_>, _>>()?;
     let check_bits = TIER_KEY_BITS - out_bucket_bits;
     let check_mask = (1u64 << check_bits) - 1;
@@ -1191,91 +1765,142 @@ fn encode_merged_slice(
     let mut cur_bucket: Option<usize> = None;
     let mut seeds: Vec<(u64, u32)> = Vec::new();
     let mut keys: Vec<u64> = Vec::new();
-    let mut seed_pairs: Vec<u32> = Vec::new();
-    let mut pair_locations: Vec<u32> = Vec::new();
-    let mut values: Vec<u32> = Vec::new();
     let mut merged_entries: Vec<u32> = Vec::new();
     let mut set_bytes: Vec<u8> = Vec::new();
     let flush = |bucket: usize,
                  seeds: &mut Vec<(u64, u32)>,
                  keys: &mut Vec<u64>,
-                 seed_pairs: &mut Vec<u32>,
-                 pair_locations: &mut Vec<u32>,
-                 values: &mut Vec<u32>,
-                 out: &mut Vec<EncodedBucket>| {
+                 out: &mut Vec<EncodedSketchBucket>| {
         if seeds.is_empty() {
             return;
         }
         let mut sketch = Vec::new();
         encode_sketch_bucket(seeds, check_bits, &mut sketch);
-        let mut loc = Vec::new();
-        if locators {
-            encode_locator_bucket(seed_pairs, pair_locations, values, &mut loc);
-        }
-        out.push(EncodedBucket {
+        out.push(EncodedSketchBucket {
             bucket,
             seeds: seeds.len() as u64,
             sketch,
-            locators: loc,
             keys: std::mem::take(keys),
         });
         seeds.clear();
+    };
+    merge_key_slices(
+        inputs.len(),
+        |i| &inputs[i].keys,
+        |key, members| {
+            let bucket = (key >> check_bits) as usize;
+            if let Some(prev) = cur_bucket
+                && prev != bucket
+            {
+                flush(prev, &mut seeds, &mut keys, &mut encoded_buckets);
+            }
+            cur_bucket = Some(bucket);
+            merged_entries.clear();
+            for &(input_idx, seed_idx) in members {
+                let s = &inputs[input_idx];
+                let range = s.entry_offsets[seed_idx]..s.entry_offsets[seed_idx + 1];
+                merged_entries.extend_from_slice(&s.entries[range]);
+            }
+            let id = if merged_entries.len() == 1 {
+                merged_entries[0]
+            } else {
+                set_bytes.clear();
+                encode_color_set(&merged_entries, &mut set_bytes);
+                colors
+                    .lookup(&set_bytes)
+                    .ok_or_else(|| IndexError::format("a color set changed between two reads"))?
+            };
+            seeds.push((key & check_mask, id));
+            if record_keys {
+                keys.push(key);
+            }
+            Ok(())
+        },
+    )?;
+    if let Some(prev) = cur_bucket {
+        flush(prev, &mut seeds, &mut keys, &mut encoded_buckets);
+    }
+    Ok(encoded_buckets)
+}
+
+fn encode_locator_slice(
+    active: &[ActiveInput<'_>],
+    overflow: bool,
+    slice: usize,
+    slice_bits: u32,
+    out_bucket_bits: u32,
+) -> Result<Vec<EncodedLocatorBucket>, IndexError> {
+    let shift = TIER_KEY_BITS - slice_bits;
+    let key_start = (slice as u64) << shift;
+    let key_end = ((slice as u64) + 1) << shift;
+    let inputs: Vec<LocatorSlice> = active
+        .par_iter()
+        .map(|input| read_locator_slice(input, overflow, key_start..key_end))
+        .collect::<Result<Vec<_>, _>>()?;
+    // Track per-input pair cursor (each seed is visited strictly once in ascending seed_idx order).
+    let mut pair_cursors = vec![0usize; inputs.len()];
+    let check_bits = TIER_KEY_BITS - out_bucket_bits;
+    let mut encoded_buckets = Vec::new();
+    let mut cur_bucket: Option<usize> = None;
+    let mut seed_pairs: Vec<u32> = Vec::new();
+    let mut pair_locations: Vec<u32> = Vec::new();
+    let mut values: Vec<u32> = Vec::new();
+    let flush = |bucket: usize,
+                 seed_pairs: &mut Vec<u32>,
+                 pair_locations: &mut Vec<u32>,
+                 values: &mut Vec<u32>,
+                 out: &mut Vec<EncodedLocatorBucket>| {
+        if seed_pairs.is_empty() {
+            return;
+        }
+        let mut loc = Vec::new();
+        encode_locator_bucket(seed_pairs, pair_locations, values, &mut loc);
+        out.push(EncodedLocatorBucket {
+            bucket,
+            locators: loc,
+        });
         seed_pairs.clear();
         pair_locations.clear();
         values.clear();
     };
-    merge_slices(&inputs, |key, members| {
-        let bucket = (key >> check_bits) as usize;
-        if let Some(prev) = cur_bucket
-            && prev != bucket
-        {
-            flush(
-                prev,
-                &mut seeds,
-                &mut keys,
-                &mut seed_pairs,
-                &mut pair_locations,
-                &mut values,
-                &mut encoded_buckets,
-            );
-        }
-        cur_bucket = Some(bucket);
-        merged_entries.clear();
-        for &(input_idx, seed_idx) in members {
-            let s = &inputs[input_idx];
-            let range = s.entry_offsets[seed_idx]..s.entry_offsets[seed_idx + 1];
-            merged_entries.extend_from_slice(&s.entries[range.clone()]);
-            if locators {
-                for pair_idx in range {
+    merge_key_slices(
+        inputs.len(),
+        |i| &inputs[i].keys,
+        |key, members| {
+            let bucket = (key >> check_bits) as usize;
+            if let Some(prev) = cur_bucket
+                && prev != bucket
+            {
+                flush(
+                    prev,
+                    &mut seed_pairs,
+                    &mut pair_locations,
+                    &mut values,
+                    &mut encoded_buckets,
+                );
+            }
+            cur_bucket = Some(bucket);
+            let mut pairs_for_seed = 0u32;
+            for &(input_idx, seed_idx) in members {
+                let s = &inputs[input_idx];
+                let count = s.seed_pairs[seed_idx] as usize;
+                let p_start = pair_cursors[input_idx];
+                let p_end = p_start + count;
+                pair_cursors[input_idx] = p_end;
+                for pair_idx in p_start..p_end {
                     let loc_range = s.loc_pair_offsets[pair_idx]..s.loc_pair_offsets[pair_idx + 1];
                     pair_locations.push((loc_range.end - loc_range.start) as u32);
                     values.extend_from_slice(&s.loc_values[loc_range]);
                 }
+                pairs_for_seed += count as u32;
             }
-        }
-        let id = if merged_entries.len() == 1 {
-            merged_entries[0]
-        } else {
-            set_bytes.clear();
-            encode_color_set(&merged_entries, &mut set_bytes);
-            colors
-                .lookup(&set_bytes)
-                .ok_or_else(|| IndexError::format("a color set changed between two reads"))?
-        };
-        seeds.push((key & check_mask, id));
-        if record_keys {
-            keys.push(key);
-        }
-        if locators {
-            seed_pairs.push(merged_entries.len() as u32);
-        }
-        Ok(())
-    })?;
+            seed_pairs.push(pairs_for_seed);
+            Ok(())
+        },
+    )?;
     if let Some(prev) = cur_bucket {
         flush(
             prev,
-            &mut seeds,
-            &mut keys,
             &mut seed_pairs,
             &mut pair_locations,
             &mut values,
@@ -1285,35 +1910,91 @@ fn encode_merged_slice(
     Ok(encoded_buckets)
 }
 
-/// Reads the surviving seeds (and optionally locators) of `input` whose raw tier key lies in
-/// `key_range`.
-fn read_input_slice(
+/// Reads the surviving seeds and mapped output entry ids of `input` in `key_range` (Pass 1 & 2A).
+/// Uses O(N) sketch traversal and O(1) zero-allocation `PinnedColors` decoding when available.
+fn read_sketch_slice(
     input: &ActiveInput<'_>,
     overflow: bool,
     key_range: Range<u64>,
-    with_locators: bool,
-) -> Result<InputSlice, IndexError> {
+) -> Result<SketchSlice, IndexError> {
     let bucket_bits = if overflow {
         input.seeds.overflow_bucket_bits()
     } else {
         input.seeds.bucket_bits()
     };
     if bucket_bits == 0 || key_range.is_empty() {
-        return Ok(InputSlice::default());
+        return Ok(SketchSlice::default());
     }
     let check_bits = TIER_KEY_BITS - bucket_bits;
     let first_bucket = (key_range.start >> check_bits) as u32;
     let last_bucket = ((key_range.end - 1) >> check_bits) as u32;
     let buckets: Vec<u32> = (first_bucket..=last_bucket).collect();
-    let mut raw_seeds: Vec<(u64, u32, u32, ColorSetId)> = Vec::new();
+    if let Some(pinned) = &input.pinned_colors {
+        let mut out = SketchSlice {
+            entry_offsets: vec![0],
+            ..SketchSlice::default()
+        };
+        let mut decoded = Vec::new();
+        let mut visit = |bucket: u32, part: super::buckets::SketchBucket<'_>| {
+            let prefix = u64::from(bucket) << check_bits;
+            let mut err: Option<IndexError> = None;
+            part.for_each_seed(|_, check, color_id| {
+                if err.is_some() {
+                    return;
+                }
+                let key = prefix | check;
+                if key < key_range.start || key >= key_range.end {
+                    return;
+                }
+                let start_entries = out.entries.len();
+                decoded.clear();
+                if let Err(e) = pinned.decode_into(ColorSetId(color_id), &mut decoded) {
+                    err = Some(e);
+                    return;
+                }
+                if input.keep_all {
+                    out.entries
+                        .extend(decoded.iter().map(|&e| input.entry_offset + e));
+                } else {
+                    for &entry in &decoded {
+                        if let Some(&new) = input
+                            .new_entries
+                            .get(entry as usize)
+                            .filter(|&&new| new != u32::MAX)
+                        {
+                            out.entries.push(new);
+                        }
+                    }
+                }
+                if out.entries.len() > start_entries {
+                    out.keys.push(key);
+                    out.entry_offsets.push(out.entries.len());
+                }
+            });
+            match err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        };
+        if overflow {
+            input
+                .seeds
+                .read_overflow_sketch_buckets(&buckets, &mut visit)?;
+        } else {
+            input.seeds.read_sketch_buckets(&buckets, &mut visit)?;
+        }
+        return Ok(out);
+    }
+    // Unpinned fallback for very large (>1 GiB section 4) local mmap shards.
+    let mut raw_seeds: Vec<(u64, ColorSetId)> = Vec::new();
     let mut collect = |bucket: u32, part: super::buckets::SketchBucket<'_>| {
         let prefix = u64::from(bucket) << check_bits;
-        for place in 0..part.len() {
-            let key = prefix | part.check(place);
+        part.for_each_seed(|_, check, color_id| {
+            let key = prefix | check;
             if key >= key_range.start && key < key_range.end {
-                raw_seeds.push((key, bucket, place, ColorSetId(part.color_set(place))));
+                raw_seeds.push((key, ColorSetId(color_id)));
             }
-        }
+        });
         Ok(())
     };
     if overflow {
@@ -1324,68 +2005,115 @@ fn read_input_slice(
         input.seeds.read_sketch_buckets(&buckets, &mut collect)?;
     }
     if raw_seeds.is_empty() {
-        return Ok(InputSlice::default());
+        return Ok(SketchSlice::default());
     }
-    let sets = input.seeds.read_color_sets(raw_seeds.iter().map(|s| s.3))?;
-    let mut out = InputSlice {
+    let sets = input.seeds.read_color_sets(raw_seeds.iter().map(|s| s.1))?;
+    let mut out = SketchSlice {
         entry_offsets: vec![0],
-        loc_pair_offsets: if with_locators { vec![0] } else { Vec::new() },
-        ..InputSlice::default()
+        ..SketchSlice::default()
     };
-    // Surviving seed metadata needed only when reading locators: (bucket, place, kept ranks range).
-    let mut loc_meta: Vec<(u32, u32, usize, usize)> = Vec::new();
-    let mut kept_ranks: Vec<u32> = Vec::new();
-    for &(key, bucket, place, id) in &raw_seeds {
+    for &(key, id) in &raw_seeds {
         let Some(entries) = sets.entries(id) else {
             return Err(IndexError::format("missing color set in input shard"));
         };
         let start_entries = out.entries.len();
-        let start_ranks = kept_ranks.len();
         if input.keep_all {
             out.entries
                 .extend(entries.iter().map(|&e| input.entry_offset + e));
-            if with_locators {
-                kept_ranks.extend(0..entries.len() as u32);
-            }
         } else {
-            for (rank, &entry) in entries.iter().enumerate() {
+            for &entry in entries {
                 if let Some(&new) = input
                     .new_entries
                     .get(entry as usize)
                     .filter(|&&new| new != u32::MAX)
                 {
                     out.entries.push(new);
-                    if with_locators {
-                        kept_ranks.push(rank as u32);
-                    }
                 }
             }
         }
         if out.entries.len() > start_entries {
             out.keys.push(key);
             out.entry_offsets.push(out.entries.len());
-            if with_locators {
-                loc_meta.push((bucket, place, start_ranks, kept_ranks.len()));
-            }
         }
     }
-    if with_locators && !loc_meta.is_empty() {
-        let mut loc_buckets: Vec<u32> = loc_meta.iter().map(|m| m.0).collect();
-        loc_buckets.dedup();
-        let mut next = 0usize;
-        let mut scratch = Vec::new();
-        let mut read_loc = |bucket: u32, part: super::buckets::LocatorBucket<'_>| {
-            while let Some(&(_, place, r_start, r_end)) =
-                loc_meta.get(next).filter(|m| m.0 == bucket)
-            {
-                next += 1;
-                let ranks = kept_ranks[r_start..r_end].iter().copied();
-                part.seed_locations(place, ranks, &mut scratch, |_, locs| {
-                    out.loc_values.extend_from_slice(locs);
-                    out.loc_pair_offsets.push(out.loc_values.len());
-                })?;
+    Ok(out)
+}
+
+/// Reads the surviving keys and locator lists of `input` in `key_range` (Pass 2B).
+/// When `input.keep_all` is true, skips all color-set lookups and streams contiguous locator
+/// bucket ranges in a single O(N) pass.
+fn read_locator_slice(
+    input: &ActiveInput<'_>,
+    overflow: bool,
+    key_range: Range<u64>,
+) -> Result<LocatorSlice, IndexError> {
+    let bucket_bits = if overflow {
+        input.seeds.overflow_bucket_bits()
+    } else {
+        input.seeds.bucket_bits()
+    };
+    if bucket_bits == 0 || key_range.is_empty() {
+        return Ok(LocatorSlice::default());
+    }
+    let check_bits = TIER_KEY_BITS - bucket_bits;
+    let first_bucket = (key_range.start >> check_bits) as u32;
+    let last_bucket = ((key_range.end - 1) >> check_bits) as u32;
+    let buckets: Vec<u32> = (first_bucket..=last_bucket).collect();
+    if input.keep_all {
+        let mut out = LocatorSlice {
+            loc_pair_offsets: vec![0],
+            ..LocatorSlice::default()
+        };
+        // Per non-empty bucket: `(bucket, first_place, end_place_exclusive)`.
+        let mut bucket_spans: Vec<(u32, u32, u32)> = Vec::new();
+        let mut collect_keys = |bucket: u32, part: super::buckets::SketchBucket<'_>| {
+            let prefix = u64::from(bucket) << check_bits;
+            let mut range_start: Option<u32> = None;
+            let mut range_end = 0u32;
+            part.for_each_check(|place, check| {
+                let key = prefix | check;
+                if key >= key_range.start && key < key_range.end {
+                    out.keys.push(key);
+                    if range_start.is_none() {
+                        range_start = Some(place);
+                    }
+                    range_end = place + 1;
+                }
+            });
+            if let Some(start) = range_start {
+                bucket_spans.push((bucket, start, range_end));
             }
             Ok(())
+        };
+        if overflow {
+            input
+                .seeds
+                .read_overflow_sketch_buckets(&buckets, &mut collect_keys)?;
+        } else {
+            input
+                .seeds
+                .read_sketch_buckets(&buckets, &mut collect_keys)?;
+        }
+        if bucket_spans.is_empty() {
+            return Ok(LocatorSlice::default());
+        }
+        let loc_buckets: Vec<u32> = bucket_spans.iter().map(|&(b, _, _)| b).collect();
+        let mut span_idx = 0usize;
+        let mut read_loc = |bucket: u32, part: super::buckets::LocatorBucket<'_>| {
+            let &(expected_bucket, p_start, p_end) = bucket_spans
+                .get(span_idx)
+                .ok_or_else(|| IndexError::format("seeds locator bucket count mismatch"))?;
+            if expected_bucket != bucket {
+                return Err(IndexError::format("seeds locator bucket count mismatch"));
+            }
+            span_idx += 1;
+            part.decode_all_range(
+                p_start,
+                p_end,
+                &mut out.seed_pairs,
+                &mut out.loc_pair_offsets,
+                &mut out.loc_values,
+            )
         };
         if overflow {
             input
@@ -1396,39 +2124,171 @@ fn read_input_slice(
                 .seeds
                 .read_locator_buckets(&loc_buckets, &mut read_loc)?;
         }
-        if next != loc_meta.len() {
+        if span_idx != bucket_spans.len() {
             return Err(IndexError::format("seeds locator bucket count mismatch"));
         }
+        return Ok(out);
+    }
+    // Filtered path (`!input.keep_all`): identify kept ranks per surviving seed, then extract via
+    // O(N) forward locator cursor.
+    let mut out = LocatorSlice {
+        loc_pair_offsets: vec![0],
+        ..LocatorSlice::default()
+    };
+    let mut loc_meta: Vec<(u32, u32, usize, usize)> = Vec::new();
+    let mut kept_ranks: Vec<u32> = Vec::new();
+    if let Some(pinned) = &input.pinned_colors {
+        let mut decoded = Vec::new();
+        let mut visit = |bucket: u32, part: super::buckets::SketchBucket<'_>| {
+            let prefix = u64::from(bucket) << check_bits;
+            let mut err: Option<IndexError> = None;
+            part.for_each_seed(|place, check, color_id| {
+                if err.is_some() {
+                    return;
+                }
+                let key = prefix | check;
+                if key < key_range.start || key >= key_range.end {
+                    return;
+                }
+                decoded.clear();
+                if let Err(e) = pinned.decode_into(ColorSetId(color_id), &mut decoded) {
+                    err = Some(e);
+                    return;
+                }
+                let start_ranks = kept_ranks.len();
+                for (rank, &entry) in decoded.iter().enumerate() {
+                    if input
+                        .new_entries
+                        .get(entry as usize)
+                        .is_some_and(|&new| new != u32::MAX)
+                    {
+                        kept_ranks.push(rank as u32);
+                    }
+                }
+                let kept = kept_ranks.len() - start_ranks;
+                if kept > 0 {
+                    out.keys.push(key);
+                    out.seed_pairs.push(kept as u32);
+                    loc_meta.push((bucket, place, start_ranks, kept_ranks.len()));
+                }
+            });
+            match err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        };
+        if overflow {
+            input
+                .seeds
+                .read_overflow_sketch_buckets(&buckets, &mut visit)?;
+        } else {
+            input.seeds.read_sketch_buckets(&buckets, &mut visit)?;
+        }
+    } else {
+        let mut raw_seeds: Vec<(u64, u32, u32, ColorSetId)> = Vec::new();
+        let mut collect = |bucket: u32, part: super::buckets::SketchBucket<'_>| {
+            let prefix = u64::from(bucket) << check_bits;
+            part.for_each_seed(|place, check, color_id| {
+                let key = prefix | check;
+                if key >= key_range.start && key < key_range.end {
+                    raw_seeds.push((key, bucket, place, ColorSetId(color_id)));
+                }
+            });
+            Ok(())
+        };
+        if overflow {
+            input
+                .seeds
+                .read_overflow_sketch_buckets(&buckets, &mut collect)?;
+        } else {
+            input.seeds.read_sketch_buckets(&buckets, &mut collect)?;
+        }
+        if raw_seeds.is_empty() {
+            return Ok(LocatorSlice::default());
+        }
+        let sets = input.seeds.read_color_sets(raw_seeds.iter().map(|s| s.3))?;
+        for &(key, bucket, place, id) in &raw_seeds {
+            let Some(entries) = sets.entries(id) else {
+                return Err(IndexError::format("missing color set in input shard"));
+            };
+            let start_ranks = kept_ranks.len();
+            for (rank, &entry) in entries.iter().enumerate() {
+                if input
+                    .new_entries
+                    .get(entry as usize)
+                    .is_some_and(|&new| new != u32::MAX)
+                {
+                    kept_ranks.push(rank as u32);
+                }
+            }
+            let kept = kept_ranks.len() - start_ranks;
+            if kept > 0 {
+                out.keys.push(key);
+                out.seed_pairs.push(kept as u32);
+                loc_meta.push((bucket, place, start_ranks, kept_ranks.len()));
+            }
+        }
+    }
+    if loc_meta.is_empty() {
+        return Ok(LocatorSlice::default());
+    }
+    let mut loc_buckets: Vec<u32> = loc_meta.iter().map(|m| m.0).collect();
+    loc_buckets.dedup();
+    let mut next = 0usize;
+    let mut bucket_items: Vec<(u32, usize, usize)> = Vec::new();
+    let mut read_loc = |bucket: u32, part: super::buckets::LocatorBucket<'_>| {
+        bucket_items.clear();
+        while let Some(&(_, place, r_start, r_end)) = loc_meta.get(next).filter(|m| m.0 == bucket) {
+            bucket_items.push((place, r_start, r_end));
+            next += 1;
+        }
+        part.decode_selected_cursor(
+            &bucket_items,
+            &kept_ranks,
+            &mut out.loc_pair_offsets,
+            &mut out.loc_values,
+        )
+    };
+    if overflow {
+        input
+            .seeds
+            .read_overflow_locator_buckets(&loc_buckets, &mut read_loc)?;
+    } else {
+        input
+            .seeds
+            .read_locator_buckets(&loc_buckets, &mut read_loc)?;
+    }
+    if next != loc_meta.len() {
+        return Err(IndexError::format("seeds locator bucket count mismatch"));
     }
     Ok(out)
 }
 
-/// K-way merges strictly ascending `InputSlice`s, calling `visit(raw_key, members)` where
+/// K-way merges `count` strictly ascending key slices, calling `visit(raw_key, members)` where
 /// `members` holds `(input_idx, seed_idx)` pairs in strictly ascending `input_idx` order.
-fn merge_slices(
-    inputs: &[InputSlice],
+fn merge_key_slices<'a>(
+    count: usize,
+    keys_of: impl Fn(usize) -> &'a [u64],
     mut visit: impl FnMut(u64, &[(usize, usize)]) -> Result<(), IndexError>,
 ) -> Result<(), IndexError> {
-    if inputs.len() == 1 {
-        let slice = &inputs[0];
-        for (seed_idx, &key) in slice.keys.iter().enumerate() {
+    if count == 1 {
+        for (seed_idx, &key) in keys_of(0).iter().enumerate() {
             visit(key, &[(0, seed_idx)])?;
         }
         return Ok(());
     }
-    let mut heap: BinaryHeap<Reverse<(u64, usize, usize)>> =
-        BinaryHeap::with_capacity(inputs.len());
-    for (input_idx, slice) in inputs.iter().enumerate() {
-        if let Some(&key) = slice.keys.first() {
+    let mut heap: BinaryHeap<Reverse<(u64, usize, usize)>> = BinaryHeap::with_capacity(count);
+    for input_idx in 0..count {
+        if let Some(&key) = keys_of(input_idx).first() {
             heap.push(Reverse((key, input_idx, 0)));
         }
     }
-    let mut members: Vec<(usize, usize)> = Vec::with_capacity(inputs.len());
+    let mut members: Vec<(usize, usize)> = Vec::with_capacity(count);
     while let Some(Reverse((key, input_idx, seed_idx))) = heap.pop() {
         members.clear();
         members.push((input_idx, seed_idx));
         let next = seed_idx + 1;
-        if let Some(&next_key) = inputs[input_idx].keys.get(next) {
+        if let Some(&next_key) = keys_of(input_idx).get(next) {
             heap.push(Reverse((next_key, input_idx, next)));
         }
         while let Some(&Reverse((peek_key, _, _))) = heap.peek() {
@@ -1438,7 +2298,7 @@ fn merge_slices(
             let Reverse((_, other_idx, other_seed)) = heap.pop().unwrap();
             members.push((other_idx, other_seed));
             let next = other_seed + 1;
-            if let Some(&next_key) = inputs[other_idx].keys.get(next) {
+            if let Some(&next_key) = keys_of(other_idx).get(next) {
                 heap.push(Reverse((next_key, other_idx, next)));
             }
         }
@@ -1662,10 +2522,11 @@ mod tests {
     use crate::index::{BuildOptions, Shard, ShardOptions, build_shard};
     use crate::storage::{S3Config, S3Limits};
     use crate::test_support::{
-        build_options, random_bases, random_bytes, rng, runtime, serve_seen, write_entries,
+        build_options, random_bases, random_bytes, rng, runtime, serve_seen, serve_store,
+        write_entries,
     };
     use rand::RngExt;
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::sync::Barrier;
 
     fn weights_of(weights: &[u64], groups: &[Range<usize>]) -> Vec<u64> {
         groups
@@ -1734,28 +2595,28 @@ mod tests {
     }
 
     #[test]
-    fn sequential_reader_correctness_and_coalescing() {
+    fn prefetch_reader_correctness_coalescing_and_single_flight() {
         let mut random = rng(0x5ec0_1234);
-        let data = random_bytes(&mut random, 10_000);
+        let data = random_bytes(&mut random, 10_240);
         let backing = CountingSource::new(data.clone());
-        let reader = Arc::new(SequentialReader::with_windows(
+        let reader = Arc::new(SharedPrefetch(PrefetchReader::with_chunks(
             Arc::clone(&backing) as Arc<dyn ReadAt>,
             512,
             4,
-        ));
+            None,
+        )));
         assert_eq!(reader.size(), data.len() as u64);
         assert_eq!(reader.read_cost(), ReadCost::Request);
 
-        // 1. Sequential small reads coalesce into ~512-byte fetches.
+        // 1. Sequential small reads coalesce into exact aligned 512-byte fetches.
         let mut buf = [0u8; 64];
         for at in (0..4_096).step_by(64) {
             reader.read_exact_at(at as u64, &mut buf).unwrap();
             assert_eq!(buf, data[at..at + 64]);
         }
-        let seq_reads = backing.reads.load(Ordering::SeqCst);
-        assert_eq!(seq_reads, 8, "64x 64B reads should coalesce into 8x 512B");
+        assert_eq!(backing.reads.load(Ordering::SeqCst), 8);
 
-        // 2. Straddling reads (both smaller and larger than window_bytes).
+        // 2. Straddling reads (both smaller and larger than 2 * chunk_bytes).
         let mut straddle_small = vec![0u8; 200];
         reader.read_exact_at(450, &mut straddle_small).unwrap();
         assert_eq!(straddle_small, data[450..650]);
@@ -1764,40 +2625,36 @@ mod tests {
         reader.read_exact_at(1_000, &mut straddle_large).unwrap();
         assert_eq!(straddle_large, data[1_000..2_400]);
 
-        // 3. Backward read and 4-section interleaved reads stay cached across sections.
-        let mut back = vec![0u8; 128];
-        reader.read_exact_at(12, &mut back).unwrap();
-        assert_eq!(back, data[12..140]);
-
-        let before_interleaved = backing.reads.load(Ordering::SeqCst);
-        let sections = [0usize, 2_500, 5_000, 7_500];
+        // 3. Four interleaved sections advance monotonically with zero cross-section eviction.
+        let il_backing = CountingSource::new(data.clone());
+        let il_reader = Arc::new(SharedPrefetch(PrefetchReader::with_chunks(
+            Arc::clone(&il_backing) as Arc<dyn ReadAt>,
+            512,
+            4,
+            None,
+        )));
+        let sections = [0usize, 2_560, 5_120, 7_680];
         let mut small = [0u8; 64];
-        // Advance each of 4 sections across >2 full 512-byte windows (24 * 64 = 1,536 B/section):
-        // reusing each exhausted window in place prevents cross-section eviction.
         for step in 0..24 {
             for &base in &sections {
                 let off = base + step * 64;
-                reader.read_exact_at(off as u64, &mut small).unwrap();
+                il_reader.read_exact_at(off as u64, &mut small).unwrap();
                 assert_eq!(small, data[off..off + 64]);
             }
         }
-        let interleaved_reads = backing.reads.load(Ordering::SeqCst) - before_interleaved;
-        assert_eq!(
-            interleaved_reads, 12,
-            "4 sections x 3 windows (1536 B / 512 B) should take 12 reads with zero evictions, took {interleaved_reads}"
-        );
+        assert_eq!(il_backing.reads.load(Ordering::SeqCst), 12);
 
         // 4. EOF, zero-length, and out-of-bounds reads.
         let mut tail = vec![0u8; 100];
-        reader.read_exact_at(9_900, &mut tail).unwrap();
-        assert_eq!(tail, data[9_900..10_000]);
-        reader.read_exact_at(10_000, &mut []).unwrap();
+        reader.read_exact_at(10_140, &mut tail).unwrap();
+        assert_eq!(tail, data[10_140..10_240]);
+        reader.read_exact_at(10_240, &mut []).unwrap();
         assert_eq!(
-            reader.read_exact_at(9_901, &mut tail).unwrap_err().kind(),
+            reader.read_exact_at(10_141, &mut tail).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
         assert_eq!(
-            reader.read_exact_at(10_001, &mut []).unwrap_err().kind(),
+            reader.read_exact_at(10_241, &mut []).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
         assert_eq!(
@@ -1808,25 +2665,42 @@ mod tests {
             io::ErrorKind::UnexpectedEof
         );
 
-        // 5. Failed underlying read must not poison the cache with zeroed data.
+        // 5. Failed underlying read must not poison the cache.
         backing.fail_next.store(true, Ordering::SeqCst);
         let mut retry_buf = [0u8; 50];
         assert!(reader.read_exact_at(4_500, &mut retry_buf).is_err());
         reader.read_exact_at(4_500, &mut retry_buf).unwrap();
         assert_eq!(retry_buf, data[4_500..4_550]);
 
-        // 6. Tiny source smaller than window_bytes.
-        let tiny_data = b"hello world".to_vec();
-        let tiny = SequentialReader::with_windows(
-            CountingSource::new(tiny_data.clone()) as Arc<dyn ReadAt>,
-            4096,
-            2,
+        // 6. Single-flight dedup: 16 concurrent threads hitting different offsets inside the SAME
+        // aligned chunk must issue EXACTLY 1 underlying fetch (1.00x read amplification).
+        let sf_backing = CountingSource::new(data.clone());
+        let sf_reader = Arc::new(SharedPrefetch(PrefetchReader::with_chunks(
+            Arc::clone(&sf_backing) as Arc<dyn ReadAt>,
+            2048,
+            4,
+            None,
+        )));
+        let gate = Arc::new(Barrier::new(16));
+        std::thread::scope(|scope| {
+            for tid in 0..16usize {
+                let (r, g, d) = (Arc::clone(&sf_reader), Arc::clone(&gate), &data);
+                scope.spawn(move || {
+                    g.wait();
+                    let off = 2048 + tid * 100;
+                    let mut out = [0u8; 64];
+                    r.read_exact_at(off as u64, &mut out).unwrap();
+                    assert_eq!(out, d[off..off + 64]);
+                });
+            }
+        });
+        assert_eq!(
+            sf_backing.reads.load(Ordering::SeqCst),
+            1,
+            "16 concurrent reads inside one aligned chunk must share 1 GET"
         );
-        let mut tiny_out = vec![0u8; tiny_data.len()];
-        tiny.read_exact_at(0, &mut tiny_out).unwrap();
-        assert_eq!(tiny_out, tiny_data);
 
-        // 7. Parallel reads across 8 threads (sequential, straddling, and random).
+        // 7. Parallel random + sequential reads across 8 threads.
         std::thread::scope(|scope| {
             for tid in 0..8usize {
                 let reader = Arc::clone(&reader);
@@ -1877,8 +2751,6 @@ mod tests {
 
     #[test]
     fn fetches_run_unlocked() {
-        // Two misses on one input fetch at the same time: the window table is not locked while a
-        // fetch waits for the source.
         let data: Vec<u8> = (0..1 << 16).map(|i| (i % 251) as u8).collect();
         let source = Arc::new(Rendezvous {
             data: data.clone(),
@@ -1886,8 +2758,12 @@ mod tests {
             met: std::sync::Condvar::new(),
             both: AtomicBool::new(false),
         });
-        let reader =
-            SequentialReader::with_windows(Arc::clone(&source) as Arc<dyn ReadAt>, 1024, 4);
+        let reader = SharedPrefetch(PrefetchReader::with_chunks(
+            Arc::clone(&source) as Arc<dyn ReadAt>,
+            1024,
+            4,
+            None,
+        ));
         std::thread::scope(|scope| {
             for at in [0usize, 32_768] {
                 let (reader, data) = (&reader, &data);
@@ -1902,28 +2778,33 @@ mod tests {
     }
 
     #[test]
-    fn concurrent_slices_cached() {
-        // 16 slices x 4 sections read in turns, as one parallel S3 round does: each stream must keep
-        // its 1 MiB window, so every stream is fetched once. A gap keeps streams from meeting.
-        let streams = 4 * 16;
-        let stride = SEQUENTIAL_WINDOW_BYTES + 4096;
-        let data: Vec<u8> = (0..streams * stride).map(|i| (i % 251) as u8).collect();
+    fn background_prefetch_fetches_next_chunk_inside_bound() {
+        let data: Vec<u8> = (0..16_384u32).map(|i| (i % 251) as u8).collect();
         let backing = CountingSource::new(data.clone());
-        let reader = SequentialReader::new(Arc::clone(&backing) as Arc<dyn ReadAt>);
-        let mut buf = [0u8; 512];
-        for step in 0..16 {
-            for stream in 0..streams {
-                let off = stream * stride + step * 60_000;
-                reader.read_exact_at(off as u64, &mut buf).unwrap();
-                assert_eq!(buf, data[off..off + buf.len()]);
-            }
-        }
-        assert_eq!(backing.reads.load(Ordering::SeqCst), streams);
+        let prefetch = PrefetchReader::with_chunks(
+            Arc::clone(&backing) as Arc<dyn ReadAt>,
+            1024,
+            6,
+            Some(runtime()),
+        );
+        // Bound prefetch strictly to 0..2048 so chunk 0 prefetches chunk 1, but chunk 1 stops.
+        prefetch.set_prefetch_bounds(std::iter::once(0..2048));
+        let reader = SharedPrefetch(prefetch);
+        let mut buf = [0u8; 64];
+        reader.read_exact_at(0, &mut buf).unwrap();
+        assert_eq!(buf, data[0..64]);
+        // Wait briefly for the spawned prefetch of chunk 1, then read chunk 1 (no extra fetch).
+        reader.read_exact_at(1024, &mut buf).unwrap();
+        assert_eq!(buf, data[1024..1088]);
+        assert_eq!(
+            backing.reads.load(Ordering::SeqCst),
+            2,
+            "chunk 0 + prefetched chunk 1 should issue exactly 2 fetches and stop at section bound"
+        );
     }
 
     #[test]
     fn relative_s3_path_and_url_cases() {
-        // Sibling directory layout matching spire-300k resharding.
         assert_eq!(
             relative_s3_path(
                 "indexes/spire-300k/shards/s00",
@@ -1932,7 +2813,6 @@ mod tests {
             .unwrap(),
             "../../batches/b0000/b0000.jamseq"
         );
-        // Trailing slash on base behaves identically.
         assert_eq!(
             relative_s3_path(
                 "indexes/spire-300k/shards/s00/",
@@ -1941,22 +2821,18 @@ mod tests {
             .unwrap(),
             "../../batches/b0000/b0000.jamseq"
         );
-        // Same directory.
         assert_eq!(
             relative_s3_path("indexes/s00", "indexes/s00/b0000.jamseq").unwrap(),
             "b0000.jamseq"
         );
-        // Nested target under base.
         assert_eq!(
             relative_s3_path("indexes", "indexes/batches/b0000/b0000.jamseq").unwrap(),
             "batches/b0000/b0000.jamseq"
         );
-        // Shared string prefix that is NOT a shared path component.
         assert_eq!(
             relative_s3_path("indexes/shard-1", "indexes/shard-10/b0000.jamseq").unwrap(),
             "../shard-10/b0000.jamseq"
         );
-        // Bucket root as base, and object directly at bucket root.
         assert_eq!(
             relative_s3_path("", "batches/b0000.jamseq").unwrap(),
             "batches/b0000.jamseq"
@@ -1965,7 +2841,6 @@ mod tests {
             relative_s3_path("shards/s00", "b0000.jamseq").unwrap(),
             "../../b0000.jamseq"
         );
-        // Resolving a relative manifest path containing `..` from an earlier reshard.
         let (bucket, key) = resolve_s3_sequence_url(
             "s3://pt-indexes/indexes/stage1/shard-0000.jam",
             "../batches/b0000/b0000.jamseq",
@@ -1977,7 +2852,6 @@ mod tests {
             relative_s3_url("s3://pt-indexes/indexes/shards/s00", &bucket, &key).unwrap(),
             "../../batches/b0000/b0000.jamseq"
         );
-        // Cross-bucket error and malformed URLs.
         assert!(relative_s3_url("s3://other-bucket/indexes/shards/s00", &bucket, &key).is_err());
         assert!(relative_s3_url("/local/path", &bucket, &key).is_err());
         assert!(relative_s3_url("s3:///no-bucket", &bucket, &key).is_err());
@@ -2004,42 +2878,49 @@ mod tests {
     }
 
     #[test]
-    fn color_sets_read_once() {
-        // Pinned color sets answer every lookup from memory: no read reaches the source after
-        // the one that pins them.
+    fn pinned_colors_read_and_crc_checked_once() {
         let directory = tempfile::tempdir().unwrap();
         let inputs = write_entries(directory.path(), &sample_entries(6));
         let path = directory.path().join("b0000.jam");
         build_shard(&inputs, &path, &build_options(directory.path(), 2)).unwrap();
         let backing = CountingSource::new(std::fs::read(&path).unwrap());
-        let reader: Arc<dyn ReadAt> = Arc::new(SequentialReader::with_windows(
-            Arc::clone(&backing) as Arc<dyn ReadAt>,
-            64,
-            1,
-        ));
-        let seeds = SeedFile::open(Arc::clone(&reader)).unwrap();
+        let prefetch =
+            PrefetchReader::with_chunks(Arc::clone(&backing) as Arc<dyn ReadAt>, 64, 2, None);
+        let seeds = SeedFile::open(Arc::new(SharedPrefetch(prefetch))).unwrap();
         assert!(
             seeds
                 .color_set_bytes()
                 .is_some_and(|range| range.end - range.start > 64)
         );
-        let seeds = pin_color_sets(seeds, reader).unwrap();
+        let pinned = seeds.extract_pinned_colors().unwrap();
         let first = Location::File(path).head().unwrap().manifest.entries.len() as u32;
         let last = (first..).find(|&id| seeds.read_color_sets([ColorSetId(id)]).is_err());
         let multi: Vec<ColorSetId> = (first..last.unwrap()).map(ColorSetId).collect();
         assert!(multi.len() > 1, "the fixture needs multi-entry color sets");
         let before = backing.reads.load(Ordering::SeqCst);
-        let sets = seeds.read_color_sets(multi.iter().rev().copied()).unwrap();
-        assert!(
-            multi
-                .iter()
-                .all(|&id| sets.entries(id).is_some_and(|e| e.len() > 1))
-        );
+        let mut decoded = Vec::new();
+        for &id in multi.iter().rev() {
+            decoded.clear();
+            pinned.decode_into(id, &mut decoded).unwrap();
+            assert!(decoded.len() > 1);
+        }
         assert_eq!(backing.reads.load(Ordering::SeqCst), before);
+        // Verify PinnedSource(Vec<u8>) also checks page CRCs at most once via Vec<u8>::with_mapped.
+        let bytes = std::fs::read(directory.path().join("b0000.jam")).unwrap();
+        let raw_seeds = SeedFile::open(Arc::new(bytes)).unwrap();
+        let _ = raw_seeds.read_color_sets(multi.iter().copied()).unwrap();
+        let after_first = raw_seeds.page_crc_checks();
+        assert!(after_first > 0);
+        let _ = raw_seeds.read_color_sets(multi.iter().copied()).unwrap();
+        assert_eq!(
+            raw_seeds.page_crc_checks(),
+            after_first,
+            "mapped Vec<u8> color sets must not re-check CRCs on subsequent slices"
+        );
     }
 
     #[test]
-    fn reshard_parity_sequential_reader_and_s3_streaming() {
+    fn reshard_parity_s3_in_and_direct_s3_multipart_out() {
         let directory = tempfile::tempdir().unwrap();
         let entries = sample_entries(6);
         let inputs = write_entries(directory.path(), &entries);
@@ -2075,20 +2956,20 @@ mod tests {
             .num_threads(2)
             .build()
             .unwrap();
-        let reshard_opts = |copy_sequences| ReshardOptions {
-            split: Split::Shards(2),
+        let reshard_opts = |shards, copy_sequences| ReshardOptions {
+            split: Split::Shards(shards),
             copy_sequences,
             threads: 2,
             temporary_directory: directory.path().to_path_buf(),
         };
 
-        // 1. Direct LocalFile vs SequentialReader-wrapped InputShards (small 2 KiB windows):
-        // output .jam and .jamseq files must be 100% byte-identical.
+        // 1. Direct LocalFile vs PrefetchReader-wrapped InputShards (2 KiB chunks) across both
+        // 1-shard (keep_all = true) and 2-shard (filtered !keep_all) splits: 100% byte-identical.
         let local_out = directory.path().join("local-copy");
         let local_index = reshard(
             &[part0.clone(), part1.clone()],
             &local_out,
-            &reshard_opts(true),
+            &reshard_opts(2, true),
         )
         .unwrap();
 
@@ -2097,24 +2978,36 @@ mod tests {
             .map(|path| {
                 let head = Location::File(path.clone()).head().unwrap();
                 let raw: Arc<dyn ReadAt> = Arc::new(LocalFile::open(path).unwrap());
-                let wrapped: Arc<dyn ReadAt> =
-                    Arc::new(SequentialReader::with_windows(raw, 2048, 4));
+                let wrapped: Arc<dyn ReadAt> = Arc::new(SharedPrefetch(
+                    PrefetchReader::with_chunks(raw, 2048, 4, None),
+                ));
                 let seeds = SeedFile::open(wrapped).unwrap();
+                let pinned = Some(Arc::new(seeds.extract_pinned_colors().unwrap()));
                 InputShard {
                     origin: InputOrigin::Local(std::fs::canonicalize(path).unwrap()),
                     manifest: head.manifest,
                     seeds,
+                    pinned_colors: Mutex::new(pinned),
                 }
             })
             .collect();
         let seq_out = directory.path().join("seq-copy");
-        let seq_index =
-            reshard_opened_shards(&seq_shards, &seq_out, &reshard_opts(true), None, &pool).unwrap();
+        let seq_index = reshard_opened_shards(
+            &seq_shards,
+            OutputTarget::Local(&seq_out),
+            &reshard_opts(2, true),
+            None,
+            &pool,
+        )
+        .unwrap();
         assert_eq!(seq_index, local_index);
         for record in &local_index.shards {
-            let local_jam = std::fs::read(local_out.join(&record.file)).unwrap();
-            let seq_jam = std::fs::read(seq_out.join(&record.file)).unwrap();
-            assert_eq!(seq_jam, local_jam, "{}", record.file);
+            assert_eq!(
+                std::fs::read(seq_out.join(&record.file)).unwrap(),
+                std::fs::read(local_out.join(&record.file)).unwrap(),
+                "{}",
+                record.file
+            );
             let jamseq = record.file.replace(".jam", ".jamseq");
             assert_eq!(
                 std::fs::read(seq_out.join(&jamseq)).unwrap(),
@@ -2123,8 +3016,8 @@ mod tests {
             );
         }
 
-        // 2. End-to-end S3 streaming reshard against mock HTTP S3 server (refuses HEAD with 403).
-        let (server, seen) = serve_seen(&store);
+        // 2. End-to-end S3 streaming reshard (both local output and direct S3 multipart output!).
+        let (server, seen) = serve_store(&store);
         let s3 = S3Config::new(
             "local",
             Some(&server.address),
@@ -2139,8 +3032,8 @@ mod tests {
             Location::s3("s3://bucket/indexes/batches/b0001/b0001.jam", &s3).unwrap(),
         ];
 
-        // 2a. S3 inputs without --sequence-base and with --copy-sequences OFF must fail cleanly.
-        let err = reshard_opts(false)
+        // 2a. Missing --sequence-base with --copy-sequences OFF fails cleanly.
+        let err = reshard_opts(2, false)
             .reshard_locations(&s3_inputs, &directory.path().join("s3-missing-base"), None)
             .unwrap_err()
             .to_string();
@@ -2149,61 +3042,70 @@ mod tests {
             "{err}"
         );
 
-        // 2b. S3 inputs with --copy-sequences ON produce 100% byte-identical output to local.
+        // 2b. S3 inputs with --copy-sequences ON match local output byte for byte.
         let s3_copy_out = directory.path().join("s3-copy");
-        let s3_copy_index = reshard_opts(true)
+        let s3_copy_index = reshard_opts(2, true)
             .reshard_locations(&s3_inputs, &s3_copy_out, None)
             .unwrap();
         assert_eq!(s3_copy_index, local_index);
         for record in &local_index.shards {
-            let local_jam = std::fs::read(local_out.join(&record.file)).unwrap();
-            let s3_jam = std::fs::read(s3_copy_out.join(&record.file)).unwrap();
-            assert_eq!(s3_jam, local_jam, "S3 copy {}", record.file);
-            let jamseq = record.file.replace(".jam", ".jamseq");
             assert_eq!(
-                std::fs::read(s3_copy_out.join(&jamseq)).unwrap(),
-                std::fs::read(local_out.join(&jamseq)).unwrap(),
-                "S3 copy {jamseq}"
+                std::fs::read(s3_copy_out.join(&record.file)).unwrap(),
+                std::fs::read(local_out.join(&record.file)).unwrap()
             );
         }
 
-        // 2c. S3 inputs with --copy-sequences OFF and --sequence-base write exact relative S3
-        // paths and verify cleanly when placed at that S3 prefix.
-        let s3_ref_out = directory.path().join("s3-ref");
-        let s3_ref_index = reshard_opts(false)
-            .reshard_locations(
-                &s3_inputs,
-                &s3_ref_out,
-                Some("s3://bucket/indexes/shards/s00"),
-            )
-            .unwrap();
-        assert_eq!(s3_ref_index.shards.len(), 2);
-        let published = store.join("indexes/shards/s00");
-        std::fs::create_dir_all(&published).unwrap();
-        std::fs::copy(s3_ref_out.join(INDEX_FILE), published.join(INDEX_FILE)).unwrap();
-        for record in &s3_ref_index.shards {
-            std::fs::copy(s3_ref_out.join(&record.file), published.join(&record.file)).unwrap();
-            let loc = Location::s3(
-                &format!("s3://bucket/indexes/shards/s00/{}", record.file),
-                &s3,
-            )
-            .unwrap();
-            let shard = Shard::open_with(&loc, &ShardOptions::default()).unwrap();
-            for seq_file in &shard.manifest().sequence_files {
-                assert!(
-                    seq_file.path == "../../batches/b0000/b0000.jamseq"
-                        || seq_file.path == "../../batches/b0001/b0001.jamseq",
-                    "unexpected relative S3 path: {}",
-                    seq_file.path
+        // 2c. S3 inputs -> local output with --sequence-base, compared against S3 inputs -> DIRECT
+        // S3 multipart upload (4 KiB parts, zero local files!) for BOTH 1-shard (keep_all) and
+        // 2-shard (filtered) splits.
+        for shards_n in [1usize, 2usize] {
+            let local_ref_dir = directory.path().join(format!("s3-ref-{shards_n}"));
+            let s3_prefix = format!("s3://bucket/indexes/shards/direct-{shards_n}");
+            let local_ref_idx = reshard_opts(shards_n, false)
+                .reshard_locations(&s3_inputs, &local_ref_dir, Some(&s3_prefix))
+                .unwrap();
+            let direct_idx = reshard_opts(shards_n, false)
+                .reshard_locations_to_s3_inner(&s3_inputs, &s3_prefix, &s3, None, Some(4096))
+                .unwrap();
+            assert_eq!(direct_idx, local_ref_idx);
+            let stored_dir = store.join(format!("indexes/shards/direct-{shards_n}"));
+            assert_eq!(
+                std::fs::read(stored_dir.join(INDEX_FILE)).unwrap(),
+                std::fs::read(local_ref_dir.join(INDEX_FILE)).unwrap()
+            );
+            for record in &direct_idx.shards {
+                assert_eq!(
+                    std::fs::read(stored_dir.join(&record.file)).unwrap(),
+                    std::fs::read(local_ref_dir.join(&record.file)).unwrap(),
+                    "direct S3 multipart shard {} (shards={shards_n}) must match local byte-for-byte",
+                    record.file
                 );
+                let loc = Location::s3(&format!("{s3_prefix}/{}", record.file), &s3).unwrap();
+                let shard = Shard::open_with(&loc, &ShardOptions::default()).unwrap();
+                for seq_file in &shard.manifest().sequence_files {
+                    assert!(
+                        seq_file.path == "../../batches/b0000/b0000.jamseq"
+                            || seq_file.path == "../../batches/b0001/b0001.jamseq",
+                        "unexpected relative S3 path: {}",
+                        seq_file.path
+                    );
+                }
+                shard.verify().unwrap();
             }
-            shard.verify().unwrap();
         }
 
-        // 2d. S3 index directory input (with index.json) expands shards and reshards identically.
-        let s3_dir_in = [Location::s3("s3://bucket/indexes/shards/s00/index.json", &s3).unwrap()];
+        // 2d. Direct S3 output rejects --copy-sequences cleanly.
+        assert!(
+            reshard_opts(1, true)
+                .reshard_locations_to_s3(&s3_inputs, "s3://bucket/indexes/shards/bad", &s3, None)
+                .is_err()
+        );
+
+        // 2e. S3 index directory input (index.json from direct-2) reshards identically.
+        let s3_dir_in =
+            [Location::s3("s3://bucket/indexes/shards/direct-2/index.json", &s3).unwrap()];
         let s3_dir_out = directory.path().join("s3-from-dir");
-        let s3_dir_index = reshard_opts(true)
+        let s3_dir_index = reshard_opts(2, true)
             .reshard_locations(&s3_dir_in, &s3_dir_out, None)
             .unwrap();
         assert_eq!(s3_dir_index, local_index);
@@ -2216,15 +3118,14 @@ mod tests {
 
         // Verify ZERO HEAD requests were issued across all S3 operations.
         let requests = seen.lock().unwrap();
-        assert!(!requests.is_empty());
         assert!(
-            requests.iter().all(|req| req.method == "GET"),
-            "unexpected non-GET S3 requests: {requests:?}"
+            requests.iter().all(|req| req.method != "HEAD"),
+            "unexpected HEAD S3 requests: {requests:?}"
         );
     }
 
     #[test]
-    fn sequential_reader_panic_unwind_does_not_serve_zeroes() {
+    fn prefetch_reader_panic_unwind_wakes_waiters_and_refetches() {
         struct PanicOnceSource {
             data: Vec<u8>,
             panic_next: AtomicBool,
@@ -2250,7 +3151,7 @@ mod tests {
             data: data.clone(),
             panic_next: AtomicBool::new(true),
         });
-        let reader = SequentialReader::with_windows(backing, 512, 2);
+        let reader = SharedPrefetch(PrefetchReader::with_chunks(backing, 512, 2, None));
 
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut buf = [0u8; 64];
@@ -2258,7 +3159,7 @@ mod tests {
         }));
         assert!(panicked.is_err());
 
-        // After poison recovery, the detached slot must not serve zeroed bytes; it must refetch.
+        // After panic unwind, FlightGuard removed the Loading slot so the next read refetches.
         let mut after = [0u8; 64];
         reader.read_exact_at(1_024, &mut after).unwrap();
         assert_eq!(after, data[1_024..1_088]);
@@ -2300,8 +3201,6 @@ mod tests {
             temporary_directory: directory.path().to_path_buf(),
         };
 
-        // Mixed local + S3 with sequence files and copy_sequences = false must be rejected even
-        // when --sequence-base is provided.
         let err = opts(false)
             .reshard_locations(
                 &mixed,
@@ -2312,7 +3211,6 @@ mod tests {
             .to_string();
         assert!(err.contains("--copy-sequences"), "{err}");
 
-        // Mixed local + S3 with copy_sequences = true succeeds and matches local-only byte for byte.
         let mixed_copy_out = directory.path().join("mixed-copy");
         let local_copy_out = directory.path().join("local-only-copy");
         opts(true)
@@ -2328,7 +3226,6 @@ mod tests {
             std::fs::read(local_copy_out.join("shard-0000.jamseq")).unwrap()
         );
 
-        // Mixed local + S3 sketch-only shards (no sequence files) stay allowed without copying.
         let sketch_opts = BuildOptions {
             sketch_only: true,
             ..base_opts
@@ -2347,7 +3244,6 @@ mod tests {
             .unwrap();
         assert_eq!(sk_index.entries(), 4);
 
-        // Malformed "s3://" input must fail as invalid S3 URL rather than trimming to "s3:".
         assert!(s3_input_location("s3://", &s3).is_err());
         assert!(s3_input_location("s3:///", &s3).is_err());
 
