@@ -63,9 +63,13 @@ pub struct S3Config {
     limits: S3Limits,
     in_flight: ConcurrentLimitLayer,
     runtime: Handle,
-    /// Shared HTTP/1.1 client used by OpenDAL operators and streaming multipart uploads so large
-    /// transfers use multiple pooled connections instead of multiplexing over one HTTP/2 socket.
+    /// Shared HTTP/1.1 client used by OpenDAL operators so range reads use multiple pooled
+    /// connections instead of multiplexing over one HTTP/2 socket.
     http: reqwest::Client,
+    /// Dedicated HTTP/1.1 client for streaming multipart uploads, without a short client-wide
+    /// `read_timeout` (in reqwest, `read_timeout` starts before the request body is transmitted
+    /// and can cut off large 64 MiB `UploadPart` requests before response headers arrive).
+    upload_http: reqwest::Client,
     /// One operator per bucket, built at the first open.
     operators: Arc<Mutex<RandomMap<String, Operator>>>,
     /// The ETags of the objects read so far.
@@ -109,6 +113,14 @@ impl S3Config {
             .pool_max_idle_per_host(limits.max_in_flight.clamp(1, 128))
             .build()
             .map_err(|error| StorageError::Config(error.to_string()))?;
+        let upload_http = reqwest::Client::builder()
+            .http1_only()
+            .connect_timeout(Duration::from_secs(30))
+            .tcp_keepalive(Duration::from_secs(30))
+            .pool_idle_timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(STREAMING_UPLOAD_CONCURRENCY.saturating_mul(4).max(16))
+            .build()
+            .map_err(|error| StorageError::Config(error.to_string()))?;
         Ok(Self {
             region: region.to_string(),
             endpoint: endpoint.map(str::to_string),
@@ -117,6 +129,7 @@ impl S3Config {
             in_flight: ConcurrentLimitLayer::new(limits.max_in_flight.max(1)),
             runtime,
             http,
+            upload_http,
             operators: Arc::default(),
             etags: Arc::default(),
             #[cfg(test)]
@@ -365,9 +378,16 @@ const PART_BYTES: u64 = 16 << 20;
 /// Part size for streaming multipart uploads (`64 MiB` fits up to `~640 GiB` within S3's 10,000
 /// part limit while keeping Part 1 buffering small).
 const STREAMING_PART_BYTES: usize = 64 << 20;
-/// Maximum concurrent `UploadPart` requests for one streaming multipart upload (`<= 1 GiB` RAM at
-/// `64 MiB` parts).
-const STREAMING_UPLOAD_CONCURRENCY: usize = 16;
+/// Maximum concurrent `UploadPart` requests for one streaming multipart upload (`<= 256 MiB` in
+/// flight at `64 MiB` parts, keeping per-stream throughput high on shared S3 gateways).
+const STREAMING_UPLOAD_CONCURRENCY: usize = 4;
+/// Minimum per-attempt timeout for `UploadPart` and `CompleteMultipartUpload` under production
+/// limits (`request_timeout >= 10 s`). Short test timeouts are left unchanged.
+const STREAMING_UPLOAD_MIN_TIMEOUT: Duration = Duration::from_secs(300);
+/// Minimum attempts for `UploadPart` and `CompleteMultipartUpload` when retries are enabled.
+const STREAMING_UPLOAD_MIN_TRIES: u32 = 6;
+/// Upper bound on backoff between streaming upload retries.
+const STREAMING_UPLOAD_MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -514,6 +534,7 @@ impl S3MultipartUpload {
             body.into_bytes(),
             Some("application/xml"),
             false,
+            true,
         ) {
             Ok(resp) => resp,
             Err(err) => {
@@ -532,7 +553,17 @@ impl S3MultipartUpload {
                     .map(|parsed| parsed.etag)
                     .filter(|s| !s.is_empty())
             })
-            .ok_or_else(|| self.upload_error(invalid("the store sent no ETag")))?;
+            .ok_or_else(|| {
+                let snippet: String = String::from_utf8_lossy(&resp.body)
+                    .chars()
+                    .take(200)
+                    .collect();
+                if snippet.trim().is_empty() {
+                    self.upload_error(invalid("the store sent no ETag"))
+                } else {
+                    self.upload_error(invalid(&format!("the store sent no ETag: {snippet}")))
+                }
+            })?;
         self.config.etags.forget(&self.location);
         let _ = self.config.etags.settle(&self.location, &etag);
         Ok(etag)
@@ -540,7 +571,8 @@ impl S3MultipartUpload {
 
     fn initiate(&mut self) -> Result<(), StorageError> {
         let url = format!("{}?uploads", self.object_url);
-        let resp = self.send_with_retries(http::Method::POST, &url, Vec::new(), None, false)?;
+        let resp =
+            self.send_with_retries(http::Method::POST, &url, Vec::new(), None, false, false)?;
         let text = String::from_utf8(resp.body)
             .map_err(|e| self.upload_error(invalid(&format!("invalid upload response: {e}"))))?;
         let parsed: InitiateMultipartXml = quick_xml::de::from_str(&text).map_err(|e| {
@@ -604,6 +636,7 @@ impl S3MultipartUpload {
                     body,
                     None,
                     true,
+                    true,
                     #[cfg(test)]
                     unsigned,
                 )
@@ -626,6 +659,7 @@ impl S3MultipartUpload {
         body: Vec<u8>,
         content_type: Option<&str>,
         with_content_md5: bool,
+        extended_timeout: bool,
     ) -> Result<S3HttpResponse, StorageError> {
         self.config.runtime.block_on(send_s3_request_with_retries(
             &self.config,
@@ -636,6 +670,7 @@ impl S3MultipartUpload {
             body,
             content_type,
             with_content_md5,
+            extended_timeout,
             #[cfg(test)]
             self.unsigned,
         ))
@@ -659,6 +694,7 @@ impl S3MultipartUpload {
             &url,
             Vec::new(),
             None,
+            false,
             false,
             #[cfg(test)]
             self.unsigned,
@@ -686,6 +722,68 @@ struct S3HttpResponse {
     body: Vec<u8>,
 }
 
+fn upload_timeout_for(base: Duration, extended: bool) -> Duration {
+    if extended && base >= Duration::from_secs(10) {
+        base.max(STREAMING_UPLOAD_MIN_TIMEOUT)
+    } else {
+        base
+    }
+}
+
+fn upload_tries_for(base: u32, extended: bool) -> u32 {
+    if extended && base > 1 {
+        base.max(STREAMING_UPLOAD_MIN_TRIES)
+    } else {
+        base
+    }
+}
+
+fn jittered_delay(delay: Duration, attempt: u32) -> Duration {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher as _;
+    let pct = RandomState::new().hash_one(attempt) % 26;
+    delay + delay.mul_f64(pct as f64 / 100.0)
+}
+
+/// Formats a `reqwest::Error` with its category flags and complete `source()` chain so network,
+/// TLS, DNS, and timeout causes are never hidden behind `"error sending request for url (...)"`.
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut flags = Vec::new();
+    if err.is_timeout() {
+        flags.push("timeout");
+    }
+    if err.is_connect() {
+        flags.push("connect");
+    }
+    if err.is_request() {
+        flags.push("request");
+    }
+    if err.is_body() {
+        flags.push("body");
+    }
+    if err.is_decode() {
+        flags.push("decode");
+    }
+    let status = err.status().map(|s| format!("status={s}"));
+    if let Some(ref s) = status {
+        flags.push(s.as_str());
+    }
+    let mut msg = err.to_string();
+    if !flags.is_empty() {
+        msg.push_str(" [");
+        msg.push_str(&flags.join(", "));
+        msg.push(']');
+    }
+    let mut source = err.source();
+    while let Some(cause) = source {
+        msg.push_str(": ");
+        msg.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    msg
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_s3_request_with_retries(
     config: &S3Config,
@@ -693,20 +791,24 @@ async fn send_s3_request_with_retries(
     signer: &Signer<reqsign_aws_v4::Credential>,
     method: http::Method,
     url: &str,
-    body: Vec<u8>,
+    mut body: Vec<u8>,
     content_type: Option<&str>,
     with_content_md5: bool,
+    extended_timeout: bool,
     #[cfg(test)] unsigned: bool,
 ) -> Result<S3HttpResponse, StorageError> {
+    let body_len = body.len();
     let md5_b64 = with_content_md5
         .then(|| base64::engine::general_purpose::STANDARD.encode(Md5::digest(&body)));
     let limits = config.limits;
+    let request_timeout = upload_timeout_for(limits.request_timeout, extended_timeout);
+    let tries = upload_tries_for(limits.tries, extended_timeout);
     let mut delay = limits.backoff;
-    for attempt in 0..limits.tries {
+    for attempt in 0..tries {
         let mut req_builder = http::Request::builder()
             .method(method.clone())
             .uri(url)
-            .header(http::header::CONTENT_LENGTH, body.len());
+            .header(http::header::CONTENT_LENGTH, body_len);
         if let Some(ct) = content_type {
             req_builder = req_builder.header(http::header::CONTENT_TYPE, ct);
         }
@@ -735,22 +837,44 @@ async fn send_s3_request_with_retries(
                 })?;
             parts.headers.remove(http::header::HOST);
         }
-        let mut send_req = config.http.request(method.clone(), url);
-        for (name, value) in &parts.headers {
-            send_req = send_req.header(name, value);
+        let mut send_req = config
+            .upload_http
+            .request(method.clone(), url)
+            .headers(parts.headers);
+        if body_len > 0 {
+            let req_body = if attempt + 1 == tries {
+                std::mem::take(&mut body)
+            } else {
+                body.clone()
+            };
+            send_req = send_req.body(req_body);
         }
-        if !body.is_empty() {
-            send_req = send_req.body(body.clone());
-        }
+        let started = std::time::Instant::now();
         let flight = count_in_flight(limits.max_in_flight);
-        let result = tokio::time::timeout(limits.request_timeout, send_req.send()).await;
+        let result = tokio::time::timeout(request_timeout, send_req.send()).await;
         drop(flight);
         let outcome: Result<S3HttpResponse, (bool, io::Error)> = match result {
             Err(_) => Err((
                 true,
-                io::Error::new(io::ErrorKind::TimedOut, "S3 upload timed out"),
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "S3 {method} {url} ({body_len} bytes) timed out after {:.1}s (limit {:.1}s, attempt {}/{tries})",
+                        started.elapsed().as_secs_f64(),
+                        request_timeout.as_secs_f64(),
+                        attempt + 1,
+                    ),
+                ),
             )),
-            Ok(Err(err)) => Err((true, io::Error::other(err.to_string()))),
+            Ok(Err(err)) => Err((
+                true,
+                io::Error::other(format!(
+                    "S3 {method} ({body_len} bytes, attempt {}/{tries} after {:.1}s): {}",
+                    attempt + 1,
+                    started.elapsed().as_secs_f64(),
+                    format_reqwest_error(&err),
+                )),
+            )),
             Ok(Ok(resp)) => {
                 let status = resp.status();
                 let etag = resp
@@ -761,12 +885,27 @@ async fn send_s3_request_with_retries(
                 match tokio::time::timeout(limits.request_timeout, resp.bytes()).await {
                     Err(_) => Err((
                         true,
-                        io::Error::new(io::ErrorKind::TimedOut, "S3 response body timed out"),
+                        io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "S3 {method} {url} response body timed out after {:.1}s (attempt {}/{tries})",
+                                started.elapsed().as_secs_f64(),
+                                attempt + 1,
+                            ),
+                        ),
                     )),
-                    Ok(Err(err)) => Err((true, io::Error::other(err.to_string()))),
+                    Ok(Err(err)) => Err((
+                        true,
+                        io::Error::other(format!(
+                            "S3 {method} response body failed (attempt {}/{tries} after {:.1}s): {}",
+                            attempt + 1,
+                            started.elapsed().as_secs_f64(),
+                            format_reqwest_error(&err),
+                        )),
+                    )),
                     Ok(Ok(resp_bytes)) => {
                         if status.is_success() {
-                            count_s3(body.len() as u64);
+                            count_s3(body_len as u64);
                             Ok(S3HttpResponse {
                                 etag,
                                 body: resp_bytes.to_vec(),
@@ -775,11 +914,17 @@ async fn send_s3_request_with_retries(
                             let retryable = status.is_server_error()
                                 || status == http::StatusCode::TOO_MANY_REQUESTS
                                 || status == http::StatusCode::REQUEST_TIMEOUT;
-                            let snippet = String::from_utf8_lossy(&resp_bytes);
-                            let snippet = &snippet[..snippet.len().min(200)];
+                            let snippet: String = String::from_utf8_lossy(&resp_bytes)
+                                .chars()
+                                .take(200)
+                                .collect();
                             Err((
                                 retryable,
-                                io::Error::other(format!("S3 HTTP {status}: {snippet}")),
+                                io::Error::other(format!(
+                                    "S3 {method} {url} HTTP {status} (attempt {}/{tries} after {:.1}s): {snippet}",
+                                    attempt + 1,
+                                    started.elapsed().as_secs_f64(),
+                                )),
                             ))
                         }
                     }
@@ -790,18 +935,18 @@ async fn send_s3_request_with_retries(
             Ok(ok) => return Ok(ok),
             Err((retryable, err)) => {
                 count_failed();
-                if !retryable || attempt + 1 == limits.tries {
+                if !retryable || attempt + 1 == tries {
                     return Err(StorageError::Upload {
                         location: location.to_string(),
                         source: err,
                     });
                 }
-                tokio::time::sleep(delay).await;
-                delay = delay.saturating_mul(3).min(Duration::from_secs(60));
+                tokio::time::sleep(jittered_delay(delay, attempt)).await;
+                delay = delay.saturating_mul(3).min(STREAMING_UPLOAD_MAX_BACKOFF);
             }
         }
     }
-    unreachable!("limits.tries >= 1")
+    unreachable!("tries >= 1")
 }
 
 /// Percent-encodes an S3 key path, leaving `/` and AWS SigV4 unreserved characters untouched.

@@ -448,3 +448,179 @@ fn streaming_multipart_retries_503_and_aborts_on_403() {
         "failed multipart must send DELETE abort"
     );
 }
+
+#[test]
+fn upload_timeout_and_tries_scale_only_for_production_limits() {
+    let default = S3Limits::default();
+    assert_eq!(
+        upload_timeout_for(default.request_timeout, true),
+        STREAMING_UPLOAD_MIN_TIMEOUT
+    );
+    assert_eq!(
+        upload_timeout_for(default.request_timeout, false),
+        default.request_timeout
+    );
+    assert_eq!(
+        upload_timeout_for(Duration::from_secs(600), true),
+        Duration::from_secs(600)
+    );
+    // Short timeouts used by tests must not be silently stretched to 5 minutes.
+    assert_eq!(
+        upload_timeout_for(Duration::from_millis(200), true),
+        Duration::from_millis(200)
+    );
+    assert_eq!(
+        upload_tries_for(default.tries, true),
+        STREAMING_UPLOAD_MIN_TRIES
+    );
+    assert_eq!(upload_tries_for(default.tries, false), default.tries);
+    assert_eq!(upload_tries_for(1, true), 1);
+}
+
+#[test]
+fn streaming_multipart_reports_error_source_chain_and_timeouts() {
+    // 1. Stalled UploadPart surfaces timeout duration, byte count, and attempt count, and aborts.
+    let aborted = Arc::new(AtomicBool::new(false));
+    let stall_server = serve({
+        let aborted = Arc::clone(&aborted);
+        move |_, request| {
+            let (_, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
+            match request.method.as_str() {
+                "POST" if query.starts_with("uploads") => Reply::text(
+                    "<InitiateMultipartUploadResult><UploadId>u-timeout</UploadId></InitiateMultipartUploadResult>"
+                        .into(),
+                ),
+                "PUT" => {
+                    std::thread::sleep(Duration::from_millis(350));
+                    Reply::status(200)
+                }
+                "DELETE" if query.contains("uploadId=u-timeout") => {
+                    aborted.store(true, Ordering::SeqCst);
+                    Reply::status(204)
+                }
+                _ => Reply::status(500),
+            }
+        }
+    });
+    let timeout_limits = S3Limits {
+        request_timeout: Duration::from_millis(120),
+        tries: 1,
+        ..quick()
+    };
+    let timeout_cfg = config(&stall_server, timeout_limits);
+    let mut timeout_up = timeout_cfg
+        .start_multipart_upload_with_part_bytes("s3://bucket/slow.jam", 1024)
+        .unwrap();
+    let err = timeout_up
+        .write_all(&pattern(3 * 1024))
+        .and_then(|()| timeout_up.finish(&[1; 16]))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("timed out"), "{err}");
+    assert!(err.contains("1024 bytes"), "{err}");
+    assert!(err.contains("attempt 1/1"), "{err}");
+    assert!(
+        aborted.load(Ordering::SeqCst),
+        "timed out multipart upload must send DELETE abort"
+    );
+
+    // 2. Unreachable endpoint surfaces the reqwest flags and full source() cause chain.
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let closed_endpoint = format!("http://127.0.0.1:{closed_port}");
+    let closed_cfg = S3Config::new(
+        "test",
+        Some(&closed_endpoint),
+        true,
+        S3Limits {
+            tries: 1,
+            ..quick()
+        },
+        runtime(),
+    )
+    .unwrap()
+    .unsigned();
+    let mut closed_up = closed_cfg
+        .start_multipart_upload_with_part_bytes("s3://bucket/closed.jam", 1024)
+        .unwrap();
+    let err = closed_up.write_all(&pattern(2500)).unwrap_err().to_string();
+    assert!(err.contains("[connect, request]"), "{err}");
+    assert!(
+        err.contains("Connection refused") || err.contains("tcp connect error"),
+        "expected underlying source cause in error: {err}"
+    );
+    assert!(err.contains("attempt 1/1"), "{err}");
+}
+
+#[test]
+fn streaming_multipart_caps_concurrent_parts() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let parts_store: Arc<Mutex<std::collections::HashMap<u32, Vec<u8>>>> = Arc::default();
+    let server = serve({
+        let (active, peak, parts_store) = (
+            Arc::clone(&active),
+            Arc::clone(&peak),
+            Arc::clone(&parts_store),
+        );
+        move |_, request| {
+            let (_, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
+            let part_num = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("partNumber="))
+                .and_then(|v| v.parse::<u32>().ok());
+            match (request.method.as_str(), part_num) {
+                ("POST", None) if query.starts_with("uploads") => Reply::text(
+                    "<InitiateMultipartUploadResult><UploadId>u-conc</UploadId></InitiateMultipartUploadResult>"
+                        .into(),
+                ),
+                ("PUT", Some(n)) => {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(30));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    lock(&parts_store).insert(n, request.body.clone());
+                    let mut reply = Reply::status(200);
+                    reply.headers.push(("ETag".into(), format!("\"e{n}\"")));
+                    reply
+                }
+                ("POST", None) => {
+                    let mut reply = Reply::text(
+                        "<CompleteMultipartUploadResult><ETag>&quot;conc&quot;</ETag></CompleteMultipartUploadResult>"
+                            .into(),
+                    );
+                    reply.headers.push(("ETag".into(), "\"conc\"".into()));
+                    reply
+                }
+                _ => Reply::status(400),
+            }
+        }
+    });
+    let cfg = config(&server, quick());
+    let mut up = cfg
+        .start_multipart_upload_with_part_bytes("s3://bucket/conc.jam", 1024)
+        .unwrap();
+    let expected = pattern(12 * 1024);
+    let mut body = expected.clone();
+    body[..64].fill(0);
+    up.write_all(&body).unwrap();
+    assert_eq!(up.finish(&expected[..64]).unwrap(), "\"conc\"");
+    let peak_seen = peak.load(Ordering::SeqCst);
+    assert!(
+        peak_seen <= STREAMING_UPLOAD_CONCURRENCY,
+        "peak concurrent UploadPart requests ({peak_seen}) exceeded cap ({STREAMING_UPLOAD_CONCURRENCY})"
+    );
+    assert!(
+        peak_seen >= 2,
+        "expected concurrent uploads, saw peak {peak_seen}"
+    );
+    let map = lock(&parts_store);
+    let mut assembled = Vec::new();
+    for n in 1..=12u32 {
+        assembled.extend_from_slice(&map[&n]);
+    }
+    assert_eq!(assembled, expected);
+}
