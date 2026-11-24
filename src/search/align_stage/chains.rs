@@ -261,7 +261,7 @@ mod tests {
         let shard = crate::test_support::test_shard(directory.path(), &[vec![bases]]);
         let packed = shard.packed(0).unwrap();
         let rule = DecisionRule::default();
-        let job = ContigJob::new(&packed, 0, &prepared, &config, &rule, no_stop()).unwrap();
+        let job = ContigJob::new(&packed, 0, &prepared, &config, &rule, None, no_stop()).unwrap();
         let run = |threads: usize| {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)

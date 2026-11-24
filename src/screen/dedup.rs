@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::mem::size_of;
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,16 @@ const ADMISSION_POLL: Duration = Duration::from_millis(20);
 /// Maximum bytes of unique representative core bases retained while grouping duplicates.
 /// Once reached, additional non-matching windows fall back to unique (unshared) execution.
 const MAX_DEDUP_REP_BYTES: usize = 32 << 20;
+
+/// Maximum bytes of Pass-1 full-window anchors cached per batch for Stage-3 Round-1 reuse.
+const MAX_CACHED_ANCHOR_BYTES: usize = 64 << 20;
+
+/// Maximum anchors of a single window cached for Stage-3 reuse.
+const MAX_CACHED_WINDOW_ANCHORS: usize = 32_768;
+
+/// Maximum pair comparisons per side in `linkable_contig_bounds` before falling back to the
+/// O(A log A) diagonal-indexed sweep.
+const LINKABLE_SCAN_LIMIT: usize = 2_048;
 
 /// Maximum batch query length for which `BatchKmerSet` is built (2 Mbp, keeping table memory
 /// bounded even when callers pass very large `batch_bases`). Larger batches still use exact
@@ -518,6 +529,111 @@ fn chain_lowest_score(table: &QueryTable) -> i64 {
 const CHAIN_DRIFT_BASES: i64 = 50;
 const CHAIN_DRIFT_SHARE: i64 = 5;
 
+/// Exact linear chaining link predicate matching `align::chains::chain_links` for `a.contig < b.contig`.
+#[inline(always)]
+fn anchors_link(a: Anchor, b: Anchor, max_gap: i64) -> bool {
+    let dc = i64::from(b.contig) - i64::from(a.contig);
+    if dc <= 0 || dc > max_gap {
+        return false;
+    }
+    let dq = i64::from(b.query) - i64::from(a.query);
+    dq > 0
+        && dq <= max_gap
+        && (dc - dq).abs() <= CHAIN_DRIFT_BASES + dc.min(dq) / CHAIN_DRIFT_SHARE
+}
+
+/// Exact `(min_contig, max_contig)` of linkable anchors in single-strand slice `strand`
+/// (sorted by `(contig, query)`), or `None` when no pair links. Scans inward from both ends so
+/// typical real hits finish in O(1) checks, falling back to `mark_linkable_strand` past
+/// `LINKABLE_SCAN_LIMIT` comparisons to keep worst-case time O(A log A).
+fn linkable_contig_bounds(
+    strand: &[Anchor],
+    max_gap: u32,
+    scratch_linkable: &mut Vec<bool>,
+    active: &mut BTreeMap<i64, VecDeque<u32>>,
+    pool: &mut Vec<VecDeque<u32>>,
+) -> Option<(u32, u32)> {
+    if strand.len() < 2 || max_gap == 0 {
+        return None;
+    }
+    let max_gap_i64 = i64::from(max_gap);
+    let mut steps = 0usize;
+
+    // A linkable anchor with minimum `contig` must have a valid successor with strictly larger `contig`.
+    let mut min_c: Option<u32> = None;
+    'left: for (i, &a) in strand.iter().enumerate() {
+        let limit_c = a.contig.saturating_add(max_gap);
+        for &b in &strand[i + 1..] {
+            if b.contig > limit_c {
+                break;
+            }
+            steps += 1;
+            if steps > LINKABLE_SCAN_LIMIT {
+                return linkable_contig_bounds_fallback(
+                    strand,
+                    max_gap,
+                    scratch_linkable,
+                    active,
+                    pool,
+                );
+            }
+            if b.contig == a.contig {
+                continue;
+            }
+            if anchors_link(a, b, max_gap_i64) {
+                min_c = Some(a.contig);
+                break 'left;
+            }
+        }
+    }
+    let min_c = min_c?;
+
+    // A linkable anchor with maximum `contig` must have a valid predecessor with strictly smaller `contig`.
+    let mut max_c: Option<u32> = None;
+    let right_limit = steps + LINKABLE_SCAN_LIMIT;
+    'right: for (rev_idx, &b) in strand.iter().enumerate().rev() {
+        let min_pred_c = b.contig.saturating_sub(max_gap);
+        for &a in strand[..rev_idx].iter().rev() {
+            if a.contig < min_pred_c {
+                break;
+            }
+            steps += 1;
+            if steps > right_limit {
+                return linkable_contig_bounds_fallback(
+                    strand,
+                    max_gap,
+                    scratch_linkable,
+                    active,
+                    pool,
+                );
+            }
+            if a.contig == b.contig {
+                continue;
+            }
+            if anchors_link(a, b, max_gap_i64) {
+                max_c = Some(b.contig);
+                break 'right;
+            }
+        }
+    }
+    Some((min_c, max_c.unwrap_or(min_c)))
+}
+
+fn linkable_contig_bounds_fallback(
+    strand: &[Anchor],
+    max_gap: u32,
+    scratch_linkable: &mut Vec<bool>,
+    active: &mut BTreeMap<i64, VecDeque<u32>>,
+    pool: &mut Vec<VecDeque<u32>>,
+) -> Option<(u32, u32)> {
+    scratch_linkable.clear();
+    scratch_linkable.resize(strand.len(), false);
+    mark_linkable_strand(strand, max_gap, scratch_linkable, active, pool);
+    let first = scratch_linkable.iter().position(|&flag| flag)?;
+    let last = scratch_linkable.iter().rposition(|&flag| flag)?;
+    Some((strand[first].contig, strand[last].contig))
+}
+
 /// Marks every anchor `i` in single-strand slice `strand` (sorted by `(contig, query)`) as
 /// linkable iff there exists another anchor `j` on the same strand satisfying the exact linear
 /// chaining link predicate from `align::chains::chain_links`:
@@ -886,6 +1002,9 @@ pub(super) struct DedupPlan {
     pub direct_candidates: Vec<bool>,
     /// Per non-direct candidate -> per contig_slot -> per range_slot -> `WindowPlan`.
     pub candidate_windows: Vec<Vec<Vec<WindowPlan>>>,
+    /// Cached Pass-1 full-window anchors retained for windows that run Stage 3 Round 1, keyed by
+    /// `(cand_index, contig_slot, range_slot)`.
+    pub cached_anchors: FastMap<(usize, usize, usize), Vec<Anchor>>,
     pub params: DedupParams,
     pub kmer_set: Option<BatchKmerSet>,
 }
@@ -1205,6 +1324,7 @@ enum WindowScan {
         eff_cut_right: bool,
         stride_phase: u8,
         core_hash: u64,
+        cached_anchors: Option<Vec<Anchor>>,
     },
 }
 
@@ -1246,6 +1366,7 @@ pub(super) fn build_dedup_plan_with_cap(
         groups: Vec::new(),
         direct_candidates: vec![true; located.len()],
         candidate_windows: Vec::new(),
+        cached_anchors: FastMap::default(),
         params,
         kmer_set: None,
     };
@@ -1348,6 +1469,7 @@ pub(super) fn build_dedup_plan_with_cap(
     // Pass 1: read each eligible window once using reusable per-worker scratch buffers, detect
     // zero-hit or zero-linkable empty windows, trim isolated silent or noise-only flanks, and
     // hash canonical cores.
+    let cached_anchor_bytes = AtomicUsize::new(0);
     let scanned: Vec<Result<WindowScan, ScreenError>> = eligible_tasks
         .par_iter()
         .map_init(
@@ -1361,6 +1483,7 @@ pub(super) fn build_dedup_plan_with_cap(
                     kmer_set.as_ref(),
                     &params,
                     scratch,
+                    &cached_anchor_bytes,
                     control,
                 )
             },
@@ -1377,6 +1500,7 @@ pub(super) fn build_dedup_plan_with_cap(
             eff_cut_right,
             stride_phase,
             core_hash,
+            ..
         } = &item
         {
             let core_len = win_ref.core_hi - win_ref.core_lo;
@@ -1415,6 +1539,7 @@ pub(super) fn build_dedup_plan_with_cap(
     let mut pending_groups: Vec<PendingGroup> = Vec::new();
     let mut retained_rep_bytes = 0usize;
     let mut cand_buf: Vec<u8> = Vec::new();
+    let mut raw_cached: Vec<((usize, usize, usize), Vec<Anchor>)> = Vec::new();
 
     for item in parsed {
         match item {
@@ -1429,7 +1554,14 @@ pub(super) fn build_dedup_plan_with_cap(
                 eff_cut_right,
                 stride_phase,
                 core_hash,
+                cached_anchors,
             } => {
+                if let Some(anchors) = cached_anchors {
+                    raw_cached.push((
+                        (win_ref.cand_index, win_ref.contig_slot, win_ref.range_slot),
+                        anchors,
+                    ));
+                }
                 let core_len = win_ref.core_hi - win_ref.core_lo;
                 let bucket_key = (
                     core_len,
@@ -1534,6 +1666,26 @@ pub(super) fn build_dedup_plan_with_cap(
     let direct_candidates: Vec<bool> = (0..located.len())
         .map(|i| !candidate_eligible[i] || !has_non_unique[i])
         .collect();
+    // Retain cached anchors only for windows that will run Stage 3 Round 1 (direct candidates,
+    // unique windows, and group representatives); drop follower anchor buffers immediately.
+    let mut cached_anchors: FastMap<(usize, usize, usize), Vec<Anchor>> = FastMap::default();
+    if !raw_cached.is_empty() {
+        cached_anchors.reserve(raw_cached.len());
+        for (key @ (ci, cs, rs), anchors) in raw_cached {
+            let needed = direct_candidates[ci]
+                || matches!(
+                    candidate_windows[ci][cs][rs],
+                    WindowPlan::Unique
+                        | WindowPlan::Group {
+                            member_slot: None,
+                            ..
+                        }
+                );
+            if needed {
+                cached_anchors.insert(key, anchors);
+            }
+        }
+    }
     for (i, &is_direct) in direct_candidates.iter().enumerate() {
         if is_direct {
             candidate_windows[i].clear();
@@ -1544,6 +1696,7 @@ pub(super) fn build_dedup_plan_with_cap(
         groups,
         direct_candidates,
         candidate_windows,
+        cached_anchors,
         params,
         kmer_set,
     })
@@ -1559,10 +1712,69 @@ struct ScanScratch {
     deque_pool: Vec<VecDeque<u32>>,
 }
 
+/// Copies `anchors` into an exact-capacity `Vec<Anchor>` if it fits the per-window and per-batch
+/// anchor-cache caps.
+fn cache_window_anchors(
+    anchors: &[Anchor],
+    cached_anchor_bytes: &AtomicUsize,
+) -> Option<Vec<Anchor>> {
+    if anchors.len() > MAX_CACHED_WINDOW_ANCHORS {
+        return None;
+    }
+    let bytes = anchors.len().saturating_mul(size_of::<Anchor>());
+    if bytes == 0 {
+        return Some(Vec::new());
+    }
+    if cached_anchor_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes > MAX_CACHED_ANCHOR_BYTES {
+        cached_anchor_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        return None;
+    }
+    let mut copy = Vec::with_capacity(anchors.len());
+    copy.extend_from_slice(anchors);
+    Some(copy)
+}
+
+/// Counts strided anchors on `fwd` and `rev` lying outside `[core_lo..core_hi]` in O(log A).
+fn count_outer_anchors(
+    fwd: &[Anchor],
+    rev: &[Anchor],
+    len: usize,
+    a_usize: usize,
+    core_lo: usize,
+    core_hi: usize,
+) -> u64 {
+    let fwd_left = fwd.partition_point(|anchor| (anchor.contig as usize) < core_lo);
+    let fwd_right = fwd.len()
+        - fwd.partition_point(|anchor| (anchor.contig as usize) + a_usize <= core_hi);
+    let rev_right = rev.partition_point(|anchor| len - (anchor.contig as usize) > core_hi);
+    let rev_left = rev.len()
+        - rev.partition_point(|anchor| len - a_usize - (anchor.contig as usize) >= core_lo);
+    let count = (fwd_left + fwd_right + rev_right + rev_left) as u64;
+    #[cfg(debug_assertions)]
+    {
+        let naive = fwd
+            .iter()
+            .filter(|anchor| {
+                let s = anchor.contig as usize;
+                s < core_lo || s + a_usize > core_hi
+            })
+            .count()
+            + rev
+                .iter()
+                .filter(|anchor| {
+                    let s = len - a_usize - anchor.contig as usize;
+                    s < core_lo || s + a_usize > core_hi
+                })
+                .count();
+        debug_assert_eq!(count, naive as u64);
+    }
+    count
+}
+
 /// Scans one window in Pass 1: reads its bases into `scratch.bases`, detects empty zero-hit or
 /// zero-linkable-anchor windows, computes flank-isolated canonical core coordinates (falling back
 /// to chain-isolated linkable anchor bounds when stray noise `a`-mers prevent raw flank trimming),
-/// and hashes the core slice.
+/// caches full-window strided anchors for Stage-3 reuse, and hashes the core slice.
 #[allow(clippy::too_many_arguments)]
 fn scan_window(
     candidate: &LocatedCandidate,
@@ -1572,6 +1784,7 @@ fn scan_window(
     kmer_set: Option<&BatchKmerSet>,
     params: &DedupParams,
     scratch: &mut ScanScratch,
+    cached_anchor_bytes: &AtomicUsize,
     control: SearchControl<'_>,
 ) -> Result<WindowScan, ScreenError> {
     control.check()?;
@@ -1580,179 +1793,274 @@ fn scan_window(
         .packed
         .read(win_ref.contig as usize, win_ref.range(), &mut scratch.bases)?;
     let len = scratch.bases.len();
+    let mut cached_anchors: Option<Vec<Anchor>> = None;
 
     let (eff_cut_left, eff_cut_right, stride_phase) = if let Some(ks) = kmer_set {
-        match ks.find_hit_bounds(&scratch.bases) {
-            None if can_skip_empty => {
-                return Ok(WindowScan::Empty { win_ref });
-            }
-            None => {
-                // Contig exceeds `max_prepared_bytes`, so keep it in the normal path to preserve
-                // exact limit-raising / `limited_entries` semantics.
-                win_ref.hit_lo = 0;
-                win_ref.hit_hi = len;
-                win_ref.core_lo = 0;
-                win_ref.core_hi = len;
-                win_ref.eff_cut_left = win_ref.cut_left;
-                win_ref.eff_cut_right = win_ref.cut_right;
-                (win_ref.cut_left, win_ref.cut_right, 0u8)
-            }
-            Some((hit_lo, hit_hi)) => {
-                win_ref.hit_lo = hit_lo;
-                win_ref.hit_hi = hit_hi;
-                let core_margin = usize::try_from(params.core_margin).unwrap_or(usize::MAX);
-                let edge_reach = usize::try_from(params.edge_reach).unwrap_or(usize::MAX);
-                // When low-complexity walks are active, an ungapped walk can extend up to
-                // `query_len - a < core_margin` bases outside `[hit_lo..hit_hi]`, so masking a
-                // cut edge requires `core_lo >= edge_reach` (`hit_lo >= core_margin + edge_reach`)
-                // and symmetrically `len - core_hi >= edge_reach` on the right.
-                let cut_margin = if params.low_complexity_walks {
-                    core_margin.saturating_add(edge_reach)
-                } else {
-                    core_margin.max(edge_reach)
-                };
-                let right_flank = len - hit_hi;
-                let trim_left =
-                    hit_lo >= core_margin && (!win_ref.cut_left || hit_lo >= cut_margin);
-                let trim_right =
-                    right_flank >= core_margin && (!win_ref.cut_right || right_flank >= cut_margin);
-                let clean_core_lo = if trim_left { hit_lo - core_margin } else { 0 };
-                let clean_core_hi = if trim_right {
-                    hit_hi + core_margin
-                } else {
-                    len
-                };
-                let mut core_lo = clean_core_lo;
-                let mut core_hi = clean_core_hi;
-                let mut eff_cut_left = if trim_left { false } else { win_ref.cut_left };
-                let mut eff_cut_right = if trim_right { false } else { win_ref.cut_right };
+        let core_margin = usize::try_from(params.core_margin).unwrap_or(usize::MAX);
+        let edge_reach = usize::try_from(params.edge_reach).unwrap_or(usize::MAX);
+        let cut_margin = if params.low_complexity_walks {
+            core_margin.saturating_add(edge_reach)
+        } else {
+            core_margin.max(edge_reach)
+        };
 
-                // Canonical chain-isolated anchor bounds: scan only `[hit_lo..hit_hi]` (already
-                // proven to hold 100% of window `a`-mers by `find_hit_bounds`) so both clean-flank
-                // and noisy-flank siblings of the same mosaic family snap to identical canonical
-                // `[link_lo..link_hi]` boundaries and merge into one dedup group.
-                let can_try_chain_isolated = params.allow_chain_isolated_trim
-                    && (can_skip_empty
-                        || (params.allow_chain_isolated_flanks && len >= core_margin));
-                if can_try_chain_isolated {
-                    scratch.anchors.clear();
-                    if find_anchors_in_subslice(
-                        query.table(),
-                        &scratch.bases[hit_lo..hit_hi],
-                        hit_lo,
-                        len,
-                        &mut scratch.anchors,
-                    ) && anchor_bytes_for(scratch.anchors.len(), params.min_anchors)
-                        <= CHAINING_BYTES
-                        && (scratch.anchors.len() as u64)
-                            .checked_mul(scratch.anchors.len() as u64)
-                            .is_some_and(|sq| sq < params.max_examined)
-                    {
-                        let a_usize = params.a as usize;
-                        let max_gap = params.max_gap as u32;
-                        let split = scratch
-                            .anchors
-                            .partition_point(|anchor| anchor.strand == Strand::Forward);
-                        scratch.linkable.clear();
-                        scratch.linkable.resize(scratch.anchors.len(), false);
-                        let (fwd, rev) = scratch.anchors.split_at(split);
-                        let (link_fwd, link_rev) = scratch.linkable.split_at_mut(split);
-                        mark_linkable_strand(
+        // Fast single-scan path: when chain-isolated flank trimming is enabled, scan strided
+        // anchors directly across the full window once (skipping the separate stride-1
+        // `find_hit_bounds` pass) and retain the exact anchor list for Stage-3 Round-1 reuse.
+        let mut fast_handled = false;
+        let mut fast_result = (win_ref.cut_left, win_ref.cut_right, 0u8);
+        if params.allow_chain_isolated_trim && params.allow_chain_isolated_flanks {
+            scratch.anchors.clear();
+            if find_anchors_in_subslice(query.table(), &scratch.bases, 0, len, &mut scratch.anchors)
+                && anchor_bytes_for(scratch.anchors.len(), params.min_anchors) <= CHAINING_BYTES
+                && (scratch.anchors.len() as u64)
+                    .checked_mul(scratch.anchors.len() as u64)
+                    .is_some_and(|sq| sq < params.max_examined)
+            {
+                let a_usize = params.a as usize;
+                let max_gap = params.max_gap as u32;
+                let split = scratch
+                    .anchors
+                    .partition_point(|anchor| anchor.strand == Strand::Forward);
+                let (fwd, rev) = scratch.anchors.split_at(split);
+                let mut link_lo = usize::MAX;
+                let mut link_hi = 0usize;
+                if let Some((min_c, max_c)) = linkable_contig_bounds(
+                    fwd,
+                    max_gap,
+                    &mut scratch.linkable,
+                    &mut scratch.active,
+                    &mut scratch.deque_pool,
+                ) {
+                    link_lo = link_lo.min(min_c as usize);
+                    link_hi = link_hi.max(max_c as usize + a_usize);
+                }
+                if let Some((min_c, max_c)) = linkable_contig_bounds(
+                    rev,
+                    max_gap,
+                    &mut scratch.linkable,
+                    &mut scratch.active,
+                    &mut scratch.deque_pool,
+                ) {
+                    link_lo = link_lo.min(len - a_usize - max_c as usize);
+                    link_hi = link_hi.max(len - min_c as usize);
+                }
+
+                if link_lo >= link_hi {
+                    if can_skip_empty {
+                        return Ok(WindowScan::Empty { win_ref });
+                    }
+                    win_ref.hit_lo = 0;
+                    win_ref.hit_hi = len;
+                    win_ref.core_lo = 0;
+                    win_ref.core_hi = len;
+                    win_ref.eff_cut_left = win_ref.cut_left;
+                    win_ref.eff_cut_right = win_ref.cut_right;
+                    win_ref.chain_isolated = false;
+                    win_ref.outer_noise_anchors = 0;
+                    cached_anchors = cache_window_anchors(&scratch.anchors, cached_anchor_bytes);
+                    fast_result = (win_ref.cut_left, win_ref.cut_right, 0u8);
+                } else {
+                    let link_right_flank = len - link_hi;
+                    let chain_trim_left = link_lo >= core_margin
+                        && (!win_ref.cut_left || link_lo >= cut_margin);
+                    let chain_trim_right = link_right_flank >= core_margin
+                        && (!win_ref.cut_right || link_right_flank >= cut_margin);
+                    let cand_core_lo = if chain_trim_left {
+                        link_lo - core_margin
+                    } else {
+                        0
+                    };
+                    let cand_core_hi = if chain_trim_right {
+                        link_hi + core_margin
+                    } else {
+                        len
+                    };
+                    let eff_cut_left = if chain_trim_left {
+                        false
+                    } else {
+                        win_ref.cut_left
+                    };
+                    let eff_cut_right = if chain_trim_right {
+                        false
+                    } else {
+                        win_ref.cut_right
+                    };
+                    let trimmed_or_masked = cand_core_lo > 0
+                        || cand_core_hi < len
+                        || eff_cut_left != win_ref.cut_left
+                        || eff_cut_right != win_ref.cut_right;
+                    if trimmed_or_masked {
+                        win_ref.hit_lo = link_lo;
+                        win_ref.hit_hi = link_hi;
+                        win_ref.core_lo = cand_core_lo;
+                        win_ref.core_hi = cand_core_hi;
+                        win_ref.eff_cut_left = eff_cut_left;
+                        win_ref.eff_cut_right = eff_cut_right;
+                        win_ref.chain_isolated = true;
+                        win_ref.outer_noise_anchors = count_outer_anchors(
                             fwd,
-                            max_gap,
-                            link_fwd,
-                            &mut scratch.active,
-                            &mut scratch.deque_pool,
-                        );
-                        mark_linkable_strand(
                             rev,
-                            max_gap,
-                            link_rev,
-                            &mut scratch.active,
-                            &mut scratch.deque_pool,
+                            len,
+                            a_usize,
+                            cand_core_lo,
+                            cand_core_hi,
                         );
+                    } else {
+                        win_ref.hit_lo = 0;
+                        win_ref.hit_hi = len;
+                        win_ref.core_lo = 0;
+                        win_ref.core_hi = len;
+                        win_ref.eff_cut_left = win_ref.cut_left;
+                        win_ref.eff_cut_right = win_ref.cut_right;
+                        win_ref.chain_isolated = false;
+                        win_ref.outer_noise_anchors = 0;
+                    }
+                    cached_anchors = cache_window_anchors(&scratch.anchors, cached_anchor_bytes);
+                    let stride_phase = (win_ref.core_lo % params.stride as usize) as u8;
+                    fast_result = (eff_cut_left, eff_cut_right, stride_phase);
+                }
+                fast_handled = true;
+            }
+        }
 
-                        let mut link_lo = usize::MAX;
-                        let mut link_hi = 0usize;
-                        for (anchor, &is_linkable) in fwd.iter().zip(link_fwd.iter()) {
-                            if is_linkable {
-                                let s = anchor.contig as usize;
-                                link_lo = link_lo.min(s);
-                                link_hi = link_hi.max(s + a_usize);
-                            }
-                        }
-                        for (anchor, &is_linkable) in rev.iter().zip(link_rev.iter()) {
-                            if is_linkable {
-                                let s = len - a_usize - anchor.contig as usize;
-                                link_lo = link_lo.min(s);
-                                link_hi = link_hi.max(s + a_usize);
-                            }
-                        }
+        if fast_handled {
+            fast_result
+        } else {
+            match ks.find_hit_bounds(&scratch.bases) {
+                None if can_skip_empty => {
+                    return Ok(WindowScan::Empty { win_ref });
+                }
+                None => {
+                    // Contig exceeds `max_prepared_bytes`, so keep it in the normal path to
+                    // preserve exact limit-raising / `limited_entries` semantics.
+                    win_ref.hit_lo = 0;
+                    win_ref.hit_hi = len;
+                    win_ref.core_lo = 0;
+                    win_ref.core_hi = len;
+                    win_ref.eff_cut_left = win_ref.cut_left;
+                    win_ref.eff_cut_right = win_ref.cut_right;
+                    (win_ref.cut_left, win_ref.cut_right, 0u8)
+                }
+                Some((hit_lo, hit_hi)) => {
+                    win_ref.hit_lo = hit_lo;
+                    win_ref.hit_hi = hit_hi;
+                    let right_flank = len - hit_hi;
+                    let trim_left =
+                        hit_lo >= core_margin && (!win_ref.cut_left || hit_lo >= cut_margin);
+                    let trim_right = right_flank >= core_margin
+                        && (!win_ref.cut_right || right_flank >= cut_margin);
+                    let clean_core_lo = if trim_left { hit_lo - core_margin } else { 0 };
+                    let clean_core_hi = if trim_right {
+                        hit_hi + core_margin
+                    } else {
+                        len
+                    };
+                    let mut core_lo = clean_core_lo;
+                    let mut core_hi = clean_core_hi;
+                    let mut eff_cut_left = if trim_left { false } else { win_ref.cut_left };
+                    let mut eff_cut_right = if trim_right { false } else { win_ref.cut_right };
 
-                        if link_lo >= link_hi {
-                            // Zero linkable anchors with `fewest_anchors >= 2`, `lowest > a`,
-                            // `no_walks == true`, and `total^2 < max_examined` guarantees zero
-                            // chains, zero walks, zero widenings, and zero fragments.
-                            if can_skip_empty {
-                                return Ok(WindowScan::Empty { win_ref });
+                    let can_try_chain_isolated = params.allow_chain_isolated_trim
+                        && (can_skip_empty
+                            || (params.allow_chain_isolated_flanks && len >= core_margin));
+                    if can_try_chain_isolated {
+                        scratch.anchors.clear();
+                        if find_anchors_in_subslice(
+                            query.table(),
+                            &scratch.bases[hit_lo..hit_hi],
+                            hit_lo,
+                            len,
+                            &mut scratch.anchors,
+                        ) && anchor_bytes_for(scratch.anchors.len(), params.min_anchors)
+                            <= CHAINING_BYTES
+                            && (scratch.anchors.len() as u64)
+                                .checked_mul(scratch.anchors.len() as u64)
+                                .is_some_and(|sq| sq < params.max_examined)
+                        {
+                            let a_usize = params.a as usize;
+                            let max_gap = params.max_gap as u32;
+                            let split = scratch
+                                .anchors
+                                .partition_point(|anchor| anchor.strand == Strand::Forward);
+                            let (fwd, rev) = scratch.anchors.split_at(split);
+                            let mut link_lo = usize::MAX;
+                            let mut link_hi = 0usize;
+                            if let Some((min_c, max_c)) = linkable_contig_bounds(
+                                fwd,
+                                max_gap,
+                                &mut scratch.linkable,
+                                &mut scratch.active,
+                                &mut scratch.deque_pool,
+                            ) {
+                                link_lo = link_lo.min(min_c as usize);
+                                link_hi = link_hi.max(max_c as usize + a_usize);
                             }
-                        } else if params.allow_chain_isolated_flanks {
-                            let link_right_flank = len - link_hi;
-                            let chain_trim_left = link_lo >= core_margin
-                                && (!win_ref.cut_left || link_lo >= cut_margin);
-                            let chain_trim_right = link_right_flank >= core_margin
-                                && (!win_ref.cut_right || link_right_flank >= cut_margin);
-                            let cand_core_lo = if chain_trim_left {
-                                link_lo - core_margin
-                            } else {
-                                0
-                            };
-                            let cand_core_hi = if chain_trim_right {
-                                link_hi + core_margin
-                            } else {
-                                len
-                            };
-                            if cand_core_lo > clean_core_lo || cand_core_hi < clean_core_hi {
-                                let mut outer_noise = 0u64;
-                                for (anchor, &is_linkable) in fwd.iter().zip(link_fwd.iter()) {
-                                    let s = anchor.contig as usize;
-                                    if s < cand_core_lo || s + a_usize > cand_core_hi {
-                                        debug_assert!(!is_linkable);
-                                        outer_noise += 1;
-                                    }
+                            if let Some((min_c, max_c)) = linkable_contig_bounds(
+                                rev,
+                                max_gap,
+                                &mut scratch.linkable,
+                                &mut scratch.active,
+                                &mut scratch.deque_pool,
+                            ) {
+                                link_lo = link_lo.min(len - a_usize - max_c as usize);
+                                link_hi = link_hi.max(len - min_c as usize);
+                            }
+
+                            if link_lo >= link_hi {
+                                if can_skip_empty {
+                                    return Ok(WindowScan::Empty { win_ref });
                                 }
-                                for (anchor, &is_linkable) in rev.iter().zip(link_rev.iter()) {
-                                    let s = len - a_usize - anchor.contig as usize;
-                                    if s < cand_core_lo || s + a_usize > cand_core_hi {
-                                        debug_assert!(!is_linkable);
-                                        outer_noise += 1;
-                                    }
+                            } else if params.allow_chain_isolated_flanks {
+                                let link_right_flank = len - link_hi;
+                                let chain_trim_left = link_lo >= core_margin
+                                    && (!win_ref.cut_left || link_lo >= cut_margin);
+                                let chain_trim_right = link_right_flank >= core_margin
+                                    && (!win_ref.cut_right || link_right_flank >= cut_margin);
+                                let cand_core_lo = if chain_trim_left {
+                                    link_lo - core_margin
+                                } else {
+                                    0
+                                };
+                                let cand_core_hi = if chain_trim_right {
+                                    link_hi + core_margin
+                                } else {
+                                    len
+                                };
+                                if cand_core_lo > clean_core_lo || cand_core_hi < clean_core_hi {
+                                    core_lo = cand_core_lo;
+                                    core_hi = cand_core_hi;
+                                    eff_cut_left = if chain_trim_left {
+                                        false
+                                    } else {
+                                        win_ref.cut_left
+                                    };
+                                    eff_cut_right = if chain_trim_right {
+                                        false
+                                    } else {
+                                        win_ref.cut_right
+                                    };
+                                    win_ref.chain_isolated = true;
+                                    win_ref.outer_noise_anchors = count_outer_anchors(
+                                        fwd,
+                                        rev,
+                                        len,
+                                        a_usize,
+                                        cand_core_lo,
+                                        cand_core_hi,
+                                    );
                                 }
-                                core_lo = cand_core_lo;
-                                core_hi = cand_core_hi;
-                                eff_cut_left = if chain_trim_left {
-                                    false
-                                } else {
-                                    win_ref.cut_left
-                                };
-                                eff_cut_right = if chain_trim_right {
-                                    false
-                                } else {
-                                    win_ref.cut_right
-                                };
-                                win_ref.chain_isolated = true;
-                                win_ref.outer_noise_anchors = outer_noise;
                             }
                         }
                     }
-                }
 
-                win_ref.core_lo = core_lo;
-                win_ref.core_hi = core_hi;
-                win_ref.eff_cut_left = eff_cut_left;
-                win_ref.eff_cut_right = eff_cut_right;
-                let stride_phase = (win_ref.core_lo % params.stride as usize) as u8;
-                (eff_cut_left, eff_cut_right, stride_phase)
+                    win_ref.core_lo = core_lo;
+                    win_ref.core_hi = core_hi;
+                    win_ref.eff_cut_left = eff_cut_left;
+                    win_ref.eff_cut_right = eff_cut_right;
+                    let stride_phase = (win_ref.core_lo % params.stride as usize) as u8;
+                    (eff_cut_left, eff_cut_right, stride_phase)
+                }
             }
         }
     } else {
@@ -1778,6 +2086,7 @@ fn scan_window(
         eff_cut_right,
         stride_phase,
         core_hash: hasher.finish(),
+        cached_anchors,
     })
 }
 
@@ -1970,11 +2279,26 @@ mod tests {
             ),
         ];
 
+        let mut scratch_linkable = Vec::new();
         for (anchors, max_gap) in edge_cases {
             let expected = oracle(&anchors, max_gap);
             let mut got = vec![false; anchors.len()];
             mark_linkable_strand(&anchors, max_gap, &mut got, &mut active, &mut pool);
             assert_eq!(got, expected, "max_gap={max_gap} anchors={anchors:?}");
+
+            let exp_bounds = expected
+                .iter()
+                .position(|&f| f)
+                .zip(expected.iter().rposition(|&f| f))
+                .map(|(lo, hi)| (anchors[lo].contig, anchors[hi].contig));
+            let got_bounds = linkable_contig_bounds(
+                &anchors,
+                max_gap,
+                &mut scratch_linkable,
+                &mut active,
+                &mut pool,
+            );
+            assert_eq!(got_bounds, exp_bounds, "bounds max_gap={max_gap}");
         }
 
         let mut r = rng(0x114c_ab1e);
@@ -1998,6 +2322,20 @@ mod tests {
             let mut got = vec![false; anchors.len()];
             mark_linkable_strand(&anchors, max_gap, &mut got, &mut active, &mut pool);
             assert_eq!(got, expected, "round={round} max_gap={max_gap}");
+
+            let exp_bounds = expected
+                .iter()
+                .position(|&f| f)
+                .zip(expected.iter().rposition(|&f| f))
+                .map(|(lo, hi)| (anchors[lo].contig, anchors[hi].contig));
+            let got_bounds = linkable_contig_bounds(
+                &anchors,
+                max_gap,
+                &mut scratch_linkable,
+                &mut active,
+                &mut pool,
+            );
+            assert_eq!(got_bounds, exp_bounds, "bounds round={round} max_gap={max_gap}");
         }
     }
 

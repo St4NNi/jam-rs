@@ -135,15 +135,40 @@ impl QueryTable {
     }
 
     /// The occurrences of `key`: query positions, with `REVERSE` set for the reverse strand.
+    #[cfg(test)]
     fn get(&self, key: u64) -> &[u32] {
         &self.occurrences[self.occurrence_range(key)]
+    }
+
+    /// Whether the Bloom-like bit filter accepts `hash`.
+    #[inline(always)]
+    fn filter_may_hold(&self, hash: u64) -> bool {
+        let bit = filter_bit(hash, self.filter.len());
+        self.filter[bit / 64] & (1 << (bit % 64)) != 0
+    }
+
+    /// The occurrences of `key` with precomputed `hash`, probing `self.slots` directly.
+    #[inline(always)]
+    fn slot_occurrences(&self, key: u64, hash: u64) -> &[u32] {
+        let mask = self.slots.len() - 1;
+        let mut slot = home_slot(hash, self.slots.len());
+        loop {
+            let found = self.slots[slot];
+            if found.key == key {
+                let start = found.start as usize;
+                return &self.occurrences[start..start + found.count as usize];
+            }
+            if found.key == EMPTY {
+                return &[];
+            }
+            slot = (slot + 1) & mask;
+        }
     }
 
     /// The range of the occurrences of `key`, empty when the query lacks it.
     fn occurrence_range(&self, key: u64) -> std::ops::Range<usize> {
         let hash = jamhash_u64(key);
-        let bit = filter_bit(hash, self.filter.len());
-        if self.filter[bit / 64] & (1 << (bit % 64)) == 0 {
+        if !self.filter_may_hold(hash) {
             return 0..0;
         }
         let mask = self.slots.len() - 1;
@@ -260,6 +285,11 @@ impl QueryTable {
         self.circular
     }
 
+    /// Whether the query is a pure repeat of period at most `a`.
+    pub fn is_periodic(&self) -> bool {
+        self.period.is_some()
+    }
+
     /// The anchor settings the table was built with.
     pub fn anchors(&self) -> AnchorConfig {
         self.anchors
@@ -353,6 +383,17 @@ pub(crate) fn find_anchors_in_subslice(
     true
 }
 
+#[inline(always)]
+fn prefetch_read<T>(ptr: *const T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a non-faulting hint available on all x86_64 CPUs.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = ptr;
+}
+
 fn find_anchors_range(
     table: &QueryTable,
     slice: &[u8],
@@ -362,6 +403,8 @@ fn find_anchors_range(
     above: Option<usize>,
     expected: usize,
 ) {
+    const PREFETCH_BATCH: usize = 32;
+
     let a = u32::from(table.anchors.a);
     let length = window_len as u32;
     let first = anchors.len();
@@ -369,19 +412,32 @@ fn find_anchors_range(
         anchors.reserve_exact(expected);
     }
     let mut rev_anchors: Vec<Anchor> = Vec::new();
-    scan_forward_strided_kmers_offset(
-        slice,
-        base_offset,
-        table.anchors.a,
-        table.anchors.stride,
-        |start, forward| {
-            let occurrences = table.get(forward);
+    let filter_len = table.filter.len();
+    let slots_len = table.slots.len();
+    let mut batch = [(0u32, 0u64, 0u64); PREFETCH_BATCH];
+    let mut batch_len = 0usize;
+
+    let flush = |batch: &[(u32, u64, u64)],
+                     anchors: &mut Vec<Anchor>,
+                     rev_anchors: &mut Vec<Anchor>| {
+        let mut hits = [0u8; PREFETCH_BATCH];
+        let mut hit_count = 0usize;
+        for (idx, &(_, _, hash)) in batch.iter().enumerate() {
+            if table.filter_may_hold(hash) {
+                let slot = home_slot(hash, slots_len);
+                prefetch_read(&raw const table.slots[slot]);
+                hits[hit_count] = idx as u8;
+                hit_count += 1;
+            }
+        }
+        for &hit_idx in &hits[..hit_count] {
+            let (start, forward, hash) = batch[hit_idx as usize];
+            let occurrences = table.slot_occurrences(forward, hash);
             if occurrences.is_empty()
                 || above.is_some_and(|threshold| occurrences.len() > threshold)
             {
-                return;
+                continue;
             }
-            let start = start as u32;
             if occurrences.len() == 1 {
                 let occurrence = occurrences[0];
                 if occurrence & REVERSE == 0 {
@@ -397,7 +453,7 @@ fn find_anchors_range(
                         query: occurrence & !REVERSE,
                     });
                 }
-                return;
+                continue;
             }
             // Forward occurrences precede reverse occurrences in `table.occurrences`.
             let fwd_begin = anchors.len();
@@ -436,8 +492,29 @@ fn find_anchors_range(
                     });
                 }
             }
+        }
+    };
+
+    scan_forward_strided_kmers_offset(
+        slice,
+        base_offset,
+        table.anchors.a,
+        table.anchors.stride,
+        |start, forward| {
+            let hash = jamhash_u64(forward);
+            let bit = filter_bit(hash, filter_len);
+            prefetch_read(&raw const table.filter[bit / 64]);
+            batch[batch_len] = (start as u32, forward, hash);
+            batch_len += 1;
+            if batch_len == PREFETCH_BATCH {
+                flush(&batch[..PREFETCH_BATCH], anchors, &mut rev_anchors);
+                batch_len = 0;
+            }
         },
     );
+    if batch_len > 0 {
+        flush(&batch[..batch_len], anchors, &mut rev_anchors);
+    }
     anchors.extend(rev_anchors.into_iter().rev());
     debug_assert!(anchors[first..].is_sorted());
 }

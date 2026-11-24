@@ -96,6 +96,301 @@ impl AlignmentWorkspace {
         unsafe { self.align_waves::<true>(query, contig, config) }
     }
 
+    /// Fast upper bound on the local alignment score of `query` and `contig` within `config`'s
+    /// band: runs an unbanded 32-lane AVX2 `u8` striped Smith-Waterman sweep first when scores
+    /// fit `u8` (`barrier <= 240`, `query.len() <= 512`), returning immediately when `< barrier`
+    /// (which mathematically proves the banded score is also `< barrier`), and falling back to
+    /// exact banded `max_score_only` otherwise.
+    pub(super) fn flank_upper_bound_score(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+        barrier: i64,
+    ) -> Result<i32, AlignmentError> {
+        #[cfg(target_arch = "x86_64")]
+        if self.backend.vector()
+            && !query.is_empty()
+            && !contig.is_empty()
+            && query.len() <= 512
+            && (1..=240).contains(&barrier)
+            && config.validate().is_ok()
+        {
+            let m = config.match_score;
+            let x = -config.mismatch_score;
+            let o = -config.gap_open_score;
+            let e = -config.gap_extend_score;
+            let gap_first = o.saturating_add(e);
+            if (1..=63).contains(&m)
+                && (1..=63).contains(&x)
+                && (0..=63).contains(&o)
+                && (1..=63).contains(&e)
+                && (1..=127).contains(&gap_first)
+            {
+                // SAFETY: `self.backend.vector()` verified AVX2 support at runtime.
+                let unbanded = unsafe {
+                    striped_u8_max_score_avx2(
+                        query,
+                        contig,
+                        m as u8,
+                        x as u8,
+                        o as u8,
+                        e as u8,
+                        barrier as u8,
+                    )
+                };
+                if i64::from(unbanded) < barrier {
+                    return Ok(i32::from(unbanded));
+                }
+            }
+        }
+        self.max_score_only(query, contig, config)
+    }
+
+    /// Maximum local alignment score of `query` and `contig` within the band of `config`, without
+    /// storing traceback cells. Returns `0` when no positive alignment exists or the band holds
+    /// no cells.
+    pub(super) fn max_score_only(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+    ) -> Result<i32, AlignmentError> {
+        #[cfg(target_arch = "x86_64")]
+        if self.backend.vector() {
+            // SAFETY: `vector` is true only on hosts with AVX2.
+            return unsafe { self.max_score_only_avx2(query, contig, config) };
+        }
+        // SAFETY: the scalar instantiation never calls AVX2 code.
+        unsafe { self.max_score_waves::<false>(query, contig, config) }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn max_score_only_avx2(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+    ) -> Result<i32, AlignmentError> {
+        // SAFETY: this function enables AVX2 for the inlined wave driver.
+        unsafe { self.max_score_waves::<true>(query, contig, config) }
+    }
+
+    #[inline(always)]
+    unsafe fn max_score_waves<const VECTOR: bool>(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+    ) -> Result<i32, AlignmentError> {
+        config.validate()?;
+        if query.is_empty() || contig.is_empty() {
+            return Ok(0);
+        }
+        let Some((active_first, active_last)) = wave_bounds(query.len(), contig.len(), config)
+        else {
+            return Ok(0);
+        };
+        let mut max_wave_width = 0usize;
+        for wave in active_first..=active_last {
+            if let Some(range) = wave_range(query.len(), contig.len(), config, wave) {
+                max_wave_width = max_wave_width.max(range.width());
+            }
+        }
+        if max_wave_width == 0 {
+            return Ok(0);
+        }
+        let stride = max_wave_width
+            .checked_add(2 * WAVE_PAD)
+            .ok_or(AlignmentError::LengthOverflow)?
+            .next_multiple_of(32);
+        let wave_scores = stride
+            .checked_mul(3)
+            .ok_or(AlignmentError::LengthOverflow)?;
+        for wave in &mut self.waves {
+            prepare_wave(wave, wave_scores);
+        }
+        let mut folded = std::mem::take(&mut self.folded);
+        fold_bases(query, contig, &mut folded);
+        let (fq, fc) = folded.split_at(query.len());
+        let pass = Pass {
+            query: fq,
+            contig: fc,
+            config,
+            stride,
+        };
+        let last_wave = query.len() + contig.len();
+        let mut best = BestCell::default();
+        let mut done = false;
+        let run_rebased = VECTOR && rebased_local_scores(config);
+        #[cfg(test)]
+        let run_rebased = run_rebased && !TEST_HOOKS.get().force_i32;
+        if run_rebased {
+            let mut carry = WaveCarry::default();
+            // SAFETY: forwarded from this function's contract.
+            let res = unsafe {
+                self.fill_waves_selected::<VECTOR, false, true>(
+                    pass,
+                    ScoreWidth::I16,
+                    (0, last_wave),
+                    &mut carry,
+                    &mut best,
+                )
+            };
+            if res.is_ok() {
+                done = true;
+            } else {
+                best = BestCell::default();
+            }
+        }
+        if !done {
+            let mut carry = WaveCarry::default();
+            // SAFETY: forwarded from this function's contract.
+            let _ = unsafe {
+                self.fill_waves_selected::<VECTOR, false, true>(
+                    pass,
+                    ScoreWidth::I32,
+                    (0, last_wave),
+                    &mut carry,
+                    &mut best,
+                )
+            };
+        }
+        self.folded = folded;
+        Ok(best.score.max(0))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn fold_u8_base(base: u8, unknown: u8) -> u8 {
+    match base | 0x20 {
+        b'a' => 1,
+        b'c' => 2,
+        b'g' => 3,
+        b't' => 4,
+        _ => unknown,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn shift_left_1_byte_256(v: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let carry = _mm256_permute2x128_si256::<0x08>(v, _mm256_setzero_si256());
+    _mm256_alignr_epi8::<15>(v, carry)
+}
+
+/// Exact unbanded affine-gap local alignment maximum score (saturating at `255` and exiting early
+/// once `>= barrier`) using 32-lane AVX2 `u8` Farrar striped Smith-Waterman for `query.len() <= 512`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(super) unsafe fn striped_u8_max_score_avx2(
+    query: &[u8],
+    contig: &[u8],
+    match_score: u8,
+    mismatch_pen: u8,
+    gap_open_pen: u8,
+    gap_ext_pen: u8,
+    barrier: u8,
+) -> u8 {
+    use std::arch::x86_64::*;
+
+    const MAX_SEGS: usize = 16;
+    debug_assert!(!query.is_empty() && query.len() <= MAX_SEGS * 32);
+
+    let seg_len = query.len().div_ceil(32);
+    let mut q_buf = [[0u8; 32]; MAX_SEGS];
+    for (i, &b) in query.iter().enumerate() {
+        let lane = i / seg_len;
+        let seg = i % seg_len;
+        q_buf[seg][lane] = fold_u8_base(b, 0);
+    }
+
+    let zero = _mm256_setzero_si256();
+    let mut q_vec = [zero; MAX_SEGS];
+    for seg in 0..seg_len {
+        // SAFETY: `q_buf[seg]` is 32 initialized bytes.
+        q_vec[seg] = unsafe { _mm256_loadu_si256(q_buf[seg].as_ptr().cast()) };
+    }
+
+    let v_match = _mm256_set1_epi8(match_score as i8);
+    let v_mismatch = _mm256_set1_epi8(mismatch_pen as i8);
+    let v_gap_open = _mm256_set1_epi8(gap_open_pen as i8);
+    let v_gap_ext = _mm256_set1_epi8(gap_ext_pen as i8);
+    let v_gap_first = _mm256_set1_epi8(gap_open_pen.saturating_add(gap_ext_pen) as i8);
+    let v_barrier_m1 = _mm256_set1_epi8(barrier.saturating_sub(1) as i8);
+
+    let mut h_a = [zero; MAX_SEGS];
+    let mut h_b = [zero; MAX_SEGS];
+    let mut e_arr = [zero; MAX_SEGS];
+    let mut vmax = zero;
+    let mut use_a_as_prev = true;
+
+    for (col, &cb_raw) in contig.iter().enumerate() {
+        let (h_prev, h_curr) = if use_a_as_prev {
+            (&h_a, &mut h_b)
+        } else {
+            (&h_b, &mut h_a)
+        };
+        use_a_as_prev = !use_a_as_prev;
+
+        let vc = _mm256_set1_epi8(fold_u8_base(cb_raw, 5) as i8);
+        let mut h_diag = unsafe { shift_left_1_byte_256(h_prev[seg_len - 1]) };
+        let mut f = zero;
+
+        for seg in 0..seg_len {
+            let eq = _mm256_cmpeq_epi8(q_vec[seg], vc);
+            let h_m = _mm256_adds_epu8(h_diag, v_match);
+            let h_x = _mm256_subs_epu8(h_diag, v_mismatch);
+            let mut h = _mm256_blendv_epi8(h_x, h_m, eq);
+            h = _mm256_max_epu8(h, e_arr[seg]);
+            h = _mm256_max_epu8(h, f);
+            vmax = _mm256_max_epu8(vmax, h);
+            h_curr[seg] = h;
+
+            let h_open = _mm256_subs_epu8(h, v_gap_first);
+            e_arr[seg] = _mm256_max_epu8(_mm256_subs_epu8(e_arr[seg], v_gap_ext), h_open);
+            f = _mm256_max_epu8(_mm256_subs_epu8(f, v_gap_ext), h_open);
+            h_diag = h_prev[seg];
+        }
+
+        // Exact lazy-F vertical propagation across striped lanes.
+        f = unsafe { shift_left_1_byte_256(f) };
+        'lazy: for _ in 0..32 {
+            for seg in 0..seg_len {
+                let h_thresh = _mm256_subs_epu8(h_curr[seg], v_gap_open);
+                let rem = _mm256_subs_epu8(f, h_thresh);
+                if _mm256_testz_si256(rem, rem) != 0 {
+                    break 'lazy;
+                }
+                let h = _mm256_max_epu8(h_curr[seg], f);
+                h_curr[seg] = h;
+                vmax = _mm256_max_epu8(vmax, h);
+                e_arr[seg] = _mm256_max_epu8(e_arr[seg], _mm256_subs_epu8(h, v_gap_first));
+                f = _mm256_subs_epu8(f, v_gap_ext);
+            }
+            f = unsafe { shift_left_1_byte_256(f) };
+        }
+
+        if (col & 15) == 15 {
+            let over = _mm256_subs_epu8(vmax, v_barrier_m1);
+            if _mm256_testz_si256(over, over) == 0 {
+                return barrier;
+            }
+        }
+    }
+
+    let mut out = [0u8; 32];
+    // SAFETY: `out` has 32 writable bytes.
+    unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), vmax) };
+    out.into_iter().max().unwrap_or(0)
+}
+
+impl AlignmentWorkspace {
+
     /// Aligns with i16 offsets when a vector pass allows them. A pass that meets a value they
     /// cannot hold reruns with i32 scores, so the result is always that of the i32 kernel.
     /// Callers must enable AVX2 when VECTOR is true.

@@ -84,35 +84,44 @@ impl ContigTables {
         read(&self.tables).usage()
     }
 
-    fn get(&self, shard: u64, entry: u32) -> Option<Arc<ContigTable>> {
+    fn get(&self, shard: u64, entry: u32) -> Option<CachedTable> {
         let tables = read(&self.tables);
-        (tables.get(&(shard, entry))).map(|kept| Arc::clone(kept.value()))
+        tables.get(&(shard, entry)).map(|kept| kept.value().clone())
     }
 
-    /// Keeps `table` if it fits the budget and no raise is in progress; older tables make room
-    /// for it. A table kept while a pause began is taken out again.
-    fn keep(&self, shard: u64, entry: u32, table: &Arc<ContigTable>) {
+    /// Keeps `cached` if its table fits the budget and no raise is in progress; older tables make
+    /// room for it. A table kept while a pause began is taken out again.
+    fn keep(&self, shard: u64, entry: u32, cached: &CachedTable) {
         let paused = || self.raising.load(Ordering::SeqCst) > 0;
-        if table.memory_bytes() > self.bytes() || paused() {
+        if cached.table.memory_bytes() > self.bytes() || paused() {
             return;
         }
         let tables = read(&self.tables);
-        tables.insert((shard, entry), Arc::clone(table));
+        tables.insert((shard, entry), cached.clone());
         if paused() {
             tables.remove(&(shard, entry));
         }
     }
 }
 
-/// Contig tables by shard number and entry, weighted by their bytes.
-type TableCache = foyer::Cache<(u64, u32), Arc<ContigTable>>;
+/// Verified contig table and header name-block ends cached together per entry.
+#[derive(Clone)]
+struct CachedTable {
+    table: Arc<ContigTable>,
+    name_ends: Arc<[u64]>,
+}
 
-/// An empty cache of tables of at most `bytes` bytes together, in one part, so the budget bounds
-/// all tables together and not each part of it.
+/// Contig tables by shard number and entry, weighted by their bytes.
+type TableCache = foyer::Cache<(u64, u32), CachedTable>;
+
+/// An empty cache of tables of at most `bytes` bytes together. Large production budgets shard
+/// across 16 buckets to avoid cross-core lock contention; small budgets keep 1 shard so the total
+/// budget bounds all tables together without per-shard fragmentation.
 fn table_cache(bytes: usize) -> TableCache {
+    let shards = if bytes >= (64 << 20) { 16 } else { 1 };
     foyer::CacheBuilder::new(bytes.max(1))
-        .with_shards(1)
-        .with_weighter(|_: &(u64, u32), table: &Arc<ContigTable>| table.memory_bytes())
+        .with_shards(shards)
+        .with_weighter(|_: &(u64, u32), cached: &CachedTable| cached.table.memory_bytes())
         .build()
 }
 
@@ -309,24 +318,40 @@ impl Shard {
         TablesPause(self)
     }
 
-    /// Opens the packed sequence of an entry (stage 3) with its contig table. Its header is
-    /// checked by the first read.
+    /// Opens the packed sequence of an entry (stage 3) with its verified header and contig table.
     pub fn packed(&self, entry: u32) -> Result<PackedSequence, IndexError> {
-        let kept = (self.tables.as_ref()).and_then(|tables| tables.get(self.number, entry));
-        let table = match kept {
-            Some(table) => table,
-            None => {
-                let table = Arc::new(self.contig_table(entry)?);
-                if let Some(tables) = &self.tables {
-                    tables.keep(self.number, entry, &table);
-                }
-                table
-            }
-        };
-        let (_, sequence) = self.packed_record(entry)?;
+        let (record, sequence) = self.packed_record(entry)?;
         let file = self.files.sequence(sequence.file)?;
         let source = SliceSource::new(file, sequence.range())?;
-        Ok(PackedSequence::open(Arc::new(source), table))
+        let kept = (self.tables.as_ref()).and_then(|tables| tables.get(self.number, entry));
+        let cached = match kept {
+            Some(cached) => cached,
+            None => {
+                let (table, name_ends) = packed::read_contig_table_and_header(&source)?;
+                if table.contig_count() as u64 != record.contigs
+                    || table.bases() != record.bases
+                    || table.encoded_bytes() != sequence.table_bytes
+                {
+                    return Err(IndexError::format(format!(
+                        "the contig table of {} differs from the manifest",
+                        record.name
+                    )));
+                }
+                let cached = CachedTable {
+                    table: Arc::new(table),
+                    name_ends,
+                };
+                if let Some(tables) = &self.tables {
+                    tables.keep(self.number, entry, &cached);
+                }
+                cached
+            }
+        };
+        Ok(PackedSequence::open_checked(
+            Arc::new(source),
+            cached.table,
+            cached.name_ends,
+        ))
     }
 
     /// Asks for the header page and the stored blocks of bases `ranges` (entry coordinates) of
@@ -449,12 +474,13 @@ mod tests {
         for shard in &shards {
             shard.packed(0).unwrap();
             let kept = tables.get(shard.number, 0).unwrap();
-            assert_eq!(kept.starts(), shard.contig_table(0).unwrap().starts());
+            assert_eq!(kept.table.starts(), shard.contig_table(0).unwrap().starts());
             // A second open takes the kept table itself.
             let again = shard.packed(0).unwrap();
-            assert!(Arc::ptr_eq(again.table_arc(), &kept));
+            assert!(Arc::ptr_eq(again.table_arc(), &kept.table));
         }
-        let [one, two] = [&shards[0], &shards[1]].map(|shard| tables.get(shard.number, 0).unwrap());
+        let [one, two] =
+            [&shards[0], &shards[1]].map(|shard| tables.get(shard.number, 0).unwrap().table);
         assert_eq!((one.contig_count(), two.contig_count()), (1, 2));
         shards[0].pause_tables();
         assert_eq!(tables.usage(), 0);

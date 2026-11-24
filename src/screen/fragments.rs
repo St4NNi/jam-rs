@@ -17,10 +17,10 @@ use crate::index::{SeedLocation, Shard};
 use crate::loss::{MaxMiss, MissModel};
 use crate::search::{
     AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, ContigWindows,
-    CoverageBound, EntryRequest, FoundSeeds, Limit, Limited, LocateOutcome, LocateRequest,
-    LocateWork, LocateWorkspace, LocatedEntry, PossibleEntry, PreparedQuery, QueryKmers,
-    SearchControl, Searcher, entry_fragments, fragment_bytes, install, locate_entry,
-    read_entry_locations,
+    CoverageBound, EntryAnchors, EntryRequest, FoundSeeds, Limit, Limited, LocateOutcome,
+    LocateRequest, LocateWork, LocateWorkspace, LocatedEntry, PossibleEntry, PreparedQuery,
+    QueryKmers, SearchControl, Searcher, entry_fragments, entry_fragments_with_anchors,
+    fragment_bytes, install, locate_entry, read_entry_locations,
 };
 use rayon::prelude::*;
 
@@ -277,6 +277,7 @@ impl BatchAlignment<'_> {
                         &query,
                         &located[index],
                         index,
+                        Some(&plan),
                         workspace,
                     )?;
                     Ok(Stage3JobOut::Direct(index, outcome))
@@ -295,6 +296,7 @@ impl BatchAlignment<'_> {
                         &query,
                         &located[cand_index],
                         &plan,
+                        cand_index,
                         contig_slot,
                         range_slot,
                         workspace,
@@ -389,6 +391,7 @@ impl BatchAlignment<'_> {
                         &query,
                         &located[index],
                         index,
+                        None,
                         workspace,
                     )?;
                     Ok((index, outcome))
@@ -529,15 +532,27 @@ impl BatchAlignment<'_> {
                 ranges: vec![rep.range()],
             }],
         };
-        let result = entry_fragments(&EntryRequest {
-            packed: &cand.packed,
-            query,
-            located: &single_located,
-            config: self.align,
-            rule: self.rule,
-            workspace,
-            control: self.control,
-        });
+        let precomputed = plan
+            .cached_anchors
+            .get(&(rep.cand_index, rep.contig_slot, rep.range_slot))
+            .map(|anchors| EntryAnchors::Single {
+                contig: rep.contig,
+                start: rep.range_start,
+                end: rep.range_end,
+                anchors: anchors.as_slice(),
+            });
+        let result = entry_fragments_with_anchors(
+            &EntryRequest {
+                packed: &cand.packed,
+                query,
+                located: &single_located,
+                config: self.align,
+                rule: self.rule,
+                workspace,
+                control: self.control,
+            },
+            precomputed,
+        );
         let (fragments, align_work, limited) = match result {
             Ok(done) => done,
             Err(error) if error.passed_limit().is_some() => {
@@ -567,11 +582,13 @@ impl BatchAlignment<'_> {
     }
 
     /// Runs stage 3 on one unique non-empty window belonging to a mixed candidate.
+    #[allow(clippy::too_many_arguments)]
     fn align_unique_window(
         &self,
         query: &PreparedQuery,
         candidate: &LocatedCandidate,
         plan: &DedupPlan,
+        cand_index: usize,
         contig_slot: usize,
         range_slot: usize,
         workspace: &AlignStageWorkspace,
@@ -587,15 +604,27 @@ impl BatchAlignment<'_> {
                 ranges: vec![range.clone()],
             }],
         };
-        let result = entry_fragments(&EntryRequest {
-            packed: &candidate.packed,
-            query,
-            located: &single_located,
-            config: self.align,
-            rule: self.rule,
-            workspace,
-            control: self.control,
-        });
+        let precomputed = plan
+            .cached_anchors
+            .get(&(cand_index, contig_slot, range_slot))
+            .map(|anchors| EntryAnchors::Single {
+                contig: cw.contig,
+                start: range.start,
+                end: range.end,
+                anchors: anchors.as_slice(),
+            });
+        let result = entry_fragments_with_anchors(
+            &EntryRequest {
+                packed: &candidate.packed,
+                query,
+                located: &single_located,
+                config: self.align,
+                rule: self.rule,
+                workspace,
+                control: self.control,
+            },
+            precomputed,
+        );
         let (fragments, align_work, limited) = match result {
             Ok(done) => done,
             Err(error) if error.passed_limit().is_some() => {
@@ -890,9 +919,10 @@ impl BatchAlignment<'_> {
         query: &PreparedQuery,
         candidate: &LocatedCandidate,
         index: usize,
+        plan: Option<&DedupPlan>,
         workspace: &AlignStageWorkspace,
     ) -> Result<FirstPass, ScreenError> {
-        let result = entry_fragments(&EntryRequest {
+        let req = EntryRequest {
             packed: &candidate.packed,
             query,
             located: &candidate.located,
@@ -900,7 +930,39 @@ impl BatchAlignment<'_> {
             rule: self.rule,
             workspace,
             control: self.control,
-        });
+        };
+        let windows = &candidate.located.alignment_windows;
+        let result = if let Some(plan) = plan
+            && !plan.cached_anchors.is_empty()
+        {
+            if windows.len() == 1 && windows[0].ranges.len() == 1 {
+                let cw = &windows[0];
+                let range = &cw.ranges[0];
+                let precomputed =
+                    plan.cached_anchors
+                        .get(&(index, 0, 0))
+                        .map(|anchors| EntryAnchors::Single {
+                            contig: cw.contig,
+                            start: range.start,
+                            end: range.end,
+                            anchors: anchors.as_slice(),
+                        });
+                entry_fragments_with_anchors(&req, precomputed)
+            } else {
+                let mut map: FastMap<(u32, u64, u64), &[crate::align::Anchor]> = FastMap::default();
+                for (cs, cw) in windows.iter().enumerate() {
+                    for (rs, range) in cw.ranges.iter().enumerate() {
+                        if let Some(anchors) = plan.cached_anchors.get(&(index, cs, rs)) {
+                            map.insert((cw.contig, range.start, range.end), anchors.as_slice());
+                        }
+                    }
+                }
+                let precomputed = (!map.is_empty()).then_some(EntryAnchors::Many(&map));
+                entry_fragments_with_anchors(&req, precomputed)
+            }
+        } else {
+            entry_fragments(&req)
+        };
         match result {
             Ok((fragments, align, limited)) => {
                 let turned = self.turn_fragments(batch, candidate.located.entry, &fragments)?;

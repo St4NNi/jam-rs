@@ -4,7 +4,8 @@
 
 use super::{AlignStageConfig, AlignStageError, AlignWork, PreparedQuery, SearchControl};
 use crate::align::{
-    AlignmentError, Anchor, Chain, DenseWalks, Walk, dense_walks, forward_extent, window_chains,
+    AlignmentError, Anchor, Chain, DenseWalks, Walk, dense_walks, forward_extent,
+    window_chains_with_anchors,
 };
 use crate::index::PackedSequence;
 use std::mem::size_of;
@@ -98,6 +99,7 @@ pub(super) fn prepare_window(
     query: &PreparedQuery,
     config: &AlignStageConfig,
     buffers: &mut WindowBuffers,
+    precomputed_anchors: Option<&[Anchor]>,
     work: &mut AlignWork,
     control: SearchControl<'_>,
 ) -> Result<PreparedWindow, AlignStageError> {
@@ -108,10 +110,11 @@ pub(super) fn prepare_window(
     let stopped = || control.check().is_err();
     let (dense_bytes, examined) = (config.max_dense_bytes, config.max_examined);
     let anchors = &mut buffers.anchors;
-    let found = match window_chains(
+    let (found, anchor_count) = match window_chains_with_anchors(
         &query.table,
         &bases,
         anchors,
+        precomputed_anchors,
         dense_bytes,
         examined,
         &stopped,
@@ -124,7 +127,7 @@ pub(super) fn prepare_window(
         found => found?,
     };
     let chains = found.chains;
-    work.anchors += buffers.anchors.len() as u64;
+    work.anchors += anchor_count as u64;
     // K-mers too frequent for anchors, and those of low-complexity runs: their copies are
     // walked along their diagonals.
     let mut dense = match found.dense_above {
@@ -220,7 +223,7 @@ mod tests {
         let mut read = |range: Range<u64>, buffers: &mut WindowBuffers| {
             let control = crate::test_support::no_stop();
             prepare_window(
-                &packed, 0, range, &query, &config, buffers, &mut work, control,
+                &packed, 0, range, &query, &config, buffers, None, &mut work, control,
             )
             .unwrap()
         };
@@ -255,7 +258,10 @@ mod tests {
         let read = |range: Range<u64>, query: &PreparedQuery| {
             let (buffers, work) = (&mut WindowBuffers::default(), &mut AlignWork::default());
             let control = crate::test_support::no_stop();
-            prepare_window(&packed, 0, range, query, &config, buffers, work, control).unwrap()
+            prepare_window(
+                &packed, 0, range, query, &config, buffers, None, work, control,
+            )
+            .unwrap()
         };
         // The run of T has only anchors of low-complexity k-mers: walks with the table, none
         // without it.

@@ -81,20 +81,70 @@ pub fn window_chains(
     max_examined: u64,
     stopped: &dyn Fn() -> bool,
 ) -> Result<WindowChains, AlignmentError> {
+    window_chains_with_anchors(
+        table,
+        window,
+        scratch,
+        None,
+        periodic_bytes,
+        max_examined,
+        stopped,
+    )
+    .map(|(found, _)| found)
+}
+
+/// As `window_chains`, reusing caller-supplied full-window `precomputed` anchors when valid
+/// (non-circular, non-periodic, within `CHAINING_BYTES`) to avoid scanning the window twice,
+/// and returning both `WindowChains` and the anchor count of the window.
+pub(crate) fn window_chains_with_anchors(
+    table: &QueryTable,
+    window: &[u8],
+    scratch: &mut Vec<Anchor>,
+    precomputed: Option<&[Anchor]>,
+    periodic_bytes: usize,
+    max_examined: u64,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(WindowChains, usize), AlignmentError> {
+    if let Some(pre) = precomputed
+        && !table.circular()
+        && !table.is_periodic()
+        && anchor_bytes(pre.len(), table) <= CHAINING_BYTES
+    {
+        let mut chains = Vec::new();
+        let split = pre.partition_point(|anchor| anchor.strand == Strand::Forward);
+        let mut examined = Examined::new(max_examined, stopped);
+        examined.window_anchors = pre.len();
+        for strand in [&pre[..split], &pre[split..]] {
+            chain_anchors(table, strand, &mut chains, &mut examined)?;
+        }
+        return Ok((
+            WindowChains {
+                chains,
+                dense_above: None,
+            },
+            pre.len(),
+        ));
+    }
     scratch.clear();
     // Every copy of a circular repeat is on many diagonals at once; dense walks take them all.
     if table.circular() && table.periodic_pair(window).is_some() {
         let chains = Vec::new();
-        return Ok(WindowChains {
-            chains,
-            dense_above: Some(0),
-        });
+        return Ok((
+            WindowChains {
+                chains,
+                dense_above: Some(0),
+            },
+            0,
+        ));
     }
     if let Some(chains) = periodic_chains(table, window, periodic_bytes)? {
-        return Ok(WindowChains {
-            chains,
-            dense_above: None,
-        });
+        return Ok((
+            WindowChains {
+                chains,
+                dense_above: None,
+            },
+            0,
+        ));
     }
     // The cut depends on this window alone; a larger buffer kept from an earlier window is
     // shrunk, so it neither changes the cut nor holds memory beyond the budget.
@@ -108,10 +158,13 @@ pub fn window_chains(
     for strand in [&scratch[..split], &scratch[split..]] {
         chain_anchors(table, strand, &mut chains, &mut examined)?;
     }
-    Ok(WindowChains {
-        chains,
-        dense_above: budget.above,
-    })
+    Ok((
+        WindowChains {
+            chains,
+            dense_above: budget.above,
+        },
+        scratch.len(),
+    ))
 }
 
 /// Forward window positions `start..end` covered by the anchors of a chain.

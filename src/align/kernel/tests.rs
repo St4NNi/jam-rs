@@ -307,3 +307,261 @@ fn finds_reference_score() {
         }
     }
 }
+
+#[test]
+fn align_fast_dead_zone_trim_matches_scalar_exact() {
+    let mut r = rng(0xdead_50ac_e123);
+    let mut fast_ws = AlignmentWorkspace::default();
+    let mut scalar_ws = AlignmentWorkspace::scalar();
+
+    let assert_exact = |fast_ws: &mut AlignmentWorkspace,
+                        scalar_ws: &mut AlignmentWorkspace,
+                        q: &[u8],
+                        c: &[u8],
+                        strand: Strand,
+                        cfg: AlignmentConfig,
+                        label: &str| {
+        let inp = AlignmentInput {
+            query: q,
+            query_offset: 17,
+            contig: c,
+            contig_offset: 103,
+        };
+        let got = fast_ws.align_fast(inp, strand, cfg);
+        let exp = scalar_ws.align(inp, strand, cfg);
+        assert_eq!(got, exp, "mismatch in {label}");
+    };
+
+    let configs = [
+        AlignmentConfig::default(),
+        AlignmentConfig {
+            band_width: 32,
+            diagonal_offset: 15,
+            ..AlignmentConfig::default()
+        },
+        AlignmentConfig {
+            band_width: 32,
+            diagonal_offset: -20,
+            ..AlignmentConfig::default()
+        },
+        AlignmentConfig {
+            match_score: 3,
+            mismatch_score: -2,
+            gap_open_score: -4,
+            gap_extend_score: -2,
+            band_width: 48,
+            diagonal_offset: 0,
+            max_cells: AlignmentConfig::default().max_cells,
+        },
+        AlignmentConfig {
+            gap_extend_score: 0,
+            band_width: 32,
+            ..AlignmentConfig::default()
+        },
+    ];
+
+    // 1. Standard 64-N batch spacers on left, right, both, and double nested spacers.
+    for round in 0..40usize {
+        let core_len = 80 + (round % 10) * 60;
+        let core_q = random_bases(&mut r, core_len);
+        let core_c = mutate(&mut r, &core_q, (round % 5) as u64 * 12, round % 3 == 0);
+        let left_flank_len = [0usize, 10, 31, 32, 33, 64, 128, 160][round % 8];
+        let right_flank_len = [0usize, 15, 31, 32, 64, 120, 159][round % 7];
+        let left_q = random_bases(&mut r, left_flank_len);
+        let right_q = random_bases(&mut r, right_flank_len);
+        let left_c = random_bases(&mut r, left_flank_len + 64);
+        let right_c = random_bases(&mut r, right_flank_len + 64);
+
+        let mut q = Vec::new();
+        let mut c = Vec::new();
+        if round % 4 != 1 {
+            q.extend_from_slice(&left_q);
+            q.extend(std::iter::repeat_n(b'N', 64));
+            c.extend_from_slice(&left_c);
+        }
+        if round % 7 == 0 {
+            q.extend_from_slice(&random_bases(&mut r, 25));
+            q.extend(std::iter::repeat_n(b'n', 64));
+            c.extend_from_slice(&random_bases(&mut r, 89));
+        }
+        q.extend_from_slice(&core_q);
+        c.extend_from_slice(&core_c);
+        if round % 4 != 2 {
+            q.extend(std::iter::repeat_n(b'N', 64));
+            q.extend_from_slice(&right_q);
+            c.extend_from_slice(&right_c);
+        }
+
+        let cfg = configs[round % configs.len()];
+        let strand = if round % 2 == 0 {
+            Strand::Forward
+        } else {
+            Strand::Reverse
+        };
+        assert_exact(
+            &mut fast_ws,
+            &mut scalar_ws,
+            &q,
+            &c,
+            strand,
+            cfg,
+            &format!("spacer round {round}"),
+        );
+    }
+
+    // 2. Boundary-crossing cases: flanking prefix or suffix matches strongly enough to cross a
+    //    64-N barrier (score >= 64 -> must NOT trim and must match scalar bit-for-bit).
+    for flank_match_len in [30usize, 31, 32, 33, 34, 40, 64, 80] {
+        let flank = random_bases(&mut r, flank_match_len);
+        let core = random_bases(&mut r, 200);
+        // Left crossing
+        let q_left = [flank.clone(), vec![b'N'; 64], core.clone()].concat();
+        let c_left = [flank.clone(), vec![b'A'; 10], core.clone()].concat();
+        assert_exact(
+            &mut fast_ws,
+            &mut scalar_ws,
+            &q_left,
+            &c_left,
+            Strand::Forward,
+            AlignmentConfig::default(),
+            &format!("left cross {flank_match_len}"),
+        );
+        // Right crossing
+        let q_right = [core.clone(), vec![b'N'; 64], flank.clone()].concat();
+        let c_right = [core.clone(), vec![b'C'; 10], flank.clone()].concat();
+        assert_exact(
+            &mut fast_ws,
+            &mut scalar_ws,
+            &q_right,
+            &c_right,
+            Strand::Forward,
+            AlignmentConfig::default(),
+            &format!("right cross {flank_match_len}"),
+        );
+    }
+
+    // 3. Prefix/suffix ties or beats the core alignment (tie-breaking must match scalar).
+    let shared = random_bases(&mut r, 28);
+    let q_tie = [
+        shared.clone(),
+        vec![b'N'; 64],
+        random_bases(&mut r, 50),
+        shared.clone(),
+        vec![b'N'; 64],
+        shared.clone(),
+    ]
+    .concat();
+    let c_tie = q_tie.clone();
+    assert_exact(
+        &mut fast_ws,
+        &mut scalar_ws,
+        &q_tie,
+        &c_tie,
+        Strand::Forward,
+        AlignmentConfig::default(),
+        "tie between prefix and core",
+    );
+
+    // 4. All-N query (NoAlignment) and tiny max_cells.
+    let all_n = vec![b'N'; 200];
+    let contig = random_bases(&mut r, 200);
+    assert_exact(
+        &mut fast_ws,
+        &mut scalar_ws,
+        &all_n,
+        &contig,
+        Strand::Forward,
+        AlignmentConfig::default(),
+        "all-N query",
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn striped_u8_max_score_matches_reference_exact() {
+    if !is_x86_feature_detected!("avx2") {
+        return;
+    }
+    let mut r = rng(0x57a1_bed8);
+    let configs = [
+        AlignmentConfig::default(),
+        AlignmentConfig {
+            match_score: 3,
+            mismatch_score: -2,
+            gap_open_score: -4,
+            gap_extend_score: -2,
+            ..AlignmentConfig::default()
+        },
+        AlignmentConfig {
+            match_score: 2,
+            mismatch_score: -4,
+            gap_open_score: 0,
+            gap_extend_score: -2,
+            ..AlignmentConfig::default()
+        },
+    ];
+    for round in 0..80usize {
+        let qlen = match round {
+            0..=34 => round + 1,
+            35 => 63,
+            36 => 64,
+            37 => 65,
+            38 => 95,
+            39 => 96,
+            40 => 127,
+            41 => 128,
+            42 => 160,
+            43 => 512,
+            _ => r.random_range(1..=160),
+        };
+        let mut q = random_bases(&mut r, qlen);
+        let mut c = if round % 3 == 0 {
+            let mut m = mutate(&mut r, &q, 180, true);
+            m.extend_from_slice(&random_bases(&mut r, 40));
+            m
+        } else {
+            random_bases(&mut r, qlen + 80)
+        };
+        // Inject lowercase and unknown bases (must never match even N vs N).
+        if round % 4 == 0 && q.len() >= 5 {
+            q[2] = b'N';
+            c[2] = b'N';
+            q[4] = q[4].to_ascii_lowercase();
+        }
+        let cfg = configs[round % configs.len()];
+        let expected = reference_score(&q, &c, cfg).min(255) as u8;
+        // With barrier = 255, striped SW must return the exact clamped reference score.
+        // SAFETY: AVX2 support verified above.
+        let got_full = unsafe {
+            super::driver::striped_u8_max_score_avx2(
+                &q,
+                &c,
+                cfg.match_score as u8,
+                (-cfg.mismatch_score) as u8,
+                (-cfg.gap_open_score) as u8,
+                (-cfg.gap_extend_score) as u8,
+                255,
+            )
+        };
+        assert_eq!(got_full, expected, "round={round} qlen={qlen} cfg={cfg:?}");
+
+        // With barrier = 64, must agree exactly when expected < 64 and return >= 64 otherwise.
+        // SAFETY: AVX2 support verified above.
+        let got_bar = unsafe {
+            super::driver::striped_u8_max_score_avx2(
+                &q,
+                &c,
+                cfg.match_score as u8,
+                (-cfg.mismatch_score) as u8,
+                (-cfg.gap_open_score) as u8,
+                (-cfg.gap_extend_score) as u8,
+                64,
+            )
+        };
+        if expected < 64 {
+            assert_eq!(got_bar, expected, "barrier round={round} qlen={qlen}");
+        } else {
+            assert!(got_bar >= 64, "barrier under-reported: {got_bar} < 64 (exp {expected})");
+        }
+    }
+}

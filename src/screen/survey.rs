@@ -189,40 +189,101 @@ pub(super) fn kept_seed_hits(
     color_sets: &ColorSets,
     kept: &FastMap<u32, Vec<u32>>,
 ) -> Vec<(u32, Vec<u32>)> {
-    let seed_of = |hash: u64| {
-        kmers
-            .distinct()
-            .binary_search_by_key(&hash, |seed| seed.hash)
-            .ok()
-            .map(|seed| seed as u32)
-    };
-    let mut by_color_set: Vec<&PieceSeed> = found.iter().collect();
-    by_color_set.sort_unstable_by_key(|seed| seed.stored.color_set.0);
-    let mut seed_hits: FastMap<u32, Vec<u32>> = FastMap::default();
-    for same in by_color_set.chunk_by(|a, b| a.stored.color_set == b.stored.color_set) {
-        let entries: Vec<u32> = color_sets
-            .entries(same[0].stored.color_set)
-            .unwrap_or_default()
-            .iter()
-            .copied()
-            .filter(|entry| kept.contains_key(entry))
-            .collect();
-        for entry in entries {
-            let pieces = &kept[&entry];
-            seed_hits.entry(entry).or_default().extend(
-                same.iter()
-                    .filter(|seed| pieces.binary_search(&seed.piece).is_ok())
-                    .filter_map(|seed| seed_of(seed.hash)),
-            );
-        }
+    if found.is_empty() || kept.is_empty() {
+        return Vec::new();
     }
+    let distinct = kmers.distinct();
+    let resolve = |seed: &PieceSeed| -> Option<(u32, u32, u32)> {
+        let idx = distinct
+            .binary_search_by_key(&seed.hash, |entry| entry.hash)
+            .ok()? as u32;
+        Some((seed.stored.color_set.0, seed.piece, idx))
+    };
+    let mut resolved: Vec<(u32, u32, u32)> = if found.len() >= 1_024 {
+        found.par_iter().filter_map(resolve).collect()
+    } else {
+        found.iter().filter_map(resolve).collect()
+    };
+    if resolved.is_empty() {
+        return Vec::new();
+    }
+    if resolved.len() >= 4_096 {
+        resolved.par_sort_unstable_by_key(|&(cs, piece, _)| (cs, piece));
+    } else {
+        resolved.sort_unstable_by_key(|&(cs, piece, _)| (cs, piece));
+    }
+
+    let groups: Vec<&[(u32, u32, u32)]> = resolved.chunk_by(|a, b| a.0 == b.0).collect();
+    let accumulate_group = |map: &mut FastMap<u32, Vec<u32>>, same: &[(u32, u32, u32)]| {
+        let color_set = crate::index::ColorSetId(same[0].0);
+        let Some(entries) = color_sets.entries(color_set) else {
+            return;
+        };
+        for &entry in entries {
+            let Some(pieces) = kept.get(&entry) else {
+                continue;
+            };
+            if pieces.len() == 1 {
+                let target = pieces[0];
+                let lo = same.partition_point(|&(_, piece, _)| piece < target);
+                let hi = lo + same[lo..].partition_point(|&(_, piece, _)| piece == target);
+                if lo < hi {
+                    let list = map.entry(entry).or_default();
+                    list.extend(same[lo..hi].iter().map(|&(_, _, idx)| idx));
+                }
+            } else {
+                for &(_, piece, idx) in same {
+                    let matched = if pieces.len() <= 8 {
+                        pieces.contains(&piece)
+                    } else {
+                        pieces.binary_search(&piece).is_ok()
+                    };
+                    if matched {
+                        map.entry(entry).or_default().push(idx);
+                    }
+                }
+            }
+        }
+    };
+
+    let seed_hits: FastMap<u32, Vec<u32>> = if groups.len() >= 64 {
+        groups
+            .into_par_iter()
+            .fold(FastMap::default, |mut local, same| {
+                accumulate_group(&mut local, same);
+                local
+            })
+            .reduce(FastMap::default, |mut a, mut b| {
+                if a.len() < b.len() {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                for (entry, seeds) in b {
+                    a.entry(entry).or_default().extend(seeds);
+                }
+                a
+            })
+    } else {
+        let mut map = FastMap::default();
+        for same in groups {
+            accumulate_group(&mut map, same);
+        }
+        map
+    };
+
     let mut seed_hits: Vec<(u32, Vec<u32>)> = seed_hits
         .into_iter()
         .filter(|(_, seeds)| !seeds.is_empty())
         .collect();
-    for (_, seeds) in &mut seed_hits {
-        seeds.sort_unstable();
-        seeds.dedup();
+    if seed_hits.len() >= 64 {
+        seed_hits.par_iter_mut().for_each(|(_, seeds)| {
+            seeds.sort_unstable();
+            seeds.dedup();
+        });
+    } else {
+        for (_, seeds) in &mut seed_hits {
+            seeds.sort_unstable();
+            seeds.dedup();
+        }
     }
     seed_hits.sort_unstable_by_key(|(entry, _)| *entry);
     seed_hits

@@ -269,7 +269,7 @@ pub struct PackedSequence {
     source: Arc<dyn ReadAt>,
     table: Arc<ContigTable>,
     /// The end of each name block, set once the header page has been read and checked.
-    name_ends: OnceLock<Vec<u64>>,
+    name_ends: OnceLock<Arc<[u64]>>,
 }
 
 impl PackedSequence {
@@ -286,6 +286,22 @@ impl PackedSequence {
             source,
             table: table.into(),
             name_ends: OnceLock::new(),
+        }
+    }
+
+    /// Opens a packed sequence whose header page has already been verified and whose contig table
+    /// and name-block ends are already decoded.
+    pub(crate) fn open_checked(
+        source: Arc<dyn ReadAt>,
+        table: Arc<ContigTable>,
+        name_ends: Arc<[u64]>,
+    ) -> Self {
+        let checked = OnceLock::new();
+        let _ = checked.set(name_ends);
+        Self {
+            source,
+            table,
+            name_ends: checked,
         }
     }
 
@@ -444,7 +460,7 @@ impl PackedSequence {
         {
             return Err(IndexError::format("packed sequence layout"));
         }
-        Ok(self.name_ends.get_or_init(|| header.name_ends))
+        Ok(self.name_ends.get_or_init(|| Arc::from(header.name_ends)))
     }
 
     /// The names of the given contigs. Only the name blocks that hold them are read, at once;
@@ -533,28 +549,44 @@ struct PackedHeader {
     name_ends: Vec<u64>,
 }
 
-/// Reads and verifies the 4 KiB header page of a packed sequence.
+/// Reads and verifies the 4 KiB header page of a packed sequence, borrowing directly from mapped
+/// sources without copying or heap-allocating the page buffer.
 fn parse_header(source: &dyn ReadAt) -> Result<PackedHeader, IndexError> {
-    let mut header = vec![0u8; BASES_AT as usize];
+    let size = source.size();
+    let mut mapped_result: Option<Result<PackedHeader, IndexError>> = None;
+    let lent = source.with_mapped(0, BASES_AT, &mut |bytes| {
+        mapped_result = Some(parse_header_bytes(bytes, size));
+    });
+    if lent && let Some(result) = mapped_result {
+        return result;
+    }
+    let mut header = [0u8; BASES_AT as usize];
     source.read_exact_at(0, &mut header)?;
-    if header[..16] != MAGIC || u32_at(&header, 16) != Some(VERSION) {
+    parse_header_bytes(&header, size)
+}
+
+fn parse_header_bytes(header: &[u8], file_size: u64) -> Result<PackedHeader, IndexError> {
+    if header.len() < BASES_AT as usize {
+        return Err(IndexError::format("packed sequence header truncated"));
+    }
+    if header[..16] != MAGIC || u32_at(header, 16) != Some(VERSION) {
         return Err(IndexError::format("not a packed sequence of this version"));
     }
-    if u32_at(&header, 48) != Some(page_crc(&header))
+    if u32_at(header, 48) != Some(page_crc(header))
         || header[20..24] != [0; 4]
         || header[52..56] != [0; 4]
     {
         return Err(IndexError::Checksum("packed sequence header".into()));
     }
-    let [contigs, bases, names] = [24, 32, 40].map(|at| u64_at(&header, at).unwrap_or(0));
-    let table_bytes = u64_at(&header, 56).unwrap_or(0);
-    let runs_offset = u64_at(&header, 64).unwrap_or(0);
+    let [contigs, bases, names] = [24, 32, 40].map(|at| u64_at(header, at).unwrap_or(0));
+    let table_bytes = u64_at(header, 56).unwrap_or(0);
+    let runs_offset = u64_at(header, 64).unwrap_or(0);
     let blocks = contigs.div_ceil(name_block(contigs)) as usize;
     let name_ends: Vec<u64> = (0..blocks)
-        .map(|block| u64_at(&header, HEADER_BYTES as usize + 8 * block).unwrap_or(0))
+        .map(|block| u64_at(header, HEADER_BYTES as usize + 8 * block).unwrap_or(0))
         .collect();
     if runs_offset > table_bytes
-        || names_at(bases, table_bytes).checked_add(names) != Some(source.size())
+        || names_at(bases, table_bytes).checked_add(names) != Some(file_size)
         || !name_ends.is_sorted()
         || name_ends.last().is_some_and(|&end| end != names)
     {
@@ -569,18 +601,34 @@ fn parse_header(source: &dyn ReadAt) -> Result<PackedHeader, IndexError> {
     })
 }
 
-/// Reads and checks the block-indexed contig table of a packed sequence from `source`.
-pub(crate) fn read_contig_table(source: &dyn ReadAt) -> Result<ContigTable, IndexError> {
+/// Reads and checks both the verified header name-block ends and the block-indexed contig table
+/// of a packed sequence from `source`.
+pub(crate) fn read_contig_table_and_header(
+    source: &dyn ReadAt,
+) -> Result<(ContigTable, Arc<[u64]>), IndexError> {
     let header = parse_header(source)?;
     let length = usize::try_from(header.table_bytes)
         .map_err(|_| IndexError::format("packed sequence contig table"))?;
-    let mut bytes = vec![0u8; length];
-    source.read_exact_at(BASES_AT, &mut bytes)?;
-    let table = ContigTable::decode(&bytes, header.runs_offset)?;
+    let mut mapped_table: Option<Result<ContigTable, IndexError>> = None;
+    let lent = source.with_mapped(BASES_AT, header.table_bytes, &mut |bytes| {
+        mapped_table = Some(ContigTable::decode(bytes, header.runs_offset));
+    });
+    let table = if lent && let Some(result) = mapped_table {
+        result?
+    } else {
+        let mut bytes = vec![0u8; length];
+        source.read_exact_at(BASES_AT, &mut bytes)?;
+        ContigTable::decode(&bytes, header.runs_offset)?
+    };
     if table.contig_count() as u64 != header.contigs || table.bases() != header.bases {
         return Err(IndexError::format("packed sequence contig table"));
     }
-    Ok(table)
+    Ok((table, Arc::from(header.name_ends)))
+}
+
+/// Reads and checks the block-indexed contig table of a packed sequence from `source`.
+pub(crate) fn read_contig_table(source: &dyn ReadAt) -> Result<ContigTable, IndexError> {
+    read_contig_table_and_header(source).map(|(table, _)| table)
 }
 
 /// Reads bases `range` (entry coordinates) from `source` without decoding the contig table.

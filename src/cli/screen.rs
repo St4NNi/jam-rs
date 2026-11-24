@@ -21,7 +21,7 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 /// Maximum assemblies kept open concurrently to feed batches into the unified thread pool.
 /// Bounding concurrent assemblies avoids contention while allowing a single tail assembly to
 /// use every core in the unified pool.
-const MAX_CONCURRENT_ASSEMBLIES: usize = 8;
+const MAX_CONCURRENT_ASSEMBLIES: usize = 3;
 
 /// Records held between the screening threads and the writer.
 const RECORD_QUEUE: usize = 64;

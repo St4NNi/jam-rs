@@ -28,7 +28,7 @@ pub(crate) use place::fragment_bytes;
 pub use query::PreparedQuery;
 
 use super::{LocatedEntry, SearchControl, Stopped};
-use crate::align::{AlignmentError, AlignmentWorkspace, Budgeted, Interval, JoinScratch};
+use crate::align::{AlignmentError, AlignmentWorkspace, Anchor, Budgeted, Interval, JoinScratch};
 use crate::decide::{DecideError, Decision, DecisionRule, Fragment};
 use crate::index::{IndexError, PackedSequence};
 use crate::storage::lock;
@@ -227,7 +227,7 @@ pub fn align_packed_entry(
     } = *request;
     let required = rule.min_query_coverage.required_bases(query.length());
     // An entry whose fragments cannot reach the coverage is decided without them.
-    let (fragments, work, limited) = request.fragments(Some(required), kept)?;
+    let (fragments, work, limited) = request.fragments(Some(required), kept, None)?;
     let fragments = fragments.unwrap_or_default();
     control.check()?;
     let contig_length = |contig: u32| {
@@ -254,13 +254,50 @@ pub fn align_packed_entry(
     })
 }
 
+/// Optional precomputed Round-1 anchors for windows of one entry, keyed by `(contig, range)`.
+/// Widened rounds have a different range and automatically miss this lookup, falling back to a
+/// fresh anchor scan.
+#[derive(Clone, Copy)]
+pub(crate) enum EntryAnchors<'a> {
+    Single {
+        contig: u32,
+        start: u64,
+        end: u64,
+        anchors: &'a [Anchor],
+    },
+    Many(&'a crate::FastMap<(u32, u64, u64), &'a [Anchor]>),
+}
+
+impl<'a> EntryAnchors<'a> {
+    pub(super) fn get(&self, contig: u32, range: &std::ops::Range<u64>) -> Option<&'a [Anchor]> {
+        match *self {
+            Self::Single {
+                contig: c,
+                start,
+                end,
+                anchors,
+            } if c == contig && start == range.start && end == range.end => Some(anchors),
+            Self::Single { .. } => None,
+            Self::Many(map) => map.get(&(contig, range.start, range.end)).copied(),
+        }
+    }
+}
+
 /// Aligns the query in the windows of a located entry and returns the fragments without a
 /// decision, for callers that decide over other units, such as the screen, and how the entry was
 /// kept within its limits. The fragment limits of `rule` still apply to dense walks.
 pub fn entry_fragments(
     request: &EntryRequest<'_>,
 ) -> Result<(Vec<Fragment>, AlignWork, Option<Limited>), AlignStageError> {
-    let (fragments, work, limited) = request.fragments(None, None)?;
+    entry_fragments_with_anchors(request, None)
+}
+
+/// As `entry_fragments`, reusing precomputed full-window Round-1 anchors when supplied.
+pub(crate) fn entry_fragments_with_anchors(
+    request: &EntryRequest<'_>,
+    precomputed: Option<EntryAnchors<'_>>,
+) -> Result<(Vec<Fragment>, AlignWork, Option<Limited>), AlignStageError> {
+    let (fragments, work, limited) = request.fragments(None, None, precomputed)?;
     Ok((fragments.unwrap_or_default(), work, limited))
 }
 
@@ -295,7 +332,11 @@ type PreparedContig = (contig::ContigRound, Option<Vec<Interval>>);
 type ContigResult = Result<Vec<Fragment>, AlignStageError>;
 
 impl EntryRequest<'_> {
-    fn job(&self, contig: u32) -> Result<contig::ContigJob<'_>, AlignStageError> {
+    fn job<'a>(
+        &'a self,
+        contig: u32,
+        precomputed: Option<EntryAnchors<'a>>,
+    ) -> Result<contig::ContigJob<'a>, AlignStageError> {
         let Self {
             packed,
             query,
@@ -304,7 +345,7 @@ impl EntryRequest<'_> {
             control,
             ..
         } = *self;
-        contig::ContigJob::new(packed, contig, query, config, rule, control)
+        contig::ContigJob::new(packed, contig, query, config, rule, precomputed, control)
     }
 
     /// The fragments of the entry in contig order. With `required`, `None` when the fragments
@@ -316,6 +357,7 @@ impl EntryRequest<'_> {
         &self,
         required: Option<u64>,
         mut kept: Option<&mut KeptContigs>,
+        precomputed: Option<EntryAnchors<'_>>,
     ) -> Result<EntryFragments, AlignStageError> {
         let config = self.config;
         config.validate()?;
@@ -331,9 +373,15 @@ impl EntryRequest<'_> {
         let mut needed: Vec<usize> = (reused.iter())
             .map(|reused| reused.as_ref().map_or(0, |(_, bytes)| *bytes))
             .collect();
-        let (mut rounds, mut results, mut work) = self.prepare(required, reused);
-        let reached =
-            self.align_batches(&mut rounds, &mut results, &mut needed, &mut work, required);
+        let (mut rounds, mut results, mut work) = self.prepare(required, reused, precomputed);
+        let reached = self.align_batches(
+            &mut rounds,
+            &mut results,
+            &mut needed,
+            &mut work,
+            required,
+            precomputed,
+        );
         if !reached {
             return Ok((None, work, None));
         }
@@ -365,6 +413,7 @@ impl EntryRequest<'_> {
         &self,
         required: Option<u64>,
         reused: KeptContigs,
+        precomputed: Option<EntryAnchors<'_>>,
     ) -> (
         Vec<Option<PreparedContig>>,
         Vec<Option<ContigResult>>,
@@ -388,7 +437,7 @@ impl EntryRequest<'_> {
                     .check()
                     .map_err(AlignStageError::from)
                     .and_then(|()| {
-                        let job = self.job(windows.contig)?;
+                        let job = self.job(windows.contig, precomputed)?;
                         // Without a coverage to reach the windows are read once, when aligned.
                         if required.is_none() {
                             return Ok((job.unread(&windows.ranges)?, None));
@@ -435,6 +484,7 @@ impl EntryRequest<'_> {
         needed: &mut [usize],
         work: &mut AlignWork,
         required: Option<u64>,
+        precomputed: Option<EntryAnchors<'_>>,
     ) -> bool {
         let (config, workspace, control) = (self.config, self.workspace, self.control);
         let windows = &self.located.alignment_windows;
@@ -462,7 +512,7 @@ impl EntryRequest<'_> {
                     let result = control
                         .check()
                         .map_err(AlignStageError::from)
-                        .and_then(|()| self.job(windows[at].contig))
+                        .and_then(|()| self.job(windows[at].contig, precomputed))
                         .and_then(|job| {
                             job.finish(contig_round, workspace, &mut fragments, &mut contig_work)
                         });

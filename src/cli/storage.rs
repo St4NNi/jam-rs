@@ -59,7 +59,7 @@ impl CacheArgs {
 /// The storage of the shards that one command opens. Reads of S3 shards wait on its runtime,
 /// so it must outlive them.
 pub(super) struct ShardStorage {
-    runtime: Runtime,
+    runtime: OnceLock<Runtime>,
     s3: OnceLock<S3Config>,
     cache: Option<Arc<BlockCache>>,
     /// S3 requests in flight at once, set by the first `open_all`.
@@ -75,18 +75,14 @@ pub(super) struct ShardStorage {
 }
 
 impl ShardStorage {
-    /// Storage with its own runtime; the S3 store is set up at the first S3 shard. The runtime
-    /// may start a blocking thread for each request in flight; it starts them only when needed.
+    /// Storage with a lazy runtime started on the first S3 shard, so purely local commands never
+    /// spawn idle tokio worker threads.
     pub(super) fn new() -> Result<Self, CliError> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .max_blocking_threads(MAX_REQUESTS + OTHER_BLOCKING)
-            .build();
         // Each request in flight holds a connection, so the open files limit bounds them.
         let files = rlimit::increase_nofile_limit(u64::MAX).unwrap_or(OTHER_FILES * 2);
         let fit = files.saturating_sub(OTHER_FILES).max(16) as usize;
         Ok(Self {
-            runtime: runtime.map_err(CliError::Runtime)?,
+            runtime: OnceLock::new(),
             s3: OnceLock::new(),
             cache: None,
             requests: REQUESTS.min(fit),
@@ -99,6 +95,19 @@ impl ShardStorage {
             // free RAM, and while a limit is raised they hold none.
             tables: Arc::new(ContigTables::new(MemoryPlan::now(0, 1).tables as usize)),
         })
+    }
+
+    /// Starts the S3 / block-cache tokio runtime on first use.
+    fn runtime(&self) -> Result<&Runtime, CliError> {
+        if let Some(runtime) = self.runtime.get() {
+            return Ok(runtime);
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .max_blocking_threads(MAX_REQUESTS + OTHER_BLOCKING)
+            .build()
+            .map_err(CliError::Runtime)?;
+        Ok(self.runtime.get_or_init(|| runtime))
     }
 
     /// Leaves room in the default RAM budget for `searches` searches at the same time.
@@ -279,14 +288,14 @@ impl ShardStorage {
                 bytes: disk,
             });
         }
-        Ok(BlockCache::open(&config, self.runtime.handle().clone())?)
+        Ok(BlockCache::open(&config, self.runtime()?.handle().clone())?)
     }
 
     pub(super) fn s3(&self) -> Result<&S3Config, CliError> {
         if let Some(config) = self.s3.get() {
             return Ok(config);
         }
-        let handle = self.runtime.handle().clone();
+        let handle = self.runtime()?.handle().clone();
         let limits = S3Limits {
             max_in_flight: self.requests,
             ..S3Limits::default()

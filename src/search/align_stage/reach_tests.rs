@@ -76,6 +76,7 @@ fn reach_holds_fragments() {
                     &prepared,
                     &config,
                     &rule,
+                    None,
                     no_stop(),
                 )
                 .unwrap();

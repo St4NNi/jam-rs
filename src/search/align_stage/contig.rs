@@ -7,8 +7,8 @@ use super::paths::PathIndex;
 use super::place::Collected;
 use super::window::{PreparedWindow, merge_spans, prepare_window, widen};
 use super::{
-    AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, Limit, PreparedQuery,
-    SearchControl, WindowWorkspace, chains, walks,
+    AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, EntryAnchors, Limit,
+    PreparedQuery, SearchControl, WindowWorkspace, chains, walks,
 };
 use crate::align::{Alignment, Interval};
 use crate::decide::DecisionRule;
@@ -48,6 +48,7 @@ pub(super) struct ContigJob<'a> {
     pub query: &'a PreparedQuery,
     pub config: &'a AlignStageConfig,
     pub rule: &'a DecisionRule,
+    pub precomputed: Option<EntryAnchors<'a>>,
     pub control: SearchControl<'a>,
 }
 
@@ -63,12 +64,14 @@ pub(super) struct WindowOutput {
 }
 
 impl<'a> ContigJob<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         packed: &'a PackedSequence,
         contig: u32,
         query: &'a PreparedQuery,
         config: &'a AlignStageConfig,
         rule: &'a DecisionRule,
+        precomputed: Option<EntryAnchors<'a>>,
         control: SearchControl<'a>,
     ) -> Result<Self, AlignStageError> {
         let range = packed.contig_range(contig as usize)?;
@@ -79,6 +82,7 @@ impl<'a> ContigJob<'a> {
             query,
             config,
             rule,
+            precomputed,
             control,
         })
     }
@@ -274,6 +278,9 @@ impl<'a> ContigJob<'a> {
             let window = workspace.lend(|buffers| {
                 let range = span.clone();
                 let (packed, query) = (self.packed, self.query);
+                let precomputed = self
+                    .precomputed
+                    .and_then(|anchors| anchors.get(self.contig, &range));
                 prepare_window(
                     packed,
                     self.contig,
@@ -281,6 +288,7 @@ impl<'a> ContigJob<'a> {
                     query,
                     config,
                     &mut buffers.windows,
+                    precomputed,
                     &mut read_work,
                     self.control,
                 )

@@ -1945,13 +1945,13 @@ macro_rules! expand_local_body {
         }
         t.clear();
         let wf_cap = max_pen as usize + 1;
-        let probe_1 = if early_abort && m >= 256 && max_pen >= 20 {
-            10.min(max_pen / 2)
+        let probe_1 = if early_abort && m >= 256 && max_pen >= 24 {
+            12.min(max_pen / 2)
         } else {
             -1
         };
-        let probe_2 = if early_abort && m >= 256 && max_pen >= 60 {
-            24.min(max_pen / 2)
+        let probe_2 = if early_abort && m >= 256 && max_pen >= 56 {
+            28.min(max_pen / 2)
         } else {
             -1
         };
@@ -1960,7 +1960,8 @@ macro_rules! expand_local_body {
         } else {
             -1
         };
-        let (mut best, mut proven) = (LocalBest::default(), false);
+        let target_score = (i64::from(p.sm) * i64::from(m) - i64::from(max_pen)).max(0);
+        let (mut best, mut proven, mut last_progress_s) = (LocalBest::default(), false, 0i32);
         for s in 0..=max_pen {
             if i64::from(p.sm) * i64::from(m) - i64::from(s) < i64::from(best.score) {
                 proven = best.score > 0;
@@ -1994,12 +1995,29 @@ macro_rules! expand_local_body {
                     $fill_gap!(t, p, (m, n, max_pool), (s, false, b))?,
                 )
             };
+            let prev_best_score = best.score;
             let m_s = $fill_match!(t, (fq, fc), p, max_pool, s, (i_s, d_s), b, &mut best)?;
+            if best.score > prev_best_score {
+                last_progress_s = s;
+            }
             t.push_wfs(m_s, i_s, d_s, wf_cap);
+            if early_abort {
+                // Zero-loss stall check: if an unaligned right flank caps `best.score` below
+                // `target_score` and `20` consecutive penalty units produce zero score gain, hand
+                // off to banded DP immediately instead of expanding all remaining waves.
+                if best.score > 0
+                    && i64::from(best.score) < target_score
+                    && s >= last_progress_s + 20
+                {
+                    return None;
+                }
+                if best.score == 0 && s == 16 && max_pen >= 32 {
+                    return None;
+                }
+            }
             if s == probe_1 || s == probe_2 || s == probe_3 {
                 // Zero-loss pace check: if the best alignment after `s` deficit lags behind the rate
                 // required to finish within `max_pen`, abort early and let banded DP handle it.
-                let target = (i64::from(p.sm) * i64::from(m) - i64::from(max_pen)).max(0);
                 let (num, den) = if s == probe_1 {
                     (1, 2)
                 } else if s == probe_2 {
@@ -2007,7 +2025,9 @@ macro_rules! expand_local_body {
                 } else {
                     (3, 4)
                 };
-                if i64::from(best.score) * i64::from(max_pen) * den < target * i64::from(s) * num {
+                if i64::from(best.score) * i64::from(max_pen) * den
+                    < target_score * i64::from(s) * num
+                {
                     return None;
                 }
             }

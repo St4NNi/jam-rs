@@ -20,7 +20,7 @@ pub use chains::{
     CHAINING_BYTES, Chain, ChainConfig, MAX_EXAMINED, WindowChains, forward_extent, split_by_drift,
     window_chains,
 };
-pub(crate) use chains::{anchor_bytes_for, chain_anchor_slice};
+pub(crate) use chains::{anchor_bytes_for, chain_anchor_slice, window_chains_with_anchors};
 #[cfg(test)]
 pub use cigar::parse_cigar;
 pub use cigar::{EditOperation, EditRun, MAX_RUN_LENGTH, format_cigar};

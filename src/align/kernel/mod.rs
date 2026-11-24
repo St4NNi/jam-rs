@@ -218,13 +218,113 @@ impl AlignmentWorkspace {
         contig: &[u8],
         config: AlignmentConfig,
     ) -> Result<RawAlignment, AlignmentError> {
-        if query.len() >= 128 {
+        /// Minimum unknown-base run length to consider as an impassable score barrier.
+        const MIN_DEAD_RUN: usize = 16;
+        /// Maximum flanking prefix/suffix bases checked outside a candidate unknown run.
+        const MAX_DEAD_FLANK: usize = 512;
+        /// Maximum consecutive dead-zone trims attempted from each end.
+        const MAX_DEAD_STEPS: usize = 4;
+
+        let min_step_loss = (-config.mismatch_score).min(-config.gap_extend_score);
+        let can_trim = query.len() >= 64
+            && !contig.is_empty()
+            && min_step_loss > 0
+            && config.validate().is_ok()
+            && config.max_cells > (config.band_width as usize).saturating_add(1);
+
+        if can_trim {
+            let mut q0 = 0usize;
+            let mut q1 = query.len();
+            let mut prefix_best: i32 = 0;
+            let mut suffix_best: i32 = 0;
+
+            for _ in 0..MAX_DEAD_STEPS {
+                let Some((rel_s, rel_e)) =
+                    find_unknown_run_left(&query[q0..q1], MAX_DEAD_FLANK, MIN_DEAD_RUN)
+                else {
+                    break;
+                };
+                let u_start = q0 + rel_s;
+                let u_end = q0 + rel_e;
+                let barrier = ((u_end - u_start) as i64).saturating_mul(i64::from(min_step_loss));
+                let Some(score) =
+                    self.flank_max_score(query, contig, q0, u_start, config, barrier)
+                else {
+                    break;
+                };
+                if i64::from(score) >= barrier {
+                    break;
+                }
+                prefix_best = prefix_best.max(score);
+                q0 = u_end;
+                if q0 >= q1 {
+                    break;
+                }
+            }
+
+            for _ in 0..MAX_DEAD_STEPS {
+                if q0 >= q1 {
+                    break;
+                }
+                let Some((rel_s, rel_e)) =
+                    find_unknown_run_right(&query[q0..q1], MAX_DEAD_FLANK, MIN_DEAD_RUN)
+                else {
+                    break;
+                };
+                let v_start = q0 + rel_s;
+                let v_end = q0 + rel_e;
+                let barrier = ((v_end - v_start) as i64).saturating_mul(i64::from(min_step_loss));
+                let Some(score) = self.flank_max_score(query, contig, v_end, q1, config, barrier)
+                else {
+                    break;
+                };
+                if i64::from(score) >= barrier {
+                    break;
+                }
+                suffix_best = suffix_best.max(score);
+                q1 = v_start;
+            }
+
+            if (q0 > 0 || q1 < query.len())
+                && q0 < q1
+                && let Some((c_lo, c_hi, sub_d0)) =
+                    band_contig_span(q0, q1, contig.len(), config)
+                && c_lo < c_hi
+            {
+                let sub_cfg = AlignmentConfig {
+                    diagonal_offset: sub_d0,
+                    ..config
+                };
+                if let Ok(mut raw) =
+                    self.align_core_fast(&query[q0..q1], &contig[c_lo..c_hi], sub_cfg)
+                    && raw.score > prefix_best
+                    && raw.score > suffix_best
+                {
+                    raw.query_interval = (raw.query_interval.0 + q0, raw.query_interval.1 + q0);
+                    raw.contig_interval =
+                        (raw.contig_interval.0 + c_lo, raw.contig_interval.1 + c_lo);
+                    return Ok(raw);
+                }
+                return self.align_raw(query, contig, config);
+            }
+        }
+
+        self.align_core_fast(query, contig, config)
+    }
+
+    fn align_core_fast(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+    ) -> Result<RawAlignment, AlignmentError> {
+        if query.len() >= 64 {
             let sub = config
                 .match_score
                 .saturating_sub(config.mismatch_score)
                 .max(1);
             let max_penalty =
-                ((query.len() as u64).saturating_mul(sub as u64) / 140).clamp(15, 220) as i32;
+                ((query.len() as u64).saturating_mul(sub as u64) / 70).clamp(18, 160) as i32;
             let band_diags = 2usize
                 .saturating_mul(config.band_width as usize)
                 .saturating_add(1);
@@ -240,6 +340,106 @@ impl AlignmentWorkspace {
         }
         self.align_raw(query, contig, config)
     }
+
+    /// Upper bound (or exact banded DP maximum) on the score of any local alignment confined to
+    /// `query[q_lo..q_hi]` within `config`'s band against `contig`.
+    fn flank_max_score(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        q_lo: usize,
+        q_hi: usize,
+        config: AlignmentConfig,
+        barrier: i64,
+    ) -> Option<i32> {
+        let len = q_hi - q_lo;
+        if len == 0 {
+            return Some(0);
+        }
+        let max_possible = (len as i64).saturating_mul(i64::from(config.match_score));
+        if max_possible < barrier {
+            return i32::try_from(max_possible).ok();
+        }
+        let (c_lo, c_hi, sub_d0) = band_contig_span(q_lo, q_hi, contig.len(), config)?;
+        if c_lo >= c_hi {
+            return Some(0);
+        }
+        let sub_cfg = AlignmentConfig {
+            diagonal_offset: sub_d0,
+            ..config
+        };
+        self.flank_upper_bound_score(&query[q_lo..q_hi], &contig[c_lo..c_hi], sub_cfg, barrier)
+            .ok()
+    }
+}
+
+#[inline(always)]
+fn is_known_base(byte: u8) -> bool {
+    matches!(byte | 0x20, b'a' | b'c' | b'g' | b't')
+}
+
+/// First contiguous unknown-base run `[start..end]` in `slice` with `start <= max_start` and
+/// `end - start >= min_len`.
+fn find_unknown_run_left(slice: &[u8], max_start: usize, min_len: usize) -> Option<(usize, usize)> {
+    let limit = max_start.min(slice.len());
+    let mut pos = 0usize;
+    while pos <= limit && pos < slice.len() {
+        if is_known_base(slice[pos]) {
+            pos += 1;
+            continue;
+        }
+        let start = pos;
+        pos += 1;
+        while pos < slice.len() && !is_known_base(slice[pos]) {
+            pos += 1;
+        }
+        if pos - start >= min_len {
+            return Some((start, pos));
+        }
+    }
+    None
+}
+
+/// Last contiguous unknown-base run `[start..end]` in `slice` with `slice.len() - end <= max_tail`
+/// and `end - start >= min_len`.
+fn find_unknown_run_right(slice: &[u8], max_tail: usize, min_len: usize) -> Option<(usize, usize)> {
+    let len = slice.len();
+    let min_end = len.saturating_sub(max_tail);
+    let mut pos = len;
+    while pos >= min_end && pos > 0 {
+        if is_known_base(slice[pos - 1]) {
+            pos -= 1;
+            continue;
+        }
+        let end = pos;
+        pos -= 1;
+        while pos > 0 && !is_known_base(slice[pos - 1]) {
+            pos -= 1;
+        }
+        if end - pos >= min_len {
+            return Some((pos, end));
+        }
+    }
+    None
+}
+
+/// Exact contig slice `[c_lo..c_hi]` and shifted diagonal offset covering every cell in
+/// `config`'s band for query rows `q_lo..=q_hi`.
+fn band_contig_span(
+    q_lo: usize,
+    q_hi: usize,
+    contig_len: usize,
+    config: AlignmentConfig,
+) -> Option<(usize, usize, i64)> {
+    let d0 = config.diagonal_offset;
+    let b = i64::from(config.band_width);
+    let q_lo_i = i64::try_from(q_lo).ok()?;
+    let q_hi_i = i64::try_from(q_hi).ok()?;
+    let n_i = i64::try_from(contig_len).ok()?;
+    let c_lo = q_lo_i.checked_add(d0)?.checked_sub(b)?.clamp(0, n_i) as usize;
+    let c_hi = q_hi_i.checked_add(d0)?.checked_add(b)?.clamp(0, n_i) as usize;
+    let sub_d0 = d0.checked_add(q_lo_i)?.checked_sub(c_lo as i64)?;
+    Some((c_lo, c_hi, sub_d0))
 }
 
 /// The alignment of `raw` in the positions of `input`: contig positions on the forward strand.
