@@ -542,7 +542,7 @@ impl BatchAlignment<'_> {
                 contig: rep.contig,
                 start: rep.range_start,
                 end: rep.range_end,
-                anchors: anchors.as_slice(),
+                anchors,
             });
         let result = fragments_with_anchors(
             &EntryRequest {
@@ -614,7 +614,7 @@ impl BatchAlignment<'_> {
                 contig: cw.contig,
                 start: range.start,
                 end: range.end,
-                anchors: anchors.as_slice(),
+                anchors,
             });
         let result = fragments_with_anchors(
             &EntryRequest {
@@ -948,7 +948,7 @@ impl BatchAlignment<'_> {
                             contig: cw.contig,
                             start: range.start,
                             end: range.end,
-                            anchors: anchors.as_slice(),
+                            anchors,
                         });
                 fragments_with_anchors(&req, precomputed)
             } else {
@@ -956,7 +956,7 @@ impl BatchAlignment<'_> {
                 for (cs, cw) in windows.iter().enumerate() {
                     for (rs, range) in cw.ranges.iter().enumerate() {
                         if let Some(anchors) = plan.cached_anchors.get(&(index, cs, rs)) {
-                            map.insert((cw.contig, range.start, range.end), anchors.as_slice());
+                            map.insert((cw.contig, range.start, range.end), anchors);
                         }
                     }
                 }

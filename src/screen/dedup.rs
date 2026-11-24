@@ -39,8 +39,8 @@ const ANCHOR_CACHE_CAP: usize = 64 << 20;
 /// Maximum anchors of a single window cached for Stage-3 reuse.
 const WINDOW_ANCHOR_CAP: usize = 32_768;
 
-/// Per-entry map overhead charged for each cached window (including empty anchor lists).
-const ANCHOR_ENTRY_BYTES: usize = size_of::<((usize, usize, usize), Vec<Anchor>)>() + 16;
+/// Per-entry container charge covering the sorted `AnchorCache` slot and transient shrink room.
+const ANCHOR_ENTRY_BYTES: usize = 2 * size_of::<((usize, usize, usize), Vec<Anchor>)>();
 
 /// Maximum pair comparisons per side in `linkable_contig_bounds` before the diagonal sweep.
 const LINKABLE_SCAN_LIMIT: usize = 2_048;
@@ -1147,6 +1147,25 @@ pub(super) struct WindowDedupGroup {
     pub any_chain_isolated: bool,
 }
 
+/// Sorted exact-capacity store of Pass-1 full-window anchors keyed by `(cand, contig, range)`.
+#[derive(Default)]
+pub(super) struct AnchorCache {
+    entries: Vec<((usize, usize, usize), Vec<Anchor>)>,
+}
+
+impl AnchorCache {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn get(&self, key: &(usize, usize, usize)) -> Option<&[Anchor]> {
+        self.entries
+            .binary_search_by_key(key, |&(k, _)| k)
+            .ok()
+            .map(|idx| self.entries[idx].1.as_slice())
+    }
+}
+
 /// Batch-wide per-window deduplication plan covering single-window, multi-window, and
 /// multi-contig candidates.
 pub(super) struct DedupPlan {
@@ -1156,9 +1175,8 @@ pub(super) struct DedupPlan {
     pub direct_candidates: Vec<bool>,
     /// Per non-direct candidate -> per contig_slot -> per range_slot -> `WindowPlan`.
     pub candidate_windows: Vec<Vec<Vec<WindowPlan>>>,
-    /// Cached Pass-1 full-window anchors retained for windows that run Stage 3 Round 1, keyed by
-    /// `(cand_index, contig_slot, range_slot)`.
-    pub cached_anchors: FastMap<(usize, usize, usize), Vec<Anchor>>,
+    /// Cached Pass-1 full-window anchors retained for windows that run Stage 3 Round 1.
+    pub cached_anchors: AnchorCache,
     cached_bytes: usize,
     anchor_budget: Option<Arc<AnchorBudget>>,
     pub params: DedupParams,
@@ -1167,7 +1185,9 @@ pub(super) struct DedupPlan {
 
 impl Drop for DedupPlan {
     fn drop(&mut self) {
-        if let Some(budget) = &self.anchor_budget {
+        // Free retained anchor buffers and container storage before returning budget.
+        self.cached_anchors = AnchorCache::default();
+        if let Some(budget) = self.anchor_budget.take() {
             budget.release(self.cached_bytes);
         }
     }
@@ -1587,7 +1607,7 @@ fn build_plan_inner(
         groups: Vec::new(),
         direct_candidates: vec![true; located.len()],
         candidate_windows: Vec::new(),
-        cached_anchors: FastMap::default(),
+        cached_anchors: AnchorCache::default(),
         cached_bytes: 0,
         anchor_budget: None,
         params,
@@ -1715,6 +1735,7 @@ fn build_plan_inner(
 
     let mut parsed: Vec<WindowScan> = Vec::with_capacity(scanned.len());
     let mut freq: FastMap<CoreBucketKey, usize> = FastMap::default();
+    let mut cached_count = 0usize;
     for item in scanned {
         let item = item?;
         if let WindowScan::HasHits {
@@ -1723,9 +1744,12 @@ fn build_plan_inner(
             eff_cut_right,
             stride_phase,
             core_hash,
-            ..
+            cached_anchors,
         } = &item
         {
+            if cached_anchors.is_some() {
+                cached_count += 1;
+            }
             let core_len = win_ref.core_hi - win_ref.core_lo;
             *freq
                 .entry((
@@ -1762,7 +1786,8 @@ fn build_plan_inner(
     let mut pending_groups: Vec<PendingGroup> = Vec::new();
     let mut retained_rep_bytes = 0usize;
     let mut cand_buf: Vec<u8> = Vec::new();
-    let mut raw_cached: Vec<((usize, usize, usize), Vec<Anchor>)> = Vec::new();
+    let mut raw_cached: Vec<((usize, usize, usize), Vec<Anchor>)> =
+        Vec::with_capacity(cached_count);
 
     for item in parsed {
         match item {
@@ -1889,40 +1914,39 @@ fn build_plan_inner(
     let direct_candidates: Vec<bool> = (0..located.len())
         .map(|i| !candidate_eligible[i] || !has_non_unique[i])
         .collect();
-    // Retain cached anchors only for windows that will run Stage 3 Round 1 (direct candidates,
-    // unique windows, and group representatives); drop follower buffers and release their budget.
-    let mut cached_anchors: FastMap<(usize, usize, usize), Vec<Anchor>> = FastMap::default();
+    // Filter `raw_cached` in place so only Stage 3 Round-1 windows stay, shrinking the container
+    // before returning dropped follower bytes to the shared budget.
     if !raw_cached.is_empty() {
-        let mut kept: Vec<((usize, usize, usize), Vec<Anchor>)> = Vec::new();
-        for (key @ (ci, cs, rs), anchors) in raw_cached {
-            let needed = direct_candidates[ci]
+        let mut dropped_bytes = 0usize;
+        raw_cached.retain(|((ci, cs, rs), anchors)| {
+            let needed = direct_candidates[*ci]
                 || matches!(
-                    candidate_windows[ci][cs][rs],
+                    candidate_windows[*ci][*cs][*rs],
                     WindowPlan::Unique
                         | WindowPlan::Group {
                             member_slot: None,
                             ..
                         }
                 );
-            if needed {
-                kept.push((key, anchors));
-            } else {
-                anchor_guard.release(anchor_entry_bytes(anchors.len()));
+            if !needed {
+                dropped_bytes += anchor_entry_bytes(anchors.len());
             }
-        }
-        if !kept.is_empty() {
-            cached_anchors.reserve(kept.len());
-            for (key, anchors) in kept {
-                cached_anchors.insert(key, anchors);
-            }
-        }
+            needed
+        });
+        raw_cached.shrink_to_fit();
+        anchor_guard.release(dropped_bytes);
     }
+    debug_assert!(raw_cached.is_sorted_by_key(|&(k, _)| k));
+    let cached_anchors = AnchorCache {
+        entries: raw_cached,
+    };
     let cached_bytes = anchor_guard.take_held();
     debug_assert_eq!(
         cached_bytes,
         cached_anchors
-            .values()
-            .map(|a| anchor_entry_bytes(a.len()))
+            .entries
+            .iter()
+            .map(|(_, a)| anchor_entry_bytes(a.len()))
             .sum::<usize>()
     );
     for (i, &is_direct) in direct_candidates.iter().enumerate() {

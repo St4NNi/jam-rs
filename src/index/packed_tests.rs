@@ -439,4 +439,8 @@ fn rejects_overflow_header() {
         let err = read_table_header(&bytes).unwrap_err();
         assert!(matches!(err, IndexError::Format(_)), "got {err:?}");
     }
+    // Prefetch hints with overflowing manifest values must never panic.
+    let dummy = vec![0u8; BASES_AT as usize];
+    assert!(stored_range(u64::MAX, u64::MAX, 0..16).is_none());
+    will_need_bases(&dummy, u64::MAX, u64::MAX, std::iter::once(0..16));
 }

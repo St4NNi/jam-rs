@@ -885,16 +885,21 @@ fn unpack_2bit_slice(packed: &[u8], first_byte: u64, range: Range<u64>, out: &mu
 }
 
 /// The file range of the stored blocks that hold bases `range` (entry coordinates) of an entry
-/// of `bases` bases with a contig table of `table_bytes` bytes, or `None` when it is empty.
+/// of `bases` bases with a contig table of `table_bytes` bytes, or `None` when empty or invalid.
 fn stored_range(bases: u64, table_bytes: u64, range: Range<u64>) -> Option<Range<u64>> {
     if range.is_empty() {
         return None;
     }
-    let bases_at = BASES_AT + table_bytes;
+    let bases_at = BASES_AT.checked_add(table_bytes)?;
     let first = range.start / 4 / BLOCK_DATA;
     let last = (range.end - 1) / 4 / BLOCK_DATA;
-    let end = (bases_at + (last + 1) * BLOCK_BYTES).min(names_at(bases, table_bytes));
-    Some(bases_at + first * BLOCK_BYTES..end)
+    let start_off = first.checked_mul(BLOCK_BYTES)?.checked_add(bases_at)?;
+    let end_off = last
+        .checked_add(1)?
+        .checked_mul(BLOCK_BYTES)?
+        .checked_add(bases_at)?;
+    let end = end_off.min(names_at_checked(bases, table_bytes)?);
+    (start_off < end).then_some(start_off..end)
 }
 
 /// Checked offset where name blocks start, or `None` on arithmetic overflow.
