@@ -4,8 +4,8 @@
 
 use super::{AlignStageConfig, AlignStageError, AlignWork, PreparedQuery, SearchControl};
 use crate::align::{
-    AlignmentError, Anchor, Chain, DenseWalks, Walk, dense_walks, forward_extent,
-    window_chains_with_anchors,
+    AlignmentError, Anchor, Chain, DenseWalks, Walk, chains_with_anchors, dense_walks,
+    forward_extent,
 };
 use crate::index::PackedSequence;
 use std::mem::size_of;
@@ -110,7 +110,7 @@ pub(super) fn prepare_window(
     let stopped = || control.check().is_err();
     let (dense_bytes, examined) = (config.max_dense_bytes, config.max_examined);
     let anchors = &mut buffers.anchors;
-    let (found, anchor_count) = match window_chains_with_anchors(
+    let (found, anchor_count) = match chains_with_anchors(
         &query.table,
         &bases,
         anchors,

@@ -599,6 +599,34 @@ fn tables_share_budget() {
     assert_eq!(small.usage(), 0);
 }
 
+#[test]
+fn hit_checks_header() {
+    let directory = tempfile::tempdir().unwrap();
+    let entries = generated_entries(2);
+    let shard = test_shard(directory.path(), &entries);
+    let jam_path = shard.sequence_path(0).unwrap().with_extension("jam");
+    let seq_path = shard.sequence_path(0).unwrap();
+    let tables = Arc::new(ContigTables::new(8 << 20));
+    let options = ShardOptions {
+        tables: Some(Arc::clone(&tables)),
+        ..ShardOptions::default()
+    };
+    let cached = Shard::open_with(&Location::File(jam_path), &options).unwrap();
+    let first = cached.packed(0).unwrap();
+    let mut buf = Vec::new();
+    first.read(0, 0..16, &mut buf).unwrap();
+    assert_eq!(buf.len(), 16);
+
+    // Corrupt a byte in entry 0's header page while leaving its base blocks intact.
+    let mut raw = std::fs::read(&seq_path).unwrap();
+    raw[24] ^= 0xff;
+    std::fs::write(&seq_path, &raw).unwrap();
+
+    let reopened = cached.packed(0).unwrap();
+    let err = reopened.read(0, 0..16, &mut buf).unwrap_err();
+    assert!(matches!(err, IndexError::Checksum(_)), "got {err:?}");
+}
+
 /// Default assembly parameters (k=25, w=100) preserve every main-tier seed, overflow-tier seed,
 /// salted low-complexity seed, and short clean run seed with zero loss.
 #[test]

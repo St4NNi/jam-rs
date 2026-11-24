@@ -289,11 +289,11 @@ impl<'a> EntryAnchors<'a> {
 pub fn entry_fragments(
     request: &EntryRequest<'_>,
 ) -> Result<(Vec<Fragment>, AlignWork, Option<Limited>), AlignStageError> {
-    entry_fragments_with_anchors(request, None)
+    fragments_with_anchors(request, None)
 }
 
 /// As `entry_fragments`, reusing precomputed full-window Round-1 anchors when supplied.
-pub(crate) fn entry_fragments_with_anchors(
+pub(crate) fn fragments_with_anchors(
     request: &EntryRequest<'_>,
     precomputed: Option<EntryAnchors<'_>>,
 ) -> Result<(Vec<Fragment>, AlignWork, Option<Limited>), AlignStageError> {

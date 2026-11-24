@@ -96,12 +96,10 @@ impl AlignmentWorkspace {
         unsafe { self.align_waves::<true>(query, contig, config) }
     }
 
-    /// Fast upper bound on the local alignment score of `query` and `contig` within `config`'s
-    /// band: runs an unbanded 32-lane AVX2 `u8` striped Smith-Waterman sweep first when scores
-    /// fit `u8` (`barrier <= 240`, `query.len() <= 512`), returning immediately when `< barrier`
-    /// (which mathematically proves the banded score is also `< barrier`), and falling back to
+    /// Fast upper bound on local alignment score within `config`'s band: uses 32-lane AVX2 `u8`
+    /// striped SW when scores fit `u8` (`barrier <= 240`, `query.len() <= 512`), falling back to
     /// exact banded `max_score_only` otherwise.
-    pub(super) fn flank_upper_bound_score(
+    pub(super) fn flank_upper_bound(
         &mut self,
         query: &[u8],
         contig: &[u8],
@@ -116,10 +114,10 @@ impl AlignmentWorkspace {
             && (1..=240).contains(&barrier)
             && config.validate().is_ok()
         {
-            let m = config.match_score;
-            let x = -config.mismatch_score;
-            let o = -config.gap_open_score;
-            let e = -config.gap_extend_score;
+            let m = i64::from(config.match_score);
+            let x = -i64::from(config.mismatch_score);
+            let o = -i64::from(config.gap_open_score);
+            let e = -i64::from(config.gap_extend_score);
             let gap_first = o.saturating_add(e);
             if (1..=63).contains(&m)
                 && (1..=63).contains(&x)
@@ -129,7 +127,7 @@ impl AlignmentWorkspace {
             {
                 // SAFETY: `self.backend.vector()` verified AVX2 support at runtime.
                 let unbanded = unsafe {
-                    striped_u8_max_score_avx2(
+                    striped_u8_score(
                         query,
                         contig,
                         m as u8,
@@ -159,7 +157,7 @@ impl AlignmentWorkspace {
         #[cfg(target_arch = "x86_64")]
         if self.backend.vector() {
             // SAFETY: `vector` is true only on hosts with AVX2.
-            return unsafe { self.max_score_only_avx2(query, contig, config) };
+            return unsafe { self.score_only_avx2(query, contig, config) };
         }
         // SAFETY: the scalar instantiation never calls AVX2 code.
         unsafe { self.max_score_waves::<false>(query, contig, config) }
@@ -167,7 +165,7 @@ impl AlignmentWorkspace {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn max_score_only_avx2(
+    unsafe fn score_only_avx2(
         &mut self,
         query: &[u8],
         contig: &[u8],
@@ -277,17 +275,17 @@ fn fold_u8_base(base: u8, unknown: u8) -> u8 {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn shift_left_1_byte_256(v: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+unsafe fn shift_left_byte(v: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::*;
     let carry = _mm256_permute2x128_si256::<0x08>(v, _mm256_setzero_si256());
     _mm256_alignr_epi8::<15>(v, carry)
 }
 
-/// Exact unbanded affine-gap local alignment maximum score (saturating at `255` and exiting early
-/// once `>= barrier`) using 32-lane AVX2 `u8` Farrar striped Smith-Waterman for `query.len() <= 512`.
+/// Exact unbanded affine-gap local alignment max score (saturating at 255, early exit at
+/// `barrier`) via 32-lane AVX2 `u8` striped Smith-Waterman for `query.len() <= 512`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn striped_u8_max_score_avx2(
+pub(super) unsafe fn striped_u8_score(
     query: &[u8],
     contig: &[u8],
     match_score: u8,
@@ -338,7 +336,7 @@ pub(super) unsafe fn striped_u8_max_score_avx2(
         use_a_as_prev = !use_a_as_prev;
 
         let vc = _mm256_set1_epi8(fold_u8_base(cb_raw, 5) as i8);
-        let mut h_diag = unsafe { shift_left_1_byte_256(h_prev[seg_len - 1]) };
+        let mut h_diag = unsafe { shift_left_byte(h_prev[seg_len - 1]) };
         let mut f = zero;
 
         for seg in 0..seg_len {
@@ -358,7 +356,7 @@ pub(super) unsafe fn striped_u8_max_score_avx2(
         }
 
         // Exact lazy-F vertical propagation across striped lanes.
-        f = unsafe { shift_left_1_byte_256(f) };
+        f = unsafe { shift_left_byte(f) };
         'lazy: for _ in 0..32 {
             for seg in 0..seg_len {
                 let h_thresh = _mm256_subs_epu8(h_curr[seg], v_gap_open);
@@ -372,7 +370,7 @@ pub(super) unsafe fn striped_u8_max_score_avx2(
                 e_arr[seg] = _mm256_max_epu8(e_arr[seg], _mm256_subs_epu8(h, v_gap_first));
                 f = _mm256_subs_epu8(f, v_gap_ext);
             }
-            f = unsafe { shift_left_1_byte_256(f) };
+            f = unsafe { shift_left_byte(f) };
         }
 
         if (col & 15) == 15 {
@@ -390,7 +388,6 @@ pub(super) unsafe fn striped_u8_max_score_avx2(
 }
 
 impl AlignmentWorkspace {
-
     /// Aligns with i16 offsets when a vector pass allows them. A pass that meets a value they
     /// cannot hold reruns with i32 scores, so the result is always that of the i32 kernel.
     /// Callers must enable AVX2 when VECTOR is true.

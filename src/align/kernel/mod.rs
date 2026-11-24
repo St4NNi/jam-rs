@@ -225,7 +225,8 @@ impl AlignmentWorkspace {
         /// Maximum consecutive dead-zone trims attempted from each end.
         const MAX_DEAD_STEPS: usize = 4;
 
-        let min_step_loss = (-config.mismatch_score).min(-config.gap_extend_score);
+        let min_step_loss =
+            (-i64::from(config.mismatch_score)).min(-i64::from(config.gap_extend_score));
         let can_trim = query.len() >= 64
             && !contig.is_empty()
             && min_step_loss > 0
@@ -240,15 +241,14 @@ impl AlignmentWorkspace {
 
             for _ in 0..MAX_DEAD_STEPS {
                 let Some((rel_s, rel_e)) =
-                    find_unknown_run_left(&query[q0..q1], MAX_DEAD_FLANK, MIN_DEAD_RUN)
+                    left_unknown_run(&query[q0..q1], MAX_DEAD_FLANK, MIN_DEAD_RUN)
                 else {
                     break;
                 };
                 let u_start = q0 + rel_s;
                 let u_end = q0 + rel_e;
-                let barrier = ((u_end - u_start) as i64).saturating_mul(i64::from(min_step_loss));
-                let Some(score) =
-                    self.flank_max_score(query, contig, q0, u_start, config, barrier)
+                let barrier = ((u_end - u_start) as i64).saturating_mul(min_step_loss);
+                let Some(score) = self.flank_max_score(query, contig, q0, u_start, config, barrier)
                 else {
                     break;
                 };
@@ -267,13 +267,13 @@ impl AlignmentWorkspace {
                     break;
                 }
                 let Some((rel_s, rel_e)) =
-                    find_unknown_run_right(&query[q0..q1], MAX_DEAD_FLANK, MIN_DEAD_RUN)
+                    right_unknown_run(&query[q0..q1], MAX_DEAD_FLANK, MIN_DEAD_RUN)
                 else {
                     break;
                 };
                 let v_start = q0 + rel_s;
                 let v_end = q0 + rel_e;
-                let barrier = ((v_end - v_start) as i64).saturating_mul(i64::from(min_step_loss));
+                let barrier = ((v_end - v_start) as i64).saturating_mul(min_step_loss);
                 let Some(score) = self.flank_max_score(query, contig, v_end, q1, config, barrier)
                 else {
                     break;
@@ -287,8 +287,7 @@ impl AlignmentWorkspace {
 
             if (q0 > 0 || q1 < query.len())
                 && q0 < q1
-                && let Some((c_lo, c_hi, sub_d0)) =
-                    band_contig_span(q0, q1, contig.len(), config)
+                && let Some((c_lo, c_hi, sub_d0)) = band_contig_span(q0, q1, contig.len(), config)
                 && c_lo < c_hi
             {
                 let sub_cfg = AlignmentConfig {
@@ -368,7 +367,7 @@ impl AlignmentWorkspace {
             diagonal_offset: sub_d0,
             ..config
         };
-        self.flank_upper_bound_score(&query[q_lo..q_hi], &contig[c_lo..c_hi], sub_cfg, barrier)
+        self.flank_upper_bound(&query[q_lo..q_hi], &contig[c_lo..c_hi], sub_cfg, barrier)
             .ok()
     }
 }
@@ -380,7 +379,7 @@ fn is_known_base(byte: u8) -> bool {
 
 /// First contiguous unknown-base run `[start..end]` in `slice` with `start <= max_start` and
 /// `end - start >= min_len`.
-fn find_unknown_run_left(slice: &[u8], max_start: usize, min_len: usize) -> Option<(usize, usize)> {
+fn left_unknown_run(slice: &[u8], max_start: usize, min_len: usize) -> Option<(usize, usize)> {
     let limit = max_start.min(slice.len());
     let mut pos = 0usize;
     while pos <= limit && pos < slice.len() {
@@ -402,7 +401,7 @@ fn find_unknown_run_left(slice: &[u8], max_start: usize, min_len: usize) -> Opti
 
 /// Last contiguous unknown-base run `[start..end]` in `slice` with `slice.len() - end <= max_tail`
 /// and `end - start >= min_len`.
-fn find_unknown_run_right(slice: &[u8], max_tail: usize, min_len: usize) -> Option<(usize, usize)> {
+fn right_unknown_run(slice: &[u8], max_tail: usize, min_len: usize) -> Option<(usize, usize)> {
     let len = slice.len();
     let min_end = len.saturating_sub(max_tail);
     let mut pos = len;

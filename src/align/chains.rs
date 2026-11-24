@@ -81,7 +81,7 @@ pub fn window_chains(
     max_examined: u64,
     stopped: &dyn Fn() -> bool,
 ) -> Result<WindowChains, AlignmentError> {
-    window_chains_with_anchors(
+    chains_with_anchors(
         table,
         window,
         scratch,
@@ -93,10 +93,9 @@ pub fn window_chains(
     .map(|(found, _)| found)
 }
 
-/// As `window_chains`, reusing caller-supplied full-window `precomputed` anchors when valid
-/// (non-circular, non-periodic, within `CHAINING_BYTES`) to avoid scanning the window twice,
-/// and returning both `WindowChains` and the anchor count of the window.
-pub(crate) fn window_chains_with_anchors(
+/// As `window_chains`, reusing valid full-window `precomputed` anchors to avoid rescanning, and
+/// returning both `WindowChains` and the anchor count of the window.
+pub(crate) fn chains_with_anchors(
     table: &QueryTable,
     window: &[u8],
     scratch: &mut Vec<Anchor>,

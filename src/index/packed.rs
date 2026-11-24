@@ -582,11 +582,15 @@ fn parse_header_bytes(header: &[u8], file_size: u64) -> Result<PackedHeader, Ind
     let table_bytes = u64_at(header, 56).unwrap_or(0);
     let runs_offset = u64_at(header, 64).unwrap_or(0);
     let blocks = contigs.div_ceil(name_block(contigs)) as usize;
+    if blocks > INDEX_SLOTS as usize {
+        return Err(IndexError::format("packed sequence layout"));
+    }
     let name_ends: Vec<u64> = (0..blocks)
         .map(|block| u64_at(header, HEADER_BYTES as usize + 8 * block).unwrap_or(0))
         .collect();
+    let total_size = names_at_checked(bases, table_bytes).and_then(|at| at.checked_add(names));
     if runs_offset > table_bytes
-        || names_at(bases, table_bytes).checked_add(names) != Some(file_size)
+        || total_size != Some(file_size)
         || !name_ends.is_sorted()
         || name_ends.last().is_some_and(|&end| end != names)
     {
@@ -601,9 +605,8 @@ fn parse_header_bytes(header: &[u8], file_size: u64) -> Result<PackedHeader, Ind
     })
 }
 
-/// Reads and checks both the verified header name-block ends and the block-indexed contig table
-/// of a packed sequence from `source`.
-pub(crate) fn read_contig_table_and_header(
+/// Reads and checks the header name-block ends and block-indexed contig table from `source`.
+pub(crate) fn read_table_header(
     source: &dyn ReadAt,
 ) -> Result<(ContigTable, Arc<[u64]>), IndexError> {
     let header = parse_header(source)?;
@@ -628,7 +631,7 @@ pub(crate) fn read_contig_table_and_header(
 
 /// Reads and checks the block-indexed contig table of a packed sequence from `source`.
 pub(crate) fn read_contig_table(source: &dyn ReadAt) -> Result<ContigTable, IndexError> {
-    read_contig_table_and_header(source).map(|(table, _)| table)
+    read_table_header(source).map(|(table, _)| table)
 }
 
 /// Reads bases `range` (entry coordinates) from `source` without decoding the contig table.
@@ -894,11 +897,19 @@ fn stored_range(bases: u64, table_bytes: u64, range: Range<u64>) -> Option<Range
     Some(bases_at + first * BLOCK_BYTES..end)
 }
 
-/// Where the name blocks start in the packed sequence of an entry of `bases` bases with a contig
-/// table of `table_bytes` bytes.
-fn names_at(bases: u64, table_bytes: u64) -> u64 {
+/// Checked offset where name blocks start, or `None` on arithmetic overflow.
+fn names_at_checked(bases: u64, table_bytes: u64) -> Option<u64> {
     let data = bases.div_ceil(4);
-    BASES_AT + table_bytes + data + 4 * data.div_ceil(BLOCK_DATA)
+    let crcs = data.div_ceil(BLOCK_DATA).checked_mul(4)?;
+    BASES_AT
+        .checked_add(table_bytes)?
+        .checked_add(data)?
+        .checked_add(crcs)
+}
+
+/// Where the name blocks start in the packed sequence of a validated entry.
+fn names_at(bases: u64, table_bytes: u64) -> u64 {
+    names_at_checked(bases, table_bytes).expect("validated packed sequence layout")
 }
 
 /// Asks `source`, the packed sequence of an entry of `bases` bases, for its header page and the

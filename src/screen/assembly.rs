@@ -5,7 +5,7 @@
 
 use super::batch::{AssemblyContigs, Batch, ContigSink, read_batches};
 use super::decision::decide_entries;
-use super::dedup::MemoryAdmission;
+use super::dedup::{AnchorBudget, MemoryAdmission};
 use super::fragments::{BatchAlignment, BatchFirstPass, EntryContig, FragmentWork, ScreenFragment};
 use super::key_filter::KeyFilter;
 use super::records::{AssemblySummary, ScreenEntry};
@@ -24,9 +24,9 @@ use crate::storage::lock;
 use crate::{FastMap, FastSet};
 use rayon::prelude::*;
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Maximum retained or streamed batches aligned concurrently per assembly so peak `PreparedQuery`
@@ -55,6 +55,8 @@ pub struct Screener<'a> {
     filter: KeyFilter,
     /// Process-wide memory admission bounding concurrent limit-raising retries across assemblies.
     admission: MemoryAdmission,
+    /// Shared nonblocking budget for Pass-1 cached anchors across concurrent batches.
+    anchor_budget: Arc<AnchorBudget>,
     /// The threads that survey and align the batches, when the caller is not one of them.
     pool: Option<&'a rayon::ThreadPool>,
 }
@@ -176,6 +178,7 @@ impl<'a> Screener<'a> {
             None => KeyFilter::new(shard.seed_file())?,
         };
         let admission = MemoryAdmission::new(config.align.memory_budget);
+        let anchor_budget = AnchorBudget::default_shared();
         Ok(Self {
             shard,
             config,
@@ -183,6 +186,7 @@ impl<'a> Screener<'a> {
             model,
             filter,
             admission,
+            anchor_budget,
             pool: None,
         })
     }
@@ -481,6 +485,7 @@ impl<'a> Screener<'a> {
             low_complexity_walks: self.config.low_complexity_walks,
             dedup_windows: self.config.dedup_windows,
             admission: &self.admission,
+            anchor_budget: &self.anchor_budget,
             control,
         };
         let mut ready = Vec::new();

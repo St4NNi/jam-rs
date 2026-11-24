@@ -359,17 +359,26 @@ pub(super) fn find_anchors(
     above: Option<usize>,
     expected: usize,
 ) {
-    find_anchors_range(table, window, 0, window.len(), anchors, above, expected);
+    let _ = find_anchors_range(
+        table,
+        window,
+        0,
+        window.len(),
+        anchors,
+        above,
+        expected,
+        usize::MAX,
+    );
 }
 
-/// Appends every anchor of `subslice` (located at `base_offset..base_offset + subslice.len()`
-/// inside a full window of `window_len` bases) in exact full-window coordinates and sorted order.
-/// Returns `false` if `window_len` exceeds `u32::MAX` or the subslice falls out of bounds.
-pub(crate) fn find_anchors_in_subslice(
+/// Appends sorted anchors of `subslice` in full-window coordinates, stopping before exceeding
+/// `max_anchors`. Returns `false` if `window_len` overflows `u32`, bounds fail, or the cap hits.
+pub(crate) fn find_subslice_anchors(
     table: &QueryTable,
     subslice: &[u8],
     base_offset: usize,
     window_len: usize,
+    max_anchors: usize,
     anchors: &mut Vec<Anchor>,
 ) -> bool {
     if u32::try_from(window_len).is_err()
@@ -379,8 +388,16 @@ pub(crate) fn find_anchors_in_subslice(
     {
         return false;
     }
-    find_anchors_range(table, subslice, base_offset, window_len, anchors, None, 0);
-    true
+    find_anchors_range(
+        table,
+        subslice,
+        base_offset,
+        window_len,
+        anchors,
+        None,
+        0,
+        max_anchors,
+    )
 }
 
 #[inline(always)]
@@ -394,6 +411,7 @@ fn prefetch_read<T>(ptr: *const T) {
     let _ = ptr;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_anchors_range(
     table: &QueryTable,
     slice: &[u8],
@@ -402,7 +420,8 @@ fn find_anchors_range(
     anchors: &mut Vec<Anchor>,
     above: Option<usize>,
     expected: usize,
-) {
+    max_anchors: usize,
+) -> bool {
     const PREFETCH_BATCH: usize = 32;
 
     let a = u32::from(table.anchors.a);
@@ -418,8 +437,9 @@ fn find_anchors_range(
     let mut batch_len = 0usize;
 
     let flush = |batch: &[(u32, u64, u64)],
-                     anchors: &mut Vec<Anchor>,
-                     rev_anchors: &mut Vec<Anchor>| {
+                 anchors: &mut Vec<Anchor>,
+                 rev_anchors: &mut Vec<Anchor>|
+     -> bool {
         let mut hits = [0u8; PREFETCH_BATCH];
         let mut hit_count = 0usize;
         for (idx, &(_, _, hash)) in batch.iter().enumerate() {
@@ -437,6 +457,12 @@ fn find_anchors_range(
                 || above.is_some_and(|threshold| occurrences.len() > threshold)
             {
                 continue;
+            }
+            if max_anchors != usize::MAX {
+                let used = (anchors.len() - first) + rev_anchors.len();
+                if occurrences.len() > max_anchors.saturating_sub(used) {
+                    return false;
+                }
             }
             if occurrences.len() == 1 {
                 let occurrence = occurrences[0];
@@ -480,9 +506,8 @@ fn find_anchors_range(
             }
             if rev_at < occurrences.len() {
                 let rev_contig = length - a - start;
-                // Reverse occurrences in `table` share `left == 5` and are strictly ascending by
-                // `query`; pushing them in reverse order produces non-increasing `(contig, query)`
-                // so a single O(A) reverse append yields exact sorted order without any sort.
+                // Reverse occurrences share `left == 5` and ascend by `query`; pushing in reverse
+                // yields non-increasing `(contig, query)` so one final reverse sorts them.
                 for &occurrence in occurrences[rev_at..].iter().rev() {
                     debug_assert!(occurrence & REVERSE != 0);
                     rev_anchors.push(Anchor {
@@ -493,9 +518,11 @@ fn find_anchors_range(
                 }
             }
         }
+        true
     };
 
-    scan_forward_strided_kmers_offset(
+    let mut within_cap = true;
+    scan_strided_offset(
         slice,
         base_offset,
         table.anchors.a,
@@ -507,16 +534,26 @@ fn find_anchors_range(
             batch[batch_len] = (start as u32, forward, hash);
             batch_len += 1;
             if batch_len == PREFETCH_BATCH {
-                flush(&batch[..PREFETCH_BATCH], anchors, &mut rev_anchors);
+                let ok = flush(&batch[..PREFETCH_BATCH], anchors, &mut rev_anchors);
                 batch_len = 0;
+                if !ok {
+                    within_cap = false;
+                    return false;
+                }
             }
+            true
         },
     );
-    if batch_len > 0 {
-        flush(&batch[..batch_len], anchors, &mut rev_anchors);
+    if within_cap && batch_len > 0 {
+        within_cap = flush(&batch[..batch_len], anchors, &mut rev_anchors);
+    }
+    if !within_cap {
+        anchors.truncate(first);
+        return false;
     }
     anchors.extend(rev_anchors.into_iter().rev());
     debug_assert!(anchors[first..].is_sorted());
+    true
 }
 
 /// The anchors that the looked-up positions of `window` give.
@@ -641,21 +678,23 @@ unsafe fn find_non_acgt_avx2(bytes: &[u8]) -> usize {
     offset + find_non_acgt_swar(&bytes[offset..])
 }
 
-/// Forward-only strided k-mer scanner over `window`: skips reverse-complement shifts completely
-/// and visits only valid `a`-mers (`8..=31`) starting at multiples of power-of-two `stride`.
-fn scan_forward_strided_kmers(window: &[u8], a: u8, stride: u8, visit: impl FnMut(usize, u64)) {
-    scan_forward_strided_kmers_offset(window, 0, a, stride, visit);
+/// Forward-only strided k-mer scanner over `window`: visits valid `a`-mers (`8..=31`) at
+/// multiples of power-of-two `stride`.
+fn scan_forward_strided_kmers(window: &[u8], a: u8, stride: u8, mut visit: impl FnMut(usize, u64)) {
+    scan_strided_offset(window, 0, a, stride, |pos, code| {
+        visit(pos, code);
+        true
+    });
 }
 
-/// Forward-only strided k-mer scanner over `slice` located at `base_offset` within a window.
-/// Visits only valid `a`-mers whose full-window position `base_offset + rel_pos` is a multiple of
-/// power-of-two `stride`, passing the full-window position to `visit`.
-fn scan_forward_strided_kmers_offset(
+/// Forward-only strided k-mer scanner over `slice` at `base_offset` within a window.
+/// Stops early as soon as `visit` returns `false`.
+fn scan_strided_offset(
     slice: &[u8],
     base_offset: usize,
     a: u8,
     stride: u8,
-    mut visit: impl FnMut(usize, u64),
+    mut visit: impl FnMut(usize, u64) -> bool,
 ) {
     let a = usize::from(a);
     let stride = usize::from(stride);
@@ -678,7 +717,9 @@ fn scan_forward_strided_kmers_offset(
                 for &byte in &slice[first_start..first_start + a] {
                     forward = (forward << 2) | clean_base_code(byte);
                 }
-                visit(base_offset + first_start, forward);
+                if !visit(base_offset + first_start, forward) {
+                    return;
+                }
                 let tail = &slice[first_start + a..last_start + a];
                 let mut pos = base_offset + first_start;
                 match stride {
@@ -691,14 +732,18 @@ fn scan_forward_strided_kmers_offset(
                             forward =
                                 ((forward << 8) | (c0 << 6) | (c1 << 4) | (c2 << 2) | c3) & mask;
                             pos += 4;
-                            visit(pos, forward);
+                            if !visit(pos, forward) {
+                                return;
+                            }
                         }
                     }
                     1 => {
                         for &byte in tail {
                             forward = ((forward << 2) | clean_base_code(byte)) & mask;
                             pos += 1;
-                            visit(pos, forward);
+                            if !visit(pos, forward) {
+                                return;
+                            }
                         }
                     }
                     2 => {
@@ -707,7 +752,9 @@ fn scan_forward_strided_kmers_offset(
                             let c1 = clean_base_code(chunk[1]);
                             forward = ((forward << 4) | (c0 << 2) | c1) & mask;
                             pos += 2;
-                            visit(pos, forward);
+                            if !visit(pos, forward) {
+                                return;
+                            }
                         }
                     }
                     8 => {
@@ -722,7 +769,9 @@ fn scan_forward_strided_kmers_offset(
                                 | clean_base_code(chunk[7]);
                             forward = ((forward << 16) | packed) & mask;
                             pos += 8;
-                            visit(pos, forward);
+                            if !visit(pos, forward) {
+                                return;
+                            }
                         }
                     }
                     _ if stride < a => {
@@ -732,7 +781,9 @@ fn scan_forward_strided_kmers_offset(
                             }
                             forward &= mask;
                             pos += stride;
-                            visit(pos, forward);
+                            if !visit(pos, forward) {
+                                return;
+                            }
                         }
                     }
                     _ => {
@@ -742,7 +793,9 @@ fn scan_forward_strided_kmers_offset(
                             for &byte in &slice[rel_pos..rel_pos + a] {
                                 code = (code << 2) | clean_base_code(byte);
                             }
-                            visit(base_offset + rel_pos, code);
+                            if !visit(base_offset + rel_pos, code) {
+                                return;
+                            }
                             rel_pos += stride;
                         }
                     }
@@ -1089,7 +1142,7 @@ mod tests {
     }
 
     #[test]
-    fn fast_strided_find_anchors_matches_reference_bit_for_bit() {
+    fn strided_anchors_exact() {
         let mut random = rng(0xa4c4_0001);
         let unit_a = random_bases(&mut random, 40);
         let unit_b = random_bases(&mut random, 25);

@@ -23,7 +23,7 @@ pub use align_stage::{
     Limit, Limited, PreparedQuery, entry_fragments,
 };
 pub(crate) use align_stage::{
-    EntryAnchors, PARALLEL_CHAINS_FROM, entry_fragments_with_anchors, fragment_bytes,
+    EntryAnchors, PARALLEL_CHAINS_FROM, fragment_bytes, fragments_with_anchors,
 };
 pub use bound::CoverageBound;
 pub use control::{SearchControl, Stopped};

@@ -418,3 +418,25 @@ fn avx2_pack_and_unpack_match_scalar_exhaustively() {
         assert_eq!(out_direct, want, "direct {range:?}");
     }
 }
+
+#[test]
+fn rejects_overflow_header() {
+    for (bases, table_bytes, names) in [
+        (u64::MAX, 0u64, 0u64),
+        (16, u64::MAX, 0),
+        (16, 64, u64::MAX),
+    ] {
+        let mut page = [0u8; BASES_AT as usize];
+        page[..16].copy_from_slice(&MAGIC);
+        page[16..20].copy_from_slice(&VERSION.to_le_bytes());
+        page[24..32].copy_from_slice(&1u64.to_le_bytes());
+        page[32..40].copy_from_slice(&bases.to_le_bytes());
+        page[40..48].copy_from_slice(&names.to_le_bytes());
+        page[56..64].copy_from_slice(&table_bytes.to_le_bytes());
+        let crc = page_crc(&page);
+        page[48..52].copy_from_slice(&crc.to_le_bytes());
+        let bytes = page.to_vec();
+        let err = read_table_header(&bytes).unwrap_err();
+        assert!(matches!(err, IndexError::Format(_)), "got {err:?}");
+    }
+}

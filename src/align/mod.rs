@@ -12,7 +12,7 @@ mod cigar;
 mod kernel;
 mod walk;
 
-pub(crate) use anchors::find_anchors_in_subslice;
+pub(crate) use anchors::find_subslice_anchors;
 pub use anchors::{Anchor, AnchorConfig, QueryTable};
 pub use chain_alignment::{BandConfig, align_chain};
 pub(crate) use chain_alignment::{DRIFT_MARGIN, FIRST_EXTENSION};
@@ -20,7 +20,7 @@ pub use chains::{
     CHAINING_BYTES, Chain, ChainConfig, MAX_EXAMINED, WindowChains, forward_extent, split_by_drift,
     window_chains,
 };
-pub(crate) use chains::{anchor_bytes_for, chain_anchor_slice, window_chains_with_anchors};
+pub(crate) use chains::{anchor_bytes_for, chain_anchor_slice, chains_with_anchors};
 #[cfg(test)]
 pub use cigar::parse_cigar;
 pub use cigar::{EditOperation, EditRun, MAX_RUN_LENGTH, format_cigar};

@@ -6,8 +6,8 @@
 use super::ScreenError;
 use super::batch::{Batch, Piece};
 use super::dedup::{
-    DedupPlan, LocatedCandidate, MemoryAdmission, MemoryPermit, WindowPlan, build_dedup_plan,
-    prepared_bytes_upper, verify_trimmed_projection,
+    AnchorBudget, DedupPlan, LocatedCandidate, MemoryAdmission, MemoryPermit, WindowPlan,
+    build_shared_plan, prepared_bytes_upper, verify_trimmed_projection,
 };
 use super::turn::{slice_alignment, swap_roles};
 use crate::FastMap;
@@ -19,10 +19,11 @@ use crate::search::{
     AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, ContigWindows,
     CoverageBound, EntryAnchors, EntryRequest, FoundSeeds, Limit, Limited, LocateOutcome,
     LocateRequest, LocateWork, LocateWorkspace, LocatedEntry, PossibleEntry, PreparedQuery,
-    QueryKmers, SearchControl, Searcher, entry_fragments, entry_fragments_with_anchors,
-    fragment_bytes, install, locate_entry, read_entry_locations,
+    QueryKmers, SearchControl, Searcher, entry_fragments, fragment_bytes, fragments_with_anchors,
+    install, locate_entry, read_entry_locations,
 };
 use rayon::prelude::*;
+use std::sync::Arc;
 
 /// An entry contig, the query of the screen: the entry and the contig within it.
 pub(super) type EntryContig = (u32, u32);
@@ -47,6 +48,7 @@ pub(super) struct BatchAlignment<'a> {
     pub low_complexity_walks: bool,
     pub dedup_windows: bool,
     pub admission: &'a MemoryAdmission,
+    pub anchor_budget: &'a Arc<AnchorBudget>,
     pub control: SearchControl<'a>,
 }
 
@@ -238,12 +240,13 @@ impl BatchAlignment<'_> {
 
         // Zero-loss per-window exact and flank-isolated shared-segment deduplication across all
         // candidates (including multi-window and multi-contig candidates).
-        let plan = build_dedup_plan(
+        let plan = build_shared_plan(
             &located,
             &query,
             self.align,
             self.low_complexity_walks,
             self.dedup_windows,
+            self.anchor_budget,
             self.control,
         )?;
         let mut jobs: Vec<Stage3Job> = Vec::with_capacity(located.len());
@@ -541,7 +544,7 @@ impl BatchAlignment<'_> {
                 end: rep.range_end,
                 anchors: anchors.as_slice(),
             });
-        let result = entry_fragments_with_anchors(
+        let result = fragments_with_anchors(
             &EntryRequest {
                 packed: &cand.packed,
                 query,
@@ -613,7 +616,7 @@ impl BatchAlignment<'_> {
                 end: range.end,
                 anchors: anchors.as_slice(),
             });
-        let result = entry_fragments_with_anchors(
+        let result = fragments_with_anchors(
             &EntryRequest {
                 packed: &candidate.packed,
                 query,
@@ -947,7 +950,7 @@ impl BatchAlignment<'_> {
                             end: range.end,
                             anchors: anchors.as_slice(),
                         });
-                entry_fragments_with_anchors(&req, precomputed)
+                fragments_with_anchors(&req, precomputed)
             } else {
                 let mut map: FastMap<(u32, u64, u64), &[crate::align::Anchor]> = FastMap::default();
                 for (cs, cw) in windows.iter().enumerate() {
@@ -958,7 +961,7 @@ impl BatchAlignment<'_> {
                     }
                 }
                 let precomputed = (!map.is_empty()).then_some(EntryAnchors::Many(&map));
-                entry_fragments_with_anchors(&req, precomputed)
+                fragments_with_anchors(&req, precomputed)
             }
         } else {
             entry_fragments(&req)

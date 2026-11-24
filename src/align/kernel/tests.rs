@@ -309,7 +309,7 @@ fn finds_reference_score() {
 }
 
 #[test]
-fn align_fast_dead_zone_trim_matches_scalar_exact() {
+fn dead_zone_exact() {
     let mut r = rng(0xdead_50ac_e123);
     let mut fast_ws = AlignmentWorkspace::default();
     let mut scalar_ws = AlignmentWorkspace::scalar();
@@ -478,7 +478,7 @@ fn align_fast_dead_zone_trim_matches_scalar_exact() {
 
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn striped_u8_max_score_matches_reference_exact() {
+fn striped_u8_exact() {
     if !is_x86_feature_detected!("avx2") {
         return;
     }
@@ -533,7 +533,7 @@ fn striped_u8_max_score_matches_reference_exact() {
         // With barrier = 255, striped SW must return the exact clamped reference score.
         // SAFETY: AVX2 support verified above.
         let got_full = unsafe {
-            super::driver::striped_u8_max_score_avx2(
+            super::driver::striped_u8_score(
                 &q,
                 &c,
                 cfg.match_score as u8,
@@ -548,7 +548,7 @@ fn striped_u8_max_score_matches_reference_exact() {
         // With barrier = 64, must agree exactly when expected < 64 and return >= 64 otherwise.
         // SAFETY: AVX2 support verified above.
         let got_bar = unsafe {
-            super::driver::striped_u8_max_score_avx2(
+            super::driver::striped_u8_score(
                 &q,
                 &c,
                 cfg.match_score as u8,
@@ -561,7 +561,70 @@ fn striped_u8_max_score_matches_reference_exact() {
         if expected < 64 {
             assert_eq!(got_bar, expected, "barrier round={round} qlen={qlen}");
         } else {
-            assert!(got_bar >= 64, "barrier under-reported: {got_bar} < 64 (exp {expected})");
+            assert!(
+                got_bar >= 64,
+                "barrier under-reported: {got_bar} < 64 (exp {expected})"
+            );
         }
+    }
+}
+
+#[test]
+fn extreme_penalties_match() {
+    let mut fast_ws = AlignmentWorkspace::default();
+    let mut scalar_ws = AlignmentWorkspace::scalar();
+    let mut r = rng(0x1320_a11a);
+    let flank = random_bases(&mut r, 64);
+    let core = random_bases(&mut r, 120);
+    let dead_q = [flank.clone(), vec![b'N'; 64], core.clone()].concat();
+    let dead_c = [random_bases(&mut r, 128), core].concat();
+
+    let cases = [
+        (
+            b"A".as_slice(),
+            b"A".as_slice(),
+            AlignmentConfig {
+                mismatch_score: i32::MIN,
+                ..AlignmentConfig::default()
+            },
+        ),
+        (
+            dead_q.as_slice(),
+            dead_c.as_slice(),
+            AlignmentConfig {
+                mismatch_score: i32::MIN,
+                ..AlignmentConfig::default()
+            },
+        ),
+        (
+            dead_q.as_slice(),
+            dead_c.as_slice(),
+            AlignmentConfig {
+                gap_open_score: i32::MIN,
+                ..AlignmentConfig::default()
+            },
+        ),
+        (
+            dead_q.as_slice(),
+            dead_c.as_slice(),
+            AlignmentConfig {
+                gap_extend_score: i32::MIN,
+                ..AlignmentConfig::default()
+            },
+        ),
+    ];
+
+    for (idx, (q, c, cfg)) in cases.into_iter().enumerate() {
+        let inp = AlignmentInput {
+            query: q,
+            query_offset: 0,
+            contig: c,
+            contig_offset: 0,
+        };
+        assert_eq!(
+            fast_ws.align_fast(inp, Strand::Forward, cfg),
+            scalar_ws.align(inp, Strand::Forward, cfg),
+            "extreme penalty case {idx}"
+        );
     }
 }
