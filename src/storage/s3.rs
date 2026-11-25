@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::task::JoinSet;
+use tokio_util::bytes::Bytes;
 
 /// Limits on requests to the store.
 #[derive(Clone, Copy, Debug)]
@@ -66,10 +67,10 @@ pub struct S3Config {
     /// Shared HTTP/1.1 client used by OpenDAL operators so range reads use multiple pooled
     /// connections instead of multiplexing over one HTTP/2 socket.
     http: reqwest::Client,
-    /// Dedicated HTTP/1.1 client for streaming multipart uploads, without a short client-wide
-    /// `read_timeout` (in reqwest, `read_timeout` starts before the request body is transmitted
-    /// and can cut off large 64 MiB `UploadPart` requests before response headers arrive).
+    /// Dedicated HTTP/1.1 client for streaming multipart uploads without a short `read_timeout`.
     upload_http: reqwest::Client,
+    /// Concurrent `UploadPart` tasks allowed per streaming multipart upload.
+    upload_concurrency: usize,
     /// One operator per bucket, built at the first open.
     operators: Arc<Mutex<RandomMap<String, Operator>>>,
     /// The ETags of the objects read so far.
@@ -89,11 +90,34 @@ impl S3Config {
         limits: S3Limits,
         runtime: Handle,
     ) -> Result<Self, StorageError> {
+        Self::new_with_slots(
+            region,
+            endpoint,
+            path_style,
+            limits,
+            STREAMING_UPLOAD_CONCURRENCY,
+            runtime,
+        )
+    }
+
+    fn new_with_slots(
+        region: &str,
+        endpoint: Option<&str>,
+        path_style: bool,
+        limits: S3Limits,
+        upload_slots: usize,
+        runtime: Handle,
+    ) -> Result<Self, StorageError> {
         if region.is_empty() {
             return Err(StorageError::Config("the region is empty".into()));
         }
         if limits.tries == 0 {
             return Err(StorageError::Config("at least one try is needed".into()));
+        }
+        if upload_slots == 0 {
+            return Err(StorageError::Config(
+                "upload concurrency must be at least 1".into(),
+            ));
         }
         if let Some(endpoint) = endpoint
             && !["http://", "https://"]
@@ -105,6 +129,9 @@ impl S3Config {
             )));
         }
         opendal::install_default();
+        let upload_concurrency = upload_slots
+            .min(MAX_UPLOAD_CONCURRENCY)
+            .min(limits.max_in_flight.max(1));
         let http = reqwest::Client::builder()
             .http1_only()
             .connect_timeout(Duration::from_secs(10))
@@ -113,14 +140,7 @@ impl S3Config {
             .pool_max_idle_per_host(limits.max_in_flight.clamp(1, 128))
             .build()
             .map_err(|error| StorageError::Config(error.to_string()))?;
-        let upload_http = reqwest::Client::builder()
-            .http1_only()
-            .connect_timeout(Duration::from_secs(30))
-            .tcp_keepalive(Duration::from_secs(30))
-            .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(STREAMING_UPLOAD_CONCURRENCY.saturating_mul(4).max(16))
-            .build()
-            .map_err(|error| StorageError::Config(error.to_string()))?;
+        let upload_http = build_upload_client(upload_concurrency)?;
         Ok(Self {
             region: region.to_string(),
             endpoint: endpoint.map(str::to_string),
@@ -130,6 +150,7 @@ impl S3Config {
             runtime,
             http,
             upload_http,
+            upload_concurrency,
             operators: Arc::default(),
             etags: Arc::default(),
             #[cfg(test)]
@@ -137,17 +158,35 @@ impl S3Config {
         })
     }
 
-    /// The config of the standard AWS variables: `AWS_REGION` (default `us-east-1`) and
-    /// `AWS_ENDPOINT_URL`, a store that is not AWS and takes the bucket in the path.
+    /// Overrides the concurrent `UploadPart` cap for streaming multipart uploads (`1..=64`).
+    #[cfg(test)]
+    pub(crate) fn with_upload_slots(mut self, slots: usize) -> Result<Self, StorageError> {
+        if slots == 0 {
+            return Err(StorageError::Config(
+                "upload concurrency must be at least 1".into(),
+            ));
+        }
+        let upload_concurrency = slots
+            .min(MAX_UPLOAD_CONCURRENCY)
+            .min(self.limits.max_in_flight.max(1));
+        self.upload_http = build_upload_client(upload_concurrency)?;
+        self.upload_concurrency = upload_concurrency;
+        Ok(self)
+    }
+
+    /// Reads `AWS_REGION` (default `us-east-1`), `AWS_ENDPOINT_URL`, and optional
+    /// `JAM_S3_UPLOAD_CONCURRENCY` (`1..=64`, default `4`).
     pub fn from_environment(limits: S3Limits, runtime: Handle) -> Result<Self, StorageError> {
         let variable = |name| std::env::var(name).ok().filter(|value| !value.is_empty());
         let region = variable("AWS_REGION").unwrap_or_else(|| "us-east-1".into());
         let endpoint = variable("AWS_ENDPOINT_URL");
-        Self::new(
+        let upload_slots = parse_upload_slots(variable(UPLOAD_CONCURRENCY_ENV).as_deref())?;
+        Self::new_with_slots(
             &region,
             endpoint.as_deref(),
             endpoint.is_some(),
             limits,
+            upload_slots,
             runtime,
         )
     }
@@ -266,7 +305,7 @@ impl S3Config {
             object_url,
             signer,
             part_bytes,
-            concurrency: STREAMING_UPLOAD_CONCURRENCY.min(self.limits.max_in_flight.max(1)),
+            concurrency: self.upload_concurrency,
             part1: Vec::new(),
             part1_sealed: false,
             current: Vec::new(),
@@ -378,9 +417,41 @@ const PART_BYTES: u64 = 16 << 20;
 /// Part size for streaming multipart uploads (`64 MiB` fits up to `~640 GiB` within S3's 10,000
 /// part limit while keeping Part 1 buffering small).
 const STREAMING_PART_BYTES: usize = 64 << 20;
-/// Maximum concurrent `UploadPart` requests for one streaming multipart upload (`<= 256 MiB` in
-/// flight at `64 MiB` parts, keeping per-stream throughput high on shared S3 gateways).
+/// Default concurrent `UploadPart` requests for one streaming multipart upload (`<= 256 MiB`
+/// in flight at `64 MiB` parts). Override with `JAM_S3_UPLOAD_CONCURRENCY` (`1..=64`).
 const STREAMING_UPLOAD_CONCURRENCY: usize = 4;
+/// Upper bound on `JAM_S3_UPLOAD_CONCURRENCY` (`<= 4 GiB` in flight at `64 MiB` parts).
+const MAX_UPLOAD_CONCURRENCY: usize = 64;
+/// Environment variable overriding streaming multipart upload concurrency.
+const UPLOAD_CONCURRENCY_ENV: &str = "JAM_S3_UPLOAD_CONCURRENCY";
+
+fn build_upload_client(concurrency: usize) -> Result<reqwest::Client, StorageError> {
+    reqwest::Client::builder()
+        .http1_only()
+        .connect_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .pool_max_idle_per_host(concurrency.saturating_mul(2).max(16))
+        .build()
+        .map_err(|error| StorageError::Config(error.to_string()))
+}
+
+fn parse_upload_slots(raw: Option<&str>) -> Result<usize, StorageError> {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(STREAMING_UPLOAD_CONCURRENCY);
+    };
+    let parsed = text.parse::<usize>().map_err(|_| {
+        StorageError::Config(format!(
+            "{UPLOAD_CONCURRENCY_ENV} must be a positive integer, got {text:?}"
+        ))
+    })?;
+    if parsed == 0 {
+        return Err(StorageError::Config(format!(
+            "{UPLOAD_CONCURRENCY_ENV} must be at least 1"
+        )));
+    }
+    Ok(parsed.min(MAX_UPLOAD_CONCURRENCY))
+}
 /// Minimum per-attempt timeout for `UploadPart` and `CompleteMultipartUpload` under production
 /// limits (`request_timeout >= 10 s`). Short test timeouts are left unchanged.
 const STREAMING_UPLOAD_MIN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -633,7 +704,7 @@ impl S3MultipartUpload {
                     &signer,
                     http::Method::PUT,
                     &url,
-                    body,
+                    Bytes::from(body),
                     None,
                     true,
                     true,
@@ -667,7 +738,7 @@ impl S3MultipartUpload {
             &self.signer,
             method,
             url,
-            body,
+            Bytes::from(body),
             content_type,
             with_content_md5,
             extended_timeout,
@@ -692,7 +763,7 @@ impl S3MultipartUpload {
             &self.signer,
             http::Method::DELETE,
             &url,
-            Vec::new(),
+            Bytes::new(),
             None,
             false,
             false,
@@ -791,7 +862,7 @@ async fn send_s3_request_with_retries(
     signer: &Signer<reqsign_aws_v4::Credential>,
     method: http::Method,
     url: &str,
-    mut body: Vec<u8>,
+    body: Bytes,
     content_type: Option<&str>,
     with_content_md5: bool,
     extended_timeout: bool,
@@ -842,12 +913,7 @@ async fn send_s3_request_with_retries(
             .request(method.clone(), url)
             .headers(parts.headers);
         if body_len > 0 {
-            let req_body = if attempt + 1 == tries {
-                std::mem::take(&mut body)
-            } else {
-                body.clone()
-            };
-            send_req = send_req.body(req_body);
+            send_req = send_req.body(body.clone());
         }
         let started = std::time::Instant::now();
         let flight = count_in_flight(limits.max_in_flight);
@@ -940,6 +1006,9 @@ async fn send_s3_request_with_retries(
                         location: location.to_string(),
                         source: err,
                     });
+                }
+                if extended_timeout && limits.request_timeout >= Duration::from_secs(10) {
+                    eprintln!("jam: S3 upload retry: {err}");
                 }
                 tokio::time::sleep(jittered_delay(delay, attempt)).await;
                 delay = delay.saturating_mul(3).min(STREAMING_UPLOAD_MAX_BACKOFF);

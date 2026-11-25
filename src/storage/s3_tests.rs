@@ -624,3 +624,90 @@ fn streaming_multipart_caps_concurrent_parts() {
     }
     assert_eq!(assembled, expected);
 }
+
+#[test]
+fn parses_upload_slots() {
+    assert_eq!(
+        parse_upload_slots(None).unwrap(),
+        STREAMING_UPLOAD_CONCURRENCY
+    );
+    assert_eq!(
+        parse_upload_slots(Some("  ")).unwrap(),
+        STREAMING_UPLOAD_CONCURRENCY
+    );
+    assert_eq!(parse_upload_slots(Some("16")).unwrap(), 16);
+    assert_eq!(parse_upload_slots(Some(" 32 ")).unwrap(), 32);
+    assert_eq!(
+        parse_upload_slots(Some("999")).unwrap(),
+        MAX_UPLOAD_CONCURRENCY
+    );
+    assert!(parse_upload_slots(Some("0")).is_err());
+    assert!(parse_upload_slots(Some("-4")).is_err());
+    assert!(parse_upload_slots(Some("16x")).is_err());
+}
+
+#[test]
+fn custom_upload_slots() {
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let parts_store: Arc<Mutex<std::collections::HashMap<u32, Vec<u8>>>> = Arc::default();
+    let server = serve({
+        let (active, peak, parts_store) = (
+            Arc::clone(&active),
+            Arc::clone(&peak),
+            Arc::clone(&parts_store),
+        );
+        move |_, request| {
+            let (_, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
+            let part_num = query
+                .split('&')
+                .find_map(|p| p.strip_prefix("partNumber="))
+                .and_then(|v| v.parse::<u32>().ok());
+            match (request.method.as_str(), part_num) {
+                ("POST", None) if query.starts_with("uploads") => Reply::text(
+                    "<InitiateMultipartUploadResult><UploadId>u-slots</UploadId></InitiateMultipartUploadResult>"
+                        .into(),
+                ),
+                ("PUT", Some(n)) => {
+                    let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(40));
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    lock(&parts_store).insert(n, request.body.clone());
+                    let mut reply = Reply::status(200);
+                    reply.headers.push(("ETag".into(), format!("\"e{n}\"")));
+                    reply
+                }
+                ("POST", None) => {
+                    let mut reply = Reply::text(
+                        "<CompleteMultipartUploadResult><ETag>&quot;slots&quot;</ETag></CompleteMultipartUploadResult>"
+                            .into(),
+                    );
+                    reply.headers.push(("ETag".into(), "\"slots\"".into()));
+                    reply
+                }
+                _ => Reply::status(400),
+            }
+        }
+    });
+    let cfg = config(&server, quick()).with_upload_slots(8).unwrap();
+    let mut up = cfg
+        .start_multipart_upload_with_part_bytes("s3://bucket/slots.jam", 1024)
+        .unwrap();
+    let expected = pattern(20 * 1024);
+    let mut body = expected.clone();
+    body[..64].fill(0);
+    up.write_all(&body).unwrap();
+    assert_eq!(up.finish(&expected[..64]).unwrap(), "\"slots\"");
+    let peak_seen = peak.load(Ordering::SeqCst);
+    assert!(
+        peak_seen > STREAMING_UPLOAD_CONCURRENCY && peak_seen <= 8,
+        "expected peak in ({STREAMING_UPLOAD_CONCURRENCY}..=8], got {peak_seen}"
+    );
+    let map = lock(&parts_store);
+    let mut assembled = Vec::new();
+    for n in 1..=20u32 {
+        assembled.extend_from_slice(&map[&n]);
+    }
+    assert_eq!(assembled, expected);
+}
