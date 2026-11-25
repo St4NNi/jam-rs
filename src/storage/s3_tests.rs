@@ -648,13 +648,19 @@ fn parses_upload_slots() {
 
 #[test]
 fn custom_upload_slots() {
+    use std::sync::Condvar;
+    use std::time::Instant;
+
     let active = Arc::new(AtomicUsize::new(0));
     let peak = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
     let parts_store: Arc<Mutex<std::collections::HashMap<u32, Vec<u8>>>> = Arc::default();
+    let target_overlap = STREAMING_UPLOAD_CONCURRENCY + 2;
     let server = serve({
-        let (active, peak, parts_store) = (
+        let (active, peak, gate, parts_store) = (
             Arc::clone(&active),
             Arc::clone(&peak),
+            Arc::clone(&gate),
             Arc::clone(&parts_store),
         );
         move |_, request| {
@@ -671,7 +677,27 @@ fn custom_upload_slots() {
                 ("PUT", Some(n)) => {
                     let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(now, Ordering::SeqCst);
-                    std::thread::sleep(Duration::from_millis(40));
+                    let (mu, cv) = &*gate;
+                    let mut released = lock(mu);
+                    if now >= target_overlap {
+                        *released = true;
+                        cv.notify_all();
+                    } else {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while !*released {
+                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                break;
+                            };
+                            let (guard, timeout) = cv
+                                .wait_timeout(released, rem)
+                                .unwrap_or_else(|e| e.into_inner());
+                            released = guard;
+                            if timeout.timed_out() {
+                                break;
+                            }
+                        }
+                    }
+                    drop(released);
                     active.fetch_sub(1, Ordering::SeqCst);
                     lock(&parts_store).insert(n, request.body.clone());
                     let mut reply = Reply::status(200);
@@ -701,8 +727,8 @@ fn custom_upload_slots() {
     assert_eq!(up.finish(&expected[..64]).unwrap(), "\"slots\"");
     let peak_seen = peak.load(Ordering::SeqCst);
     assert!(
-        peak_seen > STREAMING_UPLOAD_CONCURRENCY && peak_seen <= 8,
-        "expected peak in ({STREAMING_UPLOAD_CONCURRENCY}..=8], got {peak_seen}"
+        peak_seen >= target_overlap && peak_seen <= 8,
+        "expected peak in [{target_overlap}..=8], got {peak_seen}"
     );
     let map = lock(&parts_store);
     let mut assembled = Vec::new();

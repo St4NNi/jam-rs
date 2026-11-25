@@ -919,9 +919,10 @@ async fn send_s3_request_with_retries(
         let flight = count_in_flight(limits.max_in_flight);
         let result = tokio::time::timeout(request_timeout, send_req.send()).await;
         drop(flight);
-        let outcome: Result<S3HttpResponse, (bool, io::Error)> = match result {
+        let outcome: Result<S3HttpResponse, (bool, String, io::Error)> = match result {
             Err(_) => Err((
                 true,
+                "timeout".to_string(),
                 io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -934,6 +935,7 @@ async fn send_s3_request_with_retries(
             )),
             Ok(Err(err)) => Err((
                 true,
+                "transport error".to_string(),
                 io::Error::other(format!(
                     "S3 {method} ({body_len} bytes, attempt {}/{tries} after {:.1}s): {}",
                     attempt + 1,
@@ -951,6 +953,7 @@ async fn send_s3_request_with_retries(
                 match tokio::time::timeout(limits.request_timeout, resp.bytes()).await {
                     Err(_) => Err((
                         true,
+                        "response timeout".to_string(),
                         io::Error::new(
                             io::ErrorKind::TimedOut,
                             format!(
@@ -962,6 +965,7 @@ async fn send_s3_request_with_retries(
                     )),
                     Ok(Err(err)) => Err((
                         true,
+                        "response body error".to_string(),
                         io::Error::other(format!(
                             "S3 {method} response body failed (attempt {}/{tries} after {:.1}s): {}",
                             attempt + 1,
@@ -986,6 +990,7 @@ async fn send_s3_request_with_retries(
                                 .collect();
                             Err((
                                 retryable,
+                                format!("HTTP {}", status.as_u16()),
                                 io::Error::other(format!(
                                     "S3 {method} {url} HTTP {status} (attempt {}/{tries} after {:.1}s): {snippet}",
                                     attempt + 1,
@@ -999,7 +1004,7 @@ async fn send_s3_request_with_retries(
         };
         match outcome {
             Ok(ok) => return Ok(ok),
-            Err((retryable, err)) => {
+            Err((retryable, reason, err)) => {
                 count_failed();
                 if !retryable || attempt + 1 == tries {
                     return Err(StorageError::Upload {
@@ -1008,7 +1013,10 @@ async fn send_s3_request_with_retries(
                     });
                 }
                 if extended_timeout && limits.request_timeout >= Duration::from_secs(10) {
-                    eprintln!("jam: S3 upload retry: {err}");
+                    eprintln!(
+                        "jam: S3 {method} retry {}/{tries} ({reason}, {body_len} bytes)",
+                        attempt + 1,
+                    );
                 }
                 tokio::time::sleep(jittered_delay(delay, attempt)).await;
                 delay = delay.saturating_mul(3).min(STREAMING_UPLOAD_MAX_BACKOFF);
