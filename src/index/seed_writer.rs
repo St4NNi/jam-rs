@@ -405,8 +405,7 @@ impl SeedWriter {
         }
         // Section 3: Elias-Fano multi-entry color-set offsets.
         let multi_count = multi_color_sets.len() as u64;
-        let lengths: Vec<usize> = multi_color_sets.clone().map(<[u8]>::len).collect();
-        let ef_offsets = encode_color_offsets(&lengths);
+        let ef_offsets = encode_color_offsets(multi_color_sets.clone().map(<[u8]>::len));
         let mut offsets_page_crcs = Vec::new();
         if !ef_offsets.is_empty() {
             let at = self.out.written.next_multiple_of(page);
@@ -912,8 +911,7 @@ impl StreamingSeedWriter {
         // Section 3: Elias-Fano multi-entry color-set offsets.
         let multi_count = multi_color_sets.len() as u64;
         self.multi_color_sets = multi_count;
-        let lengths: Vec<usize> = multi_color_sets.clone().map(<[u8]>::len).collect();
-        let ef_offsets = encode_color_offsets(&lengths);
+        let ef_offsets = encode_color_offsets(multi_color_sets.clone().map(<[u8]>::len));
         let mut offsets_page_crcs = Vec::new();
         if !ef_offsets.is_empty() {
             let at = self.out.written.next_multiple_of(page);

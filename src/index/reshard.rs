@@ -39,15 +39,21 @@ use std::sync::{Arc, Condvar, Mutex};
 
 /// Sliding-window depth for local inputs.
 const LOCAL_SLICE_WINDOW: usize = 32;
-/// Sliding-window depth for S3 inputs: spans at most 2 aligned 4 MiB chunks per active section so
-/// `PREFETCH_MAX_CHUNKS` never evicts an active chunk while keeping all Rayon threads busy.
-const S3_SLICE_WINDOW: usize = 8;
+/// Maximum concurrent slice workers for S3 inputs (balances 24-core scaling with slice RAM).
+const S3_MAX_WORKERS: usize = 24;
+/// Maximum sliding-window depth for S3 inputs (`workers + 4` hides straggler bubbles).
+const S3_MAX_WINDOW: usize = 28;
 /// Fixed aligned chunk size for [`PrefetchReader`] (4 MiB). Aligning requests eliminates
 /// overlapping duplicate fetches across concurrent slices (`1.00x` per-pass S3 reads).
 const PREFETCH_CHUNK_BYTES: usize = 4 << 20;
-/// Maximum cached chunks per active S3 input (`6 x 4 MiB = 24 MiB`, supporting 2 active sections x
-/// 2 live chunks + 1 lookahead chunk each -> ~2.0 GiB across 84 inputs).
+/// Cached chunks per active S3 input in Passes 1 and 2A (1 active section x <= 4 live chunks +
+/// lookahead -> ~2.0 GiB across 84 inputs).
 const PREFETCH_MAX_CHUNKS: usize = 6;
+/// Cached chunks per active S3 input in Pass 2B once `ColorTable` and pinned colors are dropped
+/// (2 active sections x <= 4 live chunks + 2 lookahead -> ~4.0 GiB across 84 inputs).
+const LOCATOR_PREFETCH_CHUNKS: usize = 12;
+/// Maximum main-tier slice bits (`8,192` slices halve per-slice RAM for wide parallel windows).
+const MAIN_SLICE_BITS: u32 = 13;
 /// Maximum section-4 size (1 GiB) to pre-decode into `PinnedColors` for local mmap inputs.
 const LOCAL_PIN_COLORS_MAX_BYTES: u64 = 1 << 30;
 
@@ -124,6 +130,7 @@ struct ChunkSlot {
 
 struct PrefetchState {
     slots: Vec<ChunkSlot>,
+    max_chunks: usize,
     tick: u64,
 }
 
@@ -135,7 +142,6 @@ struct PrefetchReader {
     inner: Arc<dyn ReadAt>,
     size: u64,
     chunk_bytes: usize,
-    max_chunks: usize,
     runtime: Option<tokio::runtime::Handle>,
     bounds: Mutex<Vec<Range<u64>>>,
     state: Mutex<PrefetchState>,
@@ -195,11 +201,11 @@ impl PrefetchReader {
             inner,
             size,
             chunk_bytes: chunk_bytes.max(1),
-            max_chunks: max_chunks.max(1),
             runtime,
             bounds: Mutex::new(Vec::new()),
             state: Mutex::new(PrefetchState {
                 slots: Vec::new(),
+                max_chunks: max_chunks.max(1),
                 tick: 0,
             }),
         })
@@ -207,6 +213,25 @@ impl PrefetchReader {
 
     fn set_prefetch_bounds(&self, ranges: impl IntoIterator<Item = Range<u64>>) {
         *lock(&self.bounds) = ranges.into_iter().collect();
+    }
+
+    /// Drops cached ready chunks between passes while preserving any in-flight load.
+    fn clear_ready(&self) {
+        let mut state = lock(&self.state);
+        state
+            .slots
+            .retain(|slot| matches!(slot.state, ChunkState::Loading(_)));
+    }
+
+    /// Adjusts the cached-chunk limit between passes, evicting oldest ready chunks if lowered.
+    fn set_max_chunks(&self, max_chunks: usize) {
+        let mut state = lock(&self.state);
+        state.max_chunks = max_chunks.max(1);
+        while state.slots.len() > state.max_chunks {
+            if !Self::evict_one_ready(&mut state.slots) {
+                break;
+            }
+        }
     }
 
     fn evict_one_ready(slots: &mut Vec<ChunkSlot>) -> bool {
@@ -251,7 +276,7 @@ impl PrefetchReader {
             if state.slots.iter().any(|slot| slot.chunk_idx == next_idx) {
                 return;
             }
-            if state.slots.len() >= self.max_chunks && !Self::evict_one_ready(&mut state.slots) {
+            if state.slots.len() >= state.max_chunks && !Self::evict_one_ready(&mut state.slots) {
                 return;
             }
             state.tick += 1;
@@ -328,7 +353,7 @@ impl PrefetchReader {
                     ChunkState::Loading(pending) => Action::Wait(Arc::clone(pending)),
                 }
             } else {
-                while state.slots.len() >= self.max_chunks {
+                while state.slots.len() >= state.max_chunks {
                     if !Self::evict_one_ready(&mut state.slots) {
                         break;
                     }
@@ -689,6 +714,7 @@ struct InputShard {
     origin: InputOrigin,
     manifest: Manifest,
     seeds: SeedFile,
+    prefetch: Option<Arc<PrefetchReader>>,
     /// Pre-decoded O(1) color sets (populated once on open, dropped before Pass 2B when no longer
     /// needed to reclaim ~17-20 GB on 84-batch shards).
     pinned_colors: Mutex<Option<Arc<PinnedColors>>>,
@@ -727,6 +753,7 @@ struct EntrySource {
 /// An input shard contributing at least one entry to the current output shard.
 struct ActiveInput<'a> {
     seeds: &'a SeedFile,
+    prefetch: Option<&'a PrefetchReader>,
     pinned_colors: Option<Arc<PinnedColors>>,
     is_s3: bool,
     /// Maps input entry id to output entry id, or `u32::MAX` if not in this output shard.
@@ -734,6 +761,20 @@ struct ActiveInput<'a> {
     /// True when every entry of this input maps contiguously starting at `entry_offset`.
     keep_all: bool,
     entry_offset: u32,
+}
+
+impl ActiveInput<'_> {
+    fn clear_prefetch(&self) {
+        if let Some(prefetch) = self.prefetch {
+            prefetch.clear_ready();
+        }
+    }
+
+    fn set_prefetch_chunks(&self, max_chunks: usize) {
+        if let Some(prefetch) = self.prefetch {
+            prefetch.set_max_chunks(max_chunks);
+        }
+    }
 }
 
 /// Surviving seeds of one active input shard within a key-range slice for Pass 1 / Pass 2A
@@ -882,7 +923,7 @@ fn open_one_input(
         )));
     }
     let manifest = head.manifest;
-    let (origin, seeds, pinned) = match location {
+    let (origin, seeds, prefetch, pinned) = match location {
         Location::File(path) => {
             let file = LocalFile::open(&path)?;
             let seeds = SeedFile::open(Arc::new(file))?;
@@ -893,7 +934,7 @@ fn open_one_input(
                 None
             };
             let canonical = std::fs::canonicalize(&path).at(&path)?;
-            (InputOrigin::Local(canonical), seeds, pinned)
+            (InputOrigin::Local(canonical), seeds, None, pinned)
         }
         Location::S3 {
             location: ref url,
@@ -913,7 +954,12 @@ fn open_one_input(
                 .collect();
             prefetch.set_prefetch_bounds(bounds);
             let pinned = Some(Arc::new(seeds.extract_pinned_colors()?));
-            (InputOrigin::S3 { location, url }, seeds, pinned)
+            (
+                InputOrigin::S3 { location, url },
+                seeds,
+                Some(prefetch),
+                pinned,
+            )
         }
     };
     let packed = manifest
@@ -933,6 +979,7 @@ fn open_one_input(
         origin,
         manifest,
         seeds,
+        prefetch,
         pinned_colors: Mutex::new(pinned),
     })
 }
@@ -1226,8 +1273,12 @@ fn write_shard(
     }
     let mut active = build_active_inputs(shards, part);
     let entry_count = entries.len() as u64;
+    for input in &active {
+        input.set_prefetch_chunks(PREFETCH_MAX_CHUNKS);
+    }
     // Pass 1: sketch-only count & frequency-rank color sets.
-    let (colors, main_seeds, overflow_seeds) = count_and_rank(&active, entry_count as u32, pool)?;
+    let (mut colors, main_seeds, overflow_seeds) =
+        count_and_rank(&active, entry_count as u32, pool)?;
     let parameters = shards[0].manifest.parameters;
     let bucket_bits = choose_bucket_bits(main_seeds);
     let overflow_bucket_bits = if overflow_seeds == 0 {
@@ -1285,9 +1336,14 @@ fn write_shard(
         overflow_filter = filter;
         writer = returned_writer;
     }
+    // Drop lookup hash slots/tags and stale Pass 2A prefetch chunks before writing Sections 3..5.
+    colors.drop_lookup();
+    for input in &active {
+        input.clear_prefetch();
+    }
     writer.finish_sketch_part(&overflow_filter, colors.sets())?;
     let color_sets_total = entry_count + colors.len() as u64;
-    // Free ColorTable (~50+ GiB on 84-batch shards) immediately after Section 4 is written.
+    // Free ColorTable immediately after Section 4 is written.
     drop(colors);
     drop(overflow_filter);
     // When every input keeps all entries and this is the final output shard, Pass 2B needs zero
@@ -1302,6 +1358,9 @@ fn write_shard(
     }
     // Pass 2B: stream Sections 6..8 (locators + locator directory) directly with zero PartFile.
     if locators {
+        for input in &active {
+            input.set_prefetch_chunks(LOCATOR_PREFETCH_CHUNKS);
+        }
         writer =
             stream_merge_locator_tier(&active, u32::from(bucket_bits), main_seeds, writer, pool)?;
         if overflow_bucket_bits > 0 {
@@ -1312,6 +1371,9 @@ fn write_shard(
                 writer,
                 pool,
             )?;
+        }
+        for input in &active {
+            input.clear_prefetch();
         }
     }
     let seed_locations = entries.iter().map(|entry| entry.seed_locations).sum();
@@ -1362,6 +1424,7 @@ fn build_active_inputs<'a>(shards: &'a [InputShard], part: &[EntrySource]) -> Ve
                     .all(|(index, &new)| new == first_new + index as u32);
             active.push(ActiveInput {
                 seeds: &input.seeds,
+                prefetch: input.prefetch.as_deref(),
                 pinned_colors: input.pinned_colors(),
                 is_s3: input.is_s3(),
                 new_entries,
@@ -1388,12 +1451,44 @@ fn choose_slice_bits(estimated_seeds: u64, max_bits: u32) -> u32 {
         .min(max_bits)
 }
 
-fn slice_window_size(active: &[ActiveInput<'_>]) -> usize {
+fn slice_plan(active: &[ActiveInput<'_>], threads: usize) -> (usize, usize) {
     if active.iter().any(|input| input.is_s3) {
-        S3_SLICE_WINDOW
+        let workers = threads.clamp(1, S3_MAX_WORKERS);
+        let window = if workers == 1 {
+            1
+        } else {
+            (workers + 4).min(S3_MAX_WINDOW)
+        };
+        (workers, window)
     } else {
-        LOCAL_SLICE_WINDOW
+        let workers = threads.clamp(1, LOCAL_SLICE_WINDOW);
+        let window = if workers == 1 {
+            1
+        } else {
+            LOCAL_SLICE_WINDOW.max(workers)
+        };
+        (workers, window)
     }
+}
+
+/// Reads one slice across `active` in staggered input order `(slice + step) % len` so parallel
+/// slice workers hit distinct S3 inputs simultaneously without nested Rayon joins.
+fn read_active_slices<S>(
+    active: &[ActiveInput<'_>],
+    slice: usize,
+    read: impl Fn(&ActiveInput<'_>) -> Result<S, IndexError>,
+) -> Result<Vec<S>, IndexError> {
+    let count = active.len();
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out: Vec<Option<S>> = (0..count).map(|_| None).collect();
+    let start = slice % count;
+    for step in 0..count {
+        let idx = (start + step) % count;
+        out[idx] = Some(read(&active[idx])?);
+    }
+    Ok(out.into_iter().map(Option::unwrap).collect())
 }
 
 struct FrontierState {
@@ -1430,28 +1525,24 @@ impl Drop for StopGuard<'_> {
     }
 }
 
-/// Runs `0..slices` through `produce` on `pool` with at most `window` slices in flight ahead of
-/// `next_consume`, calling `consume(slice, item)` strictly in ascending `0..slices` order on a
-/// dedicated OS thread.
-///
-/// The producer loops run on dedicated OS driver threads outside `pool` and dispatch each slice
-/// via `pool.install(|| produce(slice))`. Keeping the `frontier` condvar wait off Rayon worker
-/// threads prevents Rayon work-stealing from nesting an outer slice-driver loop on top of an
-/// in-progress inner `par_iter()` and deadlocking on `frontier`.
+/// Runs `0..slices` across `workers` dedicated OS threads with at most `window` slices in flight
+/// ahead of `next_consume`, calling `consume(slice, item)` in ascending `0..slices` order.
+/// Running producers directly on OS threads avoids Rayon nested work-stealing stack inversion.
 fn run_sliding_slices<T: Send>(
     slices: usize,
+    workers: usize,
     window: usize,
-    pool: &rayon::ThreadPool,
     produce: impl Fn(usize) -> Result<T, IndexError> + Sync,
     mut consume: impl FnMut(usize, T) -> Result<(), IndexError> + Send,
 ) -> Result<(), IndexError> {
     if slices == 0 {
         return Ok(());
     }
-    let workers = window.min(slices).min(pool.current_num_threads()).max(1);
+    let workers = workers.min(slices).max(1);
+    let window = window.max(workers).min(slices);
     if workers <= 1 {
         for slice in 0..slices {
-            let item = pool.install(|| produce(slice))?;
+            let item = produce(slice)?;
             consume(slice, item)?;
         }
         return Ok(());
@@ -1541,7 +1632,7 @@ fn run_sliding_slices<T: Send>(
                     let Some(slice) = slice else {
                         break;
                     };
-                    let res = pool.install(|| produce_ref(slice));
+                    let res = produce_ref(slice);
                     if res.is_err() {
                         let mut state = lock(&frontier_ref.0);
                         state.stopped = true;
@@ -1590,7 +1681,7 @@ fn count_and_rank(
         .map(|input| input.seeds.bucket_bits())
         .max()
         .unwrap_or(0)
-        .min(12);
+        .min(MAIN_SLICE_BITS);
     let est_main: u64 = active
         .iter()
         .map(|input| input.seeds.main_seed_count())
@@ -1610,6 +1701,9 @@ fn count_and_rank(
         let ov_bits = choose_slice_bits(est_ov, max_ov_bits.min(10));
         count_tier(active, true, ov_bits, &overflow_seeds, &counter, pool)?;
     }
+    for input in active {
+        input.clear_prefetch();
+    }
     let colors = pool.install(|| counter.finish(base_id))?;
     Ok((
         colors,
@@ -1628,18 +1722,17 @@ fn count_tier(
 ) -> Result<(), IndexError> {
     let slices = 1usize << slice_bits;
     let shift = TIER_KEY_BITS - slice_bits;
-    let window = slice_window_size(active);
+    let (workers, window) = slice_plan(active, pool.current_num_threads());
     run_sliding_slices(
         slices,
+        workers,
         window,
-        pool,
         |slice| {
             let key_start = (slice as u64) << shift;
             let key_end = ((slice as u64) + 1) << shift;
-            let inputs: Vec<SketchSlice> = active
-                .par_iter()
-                .map(|input| read_sketch_slice(input, overflow, key_start..key_end))
-                .collect::<Result<Vec<_>, _>>()?;
+            let inputs = read_active_slices(active, slice, |input| {
+                read_sketch_slice(input, overflow, key_start..key_end)
+            })?;
             let mut local = LocalColorCounter::default();
             let mut encoded = Vec::new();
             let mut merged_entries = Vec::new();
@@ -1682,14 +1775,14 @@ fn stream_merge_sketch_tier(
     mut writer: StreamingSeedWriter,
     pool: &rayon::ThreadPool,
 ) -> Result<(u64, StreamingSeedWriter), IndexError> {
-    let slice_bits = choose_slice_bits(main_seeds, out_bucket_bits.min(12));
+    let slice_bits = choose_slice_bits(main_seeds, out_bucket_bits.min(MAIN_SLICE_BITS));
     let slices = 1usize << slice_bits;
-    let window = slice_window_size(active);
+    let (workers, window) = slice_plan(active, pool.current_num_threads());
     let mut total_seeds = 0u64;
     run_sliding_slices(
         slices,
+        workers,
         window,
-        pool,
         |slice| {
             encode_sketch_slice(
                 active,
@@ -1724,13 +1817,13 @@ fn stream_merge_overflow_sketch(
 ) -> Result<(u64, OverflowFilter, StreamingSeedWriter), IndexError> {
     let slice_bits = choose_slice_bits(overflow_seeds, out_bucket_bits.min(10));
     let slices = 1usize << slice_bits;
-    let window = slice_window_size(active);
+    let (workers, window) = slice_plan(active, pool.current_num_threads());
     let mut total_seeds = 0u64;
     let mut filter = OverflowFilter::new(overflow_seeds);
     run_sliding_slices(
         slices,
+        workers,
         window,
-        pool,
         |slice| {
             encode_sketch_slice(
                 active,
@@ -1765,13 +1858,13 @@ fn stream_merge_locator_tier(
     mut writer: StreamingSeedWriter,
     pool: &rayon::ThreadPool,
 ) -> Result<StreamingSeedWriter, IndexError> {
-    let slice_bits = choose_slice_bits(main_seeds, out_bucket_bits.min(12));
+    let slice_bits = choose_slice_bits(main_seeds, out_bucket_bits.min(MAIN_SLICE_BITS));
     let slices = 1usize << slice_bits;
-    let window = slice_window_size(active);
+    let (workers, window) = slice_plan(active, pool.current_num_threads());
     run_sliding_slices(
         slices,
+        workers,
         window,
-        pool,
         |slice| encode_locator_slice(active, false, slice, slice_bits, out_bucket_bits),
         |_, buckets| {
             for bucket in buckets {
@@ -1794,11 +1887,11 @@ fn stream_merge_overflow_locators(
 ) -> Result<StreamingSeedWriter, IndexError> {
     let slice_bits = choose_slice_bits(overflow_seeds, out_bucket_bits.min(10));
     let slices = 1usize << slice_bits;
-    let window = slice_window_size(active);
+    let (workers, window) = slice_plan(active, pool.current_num_threads());
     run_sliding_slices(
         slices,
+        workers,
         window,
-        pool,
         |slice| encode_locator_slice(active, true, slice, slice_bits, out_bucket_bits),
         |_, buckets| {
             for bucket in buckets {
@@ -1822,10 +1915,9 @@ fn encode_sketch_slice(
     let shift = TIER_KEY_BITS - slice_bits;
     let key_start = (slice as u64) << shift;
     let key_end = ((slice as u64) + 1) << shift;
-    let inputs: Vec<SketchSlice> = active
-        .par_iter()
-        .map(|input| read_sketch_slice(input, overflow, key_start..key_end))
-        .collect::<Result<Vec<_>, _>>()?;
+    let inputs = read_active_slices(active, slice, |input| {
+        read_sketch_slice(input, overflow, key_start..key_end)
+    })?;
     let check_bits = TIER_KEY_BITS - out_bucket_bits;
     let check_mask = (1u64 << check_bits) - 1;
     let mut encoded_buckets = Vec::new();
@@ -1900,10 +1992,9 @@ fn encode_locator_slice(
     let shift = TIER_KEY_BITS - slice_bits;
     let key_start = (slice as u64) << shift;
     let key_end = ((slice as u64) + 1) << shift;
-    let inputs: Vec<LocatorSlice> = active
-        .par_iter()
-        .map(|input| read_locator_slice(input, overflow, key_start..key_end))
-        .collect::<Result<Vec<_>, _>>()?;
+    let inputs = read_active_slices(active, slice, |input| {
+        read_locator_slice(input, overflow, key_start..key_end)
+    })?;
     // Track per-input pair cursor (each seed is visited strictly once in ascending seed_idx order).
     let mut pair_cursors = vec![0usize; inputs.len()];
     let check_bits = TIER_KEY_BITS - out_bucket_bits;
@@ -3046,15 +3137,15 @@ mod tests {
             .map(|path| {
                 let head = Location::File(path.clone()).head().unwrap();
                 let raw: Arc<dyn ReadAt> = Arc::new(LocalFile::open(path).unwrap());
-                let wrapped: Arc<dyn ReadAt> = Arc::new(SharedPrefetch(
-                    PrefetchReader::with_chunks(raw, 2048, 4, None),
-                ));
+                let prefetch = PrefetchReader::with_chunks(raw, 2048, 4, None);
+                let wrapped: Arc<dyn ReadAt> = Arc::new(SharedPrefetch(Arc::clone(&prefetch)));
                 let seeds = SeedFile::open(wrapped).unwrap();
                 let pinned = Some(Arc::new(seeds.extract_pinned_colors().unwrap()));
                 InputShard {
                     origin: InputOrigin::Local(std::fs::canonicalize(path).unwrap()),
                     manifest: head.manifest,
                     seeds,
+                    prefetch: Some(prefetch),
                     pinned_colors: Mutex::new(pinned),
                 }
             })
@@ -3320,58 +3411,57 @@ mod tests {
     }
 
     #[test]
-    fn run_sliding_slices_nested_par_iter_never_deadlocks() {
-        // Reproduce the s00 hang shape: nested `par_iter` over 84 inputs inside
-        // `run_sliding_slices` with `S3_SLICE_WINDOW` (8) across multiple pool sizes.
-        for threads in [1usize, 2, 4, 8, 20] {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .unwrap();
-            let slices = 64usize;
-            let mut seen = Vec::with_capacity(slices);
-            run_sliding_slices(
-                slices,
-                S3_SLICE_WINDOW,
-                &pool,
-                |slice| {
-                    let sum: usize = (0..84usize)
-                        .into_par_iter()
-                        .map(|input| {
-                            if (slice + input) % 19 == 0 {
-                                std::thread::sleep(std::time::Duration::from_micros(300));
-                            }
-                            slice * 100 + input
-                        })
-                        .sum();
-                    Ok(sum)
-                },
-                |slice, sum| {
-                    seen.push((slice, sum));
-                    Ok(())
-                },
-            )
-            .unwrap();
-            assert_eq!(seen.len(), slices);
-            for (slice, &(got_slice, sum)) in seen.iter().enumerate() {
-                assert_eq!(got_slice, slice);
-                let expected: usize = (0..84usize).map(|i| slice * 100 + i).sum();
-                assert_eq!(sum, expected);
-            }
+    fn slices_run_parallel() {
+        // Verify 4 workers overlap inside `produce` without nested Rayon serialization.
+        let gate = (Mutex::new((0usize, 0usize)), Condvar::new());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut seen = Vec::new();
+        run_sliding_slices(
+            16,
+            4,
+            8,
+            |slice| {
+                if slice < 4 {
+                    let mut state = gate.0.lock().unwrap();
+                    state.0 += 1;
+                    state.1 = state.1.max(state.0);
+                    if state.1 >= 4 {
+                        gate.1.notify_all();
+                    }
+                    while state.1 < 4 {
+                        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
+                        else {
+                            break;
+                        };
+                        let (next, res) = gate.1.wait_timeout(state, rem).unwrap();
+                        state = next;
+                        if res.timed_out() {
+                            break;
+                        }
+                    }
+                    state.0 -= 1;
+                }
+                Ok(slice * 3)
+            },
+            |slice, val| {
+                seen.push((slice, val));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(gate.0.lock().unwrap().1, 4);
+        assert_eq!(seen.len(), 16);
+        for (slice, &(got, val)) in seen.iter().enumerate() {
+            assert_eq!((got, val), (slice, slice * 3));
         }
 
         // Producer error, consumer error, and producer panic must wake blocked drivers cleanly.
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(4)
-            .build()
-            .unwrap();
         let prod_err = run_sliding_slices(
             32,
-            S3_SLICE_WINDOW,
-            &pool,
+            4,
+            8,
             |slice| {
                 if slice == 3 {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
                     return Err(IndexError::Input("injected producer error".into()));
                 }
                 Ok(slice)
@@ -3382,7 +3472,7 @@ mod tests {
         .to_string();
         assert!(prod_err.contains("injected producer error"), "{prod_err}");
 
-        let cons_err = run_sliding_slices(32, S3_SLICE_WINDOW, &pool, Ok, |slice, _| {
+        let cons_err = run_sliding_slices(32, 4, 8, Ok, |slice, _| {
             if slice == 2 {
                 return Err(IndexError::Input("injected consumer error".into()));
             }
@@ -3395,11 +3485,10 @@ mod tests {
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = run_sliding_slices(
                 32,
-                S3_SLICE_WINDOW,
-                &pool,
+                4,
+                8,
                 |slice| {
                     if slice == 1 {
-                        std::thread::sleep(std::time::Duration::from_millis(5));
                         panic!("injected producer panic");
                     }
                     Ok(slice)

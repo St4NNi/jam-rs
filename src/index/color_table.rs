@@ -1,5 +1,5 @@
-//! Flat byte arena and compact hash table for counting, frequency-ranking, and looking up shared
-//! multi-entry color sets without per-set heap allocations.
+//! Chunked byte arenas and compact hash tables for counting, frequency-ranking, and looking up
+//! multi-entry color sets without copying payloads in `finish`.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -7,17 +7,25 @@ use crate::FastMap;
 use crate::storage::lock;
 use integer_encoding::VarInt;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-/// Lock stripes for parallel multi-entry color-set counting.
-const COUNT_STRIPES: usize = 64;
+/// Lock stripes for parallel multi-entry color-set counting (fits in `u8`).
+const STRIPE_COUNT: usize = 256;
+/// Fixed arena chunk shift (`4 MiB` blocks eliminate gigabyte-scale `Vec` realloc copies).
+const CHUNK_SHIFT: u32 = 22;
+const CHUNK_BYTES: usize = 1 << CHUNK_SHIFT;
+const CHUNK_MASK: u64 = (CHUNK_BYTES as u64) - 1;
 /// Sentinel slot value for an empty open-addressing bucket.
 const EMPTY: u32 = u32::MAX;
-/// Bits reserved for the byte offset inside each stripe's arena (up to 1 TiB per stripe).
+/// Bits reserved for the encoded `(chunk_idx, in_chunk)` offset in each stripe (`1 TiB`/stripe).
 const OFFSET_BITS: u32 = 40;
 const OFFSET_MASK: u64 = (1u64 << OFFSET_BITS) - 1;
+const MAX_CHUNKS: usize = 1 << (OFFSET_BITS - CHUNK_SHIFT);
 /// Inline count saturation sentinel (24 bits); counts >= this live in `overflow_counts`.
 const COUNT_OVERFLOW: u64 = (1u64 << (64 - OFFSET_BITS)) - 1;
+/// Slot threshold above which stripes grow by 1.25x instead of doubling to avoid RAM cliffs.
+const GROW_LINEAR_MIN: usize = 2 << 20;
 
 /// Computes the 64-bit jamhash of `bytes`.
 #[inline]
@@ -31,42 +39,104 @@ fn hash_tag(hash: u64) -> u8 {
     (hash >> 56) as u8
 }
 
-/// One distinct multi-entry color set stored inside a stripe's flat byte arena during counting.
-/// Packed to 16 bytes (down from 40 bytes) so billion-scale shards fit comfortably in RAM.
+/// Maps a 32-bit stripe hash uniformly into `0..cap` without power-of-two capacity cliffs.
+#[inline]
+fn stripe_slot(hash: u32, cap: usize) -> usize {
+    ((u128::from(hash) * u128::from(cap as u64)) >> 32) as usize
+}
+
+/// Maps a 64-bit hash uniformly into `0..cap` without power-of-two capacity cliffs.
+#[inline]
+fn table_slot(hash: u64, cap: usize) -> usize {
+    ((u128::from(hash) * u128::from(cap as u64)) >> 64) as usize
+}
+
+/// Next non-power-of-two slot capacity keeping load factor strictly below 72%.
+fn next_capacity(current: usize, needed: usize) -> usize {
+    let min_cap = (needed.saturating_mul(100) / 72).saturating_add(1).max(64);
+    let grown = if current < GROW_LINEAR_MIN {
+        current.saturating_mul(2)
+    } else {
+        current.saturating_add(current / 4)
+    };
+    grown.max(min_cap).max(current.saturating_add(1))
+}
+
+#[inline]
+fn pack_off_count(offset: u64, count: u64) -> (u64, Option<u64>) {
+    debug_assert!(
+        offset <= OFFSET_MASK,
+        "color-set arena offset exceeds 40 bits"
+    );
+    if count < COUNT_OVERFLOW {
+        (offset | (count << OFFSET_BITS), None)
+    } else {
+        (offset | (COUNT_OVERFLOW << OFFSET_BITS), Some(count))
+    }
+}
+
+/// Chunked append-only byte arena storing varint-length-prefixed color sets in fixed `4 MiB`
+/// blocks so stripe arenas never perform multi-hundred-MiB `Vec` reallocations.
+#[derive(Default)]
+struct ChunkArena {
+    chunks: Vec<Vec<u8>>,
+}
+
+impl ChunkArena {
+    fn push(&mut self, bytes: &[u8]) -> u64 {
+        let mut len_buf = [0u8; 10];
+        let used = (bytes.len() as u64).encode_var(&mut len_buf);
+        let need = used
+            .checked_add(bytes.len())
+            .expect("color set length overflow");
+        let chunk_count = self.chunks.len();
+        if let Some(last) = self.chunks.last_mut()
+            && last
+                .len()
+                .checked_add(need)
+                .is_some_and(|end| end <= CHUNK_BYTES)
+        {
+            let chunk_idx = chunk_count - 1;
+            let in_chunk = last.len();
+            last.extend_from_slice(&len_buf[..used]);
+            last.extend_from_slice(bytes);
+            return ((chunk_idx as u64) << CHUNK_SHIFT) | (in_chunk as u64);
+        }
+        let chunk_idx = self.chunks.len();
+        assert!(
+            chunk_idx < MAX_CHUNKS,
+            "color-set stripe arena exceeds 1 TiB"
+        );
+        let cap = if chunk_idx == 0 {
+            need.max(4096)
+        } else {
+            need.max(CHUNK_BYTES)
+        };
+        let mut chunk = Vec::with_capacity(cap);
+        chunk.extend_from_slice(&len_buf[..used]);
+        chunk.extend_from_slice(bytes);
+        self.chunks.push(chunk);
+        (chunk_idx as u64) << CHUNK_SHIFT
+    }
+
+    #[inline]
+    fn get(&self, offset: u64) -> &[u8] {
+        let chunk_idx = (offset >> CHUNK_SHIFT) as usize;
+        let start = (offset & CHUNK_MASK) as usize;
+        let rest = &self.chunks[chunk_idx][start..];
+        let (len, used) = u64::decode_var(rest).expect("valid varint length in color arena");
+        &rest[used..used + len as usize]
+    }
+}
+
+/// One distinct multi-entry color set stored inside a thread-local flat arena during counting.
 #[derive(Clone, Copy)]
-struct CountEntry {
-    hash_lo: u64,
-    /// Bits `0..40`: byte offset in `arena` (varint byte length followed by payload bytes).
-    /// Bits `40..64`: occurrence count, or `COUNT_OVERFLOW` when stored in `overflow_counts`.
+struct LocalEntry {
+    hash: u64,
     off_count: u64,
 }
 
-impl CountEntry {
-    #[inline]
-    fn new(hash_lo: u64, offset: u64, count: u64) -> (Self, Option<u64>) {
-        debug_assert!(
-            offset <= OFFSET_MASK,
-            "color-set stripe arena exceeds 1 TiB"
-        );
-        if count < COUNT_OVERFLOW {
-            (
-                Self {
-                    hash_lo,
-                    off_count: offset | (count << OFFSET_BITS),
-                },
-                None,
-            )
-        } else {
-            (
-                Self {
-                    hash_lo,
-                    off_count: offset | (COUNT_OVERFLOW << OFFSET_BITS),
-                },
-                Some(count),
-            )
-        }
-    }
-
+impl LocalEntry {
     #[inline]
     fn offset(self) -> usize {
         (self.off_count & OFFSET_MASK) as usize
@@ -83,13 +153,143 @@ impl CountEntry {
     }
 }
 
-/// Compact 12-byte sort key used during `ColorCounter::finish` (avoids 16-byte tuple overhead).
+/// Compact 12-byte sort key carrying `(count, stripe, 40-bit offset)` so per-stripe entry arrays
+/// can be dropped before sorting.
 #[derive(Clone, Copy)]
 struct OrderItem {
-    /// Clamped count (`u32::MAX` signals reading the exact `u64` count from the stripe).
-    count_u32: u32,
-    entry_idx: u32,
-    stripe_idx: u16,
+    count: u32,
+    off_lo: u32,
+    off_hi: u8,
+    stripe: u8,
+}
+
+impl OrderItem {
+    #[inline]
+    fn new(count: u32, stripe: u8, offset: u64) -> Self {
+        Self {
+            count,
+            off_lo: offset as u32,
+            off_hi: (offset >> 32) as u8,
+            stripe,
+        }
+    }
+
+    #[inline]
+    fn offset(self) -> u64 {
+        u64::from(self.off_lo) | (u64::from(self.off_hi) << 32)
+    }
+
+    #[inline]
+    fn stripe_idx(self) -> usize {
+        usize::from(self.stripe)
+    }
+}
+
+/// Compact 6-byte locator pointing directly into a retained stripe [`ChunkArena`] without copying.
+#[derive(Clone, Copy)]
+struct RankedLoc([u8; 6]);
+
+impl RankedLoc {
+    #[inline]
+    fn new(stripe: u8, offset: u64) -> Self {
+        let lo = (offset as u32).to_le_bytes();
+        Self([lo[0], lo[1], lo[2], lo[3], (offset >> 32) as u8, stripe])
+    }
+
+    #[inline]
+    fn offset(self) -> u64 {
+        let lo = u32::from_le_bytes([self.0[0], self.0[1], self.0[2], self.0[3]]);
+        u64::from(lo) | (u64::from(self.0[4]) << 32)
+    }
+
+    #[inline]
+    fn stripe_idx(self) -> usize {
+        usize::from(self.0[5])
+    }
+}
+
+/// Global stripe hash table storing 12-byte SoA entries (`hashes` + `off_counts`), a chunked
+/// arena, and non-power-of-two slots to minimize Pass 1 peak RSS.
+#[derive(Default)]
+struct StripeTable {
+    arena: ChunkArena,
+    hashes: Vec<u32>,
+    off_counts: Vec<u64>,
+    slots: Vec<u32>,
+    overflow_counts: FastMap<u32, u64>,
+}
+
+impl StripeTable {
+    fn add_hashed(&mut self, bytes: &[u8], hash_hi: u32, delta: u64) {
+        let needed = self.off_counts.len() + 1;
+        if needed.saturating_mul(100) >= self.slots.len().saturating_mul(72) {
+            let cap = next_capacity(self.slots.len(), needed);
+            self.rehash(cap);
+        }
+        let cap = self.slots.len();
+        let mut slot = stripe_slot(hash_hi, cap);
+        loop {
+            let idx = self.slots[slot];
+            if idx == EMPTY {
+                let entry_idx = self.off_counts.len();
+                assert!(
+                    entry_idx < EMPTY as usize,
+                    "color-set stripe entry count exceeds u32"
+                );
+                let offset = self.arena.push(bytes);
+                let (off_count, overflow) = pack_off_count(offset, delta);
+                self.hashes.push(hash_hi);
+                self.off_counts.push(off_count);
+                if let Some(exact) = overflow {
+                    self.overflow_counts.insert(entry_idx as u32, exact);
+                }
+                self.slots[slot] = entry_idx as u32;
+                return;
+            }
+            let idx_usize = idx as usize;
+            if self.hashes[idx_usize] == hash_hi {
+                let off_count = self.off_counts[idx_usize];
+                let offset = off_count & OFFSET_MASK;
+                if self.arena.get(offset) == bytes {
+                    let inline = off_count >> OFFSET_BITS;
+                    if inline < COUNT_OVERFLOW {
+                        let next = inline.saturating_add(delta);
+                        if next < COUNT_OVERFLOW {
+                            self.off_counts[idx_usize] = offset | (next << OFFSET_BITS);
+                        } else {
+                            self.off_counts[idx_usize] = offset | (COUNT_OVERFLOW << OFFSET_BITS);
+                            self.overflow_counts.insert(idx, next);
+                        }
+                    } else {
+                        let total = self.overflow_counts.entry(idx).or_insert(COUNT_OVERFLOW);
+                        *total = total.saturating_add(delta);
+                    }
+                    return;
+                }
+            }
+            slot += 1;
+            if slot == cap {
+                slot = 0;
+            }
+        }
+    }
+
+    fn rehash(&mut self, capacity: usize) {
+        // Free old slots before allocating the larger table to avoid transient double-buffering.
+        self.slots = Vec::new();
+        let mut slots = vec![EMPTY; capacity];
+        for (index, &hash_hi) in self.hashes.iter().enumerate() {
+            let mut slot = stripe_slot(hash_hi, capacity);
+            while slots[slot] != EMPTY {
+                slot += 1;
+                if slot == capacity {
+                    slot = 0;
+                }
+            }
+            slots[slot] = index as u32;
+        }
+        self.slots = slots;
+    }
 }
 
 /// Thread-local multi-entry color-set counter backed by a flat byte arena and a compact
@@ -97,17 +297,16 @@ struct OrderItem {
 #[derive(Default)]
 pub(crate) struct LocalColorCounter {
     arena: Vec<u8>,
-    entries: Vec<CountEntry>,
+    entries: Vec<LocalEntry>,
     slots: Vec<u32>,
     overflow_counts: FastMap<u32, u64>,
-    payload_bytes: usize,
 }
 
 impl LocalColorCounter {
     /// Adds `delta` occurrences of the encoded multi-entry color set `bytes`.
     pub(crate) fn add(&mut self, bytes: &[u8], delta: u64) {
-        let lo = hash64(bytes);
-        self.add_hashed(bytes, lo, delta);
+        let hash = hash64(bytes);
+        self.add_hashed(bytes, hash, delta);
     }
 
     #[inline]
@@ -123,25 +322,25 @@ impl LocalColorCounter {
         }
     }
 
-    fn add_hashed(&mut self, bytes: &[u8], lo: u64, delta: u64) {
+    fn add_hashed(&mut self, bytes: &[u8], hash: u64, delta: u64) {
         if (self.entries.len() + 1) * 10 >= self.slots.len() * 7 {
             let next = (self.slots.len() * 2).max(64);
             self.rehash(next);
         }
         let mask = self.slots.len() - 1;
-        let mut slot = (lo as usize) & mask;
+        let mut slot = (hash as usize) & mask;
         loop {
             let idx = self.slots[slot];
             if idx == EMPTY {
                 let entry_idx = self.entries.len() as u32;
                 let offset = self.arena.len() as u64;
+                assert!(offset <= OFFSET_MASK, "local color arena exceeds 1 TiB");
                 let mut len_buf = [0u8; 10];
                 let used = (bytes.len() as u64).encode_var(&mut len_buf);
                 self.arena.extend_from_slice(&len_buf[..used]);
                 self.arena.extend_from_slice(bytes);
-                self.payload_bytes += bytes.len();
-                let (entry, overflow) = CountEntry::new(lo, offset, delta);
-                self.entries.push(entry);
+                let (off_count, overflow) = pack_off_count(offset, delta);
+                self.entries.push(LocalEntry { hash, off_count });
                 if let Some(exact) = overflow {
                     self.overflow_counts.insert(entry_idx, exact);
                 }
@@ -149,7 +348,7 @@ impl LocalColorCounter {
                 return;
             }
             let entry = &self.entries[idx as usize];
-            if entry.hash_lo == lo && self.bytes_of(entry) == bytes {
+            if entry.hash == hash && self.bytes_of(entry) == bytes {
                 let inline = entry.inline_count();
                 if inline < COUNT_OVERFLOW {
                     let next = inline.saturating_add(delta);
@@ -173,7 +372,7 @@ impl LocalColorCounter {
         let mut slots = vec![EMPTY; capacity];
         let mask = capacity - 1;
         for (index, entry) in self.entries.iter().enumerate() {
-            let mut slot = (entry.hash_lo as usize) & mask;
+            let mut slot = (entry.hash as usize) & mask;
             while slots[slot] != EMPTY {
                 slot = (slot + 1) & mask;
             }
@@ -183,7 +382,7 @@ impl LocalColorCounter {
     }
 
     #[inline]
-    fn bytes_of(&self, entry: &CountEntry) -> &[u8] {
+    fn bytes_of(&self, entry: &LocalEntry) -> &[u8] {
         let start = entry.offset();
         let rest = &self.arena[start..];
         let (len, used) = u64::decode_var(rest).expect("valid varint length in color arena");
@@ -191,59 +390,78 @@ impl LocalColorCounter {
     }
 }
 
-/// Striped concurrent multi-entry color-set counter across 64 independent arenas.
+/// Striped concurrent multi-entry color-set counter across 256 independent chunked arenas.
 pub(crate) struct ColorCounter {
-    stripes: Vec<Mutex<LocalColorCounter>>,
+    stripes: Vec<Mutex<StripeTable>>,
+    turn: AtomicUsize,
 }
 
 impl ColorCounter {
     /// Creates an empty striped counter.
     pub(crate) fn new() -> Self {
         Self {
-            stripes: (0..COUNT_STRIPES)
-                .map(|_| Mutex::new(LocalColorCounter::default()))
+            stripes: (0..STRIPE_COUNT)
+                .map(|_| Mutex::new(StripeTable::default()))
                 .collect(),
+            turn: AtomicUsize::new(0),
         }
     }
 
     /// Merges a thread-local counter into the striped global counter, locking each touched stripe
-    /// at most once.
+    /// at most once in a rotated order to prevent lock convoys across concurrent slices.
     pub(crate) fn merge_local(&self, local: LocalColorCounter) {
-        if local.entries.is_empty() {
+        let total = local.entries.len();
+        if total == 0 {
             return;
         }
-        let mut by_stripe: [Vec<u32>; COUNT_STRIPES] = std::array::from_fn(|_| Vec::new());
-        for (index, entry) in local.entries.iter().enumerate() {
-            by_stripe[(entry.hash_lo as usize) % COUNT_STRIPES].push(index as u32);
+        let mut counts = [0usize; STRIPE_COUNT];
+        for entry in &local.entries {
+            counts[(entry.hash as usize) & (STRIPE_COUNT - 1)] += 1;
         }
-        for (stripe_idx, indices) in by_stripe.into_iter().enumerate() {
-            if indices.is_empty() {
+        let mut starts = [0usize; STRIPE_COUNT + 1];
+        for idx in 0..STRIPE_COUNT {
+            starts[idx + 1] = starts[idx] + counts[idx];
+        }
+        let mut cursors = [0usize; STRIPE_COUNT];
+        cursors.copy_from_slice(&starts[..STRIPE_COUNT]);
+        let mut grouped = vec![0u32; total];
+        for (index, entry) in local.entries.iter().enumerate() {
+            let stripe_idx = (entry.hash as usize) & (STRIPE_COUNT - 1);
+            let pos = cursors[stripe_idx];
+            grouped[pos] = index as u32;
+            cursors[stripe_idx] = pos + 1;
+        }
+        let start = self.turn.fetch_add(1, Ordering::Relaxed) & (STRIPE_COUNT - 1);
+        for step in 0..STRIPE_COUNT {
+            let stripe_idx = (start + step) & (STRIPE_COUNT - 1);
+            let range = starts[stripe_idx]..starts[stripe_idx + 1];
+            if range.is_empty() {
                 continue;
             }
             let mut stripe = lock(&self.stripes[stripe_idx]);
-            for index in indices {
+            for &index in &grouped[range] {
                 let entry = &local.entries[index as usize];
                 let bytes = local.bytes_of(entry);
                 let count = local.count_of(index);
-                stripe.add_hashed(bytes, entry.hash_lo, count);
+                stripe.add_hashed(bytes, (entry.hash >> 32) as u32, count);
             }
         }
     }
 
     /// Frequency-ranks all counted multi-entry color sets (descending count, then ascending bytes)
-    /// into one compact arena-backed lookup table whose ids start at `base_id`.
-    /// Frees intermediate hash tables and stripe arenas in phases to minimize peak RSS.
+    /// while retaining stripe chunk arenas in place to avoid duplicating the payload bytes.
     pub(crate) fn finish(self, base_id: u32) -> Result<ColorTable, super::IndexError> {
-        let mut stripes: Vec<LocalColorCounter> = self
+        let mut stripes: Vec<StripeTable> = self
             .stripes
             .into_iter()
             .map(|stripe| stripe.into_inner().unwrap_or_else(PoisonError::into_inner))
             .collect();
-        // Phase 1: Drop all counting hash tables immediately before allocating the sort index.
+        // Phase 1: Drop counting slots and hashes before allocating the compact sort index.
         for stripe in &mut stripes {
             stripe.slots = Vec::new();
+            stripe.hashes = Vec::new();
         }
-        let total: usize = stripes.iter().map(|s| s.entries.len()).sum();
+        let total: usize = stripes.iter().map(|s| s.off_counts.len()).sum();
         if total as u64 >= u64::from(EMPTY)
             || u64::from(base_id).saturating_add(total as u64) > u64::from(u32::MAX)
         {
@@ -251,86 +469,108 @@ impl ColorCounter {
                 "color set ids exceed 32 bits ({base_id} singletons plus {total} shared sets)"
             )));
         }
-        let total_bytes: usize = stripes.iter().map(|s| s.payload_bytes).sum();
+        let mut arenas: Vec<ChunkArena> = Vec::with_capacity(stripes.len());
         let mut order: Vec<OrderItem> = Vec::with_capacity(total);
-        for (stripe_idx, stripe) in stripes.iter().enumerate() {
-            for entry_idx in 0..stripe.entries.len() {
-                let count = stripe.count_of(entry_idx as u32);
-                order.push(OrderItem {
-                    count_u32: count.min(u64::from(u32::MAX)) as u32,
-                    entry_idx: entry_idx as u32,
-                    stripe_idx: stripe_idx as u16,
-                });
+        let mut huge_counts: FastMap<(u8, u64), u64> = FastMap::default();
+        for (stripe_idx, mut stripe) in stripes.into_iter().enumerate() {
+            let stripe_u8 = stripe_idx as u8;
+            for (entry_idx, &off_count) in stripe.off_counts.iter().enumerate() {
+                let offset = off_count & OFFSET_MASK;
+                let inline = off_count >> OFFSET_BITS;
+                let count = if inline < COUNT_OVERFLOW {
+                    inline
+                } else {
+                    stripe
+                        .overflow_counts
+                        .get(&(entry_idx as u32))
+                        .copied()
+                        .unwrap_or(COUNT_OVERFLOW)
+                };
+                if count >= u64::from(u32::MAX) {
+                    huge_counts.insert((stripe_u8, offset), count);
+                }
+                order.push(OrderItem::new(
+                    count.min(u64::from(u32::MAX)) as u32,
+                    stripe_u8,
+                    offset,
+                ));
             }
+            stripe.off_counts = Vec::new();
+            stripe.overflow_counts.clear();
+            arenas.push(stripe.arena);
         }
         order.par_sort_unstable_by(|a, b| {
-            let cmp = if a.count_u32 == u32::MAX && b.count_u32 == u32::MAX {
-                let ca = stripes[a.stripe_idx as usize].count_of(a.entry_idx);
-                let cb = stripes[b.stripe_idx as usize].count_of(b.entry_idx);
+            let cmp = if a.count == u32::MAX && b.count == u32::MAX {
+                let ca = huge_counts
+                    .get(&(a.stripe, a.offset()))
+                    .copied()
+                    .unwrap_or(u64::from(u32::MAX));
+                let cb = huge_counts
+                    .get(&(b.stripe, b.offset()))
+                    .copied()
+                    .unwrap_or(u64::from(u32::MAX));
                 cb.cmp(&ca)
             } else {
-                b.count_u32.cmp(&a.count_u32)
+                b.count.cmp(&a.count)
             };
             cmp.then_with(|| {
-                let sa = &stripes[a.stripe_idx as usize];
-                let sb = &stripes[b.stripe_idx as usize];
-                sa.bytes_of(&sa.entries[a.entry_idx as usize])
-                    .cmp(sb.bytes_of(&sb.entries[b.entry_idx as usize]))
+                arenas[a.stripe_idx()]
+                    .get(a.offset())
+                    .cmp(arenas[b.stripe_idx()].get(b.offset()))
             })
         });
-        // Phase 2: Materialize compact ranked arena + offsets, then drop stripes and sort index
-        // BEFORE allocating the final open-addressing lookup table.
-        let mut arena = Vec::with_capacity(total_bytes);
-        let mut offsets = Vec::with_capacity(total + 1);
-        offsets.push(0u64);
-        for item in &order {
-            let stripe = &stripes[item.stripe_idx as usize];
-            let entry = &stripe.entries[item.entry_idx as usize];
-            arena.extend_from_slice(stripe.bytes_of(entry));
-            offsets.push(arena.len() as u64);
-        }
+        // Phase 2: Pack 6-byte ranked locators in parallel and drop sort buffers before Phase 3.
+        let locs: Vec<RankedLoc> = order
+            .par_iter()
+            .map(|item| RankedLoc::new(item.stripe, item.offset()))
+            .collect();
         drop(order);
-        drop(stripes);
-        // Phase 3: Build the compact lookup index (slots + 1-byte fingerprints, zero 128-bit hash
-        // array) from the finalized arena.
+        drop(huge_counts);
+        // Phase 3: Build compact non-power-of-two lookup table in parallel via lock-free CAS.
         let (slots, tags) = if total == 0 {
             (Vec::new(), Vec::new())
         } else {
-            let cap = (total.saturating_mul(10).div_ceil(7))
-                .next_power_of_two()
-                .max(64);
+            let cap = (total.saturating_mul(10) / 7).saturating_add(1).max(64);
             let mut slots = vec![EMPTY; cap];
             let mut tags = vec![0u8; total];
-            let mask = cap - 1;
-            for rank in 0..total {
-                let start = offsets[rank] as usize;
-                let end = offsets[rank + 1] as usize;
-                let lo = hash64(&arena[start..end]);
-                tags[rank] = hash_tag(lo);
-                let mut slot = (lo as usize) & mask;
-                while slots[slot] != EMPTY {
-                    slot = (slot + 1) & mask;
+            let atomic_slots = AtomicU32::from_mut_slice(&mut slots);
+            tags.par_iter_mut().enumerate().for_each(|(rank, tag_out)| {
+                let loc = locs[rank];
+                let bytes = arenas[loc.stripe_idx()].get(loc.offset());
+                let lo = hash64(bytes);
+                *tag_out = hash_tag(lo);
+                let mut slot = table_slot(lo, cap);
+                loop {
+                    if atomic_slots[slot]
+                        .compare_exchange(EMPTY, rank as u32, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        break;
+                    }
+                    slot += 1;
+                    if slot == cap {
+                        slot = 0;
+                    }
                 }
-                slots[slot] = rank as u32;
-            }
+            });
             (slots, tags)
         };
         Ok(ColorTable {
             base_id,
-            arena,
-            offsets,
+            arenas,
+            locs,
             tags,
             slots,
         })
     }
 }
 
-/// Frequency-ranked multi-entry color sets stored in one flat byte arena with a compact
-/// open-addressing lookup table and 1-byte hash fingerprints.
+/// Frequency-ranked multi-entry color sets backed directly by the retained stripe chunk arenas
+/// with 6-byte ranked locators and a compact non-power-of-two lookup index.
 pub(crate) struct ColorTable {
     base_id: u32,
-    arena: Vec<u8>,
-    offsets: Vec<u64>,
+    arenas: Vec<ChunkArena>,
+    locs: Vec<RankedLoc>,
     tags: Vec<u8>,
     slots: Vec<u32>,
 }
@@ -338,15 +578,14 @@ pub(crate) struct ColorTable {
 impl ColorTable {
     /// Number of distinct multi-entry color sets.
     pub(crate) fn len(&self) -> usize {
-        self.tags.len()
+        self.locs.len()
     }
 
     /// Encoded bytes of the multi-entry color set at `rank`.
     #[inline]
     pub(crate) fn get(&self, rank: usize) -> &[u8] {
-        let start = self.offsets[rank] as usize;
-        let end = self.offsets[rank + 1] as usize;
-        &self.arena[start..end]
+        let loc = self.locs[rank];
+        self.arenas[loc.stripe_idx()].get(loc.offset())
     }
 
     /// Iterates all ranked multi-entry color sets in rank order.
@@ -357,16 +596,23 @@ impl ColorTable {
         }
     }
 
+    /// Frees the hash lookup index once Pass 2A lookups finish, keeping `len()` and `sets()` intact
+    /// for writing Sections 3 and 4.
+    pub(crate) fn drop_lookup(&mut self) {
+        self.slots = Vec::new();
+        self.tags = Vec::new();
+    }
+
     /// Looks up the assigned color-set id (`base_id + rank`) of `bytes`, verifying exact byte
     /// equality against the arena.
     pub(crate) fn lookup(&self, bytes: &[u8]) -> Option<u32> {
-        if self.slots.is_empty() {
+        let cap = self.slots.len();
+        if cap == 0 {
             return None;
         }
         let lo = hash64(bytes);
         let tag = hash_tag(lo);
-        let mask = self.slots.len() - 1;
-        let mut slot = (lo as usize) & mask;
+        let mut slot = table_slot(lo, cap);
         loop {
             let rank = self.slots[slot];
             if rank == EMPTY {
@@ -376,7 +622,10 @@ impl ColorTable {
             if self.tags[rank_usize] == tag && self.get(rank_usize) == bytes {
                 return Some(self.base_id + rank);
             }
-            slot = (slot + 1) & mask;
+            slot += 1;
+            if slot == cap {
+                slot = 0;
+            }
         }
     }
 }
@@ -413,8 +662,8 @@ mod tests {
 
     #[test]
     fn arena_counts_ranks_and_looks_up() {
-        assert_eq!(std::mem::size_of::<CountEntry>(), 16);
         assert_eq!(std::mem::size_of::<OrderItem>(), 12);
+        assert_eq!(std::mem::size_of::<RankedLoc>(), 6);
         let counter = ColorCounter::new();
         (0..8usize).into_par_iter().for_each(|worker| {
             let mut local = LocalColorCounter::default();
@@ -459,6 +708,7 @@ mod tests {
         // Exceeds 24-bit inline count and 32-bit clamped sort key.
         local.add(b"huge-a", u64::from(u32::MAX) + 10);
         local.add(b"huge-b", u64::from(u32::MAX) + 20);
+        local.add(b"huge-exact", u64::from(u32::MAX));
         local.add(b"huge-tie-2", COUNT_OVERFLOW + 500);
         local.add(b"huge-tie-1", COUNT_OVERFLOW + 500);
         local.add(b"small", 7);
@@ -473,6 +723,7 @@ mod tests {
             vec![
                 &b"huge-b"[..],
                 &b"huge-a"[..],
+                &b"huge-exact"[..],
                 &b"huge-tie-1"[..],
                 &b"huge-tie-2"[..],
                 &b"cross"[..],
@@ -482,5 +733,50 @@ mod tests {
         for (rank, bytes) in ordered.iter().enumerate() {
             assert_eq!(table.lookup(bytes), Some(10 + rank as u32));
         }
+    }
+
+    #[test]
+    fn chunk_arena_spans() {
+        let mut arena = ChunkArena::default();
+        let big = vec![0xABu8; CHUNK_BYTES + 128];
+        let mut offsets = Vec::new();
+        // Fill past one full 4 MiB chunk, append an oversized entry, then another normal entry.
+        let sample = vec![0x5Au8; 64 * 1024];
+        for _ in 0..70 {
+            offsets.push((arena.push(&sample), sample.len(), 0x5Au8));
+        }
+        offsets.push((arena.push(&big), big.len(), 0xABu8));
+        let tail = b"after-big";
+        let tail_off = arena.push(tail);
+        assert!(arena.chunks.len() >= 4);
+        for (off, len, byte) in offsets {
+            let got = arena.get(off);
+            assert_eq!(got.len(), len);
+            assert_eq!(got[0], byte);
+            assert_eq!(got[len - 1], byte);
+        }
+        assert_eq!(arena.get(tail_off), tail);
+    }
+
+    #[test]
+    fn sets_after_drop() {
+        let counter = ColorCounter::new();
+        let mut local = LocalColorCounter::default();
+        local.add(b"alpha", 3);
+        local.add(b"beta", 9);
+        local.add(b"gamma", 3);
+        counter.merge_local(local);
+        let mut table = counter.finish(20).unwrap();
+        assert_eq!(table.lookup(b"beta"), Some(20));
+        let before: Vec<Vec<u8>> = table.sets().map(<[u8]>::to_vec).collect();
+        table.drop_lookup();
+        assert_eq!(table.len(), 3);
+        assert_eq!(table.lookup(b"beta"), None);
+        let after: Vec<Vec<u8>> = table.sets().map(<[u8]>::to_vec).collect();
+        assert_eq!(after, before);
+        assert_eq!(
+            after,
+            vec![b"beta".to_vec(), b"alpha".to_vec(), b"gamma".to_vec()]
+        );
     }
 }

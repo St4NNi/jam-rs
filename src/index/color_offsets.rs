@@ -21,30 +21,39 @@ pub(crate) fn directory_bytes(multi_sets: u64) -> u64 {
     }
 }
 
-/// Encodes the byte offsets of multi-entry color sets whose encoded byte lengths are `lengths`.
-/// Returns an empty vector when `lengths` is empty.
-pub(crate) fn encode_color_offsets(lengths: &[usize]) -> Vec<u8> {
-    if lengths.is_empty() {
+/// Encodes the byte offsets of multi-entry color sets from their encoded byte lengths without
+/// materializing a full `Vec<usize>`. Returns an empty vector when `lengths` is empty.
+pub(crate) fn encode_color_offsets(lengths: impl ExactSizeIterator<Item = usize>) -> Vec<u8> {
+    let total = lengths.len();
+    if total == 0 {
         return Vec::new();
     }
-    let blocks = lengths.len().div_ceil(EF_BLOCK);
+    let blocks = total.div_ceil(EF_BLOCK);
     let dir_bytes = (blocks + 1) * EF_DIR_ENTRY_BYTES as usize;
     let mut out = vec![0u8; dir_bytes];
     let mut base_offset = 0u64;
     let mut ends = Vec::with_capacity(EF_BLOCK);
-    for (block, slice) in lengths.chunks(EF_BLOCK).enumerate() {
+    let mut iter = lengths;
+    let mut block = 0usize;
+    let mut seen = 0usize;
+    loop {
+        ends.clear();
+        let mut rel = 0u64;
+        for len in iter.by_ref().take(EF_BLOCK) {
+            rel += len as u64;
+            ends.push(rel);
+        }
+        if ends.is_empty() {
+            break;
+        }
+        assert!(block < blocks, "color offset iterator yielded extra items");
+        seen += ends.len();
         let block_start = out.len() as u64;
         let dir_at = block * EF_DIR_ENTRY_BYTES as usize;
         out[dir_at..dir_at + 8].copy_from_slice(&base_offset.to_le_bytes());
         out[dir_at + 8..dir_at + 16].copy_from_slice(&block_start.to_le_bytes());
-        ends.clear();
-        let mut rel = 0u64;
-        for &len in slice {
-            rel += len as u64;
-            ends.push(rel);
-        }
         let span = rel;
-        let low_bits = bits_needed(span / slice.len() as u64);
+        let low_bits = bits_needed(span / ends.len() as u64);
         debug_assert!(low_bits <= 56);
         out.push(low_bits as u8);
         let mut writer = BitWriter::new(&mut out);
@@ -64,7 +73,9 @@ pub(crate) fn encode_color_offsets(lengths: &[usize]) -> Vec<u8> {
         }
         writer.finish();
         base_offset += span;
+        block += 1;
     }
+    assert_eq!(seen, total, "color offset iterator length mismatch");
     let total_section_bytes = out.len() as u64;
     let sentinel_at = blocks * EF_DIR_ENTRY_BYTES as usize;
     out[sentinel_at..sentinel_at + 8].copy_from_slice(&base_offset.to_le_bytes());
@@ -171,12 +182,14 @@ mod tests {
 
     #[test]
     fn elias_fano_offsets_round_trip() {
-        assert!(encode_color_offsets(&[]).is_empty());
+        assert!(encode_color_offsets(std::iter::empty()).is_empty());
         assert_eq!(directory_bytes(0), 0);
         let mut draws = rng(0xef01);
         for lengths in [
             vec![5],
+            vec![1; 255],
             vec![1; 256],
+            vec![1; 257],
             // Wildly skewed lengths: one 10 MiB set mixed with tiny 2-byte sets.
             {
                 let mut v = vec![2; 256];
@@ -192,7 +205,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>(),
         ] {
-            let encoded = encode_color_offsets(&lengths);
+            let encoded = encode_color_offsets(lengths.iter().copied());
             let total_data: u64 = lengths.iter().map(|&l| l as u64).sum();
             let dir = directory_bytes(lengths.len() as u64);
             let blocks = lengths.len().div_ceil(EF_BLOCK);
@@ -228,7 +241,7 @@ mod tests {
         }
         // Compactness check: typical multi-entry offsets take far less than 8 bytes per set.
         let typical: Vec<usize> = (0..10_000).map(|i| 4 + (i % 16)).collect();
-        let encoded = encode_color_offsets(&typical);
+        let encoded = encode_color_offsets(typical.iter().copied());
         assert!(
             encoded.len() < typical.len() * 2,
             "got {} bytes",
@@ -238,7 +251,7 @@ mod tests {
 
     #[test]
     fn damaged_elias_fano_refused() {
-        let encoded = encode_color_offsets(&[10, 20, 30]);
+        let encoded = encode_color_offsets([10, 20, 30].into_iter());
         let dir = directory_bytes(3);
         let (base, start, end) =
             decode_dir_pair(&encoded[..32], encoded.len() as u64, 60, dir).unwrap();
