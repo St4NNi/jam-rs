@@ -47,7 +47,7 @@ impl Default for S3Limits {
     fn default() -> Self {
         Self {
             request_timeout: Duration::from_secs(60),
-            tries: 4,
+            tries: 7,
             backoff: Duration::from_millis(200),
             max_in_flight: 512,
         }

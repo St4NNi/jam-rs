@@ -59,7 +59,6 @@ impl CacheArgs {
 /// The storage of the shards that one command opens. Reads of S3 shards wait on its runtime,
 /// so it must outlive them.
 pub(super) struct ShardStorage {
-    runtime: OnceLock<Runtime>,
     s3: OnceLock<S3Config>,
     cache: Option<Arc<BlockCache>>,
     /// S3 requests in flight at once, set by the first `open_all`.
@@ -72,6 +71,8 @@ pub(super) struct ShardStorage {
     budget: Option<(u64, u64, u64)>,
     /// The decoded contig tables that all shards opened here keep together.
     tables: Arc<ContigTables>,
+    /// Dropped last so S3 clients and block cache close before the Tokio runtime shuts down.
+    runtime: OnceLock<Runtime>,
 }
 
 impl ShardStorage {

@@ -52,6 +52,8 @@ const PREFETCH_MAX_CHUNKS: usize = 6;
 /// Cached chunks per active S3 input in Pass 2B once `ColorTable` and pinned colors are dropped
 /// (2 active sections x <= 4 live chunks + 2 lookahead -> ~4.0 GiB across 84 inputs).
 const LOCATOR_PREFETCH_CHUNKS: usize = 12;
+/// Maximum background lookahead fetches across all active S3 inputs in one reshard process.
+const PREFETCH_BG_LIMIT: usize = 16;
 /// Maximum main-tier slice bits (`8,192` slices halve per-slice RAM for wide parallel windows).
 const MAIN_SLICE_BITS: u32 = 13;
 /// Maximum section-4 size (1 GiB) to pre-decode into `PinnedColors` for local mmap inputs.
@@ -128,6 +130,76 @@ struct ChunkSlot {
     last_used: u64,
 }
 
+struct GateState {
+    active: usize,
+    limit: usize,
+    stopped: bool,
+}
+
+/// Bounds background prefetch concurrency across all inputs and drains live tasks before shutdown.
+struct PrefetchGate {
+    state: Mutex<GateState>,
+    idle: Condvar,
+}
+
+struct PrefetchPermit(Arc<PrefetchGate>);
+
+impl Drop for PrefetchPermit {
+    fn drop(&mut self) {
+        let mut state = lock(&self.0.state);
+        state.active -= 1;
+        if state.active == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+/// RAII guard stopping and draining all background prefetch tasks before the S3 runtime drops.
+struct GateGuard(Arc<PrefetchGate>);
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        self.0.drain();
+    }
+}
+
+impl PrefetchGate {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(GateState {
+                active: 0,
+                limit: limit.max(1),
+                stopped: false,
+            }),
+            idle: Condvar::new(),
+        })
+    }
+
+    fn try_enter(self: &Arc<Self>) -> Option<PrefetchPermit> {
+        let mut state = lock(&self.state);
+        if state.stopped || state.active >= state.limit {
+            return None;
+        }
+        state.active += 1;
+        Some(PrefetchPermit(Arc::clone(self)))
+    }
+
+    fn is_stopped(&self) -> bool {
+        lock(&self.state).stopped
+    }
+
+    fn drain(&self) {
+        let mut state = lock(&self.state);
+        state.stopped = true;
+        while state.active > 0 {
+            state = self
+                .idle
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
 struct PrefetchState {
     slots: Vec<ChunkSlot>,
     max_chunks: usize,
@@ -143,6 +215,7 @@ struct PrefetchReader {
     size: u64,
     chunk_bytes: usize,
     runtime: Option<tokio::runtime::Handle>,
+    gate: Arc<PrefetchGate>,
     bounds: Mutex<Vec<Range<u64>>>,
     state: Mutex<PrefetchState>,
 }
@@ -186,15 +259,42 @@ impl Drop for FlightGuard {
 }
 
 impl PrefetchReader {
-    fn new(inner: Arc<dyn ReadAt>, runtime: Option<tokio::runtime::Handle>) -> Arc<Self> {
-        Self::with_chunks(inner, PREFETCH_CHUNK_BYTES, PREFETCH_MAX_CHUNKS, runtime)
+    fn new(
+        inner: Arc<dyn ReadAt>,
+        runtime: Option<tokio::runtime::Handle>,
+        gate: Arc<PrefetchGate>,
+    ) -> Arc<Self> {
+        Self::with_gate(
+            inner,
+            PREFETCH_CHUNK_BYTES,
+            PREFETCH_MAX_CHUNKS,
+            runtime,
+            gate,
+        )
     }
 
+    #[cfg(test)]
     fn with_chunks(
         inner: Arc<dyn ReadAt>,
         chunk_bytes: usize,
         max_chunks: usize,
         runtime: Option<tokio::runtime::Handle>,
+    ) -> Arc<Self> {
+        Self::with_gate(
+            inner,
+            chunk_bytes,
+            max_chunks,
+            runtime,
+            PrefetchGate::new(PREFETCH_BG_LIMIT),
+        )
+    }
+
+    fn with_gate(
+        inner: Arc<dyn ReadAt>,
+        chunk_bytes: usize,
+        max_chunks: usize,
+        runtime: Option<tokio::runtime::Handle>,
+        gate: Arc<PrefetchGate>,
     ) -> Arc<Self> {
         let size = inner.size();
         Arc::new(Self {
@@ -202,6 +302,7 @@ impl PrefetchReader {
             size,
             chunk_bytes: chunk_bytes.max(1),
             runtime,
+            gate,
             bounds: Mutex::new(Vec::new()),
             state: Mutex::new(PrefetchState {
                 slots: Vec::new(),
@@ -271,6 +372,9 @@ impl PrefetchReader {
         if !self.same_bound(chunk_idx, next_idx) {
             return;
         }
+        let Some(permit) = self.gate.try_enter() else {
+            return;
+        };
         let guard = {
             let mut state = lock(&self.state);
             if state.slots.iter().any(|slot| slot.chunk_idx == next_idx) {
@@ -291,6 +395,10 @@ impl PrefetchReader {
         };
         let reader = Arc::clone(self);
         drop(rt.spawn_blocking(move || {
+            let _permit = permit;
+            if reader.gate.is_stopped() {
+                return;
+            }
             let _ = reader.fetch_into_slot(guard);
         }));
     }
@@ -482,7 +590,9 @@ impl ReshardOptions {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(self.threads.max(1))
             .build()?;
-        let shards = pool.install(|| open_input_locations(inputs))?;
+        let gate = PrefetchGate::new(PREFETCH_BG_LIMIT);
+        let _gate_guard = GateGuard(Arc::clone(&gate));
+        let shards = pool.install(|| open_input_locations(inputs, &gate))?;
         reshard_opened_shards(
             &shards,
             OutputTarget::Local(output),
@@ -530,7 +640,9 @@ impl ReshardOptions {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(self.threads.max(1))
             .build()?;
-        let shards = pool.install(|| open_input_locations(inputs))?;
+        let gate = PrefetchGate::new(PREFETCH_BG_LIMIT);
+        let _gate_guard = GateGuard(Arc::clone(&gate));
+        let shards = pool.install(|| open_input_locations(inputs, &gate))?;
         reshard_opened_shards(
             &shards,
             OutputTarget::S3 {
@@ -859,7 +971,10 @@ fn read_s3_bytes(location: &str, config: &S3Config) -> Result<Vec<u8>, IndexErro
 
 /// Opens every input index file, expanding local and S3 index directories, and checks that they
 /// fit together.
-fn open_input_locations(inputs: &[Location]) -> Result<Vec<InputShard>, IndexError> {
+fn open_input_locations(
+    inputs: &[Location],
+    gate: &Arc<PrefetchGate>,
+) -> Result<Vec<InputShard>, IndexError> {
     let mut expanded: Vec<(Location, Option<String>)> = Vec::new();
     for input in inputs {
         match input {
@@ -901,7 +1016,9 @@ fn open_input_locations(inputs: &[Location]) -> Result<Vec<InputShard>, IndexErr
     }
     let shards = expanded
         .into_par_iter()
-        .map(|(location, expected_digest)| open_one_input(location, expected_digest.as_deref()))
+        .map(|(location, expected_digest)| {
+            open_one_input(location, expected_digest.as_deref(), gate)
+        })
         .collect::<Result<Vec<_>, IndexError>>()?;
     validate_input_shards(&shards)?;
     Ok(shards)
@@ -912,6 +1029,7 @@ fn open_input_locations(inputs: &[Location]) -> Result<Vec<InputShard>, IndexErr
 fn open_one_input(
     location: Location,
     expected_digest: Option<&str>,
+    gate: &Arc<PrefetchGate>,
 ) -> Result<InputShard, IndexError> {
     let head = location.head()?;
     if let Some(expected) = expected_digest
@@ -943,7 +1061,7 @@ fn open_one_input(
             let url = url.clone();
             let rt = config.runtime().clone();
             let source = location.open(&head.file, head.bytes)?;
-            let prefetch = PrefetchReader::new(source, Some(rt));
+            let prefetch = PrefetchReader::new(source, Some(rt), Arc::clone(gate));
             let reader: Arc<dyn ReadAt> = Arc::new(SharedPrefetch(Arc::clone(&prefetch)));
             let seeds = SeedFile::open(reader)?;
             // Restrict background lookahead to each streaming data section.
@@ -1081,6 +1199,8 @@ fn write_sequence_file_from_sources(
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut written = 0u64;
+    let gate = PrefetchGate::new(PREFETCH_BG_LIMIT);
+    let _gate_guard = GateGuard(Arc::clone(&gate));
     let mut active_s3_shard: Option<usize> = None;
     let mut s3_sources: FastMap<(usize, usize), Arc<dyn ReadAt>> = FastMap::default();
     let mut local_sources: FastMap<PathBuf, Arc<dyn ReadAt>> = FastMap::default();
@@ -1119,7 +1239,7 @@ fn write_sequence_file_from_sources(
                     };
                     let rec = &input.manifest.sequence_files[*file_idx];
                     let raw = location.open(&rec.path, rec.bytes)?;
-                    let prefetch = PrefetchReader::new(raw, rt);
+                    let prefetch = PrefetchReader::new(raw, rt, Arc::clone(&gate));
                     prefetch.set_prefetch_bounds(std::iter::once(0..rec.bytes));
                     let opened: Arc<dyn ReadAt> = Arc::new(SharedPrefetch(prefetch));
                     s3_sources.insert((*shard, *file_idx), Arc::clone(&opened));
@@ -3578,7 +3698,11 @@ mod tests {
             .num_threads(4)
             .build()
             .unwrap();
-        let opened = pool_4.install(|| open_input_locations(&s3_inputs)).unwrap();
+        let gate = PrefetchGate::new(PREFETCH_BG_LIMIT);
+        let _gate_guard = GateGuard(Arc::clone(&gate));
+        let opened = pool_4
+            .install(|| open_input_locations(&s3_inputs, &gate))
+            .unwrap();
         let sources: Vec<EntrySource> = (0..opened.len())
             .map(|shard| EntrySource { shard, entry: 0 })
             .collect();
@@ -3597,5 +3721,78 @@ mod tests {
         let c1 = counter_1.finish(24).unwrap();
         let c4 = counter_4.finish(24).unwrap();
         assert_eq!(c4.len(), c1.len());
+    }
+
+    #[test]
+    fn prefetch_drains_shutdown() {
+        // 1. PrefetchGate bounds concurrency and rejects new work after drain.
+        let cap_gate = PrefetchGate::new(2);
+        let p1 = cap_gate.try_enter().unwrap();
+        let p2 = cap_gate.try_enter().unwrap();
+        assert!(cap_gate.try_enter().is_none());
+        drop(p1);
+        let p3 = cap_gate.try_enter().unwrap();
+        drop((p2, p3));
+        cap_gate.drain();
+        assert!(cap_gate.try_enter().is_none());
+
+        // 2. GateGuard drains an in-flight background prefetch using a Tokio timer before the
+        // local Runtime shuts down (prevents `time/entry.rs` shutdown panics).
+        struct TimedSource {
+            data: Vec<u8>,
+            handle: tokio::runtime::Handle,
+            entered: Arc<Barrier>,
+            done: Arc<AtomicBool>,
+        }
+
+        impl ReadAt for TimedSource {
+            fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+                if offset >= 1024 {
+                    self.entered.wait();
+                    self.handle
+                        .block_on(tokio::time::sleep(std::time::Duration::from_millis(20)));
+                    self.done.store(true, Ordering::SeqCst);
+                }
+                let end = checked_end(offset, buffer.len(), self.data.len() as u64)?;
+                buffer.copy_from_slice(&self.data[offset as usize..end as usize]);
+                Ok(())
+            }
+
+            fn size(&self) -> u64 {
+                self.data.len() as u64
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let done = Arc::new(AtomicBool::new(false));
+        let source = Arc::new(TimedSource {
+            data: vec![7u8; 4096],
+            handle: rt.handle().clone(),
+            entered: Arc::clone(&entered),
+            done: Arc::clone(&done),
+        });
+        let gate = PrefetchGate::new(2);
+        let guard = GateGuard(Arc::clone(&gate));
+        let prefetch = PrefetchReader::with_gate(
+            source as Arc<dyn ReadAt>,
+            1024,
+            4,
+            Some(rt.handle().clone()),
+            Arc::clone(&gate),
+        );
+        prefetch.set_prefetch_bounds(std::iter::once(0..4096));
+        let reader = SharedPrefetch(prefetch);
+        let mut buf = [0u8; 64];
+        reader.read_exact_at(0, &mut buf).unwrap();
+        entered.wait();
+        drop(guard);
+        assert!(done.load(Ordering::SeqCst));
+        drop(reader);
+        drop(rt);
     }
 }

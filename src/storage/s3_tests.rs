@@ -471,8 +471,9 @@ fn upload_timeout_and_tries_scale_only_for_production_limits() {
     );
     assert_eq!(
         upload_tries_for(default.tries, true),
-        STREAMING_UPLOAD_MIN_TRIES
+        default.tries.max(STREAMING_UPLOAD_MIN_TRIES)
     );
+    assert_eq!(upload_tries_for(4, true), STREAMING_UPLOAD_MIN_TRIES);
     assert_eq!(upload_tries_for(default.tries, false), default.tries);
     assert_eq!(upload_tries_for(1, true), 1);
 }
