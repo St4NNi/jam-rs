@@ -599,6 +599,7 @@ impl ReshardOptions {
             self,
             sequence_base,
             &pool,
+            &gate,
         )
     }
 
@@ -653,6 +654,7 @@ impl ReshardOptions {
             self,
             Some(effective_base),
             &pool,
+            &gate,
         )
     }
 }
@@ -685,6 +687,7 @@ fn reshard_opened_shards(
     options: &ReshardOptions,
     sequence_base: Option<&str>,
     pool: &rayon::ThreadPool,
+    gate: &Arc<PrefetchGate>,
 ) -> Result<IndexFile, IndexError> {
     if !options.copy_sequences {
         let has_local_seq = shards.iter().any(|shard| {
@@ -763,6 +766,7 @@ fn reshard_opened_shards(
                             sequence_base,
                             number == last_group,
                             pool,
+                            gate,
                         )
                     })
                     .collect::<Result<Vec<_>, IndexError>>()?;
@@ -799,6 +803,7 @@ fn reshard_opened_shards(
                         sequence_base,
                         number == last_group,
                         pool,
+                        gate,
                     )
                 })
                 .collect::<Result<Vec<_>, IndexError>>()?;
@@ -1150,6 +1155,7 @@ fn output_shard(
     sequence_base: Option<&str>,
     is_last_group: bool,
     pool: &rayon::ThreadPool,
+    gate: &Arc<PrefetchGate>,
 ) -> Result<ShardRecord, IndexError> {
     let name = format!("shard-{:04}", part.number);
     let manifest = write_shard(
@@ -1161,6 +1167,7 @@ fn output_shard(
         sequence_base,
         is_last_group,
         pool,
+        gate,
     )?;
     let manifest_digest = sha256_hex(&[&manifest.to_bytes()?]);
     Ok(ShardRecord {
@@ -1193,14 +1200,13 @@ fn write_sequence_file_from_sources(
     shards: &[InputShard],
     pieces: &[ReshardPiece],
     places: &[Place],
+    gate: &Arc<PrefetchGate>,
 ) -> Result<Vec<FileRecord>, IndexError> {
     let file = std::fs::File::create_new(path).at(path)?;
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut written = 0u64;
-    let gate = PrefetchGate::new(PREFETCH_BG_LIMIT);
-    let _gate_guard = GateGuard(Arc::clone(&gate));
     let mut active_s3_shard: Option<usize> = None;
     let mut s3_sources: FastMap<(usize, usize), Arc<dyn ReadAt>> = FastMap::default();
     let mut local_sources: FastMap<PathBuf, Arc<dyn ReadAt>> = FastMap::default();
@@ -1239,7 +1245,7 @@ fn write_sequence_file_from_sources(
                     };
                     let rec = &input.manifest.sequence_files[*file_idx];
                     let raw = location.open(&rec.path, rec.bytes)?;
-                    let prefetch = PrefetchReader::new(raw, rt, Arc::clone(&gate));
+                    let prefetch = PrefetchReader::new(raw, rt, Arc::clone(gate));
                     prefetch.set_prefetch_bounds(std::iter::once(0..rec.bytes));
                     let opened: Arc<dyn ReadAt> = Arc::new(SharedPrefetch(prefetch));
                     s3_sources.insert((*shard, *file_idx), Arc::clone(&opened));
@@ -1283,6 +1289,7 @@ fn write_shard(
     sequence_base: Option<&str>,
     is_last_group: bool,
     pool: &rayon::ThreadPool,
+    gate: &Arc<PrefetchGate>,
 ) -> Result<Manifest, IndexError> {
     if u32::try_from(part.len()).is_err() {
         return Err(IndexError::Input(
@@ -1369,7 +1376,7 @@ fn write_shard(
         let names = sequence_file_names(name, 1);
         let paths = [directory.join(&names[0])];
         files = if any_s3_piece {
-            write_sequence_file_from_sources(&paths[0], &names[0], shards, &pieces, &places)?
+            write_sequence_file_from_sources(&paths[0], &names[0], shards, &pieces, &places, gate)?
         } else {
             let local_pieces: Vec<Piece> = pieces
                 .into_iter()
@@ -3307,12 +3314,15 @@ mod tests {
             })
             .collect();
         let seq_out = directory.path().join("seq-copy");
+        let seq_gate = PrefetchGate::new(PREFETCH_BG_LIMIT);
+        let _seq_guard = GateGuard(Arc::clone(&seq_gate));
         let seq_index = reshard_opened_shards(
             &seq_shards,
             OutputTarget::Local(&seq_out),
             &reshard_opts(2, true),
             None,
             &pool,
+            &seq_gate,
         )
         .unwrap();
         assert_eq!(seq_index, local_index);
@@ -3742,6 +3752,7 @@ mod tests {
             data: Vec<u8>,
             handle: tokio::runtime::Handle,
             entered: Arc<Barrier>,
+            release: Arc<(Mutex<bool>, Condvar)>,
             done: Arc<AtomicBool>,
         }
 
@@ -3749,9 +3760,20 @@ mod tests {
             fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
                 if offset >= 1024 {
                     self.entered.wait();
+                    let (lock, cvar) = &*self.release;
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let mut ready = lock.lock().unwrap();
+                    while !*ready {
+                        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+                        assert!(!wait.is_zero(), "timed out waiting for shutdown release");
+                        let (next, _) = cvar.wait_timeout(ready, wait).unwrap();
+                        ready = next;
+                    }
+                    drop(ready);
+                    // Exercise the Tokio timer driver while GateGuard::drop waits for drain.
                     self.handle
-                        .block_on(tokio::time::sleep(std::time::Duration::from_millis(20)));
-                    self.done.store(true, Ordering::SeqCst);
+                        .block_on(tokio::time::sleep(std::time::Duration::from_millis(5)));
+                    self.done.store(true, Ordering::Release);
                 }
                 let end = checked_end(offset, buffer.len(), self.data.len() as u64)?;
                 buffer.copy_from_slice(&self.data[offset as usize..end as usize]);
@@ -3769,11 +3791,13 @@ mod tests {
             .build()
             .unwrap();
         let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
         let done = Arc::new(AtomicBool::new(false));
         let source = Arc::new(TimedSource {
             data: vec![7u8; 4096],
             handle: rt.handle().clone(),
             entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
             done: Arc::clone(&done),
         });
         let gate = PrefetchGate::new(2);
@@ -3790,8 +3814,31 @@ mod tests {
         let mut buf = [0u8; 64];
         reader.read_exact_at(0, &mut buf).unwrap();
         entered.wait();
-        drop(guard);
-        assert!(done.load(Ordering::SeqCst));
+        let drop_done = Arc::clone(&done);
+        let drainer = std::thread::spawn(move || {
+            drop(guard);
+            assert!(
+                drop_done.load(Ordering::Acquire),
+                "guard returned before in-flight prefetch finished"
+            );
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !gate.is_stopped() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for gate shutdown"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!done.load(Ordering::Acquire));
+        assert!(!drainer.is_finished());
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        drainer.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
         drop(reader);
         drop(rt);
     }
