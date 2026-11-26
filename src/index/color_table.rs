@@ -33,10 +33,10 @@ fn hash64(bytes: &[u8]) -> u64 {
     jamhash::jamhash_bytes(bytes)
 }
 
-/// 1-byte high-bits fingerprint stored alongside open-addressing slots to filter arena comparisons.
+/// 1-byte low-bits fingerprint independent of `table_slot` (which consumes high hash bits).
 #[inline]
 fn hash_tag(hash: u64) -> u8 {
-    (hash >> 56) as u8
+    hash as u8
 }
 
 /// Maps a 32-bit stripe hash uniformly into `0..cap` without power-of-two capacity cliffs.

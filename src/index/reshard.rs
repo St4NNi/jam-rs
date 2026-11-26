@@ -1471,16 +1471,24 @@ fn slice_plan(active: &[ActiveInput<'_>], threads: usize) -> (usize, usize) {
     }
 }
 
-/// Reads one slice across `active` in staggered input order `(slice + step) % len` so parallel
-/// slice workers hit distinct S3 inputs simultaneously without nested Rayon joins.
-fn read_active_slices<S>(
+/// Reads one slice across `active` in original input order. Single-slice tiers read inputs in
+/// parallel on `single_pool`; multi-slice tiers stagger `(slice + step) % len` without nested
+/// Rayon joins so OS slice workers hit distinct S3 inputs concurrently.
+fn read_active_slices<S: Send>(
     active: &[ActiveInput<'_>],
     slice: usize,
-    read: impl Fn(&ActiveInput<'_>) -> Result<S, IndexError>,
+    single_pool: Option<&rayon::ThreadPool>,
+    read: impl Fn(&ActiveInput<'_>) -> Result<S, IndexError> + Sync + Send,
 ) -> Result<Vec<S>, IndexError> {
     let count = active.len();
     if count == 0 {
         return Ok(Vec::new());
+    }
+    if let Some(pool) = single_pool
+        && count > 1
+        && pool.current_num_threads() > 1
+    {
+        return pool.install(|| active.par_iter().map(read).collect());
     }
     let mut out: Vec<Option<S>> = (0..count).map(|_| None).collect();
     let start = slice % count;
@@ -1723,6 +1731,7 @@ fn count_tier(
     let slices = 1usize << slice_bits;
     let shift = TIER_KEY_BITS - slice_bits;
     let (workers, window) = slice_plan(active, pool.current_num_threads());
+    let single_pool = (slices == 1).then_some(pool);
     run_sliding_slices(
         slices,
         workers,
@@ -1730,7 +1739,7 @@ fn count_tier(
         |slice| {
             let key_start = (slice as u64) << shift;
             let key_end = ((slice as u64) + 1) << shift;
-            let inputs = read_active_slices(active, slice, |input| {
+            let inputs = read_active_slices(active, slice, single_pool, |input| {
                 read_sketch_slice(input, overflow, key_start..key_end)
             })?;
             let mut local = LocalColorCounter::default();
@@ -1778,6 +1787,7 @@ fn stream_merge_sketch_tier(
     let slice_bits = choose_slice_bits(main_seeds, out_bucket_bits.min(MAIN_SLICE_BITS));
     let slices = 1usize << slice_bits;
     let (workers, window) = slice_plan(active, pool.current_num_threads());
+    let single_pool = (slices == 1).then_some(pool);
     let mut total_seeds = 0u64;
     run_sliding_slices(
         slices,
@@ -1792,6 +1802,7 @@ fn stream_merge_sketch_tier(
                 out_bucket_bits,
                 colors,
                 false,
+                single_pool,
             )
         },
         |_, buckets| {
@@ -1818,6 +1829,7 @@ fn stream_merge_overflow_sketch(
     let slice_bits = choose_slice_bits(overflow_seeds, out_bucket_bits.min(10));
     let slices = 1usize << slice_bits;
     let (workers, window) = slice_plan(active, pool.current_num_threads());
+    let single_pool = (slices == 1).then_some(pool);
     let mut total_seeds = 0u64;
     let mut filter = OverflowFilter::new(overflow_seeds);
     run_sliding_slices(
@@ -1833,6 +1845,7 @@ fn stream_merge_overflow_sketch(
                 out_bucket_bits,
                 colors,
                 true,
+                single_pool,
             )
         },
         |_, buckets| {
@@ -1861,11 +1874,21 @@ fn stream_merge_locator_tier(
     let slice_bits = choose_slice_bits(main_seeds, out_bucket_bits.min(MAIN_SLICE_BITS));
     let slices = 1usize << slice_bits;
     let (workers, window) = slice_plan(active, pool.current_num_threads());
+    let single_pool = (slices == 1).then_some(pool);
     run_sliding_slices(
         slices,
         workers,
         window,
-        |slice| encode_locator_slice(active, false, slice, slice_bits, out_bucket_bits),
+        |slice| {
+            encode_locator_slice(
+                active,
+                false,
+                slice,
+                slice_bits,
+                out_bucket_bits,
+                single_pool,
+            )
+        },
         |_, buckets| {
             for bucket in buckets {
                 writer.push_locator_bucket(bucket.bucket, &bucket.locators)?;
@@ -1888,11 +1911,21 @@ fn stream_merge_overflow_locators(
     let slice_bits = choose_slice_bits(overflow_seeds, out_bucket_bits.min(10));
     let slices = 1usize << slice_bits;
     let (workers, window) = slice_plan(active, pool.current_num_threads());
+    let single_pool = (slices == 1).then_some(pool);
     run_sliding_slices(
         slices,
         workers,
         window,
-        |slice| encode_locator_slice(active, true, slice, slice_bits, out_bucket_bits),
+        |slice| {
+            encode_locator_slice(
+                active,
+                true,
+                slice,
+                slice_bits,
+                out_bucket_bits,
+                single_pool,
+            )
+        },
         |_, buckets| {
             for bucket in buckets {
                 writer.push_overflow_locator_bucket(bucket.bucket, &bucket.locators)?;
@@ -1903,6 +1936,7 @@ fn stream_merge_overflow_locators(
     Ok(writer)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_sketch_slice(
     active: &[ActiveInput<'_>],
     overflow: bool,
@@ -1911,11 +1945,12 @@ fn encode_sketch_slice(
     out_bucket_bits: u32,
     colors: &ColorTable,
     record_keys: bool,
+    single_pool: Option<&rayon::ThreadPool>,
 ) -> Result<Vec<EncodedSketchBucket>, IndexError> {
     let shift = TIER_KEY_BITS - slice_bits;
     let key_start = (slice as u64) << shift;
     let key_end = ((slice as u64) + 1) << shift;
-    let inputs = read_active_slices(active, slice, |input| {
+    let inputs = read_active_slices(active, slice, single_pool, |input| {
         read_sketch_slice(input, overflow, key_start..key_end)
     })?;
     let check_bits = TIER_KEY_BITS - out_bucket_bits;
@@ -1988,11 +2023,12 @@ fn encode_locator_slice(
     slice: usize,
     slice_bits: u32,
     out_bucket_bits: u32,
+    single_pool: Option<&rayon::ThreadPool>,
 ) -> Result<Vec<EncodedLocatorBucket>, IndexError> {
     let shift = TIER_KEY_BITS - slice_bits;
     let key_start = (slice as u64) << shift;
     let key_end = ((slice as u64) + 1) << shift;
-    let inputs = read_active_slices(active, slice, |input| {
+    let inputs = read_active_slices(active, slice, single_pool, |input| {
         read_locator_slice(input, overflow, key_start..key_end)
     })?;
     // Track per-input pair cursor (each seed is visited strictly once in ascending seed_idx order).
@@ -3412,9 +3448,8 @@ mod tests {
 
     #[test]
     fn slices_run_parallel() {
-        // Verify 4 workers overlap inside `produce` without nested Rayon serialization.
-        let gate = (Mutex::new((0usize, 0usize)), Condvar::new());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // A 4-party barrier only completes when 4 workers overlap inside `produce`.
+        let barrier = Barrier::new(4);
         let mut seen = Vec::new();
         run_sliding_slices(
             16,
@@ -3422,24 +3457,7 @@ mod tests {
             8,
             |slice| {
                 if slice < 4 {
-                    let mut state = gate.0.lock().unwrap();
-                    state.0 += 1;
-                    state.1 = state.1.max(state.0);
-                    if state.1 >= 4 {
-                        gate.1.notify_all();
-                    }
-                    while state.1 < 4 {
-                        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now())
-                        else {
-                            break;
-                        };
-                        let (next, res) = gate.1.wait_timeout(state, rem).unwrap();
-                        state = next;
-                        if res.timed_out() {
-                            break;
-                        }
-                    }
-                    state.0 -= 1;
+                    barrier.wait();
                 }
                 Ok(slice * 3)
             },
@@ -3449,7 +3467,6 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(gate.0.lock().unwrap().1, 4);
         assert_eq!(seen.len(), 16);
         for (slice, &(got, val)) in seen.iter().enumerate() {
             assert_eq!((got, val), (slice, slice * 3));
