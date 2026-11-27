@@ -12,6 +12,7 @@ See [README.md](README.md) for installation and CLI usage, and [BENCHMARKS.md](B
 
 ## Contents
 
+- [Why jam-rs is faster than other tools](#why-jam-rs-is-faster-than-other-tools)
 - [Seeding and the overflow tier](#seeding-and-the-overflow-tier)
 - [The three stages of `jam search`](#the-three-stages-of-jam-search)
 - [Stage 3 alignment and decision algorithms](#stage-3-alignment-and-decision-algorithms)
@@ -22,7 +23,26 @@ See [README.md](README.md) for installation and CLI usage, and [BENCHMARKS.md](B
 - [S3 storage, caching, and warming](#s3-storage-caching-and-warming)
 - [Distributed search servers (`jam serve`)](#distributed-search-servers-jam-serve)
 - [Streaming resharding (`jam index reshard`)](#streaming-resharding-jam-index-reshard)
-- [Inspirations, tradeoffs, and references](#inspirations-tradeoffs-and-references)
+- [What is established, adapted, or new](#what-is-established-adapted-or-new)
+- [References](#references)
+
+---
+
+## Why jam-rs is faster than other tools
+
+On 8 physical cores and 16 GiB RAM with cold network storage, jam-rs builds indexes 20x to 45x faster than `LexicMap` and searches 3x to 950x faster than `LexicMap`, `megablast`, and `minimap2` at matched accuracy (see [BENCHMARKS.md](BENCHMARKS.md)). That gap is not one micro-optimization; it comes from avoiding work that other index designs have to perform.
+
+- **Why `minimap2` slows down at database scale**: `minimap2` builds an uncolored flat minimizer table designed for RAM-resident reference genomes. Across 1,000+ assemblies inside a 16 GiB budget, it must split into multipart indexes (`-I 1500M`, ~793 GB on `n1000`) and stream hundreds of gigabytes off storage on every query.
+- **Why `megablast` slows down**: `BLAST` scans dense lookup tables and large sequence volumes without a colored minimizer funnel, reading gigabytes of index and database blocks and saturating OS page cache on cold storage.
+- **Why `LexicMap` builds larger and reads more**: `LexicMap` (Shen et al., 2025) indexes variable-length prefixes across 20,000 lexicographic masks, producing a ~971 GB GTDB index in 10 h 21 min (~258 GB on `n1000` in 3 h 38 min). Queries must probe across mask partitions and materialize larger candidate sets (`5.5-6.5 GiB` RSS on GTDB `Plasmid` and `16S`).
+
+jam-rs compounds five reductions on top of each other:
+
+1. **16x query-probe rejection in RAM**: Because 99.84% of indexed minimizers have `hash >> 60 == 0` while 93.75% of uniform query probes have `hash >> 60 != 0`, the tiny in-RAM overflow Bloom filter discards ~15 out of 16 query probes with zero disk or S3 I/O.
+2. **Compact single-pass indexes**: Canonical minimizers (`k = 25, w = 100`), Elias-Fano buckets, escape-patched color IDs, and implicit singletons shrink GTDB to 472 GB (built in 31 min, `42.1 GiB` peak RSS) with no multi-mask suffix sorting.
+3. **Megabytes read instead of gigabytes**: The three-stage funnel drops >99% of entries in Stage 1 (Sketch), filters hash collisions in Stage 2 (Locate), and reads only touched 4 KiB `.jamseq` blocks in Stage 3 (coalescing header + contig table into one read). Searching `SecY` across 401,883 GTDB genomes reads only `~0.45 GB` from a `472 GB` index (< 0.1%).
+4. **Adaptive lookup depth (`--max-miss`)**: High-identity or long queries run cheap exact lookups (Level 0) and only pay for mismatch or indel neighbors when a short or divergent query mathematically needs them.
+5. **Dual SIMD alignment kernels and inverted screening**: Rebased 16-lane AVX2 Gotoh DP (`Offset16`), 8-lane AVX2 WFA (`O(n * s)` on near-identical gaps), and X-drop repeat walks keep Stage-3 CPU low even on 80,000+ hits (`16S`), while `jam screen` flips the index completely for metagenome-vs-catalog screening.
 
 ---
 
@@ -30,19 +50,17 @@ See [README.md](README.md) for installation and CLI usage, and [BENCHMARKS.md](B
 
 Each indexed unit in jam-rs is called an *entry*: one FASTA file by default, or one FASTA record with `--singleton`. `jam search` refers to indexed entries as *assemblies*; `jam screen` refers to indexed targets as *entries* and the streamed input files as *assemblies*.
 
-### Canonical minimizers and two-stack windowing
+### Canonical minimizers and block prefix/suffix windowing
 
-Indexing every k-mer across 400,000+ assemblies would require tens of terabytes. Instead, jam-rs samples canonical **minimizers**, the sliding-window fingerprinting technique introduced by `Winnowing` (Schleimer et al., 2003) and Roberts et al. (2004) and widely used across genomics tools such as `minimap2`, `Kraken 2`, and `MashMap`.
+Indexing every k-mer across 400,000+ assemblies would require tens of terabytes. Instead, jam-rs samples canonical **minimizers**, the sliding-window fingerprinting scheme introduced in `Winnowing` (Schleimer et al., 2003) and Roberts et al. (2004), and widely used in `minimap2` (Li, 2018), `Kraken 2` (Wood et al., 2019), and `MashMap`.
 
-Input contigs are first scanned in 32-byte AVX2 chunks to isolate clean `A/C/G/T` runs. Each k-mer is 2-bit encoded, canonicalized against its reverse complement, and hashed to 64 bits with `jamhash`.
+Input contigs are scanned in 32-byte AVX2 chunks to isolate clean `A/C/G/T` runs. Each k-mer is 2-bit encoded, canonicalized against its reverse complement, and hashed to 64 bits with `jamhash`.
 
-To pick the smallest hash (leftmost on ties) in every sliding window of `w` k-mers, jam-rs uses a **two-stack monotonic queue** (`StreamingMinimizer`), a classic streaming-window trick also used in high-throughput minimizer extractors and stream databases:
+To find the leftmost minimum hash in every sliding window of `w` k-mers, `StreamingMinimizer` uses the **fixed-block prefix/suffix (two-stack) sliding-window minimum** algorithm. This technique originated in image filtering (van Herk, 1992; Gil & Werman, 1993), was formalized for general stream aggregation as Two-Stacks (Tangwongsan et al., 2015), and was recently popularized for high-speed genomic minimizers by `simd-minimizers` (Groot Koerkamp & Martayan, 2025):
 
-1. New hashes push onto an `incoming` stack, keeping a running minimum `in_min`.
-2. When the window advances, the oldest entry pops from an `outgoing` stack, where each slot already stores the suffix minimum from that slot to the bottom of `outgoing`.
-3. When `outgoing` empties, `incoming` is reversed onto `outgoing` in one linear sweep, recomputing suffix minima.
-
-Every window minimum is then `min(in_min, outgoing.top_min)`: amortized `O(1)` per base with sequential memory access, no heap allocations, and predictable branches.
+1. Incoming hashes fill a fixed `w`-element buffer `ring[0..w]` while updating a running `prefix_min`.
+2. Once every `w` items (`start_block`, marked `#[cold]`), a backward sweep computes `suffix_min[s] = min(ring[s..w])`.
+3. For every window straddling the block boundary, the minimum is `min(suffix_min[next_slot], prefix_min)`: one comparison per k-mer, L1-resident, with zero per-run allocations and no deque pointer branches.
 
 Assembly indexes default to `k = 25, w = 100`. That cuts seed count by ~50x while guaranteeing at least one seed inside every continuous `w + k - 1 = 124` bp match.
 
@@ -50,13 +68,13 @@ Singleton indexes for `jam screen` default to denser seeds (`k = 21, w = 10`). B
 
 ### Entropy salting for low-complexity DNA
 
-Homopolymers and dinucleotide repeats break naive minimizers. If a simple repeat happens to hash low, it wins every surrounding window and dumps millions of locations into a single index bucket.
+Homopolymers and dinucleotide repeats distort ordinary minimizers. If a simple repeat hashes low, it wins every surrounding window and dumps millions of locations into one index bucket.
 
-Simply discarding low-complexity k-mers has its own flaw: repeat-rich queries would lose all seeds across those regions.
+Shannon entropy (Shannon, 1948) is widely used to filter low-complexity k-mers in tools such as `BBDuk`, `KrakenUniq`, and `Kmask`, which typically discard or hard-mask low-entropy k-mers. Simply dropping them has a drawback: repeat-rich queries lose all seeds across those regions.
 
-jam-rs handles both issues with **entropy salting**. Rather than computing floating-point logarithms per k-mer, `Seeder` precomputes a `(k + 1)^3` bitset at startup. During indexing, bit-parallel `count_ones` on the 2-bit k-mer extracts `(count_A, count_C, count_G)` in a few integer instructions and looks up whether Shannon entropy reaches `1.0` bit in `O(1)`.
+jam-rs adapts entropy filtering into **entropy salting** (a jam-rs-specific design). Rather than computing floating-point logarithms per k-mer, `Seeder` precomputes a `(k + 1)^3` bitset at startup. During indexing, bit-parallel `count_ones` on the 2-bit k-mer extracts `(count_A, count_C, count_G)` in a few integer instructions and checks the `1.0`-bit Shannon entropy threshold in `O(1)`.
 
-K-mers below `1.0` bit never enter normal minimizer windows. Instead, contiguous low-complexity runs feed into a separate `StreamingMinimizer` whose emitted hashes are XORed with a fixed salt. On the query side, any k-mer below `1.0` bit gets the same salt, so low-complexity tracts still match each other without polluting ordinary buckets.
+K-mers below `1.0` bit never enter normal minimizer windows. Instead, contiguous low-complexity runs feed a second `StreamingMinimizer` whose emitted hashes are XORed with a fixed salt. On the query side, any k-mer below `1.0` bit gets the same salt, so low-complexity tracts still match each other in a separate hash namespace without polluting normal buckets.
 
 ### Why the overflow tier exists
 
@@ -70,9 +88,9 @@ When a minimizer picks the smallest of `w = 100` uniform 64-bit hashes, the winn
 
 Query lookups behave the opposite way. To stay sensitive under substitutions and indels, `jam search` looks up every query k-mer plus mismatch and indel neighbors rather than taking minimizers. Those probes land uniformly across the 64-bit space, so **15 out of 16 (93.75%)** have `hash >> 60 != 0`.
 
-Threshold sketches such as FracMinHash (`sourmash`) and bottom-k sketches (`Mash`) exploit this asymmetry by keeping only hashes below a cutoff. jam-rs cannot simply drop `hash >> 60 != 0` seeds, because its worst-case `--max-miss` guarantee requires at least one indexed seed in every `w + k - 1` bp span.
+Threshold sketches such as FracMinHash (`sourmash`, Irber et al., 2022) and bottom-k sketches (`Mash`, Ondov et al., 2016) exploit hash ceilings by discarding hashes above a threshold. jam-rs cannot simply drop `hash >> 60 != 0` seeds, because its worst-case `--max-miss` guarantee requires at least one indexed seed in every `w + k - 1` bp span.
 
-High-hash minimizers legitimately occur in three places: short clean runs between `N`s, rare windows whose minimum exceeds `2^60`, and salted low-complexity runs. Splitting stored seeds into two tiers keeps both the minimizer coverage guarantee and FracMinHash-style query rejection:
+High-hash minimizers legitimately occur in short clean runs between `N`s, rare windows whose minimum exceeds `2^60`, and salted low-complexity runs. Splitting stored seeds into two tiers (a core jam-rs design) bridges minimizers and FracMinHash, keeping both the window guarantee and 15/16 query rejection:
 
 ```text
 Query k-mer hash (64-bit)
@@ -108,7 +126,7 @@ Lookups run in batches and absent keys are discarded immediately. That keeps RAM
 
 Matching keys resolve their color sets to entry IDs. Seeds shared by many assemblies (more than 1% of entries with a minimum of 32, or above the seed-hit memory cap) are deferred as *frequent seeds*.
 
-This follows the same selective posting-list deferral principle used in web search engines (such as `Lucene` / WAND) and `minimap2`'s `-f` high-frequency minimizer filter. Unlike `minimap2`, which drops the most frequent seeds outright, jam-rs defers them and folds them back in for Stage-1 survivors so conserved regions never lose seed counts.
+Skipping high-frequency terms early is standard in web search engines (`Lucene`, WAND; Broder et al., 2003) and in `minimap2`'s `-f` high-occurrence minimizer filter. jam-rs adapts this by *deferring* rather than discarding frequent seeds and folding them back in for Stage-1 survivors, so conserved loci never lose seed support.
 
 Each candidate gets a containment estimate and a `CoverageBound`: the most query bases it could still cover if every unseeded gap held matching sequence up to the modeled gap allowance. Entries that cannot reach `-c` are dropped before reading locators.
 
@@ -134,12 +152,12 @@ Looking up every 4th window position cuts hash probes by 4x while guaranteeing a
 
 ### Colinear chaining and X-drop diagonal walks
 
-Normal k-mers pass into dynamic-programming colinear chaining (`max_gap = 5,000` bp, `min_anchors = 3`, or single-anchor chains on queries up to `1,000` bp). This follows the seed-and-chain formulation popularized by `minimap2` (Li, 2018) and shared by long-read aligners such as `Winnowmap` and `Unimap`. Chaining buffers cap at `64 MiB` per window so repetitive windows cannot explode memory.
+Normal k-mers pass into dynamic-programming colinear chaining (`max_gap = 5,000` bp, `min_anchors = 3`, or single-anchor chains on queries up to `1,000` bp). This adopts the seed-and-chain formulation of `minimap2` (Li, 2018), also used in `Winnowmap` and `Unimap`. Chaining buffers cap at `64 MiB` per window so repetitive windows cannot explode memory.
 
 When a k-mer occurs too often in the query (above the per-window `anchor_budget` cutoff) or a circular repeat lands on many diagonals at once, anchor pairs grow quadratically and stall chaining. Those k-mers bypass chaining and run through **dense diagonal walks**:
 
 1. **Match-start filtering**: Only positions where the immediately preceding base differs from the query start a walk. Long identical runs therefore emit one start instead of thousands.
-2. **X-drop ungapped extension**: Starts sort by `(strand, diagonal)` (modulo `query_length` for `--circular`) and extend ungapped with **X-drop**, the hit-extension technique from `BLAST` (Altschul et al., 1990, 1997), also used in `LAST` and `MMseqs2`. Each copy of a repeat becomes one walk on its own diagonal.
+2. **X-drop ungapped extension**: Starts sort by `(strand, diagonal)` (modulo `query_length` for `--circular`) and extend ungapped with **X-drop**, the classic hit-extension technique from `BLAST` (Altschul et al., 1990, 1997), also used in `LAST` and `MMseqs2`. Each copy of a repeat becomes one walk on its own diagonal.
 3. **Nearest-neighbor gap joining**: Short walks separated by divergent sequence link to their nearest walk on each side. Only the divergent gaps between linked walks are aligned, sharing results through a bounded 32-shard lock-striped gap cache.
 4. **Envelope containment pruning (`StrandBoxes`)**: When walks require gapped re-alignment, previously solved optimal DP boxes (`DenseOptimum`) are indexed in 32-box bounding envelopes with monotonic prefix maxima. Any later walk whose search box falls inside an already-solved optimum skips redundant alignment in `O(log K)`.
 
@@ -151,7 +169,7 @@ Base-level alignment uses exact affine-gap scoring (`+2` match, `-3` mismatch, `
 
 Local chain extensions and drifting chains (`max_drift = 1,024`) run banded 3-state affine-gap DP (Gotoh, 1982), the standard recurrence behind `BLAST`, `minimap2` (`ksw2`), and `Parasail`.
 
-Like anti-diagonal SIMD implementations in `ksw2` (Suzuki & Kasahara, 2018) and `Farrar` (2007), jam-rs evaluates cells along anti-diagonal wavefronts so all cells in a wave are independent. Where `ksw2` packs narrow `i8` *cell-to-cell differences*, jam-rs packs 16 `i16` *offsets* per 256-bit AVX2 register (`Offset16`) relative to a moving scalar `base`:
+Like anti-diagonal SIMD implementations in `Farrar` (2007) and `libgaba`/`ksw2` (Suzuki & Kasahara, 2018), jam-rs evaluates cells along anti-diagonal wavefronts so all cells in a wave are independent. Where `ksw2` packs narrow `i8` *cell-to-cell differences*, jam-rs adapts the approach with 16 `i16` *offsets* per 256-bit AVX2 register (`Offset16`) relative to a moving scalar `base`:
 
 ```text
 true_score(cell) = base + offset_i16(cell)   (16 lanes per AVX2 register = 2x i32 width)
@@ -167,13 +185,13 @@ Unreachable or zeroed cells far below the base saturate to `i16::MIN`. Because a
 
 Holding full traceback tables for long windows would allocate gigabytes. jam-rs caps resident traceback cells at `4,000,000` per pass and stores periodic wave checkpoints.
 
-During traceback, segments beyond the resident window recompute forward from the nearest checkpoint. This is the classic space-time tradeoff introduced by Hirschberg (1975) and Myers & Miller (1988) (also used in memory-bounded aligners such as `BiWFA`), keeping peak alignment RAM flat regardless of contig length.
+During traceback, segments beyond the resident window recompute forward from the nearest checkpoint. This uses the space-time divide-and-conquer principle of Hirschberg (1975) and Myers & Miller (1988) (also used in memory-bounded aligners such as `BiWFA`; Marco-Sola et al., 2023), keeping peak alignment RAM flat regardless of contig length.
 
 #### Exact AVX2 Wavefront Alignment (WFA)
 
 For fixed-end global gaps between anchors or joined walks, sequences are usually very similar. Running banded Gotoh DP still visits `O(n * band)` cells even when only a handful of edits separate the two sides.
 
-jam-rs therefore uses exact affine-gap **Wavefront Alignment** (Marco-Sola et al., 2021, `WFA2-lib`), now widely adopted in pangenome aligners (`pggb`, `vg`). WFA advances wavefronts indexed by edit penalty `s` using longest-common-prefix jumps along diagonals, taking `O(n * s)` time instead of `O(n * m)`.
+jam-rs therefore adopts exact affine-gap **Wavefront Alignment** (Marco-Sola et al., 2021, `WFA2-lib`), widely used in pangenome aligners (`pggb`, `vg`). WFA advances wavefronts indexed by edit penalty `s` using longest-common-prefix jumps along diagonals, taking `O(n * s)` time instead of `O(n * m)`.
 
 Wavefronts with diagonal span `>= 16` dispatch 8-lane AVX2 transition loops. When a gap is heavily diverged and exceeds penalty `512`, jam-rs switches back to banded DP so worst-case runtime stays bounded.
 
@@ -187,7 +205,7 @@ Fetching full megabase contigs upfront would defeat Stage-2 windowing, yet fixed
 
 Alignments often extend a few noisy bases past a true boundary or bridge two conserved domains across an unrelated insertion. Naive end-trimming or fixed sliding windows miss nested high-identity stretches.
 
-To trim alignments to maximal local stretches meeting `--stretch-identity` `I` (default: `--identity`) and `--stretch-length` (default `40`), jam-rs uses the linear-time maximal-scoring segment algorithm of **Ruzzo and Tompa (1999)**, widely used in sequence homology scoring and CpG-island/compositional segmentation:
+To trim alignments to maximal local stretches meeting `--stretch-identity` `I` (default: `--identity`) and `--stretch-length` (default `40`), jam-rs adapts the linear-time maximal-scoring segment algorithm of **Ruzzo and Tompa (1999)**, used in compositional segmentation and homology scoring:
 
 1. Each CIGAR run converts into exact fixed-point `i128` scores scaled by `10^9` (`+(1 - I)` per match column, `-I` per mismatch or indel). Integer scaling eliminates floating-point drift on boundary ties.
 2. A single pass over match runs maintains a stack of candidate segments with `left`-pointer jumps pointing to the rightmost earlier candidate with a lower prefix score.
@@ -213,7 +231,7 @@ Surviving fragments assemble into a non-overlapping **mosaic** where every query
 3. **Best single fragment**: if coverage is now short, test the highest-coverage single fragment that qualifies on its own (rescuing full slightly diverged copies shadowed by a short repeat).
 4. **Best single contig**: otherwise test the qualifying fragments of the single highest-coverage contig.
 
-Low-complexity query stretches are flagged with **DUST** masking (`sdust`, Morgulis et al., 2006), using the same 64-bp window and score limit `20` as `NCBI BLAST` and `minimap2`. Masked bases still count toward coverage and identity inside real matches, but at least half of required coverage must come from unmasked normal bases so simple repeats cannot pass on their own.
+Low-complexity query stretches are flagged with **DUST** masking (`sdust`, Morgulis et al., 2006), using the same 64-bp window and score limit `20` as `NCBI BLAST` and `minimap2`. Instead of hard-masking seeds out of alignments, jam-rs counts masked bases toward coverage and identity inside real hits while requiring at least half of required coverage from unmasked normal bases.
 
 #### Memory-bounded solo retries
 
@@ -305,11 +323,11 @@ NAME.jam (CRC-32 verified per page and per section)
 +-------------------------------------------------------------------------------+
 ```
 
-Every section layout targets small range reads and compact memory, drawing heavily on inverted-index compression from search engines and colored k-mer indexes:
+Every section layout targets small range reads and compact memory, drawing on inverted-index compression from search engines and colored k-mer indexes:
 
 - **Fixed-size bucketed pages**: Both tiers split 44-bit keys across `2^bucket_bits` buckets (`8 <= bucket_bits <= 28`), leaving at least 16 check bits per seed. Packing buckets onto fixed `64 KiB` pages means a single range read fetches a whole bucket without spilling across adjacent pages.
-- **Hybrid Elias-Fano checks (Sections 0 and 1)**: Sorted check values use **Elias-Fano coding** (Elias, 1974; Fano, 1971), the monotone list encoding used in search engines (`PISA`), graph compressors (`WebGraph`), and k-mer indexes (`Fulgor`, `SSHash`). Each check splits into unary high bits and fixed-width low bits; lookups jump directly to the target high-bit group, scanning linearly for `< 8` items and switching to binary search at `>= 8`.
-- **Escape-patched color IDs**: Bucket color-set IDs borrow exception patching from **PForDelta** (Zukowski et al., 2006), widely used in columnar engines (`Apache Parquet`, `DuckDB`, `ClickHouse`) and posting lists. Each bucket chooses the space-optimal bit width `w` jointly with `escapes` outliers: values below `(1 << w) - escapes` pack inline in `w` bits, while rare large IDs index into a compact 1-to-4-byte little-endian escape table so outliers never widen normal seeds.
+- **Hybrid Elias-Fano checks (Sections 0 and 1)**: Sorted check values use **Elias-Fano coding** (Fano, 1971; Elias, 1974), the monotone list encoding used in search engines (`PISA`), graph compressors (`WebGraph`), and k-mer indexes (`Fulgor`, `SSHash`). Each check splits into unary high bits and fixed-width low bits; lookups jump directly to the target high-bit group, scanning linearly for `< 8` items and switching to binary search at `>= 8`.
+- **Escape-patched color IDs**: Bucket color-set IDs adapt exception patching from **PForDelta** (Zukowski et al., 2006), widely used in columnar engines (`Apache Parquet`, `DuckDB`, `ClickHouse`) and posting lists. Each bucket chooses the space-optimal bit width `w` jointly with `escapes` outliers: values below `(1 << w) - escapes` pack inline in `w` bits, while rare large IDs index into a compact 1-to-4-byte little-endian escape table so outliers never widen normal seeds.
 - **Split-block overflow Bloom filter (Section 2)**: Uses the 256-bit cache-line-aligned split-block Bloom filter of Putze, Sanders, and Singler (2009), standardized in `Apache Parquet` and used in `RocksDB` and `DuckDB` (`8 x u32` words, `14` bits/seed). Every negative probe touches at most one 64-byte CPU cache line.
 - **Implicit singleton colors (Sections 3 and 4)**: Following colored k-mer indexes such as `Fulgor` (Fan et al., 2024) and `Themisto` (Alanko et al., 2023), IDs `0..entries` represent single-entry sets `{id}` in zero bytes because most minimizers occur in only one assembly.
 - **Block-partitioned color offsets**: Shared color sets are deduplicated and sorted by descending frequency so common sets get the narrowest IDs, then varint-delta encoded in Section 4. Their offsets in Section 3 use 256-set **partitioned Elias-Fano** blocks (Ottaviano & Venturini, 2014) with 16-byte directory entries `(base_offset, block_start)`, so lookups decode only touched blocks.
@@ -382,7 +400,7 @@ Running `jam search` from the CLI works well for batch jobs, but each invocation
 
 - **Sharding across machines**: Split large collections with `jam index reshard --shards N`, start one `jam serve` process per shard, and pass `--peer NODE_ID@ADDRESS` to one coordinator. Clients talk only to the coordinator and get the exact same output formats as local search.
 - **Bounded streaming fan-out and fault isolation**: The coordinator searches its own shard and all peers concurrently, forwarding hits through a bounded `256`-reply queue so a slow client applies backpressure instead of filling server RAM. If one peer times out or fails, only its shard reports an error while healthy shards complete normally.
-- **Cluster-wide Stage-3 work stealing**: Biological queries often cluster in one taxonomic shard (for example, all genomes of one species landing on one peer), creating straggler skew much like skewed partitions in distributed SQL engines (`Trino`, `Spark`). Extending Cilk/Rayon-style work stealing across peers, busy shards offer Stage-3 alignment tasks through the coordinator to idle nodes, which run them on a dedicated `steal_pool` with cached `PreparedQuery` tables.
+- **Cluster-wide Stage-3 work stealing**: Biological queries often cluster in one taxonomic shard (for example, all genomes of one species landing on one peer), creating straggler skew much like skewed partitions in distributed SQL engines (`Trino`, `Spark`). Extending work stealing (Blumofe & Leiserson, 1999) across network peers, busy shards offer Stage-3 alignment tasks through the coordinator to idle nodes, which run them on a dedicated `steal_pool` with cached `PreparedQuery` tables.
 - **Fast-lane isolation for interactive queries**: With `--searches >= 2`, queries up to `250 kb` get a reserved fast lane and dedicated Rayon pool so a long megabase search cannot stall short gene or plasmid lookups. Stage-3 memory budgets scale dynamically with active search count and live cgroup headroom.
 - **Live S3 refresh**: When a served S3 shard is replaced in place (ETag mismatch), `jam serve` reopens the new version automatically without restarting the process.
 
@@ -399,31 +417,69 @@ Merging hundreds of batch builds or rebalancing multi-terabyte shards through te
 
 ---
 
-## Inspirations, tradeoffs, and references
+## What is established, adapted, or new
 
-jam-rs combines techniques from bioinformatics, search engines, and columnar storage engines, adapting each for cold network I/O and bounded RAM.
+Most components in jam-rs build on well-tested ideas from bioinformatics, search engines, and storage systems. The table below separates established algorithms, jam-rs adaptations, and parts that are specific to jam-rs:
 
-### Seeding, sketching, and hash-space filtering
+| Component | Status | Lineage / Used elsewhere | What jam-rs changes or adds |
+| --- | --- | --- | --- |
+| Canonical minimizers + block prefix/suffix queue | Established | `Winnowing`, `minimap2`, `Kraken 2`, `simd-minimizers`, Two-Stacks | Fixed L1-resident `ring`/`suffix_min` buffers with AVX2 ACGT scanning |
+| Entropy salting (`< 1.0` bit) | Adapted / jam-rs | Shannon entropy filtering (`BBDuk`, `KrakenUniq`, `Kmask`) | O(1) `(k+1)^3` bitset lookup; salts low-complexity minimizers into a separate namespace instead of dropping them |
+| Two-tier Main + Bloom-guarded Overflow split | New in jam-rs | Bridges minimizers (`minimap2`) and FracMinHash (`sourmash`) | Exploits `1 - (15/16)^100 = 99.84%` to reject 15/16 query probes in RAM while keeping the `w + k - 1` gap bound and 48 effective bits in 44 stored bits |
+| Explicit `--max-miss` model + `CoverageBound` | New in jam-rs | Probabilistic sensitivity planning | Exact hypergeometric DP over disjoint blocks (`[R, 2R - 1]`), 4-level adaptive neighbor lookup, and monotonic query-only gap pruning |
+| Frequent-seed deferral | Adapted | `Lucene`/WAND posting skipping, `minimap2 -f` | Defers rather than drops high-frequency seeds, folding them back in for Stage-1 survivors |
+| Colinear chaining + X-drop repeat walks | Adapted | `minimap2` chaining, `BLAST`/`LAST`/`MMseqs2` X-drop | Match-start filtering, nearest-neighbor gap joining with 32-shard cache, and `StrandBoxes` `O(log K)` containment pruning |
+| Rebased 16-lane `i16` AVX2 Gotoh DP | Adapted | Gotoh (1982), Farrar (2007), `ksw2` difference DP | Uses `i16` offsets from a moving scalar wave base (`Offset16`) with automatic exact `i32` fallback, plus 4M-cell checkpointed traceback |
+| 8-lane AVX2 Wavefront Alignment (WFA) | Established | `WFA2-lib`, `pggb`, `vg` | Dispatched on fixed-end gaps with banded-DP fallback above penalty `512` |
+| Exact Ruzzo-Tompa cuts + 4-tier mosaic + DUST | Adapted | Ruzzo & Tompa (1999), `BLAST`/`minimap2` `sdust` | `10^9`-scaled `i128` exact identity cuts, 4-tier fallback rescuing shadowed full copies, >= 50% unmasked coverage rule |
+| Elias-Fano, PForDelta escapes, colored sets, split-block Bloom | Established | `PISA`, `Fulgor`, `Themisto`, `Parquet`, `DuckDB`, `RocksDB` | Combined onto fixed 64 KiB lazily CRC-checked pages for single-request remote reads |
+| S3 engine, Part-1-last resharding, peer Stage-3 work stealing | Adapted / jam-rs | `DuckDB`/`ClickHouse` S3 coalescing, `CacheLib`/`foyer`, Cilk work stealing | Zero-`HEAD` ETag-bound handles, header-first warming, zero-temp-file multipart resharding, QUIC (`iroh`) peer stealing |
+| Inverted `jam screen` + `.jamfilter` | New in jam-rs | Reverse catalog screening over the same Stage 2/3 engine | Shared `mmap` split-block Bloom filter, multi-pool 16-thread scaling, reusable scratch tables, `--closest-margin` attribution |
 
-- **Minimizers (`Winnowing`, `minimap2`, `Kraken 2`)**: Schleimer, Wilkerson, and Aiken (2003) and Roberts et al. (2004) introduced sliding-window minimizers; Li (2018, `minimap2`) established canonical minimizers for fast genomic mapping. jam-rs adds O(1) bitset entropy checks and low-complexity salting (`< 1.0` bit) so repeats neither flood normal buckets nor vanish from the index.
-- **FracMinHash and threshold sketches (`sourmash`, `Mash`)**: Irber et al. (2022) showed how keeping only hashes below a ceiling enables fast containment queries without touching high-hash query k-mers. Pure threshold sketches lack a worst-case gap bound, so jam-rs splits minimizers into a Main tier (`hash >> 60 == 0`) and a Bloom-guarded Overflow tier to keep both 15/16 query rejection and the guaranteed `w + k - 1` window bound.
+---
 
-### Seed-and-chain, alignment kernels, and decision rules
+## References
 
-- **Ungapped X-drop and seed-and-chain (`BLAST`, `minimap2`, `LAST`, `MMseqs2`)**: Ungapped X-drop extension comes from `BLAST` (Altschul et al., 1990, 1997), used here for dense repeat walks where quadratic chaining stalls. Colinear anchor chaining and PAF output follow `minimap2` (Li, 2018).
-- **Affine-gap DP, SIMD wavefronts, and checkpointing (`ksw2`, `Parasail`, `BiWFA`)**: Banded 3-state affine-gap alignment follows Gotoh (1982) with anti-diagonal SIMD vectorization (Farrar, 2007; Suzuki & Kasahara, 2018) and checkpointed traceback (Hirschberg, 1975; Myers & Miller, 1988). Instead of `ksw2`'s `i8` difference encoding, jam-rs uses `i16` offsets from a moving scalar base (`Offset16`) with automatic `i32` fallback for bit-identical scores.
-- **Wavefront Alignment (`WFA2-lib`, `pggb`, `vg`)**: Exact `O(n * s)` affine-gap alignment for fixed-end global gaps is adapted from Marco-Sola et al. (2021), vectorized across 8 diagonals with AVX2 and paired with banded DP fallback above penalty `512`.
-- **Maximal-scoring segments and DUST masking (`BLAST`, `minimap2`)**: Exact identity stretch trimming implements Ruzzo and Tompa (1999) in `10^9`-scaled `i128` integers so boundary ties never drift. Low-complexity detection uses `DUST` (`sdust`, Morgulis et al., 2006) with the 64-bp, score-20 defaults, enforced as a >= 50% unmasked coverage rule rather than hard-masking bases out of alignments.
+### Seeding, sketching, and sliding-window algorithms
 
-### Compressed colored indexes and storage systems
+- **Shannon, C. E. (1948).** A mathematical theory of communication. *The Bell System Technical Journal*, 27(3), 379-423. [doi:10.1002/j.1538-7305.1948.tb01338.x](https://doi.org/10.1002/j.1538-7305.1948.tb01338.x)
+- **Schleimer, S., Wilkerson, D. S., & Aiken, A. (2003).** Winnowing: Local algorithms for document fingerprinting. *Proceedings of ACM SIGMOD 2003*, 76-85. [doi:10.1145/872757.872770](https://doi.org/10.1145/872757.872770)
+- **Roberts, M., Hayes, W., Hunt, B. R., Mount, S. M., & Yorke, J. A. (2004).** Reducing storage requirements for biological sequence comparison. *Bioinformatics*, 20(18), 3363-3369. [doi:10.1093/bioinformatics/bth408](https://doi.org/10.1093/bioinformatics/bth408)
+- **van Herk, M. (1992).** A fast algorithm for local minimum and maximum filters on rectangular and octagonal kernels. *Pattern Recognition Letters*, 13(7), 517-521. [doi:10.1016/0167-8655(92)90069-C](https://doi.org/10.1016/0167-8655(92)90069-C)
+- **Gil, J., & Werman, M. (1993).** Computing 2-D min, median, and max filters. *IEEE Transactions on Pattern Analysis and Machine Intelligence*, 15(5), 504-507. [doi:10.1109/34.211471](https://doi.org/10.1109/34.211471)
+- **Tangwongsan, K., Hirzel, M., Schneider, S., & Wu, K.-L. (2015).** General incremental sliding-window aggregation. *Proceedings of the VLDB Endowment*, 8(7), 702-713. [doi:10.14778/2752939.2752940](https://doi.org/10.14778/2752939.2752940)
+- **Ondov, B. D., Treangen, T. J., Melsted, P., Mallonee, A. B., Bergman, N. H., Koren, S., & Phillippy, A. M. (2016).** Mash: fast genome and metagenome distance estimation using MinHash. *Genome Biology*, 17, 132. [doi:10.1186/s13059-016-0997-x](https://doi.org/10.1186/s13059-016-0997-x)
+- **Wood, D. E., Lu, J., & Langmead, B. (2019).** Improved metagenomic analysis with Kraken 2. *Genome Biology*, 20, 257. [doi:10.1186/s13059-019-1891-0](https://doi.org/10.1186/s13059-019-1891-0)
+- **Irber, L., Brooks, P. T., Reiter, T., Pierce-Ward, N. T., Hera, M. R., Koslicki, D., & Brown, C. T. (2022).** Lightweight compositional analysis of metagenomes with FracMinHash and minimum metagenome covers. *bioRxiv*. [doi:10.1101/2022.01.11.475838](https://doi.org/10.1101/2022.01.11.475838)
+- **Groot Koerkamp, R., & Martayan, I. (2025).** SimdMinimizers: Computing random minimizers, fast. *Symposium on Experimental Algorithms (SEA 2025)*, LIPIcs. [doi:10.4230/LIPIcs.SEA.2025.20](https://doi.org/10.4230/LIPIcs.SEA.2025.20)
 
-- **Elias-Fano and partitioned Elias-Fano (`PISA`, `WebGraph`, `Fulgor`, `SSHash`)**: Monotone integer list coding comes from Elias (1974) and Fano (1971), with 256-set block-partitioned color offsets following Ottaviano and Venturini (2014) and inverted-index compression techniques surveyed by Pibiri and Venturini (2021).
-- **Escape-patched bit packing (`PForDelta`, `Apache Parquet`, `DuckDB`, `ClickHouse`)**: Bucket color-set IDs borrow exception patching from Zukowski et al. (2006), choosing the narrowest bit width per bucket and placing rare outliers in a compact 1-to-4-byte escape table.
-- **Colored k-mer indexes (`Fulgor`, `Themisto`)**: Implicit singletons (`0..entries`) and frequency-ranked, deduplicated multi-entry color sets follow Fan et al. (2024) and Alanko et al. (2023), laid out on fixed 64 KiB CRC-checked pages for single-request remote reads.
-- **Split-block Bloom filters (`Apache Parquet`, `RocksDB`, `DuckDB`)**: Both the in-RAM overflow filter (`14` bits/seed) and memory-mapped `.jamfilter` files (`12` bits/seed) use the 256-bit cache-line-aligned layout of Putze, Sanders, and Singler (2009).
-- **Remote object-store reading and caching (`DuckDB`, `ClickHouse`, `CacheLib`, `Trino`)**: Latency-tiered range coalescing, `foyer` hybrid RAM/disk block caching, ETag `If-Match` optimistic locking, and peer-to-peer Stage-3 work stealing draw on established patterns from cloud analytics and distributed query engines.
+### Sequence alignment, segmentation, and masking
 
-### Microbial search context and Rust stack
+- **Altschul, S. F., Gish, W., Miller, W., Myers, E. W., & Lipman, D. J. (1990).** Basic local alignment search tool. *Journal of Molecular Biology*, 215(3), 403-410. [doi:10.1016/S0022-2836(05)80360-2](https://doi.org/10.1016/S0022-2836(05)80360-2)
+- **Altschul, S. F., Madden, T. L., Schäffer, A. A., Zhang, J., Zhang, Z., Miller, W., & Lipman, D. J. (1997).** Gapped BLAST and PSI-BLAST: a new generation of protein database search programs. *Nucleic Acids Research*, 25(17), 3389-3402. [doi:10.1093/nar/25.17.3389](https://doi.org/10.1093/nar/25.17.3389)
+- **Gotoh, O. (1982).** An improved algorithm for matching biological sequences. *Journal of Molecular Biology*, 162(3), 705-708. [doi:10.1016/0022-2836(82)90398-9](https://doi.org/10.1016/0022-2836(82)90398-9)
+- **Hirschberg, D. S. (1975).** A linear space algorithm for computing maximal common subsequences. *Communications of the ACM*, 18(6), 341-343. [doi:10.1145/360825.360861](https://doi.org/10.1145/360825.360861)
+- **Myers, E. W., & Miller, W. (1988).** Optimal alignments in linear space. *CABIOS (Bioinformatics)*, 4(1), 11-17. [doi:10.1093/bioinformatics/4.1.11](https://doi.org/10.1093/bioinformatics/4.1.11)
+- **Farrar, M. (2007).** Striped Smith-Waterman speeds database searches six times over other SIMD implementations. *Bioinformatics*, 23(2), 156-161. [doi:10.1093/bioinformatics/btl582](https://doi.org/10.1093/bioinformatics/btl582)
+- **Suzuki, H., & Kasahara, M. (2018).** Introducing difference recurrence relations for faster semi-global alignment of long sequences. *BMC Bioinformatics*, 19(Suppl 1), 45. [doi:10.1186/s12859-018-2014-8](https://doi.org/10.1186/s12859-018-2014-8)
+- **Li, H. (2018).** Minimap2: pairwise alignment for nucleotide sequences. *Bioinformatics*, 34(18), 3094-3100. [doi:10.1093/bioinformatics/bty191](https://doi.org/10.1093/bioinformatics/bty191)
+- **Marco-Sola, S., Moure, J. C., Moreto, M., & Espinosa, A. (2021).** Fast gap-affine pairwise alignment using the wavefront algorithm. *Bioinformatics*, 37(4), 456-463. [doi:10.1093/bioinformatics/btaa777](https://doi.org/10.1093/bioinformatics/btaa777)
+- **Marco-Sola, S., Eizenga, J. M., Guarracino, A., Paten, B., Garrison, E., & Moreto, M. (2023).** Optimal gap-affine alignment in O(s) space. *Bioinformatics*, 39(2), btad074. [doi:10.1093/bioinformatics/btad074](https://doi.org/10.1093/bioinformatics/btad074)
+- **Ruzzo, W. L., & Tompa, M. (1999).** A linear time algorithm for finding all maximal scoring subsequences. *Proceedings of ISMB 1999*, 234-241.
+- **Morgulis, A., Gertz, E. M., Schäffer, A. A., & Agarwala, R. (2006).** A fast and symmetric DUST implementation to mask low-complexity DNA sequences. *Journal of Computational Biology*, 13(5), 1028-1040. [doi:10.1089/cmb.2006.13.1028](https://doi.org/10.1089/cmb.2006.13.1028)
 
-- **Large-scale sequence search (`LexicMap`, `BLAST`, `MMseqs2`)**: `LexicMap` (Shen et al., 2024), `BLAST`, and `MMseqs2` (Steinegger and Söding, 2017) shaped the benchmark queries and sensitivity targets. jam-rs diverges by modeling miss probability explicitly (`--max-miss`) instead of fixing seed cutoffs, and by treating byte-range S3 and distributed QUIC serving as first-class storage layers.
+### Compressed indexes, Bloom filters, and search systems
+
+- **Fano, R. M. (1971).** On the number of bits required to implement an associative memory. *MIT Project MAC Memorandum 61*.
+- **Elias, P. (1974).** Efficient storage and retrieval by content and address of static files. *Journal of the ACM*, 21(2), 246-260. [doi:10.1145/321812.321820](https://doi.org/10.1145/321812.321820)
+- **Broder, A. Z., Carmel, D., Herscovici, M., Soffer, A., & Zien, J. (2003).** Efficient query evaluation using a two-level retrieval process (`WAND`). *Proceedings of ACM CIKM 2003*, 426-434. [doi:10.1145/956863.956944](https://doi.org/10.1145/956863.956944)
+- **Zukowski, M., Héman, S., Nes, N., & Boncz, P. (2006).** Super-scalar RAM-CPU cache compression (`PForDelta`). *Proceedings of IEEE ICDE 2006*, 59. [doi:10.1109/ICDE.2006.150](https://doi.org/10.1109/ICDE.2006.150)
+- **Putze, F., Sanders, P., & Singler, J. (2009).** Cache-, hash-, and space-efficient Bloom filters. *ACM Journal of Experimental Algorithmics*, 14, Article 4. [doi:10.1145/1498698.1594230](https://doi.org/10.1145/1498698.1594230)
+- **Ottaviano, G., & Venturini, R. (2014).** Partitioned Elias-Fano indexes. *Proceedings of ACM SIGIR 2014*, 273-282. [doi:10.1145/2600428.2609615](https://doi.org/10.1145/2600428.2609615)
+- **Pibiri, G. E., & Venturini, R. (2021).** Techniques for inverted index compression. *ACM Computing Surveys*, 53(6), 125. [doi:10.1145/3415148](https://doi.org/10.1145/3415148)
+- **Alanko, J. N., Vuohtoniemi, J., Mäklin, T., & Puglisi, S. J. (2023).** Themisto: a scalable colored k-mer index for sensitive pseudoalignment against hundreds of thousands of bacterial genomes. *Bioinformatics*, 39(Suppl 1), i260-i269. [doi:10.1093/bioinformatics/btad233](https://doi.org/10.1093/bioinformatics/btad233)
+- **Fan, J., Khan, J., Singh, N. P., Pibiri, G. E., & Patro, R. (2024).** Fulgor: a fast and compact k-mer index for large-scale matching and color queries. *Algorithms for Molecular Biology*, 19, 3. [doi:10.1186/s13015-024-00251-9](https://doi.org/10.1186/s13015-024-00251-9)
+- **Steinegger, M., & Söding, J. (2017).** MMseqs2 enables sensitive protein sequence searching for the analysis of massive data sets. *Nature Biotechnology*, 35(11), 1026-1028. [doi:10.1038/nbt.3988](https://doi.org/10.1038/nbt.3988)
+- **Shen, W., Lees, J. A., & Iqbal, Z. (2025).** Efficient sequence alignment against millions of prokaryotic genomes with LexicMap. *Nature Biotechnology*. [doi:10.1038/s41587-025-02812-8](https://doi.org/10.1038/s41587-025-02812-8)
+- **Blumofe, R. D., & Leiserson, C. E. (1999).** Scheduling multithreaded computations by work stealing. *Journal of the ACM*, 46(5), 720-748. [doi:10.1145/324133.324234](https://doi.org/10.1145/324133.324234)
 - **Rust infrastructure**: `jamhash` (64-bit bijective k-mer hashing), `foyer` (hybrid RAM/disk block cache), `OpenDAL` (S3 byte-range I/O), and `iroh` (Ed25519-authenticated peer-to-peer QUIC networking).
