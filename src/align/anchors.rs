@@ -62,6 +62,21 @@ pub struct Anchor {
 /// copy may hold fewer than three anchors, and the alignments of a short query are cheap.
 pub(crate) const SINGLE_ANCHOR_BASES: u32 = 1_000;
 
+/// Reusable buffers for building [`QueryTable`] across consecutive batches without repeating
+/// oversize `mmap`/`munmap` allocations and minor page faults.
+#[derive(Default)]
+pub struct TableScratch {
+    kept: Vec<KmerPair>,
+    slots: Vec<Slot>,
+    filter: Vec<u64>,
+    occurrences: Vec<u32>,
+    left: Vec<u8>,
+    scanned: Vec<u8>,
+}
+
+/// Largest slot-table capacity retained in `TableScratch` (4 Mi slots = 64 MiB).
+const MAX_RECYCLED_SLOTS: usize = 4 << 20;
+
 /// Every k-mer of the query on both strands, keyed by its 2-bit code. The forward occurrences of
 /// a k-mer come first, ordered by the code of the query base before them (4 for none or another
 /// byte), then its reverse occurrences.
@@ -108,11 +123,28 @@ impl QueryTable {
         chains: ChainConfig,
     ) -> Result<(Self, Self), AlignmentError> {
         let (shape, passes, scanned, kept, low) =
-            scan_pairs(query, circular, anchors, chains, true)?;
+            scan_pairs(query, circular, anchors, chains, true, true)?;
         let low_scanned = scanned.clone();
         Ok(rayon::join(
-            || shape.table(kept, scanned, None),
-            || shape.table(low, low_scanned, Some(passes)),
+            || shape.table(kept, scanned, None, true),
+            || shape.table(low, low_scanned, Some(passes), true),
+        ))
+    }
+
+    /// As [`Self::split`], without entering Rayon so callers holding a lock in a Rayon pool
+    /// cannot self-deadlock through work stealing.
+    pub fn split_serial(
+        query: &[u8],
+        circular: bool,
+        anchors: AnchorConfig,
+        chains: ChainConfig,
+    ) -> Result<(Self, Self), AlignmentError> {
+        let (shape, passes, scanned, kept, low) =
+            scan_pairs(query, circular, anchors, chains, true, false)?;
+        let low_scanned = scanned.clone();
+        Ok((
+            shape.table(kept, scanned, None, false),
+            shape.table(low, low_scanned, Some(passes), false),
         ))
     }
 
@@ -130,8 +162,43 @@ impl QueryTable {
             let (table, low) = Self::split(query, circular, anchors, chains)?;
             return Ok((table, Some(low)));
         }
-        let (shape, _, scanned, kept, _) = scan_pairs(query, circular, anchors, chains, false)?;
-        Ok((shape.table(kept, scanned, None), None))
+        let (shape, _, scanned, kept, _) =
+            scan_pairs(query, circular, anchors, chains, false, true)?;
+        Ok((shape.table(kept, scanned, None, true), None))
+    }
+
+    /// Builds the main table (and optional low-complexity table) reusing `scratch` buffers.
+    pub(crate) fn build_into(
+        query: &[u8],
+        circular: bool,
+        anchors: AnchorConfig,
+        chains: ChainConfig,
+        build_low: bool,
+        parallel: bool,
+        scratch: &mut TableScratch,
+    ) -> Result<(Self, Option<Self>), AlignmentError> {
+        if build_low {
+            let (table, low) = if parallel {
+                Self::split(query, circular, anchors, chains)?
+            } else {
+                Self::split_serial(query, circular, anchors, chains)?
+            };
+            return Ok((table, Some(low)));
+        }
+        let shape = scan_into_kept(query, circular, anchors, chains, parallel, scratch)?;
+        let table = shape.table_from_scratch(scratch, parallel);
+        Ok((table, None))
+    }
+
+    /// Returns this table's heap buffers to `scratch` for reuse by the next batch.
+    pub(crate) fn recycle(self, scratch: &mut TableScratch) {
+        if self.slots.capacity() <= MAX_RECYCLED_SLOTS {
+            scratch.slots = self.slots;
+            scratch.filter = self.filter;
+            scratch.occurrences = self.occurrences;
+            scratch.left = self.left;
+            scratch.scanned = self.query;
+        }
     }
 
     /// The occurrences of `key`: query positions, with `REVERSE` set for the reverse strand.
@@ -847,6 +914,7 @@ fn scan_pairs(
     anchors: AnchorConfig,
     chains: ChainConfig,
     build_low: bool,
+    parallel: bool,
 ) -> Result<ScannedPairs, AlignmentError> {
     anchors.validate()?;
     chains.validate()?;
@@ -865,7 +933,6 @@ fn scan_pairs(
         None => b'N',
     };
     let passes = EntropyLimit::new(anchors);
-    // The query is scanned in pieces on all threads; the tables sort the pairs anyway.
     let scan_piece = |from: usize| {
         let (mut kept, mut low): (Vec<KmerPair>, Vec<KmerPair>) = (Vec::new(), Vec::new());
         let to = (from + SCAN_PIECE).min(query.len());
@@ -886,11 +953,6 @@ fn scan_pairs(
         });
         (kept, low)
     };
-    let pieces: Vec<(Vec<KmerPair>, Vec<KmerPair>)> = (0..query.len())
-        .into_par_iter()
-        .step_by(SCAN_PIECE)
-        .map(scan_piece)
-        .collect();
     let shape = TableShape {
         anchors,
         chains,
@@ -898,6 +960,22 @@ fn scan_pairs(
         circular,
         period: period(query, circular, a),
     };
+    if !parallel || query.len() <= SCAN_PIECE {
+        let mut kept = Vec::new();
+        let mut low = Vec::new();
+        for from in (0..query.len()).step_by(SCAN_PIECE) {
+            let (part_kept, part_low) = scan_piece(from);
+            kept.extend(part_kept);
+            low.extend(part_low);
+        }
+        return Ok((shape, passes, scanned, kept, low));
+    }
+    // The query is scanned in pieces on all threads; the tables sort the pairs anyway.
+    let pieces: Vec<(Vec<KmerPair>, Vec<KmerPair>)> = (0..query.len())
+        .into_par_iter()
+        .step_by(SCAN_PIECE)
+        .map(scan_piece)
+        .collect();
     let kept: Vec<KmerPair> = pieces
         .par_iter()
         .flat_map_iter(|piece| piece.0.iter().copied())
@@ -911,6 +989,97 @@ fn scan_pairs(
         Vec::new()
     };
     Ok((shape, passes, scanned, kept, low))
+}
+
+/// Scans `query` into `scratch.kept` and `scratch.scanned` (entropy-passing k-mers only),
+/// reusing existing buffer capacities across batches.
+fn scan_into_kept(
+    query: &[u8],
+    circular: bool,
+    anchors: AnchorConfig,
+    chains: ChainConfig,
+    parallel: bool,
+    scratch: &mut TableScratch,
+) -> Result<TableShape, AlignmentError> {
+    anchors.validate()?;
+    chains.validate()?;
+    let query_length = u32::try_from(query.len())
+        .ok()
+        .filter(|&length| length < REVERSE)
+        .ok_or(AlignmentError::QueryTooLong)?;
+    let a = usize::from(anchors.a);
+    scratch.scanned.clear();
+    scratch.scanned.extend_from_slice(query);
+    if circular && query.len() >= a {
+        scratch.scanned.extend_from_slice(&query[..a - 1]);
+    }
+    let scanned = &scratch.scanned;
+    let before = |start: usize| match start.checked_sub(1) {
+        Some(at) => query[at],
+        None if circular => query[query.len() - 1],
+        None => b'N',
+    };
+    let passes = EntropyLimit::new(anchors);
+    scratch.kept.clear();
+    if !parallel || query.len() <= SCAN_PIECE {
+        for from in (0..query.len()).step_by(SCAN_PIECE) {
+            let to = (from + SCAN_PIECE).min(query.len());
+            let piece = &scanned[from..(to + a - 1).min(scanned.len())];
+            kmers(piece, anchors.a, |kmer| {
+                let start = from + kmer.position;
+                if !passes.holds(kmer.forward) {
+                    return;
+                }
+                let left = base_code(before(start)).unwrap_or(4);
+                scratch
+                    .kept
+                    .push((jamhash_u64(kmer.forward), kmer.forward, left, start as u32));
+                scratch.kept.push((
+                    jamhash_u64(kmer.reverse),
+                    kmer.reverse,
+                    5,
+                    start as u32 | REVERSE,
+                ));
+            });
+        }
+    } else {
+        let pieces: Vec<Vec<KmerPair>> = (0..query.len())
+            .into_par_iter()
+            .step_by(SCAN_PIECE)
+            .map(|from| {
+                let mut kept = Vec::new();
+                let to = (from + SCAN_PIECE).min(query.len());
+                let piece = &scanned[from..(to + a - 1).min(scanned.len())];
+                kmers(piece, anchors.a, |kmer| {
+                    let start = from + kmer.position;
+                    if !passes.holds(kmer.forward) {
+                        return;
+                    }
+                    let left = base_code(before(start)).unwrap_or(4);
+                    kept.push((jamhash_u64(kmer.forward), kmer.forward, left, start as u32));
+                    kept.push((
+                        jamhash_u64(kmer.reverse),
+                        kmer.reverse,
+                        5,
+                        start as u32 | REVERSE,
+                    ));
+                });
+                kept
+            })
+            .collect();
+        let total: usize = pieces.iter().map(Vec::len).sum();
+        scratch.kept.reserve(total);
+        for piece in pieces {
+            scratch.kept.extend_from_slice(&piece);
+        }
+    }
+    Ok(TableShape {
+        anchors,
+        chains,
+        query_length,
+        circular,
+        period: period(query, circular, a),
+    })
 }
 
 /// What the two tables of one query share.
@@ -930,8 +1099,13 @@ impl TableShape {
         mut pairs: Vec<KmerPair>,
         scanned: Vec<u8>,
         below: Option<EntropyLimit>,
+        parallel: bool,
     ) -> QueryTable {
-        pairs.par_sort_unstable();
+        if parallel {
+            pairs.par_sort_unstable();
+        } else {
+            pairs.sort_unstable();
+        }
         let same_kmer = |a: &KmerPair, b: &KmerPair| a.1 == b.1;
         let distinct = pairs.chunk_by(same_kmer).count();
         let max_occurrences = pairs.chunk_by(same_kmer).map(<[_]>::len).max().unwrap_or(0);
@@ -942,10 +1116,14 @@ impl TableShape {
             count: 0,
         };
         let mut table = Vec::new();
-        (0..slots)
-            .into_par_iter()
-            .map(|_| empty)
-            .collect_into_vec(&mut table);
+        if parallel {
+            (0..slots)
+                .into_par_iter()
+                .map(|_| empty)
+                .collect_into_vec(&mut table);
+        } else {
+            table.resize(slots, empty);
+        }
         let mut filter = vec![0u64; ((distinct * 8).next_power_of_two().max(1024)) / 64];
         // In slot order the inserts walk through the table instead of jumping around in it.
         let mut start = 0u32;
@@ -964,8 +1142,17 @@ impl TableShape {
             filter[bit / 64] |= 1 << (bit % 64);
             start += group.len() as u32;
         }
-        let occurrences = pairs.par_iter().map(|pair| pair.3).collect();
-        let left = pairs.par_iter().map(|pair| pair.2).collect();
+        let (occurrences, left) = if parallel {
+            (
+                pairs.par_iter().map(|pair| pair.3).collect(),
+                pairs.par_iter().map(|pair| pair.2).collect(),
+            )
+        } else {
+            (
+                pairs.iter().map(|pair| pair.3).collect(),
+                pairs.iter().map(|pair| pair.2).collect(),
+            )
+        };
         QueryTable {
             anchors: self.anchors,
             chains: self.chains,
@@ -979,6 +1166,76 @@ impl TableShape {
             left,
             query: scanned,
             below,
+        }
+    }
+
+    /// Builds a `QueryTable` from `scratch.kept` while reusing all scratch vec capacities.
+    fn table_from_scratch(self, scratch: &mut TableScratch, parallel: bool) -> QueryTable {
+        if parallel {
+            scratch.kept.par_sort_unstable();
+        } else {
+            scratch.kept.sort_unstable();
+        }
+        let pairs = &scratch.kept;
+        let same_kmer = |a: &KmerPair, b: &KmerPair| a.1 == b.1;
+        let distinct = pairs.chunk_by(same_kmer).count();
+        let max_occurrences = pairs.chunk_by(same_kmer).map(<[_]>::len).max().unwrap_or(0);
+        let slots = (distinct * 2).next_power_of_two().max(16);
+        let empty = Slot {
+            key: EMPTY,
+            start: 0,
+            count: 0,
+        };
+        let mut table = std::mem::take(&mut scratch.slots);
+        table.clear();
+        table.resize(slots, empty);
+        let filter_words = ((distinct * 8).next_power_of_two().max(1024)) / 64;
+        let mut filter = std::mem::take(&mut scratch.filter);
+        filter.clear();
+        filter.resize(filter_words, 0u64);
+        // In slot order the inserts walk through the table instead of jumping around in it.
+        let mut start = 0u32;
+        for group in pairs.chunk_by(same_kmer) {
+            let hash = group[0].0;
+            let mut slot = home_slot(hash, slots);
+            while table[slot].key != EMPTY {
+                slot = (slot + 1) & (slots - 1);
+            }
+            table[slot] = Slot {
+                key: group[0].1,
+                start,
+                count: group.len() as u32,
+            };
+            let bit = filter_bit(hash, filter.len());
+            filter[bit / 64] |= 1 << (bit % 64);
+            start += group.len() as u32;
+        }
+        let mut occurrences = std::mem::take(&mut scratch.occurrences);
+        occurrences.clear();
+        occurrences.reserve(pairs.len());
+        occurrences.extend(pairs.iter().map(|pair| pair.3));
+        let mut left = std::mem::take(&mut scratch.left);
+        left.clear();
+        left.reserve(pairs.len());
+        left.extend(pairs.iter().map(|pair| pair.2));
+        let scanned = std::mem::take(&mut scratch.scanned);
+        scratch.kept.clear();
+        if scratch.kept.capacity() > MAX_RECYCLED_SLOTS {
+            scratch.kept = Vec::new();
+        }
+        QueryTable {
+            anchors: self.anchors,
+            chains: self.chains,
+            query_length: self.query_length,
+            circular: self.circular,
+            period: self.period,
+            slots: table,
+            filter,
+            max_occurrences,
+            occurrences,
+            left,
+            query: scanned,
+            below: None,
         }
     }
 }
@@ -1233,5 +1490,45 @@ mod tests {
             }
         }
         assert!(total_anchors > 10_000, "{total_anchors}");
+    }
+
+    #[test]
+    fn table_scratch_exact() {
+        let mut random = rng(0x5c2a_7c41);
+        let queries = [
+            random_bases(&mut random, 1_500),
+            random_bases(&mut random, 80_000),
+            random_bases(&mut random, 4_000),
+        ];
+        let anchors = AnchorConfig::default();
+        let chains = ChainConfig::default();
+        let mut scratch = TableScratch::default();
+        for parallel in [false, true] {
+            for query in &queries {
+                let window = &query[100..900];
+                let expected = QueryTable::new(query, false, anchors, chains).unwrap();
+                let (built, low) = QueryTable::build_into(
+                    query,
+                    false,
+                    anchors,
+                    chains,
+                    false,
+                    parallel,
+                    &mut scratch,
+                )
+                .unwrap();
+                assert!(low.is_none());
+                let (mut got, mut want) = (Vec::new(), Vec::new());
+                find_anchors(&built, window, &mut got, None, 16);
+                find_anchors(&expected, window, &mut want, None, 16);
+                assert_eq!(got, want);
+                assert_eq!(
+                    count_anchors(&built, window),
+                    count_anchors(&expected, window)
+                );
+                built.recycle(&mut scratch);
+                assert!(scratch.slots.capacity() >= 16);
+            }
+        }
     }
 }

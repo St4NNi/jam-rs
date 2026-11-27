@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::{AlignStageConfig, AlignStageError};
-use crate::align::{Interval, QueryTable};
+use crate::align::{Interval, QueryTable, TableScratch};
 
 /// The query bases in upper case and the tables of its k-mers. Built once per query; all
 /// workers share it.
@@ -27,6 +27,27 @@ impl PreparedQuery {
         config: &AlignStageConfig,
     ) -> Result<Self, AlignStageError> {
         Self::new_for_walks(query, circular, config, true)
+    }
+
+    /// As [`Self::new`], without Rayon so callers holding a lock inside a Rayon pool cannot
+    /// self-deadlock through work stealing.
+    pub(crate) fn new_serial(
+        query: &[u8],
+        circular: bool,
+        config: &AlignStageConfig,
+    ) -> Result<Self, AlignStageError> {
+        config.validate()?;
+        if query.is_empty() {
+            return Err(AlignStageError::EmptyQuery);
+        }
+        let bases = query.to_ascii_uppercase();
+        let (table, low) =
+            QueryTable::split_serial(&bases, circular, config.anchors, config.chains)?;
+        Ok(Self {
+            table,
+            low: (low.max_occurrences() > 0).then_some(low),
+            low_complexity: Vec::new(),
+        })
     }
 
     /// Prepares `query`, linear or circular, with the anchor settings of `config`, skipping
@@ -54,6 +75,41 @@ impl PreparedQuery {
             low: low.filter(|low| low.max_occurrences() > 0),
             low_complexity: Vec::new(),
         })
+    }
+
+    /// Prepares `query` reusing `scratch` allocations and selecting parallel or serial table build.
+    pub(crate) fn build_into(
+        query: &[u8],
+        circular: bool,
+        config: &AlignStageConfig,
+        low_complexity_walks: bool,
+        parallel: bool,
+        scratch: &mut TableScratch,
+    ) -> Result<Self, AlignStageError> {
+        config.validate()?;
+        if query.is_empty() {
+            return Err(AlignStageError::EmptyQuery);
+        }
+        let bases = query.to_ascii_uppercase();
+        let (table, low) = QueryTable::build_into(
+            &bases,
+            circular,
+            config.anchors,
+            config.chains,
+            low_complexity_walks,
+            parallel,
+            scratch,
+        )?;
+        Ok(Self {
+            table,
+            low: low.filter(|low| low.max_occurrences() > 0),
+            low_complexity: Vec::new(),
+        })
+    }
+
+    /// Returns the main query-table allocations to `scratch` for reuse by the next batch.
+    pub(crate) fn recycle(self, scratch: &mut TableScratch) {
+        self.table.recycle(scratch);
     }
 
     /// Drops the low-complexity k-mers, so that their copies give no dense walks.

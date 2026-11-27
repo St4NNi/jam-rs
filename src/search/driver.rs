@@ -252,7 +252,9 @@ impl PreparedSlot {
         if let Some(prepared) = self.built.get() {
             return Ok(prepared);
         }
-        let mut prepared = PreparedQuery::new(query, circular, config)?;
+        // Build without Rayon while holding `self.init` so work stealing cannot re-enter this
+        // lock on the same thread and deadlock the pool.
+        let mut prepared = PreparedQuery::new_serial(query, circular, config)?;
         prepared.low_complexity = masked.to_vec();
         Ok(self.built.get_or_init(|| prepared))
     }
@@ -1659,8 +1661,16 @@ impl<'a> EntryQueue<'a> {
         P: Fn(usize, &PossibleEntry) + Sync,
     {
         let workers = rayon::current_num_threads().min(self.candidates.len());
-        for (index, possible) in self.candidates.iter().enumerate().take(ENTRIES_AHEAD) {
-            prefetch(index, possible);
+        let initial = ENTRIES_AHEAD.min(self.candidates.len());
+        if workers > 1 && initial >= 32 {
+            // Issue initial readahead hints in parallel so network-FS fadvise latency overlaps.
+            (0..initial)
+                .into_par_iter()
+                .for_each(|index| prefetch(index, &self.candidates[index]));
+        } else {
+            for (index, possible) in self.candidates.iter().enumerate().take(initial) {
+                prefetch(index, possible);
+            }
         }
         let ends: Vec<WorkerEnd> = (0..workers)
             .into_par_iter()
@@ -1809,5 +1819,33 @@ mod tests {
             .count();
         assert!(passed < 10_000, "{passed}");
         assert!(!HeldBits::new(&[]).may_hold(1 << 40));
+    }
+
+    /// Concurrent Rayon tasks contending on `PreparedSlot::get_or_build` for a large query must
+    /// never self-deadlock through work stealing and must all observe the same built query.
+    #[test]
+    fn prepared_slot_contention() {
+        let mut random = rng(0xdead_10c4);
+        let query = random_bases(&mut random, 100_000);
+        let config = AlignStageConfig::default();
+        let masked = masked_stretches(&query);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        for _ in 0..8 {
+            let slot = PreparedSlot::default();
+            let ptrs: Vec<usize> = pool.install(|| {
+                (0..32)
+                    .into_par_iter()
+                    .map(|_| {
+                        let prepared = slot.get_or_build(&query, false, &config, &masked).unwrap();
+                        std::ptr::from_ref(prepared) as usize
+                    })
+                    .collect()
+            });
+            assert!(slot.is_built());
+            assert!(ptrs.iter().all(|&ptr| ptr == ptrs[0]));
+        }
     }
 }

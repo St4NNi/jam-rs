@@ -12,8 +12,8 @@ mod cigar;
 mod kernel;
 mod walk;
 
-pub(crate) use anchors::find_subslice_anchors;
 pub use anchors::{Anchor, AnchorConfig, QueryTable};
+pub(crate) use anchors::{TableScratch, find_subslice_anchors};
 pub use chain_alignment::{BandConfig, align_chain};
 pub(crate) use chain_alignment::{DRIFT_MARGIN, FIRST_EXTENSION};
 pub use chains::{
