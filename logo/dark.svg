@@ -1,0 +1,27 @@
+<!-- jam-rs lockup logo for dark backgrounds. -->
+<!-- Copyright (c) 2023-2026 Sebastian Beyvers -->
+<!-- SPDX-License-Identifier: MIT -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 264 94" width="264" height="94" role="img" aria-label="jam-rs">
+<defs>
+<clipPath id="jam-dark-jar"><path d="M57.98 33.5 H111.98 V36.5 C111.98 40.5 122.98 41.5 122.98 52.5 V86 Q122.98 100 108.98 100 H60.98 Q46.98 100 46.98 86 V52.5 C46.98 41.5 57.98 40.5 57.98 36.5 Z"/></clipPath>
+<linearGradient id="jam-dark-fill" gradientUnits="userSpaceOnUse" x1="0" y1="49" x2="0" y2="104"><stop offset="0" stop-color="#FF9F1C"/><stop offset=".45" stop-color="#FF7A1A"/><stop offset="1" stop-color="#D9480F"/></linearGradient>
+<linearGradient id="jam-dark-shine" gradientUnits="userSpaceOnUse" x1="0" y1="43" x2="0" y2="49"><stop offset="0" stop-color="#FFFFFF" stop-opacity=".55"/><stop offset="1" stop-color="#FFFFFF" stop-opacity=".1"/></linearGradient>
+</defs>
+<g transform="translate(-42 -13.5)">
+<g clip-path="url(#jam-dark-jar)">
+<path d="M42.98 49 Q84.98 57 126.98 49 V104 H42.98 Z" fill="url(#jam-dark-fill)"/>
+<path d="M42.98 49 Q84.98 57 126.98 49" fill="none" stroke="#FFC078" stroke-width="1.6"/>
+</g>
+<g fill="none" stroke-linecap="round">
+<path d="M57.48 75.5 C67.38 89.8 75.08 89.8 84.98 75.5 S102.58 61.2 112.48 75.5" stroke="#7C2D12" stroke-width="3.8"/>
+<g stroke="#7C2D12" stroke-width="2.2"><path d="M66.83 69.13 V81.87"/><path d="M75.63 69.13 V81.87"/><path d="M94.33 69.13 V81.87"/><path d="M103.13 69.13 V81.87"/></g>
+<path d="M57.48 75.5 C67.38 61.2 75.08 61.2 84.98 75.5 S102.58 89.8 112.48 75.5" stroke="url(#jam-dark-fill)" stroke-width="8.4"/>
+<path d="M57.48 75.5 C67.38 61.2 75.08 61.2 84.98 75.5 S102.58 89.8 112.48 75.5" stroke="#0F172A" stroke-width="4.8"/>
+</g>
+<path d="M89.5 81.18 C95.9 87.92 101.59 87.91 108 81.14" fill="none" stroke="#FFFBEB" stroke-width="2.8" stroke-linecap="round"/>
+<path d="M56.2 43.8 C54.4 44.8 52.9 46.3 52.3 48.5" fill="none" stroke="url(#jam-dark-shine)" stroke-width="2.2" stroke-linecap="round"/>
+<path d="M57.98 33.5 H111.98 V36.5 C111.98 40.5 122.98 41.5 122.98 52.5 V86 Q122.98 100 108.98 100 H60.98 Q46.98 100 46.98 86 V52.5 C46.98 41.5 57.98 40.5 57.98 36.5 Z" fill="none" stroke="#E2E8F0" stroke-width="4.5" stroke-linejoin="round"/>
+<rect x="51.98" y="18.5" width="66" height="11.5" rx="4.5" fill="#E2E8F0"/>
+<text x="145.23" y="76" font-family="Inter, 'Helvetica Neue', 'Segoe UI', system-ui, -apple-system, Helvetica, Arial, sans-serif" font-size="50" font-weight="700" letter-spacing="-1.4" fill="#F8FAFC">jam<tspan fill="#FF7A1A">-rs</tspan></text>
+</g>
+</svg>

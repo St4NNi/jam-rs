@@ -2,7 +2,13 @@
 <!-- Copyright (c) 2023-2026 Sebastian Beyvers -->
 <!-- SPDX-License-Identifier: MIT -->
 
-# jam
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="logo/dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="logo/light.svg">
+    <img alt="jam-rs" src="logo/light.svg" width="300">
+  </picture>
+</p>
 
 **jam** (*just another minimizer*) finds and aligns query sequences (plasmids, genes, contigs; roughly 1 kb to a few Mb) across hundreds of thousands of genome and metagenome assemblies, returning full base-level alignments with CIGAR strings and coverage/identity decisions.
 
