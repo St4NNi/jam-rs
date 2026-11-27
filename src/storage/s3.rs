@@ -132,11 +132,13 @@ impl S3Config {
         let upload_concurrency = upload_slots
             .min(MAX_UPLOAD_CONCURRENCY)
             .min(limits.max_in_flight.max(1));
+        let connect_timeout = limits.request_timeout.min(Duration::from_secs(30));
         let http = reqwest::Client::builder()
             .http1_only()
-            .connect_timeout(Duration::from_secs(10))
+            .connect_timeout(connect_timeout)
+            .tcp_keepalive(Duration::from_secs(30))
             .read_timeout(limits.request_timeout)
-            .pool_idle_timeout(Duration::from_secs(60))
+            .pool_idle_timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(limits.max_in_flight.clamp(1, 128))
             .build()
             .map_err(|error| StorageError::Config(error.to_string()))?;
@@ -1115,7 +1117,7 @@ impl S3Object {
             count_failed();
             match error.kind() {
                 opendal::ErrorKind::ConditionNotMatch => self.changed(known.as_deref()),
-                _ => error.into(),
+                _ => opendal_io_error(error),
             }
         })?;
         count_s3(bytes.len() as u64);
@@ -1208,7 +1210,7 @@ impl S3Object {
             count_failed();
             StorageError::Object {
                 location: location.to_string(),
-                source: error.into(),
+                source: opendal_io_error(error),
             }
         })?;
         count_s3(bytes.len() as u64);
@@ -1267,6 +1269,25 @@ impl ReadAt for S3Object {
 
 fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
+}
+
+/// Converts an OpenDAL error into an `io::Error` while preserving nested transport causes (such as
+/// connect timeout, TLS, or reset) that `reqwest::Error`'s outer display string hides.
+fn opendal_io_error(error: opendal::Error) -> io::Error {
+    use std::error::Error as _;
+    let mut causes = Vec::new();
+    if let Some(first) = error.source() {
+        let mut cur = first.source();
+        while let Some(next) = cur {
+            causes.push(next.to_string());
+            cur = next.source();
+        }
+    }
+    let io_err: io::Error = error.into();
+    if causes.is_empty() {
+        return io_err;
+    }
+    io::Error::new(io_err.kind(), format!("{io_err}: {}", causes.join(": ")))
 }
 
 #[cfg(test)]

@@ -10,7 +10,7 @@ use crate::storage::{BlockCache, CacheConfig, DiskConfig, S3Config, S3Limits};
 use bytesize::ByteSize;
 use clap::Args;
 use rayon::prelude::*;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::runtime::Runtime;
 
@@ -321,6 +321,78 @@ pub(super) fn shard_name(path: &Path) -> String {
         .map_or(name.clone(), str::to_string)
 }
 
+/// Path components of `path` used to disambiguate colliding shard names, without `.jam` on the
+/// final file component.
+fn shard_parts(path: &Path) -> Vec<String> {
+    let mut parts: Vec<String> = if is_s3(path) {
+        let text = path.to_string_lossy();
+        let rest = text.strip_prefix("s3://").unwrap_or(&text);
+        rest.split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        path.components()
+            .filter_map(|part| match part {
+                Component::Normal(text) => Some(text.to_string_lossy().into_owned()),
+                Component::ParentDir => Some("..".to_string()),
+                _ => None,
+            })
+            .collect()
+    };
+    if let Some(last) = parts.last_mut()
+        && let Some(stem) = last.strip_suffix(".jam")
+    {
+        *last = stem.to_string();
+    }
+    if parts.is_empty() {
+        parts.push(shard_name(path));
+    }
+    parts
+}
+
+/// Distinct record names for `paths`: uses [`shard_name`] when unique, and adds the fewest
+/// parent path segments needed to separate colliding stems (such as `s00/shard-0000`).
+pub(super) fn shard_names(paths: &[PathBuf]) -> Result<Vec<String>, CliError> {
+    let parts: Vec<Vec<String>> = paths.iter().map(|path| shard_parts(path)).collect();
+    let mut depths = vec![1usize; paths.len()];
+    loop {
+        let names: Vec<String> = parts
+            .iter()
+            .zip(&depths)
+            .map(|(segs, &depth)| {
+                let start = segs.len().saturating_sub(depth);
+                segs[start..].join("/")
+            })
+            .collect();
+        let mut counts = crate::RandomMap::new();
+        for name in &names {
+            *counts.entry(name.as_str()).or_insert(0usize) += 1;
+        }
+        let mut grew = false;
+        let mut clash = None;
+        for (index, name) in names.iter().enumerate() {
+            if counts[name.as_str()] > 1 {
+                if depths[index] < parts[index].len() {
+                    depths[index] += 1;
+                    grew = true;
+                } else if clash.is_none() {
+                    clash = Some(name.clone());
+                }
+            }
+        }
+        drop(counts);
+        if !grew {
+            if let Some(name) = clash {
+                return Err(CliError::Usage(format!(
+                    "two shards are named {name}; records could not tell them apart"
+                )));
+            }
+            return Ok(names);
+        }
+    }
+}
+
 impl Drop for ShardStorage {
     fn drop(&mut self) {
         // The disk level is best effort: blocks that fail to reach it are fetched again later.
@@ -404,5 +476,47 @@ mod tests {
         let paths = [PathBuf::from("s3://bucket/shard.jam")];
         assert_eq!(storage.open_all(&paths, &args, true).unwrap().len(), 1);
         assert_eq!(storage.open_all(&paths, &args, true).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shard_names_unique() {
+        let single = [PathBuf::from("s3://bucket/shards/s00/shard-0000.jam")];
+        assert_eq!(shard_names(&single).unwrap(), ["shard-0000"]);
+
+        let s3_shards: Vec<PathBuf> = (0..16)
+            .map(|i| PathBuf::from(format!("s3://pt-spire/shards/s{i:02}/shard-0000.jam")))
+            .collect();
+        let expected: Vec<String> = (0..16).map(|i| format!("s{i:02}/shard-0000")).collect();
+        assert_eq!(shard_names(&s3_shards).unwrap(), expected);
+
+        let mixed = [
+            PathBuf::from("/data/alpha.jam"),
+            PathBuf::from("/data/run1/s00/shard-0000.jam"),
+            PathBuf::from("/data/run2/s00/shard-0000.jam"),
+        ];
+        assert_eq!(
+            shard_names(&mixed).unwrap(),
+            ["alpha", "run1/s00/shard-0000", "run2/s00/shard-0000"]
+        );
+
+        let nested = [
+            PathBuf::from("shard-0000.jam"),
+            PathBuf::from("s00/shard-0000.jam"),
+        ];
+        assert_eq!(
+            shard_names(&nested).unwrap(),
+            ["shard-0000", "s00/shard-0000"]
+        );
+
+        let duplicate = [
+            PathBuf::from("s00/shard-0000.jam"),
+            PathBuf::from("./s00/shard-0000.jam"),
+        ];
+        let err = shard_names(&duplicate).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("two shards are named s00/shard-0000"),
+            "{err}"
+        );
     }
 }

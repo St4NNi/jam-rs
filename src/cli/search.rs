@@ -5,7 +5,7 @@
 
 use super::memory::{MemoryPlan, align_budget_from, free_room};
 use super::rule::RuleArgs;
-use super::storage::{CacheArgs, ShardStorage, is_s3, shard_name};
+use super::storage::{CacheArgs, ShardStorage, is_s3, shard_names};
 use super::{CliError, output_writer};
 use crate::RandomMap;
 use crate::index::Shard;
@@ -142,16 +142,7 @@ fn open_shards(
     storage: &mut ShardStorage,
     cache: &CacheArgs,
 ) -> Result<Vec<NamedShard>, CliError> {
-    let mut names: Vec<String> = Vec::new();
-    for directory in directories {
-        let name = shard_name(directory);
-        if names.contains(&name) {
-            return Err(CliError::Usage(format!(
-                "two shards are named {name}; records could not tell them apart"
-            )));
-        }
-        names.push(name);
-    }
+    let names = shard_names(directories)?;
     let shards = storage.open_all(directories, cache, false)?;
     let named = names.into_iter().zip(shards);
     Ok(named
@@ -1671,5 +1662,45 @@ mod tests {
             "1",
         ];
         assert!(Cli::try_parse_from(line).is_err());
+    }
+
+    #[test]
+    fn shared_stem_search() {
+        let root = tempfile::tempdir().unwrap();
+        let (s00, s01) = (root.path().join("s00"), root.path().join("s01"));
+        std::fs::create_dir_all(&s00).unwrap();
+        std::fs::create_dir_all(&s01).unwrap();
+        let mut random = rng(0x5011);
+        let entries = vec![vec![random_bases(&mut random, 20_000)]];
+        test_shard(&s00, &entries);
+        test_shard(&s01, &entries);
+        let p0 = s00.join("shard-0000.jam");
+        let p1 = s01.join("shard-0000.jam");
+        std::fs::rename(s00.join("shard.jam"), &p0).unwrap();
+        std::fs::rename(s01.join("shard.jam"), &p1).unwrap();
+        let mut storage = super::ShardStorage::new().unwrap();
+        let opened = super::open_shards(
+            &[p0.clone(), p1.clone()],
+            &mut storage,
+            &super::CacheArgs::default(),
+        )
+        .unwrap();
+        let names: Vec<&str> = opened.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["s00/shard-0000", "s01/shard-0000"]);
+        let queries = root.path().join("q.fa");
+        let query = String::from_utf8_lossy(&entries[0][0][1_000..3_000]);
+        std::fs::write(&queries, format!(">q0\n{query}\n")).unwrap();
+        let out = root.path().join("out.jsonl");
+        run_with(
+            &search_args(&[p0, p1], &queries, "2", &out),
+            &RunHooks::default(),
+        )
+        .unwrap();
+        let lines: Vec<String> = std::fs::read_to_string(&out)
+            .unwrap()
+            .lines()
+            .map(String::from)
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
     }
 }

@@ -738,3 +738,27 @@ fn custom_upload_slots() {
     }
     assert_eq!(assembled, expected);
 }
+
+#[test]
+fn read_error_chain() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let endpoint = format!("http://{addr}");
+    let limits = S3Limits {
+        tries: 1,
+        request_timeout: Duration::from_secs(2),
+        ..quick()
+    };
+    let cfg = S3Config::new("test", Some(&endpoint), true, limits, runtime())
+        .unwrap()
+        .unsigned();
+    let object = S3Object::open(&cfg, "s3://bucket/shard-0000.jam", 1024).unwrap();
+    let err = object.read_exact_at(0, &mut [0; 16]).unwrap_err();
+    let text = err.to_string().to_lowercase();
+    assert!(text.contains("error sending request"), "{err}");
+    assert!(
+        text.contains("connect") || text.contains("refused"),
+        "expected nested transport cause in error: {err}"
+    );
+}
