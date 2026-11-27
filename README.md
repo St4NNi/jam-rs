@@ -1,4 +1,4 @@
-<!-- What jam does and how to use its commands. -->
+<!-- What jam-rs does and how to use its commands. -->
 <!-- Copyright (c) 2023-2026 Sebastian Beyvers -->
 <!-- SPDX-License-Identifier: MIT -->
 
@@ -20,7 +20,7 @@
   <br>
 </div>
 
-**jam** (*just another minimizer*) finds and aligns query sequences (plasmids, genes, contigs; roughly 1 kb to a few Mb) across hundreds of thousands of genome and metagenome assemblies, returning full base-level alignments with CIGAR strings and coverage/identity decisions.
+**jam-rs** (*just another minimizer*) finds and aligns query sequences (plasmids, genes, contigs; roughly 1 kb to a few Mb) across hundreds of thousands of genome and metagenome assemblies, returning full base-level alignments with CIGAR strings and coverage/identity decisions.
 
 It also runs the reverse workflow (`jam screen`) to stream assemblies past an indexed catalog of small sequences, reads indexes straight from S3 byte ranges, and serves sharded indexes across clusters over [iroh](https://www.iroh.computer).
 
@@ -28,7 +28,7 @@ It also runs the reverse workflow (`jam screen`) to stream assemblies past an in
 
 ## Install
 
-jam is written in Rust (edition 2024) and needs a recent stable toolchain ([rustup](https://rustup.rs)):
+jam-rs is written in Rust (edition 2024) and needs a recent stable toolchain ([rustup](https://rustup.rs)):
 
 ```sh
 cargo build --release --locked
@@ -65,7 +65,7 @@ jam screen plasmids.jam --assemblies assemblies.txt -c 0.8 -o screen.jsonl
 
 ## Working with S3
 
-Any shard path in `jam search`, `jam serve`, `jam stats`, `jam index reshard`, `jam index warm`, or `jam index copy` can be an `s3://bucket/prefix/NAME.jam` URL. jam never sends `HEAD` requests (which some institutional S3 gateways reject with `403`) and locks every object to its ETag via `If-Match`.
+Any shard path in `jam search`, `jam serve`, `jam stats`, `jam index reshard`, `jam index warm`, or `jam index copy` can be an `s3://bucket/prefix/NAME.jam` URL. jam-rs never sends `HEAD` requests (which some institutional S3 gateways reject with `403`) and locks every object to its ETag via `If-Match`.
 
 Configure credentials and custom endpoints through standard environment variables:
 
@@ -111,7 +111,7 @@ Query FASTA --> [ 1. Sketch ] --> [ 2. Locate ] --> [ 3. Align & Decide ] --> Ma
 
 Use `--level sketch` (fast containment estimates, similar to `sourmash search --containment`), `--level locate` (candidate contig windows), or `--level align` (default: full alignments and coverage/identity decisions).
 
-**Seeds and `--max-miss`.** Every seed-based search and alignment tool (`BLAST`, `minimap2`, `LexicMap`, `MMseqs2`, and others) has a non-zero chance of missing a true match when mutations knock out seeds or break heuristic chains; most tools hide that trade-off inside fixed parameters. In practice, jam is not less sensitive than those tools (see [BENCHMARKS.md](BENCHMARKS.md)). Instead, jam models the miss chance openly through `--max-miss` (default `0.001`), adapts how deeply it looks up mismatch/indel neighbor k-mers to each query, and lets you lower `--max-miss` whenever tighter sensitivity is needed. Under default settings (`--max-miss 0.001`, `-c 0.5`, `k = 25, w = 100`), the worst-case bound is proven from `1.24 kb` at 95% identity, `3.22 kb` at 90%, `23.6 kb` at 85%, and `82.6 kb` at 80%; shorter queries still search normally via expected-hit planning.
+**Seeds and `--max-miss`.** Every seed-based search and alignment tool (`BLAST`, `minimap2`, `LexicMap`, `MMseqs2`, and others) has a non-zero chance of missing a true match when mutations knock out seeds or break heuristic chains; most tools hide that trade-off inside fixed parameters. In practice, jam-rs is not less sensitive than those tools (see [BENCHMARKS.md](BENCHMARKS.md)). Instead, jam-rs models the miss chance openly through `--max-miss` (default `0.001`), adapts how deeply it looks up mismatch/indel neighbor k-mers to each query, and lets you lower `--max-miss` whenever tighter sensitivity is needed. Under default settings (`--max-miss 0.001`, `-c 0.5`, `k = 25, w = 100`), the worst-case bound is proven from `1.24 kb` at 95% identity, `3.22 kb` at 90%, `23.6 kb` at 85%, and `82.6 kb` at 80%; shorter queries still search normally via expected-hit planning.
 
 For the full technical story (why seeds split into main and overflow tiers, alignment and DUST masking internals, `.jam`/`.jamseq`/`.jamfilter` file formats, S3 caching, streaming resharding, and literature credits), see [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -152,7 +152,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md#distributed-search-servers-jam-serve) for 
 
 Measured on **8 physical cores and a 16 GiB cgroup** (cold cache, common segment-rule CIGAR scorer at half-query coverage):
 
-| Collection | Workload | jam 0.11 | Comparator | Notes |
+| Collection | Workload | jam-rs 0.11 | Comparator | Notes |
 | --- | --- | ---: | ---: | --- |
 | 1,000 SPIRE metagenomes (242 Gbp, Ceph) | `SecY` / `CP115019.1` (`-i 0.95`) | **3.8 s / 1.6 s** (<= 0.6 GiB RSS) | LexicMap 86.0 s / 449.0 s; megablast 334.5 s / 396.7 s; minimap2 2,872 s / 2,821 s | Identical 28 and 2 pairs at 0.95; index 87.4 GB vs. 257.7 GB (LexicMap) |
 | GTDB (401,883 genomes, Ceph) | Index build (48 threads) | **34 min 56 s** (499.7 GB) | LexicMap 10 h 21 min (970.8 GB) | **17.8x faster** build, **1.94x smaller** index |
@@ -379,4 +379,4 @@ Choose the format that fits your downstream step:
 
 ## License
 
-jam is released under the MIT license. See `LICENSE`.
+jam-rs is released under the MIT license. See `LICENSE`.

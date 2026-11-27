@@ -19,7 +19,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-/// jam (just another minimizer) finds small sequences in very large sets of assemblies and aligns
+/// jam-rs (just another minimizer) finds small sequences in very large sets of assemblies and aligns
 /// them with CIGAR strings.
 #[derive(Debug, Parser)]
 #[command(name = "jam", version, about, arg_required_else_help = true)]
