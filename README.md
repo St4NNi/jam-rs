@@ -5,9 +5,9 @@
 <div align="center">
   <br>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="logo/dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="logo/light.svg">
-    <img alt="jam-rs" src="logo/light.svg" width="300">
+    <source media="(prefers-color-scheme: dark)" srcset="logo/stacked-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="logo/stacked-light.svg">
+    <img alt="jam-rs" src="logo/stacked-light.svg" width="200">
   </picture>
   <br><br>
   <p>
