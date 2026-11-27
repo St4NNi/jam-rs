@@ -762,3 +762,45 @@ fn read_error_chain() {
         "expected nested transport cause in error: {err}"
     );
 }
+
+/// A bound handle behind `BlockCache` never re-learns an ETag or fetches bytes after a change.
+#[test]
+fn bound_object_stale() {
+    let old = pattern(50_000);
+    let new: Vec<u8> = old.iter().map(|byte| byte ^ 1).collect();
+    let replaced = Arc::new(AtomicBool::new(false));
+    let server = serve({
+        let (old, new, replaced) = (old.clone(), new.clone(), Arc::clone(&replaced));
+        move |_, request| {
+            if replaced.load(Ordering::SeqCst) {
+                Reply::object(&new, request)
+            } else {
+                Reply::object(&old, request)
+            }
+        }
+    });
+    let cfg = config(&server, quick());
+    let location = "s3://bucket/entry.packed";
+    let cache = BlockCache::open(&CacheConfig::new(1 << 20, 4096), runtime()).unwrap();
+    let object = Arc::new(
+        S3Object::open(&cfg, location, 50_000)
+            .unwrap()
+            .bind_changes(cfg.changes()),
+    );
+    let cached = cache.wrap(object.clone(), DIGEST, None).unwrap();
+    let mut buf = vec![0; 100];
+    cached.read_exact_at(0, &mut buf).unwrap();
+    assert_eq!(buf, old[..100]);
+    // Replace the object and let a check read observe 412 before the cached layer reads again.
+    replaced.store(true, Ordering::SeqCst);
+    assert!(is_changed(
+        &object.read_exact_at(0, &mut [0; 1]).unwrap_err()
+    ));
+    assert_eq!(cfg.changes(), 1);
+    let before = server.requests.load(Ordering::SeqCst);
+    assert!(is_changed(
+        &cached.read_exact_at(20_000, &mut buf).unwrap_err()
+    ));
+    assert_eq!(server.requests.load(Ordering::SeqCst), before);
+    assert!(!object.is_known());
+}

@@ -317,7 +317,8 @@ impl ShardFiles {
         let (location, name) = (&self.location, record.path.as_str());
         let object = location.object(&record.path, record.bytes)?;
         let hook = self.forget(name, record, block_bytes);
-        let object = object.map(|object| Arc::new(object.on_change(hook)));
+        let object =
+            object.map(|object| Arc::new(object.on_change(hook).bind_changes(self.changes)));
         let source: Arc<dyn ReadAt> = match &object {
             Some(object) => object.clone(),
             None => location.open(&record.path, record.bytes)?,

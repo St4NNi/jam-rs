@@ -164,12 +164,13 @@ fn log_keeps_etags() {
     let error = read_all(&shard, &old).unwrap_err();
     assert!(error.to_string().contains("retry"), "{error}");
     let requests = seen.lock().unwrap().clone();
-    assert!(
+    assert_eq!(
         requests
             .iter()
             .filter(|r| r.key.ends_with(".jamseq"))
-            .count()
-            <= 2
+            .count(),
+        1,
+        "one check read after replace: {requests:?}"
     );
 }
 

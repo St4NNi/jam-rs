@@ -1066,6 +1066,8 @@ pub struct S3Object {
     size: u64,
     /// Called with the version of the old ETag when the object was found replaced.
     on_change: Option<ChangeHook>,
+    /// Change count this handle is bound to; reads fail once the store moves past it.
+    bound: Option<u64>,
     /// Requests in flight at once over the config.
     limit: usize,
 }
@@ -1085,6 +1087,7 @@ impl S3Object {
             key: key.to_string(),
             size,
             on_change: None,
+            bound: None,
             limit: config.limits.max_in_flight,
         })
     }
@@ -1095,10 +1098,21 @@ impl S3Object {
         self
     }
 
+    /// Binds reads on this handle to `changes` so it fails instead of re-learning after a change.
+    pub fn bind_changes(mut self, changes: u64) -> Self {
+        self.bound = Some(changes);
+        self
+    }
+
+    /// The change count this handle is bound to, if any.
+    pub(crate) fn bound(&self) -> Option<u64> {
+        self.bound
+    }
+
     /// One GET of `range`. It sends the known ETag as `If-Match`; without one it learns the ETag
     /// from the answer.
     fn get(&self, range: Range<u64>) -> io::Result<Vec<u8>> {
-        let known = self.etags.get(&self.location);
+        let known = self.etags.etag_at(&self.location, self.bound)?;
         let key = &self.key;
         let read = async {
             if let Some(etag) = &known {
@@ -1123,9 +1137,13 @@ impl S3Object {
         count_s3(bytes.len() as u64);
         if known.is_none() {
             let seen = seen.ok_or_else(|| invalid(&format!("{} has no ETag", self.location)))?;
-            if let Err(old) = self.etags.settle(&self.location, &seen) {
-                return Err(self.changed(Some(&old)));
+            match self.etags.settle_at(&self.location, &seen, self.bound) {
+                Ok(()) => {}
+                Err(Some(old)) => return Err(self.changed(Some(&old))),
+                Err(None) => return Err(changed_error()),
             }
+        } else if self.bound.is_some_and(|at| self.etags.changes() != at) {
+            return Err(changed_error());
         }
         Ok(bytes)
     }
@@ -1259,11 +1277,13 @@ impl ReadAt for S3Object {
             return Ok(0);
         }
         // The first byte teaches the ETag if no read has yet.
-        if let Some(version) = self.etags.version(&self.location) {
+        if let Some(version) = self.etags.version_at(&self.location, self.bound)? {
             return Ok(version);
         }
         self.get(0..1)?;
-        (self.etags.version(&self.location)).ok_or_else(changed_error)
+        self.etags
+            .version_at(&self.location, self.bound)?
+            .ok_or_else(changed_error)
     }
 }
 

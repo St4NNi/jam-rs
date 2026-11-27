@@ -21,7 +21,7 @@ pub struct Checked {
 impl Checked {
     /// Reads `inner`, which reads `object`.
     pub fn new(inner: Arc<dyn ReadAt>, object: Arc<S3Object>) -> Self {
-        let changes = object.changes();
+        let changes = object.bound().unwrap_or_else(|| object.changes());
         Self {
             inner,
             object,

@@ -101,6 +101,15 @@ impl EtagBook {
             .map(|(etag, _)| etag.clone())
     }
 
+    /// The ETag of `location`, failing once `changes` moves past `bound`.
+    pub(crate) fn etag_at(&self, location: &str, bound: Option<u64>) -> io::Result<Option<String>> {
+        let inner = lock(&self.inner);
+        if bound.is_some_and(|at| self.changes.load(Ordering::Acquire) != at) {
+            return Err(changed_error());
+        }
+        Ok(inner.etags.get(location).map(|(etag, _)| etag.clone()))
+    }
+
     /// The version number of the ETag of `location`, if it is known.
     pub(crate) fn version(&self, location: &str) -> Option<u64> {
         lock(&self.inner)
@@ -109,15 +118,42 @@ impl EtagBook {
             .map(|(_, version)| *version)
     }
 
+    /// The ETag version of `location`, failing once `changes` moves past `bound`.
+    pub(crate) fn version_at(&self, location: &str, bound: Option<u64>) -> io::Result<Option<u64>> {
+        let inner = lock(&self.inner);
+        if bound.is_some_and(|at| self.changes.load(Ordering::Acquire) != at) {
+            return Err(changed_error());
+        }
+        Ok(inner.etags.get(location).map(|(_, version)| *version))
+    }
+
     /// Records `seen` as the ETag of `location` if none is known. Fails with the known ETag
     /// when it differs.
     pub(crate) fn settle(&self, location: &str, seen: &str) -> Result<(), String> {
+        match self.settle_at(location, seen, None) {
+            Ok(()) => Ok(()),
+            Err(Some(known)) => Err(known),
+            Err(None) => unreachable!("unbound settle cannot be stale"),
+        }
+    }
+
+    /// Records `seen` if none is known and `changes` still matches `bound`. Returns `Err(None)`
+    /// once stale, or `Err(Some(known))` when `location` already holds a different ETag.
+    pub(crate) fn settle_at(
+        &self,
+        location: &str,
+        seen: &str,
+        bound: Option<u64>,
+    ) -> Result<(), Option<String>> {
         let mut inner = lock(&self.inner);
+        if bound.is_some_and(|at| self.changes.load(Ordering::Acquire) != at) {
+            return Err(None);
+        }
         if let Some((known, _)) = inner.etags.get(location) {
             return if known == seen {
                 Ok(())
             } else {
-                Err(known.clone())
+                Err(Some(known.clone()))
             };
         }
         inner
@@ -134,7 +170,7 @@ impl EtagBook {
             inner.etags.remove(location);
             inner.checks.remove(location);
             inner.append(location, "");
-            self.changes.fetch_add(1, Ordering::Relaxed);
+            self.changes.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -192,7 +228,7 @@ impl EtagBook {
 
     /// How often an object was found replaced.
     pub(crate) fn changes(&self) -> u64 {
-        self.changes.load(Ordering::Relaxed)
+        self.changes.load(Ordering::Acquire)
     }
 
     /// Loads the ETags that earlier runs left in the log of `directory`, and appends new ones
