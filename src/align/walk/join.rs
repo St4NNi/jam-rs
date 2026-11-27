@@ -2719,14 +2719,14 @@ mod tests {
             }
             let mut scratch = JoinScratch::default();
             scratch.prepare(&small_walks, &ctx);
-            for at in 0..small_walks.len() {
+            for (at, links) in scratch.links.iter().enumerate().take(small_walks.len()) {
                 assert_eq!(
-                    scratch.links[at][1],
+                    links[1],
                     oracle_link(&small_walks, at, true, &ctx),
                     "forward circular={circular} at={at}"
                 );
                 assert_eq!(
-                    scratch.links[at][0],
+                    links[0],
                     oracle_link(&small_walks, at, false, &ctx),
                     "backward circular={circular} at={at}"
                 );
