@@ -284,6 +284,17 @@ pub(super) struct LocatedCandidate {
     pub packed: PackedSequence,
 }
 
+/// Largest slot-table capacity retained in `KmerScratch` (4 Mi slots).
+const MAX_RECYCLED_SLOTS: usize = 4 << 20;
+
+/// Reusable buffers for [`BatchKmerSet`] across batches, avoiding oversize `mmap`/`munmap` churn.
+#[derive(Default)]
+pub(super) struct KmerScratch {
+    keys: Vec<u64>,
+    meta: Vec<KmerMeta>,
+    filter: Vec<u64>,
+}
+
 /// Per-k-mer query span and occurrence count stored parallel to `BatchKmerSet::keys`.
 #[derive(Clone, Copy, Default)]
 struct KmerMeta {
@@ -379,10 +390,26 @@ pub(super) struct BatchKmerSet {
 impl BatchKmerSet {
     /// Builds the exact `a`-mer set for `query`, or returns `None` when flank trimming and empty
     /// window skipping must be disabled (circular query, periodic query, or oversized batch).
+    #[cfg(test)]
     pub fn build(
         query: &PreparedQuery,
         config: &AlignStageConfig,
         low_complexity_walks: bool,
+    ) -> Option<Self> {
+        Self::build_into(
+            query,
+            config,
+            low_complexity_walks,
+            &mut KmerScratch::default(),
+        )
+    }
+
+    /// As `build`, reusing `scratch` table allocations across consecutive batches.
+    pub fn build_into(
+        query: &PreparedQuery,
+        config: &AlignStageConfig,
+        low_complexity_walks: bool,
+        scratch: &mut KmerScratch,
     ) -> Option<Self> {
         let query_len = query.length();
         if query.circular() || query_len > MAX_KMER_SET_QUERY_BASES {
@@ -403,9 +430,15 @@ impl BatchKmerSet {
         let filter_words = filter_bits / 64;
         let filter_shift = 64 - filter_bits.trailing_zeros();
 
-        let mut keys = vec![EMPTY_KEY; slots];
-        let mut meta = vec![KmerMeta::default(); slots];
-        let mut filter = vec![0u64; filter_words];
+        let mut keys = std::mem::take(&mut scratch.keys);
+        keys.clear();
+        keys.resize(slots, EMPTY_KEY);
+        let mut meta = std::mem::take(&mut scratch.meta);
+        meta.clear();
+        meta.resize(slots, KmerMeta::default());
+        let mut filter = std::mem::take(&mut scratch.filter);
+        filter.clear();
+        filter.resize(filter_words, 0u64);
         let entropy = (!low_complexity_walks).then(|| AnchorEntropyLimit::new(config.anchors));
         let stride = usize::from(config.anchors.stride);
         let mut max_occurrences = 0usize;
@@ -507,6 +540,15 @@ impl BatchKmerSet {
             slot_mask,
             meta,
         })
+    }
+
+    /// Returns table buffers to `scratch` for reuse by the next batch when within the cap.
+    pub(super) fn recycle(self, scratch: &mut KmerScratch) {
+        if self.keys.capacity() <= MAX_RECYCLED_SLOTS {
+            scratch.keys = self.keys;
+            scratch.meta = self.meta;
+            scratch.filter = self.filter;
+        }
     }
 
     #[inline(always)]
@@ -1183,6 +1225,15 @@ pub(super) struct DedupPlan {
     pub kmer_set: Option<BatchKmerSet>,
 }
 
+impl DedupPlan {
+    /// Returns the batch k-mer set buffers to `scratch` before dropping the plan.
+    pub(super) fn recycle(mut self, scratch: &mut KmerScratch) {
+        if let Some(kmer_set) = self.kmer_set.take() {
+            kmer_set.recycle(scratch);
+        }
+    }
+}
+
 impl Drop for DedupPlan {
     fn drop(&mut self) {
         // Free retained anchor buffers and container storage before returning budget.
@@ -1542,11 +1593,13 @@ pub(super) fn build_dedup_plan(
         enabled,
         MAX_DEDUP_REP_BYTES,
         &budget,
+        &mut KmerScratch::default(),
         control,
     )
 }
 
-/// As `build_dedup_plan`, sharing one nonblocking `anchor_budget` across concurrent batches.
+/// As `build_dedup_plan`, sharing one nonblocking `anchor_budget` and reusing `scratch` buffers.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_shared_plan(
     located: &[LocatedCandidate],
     query: &PreparedQuery,
@@ -1554,6 +1607,7 @@ pub(super) fn build_shared_plan(
     low_complexity_walks: bool,
     enabled: bool,
     anchor_budget: &Arc<AnchorBudget>,
+    scratch: &mut KmerScratch,
     control: SearchControl<'_>,
 ) -> Result<DedupPlan, ScreenError> {
     build_plan_inner(
@@ -1564,6 +1618,7 @@ pub(super) fn build_shared_plan(
         enabled,
         MAX_DEDUP_REP_BYTES,
         anchor_budget,
+        scratch,
         control,
     )
 }
@@ -1588,6 +1643,7 @@ pub(super) fn build_dedup_plan_with_cap(
         enabled,
         max_rep_bytes,
         &budget,
+        &mut KmerScratch::default(),
         control,
     )
 }
@@ -1601,6 +1657,7 @@ fn build_plan_inner(
     enabled: bool,
     max_rep_bytes: usize,
     anchor_budget: &Arc<AnchorBudget>,
+    scratch: &mut KmerScratch,
     control: SearchControl<'_>,
 ) -> Result<DedupPlan, ScreenError> {
     let direct_all = |params: DedupParams| DedupPlan {
@@ -1706,7 +1763,7 @@ fn build_plan_inner(
         return Ok(direct_all(params));
     }
 
-    let kmer_set = BatchKmerSet::build(query, config, low_complexity_walks);
+    let kmer_set = BatchKmerSet::build_into(query, config, low_complexity_walks, scratch);
     let params = DedupParams::new(query, config, low_complexity_walks, kmer_set.as_ref());
 
     // Pass 1: read each eligible window once using reusable per-worker scratch buffers, detect

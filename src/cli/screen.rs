@@ -18,9 +18,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 
-/// Maximum assemblies kept open concurrently to feed batches into the unified thread pool.
-/// Bounding concurrent assemblies avoids contention while allowing a single tail assembly to
-/// use every core in the unified pool.
+/// Maximum threads per Rayon pool; larger thread counts split across independent pools when
+/// screening multiple assemblies to avoid cross-core work-stealing contention.
+const POOL_THREADS: usize = 16;
+
+/// Maximum assemblies kept open concurrently per pool to keep cores saturated without bloating RAM.
 const MAX_CONCURRENT_ASSEMBLIES: usize = 3;
 
 /// Records held between the screening threads and the writer.
@@ -145,23 +147,27 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
     let assemblies = read_list(&args.assemblies)?;
     check_names(&assemblies, args.contig_dir.is_some())?;
     let threads = super::thread_count(args.threads)?;
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(crate::search::SearchError::from)?;
-    // Keep bounded concurrent assemblies open to feed the single unified pool; when only one
-    // large tail assembly remains, it uses all `threads` cores instead of idling sibling pools.
-    let at_once = threads
-        .div_ceil(2)
-        .clamp(1, MAX_CONCURRENT_ASSEMBLIES)
-        .min(assemblies.len().max(1));
+    let pool_of = |size: usize| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(size)
+            .build()
+            .map_err(crate::search::SearchError::from)
+    };
+    let pool_count = threads.div_ceil(POOL_THREADS).min(assemblies.len().max(1));
+    let base = threads / pool_count;
+    let extra = threads % pool_count;
+    let pools: Vec<rayon::ThreadPool> = (0..pool_count)
+        .map(|i| pool_of(base + usize::from(i < extra)))
+        .collect::<Result<Vec<_>, _>>()?;
     // Process-wide stage-3 memory budget; `Screener`'s memory admission coordinates concurrent
     // limit-raising retries across open assemblies so one raise can use full room without OOM.
     config.align.memory_budget = align_budget(storage.ram_budget(), 1);
-    // The key filter of the shard is built on all threads and shared by all assemblies.
-    let screener = pool
-        .install(|| Screener::new_with(&shard, config, filter))?
-        .with_pool(&pool);
+    // The key filter of the shard is built on all threads and shared by all pools.
+    let screener = match &pools[..] {
+        [pool] => pool.install(|| Screener::new_with(&shard, config, filter))?,
+        _ if filter.is_some() => Screener::new_with(&shard, config, filter)?,
+        _ => pool_of(threads)?.install(|| Screener::new_with(&shard, config, filter))?,
+    };
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let mut writer = output_writer(args.output.as_deref())?;
@@ -169,18 +175,29 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
     let failed = std::thread::scope(|scope| {
         let (screener, assemblies, next, stop) = (&screener, &assemblies, &next, &stop);
         let take = move || assemblies.get(next.fetch_add(1, Ordering::Relaxed));
-        // Each feeder thread runs outside the unified pool and dispatches batches into it, so a
-        // worker thread inside the pool never blocks waiting on another assembly.
-        for _ in 0..at_once {
-            let sender = sender.clone();
-            scope.spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let Some(path) = take() else {
-                        break;
-                    };
-                    screen_one(screener, path, stop, &sender);
-                }
-            });
+        // Feeder threads stay outside their Rayon pool so `MemoryAdmission` retries never block
+        // pool workers.
+        for pool in &pools {
+            let p_threads = pool.current_num_threads();
+            let feeders = if pool_count == 1 {
+                p_threads
+                    .div_ceil(4)
+                    .clamp(1, MAX_CONCURRENT_ASSEMBLIES)
+                    .min(assemblies.len().max(1))
+            } else {
+                2.min(assemblies.len().div_ceil(pool_count).max(1))
+            };
+            for _ in 0..feeders {
+                let sender = sender.clone();
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let Some(path) = take() else {
+                            break;
+                        };
+                        screen_one(screener, path, pool, stop, &sender);
+                    }
+                });
+            }
         }
         drop(sender);
         // Any write error raises the run-wide stop flag immediately and drops the receiver so
@@ -265,7 +282,13 @@ fn check_names(assemblies: &[PathBuf], contig_dir: bool) -> Result<(), CliError>
 }
 
 /// Screens one assembly and sends its entry records and its summary, or its failure record.
-fn screen_one(screener: &Screener<'_>, path: &Path, stop: &AtomicBool, lines: &SyncSender<Line>) {
+fn screen_one(
+    screener: &Screener<'_>,
+    path: &Path,
+    pool: &rayon::ThreadPool,
+    stop: &AtomicBool,
+    lines: &SyncSender<Line>,
+) {
     let name = assembly_name(path);
     let control = SearchControl {
         deadline: None,
@@ -277,7 +300,7 @@ fn screen_one(screener: &Screener<'_>, path: &Path, stop: &AtomicBool, lines: &S
             Stopped::Asked.into()
         })
     };
-    let line = match screener.screen_assembly(path, &name, control, &mut emit) {
+    let line = match screener.screen_assembly_in(path, &name, Some(pool), control, &mut emit) {
         Ok(summary) => Line::Summary(summary),
         Err(error) => Line::Failure(AssemblyFailure::new(&name, &error)),
     };

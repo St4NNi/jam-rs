@@ -6,12 +6,14 @@
 use super::ScreenError;
 use super::batch::{Batch, Piece};
 use super::dedup::{
-    AnchorBudget, DedupPlan, LocatedCandidate, MemoryAdmission, MemoryPermit, WindowPlan,
-    build_shared_plan, prepared_bytes_upper, verify_trimmed_projection,
+    AnchorBudget, DedupPlan, KmerScratch, LocatedCandidate, MemoryAdmission, MemoryPermit,
+    WindowPlan, build_shared_plan, prepared_bytes_upper, verify_trimmed_projection,
 };
 use super::turn::{slice_alignment, swap_roles};
 use crate::FastMap;
-use crate::align::{Alignment, AlignmentConfig, CHAINING_BYTES, Interval, anchor_bytes_for};
+use crate::align::{
+    Alignment, AlignmentConfig, CHAINING_BYTES, Interval, TableScratch, anchor_bytes_for,
+};
 use crate::decide::{DecisionRule, Fragment};
 use crate::index::{SeedLocation, Shard};
 use crate::loss::{MaxMiss, MissModel};
@@ -154,6 +156,13 @@ pub(super) struct PendingBatchRetries {
     retries: Vec<PendingRetry>,
 }
 
+/// Reusable per-worker table allocations for consecutive screen batches.
+#[derive(Default)]
+pub(super) struct BatchScratch {
+    pub table: TableScratch,
+    pub kmer: KmerScratch,
+}
+
 /// Result of running stage 2 and the first stage-3 pass for one batch inside the Rayon pool.
 pub(super) struct BatchFirstPass {
     pub fragments: Vec<ScreenFragment>,
@@ -171,6 +180,8 @@ impl BatchAlignment<'_> {
         kmers: &QueryKmers,
         seed_hits: Vec<(u32, Vec<u32>)>,
         found: &FoundSeeds,
+        parallel_query: bool,
+        scratch: &mut BatchScratch,
     ) -> Result<BatchFirstPass, ScreenError> {
         // The screen decides an entry by its own coverage, not by the coverage of the batch, so
         // the bound of stage 2 keeps every entry.
@@ -189,11 +200,13 @@ impl BatchAlignment<'_> {
             flank: self.flank,
             verify: None,
         };
-        let query = PreparedQuery::new_for_walks(
+        let query = PreparedQuery::build_into(
             &batch.bases,
             false,
             self.align,
             self.low_complexity_walks,
+            parallel_query,
+            &mut scratch.table,
         )?;
         let candidates: Vec<PossibleEntry> = (seed_hits.into_iter())
             .map(|(entry, seed_hits)| PossibleEntry {
@@ -231,6 +244,7 @@ impl BatchAlignment<'_> {
             }
         }
         if located.is_empty() {
+            query.recycle(&mut scratch.table);
             return Ok(BatchFirstPass {
                 fragments: Vec::new(),
                 work,
@@ -247,6 +261,7 @@ impl BatchAlignment<'_> {
             self.low_complexity_walks,
             self.dedup_windows,
             self.anchor_budget,
+            &mut scratch.kmer,
             self.control,
         )?;
         let mut jobs: Vec<Stage3Job> = Vec::with_capacity(located.len());
@@ -374,7 +389,7 @@ impl BatchAlignment<'_> {
         }
         drop(group_outcomes);
         drop(unique_outcomes);
-        drop(plan);
+        plan.recycle(&mut scratch.kmer);
 
         // Any candidate whose representative widened, hit a limit, or failed zero-loss safety
         // checks falls back to independent alignment in parallel for 100% zero loss.
@@ -438,11 +453,16 @@ impl BatchAlignment<'_> {
                 FirstPass::Fallback(_) => unreachable!("fallbacks resolved above"),
             }
         }
-        let pending = (!retries.is_empty()).then_some(PendingBatchRetries {
-            batch,
-            query,
-            retries,
-        });
+        let pending = if retries.is_empty() {
+            query.recycle(&mut scratch.table);
+            None
+        } else {
+            Some(PendingBatchRetries {
+                batch,
+                query,
+                retries,
+            })
+        };
         Ok(BatchFirstPass {
             fragments: turned,
             work,

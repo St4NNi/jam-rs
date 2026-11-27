@@ -6,7 +6,9 @@
 use super::batch::{AssemblyContigs, Batch, ContigSink, read_batches};
 use super::decision::decide_entries;
 use super::dedup::{AnchorBudget, MemoryAdmission};
-use super::fragments::{BatchAlignment, BatchFirstPass, EntryContig, FragmentWork, ScreenFragment};
+use super::fragments::{
+    BatchAlignment, BatchFirstPass, BatchScratch, EntryContig, FragmentWork, ScreenFragment,
+};
 use super::key_filter::KeyFilter;
 use super::records::{AssemblySummary, ScreenEntry};
 use super::survey::{
@@ -24,14 +26,17 @@ use crate::storage::lock;
 use crate::{FastMap, FastSet};
 use rayon::prelude::*;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// Maximum retained or streamed batches aligned concurrently per assembly so peak `PreparedQuery`
-/// and located-candidate memory stays strictly bounded.
-const MAX_CONCURRENT_BATCHES: usize = 4;
+/// Maximum retained or streamed batches aligned concurrently per assembly, saturating up to
+/// 16-thread pools without wave stalls while keeping peak `PreparedQuery` memory bounded.
+const MAX_CONCURRENT_BATCHES: usize = 16;
+
+/// Maximum reusable per-worker batch scratches retained across batches and assemblies.
+const MAX_SCRATCH_POOL: usize = 32;
 
 /// Atomically reserves `add` bytes out of `max` from a shared `AtomicUsize` retention budget.
 fn try_reserve_bytes(used: &AtomicUsize, add: usize, max: usize) -> bool {
@@ -57,6 +62,8 @@ pub struct Screener<'a> {
     admission: MemoryAdmission,
     /// Shared nonblocking budget for Pass-1 cached anchors across concurrent batches.
     anchor_budget: Arc<AnchorBudget>,
+    /// Reusable per-worker batch scratches avoiding repeated oversize `mmap`/`munmap` churn.
+    scratches: Mutex<Vec<BatchScratch>>,
     /// The threads that survey and align the batches, when the caller is not one of them.
     pool: Option<&'a rayon::ThreadPool>,
 }
@@ -187,6 +194,7 @@ impl<'a> Screener<'a> {
             filter,
             admission,
             anchor_budget,
+            scratches: Mutex::default(),
             pool: None,
         })
     }
@@ -207,6 +215,19 @@ impl<'a> Screener<'a> {
         control: SearchControl<'_>,
         emit: &mut EntrySink<'_>,
     ) -> Result<AssemblySummary, ScreenError> {
+        self.screen_assembly_in(path, name, self.pool, control, emit)
+    }
+
+    /// As [`Self::screen_assembly`], dispatching batch work into `pool` while keeping feeder I/O
+    /// and limit-raising retry admission outside `pool`.
+    pub fn screen_assembly_in(
+        &self,
+        path: &Path,
+        name: &str,
+        pool: Option<&rayon::ThreadPool>,
+        control: SearchControl<'_>,
+        emit: &mut EntrySink<'_>,
+    ) -> Result<AssemblySummary, ScreenError> {
         let mut summary = AssemblySummary {
             kind: "assembly",
             assembly: name.to_string(),
@@ -219,7 +240,7 @@ impl<'a> Screener<'a> {
             found,
             retained_batches,
             retained_contigs,
-        }) = self.survey_assembly(path, control, &mut summary)?
+        }) = self.survey_assembly(path, pool, control, &mut summary)?
         else {
             return Ok(summary);
         };
@@ -253,6 +274,7 @@ impl<'a> Screener<'a> {
         let started = Instant::now();
         let found = self.align_assembly(
             path,
+            pool,
             &surveyed,
             found,
             retained_batches,
@@ -322,6 +344,7 @@ impl<'a> Screener<'a> {
     fn survey_assembly(
         &self,
         path: &Path,
+        pool: Option<&rayon::ThreadPool>,
         control: SearchControl<'_>,
         summary: &mut AssemblySummary,
     ) -> Result<Option<SurveyedAssembly>, ScreenError> {
@@ -395,6 +418,7 @@ impl<'a> Screener<'a> {
             retain_contigs.then_some(&mut contig_sink as &mut ContigSink<'_>);
         let (contigs, done) = self.streamed_batches(
             path,
+            pool,
             control,
             sink,
             |_, batch| Some(batch.clone()),
@@ -455,6 +479,7 @@ impl<'a> Screener<'a> {
     fn align_assembly(
         &self,
         path: &Path,
+        pool: Option<&rayon::ThreadPool>,
         surveyed: &[Vec<Surveyed>],
         mut seeds: Vec<BatchSeeds>,
         mut retained_batches: Vec<Option<RetainedBatch>>,
@@ -503,48 +528,33 @@ impl<'a> Screener<'a> {
                 missing.insert(index);
             }
         }
-        let threads = self.pool.map_or_else(rayon::current_num_threads, |pool| {
+        let threads = pool.map_or_else(rayon::current_num_threads, |pool| {
             pool.current_num_threads()
         });
+        let active_limit = threads.clamp(1, MAX_CONCURRENT_BATCHES);
         let mut done: Vec<(usize, Vec<ScreenFragment>, FragmentWork)> = Vec::new();
-        let mut finish_pass =
-            |batch_results: Vec<(usize, BatchFirstPass)>| -> Result<(), ScreenError> {
-                for (index, mut first) in batch_results {
-                    if let Some(pending) = first.pending {
-                        let (retry_frags, retry_work) =
-                            aligner.retry_pending(pending, threads, self.pool)?;
-                        first.fragments.extend(retry_frags);
-                        first.work.add(&retry_work);
-                    }
-                    done.push((index, first.fragments, first.work));
-                }
-                Ok(())
-            };
-        // Align retained batches in bounded waves so peak concurrent `PreparedQuery` and
-        // located-candidate RAM does not scale linearly with total retained batches.
-        let wave_size = threads.clamp(1, MAX_CONCURRENT_BATCHES);
-        let mut ready = ready.into_iter();
-        loop {
-            let wave: Vec<_> = ready.by_ref().take(wave_size).collect();
-            if wave.is_empty() {
-                break;
-            }
-            let wave_results: Vec<(usize, BatchFirstPass)> = install(self.pool, || {
-                wave.into_par_iter()
-                    .map(|(index, batch, kept_map, batch_seeds)| {
-                        let result = self.align_batch(&aligner, batch, &kept_map, batch_seeds)?;
-                        Ok::<_, ScreenError>((index, result))
-                    })
-                    .collect::<Result<Vec<_>, ScreenError>>()
-            })?;
-            finish_pass(wave_results)?;
+        if !ready.is_empty() {
+            let workers = active_limit.min(ready.len());
+            let parallel_query = workers < threads;
+            let mut ready_iter = ready.into_iter();
+            self.drain_batches(
+                &aligner,
+                pool,
+                threads,
+                workers,
+                parallel_query,
+                &mut ready_iter,
+                &mut done,
+            )?;
         }
         if !missing.is_empty() {
             let (sender, receiver) =
-                sync_channel::<(usize, Batch, FastMap<u32, Vec<u32>>, BatchSeeds)>(wave_size);
+                sync_channel::<(usize, Batch, FastMap<u32, Vec<u32>>, BatchSeeds)>(active_limit);
             let missing_ref = &missing;
             let pieces_ref = &pieces;
             let mut seeds_slot = seeds;
+            let workers = active_limit.min(missing.len());
+            let parallel_query = workers < threads;
             std::thread::scope(|scope| {
                 let reader = scope.spawn(move || {
                     read_batches(
@@ -572,31 +582,18 @@ impl<'a> Screener<'a> {
                         None,
                     )
                 });
-                let stream_result: Result<(), ScreenError> = (|| {
+                let stream_result = {
                     let mut incoming = receiver.into_iter();
-                    loop {
-                        let wave: Vec<_> = incoming.by_ref().take(wave_size).collect();
-                        if wave.is_empty() {
-                            break;
-                        }
-                        let wave_results: Vec<(usize, BatchFirstPass)> =
-                            install(self.pool, || {
-                                wave.into_par_iter()
-                                    .map(|(index, batch, kept_map, batch_seeds)| {
-                                        let result = self.align_batch(
-                                            &aligner,
-                                            batch,
-                                            &kept_map,
-                                            batch_seeds,
-                                        )?;
-                                        Ok::<_, ScreenError>((index, result))
-                                    })
-                                    .collect::<Result<Vec<_>, ScreenError>>()
-                            })?;
-                        finish_pass(wave_results)?;
-                    }
-                    Ok(())
-                })();
+                    self.drain_batches(
+                        &aligner,
+                        pool,
+                        threads,
+                        workers,
+                        parallel_query,
+                        &mut incoming,
+                        &mut done,
+                    )
+                };
                 let read_result = reader
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
@@ -624,6 +621,105 @@ impl<'a> Screener<'a> {
         Ok(found)
     }
 
+    /// Streams batches across up to `workers` concurrent Rayon tasks without wave barriers,
+    /// exiting the pool only when a batch defers retries so `MemoryAdmission` runs off-pool.
+    #[allow(clippy::too_many_arguments)]
+    fn drain_batches<I>(
+        &self,
+        aligner: &BatchAlignment<'_>,
+        pool: Option<&rayon::ThreadPool>,
+        threads: usize,
+        workers: usize,
+        parallel_query: bool,
+        source: &mut I,
+        done: &mut Vec<(usize, Vec<ScreenFragment>, FragmentWork)>,
+    ) -> Result<(), ScreenError>
+    where
+        I: Iterator<Item = (usize, Batch, FastMap<u32, Vec<u32>>, BatchSeeds)> + Send,
+    {
+        let shared = Mutex::new(source);
+        loop {
+            let has_pending = AtomicBool::new(false);
+            let halted = AtomicBool::new(false);
+            let exhausted = AtomicBool::new(false);
+            let worker_results: Vec<Result<Vec<(usize, BatchFirstPass)>, ScreenError>> =
+                install(pool, || {
+                    (0..workers.max(1))
+                        .into_par_iter()
+                        .map(|_| {
+                            let mut scratch = self.take_scratch();
+                            let mut local = Vec::new();
+                            let mut failure = None;
+                            loop {
+                                if halted.load(Ordering::Relaxed)
+                                    || has_pending.load(Ordering::Relaxed)
+                                {
+                                    break;
+                                }
+                                let next = lock(&shared).next();
+                                let Some((index, batch, kept_map, batch_seeds)) = next else {
+                                    exhausted.store(true, Ordering::Relaxed);
+                                    break;
+                                };
+                                match self.align_batch(
+                                    aligner,
+                                    batch,
+                                    &kept_map,
+                                    batch_seeds,
+                                    parallel_query,
+                                    &mut scratch,
+                                ) {
+                                    Ok(first) => {
+                                        if first.pending.is_some() {
+                                            has_pending.store(true, Ordering::Relaxed);
+                                        }
+                                        local.push((index, first));
+                                    }
+                                    Err(error) => {
+                                        halted.store(true, Ordering::Relaxed);
+                                        failure = Some(error);
+                                        break;
+                                    }
+                                }
+                            }
+                            self.return_scratch(scratch);
+                            match failure {
+                                Some(error) => Err(error),
+                                None => Ok(local),
+                            }
+                        })
+                        .collect()
+                });
+            let mut batch_results = Vec::new();
+            for result in worker_results {
+                batch_results.extend(result?);
+            }
+            for (index, mut first) in batch_results {
+                if let Some(pending) = first.pending {
+                    let (retry_frags, retry_work) =
+                        aligner.retry_pending(pending, threads, pool)?;
+                    first.fragments.extend(retry_frags);
+                    first.work.add(&retry_work);
+                }
+                done.push((index, first.fragments, first.work));
+            }
+            if exhausted.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+        }
+    }
+
+    fn take_scratch(&self) -> BatchScratch {
+        lock(&self.scratches).pop().unwrap_or_default()
+    }
+
+    fn return_scratch(&self, scratch: BatchScratch) {
+        let mut pool = lock(&self.scratches);
+        if pool.len() < MAX_SCRATCH_POOL {
+            pool.push(scratch);
+        }
+    }
+
     /// Runs stage 2 and the first stage-3 pass for one batch; any limit-hitting candidates are
     /// returned in `BatchFirstPass::pending` to retry outside the Rayon pool.
     fn align_batch(
@@ -632,11 +728,20 @@ impl<'a> Screener<'a> {
         batch: Batch,
         kept: &FastMap<u32, Vec<u32>>,
         (seeds, color_sets): BatchSeeds,
+        parallel_query: bool,
+        scratch: &mut BatchScratch,
     ) -> Result<BatchFirstPass, ScreenError> {
         let kmers = QueryKmers::new(&self.seeder, &batch.bases, false);
         let seed_hits = kept_seed_hits(&kmers, &seeds, &color_sets, kept);
         let query_seeds = query_seeds(&kmers, &seeds, color_sets);
-        aligner.first_pass(batch, &kmers, seed_hits, &query_seeds)
+        aligner.first_pass(
+            batch,
+            &kmers,
+            seed_hits,
+            &query_seeds,
+            parallel_query,
+            scratch,
+        )
     }
 
     /// Reads the batches of the assembly on another thread, which turns each into an item with
@@ -646,12 +751,13 @@ impl<'a> Screener<'a> {
     fn streamed_batches<T: Send, R: Send>(
         &self,
         path: &Path,
+        pool: Option<&rayon::ThreadPool>,
         control: SearchControl<'_>,
         contig_sink: Option<&mut ContigSink<'_>>,
         mut item: impl FnMut(usize, &Batch) -> Option<T> + Send,
         work: impl Fn(T) -> Result<R, ScreenError> + Sync + Send,
     ) -> Result<(Option<AssemblyContigs>, Vec<R>), ScreenError> {
-        let threads = self.pool.map_or_else(rayon::current_num_threads, |pool| {
+        let threads = pool.map_or_else(rayon::current_num_threads, |pool| {
             pool.current_num_threads()
         });
         let (sender, receiver) =
@@ -681,7 +787,7 @@ impl<'a> Screener<'a> {
                     .map(|(at, item)| work(item).map(|done| (at, done)))
                     .collect::<Result<Vec<_>, ScreenError>>()
             };
-            let done = install(self.pool, run);
+            let done = install(pool, run);
             let read = reader
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
