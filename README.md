@@ -2,21 +2,23 @@
 <!-- Copyright (c) 2023-2026 Sebastian Beyvers -->
 <!-- SPDX-License-Identifier: MIT -->
 
-<p align="center">
+<div align="center">
+  <br>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="logo/dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="logo/light.svg">
     <img alt="jam-rs" src="logo/light.svg" width="300">
   </picture>
-</p>
-
-<p align="center">
-  <a href="https://crates.io/crates/jam-rs"><img src="https://img.shields.io/crates/v/jam-rs?style=flat-square&amp;logo=rust&amp;logoColor=F8FAFC&amp;label=crates.io&amp;labelColor=1E293B&amp;color=FF7A1A" alt="Crates.io"></a>
-  <a href="https://github.com/St4NNi/jam-rs/actions/workflows/push.yaml"><img src="https://img.shields.io/github/actions/workflow/status/St4NNi/jam-rs/push.yaml?branch=main&amp;style=flat-square&amp;logo=githubactions&amp;logoColor=F8FAFC&amp;label=CI&amp;labelColor=1E293B" alt="CI"></a>
-  <a href="https://codecov.io/gh/St4NNi/jam-rs"><img src="https://img.shields.io/codecov/c/github/St4NNi/jam-rs/main?style=flat-square&amp;logo=codecov&amp;logoColor=F8FAFC&amp;label=coverage&amp;labelColor=1E293B" alt="Codecov"></a>
-  <a href="https://docs.rs/jam-rs"><img src="https://img.shields.io/docsrs/jam-rs?style=flat-square&amp;logo=docsdotrs&amp;logoColor=F8FAFC&amp;label=docs.rs&amp;labelColor=1E293B" alt="Docs.rs"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-FF7A1A?style=flat-square&amp;labelColor=1E293B" alt="License: MIT"></a>
-</p>
+  <br><br>
+  <p>
+    <a href="https://crates.io/crates/jam-rs"><img src="https://img.shields.io/crates/v/jam-rs?style=flat-square&amp;logo=rust&amp;logoColor=F8FAFC&amp;label=crates.io&amp;labelColor=1E293B&amp;color=FF7A1A" alt="Crates.io"></a>
+    <a href="https://github.com/St4NNi/jam-rs/actions/workflows/push.yaml"><img src="https://img.shields.io/github/actions/workflow/status/St4NNi/jam-rs/push.yaml?branch=main&amp;style=flat-square&amp;logo=githubactions&amp;logoColor=F8FAFC&amp;label=CI&amp;labelColor=1E293B" alt="CI"></a>
+    <a href="https://codecov.io/gh/St4NNi/jam-rs"><img src="https://img.shields.io/codecov/c/github/St4NNi/jam-rs/main?style=flat-square&amp;logo=codecov&amp;logoColor=F8FAFC&amp;label=coverage&amp;labelColor=1E293B" alt="Codecov"></a>
+    <a href="https://docs.rs/jam-rs"><img src="https://img.shields.io/docsrs/jam-rs?style=flat-square&amp;logo=docsdotrs&amp;logoColor=F8FAFC&amp;label=docs.rs&amp;labelColor=1E293B" alt="Docs.rs"></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-FF7A1A?style=flat-square&amp;labelColor=1E293B" alt="License: MIT"></a>
+  </p>
+  <br>
+</div>
 
 **jam** (*just another minimizer*) finds and aligns query sequences (plasmids, genes, contigs; roughly 1 kb to a few Mb) across hundreds of thousands of genome and metagenome assemblies, returning full base-level alignments with CIGAR strings and coverage/identity decisions.
 
