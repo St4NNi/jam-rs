@@ -605,10 +605,14 @@ fn parse_header_bytes(header: &[u8], file_size: u64) -> Result<PackedHeader, Ind
     })
 }
 
+/// Decoded contig table and checked name-block ends from a packed sequence header.
+pub(crate) type TableHeader = (ContigTable, Arc<[u64]>);
+
+/// Largest contig table combined with the 4 KiB header page into a single read syscall.
+const MAX_COMBINED_TABLE: u64 = 4 << 20;
+
 /// Reads and checks the header name-block ends and block-indexed contig table from `source`.
-pub(crate) fn read_table_header(
-    source: &dyn ReadAt,
-) -> Result<(ContigTable, Arc<[u64]>), IndexError> {
+pub(crate) fn read_table_header(source: &dyn ReadAt) -> Result<TableHeader, IndexError> {
     let header = parse_header(source)?;
     let length = usize::try_from(header.table_bytes)
         .map_err(|_| IndexError::format("packed sequence contig table"))?;
@@ -627,6 +631,43 @@ pub(crate) fn read_table_header(
         return Err(IndexError::format("packed sequence contig table"));
     }
     Ok((table, Arc::from(header.name_ends)))
+}
+
+/// Reads and checks header name-block ends and contig table in one read when `table_bytes` is
+/// known from the manifest and fits `MAX_COMBINED_TABLE`, cutting remote round trips in half.
+pub(crate) fn read_table_sized(
+    source: &dyn ReadAt,
+    table_bytes: u64,
+) -> Result<TableHeader, IndexError> {
+    let size = source.size();
+    let Some(total) = BASES_AT
+        .checked_add(table_bytes)
+        .filter(|&end| table_bytes <= MAX_COMBINED_TABLE && end <= size)
+    else {
+        return read_table_header(source);
+    };
+    let decode = |bytes: &[u8]| -> Result<TableHeader, IndexError> {
+        let (head, body) = bytes.split_at(BASES_AT as usize);
+        let header = parse_header_bytes(head, size)?;
+        if header.table_bytes != table_bytes {
+            return Err(IndexError::format("packed sequence contig table"));
+        }
+        let table = ContigTable::decode(body, header.runs_offset)?;
+        if table.contig_count() as u64 != header.contigs || table.bases() != header.bases {
+            return Err(IndexError::format("packed sequence contig table"));
+        }
+        Ok((table, Arc::from(header.name_ends)))
+    };
+    let mut mapped: Option<Result<TableHeader, IndexError>> = None;
+    let lent = source.with_mapped(0, total, &mut |bytes| {
+        mapped = Some(decode(bytes));
+    });
+    if lent && let Some(result) = mapped {
+        return result;
+    }
+    let mut bytes = vec![0u8; total as usize];
+    source.read_exact_at(0, &mut bytes)?;
+    decode(&bytes)
 }
 
 /// Reads and checks the block-indexed contig table of a packed sequence from `source`.
@@ -917,16 +958,16 @@ fn names_at(bases: u64, table_bytes: u64) -> u64 {
     names_at_checked(bases, table_bytes).expect("validated packed sequence layout")
 }
 
-/// Asks `source`, the packed sequence of an entry of `bases` bases, for its header page and the
-/// stored blocks of bases `ranges` (entry coordinates, cut at the entry end) at once, joining
-/// close ones, without its contig table.
+/// Asks `source`, the packed sequence of an entry of `bases` bases, for its header page, contig
+/// table, and the stored blocks of bases `ranges` (entry coordinates, cut at the entry end).
 pub(crate) fn will_need_bases(
     source: &dyn ReadAt,
     bases: u64,
     table_bytes: u64,
     ranges: impl IntoIterator<Item = Range<u64>>,
 ) {
-    let mut stored = vec![(0, BASES_AT)];
+    let head_end = BASES_AT.saturating_add(table_bytes).min(source.size());
+    let mut stored = vec![(0, head_end)];
     for range in ranges {
         let range = range.start.min(bases)..range.end.min(bases);
         stored.extend(stored_range(bases, table_bytes, range).map(|r| (r.start, r.end)));

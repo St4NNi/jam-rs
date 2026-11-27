@@ -286,7 +286,7 @@ impl Shard {
         let (record, sequence) = self.packed_record(entry)?;
         let file = self.files.sequence(sequence.file)?;
         let source = SliceSource::new(file, sequence.range())?;
-        let table = packed::read_contig_table(&source)?;
+        let table = packed::read_table_sized(&source, sequence.table_bytes).map(|(t, _)| t)?;
         if table.contig_count() as u64 != record.contigs
             || table.bases() != record.bases
             || table.encoded_bytes() != sequence.table_bytes
@@ -330,7 +330,7 @@ impl Shard {
             // Re-validate the header on first read so stale S3 objects or corrupt headers surface.
             return Ok(PackedSequence::open(Arc::new(source), table));
         }
-        let (table, name_ends) = packed::read_table_header(&source)?;
+        let (table, name_ends) = packed::read_table_sized(&source, sequence.table_bytes)?;
         if table.contig_count() as u64 != record.contigs
             || table.bases() != record.bases
             || table.encoded_bytes() != sequence.table_bytes

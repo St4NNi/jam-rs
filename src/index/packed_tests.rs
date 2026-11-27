@@ -444,3 +444,53 @@ fn rejects_overflow_header() {
     assert!(stored_range(u64::MAX, u64::MAX, 0..16).is_none());
     will_need_bases(&dummy, u64::MAX, u64::MAX, std::iter::once(0..16));
 }
+
+/// Unmapped `ReadAt` wrapper counting every `read_exact_at` and `will_need` span.
+struct UnmappedSpy {
+    inner: MappedFile,
+    reads: std::sync::Mutex<Vec<(u64, usize)>>,
+    hints: std::sync::Mutex<Vec<(u64, u64)>>,
+}
+
+impl ReadAt for UnmappedSpy {
+    fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        self.reads.lock().unwrap().push((offset, buffer.len()));
+        self.inner.read_exact_at(offset, buffer)
+    }
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn will_need(&self, offset: u64, length: u64) {
+        self.hints.lock().unwrap().push((offset, length));
+    }
+}
+
+/// On unmapped/remote sources, `will_need_bases` hints header + contig table and
+/// `read_table_sized` reads both in one `read_exact_at` call.
+#[test]
+fn table_read_coalesced() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("entry.packed");
+    let expected = write(&path, &contigs(11));
+    let spy = UnmappedSpy {
+        inner: MappedFile::open(&path, false).unwrap(),
+        reads: Default::default(),
+        hints: Default::default(),
+    };
+    let table_bytes = expected.encoded_bytes();
+    will_need_bases(&spy, expected.bases(), table_bytes, std::iter::empty());
+    let hints = spy.hints.lock().unwrap().clone();
+    assert_eq!(hints, vec![(0, BASES_AT + table_bytes)]);
+
+    let (table, ends) = read_table_sized(&spy, table_bytes).unwrap();
+    assert_eq!(table, expected);
+    assert!(!ends.is_empty());
+    let reads = spy.reads.lock().unwrap().clone();
+    assert_eq!(reads, vec![(0, (BASES_AT + table_bytes) as usize)]);
+
+    // Mismatched manifest table size is rejected cleanly.
+    let err = read_table_sized(&spy, table_bytes + 1).unwrap_err();
+    assert!(matches!(err, IndexError::Format(_)), "got {err:?}");
+}
