@@ -2,7 +2,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::memory::align_budget;
+use super::memory::{align_budget, free_room, screen_budget};
 use super::rule::RuleArgs;
 use super::storage::{CacheArgs, ShardStorage, is_s3};
 use super::{CliError, output_writer, read_list};
@@ -125,25 +125,6 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
         },
         ..ScreenConfig::new(args.rule.rule())
     };
-    // A shard on S3 is read through a block cache in RAM.
-    let mut storage = ShardStorage::new()?;
-    let paths = std::slice::from_ref(&args.index);
-    let mut shards = storage.open_all(paths, &CacheArgs::default(), false)?;
-    let shard = shards
-        .pop()
-        .ok_or_else(|| CliError::Usage("no shard".into()))?;
-    // A local index may have a filter file, which saves building the seed key filter.
-    let index = &args.index;
-    let filter = if is_s3(index) {
-        None
-    } else {
-        let warn = |warning| eprintln!("jam: warning: {warning}");
-        let opened = KeyFilter::open(index, shard.seed_file(), FILTER_WARNING_BYTES, warn);
-        opened.unwrap_or_else(|why| {
-            eprintln!("jam: not using the filter file: {why}; building the filter instead");
-            None
-        })
-    };
     let assemblies = read_list(&args.assemblies)?;
     check_names(&assemblies, args.contig_dir.is_some())?;
     let threads = super::thread_count(args.threads)?;
@@ -159,6 +140,36 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
     let pools: Vec<rayon::ThreadPool> = (0..pool_count)
         .map(|i| pool_of(base + usize::from(i < extra)))
         .collect::<Result<Vec<_>, _>>()?;
+    // Choose the best RAM-backed loading strategy that fits within live cgroup/host headroom.
+    let ram_budget = screen_budget(free_room(), pool_count);
+    let mut storage = ShardStorage::new()?;
+    storage.set_ram_load(ram_budget, false);
+    let paths = std::slice::from_ref(&args.index);
+    let mut shards = pools[0].install(|| storage.open_all(paths, &CacheArgs::default(), false))?;
+    let shard = shards
+        .pop()
+        .ok_or_else(|| CliError::Usage("no shard".into()))?;
+    // A local index may have a filter file, which saves building the seed key filter.
+    let index = &args.index;
+    let filter_budget = ram_budget.saturating_sub(shard.ram_bytes());
+    let filter = if is_s3(index) {
+        None
+    } else {
+        let warn = |warning| eprintln!("jam: warning: {warning}");
+        let opened = pools[0].install(|| {
+            KeyFilter::open_with(
+                index,
+                shard.seed_file(),
+                FILTER_WARNING_BYTES,
+                filter_budget,
+                warn,
+            )
+        });
+        opened.unwrap_or_else(|why| {
+            eprintln!("jam: not using the filter file: {why}; building the filter instead");
+            None
+        })
+    };
     // Process-wide stage-3 memory budget; `Screener`'s memory admission coordinates concurrent
     // limit-raising retries across open assemblies so one raise can use full room without OOM.
     config.align.memory_budget = align_budget(storage.ram_budget(), 1);

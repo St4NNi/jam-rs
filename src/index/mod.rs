@@ -44,7 +44,7 @@ pub use seed_file::{
     TIER_KEY_BITS, is_overflow_hash, is_overflow_key, seed_key, tagged_key, tier_key,
 };
 pub use shard::{ContigTables, Shard, ShardStats};
-pub use sources::{IndexHead, Location, ShardOptions};
+pub use sources::{IndexHead, LoadPlan, Location, SeedLoad, ShardOptions};
 pub use warm::warm;
 
 /// Errors of the index module.

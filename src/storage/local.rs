@@ -365,6 +365,11 @@ impl LocalFile {
         self.on_tmpfs
     }
 
+    /// Whether the file lies on CephFS, where `mmap` faults are avoided and `pread` is costly.
+    pub fn is_ceph(&self) -> bool {
+        self.on_ceph
+    }
+
     /// Lazily maps the entire immutable file once for zero-syscall `with_mapped` reads.
     fn mapped(&self) -> Option<&memmap2::Mmap> {
         if self.on_ceph || self.size == 0 {

@@ -11,6 +11,7 @@
 use crate::index::{
     IndexError, SEED_HEADER_BYTES, SeedFile, TIER_KEY_BITS, seed_key, tagged_key, tier_key,
 };
+use crate::storage::{LocalFile, MappedFile, ReadAt};
 use rayon::prelude::*;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -234,6 +235,18 @@ impl KeyFilter {
         limit: u64,
         warn: impl FnOnce(String),
     ) -> Result<Option<Self>, String> {
+        Self::open_with(index, seed_file, limit, 0, warn)
+    }
+
+    /// As [`Self::open`], preloading a CephFS filter file into huge-page anonymous RAM when it
+    /// fits within `ram_budget` so screening avoids 4 KiB network faults and cache eviction.
+    pub fn open_with(
+        index: &Path,
+        seed_file: &SeedFile,
+        limit: u64,
+        ram_budget: u64,
+        warn: impl FnOnce(String),
+    ) -> Result<Option<Self>, String> {
         let path = Self::path_of(index);
         let file = match std::fs::File::open(&path) {
             Ok(file) => file,
@@ -242,9 +255,24 @@ impl KeyFilter {
         };
         let failed = |why: &str| format!("{} {why}", path.display());
         let wanted = identity(seed_file);
+        let local = LocalFile::open(&path).ok();
+        let preload = local
+            .as_ref()
+            .is_some_and(|f| f.is_ceph() && f.size() > 0 && f.size() <= ram_budget);
         // The file must not change while it is mapped; it is written under another name and
         // renamed, so an old mapping keeps the old pages.
-        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| failed(&e.to_string()))?;
+        let map = if preload {
+            let local = local.expect("checked above");
+            let loaded = MappedFile::read_from(&local).map_err(|e| failed(&e.to_string()))?;
+            loaded.into_mmap().ok_or_else(|| failed("is empty"))?
+        } else {
+            let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| failed(&e.to_string()))?;
+            #[cfg(target_os = "linux")]
+            if map.len() >= (2 << 20) {
+                let _ = map.advise(memmap2::Advice::HugePage);
+            }
+            map
+        };
         let layout = (Layout::of(wanted.seeds, wanted.bucket_bits))
             .ok_or_else(|| failed("cannot fit an index of this size"))?;
         let crcs = read_header(&map, wanted, &layout).map_err(failed)?;

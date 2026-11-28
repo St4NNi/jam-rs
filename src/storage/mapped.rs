@@ -81,6 +81,11 @@ impl MappedFile {
     pub fn bytes(&self) -> &[u8] {
         self.map.as_deref().unwrap_or_default()
     }
+
+    /// Consumes this handle and returns the underlying read-only memory mapping, if non-empty.
+    pub fn into_mmap(self) -> Option<memmap2::Mmap> {
+        self.map
+    }
 }
 
 fn advise_huge_page(map: &memmap2::Mmap) {

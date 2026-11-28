@@ -4,8 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::CliError;
-use super::memory::{align_budget, dynamic_align_budget};
-use super::storage::{CacheArgs, ShardStorage, shard_name};
+use super::memory::{align_budget, dynamic_align_budget, free_room, serve_budget};
+use super::storage::{CacheArgs, ShardStorage, is_s3, shard_name};
 use crate::search::SearchConfig;
 use crate::service::{
     Reopen, ServedShard, Server, ServerLimits, ServiceError, bind, parse_address,
@@ -59,6 +59,14 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
     let key = secret_key(&args.key)?;
     let mut storage = ShardStorage::new()?;
     storage.set_searches(args.searches);
+    if !is_s3(&args.shard) {
+        let free = free_room();
+        let ram_load = args.cache.memory_bytes().map_or_else(
+            || serve_budget(free, args.searches),
+            |limit| free.map_or(limit, |room| limit.min(room)),
+        );
+        storage.set_ram_load(ram_load, false);
+    }
     let storage = Arc::new(Mutex::new(storage));
     let mut shards =
         lock(&storage).open_all(std::slice::from_ref(&args.shard), &args.cache, true)?;

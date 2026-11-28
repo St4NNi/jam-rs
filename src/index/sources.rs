@@ -11,8 +11,9 @@ use super::{AtPath, IndexError};
 use crate::RandomMap;
 use crate::storage::{
     BlockCache, ChangeHook, Checked, LocalFile, MappedFile, PinnedPages, PinnedSource, ReadAt,
-    S3Config, S3Object,
+    S3Config, S3Object, SliceSource,
 };
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -217,6 +218,91 @@ pub(crate) fn remove_pin(path: &Path) {
     }
 }
 
+/// How the `.jam` seeds file of a shard is backed in memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SeedLoad {
+    /// Read from the underlying file, mapping, or cache on demand.
+    Stream,
+    /// Preload the entire `.jam` file once into huge-page anonymous RAM.
+    Whole,
+    /// Preload selected high-reuse byte ranges (sketch, then locators) into anonymous RAM.
+    Ranges(Vec<Range<u64>>),
+}
+
+/// Automatic RAM-loading strategy chosen for one shard within a memory budget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadPlan {
+    /// Strategy for the `.jam` seeds file.
+    pub seeds: SeedLoad,
+    /// Indices of `.jamseq` sequence files preloaded into anonymous RAM.
+    pub sequences: Vec<usize>,
+    /// Total anonymous RAM bytes allocated by this plan.
+    pub ram_bytes: u64,
+}
+
+impl LoadPlan {
+    /// A zero-preload plan that streams all files from underlying storage.
+    pub fn stream() -> Self {
+        Self {
+            seeds: SeedLoad::Stream,
+            sequences: Vec::new(),
+            ram_bytes: 0,
+        }
+    }
+
+    /// Selects the highest-value shard parts that fit inside `ram_budget`: skips copying on
+    /// `tmpfs` (already in RAM), then prefers whole `.jam`, else sketch/locators, then `.jamseq`.
+    pub fn choose(head: &IndexHead, on_tmpfs: bool, ram_budget: u64) -> Self {
+        if on_tmpfs || ram_budget == 0 {
+            return Self::stream();
+        }
+        let mut left = ram_budget;
+        let mut ram_bytes = 0u64;
+        let seeds = if head.bytes > 0 && head.bytes <= left {
+            left -= head.bytes;
+            ram_bytes += head.bytes;
+            SeedLoad::Whole
+        } else {
+            let mut ranges = Vec::new();
+            let sketch = &head.manifest.sketch_part;
+            let sketch_len = sketch.end.saturating_sub(sketch.start);
+            if sketch_len > 0 && sketch_len <= left {
+                ranges.push(sketch.clone());
+                left -= sketch_len;
+                ram_bytes += sketch_len;
+            }
+            if let Some(locators) = &head.manifest.locator_part {
+                let loc_len = locators.end.saturating_sub(locators.start);
+                if loc_len > 0 && loc_len <= left {
+                    ranges.push(locators.clone());
+                    left -= loc_len;
+                    ram_bytes += loc_len;
+                }
+            }
+            if ranges.is_empty() {
+                SeedLoad::Stream
+            } else {
+                SeedLoad::Ranges(ranges)
+            }
+        };
+        let mut sequences = Vec::new();
+        if matches!(seeds, SeedLoad::Whole) {
+            for (index, file) in head.manifest.sequence_files.iter().enumerate() {
+                if file.bytes > 0 && file.bytes <= left {
+                    sequences.push(index);
+                    left -= file.bytes;
+                    ram_bytes += file.bytes;
+                }
+            }
+        }
+        Self {
+            seeds,
+            sequences,
+            ram_bytes,
+        }
+    }
+}
+
 /// How a shard opens its files.
 #[derive(Clone, Default)]
 pub struct ShardOptions {
@@ -228,6 +314,10 @@ pub struct ShardOptions {
     pub pins: Option<PathBuf>,
     /// The decoded contig tables that the shards of a run keep together.
     pub tables: Option<Arc<ContigTables>>,
+    /// Maximum anonymous RAM bytes to preload for this shard (0 disables auto-preloading).
+    pub ram_budget: u64,
+    /// When true, apply `ram_budget` only on network filesystems such as CephFS.
+    pub network_only: bool,
 }
 
 /// The file sources of one open shard.
@@ -247,6 +337,8 @@ pub(crate) struct ShardFiles {
     opened: Vec<OnceLock<Arc<dyn ReadAt>>>,
     /// The replaced objects counted when the files were opened.
     changes: u64,
+    /// Automatic RAM-loading strategy chosen for this shard.
+    load_plan: LoadPlan,
 }
 
 impl ShardFiles {
@@ -267,6 +359,19 @@ impl ShardFiles {
                     .push((pin.clone(), path));
             }
         }
+        let (on_tmpfs, on_ceph) = match location.local_path(&head.file) {
+            Some(path) => match LocalFile::open(&path) {
+                Ok(file) => (file.is_tmpfs(), file.is_ceph()),
+                Err(_) => (false, false),
+            },
+            None => (false, false),
+        };
+        let allow_ram = pins.is_empty() && (!options.network_only || on_ceph);
+        let load_plan = if allow_ram {
+            LoadPlan::choose(head, on_tmpfs, options.ram_budget)
+        } else {
+            LoadPlan::stream()
+        };
         let files = head.manifest.sequence_files.clone();
         let header_pages = (files.iter().enumerate())
             .filter(|(_, file)| {
@@ -288,6 +393,7 @@ impl ShardFiles {
                 sha256: head.digest.clone(),
             },
             changes: location.changes(),
+            load_plan,
         })
     }
 
@@ -296,34 +402,72 @@ impl ShardFiles {
         self.cache.as_ref().map(|cache| cache.ram_bytes())
     }
 
+    /// Anonymous RAM bytes preloaded for this shard according to its load plan.
+    pub(crate) fn ram_bytes(&self) -> u64 {
+        self.load_plan.ram_bytes
+    }
+
+    /// The storage load plan chosen for this shard.
+    pub(crate) fn load_plan(&self) -> &LoadPlan {
+        &self.load_plan
+    }
+
     /// Whether an object was found replaced since the files were opened. Their reads then fail.
     pub(crate) fn is_stale(&self) -> bool {
         self.location.changes() != self.changes
     }
 
+    /// Eagerly preloads any `.jamseq` sequence files selected by `load_plan` so their RAM is
+    /// committed before downstream memory budgets inspect live cgroup headroom.
+    pub(crate) fn preload_sequences(&self) -> Result<(), IndexError> {
+        for &index in &self.load_plan.sequences {
+            let _ = self.sequence(index)?;
+        }
+        Ok(())
+    }
+
     /// The source of the index file: its pinned ranges locally, the rest through the cache if
     /// there is one, cached under the manifest digest.
     pub(crate) fn open_seeds(&self) -> Result<Arc<dyn ReadAt>, IndexError> {
-        self.open_at(&self.seeds, None)
+        let (whole, ranges) = match &self.load_plan.seeds {
+            SeedLoad::Stream => (false, &[][..]),
+            SeedLoad::Whole => (true, &[][..]),
+            SeedLoad::Ranges(ranges) => (false, ranges.as_slice()),
+        };
+        self.open_at(&self.seeds, None, whole, ranges)
     }
 
-    /// The file of `record`, with its pins; cached in blocks of `block_bytes`, or of the cache's
-    /// block size.
+    /// The file of `record`, with its pins or RAM preload; cached in blocks of `block_bytes`,
+    /// or of the cache's block size.
     fn open_at(
         &self,
         record: &FileRecord,
         block_bytes: Option<u64>,
+        ram_whole: bool,
+        ram_ranges: &[Range<u64>],
     ) -> Result<Arc<dyn ReadAt>, IndexError> {
         let (location, name) = (&self.location, record.path.as_str());
         let object = location.object(&record.path, record.bytes)?;
         let hook = self.forget(name, record, block_bytes);
         let object =
             object.map(|object| Arc::new(object.on_change(hook).bind_changes(self.changes)));
-        let source: Arc<dyn ReadAt> = match &object {
+        let raw: Arc<dyn ReadAt> = match &object {
             Some(object) => object.clone(),
             None => location.open(&record.path, record.bytes)?,
         };
-        let mut source = self.cached(source, record, block_bytes)?;
+        if ram_whole {
+            let mapped: Arc<dyn ReadAt> = Arc::new(MappedFile::read_from(raw.as_ref())?);
+            return Ok(match object {
+                Some(object) => Arc::new(Checked::new(mapped, object)),
+                None => mapped,
+            });
+        }
+        let mut source = self.cached(Arc::clone(&raw), record, block_bytes)?;
+        for range in ram_ranges {
+            let slice = SliceSource::new(Arc::clone(&raw), range.clone())?;
+            let mapped: Arc<dyn ReadAt> = Arc::new(MappedFile::read_from(&slice)?);
+            source = Arc::new(PinnedSource::new(mapped, range.clone(), source));
+        }
         // Each pin takes its range from the source before it, so several parts of one file can
         // be pinned. A pin of the whole file is wrapped too, so its reads are counted.
         for (pin, path) in self.pins.get(name).into_iter().flatten() {
@@ -418,7 +562,8 @@ impl ShardFiles {
         if let Some(source) = slot.get() {
             return Ok(Arc::clone(source));
         }
-        let source = self.open_at(record, Some(BLOCK_BYTES))?;
+        let ram_whole = self.load_plan.sequences.contains(&file);
+        let source = self.open_at(record, Some(BLOCK_BYTES), ram_whole, &[])?;
         if source.size() != record.bytes {
             let path = &record.path;
             return Err(IndexError::format(format!(
@@ -451,5 +596,129 @@ impl ShardFiles {
             Some(cache) => Arc::new(cache.wrap(source, &record.sha256, block_bytes)?),
             None => source,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::Shard;
+    use crate::test_support::{random_bases, rng, test_shard};
+
+    #[test]
+    fn load_plan_tiers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prng = rng(42);
+        let entries: Vec<Vec<Vec<u8>>> = (0..3)
+            .map(|_| vec![random_bases(&mut prng, 15_000)])
+            .collect();
+        let _built = test_shard(dir.path(), &entries);
+        let loc = Location::File(dir.path().join("shard.jam"));
+        let head = loc.head().unwrap();
+        let seeds_len = head.bytes;
+        let sketch_len = head.manifest.sketch_part.end - head.manifest.sketch_part.start;
+        let locators = head.manifest.locator_part.as_ref().unwrap();
+        let loc_len = locators.end - locators.start;
+        let seq_len: u64 = head.manifest.sequence_files.iter().map(|f| f.bytes).sum();
+        assert!(sketch_len > 0 && loc_len > 0 && seq_len > 0);
+
+        // Zero budget or tmpfs never copies into anonymous RAM.
+        assert_eq!(LoadPlan::choose(&head, false, 0), LoadPlan::stream());
+        assert_eq!(
+            LoadPlan::choose(&head, true, seeds_len + seq_len + 1024),
+            LoadPlan::stream()
+        );
+
+        // Full shard fits: whole .jam plus all .jamseq files load into RAM.
+        let full = LoadPlan::choose(&head, false, seeds_len + seq_len);
+        assert_eq!(full.seeds, SeedLoad::Whole);
+        assert_eq!(full.sequences, vec![0]);
+        assert_eq!(full.ram_bytes, seeds_len + seq_len);
+
+        // Only .jam fits: whole .jam loads, .jamseq stays streaming.
+        let seeds_only = LoadPlan::choose(&head, false, seeds_len);
+        assert_eq!(seeds_only.seeds, SeedLoad::Whole);
+        assert!(seeds_only.sequences.is_empty());
+        assert_eq!(seeds_only.ram_bytes, seeds_len);
+
+        // Only sketch fits: sketch range loads via PinnedSource, rest streams.
+        let sketch_only = LoadPlan::choose(&head, false, sketch_len);
+        assert_eq!(
+            sketch_only.seeds,
+            SeedLoad::Ranges(vec![head.manifest.sketch_part.clone()])
+        );
+        assert!(sketch_only.sequences.is_empty());
+        assert_eq!(sketch_only.ram_bytes, sketch_len);
+
+        // Below sketch size but above locator size: falls back to locators only.
+        if loc_len < sketch_len {
+            let loc_only = LoadPlan::choose(&head, false, sketch_len - 1);
+            assert_eq!(loc_only.seeds, SeedLoad::Ranges(vec![locators.clone()]));
+            assert!(loc_only.sequences.is_empty());
+            assert_eq!(loc_only.ram_bytes, loc_len);
+        }
+
+        // Below both sketch and locator sizes: falls back cleanly to streaming.
+        let smallest = sketch_len.min(loc_len);
+        assert_eq!(
+            LoadPlan::choose(&head, false, smallest - 1),
+            LoadPlan::stream()
+        );
+    }
+
+    #[test]
+    fn shard_preload_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prng = rng(77);
+        let entries: Vec<Vec<Vec<u8>>> = (0..2)
+            .map(|_| vec![random_bases(&mut prng, 12_000)])
+            .collect();
+        let _built = test_shard(dir.path(), &entries);
+        let path = dir.path().join("shard.jam");
+        let on_tmpfs = LocalFile::open(&path).unwrap().is_tmpfs();
+        let loc = Location::File(path);
+        let head = loc.head().unwrap();
+        let sketch_len = head.manifest.sketch_part.end - head.manifest.sketch_part.start;
+        let total_len = head.bytes + head.manifest.sequence_files[0].bytes;
+
+        let streamed = Shard::open_with(&loc, &ShardOptions::default()).unwrap();
+        assert_eq!(streamed.ram_bytes(), 0);
+
+        let partial = Shard::open_with(
+            &loc,
+            &ShardOptions {
+                ram_budget: sketch_len,
+                ..ShardOptions::default()
+            },
+        )
+        .unwrap();
+        let full = Shard::open_with(
+            &loc,
+            &ShardOptions {
+                ram_budget: total_len,
+                ..ShardOptions::default()
+            },
+        )
+        .unwrap();
+        if !on_tmpfs {
+            assert_eq!(partial.ram_bytes(), sketch_len);
+            assert!(matches!(partial.load_plan().seeds, SeedLoad::Ranges(_)));
+            assert_eq!(full.ram_bytes(), total_len);
+            assert_eq!(full.load_plan().seeds, SeedLoad::Whole);
+            assert_eq!(full.load_plan().sequences, vec![0]);
+        } else {
+            assert_eq!(partial.ram_bytes(), 0);
+            assert_eq!(full.ram_bytes(), 0);
+        }
+
+        // Packed sequence reads return identical bases across all three load tiers.
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        let mut c = Vec::new();
+        streamed.read_entry_bases(0, 100..2_000, &mut a).unwrap();
+        partial.read_entry_bases(0, 100..2_000, &mut b).unwrap();
+        full.read_entry_bases(0, 100..2_000, &mut c).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a, c);
     }
 }

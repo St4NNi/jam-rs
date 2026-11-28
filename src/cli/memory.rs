@@ -16,6 +16,40 @@ const SEARCH_BYTES: u64 = 3 << 29;
 const PROCESS_BYTES: u64 = 8 << 30;
 /// The least default budget.
 const LEAST: u64 = 1 << 30;
+/// Base working RAM kept free for `jam screen` (alignment, batches, decompression, page cache).
+const SCREEN_BASE: u64 = 3 << 30;
+/// Extra working RAM kept free per Rayon pool in `jam screen`.
+const SCREEN_POOL: u64 = 1 << 30;
+/// Base working RAM kept free for `jam serve` beyond concurrent search slots.
+const SERVE_BASE: u64 = 4 << 30;
+/// Maximum shard size auto-loaded in one-shot `jam search` on network filesystems.
+const SEARCH_CEPH_CAP: u64 = 64 << 20;
+
+/// Safe RAM budget for preloading shard data given live `free` room and `reserve` working bytes:
+/// at most half of free RAM, and always leaving at least `reserve` bytes untouched.
+pub(super) fn load_budget(free: Option<u64>, reserve: u64) -> u64 {
+    let Some(free) = free else {
+        return 0;
+    };
+    (free / 2).min(free.saturating_sub(reserve))
+}
+
+/// RAM budget for preloading a `jam screen` catalog shard across `pools` Rayon pools.
+pub(super) fn screen_budget(free: Option<u64>, pools: usize) -> u64 {
+    let reserve = SCREEN_BASE.saturating_add(SCREEN_POOL.saturating_mul(pools.max(1) as u64));
+    load_budget(free, reserve)
+}
+
+/// RAM budget for preloading a `jam serve` shard with `searches` concurrent search slots.
+pub(super) fn serve_budget(free: Option<u64>, searches: usize) -> u64 {
+    let reserve = SERVE_BASE.saturating_add(SEARCH_BYTES.saturating_mul(searches.max(1) as u64));
+    load_budget(free, reserve)
+}
+
+/// Conservative RAM preload budget for one-shot `jam search` on tiny network-FS shards.
+pub(super) fn search_budget(free: Option<u64>) -> u64 {
+    load_budget(free, SERVE_BASE).min(SEARCH_CEPH_CAP)
+}
 
 /// The default budget for pins, the block cache and the buffers of reads: half the RAM available
 /// to the process, less what the process and `searches` searches at the same time take, but at
@@ -286,6 +320,27 @@ mod tests {
         // Little RAM, or none known: 1 GiB.
         assert_eq!(budget_of(Some(2 * gib), 4), gib);
         assert_eq!(budget_of(None, 1), gib);
+    }
+
+    #[test]
+    fn load_budgets_tiered() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        // Commodity 16 GiB: 1-pool screen reserves 4 GiB and allows up to half (8 GiB).
+        assert_eq!(screen_budget(Some(16 * gib), 1), 8 * gib);
+        assert_eq!(screen_budget(Some(8 * gib), 1), 4 * gib);
+        assert_eq!(screen_budget(Some(6 * gib), 1), 2 * gib);
+        assert_eq!(screen_budget(Some(4 * gib), 1), 0);
+        assert_eq!(screen_budget(None, 1), 0);
+        // Multi-pool screen reserves 1 GiB per extra pool.
+        assert_eq!(screen_budget(Some(8 * gib), 2), 3 * gib);
+        // Server: 4 concurrent searches reserve 10 GiB (4 GiB base + 6 GiB searches).
+        assert_eq!(serve_budget(Some(16 * gib), 4), 6 * gib);
+        assert_eq!(serve_budget(Some(256 * gib), 4), 128 * gib);
+        assert_eq!(serve_budget(Some(8 * gib), 4), 0);
+        // One-shot search caps tiny network-FS preload at 64 MiB.
+        assert_eq!(search_budget(Some(16 * gib)), 64 * mib);
+        assert_eq!(search_budget(Some(4 * gib)), 0);
     }
 
     #[test]

@@ -250,6 +250,8 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     };
     let mut storage = ShardStorage::new()?;
     storage.set_searches(at_once);
+    let initial_free = hooks.free.map_or_else(free_room, |free| free());
+    storage.set_ram_load(super::memory::search_budget(initial_free), true);
     let shards = open_shards(&inputs.shards, &mut storage, &args.cache)?;
     if let Some(line) = storage.budget_line().filter(|_| args.verbose > 0) {
         eprintln!("{line}");

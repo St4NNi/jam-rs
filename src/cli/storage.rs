@@ -54,6 +54,11 @@ impl CacheArgs {
     fn requests(&self) -> usize {
         self.s3_requests.map_or(REQUESTS, usize::from)
     }
+
+    /// Explicit `--memory` cap in bytes, if given on the command line.
+    pub(super) fn memory_bytes(&self) -> Option<u64> {
+        self.memory.map(|size| size.as_u64())
+    }
 }
 
 /// The storage of the shards that one command opens. Reads of S3 shards wait on its runtime,
@@ -67,6 +72,10 @@ pub(super) struct ShardStorage {
     fit: usize,
     /// Searches that run at the same time, which the default RAM budget leaves room for.
     searches: usize,
+    /// Maximum anonymous RAM bytes to preload across shards opened in one `open_all` call.
+    ram_load: u64,
+    /// When true, auto-preload into RAM only for files on network filesystems such as CephFS.
+    network_only: bool,
     /// The RAM budget, the RAM pins and the RAM of the block cache, once it is opened.
     budget: Option<(u64, u64, u64)>,
     /// The decoded contig tables that all shards opened here keep together.
@@ -89,6 +98,8 @@ impl ShardStorage {
             requests: REQUESTS.min(fit),
             fit,
             searches: 1,
+            ram_load: 0,
+            network_only: false,
             budget: None,
             // The share of the RAM free now; a search sets it again by its plan once its shards
             // are open. An entry of 1,000 assemblies holds about 2.3 MB of them. The stage 3
@@ -114,6 +125,12 @@ impl ShardStorage {
     /// Leaves room in the default RAM budget for `searches` searches at the same time.
     pub(super) fn set_searches(&mut self, searches: usize) {
         self.searches = searches;
+    }
+
+    /// Sets the automatic RAM preload budget across shards opened by `open_all`.
+    pub(super) fn set_ram_load(&mut self, bytes: u64, network_only: bool) {
+        self.ram_load = bytes;
+        self.network_only = network_only;
     }
 
     /// The RAM budget of the pins and the block cache once it is open, else 0.
@@ -218,13 +235,18 @@ impl ShardStorage {
         if self.cache.is_none() && opened.iter().any(|(_, _, head)| head.is_some()) {
             self.cache = Some(self.block_cache(&plans, args)?);
         }
+        let per_shard = self.ram_load / (opened.len().max(1) as u64);
         let options = ShardOptions {
             cache: self.cache.clone(),
             pins: args.cache.clone(),
             tables: Some(Arc::clone(&self.tables)),
+            ram_budget: per_shard,
+            network_only: self.network_only,
         };
         let local = ShardOptions {
             tables: Some(Arc::clone(&self.tables)),
+            ram_budget: per_shard,
+            network_only: self.network_only,
             ..ShardOptions::default()
         };
         let open = |(path, location, head): (&PathBuf, Location, _)| {

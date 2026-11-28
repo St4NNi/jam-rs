@@ -223,6 +223,7 @@ impl Shard {
                 "the seeds file differs from the manifest",
             ));
         }
+        files.preload_sequences()?;
         Ok(Self {
             files,
             head,
@@ -252,6 +253,16 @@ impl Shard {
     /// The RAM of the block cache that the shard is read through, if any.
     pub fn cache_ram(&self) -> Option<u64> {
         self.files.cache_ram()
+    }
+
+    /// Anonymous RAM bytes preloaded for this shard according to its load plan.
+    pub fn ram_bytes(&self) -> u64 {
+        self.files.ram_bytes()
+    }
+
+    /// The storage load strategy chosen when this shard was opened.
+    pub fn load_plan(&self) -> &super::LoadPlan {
+        self.files.load_plan()
     }
 
     /// The seeds file (stages 1 and 2).
