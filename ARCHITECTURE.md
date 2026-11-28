@@ -4,9 +4,9 @@
 
 # jam-rs Architecture and Algorithms
 
-Searching hundreds of thousands of genome or metagenome assemblies is an I/O problem before it is an alignment problem. Reading full assemblies from disk, network storage, or S3 does not fit on ordinary hardware (8 cores, 16 GiB RAM), and indexing every k-mer explodes storage.
+When searching hundreds of thousands of genome or metagenome assemblies, storage I/O dominates runtime long before alignment does. Reading full assemblies from disk, network storage, or S3 does not fit on ordinary hardware (8 cores, 16 GiB RAM), and indexing every k-mer explodes storage.
 
-**jam-rs** (*just another minimizer*) is built around one goal: read as few bytes as possible while returning exact base-level alignments with a controlled miss probability. Every layer below, from two-tier minimizer hashing to 4 KiB sequence blocks and S3 range coalescing, exists to reject non-matching work early.
+**jam-rs** (*just another minimizer*) is built around one goal: read as few bytes as possible while returning exact base-level alignments with a controlled miss probability. Each layer below cuts disk reads and CPU work early before base-level alignment runs.
 
 See [README.md](README.md) for installation and CLI usage, and [BENCHMARKS.md](BENCHMARKS.md) for measured performance and accuracy.
 
@@ -23,23 +23,23 @@ See [README.md](README.md) for installation and CLI usage, and [BENCHMARKS.md](B
 - [S3 storage, caching, and warming](#s3-storage-caching-and-warming)
 - [Distributed search servers (`jam serve`)](#distributed-search-servers-jam-serve)
 - [Streaming resharding (`jam index reshard`)](#streaming-resharding-jam-index-reshard)
-- [What is established, adapted, or new](#what-is-established-adapted-or-new)
+- [Algorithmic lineage and novelty](#algorithmic-lineage-and-novelty)
 - [References](#references)
 
 ---
 
 ## Why jam-rs is faster than other tools
 
-On 8 physical cores and 16 GiB RAM with cold network storage, jam-rs builds indexes 20x to 45x faster than `LexicMap` and searches 3x to 950x faster than `LexicMap`, `megablast`, and `minimap2` at matched accuracy (see [BENCHMARKS.md](BENCHMARKS.md)). That gap is not one micro-optimization; it comes from avoiding work that other index designs have to perform.
+On 8 physical cores and 16 GiB RAM with cold network storage, jam-rs builds indexes 20x to 45x faster than `LexicMap` and searches 3x to 950x faster than `LexicMap`, `megablast`, and `minimap2` at matched accuracy (see [BENCHMARKS.md](BENCHMARKS.md)). Each comparator spends most of its time reading index and sequence data that jam-rs never touches:
 
 - **Why `minimap2` slows down at database scale**: `minimap2` builds an uncolored flat minimizer table designed for RAM-resident reference genomes. Across 1,000+ assemblies inside a 16 GiB budget, it must split into multipart indexes (`-I 1500M`, ~793 GB on `n1000`) and stream hundreds of gigabytes off storage on every query.
 - **Why `megablast` slows down**: `BLAST` scans dense lookup tables and large sequence volumes without a colored minimizer funnel, reading gigabytes of index and database blocks and saturating OS page cache on cold storage.
 - **Why `LexicMap` builds larger and reads more**: `LexicMap` (Shen et al., 2025) indexes variable-length prefixes across 20,000 lexicographic masks, producing a ~971 GB GTDB index in 10 h 21 min (~258 GB on `n1000` in 3 h 38 min). Queries must probe across mask partitions and materialize larger candidate sets (`5.5-6.5 GiB` RSS on GTDB `Plasmid` and `16S`).
 
-jam-rs compounds five reductions on top of each other:
+jam-rs avoids that overhead through five design choices:
 
-1. **16x query-probe rejection in RAM**: Because 99.84% of indexed minimizers have `hash >> 60 == 0` while 93.75% of uniform query probes have `hash >> 60 != 0`, the tiny in-RAM overflow Bloom filter discards ~15 out of 16 query probes with zero disk or S3 I/O.
-2. **Compact single-pass indexes**: Canonical minimizers (`k = 25, w = 100`), Elias-Fano buckets, escape-patched color IDs, and implicit singletons shrink GTDB to 472 GB (built in 31 min, `42.1 GiB` peak RSS) with no multi-mask suffix sorting.
+1. **16x query-probe rejection in RAM**: Because the top 4 bits of an indexed minimizer hash are zero 99.84% of the time while 93.75% of query probes have non-zero top 4 bits, a tiny in-RAM Bloom filter over the rare high-hash tail discards ~15 out of 16 query probes with zero disk or S3 I/O.
+2. **Compact single-pass indexes**: Canonical minimizers (`k = 25, w = 100`), compressed sorted seed buckets, escape-patched color IDs, and implicit singletons shrink GTDB to 472 GB (built in 31 min, `42.1 GiB` peak RSS) with no multi-mask suffix sorting.
 3. **Megabytes read instead of gigabytes**: The three-stage funnel drops >99% of entries in Stage 1 (Sketch), filters hash collisions in Stage 2 (Locate), and reads only touched 4 KiB `.jamseq` blocks in Stage 3 (coalescing header + contig table into one read). Searching `SecY` across 401,883 GTDB genomes reads only `~0.45 GB` from a `472 GB` index (< 0.1%).
 4. **Adaptive lookup depth (`--max-miss`)**: High-identity or long queries run cheap exact lookups (Level 0) and only pay for mismatch or indel neighbors when a short or divergent query mathematically needs them.
 5. **Dual SIMD alignment kernels and inverted screening**: Rebased 16-lane AVX2 Gotoh DP (`Offset16`), 8-lane AVX2 WFA (`O(n * s)` on near-identical gaps), and X-drop repeat walks keep Stage-3 CPU low even on 80,000+ hits (`16S`), while `jam screen` flips the index completely for metagenome-vs-catalog screening.
@@ -76,38 +76,53 @@ jam-rs adapts entropy filtering into **entropy salting** (a jam-rs-specific desi
 
 K-mers below `1.0` bit never enter normal minimizer windows. Instead, contiguous low-complexity runs feed a second `StreamingMinimizer` whose emitted hashes are XORed with a fixed salt. On the query side, any k-mer below `1.0` bit gets the same salt, so low-complexity tracts still match each other in a separate hash namespace without polluting normal buckets.
 
-### Why the overflow tier exists
+### Why the two-tier Main and Bloom-guarded Overflow architecture exists
 
-Every stored seed is placed into one of two 44-bit tiers based on the top 4 bits of its 64-bit `jamhash` (`hash >> 60`).
+Searching a minimizer index on cold disk, Ceph, or S3 creates a mismatch between what is stored and what must be looked up. To keep the index compact, the reference stores only sparse minimizers (~1 per 50 bases at `w = 100`). At query time, however, `jam search` cannot just take query minimizers: even a single substitution inside a 100-k-mer window can change which k-mer has the smallest hash, breaking seed matches and invalidating any miss-probability bound.
 
-When a minimizer picks the smallest of `w = 100` uniform 64-bit hashes, the winner is almost always small. The probability that its top 4 bits are all zero (`hash >> 60 == 0`) is:
+Instead, `jam search` probes **every** valid 25-mer start along the query. When a gene is short or diverged from the reference, exact 25-mers can all contain mutations, so `jam search` also probes **mismatch neighbors** of each query 25-mer:
 
-```text
-1 - (15 / 16)^100 = 99.84%
-```
+- **1-mismatch neighbors (Level 1)**: every 25-mer formed by changing any single position of the query 25-mer to one of the other 3 DNA bases (`A/C/G/T`), giving `3 * 25 = 75` single-substitution variants plus the original exact 25-mer (`76` probes per query position).
+- **2-mismatch neighbors (Level 2)**: Level 1 plus every 25-mer formed by changing any pair of positions to other bases (`C(25, 2) * 3^2 = 300 * 9 = 2,700` two-substitution variants), giving `1 + 75 + 2,700 = 2,776` probes per query position.
 
-Query lookups behave the opposite way. To stay sensitive under substitutions and indels, `jam search` looks up every query k-mer plus mismatch and indel neighbors rather than taking minimizers. Those probes land uniformly across the 64-bit space, so **15 out of 16 (93.75%)** have `hash >> 60 != 0`.
+For a single 1,300 bp gene (`SecY`) under Level 2, probing every position with all 2-mismatch neighbors generates ~3.5 million probe hashes. In a standard single-tier hash table, almost all 3.5 million probes do not exist in the index, yet every one maps to a random bucket across tens of gigabytes of cold sketch pages and triggers massive wasted I/O.
 
-Threshold sketches such as FracMinHash (`sourmash`, Irber et al., 2022) and bottom-k sketches (`Mash`, Ondov et al., 2016) exploit hash ceilings by discarding hashes above a threshold. jam-rs cannot simply drop `hash >> 60 != 0` seeds, because its worst-case `--max-miss` guarantee requires at least one indexed seed in every `w + k - 1` bp span.
+Putting a Bloom filter in front of the entire index does not solve this at archive scale: guarding billions of unique minimizers across GTDB or tens of billions across AllTheBacteria at 14 bits/seed would require tens of gigabytes of RAM before a single query runs.
 
-High-hash minimizers legitimately occur in short clean runs between `N`s, rare windows whose minimum exceeds `2^60`, and salted low-complexity runs. Splitting stored seeds into two tiers (a core jam-rs design) bridges minimizers and FracMinHash, keeping both the window guarantee and 15/16 query rejection:
+jam-rs avoids both costs by looking at the **top 4 bits** of each 64-bit `jamhash` (in code, `hash >> 60`). Four bits have 16 possible values (`0000` through `1111`), which divide the entire 64-bit hash range into 16 equal slices. Rather than creating 16 separate tiers, jam-rs groups those 16 slices into **just two tiers**:
+
+- **Main tier (1 slice: top 4 bits are `0000`)**: Holds all hashes in the lowest `1/16` of the 64-bit range. Because a minimizer picks the smallest of `w = 100` random 64-bit numbers, **99.84%** of all indexed minimizers fall inside this single `0000` slice:
+  ```text
+  P(min of 100 hashes < 2^60) = 1 - (15 / 16)^100 = 99.84%
+  ```
+- **Overflow tier (the other 15 slices combined: top 4 bits are `0001` through `1111`)**: Holds every hash whose top 4 bits contain at least one `1` (the upper `15/16` of the hash range). Across all 15 of these slices put together, only **0.16%** of indexed minimizers ever land here.
+
+Query probes fall the opposite way across those 16 slices. A query 25-mer (or one of its mismatch/indel neighbors) is just one random 64-bit hash, not the smallest of `100`, so it is equally likely to fall into any of the 16 slices. **15 out of 16 times (93.75%)**, it lands in the combined `0001..1111` Overflow region, immediately ruling out the 99.84% Main tier.
+
+Why split on 4 bits (16 slices: `0000` vs. the other 15) instead of 3, 5, or 6 bits? At `w = 100`, 4 bits is the best tradeoff between how many query probes get filtered out and how small Overflow stays. Checking 3 bits (8 slices: `000` vs. 7) rejects only `7/8 = 87.5%` of probes (doubling Main I/O). Checking 5 bits (32 slices: `00000` vs. 31) pushes `(31/32)^100 = 4.18%` of all minimizers into Overflow (27x more Overflow seeds), and 6 bits (64 slices) pushes `(63/64)^100 = 20.7%` (over one-fifth of the entire index) into Overflow, making the Overflow Bloom filter too large for RAM. At 4 bits, Main lookups drop **16x** while Overflow holds just **0.16%** (~1 in 637 minimizers).
+
+Why not discard those 0.16% high-hash minimizers, as threshold sketches like FracMinHash (`sourmash`, Irber et al., 2022) or bottom-k MinHash (`Mash`, Ondov et al., 2016) do? Dropping seeds whose top 4 bits are non-zero would break the worst-case `w + k - 1` window guarantee behind `--max-miss`. Legitimate high-hash minimizers appear in three real places: short clean DNA runs bounded by `N` bases in draft assemblies (where fewer than `w` k-mers compete, so the minimum is not as small), the rare 0.16% tail of full `w = 100` windows (still millions of real loci across 400,000+ genomes), and entropy-salted low-complexity minimizers (whose 64-bit XOR salt spreads their top 4 bits evenly, sending 15/16 of salted seeds into Overflow).
+
+Keeping that ~0.16% tail in a separate **Bloom-guarded Overflow tier** preserves the window bound while keeping RAM low. Because Overflow is ~600x smaller than Main, a resident 14-bit/seed (`1.75` bytes/seed) split-block Bloom filter fits in megabytes of RAM instead of tens of gigabytes and rejects ~99.9% of the 15/16 high-hash probes in one CPU cache line with zero storage I/O:
 
 ```text
 Query k-mer hash (64-bit)
-  |-- hash >> 60 == 0  (6.25% of probes) --> Main tier buckets (48 effective bits in 44 stored)
-  `-- hash >> 60 != 0 (93.75% of probes) --> In-RAM Overflow Bloom filter (14 bits/seed)
-                                               |-- miss (~99.9%) --> rejected in RAM (0 I/O)
-                                               `-- hit  (~0.1%)  --> Overflow tier buckets
+  |-- top 4 bits == 0000  (6.25% of probes) --> Main tier buckets (48 effective bits in 44 stored)
+  `-- top 4 bits != 0000 (93.75% of probes) --> In-RAM Overflow Bloom filter (14 bits/seed)
+                                                  |-- miss (~99.9%) --> rejected in RAM (0 I/O)
+                                                  `-- hit  (~0.1%)  --> Overflow tier buckets
 ```
 
-- **Main tier (`hash >> 60 == 0`, tag bit `0`)**: Stores bits `59..16` (44 bits, rotated so uniform bits pick buckets) and omits the four guaranteed zero bits. Those implicit zeros yield **48 effective bits of hash precision** for 44 bits on disk, and only **1 in 16** query probes ever touch this tier.
-- **Overflow tier (`hash >> 60 != 0`, tag bit `1`)**: Stores bits `63..20` for the ~0.16% tail of high-hash minimizers. Because this tier is tiny, a split-block Bloom filter (`14` bits/seed, `1.75` bytes/seed) stays resident in RAM and rejects nearly all high-hash query probes without touching disk or S3.
+Two bit-level details inside `seed_key` further reduce collisions and balance buckets:
+
+- **48 effective bits in 44 stored bits (Main tier, tag bit `0`)**: Because every Main seed has four guaranteed leading zero bits (`63..60`), jam-rs omits them and stores bits `59..16` (44 bits), cutting hash collisions 16x without extra disk space. Overflow (tag bit `1`) stores bits `63..20`.
+- **16-bit rotation for even buckets (`KEY_TAIL_BITS = 16`)**: Even when the top 4 bits are zero, the smallest of 100 uniform 64-bit hashes has mean `~2^64 / 101 ≈ 2^57.3`, so bits `59..44` are still biased toward zero. Using the high bits as the bucket index would pile seeds into low-numbered buckets and hurt 64 KiB page packing. Rotating the 44-bit slice left by 16 bits places the uniform lower bits (`43..16` in Main; `47..20` in Overflow) into the top 28 bucket-selector bits and moves the biased high bits into the low 16-bit check tail, distributing seeds evenly across all buckets.
 
 ---
 
 ## The three stages of `jam search`
 
-Fetching sequence blocks or even bin coordinates for every assembly that shares one seed causes thousands of wasted random reads. `jam search` therefore runs as a three-stage funnel. Each stage touches a larger structure, but only for candidates that survived the cheaper filter before it:
+Fetching sequence blocks or even bin coordinates for every assembly that shares one seed causes thousands of wasted random reads. `jam search` therefore runs in three stages. Each stage reads a larger part of the index, but only for entries that passed the previous stage:
 
 ```text
 Query FASTA --> [ 1. Sketch ] --> [ 2. Locate ] --> [ 3. Align & Decide ] --> Matches
@@ -163,13 +178,31 @@ When a k-mer occurs too often in the query (above the per-window `anchor_budget`
 
 ### Dual SIMD alignment kernels and checkpointed traceback
 
-Base-level alignment uses exact affine-gap scoring (`+2` match, `-3` mismatch, `-5` gap open, `-1` gap extend) split across two complementary kernels depending on whether the endpoints are free or fixed.
+Base-level alignment uses exact affine-gap scoring (`+2` match, `-3` mismatch, `-5` gap open, `-1` gap extend, so a gap of length `n` scores `-5 - n`). jam-rs switches between two vectorized alignment kernels depending on whether the alignment endpoints are free or fixed.
 
-#### Rebased 16-lane AVX2 Gotoh DP
+#### Why anti-diagonal SIMD and rebased 16-lane Gotoh DP (`Offset16`)
 
-Local chain extensions and drifting chains (`max_drift = 1,024`) run banded 3-state affine-gap DP (Gotoh, 1982), the standard recurrence behind `BLAST`, `minimap2` (`ksw2`), and `Parasail`.
+Local chain extensions and drifting chains (`max_drift = 1,024`) run banded 3-state affine-gap dynamic programming (Gotoh, 1982), the standard recurrence behind `BLAST`, `minimap2` (`ksw2`), and `Parasail`.
 
-Like anti-diagonal SIMD implementations in `Farrar` (2007) and `libgaba`/`ksw2` (Suzuki & Kasahara, 2018), jam-rs evaluates cells along anti-diagonal wavefronts so all cells in a wave are independent. Where `ksw2` packs narrow `i8` *cell-to-cell differences*, jam-rs adapts the approach with 16 `i16` *offsets* per 256-bit AVX2 register (`Offset16`) relative to a moving scalar `base`:
+In a normal 2D alignment table (query position `i` by reference position `j`), each cell `(i, j)` depends on three earlier neighbors: diagonal `(i-1, j-1)`, above `(i-1, j)`, and left `(i, j-1)`. Because neighboring cells in the same row depend on each other, a CPU cannot compute 16 cells across one row in parallel with a single SIMD instruction.
+
+Following anti-diagonal SIMD aligners (`Farrar`, 2007; `libgaba`/`ksw2`, Suzuki & Kasahara, 2018), jam-rs sweeps the table along **anti-diagonals** (waves where `i + j = d` is constant, running from top-right to bottom-left across the band):
+
+```text
+           reference j -->
+        0   1   2   3   4
+  q  0  .   .   .   .   .
+  u  1  .   .   d-2 d-1 .      Every cell on wave d (i + j = d)
+  e  2  .   d-2 d-1 [d] .      reads ONLY finished waves d-1 and d-2.
+  r  3  d-2 d-1 [d] .   .      Cells on wave d do not depend on each other,
+  y  4  d-1 [d] .   .   .      so one AVX2 instruction computes 16 at once.
+```
+
+Because no cell on wave `d` depends on another cell on wave `d`, a single 256-bit AVX2 vector instruction can compute all lanes along the wave in parallel.
+
+A 256-bit AVX2 register holds either **8** 32-bit integers (`i32`) or **16** 16-bit integers (`i16`). Using `i16` doubles throughput, computing 16 cells per instruction instead of 8. The catch is that signed `i16` tops out at `+32,767`: at `+2` per matching base, any alignment longer than `16,383` bp (such as a 50 kb plasmid) would overflow plain `i16` scores.
+
+Where `ksw2` handles this by packing narrow `i8` differences between adjacent cells, jam-rs keeps exact wave scores using **rebased `i16` offsets (`Offset16`)**. Instead of storing the full score in every cell, jam-rs keeps one 32-bit scalar `base` for the current wave and stores only each cell's small offset from `base` (`true_score = base + offset_i16`). For example, when scores along a wave sit near `80,000`, `base` is `72,000` and the 16 `i16` lanes hold values near `+8,000`, comfortably inside `i16` range:
 
 ```text
 true_score(cell) = base + offset_i16(cell)   (16 lanes per AVX2 register = 2x i32 width)
@@ -179,21 +212,21 @@ Wave max <  +4,000  --> shift base DOWN (while base > 0)
 Offset   < -30,000  --> mark violation  --> rerun pass in exact 8-lane i32 AVX2
 ```
 
-Unreachable or zeroed cells far below the base saturate to `i16::MIN`. Because any violation triggers an automatic 8-lane `i32` rerun, the `i16` fast path is guaranteed bit-identical to scalar `i32` DP while running at twice the SIMD width.
+Zero or unreachable cells far below `base` store the sentinel `i16::MIN` (decoded as `0` once `base > 32,768`). If a single wave ever has a score spread wide enough that a live winning offset dips below `-30,000`, jam-rs flags a violation and automatically reruns that pass in exact 8-lane `i32` AVX2. Output is therefore guaranteed bit-identical to scalar `i32` DP while running at 16-lane speed on typical alignments.
 
 #### Checkpointed traceback
 
-Holding full traceback tables for long windows would allocate gigabytes. jam-rs caps resident traceback cells at `4,000,000` per pass and stores periodic wave checkpoints.
+Reconstructing a CIGAR string normally requires keeping the entire 2D traceback matrix in memory, which would take gigabytes on long bacterial contigs. jam-rs caps the resident traceback buffer at `4,000,000` cells per pass (`2^22` in Stage 3) and saves periodic wave checkpoints along the way.
 
-During traceback, segments beyond the resident window recompute forward from the nearest checkpoint. This uses the space-time divide-and-conquer principle of Hirschberg (1975) and Myers & Miller (1988) (also used in memory-bounded aligners such as `BiWFA`; Marco-Sola et al., 2023), keeping peak alignment RAM flat regardless of contig length.
+During traceback, whenever the path steps before the retained buffer, jam-rs recomputes just that short slice forward from the nearest checkpoint. This uses the space-time divide-and-conquer method of Hirschberg (1975) and Myers & Miller (1988) (also used in memory-bounded aligners such as `BiWFA`; Marco-Sola et al., 2023), keeping alignment memory flat regardless of contig length.
 
 #### Exact AVX2 Wavefront Alignment (WFA)
 
-For fixed-end global gaps between anchors or joined walks, sequences are usually very similar. Running banded Gotoh DP still visits `O(n * band)` cells even when only a handful of edits separate the two sides.
+For fixed-end global gaps between anchors or joined walks, the two sequences are usually >90% identical. Banded Gotoh DP still fills every cell inside the band (`O(n * band)` work) even when only a handful of edits separate the two sides.
 
-jam-rs therefore adopts exact affine-gap **Wavefront Alignment** (Marco-Sola et al., 2021, `WFA2-lib`), widely used in pangenome aligners (`pggb`, `vg`). WFA advances wavefronts indexed by edit penalty `s` using longest-common-prefix jumps along diagonals, taking `O(n * s)` time instead of `O(n * m)`.
+For these gaps, jam-rs uses exact affine-gap **Wavefront Alignment** (Marco-Sola et al., 2021, `WFA2-lib`), also used in pangenome aligners (`pggb`, `vg`). Instead of filling a full grid, WFA advances by edit penalty `s = 0, 1, 2, ...` and jumps straight across identical matching bases along each diagonal (longest-common-prefix extension), taking `O(n * s)` time instead of `O(n * m)`.
 
-Wavefronts with diagonal span `>= 16` dispatch 8-lane AVX2 transition loops. When a gap is heavily diverged and exceeds penalty `512`, jam-rs switches back to banded DP so worst-case runtime stays bounded.
+Whenever a wavefront spans at least `16` diagonals, jam-rs updates 8 diagonals at a time using AVX2 instructions. If a gap is heavily diverged and exceeds edit penalty `512`, jam-rs switches back to banded Gotoh DP so worst-case runtime stays bounded.
 
 #### Iterative window expansion
 
@@ -309,7 +342,7 @@ NAME.jam (CRC-32 verified per page and per section)
 | 384 B Header (magic, version, bucket/page bits, counts, section ranges + CRCs)|
 +-------------------------------------------------------------------------------+
 | Sec 0: Main sketch buckets      (Elias-Fano checks + bit-packed color-set IDs)|
-| Sec 1: Overflow sketch buckets  (same layout for hash >> 60 != 0)             |
+| Sec 1: Overflow sketch buckets  (same layout when top 4 bits != 0000)         |
 | Sec 2: Overflow Bloom filter    (256-bit split-block, 14 bits/seed, in RAM)   |
 | Sec 3: Color-set EF offsets     (block-partitioned Elias-Fano, 256 sets/block)|
 | Sec 4: Multi-entry color sets   (frequency-ranked, varint-delta entry lists)  |
@@ -323,11 +356,11 @@ NAME.jam (CRC-32 verified per page and per section)
 +-------------------------------------------------------------------------------+
 ```
 
-Every section layout targets small range reads and compact memory, drawing on inverted-index compression from search engines and colored k-mer indexes:
+The section layouts keep range reads small and memory low, using inverted-index compression from search engines and colored k-mer indexes:
 
-- **Fixed-size bucketed pages**: Both tiers split 44-bit keys across `2^bucket_bits` buckets (`8 <= bucket_bits <= 28`), leaving at least 16 check bits per seed. Packing buckets onto fixed `64 KiB` pages means a single range read fetches a whole bucket without spilling across adjacent pages.
-- **Hybrid Elias-Fano checks (Sections 0 and 1)**: Sorted check values use **Elias-Fano coding** (Fano, 1971; Elias, 1974), the monotone list encoding used in search engines (`PISA`), graph compressors (`WebGraph`), and k-mer indexes (`Fulgor`, `SSHash`). Each check splits into unary high bits and fixed-width low bits; lookups jump directly to the target high-bit group, scanning linearly for `< 8` items and switching to binary search at `>= 8`.
-- **Escape-patched color IDs**: Bucket color-set IDs adapt exception patching from **PForDelta** (Zukowski et al., 2006), widely used in columnar engines (`Apache Parquet`, `DuckDB`, `ClickHouse`) and posting lists. Each bucket chooses the space-optimal bit width `w` jointly with `escapes` outliers: values below `(1 << w) - escapes` pack inline in `w` bits, while rare large IDs index into a compact 1-to-4-byte little-endian escape table so outliers never widen normal seeds.
+- **Fixed-size bucketed pages**: Rather than storing billions of 44-bit seeds in one giant sorted array, each tier splits seeds into `2^b` small sorted buckets (`8 <= b <= 28`) using the top `b` bits of the 44-bit key as the bucket number. Every seed inside a bucket shares those top `b` bits, so the bucket only needs to store the remaining `c = 44 - b` ascending **check bits** (at least 16 bits per seed). Packing buckets onto fixed `64 KiB` pages means a single range read fetches an entire bucket without spilling across pages.
+- **What an Elias-Fano bucket is (Sections 0 and 1)**: Within each bucket, the `n` sorted `c`-bit check values are compressed with **Elias-Fano coding** (Fano, 1971; Elias, 1974), also used in search engines (`PISA`), graph compressors (`WebGraph`), and k-mer indexes (`Fulgor`, `SSHash`). Suppose a bucket holds `n = 64` sorted 20-bit check integers. Instead of writing 20 bits per integer, Elias-Fano splits every integer into its top `h = ceil(log2 n) = 6` bits (defining 64 small groups `0..63`) and its bottom `14` bits. The top 6 bits are written in unary into a tiny bitmap (`1` for each seed in the current group, `0` to step to the next group: `n + 2^h = 128` bits total, or 2 bits/seed instead of 6), followed by the bottom `14` bits packed flat. That shrinks every 20-bit check down to 16 bits while letting queries search the bucket without decompressing it: split the target check into group `g` and low bits `l`, jump directly to the `g`-th zero bit in the bitmap, and compare `l` across only the handful of seeds in group `g` (linear scan for `< 8` items, binary search at `>= 8`).
+- **Escape-patched color IDs**: Right beside each seed's check value sits its color-set ID (which assembly or shared set of assemblies holds that seed). Most seeds occur in only a few assemblies and have small IDs (say fitting in 10 bits), while one rare seed in the same bucket might belong to a large shared set with a 19-bit ID. Storing every ID at 19 bits would waste 9 bits on every ordinary seed. Bringing **PForDelta** exception patching (Zukowski et al., 2006) from columnar databases (`Apache Parquet`, `DuckDB`, `ClickHouse`) into sequence indexing, each bucket picks the space-optimal bit width `w` together with a small number of outlier slots (`escapes`): IDs below `2^w - escapes` pack inline in `w` bits, while rare large IDs store an escape index into a compact 1-to-4-byte side table at the end of the bucket.
 - **Split-block overflow Bloom filter (Section 2)**: Uses the 256-bit cache-line-aligned split-block Bloom filter of Putze, Sanders, and Singler (2009), standardized in `Apache Parquet` and used in `RocksDB` and `DuckDB` (`8 x u32` words, `14` bits/seed). Every negative probe touches at most one 64-byte CPU cache line.
 - **Implicit singleton colors (Sections 3 and 4)**: Following colored k-mer indexes such as `Fulgor` (Fan et al., 2024) and `Themisto` (Alanko et al., 2023), IDs `0..entries` represent single-entry sets `{id}` in zero bytes because most minimizers occur in only one assembly.
 - **Block-partitioned color offsets**: Shared color sets are deduplicated and sorted by descending frequency so common sets get the narrowest IDs, then varint-delta encoded in Section 4. Their offsets in Section 3 use 256-set **partitioned Elias-Fano** blocks (Ottaviano & Venturini, 2014) with 16-byte directory entries `(base_offset, block_start)`, so lookups decode only touched blocks.
@@ -413,28 +446,35 @@ Merging hundreds of batch builds or rebalancing multi-terabyte shards through te
 - **Two-pass key-order merge off Rayon**: Pass 1 counts distinct color sets across sorted input buckets; Pass 2A streams sketch sections (`0..5`), and Pass 2B streams locator sections (`6..8`) and the manifest. Sliding-slice OS worker threads run outside Rayon so blocking disk or S3 reads cannot deadlock work-stealing queues. Output is byte-identical regardless of thread count or destination.
 - **Bounded single-flight S3 prefetching**: On S3 inputs, a `4 MiB` aligned single-flight reader eliminates duplicate fetches (`1.00x` read amplification per pass). All input readers share one `PrefetchGate` capped at `16` concurrent background fetches, and an entry-point RAII guard drains in-flight reads before return so the Tokio runtime never shuts down with active timers.
 - **In-place color arenas dropped before Pass 2B**: Pass 1 collects multi-entry color sets in 256 chunked stripe arenas that finalize in place instead of doubling RAM with a copy. Because Pass 2B writes only bin locators, all color tables free before Pass 2B starts, keeping peak RAM near ~133 GiB when merging ~430 GB shards from 85 batches.
-- **Direct `-o s3://` multipart upload**: The 384-byte `.jam` header at offset `0` stores section offsets and CRCs that are unknown until writing finishes. Exploiting S3's out-of-order multipart upload semantics, jam-rs buffers only Part 1 (`64 MiB`) in RAM while streaming Parts `2..N` concurrently (`JAM_S3_UPLOAD_CONCURRENCY`, default `4`, range `1..=64`), then patches and uploads Part 1 last so S3 commits the shard atomically with zero temp files.
+- **Direct `-o s3://` multipart upload**: The 384-byte `.jam` header at offset `0` stores section offsets and CRCs that are unknown until writing finishes. Because S3 multipart uploads accept parts in any order, jam-rs buffers only Part 1 (`64 MiB`) in RAM while streaming Parts `2..N` concurrently (`JAM_S3_UPLOAD_CONCURRENCY`, default `4`, range `1..=64`), then patches and uploads Part 1 last so S3 commits the shard atomically with zero temp files.
 
 ---
 
-## What is established, adapted, or new
+## Algorithmic lineage and novelty
 
-Most components in jam-rs build on well-tested ideas from bioinformatics, search engines, and storage systems. The table below separates established algorithms, jam-rs adaptations, and parts that are specific to jam-rs:
+We separate jam-rs's components into four categories:
+
+- **Established (bioinformatics)**: techniques already standard in sequence search, alignment, or colored k-mer indexing.
+- **Adapted (bioinformatics)**: existing bioinformatics algorithms modified for jam-rs.
+- **New in jam-rs (adapted from another domain)**: techniques brought in from outside bioinformatics (columnar databases, cloud storage systems, or distributed runtimes) and tailored to genomic search.
+- **New in jam-rs**: original algorithmic and architectural designs introduced here.
 
 | Component | Status | Lineage / Used elsewhere | What jam-rs changes or adds |
 | --- | --- | --- | --- |
-| Canonical minimizers + block prefix/suffix queue | Established | `Winnowing`, `minimap2`, `Kraken 2`, `simd-minimizers`, Two-Stacks | Fixed L1-resident `ring`/`suffix_min` buffers with AVX2 ACGT scanning |
-| Entropy salting (`< 1.0` bit) | Adapted / jam-rs | Shannon entropy filtering (`BBDuk`, `KrakenUniq`, `Kmask`) | O(1) `(k+1)^3` bitset lookup; salts low-complexity minimizers into a separate namespace instead of dropping them |
-| Two-tier Main + Bloom-guarded Overflow split | New in jam-rs | Bridges minimizers (`minimap2`) and FracMinHash (`sourmash`) | Exploits `1 - (15/16)^100 = 99.84%` to reject 15/16 query probes in RAM while keeping the `w + k - 1` gap bound and 48 effective bits in 44 stored bits |
-| Explicit `--max-miss` model + `CoverageBound` | New in jam-rs | Probabilistic sensitivity planning | Exact hypergeometric DP over disjoint blocks (`[R, 2R - 1]`), 4-level adaptive neighbor lookup, and monotonic query-only gap pruning |
-| Frequent-seed deferral | Adapted | `Lucene`/WAND posting skipping, `minimap2 -f` | Defers rather than drops high-frequency seeds, folding them back in for Stage-1 survivors |
-| Colinear chaining + X-drop repeat walks | Adapted | `minimap2` chaining, `BLAST`/`LAST`/`MMseqs2` X-drop | Match-start filtering, nearest-neighbor gap joining with 32-shard cache, and `StrandBoxes` `O(log K)` containment pruning |
-| Rebased 16-lane `i16` AVX2 Gotoh DP | Adapted | Gotoh (1982), Farrar (2007), `ksw2` difference DP | Uses `i16` offsets from a moving scalar wave base (`Offset16`) with automatic exact `i32` fallback, plus 4M-cell checkpointed traceback |
-| 8-lane AVX2 Wavefront Alignment (WFA) | Established | `WFA2-lib`, `pggb`, `vg` | Dispatched on fixed-end gaps with banded-DP fallback above penalty `512` |
-| Exact Ruzzo-Tompa cuts + 4-tier mosaic + DUST | Adapted | Ruzzo & Tompa (1999), `BLAST`/`minimap2` `sdust` | `10^9`-scaled `i128` exact identity cuts, 4-tier fallback rescuing shadowed full copies, >= 50% unmasked coverage rule |
-| Elias-Fano, PForDelta escapes, colored sets, split-block Bloom | Established | `PISA`, `Fulgor`, `Themisto`, `Parquet`, `DuckDB`, `RocksDB` | Combined onto fixed 64 KiB lazily CRC-checked pages for single-request remote reads |
-| S3 engine, Part-1-last resharding, peer Stage-3 work stealing | Adapted / jam-rs | `DuckDB`/`ClickHouse` S3 coalescing, `CacheLib`/`foyer`, Cilk work stealing | Zero-`HEAD` ETag-bound handles, header-first warming, zero-temp-file multipart resharding, QUIC (`iroh`) peer stealing |
-| Inverted `jam screen` + `.jamfilter` | New in jam-rs | Reverse catalog screening over the same Stage 2/3 engine | Shared `mmap` split-block Bloom filter, multi-pool 16-thread scaling, reusable scratch tables, `--closest-margin` attribution |
+| Canonical minimizers + block prefix/suffix queue | Established (bioinformatics) | `Winnowing`, `minimap2`, `Kraken 2`, `simd-minimizers`, Two-Stacks | Fixed L1-resident `ring`/`suffix_min` buffers with 32-byte AVX2 ACGT scanning |
+| Entropy salting (`< 1.0` bit) | Adapted (bioinformatics) | Shannon entropy filtering (`BBDuk`, `KrakenUniq`, `Kmask`) | O(1) `(k+1)^3` bitset lookup over bit-parallel base counts; salts low-complexity minimizers into a separate namespace instead of dropping them |
+| Two-tier Main + Bloom-guarded Overflow split | New in jam-rs | Combines minimizers (`minimap2`) with FracMinHash-style filtering (`sourmash`) | Uses the 99.84% (`1 - (15/16)^100`) zero-prefix bias of `w = 100` minimizers to reject 15/16 query probes in RAM while keeping the `w + k - 1` gap bound and 48 effective bits in 44 stored bits |
+| Explicit `--max-miss` model + `CoverageBound` | New in jam-rs | Combinatorial seed-loss certification | Exact hypergeometric DP over disjoint blocks (`[R, 2R - 1]`), 4-level adaptive neighbor lookup, and monotonic query-only gap pruning |
+| Frequent-seed deferral | Adapted (bioinformatics) | `minimap2 -f` high-frequency filtering (paralleling `Lucene`/WAND in IR) | Defers rather than drops high-frequency seeds, folding them back in for Stage-1 survivors |
+| Colinear chaining + X-drop repeat walks | Adapted (bioinformatics) | `minimap2` chaining, `BLAST`/`LAST`/`MMseqs2` X-drop | Match-start filtering, nearest-neighbor gap joining with 32-shard cache, and `StrandBoxes` `O(log K)` containment pruning |
+| Rebased 16-lane `i16` AVX2 Gotoh DP | Adapted (bioinformatics) | Gotoh (1982), Farrar (2007), `ksw2` difference DP, Hirschberg / Myers-Miller | Uses `i16` offsets from a moving scalar wave base (`Offset16`) with automatic exact `i32` fallback, plus 4M-cell checkpointed traceback |
+| 8-lane AVX2 Wavefront Alignment (WFA) | Established (bioinformatics) | `WFA2-lib`, `BiWFA`, `pggb`, `vg` | Dispatched on fixed-end global gaps with banded-DP fallback above penalty `512` |
+| Exact Ruzzo-Tompa cuts + 4-tier mosaic + DUST | Adapted (bioinformatics) | Ruzzo & Tompa (ISMB 1999), `BLAST`/`minimap2` `sdust` | `10^9`-scaled `i128` exact identity cuts, 4-tier mosaic fallback rescuing shadowed full copies, >= 50% unmasked coverage rule |
+| Elias-Fano bucket checks + implicit singleton colored sets | Established (bioinformatics) | `Fulgor`, `Themisto`, `SSHash` (partitioned Elias-Fano from `PISA`) | Hybrid group search (`< 8` linear, `>= 8` binary) and 256-set block-partitioned offsets on fixed 64 KiB lazily CRC-checked pages |
+| Escape-patched bucket color IDs + 256-bit split-block Bloom guards | New in jam-rs (adapted from databases) | `PForDelta` exception patching (`Parquet`, `DuckDB`, `ClickHouse`); 256-bit split-block Bloom (`Parquet`, `RocksDB`, `DuckDB`) | Jointly optimizes per-bucket bit width `w` with 1-to-4-byte escape tables so outlier color IDs never widen normal seeds, paired with single-cache-line negative filtering |
+| Native S3 range engine, hybrid caching, and Part-1-last resharding | New in jam-rs (adapted from storage systems) | `DuckDB`/`ClickHouse`/`Parquet` remote range coalescing, `CacheLib`/`foyer`, HTTP ETag locking, S3 multipart uploads | Zero-`HEAD` ETag-bound handles, latency-tiered coalescing, header-first selective warming, and zero-temp-file Part-1-last multipart resharding |
+| Distributed QUIC serving (`jam serve`) + peer Stage-3 work stealing | New in jam-rs (adapted from distributed systems) | `Cilk` work stealing, `Trino`/`Spark` skewed-partition balancing, `iroh` QUIC | Cross-peer Stage-3 alignment work stealing for taxonomic skew, interactive fast-lane isolation (`<= 250 kb`), and live ETag shard refresh |
+| Inverted `jam screen` + `.jamfilter` | Adapted (bioinformatics) | `Mash screen` (Ondov et al., 2019), `KMA` (Clausen et al., 2018), catalog-indexed `BLAST`/`minimap2` | Reverse catalog screening over the same Stage 2/3 engine with a shared `mmap` split-block Bloom filter, multi-pool 16-thread scaling, reusable scratch tables, and `--closest-margin` attribution |
 
 ---
 

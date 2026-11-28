@@ -22,6 +22,8 @@
 
 **jam-rs** (*just another minimizer*) finds and aligns query sequences (plasmids, genes, contigs; roughly 1 kb to a few Mb) across hundreds of thousands of genome and metagenome assemblies, returning full base-level alignments with CIGAR strings and coverage/identity decisions.
 
+Earlier versions of `jam` stood for "just another minhasher", because they focused on fast MinHash sketching. Since most real workflows needed base-level alignment right after sketching, `jam` moved to minimizers (essentially MinHash applied over a rolling fixed-size window), so `--level sketch` and `--level locate` still work as accurate MinHash alternatives while anchoring full alignment directly.
+
 It also runs the reverse workflow (`jam screen`) to stream assemblies past an indexed catalog of small sequences, reads indexes straight from S3 byte ranges, and serves sharded indexes across clusters over [iroh](https://www.iroh.computer).
 
 [Architecture & Algorithms](ARCHITECTURE.md) | [Benchmarks](BENCHMARKS.md) | [Distributed Servers](#distributed-search-servers) | [Commands](#commands)
