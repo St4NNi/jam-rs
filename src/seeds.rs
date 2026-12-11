@@ -1008,8 +1008,10 @@ const CODE: [u8; 256] = {
     code
 };
 
-/// Shannon entropy in bits of a k-mer with the given base counts.
-fn shannon_entropy(counts: [usize; 4], k: usize) -> f64 {
+/// Shannon entropy in bits of a k-mer with the given base counts, summed in sorted order so
+/// that both strands of a k-mer give the same bits.
+fn shannon_entropy(mut counts: [usize; 4], k: usize) -> f64 {
+    counts.sort_unstable();
     counts
         .iter()
         .filter(|count| **count > 0)
