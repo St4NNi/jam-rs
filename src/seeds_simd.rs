@@ -1,5 +1,5 @@
-//! Runtime-dispatched AVX2 and portable 8-byte SWAR helpers for DNA base scanning and 2-bit
-//! encoding in `seeds`.
+//! AVX2 and portable kernels of `seeds`: base scanning, 2-bit codes, and the 7-mer ranks, anchor
+//! orders and sliding minima of the open-closed scanner.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -313,7 +313,7 @@ unsafe fn count_acgt_avx2(bytes: &[u8]) -> usize {
 
 /// Ranks of the 7-mers of `codes` (at least 7) from the rank table, through packs of 4 bases in
 /// `quads`, so that every rank looks up its 14-bit code without a chain of shifts.
-pub(super) fn rank_rmers(
+pub(super) fn rank_sevenmers(
     codes: &[u8],
     table: &[u16; 1 << 14],
     quads: &mut Vec<u8>,
@@ -432,7 +432,12 @@ unsafe fn anchor_orders_avx2(
     use std::arch::x86_64::*;
 
     let len = orders.len();
-    assert!(sides.len() > len + half && ranks.len() >= len + 2 * half);
+    let side_room = sides.len().checked_sub(len).is_some_and(|rest| rest > half);
+    let rank_room = ranks
+        .len()
+        .checked_sub(len)
+        .is_some_and(|rest| rest >= 2 * half);
+    assert!(side_room && rank_room);
     let (closed_bit, other_bit) = (_mm256_set1_epi16(1 << 13), _mm256_set1_epi16(1 << 14));
     let (side_ptr, rank_ptr) = (sides.as_ptr(), ranks.as_ptr());
     let mut at = 0;
