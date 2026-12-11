@@ -297,7 +297,8 @@ pub fn find_query_seeds(
 const FILTER_PREFETCH_AHEAD: usize = 12;
 
 /// As `find_query_seeds`; the keys in `known` (ascending by key) take their stored seed from
-/// there, so only the other keys are looked up.
+/// there, so only the other keys are looked up. The distinct query k-mers ascend by their exact
+/// keys, so each key is looked up once, in order.
 fn find_known_seeds(
     seed_file: &SeedFile,
     query: &QueryKmers,
@@ -315,7 +316,7 @@ fn find_known_seeds(
             keys.push((key, seed as u32));
         }
     }
-    keys.par_sort_unstable();
+    debug_assert!(keys.is_sorted_by(|one, two| one.0 < two.0));
     let mut seeds = Vec::with_capacity(keys.len());
     keys.retain(|&(key, seed)| {
         match known.binary_search_by_key(&key, |&(known, _)| known) {
@@ -328,20 +329,12 @@ fn find_known_seeds(
         .par_chunks(CHUNK_SEEDS)
         .map(|chunk| {
             control.check()?;
-            let mut ascending: Vec<u64> = chunk.iter().map(|&(key, _)| key).collect();
-            ascending.dedup();
-            let stored = seed_file.find_seeds(&ascending)?;
-            let mut cursor = 0usize;
-            let mut found = Vec::new();
-            for &(key, seed) in chunk {
-                while ascending[cursor] < key {
-                    cursor += 1;
-                }
-                if let Some(stored_seed) = stored[cursor] {
-                    found.push((seed, stored_seed));
-                }
-            }
-            Ok(found)
+            let ascending: Vec<u64> = chunk.iter().map(|&(key, _)| key).collect();
+            let stored = seed_file.find_seeds(&ascending)?.into_iter();
+            let found = chunk.iter().zip(stored);
+            Ok(found
+                .filter_map(|(&(_, seed), stored)| Some((seed, stored?)))
+                .collect::<Vec<_>>())
         })
         .collect::<Result<Vec<_>, SearchError>>()?;
     seeds.extend(chunks.into_iter().flatten());
