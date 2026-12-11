@@ -10,9 +10,7 @@ use super::events::DropReason;
 use super::located::{ContigWindows, LocatedEntry};
 use super::query::QueryKmers;
 use super::sketch_stage::{FoundSeeds, PossibleEntry};
-use crate::FastSet;
 use crate::index::{PackedSequence, SeedFile, SeedLocation, Shard, StoredSeed};
-use crate::seeds::Seeder;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -21,16 +19,6 @@ use std::time::Instant;
 /// Seeds whose seed locations one parallel step reads.
 const CHUNK_SEEDS: usize = 4096;
 
-/// The most query starts with a located seed hit at which an entry counts as weak, so its seed
-/// hits are checked on its sequence before it is aligned: the seed hits that a plan expects of a
-/// qualifying copy.
-const WEAK_HIT_STARTS: usize = 8;
-/// Base step per overlapping streaming chunk during weak-bin verification, allowing early exit on
-/// the first matching chunk without hashing the rest of a 16 KiB bin.
-const VERIFY_CHUNK_BASES: usize = 4096;
-/// Maximum number of target hashes per bin checked in a stack array before falling back to a hash
-/// set.
-const VERIFY_INLINE_MAX: usize = 16;
 /// Maximum distinct query k-mer index for using a dense bitset to deduplicate candidate seed hits.
 const SEED_BITSET_MAX_INDEX: usize = 1 << 23;
 /// Bytes of packed bases asked for ahead for one candidate entry, at most: a share of the block
@@ -59,13 +47,6 @@ pub struct LocateWork {
     pub seed_locations: u64,
     /// Entries dropped by the second pruning or for lack of seed hits.
     pub dropped_entries: u64,
-    /// Weak entries dropped as none of their seed hits is on their sequence: chance matches of
-    /// seed keys.
-    #[serde(default)]
-    pub unverified_entries: u64,
-    /// Bins read from the sequences to check the seed hits of weak entries.
-    #[serde(default)]
-    pub verified_bins: u64,
     /// Bins with seed hits, over all located entries.
     pub candidate_bins: u64,
     /// Alignment windows, over all located entries.
@@ -81,8 +62,6 @@ impl LocateWork {
         self.lookups += other.lookups;
         self.seed_locations += other.seed_locations;
         self.dropped_entries += other.dropped_entries;
-        self.unverified_entries += other.unverified_entries;
-        self.verified_bins += other.verified_bins;
         self.candidate_bins += other.candidate_bins;
         self.alignment_windows += other.alignment_windows;
         self.seconds += other.seconds;
@@ -100,16 +79,10 @@ pub enum LocateOutcome {
 #[derive(Default)]
 pub struct LocateWorkspace {
     /// The packed sequence of the entry located last, with its contig table, opened once for the
-    /// seed check and the windows, for stage 3 to take.
+    /// windows, for stage 3 to take.
     pub packed: Option<PackedSequence>,
     positions: Vec<u32>,
     bins: Vec<u32>,
-    bases: Vec<u8>,
-    verify_pairs: Vec<(u32, u64)>,
-    /// Bins read to check seed hits, for the work of the entry.
-    verified_bins: u64,
-    /// Whether the entry was dropped as none of its seed hits checked out.
-    unverified: bool,
 }
 
 /// The query, bound and settings that every entry of one search shares in stage 2.
@@ -121,9 +94,6 @@ pub struct LocateRequest<'a> {
     pub frequent_seeds: &'a [u32],
     /// Bases added on each side of a candidate bin.
     pub flank: u64,
-    /// The seeder of the shard, to check the seed hits of weak entries on their sequence; `None`
-    /// checks none.
-    pub verify: Option<&'a Seeder>,
 }
 
 /// Runs stage 2 for one candidate entry with its seed locations from `read_entry_locations`. The
@@ -153,8 +123,6 @@ pub fn locate_entry(
         Ok(LocateOutcome::Dropped(_)) => work.dropped_entries += 1,
         Err(_) => {}
     }
-    work.verified_bins += workspace.verified_bins;
-    work.unverified_entries += u64::from(workspace.unverified);
     outcome
 }
 
@@ -165,8 +133,6 @@ fn locate(
     locations: &[(u32, SeedLocation)],
     workspace: &mut LocateWorkspace,
 ) -> Result<LocateOutcome, SearchError> {
-    workspace.verified_bins = 0;
-    workspace.unverified = false;
     workspace.packed = None;
     let LocateWorkspace {
         positions, bins, ..
@@ -190,23 +156,6 @@ fn locate(
     bins.dedup();
     let bin_bits = u32::from(shard.manifest().parameters.bin_bits);
     let hit_starts = positions.len() as u64;
-    if let Some(seeder) = request
-        .verify
-        .filter(|_| hit_starts as usize <= WEAK_HIT_STARTS)
-    {
-        let checked = Check {
-            shard,
-            entry: possible.entry,
-            bases: shard.entry_bases(possible.entry)?,
-            seeder,
-            query: request.query,
-            bin_bits,
-        };
-        if !checked.any_on_sequence(locations, workspace)? {
-            workspace.unverified = true;
-            return Ok(LocateOutcome::Dropped(DropReason::NoSeedHits));
-        }
-    }
     let packed = shard.packed(possible.entry)?;
     let alignment_windows = alignment_windows(&packed, &workspace.bins, bin_bits, request.flank)?;
     workspace.packed = Some(packed);
@@ -221,8 +170,7 @@ fn locate(
 /// Asks for what the later stages will read of a candidate entry with seed locations
 /// `locations`: its contig table, its header page, and the bases of its seed bins with `reach`
 /// bases (the flank, at least k) on each side, from the first, as far as the share of the block
-/// cache lasts. These hold each bin with k bases on each side, which the seed check reads, and
-/// the alignment window around it.
+/// cache lasts. These hold each bin with k bases on each side and the alignment window around it.
 pub fn will_need_entry(shard: &Shard, entry: u32, locations: &[(u32, SeedLocation)], reach: u64) {
     let bin_bits = u32::from(shard.manifest().parameters.bin_bits);
     let mut bins: Vec<u32> = locations.iter().map(|(_, location)| location.bin).collect();
@@ -248,136 +196,6 @@ pub fn will_need_entry(shard: &Shard, entry: u32, locations: &[(u32, SeedLocatio
 /// of `cache_ram` bytes, if any.
 pub(crate) fn ahead_bytes(cache_ram: Option<u64>) -> u64 {
     cache_ram.map_or(u64::MAX, |ram| (ram / AHEAD_SHARE).max(MIN_AHEAD))
-}
-
-/// What checking the seed hits of one weak entry on its sequence needs.
-struct Check<'a> {
-    shard: &'a Shard,
-    entry: u32,
-    bases: u64,
-    seeder: &'a Seeder,
-    query: &'a QueryKmers,
-    bin_bits: u32,
-}
-
-impl Check<'_> {
-    /// Whether any seed hit is on the sequence: whether the bin of a seed location, with k bases
-    /// more on each side, holds the looked-up k-mer (with its substitutions or indel) on either
-    /// strand. A seed hit whose 44-bit key only matches by chance fails, as the full hash differs.
-    /// Bins are read directly without decoding the contig table, one by one until a seed hit
-    /// checks out.
-    fn any_on_sequence(
-        &self,
-        locations: &[(u32, SeedLocation)],
-        workspace: &mut LocateWorkspace,
-    ) -> Result<bool, SearchError> {
-        let k = u64::from(self.seeder.scheme().k);
-        let LocateWorkspace {
-            bases,
-            verified_bins,
-            verify_pairs,
-            ..
-        } = workspace;
-        verify_pairs.clear();
-        verify_pairs.extend(
-            locations
-                .iter()
-                .map(|(seed, location)| (location.bin, self.query.distinct()[*seed as usize].hash)),
-        );
-        verify_pairs.sort_unstable();
-        verify_pairs.dedup();
-        for same in verify_pairs.chunk_by(|a, b| a.0 == b.0) {
-            let start = u64::from(same[0].0) << self.bin_bits;
-            let end = (start + (1 << self.bin_bits) + k).min(self.bases);
-            let start = start.saturating_sub(k);
-            if start >= end {
-                continue;
-            }
-            self.shard.read_entry_bases(self.entry, start..end, bases)?;
-            *verified_bins += 1;
-            if chunk_has_any_hash(self.seeder, bases, same) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-}
-
-/// Streams `bases` in overlapping 4 KiB chunks through `Seeder::query_kmer_hashes` and returns
-/// `true` as soon as any chunk yields a k-mer hash matching any `(bin, hash)` entry in `same`.
-/// Performs zero heap allocations when `same.len() <= VERIFY_INLINE_MAX`.
-fn chunk_has_any_hash(seeder: &Seeder, bases: &[u8], same: &[(u32, u64)]) -> bool {
-    if same.is_empty() {
-        return false;
-    }
-    let k = usize::from(seeder.scheme().k);
-    let Some(last_start) = bases.len().checked_sub(k) else {
-        return false;
-    };
-    if same.len() == 1 {
-        let target = same[0].1;
-        let mut pos = 0usize;
-        while pos <= last_start {
-            let chunk_end = (pos + VERIFY_CHUNK_BASES + k - 1).min(bases.len());
-            let mut found = false;
-            seeder.query_kmer_hashes(&bases[pos..chunk_end], |batch| {
-                if !found && batch.contains(&target) {
-                    found = true;
-                }
-            });
-            if found {
-                return true;
-            }
-            pos += VERIFY_CHUNK_BASES;
-        }
-        return false;
-    }
-    if same.len() <= VERIFY_INLINE_MAX {
-        let mut targets = [0u64; VERIFY_INLINE_MAX];
-        let mut mask = 0u64;
-        for (slot, &(_, hash)) in targets.iter_mut().zip(same) {
-            *slot = hash;
-            mask |= 1u64 << (hash & 63);
-        }
-        let target_slice = &targets[..same.len()];
-        let mut pos = 0usize;
-        while pos <= last_start {
-            let chunk_end = (pos + VERIFY_CHUNK_BASES + k - 1).min(bases.len());
-            let mut found = false;
-            seeder.query_kmer_hashes(&bases[pos..chunk_end], |batch| {
-                if found {
-                    return;
-                }
-                for &hash in batch {
-                    if ((mask >> (hash & 63)) & 1 != 0) && target_slice.contains(&hash) {
-                        found = true;
-                        break;
-                    }
-                }
-            });
-            if found {
-                return true;
-            }
-            pos += VERIFY_CHUNK_BASES;
-        }
-        return false;
-    }
-    let targets: FastSet<u64> = same.iter().map(|&(_, hash)| hash).collect();
-    let mut pos = 0usize;
-    while pos <= last_start {
-        let chunk_end = (pos + VERIFY_CHUNK_BASES + k - 1).min(bases.len());
-        let mut found = false;
-        seeder.query_kmer_hashes(&bases[pos..chunk_end], |batch| {
-            if !found && batch.iter().any(|hash| targets.contains(hash)) {
-                found = true;
-            }
-        });
-        if found {
-            return true;
-        }
-        pos += VERIFY_CHUNK_BASES;
-    }
-    false
 }
 
 /// Default budget of `(candidate, frequent_seed)` pairs held across a multi-slice frequent-seed
@@ -908,155 +726,8 @@ fn push_window(windows: &mut Vec<ContigWindows>, contig: u32, window: Range<u64>
 #[cfg(test)]
 mod unit_tests {
     use super::*;
-    use crate::seeds::SeedScheme;
-    use crate::test_support::{random_bases, rng};
+    use crate::test_support::rng;
     use rand::RngExt;
-
-    fn reference_has_any_hash(seeder: &Seeder, bases: &[u8], same: &[(u32, u64)]) -> bool {
-        let mut hashes = Vec::new();
-        seeder.query_kmers(bases, |kmer| hashes.push(kmer.hash));
-        hashes.sort_unstable();
-        same.iter()
-            .any(|(_, hash)| hashes.binary_search(hash).is_ok())
-    }
-
-    fn revcomp(seq: &[u8]) -> Vec<u8> {
-        seq.iter()
-            .rev()
-            .map(|&b| match b {
-                b'A' => b'T',
-                b'C' => b'G',
-                b'G' => b'C',
-                b'T' => b'A',
-                other => other,
-            })
-            .collect()
-    }
-
-    #[test]
-    fn streaming_weak_bin_verify_matches_reference_edge_cases() {
-        let seeder = Seeder::new(SeedScheme::for_window(25, 100)).unwrap();
-        let k = usize::from(seeder.scheme().k);
-        let mut random = rng(0x10ca_7e01);
-
-        // Short sequences (< k, == k, chunk boundary lengths).
-        for len in [
-            0usize,
-            1,
-            k - 1,
-            k,
-            k + 1,
-            VERIFY_CHUNK_BASES - 1,
-            VERIFY_CHUNK_BASES,
-            VERIFY_CHUNK_BASES + k - 1,
-            VERIFY_CHUNK_BASES + k,
-            VERIFY_CHUNK_BASES + k + 1,
-            20_000,
-        ] {
-            let mut bases = random_bases(&mut random, len);
-            if len >= 9_000 {
-                // Insert N runs straddling chunk boundaries and a low-complexity homopolymer.
-                bases[VERIFY_CHUNK_BASES - 1] = b'N';
-                bases[VERIFY_CHUNK_BASES] = b'N';
-                bases[VERIFY_CHUNK_BASES * 2 - 5..VERIFY_CHUNK_BASES * 2 + 5].fill(b'N');
-                bases[5_000..5_040].fill(b'A');
-            }
-            let mut present = Vec::new();
-            seeder.query_kmers(&bases, |kmer| present.push(kmer.hash));
-            let absent: Vec<u64> = (0..32)
-                .map(|_| random.random::<u64>())
-                .filter(|h| !present.contains(h))
-                .collect();
-
-            // Check negative sets across all 3 dispatch sizes (1, 2..=16, >16).
-            for count in [0usize, 1, 2, 8, 16, 17, 25] {
-                let same: Vec<(u32, u64)> = absent.iter().take(count).map(|&h| (0, h)).collect();
-                assert_eq!(
-                    chunk_has_any_hash(&seeder, &bases, &same),
-                    reference_has_any_hash(&seeder, &bases, &same),
-                    "len={len} count={count}"
-                );
-            }
-
-            if !present.is_empty() {
-                // Check hits at first k-mer, boundary k-mers, low-complexity salted k-mer, and last.
-                let picks = [
-                    0,
-                    present.len() / 2,
-                    present.len() - 1,
-                    VERIFY_CHUNK_BASES.saturating_sub(1).min(present.len() - 1),
-                    VERIFY_CHUNK_BASES.min(present.len() - 1),
-                ];
-                for pick in picks {
-                    let hit = present[pick];
-                    for count in [1usize, 4, 16, 20] {
-                        let mut same: Vec<(u32, u64)> =
-                            absent.iter().take(count - 1).map(|&h| (0, h)).collect();
-                        same.push((0, hit));
-                        same.sort_unstable();
-                        same.dedup();
-                        assert!(chunk_has_any_hash(&seeder, &bases, &same));
-                        assert_eq!(
-                            chunk_has_any_hash(&seeder, &bases, &same),
-                            reference_has_any_hash(&seeder, &bases, &same)
-                        );
-                    }
-                }
-            }
-        }
-
-        // Explicitly verify reverse-complement k-mer and low-complexity salted k-mer crossing chunk 0/1.
-        let mut bases = random_bases(&mut random, 12_000);
-        let rc_target = &bases[VERIFY_CHUNK_BASES - 10..VERIFY_CHUNK_BASES - 10 + k];
-        let rc_seq = revcomp(rc_target);
-        let mut rc_hash = None;
-        seeder.query_kmers(&rc_seq, |kmer| rc_hash = Some(kmer.hash));
-        let rc_hash = rc_hash.unwrap();
-        assert!(chunk_has_any_hash(&seeder, &bases, &[(0, rc_hash)]));
-        assert!(reference_has_any_hash(&seeder, &bases, &[(0, rc_hash)]));
-
-        bases[VERIFY_CHUNK_BASES - 5..VERIFY_CHUNK_BASES - 5 + k].fill(b'A');
-        let mut salted_hash = None;
-        seeder.query_kmers(&vec![b'A'; k], |kmer| salted_hash = Some(kmer.hash));
-        let salted_hash = salted_hash.unwrap();
-        assert!(chunk_has_any_hash(&seeder, &bases, &[(0, salted_hash)]));
-        assert!(reference_has_any_hash(&seeder, &bases, &[(0, salted_hash)]));
-
-        // The smallest k, with one k-mer at the start of chunk 1.
-        let smallest = Seeder::new(SeedScheme {
-            min_entropy: 0.0,
-            ..SeedScheme::for_window(9, 9)
-        })
-        .unwrap();
-        let mut small_bases = vec![b'N'; VERIFY_CHUNK_BASES + 20];
-        small_bases[VERIFY_CHUNK_BASES..VERIFY_CHUNK_BASES + 9].copy_from_slice(b"GATTACAGC");
-        let mut small_hash = None;
-        smallest.query_kmers(b"GATTACAGC", |kmer| small_hash = Some(kmer.hash));
-        let small_hash = small_hash.unwrap();
-        assert!(chunk_has_any_hash(
-            &smallest,
-            &small_bases,
-            &[(0, small_hash)]
-        ));
-        assert!(reference_has_any_hash(
-            &smallest,
-            &small_bases,
-            &[(0, small_hash)]
-        ));
-
-        // Verify zero heap allocations for inline target counts (1 and <= 16).
-        let bin_bases = random_bases(&mut random, 16_384);
-        let inline_targets: Vec<(u32, u64)> = (0..8).map(|i| (0, i + 1)).collect();
-        let single_target = [(0u32, 1u64)];
-        let peak_single = crate::test_support::allocation_peak(|| {
-            let _ = chunk_has_any_hash(&seeder, &bin_bases, &single_target);
-        });
-        let peak_inline = crate::test_support::allocation_peak(|| {
-            let _ = chunk_has_any_hash(&seeder, &bin_bases, &inline_targets);
-        });
-        assert_eq!(peak_single, 0);
-        assert_eq!(peak_inline, 0);
-    }
 
     #[test]
     fn merge_entry_locations_matches_sort() {

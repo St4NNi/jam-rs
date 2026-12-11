@@ -198,7 +198,6 @@ impl BatchAlignment<'_> {
             bound: &bound,
             frequent_seeds: &[],
             flank: self.flank,
-            verify: None,
         };
         let query = PreparedQuery::build_into(
             &batch.bases,

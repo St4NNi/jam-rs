@@ -693,7 +693,7 @@ mod tests {
                         seq.len()
                     );
                     let mut got_hashes = Vec::new();
-                    seeder.query_kmer_hashes(seq, |chunk| {
+                    seeder.query_kmer_hashes_batched::<64>(seq, |chunk| {
                         assert!(!chunk.is_empty() && chunk.len() <= 64);
                         got_hashes.extend_from_slice(chunk);
                     });

@@ -561,11 +561,6 @@ impl Seeder {
         }
     }
 
-    /// Streams the seed keys of every k-mer of `query` in non-empty slices of up to 64 keys.
-    pub(crate) fn query_kmer_hashes(&self, query: &[u8], emit: impl FnMut(&[u64])) {
-        self.query_kmer_hashes_batched::<64>(query, emit);
-    }
-
     /// The seed key of a k-mer read as `forward` and `reverse` with base counts `counts` of
     /// `forward`.
     #[inline(always)]

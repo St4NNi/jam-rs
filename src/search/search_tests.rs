@@ -907,8 +907,8 @@ fn failure_marks_unfinished() {
 }
 
 /// Thirteen exact 40-base pieces of a 1 kb query, every second one reverse complemented,
-/// together 520 bases: entry 0 holds them on 13 contigs, entry 1 on one contig, apart. Neither
-/// the sequence check nor a count of seed hits drops them before stage 3.
+/// together 520 bases: entry 0 holds them on 13 contigs, entry 1 on one contig, apart. No count of
+/// seed hits drops them before stage 3.
 #[test]
 fn mosaic_pieces_kept() {
     let directory = tempfile::tempdir().unwrap();
@@ -945,8 +945,7 @@ fn mosaic_pieces_kept() {
         numerator: 5,
         decimal_places: 1,
     };
-    let (summary, events) = search_events(&shard, &query, false, &config, false);
-    assert_eq!(summary.locate.unverified_entries, 0);
+    let (_, events) = search_events(&shard, &query, false, &config, false);
     for entry in [0, 1] {
         let list = &events[&entry];
         assert!(

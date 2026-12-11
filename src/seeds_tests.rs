@@ -727,7 +727,7 @@ fn seeds_meet_queries() {
         let mut queried = vec![0u64; contig.len()];
         seeder.query_kmers(&contig, |kmer| queried[kmer.position as usize] = kmer.hash);
         let mut batched = Vec::new();
-        seeder.query_kmer_hashes(&contig, |chunk| batched.extend_from_slice(chunk));
+        seeder.query_kmer_hashes_batched::<64>(&contig, |chunk| batched.extend_from_slice(chunk));
         assert_eq!(batched, queried[..batched.len()], "{scheme:?}");
         let mut seeds = Vec::new();
         seeder.seeds(&contig, |seed| seeds.push(seed));
