@@ -28,7 +28,7 @@ use crate::align::Interval;
 use crate::decide::DecisionRule;
 use crate::index::{PackedSequence, SEED_KEY_BITS, SeedLocation, Shard, StoredSeed, seed_key};
 use crate::loss::{MaxMiss, MissModel};
-use crate::seeds::{SeedKind, SeedScheme, Seeder, low_complexity_mask};
+use crate::seeds::{SeedScheme, Seeder, low_complexity_mask};
 use crate::storage::lock;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};

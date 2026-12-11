@@ -6,7 +6,7 @@
 //! The bound holds for one continuous piece without indels, under independent substitutions at
 //! rate `1 - identity`. Repeats, indels or clustered changes can miss more often.
 
-use crate::seeds::{SeedError, SeedKind, SeedScheme};
+use crate::seeds::{SeedError, SeedScheme};
 use thiserror::Error;
 
 /// Bad input to the loss model.
@@ -53,7 +53,7 @@ impl MissModel {
     /// under independent substitutions: each disjoint block of w + k - 1 bases holds a whole window,
     /// so a seed (if it passes the entropy limit), and these seeds are missed independently.
     pub fn miss_upper_bound(&self, stretch_bases: u64, identity: f64) -> f64 {
-        if !self.has_window || identity.is_nan() || identity <= 0.0 {
+        if identity.is_nan() || identity <= 0.0 {
             return 1.0;
         }
         let (k, p) = (self.k as i32, identity.min(1.0));
@@ -92,7 +92,7 @@ impl MissModel {
         if hits == 0 {
             return 0.0;
         }
-        if !self.has_window || identity.is_nan() || identity <= 0.0 || required == 0 {
+        if identity.is_nan() || identity <= 0.0 || required == 0 {
             return 1.0;
         }
         let span = (self.w + self.k - 1) as u64;
@@ -212,12 +212,9 @@ impl MissModel {
         self.density
     }
 
-    /// Expected seeds among `count` k-mers, preserving the minimizer division order.
+    /// Expected seeds among `count` k-mers.
     pub fn expected_in(&self, count: f64) -> f64 {
-        match self.minimizer {
-            true => count * 2.0 / (self.w as f64 + 1.0),
-            false => count * self.density,
-        }
+        count * self.density
     }
 }
 

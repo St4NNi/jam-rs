@@ -4,7 +4,7 @@
 
 use super::seed_mismatches::LookupPlan;
 use crate::index::{SeedFile, is_overflow_key, seed_key};
-use crate::seeds::{Kmer, SeedScheme, Seeder};
+use crate::seeds::{Kmer, Seeder};
 use rayon::prelude::*;
 use std::convert::Infallible;
 use std::ops::Range;
@@ -270,7 +270,7 @@ impl QueryKmers {
     /// with a seed hit over the seed hits of a full exact match (query k-mers times the seed
     /// density), at most 1. Mutations remove seed hits, so they lower it.
     pub fn containment_estimate(&self, hit_positions: u64) -> f64 {
-        let expected = self.scheme.expected_in(self.kmers as f64, self.density);
+        let expected = self.kmers as f64 * self.density;
         if expected <= 0.0 {
             return 0.0;
         }

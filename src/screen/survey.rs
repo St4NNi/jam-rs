@@ -25,8 +25,7 @@ const CLOSE_SLACK: f64 = 0.075;
 /// The seeds a stretch of `bases` bases shares with an entry at `identity`: the seed density
 /// times the chance that a k-mer has no difference.
 pub(super) fn expected_seeds(seeder: &Seeder, bases: f64, identity: f64) -> f64 {
-    seeder.scheme().expected_in(bases, seeder.density())
-        * identity.powi(i32::from(seeder.scheme().k))
+    bases * seeder.density() * identity.powi(i32::from(seeder.scheme().k))
 }
 
 /// A distinct k-mer of one piece of a batch that the sketch part holds.
@@ -76,7 +75,7 @@ pub(super) fn found_seeds(
             control.check()?;
             let mut hashes = Vec::new();
             let bases = &batch.bases[piece.start as usize..piece.end() as usize];
-            seeder.probe_hashes_batched::<HASH_BATCH>(bases, |chunk| {
+            seeder.query_kmer_hashes_batched::<HASH_BATCH>(bases, |chunk| {
                 filter.filter_hashes(chunk, &mut hashes);
             });
             hashes.sort_unstable();

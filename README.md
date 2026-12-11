@@ -194,10 +194,8 @@ Builds `NAME.jam` and `NAME.jamseq` (neither file may already exist).
 - `--singleton`: index each FASTA record as its own entry instead of each file (defaults to `-k 21 -w 10`).
 - `--filter` (requires `--singleton`): also write `NAME.jamfilter` for `jam screen` (warns above `8 GiB`).
 - `-t, --threads N`: worker threads (default: all cores).
-- `-k, --k K`: k-mer length, 1 to 32 (default: `25`, or `21` with `--singleton`).
-- `-w, --window W`: k-mers per minimizer window (default: `100`, or `10` with `--singleton`).
-- `--seed-kind KIND`: how seeds are chosen: `minimizer` (default), `open-closed` and `open-closed-3` (open-closed minimizers by 7-mer ranks, with a main tier of 1/16 or 1/8 of the ranks; need an odd `k` of at least 9 when `k <= w`), or `open-syncmer` (for `jam screen` only; `jam search` refuses such indexes).
-- `--syncmer-s S`: bases per s-mer of `open-syncmer` seeds, below `k` with `k - S` even (default: `k - 4`).
+- `-k, --k K`: k-mer length, 9 to 32 (default: `25`, or `21` with `--singleton`).
+- `-w, --window W`: k-mers per window (default: `100`, or `10` with `--singleton`). Seeds are open-closed mod-minimizers by 7-mer ranks; the anchor of `k` bases (`k <= w`) or `7 + (k - 7) mod w` bases (`k > w`) must be odd and at least 9.
 - `--sketch-only`: write only the sketch part and no `.jamseq` (supports `--level sketch` only; ignores `--chunks`).
 - `--chunks N`: split packed sequences into `NAME.1.jamseq`..`NAME.N.jamseq` (default: `1`; entries stay whole).
 - `--temp-dir DIR`: directory for temporary spill files (default: output directory).
@@ -257,7 +255,7 @@ Builds `NAME.jamfilter` for an existing local singleton index.
 jam stats INDEX [--json]
 ```
 
-Prints shard parameters (`k`, `w`, seed kind, bin size), entry/contig/base/seed/color-set/location counts (seeds also by main and overflow tier), section byte sizes, and the RAM that the page tables and the overflow filter of the seeds take.
+Prints shard parameters (`k`, `w`, bin size), entry/contig/base/seed/color-set/location counts (seeds also by main and overflow tier), section byte sizes, and the RAM that the page tables and the overflow filter of the seeds take.
 
 - `--json`: write machine-readable JSON instead of a table.
 

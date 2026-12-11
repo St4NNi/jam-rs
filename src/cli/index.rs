@@ -13,7 +13,7 @@ use crate::index::{
 use crate::index::{Location, Shard, ShardOptions};
 use crate::screen::{FILTER_WARNING_BYTES, KeyFilter};
 use bytesize::ByteSize;
-use clap::{Args, Subcommand, ValueEnum};
+use clap::{Args, Subcommand};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
