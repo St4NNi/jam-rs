@@ -1451,7 +1451,7 @@ fn write_shard(
         writer,
         pool,
     )?;
-    let mut overflow_filter = OverflowFilter::new(overflow_seeds);
+    let mut overflow_filter = OverflowFilter::default();
     let mut written_overflow = 0u64;
     if overflow_bucket_bits > 0 {
         let (count, filter, returned_writer) = stream_merge_overflow_sketch(

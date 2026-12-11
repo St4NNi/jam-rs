@@ -375,17 +375,22 @@ fn lookup_waves(
                 chunk_lookups(seeder, &scanned, (plan, filter), positions)
             })
             .collect();
+        // The chunks of a wave may all reach their peaks at once.
+        peak = peak.max(all.capacity() + pieces.iter().map(|sink| sink.peak).sum::<usize>());
         let mut held: usize = pieces.iter().map(|sink| sink.kept.capacity()).sum();
         for sink in pieces {
             let needed = all.len() + sink.kept.len();
+            let before = all.capacity();
             // Doubling past half the bound could pass it, so the buffer takes the bound at once.
-            if needed > all.capacity() && needed > bound / 2 {
+            if needed > before && needed > bound / 2 {
                 all.reserve_exact(bound.saturating_sub(all.len()));
             }
             let piece = sink.kept.capacity();
             made.add(sink.made);
             all.extend(sink.kept);
-            peak = peak.max(all.capacity() + held);
+            // A buffer that grows holds its old and its new allocation while it moves.
+            let moving = if all.capacity() > before { before } else { 0 };
+            peak = peak.max(all.capacity() + moving + held);
             held -= piece;
         }
     }
@@ -460,6 +465,8 @@ struct LookupSink<'a> {
     /// Lookups made, kept or not.
     made: MadeLookups,
     kept: Vec<(u64, u32)>,
+    /// The most lookups that `kept` held at once, its old and new allocations while it moved.
+    peak: usize,
 }
 
 impl<'a> LookupSink<'a> {
@@ -471,6 +478,18 @@ impl<'a> LookupSink<'a> {
             waiting: 0,
             made: MadeLookups::default(),
             kept: Vec::with_capacity(capacity),
+            peak: capacity,
+        }
+    }
+
+    /// Keeps a filtered lookup in `kept`, which grows by doubling, counting both allocations of
+    /// each move.
+    #[inline(always)]
+    fn keep(&mut self, lookup: (u64, u32)) {
+        let before = self.kept.capacity();
+        self.kept.push(lookup);
+        if self.kept.capacity() != before {
+            self.peak = self.peak.max(before + self.kept.capacity());
         }
     }
 
@@ -482,7 +501,7 @@ impl<'a> LookupSink<'a> {
             LookupFilter::Held(words, shift) => {
                 let slot = seed_key(hash) >> shift;
                 if (words[(slot / 64) as usize] >> (slot % 64)) & 1 != 0 {
-                    self.kept.push((hash, position));
+                    self.keep((hash, position));
                 }
             }
             LookupFilter::Overflow(index) => {
@@ -507,7 +526,7 @@ impl<'a> LookupSink<'a> {
     ) {
         let key = seed_key(hash);
         if !is_overflow_key(key) {
-            self.kept.push((hash, position));
+            self.keep((hash, position));
             return;
         }
         prefetch(key);
@@ -523,7 +542,7 @@ impl<'a> LookupSink<'a> {
     fn test(&mut self, allows: impl Fn(u64) -> bool) {
         let lookup = self.ring[self.first];
         if allows(seed_key(lookup.0)) {
-            self.kept.push(lookup);
+            self.keep(lookup);
         }
         self.first = (self.first + 1) % FILTER_AHEAD;
         self.waiting -= 1;
@@ -539,7 +558,11 @@ impl<'a> LookupSink<'a> {
             }
         }
         if !matches!(self.filter, LookupFilter::None) {
+            let before = self.kept.capacity();
             self.kept.shrink_to_fit();
+            if self.kept.capacity() != before {
+                self.peak = self.peak.max(before + self.kept.capacity());
+            }
         }
     }
 }
@@ -551,10 +574,12 @@ fn any_holds(files: &[&SeedFile], key: u64) -> bool {
 }
 
 /// The most bytes that `QueryKmers::all_lookups` holds for `lookups` lookups (a bound of the
-/// plan) on `threads` threads: the buffer of the lookups and one chunk for each thread.
-pub fn lookups_bytes(lookups: u64, threads: usize) -> u64 {
+/// plan) on `threads` threads: the buffer of the lookups, twice when a `filtered` buffer grows
+/// and moves, and one chunk for each thread.
+pub fn lookups_bytes(lookups: u64, threads: usize, filtered: bool) -> u64 {
     let wave = CHUNK_LOOKUPS.saturating_mul(threads.max(1) as u64);
-    lookups
+    let buffers = lookups.saturating_mul(if filtered { 2 } else { 1 });
+    buffers
         .saturating_add(wave)
         .saturating_mul(size_of::<(u64, u32)>() as u64)
 }
@@ -889,8 +914,21 @@ mod tests {
             assert_eq!(exact, kmers);
             assert!(peak >= (all.capacity() * size_of::<(u64, u32)>()) as u64);
             let bound = lookup_bound(&plan, query.len() as u64, k);
-            assert!(peak <= lookups_bytes(bound, threads), "{threads} {full}");
+            assert!(
+                peak <= lookups_bytes(bound, threads, false),
+                "{threads} {full}"
+            );
         }
+        // A filtered charge doubles the buffer, never the wave, and saturates.
+        let entry = size_of::<(u64, u32)>() as u64;
+        assert_eq!(
+            lookups_bytes(10, 2, false),
+            (10 + 2 * CHUNK_LOOKUPS) * entry
+        );
+        assert_eq!(lookups_bytes(10, 2, true), (20 + 2 * CHUNK_LOOKUPS) * entry);
+        assert_eq!(lookups_bytes(10, 0, true), lookups_bytes(10, 1, true));
+        assert_eq!(lookups_bytes(u64::MAX / 2 + 1, 1, true), u64::MAX);
+        assert_eq!(lookups_bytes(u64::MAX, usize::MAX, false), u64::MAX);
     }
 
     /// A filtered buffer grows to the bound of the plan at most, also when every lookup passes
@@ -909,7 +947,6 @@ mod tests {
             for (threads, full) in [(1, 0), (3, 0), (3, 1), (8, 1)] {
                 let plan = LookupPlan::full(full);
                 let bound = lookup_bound(&plan, entry.len() as u64, k);
-                let charged = lookups_bytes(bound, threads);
                 let pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(threads)
                     .build()
@@ -924,6 +961,7 @@ mod tests {
                         QueryKmers::all_lookups_filtered(&seeder, &entry, false, (&plan, filter))
                     });
                     let filtered = !matches!(filter, LookupFilter::None);
+                    let charged = lookups_bytes(bound, threads, filtered);
                     assert_eq!(kept.len() as u64 == made.all, all_kept || !filtered);
                     assert!(kept.capacity() as u64 <= bound, "{threads} {full}");
                     let retained = (kept.capacity() * size_of::<(u64, u32)>()) as u64;

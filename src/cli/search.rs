@@ -417,7 +417,8 @@ impl<'a> LocalRun<'a> {
         let length = sequence.len() as u64;
         let bytes = (0..self.shards.len()).map(|shard| {
             self.parts_of[shard].1.then(|| {
-                self.searchers[shard].shared_bytes(length, self.args.circular, config, self.workers)
+                let searcher = &self.searchers[shard];
+                searcher.shared_bytes_for(length, self.args.circular, config, self.workers, true)
             })
         });
         shared_bytes(bytes, self.plan.together)
@@ -826,11 +827,11 @@ fn each_query(
 }
 
 /// The most distinct seed keys that the shared pass of one batch holds in `bytes`: 32 bytes
-/// each, the key and, should all be found, its stored seed, but at least the 2^24 keys of a fixed
-/// batch. A query makes at most one distinct key per lookup, so the lookup bounds of the plans
-/// count its keys. A query with more keys is searched alone.
+/// each, the key and, should all be found, its stored seed. A query makes at most one distinct
+/// key per lookup, so the lookup bounds of the plans count its keys. A query with more keys is
+/// searched alone.
 fn batch_keys(bytes: u64) -> u64 {
-    (bytes / 32).max(1 << 24)
+    bytes / 32
 }
 
 /// Calls `search` with batches of query records (name, the first word of the id, and bases), in
@@ -1348,23 +1349,17 @@ mod tests {
     }
 
     /// A batch holds the distinct keys that its share of the plan holds at 32 bytes each, more
-    /// with more RAM, and at least the keys of a fixed batch.
+    /// with more RAM, and no more than fit in that share.
     #[test]
     fn batch_keys_by_ram() {
         let gib = 1u64 << 30;
-        assert_eq!(
-            batch_keys(MemoryPlan::of(Some(16 * gib), 0, 1).batch),
-            25 << 22
-        );
-        assert_eq!(
-            batch_keys(MemoryPlan::of(Some(256 * gib), 0, 1).batch),
-            445 << 22
-        );
-        assert_eq!(
-            batch_keys(MemoryPlan::of(Some(2 * gib), 0, 1).batch),
-            1 << 24
-        );
-        assert_eq!(batch_keys(0), 1 << 24);
+        let keys = |bytes| batch_keys(MemoryPlan::of(Some(bytes), 0, 1).batch);
+        assert_eq!(keys(16 * gib), 25 << 22);
+        assert_eq!(keys(256 * gib), 445 << 22);
+        assert_eq!(keys(2 * gib), 1 << 21);
+        for (bytes, wanted) in [(0, 0), (31, 0), (32, 1)] {
+            assert_eq!(batch_keys(bytes), wanted, "{bytes}");
+        }
     }
 
     /// The arguments of `jam search` on `shard` and `queries` with `threads`, written to `out`.

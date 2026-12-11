@@ -485,7 +485,7 @@ impl SeedSpill {
             overflow: false,
         };
         let (written_main, mut writer) = stream_tier(&main_units, &colors, locators, writer)?;
-        let mut overflow_filter = OverflowFilter::new(overflow_seeds);
+        let mut overflow_filter = OverflowFilter::default();
         let mut written_overflow = 0u64;
         if overflow_bucket_bits > 0 {
             let overflow_units = Units {

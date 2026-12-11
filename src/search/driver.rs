@@ -526,7 +526,25 @@ impl<'a> Searcher<'a> {
         config: &SearchConfig,
         threads: usize,
     ) -> u64 {
-        lookups_bytes(self.lookup_bound(length, circular, config), threads)
+        self.shared_bytes_for(length, circular, config, threads, false)
+    }
+
+    /// As `shared_bytes`, for lookups filtered by the seed files of the shards when `has_files`:
+    /// a filtered buffer grows by doubling, which `share_query_for` does with a rank gate only.
+    pub fn shared_bytes_for(
+        &self,
+        length: u64,
+        circular: bool,
+        config: &SearchConfig,
+        threads: usize,
+        has_files: bool,
+    ) -> u64 {
+        let filtered = has_files && self.seeder.scheme().gate_ranks != 0;
+        lookups_bytes(
+            self.lookup_bound(length, circular, config),
+            threads,
+            filtered,
+        )
     }
 
     /// Whether a query of `length` bases gains from a shared lookup pass: when its own pass could
@@ -586,7 +604,9 @@ impl<'a> Searcher<'a> {
                 let length = query.len() as u64;
                 let plan = self.plan(length, circular, config);
                 let bound = lookup_bound(&plan, length, self.seeder.scheme().k);
-                (lookups_bytes(bound, rayon::current_num_threads()) <= most_bytes).then(|| {
+                let filtered = !matches!(filter, LookupFilter::None);
+                let bytes = lookups_bytes(bound, rayon::current_num_threads(), filtered);
+                (bytes <= most_bytes).then(|| {
                     QueryKmers::all_lookups_filtered(&self.seeder, query, circular, (&plan, filter))
                 })
             });

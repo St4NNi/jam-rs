@@ -9,6 +9,7 @@ use super::manifest::{EntryRecord, Manifest, SequenceRecord};
 #[cfg(test)]
 use super::manifest::{sha256_range, verify_source};
 use super::packed::{self, PackedSequence};
+use super::plan::Plan;
 #[cfg(test)]
 use super::seed_file::HEADER_BYTES;
 use super::seed_file::{SeedFile, check_parameters};
@@ -214,8 +215,22 @@ impl Shard {
         options: &ShardOptions,
         head: IndexHead,
     ) -> Result<Self, IndexError> {
+        let plan = match &options.pins {
+            Some(cache) => Plan::read(cache, &head.digest)?,
+            None => None,
+        };
+        Self::open_with_plan(location, options, head, plan.as_ref())
+    }
+
+    /// As `open_with_head`, with the pins of `plan`, which the caller read and admitted.
+    pub(crate) fn open_with_plan(
+        location: &Location,
+        options: &ShardOptions,
+        head: IndexHead,
+        plan: Option<&Plan>,
+    ) -> Result<Self, IndexError> {
         let started = Instant::now();
-        let files = ShardFiles::new(location, options, &head)?;
+        let files = ShardFiles::new(location, options, &head, plan)?;
         let manifest = &head.manifest;
         let parameters = manifest.parameters;
         let entries = manifest.entries.len() as u64;

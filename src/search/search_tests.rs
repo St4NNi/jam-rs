@@ -6,6 +6,7 @@ use super::align_stage::AlignStageConfig;
 use super::control::{SearchControl, Stopped};
 use super::driver::{BatchParts, SearchConfig, Searcher};
 use super::events::{Completion, DropReason, EntryEvent, SearchStage};
+use super::query::lookups_bytes;
 use crate::align::{Strand, format_cigar};
 use crate::decide::{Fragment, QueryCoverage};
 use crate::index::{
@@ -1115,6 +1116,7 @@ fn shared_shards_same() {
 
 /// The lookups made once for the shards of a seed scheme keep at most the bytes of the bound of
 /// its plan, unfiltered, filtered with k <= w, and with k > w where every lookup is main-tier.
+/// They are made with exactly the bytes charged for them, and not with one byte less.
 #[test]
 fn shared_lookups_bounded() {
     let directories = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
@@ -1128,13 +1130,24 @@ fn shared_lookups_bounded() {
     let length = query.len() as u64;
     for shard in &shards {
         let searcher = Searcher::new(shard).unwrap();
-        let bytes = searcher.shared_bytes(length, false, &config, config.threads);
         let bound = searcher.lookup_bound(length, false, &config);
+        let gated = shard.manifest().parameters.scheme.gate_ranks != 0;
+        let unfiltered = searcher.shared_bytes(length, false, &config, config.threads);
+        assert_eq!(unfiltered, lookups_bytes(bound, config.threads, false));
         let files = [shard.seed_file()];
         for files in [&files[..0], &files[..]] {
-            let shared = searcher.share_query_for(&query, false, &config, (bytes, None), files);
-            let kept = shared.kept_bytes().unwrap();
+            let has_files = !files.is_empty();
+            let bytes =
+                searcher.shared_bytes_for(length, false, &config, config.threads, has_files);
+            assert_eq!(
+                bytes,
+                lookups_bytes(bound, config.threads, has_files && gated)
+            );
+            let share =
+                |most| searcher.share_query_for(&query, false, &config, (most, None), files);
+            let kept = share(bytes).kept_bytes().unwrap();
             assert!(kept <= bound * size_of::<(u64, u32)>() as u64 && kept <= bytes);
+            assert_eq!(share(bytes - 1).kept_bytes(), None);
         }
     }
 }

@@ -342,15 +342,17 @@ pub(crate) struct ShardFiles {
 }
 
 impl ShardFiles {
-    /// The files of the shard at `location` with head `head`, opened as `options` say.
+    /// The files of the shard at `location` with head `head`, opened as `options` say, with the
+    /// pins of `plan` from the cache directory of `options`.
     pub(crate) fn new(
         location: &Location,
         options: &ShardOptions,
         head: &IndexHead,
+        plan: Option<&Plan>,
     ) -> Result<Self, IndexError> {
         let mut pins: RandomMap<String, Vec<(Pin, PathBuf)>> = RandomMap::new();
         if let Some(cache) = &options.pins
-            && let Some(plan) = Plan::read(cache, &head.digest)?
+            && let Some(plan) = plan
         {
             for pin in &plan.pins {
                 let path = plan.pin_path(cache, pin);
