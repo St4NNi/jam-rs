@@ -4,15 +4,15 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
+use super::bits::{BitWriter, read_bits};
 use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
 use super::manifest::{Parameters, choose_bucket_bits};
-use super::seed_file::{
-    OverflowFilter, TIER_KEY_BITS, encode_color_set, is_overflow_key, tier_key,
-};
+use super::seed_file::{OverflowFilter, encode_color_set};
 use super::seed_writer::{SeedFileShape, SeedWriter, WrittenSeeds};
 use super::{AtPath, IndexError};
 use crate::FastMap;
+use crate::seeds::KeyWidths;
 use crate::storage::lock;
 use rayon::prelude::*;
 use std::fs::File;
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
-/// Main tier spill partitions: 2^12 = 4,096 files (top 12 bits of the 44-bit tier key).
+/// Main tier spill partitions: 2^12 = 4,096 files (top 12 bits of a main-tier key).
 const PARTITION_BITS: u32 = 12;
 /// Overflow tier spill partitions: 2^8 = 256 files (top 8 bits; next 4 bits live in run headers).
 const OVERFLOW_PARTITION_BITS: u32 = 8;
@@ -299,11 +299,14 @@ pub(crate) struct SeedTotals {
     pub(crate) entry_seed_locations: Vec<u64>,
 }
 
-/// Seed records of a shard being built, in temporary files by tier and key range.
-/// Each flushed batch writes an 8-byte run header followed by 8-byte `(key_low32 << 32) | loc`
-/// records (half the disk traffic of 16-byte records).
+/// Seed records of a shard being built, in temporary files by tier and key range. Each flushed
+/// batch writes an 8-byte run header, 8-byte `(key_low32 << 32) | loc` records (half the disk
+/// traffic of 16-byte records), then the key bits above those of each record, bit-packed.
 pub(crate) struct SeedSpill {
     directory: tempfile::TempDir,
+    widths: KeyWidths,
+    /// How the files of the main and of the overflow tier split their keys.
+    splits: [KeySplit; 2],
     main_paths: Vec<PathBuf>,
     main_writers: Vec<Mutex<BufWriter<File>>>,
     overflow_paths: Vec<PathBuf>,
@@ -311,8 +314,11 @@ pub(crate) struct SeedSpill {
 }
 
 impl SeedSpill {
-    /// Creates the spill files in `temporary_directory`.
-    pub(crate) fn create(temporary_directory: &Path) -> Result<Self, IndexError> {
+    /// Creates the spill files of keys of `widths` in `temporary_directory`.
+    pub(crate) fn create(
+        temporary_directory: &Path,
+        widths: KeyWidths,
+    ) -> Result<Self, IndexError> {
         let directory = tempfile::Builder::new()
             .prefix("jam-spill")
             .tempdir_in(temporary_directory)
@@ -329,11 +335,17 @@ impl SeedSpill {
                 .collect::<Result<Vec<_>, IndexError>>()?;
             Ok((paths, writers))
         };
-        let (main_paths, main_writers) = make("main", 1 << PARTITION_BITS, 1 << 16)?;
+        let splits = [
+            KeySplit::new(widths.main, PARTITION_BITS),
+            KeySplit::new(widths.overflow, OVERFLOW_PARTITION_BITS),
+        ];
+        let (main_paths, main_writers) = make("main", 1 << splits[0].file_bits, 1 << 16)?;
         let (overflow_paths, overflow_writers) =
-            make("overflow", 1 << OVERFLOW_PARTITION_BITS, 1 << 14)?;
+            make("overflow", 1 << splits[1].file_bits, 1 << 14)?;
         Ok(Self {
             directory,
+            widths,
+            splits,
             main_paths,
             main_writers,
             overflow_paths,
@@ -364,75 +376,49 @@ impl SeedSpill {
         }
         radix_sort_key_locs(records, scratch);
         records.dedup();
-        let split = records.partition_point(|&(key, _)| !is_overflow_key(key));
+        let split = records.partition_point(|&(key, _)| !self.widths.is_overflow(key));
         let (main, overflow) = records.split_at(split);
-        Self::push_main(entry, main, &self.main_paths, &self.main_writers)?;
-        Self::push_overflow(
-            entry,
-            overflow,
-            &self.overflow_paths,
-            &self.overflow_writers,
-        )?;
+        let main_files = (&self.main_paths[..], &self.main_writers[..]);
+        self.push_tier(entry, main, self.splits[0], main_files)?;
+        let overflow_files = (&self.overflow_paths[..], &self.overflow_writers[..]);
+        self.push_tier(entry, overflow, self.splits[1], overflow_files)?;
         records.clear();
         Ok(())
     }
 
-    fn push_main(
+    /// Spills the records of one tier, ascending by key, as runs in the files their keys pick.
+    fn push_tier(
+        &self,
         entry: u32,
         records: &[(u64, u32)],
-        paths: &[PathBuf],
-        writers: &[Mutex<BufWriter<File>>],
+        split: KeySplit,
+        (paths, writers): (&[PathBuf], &[Mutex<BufWriter<File>>]),
     ) -> Result<(), IndexError> {
-        if records.is_empty() {
-            return Ok(());
-        }
-        let partition = |record: &(u64, u32)| (tier_key(record.0) >> 32) as usize;
+        let prefix = |record: &(u64, u32)| self.widths.payload(record.0) >> split.rest();
+        let most = match split.part_bits {
+            0 => u32::MAX as usize,
+            _ => MAX_OVERFLOW_RUN,
+        };
         let mut bytes = Vec::new();
-        for group in records.chunk_by(|a, b| partition(a) == partition(b)) {
-            let index = partition(&group[0]);
-            let path = &paths[index];
-            for chunk in group.chunks(u32::MAX as usize) {
+        for group in records.chunk_by(|a, b| prefix(a) == prefix(b)) {
+            let top = prefix(&group[0]);
+            let file = (top >> split.part_bits) as usize;
+            let part = (top & ((1 << split.part_bits) - 1)) as u32;
+            for chunk in group.chunks(most) {
                 bytes.clear();
                 bytes.reserve(8 + 8 * chunk.len());
                 bytes.extend_from_slice(&entry.to_le_bytes());
-                bytes.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+                bytes.extend_from_slice(&((part << 28) | chunk.len() as u32).to_le_bytes());
                 for &(key, location) in chunk {
                     let packed = (u64::from(key as u32) << 32) | u64::from(location);
                     bytes.extend_from_slice(&packed.to_le_bytes());
                 }
-                lock(&writers[index]).write_all(&bytes).at(path)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn push_overflow(
-        entry: u32,
-        records: &[(u64, u32)],
-        paths: &[PathBuf],
-        writers: &[Mutex<BufWriter<File>>],
-    ) -> Result<(), IndexError> {
-        if records.is_empty() {
-            return Ok(());
-        }
-        let part12 = |record: &(u64, u32)| (tier_key(record.0) >> 32) as usize;
-        let mut bytes = Vec::new();
-        for group in records.chunk_by(|a, b| part12(a) == part12(b)) {
-            let p12 = part12(&group[0]);
-            let file_index = p12 >> 4;
-            let sub4 = (p12 & 0xf) as u32;
-            let path = &paths[file_index];
-            for chunk in group.chunks(MAX_OVERFLOW_RUN) {
-                bytes.clear();
-                bytes.reserve(8 + 8 * chunk.len());
-                bytes.extend_from_slice(&entry.to_le_bytes());
-                let header = (sub4 << 28) | (chunk.len() as u32);
-                bytes.extend_from_slice(&header.to_le_bytes());
-                for &(key, location) in chunk {
-                    let packed = (u64::from(key as u32) << 32) | u64::from(location);
-                    bytes.extend_from_slice(&packed.to_le_bytes());
+                let mut high = BitWriter::new(&mut bytes);
+                for &(key, _) in chunk {
+                    high.push(self.widths.payload(key) >> 32, split.high());
                 }
-                lock(&writers[file_index]).write_all(&bytes).at(path)?;
+                high.finish();
+                lock(&writers[file]).write_all(&bytes).at(&paths[file])?;
             }
         }
         Ok(())
@@ -460,9 +446,10 @@ impl SeedSpill {
                 .map_err(|error| error.into_error())
                 .at(path)?;
         }
+        let tiers = [&self.main_paths[..], &self.overflow_paths[..]];
         let (colors, main_seeds, overflow_seeds, entry_seed_locations) =
-            count_color_sets(&self.main_paths, &self.overflow_paths, entries)?;
-        let widths = parameters.key_widths();
+            count_color_sets(tiers, self.splits, entries)?;
+        let widths = self.widths;
         let bucket_bits = match forced_bucket_bits {
             Some(bits) => u32::from(bits),
             None => u32::from(choose_bucket_bits(main_seeds)).min(widths.main),
@@ -484,9 +471,8 @@ impl SeedSpill {
         let writer = SeedWriter::create(path, self.directory.path(), shape)?;
         let main_units = Units {
             paths: self.main_paths,
-            partition_bits: PARTITION_BITS,
+            split: self.splits[0],
             bucket_bits,
-            overflow: false,
         };
         let (written_main, mut writer) = stream_tier(&main_units, &colors, locators, writer)?;
         let mut overflow_filter = OverflowFilter::default();
@@ -494,9 +480,8 @@ impl SeedSpill {
         if overflow_bucket_bits > 0 {
             let overflow_units = Units {
                 paths: self.overflow_paths,
-                partition_bits: OVERFLOW_PARTITION_BITS,
+                split: self.splits[1],
                 bucket_bits: overflow_bucket_bits,
-                overflow: true,
             };
             let (count, filter, returned_writer) =
                 stream_overflow(&overflow_units, &colors, locators, writer, overflow_seeds)?;
@@ -515,17 +500,48 @@ impl SeedSpill {
     }
 }
 
+/// How the spill files of one tier split keys of `bits` bits: the top bits pick a file and, in the
+/// overflow tier, a part that the run header names; a record holds the low 32 bits of the rest.
+#[derive(Clone, Copy, Debug)]
+struct KeySplit {
+    bits: u32,
+    file_bits: u32,
+    part_bits: u32,
+}
+
+impl KeySplit {
+    /// The split of keys of `bits` bits, with at most `file_bits` of their top 12 bits in files.
+    fn new(bits: u32, file_bits: u32) -> Self {
+        let prefix = PARTITION_BITS.min(bits);
+        let file_bits = file_bits.min(prefix);
+        Self {
+            bits,
+            file_bits,
+            part_bits: prefix - file_bits,
+        }
+    }
+
+    /// Bits of a key below its file and part.
+    fn rest(self) -> u32 {
+        self.bits - self.file_bits - self.part_bits
+    }
+
+    /// Bits of a key above the low 32 of its rest, packed after the records of a run.
+    fn high(self) -> u32 {
+        self.rest().saturating_sub(32)
+    }
+}
+
 /// The spill files of one tier grouped into units.
 struct Units {
     paths: Vec<PathBuf>,
-    partition_bits: u32,
+    split: KeySplit,
     bucket_bits: u32,
-    overflow: bool,
 }
 
 impl Units {
     fn count(&self) -> usize {
-        1 << self.bucket_bits.min(self.partition_bits)
+        1 << self.bucket_bits.min(self.split.file_bits)
     }
 
     fn read_into(&self, unit: usize, scratch: &mut SpillReadScratch) -> Result<(), IndexError> {
@@ -537,7 +553,7 @@ impl Units {
             read_spill_file(
                 &self.paths[part_idx],
                 part_idx,
-                self.overflow,
+                self.split,
                 &mut scratch.bytes,
                 &mut scratch.records,
             )?;
@@ -553,7 +569,7 @@ impl Units {
 fn read_spill_file(
     path: &Path,
     part_idx: usize,
-    overflow: bool,
+    split: KeySplit,
     bytes: &mut Vec<u8>,
     out: &mut Vec<SpillRecord>,
 ) -> Result<(), IndexError> {
@@ -562,35 +578,40 @@ fn read_spill_file(
         .and_then(|mut file| file.read_to_end(bytes))
         .at(path)?;
     let damaged = || IndexError::format("corrupt spill file");
+    let (rest, high) = (split.rest(), split.high());
+    let low_mask = (1u64 << rest.min(32)) - 1;
     let mut at = 0usize;
     while at < bytes.len() {
         let header = bytes.get(at..at + 8).ok_or_else(damaged)?;
         at += 8;
         let entry = u32::from_le_bytes(header[0..4].try_into().unwrap());
         let raw_count = u32::from_le_bytes(header[4..8].try_into().unwrap());
-        let (key_prefix, count) = if overflow {
-            let sub4 = u64::from(raw_count >> 28);
-            let count = (raw_count & 0x0fff_ffff) as usize;
-            (((part_idx as u64) << 36) | (sub4 << 32), count)
-        } else {
-            ((part_idx as u64) << 32, raw_count as usize)
+        let (part, count) = match split.part_bits {
+            0 => (0, raw_count as usize),
+            _ => (
+                u64::from(raw_count >> 28),
+                (raw_count & 0x0fff_ffff) as usize,
+            ),
         };
-        let payload_bytes = count.checked_mul(8).ok_or_else(damaged)?;
-        let payload_end = at
-            .checked_add(payload_bytes)
+        let key_prefix = (((part_idx as u64) << split.part_bits) | part) << rest;
+        let pairs = count.checked_mul(8).ok_or_else(damaged)?;
+        let tail = (count as u64 * u64::from(high)).div_ceil(8) as usize;
+        let end = (at.checked_add(pairs + tail))
             .filter(|&end| end <= bytes.len())
             .ok_or_else(damaged)?;
+        let high_bits = &bytes[at + pairs..end];
         out.reserve(count);
-        let (chunks, _) = bytes[at..payload_end].as_chunks::<8>();
-        for &chunk in chunks {
+        let (chunks, _) = bytes[at..at + pairs].as_chunks::<8>();
+        for (index, &chunk) in chunks.iter().enumerate() {
             let packed = u64::from_le_bytes(chunk);
+            let above = read_bits(high_bits, index as u64 * u64::from(high), high);
             out.push(SpillRecord {
-                key: key_prefix | (packed >> 32),
+                key: key_prefix | (above << 32) | ((packed >> 32) & low_mask),
                 entry,
                 location: packed as u32,
             });
         }
-        at = payload_end;
+        at = end;
     }
     Ok(())
 }
@@ -598,14 +619,14 @@ fn read_spill_file(
 fn read_path_records(
     path: &Path,
     part_idx: usize,
-    overflow: bool,
+    split: KeySplit,
     scratch: &mut SpillReadScratch,
 ) -> Result<(), IndexError> {
     scratch.records.clear();
     read_spill_file(
         path,
         part_idx,
-        overflow,
+        split,
         &mut scratch.bytes,
         &mut scratch.records,
     )?;
@@ -631,8 +652,8 @@ fn for_each_key(
 /// Counts distinct multi-entry color sets across main and overflow partitions, exact distinct
 /// seed counts per tier, and globally deduplicated seed location counts per entry.
 fn count_color_sets(
-    main_paths: &[PathBuf],
-    overflow_paths: &[PathBuf],
+    [main_paths, overflow_paths]: [&[PathBuf]; 2],
+    [main_split, overflow_split]: [KeySplit; 2],
     entries: u64,
 ) -> Result<(ColorTable, u64, u64, Vec<u64>), IndexError> {
     let counter = ColorCounter::new();
@@ -648,13 +669,13 @@ fn count_color_sets(
         local_entries: FastMap<u32, u64>,
     }
     let count_paths =
-        |paths: &[PathBuf], overflow: bool, seed_counter: &AtomicU64| -> Result<(), IndexError> {
+        |paths: &[PathBuf], split: KeySplit, seed_counter: &AtomicU64| -> Result<(), IndexError> {
             paths
                 .par_iter()
                 .enumerate()
                 .with_max_len(1)
                 .try_for_each_init(Pass1Scratch::default, |scratch, (part_idx, path)| {
-                    read_path_records(path, part_idx, overflow, &mut scratch.read)?;
+                    read_path_records(path, part_idx, split, &mut scratch.read)?;
                     if scratch.read.records.is_empty() {
                         return Ok(());
                     }
@@ -689,8 +710,8 @@ fn count_color_sets(
                     Ok(())
                 })
         };
-    count_paths(main_paths, false, &main_seeds)?;
-    count_paths(overflow_paths, true, &overflow_seeds)?;
+    count_paths(main_paths, main_split, &main_seeds)?;
+    count_paths(overflow_paths, overflow_split, &overflow_seeds)?;
     let per_entry: Vec<u64> = entry_locations
         .into_iter()
         .map(AtomicU64::into_inner)
@@ -813,7 +834,7 @@ fn encode_unit(
     scratch: &mut SpillReadScratch,
 ) -> Result<Vec<EncodedBucket>, IndexError> {
     units.read_into(unit, scratch)?;
-    let check_bits = TIER_KEY_BITS - units.bucket_bits;
+    let check_bits = units.split.bits - units.bucket_bits;
     let bucket_of = |record: &SpillRecord| (record.key >> check_bits) as usize;
     let mut encoded = Vec::new();
     let mut set = Vec::new();
@@ -867,6 +888,105 @@ mod tests {
     use super::*;
     use crate::test_support::rng;
     use rand::RngExt;
+
+    /// Keys of 41 to 64 bits, with 0 to 20 bits above the low 32 of their rest, keep every bit
+    /// through the spill files: batches below and above the radix sort threshold, parts of the
+    /// overflow tier, keys of several entries and repeated locations all read back, and a cut
+    /// run is refused.
+    #[test]
+    fn spill_keeps_whole_keys() {
+        use crate::index::buckets::LocatorBucket;
+        use crate::index::seed_file::SeedFile;
+        use std::collections::{BTreeMap, BTreeSet};
+        let directory = tempfile::tempdir().unwrap();
+        let mut random = rng(0x5a11_0003);
+        for (case, (main, overflow)) in [(41, 0), (45, 49), (46, 49), (61, 61), (64, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            let widths = KeyWidths { main, overflow };
+            let spill = SeedSpill::create(directory.path(), widths).unwrap();
+            // Half of the keys share two prefixes, so their files hold long runs.
+            let pool: Vec<u64> = (0..2_000)
+                .map(|_| {
+                    let overflow = overflow > 0 && random.random_range(0..4) == 0;
+                    let bits = if overflow {
+                        widths.overflow
+                    } else {
+                        widths.main
+                    };
+                    let mut key = random.random::<u64>() >> (64 - bits);
+                    if random.random::<bool>() {
+                        let low = key & (u64::MAX >> (76 - bits));
+                        key = (random.random_range(0..2u64) << (bits - 12)) | low;
+                    }
+                    (u64::from(overflow) << 63) | key
+                })
+                .collect();
+            let mut expected: BTreeMap<u64, BTreeMap<u32, BTreeSet<u32>>> = BTreeMap::new();
+            for entry in 0..3u32 {
+                for batch in [300, 3_000] {
+                    let mut records: Vec<(u64, u32)> = (0..batch)
+                        .map(|_| {
+                            (
+                                pool[random.random_range(0..pool.len())],
+                                random.random_range(0..64),
+                            )
+                        })
+                        .collect();
+                    for &(key, location) in &records {
+                        let entries = expected.entry(key).or_default();
+                        entries.entry(entry).or_default().insert(location);
+                    }
+                    spill.push_entry(entry, &mut records).unwrap();
+                }
+            }
+            let first = *expected.keys().next().unwrap();
+            let file = (first >> spill.splits[0].rest() >> spill.splits[0].part_bits) as usize;
+            lock(&spill.main_writers[file]).flush().unwrap();
+            let bytes = std::fs::read(&spill.main_paths[file]).unwrap();
+            let cut = directory.path().join(format!("cut-{case}"));
+            std::fs::write(&cut, &bytes[..bytes.len() - 1]).unwrap();
+            let mut scratch = SpillReadScratch::default();
+            assert!(read_path_records(&cut, file, spill.splits[0], &mut scratch).is_err());
+            let path = directory.path().join(format!("seeds-{case}"));
+            let parameters = Parameters {
+                scheme: crate::seeds::SeedScheme {
+                    gate_ranks: if overflow == 0 { 0 } else { 640 },
+                    ..Default::default()
+                },
+                page_bits: 12,
+                ..Parameters::default()
+            };
+            let (totals, written) = spill.write(&path, None, &parameters, 3, true).unwrap();
+            written.append_manifest(b"{}").unwrap();
+            assert_eq!(totals.seeds, expected.len() as u64);
+            let file = SeedFile::open(std::sync::Arc::new(std::fs::read(&path).unwrap())).unwrap();
+            assert_eq!(file.widths(), widths);
+            let keys: Vec<u64> = expected.keys().copied().collect();
+            let found = file.find_seeds(&keys).unwrap();
+            let ids = found.iter().flatten().map(|stored| stored.color_set);
+            let sets = file.read_color_sets(ids).unwrap();
+            for ((&key, entries), stored) in expected.iter().zip(found) {
+                let stored = stored.unwrap();
+                assert_eq!(stored.overflow, widths.is_overflow(key));
+                let set = sets.entries(stored.color_set).unwrap();
+                assert!(set.iter().eq(entries.keys()), "{key:#x}");
+                for (rank, locations) in entries.values().enumerate() {
+                    let mut values = Vec::new();
+                    let mut visit = |_, bucket: LocatorBucket<'_>| {
+                        bucket.locations(stored.place, rank as u32, &mut values)
+                    };
+                    match stored.overflow {
+                        true => file.read_overflow_locator_buckets(&[stored.bucket], &mut visit),
+                        false => file.read_locator_buckets(&[stored.bucket], &mut visit),
+                    }
+                    .unwrap();
+                    assert!(values.iter().eq(locations), "{key:#x}");
+                }
+            }
+        }
+    }
 
     fn assert_spill_radix_matches(mut input: Vec<SpillRecord>, scratch: &mut Vec<SpillRecord>) {
         let mut expected = input.clone();
@@ -952,8 +1072,8 @@ mod tests {
         for len in [0usize, 1, 2, 100, 511, 512, 513, 2_000, 15_000] {
             let mixed: Vec<(u64, u32)> = (0..len)
                 .map(|_| {
-                    let overflow = u64::from(random.random_range(0..4u32) == 0) << TIER_KEY_BITS;
-                    let raw = random.random::<u64>() & ((1u64 << TIER_KEY_BITS) - 1);
+                    let overflow = u64::from(random.random_range(0..4u32) == 0) << 63;
+                    let raw = random.random::<u64>() >> 3;
                     (overflow | raw, random.random_range(0..10_000))
                 })
                 .collect();
@@ -963,8 +1083,8 @@ mod tests {
         // Duplicate-heavy slice with identical keys and varying/duplicate locations.
         let pool: Vec<u64> = (0..16)
             .map(|i| {
-                let overflow = u64::from(i % 2 == 0) << TIER_KEY_BITS;
-                overflow | (random.random::<u64>() & ((1u64 << TIER_KEY_BITS) - 1))
+                let overflow = u64::from(i % 2 == 0) << 63;
+                overflow | (random.random::<u64>() >> 3)
             })
             .collect();
         let dups: Vec<(u64, u32)> = (0..5_000)

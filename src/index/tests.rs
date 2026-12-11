@@ -709,6 +709,49 @@ fn reshard_merges_mismatched_bucket_bits_without_spill() {
     assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
 }
 
+/// Resharding merges inputs of different bucket bits into a direct build for a gated scheme, a
+/// screen scheme and 32-mers, whose keys differ in width and tiers.
+#[test]
+fn reshard_merges_every_width() {
+    let directory = tempfile::tempdir().unwrap();
+    let entries = generated_entries(4);
+    let inputs = write_entries(directory.path(), &entries);
+    let schemes = [
+        crate::seeds::SeedScheme::default(),
+        crate::seeds::SeedScheme::for_window(21, 10),
+        crate::seeds::SeedScheme::for_window(32, 7),
+    ];
+    for (case, scheme) in schemes.into_iter().enumerate() {
+        let mut options = options(directory.path(), 2);
+        options.parameters.scheme = scheme;
+        let build = |name: &str, range: std::ops::Range<usize>, bucket_bits| {
+            let path = directory.path().join(format!("{name}-{case}.jam"));
+            let options = BuildOptions {
+                bucket_bits,
+                ..options.clone()
+            };
+            build_shard(&inputs[range], &path, &options).unwrap();
+            path
+        };
+        let whole = build("whole", 0..4, None);
+        let parts = [
+            build("narrow", 0..2, Some(8)),
+            build("wide", 2..4, Some(12)),
+        ];
+        let temp = directory.path().join(format!("reshard-tmp-{case}"));
+        std::fs::create_dir(&temp).unwrap();
+        let merged = directory.path().join(format!("merged-{case}"));
+        let options = reshard_options(&temp, Split::Shards(1), false);
+        let index = reshard(&parts, &merged, &options).unwrap();
+        let path = merged.join(&index.shards[0].file);
+        assert_same_shard(&whole, &path);
+        let shard = Shard::open(&path).unwrap();
+        let widths = shard.manifest().parameters.key_widths();
+        assert_eq!(shard.seed_file().widths(), widths);
+        check_every_seed(&shard, &entries);
+    }
+}
+
 /// Shards of different gates are not resharded together; equal gates merge across bucket widths
 /// and match a direct build, overflow tier included.
 #[test]

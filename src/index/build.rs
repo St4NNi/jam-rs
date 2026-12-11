@@ -140,7 +140,7 @@ pub fn build_shard(
             seeder: Seeder::new(options.parameters.scheme)?,
             parameters: options.parameters,
             packed: pieces.as_ref().map(|pieces| pieces.path().to_path_buf()),
-            spill: SeedSpill::create(temporary)?,
+            spill: SeedSpill::create(temporary, options.parameters.key_widths())?,
             waiting: AtomicU64::new(0),
         };
         pool.install(|| {

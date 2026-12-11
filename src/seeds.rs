@@ -148,6 +148,14 @@ impl KeyWidths {
         self.overflow != 0 && key >= OVERFLOW_TAG
     }
 
+    /// Bits of the keys of the overflow tier when `overflow`, else of the main tier.
+    pub fn bits(self, overflow: bool) -> u32 {
+        match overflow {
+            true => self.overflow,
+            false => self.main,
+        }
+    }
+
     /// The key within its tier: the seed key without the tag of the overflow tier.
     #[inline(always)]
     pub fn payload(self, key: u64) -> u64 {

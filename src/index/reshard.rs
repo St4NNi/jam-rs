@@ -17,8 +17,7 @@ use super::manifest::{
     FORMAT_VERSION, FileRecord, Manifest, Parameters, check_names, choose_bucket_bits, sha256_hex,
 };
 use super::seed_file::{
-    ColorSetId, OverflowFilter, PinnedColors, SeedFile, TIER_KEY_BITS, check_parameters,
-    encode_color_set,
+    ColorSetId, OverflowFilter, PinnedColors, SeedFile, check_parameters, encode_color_set,
 };
 use super::seed_writer::{SeedFileShape, StreamingSeedWriter};
 use super::sequence_file::{
@@ -33,7 +32,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::io::{self, Write};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -1861,7 +1860,7 @@ fn count_tier(
     pool: &rayon::ThreadPool,
 ) -> Result<(), IndexError> {
     let slices = 1usize << slice_bits;
-    let shift = TIER_KEY_BITS - slice_bits;
+    let key_bits = tier_bits(active, overflow);
     let (workers, window) = slice_plan(active, pool.current_num_threads());
     let single_pool = (slices == 1).then_some(pool);
     run_sliding_slices(
@@ -1869,10 +1868,9 @@ fn count_tier(
         workers,
         window,
         |slice| {
-            let key_start = (slice as u64) << shift;
-            let key_end = ((slice as u64) + 1) << shift;
+            let keys = slice_keys(slice, slice_bits, key_bits);
             let inputs = read_active_slices(active, slice, single_pool, |input| {
-                read_sketch_slice(input, overflow, key_start..key_end)
+                read_sketch_slice(input, overflow, keys.clone())
             })?;
             let mut local = LocalColorCounter::default();
             let mut encoded = Vec::new();
@@ -2079,13 +2077,12 @@ fn encode_sketch_slice(
     record_keys: bool,
     single_pool: Option<&rayon::ThreadPool>,
 ) -> Result<Vec<EncodedSketchBucket>, IndexError> {
-    let shift = TIER_KEY_BITS - slice_bits;
-    let key_start = (slice as u64) << shift;
-    let key_end = ((slice as u64) + 1) << shift;
+    let key_bits = tier_bits(active, overflow);
+    let keys = slice_keys(slice, slice_bits, key_bits);
     let inputs = read_active_slices(active, slice, single_pool, |input| {
-        read_sketch_slice(input, overflow, key_start..key_end)
+        read_sketch_slice(input, overflow, keys.clone())
     })?;
-    let check_bits = TIER_KEY_BITS - out_bucket_bits;
+    let check_bits = key_bits - out_bucket_bits;
     let check_mask = (1u64 << check_bits) - 1;
     let mut encoded_buckets = Vec::new();
     let mut cur_bucket: Option<usize> = None;
@@ -2157,15 +2154,14 @@ fn encode_locator_slice(
     out_bucket_bits: u32,
     single_pool: Option<&rayon::ThreadPool>,
 ) -> Result<Vec<EncodedLocatorBucket>, IndexError> {
-    let shift = TIER_KEY_BITS - slice_bits;
-    let key_start = (slice as u64) << shift;
-    let key_end = ((slice as u64) + 1) << shift;
+    let key_bits = tier_bits(active, overflow);
+    let keys = slice_keys(slice, slice_bits, key_bits);
     let inputs = read_active_slices(active, slice, single_pool, |input| {
-        read_locator_slice(input, overflow, key_start..key_end)
+        read_locator_slice(input, overflow, keys.clone())
     })?;
     // Track per-input pair cursor (each seed is visited strictly once in ascending seed_idx order).
     let mut pair_cursors = vec![0usize; inputs.len()];
-    let check_bits = TIER_KEY_BITS - out_bucket_bits;
+    let check_bits = key_bits - out_bucket_bits;
     let mut encoded_buckets = Vec::new();
     let mut cur_bucket: Option<usize> = None;
     let mut seed_pairs: Vec<u32> = Vec::new();
@@ -2236,12 +2232,27 @@ fn encode_locator_slice(
     Ok(encoded_buckets)
 }
 
+/// The keys of slice `slice` of `1 << slice_bits` even slices of the keys of `key_bits` bits,
+/// computed wide so that one slice of all 64-bit keys ends at `u64::MAX`.
+fn slice_keys(slice: usize, slice_bits: u32, key_bits: u32) -> RangeInclusive<u64> {
+    let span = 1u128 << key_bits.saturating_sub(slice_bits);
+    let start = slice as u128 * span;
+    start as u64..=(start + span - 1) as u64
+}
+
+/// Bits of the keys of a tier of `active`, whose inputs share one seed scheme.
+fn tier_bits(active: &[ActiveInput<'_>], overflow: bool) -> u32 {
+    active
+        .first()
+        .map_or(0, |input| input.seeds.widths().bits(overflow))
+}
+
 /// Reads the surviving seeds and mapped output entry ids of `input` in `key_range` (Pass 1 & 2A).
 /// Uses O(N) sketch traversal and O(1) zero-allocation `PinnedColors` decoding when available.
 fn read_sketch_slice(
     input: &ActiveInput<'_>,
     overflow: bool,
-    key_range: Range<u64>,
+    key_range: RangeInclusive<u64>,
 ) -> Result<SketchSlice, IndexError> {
     let bucket_bits = if overflow {
         input.seeds.overflow_bucket_bits()
@@ -2251,9 +2262,9 @@ fn read_sketch_slice(
     if bucket_bits == 0 || key_range.is_empty() {
         return Ok(SketchSlice::default());
     }
-    let check_bits = TIER_KEY_BITS - bucket_bits;
-    let first_bucket = (key_range.start >> check_bits) as u32;
-    let last_bucket = ((key_range.end - 1) >> check_bits) as u32;
+    let check_bits = input.seeds.widths().bits(overflow) - bucket_bits;
+    let first_bucket = (key_range.start() >> check_bits) as u32;
+    let last_bucket = (key_range.end() >> check_bits) as u32;
     let buckets: Vec<u32> = (first_bucket..=last_bucket).collect();
     if let Some(pinned) = &input.pinned_colors {
         let mut out = SketchSlice {
@@ -2269,7 +2280,7 @@ fn read_sketch_slice(
                     return;
                 }
                 let key = prefix | check;
-                if key < key_range.start || key >= key_range.end {
+                if !key_range.contains(&key) {
                     return;
                 }
                 let start_entries = out.entries.len();
@@ -2317,7 +2328,7 @@ fn read_sketch_slice(
         let prefix = u64::from(bucket) << check_bits;
         part.for_each_seed(|_, check, color_id| {
             let key = prefix | check;
-            if key >= key_range.start && key < key_range.end {
+            if key_range.contains(&key) {
                 raw_seeds.push((key, ColorSetId(color_id)));
             }
         });
@@ -2371,7 +2382,7 @@ fn read_sketch_slice(
 fn read_locator_slice(
     input: &ActiveInput<'_>,
     overflow: bool,
-    key_range: Range<u64>,
+    key_range: RangeInclusive<u64>,
 ) -> Result<LocatorSlice, IndexError> {
     let bucket_bits = if overflow {
         input.seeds.overflow_bucket_bits()
@@ -2381,9 +2392,9 @@ fn read_locator_slice(
     if bucket_bits == 0 || key_range.is_empty() {
         return Ok(LocatorSlice::default());
     }
-    let check_bits = TIER_KEY_BITS - bucket_bits;
-    let first_bucket = (key_range.start >> check_bits) as u32;
-    let last_bucket = ((key_range.end - 1) >> check_bits) as u32;
+    let check_bits = input.seeds.widths().bits(overflow) - bucket_bits;
+    let first_bucket = (key_range.start() >> check_bits) as u32;
+    let last_bucket = (key_range.end() >> check_bits) as u32;
     let buckets: Vec<u32> = (first_bucket..=last_bucket).collect();
     if input.keep_all {
         let mut out = LocatorSlice {
@@ -2398,7 +2409,7 @@ fn read_locator_slice(
             let mut range_end = 0u32;
             part.for_each_check(|place, check| {
                 let key = prefix | check;
-                if key >= key_range.start && key < key_range.end {
+                if key_range.contains(&key) {
                     out.keys.push(key);
                     if range_start.is_none() {
                         range_start = Some(place);
@@ -2473,7 +2484,7 @@ fn read_locator_slice(
                     return;
                 }
                 let key = prefix | check;
-                if key < key_range.start || key >= key_range.end {
+                if !key_range.contains(&key) {
                     return;
                 }
                 decoded.clear();
@@ -2516,7 +2527,7 @@ fn read_locator_slice(
             let prefix = u64::from(bucket) << check_bits;
             part.for_each_seed(|place, check, color_id| {
                 let key = prefix | check;
-                if key >= key_range.start && key < key_range.end {
+                if key_range.contains(&key) {
                     raw_seeds.push((key, bucket, place, ColorSetId(color_id)));
                 }
             });
@@ -2860,6 +2871,25 @@ mod tests {
             .iter()
             .map(|g| weights[g.clone()].iter().sum())
             .collect()
+    }
+
+    /// Slices of keys of 41, 49 and 64 bits follow each other without a gap from 0 to the last
+    /// key, one slice of 64-bit keys included.
+    #[test]
+    fn slices_cover_keys() {
+        for key_bits in [41, 49, 64] {
+            let last = u64::MAX >> (64 - key_bits);
+            assert_eq!(slice_keys(0, 0, key_bits), 0..=last);
+            for slice_bits in [1, 4, 10] {
+                let slices: Vec<_> = (0..1 << slice_bits)
+                    .map(|slice| slice_keys(slice, slice_bits, key_bits))
+                    .collect();
+                assert_eq!(*slices[0].start(), 0);
+                assert_eq!(*slices[slices.len() - 1].end(), last);
+                let joined = slices.windows(2).all(|two| *two[0].end() + 1 == *two[1].start());
+                assert!(joined, "{key_bits} {slice_bits}");
+            }
+        }
     }
 
     #[test]
