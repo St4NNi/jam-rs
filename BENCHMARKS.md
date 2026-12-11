@@ -6,6 +6,8 @@
 
 This document collects measured index build, search speed, memory, accuracy, and server latency results for **jam-rs 0.11** alongside `LexicMap v0.10.0`, `megablast` (`BLAST 2.17.0+`), and `minimap2 2.31-r1302`.
 
+> **Revision note:** The multi-collection tables below (`n1000`, GTDB, AllTheBacteria, and `jam serve`) were recorded on the pre-unification 0.11 minimizer release-candidate builds (`d2faf3e` / `d7994ff`) prior to switching to unified open-closed mod-minimizers, trailing in-page bucket tables, and inline fused lookup filtering. Those tables will be re-measured once the benchmark shards are rebuilt in place.
+
 All numbers below come from recorded runs with exact binary revisions, storage regimes, repeat counts, and caveats stated next to each table. No cross-scale extrapolations are mixed into measured tables.
 
 ### Key takeaways
@@ -162,7 +164,7 @@ All 312 searches succeeded (wall time includes client startup and QUIC round-tri
 
 ## Where jam-rs is not the best fit
 
-jam-rs's default assembly index (`k = 25, w = 100`) is built for **genes, plasmids, and contigs (~1 kb to several Mb)**, not noisy short-read mapping. On very short, divergent reads, a 25-mer minimizer window (`w + k - 1 = 124` bp) only fits a few windows inside the entire read, so sensitivity drops below dedicated read mappers or denser seed indexes.
+jam-rs's default assembly index (`k = 25, w = 100`) is built for **genes, plasmids, and contigs (~1 kb to several Mb)**, not noisy short-read mapping. On very short, divergent reads, a 25-mer window (`w + k - 1 = 124` bp) only fits a few windows inside the entire read, so sensitivity drops below dedicated read mappers or denser seed indexes.
 
 Simulated Badread recovery (2,000 reads per cell across 10 genomes, scored at 0.80 identity, half-read coverage; measured on preview `9d2199a`):
 

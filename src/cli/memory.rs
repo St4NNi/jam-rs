@@ -10,9 +10,8 @@ use std::path::{Path, PathBuf};
 /// RAM that one search takes besides the pins and the block cache, at most: 0.3 to 1.5 GB were
 /// measured with 8 threads.
 const SEARCH_BYTES: u64 = 3 << 29;
-/// RAM that the open index files and the process take besides the searches, the pins and the
-/// block cache: the decoded bucket tables of the ten shards of the AllTheBacteria index hold
-/// 5.1 GiB alone.
+/// Conservative RAM reserve for open index metadata (page tables, overflow filters, manifests,
+/// and page CRCs) and process overhead besides active searches, pins, and the block cache.
 const PROCESS_BYTES: u64 = 8 << 30;
 /// The least default budget.
 const LEAST: u64 = 1 << 30;
