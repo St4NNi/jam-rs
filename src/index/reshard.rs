@@ -17,7 +17,8 @@ use super::manifest::{
     FORMAT_VERSION, FileRecord, Manifest, Parameters, check_names, choose_bucket_bits, sha256_hex,
 };
 use super::seed_file::{
-    ColorSetId, OverflowFilter, PinnedColors, SeedFile, TIER_KEY_BITS, encode_color_set,
+    ColorSetId, OverflowFilter, PinnedColors, SeedFile, TIER_KEY_BITS, check_parameters,
+    encode_color_set,
 };
 use super::seed_writer::{SeedFileShape, StreamingSeedWriter};
 use super::sequence_file::{
@@ -1089,6 +1090,7 @@ fn open_one_input(
         .entries
         .iter()
         .all(|entry| entry.sequence.is_some());
+    check_parameters(seeds.header(), &manifest.parameters)?;
     if seeds.entry_count() != manifest.entries.len() as u64 || (seeds.has_locators() && !packed) {
         let display = match &origin {
             InputOrigin::Local(path) => path.display().to_string(),
@@ -1417,6 +1419,7 @@ fn write_shard(
         bucket_bits: u32::from(bucket_bits),
         overflow_bucket_bits: u32::from(overflow_bucket_bits),
         page_bits: u32::from(parameters.page_bits),
+        gate_ranks: parameters.scheme.gate_ranks,
         entries: entry_count,
         locators,
     };

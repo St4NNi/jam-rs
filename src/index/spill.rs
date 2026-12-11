@@ -6,7 +6,7 @@
 
 use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
-use super::manifest::choose_bucket_bits;
+use super::manifest::{Parameters, choose_bucket_bits};
 use super::seed_file::{
     OverflowFilter, TIER_KEY_BITS, encode_color_set, is_overflow_key, tier_key,
 };
@@ -444,7 +444,7 @@ impl SeedSpill {
         self,
         path: &Path,
         forced_bucket_bits: Option<u8>,
-        page_bits: u32,
+        parameters: &Parameters,
         entries: u64,
         locators: bool,
     ) -> Result<(SeedTotals, WrittenSeeds), IndexError> {
@@ -472,7 +472,8 @@ impl SeedSpill {
         let shape = SeedFileShape {
             bucket_bits,
             overflow_bucket_bits,
-            page_bits,
+            page_bits: u32::from(parameters.page_bits),
+            gate_ranks: parameters.scheme.gate_ranks,
             entries,
             locators,
         };

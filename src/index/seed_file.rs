@@ -11,8 +11,10 @@ use super::buckets::{LocatorBucket, SketchBucket};
 use super::color_offsets::{
     EF_BLOCK, EF_DIR_ENTRY_BYTES, decode_dir_pair, decode_ef_block, directory_bytes,
 };
+use super::manifest::Parameters;
 use super::pages::{BucketSlot, PartTable};
 use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
+use crate::seeds::RANK_COUNT;
 use crate::storage::{ReadAt, read_exact_ahead, will_need_ranges};
 use integer_encoding::VarInt;
 use std::ops::Range;
@@ -77,7 +79,7 @@ pub fn seed_key(hash: u64) -> u64 {
     }
 }
 
-pub(crate) const MAGIC: [u8; 16] = *b"jam seeds\0\0\0\0\0\0\0";
+pub(crate) const MAGIC: [u8; 16] = *b"jam open-closed\0";
 pub(crate) const VERSION: u32 = 1;
 /// Bytes of the seeds file header.
 pub const SEED_HEADER_BYTES: usize = 384;
@@ -110,6 +112,18 @@ pub(crate) const SECTIONS_AT: usize = 80;
 pub(crate) const CRCS_AT: usize = SECTIONS_AT + 16 * SECTIONS;
 /// Where the offset and bytes of the manifest (u64 each) and its CRC-32 lie in the header.
 pub(crate) const MANIFEST_AT: usize = CRCS_AT + 4 * SECTIONS;
+/// Where the gate ranks of the seed scheme (u16) lie, after the manifest fields.
+pub(crate) const GATE_RANKS_AT: usize = MANIFEST_AT + 20;
+pub(crate) const KEY_KIND_AT: usize = GATE_RANKS_AT + 2;
+pub(crate) const FILTER_KIND_AT: usize = GATE_RANKS_AT + 3;
+pub(crate) const FILTER_BITS_AT: usize = GATE_RANKS_AT + 4;
+pub(crate) const OVERFLOW_KEY_AT: usize = GATE_RANKS_AT + 5;
+/// Seed keys are rotated hash bits, as `seed_key` builds them.
+pub(crate) const ROTATED_HASH: u8 = 1;
+/// The overflow filter is a split-block Bloom filter.
+pub(crate) const SPLIT_BLOOM: u8 = 1;
+/// Bits of the in-RAM split-block Bloom filter per overflow seed (1.75 bytes per overflow seed).
+pub(crate) const FILTER_BITS: u8 = 14;
 /// Where the CRC-32 of the header bytes before it lies.
 pub(crate) const HEADER_CRC_AT: usize = SEED_HEADER_BYTES - 4;
 /// The most bytes that one mapping of a source lends to the reads of buckets and color sets.
@@ -144,8 +158,6 @@ fn prefetch_read(ptr: *const u8) {
     let _ = ptr;
 }
 
-/// Bits of the in-RAM split-block Bloom filter per overflow seed (1.75 bytes per overflow seed).
-const OVERFLOW_FILTER_BITS_PER_SEED: u64 = 14;
 /// Bytes per 256-bit Bloom block (8 little-endian u32 words).
 const BLOOM_BLOCK_BYTES: usize = 32;
 /// Odd multipliers that pick one bit in each word of a 256-bit split-block Bloom filter.
@@ -181,7 +193,7 @@ impl OverflowFilter {
             0
         } else {
             overflow_seeds
-                .saturating_mul(OVERFLOW_FILTER_BITS_PER_SEED)
+                .saturating_mul(u64::from(FILTER_BITS))
                 .div_ceil(256)
                 .max(1) as usize
         }
@@ -1986,12 +1998,55 @@ pub(crate) fn header_sections(
         return Err(IndexError::Checksum("seeds header".into()));
     }
     let field = |at: usize| u64_at(header, at).unwrap_or_default();
+    let gate_ranks = header_gate(header);
+    let overflow_key = u32::from(header[OVERFLOW_KEY_AT]);
+    let encoded = header[KEY_KIND_AT] == ROTATED_HASH
+        && header[FILTER_KIND_AT] == SPLIT_BLOOM
+        && header[FILTER_BITS_AT] == FILTER_BITS
+        && gate_ranks <= RANK_COUNT;
+    let tiers = match gate_ranks {
+        0 => field(OVERFLOW_SEEDS_AT) == 0 && overflow_key == 0,
+        _ => overflow_key == TIER_KEY_BITS,
+    };
+    if !encoded || !tiers {
+        return Err(IndexError::format("seeds file encoding"));
+    }
     let sections = std::array::from_fn(|index| {
         let start = field(SECTIONS_AT + 16 * index);
         start..start.saturating_add(field(SECTIONS_AT + 8 + 16 * index))
     });
     let crcs = std::array::from_fn(|index| u32_at(header, CRCS_AT + 4 * index).unwrap_or(0));
     Ok((sections, crcs))
+}
+
+/// The gate ranks of the seed scheme, from a seeds file header.
+fn header_gate(header: &[u8; SEED_HEADER_BYTES]) -> u16 {
+    u16::from_le_bytes([header[GATE_RANKS_AT], header[GATE_RANKS_AT + 1]])
+}
+
+/// Checks that a header checked by `header_sections` matches the parameters of its manifest.
+pub(crate) fn check_parameters(
+    header: &[u8; SEED_HEADER_BYTES],
+    parameters: &Parameters,
+) -> Result<(), IndexError> {
+    let overflow_key = match parameters.scheme.gate_ranks {
+        0 => 0,
+        _ => TIER_KEY_BITS as u8,
+    };
+    let same = header_gate(header) == parameters.scheme.gate_ranks
+        && header[KEY_KIND_AT] == parameters.key_kind
+        && header[FILTER_KIND_AT] == parameters.filter_kind
+        && header[FILTER_BITS_AT] == parameters.filter_bits
+        && header[PAGE_BITS_AT] == parameters.page_bits
+        && header[BUCKET_BITS_AT] == parameters.bucket_bits
+        && u32::from(header[KEY_BITS_AT]) == TIER_KEY_BITS
+        && header[OVERFLOW_KEY_AT] == overflow_key;
+    match same {
+        true => Ok(()),
+        false => Err(IndexError::format(
+            "the seeds file header differs from the manifest",
+        )),
+    }
 }
 
 /// The bytes of the manifest and their CRC-32, from a header checked by `header_sections`.

@@ -279,7 +279,7 @@ fn write_seeds(
     let (totals, written) = spill.write(
         path,
         bucket_bits,
-        u32::from(parameters.page_bits),
+        &parameters,
         entries.len() as u64,
         locators,
     )?;

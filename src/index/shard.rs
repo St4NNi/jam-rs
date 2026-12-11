@@ -11,7 +11,7 @@ use super::manifest::{sha256_range, verify_source};
 use super::packed::{self, PackedSequence};
 #[cfg(test)]
 use super::seed_file::HEADER_BYTES;
-use super::seed_file::SeedFile;
+use super::seed_file::{SeedFile, check_parameters};
 use super::sources::{IndexHead, Location, ShardFiles, ShardOptions};
 use crate::storage::SliceSource;
 use serde::Serialize;
@@ -220,6 +220,7 @@ impl Shard {
         let parameters = manifest.parameters;
         let entries = manifest.entries.len() as u64;
         let seeds = SeedFile::open(files.open_seeds()?)?;
+        check_parameters(seeds.header(), &parameters)?;
         if seeds.entry_count() != entries
             || seeds.bucket_bits() != u32::from(parameters.bucket_bits)
             || seeds.seed_count() != manifest.stored_seeds

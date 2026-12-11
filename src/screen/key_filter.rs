@@ -857,7 +857,8 @@ fn read_header(bytes: &[u8], wanted: Identity, layout: &Layout) -> Result<Vec<u3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{random_bases, rng, test_shard};
+    use crate::seeds::SeedScheme;
+    use crate::test_support::{gated_shard, random_bases, rng, shard_with_scheme, test_shard};
 
     /// A filter file answers as the filter built from its shard, and a filter file of another
     /// shard or a damaged one is not used.
@@ -910,6 +911,25 @@ mod tests {
         assert!(open(&index, seed_file).unwrap().is_some());
         let now = crate::index::Shard::open(&index).unwrap();
         assert!(open(&index, now.seed_file()).is_err());
+        // The same entries under another gate give another header, which the filter refuses.
+        let (gated, low) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let same = entries(&mut rng);
+        let shard_gated = gated_shard(gated.path(), &same);
+        let scheme = SeedScheme {
+            gate_ranks: 512,
+            ..shard_gated.manifest().parameters.scheme
+        };
+        let shard_low = shard_with_scheme(low.path(), &same, scheme);
+        let index_gated = gated.path().join("shard.jam");
+        let filter = KeyFilter::write(&index_gated, shard_gated.seed_file(), u64::MAX, drop);
+        let index_low = low.path().join("shard.jam");
+        std::fs::copy(filter.unwrap(), KeyFilter::path_of(&index_low)).unwrap();
+        assert!(
+            open(&index_gated, shard_gated.seed_file())
+                .unwrap()
+                .is_some()
+        );
+        assert!(open(&index_low, shard_low.seed_file()).is_err());
     }
 
     /// Two different indexes with the same seed count and bucket bits do not share a filter file:

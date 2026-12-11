@@ -5,7 +5,10 @@
 
 use super::IndexError;
 use super::packed::BLOCK_BYTES;
-use super::seed_file::{HEADER_BYTES, PAGE_BITS, header_manifest, header_sections};
+use super::seed_file::{
+    FILTER_BITS, HEADER_BYTES, PAGE_BITS, ROTATED_HASH, SPLIT_BLOOM, check_parameters,
+    header_manifest, header_sections,
+};
 use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
 use crate::seeds::SeedScheme;
 use crate::storage::ReadAt;
@@ -18,7 +21,7 @@ pub(crate) const FORMAT_VERSION: u32 = 2;
 /// The parameters of a shard.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Parameters {
-    /// How seeds are chosen: k, w and the entropy limit.
+    /// How seeds are chosen: k, w, the entropy limit and the rank gate.
     pub scheme: SeedScheme,
     /// Bases per bin, as a power of two.
     pub bin_bits: u8,
@@ -26,6 +29,12 @@ pub struct Parameters {
     pub bucket_bits: u8,
     /// Bytes of a page of the seeds file, as a power of two; no bucket crosses a page.
     pub page_bits: u8,
+    /// How seed keys are built from hashes (`ROTATED_HASH`).
+    pub key_kind: u8,
+    /// The kind of the overflow filter (`SPLIT_BLOOM`).
+    pub filter_kind: u8,
+    /// Bits of the overflow filter per overflow seed (`FILTER_BITS`).
+    pub filter_bits: u8,
 }
 
 impl Default for Parameters {
@@ -35,6 +44,9 @@ impl Default for Parameters {
             bin_bits: 14,
             bucket_bits: 24,
             page_bits: 16,
+            key_kind: ROTATED_HASH,
+            filter_kind: SPLIT_BLOOM,
+            filter_bits: FILTER_BITS,
         }
     }
 }
@@ -53,6 +65,10 @@ impl Parameters {
         }
         if !PAGE_BITS.contains(&u32::from(self.page_bits)) {
             return Err(IndexError::Input("pages must be 64 bytes to 64 KiB".into()));
+        }
+        let encoding = (self.key_kind, self.filter_kind, self.filter_bits);
+        if encoding != (ROTATED_HASH, SPLIT_BLOOM, FILTER_BITS) {
+            return Err(IndexError::Input("unknown key or filter encoding".into()));
         }
         Ok(())
     }
@@ -182,7 +198,9 @@ impl Manifest {
         if length == 0 || crc32fast::hash(&bytes) != crc {
             return Err(IndexError::Checksum("seeds file manifest".into()));
         }
-        Ok((Self::parse(&bytes)?, sha256_hex(&[&bytes]), range.end))
+        let manifest = Self::parse(&bytes)?;
+        check_parameters(&header, &manifest.parameters)?;
+        Ok((manifest, sha256_hex(&[&bytes]), range.end))
     }
 }
 
@@ -258,6 +276,11 @@ pub(crate) fn sha256_range(source: &dyn ReadAt, range: Range<u64>) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::SeedFile;
+    use crate::index::seed_file::{GATE_RANKS_AT, HEADER_CRC_AT};
+    use crate::seeds::DEFAULT_GATE;
+    use crate::test_support::{gated_shard, random_bases, rng};
+    use std::sync::Arc;
 
     fn file(path: &str) -> FileRecord {
         FileRecord {
@@ -281,6 +304,7 @@ mod tests {
             parameters: Parameters {
                 scheme: SeedScheme {
                     min_entropy: 1.1,
+                    gate_ranks: 640,
                     ..SeedScheme::default()
                 },
                 ..Parameters::default()
@@ -321,6 +345,46 @@ mod tests {
         manifest.sequence_files[0].bytes = 8192;
         manifest.entries[0].sequence.as_mut().unwrap().offset = 100;
         assert!(Manifest::parse(&manifest.to_bytes().unwrap()).is_err());
+        // Unknown key and filter encodings are refused.
+        manifest.entries[0].sequence.as_mut().unwrap().offset = 4096;
+        assert!(Manifest::parse(&manifest.to_bytes().unwrap()).is_ok());
+        let parameters = manifest.parameters;
+        for (key_kind, filter_kind, filter_bits) in [(2, 1, 14), (1, 0, 14), (1, 1, 13)] {
+            manifest.parameters = Parameters {
+                key_kind,
+                filter_kind,
+                filter_bits,
+                ..parameters
+            };
+            assert!(Manifest::parse(&manifest.to_bytes().unwrap()).is_err());
+        }
+    }
+
+    /// Files of an older magic, or whose header encodings differ from the manifest, are refused.
+    #[test]
+    fn rejects_old_magic() {
+        let directory = tempfile::tempdir().unwrap();
+        let entries = [vec![random_bases(&mut rng(5), 5_000)]];
+        gated_shard(directory.path(), &entries);
+        let bytes = std::fs::read(directory.path().join("shard.jam")).unwrap();
+        let header_crc = |bytes: &mut Vec<u8>| {
+            let crc = crc32fast::hash(&bytes[..HEADER_CRC_AT]);
+            bytes[HEADER_CRC_AT..HEADER_BYTES as usize].copy_from_slice(&crc.to_le_bytes());
+        };
+        let (manifest, _, _) = Manifest::read_from(&bytes).unwrap();
+        assert_eq!(manifest.parameters.scheme.gate_ranks, DEFAULT_GATE);
+        let mut old = bytes.clone();
+        old[..16].copy_from_slice(b"jam seeds\0\0\0\0\0\0\0");
+        header_crc(&mut old);
+        assert!(Manifest::read_from(&old).is_err());
+        assert!(SeedFile::open(Arc::new(old)).is_err());
+        // Another gate is a valid header that no longer fits the manifest.
+        let mut other = bytes.clone();
+        other[GATE_RANKS_AT..GATE_RANKS_AT + 2].copy_from_slice(&512u16.to_le_bytes());
+        header_crc(&mut other);
+        assert!(Manifest::read_from(&other).is_err());
+        let file = SeedFile::open(Arc::new(other)).unwrap();
+        assert!(check_parameters(file.header(), &manifest.parameters).is_err());
     }
 
     #[test]
@@ -354,6 +418,17 @@ mod tests {
                     k: 33,
                     ..parameters.scheme
                 },
+                ..parameters
+            },
+            Parameters {
+                scheme: SeedScheme {
+                    gate_ranks: 0,
+                    ..parameters.scheme
+                },
+                ..parameters
+            },
+            Parameters {
+                filter_bits: 15,
                 ..parameters
             },
         ] {

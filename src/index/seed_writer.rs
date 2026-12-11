@@ -8,9 +8,11 @@ use super::bits::u32_at;
 use super::color_offsets::encode_color_offsets;
 use super::pages::{PartLayout, PartTable};
 use super::seed_file::{
-    BUCKET_BITS_AT, CRCS_AT, ENTRIES_AT, HEADER_BYTES, HEADER_CRC_AT, KEY_BITS_AT, MAGIC,
-    MANIFEST_AT, OVERFLOW_BUCKET_BITS_AT, OverflowFilter, PAGE_BITS, PAGE_BITS_AT, PAGES_AT,
-    SECTIONS, SECTIONS_AT, SEED_HEADER_BYTES, TIER_KEY_BITS, VERSION, VERSION_AT,
+    BUCKET_BITS_AT, CRCS_AT, ENTRIES_AT, FILTER_BITS, FILTER_BITS_AT, FILTER_KIND_AT,
+    GATE_RANKS_AT, HEADER_BYTES, HEADER_CRC_AT, KEY_BITS_AT, KEY_KIND_AT, MAGIC, MANIFEST_AT,
+    OVERFLOW_BUCKET_BITS_AT, OVERFLOW_KEY_AT, OverflowFilter, PAGE_BITS, PAGE_BITS_AT, PAGES_AT,
+    ROTATED_HASH, SECTIONS, SECTIONS_AT, SEED_HEADER_BYTES, SPLIT_BLOOM, TIER_KEY_BITS, VERSION,
+    VERSION_AT,
 };
 use super::{AtPath, IndexError};
 use crate::storage::S3MultipartUpload;
@@ -32,6 +34,8 @@ pub(crate) struct SeedFileShape {
     pub(crate) overflow_bucket_bits: u32,
     /// Bytes per page, as a power of two.
     pub(crate) page_bits: u32,
+    /// The gate ranks of the seed scheme (0 when k > w).
+    pub(crate) gate_ranks: u16,
     pub(crate) entries: u64,
     /// Whether the locator part is written.
     pub(crate) locators: bool,
@@ -1267,6 +1271,12 @@ impl HeaderFields {
         header[OVERFLOW_BUCKET_BITS_AT] = self.shape.overflow_bucket_bits as u8;
         header[KEY_BITS_AT] = TIER_KEY_BITS as u8;
         header[PAGE_BITS_AT] = self.shape.page_bits as u8;
+        let gate = self.shape.gate_ranks;
+        header[GATE_RANKS_AT..GATE_RANKS_AT + 2].copy_from_slice(&gate.to_le_bytes());
+        header[KEY_KIND_AT] = ROTATED_HASH;
+        header[FILTER_KIND_AT] = SPLIT_BLOOM;
+        header[FILTER_BITS_AT] = FILTER_BITS;
+        header[OVERFLOW_KEY_AT] = if gate == 0 { 0 } else { TIER_KEY_BITS as u8 };
         let counts = [
             self.shape.entries,
             self.main_seeds,
@@ -1304,6 +1314,7 @@ mod tests {
     use crate::index::seed_file::{
         ColorSetId, SeedFile, encode_color_set, is_overflow_key, seed_key, tagged_key, tier_key,
     };
+    use crate::seeds::DEFAULT_GATE;
     use crate::storage::{LocalFile, ReadAt};
     use crate::test_support::rng;
     use rand::RngExt;
@@ -1430,12 +1441,14 @@ mod tests {
     #[test]
     fn seeds_read_back() {
         let directory = tempfile::tempdir().unwrap();
-        for (bucket_bits, page_bits, locators) in [(10, 16, true), (12, 6, true), (8, 12, false)] {
+        let cases = [(10, 16, true, 512), (12, 6, true, 8192), (8, 12, false, 1)];
+        for (bucket_bits, page_bits, locators, gate_ranks) in cases {
             let (seeds, multi_sets) = random_seeds(bucket_bits);
             let shape = SeedFileShape {
                 bucket_bits,
                 overflow_bucket_bits: 8,
                 page_bits,
+                gate_ranks,
                 entries: u64::from(TEST_ENTRIES),
                 locators,
             };
@@ -1533,6 +1546,7 @@ mod tests {
             bucket_bits: 8,
             overflow_bucket_bits: 8,
             page_bits: 12,
+            gate_ranks: DEFAULT_GATE,
             entries: 2,
             locators: true,
         };
@@ -1569,6 +1583,7 @@ mod tests {
             bucket_bits: 10,
             overflow_bucket_bits: 8,
             page_bits: 12,
+            gate_ranks: DEFAULT_GATE,
             entries: u64::from(TEST_ENTRIES),
             locators: true,
         };
@@ -1627,6 +1642,7 @@ mod tests {
             bucket_bits: 8,
             overflow_bucket_bits: 0,
             page_bits: 12,
+            gate_ranks: DEFAULT_GATE,
             entries: 2,
             locators: true,
         };
@@ -1661,6 +1677,7 @@ mod tests {
             bucket_bits: 8,
             overflow_bucket_bits: 0,
             page_bits: 10,
+            gate_ranks: DEFAULT_GATE,
             entries: 2,
             locators: true,
         };
@@ -1690,6 +1707,7 @@ mod tests {
             bucket_bits: 9,
             overflow_bucket_bits: 8,
             page_bits: 10,
+            gate_ranks: DEFAULT_GATE,
             entries: u64::from(TEST_ENTRIES),
             locators: true,
         };
@@ -1708,6 +1726,25 @@ mod tests {
         }
         let cut = bytes[..bytes.len() - 1].to_vec();
         assert!(SeedFile::open(Arc::new(cut)).is_err());
+        // Unknown encodings, gates past the ranks and overflow seeds without a gate are refused.
+        let gate = |ranks: u16| ranks.to_le_bytes().to_vec();
+        for (at, value) in [
+            (KEY_KIND_AT, vec![2]),
+            (FILTER_KIND_AT, vec![0]),
+            (FILTER_BITS_AT, vec![13]),
+            (OVERFLOW_KEY_AT, vec![0]),
+            (GATE_RANKS_AT, gate(8193)),
+            (
+                GATE_RANKS_AT,
+                vec![0, 0, ROTATED_HASH, SPLIT_BLOOM, FILTER_BITS, 0],
+            ),
+        ] {
+            let mut damaged = bytes.clone();
+            damaged[at..at + value.len()].copy_from_slice(&value);
+            let crc = crc32fast::hash(&damaged[..HEADER_CRC_AT]);
+            damaged[HEADER_CRC_AT..SEED_HEADER_BYTES].copy_from_slice(&crc.to_le_bytes());
+            assert!(SeedFile::open(Arc::new(damaged)).is_err(), "{at}");
+        }
         assert!(Arc::new(bytes).size() > 0);
     }
 
@@ -1719,6 +1756,7 @@ mod tests {
             bucket_bits: 10,
             overflow_bucket_bits: 8,
             page_bits: 12,
+            gate_ranks: DEFAULT_GATE,
             entries: u64::from(TEST_ENTRIES),
             locators: true,
         };
@@ -1941,6 +1979,7 @@ mod tests {
             bucket_bits: 10,
             overflow_bucket_bits: 8,
             page_bits: 10,
+            gate_ranks: DEFAULT_GATE,
             entries: u64::from(TEST_ENTRIES),
             locators: true,
         };
@@ -2087,6 +2126,7 @@ mod tests {
                 bucket_bits: 4,
                 overflow_bucket_bits: ov_bits,
                 page_bits: 8,
+                gate_ranks: [640, 0, 8192, 512][case_idx],
                 entries: u64::from(TEST_ENTRIES),
                 locators,
             };

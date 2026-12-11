@@ -709,6 +709,50 @@ fn reshard_merges_mismatched_bucket_bits_without_spill() {
     assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0);
 }
 
+/// Shards of different gates are not resharded together; equal gates merge across bucket widths
+/// and match a direct build, overflow tier included.
+#[test]
+fn rejects_mixed_gates() {
+    let directory = tempfile::tempdir().unwrap();
+    let entries = generated_entries(4);
+    let inputs = write_entries(directory.path(), &entries);
+    let gated = |gate_ranks, bucket_bits| {
+        let mut options = options(directory.path(), 2);
+        options.parameters.scheme = crate::seeds::SeedScheme {
+            gate_ranks,
+            ..crate::seeds::SeedScheme::for_window(21, 25)
+        };
+        BuildOptions {
+            bucket_bits,
+            ..options
+        }
+    };
+    let build = |name: &str, range: std::ops::Range<usize>, options: &BuildOptions| {
+        let path = directory.path().join(name);
+        build_shard(&inputs[range], &path, options).unwrap();
+        path
+    };
+    let whole = build("whole.jam", 0..4, &gated(640, None));
+    let low = build("low.jam", 0..2, &gated(512, Some(8)));
+    let narrow = build("narrow.jam", 0..2, &gated(640, Some(8)));
+    let wide = build("wide.jam", 2..4, &gated(640, Some(12)));
+    let temp = directory.path().join("reshard-tmp");
+    std::fs::create_dir(&temp).unwrap();
+    let merge = |parts: &[PathBuf], name: &str| {
+        let options = reshard_options(&temp, Split::Shards(1), false);
+        reshard(parts, &directory.path().join(name), &options)
+    };
+    let mixed = merge(&[low, wide.clone()], "mixed");
+    assert!(matches!(mixed, Err(IndexError::Input(_))), "{mixed:?}");
+    let index = merge(&[narrow, wide], "merged").unwrap();
+    let path = directory.path().join("merged").join(&index.shards[0].file);
+    assert_same_shard(&whole, &path);
+    let shard = Shard::open(&path).unwrap();
+    assert_eq!(shard.manifest().parameters.scheme.gate_ranks, 640);
+    assert!(shard.seed_file().overflow_seed_count() > 0);
+    check_every_seed(&shard, &entries);
+}
+
 /// Resharding splits mismatched-bucket-bits inputs across multiple shards with copied sequences
 /// and publishes outputs whose permissions match normal umask creation rather than 0700/0600.
 #[test]
