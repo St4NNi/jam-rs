@@ -323,8 +323,12 @@ fn found_lookups_kept() {
     let all = QueryKmers::with_neighbours(&seeder, &query, false);
     let plan = super::seed_mismatches::LookupPlan::full(1);
     let keep = |lookups: &mut Vec<(u64, u32)>| keep_found(shard.seed_file(), lookups);
-    let kept = QueryKmers::filtered(&seeder, &query, false, &plan, keep).unwrap();
+    let fused = (&plan, Some(shard.seed_file()));
+    let kept = QueryKmers::filtered(&seeder, &query, false, fused, keep).unwrap();
     assert!(kept.distinct().len() < all.distinct().len() / 10);
+    let unfused = QueryKmers::filtered(&seeder, &query, false, (&plan, None), keep).unwrap();
+    assert_eq!(kept.distinct(), unfused.distinct());
+    assert_eq!(kept.lookups(), unfused.lookups());
     let bound = bound(query.len() as u64, 1_000);
     let entries = |kmers: &QueryKmers| {
         let outcome = sketch_stage(shard.seed_file(), kmers, &bound, UNLIMITED, no_stop());

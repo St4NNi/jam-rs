@@ -576,7 +576,9 @@ impl<'a> Searcher<'a> {
                 }
                 let length = query.len() as u64;
                 let plan = self.plan(length, circular, config);
-                let (count, mut own) = QueryKmers::made_keys(&self.seeder, query, circular, &plan);
+                let index = Some(self.shard.seed_file());
+                let (count, mut own) =
+                    QueryKmers::made_keys(&self.seeder, query, circular, (&plan, index));
                 counts.push(Some(count));
                 keys.append(&mut own);
             }
@@ -753,16 +755,22 @@ impl<'a> Searcher<'a> {
                         let seeder = &self.seeder;
                         Ok(QueryKmers::from_kept(seeder, length, *exact, made, kept))
                     })(),
-                    None => QueryKmers::filtered(&self.seeder, query, circular, &plan, |lookups| {
-                        control.check()?;
-                        match &held {
-                            Some(held) => {
-                                lookups.retain(|&(hash, _)| is_held(held, seed_key(hash)))
+                    None => QueryKmers::filtered(
+                        &self.seeder,
+                        query,
+                        circular,
+                        (&plan, Some(seeds)),
+                        |lookups| {
+                            control.check()?;
+                            match &held {
+                                Some(held) => {
+                                    lookups.retain(|&(hash, _)| is_held(held, seed_key(hash)))
+                                }
+                                None => known.extend(keep_found_seeds(seeds, lookups)?),
                             }
-                            None => known.extend(keep_found_seeds(seeds, lookups)?),
-                        }
-                        Ok::<(), SearchError>(())
-                    }),
+                            Ok::<(), SearchError>(())
+                        },
+                    ),
                 };
                 known.sort_unstable_by_key(|&(key, _)| key);
                 known.dedup_by_key(|&mut (key, _)| key);

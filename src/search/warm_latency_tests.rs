@@ -132,7 +132,14 @@ fn time_prepare(name: &str, shard: &Shard, query: &[u8]) {
         let made = started.elapsed().as_secs_f64();
         let started = Instant::now();
         let keep = |lookups: &mut Vec<(u64, u32)>| keep_found(shard.seed_file(), lookups);
-        let kept = QueryKmers::filtered(&seeder, query, false, &plan, keep).unwrap();
+        let kept = QueryKmers::filtered(
+            &seeder,
+            query,
+            false,
+            (&plan, Some(shard.seed_file())),
+            keep,
+        )
+        .unwrap();
         let filtered = started.elapsed().as_secs_f64();
         let started = Instant::now();
         let prepared = PreparedQuery::new(query, false, &AlignStageConfig::default()).unwrap();
