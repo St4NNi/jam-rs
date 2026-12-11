@@ -107,6 +107,7 @@ fn single_kmer_windows() {
     sequence[1000..1060].fill(b'A');
     sequence[1500] = b'N';
     sequence[2000..2004].copy_from_slice(b"acgt");
+    let seeder = Seeder::new(scheme(25, 1, 1.0)).unwrap();
     let mut expected = Vec::new();
     for start in 0..=sequence.len() - 25 {
         let kmer = &sequence[start..start + 25];
@@ -115,7 +116,7 @@ fn single_kmer_windows() {
         }
         let (forward, reverse) = encode(kmer);
         expected.push(Kmer {
-            hash: jamhash::jamhash_u64(forward.min(reverse)),
+            hash: seeder.index_hash(jamhash::jamhash_u64(forward.min(reverse))),
             position: start as u64,
             reverse: reverse < forward,
         });
@@ -176,12 +177,13 @@ fn shared_windows_agree() {
 fn low_entropy_skipped() {
     let low = scheme(21, 10, 1.0);
     let ordinary = |sequence: &[u8], scheme| {
+        let seeder = Seeder::new(scheme).unwrap();
         collect(sequence, scheme)
             .into_iter()
             .filter(|seed| {
                 let kmer = &sequence[seed.position as usize..seed.position as usize + 21];
                 let (forward, reverse) = encode(kmer);
-                seed.hash == jamhash::jamhash_u64(forward.min(reverse))
+                seed.hash == seeder.index_hash(jamhash::jamhash_u64(forward.min(reverse)))
             })
             .count()
     };
@@ -308,7 +310,8 @@ fn query_kmers_complete() {
         let start = kmer.position as usize;
         let (forward, reverse) = encode(&query[start..start + 15]);
         assert_eq!(kmer.reverse, reverse < forward);
-        assert_eq!(kmer.hash, jamhash::jamhash_u64(forward.min(reverse)));
+        let hash = jamhash::jamhash_u64(forward.min(reverse));
+        assert_eq!(kmer.hash, seeder.index_hash(hash));
     }
 }
 
@@ -555,12 +558,16 @@ fn queue_seeds(seeder: &Seeder, contig: &[u8]) -> Vec<Kmer> {
     let mut low_seeds = Vec::new();
     let mut emit_all = |selected: Option<Candidate>| {
         if let Some(selected) = selected.filter(|selected| selected.passes) {
-            seeds.push(selected.kmer);
+            let hash = seeder.index_hash(selected.kmer.hash);
+            seeds.push(Kmer {
+                hash,
+                ..selected.kmer
+            });
         }
     };
     let mut keep_low = |selected: Option<Candidate>| {
         if let Some(selected) = selected {
-            let hash = selected.kmer.hash ^ LOW_COMPLEXITY_SALT;
+            let hash = seeder.index_hash(selected.kmer.hash ^ LOW_COMPLEXITY_SALT);
             low_seeds.push(Kmer {
                 hash,
                 ..selected.kmer

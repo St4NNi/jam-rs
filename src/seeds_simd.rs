@@ -447,7 +447,7 @@ mod tests {
                     hash ^= 0x6c6f_7720_636f_6d70;
                 }
                 Kmer {
-                    hash,
+                    hash: seeder.index_hash(hash),
                     position: code.position as u64,
                     reverse: code.reverse < code.forward,
                 }
@@ -627,7 +627,7 @@ mod tests {
                 hash ^= 0x6c6f_7720_636f_6d70;
             }
             Kmer {
-                hash,
+                hash: seeder.index_hash(hash),
                 position: position as u64,
                 reverse: reverse < forward,
             }

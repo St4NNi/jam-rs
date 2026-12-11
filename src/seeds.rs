@@ -61,6 +61,20 @@ impl SeedScheme {
         }
         Ok(())
     }
+
+    /// Top jamhash bits that must be zero for a seed of the main tier, so a wider window keeps
+    /// about the same share of seeds in the main tier: 4 bits at w = 100, 1 bit at w = 10.
+    pub fn prefix_bits(&self) -> u32 {
+        match self.w {
+            0..=6 => 0,
+            7..=12 => 1,
+            13..=24 => 2,
+            25..=99 => 3,
+            100..=199 => 4,
+            200..=399 => 5,
+            _ => 6,
+        }
+    }
 }
 
 /// A hashed canonical k-mer at a position of a sequence.
@@ -79,6 +93,8 @@ pub struct Seeder {
     scheme: SeedScheme,
     /// Bitset of whether a k-mer passes the entropy limit, by its count of A, C and G (T is the rest).
     passes: Vec<u64>,
+    /// Top bits of a jamhash that must be zero for the main tier.
+    prefix_bits: u32,
 }
 
 /// Batch size emitted by [`Seeder::query_kmer_hashes_batched`].
@@ -103,12 +119,41 @@ impl Seeder {
                 }
             }
         }
-        Ok(Self { scheme, passes })
+        Ok(Self {
+            scheme,
+            passes,
+            prefix_bits: scheme.prefix_bits(),
+        })
     }
 
     /// The scheme this seeder uses.
     pub fn scheme(&self) -> SeedScheme {
         self.scheme
+    }
+
+    /// The index hash of a jamhash (salted below the entropy limit), as seeds and query k-mers
+    /// carry it: zero top 4 bits for the main tier, which holds the jamhashes whose top
+    /// `prefix_bits` are zero; the overflow tier keeps the low 60 bits and a non-zero top nibble.
+    #[inline(always)]
+    pub(crate) fn index_hash(&self, salted: u64) -> u64 {
+        let bits = self.prefix_bits;
+        let main = (salted >> (63 - bits)) >> 1 == 0;
+        let overflow = salted | (u64::from(salted >> 60 == 0) << 60);
+        if main {
+            (salted << bits) >> 4
+        } else {
+            overflow
+        }
+    }
+
+    /// The seed of a window minimum, salted with `salt` for a low-complexity run.
+    #[inline(always)]
+    fn seed_kmer(&self, entry: MinEntry, salt: u64) -> Kmer {
+        Kmer {
+            hash: self.index_hash(entry.hash ^ salt),
+            position: entry.pos_flags & POS_MASK,
+            reverse: entry.pos_flags & REVERSE_BIT != 0,
+        }
     }
 
     /// Whether a k-mer with counts `a`, `c`, `g` reaches the entropy limit.
@@ -203,7 +248,7 @@ impl Seeder {
             hash: jamhash::jamhash_u64(first_canon),
             pos_flags: first_pf,
         };
-        Self::feed_entry(first_entry, all_min, low_min, emit, low_seeds);
+        self.feed_entry(first_entry, all_min, low_min, emit, low_seeds);
 
         // Hot loop: batch-convert 256-byte blocks to 2-bit codes, then process 4 k-mers per
         // iteration so 4 independent `jamhash_u64` chains execute in parallel out of order.
@@ -273,12 +318,12 @@ impl Seeder {
                         if let Some(best) = all_min.push(entry)
                             && best.passes()
                         {
-                            emit(best.kmer());
+                            emit(self.seed_kmer(best, 0));
                         }
                     }
                 } else {
                     for entry in entries {
-                        Self::feed_entry(entry, all_min, low_min, emit, low_seeds);
+                        self.feed_entry(entry, all_min, low_min, emit, low_seeds);
                     }
                 }
             }
@@ -294,17 +339,17 @@ impl Seeder {
                     hash: jamhash::jamhash_u64(canon),
                     pos_flags: pf,
                 };
-                Self::feed_entry(entry, all_min, low_min, emit, low_seeds);
+                self.feed_entry(entry, all_min, low_min, emit, low_seeds);
             }
         }
 
         if let Some(best) = all_min.finish()
             && best.passes()
         {
-            emit(best.kmer());
+            emit(self.seed_kmer(best, 0));
         }
         if let Some(best) = low_min.finish() {
-            low_seeds.push(best.salted_kmer());
+            low_seeds.push(self.seed_kmer(best, LOW_COMPLEXITY_SALT));
         }
     }
 
@@ -334,6 +379,7 @@ impl Seeder {
 
     #[inline(always)]
     fn feed_entry(
+        &self,
         entry: MinEntry,
         all_min: &mut StreamingMinimizer,
         low_min: &mut StreamingMinimizer,
@@ -343,14 +389,14 @@ impl Seeder {
         if let Some(best) = all_min.push(entry)
             && best.passes()
         {
-            emit(best.kmer());
+            emit(self.seed_kmer(best, 0));
         }
         if entry.passes() {
             if let Some(best) = low_min.finish() {
-                low_seeds.push(best.salted_kmer());
+                low_seeds.push(self.seed_kmer(best, LOW_COMPLEXITY_SALT));
             }
         } else if let Some(best) = low_min.push(entry) {
-            low_seeds.push(best.salted_kmer());
+            low_seeds.push(self.seed_kmer(best, LOW_COMPLEXITY_SALT));
         }
     }
 
@@ -392,7 +438,7 @@ impl Seeder {
                     hash ^= LOW_COMPLEXITY_SALT;
                 }
                 emit(Kmer {
-                    hash,
+                    hash: self.index_hash(hash),
                     position: pos,
                     reverse: pf & REVERSE_BIT != 0,
                 });
@@ -434,30 +480,38 @@ impl Seeder {
                         pos += 1;
                         let (canon3, pf3) = self.make_canon_flags(forward, reverse, counts, pos);
 
-                        let h0 = jamhash::jamhash_u64(canon0)
-                            ^ if pf0 & PASSES_BIT == 0 {
-                                LOW_COMPLEXITY_SALT
-                            } else {
-                                0
-                            };
-                        let h1 = jamhash::jamhash_u64(canon1)
-                            ^ if pf1 & PASSES_BIT == 0 {
-                                LOW_COMPLEXITY_SALT
-                            } else {
-                                0
-                            };
-                        let h2 = jamhash::jamhash_u64(canon2)
-                            ^ if pf2 & PASSES_BIT == 0 {
-                                LOW_COMPLEXITY_SALT
-                            } else {
-                                0
-                            };
-                        let h3 = jamhash::jamhash_u64(canon3)
-                            ^ if pf3 & PASSES_BIT == 0 {
-                                LOW_COMPLEXITY_SALT
-                            } else {
-                                0
-                            };
+                        let h0 = self.index_hash(
+                            jamhash::jamhash_u64(canon0)
+                                ^ if pf0 & PASSES_BIT == 0 {
+                                    LOW_COMPLEXITY_SALT
+                                } else {
+                                    0
+                                },
+                        );
+                        let h1 = self.index_hash(
+                            jamhash::jamhash_u64(canon1)
+                                ^ if pf1 & PASSES_BIT == 0 {
+                                    LOW_COMPLEXITY_SALT
+                                } else {
+                                    0
+                                },
+                        );
+                        let h2 = self.index_hash(
+                            jamhash::jamhash_u64(canon2)
+                                ^ if pf2 & PASSES_BIT == 0 {
+                                    LOW_COMPLEXITY_SALT
+                                } else {
+                                    0
+                                },
+                        );
+                        let h3 = self.index_hash(
+                            jamhash::jamhash_u64(canon3)
+                                ^ if pf3 & PASSES_BIT == 0 {
+                                    LOW_COMPLEXITY_SALT
+                                } else {
+                                    0
+                                },
+                        );
 
                         emit(Kmer {
                             hash: h0,
@@ -488,12 +542,14 @@ impl Seeder {
                         reverse = (reverse >> 2) | rev_base[code];
                         pos += 1;
                         let (canon, pf) = self.make_canon_flags(forward, reverse, counts, pos);
-                        let hash = jamhash::jamhash_u64(canon)
-                            ^ if pf & PASSES_BIT == 0 {
-                                LOW_COMPLEXITY_SALT
-                            } else {
-                                0
-                            };
+                        let hash = self.index_hash(
+                            jamhash::jamhash_u64(canon)
+                                ^ if pf & PASSES_BIT == 0 {
+                                    LOW_COMPLEXITY_SALT
+                                } else {
+                                    0
+                                },
+                        );
                         emit(Kmer {
                             hash,
                             position: pos,
@@ -547,7 +603,7 @@ impl Seeder {
                 forward = ((forward << 2) | first_code) & mask;
                 reverse = (reverse >> 2) | rev_base[first_code as usize];
                 let (canon, salt) = self.canon_and_salt(forward, reverse, counts);
-                batch[n] = jamhash::jamhash_u64(canon) ^ salt;
+                batch[n] = self.index_hash(jamhash::jamhash_u64(canon) ^ salt);
                 n += 1;
                 if n == BATCH {
                     emit(&batch);
@@ -575,14 +631,14 @@ impl Seeder {
                             canons[lane] = canon;
                             salts[lane] = salt;
                         }
-                        batch[n] = jamhash::jamhash_u64(canons[0]) ^ salts[0];
-                        batch[n + 1] = jamhash::jamhash_u64(canons[1]) ^ salts[1];
-                        batch[n + 2] = jamhash::jamhash_u64(canons[2]) ^ salts[2];
-                        batch[n + 3] = jamhash::jamhash_u64(canons[3]) ^ salts[3];
-                        batch[n + 4] = jamhash::jamhash_u64(canons[4]) ^ salts[4];
-                        batch[n + 5] = jamhash::jamhash_u64(canons[5]) ^ salts[5];
-                        batch[n + 6] = jamhash::jamhash_u64(canons[6]) ^ salts[6];
-                        batch[n + 7] = jamhash::jamhash_u64(canons[7]) ^ salts[7];
+                        batch[n] = self.index_hash(jamhash::jamhash_u64(canons[0]) ^ salts[0]);
+                        batch[n + 1] = self.index_hash(jamhash::jamhash_u64(canons[1]) ^ salts[1]);
+                        batch[n + 2] = self.index_hash(jamhash::jamhash_u64(canons[2]) ^ salts[2]);
+                        batch[n + 3] = self.index_hash(jamhash::jamhash_u64(canons[3]) ^ salts[3]);
+                        batch[n + 4] = self.index_hash(jamhash::jamhash_u64(canons[4]) ^ salts[4]);
+                        batch[n + 5] = self.index_hash(jamhash::jamhash_u64(canons[5]) ^ salts[5]);
+                        batch[n + 6] = self.index_hash(jamhash::jamhash_u64(canons[6]) ^ salts[6]);
+                        batch[n + 7] = self.index_hash(jamhash::jamhash_u64(canons[7]) ^ salts[7]);
                         n += 8;
                         if n == BATCH {
                             emit(&batch);
@@ -596,7 +652,7 @@ impl Seeder {
                         forward = ((forward << 2) | code as u64) & mask;
                         reverse = (reverse >> 2) | rev_base[code];
                         let (canon, salt) = self.canon_and_salt(forward, reverse, counts);
-                        batch[n] = jamhash::jamhash_u64(canon) ^ salt;
+                        batch[n] = self.index_hash(jamhash::jamhash_u64(canon) ^ salt);
                         n += 1;
                         if n == BATCH {
                             emit(&batch);
@@ -754,7 +810,7 @@ impl Seeder {
             hash ^= LOW_COMPLEXITY_SALT;
         }
         Kmer {
-            hash,
+            hash: self.index_hash(hash),
             position: code.position as u64,
             reverse: code.reverse < code.forward,
         }
@@ -1059,6 +1115,7 @@ const PASSES_BIT: u64 = 1u64 << PASSES_SHIFT;
 /// One k-mer candidate in a streaming minimizer window (16 bytes).
 #[derive(Clone, Copy, Default)]
 struct MinEntry {
+    /// The window order key, the jamhash of the canonical k-mer; seeds carry its index hash.
     hash: u64,
     pos_flags: u64,
 }
@@ -1067,24 +1124,6 @@ impl MinEntry {
     #[inline(always)]
     fn passes(self) -> bool {
         self.pos_flags & PASSES_BIT != 0
-    }
-
-    #[inline(always)]
-    fn kmer(self) -> Kmer {
-        Kmer {
-            hash: self.hash,
-            position: self.pos_flags & POS_MASK,
-            reverse: self.pos_flags & REVERSE_BIT != 0,
-        }
-    }
-
-    #[inline(always)]
-    fn salted_kmer(self) -> Kmer {
-        Kmer {
-            hash: self.hash ^ LOW_COMPLEXITY_SALT,
-            position: self.pos_flags & POS_MASK,
-            reverse: self.pos_flags & REVERSE_BIT != 0,
-        }
     }
 }
 
