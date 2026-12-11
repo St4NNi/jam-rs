@@ -1409,15 +1409,17 @@ fn write_shard(
     let (mut colors, main_seeds, overflow_seeds) =
         count_and_rank(&active, entry_count as u32, pool)?;
     let parameters = shards[0].manifest.parameters;
-    let bucket_bits = choose_bucket_bits(main_seeds);
+    let widths = parameters.key_widths();
+    let bucket_bits = choose_bucket_bits(main_seeds).min(widths.main as u8);
     let overflow_bucket_bits = if overflow_seeds == 0 {
         0
     } else {
-        choose_bucket_bits(overflow_seeds)
+        choose_bucket_bits(overflow_seeds).min(widths.overflow as u8)
     };
     let shape = SeedFileShape {
         bucket_bits: u32::from(bucket_bits),
         overflow_bucket_bits: u32::from(overflow_bucket_bits),
+        widths,
         page_bits: u32::from(parameters.page_bits),
         gate_ranks: parameters.scheme.gate_ranks,
         entries: entry_count,

@@ -8,9 +8,8 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use crate::index::{
-    IndexError, SEED_HEADER_BYTES, SeedFile, TIER_KEY_BITS, seed_key, tagged_key, tier_key,
-};
+use crate::index::{IndexError, SEED_HEADER_BYTES, SeedFile, seed_key, tagged_key};
+use crate::seeds::KeyWidths;
 use crate::storage::{LocalFile, MappedFile, ReadAt};
 use rayon::prelude::*;
 use std::os::unix::fs::FileExt;
@@ -93,8 +92,10 @@ struct Layout {
     filters: u64,
     /// Blocks of each filter.
     blocks: u64,
-    /// Right shift of a seed key that gives its filter.
-    shift: u32,
+    /// The key widths of the shard, by which keys are routed.
+    widths: KeyWidths,
+    /// Right shift of a main-tier and of an overflow-tier key that gives its filter.
+    shifts: [u32; 2],
     /// Where the first filter starts in the file, and the bytes from one filter to the next.
     data_start: u64,
     stride: u64,
@@ -102,16 +103,22 @@ struct Layout {
 }
 
 impl Layout {
-    /// The layout of the filters of a shard with `seeds` seeds and `bucket_bits` bucket bits;
-    /// `None` when its sizes overflow.
-    fn of(seeds: u64, bucket_bits: u32) -> Option<Self> {
+    /// The layout of the filters of a shard with `seeds` seeds, `bucket_bits` bucket bits and
+    /// key widths `widths`; `None` when its sizes overflow.
+    fn of(seeds: u64, bucket_bits: u32, widths: KeyWidths) -> Option<Self> {
         let total = seeds.checked_mul(BITS_PER_SEED)?.div_ceil(256).max(1);
         let wanted = total
             .checked_mul(BLOCK_BYTES as u64)?
             .div_ceil(FILTER_BYTES);
+        // A key picks its filter by its top bits, so no tier may have fewer bits than that.
+        let top_bits = match widths.overflow {
+            0 => bucket_bits,
+            overflow => bucket_bits.min(overflow),
+        };
         let filters = wanted
             .checked_next_power_of_two()?
-            .min(1u64.checked_shl(bucket_bits)?);
+            .min(1u64.checked_shl(top_bits)?);
+        let used = filters.trailing_zeros();
         let blocks = total.div_ceil(filters);
         let stride = blocks
             .checked_mul(BLOCK_BYTES as u64)?
@@ -124,7 +131,8 @@ impl Layout {
         Some(Self {
             filters,
             blocks,
-            shift: TIER_KEY_BITS - filters.trailing_zeros(),
+            widths,
+            shifts: [widths.main, widths.overflow].map(|bits| bits.saturating_sub(used)),
             data_start,
             stride,
             file_bytes,
@@ -133,8 +141,20 @@ impl Layout {
 
     /// The layout of the filters of the shard with the seeds `seed_file`.
     fn of_shard(seed_file: &SeedFile) -> Result<Self, IndexError> {
-        Self::of(seed_file.seed_count(), seed_file.bucket_bits())
-            .ok_or_else(|| IndexError::Input("too many seeds for a filter".into()))
+        Self::of(
+            seed_file.seed_count(),
+            seed_file.bucket_bits(),
+            seed_file.widths(),
+        )
+        .ok_or_else(|| IndexError::Input("too many seeds for a filter".into()))
+    }
+
+    /// The filter of a seed key: the top bits of its key within its tier. The mask keeps every key
+    /// within the filters, and picks the one filter after a shift of 64, which leaves all bits.
+    #[inline(always)]
+    fn filter_of(&self, key: u64) -> usize {
+        let shift = self.shifts[usize::from(self.widths.is_overflow(key))];
+        (self.widths.payload(key).wrapping_shr(shift) as usize) & (self.filters as usize - 1)
     }
 
     /// Where filter `filter` starts in the file.
@@ -273,7 +293,7 @@ impl KeyFilter {
             }
             map
         };
-        let layout = (Layout::of(wanted.seeds, wanted.bucket_bits))
+        let layout = (Layout::of(wanted.seeds, wanted.bucket_bits, seed_file.widths()))
             .ok_or_else(|| failed("cannot fit an index of this size"))?;
         let crcs = read_header(&map, wanted, &layout).map_err(failed)?;
         if map.len() as u64 != layout.file_bytes {
@@ -312,7 +332,7 @@ impl KeyFilter {
     #[inline]
     fn may_hold_scalar(&self, key: u64) -> bool {
         let layout = &self.layout;
-        let filter = tier_key(key) >> layout.shift;
+        let filter = layout.filter_of(key) as u64;
         let (block, bits) = place_of(key, layout.blocks);
         match &self.blocks {
             Blocks::Built(blocks) => {
@@ -403,13 +423,12 @@ impl KeyFilter {
 
         let layout = &self.layout;
         let (base, filter_stride) = self.raw_blocks();
-        let filter = (tier_key(key) >> layout.shift) as usize;
+        let filter = layout.filter_of(key);
         let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let block = (((u128::from(mixed) * u128::from(layout.blocks)) >> 64) as u64) as usize;
         let low = (mixed as u32) ^ ((mixed >> 32) as u32);
-        // SAFETY: `filter < layout.filters` (since `tier_key(key) < 2^TIER_KEY_BITS` and
-        // `shift = TIER_KEY_BITS - filters.trailing_zeros()`) and `block < layout.blocks`, so
-        // `ptr..ptr + BLOCK_BYTES` lies strictly within the backing buffer.
+        // SAFETY: `filter < layout.filters`, as `filter_of` masks it, and `block < layout.blocks`,
+        // so `ptr..ptr + BLOCK_BYTES` lies strictly within the backing buffer.
         let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
         let salts = unsafe { _mm256_loadu_si256(SALTS.as_ptr().cast()) };
         let ones = _mm256_set1_epi32(1);
@@ -431,7 +450,6 @@ impl KeyFilter {
         let layout = &self.layout;
         let (base, filter_stride) = self.raw_blocks();
         let blocks = layout.blocks;
-        let shift = layout.shift;
         // SAFETY: `SALTS` is `[u32; 8]` (32 readable bytes).
         let salts = unsafe { _mm256_loadu_si256(SALTS.as_ptr().cast()) };
         let ones = _mm256_set1_epi32(1);
@@ -444,7 +462,7 @@ impl KeyFilter {
             let prime = len.min(PREFETCH_AHEAD);
             for (i, &hash) in chunk[..prime].iter().enumerate() {
                 let key = seed_key(hash);
-                let filter = (tier_key(key) >> shift) as usize;
+                let filter = layout.filter_of(key);
                 let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
                 // SAFETY: `filter < layout.filters` and `block < layout.blocks`, keeping
@@ -458,7 +476,7 @@ impl KeyFilter {
             for i in 0..steady {
                 let next = i + PREFETCH_AHEAD;
                 let next_key = seed_key(chunk[next]);
-                let filter = (tier_key(next_key) >> shift) as usize;
+                let filter = layout.filter_of(next_key);
                 let mixed = next_key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
                 // SAFETY: `filter < layout.filters` and `block < layout.blocks`.
@@ -497,7 +515,6 @@ impl KeyFilter {
         let layout = &self.layout;
         let (base, filter_stride) = self.raw_blocks();
         let blocks = layout.blocks;
-        let shift = layout.shift;
         let mut ptrs = [std::ptr::null::<u8>(); RING];
         let mut lows = [0u32; RING];
 
@@ -506,7 +523,7 @@ impl KeyFilter {
             let prime = len.min(PREFETCH_AHEAD);
             for (i, &hash) in chunk[..prime].iter().enumerate() {
                 let key = seed_key(hash);
-                let filter = (tier_key(key) >> shift) as usize;
+                let filter = layout.filter_of(key);
                 let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
                 // SAFETY: `filter < layout.filters` and `block < layout.blocks`.
@@ -520,7 +537,7 @@ impl KeyFilter {
             for i in 0..steady {
                 let next = i + PREFETCH_AHEAD;
                 let next_key = seed_key(chunk[next]);
-                let filter = (tier_key(next_key) >> shift) as usize;
+                let filter = layout.filter_of(next_key);
                 let mixed = next_key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
                 // SAFETY: `filter < layout.filters` and `block < layout.blocks`.
@@ -571,7 +588,6 @@ impl KeyFilter {
         let layout = &self.layout;
         let (base, filter_stride) = self.raw_blocks();
         let blocks = layout.blocks;
-        let shift = layout.shift;
         // SAFETY: `SALTS` is `[u32; 8]` (32 readable bytes).
         let salts = unsafe { _mm256_loadu_si256(SALTS.as_ptr().cast()) };
         let ones = _mm256_set1_epi32(1);
@@ -583,7 +599,7 @@ impl KeyFilter {
             let len = chunk.len();
             let prime = len.min(PREFETCH_AHEAD);
             for (i, &(key, _)) in chunk.iter().enumerate() {
-                let filter = (tier_key(key) >> shift) as usize;
+                let filter = layout.filter_of(key);
                 let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
                 // SAFETY: `filter < layout.filters` and `block < layout.blocks`, keeping
@@ -619,7 +635,6 @@ impl KeyFilter {
         let layout = &self.layout;
         let (base, filter_stride) = self.raw_blocks();
         let blocks = layout.blocks;
-        let shift = layout.shift;
         let mut ptrs = [std::ptr::null::<u8>(); PROBE_CHUNK];
         let mut lows = [0u32; PROBE_CHUNK];
 
@@ -627,7 +642,7 @@ impl KeyFilter {
             let len = chunk.len();
             let prime = len.min(PREFETCH_AHEAD);
             for (i, &(key, _)) in chunk.iter().enumerate() {
-                let filter = (tier_key(key) >> shift) as usize;
+                let filter = layout.filter_of(key);
                 let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
                 // SAFETY: `filter < layout.filters` and `block < layout.blocks`.
@@ -706,15 +721,14 @@ fn build_filter(
     let blocks: Vec<[AtomicU32; 8]> = (0..layout.blocks).map(|_| Default::default()).collect();
     let insert_tier =
         |overflow: bool, tier_filters: u64, tier_index: u64| -> Result<(), IndexError> {
-            let bucket_bits = if overflow {
-                seed_file.overflow_bucket_bits()
-            } else {
-                seed_file.bucket_bits()
+            let (bucket_bits, key_bits) = match overflow {
+                true => (seed_file.overflow_bucket_bits(), layout.widths.overflow),
+                false => (seed_file.bucket_bits(), layout.widths.main),
             };
             if bucket_bits == 0 {
                 return Ok(());
             }
-            let check_bits = TIER_KEY_BITS - bucket_bits;
+            let check_bits = key_bits - bucket_bits;
             let total_buckets = 1u64 << bucket_bits;
             let (first, count) = if total_buckets >= tier_filters {
                 let per = (total_buckets / tier_filters) as u32;
@@ -732,10 +746,10 @@ fn build_filter(
                     let mut visit = |bucket: u32, part: crate::index::SketchBucket<'_>| {
                         for place in 0..part.len() {
                             let raw = (u64::from(bucket) << check_bits) | part.check(place);
-                            if (raw >> layout.shift) != filter {
+                            let key = tagged_key(overflow, raw);
+                            if layout.filter_of(key) as u64 != filter {
                                 continue;
                             }
-                            let key = tagged_key(overflow, raw);
                             let (block, bits) = place_of(key, layout.blocks);
                             for (word, bit) in blocks[block as usize].iter().zip(bits) {
                                 word.fetch_or(bit, Ordering::Relaxed);
@@ -857,6 +871,7 @@ fn read_header(bytes: &[u8], wanted: Identity, layout: &Layout) -> Result<Vec<u3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::TIER_KEY_BITS;
     use crate::seeds::SeedScheme;
     use crate::test_support::{gated_shard, random_bases, rng, shard_with_scheme, test_shard};
 
@@ -1161,9 +1176,9 @@ mod tests {
         // Single-missing-lane check: verify that clearing any 1 of the 8 bits in a key's block
         // causes both `may_hold` and `filter_batch` to return false (catches lane-order or
         // testc argument-order bugs).
-        let layout = Layout::of(100, 8).unwrap();
+        let layout = Layout::of(100, 8, SeedScheme::default().tier_widths()).unwrap();
         let test_key = tagged_key(false, 0x0123_4567_89ab);
-        let filter_idx = (tier_key(test_key) >> layout.shift) as usize;
+        let filter_idx = layout.filter_of(test_key);
         let (block_idx, bits) = place_of(test_key, layout.blocks);
         let flat = filter_idx * layout.blocks as usize + block_idx as usize;
         let mut full_blocks = vec![[0u32; 8]; (layout.filters * layout.blocks) as usize];

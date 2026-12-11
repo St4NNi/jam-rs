@@ -462,16 +462,20 @@ impl SeedSpill {
         }
         let (colors, main_seeds, overflow_seeds, entry_seed_locations) =
             count_color_sets(&self.main_paths, &self.overflow_paths, entries)?;
-        let bucket_bits =
-            u32::from(forced_bucket_bits.unwrap_or_else(|| choose_bucket_bits(main_seeds)));
+        let widths = parameters.key_widths();
+        let bucket_bits = match forced_bucket_bits {
+            Some(bits) => u32::from(bits),
+            None => u32::from(choose_bucket_bits(main_seeds)).min(widths.main),
+        };
         let overflow_bucket_bits = if overflow_seeds == 0 {
             0
         } else {
-            u32::from(choose_bucket_bits(overflow_seeds))
+            u32::from(choose_bucket_bits(overflow_seeds)).min(widths.overflow)
         };
         let shape = SeedFileShape {
             bucket_bits,
             overflow_bucket_bits,
+            widths,
             page_bits: u32::from(parameters.page_bits),
             gate_ranks: parameters.scheme.gate_ranks,
             entries,

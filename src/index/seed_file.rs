@@ -14,7 +14,7 @@ use super::color_offsets::{
 use super::manifest::Parameters;
 use super::pages::{BucketSlot, PartTable};
 use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
-use crate::seeds::RANK_COUNT;
+use crate::seeds::{KeyWidths, OVERFLOW_TAG, RANK_COUNT};
 use crate::storage::{ReadAt, read_exact_ahead, will_need_ranges};
 use integer_encoding::VarInt;
 use std::ops::Range;
@@ -24,14 +24,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Bits of a seed's hash stored within one tier (bucket bits, then check value).
 pub const TIER_KEY_BITS: u32 = 44;
 
-/// Bits of a tagged seed key: bit 44 selects the overflow tier, bits 0..44 hold the tier key.
-pub const SEED_KEY_BITS: u32 = TIER_KEY_BITS + 1;
-
-/// Bit set in a tagged seed key when the hash belongs to the overflow tier (`hash >> 60 != 0`).
-pub(crate) const OVERFLOW_KEY_BIT: u64 = 1u64 << TIER_KEY_BITS;
-
 /// Mask for the 44-bit key within a tier.
-const TIER_KEY_MASK: u64 = OVERFLOW_KEY_BIT - 1;
+const TIER_KEY_MASK: u64 = (1 << TIER_KEY_BITS) - 1;
 
 /// Bits of the 44-bit hash slice that move to the low end so the top bits select even buckets.
 const KEY_TAIL_BITS: u32 = TIER_KEY_BITS - MAX_BUCKET_BITS as u32;
@@ -45,25 +39,25 @@ pub fn is_overflow_hash(hash: u64) -> bool {
 /// Whether a tagged seed key belongs to the overflow tier.
 #[inline]
 pub fn is_overflow_key(key: u64) -> bool {
-    (key & OVERFLOW_KEY_BIT) != 0
+    (key & OVERFLOW_TAG) != 0
 }
 
-/// The 44-bit key within its tier for a tagged seed key.
+/// The key within its tier for a tagged seed key.
 #[inline]
 pub fn tier_key(key: u64) -> u64 {
-    key & TIER_KEY_MASK
+    key & !OVERFLOW_TAG
 }
 
-/// Tags a 44-bit tier key with its tier flag.
+/// Tags a key within its tier with its tier flag.
 #[inline]
 pub fn tagged_key(overflow: bool, raw: u64) -> u64 {
-    (u64::from(overflow) << TIER_KEY_BITS) | (raw & TIER_KEY_MASK)
+    (u64::from(overflow) << 63) | raw
 }
 
-/// The 45-bit tagged key of a seed or query k-mer hash:
-/// - Main tier (`hash >> 60 == 0`): bit 44 is 0, bits 0..44 hold bits 4..48 from the MSB
+/// The tagged key of a seed or query k-mer hash:
+/// - Main tier (`hash >> 60 == 0`): bit 63 is 0, bits 0..44 hold bits 4..48 from the MSB
 ///   (bits 59..16), rotated so uniform lower bits select buckets.
-/// - Overflow tier (`hash >> 60 != 0`): bit 44 is 1, bits 0..44 hold bits 0..44 from the MSB
+/// - Overflow tier (`hash >> 60 != 0`): bit 63 is 1, bits 0..44 hold bits 0..44 from the MSB
 ///   (bits 63..20), rotated so uniform lower bits select buckets.
 #[inline]
 pub fn seed_key(hash: u64) -> u64 {
@@ -71,7 +65,7 @@ pub fn seed_key(hash: u64) -> u64 {
         let top = hash >> (64 - TIER_KEY_BITS);
         let tail = top >> (TIER_KEY_BITS - KEY_TAIL_BITS);
         let raw = ((top << KEY_TAIL_BITS) & TIER_KEY_MASK) | tail;
-        OVERFLOW_KEY_BIT | raw
+        OVERFLOW_TAG | raw
     } else {
         let top = (hash >> (64 - 4 - TIER_KEY_BITS)) & TIER_KEY_MASK;
         let tail = top >> (TIER_KEY_BITS - KEY_TAIL_BITS);
@@ -118,6 +112,8 @@ pub(crate) const KEY_KIND_AT: usize = GATE_RANKS_AT + 2;
 pub(crate) const FILTER_KIND_AT: usize = GATE_RANKS_AT + 3;
 pub(crate) const FILTER_BITS_AT: usize = GATE_RANKS_AT + 4;
 pub(crate) const OVERFLOW_KEY_AT: usize = GATE_RANKS_AT + 5;
+/// The bits that the keys of a tier may have.
+pub(crate) const KEY_WIDTHS: std::ops::RangeInclusive<u32> = 8..=64;
 /// Seed keys are rotated hash bits, as `seed_key` builds them.
 pub(crate) const ROTATED_HASH: u8 = 1;
 /// The overflow filter is a split-block Bloom filter.
@@ -172,18 +168,23 @@ const BLOOM_SALTS: [u32; 8] = [
     0x5c6b_fb31,
 ];
 
-/// Compact in-RAM split-block Bloom filter over 44-bit overflow tier keys.
+/// Compact in-RAM split-block Bloom filter over the keys of the overflow tier.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct OverflowFilter {
-    blocks: Vec<[u32; 8]>,
+    blocks: Vec<BloomBlock>,
 }
+
+/// One 256-bit block of the overflow filter, aligned so that it never spans two cache lines.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[repr(C, align(32))]
+struct BloomBlock([u32; 8]);
 
 impl OverflowFilter {
     /// An empty filter sized for `overflow_seeds` keys (0 blocks when there are none).
     pub(crate) fn new(overflow_seeds: u64) -> Self {
         let blocks = Self::block_count(overflow_seeds);
         Self {
-            blocks: vec![[0u32; 8]; blocks],
+            blocks: vec![BloomBlock::default(); blocks],
         }
     }
 
@@ -204,14 +205,14 @@ impl OverflowFilter {
         (self.blocks.len() * BLOOM_BLOCK_BYTES) as u64
     }
 
-    /// Inserts a 44-bit overflow tier key.
+    /// Inserts a key of the overflow tier.
     #[inline]
     pub(crate) fn insert(&mut self, raw_key: u64) {
         if self.blocks.is_empty() {
             return;
         }
         let (block, bits) = bloom_place(raw_key, self.blocks.len());
-        let words = &mut self.blocks[block];
+        let words = &mut self.blocks[block].0;
         for (word, bit) in words.iter_mut().zip(bits) {
             *word |= bit;
         }
@@ -235,7 +236,7 @@ impl OverflowFilter {
             return false;
         }
         let (block, bits) = bloom_place(raw_key, self.blocks.len());
-        let words = &self.blocks[block];
+        let words = &self.blocks[block].0;
         // Each `bits[i]` has a single bit set, so `(!words[i] & bits[i]) == 0` iff that bit is 1.
         let missing = (!words[0] & bits[0])
             | (!words[1] & bits[1])
@@ -260,7 +261,7 @@ impl OverflowFilter {
         #[cfg(target_endian = "big")]
         {
             for block in &self.blocks {
-                for word in block {
+                for word in &block.0 {
                     write(&word.to_le_bytes())?;
                 }
             }
@@ -283,15 +284,15 @@ impl OverflowFilter {
         if expected == 0 {
             return Ok(Self { blocks: Vec::new() });
         }
-        let mut blocks = vec![[0u32; 8]; expected];
-        let raw = bytemuck::cast_slice_mut::<[u32; 8], u8>(&mut blocks);
+        let mut blocks = vec![BloomBlock::default(); expected];
+        let raw = bytemuck::cast_slice_mut::<BloomBlock, u8>(&mut blocks);
         read_exact_ahead(source, section.start, raw)?;
         if crc32fast::hash(raw) != expected_crc {
             return Err(IndexError::Checksum("seeds overflow filter".into()));
         }
         #[cfg(target_endian = "big")]
         for block in &mut blocks {
-            for word in block {
+            for word in &mut block.0 {
                 *word = u32::from_le(*word);
             }
         }
@@ -488,6 +489,8 @@ pub struct SeedFile {
     header: [u8; SEED_HEADER_BYTES],
     bucket_bits: u32,
     overflow_bucket_bits: u32,
+    /// Bits of the keys of each tier.
+    widths: KeyWidths,
     page_bits: u32,
     entries: u64,
     main_seeds: u64,
@@ -532,17 +535,18 @@ impl SeedFile {
         let page_count = |index: usize| u32_at(&header, PAGES_AT + 4 * index).unwrap_or(0) as usize;
         let bucket_bits = u32::from(header[BUCKET_BITS_AT]);
         let overflow_bucket_bits = u32::from(header[OVERFLOW_BUCKET_BITS_AT]);
+        let widths = header_widths(&header);
         let page_bits = u32::from(header[PAGE_BITS_AT]);
         let bucket_range = u32::from(MIN_BUCKET_BITS)..=u32::from(MAX_BUCKET_BITS);
         let overflow_seeds = field(OVERFLOW_SEEDS_AT);
         let overflow_valid = if overflow_seeds == 0 {
             overflow_bucket_bits == 0
         } else {
-            bucket_range.contains(&overflow_bucket_bits)
+            bucket_range.contains(&overflow_bucket_bits) && overflow_bucket_bits <= widths.overflow
         };
         if !bucket_range.contains(&bucket_bits)
+            || bucket_bits > widths.main
             || !overflow_valid
-            || u32::from(header[KEY_BITS_AT]) != TIER_KEY_BITS
             || !PAGE_BITS.contains(&page_bits)
         {
             return Err(IndexError::format("seeds file parameters"));
@@ -704,6 +708,7 @@ impl SeedFile {
             header,
             bucket_bits,
             overflow_bucket_bits,
+            widths,
             page_bits,
             entries: field(ENTRIES_AT),
             main_seeds: field(MAIN_SEEDS_AT),
@@ -747,22 +752,27 @@ impl SeedFile {
         self.overflow_bucket_bits
     }
 
+    /// Bits of the keys of each tier.
+    pub fn widths(&self) -> KeyWidths {
+        self.widths
+    }
+
     /// The bucket of a main-tier key: its top bits.
     pub fn bucket(&self, key: u64) -> u32 {
-        (tier_key(key) >> (TIER_KEY_BITS - self.bucket_bits)) as u32
+        (key >> (self.widths.main - self.bucket_bits)) as u32
     }
 
     /// The check value of a main-tier key: its bits after the bucket bits.
     fn check(&self, key: u64) -> u64 {
-        tier_key(key) & ((1u64 << (TIER_KEY_BITS - self.bucket_bits)) - 1)
+        key & ((1u64 << (self.widths.main - self.bucket_bits)) - 1)
     }
 
     fn overflow_bucket(&self, raw_key: u64) -> u32 {
-        (raw_key >> (TIER_KEY_BITS - self.overflow_bucket_bits)) as u32
+        (raw_key >> (self.widths.overflow - self.overflow_bucket_bits)) as u32
     }
 
     fn overflow_check(&self, raw_key: u64) -> u64 {
-        raw_key & ((1u64 << (TIER_KEY_BITS - self.overflow_bucket_bits)) - 1)
+        raw_key & ((1u64 << (self.widths.overflow - self.overflow_bucket_bits)) - 1)
     }
 
     /// Entries of the shard.
@@ -804,8 +814,8 @@ impl SeedFile {
     /// Whether the in-RAM overflow filter allows `key`; always true for main-tier keys.
     #[inline]
     pub fn may_hold_key(&self, key: u64) -> bool {
-        if is_overflow_key(key) {
-            self.overflow_filter.may_hold(tier_key(key))
+        if self.widths.is_overflow(key) {
+            self.overflow_filter.may_hold(self.widths.payload(key))
         } else {
             true
         }
@@ -814,8 +824,8 @@ impl SeedFile {
     /// Prefetches the in-RAM overflow filter block for `key` if it is an overflow-tier key.
     #[inline]
     pub fn prefetch_key(&self, key: u64) {
-        if is_overflow_key(key) {
-            self.overflow_filter.prefetch(tier_key(key));
+        if self.widths.is_overflow(key) {
+            self.overflow_filter.prefetch(self.widths.payload(key));
         }
     }
 
@@ -881,7 +891,7 @@ impl SeedFile {
         if !keys.is_sorted() {
             return Err(IndexError::Input("seed keys to look up must ascend".into()));
         }
-        let split = keys.partition_point(|&key| !is_overflow_key(key));
+        let split = keys.partition_point(|&key| !self.widths.is_overflow(key));
         let main_keys = &keys[..split];
         let overflow_keys = &keys[split..];
         let mut found = vec![None; keys.len()];
@@ -909,9 +919,9 @@ impl SeedFile {
             let mut candidates: Vec<(usize, u64)> = Vec::new();
             for (offset, &key) in overflow_keys.iter().enumerate() {
                 if let Some(&ahead) = overflow_keys.get(offset + PREFETCH_AHEAD) {
-                    self.overflow_filter.prefetch(tier_key(ahead));
+                    self.overflow_filter.prefetch(self.widths.payload(ahead));
                 }
-                let raw = tier_key(key);
+                let raw = self.widths.payload(key);
                 if self.overflow_filter.may_hold(raw) {
                     candidates.push((split + offset, raw));
                 }
@@ -952,7 +962,7 @@ impl SeedFile {
         buckets: &[u32],
         mut visit: impl FnMut(u32, SketchBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
-        let check_bits = TIER_KEY_BITS - self.bucket_bits;
+        let check_bits = self.widths.main - self.bucket_bits;
         let (ranges, slots) = Self::bucket_ranges(&self.sketch, self.sections[0].start, buckets)?;
         self.read_checked_ranges(
             &self.sections[0],
@@ -978,7 +988,7 @@ impl SeedFile {
                 Err(IndexError::Input("no overflow sketch buckets".into()))
             };
         };
-        let check_bits = TIER_KEY_BITS - self.overflow_bucket_bits;
+        let check_bits = self.widths.overflow - self.overflow_bucket_bits;
         let (ranges, slots) = Self::bucket_ranges(table, self.sections[1].start, buckets)?;
         self.read_checked_ranges(
             &self.sections[1],
@@ -1999,14 +2009,15 @@ pub(crate) fn header_sections(
     }
     let field = |at: usize| u64_at(header, at).unwrap_or_default();
     let gate_ranks = header_gate(header);
-    let overflow_key = u32::from(header[OVERFLOW_KEY_AT]);
+    let widths = header_widths(header);
     let encoded = header[KEY_KIND_AT] == ROTATED_HASH
         && header[FILTER_KIND_AT] == SPLIT_BLOOM
         && header[FILTER_BITS_AT] == FILTER_BITS
-        && gate_ranks <= RANK_COUNT;
+        && gate_ranks <= RANK_COUNT
+        && KEY_WIDTHS.contains(&widths.main);
     let tiers = match gate_ranks {
-        0 => field(OVERFLOW_SEEDS_AT) == 0 && overflow_key == 0,
-        _ => overflow_key == TIER_KEY_BITS,
+        0 => field(OVERFLOW_SEEDS_AT) == 0 && widths.overflow == 0,
+        _ => KEY_WIDTHS.contains(&widths.overflow),
     };
     if !encoded || !tiers {
         return Err(IndexError::format("seeds file encoding"));
@@ -2024,23 +2035,26 @@ fn header_gate(header: &[u8; SEED_HEADER_BYTES]) -> u16 {
     u16::from_le_bytes([header[GATE_RANKS_AT], header[GATE_RANKS_AT + 1]])
 }
 
+/// The key widths of both tiers, from a seeds file header.
+fn header_widths(header: &[u8; SEED_HEADER_BYTES]) -> KeyWidths {
+    KeyWidths {
+        main: u32::from(header[KEY_BITS_AT]),
+        overflow: u32::from(header[OVERFLOW_KEY_AT]),
+    }
+}
+
 /// Checks that a header checked by `header_sections` matches the parameters of its manifest.
 pub(crate) fn check_parameters(
     header: &[u8; SEED_HEADER_BYTES],
     parameters: &Parameters,
 ) -> Result<(), IndexError> {
-    let overflow_key = match parameters.scheme.gate_ranks {
-        0 => 0,
-        _ => TIER_KEY_BITS as u8,
-    };
     let same = header_gate(header) == parameters.scheme.gate_ranks
         && header[KEY_KIND_AT] == parameters.key_kind
         && header[FILTER_KIND_AT] == parameters.filter_kind
         && header[FILTER_BITS_AT] == parameters.filter_bits
         && header[PAGE_BITS_AT] == parameters.page_bits
         && header[BUCKET_BITS_AT] == parameters.bucket_bits
-        && u32::from(header[KEY_BITS_AT]) == TIER_KEY_BITS
-        && header[OVERFLOW_KEY_AT] == overflow_key;
+        && header_widths(header) == parameters.key_widths();
     match same {
         true => Ok(()),
         false => Err(IndexError::format(

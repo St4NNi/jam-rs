@@ -11,10 +11,10 @@ use super::seed_file::{
     BUCKET_BITS_AT, CRCS_AT, ENTRIES_AT, FILTER_BITS, FILTER_BITS_AT, FILTER_KIND_AT,
     GATE_RANKS_AT, HEADER_BYTES, HEADER_CRC_AT, KEY_BITS_AT, KEY_KIND_AT, MAGIC, MANIFEST_AT,
     OVERFLOW_BUCKET_BITS_AT, OVERFLOW_KEY_AT, OverflowFilter, PAGE_BITS, PAGE_BITS_AT, PAGES_AT,
-    ROTATED_HASH, SECTIONS, SECTIONS_AT, SEED_HEADER_BYTES, SPLIT_BLOOM, TIER_KEY_BITS, VERSION,
-    VERSION_AT,
+    ROTATED_HASH, SECTIONS, SECTIONS_AT, SEED_HEADER_BYTES, SPLIT_BLOOM, VERSION, VERSION_AT,
 };
 use super::{AtPath, IndexError};
+use crate::seeds::KeyWidths;
 use crate::storage::S3MultipartUpload;
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -32,6 +32,8 @@ pub(crate) struct SeedFileShape {
     pub(crate) bucket_bits: u32,
     /// Overflow bucket bits (0 when there are no overflow seeds).
     pub(crate) overflow_bucket_bits: u32,
+    /// Bits of the keys of each tier, at least the bucket bits of the tier.
+    pub(crate) widths: KeyWidths,
     /// Bytes per page, as a power of two.
     pub(crate) page_bits: u32,
     /// The gate ranks of the seed scheme (0 when k > w).
@@ -1269,14 +1271,14 @@ impl HeaderFields {
         header[VERSION_AT..VERSION_AT + 4].copy_from_slice(&VERSION.to_le_bytes());
         header[BUCKET_BITS_AT] = self.shape.bucket_bits as u8;
         header[OVERFLOW_BUCKET_BITS_AT] = self.shape.overflow_bucket_bits as u8;
-        header[KEY_BITS_AT] = TIER_KEY_BITS as u8;
+        header[KEY_BITS_AT] = self.shape.widths.main as u8;
         header[PAGE_BITS_AT] = self.shape.page_bits as u8;
         let gate = self.shape.gate_ranks;
         header[GATE_RANKS_AT..GATE_RANKS_AT + 2].copy_from_slice(&gate.to_le_bytes());
         header[KEY_KIND_AT] = ROTATED_HASH;
         header[FILTER_KIND_AT] = SPLIT_BLOOM;
         header[FILTER_BITS_AT] = FILTER_BITS;
-        header[OVERFLOW_KEY_AT] = if gate == 0 { 0 } else { TIER_KEY_BITS as u8 };
+        header[OVERFLOW_KEY_AT] = self.shape.widths.overflow as u8;
         let counts = [
             self.shape.entries,
             self.main_seeds,
@@ -1312,7 +1314,7 @@ mod tests {
     use super::*;
     use crate::index::buckets::{encode_locator_bucket, encode_sketch_bucket};
     use crate::index::seed_file::{
-        ColorSetId, SeedFile, encode_color_set, is_overflow_key, seed_key, tagged_key, tier_key,
+        ColorSetId, SeedFile, encode_color_set, header_sections, seed_key, tagged_key,
     };
     use crate::seeds::DEFAULT_GATE;
     use crate::storage::{LocalFile, ReadAt};
@@ -1324,10 +1326,15 @@ mod tests {
 
     const MAP_BYTES: u64 = 4 << 10;
     const TEST_ENTRIES: u32 = 5_000;
+    /// The key widths of the files of these tests, where a test names no others.
+    const WIDTHS: KeyWidths = KeyWidths {
+        main: 44,
+        overflow: 44,
+    };
 
     type Seeds = BTreeMap<u64, (u32, Vec<Vec<u32>>)>;
 
-    fn random_seeds(bucket_bits: u32) -> (Seeds, Vec<Vec<u32>>) {
+    fn random_seeds(bucket_bits: u32, widths: KeyWidths) -> (Seeds, Vec<Vec<u32>>) {
         let mut draws = rng(0x5eed + u64::from(bucket_bits));
         let multi_sets: Vec<Vec<u32>> = (0..300)
             .map(|_| {
@@ -1344,9 +1351,13 @@ mod tests {
             .collect();
         let mut seeds = Seeds::new();
         for index in 0..20_000 {
-            let raw = draws.random::<u64>() >> (64 - TIER_KEY_BITS);
-            let overflow = index % 10 == 0;
-            let key = tagged_key(overflow, raw);
+            let overflow = index % 10 == 0 && widths.overflow > 0;
+            let bits = if overflow {
+                widths.overflow
+            } else {
+                widths.main
+            };
+            let key = tagged_key(overflow, draws.random::<u64>() >> (64 - bits));
             let (id, count) = match draws.random_range(0..10) {
                 0 => {
                     let multi = draws.random_range(0..300u32);
@@ -1378,7 +1389,7 @@ mod tests {
     fn encode_group(group: &[GroupedSeed<'_>], check_bits: u32) -> (Vec<u8>, Vec<u8>) {
         let mut sketch = Vec::new();
         let checks: Vec<(u64, u32)> = (group.iter())
-            .map(|(key, (id, _))| (tier_key(**key) & ((1 << check_bits) - 1), *id))
+            .map(|(key, (id, _))| (**key & ((1 << check_bits) - 1), *id))
             .collect();
         encode_sketch_bucket(&checks, check_bits, &mut sketch);
         let seed_pairs: Vec<u32> = group.iter().map(|(_, (_, l))| l.len() as u32).collect();
@@ -1399,13 +1410,11 @@ mod tests {
         let path = directory.join(format!("seeds-{}", shape.page_bits));
         let _ = std::fs::remove_file(&path);
         let mut writer = SeedWriter::create(&path, directory, shape).unwrap();
-        let main: Vec<_> = seeds
-            .iter()
-            .filter(|(k, _)| !is_overflow_key(**k))
-            .collect();
-        let overflow: Vec<_> = seeds.iter().filter(|(k, _)| is_overflow_key(**k)).collect();
-        let check_bits = TIER_KEY_BITS - shape.bucket_bits;
-        let bucket_of = |key: &u64| tier_key(*key) >> check_bits;
+        let widths = shape.widths;
+        let (overflow, main): (Vec<_>, Vec<_>) =
+            seeds.iter().partition(|(k, _)| widths.is_overflow(**k));
+        let check_bits = widths.main - shape.bucket_bits;
+        let bucket_of = |key: &u64| *key >> check_bits;
         for group in main.chunk_by(|a, b| bucket_of(a.0) == bucket_of(b.0)) {
             let (sketch, locators) = encode_group(group, check_bits);
             writer
@@ -1414,10 +1423,10 @@ mod tests {
         }
         let mut filter = OverflowFilter::new(overflow.len() as u64);
         if shape.overflow_bucket_bits > 0 {
-            let ov_check_bits = TIER_KEY_BITS - shape.overflow_bucket_bits;
-            let ov_bucket_of = |key: &u64| tier_key(*key) >> ov_check_bits;
+            let ov_check_bits = widths.overflow - shape.overflow_bucket_bits;
+            let ov_bucket_of = |key: &u64| widths.payload(*key) >> ov_check_bits;
             for &(key, _) in &overflow {
-                filter.insert(tier_key(*key));
+                filter.insert(widths.payload(*key));
             }
             for group in overflow.chunk_by(|a, b| ov_bucket_of(a.0) == ov_bucket_of(b.0)) {
                 let (sketch, locators) = encode_group(group, ov_check_bits);
@@ -1441,12 +1450,19 @@ mod tests {
     #[test]
     fn seeds_read_back() {
         let directory = tempfile::tempdir().unwrap();
-        let cases = [(10, 16, true, 512), (12, 6, true, 8192), (8, 12, false, 1)];
-        for (bucket_bits, page_bits, locators, gate_ranks) in cases {
-            let (seeds, multi_sets) = random_seeds(bucket_bits);
+        let cases = [
+            (10, 16, true, 512, (45, 49)),
+            (12, 6, true, 8192, (61, 61)),
+            (8, 12, false, 1, (44, 44)),
+            (9, 10, true, 0, (64, 0)),
+        ];
+        for (bucket_bits, page_bits, locators, gate_ranks, (main, overflow)) in cases {
+            let widths = KeyWidths { main, overflow };
+            let (seeds, multi_sets) = random_seeds(bucket_bits, widths);
             let shape = SeedFileShape {
                 bucket_bits,
-                overflow_bucket_bits: 8,
+                overflow_bucket_bits: if overflow == 0 { 0 } else { 8 },
+                widths,
                 page_bits,
                 gate_ranks,
                 entries: u64::from(TEST_ENTRIES),
@@ -1471,7 +1487,7 @@ mod tests {
                 };
                 let seed = seed.unwrap();
                 assert_eq!(seed.color_set, ColorSetId(*id));
-                assert_eq!(seed.overflow, is_overflow_key(*key));
+                assert_eq!(seed.overflow, widths.is_overflow(*key));
                 let expected_entries: Vec<u32> = if *id < TEST_ENTRIES {
                     vec![*id]
                 } else {
@@ -1545,6 +1561,7 @@ mod tests {
         let shape = SeedFileShape {
             bucket_bits: 8,
             overflow_bucket_bits: 8,
+            widths: WIDTHS,
             page_bits: 12,
             gate_ranks: DEFAULT_GATE,
             entries: 2,
@@ -1578,10 +1595,11 @@ mod tests {
     #[test]
     fn mapped_reads_same() {
         let directory = tempfile::tempdir().unwrap();
-        let (seeds, multi_sets) = random_seeds(10);
+        let (seeds, multi_sets) = random_seeds(10, WIDTHS);
         let shape = SeedFileShape {
             bucket_bits: 10,
             overflow_bucket_bits: 8,
+            widths: WIDTHS,
             page_bits: 12,
             gate_ranks: DEFAULT_GATE,
             entries: u64::from(TEST_ENTRIES),
@@ -1632,7 +1650,7 @@ mod tests {
     #[test]
     fn large_unit_copied() {
         let directory = tempfile::tempdir().unwrap();
-        let check_bits = TIER_KEY_BITS - 8;
+        let check_bits = WIDTHS.main - 8;
         let in_five = (0..3_000u64).map(|at| (5 << check_bits) | (at * 7_919_993));
         let others = [1u64, 9, 200].map(|bucket| bucket << check_bits);
         let seeds: Seeds = (in_five.chain(others))
@@ -1641,6 +1659,7 @@ mod tests {
         let shape = SeedFileShape {
             bucket_bits: 8,
             overflow_bucket_bits: 0,
+            widths: WIDTHS,
             page_bits: 12,
             gate_ranks: DEFAULT_GATE,
             entries: 2,
@@ -1676,6 +1695,7 @@ mod tests {
         let shape = SeedFileShape {
             bucket_bits: 8,
             overflow_bucket_bits: 0,
+            widths: WIDTHS,
             page_bits: 10,
             gate_ranks: DEFAULT_GATE,
             entries: 2,
@@ -1683,7 +1703,7 @@ mod tests {
         };
         let file = write(directory.path(), &seeds, &[], shape);
         assert!(file.find_seeds(&[key]).unwrap()[0].is_some());
-        let check_bits = TIER_KEY_BITS - 8;
+        let check_bits = WIDTHS.main - 8;
         let mut bucket = Vec::new();
         encode_sketch_bucket(
             &[(key & ((1 << check_bits) - 1), 1)],
@@ -1702,10 +1722,11 @@ mod tests {
     #[test]
     fn damage_found() {
         let directory = tempfile::tempdir().unwrap();
-        let (seeds, multi_sets) = random_seeds(9);
+        let (seeds, multi_sets) = random_seeds(9, WIDTHS);
         let shape = SeedFileShape {
             bucket_bits: 9,
             overflow_bucket_bits: 8,
+            widths: WIDTHS,
             page_bits: 10,
             gate_ranks: DEFAULT_GATE,
             entries: u64::from(TEST_ENTRIES),
@@ -1726,9 +1747,13 @@ mod tests {
         }
         let cut = bytes[..bytes.len() - 1].to_vec();
         assert!(SeedFile::open(Arc::new(cut)).is_err());
-        // Unknown encodings, gates past the ranks and overflow seeds without a gate are refused.
+        // Unknown encodings, gates past the ranks, overflow seeds without a gate and key widths
+        // out of range or below the bucket bits are refused.
         let gate = |ranks: u16| ranks.to_le_bytes().to_vec();
         for (at, value) in [
+            (KEY_BITS_AT, vec![65]),
+            (KEY_BITS_AT, vec![8]),
+            (OVERFLOW_KEY_AT, vec![7]),
             (KEY_KIND_AT, vec![2]),
             (FILTER_KIND_AT, vec![0]),
             (FILTER_BITS_AT, vec![13]),
@@ -1751,10 +1776,11 @@ mod tests {
     #[test]
     fn verified_page_cache_skips_rehash_and_rejects_corruption() {
         let directory = tempfile::tempdir().unwrap();
-        let (seeds, multi_sets) = random_seeds(10);
+        let (seeds, multi_sets) = random_seeds(10, WIDTHS);
         let shape = SeedFileShape {
             bucket_bits: 10,
             overflow_bucket_bits: 8,
+            widths: WIDTHS,
             page_bits: 12,
             gate_ranks: DEFAULT_GATE,
             entries: u64::from(TEST_ENTRIES),
@@ -1974,10 +2000,11 @@ mod tests {
     #[test]
     fn hybrid_cold_batched_then_warm_mapped_and_mixed_batches() {
         let directory = tempfile::tempdir().unwrap();
-        let (seeds, multi_sets) = random_seeds(10);
+        let (seeds, multi_sets) = random_seeds(10, WIDTHS);
         let shape = SeedFileShape {
             bucket_bits: 10,
             overflow_bucket_bits: 8,
+            widths: WIDTHS,
             page_bits: 10,
             gate_ranks: DEFAULT_GATE,
             entries: u64::from(TEST_ENTRIES),
@@ -1995,7 +2022,7 @@ mod tests {
         // 1. First read of widely spaced sparse main keys (gaps > 8 KiB join_gap) is cold ->
         // submits multiple non-contiguous ranges in `read_ranges_at`, verifies CRCs, and marks
         // pages verified.
-        let main_count = keys.partition_point(|&k| !is_overflow_key(k));
+        let main_count = keys.partition_point(|&k| !WIDTHS.is_overflow(k));
         let stride = (main_count / 5).max(1);
         let sparse_idx: Vec<usize> = (0..main_count).step_by(stride).collect();
         let sparse_keys: Vec<u64> = sparse_idx.iter().map(|&i| keys[i]).collect();
@@ -2086,24 +2113,6 @@ mod tests {
     #[test]
     fn streaming_writer_matches_seed_writer_bit_for_bit() {
         let dir = tempfile::tempdir().unwrap();
-        let (seeds, multi_sets) = random_seeds(4);
-        let encoded_sets: Vec<Vec<u8>> = multi_sets
-            .iter()
-            .map(|set| {
-                let mut bytes = Vec::new();
-                encode_color_set(set, &mut bytes);
-                bytes
-            })
-            .collect();
-        let main: Vec<_> = seeds
-            .iter()
-            .filter(|(k, _)| !is_overflow_key(**k))
-            .collect();
-        let overflow: Vec<_> = seeds.iter().filter(|(k, _)| is_overflow_key(**k)).collect();
-        let mut filter = OverflowFilter::new(overflow.len() as u64);
-        for (key, _) in &overflow {
-            filter.insert(tier_key(**key));
-        }
         let manifest = b"sample-manifest-payload-for-parity-check";
         let (server, _) = crate::test_support::serve_store(dir.path());
         let s3_cfg = crate::storage::S3Config::new(
@@ -2116,29 +2125,50 @@ mod tests {
         .unwrap()
         .unsigned();
 
-        for (case_idx, (locators, has_ov)) in
-            [(true, true), (true, false), (false, true), (false, false)]
-                .into_iter()
-                .enumerate()
+        // Locators, overflow seeds, gate and key widths: asymmetric tiers, a tier of 41 bits and
+        // one of 64 bits come last.
+        let cases = [
+            (true, true, 640, (44, 44)),
+            (true, false, 0, (44, 0)),
+            (false, true, 8192, (44, 44)),
+            (false, false, 512, (44, 44)),
+            (true, true, 768, (46, 49)),
+            (true, false, 0, (41, 0)),
+            (false, false, 0, (64, 0)),
+        ];
+        for (case_idx, (locators, has_ov, gate_ranks, (main, overflow))) in
+            cases.into_iter().enumerate()
         {
+            let widths = KeyWidths { main, overflow };
+            let (seeds, multi_sets) = random_seeds(4, widths);
+            let encoded_sets: Vec<Vec<u8>> = (multi_sets.iter())
+                .map(|set| {
+                    let mut bytes = Vec::new();
+                    encode_color_set(set, &mut bytes);
+                    bytes
+                })
+                .collect();
+            let (overflow, main): (Vec<_>, Vec<_>) =
+                seeds.iter().partition(|(k, _)| widths.is_overflow(**k));
             let ov_bits = if has_ov { 3 } else { 0 };
             let shape = SeedFileShape {
                 bucket_bits: 4,
                 overflow_bucket_bits: ov_bits,
+                widths,
                 page_bits: 8,
-                gate_ranks: [640, 0, 8192, 512][case_idx],
+                gate_ranks,
                 entries: u64::from(TEST_ENTRIES),
                 locators,
             };
             let ref_path = dir.path().join(format!("ref-{case_idx}.jam"));
             let mut ref_w = SeedWriter::create(&ref_path, dir.path(), shape).unwrap();
-            let check_bits = TIER_KEY_BITS - shape.bucket_bits;
+            let check_bits = widths.main - shape.bucket_bits;
             let mut main_buckets = Vec::new();
             for bucket in 0..(1usize << shape.bucket_bits) {
                 let group: Vec<_> = main
                     .iter()
                     .copied()
-                    .filter(|(k, _)| (tier_key(**k) >> check_bits) as usize == bucket)
+                    .filter(|(k, _)| (**k >> check_bits) as usize == bucket)
                     .collect();
                 let (sk, loc) = encode_group(&group, check_bits);
                 ref_w.push_bucket(bucket, &sk, &loc).unwrap();
@@ -2146,29 +2176,35 @@ mod tests {
             }
             let mut ov_buckets = Vec::new();
             if has_ov {
-                let ov_check = TIER_KEY_BITS - ov_bits;
+                let ov_check = widths.overflow - ov_bits;
                 for bucket in 0..(1usize << ov_bits) {
                     let group: Vec<_> = overflow
                         .iter()
                         .copied()
-                        .filter(|(k, _)| (tier_key(**k) >> ov_check) as usize == bucket)
+                        .filter(|(k, _)| (widths.payload(**k) >> ov_check) as usize == bucket)
                         .collect();
                     let (sk, loc) = encode_group(&group, ov_check);
                     ref_w.push_overflow_bucket(bucket, &sk, &loc).unwrap();
                     ov_buckets.push((bucket, sk, loc));
                 }
             }
-            let active_filter = if has_ov {
-                filter.clone()
-            } else {
-                OverflowFilter::new(0)
-            };
+            let mut active_filter = OverflowFilter::new(0);
+            if has_ov {
+                active_filter = OverflowFilter::new(overflow.len() as u64);
+                for (key, _) in &overflow {
+                    active_filter.insert(widths.payload(**key));
+                }
+            }
             let ref_written = ref_w
                 .finish(&active_filter, encoded_sets.iter().map(Vec::as_slice))
                 .unwrap();
             let ref_sha = ref_written.sha256.clone();
             ref_written.append_manifest(manifest).unwrap();
             let ref_bytes = std::fs::read(&ref_path).unwrap();
+            let header = ref_bytes[..SEED_HEADER_BYTES].try_into().unwrap();
+            header_sections(header).unwrap();
+            let written = (header[KEY_BITS_AT], header[OVERFLOW_KEY_AT]);
+            assert_eq!(written, (widths.main as u8, widths.overflow as u8));
 
             // 1. StreamingSeedWriter -> local file (zero temp files).
             let file_path = dir.path().join(format!("stream-{case_idx}.jam"));

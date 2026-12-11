@@ -16,7 +16,7 @@ use super::locate_stage::{
     read_frequent_locations_by_slice, will_need_entry,
 };
 use super::located::LocatedEntry;
-use super::query::{LookupFilter, MadeLookups, QueryKmers, lookup_bound, lookups_bytes};
+use super::query::{LookupFilter, MadeLookups, QueryKmers, held_slot, lookup_bound, lookups_bytes};
 use super::seed_mismatches::{LookupPlan, lookup_plan, search_bound, target_length};
 use super::sketch_stage::{
     PossibleEntry, SketchLimits, SketchWork, held_seeds_filtered, held_seeds_sorted,
@@ -26,9 +26,7 @@ use super::times::{PartStart, PartTime, SearchTimes};
 use crate::FastMap;
 use crate::align::Interval;
 use crate::decide::DecisionRule;
-use crate::index::{
-    PackedSequence, SEED_KEY_BITS, SeedFile, SeedLocation, Shard, StoredSeed, seed_key,
-};
+use crate::index::{PackedSequence, SeedFile, SeedLocation, Shard, StoredSeed, seed_key};
 use crate::loss::{MaxMiss, MissModel};
 use crate::seeds::{SeedScheme, Seeder, low_complexity_mask};
 use crate::storage::lock;
@@ -204,23 +202,23 @@ impl BatchParts<'_> {
     }
 }
 
-/// One bit for each value of the top bits of a seed key, set for the held keys, about 16 bits
-/// per held key: a lookup whose bit is clear is not held, so most lookups need no binary search.
+/// One bit for each value of the top bits of a hash of a seed key, set for the held keys, about 16
+/// bits per held key: a lookup whose bit is clear is not held, so most need no binary search.
 #[derive(Debug)]
 struct HeldBits {
     words: Vec<u64>,
-    /// Right shift of a seed key that gives its bit.
+    /// Right shift of the hash of a seed key that gives its bit, as `held_slot` takes it.
     shift: u32,
 }
 
 impl HeldBits {
     fn new(held: &[(u64, StoredSeed)]) -> Self {
         let slots = (held.len() as u64).saturating_mul(16).next_power_of_two();
-        let bits = slots.trailing_zeros().clamp(6, SEED_KEY_BITS);
-        let shift = SEED_KEY_BITS - bits;
+        let bits = slots.trailing_zeros().clamp(6, 64);
+        let shift = 64 - bits;
         let mut words = vec![0u64; 1 << (bits - 6)];
         for &(key, _) in held {
-            let slot = key >> shift;
+            let slot = held_slot(key, shift);
             words[(slot / 64) as usize] |= 1 << (slot % 64);
         }
         Self { words, shift }
@@ -229,7 +227,7 @@ impl HeldBits {
     /// Whether the seed key `key` may be held; false only when it is not.
     #[cfg(test)]
     fn may_hold(&self, key: u64) -> bool {
-        let slot = key >> self.shift;
+        let slot = held_slot(key, self.shift);
         (self.words[(slot / 64) as usize] >> (slot % 64)) & 1 == 1
     }
 }
@@ -1886,11 +1884,7 @@ mod tests {
     #[test]
     fn held_bits_exact() {
         let mut random = rng(0xb175);
-        let mut keys = |count| -> Vec<u64> {
-            (0..count)
-                .map(|_| random.random_range(0..1u64 << SEED_KEY_BITS))
-                .collect()
-        };
+        let mut keys = |count| -> Vec<u64> { (0..count).map(|_| random.random::<u64>()).collect() };
         let stored = StoredSeed {
             bucket: 0,
             place: 0,

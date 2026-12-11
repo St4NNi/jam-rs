@@ -140,6 +140,27 @@ pub struct KeyWidths {
     pub overflow: u32,
 }
 
+impl KeyWidths {
+    /// Whether the seed key `key` lies in the overflow tier. Only a gated scheme has that tier and
+    /// tags its keys in bit 63, above every key of either tier.
+    #[inline(always)]
+    pub fn is_overflow(self, key: u64) -> bool {
+        self.overflow != 0 && key >= OVERFLOW_TAG
+    }
+
+    /// The key within its tier: the seed key without the tag of the overflow tier.
+    #[inline(always)]
+    pub fn payload(self, key: u64) -> u64 {
+        match self.overflow {
+            0 => key,
+            _ => key & !OVERFLOW_TAG,
+        }
+    }
+}
+
+/// The tag of an overflow-tier seed key, so the keys of both tiers sort main tier first.
+pub(crate) const OVERFLOW_TAG: u64 = 1 << 63;
+
 /// A hashed canonical k-mer at a position of a sequence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Kmer {

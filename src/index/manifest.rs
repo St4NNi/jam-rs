@@ -6,11 +6,11 @@
 use super::IndexError;
 use super::packed::BLOCK_BYTES;
 use super::seed_file::{
-    FILTER_BITS, HEADER_BYTES, PAGE_BITS, ROTATED_HASH, SPLIT_BLOOM, check_parameters,
-    header_manifest, header_sections,
+    FILTER_BITS, HEADER_BYTES, PAGE_BITS, ROTATED_HASH, SPLIT_BLOOM, TIER_KEY_BITS,
+    check_parameters, header_manifest, header_sections,
 };
 use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
-use crate::seeds::SeedScheme;
+use crate::seeds::{KeyWidths, SeedScheme};
 use crate::storage::ReadAt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -70,7 +70,25 @@ impl Parameters {
         if encoding != (ROTATED_HASH, SPLIT_BLOOM, FILTER_BITS) {
             return Err(IndexError::Input("unknown key or filter encoding".into()));
         }
+        if u32::from(self.bucket_bits) > self.key_widths().main {
+            return Err(IndexError::Input(format!(
+                "bucket bits must not pass the {} bits of a main-tier key",
+                self.key_widths().main
+            )));
+        }
         Ok(())
+    }
+
+    /// The bits of the stored keys of each tier.
+    pub fn key_widths(&self) -> KeyWidths {
+        let overflow = match self.scheme.gate_ranks {
+            0 => 0,
+            _ => TIER_KEY_BITS,
+        };
+        KeyWidths {
+            main: TIER_KEY_BITS,
+            overflow,
+        }
     }
 }
 

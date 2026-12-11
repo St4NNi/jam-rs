@@ -499,7 +499,7 @@ impl<'a> LookupSink<'a> {
         match self.filter {
             LookupFilter::None => self.kept.push((hash, position)),
             LookupFilter::Held(words, shift) => {
-                let slot = seed_key(hash) >> shift;
+                let slot = held_slot(seed_key(hash), shift);
                 if (words[(slot / 64) as usize] >> (slot % 64)) & 1 != 0 {
                     self.keep((hash, position));
                 }
@@ -565,6 +565,13 @@ impl<'a> LookupSink<'a> {
             }
         }
     }
+}
+
+/// The bit of the seed key `key` in a `HeldBits` table of `64 - shift` bits: the top bits of a
+/// multiplicative hash of the whole key, so keys of any width and either tier spread evenly.
+#[inline(always)]
+pub(crate) fn held_slot(key: u64, shift: u32) -> u64 {
+    key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift
 }
 
 /// Whether the overflow filter of one of `files` allows the seed key `key`.
