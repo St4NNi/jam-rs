@@ -108,6 +108,36 @@ impl SeedScheme {
     pub fn expected_density(&self) -> f64 {
         cached_density(*self).unwrap_or(2.0 / (f64::from(self.w) + 1.0))
     }
+
+    /// The key widths of each tier, at least 8 bits: a gated main key holds the rank of its middle
+    /// 7-mer and both flanks, any other key 2 k bits, less one with odd k.
+    pub fn tier_widths(&self) -> KeyWidths {
+        let k = u32::from(self.k);
+        let strand = (2 * k - k % 2).max(8);
+        match self.gate_ranks {
+            0 => KeyWidths {
+                main: strand,
+                overflow: 0,
+            },
+            gate => {
+                let flanks = 2 * k.saturating_sub(RANK_BASES as u32);
+                let rank_bits = u16::BITS - (gate - 1).leading_zeros();
+                KeyWidths {
+                    main: (flanks + rank_bits).max(8),
+                    overflow: strand,
+                }
+            }
+        }
+    }
+}
+
+/// Bits of the stored seed keys of each tier: exact, reversible codes of canonical k-mers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct KeyWidths {
+    /// Bits of a main-tier key.
+    pub main: u32,
+    /// Bits of an overflow-tier key, or 0 without a rank gate, where all keys lie in the main tier.
+    pub overflow: u32,
 }
 
 /// A hashed canonical k-mer at a position of a sequence.
@@ -1132,6 +1162,21 @@ fn ranks() -> &'static [u16; 1 << 14] {
     })
 }
 
+/// The canonical 7-mer code of every rank, the inverse of `ranks`.
+#[cfg(test)]
+fn rank_codes() -> &'static [u16; RANK_COUNT as usize] {
+    static CODES: OnceLock<Box<[u16; RANK_COUNT as usize]>> = OnceLock::new();
+    CODES.get_or_init(|| {
+        let mut codes = Box::new([0u16; RANK_COUNT as usize]);
+        for (code, &rank) in ranks().iter().enumerate() {
+            if (code as u64) < reverse_code(code as u64, RANK_BASES) {
+                codes[usize::from(rank)] = code as u16;
+            }
+        }
+        codes
+    })
+}
+
 /// The window order of a k-mer that is its own anchor (k <= w, or 7 + (k - 7) mod w = k), for
 /// tests that plant a seed: order 0 is selected by every window that holds it.
 #[cfg(test)]
@@ -1226,6 +1271,96 @@ fn reverse_code(forward: u64, k: usize) -> u64 {
     word = ((word >> 4) & 0x0f0f_0f0f_0f0f_0f0f) | ((word & 0x0f0f_0f0f_0f0f_0f0f) << 4);
     word.swap_bytes() >> (64 - 2 * k)
 }
+
+/// The main-tier key of a k-mer of odd `k` bases read as `forward` and `reverse` (in either order)
+/// whose middle 7-mer has rank `rank`: the rank, then both flanks of the strand whose middle 7-mer
+/// is the canonical one. No 7-mer is its own reverse complement, so that strand is unique.
+#[inline(always)]
+pub(crate) fn rank_key(forward: u64, reverse: u64, rank: u16, k: usize) -> u64 {
+    let flank = k - RANK_BASES;
+    let middle = |word: u64| (word >> flank) & 0x3fff;
+    let word = if middle(forward) < middle(reverse) {
+        forward
+    } else {
+        reverse
+    };
+    let (left, right) = (word >> (flank + 2 * RANK_BASES), word & ((1 << flank) - 1));
+    (u64::from(rank) << (2 * flank)) | (left << flank) | right
+}
+
+/// The canonical k-mer of the main-tier key `key` of k-mers of odd `k` bases.
+#[cfg(test)]
+pub(crate) fn rank_word(key: u64, k: usize) -> u64 {
+    let flank = k - RANK_BASES;
+    let side = (1 << flank) - 1;
+    let middle = u64::from(rank_codes()[(key >> (2 * flank)) as usize]);
+    let left = (key >> flank) & side;
+    let word = (left << (flank + 2 * RANK_BASES)) | (middle << flank) | (key & side);
+    word.min(reverse_code(word, k))
+}
+
+/// The key of any other k-mer read as `forward` and `reverse` (in either order): with odd `k` the
+/// low bit of its middle base and both flanks of the strand whose middle base is A or C, as G and
+/// T complement them; with even `k` the canonical k-mer.
+#[inline(always)]
+pub(crate) fn strand_key(forward: u64, reverse: u64, k: usize) -> u64 {
+    if k.is_multiple_of(2) {
+        return forward.min(reverse);
+    }
+    let flank = k - 1;
+    let word = match (forward >> flank) & 2 {
+        0 => forward,
+        _ => reverse,
+    };
+    let (left, right) = (word >> (flank + 2), word & ((1 << flank) - 1));
+    (((word >> flank) & 1) << (2 * flank)) | (left << flank) | right
+}
+
+/// The canonical k-mer of the key `key` that `strand_key` gives k-mers of `k` bases.
+#[cfg(test)]
+pub(crate) fn strand_word(key: u64, k: usize) -> u64 {
+    if k.is_multiple_of(2) {
+        return key;
+    }
+    let flank = k - 1;
+    let side = (1 << flank) - 1;
+    let middle = (key >> (2 * flank)) & 1;
+    let word = (((key >> flank) & side) << (flank + 2)) | (middle << flank) | (key & side);
+    word.min(reverse_code(word, k))
+}
+
+/// Spreads keys of `width` bits (1 to 64) evenly over all their values, so the top bits of a key
+/// pick even buckets: the steps of splitmix64 within `width` bits, each of them invertible.
+#[inline(always)]
+pub(crate) fn mix_key(key: u64, width: u32) -> u64 {
+    let (mask, shift) = (u64::MAX >> (64 - width), width.div_ceil(2));
+    let mut mixed = key.wrapping_add(MIX_ADD) & mask;
+    mixed = (mixed ^ (mixed >> shift)).wrapping_mul(MIX_FIRST) & mask;
+    mixed = (mixed ^ (mixed >> shift)).wrapping_mul(MIX_SECOND) & mask;
+    mixed ^ (mixed >> shift)
+}
+
+/// The key of `width` bits that `mix_key` spreads to `mixed`. One xorshift undoes another, as the
+/// shift is at least half the width.
+#[cfg(test)]
+pub(crate) fn unmix_key(mixed: u64, width: u32) -> u64 {
+    let (mask, shift) = (u64::MAX >> (64 - width), width.div_ceil(2));
+    let mut key = mixed ^ (mixed >> shift);
+    key = key.wrapping_mul(UNMIX_SECOND) & mask;
+    key ^= key >> shift;
+    key = key.wrapping_mul(UNMIX_FIRST) & mask;
+    key ^= key >> shift;
+    key.wrapping_sub(MIX_ADD) & mask
+}
+
+// The increment and multipliers of splitmix64, and the inverses of the multipliers mod 2^64.
+const MIX_ADD: u64 = 0x9e37_79b9_7f4a_7c15;
+const MIX_FIRST: u64 = 0xbf58_476d_1ce4_e5b9;
+const MIX_SECOND: u64 = 0x94d0_49bb_1331_11eb;
+#[cfg(test)]
+const UNMIX_FIRST: u64 = 0x96de_1b17_3f11_9089;
+#[cfg(test)]
+const UNMIX_SECOND: u64 = 0x3196_42b2_d24d_8ec3;
 
 /// Stack block size for vectorized ASCII-to-2-bit conversion in clean runs.
 const CODE_BLOCK: usize = 256;

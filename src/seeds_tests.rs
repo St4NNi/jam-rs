@@ -1154,3 +1154,167 @@ fn entropy_strand_symmetric() {
         }
     }
 }
+
+/// Each canonical k-mer of `words` keeps one key of at most `width` bits on both strands, no other
+/// k-mer shares it, and it decodes to the k-mer again.
+fn assert_reversible(
+    words: &[u64],
+    k: usize,
+    width: u32,
+    key: impl Fn(u64, u64) -> u64,
+    word: impl Fn(u64) -> u64,
+) {
+    let mut keys = Vec::with_capacity(words.len());
+    for &canonical in words {
+        let reverse = reverse_code(canonical, k);
+        let packed = key(canonical, reverse);
+        assert_eq!(packed, key(reverse, canonical), "k {k} {canonical:#x}");
+        assert!(
+            width == 64 || packed >> width == 0,
+            "{packed:#x} past {width} bits"
+        );
+        assert_eq!(word(packed), canonical.min(reverse), "k {k} {canonical:#x}");
+        keys.push(packed);
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), words.len(), "k {k}: keys shared");
+}
+
+/// The ranks and their inverse keep their contents, which every stored key depends on.
+#[test]
+fn rank_tables_fixed() {
+    use sha2::{Digest, Sha256};
+    let digest = |values: &[u16]| {
+        let bytes: Vec<u8> = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        hex::encode(Sha256::digest(&bytes))
+    };
+    let ranks_digest = "c7982bae9ea295d7efbe557f40aca46d19e20ddf8ebfe2c002b24af6e6b727f2";
+    let codes_digest = "8b450cd1b9b7c102f10ef3c8d44bfe833ae8795a8658f4bdb5acf923f337caa4";
+    assert_eq!(digest(&ranks()[..]), ranks_digest);
+    assert_eq!(digest(&rank_codes()[..]), codes_digest);
+    for (rank, &code) in rank_codes().iter().enumerate() {
+        assert_eq!(usize::from(ranks()[usize::from(code)]), rank);
+        assert!(u64::from(code) < reverse_code(u64::from(code), RANK_BASES));
+    }
+}
+
+/// Every canonical 9-mer has a reversible key outside the main tier, and one in it under each gate
+/// that its middle 7-mer opens. Each rank holds 16 of them, so 8192 ranks fill all 17 bits.
+#[test]
+fn nine_mers_reversible() {
+    let k = 9;
+    let words: Vec<u64> = (0..1u64 << 18)
+        .filter(|&word| word < reverse_code(word, k))
+        .collect();
+    assert_eq!(words.len(), 131_072);
+    let gated = |gate_ranks| {
+        let scheme = SeedScheme {
+            gate_ranks,
+            ..SeedScheme::for_window(9, 9)
+        };
+        scheme.tier_widths()
+    };
+    let strand = |forward, reverse| strand_key(forward, reverse, k);
+    assert_reversible(&words, k, gated(1).overflow, strand, |key| {
+        strand_word(key, k)
+    });
+    let rank = |word: u64| ranks()[((word >> 2) & 0x3fff) as usize];
+    for gate in [1, 512, 768, 8192] {
+        let main: Vec<u64> = words.iter().copied().filter(|&w| rank(w) < gate).collect();
+        let width = gated(gate).main;
+        let key = |forward, reverse| rank_key(forward, reverse, rank(forward), k);
+        assert_reversible(&main, k, width, key, |key| rank_word(key, k));
+        assert_eq!(main.len(), 16 * usize::from(gate));
+    }
+    assert_eq!(gated(8192).main, 17);
+}
+
+/// Keys of longer k-mers, of palindromes of even k and of 32-mers with the top bit set keep the
+/// same contract within the exact widths of their tiers.
+#[test]
+fn long_keys_reversible() {
+    let widths = |k: u8, w: u16, gate_ranks: u16| {
+        let scheme = SeedScheme {
+            gate_ranks,
+            ..SeedScheme::for_window(k, w)
+        };
+        let widths = scheme.tier_widths();
+        (widths.main, widths.overflow)
+    };
+    assert_eq!(widths(21, 10, 0), (41, 0));
+    assert_eq!(widths(25, 100, 512), (45, 49));
+    assert_eq!(widths(25, 100, 768), (46, 49));
+    assert_eq!(widths(25, 100, 1024), (46, 49));
+    assert_eq!(widths(31, 100, 8192), (61, 61));
+    assert_eq!(widths(32, 7, 0), (64, 0));
+    assert_eq!(widths(9, 9, 1), (8, 17));
+    let canonical = |words: Vec<u64>, k: usize| {
+        let mut words: Vec<u64> = (words.into_iter())
+            .map(|word| word.min(reverse_code(word, k)))
+            .collect();
+        words.sort_unstable();
+        words.dedup();
+        words
+    };
+    let mut draws = rng(0x6b65_7973);
+    let palindromes = (0..1u64 << 10).map(|half| (half << 10) | reverse_code(half, 5));
+    let palindromes: Vec<u64> = palindromes.collect();
+    assert!(
+        palindromes
+            .iter()
+            .all(|&word| reverse_code(word, 10) == word)
+    );
+    for k in [21, 25, 31, 10, 32] {
+        let mask = kmer_mask(k as u32);
+        let random = (0..20_000).map(|_| rand::RngExt::random::<u64>(&mut draws) & mask);
+        let extra = if k == 10 { &palindromes[..] } else { &[] };
+        let words = canonical(random.chain(extra.iter().copied()).collect(), k);
+        let width = 2 * k as u32 - k as u32 % 2;
+        let key = |forward, reverse| strand_key(forward, reverse, k);
+        assert_reversible(&words, k, width, key, |key| strand_word(key, k));
+        if k == 32 {
+            assert!(words.iter().any(|&word| word >> 63 == 1));
+        }
+    }
+    for (k, gate) in [(25usize, 512u16), (25, 768), (31, 8192)] {
+        let flank = k - RANK_BASES;
+        let outer = kmer_mask(k as u32) & !(0x3fff << flank);
+        let planted: Vec<u64> = (0..20_000)
+            .map(|_| {
+                let rank = rand::RngExt::random_range(&mut draws, 0..usize::from(gate));
+                let middle = u64::from(rank_codes()[rank]) << flank;
+                (rand::RngExt::random::<u64>(&mut draws) & outer) | middle
+            })
+            .collect();
+        let main = canonical(planted, k);
+        let rank = |word: u64| ranks()[((word >> flank) & 0x3fff) as usize];
+        assert!(main.len() > 19_000 && main.iter().all(|&word| rank(word) < gate));
+        let key = |forward, reverse| rank_key(forward, reverse, rank(forward), k);
+        let width = widths(k as u8, 100, gate).0;
+        assert_reversible(&main, k, width, key, |key| rank_word(key, k));
+    }
+}
+
+/// The key mix permutes the values of every width from 8 to 64 bits.
+#[test]
+fn mixed_keys_reversible() {
+    assert_eq!(MIX_FIRST.wrapping_mul(UNMIX_FIRST), 1);
+    assert_eq!(MIX_SECOND.wrapping_mul(UNMIX_SECOND), 1);
+    let mut mixed: Vec<u64> = (0..1u64 << 12).map(|key| mix_key(key, 12)).collect();
+    mixed.sort_unstable();
+    assert!(mixed.iter().copied().eq(0..1u64 << 12));
+    let mut draws = rng(0x6d69_7865);
+    for width in 8..=64u32 {
+        let mask = u64::MAX >> (64 - width);
+        let random = (0..2_000).map(|_| rand::RngExt::random::<u64>(&mut draws) & mask);
+        for key in random.chain([0, 1, mask]) {
+            let mixed = mix_key(key, width);
+            assert_eq!(mixed & !mask, 0, "{width}");
+            assert_eq!(unmix_key(mixed, width), key, "{width}");
+        }
+    }
+}
