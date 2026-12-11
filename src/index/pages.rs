@@ -75,6 +75,37 @@ impl BucketSlot {
             index => self.data_end + 2 * u64::from(index - 1),
         }
     }
+
+    /// Start offset of this bucket inside its first page, for two-stage prefetching.
+    pub(crate) fn start_in(&self, bytes: &[u8]) -> Option<usize> {
+        if self.index == 0 || self.count <= 1 {
+            return Some(0);
+        }
+        let data_end = usize::try_from(self.data_end).ok()?;
+        let start = u16_at(bytes, data_end + 2 * (self.index as usize - 1)).map(usize::from)?;
+        (start <= data_end).then_some(start)
+    }
+
+    /// Checks that every bucket start in the page trailer is non-decreasing and within `data_end`.
+    pub(crate) fn check_trailer(&self, page_bytes: &[u8]) -> bool {
+        if self.count <= 1 {
+            return true;
+        }
+        let Ok(data_end) = usize::try_from(self.data_end) else {
+            return false;
+        };
+        let mut prev = 0usize;
+        for slot in 1..self.count as usize {
+            let Some(start) = u16_at(page_bytes, data_end + 2 * (slot - 1)).map(usize::from) else {
+                return false;
+            };
+            if start < prev || start > data_end {
+                return false;
+            }
+            prev = start;
+        }
+        true
+    }
 }
 
 impl PartTable {
@@ -344,11 +375,17 @@ impl PartLayout {
         };
         last.data_end = data_end as u32;
         let end = self.table.byte_len();
-        let mut trailer = [0u8; 2];
-        for start in self.starts.drain(..) {
-            trailer.copy_from_slice(&start.to_le_bytes());
-            emit(&trailer)?;
-            self.written += 2;
+        if !self.starts.is_empty() {
+            let mut buf = [0u8; 4096];
+            for chunk in self.starts.chunks(buf.len() / 2) {
+                for (i, &start) in chunk.iter().enumerate() {
+                    buf[2 * i..2 * i + 2].copy_from_slice(&start.to_le_bytes());
+                }
+                let len = chunk.len() * 2;
+                emit(&buf[..len])?;
+                self.written += len as u64;
+            }
+            self.starts.clear();
         }
         while self.written < end {
             let take = (end - self.written).min(ZERO_PAGE.len() as u64);

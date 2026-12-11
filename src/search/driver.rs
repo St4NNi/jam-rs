@@ -16,10 +16,11 @@ use super::locate_stage::{
     read_frequent_locations_by_slice, will_need_entry,
 };
 use super::located::LocatedEntry;
-use super::query::{MadeLookups, QueryKmers, lookup_bound, lookups_bytes};
+use super::query::{LookupFilter, MadeLookups, QueryKmers, lookup_bound, lookups_bytes};
 use super::seed_mismatches::{LookupPlan, lookup_plan, search_bound, target_length};
 use super::sketch_stage::{
-    PossibleEntry, SketchLimits, SketchWork, held_seeds, keep_found_seeds, sketch_stage_known,
+    PossibleEntry, SketchLimits, SketchWork, held_seeds, held_seeds_filtered, keep_found_filtered,
+    sketch_stage_known,
 };
 use super::times::{PartStart, PartTime, SearchTimes};
 use crate::FastMap;
@@ -299,8 +300,8 @@ pub struct SharedQuery {
     lookups: SharedLookups,
 }
 
-/// All lookups of a query with their query starts, and the query k-mers, while they are kept.
-type SharedLookups = Mutex<Option<Arc<(Vec<(u64, u32)>, u64)>>>;
+/// All lookups of a query with their query starts, query k-mers, and lookup counts.
+type SharedLookups = Mutex<Option<Arc<(Vec<(u64, u32)>, u64, MadeLookups)>>>;
 
 impl SharedQuery {
     /// Whether the lookups made once are still kept, in tests.
@@ -534,9 +535,10 @@ impl<'a> Searcher<'a> {
                 (lookups_bytes(bound, rayon::current_num_threads()) <= most_bytes)
                     .then(|| QueryKmers::all_lookups(&self.seeder, query, circular, &plan))
             });
-            let lookups = lookups
-                .flatten()
-                .map(|(lookups, kmers, _)| (lookups, kmers));
+            let lookups = lookups.flatten().map(|(lookups, kmers, _)| {
+                let made = MadeLookups::of(lookups.iter().map(|lookup| lookup.0));
+                (lookups, kmers, made)
+            });
             (prepared, lookups)
         };
         let made = match config.threads {
@@ -588,7 +590,7 @@ impl<'a> Searcher<'a> {
                 counts.push(Some(count));
                 keys.append(&mut own);
             }
-            let held = held_seeds(self.shard.seed_file(), keys)?;
+            let held = held_seeds_filtered(self.shard.seed_file(), keys)?;
             let bits = HeldBits::new(&held);
             let seeds = Arc::new(Mutex::new(Some(Arc::new(HeldSeeds { held, bits }))));
             let time = start.finish();
@@ -737,7 +739,7 @@ impl<'a> Searcher<'a> {
                 let shared_lookups = shared.and_then(|shared| lock(&shared.lookups).clone());
                 let kmers = match shared_lookups.as_deref() {
                     // The lookups made once for all shards, of which this one keeps its own.
-                    Some((all, exact)) => (|| {
+                    Some((all, exact, made)) => (|| {
                         control.check()?;
                         let kept = match &held {
                             Some(held) => (all.iter())
@@ -757,27 +759,34 @@ impl<'a> Searcher<'a> {
                                 kept
                             }
                         };
-                        let made = MadeLookups::of(all.iter().map(|lookup| lookup.0));
                         let length = query.len();
                         let seeder = &self.seeder;
-                        Ok(QueryKmers::from_kept(seeder, length, *exact, made, kept))
+                        Ok(QueryKmers::from_kept(seeder, length, *exact, *made, kept))
                     })(),
-                    None => QueryKmers::filtered(
-                        &self.seeder,
-                        query,
-                        circular,
-                        (&plan, Some(seeds)),
-                        |lookups| {
-                            control.check()?;
-                            match &held {
-                                Some(held) => {
-                                    lookups.retain(|&(hash, _)| is_held(held, seed_key(hash)))
+                    None => {
+                        let filter = match &held {
+                            Some(held) => LookupFilter::Held(&held.bits.words, held.bits.shift),
+                            None => LookupFilter::Overflow(seeds),
+                        };
+                        QueryKmers::filtered_with(
+                            &self.seeder,
+                            query,
+                            circular,
+                            (&plan, filter),
+                            |lookups| {
+                                control.check()?;
+                                match &held {
+                                    Some(held) => lookups.retain(|&(hash, _)| {
+                                        held.held
+                                            .binary_search_by_key(&seed_key(hash), |&(k, _)| k)
+                                            .is_ok()
+                                    }),
+                                    None => known.extend(keep_found_filtered(seeds, lookups)?),
                                 }
-                                None => known.extend(keep_found_seeds(seeds, lookups)?),
-                            }
-                            Ok::<(), SearchError>(())
-                        },
-                    ),
+                                Ok::<(), SearchError>(())
+                            },
+                        )
+                    }
                 };
                 known.sort_unstable_by_key(|&(key, _)| key);
                 known.dedup_by_key(|&mut (key, _)| key);
@@ -856,6 +865,9 @@ impl<'a> Searcher<'a> {
             ..base
         };
         summary.sketch = sketch_work(SketchWork {
+            query_kmers: query_kmers.kmers(),
+            lookups: query_kmers.lookups(),
+            main_lookups: query_kmers.main_lookups(),
             min_hit_starts: bound.min_hits(),
             ..SketchWork::default()
         });

@@ -146,4 +146,17 @@ fn damaged_starts_refused() {
     assert_eq!(slot.slice(&page), None);
     page[20..22].copy_from_slice(&12u16.to_le_bytes());
     assert_eq!(slot.slice(&page).unwrap().len(), 8);
+    assert!(slot.check_trailer(&page));
+    // Non-monotonic starts (10, 5, 15) must fail full trailer validation.
+    let four = BucketSlot {
+        pages: 0..64,
+        index: 2,
+        count: 4,
+        data_end: 20,
+    };
+    let mut bad = vec![0u8; 64];
+    bad[20..22].copy_from_slice(&10u16.to_le_bytes());
+    bad[22..24].copy_from_slice(&5u16.to_le_bytes());
+    bad[24..26].copy_from_slice(&15u16.to_le_bytes());
+    assert!(!four.check_trailer(&bad));
 }

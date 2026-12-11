@@ -381,21 +381,42 @@ pub fn keep_found(seed_file: &SeedFile, lookups: &mut Vec<(u64, u32)>) -> Result
 }
 
 /// As `keep_found`, returning the held keys with their stored seeds, ascending by key.
+#[cfg(test)]
 pub fn keep_found_seeds(
     seed_file: &SeedFile,
     lookups: &mut Vec<(u64, u32)>,
 ) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
+    keep_found_inner(seed_file, lookups, true)
+}
+
+/// As `keep_found_seeds`, for lookups already screened by `seed_file`'s overflow filter.
+pub(crate) fn keep_found_filtered(
+    seed_file: &SeedFile,
+    lookups: &mut Vec<(u64, u32)>,
+) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
+    keep_found_inner(seed_file, lookups, false)
+}
+
+fn keep_found_inner(
+    seed_file: &SeedFile,
+    lookups: &mut Vec<(u64, u32)>,
+    filter: bool,
+) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
     let mut keys: Vec<u64> = Vec::with_capacity(lookups.len());
-    for (index, &(hash, _)) in lookups.iter().enumerate() {
-        if let Some(&(ahead, _)) = lookups.get(index + FILTER_PREFETCH_AHEAD) {
-            seed_file.prefetch_key(seed_key(ahead));
+    if filter {
+        for (index, &(hash, _)) in lookups.iter().enumerate() {
+            if let Some(&(ahead, _)) = lookups.get(index + FILTER_PREFETCH_AHEAD) {
+                seed_file.prefetch_key(seed_key(ahead));
+            }
+            let key = seed_key(hash);
+            if seed_file.may_hold_key(key) {
+                keys.push(key);
+            }
         }
-        let key = seed_key(hash);
-        if seed_file.may_hold_key(key) {
-            keys.push(key);
-        }
+    } else {
+        keys.extend(lookups.iter().map(|&(hash, _)| seed_key(hash)));
     }
-    let held = held_seeds(seed_file, keys)?;
+    let held = held_seeds_inner(seed_file, keys, false)?;
     let is_held = |key| held.binary_search_by_key(&key, |&(held, _)| held).is_ok();
     lookups.retain(|&(hash, _)| is_held(seed_key(hash)));
     Ok(held)
@@ -405,20 +426,38 @@ pub fn keep_found_seeds(
 /// distinct. The buckets are read in ascending order, so close keys share reads.
 pub fn held_seeds(
     seed_file: &SeedFile,
-    mut keys: Vec<u64>,
+    keys: Vec<u64>,
 ) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
-    let mut kept = 0usize;
-    for index in 0..keys.len() {
-        if let Some(&ahead) = keys.get(index + FILTER_PREFETCH_AHEAD) {
-            seed_file.prefetch_key(ahead);
+    held_seeds_inner(seed_file, keys, true)
+}
+
+/// As `held_seeds`, for keys already screened by `seed_file`'s overflow filter.
+pub(crate) fn held_seeds_filtered(
+    seed_file: &SeedFile,
+    keys: Vec<u64>,
+) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
+    held_seeds_inner(seed_file, keys, false)
+}
+
+fn held_seeds_inner(
+    seed_file: &SeedFile,
+    mut keys: Vec<u64>,
+    filter: bool,
+) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
+    if filter {
+        let mut kept = 0usize;
+        for index in 0..keys.len() {
+            if let Some(&ahead) = keys.get(index + FILTER_PREFETCH_AHEAD) {
+                seed_file.prefetch_key(ahead);
+            }
+            let key = keys[index];
+            if seed_file.may_hold_key(key) {
+                keys[kept] = key;
+                kept += 1;
+            }
         }
-        let key = keys[index];
-        if seed_file.may_hold_key(key) {
-            keys[kept] = key;
-            kept += 1;
-        }
+        keys.truncate(kept);
     }
-    keys.truncate(kept);
     keys.par_sort_unstable();
     keys.dedup();
     let held = keys

@@ -1567,12 +1567,16 @@ impl SeedFile {
                                     let p_end = (p_start + page_bytes).min(section.end);
                                     let at = (p_start - span.range.start) as usize;
                                     let len = (p_end - p_start) as usize;
-                                    self.check_page_crc(
-                                        check,
-                                        page,
-                                        &span_bytes[at..at + len],
-                                        what,
-                                    )?;
+                                    let page_slice = &span_bytes[at..at + len];
+                                    self.check_page_crc(check, page, page_slice, what)?;
+                                    if page == first_page
+                                        && let Some(slot) = slots.get(range_idx)
+                                        && !slot.check_trailer(page_slice)
+                                    {
+                                        return Err(IndexError::format(
+                                            "seeds bucket start table",
+                                        ));
+                                    }
                                     check.verified.mark_verified(page);
                                 }
                             }
@@ -1694,7 +1698,7 @@ impl SeedFile {
             let items_end = spans[next_span - 1].members.end;
             let mut visited: Result<(), IndexError> = Ok(());
             let mut lent = |bytes: &[u8]| {
-                let prefetch_item = |item_pos: usize| {
+                let prefetch_trailer = |item_pos: usize| {
                     let index = non_empty[item_pos];
                     let r = &ranges[index];
                     let table_at = slots.get(index).map_or(0, BucketSlot::table_at);
@@ -1708,9 +1712,36 @@ impl SeedFile {
                         }
                     }
                 };
+                let prefetch_payload = |item_pos: usize| {
+                    let index = non_empty[item_pos];
+                    let Some(slot) = slots.get(index).filter(|s| s.table_at() > 0) else {
+                        return;
+                    };
+                    let r = &ranges[index];
+                    let page_off = (r.start - base) as usize;
+                    let page_len = (r.end - r.start) as usize;
+                    if let Some(page) = bytes.get(page_off..page_off + page_len)
+                        && let Some(start) = slot.start_in(page)
+                    {
+                        let rel = page_off + start;
+                        if rel < bytes.len() {
+                            // SAFETY: `rel < bytes.len()`.
+                            prefetch_read(unsafe { bytes.as_ptr().add(rel) });
+                            if rel + 64 < bytes.len() {
+                                // SAFETY: `rel + 64 < bytes.len()`.
+                                prefetch_read(unsafe { bytes.as_ptr().add(rel + 64) });
+                            }
+                        }
+                    }
+                };
                 if items_end - items_start > 1 {
+                    for item_pos in
+                        items_start..(items_start + 2 * PREFETCH_AHEAD).min(items_end)
+                    {
+                        prefetch_trailer(item_pos);
+                    }
                     for item_pos in items_start..(items_start + PREFETCH_AHEAD).min(items_end) {
-                        prefetch_item(item_pos);
+                        prefetch_payload(item_pos);
                     }
                 }
                 visited = group.clone().try_for_each(|s_idx| {
@@ -1719,8 +1750,11 @@ impl SeedFile {
                     let span_bytes =
                         &bytes[span_off..span_off + (span.range.end - span.range.start) as usize];
                     for item_pos in span.members.clone() {
+                        if item_pos + 2 * PREFETCH_AHEAD < items_end {
+                            prefetch_trailer(item_pos + 2 * PREFETCH_AHEAD);
+                        }
                         if item_pos + PREFETCH_AHEAD < items_end {
-                            prefetch_item(item_pos + PREFETCH_AHEAD);
+                            prefetch_payload(item_pos + PREFETCH_AHEAD);
                         }
                         let range_idx = non_empty[item_pos];
                         let range = &ranges[range_idx];
@@ -1733,7 +1767,14 @@ impl SeedFile {
                                 let p_end = (p_start + page_bytes).min(section.end);
                                 let at = (p_start - span.range.start) as usize;
                                 let len = (p_end - p_start) as usize;
-                                self.check_page_crc(check, page, &span_bytes[at..at + len], what)?;
+                                let page_slice = &span_bytes[at..at + len];
+                                self.check_page_crc(check, page, page_slice, what)?;
+                                if page == first_page
+                                    && let Some(slot) = slots.get(range_idx)
+                                    && !slot.check_trailer(page_slice)
+                                {
+                                    return Err(IndexError::format("seeds bucket start table"));
+                                }
                                 check.verified.mark_verified(page);
                             }
                         }
@@ -1846,7 +1887,13 @@ impl SeedFile {
                             let range = &ranges[range_idx];
                             let at = (range.start - full_span.start) as usize;
                             let len = (range.end - range.start) as usize;
-                            visit(range_idx, &span_bytes[at..at + len])?;
+                            let slice = &span_bytes[at..at + len];
+                            if let Some(slot) = slots.get(range_idx)
+                                && !slot.check_trailer(slice)
+                            {
+                                return Err(IndexError::format("seeds bucket start table"));
+                            }
+                            visit(range_idx, slice)?;
                             next_index = range_idx + 1;
                         }
                     }
