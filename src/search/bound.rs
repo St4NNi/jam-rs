@@ -301,7 +301,7 @@ mod tests {
         }
     }
 
-    /// The query and the contig are nine copies of a 124-base sequence with one minimizer. At
+    /// The query and the contig are nine copies of a 124-base sequence with one seed. At
     /// identity 1 the allowance was one k-mer, so this exact match got a bound of 803 bases.
     #[test]
     fn exact_match_kept() {

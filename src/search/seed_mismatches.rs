@@ -148,7 +148,7 @@ fn at_most(k: usize, mismatches: usize, identity: f64) -> f64 {
 }
 
 /// The most query k-mers on which full level 2 counts as cheap: where 80% identity at 0.5
-/// coverage needs level 2 on every k-mer (about 8,226 at k 25 and minimizer w 100). Above those
+/// coverage needs level 2 on every k-mer (about 8,898 at k 25 and open-closed w 100). Above those
 /// limits, the plan by hits never holds more level-2 k-mers.
 pub fn full_two_limit(k: usize, density: f64) -> u64 {
     let per_kmer = density * at_most(k, 2, LIMIT_IDENTITY);

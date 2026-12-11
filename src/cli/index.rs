@@ -89,10 +89,12 @@ struct BuildArgs {
     chunks: usize,
     #[command(flatten)]
     common: CommonArgs,
-    /// Bases per k-mer, 1 to 32 [default: 25; 21 for --singleton builds]
+    /// Bases per k-mer, 9 to 32, with an odd anchor of at least 9 bases: k when k <= w, else
+    /// 7 + (k - 7) mod w [default: 25; 21 for --singleton builds]
     #[arg(short, long)]
     k: Option<u8>,
-    /// K-mers per minimizer window [default: 100; 10 for --singleton builds]
+    /// K-mers per window, at least 3 and with a valid anchor (see -k) [default: 100; 10 for
+    /// --singleton builds]
     #[arg(short, long)]
     window: Option<u16>,
 }

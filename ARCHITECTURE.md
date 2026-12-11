@@ -38,8 +38,8 @@ On 8 physical cores and 16 GiB RAM with cold network storage, jam-rs builds inde
 
 jam-rs avoids that overhead through five design choices:
 
-1. **16x query-probe rejection in RAM**: Because the top 4 bits of an indexed minimizer hash are zero 99.84% of the time while 93.75% of query probes have non-zero top 4 bits, a tiny in-RAM Bloom filter over the rare high-hash tail discards ~15 out of 16 query probes with zero disk or S3 I/O.
-2. **Compact single-pass indexes**: Canonical minimizers (`k = 25, w = 100`), compressed sorted seed buckets, escape-patched color IDs, and implicit singletons shrink GTDB to 472 GB (built in 31 min, `42.1 GiB` peak RSS) with no multi-mask suffix sorting.
+1. **Query-probe rejection in RAM**: A 4-bit rank gate puts a seed in the Main tier only when its anchor is open with a least 7-mer rank in the lowest 1/16 of the ranks. On random sequence (`k = 25, w = 100`) 99.1% of seeds pass the gate but only 3.7% of query k-mers do, so a tiny in-RAM Bloom filter over the rare Overflow seeds discards almost all other query probes with zero disk or S3 I/O.
+2. **Compact single-pass indexes**: Open-closed mod-minimizers (`k = 25, w = 100`), compressed sorted seed buckets on pages that end with a table of their bucket starts, escape-patched color IDs, and implicit singletons shrink GTDB to 472 GB (built in 31 min, `42.1 GiB` peak RSS) with no multi-mask suffix sorting.
 3. **Megabytes read instead of gigabytes**: The three-stage funnel drops >99% of entries in Stage 1 (Sketch), filters hash collisions in Stage 2 (Locate), and reads only touched 4 KiB `.jamseq` blocks in Stage 3 (coalescing header + contig table into one read). Searching `SecY` across 401,883 GTDB genomes reads only `~0.45 GB` from a `472 GB` index (< 0.1%).
 4. **Adaptive lookup depth (`--max-miss`)**: High-identity or long queries run cheap exact lookups (Level 0) and only pay for mismatch or indel neighbors when a short or divergent query mathematically needs them.
 5. **Dual SIMD alignment kernels and inverted screening**: Rebased 16-lane AVX2 Gotoh DP (`Offset16`), 8-lane AVX2 WFA (`O(n * s)` on near-identical gaps), and X-drop repeat walks keep Stage-3 CPU low even on 80,000+ hits (`16S`), while `jam screen` flips the index completely for metagenome-vs-catalog screening.
@@ -50,17 +50,13 @@ jam-rs avoids that overhead through five design choices:
 
 Each indexed unit in jam-rs is called an *entry*: one FASTA file by default, or one FASTA record with `--singleton`. `jam search` refers to indexed entries as *assemblies*; `jam screen` refers to indexed targets as *entries* and the streamed input files as *assemblies*.
 
-### Canonical minimizers and block prefix/suffix windowing
+### Open-closed mod-minimizers and the block scanner
 
-Indexing every k-mer across 400,000+ assemblies would require tens of terabytes. Instead, jam-rs samples canonical **minimizers**, the sliding-window fingerprinting scheme introduced in `Winnowing` (Schleimer et al., 2003) and Roberts et al. (2004), and widely used in `minimap2` (Li, 2018), `Kraken 2` (Wood et al., 2019), and `MashMap`.
+Indexing every k-mer across 400,000+ assemblies would require tens of terabytes. Instead, jam-rs samples canonical k-mers with a window scheme: in every window of `w` consecutive k-mers at least one is a seed, as with the **minimizers** of `Winnowing` (Schleimer et al., 2003) and Roberts et al. (2004) used in `minimap2` (Li, 2018) and `Kraken 2` (Wood et al., 2019). The order inside a window follows the **mod-minimizer** (Groot Koerkamp & Pibiri, 2024) with open and closed syncmers (Edgar, 2021) first, which gives fewer seeds than random minimizers at the same window guarantee.
 
-Input contigs are scanned in 32-byte AVX2 chunks to isolate clean `A/C/G/T` runs. Each k-mer is 2-bit encoded, canonicalized against its reverse complement, and hashed to 64 bits with `jamhash`.
+Input contigs are scanned in 32-byte AVX2 chunks to isolate clean `A/C/G/T` runs. Each k-mer is 2-bit encoded, canonicalized against its reverse complement, and hashed to 64 bits with `jamhash`. Every canonical 7-mer gets a rank (7-mers ordered by `jamhash`), shared by its reverse complement so both strands select alike.
 
-To find the leftmost minimum hash in every sliding window of `w` k-mers, `StreamingMinimizer` uses the **fixed-block prefix/suffix (two-stack) sliding-window minimum** algorithm. This technique originated in image filtering (van Herk, 1992; Gil & Werman, 1993), was formalized for general stream aggregation as Two-Stacks (Tangwongsan et al., 2015), and was recently popularized for high-speed genomic minimizers by `simd-minimizers` (Groot Koerkamp & Martayan, 2025):
-
-1. Incoming hashes fill a fixed `w`-element buffer `ring[0..w]` while updating a running `prefix_min`.
-2. Once every `w` items (`start_block`, marked `#[cold]`), a backward sweep computes `suffix_min[s] = min(ring[s..w])`.
-3. For every window straddling the block boundary, the minimum is `min(suffix_min[next_slot], prefix_min)`: one comparison per k-mer, L1-resident, with zero per-run allocations and no deque pointer branches.
+A window is ordered by its **anchors**: the whole k-mer when `k <= w`, else its `7 + (k - 7) mod w` bases at a multiple of `w` from the k-mer start, so the anchor that wins a window lies inside the k-mer it selects. An anchor is *open* when its least 7-mer rank lies alone at its middle, *closed* when it lies at either end, and otherwise neither; it orders by that class, then by its least rank, its `jamhash` and its canonical code. The scanner works on blocks of 4,096 windows: it ranks the 7-mers through a lookup table, finds the least rank around each anchor and the least anchor of each window with doubling sliding minima (the van Herk/Gil-Werman idea, as in `simd-minimizers`, Groot Koerkamp & Martayan, 2025), and classifies 16 anchors per AVX2 step. Exact ties fall back to a short queue by `jamhash` and position. K-mers below the entropy limit yield to the others in a window (see below).
 
 Assembly indexes default to `k = 25, w = 100`. That cuts seed count by ~50x while guaranteeing at least one seed inside every continuous `w + k - 1 = 124` bp match.
 
@@ -74,7 +70,7 @@ Shannon entropy (Shannon, 1948) is widely used to filter low-complexity k-mers i
 
 jam-rs adapts entropy filtering into **entropy salting** (a jam-rs-specific design). Rather than computing floating-point logarithms per k-mer, `Seeder` precomputes a `(k + 1)^3` bitset at startup. During indexing, bit-parallel `count_ones` on the 2-bit k-mer extracts `(count_A, count_C, count_G)` in a few integer instructions and checks the `1.0`-bit Shannon entropy threshold in `O(1)`.
 
-K-mers below `1.0` bit never enter normal minimizer windows. Instead, contiguous low-complexity runs feed a second `StreamingMinimizer` whose emitted hashes are XORed with a fixed salt. On the query side, any k-mer below `1.0` bit gets the same salt, so low-complexity tracts still match each other in a separate hash namespace without polluting normal buckets.
+K-mers below `1.0` bit yield to the others: a window that holds any k-mer above the limit selects one of those (with `k <= w`, low k-mers take an anchor order above every other). Only a full window of `w` low k-mers, or a clean run of only low k-mers shorter than one window, gets a seed of its own from a second `StreamingMinimizer` (a two-stack prefix/suffix minimum), whose hash is XORed with a fixed salt. On the query side, any k-mer below `1.0` bit gets the same salt, so low-complexity tracts still match each other in a separate hash namespace without polluting normal buckets, and every `w + k - 1` bp window keeps a seed.
 
 ### Why the two-tier Main and Bloom-guarded Overflow architecture exists
 
@@ -89,26 +85,23 @@ For a single 1,300 bp gene (`SecY`) under Level 2, probing every position with a
 
 Putting a Bloom filter in front of the entire index does not solve this at archive scale: guarding billions of unique minimizers across GTDB or tens of billions across AllTheBacteria at 14 bits/seed would require tens of gigabytes of RAM before a single query runs.
 
-jam-rs avoids both costs by looking at the **top 4 bits** of each 64-bit `jamhash` (in code, `hash >> 60`). Four bits have 16 possible values (`0000` through `1111`), which divide the entire 64-bit hash range into 16 equal slices. Rather than creating 16 separate tiers, jam-rs groups those 16 slices into **just two tiers**:
+jam-rs avoids both costs with a **4-bit rank gate** that marks each index hash by its top 4 bits (in code, `hash >> 60`). With `k <= w`, a k-mer opens the gate when its anchor is open and its least 7-mer rank lies in the lowest 1/16 of the 8,192 ranks. Its index hash is then its `jamhash` shifted right by 4 bits, so the top 4 bits are `0000`; every other k-mer keeps a hash with non-zero top 4 bits. That splits the index into **two tiers**:
 
-- **Main tier (1 slice: top 4 bits are `0000`)**: Holds all hashes in the lowest `1/16` of the 64-bit range. Because a minimizer picks the smallest of `w = 100` random 64-bit numbers, **99.84%** of all indexed minimizers fall inside this single `0000` slice:
-  ```text
-  P(min of 100 hashes < 2^60) = 1 - (15 / 16)^100 = 99.84%
-  ```
-- **Overflow tier (the other 15 slices combined: top 4 bits are `0001` through `1111`)**: Holds every hash whose top 4 bits contain at least one `1` (the upper `15/16` of the hash range). Across all 15 of these slices put together, only **0.16%** of indexed minimizers ever land here.
+- **Main tier (top 4 bits `0000`)**: Holds the seeds that open the gate. The order of a window prefers open anchors of low rank, so most windows select such a k-mer. On random sequence (`k = 25, w = 100`), 99.1% of seeds open the gate.
+- **Overflow tier (top 4 bits `0001` through `1111`)**: Holds the remaining 0.9% of seeds (windows without an open anchor of low rank) and the salted seeds of low-complexity stretches (top 4 bits `0110`).
 
-Query probes fall the opposite way across those 16 slices. A query 25-mer (or one of its mismatch/indel neighbors) is just one random 64-bit hash, not the smallest of `100`, so it is equally likely to fall into any of the 16 slices. **15 out of 16 times (93.75%)**, it lands in the combined `0001..1111` Overflow region, immediately ruling out the 99.84% Main tier.
+Query probes fall the opposite way. A query 25-mer (or one of its mismatch/indel neighbors) is one arbitrary k-mer, not the best of a window, so it opens the gate only 3.7% of the time on random sequence. The other 96.3% carry non-zero top 4 bits and skip the Main tier at once.
 
-Why split on 4 bits (16 slices: `0000` vs. the other 15) instead of 3, 5, or 6 bits? At `w = 100`, 4 bits is the best tradeoff between how many query probes get filtered out and how small Overflow stays. Checking 3 bits (8 slices: `000` vs. 7) rejects only `7/8 = 87.5%` of probes (doubling Main I/O). Checking 5 bits (32 slices: `00000` vs. 31) pushes `(31/32)^100 = 4.18%` of all minimizers into Overflow (27x more Overflow seeds), and 6 bits (64 slices) pushes `(63/64)^100 = 20.7%` (over one-fifth of the entire index) into Overflow, making the Overflow Bloom filter too large for RAM. At 4 bits, Main lookups drop **16x** while Overflow holds just **0.16%** (~1 in 637 minimizers).
+Why a 4-bit gate? The gate width sets the tradeoff between how many query probes the Main tier sees and how small Overflow stays: a wider gate (fewer bits) lets more query probes into Main, while a narrower one (more bits) leaves more windows without an open anchor below the gate and pushes their seeds into Overflow, whose Bloom filter must stay in RAM. With `k > w` (the `w = 10` singleton default) there is no gate and every seed and query hash lies in the Main tier.
 
-Why not discard those 0.16% high-hash minimizers, as threshold sketches like FracMinHash (`sourmash`, Irber et al., 2022) or bottom-k MinHash (`Mash`, Ondov et al., 2016) do? Dropping seeds whose top 4 bits are non-zero would break the worst-case `w + k - 1` window guarantee behind `--max-miss`. Legitimate high-hash minimizers appear in three real places: short clean DNA runs bounded by `N` bases in draft assemblies (where fewer than `w` k-mers compete, so the minimum is not as small), the rare 0.16% tail of full `w = 100` windows (still millions of real loci across 400,000+ genomes), and entropy-salted low-complexity minimizers (whose 64-bit XOR salt spreads their top 4 bits evenly, sending 15/16 of salted seeds into Overflow).
+Why not discard the Overflow seeds, as threshold sketches like FracMinHash (`sourmash`, Irber et al., 2022) or bottom-k MinHash (`Mash`, Ondov et al., 2016) do? Dropping them would break the worst-case `w + k - 1` window guarantee behind `--max-miss`. They appear in three real places: short clean DNA runs bounded by `N` bases in draft assemblies (where fewer than `w` k-mers compete), the small tail of full `w = 100` windows without an open anchor below the gate (still millions of real loci across 400,000+ genomes), and entropy-salted low-complexity seeds.
 
-Keeping that ~0.16% tail in a separate **Bloom-guarded Overflow tier** preserves the window bound while keeping RAM low. Because Overflow is ~600x smaller than Main, a resident 14-bit/seed (`1.75` bytes/seed) split-block Bloom filter fits in megabytes of RAM instead of tens of gigabytes and rejects ~99.9% of the 15/16 high-hash probes in one CPU cache line with zero storage I/O:
+Keeping that tail in a separate **Bloom-guarded Overflow tier** preserves the window bound while keeping RAM low. Because Overflow holds about 1% of the seeds, a resident 14-bit/seed (`1.75` bytes/seed) split-block Bloom filter fits in a small fraction of the RAM a filter over the whole index would need and rejects ~99.9% of the probes outside the Main tier in one CPU cache line with zero storage I/O:
 
 ```text
 Query k-mer hash (64-bit)
-  |-- top 4 bits == 0000  (6.25% of probes) --> Main tier buckets (48 effective bits in 44 stored)
-  `-- top 4 bits != 0000 (93.75% of probes) --> In-RAM Overflow Bloom filter (14 bits/seed)
+  |-- top 4 bits == 0000  (3.7% of probes)  --> Main tier buckets (48 effective bits in 44 stored)
+  `-- top 4 bits != 0000 (96.3% of probes) --> In-RAM Overflow Bloom filter (14 bits/seed)
                                                   |-- miss (~99.9%) --> rejected in RAM (0 I/O)
                                                   `-- hit  (~0.1%)  --> Overflow tier buckets
 ```
@@ -364,7 +357,7 @@ The section layouts keep range reads small and memory low, using inverted-index 
 - **Split-block overflow Bloom filter (Section 2)**: Uses the 256-bit cache-line-aligned split-block Bloom filter of Putze, Sanders, and Singler (2009), standardized in `Apache Parquet` and used in `RocksDB` and `DuckDB` (`8 x u32` words, `14` bits/seed). Every negative probe touches at most one 64-byte CPU cache line.
 - **Implicit singleton colors (Sections 3 and 4)**: Following colored k-mer indexes such as `Fulgor` (Fan et al., 2024) and `Themisto` (Alanko et al., 2023), IDs `0..entries` represent single-entry sets `{id}` in zero bytes because most minimizers occur in only one assembly.
 - **Block-partitioned color offsets**: Shared color sets are deduplicated and sorted by descending frequency so common sets get the narrowest IDs, then varint-delta encoded in Section 4. Their offsets in Section 3 use 256-set **partitioned Elias-Fano** blocks (Ottaviano & Venturini, 2014) with 16-byte directory entries `(base_offset, block_start)`, so lookups decode only touched blocks.
-- **Lazy page-level CRC-32 directories (Sections 5 and 8)**: Each part ends with a `PartTable` (8-byte page rows, 16-bit in-page bucket starts) and one CRC-32 per page. Verifying pages lazily on first read catches silent corruption without hashing unread pages at startup.
+- **Lazy page-level CRC-32 directories (Sections 5 and 8)**: Each part ends with a `PartTable` (8-byte page rows) and one CRC-32 per page, and every page that several buckets share ends its data with a trailing table of their 16-bit in-page starts, so a lookup reads whole pages and slices one bucket. Verifying pages lazily on first read catches silent corruption without hashing unread pages at startup.
 - **Mirrored locator buckets (Sections 6 and 7)**: Locators mirror sketch bucket order one-to-one, storing unary multiplicity bitmaps and bit-packed `16,384`-bp bin indices without duplicating seed keys a second time.
 
 ---
@@ -461,9 +454,9 @@ We separate jam-rs's components into four categories:
 
 | Component | Status | Lineage / Used elsewhere | What jam-rs changes or adds |
 | --- | --- | --- | --- |
-| Canonical minimizers + block prefix/suffix queue | Established (bioinformatics) | `Winnowing`, `minimap2`, `Kraken 2`, `simd-minimizers`, Two-Stacks | Fixed L1-resident `ring`/`suffix_min` buffers with 32-byte AVX2 ACGT scanning |
-| Entropy salting (`< 1.0` bit) | Adapted (bioinformatics) | Shannon entropy filtering (`BBDuk`, `KrakenUniq`, `Kmask`) | O(1) `(k+1)^3` bitset lookup over bit-parallel base counts; salts low-complexity minimizers into a separate namespace instead of dropping them |
-| Two-tier Main + Bloom-guarded Overflow split | New in jam-rs | Combines minimizers (`minimap2`) with FracMinHash-style filtering (`sourmash`) | Uses the 99.84% (`1 - (15/16)^100`) zero-prefix bias of `w = 100` minimizers to reject 15/16 query probes in RAM while keeping the `w + k - 1` gap bound and 48 effective bits in 44 stored bits |
+| Open-closed mod-minimizers + vectorized block scanner | Adapted (bioinformatics) | Mod-minimizers (Groot Koerkamp & Pibiri, 2024), open and closed syncmers (Edgar, 2021), `simd-minimizers`, van Herk/Gil-Werman | 7-mer ranks shared by both strands, blocks of 4,096 windows with AVX2 anchor classes and doubling sliding minima; the two-stack queue remains for salted low-complexity seeds |
+| Entropy salting (`< 1.0` bit) | Adapted (bioinformatics) | Shannon entropy filtering (`BBDuk`, `KrakenUniq`, `Kmask`) | O(1) `(k+1)^3` bitset lookup over rolling base counts; low-entropy k-mers yield to the others in mixed windows, and full low-complexity windows or all-low clean runs get salted seeds in a separate namespace instead of being dropped |
+| Two-tier Main + Bloom-guarded Overflow split | New in jam-rs | Combines minimizers (`minimap2`) with FracMinHash-style filtering (`sourmash`) | A 4-bit rank gate keeps 99.1% of seeds but 3.7% of query k-mers in Main (random sequence, `k = 25, w = 100`), rejecting most query probes in RAM while keeping the `w + k - 1` gap bound and 48 effective bits in 44 stored bits |
 | Explicit `--max-miss` model + `CoverageBound` | New in jam-rs | Combinatorial seed-loss certification | Exact hypergeometric DP over disjoint blocks (`[R, 2R - 1]`), 4-level adaptive neighbor lookup, and monotonic query-only gap pruning |
 | Frequent-seed deferral | Adapted (bioinformatics) | `minimap2 -f` high-frequency filtering (paralleling `Lucene`/WAND in IR) | Defers rather than drops high-frequency seeds, folding them back in for Stage-1 survivors |
 | Colinear chaining + X-drop repeat walks | Adapted (bioinformatics) | `minimap2` chaining, `BLAST`/`LAST`/`MMseqs2` X-drop | Match-start filtering, nearest-neighbor gap joining with 32-shard cache, and `StrandBoxes` `O(log K)` containment pruning |
