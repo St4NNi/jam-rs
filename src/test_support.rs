@@ -195,6 +195,17 @@ pub fn test_shard(directory: &Path, entries: &[Vec<Vec<u8>>]) -> Shard {
     Shard::open(&output).unwrap()
 }
 
+/// As `test_shard`, with w 25 at least k, so seeds outside the gated main tier go to the
+/// overflow tier.
+pub fn gated_shard(directory: &Path, entries: &[Vec<Vec<u8>>]) -> Shard {
+    let inputs = write_entries(directory, entries);
+    let output = directory.join("shard.jam");
+    let mut options = build_options(directory, 2);
+    options.parameters.scheme.w = 25;
+    build_shard(&inputs, &output, &options).unwrap();
+    Shard::open(&output).unwrap()
+}
+
 /// A copy of `bases` with exactly `1 - identity` of its bases changed, at random places.
 pub fn diverged(rng: &mut StdRng, bases: &[u8], identity: f64) -> Vec<u8> {
     let mut copy = bases.to_vec();

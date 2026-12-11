@@ -416,50 +416,45 @@ fn keep_found_inner(
     } else {
         keys.extend(lookups.iter().map(|&(hash, _)| seed_key(hash)));
     }
-    let held = held_seeds_inner(seed_file, keys, false)?;
+    let held = held_seeds_filtered(seed_file, keys)?;
     let is_held = |key| held.binary_search_by_key(&key, |&(held, _)| held).is_ok();
     lookups.retain(|&(hash, _)| is_held(seed_key(hash)));
     Ok(held)
 }
 
-/// The seed keys among `keys` that the sketch part holds, with their stored seeds, ascending and
-/// distinct. The buckets are read in ascending order, so close keys share reads.
-pub fn held_seeds(
-    seed_file: &SeedFile,
-    keys: Vec<u64>,
-) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
-    held_seeds_inner(seed_file, keys, true)
-}
-
-/// As `held_seeds`, for keys already screened by `seed_file`'s overflow filter.
+/// The seed keys among `keys`, already screened by `seed_file`'s overflow filter, that the sketch
+/// part holds, with their stored seeds, ascending and distinct. The buckets are read in
+/// ascending order, so close keys share reads.
 pub(crate) fn held_seeds_filtered(
     seed_file: &SeedFile,
-    keys: Vec<u64>,
-) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
-    held_seeds_inner(seed_file, keys, false)
-}
-
-fn held_seeds_inner(
-    seed_file: &SeedFile,
     mut keys: Vec<u64>,
-    filter: bool,
 ) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
-    if filter {
-        let mut kept = 0usize;
-        for index in 0..keys.len() {
-            if let Some(&ahead) = keys.get(index + FILTER_PREFETCH_AHEAD) {
-                seed_file.prefetch_key(ahead);
-            }
-            let key = keys[index];
-            if seed_file.may_hold_key(key) {
-                keys[kept] = key;
-                kept += 1;
-            }
-        }
-        keys.truncate(kept);
-    }
     keys.par_sort_unstable();
     keys.dedup();
+    find_held(seed_file, &keys)
+}
+
+/// As `held_seeds_filtered`, for keys ascending and distinct but not screened: they are screened
+/// by the overflow filter of `seed_file` and looked up without sorting them again.
+pub(crate) fn held_seeds_sorted(
+    seed_file: &SeedFile,
+    keys: &[u64],
+) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
+    let mut screened = Vec::new();
+    for (index, &key) in keys.iter().enumerate() {
+        if let Some(&ahead) = keys.get(index + FILTER_PREFETCH_AHEAD) {
+            seed_file.prefetch_key(ahead);
+        }
+        if seed_file.may_hold_key(key) {
+            screened.push(key);
+        }
+    }
+    find_held(seed_file, &screened)
+}
+
+/// The keys among `keys` (ascending and distinct) that the sketch part holds, with their stored
+/// seeds, looked up in parallel chunks.
+fn find_held(seed_file: &SeedFile, keys: &[u64]) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
     let held = keys
         .par_chunks(CHUNK_SEEDS)
         .map(|chunk| {

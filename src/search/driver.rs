@@ -19,14 +19,16 @@ use super::located::LocatedEntry;
 use super::query::{LookupFilter, MadeLookups, QueryKmers, lookup_bound, lookups_bytes};
 use super::seed_mismatches::{LookupPlan, lookup_plan, search_bound, target_length};
 use super::sketch_stage::{
-    PossibleEntry, SketchLimits, SketchWork, held_seeds, held_seeds_filtered, keep_found_filtered,
-    sketch_stage_known,
+    PossibleEntry, SketchLimits, SketchWork, held_seeds_filtered, held_seeds_sorted,
+    keep_found_filtered, sketch_stage_known,
 };
 use super::times::{PartStart, PartTime, SearchTimes};
 use crate::FastMap;
 use crate::align::Interval;
 use crate::decide::DecisionRule;
-use crate::index::{PackedSequence, SEED_KEY_BITS, SeedLocation, Shard, StoredSeed, seed_key};
+use crate::index::{
+    PackedSequence, SEED_KEY_BITS, SeedFile, SeedLocation, Shard, StoredSeed, seed_key,
+};
 use crate::loss::{MaxMiss, MissModel};
 use crate::seeds::{SeedScheme, Seeder, low_complexity_mask};
 use crate::storage::lock;
@@ -225,6 +227,7 @@ impl HeldBits {
     }
 
     /// Whether the seed key `key` may be held; false only when it is not.
+    #[cfg(test)]
     fn may_hold(&self, key: u64) -> bool {
         let slot = key >> self.shift;
         (self.words[(slot / 64) as usize] >> (slot % 64)) & 1 == 1
@@ -295,13 +298,42 @@ pub struct SharedQuery {
     /// The query prepared lazily for stage 3, which depends on the query and the align settings
     /// only, so the parts of all seed schemes of the query share it.
     prepared: Option<Arc<PreparedSlot>>,
-    /// All lookups of the plan with their query starts, and the query k-mers, until a search of
-    /// the query raises a limit of stage 3 and lets them go.
-    lookups: SharedLookups,
+    /// The lookups of the plan that the shards of the scheme may hold, until a search of the
+    /// query raises a limit of stage 3 and lets them go.
+    lookups: Mutex<Option<Arc<SharedLookups>>>,
 }
 
-/// All lookups of a query with their query starts, query k-mers, and lookup counts.
-type SharedLookups = Mutex<Option<Arc<(Vec<(u64, u32)>, u64, MadeLookups)>>>;
+/// The lookups of a query made once for all shards of its seed scheme.
+struct SharedLookups {
+    /// The kept lookups with their query starts, by seed key, then hash and query start.
+    kept: Vec<(u64, u32)>,
+    /// The distinct seed keys of `kept`, ascending.
+    keys: Vec<u64>,
+    /// The query k-mers.
+    exact: u64,
+    /// All lookups made, kept or not.
+    made: MadeLookups,
+}
+
+impl SharedLookups {
+    /// Sorts `kept` once by seed key and takes its distinct keys in one pass.
+    fn new(mut kept: Vec<(u64, u32)>, exact: u64, made: MadeLookups) -> Self {
+        kept.par_sort_unstable_by_key(|&(hash, position)| (seed_key(hash), hash, position));
+        let mut keys: Vec<u64> = Vec::new();
+        for &(hash, _) in &kept {
+            let key = seed_key(hash);
+            if keys.last() != Some(&key) {
+                keys.push(key);
+            }
+        }
+        Self {
+            kept,
+            keys,
+            exact,
+            made,
+        }
+    }
+}
 
 impl SharedQuery {
     /// Whether the lookups made once are still kept, in tests.
@@ -352,6 +384,20 @@ fn masked_stretches(query: &[u8]) -> Vec<Interval> {
             end: stretch.end as u64,
         })
         .collect()
+}
+
+/// The lookups among `lookups` (ascending by seed key) whose seed keys `held` (ascending) holds,
+/// found in one pass over both.
+fn held_lookups(lookups: &[(u64, u32)], held: &[(u64, StoredSeed)]) -> Vec<(u64, u32)> {
+    let mut next = 0;
+    let is_held = |&&(hash, _): &&(u64, u32)| {
+        let key = seed_key(hash);
+        while held.get(next).is_some_and(|&(held, _)| held < key) {
+            next += 1;
+        }
+        held.get(next).is_some_and(|&(held, _)| held == key)
+    };
+    lookups.iter().filter(is_held).copied().collect()
 }
 
 /// The work of stage 3, summed over entries.
@@ -509,8 +555,27 @@ impl<'a> Searcher<'a> {
         query: &[u8],
         circular: bool,
         config: &SearchConfig,
-        (most_bytes, other): (u64, Option<&SharedQuery>),
+        parts: (u64, Option<&SharedQuery>),
     ) -> SharedQuery {
+        self.share_query_for(query, circular, config, parts, &[])
+    }
+
+    /// As `share_query`, keeping only the lookups that one of `files` may hold: main-tier ones,
+    /// and overflow ones that the overflow filter of one of them allows. `files` must hold the
+    /// seed file of every shard searched with these parts; with none, all lookups are kept.
+    pub fn share_query_for(
+        &self,
+        query: &[u8],
+        circular: bool,
+        config: &SearchConfig,
+        (most_bytes, other): (u64, Option<&SharedQuery>),
+        files: &[&SeedFile],
+    ) -> SharedQuery {
+        let filter = match files {
+            [] => LookupFilter::None,
+            [file] => LookupFilter::Overflow(file),
+            files => LookupFilter::AnyOverflow(files),
+        };
         let searchable = self.searchable(query);
         let masked = masked_stretches(query);
         let other = other.filter(|other| other.fits(other.scheme, query, circular, config));
@@ -526,13 +591,12 @@ impl<'a> Searcher<'a> {
                 let length = query.len() as u64;
                 let plan = self.plan(length, circular, config);
                 let bound = lookup_bound(&plan, length, self.seeder.scheme().k);
-                (lookups_bytes(bound, rayon::current_num_threads()) <= most_bytes)
-                    .then(|| QueryKmers::all_lookups(&self.seeder, query, circular, &plan))
+                (lookups_bytes(bound, rayon::current_num_threads()) <= most_bytes).then(|| {
+                    QueryKmers::all_lookups_filtered(&self.seeder, query, circular, (&plan, filter))
+                })
             });
-            let lookups = lookups.flatten().map(|(lookups, kmers, _)| {
-                let made = MadeLookups::of(lookups.iter().map(|lookup| lookup.0));
-                (lookups, kmers, made)
-            });
+            let lookups = (lookups.flatten())
+                .map(|(kept, exact, made)| SharedLookups::new(kept, exact, made));
             (prepared, lookups)
         };
         let made = match config.threads {
@@ -724,38 +788,25 @@ impl<'a> Searcher<'a> {
                 let seeds = self.shard.seed_file();
                 // The stored seeds of the held keys, so stage 1 reads no bucket again.
                 let mut known = Vec::new();
-                let is_held = |held: &HeldSeeds, key| {
-                    let found = |held: &[(u64, StoredSeed)]| {
-                        held.binary_search_by_key(&key, |&(k, _)| k).is_ok()
-                    };
-                    held.bits.may_hold(key) && found(&held.held)
-                };
                 let shared_lookups = shared.and_then(|shared| lock(&shared.lookups).clone());
                 let kmers = match shared_lookups.as_deref() {
                     // The lookups made once for all shards, of which this one keeps its own.
-                    Some((all, exact, made)) => (|| {
+                    Some(all) => (|| {
                         control.check()?;
                         let kept = match &held {
-                            Some(held) => (all.iter())
-                                .filter(|l| is_held(held, seed_key(l.0)))
-                                .copied()
-                                .collect(),
+                            Some(held) => held_lookups(&all.kept, &held.held),
                             None => {
-                                let keys = all.iter().map(|l| seed_key(l.0)).collect();
-                                let found = held_seeds(seeds, keys)?;
-                                let is_found =
-                                    |key| found.binary_search_by_key(&key, |&(k, _)| k).is_ok();
-                                let kept = (all.iter())
-                                    .filter(|l| is_found(seed_key(l.0)))
-                                    .copied()
-                                    .collect();
+                                let found = held_seeds_sorted(seeds, &all.keys)?;
+                                let kept = held_lookups(&all.kept, &found);
                                 known.extend(found);
                                 kept
                             }
                         };
                         let length = query.len();
                         let seeder = &self.seeder;
-                        Ok(QueryKmers::from_kept(seeder, length, *exact, *made, kept))
+                        Ok(QueryKmers::from_kept(
+                            seeder, length, all.exact, all.made, kept,
+                        ))
                     })(),
                     None => {
                         let filter = match &held {

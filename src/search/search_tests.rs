@@ -13,8 +13,8 @@ use crate::index::{
 };
 use crate::seeds::{SeedScheme, reverse_complement};
 use crate::test_support::{
-    build_options, diverged, no_stop, random_bases, rng, search_config, search_events, search_with,
-    test_shard, without_times, write_entries,
+    build_options, diverged, gated_shard, no_stop, random_bases, rng, search_config, search_events,
+    search_with, test_shard, without_times, write_entries,
 };
 use rand::RngExt;
 use std::collections::BTreeMap;
@@ -1062,6 +1062,59 @@ fn shared_query_same() {
             }
         }
     }
+}
+
+/// Lookups made once for two shards of one seed scheme, kept only when one of them may hold
+/// them, give each shard the events and summary it gets alone and with all lookups kept, with
+/// and without a shared pass.
+#[test]
+fn shared_shards_same() {
+    let directories = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let (entries, query) = planted_entries();
+    let (first, second) = entries.split_at(1);
+    let shards = [
+        gated_shard(directories[0].path(), first),
+        gated_shard(directories[1].path(), second),
+    ];
+    let config = config(SearchStage::Align);
+    let searchers = shards.each_ref().map(|shard| Searcher::new(shard).unwrap());
+    let files = shards.each_ref().map(Shard::seed_file);
+    let parts = (u64::MAX, None);
+    let filtered = searchers[0].share_query_for(&query, false, &config, parts, &files);
+    let all = searchers[0].share_query(&query, false, &config, parts);
+    for (shard, searcher) in shards.iter().zip(&searchers) {
+        let (alone, alone_events) = search_events(shard, &query, false, &config, false);
+        let sketch = &alone.sketch;
+        assert!(0 < sketch.main_lookups && sketch.main_lookups < sketch.lookups);
+        assert!(alone.align.confirmed_entries > 0);
+        let alone = without_times(alone);
+        for (pass, shared) in [
+            (false, &filtered),
+            (true, &filtered),
+            (false, &all),
+            (true, &all),
+        ] {
+            let pairs = [(&query[..], false)];
+            let kmers = pass.then(|| searcher.prepare_kmers(&pairs, &config).swap_remove(0));
+            assert_eq!(kmers.as_ref().is_some_and(Option::is_some), pass);
+            let stop = AtomicBool::new(false);
+            let control = SearchControl {
+                deadline: None,
+                stop: &stop,
+            };
+            let (sender, receiver) = sync_channel(1 << 16);
+            let parts = (kmers.flatten(), Some(shared), BatchParts::default());
+            let summary = searcher.search_prepared(&query, false, &config, control, &sender, parts);
+            drop(sender);
+            let mut events = BTreeMap::<u32, Vec<EntryEvent>>::new();
+            for event in receiver {
+                events.entry(event.entry()).or_default().push(event);
+            }
+            assert_eq!(without_times(summary.unwrap()), alone);
+            assert_eq!(events, alone_events);
+        }
+    }
+    assert!(filtered.holds_lookups() && all.holds_lookups());
 }
 
 /// Candidates in more than one slice of stage 2 are all located and aligned; a stop at the first

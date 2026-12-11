@@ -427,15 +427,21 @@ impl<'a> LocalRun<'a> {
         let most = self.shared_bytes_for(sequence, config);
         // The seed schemes after the first take its prepared query, so one table is made.
         let mut made: Vec<Option<SharedQuery>> = Vec::with_capacity(self.shards.len());
-        for ((limit, searcher), &(share_part, _)) in most
-            .into_iter()
+        for (shard, ((limit, searcher), &(share_part, _))) in (most.into_iter())
             .zip(self.searchers.iter())
             .zip(self.parts_of.iter())
+            .enumerate()
         {
             let parts = (limit, made.iter().flatten().next());
+            // The seed files of every shard of this scheme, so only lookups one may hold are kept.
+            let files: Vec<_> = (0..self.shards.len())
+                .filter(|&other| self.first_of[other] == shard)
+                .map(|other| self.searchers[other].shard().seed_file())
+                .collect();
             let shared = share_part.then(|| {
                 install(self.pool, || {
-                    searcher.share_query(sequence, self.args.circular, config, parts)
+                    let circular = self.args.circular;
+                    searcher.share_query_for(sequence, circular, config, parts, &files)
                 })
             });
             made.push(shared);
