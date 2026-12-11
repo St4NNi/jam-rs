@@ -6,7 +6,7 @@ use super::*;
 use crate::align::{Strand, format_cigar};
 use crate::decide::{Fragment, QueryCoverage};
 use crate::index::{EntryInput, Shard, build_shard};
-use crate::seeds::reverse_complement;
+use crate::seeds::{SeedKind, SeedScheme, reverse_complement};
 use crate::test_support::{build_options, no_stop, random_bases, rng, with_substitutions};
 use std::path::Path;
 
@@ -17,6 +17,15 @@ fn low_complexity_walks_off_by_default() {
 
 /// An index with one entry per item, each a list of contigs.
 pub(super) fn index_of(directory: &Path, entries: &[(&str, &[&[u8]])]) -> Shard {
+    index_with(
+        directory,
+        entries,
+        build_options(directory, 2).parameters.scheme,
+    )
+}
+
+/// As `index_of`, with the seeds of `scheme`.
+fn index_with(directory: &Path, entries: &[(&str, &[&[u8]])], scheme: SeedScheme) -> Shard {
     let inputs: Vec<EntryInput> = entries
         .iter()
         .map(|(name, contigs)| {
@@ -34,7 +43,8 @@ pub(super) fn index_of(directory: &Path, entries: &[(&str, &[&[u8]])]) -> Shard 
             }
         })
         .collect();
-    let options = build_options(directory, 2);
+    let mut options = build_options(directory, 2);
+    options.parameters.scheme = scheme;
     let output = directory.join("index.jam");
     build_shard(&inputs, &output, &options).unwrap();
     Shard::open(&output).unwrap()
@@ -199,6 +209,36 @@ fn planted_plasmid_found() {
         ),
         (2, 1, 1)
     );
+}
+
+/// Indexes of minimizers, open-closed mod-minimizers and open syncmers of k 21 and w 10 report the
+/// planted plasmid with the same placement.
+#[test]
+fn kinds_same_report() {
+    let plasmid = random_bases(&mut rng(1), 6_000);
+    let other = random_bases(&mut rng(2), 6_000);
+    let copy = with_substitutions(&mut rng(6), &plasmid, 0.995);
+    let contig = [&random_bases(&mut rng(3), 2_000)[..], &copy].concat();
+    let contigs = [("chromosome", contig)];
+    let report = |kind| {
+        let directory = tempfile::tempdir().unwrap();
+        let scheme = SeedScheme {
+            k: 21,
+            w: 10,
+            kind,
+            ..SeedScheme::default()
+        };
+        let entries: [(&str, &[&[u8]]); 2] = [("plasmid", &[&plasmid]), ("other", &[&other])];
+        let shard = index_with(directory.path(), &entries, scheme);
+        let config = ScreenConfig::default();
+        let (reported, _) = screen(&shard, directory.path(), &contigs, &config);
+        assert_eq!(names(&reported), ["plasmid"], "{kind:?}");
+        placed(&reported[0])
+    };
+    let expected = report(SeedKind::Minimizer);
+    assert_eq!(report(SeedKind::OpenClosed { gate_bits: 4 }), expected);
+    assert_eq!(report(SeedKind::OpenSyncmer { s: 17 }), expected);
+    assert_eq!(report(SeedKind::OpenSyncmer { s: 13 }), expected);
 }
 
 /// An entry that passes a limit of stage 3 is aligned again with the limit raised, and reported

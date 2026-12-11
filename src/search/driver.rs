@@ -27,7 +27,7 @@ use crate::align::Interval;
 use crate::decide::DecisionRule;
 use crate::index::{PackedSequence, SEED_KEY_BITS, SeedLocation, Shard, StoredSeed, seed_key};
 use crate::loss::{MaxMiss, MissModel};
-use crate::seeds::{SeedScheme, Seeder, low_complexity_mask};
+use crate::seeds::{SeedKind, SeedScheme, Seeder, low_complexity_mask};
 use crate::storage::lock;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -422,6 +422,12 @@ impl<'a> Searcher<'a> {
 
     fn with_ref(shard: ShardRef<'a>) -> Result<Self, SearchError> {
         let scheme = shard.manifest().parameters.scheme;
+        if let SeedKind::OpenSyncmer { .. } = scheme.kind {
+            return Err(SearchError::InvalidConfig(
+                "open syncmer indexes give no seed in every window, which --max-miss needs; \
+                 search an index of minimizer or open-closed seeds",
+            ));
+        }
         let seeder = Seeder::new(scheme)?;
         let model = |mismatches| {
             MissModel::new(scheme, mismatches)

@@ -788,6 +788,47 @@ impl Seeder {
         }
     }
 
+    /// As `query_kmer_hashes_batched`, for open syncmers with only the open syncmers of `query`,
+    /// the only k-mers that can be seeds: the others are never hashed.
+    pub(crate) fn probe_hashes_batched<const BATCH: usize>(
+        &self,
+        query: &[u8],
+        mut emit: impl FnMut(&[u64]),
+    ) {
+        let SeedKind::OpenSyncmer { s } = self.scheme.kind else {
+            return self.query_kmer_hashes_batched::<BATCH>(query, emit);
+        };
+        let k = usize::from(self.scheme.k);
+        let (mut batch, mut n) = ([0u64; BATCH], 0usize);
+        let mut start = 0;
+        while start < query.len() {
+            let end = start + find_non_acgt(&query[start..]);
+            if end - start >= k {
+                self.open_syncmers(
+                    &query[start..end],
+                    usize::from(s),
+                    |at, forward, reverse| {
+                        let code = KmerCode {
+                            position: at,
+                            forward,
+                            reverse,
+                        };
+                        batch[n] = self.query_kmer(code).hash;
+                        n += 1;
+                        if n == BATCH {
+                            emit(&batch);
+                            n = 0;
+                        }
+                    },
+                );
+            }
+            start = end + 1;
+        }
+        if n > 0 {
+            emit(&batch[..n]);
+        }
+    }
+
     /// Streams salted canonical hashes in non-empty slices of up to 64 hashes.
     pub(crate) fn query_kmer_hashes(&self, query: &[u8], emit: impl FnMut(&[u64])) {
         self.query_kmer_hashes_batched::<64>(query, emit);

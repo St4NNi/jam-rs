@@ -11,10 +11,10 @@ use crate::decide::{Fragment, QueryCoverage};
 use crate::index::{
     BuildOptions, ContigTables, EntryInput, Location, Shard, ShardOptions, build_shard,
 };
-use crate::seeds::reverse_complement;
+use crate::seeds::{SeedKind, SeedScheme, reverse_complement};
 use crate::test_support::{
     build_options, diverged, no_stop, random_bases, rng, search_config, search_events, search_with,
-    test_shard, without_times,
+    test_shard, without_times, write_entries,
 };
 use rand::RngExt;
 use std::collections::BTreeMap;
@@ -399,6 +399,12 @@ fn fragments(event: &EntryEvent) -> Vec<&Fragment> {
 /// Entry 0: the query with three substitutions in its second contig, at 10,000. Entry 1: the
 /// reverse complement of the query at 8,000. Entry 2: unrelated.
 fn planted_shard(directory: &std::path::Path) -> (Shard, Vec<u8>) {
+    let (entries, query) = planted_entries();
+    (test_shard(directory, &entries), query)
+}
+
+/// The entries of `planted_shard` and the query.
+fn planted_entries() -> (Vec<Vec<Vec<u8>>>, Vec<u8>) {
     let mut random = rng(0xa119);
     let query = random_bases(&mut random, QUERY_LENGTH);
     let mut changed = query.clone();
@@ -425,7 +431,58 @@ fn planted_shard(directory: &std::path::Path) -> (Shard, Vec<u8>) {
         ],
         vec![random_bases(&mut random, 20_000)],
     ];
-    (test_shard(directory, &entries), query)
+    (entries, query)
+}
+
+/// Shards of minimizers and of open-closed seeds (gated with k <= w, and mod-minimizers) confirm
+/// the planted entries with the same alignments; the search refuses a shard of open syncmers.
+#[test]
+fn kinds_same_hits() {
+    let (entries, query) = planted_entries();
+    let shard_of = |kind, w| {
+        let directory = tempfile::tempdir().unwrap();
+        let inputs = write_entries(directory.path(), &entries);
+        let mut options = build_options(directory.path(), 2);
+        options.parameters.scheme = SeedScheme {
+            kind,
+            w,
+            ..options.parameters.scheme
+        };
+        let output = directory.path().join("shard.jam");
+        build_shard(&inputs, &output, &options).unwrap();
+        (Shard::open(&output).unwrap(), directory)
+    };
+    let hits = |shard: &Shard| {
+        let (_, events) = search_events(shard, &query, false, &config(SearchStage::Align), false);
+        let mut hits = Vec::new();
+        for entry in [0, 1] {
+            for fragment in fragments(last_event(&events, entry)) {
+                let alignment = &fragment.alignment;
+                let (contig, query) = (alignment.contig_interval, alignment.query_interval);
+                let cigar = format_cigar(&alignment.runs);
+                hits.push((
+                    entry,
+                    contig.start,
+                    contig.end,
+                    query.start,
+                    query.end,
+                    cigar,
+                ));
+            }
+        }
+        hits
+    };
+    let expected = hits(&shard_of(SeedKind::Minimizer, 20).0);
+    assert_eq!(expected.len(), 2);
+    for (kind, w) in [
+        (SeedKind::OpenClosed { gate_bits: 4 }, 25),
+        (SeedKind::OpenClosed { gate_bits: 3 }, 25),
+        (SeedKind::OpenClosed { gate_bits: 4 }, 10),
+    ] {
+        assert_eq!(hits(&shard_of(kind, w).0), expected, "{kind:?} w {w}");
+    }
+    let (syncmers, _directory) = shard_of(SeedKind::OpenSyncmer { s: 17 }, 20);
+    assert!(Searcher::new(&syncmers).is_err());
 }
 
 #[test]
