@@ -1027,23 +1027,27 @@ mod unit_tests {
         assert!(chunk_has_any_hash(&seeder, &bases, &[(0, salted_hash)]));
         assert!(reference_has_any_hash(&seeder, &bases, &[(0, salted_hash)]));
 
-        // k = 1 edge case.
-        let seeder_k1 = Seeder::new(SeedScheme {
-            k: 1,
-            w: 1,
+        // The smallest k, with one k-mer at the start of chunk 1.
+        let smallest = Seeder::new(SeedScheme {
+            k: 9,
+            w: 9,
             min_entropy: 0.0,
         })
         .unwrap();
-        let mut k1_bases = vec![b'N'; VERIFY_CHUNK_BASES + 10];
-        k1_bases[VERIFY_CHUNK_BASES] = b'G';
-        let mut g_hash = None;
-        seeder_k1.query_kmers(b"G", |kmer| g_hash = Some(kmer.hash));
-        let g_hash = g_hash.unwrap();
-        assert!(chunk_has_any_hash(&seeder_k1, &k1_bases, &[(0, g_hash)]));
+        let mut small_bases = vec![b'N'; VERIFY_CHUNK_BASES + 20];
+        small_bases[VERIFY_CHUNK_BASES..VERIFY_CHUNK_BASES + 9].copy_from_slice(b"GATTACAGC");
+        let mut small_hash = None;
+        smallest.query_kmers(b"GATTACAGC", |kmer| small_hash = Some(kmer.hash));
+        let small_hash = small_hash.unwrap();
+        assert!(chunk_has_any_hash(
+            &smallest,
+            &small_bases,
+            &[(0, small_hash)]
+        ));
         assert!(reference_has_any_hash(
-            &seeder_k1,
-            &k1_bases,
-            &[(0, g_hash)]
+            &smallest,
+            &small_bases,
+            &[(0, small_hash)]
         ));
 
         // Verify zero heap allocations for inline target counts (1 and <= 16).

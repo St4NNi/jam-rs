@@ -365,8 +365,9 @@ fn few_hit_entries_dropped() {
         entries.push(contigs);
     }
     let shard = test_shard(directory.path(), &entries);
-    let kmers = QueryKmers::new(&Seeder::new(parameters().scheme).unwrap(), &query, false);
-    let expected = kmers.kmers() as f64 * 2.0 / 21.0;
+    let seeder = Seeder::new(parameters().scheme).unwrap();
+    let kmers = QueryKmers::new(&seeder, &query, false);
+    let expected = kmers.kmers() as f64 * seeder.density();
     // The same seed part, so the same coverage bounds; only the hit minimum differs.
     let one = bound(5_000, 0);
     let two = one.with_min_hits(2, one.seed_miss_bound(), MaxMiss::default());

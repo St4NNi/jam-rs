@@ -388,7 +388,7 @@ mod tests {
             (0.95, 1_300, 2, 0, false, true),
             (0.95, 3_000, 1, 0, false, true),
             (0.95, 10_000, 0, 0, false, true),
-            (0.9, 1_000, 1, 50, true, false),
+            (0.9, 1_000, 1, 62, true, false),
             (0.9, 2_000, 1, 0, false, false),
             (0.9, 3_000, 1, 0, false, false),
             (0.9, 5_000, 2, 0, false, true),
@@ -396,7 +396,7 @@ mod tests {
             (0.85, 10_000, 1, 0, false, false),
             (0.85, 30_000, 1, 0, false, true),
             (0.8, 5_000, 2, 0, false, false),
-            (0.8, 10_000, 1, 75, false, false),
+            (0.8, 10_000, 1, 85, false, false),
             (0.8, 50_000, 1, 0, false, false),
             (0.8, 100_000, 1, 0, false, true),
             (0.8, 1_000_000, 0, 0, false, true),
@@ -422,8 +422,8 @@ mod tests {
     /// is not cheap; indels stop after 1,100 k-mers.
     #[test]
     fn plan_boundaries() {
-        let limit = full_two_limit(25, 2.0 / 101.0);
-        assert_eq!(limit, 8_226);
+        let limit = full_two_limit(25, models()[0].density());
+        assert_eq!(limit, 8_898);
         let at = |identity, kmers: u64| plan(identity, kmers + 24);
         let one_hit = |kmers: u64| {
             let budget = MaxMiss::default();
@@ -458,7 +458,7 @@ mod tests {
         };
         let small = with(share, 100_000);
         assert!(small.level() > plan(0.8, 100_000).level());
-        // A very small target is not met at 3 kb; the plan by hits applies.
+        // A very small target is not met at 3 kb; the plan by hits applies, at 95% for 4 hits.
         let tight = lookup_plan(
             &models(),
             &rule(0.95),
@@ -466,7 +466,7 @@ mod tests {
             3_000,
             false,
         );
-        assert!(!tight.proven && tight.full == 0 && tight.expected_hits >= EXPECTED_HITS);
+        assert!(!tight.proven && tight.full == 0 && tight.expected_hits >= HIGH_IDENTITY_HITS);
     }
 
     /// SecY (1,299 bases) at 95%: level 2 with two hit starts at 0.001 (bound 0.000454314, total

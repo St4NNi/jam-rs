@@ -11,7 +11,7 @@ use crate::decide::{Fragment, QueryCoverage};
 use crate::index::{
     BuildOptions, ContigTables, EntryInput, Location, Shard, ShardOptions, build_shard,
 };
-use crate::seeds::{SeedKind, SeedScheme, reverse_complement};
+use crate::seeds::{SeedScheme, reverse_complement};
 use crate::test_support::{
     build_options, diverged, no_stop, random_bases, rng, search_config, search_events, search_with,
     test_shard, without_times, write_entries,
@@ -434,12 +434,12 @@ fn planted_entries() -> (Vec<Vec<Vec<u8>>>, Vec<u8>) {
     (entries, query)
 }
 
-/// Shards of minimizers and of open-closed seeds (gated with k <= w, and mod-minimizers) confirm
-/// the planted entries with the same alignments; the search refuses a shard of open syncmers.
+/// Shards of open-closed seeds with k > w (mod-minimizers) and k <= w (gated main tier) confirm
+/// the planted entries with the same alignments.
 #[test]
-fn kinds_same_hits() {
+fn windows_same_hits() {
     let (entries, query) = planted_entries();
-    let shard_of = |kind, w| {
+    let shard_of = |w| {
         let directory = tempfile::tempdir().unwrap();
         let inputs = write_entries(directory.path(), &entries);
         let mut options = build_options(directory.path(), 2);
@@ -471,14 +471,10 @@ fn kinds_same_hits() {
         }
         hits
     };
-    let expected = hits(&shard_of(SeedKind::Minimizer, 20).0);
+    let expected = hits(&shard_of(20).0);
     assert_eq!(expected.len(), 2);
-    for (kind, w) in [
-        (SeedKind::OpenClosed { gate_bits: 4 }, 25),
-        (SeedKind::OpenClosed { gate_bits: 3 }, 25),
-        (SeedKind::OpenClosed { gate_bits: 4 }, 10),
-    ] {
-        assert_eq!(hits(&shard_of(kind, w).0), expected, "{kind:?} w {w}");
+    for w in [25, 10, 100] {
+        assert_eq!(hits(&shard_of(w).0), expected, "w {w}");
     }
 }
 

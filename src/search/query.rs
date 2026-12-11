@@ -532,8 +532,9 @@ mod tests {
     use crate::test_support::{random_bases, rng};
 
     fn seeder() -> Seeder {
+        // The smallest k: its anchor is 7 + (9 - 7) mod 3 = 9 bases.
         Seeder::new(SeedScheme {
-            k: 5,
+            k: 9,
             w: 3,
             min_entropy: 0.0,
         })
@@ -542,15 +543,16 @@ mod tests {
 
     #[test]
     fn repeats_share_kmer() {
-        let query = b"ACGTTGCAACGTTGCA";
+        // The second half is the reverse complement of the first.
+        let query = b"ACGTTGCAATTGCAACGT";
         let kmers = QueryKmers::new(&seeder(), query, false);
-        assert_eq!(kmers.kmers(), 12);
+        assert_eq!(kmers.kmers(), 10);
         let all: Vec<u32> = (0..kmers.distinct().len() as u32).collect();
-        assert_eq!(kmers.sorted_positions(&all), (0..12).collect::<Vec<_>>());
+        assert_eq!(kmers.sorted_positions(&all), (0..10).collect::<Vec<_>>());
         let first = (0..kmers.distinct().len() as u32)
             .find(|&seed| kmers.positions(seed).contains(&0))
             .unwrap();
-        assert_eq!(kmers.positions(first), &[0, 7, 8]);
+        assert_eq!(kmers.positions(first), &[0, 9]);
     }
 
     #[test]
@@ -558,7 +560,7 @@ mod tests {
         let query = b"ACGTTGCAAGGT";
         let linear = QueryKmers::new(&seeder(), query, false);
         let circular = QueryKmers::new(&seeder(), query, true);
-        assert_eq!(linear.kmers(), 8);
+        assert_eq!(linear.kmers(), 4);
         assert_eq!(circular.kmers(), 12);
         let all: Vec<u32> = (0..circular.distinct().len() as u32).collect();
         assert_eq!(circular.sorted_positions(&all), (0..12).collect::<Vec<_>>());
@@ -566,10 +568,10 @@ mod tests {
 
     #[test]
     fn unknown_bases_skipped() {
-        let query = b"ACGTTNGCAAGGT";
+        let query = b"ACGTTGCAAGNGCAAGGTCAT";
         let kmers = QueryKmers::new(&seeder(), query, false);
         let all: Vec<u32> = (0..kmers.distinct().len() as u32).collect();
-        assert_eq!(kmers.sorted_positions(&all), vec![0, 6, 7, 8]);
+        assert_eq!(kmers.sorted_positions(&all), vec![0, 1, 11, 12]);
     }
 
     #[test]
@@ -579,7 +581,7 @@ mod tests {
         let all: Vec<u32> = (0..kmers.distinct().len() as u32).collect();
         let total: usize = all.iter().map(|&seed| kmers.positions(seed).len()).sum();
         assert!(total > kmers.kmers() as usize);
-        assert_eq!(kmers.sorted_positions(&all), (0..12).collect::<Vec<_>>());
+        assert_eq!(kmers.sorted_positions(&all), (0..8).collect::<Vec<_>>());
     }
 
     #[test]
@@ -603,12 +605,12 @@ mod tests {
         });
         let kmers = QueryKmers::with_indel_neighbours(&wide, &query, false);
         assert!(kmers.distinct().iter().any(|kmer| kmer.hash == removed[0]));
-        // Two neighbours are substitutions only: 1 + 15 + 90 lookups per k-mer of 5 bases.
+        // Two neighbours are substitutions only: 1 + 27 + 324 lookups per k-mer of 9 bases.
         let long = random_bases(&mut rng(3), 1200);
         let two = QueryKmers::with_two_neighbours(&seeder, &long, false);
-        assert_eq!(pairs(&two), 1196 * 106);
+        assert_eq!(pairs(&two), 1192 * 352);
         let indel = QueryKmers::with_indel_neighbours(&seeder, &long, false);
-        assert!(pairs(&indel) > 1196 * 106);
+        assert!(pairs(&indel) > 1192 * 352);
     }
 
     /// The pairs of query start and hash, sorted.
@@ -631,13 +633,13 @@ mod tests {
         let mut plan = LookupPlan {
             full: 1,
             sampled: 150,
-            starts: 296,
+            starts: 292,
             indels: true,
             proven: false,
             expected_hits: 0.0,
         };
-        // A share near half that samples position 296, which holds only k - 1 bases.
-        while !plan.is_sampled(296) {
+        // A share near half that samples position 292, which holds only k - 1 bases.
+        while !plan.is_sampled(292) {
             plan.sampled += 1;
         }
         let planned = pairs(&QueryKmers::planned(&seeder, &query, false, &plan));
@@ -653,7 +655,7 @@ mod tests {
             .collect();
         expected.sort_unstable();
         assert_eq!(planned, expected);
-        assert!(planned.iter().any(|&(at, _)| at == 296));
+        assert!(planned.iter().any(|&(at, _)| at == 292));
     }
 
     /// Lookups dropped batch by batch leave the same k-mers as dropping them at the end.
@@ -692,7 +694,7 @@ mod tests {
             let plan = LookupPlan {
                 full,
                 sampled,
-                starts: 1_996,
+                starts: 1_992,
                 indels,
                 proven: false,
                 expected_hits: 0.0,

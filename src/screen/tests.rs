@@ -6,7 +6,7 @@ use super::*;
 use crate::align::{Strand, format_cigar};
 use crate::decide::{Fragment, QueryCoverage};
 use crate::index::{EntryInput, Shard, build_shard};
-use crate::seeds::{SeedKind, SeedScheme, reverse_complement};
+use crate::seeds::{SeedScheme, reverse_complement};
 use crate::test_support::{build_options, no_stop, random_bases, rng, with_substitutions};
 use std::path::Path;
 
@@ -211,39 +211,37 @@ fn planted_plasmid_found() {
     );
 }
 
-/// Indexes of minimizers, open-closed mod-minimizers and open syncmers of k 21 and w 10 report the
+/// Indexes of k 21 with w 10 (mod-minimizers) and with w 20 and 30 (gated main tier) report the
 /// planted plasmid with the same placement.
 #[test]
-fn kinds_same_report() {
+fn windows_same_report() {
     let plasmid = random_bases(&mut rng(1), 6_000);
     let other = random_bases(&mut rng(2), 6_000);
     let copy = with_substitutions(&mut rng(6), &plasmid, 0.995);
     let contig = [&random_bases(&mut rng(3), 2_000)[..], &copy].concat();
     let contigs = [("chromosome", contig)];
-    let report = |kind| {
+    let report = |w| {
         let directory = tempfile::tempdir().unwrap();
         let scheme = SeedScheme {
             k: 21,
-            w: 10,
-            kind,
+            w,
             ..SeedScheme::default()
         };
         let entries: [(&str, &[&[u8]]); 2] = [("plasmid", &[&plasmid]), ("other", &[&other])];
         let shard = index_with(directory.path(), &entries, scheme);
         let config = ScreenConfig::default();
         let (reported, _) = screen(&shard, directory.path(), &contigs, &config);
-        assert_eq!(names(&reported), ["plasmid"], "{kind:?}");
+        assert_eq!(names(&reported), ["plasmid"], "w {w}");
         placed(&reported[0])
     };
-    let expected = report(SeedKind::Minimizer);
-    assert_eq!(report(SeedKind::OpenClosed { gate_bits: 4 }), expected);
-    assert_eq!(report(SeedKind::OpenSyncmer { s: 17 }), expected);
-    assert_eq!(report(SeedKind::OpenSyncmer { s: 13 }), expected);
+    let expected = report(10);
+    assert_eq!(report(20), expected);
+    assert_eq!(report(30), expected);
 }
 
-/// A valid small-s open-syncmer index keeps an exact match under full identity and coverage.
+/// An index of the smallest k keeps an exact match under full identity and coverage.
 #[test]
-fn small_syncmer_exact() {
+fn smallest_seeds_exact() {
     let plasmid = random_bases(&mut rng(19), 10_000);
     let directory = tempfile::tempdir().unwrap();
     let scheme = SeedScheme {
@@ -260,7 +258,12 @@ fn small_syncmer_exact() {
         min_contig_identity: 1.0,
         ..DecisionRule::default()
     });
-    let (reported, _) = screen(&shard, directory.path(), &[("c1", plasmid.clone())], &config);
+    let (reported, _) = screen(
+        &shard,
+        directory.path(),
+        &[("c1", plasmid.clone())],
+        &config,
+    );
     assert_eq!(names(&reported), ["plasmid"]);
 }
 
@@ -2052,21 +2055,18 @@ fn dedup_dropped_c0_interleaved_diagonals_case4b_parity() {
     };
 
     // Anchor 1..3 block: 23 exact bases at `(c_off = 400, q_off = 500)` give exactly 3 strided
-    // 15-mers (`400, 404, 408`) AND one Stage-1/Stage-2 minimizer seed (`k = 21, w = 20` from
-    // `test_support::parameters()`). Pick a very low-hash 21-mer so Stage 1 and Stage 2 are
-    // guaranteed to keep and locate both `c0_rep` and `c0_fol` from this single 23-bp block.
-    let scheme = crate::test_support::parameters().scheme;
-    let seeder = Seeder::new(scheme).unwrap();
+    // 15-mers (`400, 404, 408`) AND one Stage-1/Stage-2 seed (`k = 21, w = 20` from
+    // `test_support::parameters()`). Pick a 21-mer of window order 0, which every window holding
+    // it selects, so Stage 1 and Stage 2 keep and locate both `c0_rep` and `c0_fol` from it.
     let mut best_23 = random_bases(&mut r, 23);
-    let mut best_hash = u64::MAX;
-    for _ in 0..20_000 {
+    let mut best_order = u16::MAX;
+    for _ in 0..200_000 {
         let cand = random_bases(&mut r, 23);
-        let mut h = u64::MAX;
-        seeder.query_kmers(&cand[..21], |km| h = km.hash);
-        if h < best_hash {
-            best_hash = h;
+        let order = crate::seeds::kmer_order(&cand[..21]);
+        if order < best_order {
+            best_order = order;
             best_23 = cand;
-            if h < u64::MAX / 5_000 {
+            if order == 0 {
                 break;
             }
         }
@@ -2534,15 +2534,14 @@ fn dedup_indel_mosaic_case4b_reused_and_parity() {
             .collect()
     };
     let mut best_23 = random_bases(&mut rd, 23);
-    let mut best_hash = u64::MAX;
-    for _ in 0..20_000 {
+    let mut best_order = u16::MAX;
+    for _ in 0..200_000 {
         let cand = random_bases(&mut rd, 23);
-        let mut h = u64::MAX;
-        seeder.query_kmers(&cand[..21], |km| h = km.hash);
-        if h < best_hash {
-            best_hash = h;
+        let order = crate::seeds::kmer_order(&cand[..21]);
+        if order < best_order {
+            best_order = order;
             best_23 = cand;
-            if h < u64::MAX / 5_000 {
+            if order == 0 {
                 break;
             }
         }

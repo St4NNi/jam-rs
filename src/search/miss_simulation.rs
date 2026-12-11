@@ -245,7 +245,7 @@ fn adversarial_losses() {
 /// change, so neither lookup mode finds a hit.
 #[test]
 fn repeated_motif_unseeded() {
-    let motif = b"TGCCTAAACCTATAAGCCCAATAAACCACTCTGACTGGCCGAATAGGGATATAGGCAACGACATGTGCGGCGACCCTTGCGACAGTGACGCTTTCGCCGT";
+    let motif = b"GGAGGGCGAGATCGACCCGCTCCTCAGGGTGCTTAACAGTCGCGTGCGGGCTCCTAACCATTACATACCCACTACTAGGATAGTTAGCCGCTGTACAATT";
     let reference = motif.repeat(20);
     let query = [&b"AT"[..], &motif[2..]].concat().repeat(20);
     let seeder = Seeder::new(SeedScheme::default()).unwrap();
