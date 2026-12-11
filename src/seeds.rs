@@ -207,11 +207,31 @@ impl Seeder {
         self.passes_counts(a as usize, c as usize, g as usize)
     }
 
+    /// Calls `emit` for every seed of a contig, run by run in ascending position: the open-closed
+    /// mod-minimizer of each window of w k-mers of a clean run, or of a whole run shorter than one.
+    /// Selected k-mers below the entropy limit give no seed; the salted seeds of their runs follow.
+    pub fn seeds(&self, contig: &[u8], emit: impl FnMut(Kmer)) {
+        self.seeds_with(contig, simd::has_avx2(), emit);
+    }
+
+    /// As `seeds`, with or without AVX2.
+    fn seeds_with(&self, contig: &[u8], use_avx2: simd::Avx2Flag, mut emit: impl FnMut(Kmer)) {
+        let k = usize::from(self.scheme.k);
+        let mut scan = BlockScan::new(self.scheme);
+        let mut low = (
+            StreamingMinimizer::new(usize::from(self.scheme.w)),
+            Vec::new(),
+        );
         let mut start = 0;
         while start < contig.len() {
+            let end = start + simd::find_non_acgt_with(&contig[start..], use_avx2);
+            if end - start >= k {
+                let run = &contig[start..end];
+                self.open_closed(run, start, &mut emit, &mut low, &mut scan, use_avx2);
             }
             start = end + 1;
         }
+        low.1.into_iter().for_each(emit);
     }
 
     /// The canonical k-mer and the packed position, strand and entropy flags of a k-mer read as
@@ -635,18 +655,129 @@ impl Seeder {
         }
     }
 
+    /// Emits the open-closed seeds of a clean run of at least k bases at `offset` in ascending
+    /// position, block by block, and records the salted seeds of its low-complexity stretches.
     fn open_closed(
         &self,
         run: &[u8],
         offset: usize,
         emit: &mut impl FnMut(Kmer),
+        low: &mut LowRuns,
+        scan: &mut BlockScan,
+        use_avx2: simd::Avx2Flag,
     ) {
         let (k, w) = (usize::from(self.scheme.k), usize::from(self.scheme.w));
         let kmers = run.len() + 1 - k;
+        if kmers < w {
+            scan.fill(run, use_avx2);
+            self.low_kmers(&scan.codes, kmers, offset, low);
+            self.short_run(scan, kmers, offset, emit);
         } else {
+            let windows = kmers + 1 - w;
+            let (mut first, mut last) = (0, usize::MAX);
+            while first < windows {
+                let count = BLOCK_WINDOWS.min(windows - first);
+                scan.fill(&run[first..first + count + w + k - 2], use_avx2);
+                let block_kmers = match first + count == windows {
+                    true => kmers - first,
+                    false => count,
+                };
+                self.low_kmers(&scan.codes, block_kmers, offset + first, low);
+                scan.window_keys(count, use_avx2);
+                for at in 0..count {
+                    let Some(best) = scan.window_kmer(at) else {
+                        continue;
+                    };
+                    if first + best != last {
+                        last = first + best;
+                        self.emit_kmer(scan, best, offset + first, emit);
+                    }
                 }
+                first += count;
             }
         }
+        low.1.extend(low.0.finish().map(|best| self.low_seed(best)));
+    }
+
+    /// Selects once in a run shorter than one window, among the anchors whose k-mer it holds.
+    fn short_run(
+        &self,
+        scan: &mut BlockScan,
+        kmers: usize,
+        offset: usize,
+        emit: &mut impl FnMut(Kmer),
+    ) {
+        let w = scan.w;
+        let held = |at: &usize| at % w < kmers;
+        let orders = &scan.orders;
+        let Some(least) = (0..orders.len()).filter(held).map(|at| orders[at]).min() else {
+            return;
+        };
+        let tied = (0..orders.len()).filter(|at| held(at) && orders[*at] == least);
+        let best = tied.min_by_key(|&at| (scan.anchor_key(at), scan.kmer_key(at % w)));
+        if let Some(best) = best {
+            self.emit_kmer(scan, best % w, offset, emit);
+        }
+    }
+
+    /// Emits the k-mer at `at` of the block at `offset` as a seed when it reaches the entropy
+    /// limit. With k <= w its anchor order tells whether it opens the gate of the main tier.
+    #[inline]
+    fn emit_kmer(&self, scan: &BlockScan, at: usize, offset: usize, emit: &mut impl FnMut(Kmer)) {
+        let (forward, reverse) = code_pair(&scan.codes[at..], scan.k);
+        let canonical = forward.min(reverse);
+        if !self.passes_entropy(canonical) {
+            return;
+        }
+        let raw = jamhash::jamhash_u64(canonical);
+        let hash = match &self.gate {
+            Some(gate) => {
+                let opens = scan.orders[at] < GATE_LIMIT;
+                debug_assert_eq!(opens, gate.opens(canonical));
+                match opens {
+                    true => raw >> 4,
+                    false => raw | (u64::from(raw >> 60 == 0) << 60),
+                }
+            }
+            None => raw >> 4,
+        };
+        emit(Kmer {
+            hash,
+            position: (offset + at) as u64,
+            reverse: reverse < forward,
+        });
+    }
+
+    /// Feeds the first `kmers` k-mers of a block at `offset` to the minimizer of low-complexity
+    /// stretches. The base counts roll; only k-mers below the entropy limit are hashed.
+    fn low_kmers(&self, codes: &[u8], kmers: usize, offset: usize, low: &mut LowRuns) {
+        let k = usize::from(self.scheme.k);
+        let delta = |code: u8| COUNT_DELTA[usize::from(code & 3)];
+        let mut counts: u32 = codes[..k - 1].iter().map(|&code| delta(code)).sum();
+        for (at, (&incoming, &outgoing)) in codes[k - 1..].iter().zip(codes).take(kmers).enumerate()
+        {
+            counts += delta(incoming);
+            let (a, c, g) = (counts & 0xff, (counts >> 8) & 0xff, (counts >> 16) & 0xff);
+            if !self.passes_counts(a as usize, c as usize, g as usize) {
+                self.push_low(&codes[at..], offset + at, low);
+            } else if !low.0.is_empty() {
+                low.1.extend(low.0.finish().map(|best| self.low_seed(best)));
+            }
+            counts -= delta(outgoing);
+        }
+    }
+
+    /// Pushes the k-mer at the start of `codes`, below the entropy limit, to the minimizer of
+    /// its low-complexity stretch.
+    #[cold]
+    fn push_low(&self, codes: &[u8], position: usize, low: &mut LowRuns) {
+        let (forward, reverse) = code_pair(codes, usize::from(self.scheme.k));
+        let entry = MinEntry {
+            hash: jamhash::jamhash_u64(forward.min(reverse)),
+            pos_flags: position as u64 | (u64::from(reverse < forward) << REVERSE_SHIFT),
+        };
+        low.1
+            .extend(low.0.push(entry).map(|best| self.low_seed(best)));
     }
 
     /// The salted seed of a low-complexity run; a salted index hash needs no canonical k-mer.
@@ -1059,10 +1190,187 @@ const CODE_BLOCK: usize = 256;
 /// Packed byte-count increment for each 2-bit base code (A 0, C 1, G 2, T 3).
 const COUNT_DELTA: [u32; 4] = [1, 1 << 8, 1 << 16, 1 << 24];
 
+/// Windows per block of the open-closed scanner. A block computes again the w + k - 2 bases it
+/// shares with the next one.
+const BLOCK_WINDOWS: usize = 4096;
+
+/// The minimizer and the salted seeds of the low-complexity stretches of a contig.
+type LowRuns = (StreamingMinimizer, Vec<Kmer>);
+
+/// The working arrays of the open-closed scanner for one block of a clean run: base codes, 7-mer
+/// ranks, anchor orders and the least keys of the windows, kept across the runs of a contig.
+struct BlockScan {
+    k: usize,
+    w: usize,
+    /// Bases per anchor.
+    anchor: usize,
+    /// Anchors per window: w + k - anchor.
+    span: usize,
+    /// 7-mers on each side of the middle 7-mer of an anchor.
+    half: usize,
+    codes: Vec<u8>,
+    quads: Vec<u8>,
+    ranks: Vec<u16>,
+    /// The least rank of the `half` 7-mers from each 7-mer on.
+    sides: Vec<u16>,
+    /// Class and least rank of each anchor, as `simd::anchor_orders` gives them.
+    orders: Vec<u16>,
+    /// The least order of each window with its leftmost, and with its rightmost anchor.
+    lefts: Vec<u32>,
+    rights: Vec<u32>,
+    spare: (Vec<u16>, Vec<u32>),
+    /// Anchors of the least order of tied windows, by rising (jamhash, canonical code).
+    ties: VecDeque<(u64, u64, usize)>,
+    /// The order of the queued ties and the last anchor examined for them.
+    tie_state: Option<(u16, usize)>,
+    /// Keys of the last window examined; the same keys keep its k-mer when anchor == k.
+    previous: (u32, u32),
 }
 
+impl BlockScan {
+    fn new(scheme: SeedScheme) -> Self {
+        let (k, w) = (usize::from(scheme.k), usize::from(scheme.w));
+        let anchor = scheme.anchor_bases();
+        Self {
+            k,
+            w,
+            anchor,
+            span: w + k - anchor,
+            half: (anchor - RANK_BASES) / 2,
+            codes: Vec::new(),
+            quads: Vec::new(),
+            ranks: Vec::new(),
+            sides: Vec::new(),
+            orders: Vec::new(),
+            lefts: Vec::new(),
+            rights: Vec::new(),
+            spare: (Vec::new(), Vec::new()),
+            ties: VecDeque::new(),
+            tie_state: None,
+            previous: (u32::MAX, u32::MAX),
         }
     }
+
+    /// Codes, 7-mer ranks and anchor orders of the clean `bases`, at least one anchor long.
+    fn fill(&mut self, bases: &[u8], use_avx2: simd::Avx2Flag) {
+        self.codes.resize(bases.len(), 0);
+        simd::ascii_to_2bit_with(bases, &mut self.codes, use_avx2);
+        simd::rank_rmers(&self.codes, ranks(), &mut self.quads, &mut self.ranks);
+        self.sides.clone_from(&self.ranks);
+        simd::sliding_least(&mut self.sides, self.half, &mut self.spare.0, use_avx2);
+        self.orders.resize(bases.len() + 1 - self.anchor, 0);
+        let (ranks, sides) = (&self.ranks, &self.sides);
+        simd::anchor_orders(ranks, sides, self.half, &mut self.orders, use_avx2);
+        self.tie_state = None;
+        self.previous = (u32::MAX, u32::MAX);
+    }
+
+    /// The least keys of the windows of the block, one per window.
+    fn window_keys(&mut self, count: usize, use_avx2: simd::Avx2Flag) {
+        simd::pack_keys(&self.orders, &mut self.lefts, &mut self.rights);
+        simd::sliding_least(&mut self.lefts, self.span, &mut self.spare.1, use_avx2);
+        simd::sliding_least(&mut self.rights, self.span, &mut self.spare.1, use_avx2);
+        debug_assert_eq!(self.lefts.len(), count);
+    }
+
+    /// The k-mer that window `at` of the block selects, or `None` when it keeps the k-mer of
+    /// the last window examined.
+    #[inline(always)]
+    fn window_kmer(&mut self, at: usize) -> Option<usize> {
+        let keys = (self.lefts[at], self.rights[at]);
+        if keys == self.previous && self.anchor == self.k {
+            return None;
+        }
+        self.previous = keys;
+        let left = (keys.0 & simd::INDEX_MASK) as usize;
+        let right = (simd::INDEX_MASK - (keys.1 & simd::INDEX_MASK)) as usize;
+        if left != right {
+            return Some(self.tied_kmer(at, left, (keys.0 >> simd::INDEX_BITS) as u16));
+        }
+        self.tie_state = None;
+        Some(self.kmer_of(at, left))
+    }
+
+    /// The k-mer of window `at` that holds anchor `anchor_at`: the anchor's own k-mer when
+    /// anchor == k, else the one that starts a multiple of w before the anchor.
+    #[inline(always)]
+    fn kmer_of(&self, at: usize, anchor_at: usize) -> usize {
+        let mut shift = anchor_at - at;
+        while shift >= self.w {
+            shift -= self.w;
+        }
+        at + shift
+    }
+
+    /// The k-mer of window `at` whose least order `least` lies at several anchors from `left` on:
+    /// the anchor of the least (jamhash, canonical code), leftmost on ties, from a rising queue
+    /// kept while the next windows tie at the same order. Equal anchors compare their k-mers.
+    #[cold]
+    #[inline(never)]
+    fn tied_kmer(&mut self, at: usize, left: usize, least: u16) -> usize {
+        let last = at + self.span - 1;
+        let from = match self.tie_state {
+            Some((order, end)) if order == least => end + 1,
+            _ => {
+                self.ties.clear();
+                left
+            }
+        };
+        for anchor_at in from..=last {
+            if self.orders[anchor_at] == least {
+                let (raw, canonical) = self.anchor_key(anchor_at);
+                while (self.ties.back()).is_some_and(|tie| (tie.0, tie.1) > (raw, canonical)) {
+                    self.ties.pop_back();
+                }
+                self.ties.push_back((raw, canonical, anchor_at));
+            }
+        }
+        self.tie_state = Some((least, last));
+        while self.ties.front().is_some_and(|tie| tie.2 < at) {
+            self.ties.pop_front();
+        }
+        let (raw, canonical, best) = self.ties[0];
+        if self.anchor == self.k {
+            return best;
+        }
+        let equal = self
+            .ties
+            .iter()
+            .take_while(|tie| (tie.0, tie.1) == (raw, canonical));
+        let kmers = equal.map(|tie| self.kmer_of(at, tie.2));
+        kmers
+            .min_by_key(|&kmer| self.kmer_key(kmer))
+            .unwrap_or(best)
+    }
+
+    /// The jamhash and canonical code of the anchor at `at`.
+    fn anchor_key(&self, at: usize) -> (u64, u64) {
+        let (forward, reverse) = code_pair(&self.codes[at..], self.anchor);
+        let canonical = forward.min(reverse);
+        (jamhash::jamhash_u64(canonical), canonical)
+    }
+
+    /// The order of equal anchors by their k-mers: jamhash, canonical code, then start.
+    fn kmer_key(&self, at: usize) -> (u64, u64, usize) {
+        let (forward, reverse) = code_pair(&self.codes[at..], self.k);
+        let canonical = forward.min(reverse);
+        (jamhash::jamhash_u64(canonical), canonical, at)
+    }
+}
+
+/// The 2-bit codes of the first `bases` codes of `codes` as read and as reverse complement.
+#[inline]
+fn code_pair(codes: &[u8], bases: usize) -> (u64, u64) {
+    let shift = 2 * (bases - 1);
+    codes[..bases]
+        .iter()
+        .fold((0, 0), |(forward, reverse), &code| {
+            let code = u64::from(code);
+            (
+                (forward << 2) | code,
+                (reverse >> 2) | ((3 - code) << shift),
+            )
+        })
 }
 
 /// Position and flags packed into one `u64`: position in bits 0..62, reverse in bit 62,

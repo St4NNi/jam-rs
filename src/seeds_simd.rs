@@ -8,6 +8,12 @@
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Avx2Flag(bool);
 
+/// The token of the portable paths, for tests that compare them with AVX2.
+#[cfg(test)]
+pub(super) fn portable() -> Avx2Flag {
+    Avx2Flag(false)
+}
+
 /// Detects whether this CPU supports AVX2 at runtime and returns a witness token.
 #[inline(always)]
 pub(super) fn has_avx2() -> Avx2Flag {
@@ -304,6 +310,183 @@ unsafe fn count_acgt_avx2(bytes: &[u8]) -> usize {
     let total = (lanes[0] + lanes[1] + lanes[2] + lanes[3]) as usize;
     total + count_acgt_swar(&bytes[offset..])
 }
+
+/// Ranks of the 7-mers of `codes` (at least 7) from the rank table, through packs of 4 bases in
+/// `quads`, so that every rank looks up its 14-bit code without a chain of shifts.
+pub(super) fn rank_rmers(
+    codes: &[u8],
+    table: &[u16; 1 << 14],
+    quads: &mut Vec<u8>,
+    ranks: &mut Vec<u16>,
+) {
+    let packs = codes.len() - 3;
+    quads.resize(packs, 0);
+    let quads = &mut quads[..packs];
+    let (first, second) = (&codes[..packs], &codes[1..packs + 1]);
+    let (third, fourth) = (&codes[2..packs + 2], &codes[3..packs + 3]);
+    for at in 0..packs {
+        quads[at] = (first[at] << 6) | (second[at] << 4) | (third[at] << 2) | fourth[at];
+    }
+    let count = packs - 3;
+    ranks.resize(count, 0);
+    let (heads, tails, ranks) = (&quads[..count], &quads[3..count + 3], &mut ranks[..count]);
+    for at in 0..count {
+        let code = (usize::from(heads[at]) << 6) | usize::from(tails[at] & 0x3f);
+        ranks[at] = table[code & 0x3fff];
+    }
+}
+
+/// Replaces `values` by the least of each run of `width` (at least 1) values, by doubling the
+/// runs and joining two overlapping ones; `spare` is scratch.
+pub(super) fn sliding_least<T: Copy + Ord + Default>(
+    values: &mut Vec<T>,
+    width: usize,
+    spare: &mut Vec<T>,
+    use_avx2: Avx2Flag,
+) {
+    let mut step = 1;
+    while step < width {
+        let reach = (2 * step).min(width) - step;
+        let len = values.len() - reach;
+        spare.resize(len, T::default());
+        least_pass_with(&mut spare[..len], values, reach, use_avx2);
+        std::mem::swap(values, spare);
+        step += reach;
+    }
+}
+
+/// `out[i] = min(values[i], values[i + reach])` over `out`.
+#[inline]
+fn least_pass_with<T: Copy + Ord>(out: &mut [T], values: &[T], reach: usize, use_avx2: Avx2Flag) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2.0 {
+        // SAFETY: `Avx2Flag` is only constructed by `has_avx2()`, which checks
+        // `is_x86_feature_detected!("avx2")`.
+        return unsafe { least_pass_avx2(out, values, reach) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2.0;
+    least_pass(out, values, reach);
+}
+
+/// The portable pass of `sliding_least`, compiled once more with AVX2 by `least_pass_avx2`.
+#[inline(always)]
+fn least_pass<T: Copy + Ord>(out: &mut [T], values: &[T], reach: usize) {
+    let len = out.len();
+    let (near, far) = (&values[..len], &values[reach..reach + len]);
+    for at in 0..len {
+        out[at] = near[at].min(far[at]);
+    }
+}
+
+/// `least_pass` with AVX2 (`vpminuw`, `vpminud`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn least_pass_avx2<T: Copy + Ord>(out: &mut [T], values: &[T], reach: usize) {
+    least_pass(out, values, reach);
+}
+
+/// The order of every anchor of `half` 7-mers on each side of its middle one, from the 7-mer
+/// ranks and their least over `half` 7-mers in `sides`: its least rank, with bit 13 set when the
+/// anchor is closed (the least at an end, not alone at the middle) and bit 14 when neither.
+#[inline]
+pub(super) fn anchor_orders(
+    ranks: &[u16],
+    sides: &[u16],
+    half: usize,
+    orders: &mut [u16],
+    use_avx2: Avx2Flag,
+) {
+    let len = orders.len();
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2.0 {
+        // SAFETY: `Avx2Flag` is only constructed by `has_avx2()`, which checks
+        // `is_x86_feature_detected!("avx2")`.
+        done = unsafe { anchor_orders_avx2(ranks, sides, half, orders) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2.0;
+    let (ranks, sides, rest) = (&ranks[done..], &sides[done..], len - done);
+    let (lefts, rights) = (&sides[..rest], &sides[half + 1..half + 1 + rest]);
+    let firsts = &ranks[..rest];
+    let (mids, lasts) = (&ranks[half..half + rest], &ranks[2 * half..2 * half + rest]);
+    for (at, order) in orders[done..].iter_mut().enumerate() {
+        let (side, mid) = (lefts[at].min(rights[at]), mids[at]);
+        let least = side.min(mid);
+        let (open, closed) = (mid < side, firsts[at] == least || lasts[at] == least);
+        *order = least | (u16::from(!open & closed) << 13) | (u16::from(!open & !closed) << 14);
+    }
+}
+
+/// `anchor_orders` on 16 anchors per step with AVX2; returns the anchors done. Ranks lie below
+/// 8192, so the signed `vpcmpgtw` compares them exactly.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn anchor_orders_avx2(
+    ranks: &[u16],
+    sides: &[u16],
+    half: usize,
+    orders: &mut [u16],
+) -> usize {
+    use std::arch::x86_64::*;
+
+    let len = orders.len();
+    assert!(sides.len() > len + half && ranks.len() >= len + 2 * half);
+    let (closed_bit, other_bit) = (_mm256_set1_epi16(1 << 13), _mm256_set1_epi16(1 << 14));
+    let (side_ptr, rank_ptr) = (sides.as_ptr(), ranks.as_ptr());
+    let mut at = 0;
+    while at + 16 <= len {
+        // SAFETY: the loads end below `len + half + 1` in `sides` and below `len + 2 * half` in
+        // `ranks`, as asserted above.
+        let (left, right, mid, first, last) = unsafe {
+            (
+                _mm256_loadu_si256(side_ptr.add(at).cast()),
+                _mm256_loadu_si256(side_ptr.add(at + half + 1).cast()),
+                _mm256_loadu_si256(rank_ptr.add(at + half).cast()),
+                _mm256_loadu_si256(rank_ptr.add(at).cast()),
+                _mm256_loadu_si256(rank_ptr.add(at + 2 * half).cast()),
+            )
+        };
+        let side = _mm256_min_epu16(left, right);
+        let least = _mm256_min_epu16(side, mid);
+        let open = _mm256_cmpgt_epi16(side, mid);
+        let closed = _mm256_or_si256(
+            _mm256_cmpeq_epi16(first, least),
+            _mm256_cmpeq_epi16(last, least),
+        );
+        let closed_only = _mm256_andnot_si256(open, closed);
+        let neither = _mm256_andnot_si256(_mm256_or_si256(open, closed), other_bit);
+        let class = _mm256_or_si256(_mm256_and_si256(closed_only, closed_bit), neither);
+        let order = _mm256_or_si256(least, class);
+        // SAFETY: `at + 16 <= len == orders.len()`.
+        unsafe { _mm256_storeu_si256(orders.as_mut_ptr().add(at).cast(), order) };
+        at += 16;
+    }
+    at
+}
+
+/// The keys of the window minima: each anchor's order above its index in `lefts`, and above
+/// the index counted from the end in `rights`, so the least key is the leftmost and the
+/// rightmost anchor of the least order.
+#[inline]
+pub(super) fn pack_keys(orders: &[u16], lefts: &mut Vec<u32>, rights: &mut Vec<u32>) {
+    let len = orders.len();
+    lefts.resize(len, 0);
+    rights.resize(len, 0);
+    let (lefts, rights) = (&mut lefts[..len], &mut rights[..len]);
+    debug_assert!(len <= INDEX_MASK as usize);
+    for at in 0..len {
+        let order = u32::from(orders[at]) << INDEX_BITS;
+        lefts[at] = order | at as u32;
+        rights[at] = order | (INDEX_MASK - at as u32);
+    }
+}
+
+/// Low bits of the window keys that hold the anchor of a key in its block.
+pub(super) const INDEX_BITS: u32 = 17;
+/// The anchor bits of a window key.
+pub(super) const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
 
 #[cfg(test)]
 mod tests {
