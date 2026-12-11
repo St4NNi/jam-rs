@@ -11,7 +11,7 @@ use super::buckets::{LocatorBucket, SketchBucket};
 use super::color_offsets::{
     EF_BLOCK, EF_DIR_ENTRY_BYTES, decode_dir_pair, decode_ef_block, directory_bytes,
 };
-use super::pages::PartTable;
+use super::pages::{BucketSlot, PartTable};
 use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
 use crate::storage::{ReadAt, read_exact_ahead, will_need_ranges};
 use integer_encoding::VarInt;
@@ -550,9 +550,9 @@ impl SeedFile {
         // Read Section 5 (sketch directory) directly into PartTables and page CRC vectors.
         let mut sketch_hasher = crc32fast::Hasher::new();
         let mut at = sections[5].start;
-        let expected_sketch_dir = PartTable::encoded_bytes(buckets, sketch_pages)
+        let expected_sketch_dir = PartTable::encoded_bytes(sketch_pages)
             + if overflow_bucket_bits > 0 {
-                PartTable::encoded_bytes(overflow_buckets, overflow_sketch_pages)
+                PartTable::encoded_bytes(overflow_sketch_pages)
             } else {
                 0
             }
@@ -569,7 +569,7 @@ impl SeedFile {
             sections[0].end - sections[0].start,
             &mut sketch_hasher,
         )?;
-        at += PartTable::encoded_bytes(buckets, sketch_pages) as u64;
+        at += PartTable::encoded_bytes(sketch_pages) as u64;
         let overflow_sketch = if overflow_bucket_bits > 0 {
             let part = PartTable::read_from(
                 source.as_ref(),
@@ -580,7 +580,7 @@ impl SeedFile {
                 sections[1].end - sections[1].start,
                 &mut sketch_hasher,
             )?;
-            at += PartTable::encoded_bytes(overflow_buckets, overflow_sketch_pages) as u64;
+            at += PartTable::encoded_bytes(overflow_sketch_pages) as u64;
             Some(part)
         } else {
             if overflow_sketch_pages != 0 || !sections[1].is_empty() {
@@ -622,9 +622,9 @@ impl SeedFile {
             if locator_pages > 0 {
                 let mut loc_hasher = crc32fast::Hasher::new();
                 let mut at = sections[8].start;
-                let expected_loc_dir = PartTable::encoded_bytes(buckets, locator_pages)
+                let expected_loc_dir = PartTable::encoded_bytes(locator_pages)
                     + if overflow_bucket_bits > 0 {
-                        PartTable::encoded_bytes(overflow_buckets, overflow_locator_pages)
+                        PartTable::encoded_bytes(overflow_locator_pages)
                     } else {
                         0
                     }
@@ -641,7 +641,7 @@ impl SeedFile {
                     sections[6].end - sections[6].start,
                     &mut loc_hasher,
                 )?;
-                at += PartTable::encoded_bytes(buckets, locator_pages) as u64;
+                at += PartTable::encoded_bytes(locator_pages) as u64;
                 let ov_loc = if overflow_bucket_bits > 0 {
                     let part = PartTable::read_from(
                         source.as_ref(),
@@ -652,7 +652,7 @@ impl SeedFile {
                         sections[7].end - sections[7].start,
                         &mut loc_hasher,
                     )?;
-                    at += PartTable::encoded_bytes(overflow_buckets, overflow_locator_pages) as u64;
+                    at += PartTable::encoded_bytes(overflow_locator_pages) as u64;
                     Some(part)
                 } else {
                     if overflow_locator_pages != 0 || !sections[7].is_empty() {
@@ -771,6 +771,22 @@ impl SeedFile {
     /// Stored seeds in the overflow tier (`hash >> 60 != 0`).
     pub fn overflow_seed_count(&self) -> u64 {
         self.overflow_seeds
+    }
+
+    /// Bytes in RAM of the page tables of all parts.
+    pub fn table_bytes(&self) -> u64 {
+        let tables = [
+            &self.locators,
+            &self.overflow_sketch,
+            &self.overflow_locators,
+        ];
+        let optional = tables.into_iter().flatten().map(PartTable::resident_bytes);
+        self.sketch.resident_bytes() + optional.sum::<u64>()
+    }
+
+    /// Bytes in RAM of the overflow filter.
+    pub fn filter_bytes(&self) -> u64 {
+        self.overflow_filter.byte_len()
     }
 
     /// Whether the in-RAM overflow filter allows `key`; always true for main-tier keys.
@@ -925,11 +941,12 @@ impl SeedFile {
         mut visit: impl FnMut(u32, SketchBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         let check_bits = TIER_KEY_BITS - self.bucket_bits;
-        let ranges = Self::bucket_ranges(&self.sketch, self.sections[0].start, buckets)?;
+        let (ranges, slots) = Self::bucket_ranges(&self.sketch, self.sections[0].start, buckets)?;
         self.read_checked_ranges(
             &self.sections[0],
             &self.sketch_pages,
             &ranges,
+            &slots,
             "sketch",
             true,
             |index, bytes| visit(buckets[index], SketchBucket::decode(bytes, check_bits)?),
@@ -950,11 +967,12 @@ impl SeedFile {
             };
         };
         let check_bits = TIER_KEY_BITS - self.overflow_bucket_bits;
-        let ranges = Self::bucket_ranges(table, self.sections[1].start, buckets)?;
+        let (ranges, slots) = Self::bucket_ranges(table, self.sections[1].start, buckets)?;
         self.read_checked_ranges(
             &self.sections[1],
             &self.overflow_sketch_pages,
             &ranges,
+            &slots,
             "overflow sketch",
             true,
             |index, bytes| visit(buckets[index], SketchBucket::decode(bytes, check_bits)?),
@@ -966,22 +984,10 @@ impl SeedFile {
     pub fn will_need_locator_buckets(&self, main_buckets: &[u32], overflow_buckets: &[u32]) {
         let mut hints = Vec::with_capacity(main_buckets.len() + overflow_buckets.len());
         if let Some(table) = &self.locators {
-            self.collect_bucket_hints(
-                table,
-                &self.sections[6],
-                &self.locator_pages,
-                main_buckets,
-                &mut hints,
-            );
+            self.collect_bucket_hints(table, &self.sections[6], main_buckets, &mut hints);
         }
         if let Some(table) = &self.overflow_locators {
-            self.collect_bucket_hints(
-                table,
-                &self.sections[7],
-                &self.overflow_locator_pages,
-                overflow_buckets,
-                &mut hints,
-            );
+            self.collect_bucket_hints(table, &self.sections[7], overflow_buckets, &mut hints);
         }
         if !hints.is_empty() {
             will_need_ranges(self.source.as_ref(), &mut hints);
@@ -992,32 +998,17 @@ impl SeedFile {
         &self,
         table: &PartTable,
         section: &Range<u64>,
-        check: &VerifiedSection,
         buckets: &[u32],
         hints: &mut Vec<(u64, u64)>,
     ) {
         for &bucket in buckets {
-            let Some(range) = table.range(bucket as usize) else {
+            let Some(slot) = table.locate(bucket as usize) else {
                 continue;
             };
-            if range.is_empty() {
-                continue;
+            if !slot.pages.is_empty() {
+                let start = section.start + slot.pages.start;
+                hints.push((start, (section.start + slot.pages.end).min(section.end)));
             }
-            let start = section.start + range.start;
-            let end = section.start + range.end;
-            let first_page = (range.start >> self.page_bits) as usize;
-            let last_page = ((range.end - 1) >> self.page_bits) as usize;
-            let hint_start = if check.verified.is_verified(first_page) {
-                start
-            } else {
-                section.start + ((first_page as u64) << self.page_bits)
-            };
-            let hint_end = if check.verified.is_verified(last_page) {
-                end
-            } else {
-                (section.start + (((last_page as u64) + 1) << self.page_bits)).min(section.end)
-            };
-            hints.push((hint_start, hint_end));
         }
     }
 
@@ -1048,7 +1039,7 @@ impl SeedFile {
         mut visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         let table = self.locators.as_ref().ok_or(IndexError::SketchOnly)?;
-        let ranges = Self::bucket_ranges(table, self.sections[6].start, buckets)?;
+        let (ranges, slots) = Self::bucket_ranges(table, self.sections[6].start, buckets)?;
         #[cfg(test)]
         self.locator_bucket_reads
             .fetch_add(buckets.len() as u64, Ordering::Relaxed);
@@ -1056,6 +1047,7 @@ impl SeedFile {
             &self.sections[6],
             &self.locator_pages,
             &ranges,
+            &slots,
             "locator",
             hint,
             |index, bytes| visit(buckets[index], LocatorBucket::decode(bytes)?),
@@ -1098,7 +1090,7 @@ impl SeedFile {
                 Err(IndexError::Input("no overflow locator buckets".into()))
             };
         };
-        let ranges = Self::bucket_ranges(table, self.sections[7].start, buckets)?;
+        let (ranges, slots) = Self::bucket_ranges(table, self.sections[7].start, buckets)?;
         #[cfg(test)]
         self.locator_bucket_reads
             .fetch_add(buckets.len() as u64, Ordering::Relaxed);
@@ -1106,6 +1098,7 @@ impl SeedFile {
             &self.sections[7],
             &self.overflow_locator_pages,
             &ranges,
+            &slots,
             "overflow locator",
             hint,
             |index, bytes| visit(buckets[index], LocatorBucket::decode(bytes)?),
@@ -1272,6 +1265,7 @@ impl SeedFile {
             sec3,
             &self.offsets_pages,
             &dir_ranges,
+            &[],
             "color set offsets",
             true,
             |_, bytes| {
@@ -1293,6 +1287,7 @@ impl SeedFile {
             sec3,
             &self.offsets_pages,
             &block_ranges,
+            &[],
             "color set offsets",
             true,
             |block_idx, bytes| {
@@ -1323,6 +1318,7 @@ impl SeedFile {
             sec4,
             &self.color_sets_pages,
             &set_ranges,
+            &[],
             "color set",
             true,
             |_, bytes| {
@@ -1340,23 +1336,26 @@ impl SeedFile {
         self.manifest.0.clone()
     }
 
-    /// The file ranges of `buckets` in a part that starts at `start`.
+    /// The file ranges of the whole pages of `buckets` in a part that starts at `start`, and
+    /// where each bucket lies within its pages.
     fn bucket_ranges(
         table: &PartTable,
         start: u64,
         buckets: &[u32],
-    ) -> Result<Vec<Range<u64>>, IndexError> {
+    ) -> Result<(Vec<Range<u64>>, Vec<BucketSlot>), IndexError> {
         if !buckets.is_sorted_by(|a, b| a < b) {
             return Err(IndexError::Input("buckets to read must ascend".into()));
         }
-        (buckets.iter())
-            .map(|&bucket| {
-                let range = table.range(bucket as usize).ok_or_else(|| {
-                    IndexError::Input(format!("bucket {bucket} is not in this file"))
-                })?;
-                Ok(start + range.start..start + range.end)
-            })
-            .collect()
+        let mut ranges = Vec::with_capacity(buckets.len());
+        let mut slots = Vec::with_capacity(buckets.len());
+        for &bucket in buckets {
+            let slot = table
+                .locate(bucket as usize)
+                .ok_or_else(|| IndexError::Input(format!("bucket {bucket} is not in this file")))?;
+            ranges.push(start + slot.pages.start..start + slot.pages.end);
+            slots.push(slot);
+        }
+        Ok((ranges, slots))
     }
 
     #[inline]
@@ -1393,13 +1392,23 @@ impl SeedFile {
         section: &Range<u64>,
         check: &VerifiedSection,
         ranges: &[Range<u64>],
+        slots: &[BucketSlot],
         what: &str,
         hint: bool,
-        mut visit: impl FnMut(usize, &[u8]) -> Result<(), IndexError>,
+        mut visit_bytes: impl FnMut(usize, &[u8]) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         if ranges.is_empty() {
             return Ok(());
         }
+        // Bucket ranges cover whole pages; each bucket is sliced by the start table of its page.
+        let mut visit = |index: usize, bytes: &[u8]| match slots.get(index) {
+            Some(slot) if !bytes.is_empty() => {
+                let bucket = (slot.slice(bytes))
+                    .ok_or_else(|| IndexError::format("seeds bucket start table"))?;
+                visit_bytes(index, bucket)
+            }
+            _ => visit_bytes(index, bytes),
+        };
         struct CheckedSpan {
             range: Range<u64>,
             members: Range<usize>,
@@ -1686,12 +1695,14 @@ impl SeedFile {
             let mut visited: Result<(), IndexError> = Ok(());
             let mut lent = |bytes: &[u8]| {
                 let prefetch_item = |item_pos: usize| {
-                    let r = &ranges[non_empty[item_pos]];
-                    let rel = (r.start - base) as usize;
+                    let index = non_empty[item_pos];
+                    let r = &ranges[index];
+                    let table_at = slots.get(index).map_or(0, BucketSlot::table_at);
+                    let rel = (r.start - base + table_at) as usize;
                     if rel < bytes.len() {
                         // SAFETY: `rel < bytes.len()`.
                         prefetch_read(unsafe { bytes.as_ptr().add(rel) });
-                        if r.end - r.start > 64 && rel + 64 < bytes.len() {
+                        if table_at == 0 && r.end - r.start > 64 && rel + 64 < bytes.len() {
                             // SAFETY: `rel + 64 < bytes.len()`.
                             prefetch_read(unsafe { bytes.as_ptr().add(rel + 64) });
                         }

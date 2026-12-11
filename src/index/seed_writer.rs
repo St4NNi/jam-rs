@@ -97,28 +97,32 @@ impl DirectPart {
     }
 
     fn push(&mut self, bucket: &[u8], out: &mut Output, path: &Path) -> Result<(), IndexError> {
-        let padding = self.layout.place(bucket.len() as u64);
-        write_zeros(padding, |zeros| {
-            self.crc.update(zeros);
-            self.page_crcs.update(zeros);
-            out.write_bytes(zeros).at(path)
-        })?;
+        let (crc, page_crcs) = (&mut self.crc, &mut self.page_crcs);
+        let mut emit = |bytes: &[u8]| {
+            crc.update(bytes);
+            page_crcs.update(bytes);
+            out.write_bytes(bytes).at(path)
+        };
+        self.layout.place(bucket.len() as u64, &mut emit)?;
         if !bucket.is_empty() {
-            self.crc.update(bucket);
-            self.page_crcs.update(bucket);
-            out.write_bytes(bucket).at(path)?;
+            emit(bucket)?;
         }
         Ok(())
     }
 
-    fn finish(self) -> FinishedDirectPart {
-        FinishedDirectPart {
+    fn finish(mut self, out: &mut Output, path: &Path) -> Result<FinishedDirectPart, IndexError> {
+        let table = self.layout.finish(|bytes| {
+            self.crc.update(bytes);
+            self.page_crcs.update(bytes);
+            out.write_bytes(bytes).at(path)
+        })?;
+        Ok(FinishedDirectPart {
             start: self.start,
-            bytes: self.layout.written(),
-            table: self.layout.finish(),
+            bytes: table.byte_len(),
+            table,
             crc: self.crc.finalize(),
             page_crcs: self.page_crcs.finish(),
-        }
+        })
     }
 }
 
@@ -152,22 +156,27 @@ impl PartFile {
     }
 
     fn push(&mut self, bucket: &[u8]) -> Result<(), IndexError> {
-        let padding = self.layout.place(bucket.len() as u64);
-        write_zeros(padding, |zeros| {
-            self.crc.update(zeros);
-            self.page_crcs.update(zeros);
-            self.file.write_all(zeros).at(&self.path)
-        })?;
+        let (crc, page_crcs) = (&mut self.crc, &mut self.page_crcs);
+        let (file, path) = (&mut self.file, &self.path);
+        let mut emit = |bytes: &[u8]| {
+            crc.update(bytes);
+            page_crcs.update(bytes);
+            file.write_all(bytes).at(path)
+        };
+        self.layout.place(bucket.len() as u64, &mut emit)?;
         if !bucket.is_empty() {
-            self.crc.update(bucket);
-            self.page_crcs.update(bucket);
-            self.file.write_all(bucket).at(&self.path)?;
+            emit(bucket)?;
         }
         Ok(())
     }
 
-    fn finish(self) -> Result<FinishedPart, IndexError> {
+    fn finish(mut self) -> Result<FinishedPart, IndexError> {
         let path = self.path;
+        let table = self.layout.finish(|bytes| {
+            self.crc.update(bytes);
+            self.page_crcs.update(bytes);
+            self.file.write_all(bytes).at(&path)
+        })?;
         let mut file = self
             .file
             .into_inner()
@@ -175,8 +184,8 @@ impl PartFile {
             .at(&path)?;
         file.seek(SeekFrom::Start(0)).at(&path)?;
         Ok(FinishedPart {
-            bytes: self.layout.written(),
-            table: self.layout.finish(),
+            bytes: table.byte_len(),
+            table,
             crc: self.crc.finalize(),
             page_crcs: self.page_crcs.finish(),
             file,
@@ -332,7 +341,7 @@ impl SeedWriter {
             self.push_one(&[], &[])?;
         }
         if let Some(main) = self.main_sketch.take() {
-            self.finished_main_sketch = Some(main.finish());
+            self.finished_main_sketch = Some(main.finish(&mut self.out, &self.path)?);
         }
         if self.shape.overflow_bucket_bits > 0 {
             let page = 1u64 << self.shape.page_bits;
@@ -374,7 +383,9 @@ impl SeedWriter {
             .finished_main_sketch
             .take()
             .ok_or_else(|| IndexError::format("missing main sketch"))?;
-        let overflow_sketch = self.overflow_sketch.take().map(DirectPart::finish);
+        let overflow_sketch = (self.overflow_sketch.take())
+            .map(|part| part.finish(&mut self.out, &self.path))
+            .transpose()?;
         let page = 1u64 << self.shape.page_bits;
         let path = self.path.clone();
         let mut sections = [(0u64, 0u64); SECTIONS];
@@ -671,28 +682,32 @@ impl StreamDirectPart {
     }
 
     fn push(&mut self, bucket: &[u8], out: &mut StreamOutput) -> Result<(), IndexError> {
-        let padding = self.layout.place(bucket.len() as u64);
-        write_zeros(padding, |zeros| {
-            self.crc.update(zeros);
-            self.page_crcs.update(zeros);
-            out.write_bytes(zeros)
-        })?;
+        let (crc, page_crcs) = (&mut self.crc, &mut self.page_crcs);
+        let mut emit = |bytes: &[u8]| {
+            crc.update(bytes);
+            page_crcs.update(bytes);
+            out.write_bytes(bytes)
+        };
+        self.layout.place(bucket.len() as u64, &mut emit)?;
         if !bucket.is_empty() {
-            self.crc.update(bucket);
-            self.page_crcs.update(bucket);
-            out.write_bytes(bucket)?;
+            emit(bucket)?;
         }
         Ok(())
     }
 
-    fn finish(self) -> FinishedDirectPart {
-        FinishedDirectPart {
+    fn finish(mut self, out: &mut StreamOutput) -> Result<FinishedDirectPart, IndexError> {
+        let table = self.layout.finish(|bytes| {
+            self.crc.update(bytes);
+            self.page_crcs.update(bytes);
+            out.write_bytes(bytes)
+        })?;
+        Ok(FinishedDirectPart {
             start: self.start,
-            bytes: self.layout.written(),
-            table: self.layout.finish(),
+            bytes: table.byte_len(),
+            table,
             crc: self.crc.finalize(),
             page_crcs: self.page_crcs.finish(),
-        }
+        })
     }
 }
 
@@ -843,7 +858,7 @@ impl StreamingSeedWriter {
             self.push_one_sketch(&[])?;
         }
         if let Some(main) = self.main_sketch.take() {
-            self.finished_main_sketch = Some(main.finish());
+            self.finished_main_sketch = Some(main.finish(&mut self.out)?);
         }
         if self.shape.overflow_bucket_bits > 0 {
             let page = 1u64 << self.shape.page_bits;
@@ -884,7 +899,9 @@ impl StreamingSeedWriter {
             .finished_main_sketch
             .take()
             .ok_or_else(|| IndexError::format("missing main sketch"))?;
-        let overflow_sketch = self.overflow_sketch.take().map(StreamDirectPart::finish);
+        let overflow_sketch = (self.overflow_sketch.take())
+            .map(|part| part.finish(&mut self.out))
+            .transpose()?;
         let page = 1u64 << self.shape.page_bits;
         self.sections[0] = (main_sketch.start, main_sketch.bytes);
         self.crcs[0] = main_sketch.crc;
@@ -1042,7 +1059,7 @@ impl StreamingSeedWriter {
             self.push_one_locator(&[])?;
         }
         if let Some(main) = self.main_locators.take() {
-            self.finished_main_locators = Some(main.finish());
+            self.finished_main_locators = Some(main.finish(&mut self.out)?);
         }
         if self.shape.overflow_bucket_bits > 0 {
             let page = 1u64 << self.shape.page_bits;
@@ -1087,7 +1104,9 @@ impl StreamingSeedWriter {
                 .ok_or_else(|| IndexError::format("missing main locators"))?;
             self.sections[6] = (loc.start, loc.bytes);
             self.crcs[6] = loc.crc;
-            let ov_loc = self.overflow_locators.take().map(StreamDirectPart::finish);
+            let ov_loc = (self.overflow_locators.take())
+                .map(|part| part.finish(&mut self.out))
+                .transpose()?;
             if let Some(ov) = &ov_loc {
                 self.sections[7] = (ov.start, ov.bytes);
                 self.crcs[7] = ov.crc;
@@ -1707,7 +1726,7 @@ mod tests {
         let bytes = std::fs::read(directory.path().join("seeds-12")).unwrap();
 
         // 1. Mapped source verifies each touched page once and skips CRC re-hashing on repeat
-        // reads, slicing only the exact bucket bytes instead of expanding to a full page.
+        // reads; a bucket is sliced from its whole page by the page's start table.
         let lending = Arc::new(Lending(bytes.clone(), Default::default()));
         let mapped = SeedFile::open(lending.clone()).unwrap();
         let keys: Vec<u64> = seeds.keys().copied().collect();
@@ -1720,17 +1739,14 @@ mod tests {
         assert_eq!(mapped.page_crc_checks(), 0);
         assert_eq!(second_found, first_found);
 
-        // Single already-verified bucket read lends strictly less than one full page.
+        // Single already-verified bucket read lends exactly its one page.
         let sample_key = keys[0];
         lending.1[0].store(0, std::sync::atomic::Ordering::Relaxed);
         let single = mapped.find_seeds(&[sample_key]).unwrap();
         assert_eq!(single[0], first_found[0]);
         assert_eq!(mapped.page_crc_checks(), 0);
         let lent_len = lending.1[0].load(std::sync::atomic::Ordering::Relaxed);
-        assert!(
-            lent_len > 0 && lent_len < (1u64 << shape.page_bits),
-            "{lent_len}"
-        );
+        assert_eq!(lent_len, 1u64 << shape.page_bits);
 
         // Locator buckets also verify once and skip re-hashing on subsequent reads.
         let mut main_buckets: Vec<u32> = first_found
