@@ -16,7 +16,7 @@ use super::locate_stage::{
     read_frequent_locations_by_slice, will_need_entry,
 };
 use super::located::LocatedEntry;
-use super::query::{QueryKmers, lookup_bound, lookups_bytes};
+use super::query::{MadeLookups, QueryKmers, lookup_bound, lookups_bytes};
 use super::seed_mismatches::{LookupPlan, lookup_plan, search_bound, target_length};
 use super::sketch_stage::{
     PossibleEntry, SketchLimits, SketchWork, held_seeds, keep_found_seeds, sketch_stage_known,
@@ -757,7 +757,8 @@ impl<'a> Searcher<'a> {
                                 kept
                             }
                         };
-                        let (length, made) = (query.len(), all.len() as u64);
+                        let made = MadeLookups::of(all.iter().map(|lookup| lookup.0));
+                        let length = query.len();
                         let seeder = &self.seeder;
                         Ok(QueryKmers::from_kept(seeder, length, *exact, made, kept))
                     })(),

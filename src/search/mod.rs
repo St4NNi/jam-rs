@@ -38,7 +38,7 @@ pub use locate_stage::{
     read_entry_locations,
 };
 pub use located::{ContigWindows, LocatedEntry};
-pub use query::QueryKmers;
+pub use query::{MadeLookups, QueryKmers};
 pub use sketch_stage::{
     FoundSeeds, PossibleEntry, SketchLimits, SketchWork, find_query_seeds, sketch_stage,
 };

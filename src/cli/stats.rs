@@ -53,16 +53,21 @@ fn table(record: &StatsRecord) -> String {
     let rows = [
         ("k", parameters.scheme.k.to_string()),
         ("minimizer window", parameters.scheme.w.to_string()),
+        ("seed kind", format!("{:?}", parameters.scheme.kind)),
         ("bin bases", (1u64 << parameters.bin_bits).to_string()),
         ("entries", record.stats.entries.to_string()),
         ("contigs", record.stats.contigs.to_string()),
         ("bases", record.stats.bases.to_string()),
         ("seeds", record.stats.seeds.to_string()),
+        ("main seeds", record.stats.main_seeds.to_string()),
+        ("overflow seeds", record.stats.overflow_seeds.to_string()),
         ("color sets", record.stats.color_sets.to_string()),
         ("seed locations", record.stats.seed_locations.to_string()),
         ("sketch bytes", record.stats.sketch_bytes.to_string()),
         ("locator bytes", record.stats.locator_bytes.to_string()),
         ("packed bytes", record.stats.packed_bytes.to_string()),
+        ("table RAM bytes", record.stats.table_bytes.to_string()),
+        ("filter RAM bytes", record.stats.filter_bytes.to_string()),
     ];
     rows.iter()
         .map(|(name, value)| format!("{name:<18}{value}\n"))

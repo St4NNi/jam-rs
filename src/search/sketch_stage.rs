@@ -56,6 +56,9 @@ pub struct SketchWork {
     /// Lookups made: query k-mers and their neighbours, counting repeats. Only those the sketch
     /// part holds are kept.
     pub lookups: u64,
+    /// Lookups made whose hash lies in the main tier, counting repeats.
+    #[serde(default)]
+    pub main_lookups: u64,
     /// Distinct query k-mers that the sketch part holds.
     pub seeds_found: u64,
     /// Seeds not expanded, as they are frequent or over the memory limit.
@@ -172,6 +175,7 @@ pub fn sketch_stage_known(
     let mut work = SketchWork {
         query_kmers: query.kmers(),
         lookups: query.lookups(),
+        main_lookups: query.main_lookups(),
         seeds_found: found.len() as u64,
         ..SketchWork::default()
     };

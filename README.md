@@ -257,7 +257,7 @@ Builds `NAME.jamfilter` for an existing local singleton index.
 jam stats INDEX [--json]
 ```
 
-Prints shard parameters (`k`, `w`, bin size), entry/contig/base/seed/color-set/location counts, and section byte sizes.
+Prints shard parameters (`k`, `w`, seed kind, bin size), entry/contig/base/seed/color-set/location counts (seeds also by main and overflow tier), section byte sizes, and the RAM that the page tables and the overflow filter of the seeds take.
 
 - `--json`: write machine-readable JSON instead of a table.
 

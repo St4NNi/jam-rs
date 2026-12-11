@@ -149,6 +149,9 @@ pub struct ShardStats {
     pub bases: u64,
     /// Stored seeds of the sketch.
     pub seeds: u64,
+    /// Stored seeds of the main and of the overflow tier.
+    pub main_seeds: u64,
+    pub overflow_seeds: u64,
     /// Distinct color sets of the sketch.
     pub color_sets: u64,
     /// Seed locations of all entries.
@@ -159,6 +162,9 @@ pub struct ShardStats {
     pub locator_bytes: u64,
     /// Bytes of the packed sequences of all entries.
     pub packed_bytes: u64,
+    /// Bytes in RAM of the page tables of the seeds file, and of its overflow filter.
+    pub table_bytes: u64,
+    pub filter_bytes: u64,
 }
 
 /// The pause of the contig tables of a shard, ended when it is dropped.
@@ -384,6 +390,8 @@ impl Shard {
             contigs: entries.iter().map(|entry| entry.contigs).sum(),
             bases: entries.iter().map(|entry| entry.bases).sum(),
             seeds: self.manifest().stored_seeds,
+            main_seeds: self.seed_file().main_seed_count(),
+            overflow_seeds: self.seed_file().overflow_seed_count(),
             color_sets: self.manifest().color_sets,
             seed_locations: self.manifest().seed_locations,
             sketch_bytes: part_bytes(Some(&self.manifest().sketch_part)),
@@ -391,6 +399,8 @@ impl Shard {
             packed_bytes: (entries.iter().filter_map(|entry| entry.sequence.as_ref()))
                 .map(|sequence| sequence.bytes)
                 .sum(),
+            table_bytes: self.seed_file().table_bytes(),
+            filter_bytes: self.seed_file().filter_bytes(),
         }
     }
 

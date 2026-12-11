@@ -88,7 +88,7 @@ fn empty_buckets_exact() {
 }
 
 #[test]
-fn large_buckets_own_pages() {
+fn large_buckets_paged() {
     let mut layout = PartLayout::new(6);
     let mut part = Vec::new();
     let mut emit = |bytes: &[u8]| -> Result<(), ()> {

@@ -18,6 +18,33 @@ pub struct DistinctKmer {
     positions: Range<u32>,
 }
 
+/// Lookups made, counting repeats, and those of them whose hash lies in the main tier.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct MadeLookups {
+    pub all: u64,
+    pub main: u64,
+}
+
+impl MadeLookups {
+    /// The lookups of these hashes.
+    pub fn of(hashes: impl Iterator<Item = u64>) -> Self {
+        let mut made = Self::default();
+        hashes.for_each(|hash| made.count(hash));
+        made
+    }
+
+    #[inline]
+    fn count(&mut self, hash: u64) {
+        self.all += 1;
+        self.main += u64::from(hash >> 60 == 0);
+    }
+
+    fn add(&mut self, other: Self) {
+        self.all += other.all;
+        self.main += other.main;
+    }
+}
+
 /// The query k-mers of one query. On a circular query the k-mers over the end are included, so
 /// every start from 0 to the query length minus 1 can hold a k-mer.
 #[derive(Clone, Debug)]
@@ -26,7 +53,7 @@ pub struct QueryKmers {
     /// The expected share of k-mers that are seeds.
     density: f64,
     kmers: u64,
-    lookups: u64,
+    lookups: MadeLookups,
     distinct: Vec<DistinctKmer>,
     positions: Vec<u32>,
 }
@@ -79,11 +106,11 @@ impl QueryKmers {
         let (scanned, exact) = scanned(seeder, query, circular);
         let per_position = lookups_per_position(seeder.scheme().k)[plan.level()];
         let batch = (BATCH_LOOKUPS / per_position).max(1) as usize;
-        let (mut kmers, mut lookups) = (Vec::new(), 0);
+        let (mut kmers, mut lookups) = (Vec::new(), MadeLookups::default());
         for first in (0..query.len()).step_by(batch) {
             let end = (first + batch).min(query.len());
             let (count, mut made) = make(seeder, &scanned, (plan, index), first..end);
-            lookups += count;
+            lookups.add(count);
             keep(&mut made)?;
             kmers.append(&mut made);
         }
@@ -143,7 +170,7 @@ impl QueryKmers {
                 let mut keys: Vec<u64> = made.map(|&(hash, _)| seed_key(hash)).collect();
                 keys.sort_unstable();
                 keys.dedup();
-                (sink.made, keys)
+                (sink.made.all, keys)
             })
             .collect();
         let count = pieces.iter().map(|(count, _)| count).sum();
@@ -159,7 +186,7 @@ impl QueryKmers {
         seeder: &Seeder,
         length: usize,
         exact: u64,
-        lookups: u64,
+        lookups: MadeLookups,
         mut kmers: Vec<(u64, u32)>,
     ) -> Self {
         kmers.par_sort_unstable();
@@ -185,7 +212,12 @@ impl QueryKmers {
 
     /// The lookups made, counting repeats: query k-mers, their neighbours and indel variants.
     pub fn lookups(&self) -> u64 {
-        self.lookups
+        self.lookups.all
+    }
+
+    /// The lookups made whose hash lies in the main tier, counting repeats.
+    pub fn main_lookups(&self) -> u64 {
+        self.lookups.main
     }
 
     /// Bases of the query.
@@ -301,7 +333,7 @@ fn make(
     scanned: &[u8],
     (plan, index): (&LookupPlan, Option<&SeedFile>),
     positions: Range<usize>,
-) -> (u64, Vec<(u64, u32)>) {
+) -> (MadeLookups, Vec<(u64, u32)>) {
     let chunk = chunk_positions(seeder, plan);
     let end = positions.end;
     let firsts: Vec<usize> = positions.step_by(chunk).collect();
@@ -311,7 +343,8 @@ fn make(
             chunk_lookups(seeder, scanned, (plan, index), positions)
         })
         .collect();
-    let made = pieces.iter().map(|sink| sink.made).sum();
+    let mut made = MadeLookups::default();
+    pieces.iter().for_each(|sink| made.add(sink.made));
     let mut kept = Vec::with_capacity(pieces.iter().map(|sink| sink.kept.len()).sum());
     for sink in pieces {
         kept.extend(sink.kept);
@@ -356,7 +389,7 @@ struct LookupSink<'a> {
     first: usize,
     waiting: usize,
     /// Lookups made, kept or not.
-    made: u64,
+    made: MadeLookups,
     kept: Vec<(u64, u32)>,
 }
 
@@ -367,14 +400,14 @@ impl<'a> LookupSink<'a> {
             ring: [(0, 0); FILTER_AHEAD],
             first: 0,
             waiting: 0,
-            made: 0,
+            made: MadeLookups::default(),
             kept: Vec::with_capacity(capacity),
         }
     }
 
     #[inline]
     fn push(&mut self, hash: u64, position: u32) {
-        self.made += 1;
+        self.made.count(hash);
         let Some(index) = self.index else {
             self.kept.push((hash, position));
             return;
@@ -663,7 +696,7 @@ mod tests {
             let (scanned, kmers) = scanned(&seeder, &query, false);
             let (made, pieces) = make(&seeder, &scanned, (&plan, None), 0..query.len());
             assert_eq!(all, pieces);
-            assert_eq!(all.len() as u64, made);
+            assert_eq!(MadeLookups::of(all.iter().map(|lookup| lookup.0)), made);
             assert_eq!(exact, kmers);
             assert!(peak >= (all.capacity() * size_of::<(u64, u32)>()) as u64);
             let bound = lookup_bound(&plan, query.len() as u64, k);
