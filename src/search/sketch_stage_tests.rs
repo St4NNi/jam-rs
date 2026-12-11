@@ -6,9 +6,7 @@ use super::bound::CoverageBound;
 use super::control::{SearchControl, Stopped};
 use super::error::SearchError;
 use super::query::QueryKmers;
-use super::sketch_stage::{
-    FEW_HIT_ENTRIES, PossibleEntry, SketchLimits, SketchOutcome, keep_found, sketch_stage,
-};
+use super::sketch_stage::{PossibleEntry, SketchLimits, keep_found, sketch_stage};
 use crate::index::{Shard, build_shard};
 use crate::loss::MaxMiss;
 use crate::seeds::Seeder;
@@ -400,7 +398,6 @@ fn few_hit_entries_dropped() {
         let got: Vec<u32> = kept.candidates.iter().map(|c| c.entry).collect();
         assert_eq!(got, wanted);
         let dropped = (all.candidates.len() - got.len()) as u64;
-        assert!(dropped > FEW_HIT_ENTRIES as u64, "{dropped}");
         assert_eq!(kept.work.few_hit_entries, dropped);
         let work = (all.work.min_hit_starts, all.work.few_hit_entries);
         assert_eq!((work, kept.work.min_hit_starts), ((1, 0), 2));
@@ -408,21 +405,58 @@ fn few_hit_entries_dropped() {
         let counts: Vec<u64> = all.candidates.iter().map(starts).collect();
         assert!(counts.contains(&1) && counts.contains(&2), "{counts:?}");
     }
-    // Up to `FEW_HIT_ENTRIES` entries with fewer hit starts are all kept.
-    let directory = tempfile::tempdir().unwrap();
-    let shard = test_shard(directory.path(), &entries[..FEW_HIT_ENTRIES]);
-    let run = |bound| sketch_stage(shard.seed_file(), &kmers, bound, UNLIMITED, no_stop());
-    let (all, kept) = (run(&one).unwrap(), run(&two).unwrap());
-    let ids = |outcome: &SketchOutcome| {
-        outcome
-            .candidates
-            .iter()
-            .map(|c| c.entry)
-            .collect::<Vec<_>>()
+}
+
+/// The hit minimum of the bound holds in every shard: one strong entry and 16 or 17 decoys of
+/// one hit start each keep the same candidates in one shard as split over two.
+#[test]
+fn shards_keep_candidates() {
+    let mut random = rng(0x5a2d);
+    let query = random_bases(&mut random, 5_000);
+    let kmers = QueryKmers::new(&Seeder::new(parameters().scheme).unwrap(), &query, false);
+    let one = bound(5_000, 0);
+    let two = one.with_min_hits(2, one.seed_miss_bound(), MaxMiss::default());
+    let frequent = SketchLimits {
+        frequent_seed_entries: 1,
+        max_seed_hits: u64::MAX,
     };
-    assert_eq!(ids(&kept), ids(&all));
-    assert_eq!(
-        (kept.work.min_hit_starts, kept.work.few_hit_entries),
-        (1, 0)
-    );
+    for decoys in [16usize, 17] {
+        // A contig of k bases holds one seed, its one query k-mer.
+        let mut entries = vec![vec![query[1_000..3_000].to_vec()]];
+        entries.extend((0..decoys).map(|at| vec![query[3_100 + 100 * at..][..21].to_vec()]));
+        let half = 1 + decoys / 2;
+        let directories: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let whole = test_shard(directories[0].path(), &entries);
+        let parts = [
+            (test_shard(directories[1].path(), &entries[..half]), 0),
+            (
+                test_shard(directories[2].path(), &entries[half..]),
+                half as u32,
+            ),
+        ];
+        for (bound, limits) in [(&one, UNLIMITED), (&two, UNLIMITED), (&one, frequent)] {
+            let ids = |shard: &Shard, offset: u32| {
+                let found = sketch_stage(shard.seed_file(), &kmers, bound, limits, no_stop());
+                let found = found.unwrap();
+                let ids = found.candidates.iter().map(|c| c.entry + offset);
+                (ids.collect::<Vec<u32>>(), found.work.few_hit_entries)
+            };
+            let (mut ids_whole, dropped) = ids(&whole, 0);
+            let (mut ids_split, mut dropped_split) = (Vec::new(), 0);
+            for (shard, offset) in &parts {
+                let (found, dropped) = ids(shard, *offset);
+                ids_split.extend(found);
+                dropped_split += dropped;
+            }
+            ids_whole.sort_unstable();
+            ids_split.sort_unstable();
+            assert_eq!(ids_whole, ids_split, "{decoys} {}", bound.min_hits());
+            assert_eq!(dropped, dropped_split);
+            let wanted = match bound.min_hits() {
+                1 => (0..=decoys as u32).collect(),
+                _ => vec![0],
+            };
+            assert_eq!(ids_whole, wanted, "{decoys} {}", bound.min_hits());
+        }
+    }
 }

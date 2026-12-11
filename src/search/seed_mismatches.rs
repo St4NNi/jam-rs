@@ -176,13 +176,15 @@ pub fn lookup_plan(
 /// target of the release before the hit threshold, so such plans keep the levels they had.
 const ONE_HIT_SHARE: f64 = 0.1;
 
-/// The target of a plan with one hit start.
+/// The target of a plan with one hit start; it stays above 0 for the smallest budgets.
 fn one_hit_budget(budget: MaxMiss) -> MaxMiss {
-    MaxMiss::new(budget.chance() * ONE_HIT_SHARE).unwrap_or(budget)
+    let chance = (budget.chance() * ONE_HIT_SHARE).max(f64::from_bits(1));
+    MaxMiss::new(chance).unwrap_or(budget)
 }
 
 /// As `lookup_plan`; with `two_at_level_two` false, every level counts with one hit start at
-/// `budget`, as before the hit threshold.
+/// `budget`, as before the hit threshold. Otherwise a tighter budget than the default never
+/// makes fewer lookups than the default plan, and a looser one never more.
 fn planned(
     models: &[MissModel; 3],
     rule: &DecisionRule,
@@ -215,41 +217,70 @@ fn planned(
         }
     };
     let cheap = |r: usize| r < 2 || starts <= full_two_limit(k, density);
-    let one_hit = if two_at_level_two {
-        one_hit_budget(budget)
-    } else {
-        budget
-    };
-    let two_hits = |r: usize| {
-        two_at_level_two && two_hit_bound(models, rule, budget, length, circular, r).is_some()
-    };
-    let proven = (0..3).find(|&r| {
+    let proves = |budget: MaxMiss, r: usize| {
+        let one_hit = match two_at_level_two {
+            true => one_hit_budget(budget),
+            false => budget,
+        };
+        let two_hits = || {
+            two_at_level_two && two_hit_bound(models, rule, budget, length, circular, r).is_some()
+        };
         let bound = level_bound(models, rule, length, r);
-        cheap(r) && (bound <= one_hit.chance() || bound <= budget.chance() && two_hits(r))
-    });
-    if let Some(r) = proven {
-        return plan(r, 0, true);
-    }
-    let target = if rule.min_identity >= HIGH_IDENTITY {
-        HIGH_IDENTITY_HITS
-    } else {
-        EXPECTED_HITS
+        cheap(r) && (bound <= one_hit.chance() || bound <= budget.chance() && two_hits())
     };
-    let needed = target / per_start;
-    match (0..3).find(|&r| chance(r) >= needed) {
-        Some(0) => plan(0, 0, false),
-        Some(r) => {
-            let share = (needed - chance(r - 1)) / (chance(r) - chance(r - 1));
-            let sampled = ((share * starts as f64).ceil() as u64).clamp(1, starts);
-            // Level 1 is cheap (76 lookups per k-mer), so it goes on every k-mer; only level 2
-            // is sampled.
-            if sampled == starts || r == 1 {
-                plan(r, 0, false)
-            } else {
-                plan(r - 1, sampled, false)
+    let by_hits = || {
+        let target = match rule.min_identity >= HIGH_IDENTITY {
+            true => HIGH_IDENTITY_HITS,
+            false => EXPECTED_HITS,
+        };
+        let needed = target / per_start;
+        match (0..3).find(|&r| chance(r) >= needed) {
+            Some(0) => plan(0, 0, false),
+            Some(r) => {
+                let share = (needed - chance(r - 1)) / (chance(r) - chance(r - 1));
+                let sampled = ((share * starts as f64).ceil() as u64).clamp(1, starts);
+                // Level 1 is cheap (76 lookups per k-mer), so it goes on every k-mer; only level
+                // 2 is sampled.
+                if sampled == starts || r == 1 {
+                    plan(r, 0, false)
+                } else {
+                    plan(r - 1, sampled, false)
+                }
+            }
+            None => plan(2, 0, false),
+        }
+    };
+    let proved = |budget| (0..3).find(|&r| proves(budget, r));
+    let normal = |budget| proved(budget).map_or_else(by_hits, |r| plan(r, 0, true));
+    let default = MaxMiss::default();
+    if !two_at_level_two || budget == default {
+        return normal(budget);
+    }
+    let normal = normal(default);
+    let highest = if starts <= full_two_limit(k, density) {
+        2
+    } else {
+        1
+    };
+    let ceiling = match budget.chance() > default.chance() || !normal.proven {
+        true => normal,
+        false => {
+            let (full, hits) = (plan(highest, 0, false), by_hits());
+            match (hits.full, hits.sampled) > (full.full, full.sampled) {
+                true => hits,
+                false => full,
             }
         }
-        None => plan(2, 0, false),
+    };
+    let one_hit = one_hit_budget(budget).chance();
+    let levels = 0..=highest.min(ceiling.full);
+    let level = levels
+        .into_iter()
+        .find(|&r| level_bound(models, rule, length, r) <= one_hit);
+    let chosen = level.map_or(ceiling, |r| plan(r, 0, false));
+    LookupPlan {
+        proven: proves(budget, chosen.full),
+        ..chosen
     }
 }
 
@@ -458,7 +489,8 @@ mod tests {
         };
         let small = with(share, 100_000);
         assert!(small.level() > plan(0.8, 100_000).level());
-        // A very small target is not met at 3 kb; the plan by hits applies, at 95% for 4 hits.
+        // A very small target is not met at 3 kb; the plan keeps the deepest cheap level, full
+        // level 2, which the default proves with level 1.
         let tight = lookup_plan(
             &models(),
             &rule(0.95),
@@ -466,13 +498,14 @@ mod tests {
             3_000,
             false,
         );
-        assert!(!tight.proven && tight.full == 0 && tight.expected_hits >= HIGH_IDENTITY_HITS);
+        let shape = (tight.full, tight.sampled, tight.indels, tight.proven);
+        assert_eq!(shape, (2, 0, false, false));
     }
 
     /// SecY (1,299 bases) at 95%: level 2 with two hit starts at 0.001 (bound 0.000454314, total
-    /// 0.000865524), and level 1 with one at 0.01. At 0.0001, or at 1,000 bases and 0.001, level 2
-    /// would need one hit start, so the plan is by hits. At 80% and 1 Mb two fit 0.001 only with a
-    /// wider pruning allowance, which could keep more candidates, so one stays.
+    /// 0.000865524) and at 0.01. At 0.0001 no level is proven, so it keeps full level 2 with one
+    /// hit start. At 1,000 bases and 0.001 level 2 would need one hit start, so the plan is by
+    /// hits. At 80% and 1 Mb two fit 0.001 only with a wider pruning allowance, so one stays.
     #[test]
     fn hit_threshold_chosen() {
         let models = models();
@@ -497,7 +530,7 @@ mod tests {
             |(full, sampled, proven, hits, _): (usize, bool, bool, u64, CoverageBound)| {
                 (full, sampled, proven, hits)
             };
-        assert_eq!(summary(at(0.95, 0.0001, 1_299)), (1, false, false, 1));
+        assert_eq!(summary(at(0.95, 0.0001, 1_299)), (2, false, false, 1));
         // One hit start at level 1 must meet 0.001 here; two at level 2 meet 0.01.
         assert_eq!(summary(at(0.95, 0.01, 1_299)), (2, false, true, 2));
         assert_eq!(summary(at(0.95, 0.001, 1_000)), (1, false, false, 1));
@@ -539,6 +572,62 @@ mod tests {
                         (old.full, old.sampled, old.indels),
                         "{at}"
                     );
+                }
+            }
+        }
+    }
+
+    /// A tighter budget never makes fewer lookups: no lower full level, no fewer sampled starts
+    /// at that level, no start at a lower level, no lost indel lookups and no smaller bound.
+    #[test]
+    fn tighter_keeps_lookups() {
+        use crate::search::query::lookup_bound;
+        let models = models();
+        let k = models[0].k() as u8;
+        let limit = full_two_limit(models[0].k(), models[0].density());
+        let budgets = [0.1, 0.01, 0.001, 0.0005, 0.0001, 1e-6, 1e-12];
+        let budgets = budgets.map(|chance| MaxMiss::new(chance).unwrap());
+        let lengths = [
+            250,
+            1_124,
+            1_125,
+            1_239,
+            1_299,
+            3_000,
+            3_223,
+            limit + 24,
+            limit + 25,
+            23_559,
+            82_583,
+            100_000,
+        ];
+        fn levels(plan: &LookupPlan) -> impl Iterator<Item = usize> + '_ {
+            let sampled = plan.are_sampled(0..plan.starts);
+            sampled.map(|sampled| plan.full + usize::from(sampled))
+        }
+        for (circular, identity) in [false, true]
+            .into_iter()
+            .flat_map(|circular| [0.8, 0.85, 0.9, 0.95, 1.0].map(|identity| (circular, identity)))
+        {
+            for length in lengths {
+                let rule = rule(identity);
+                let plans = (budgets.iter())
+                    .map(|budget| lookup_plan(&models, &rule, *budget, length, circular));
+                let plans: Vec<LookupPlan> = plans.collect();
+                for pair in plans.windows(2) {
+                    let (loose, tight) = (&pair[0], &pair[1]);
+                    let at = format!("{circular} {identity} {length}: {loose:?} {tight:?}");
+                    assert!(tight.full >= loose.full, "{at}");
+                    if tight.full == loose.full && loose.sampled > 0 {
+                        assert!(tight.sampled >= loose.sampled, "{at}");
+                        assert!(
+                            levels(tight).zip(levels(loose)).all(|(t, l)| t >= l),
+                            "{at}"
+                        );
+                    }
+                    assert!(!loose.indels || tight.indels, "{at}");
+                    let bounds = [tight, loose].map(|plan| lookup_bound(plan, length, k));
+                    assert!(bounds[0] >= bounds[1], "{at}");
                 }
             }
         }

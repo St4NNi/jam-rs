@@ -16,10 +16,6 @@ use std::time::Instant;
 /// Distinct query k-mers that one parallel step looks up or expands.
 const CHUNK_SEEDS: usize = 4096;
 
-/// The entries with fewer hit starts than the bound asks for that are still kept: up to this many,
-/// none is left out.
-pub(crate) const FEW_HIT_ENTRIES: usize = 16;
-
 /// The limits of stage 1.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SketchLimits {
@@ -267,16 +263,8 @@ pub fn sketch_stage_known(
         }
         work.unseeded_entries = u64::from(entries) - with_hits.len() as u64 - only_frequent;
     }
-    // Entries with fewer hit starts are left out only when there are more than
-    // `FEW_HIT_ENTRIES` of them: a few cost little to check, and dropping them saves nothing.
-    let few = (candidates.iter())
-        .filter(|(_, hit_starts)| *hit_starts < bound.min_hits())
-        .count();
-    let min_hits = if few > FEW_HIT_ENTRIES {
-        bound.min_hits()
-    } else {
-        1
-    };
+    // The bound proves its miss chance with this hit minimum, so every shard applies it alike.
+    let min_hits = bound.min_hits();
     let kept = candidates.len();
     let mut candidates: Vec<PossibleEntry> = (candidates.into_iter())
         .filter(|(_, hit_starts)| *hit_starts >= min_hits)
