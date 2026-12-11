@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use simd::clean_base_code;
 #[cfg(test)]
 use simd::is_acgt;
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::OnceLock;
 use thiserror::Error;
@@ -318,6 +319,9 @@ impl Seeder {
     /// minimizer window of a clean run, or of a whole clean run shorter than one. Selected k-mers
     /// below the entropy limit give no seed; their runs select salted seeds of their own.
     pub fn seeds(&self, contig: &[u8], mut emit: impl FnMut(Kmer)) {
+        if self.scheme.kind != SeedKind::Minimizer {
+            return self.open_seeds(contig, &mut emit);
+        }
         let (k, w) = (usize::from(self.scheme.k), usize::from(self.scheme.w));
         let use_avx2 = simd::has_avx2();
         let mut all_min = StreamingMinimizer::new(w);
@@ -933,6 +937,189 @@ impl Seeder {
         }
     }
 
+    /// The seeds of open-closed and open syncmer schemes, run by run in ascending position; as
+    /// with minimizers, the salted seeds of low-complexity runs follow at the end.
+    fn open_seeds(&self, contig: &[u8], emit: &mut impl FnMut(Kmer)) {
+        let k = usize::from(self.scheme.k);
+        let mut low = (
+            StreamingMinimizer::new(usize::from(self.scheme.w)),
+            Vec::new(),
+        );
+        let mut chosen = Vec::new();
+        let mut start = 0;
+        while start < contig.len() {
+            let end = start + find_non_acgt(&contig[start..]);
+            if end - start >= k {
+                let run = &contig[start..end];
+                match self.scheme.kind {
+                    SeedKind::OpenSyncmer { s } => {
+                        self.open_syncmers(run, usize::from(s), |at, forward, reverse| {
+                            let code = KmerCode {
+                                position: start + at,
+                                forward,
+                                reverse,
+                            };
+                            chosen.push(self.query_kmer(code));
+                        });
+                    }
+                    _ => self.open_closed(run, start, &mut chosen, (&mut low.0, &mut low.1)),
+                }
+                chosen.sort_unstable_by_key(|seed| seed.position);
+                chosen.dedup_by_key(|seed| seed.position);
+                chosen.drain(..).for_each(&mut *emit);
+            }
+            start = end + 1;
+        }
+        low.1.into_iter().for_each(emit);
+    }
+
+    /// Adds to `chosen` the open-closed seeds of a clean run of at least k bases at `offset`. In
+    /// each window of w k-mers the anchor of the least order selects the k-mer at its offset in
+    /// the window modulo w; equal anchors go to the k-mer of the least jamhash, so strands agree.
+    fn open_closed(
+        &self,
+        run: &[u8],
+        offset: usize,
+        chosen: &mut Vec<Kmer>,
+        (low_min, low_seeds): (&mut StreamingMinimizer, &mut Vec<Kmer>),
+    ) {
+        let (k, w) = (usize::from(self.scheme.k), usize::from(self.scheme.w));
+        let anchor = self.scheme.anchor_bases();
+        let span = w + k - anchor;
+        let kmers = run.len() + 1 - k;
+        let (kmer_bits, anchor_bits) = (kmer_mask(k as u32), kmer_mask(anchor as u32));
+        let (mut forward, mut reverse, mut anchor_fwd, mut anchor_rev) = (0u64, 0u64, 0u64, 0u64);
+        let mut ring = vec![RunKmer::default(); w];
+        let mut orders = vec![AnchorOrder::default(); span];
+        let mut queue: VecDeque<(AnchorOrder, usize)> = VecDeque::new();
+        let kmer_order = |ring: &[RunKmer], at: usize| {
+            let kmer = ring[at % w];
+            (kmer.raw, kmer.forward.min(kmer.reverse), at)
+        };
+        let mut choose = |ring: &[RunKmer], at: usize| {
+            let kmer = ring[at % w];
+            if kmer.passes {
+                let canonical = kmer.forward.min(kmer.reverse);
+                chosen.push(Kmer {
+                    hash: self.index_hash(canonical, kmer.raw, 0),
+                    position: (offset + at) as u64,
+                    reverse: kmer.reverse < kmer.forward,
+                });
+            }
+        };
+        for (index, &byte) in run.iter().enumerate() {
+            let code = clean_base_code(byte);
+            forward = ((forward << 2) | code) & kmer_bits;
+            reverse = (reverse >> 2) | ((3 - code) << (2 * (k - 1)));
+            anchor_fwd = ((anchor_fwd << 2) | code) & anchor_bits;
+            anchor_rev = (anchor_rev >> 2) | ((3 - code) << (2 * (anchor - 1)));
+            let kmer = (index + 1 >= k).then(|| {
+                let canonical = forward.min(reverse);
+                let kmer = RunKmer {
+                    forward,
+                    reverse,
+                    raw: jamhash::jamhash_u64(canonical),
+                    passes: self.passes_entropy(canonical),
+                };
+                ring[(index + 1 - k) % w] = kmer;
+                kmer
+            });
+            if index + 1 >= anchor {
+                let at = index + 1 - anchor;
+                let canonical = anchor_fwd.min(anchor_rev);
+                let raw = match kmer.filter(|_| anchor == k) {
+                    Some(kmer) => kmer.raw,
+                    None => jamhash::jamhash_u64(canonical),
+                };
+                let order = (anchor_class(anchor_fwd, anchor), raw, canonical);
+                orders[at % span] = order;
+                while queue.back().is_some_and(|(back, _)| *back > order) {
+                    queue.pop_back();
+                }
+                queue.push_back((order, at));
+            }
+            let Some(kmer) = kmer else {
+                continue;
+            };
+            let at = index + 1 - k;
+            let entry = MinEntry {
+                hash: kmer.raw,
+                pos_flags: (offset + at) as u64
+                    | (u64::from(kmer.reverse < kmer.forward) << REVERSE_SHIFT),
+            };
+            let low = match kmer.passes {
+                true => low_min.finish(),
+                false => low_min.push(entry),
+            };
+            low_seeds.extend(low.map(|best| self.low_seed(best)));
+            if at + 1 < w {
+                continue;
+            }
+            let first = at + 1 - w;
+            while queue.front().is_some_and(|&(_, at)| at < first) {
+                queue.pop_front();
+            }
+            let least = queue[0].0;
+            let ties = queue.iter().take_while(|(order, _)| *order == least);
+            let selected = ties.map(|&(_, anchor_at)| first + (anchor_at - first) % w);
+            if let Some(best) = selected.min_by_key(|&at| kmer_order(&ring, at)) {
+                choose(&ring, best);
+            }
+        }
+        // A run shorter than one window selects once among the anchors whose k-mer it holds.
+        if kmers < w {
+            let anchors = (0..kmers + k - anchor).filter(|at| at % w < kmers);
+            let best = anchors.min_by_key(|&at| (orders[at], kmer_order(&ring, at % w)));
+            if let Some(best) = best {
+                choose(&ring, best % w);
+            }
+        }
+        low_seeds.extend(low_min.finish().map(|best| self.low_seed(best)));
+    }
+
+    /// The salted seed of a low-complexity run; a salted index hash needs no canonical k-mer.
+    fn low_seed(&self, entry: MinEntry) -> Kmer {
+        Kmer {
+            hash: self.index_hash(0, entry.hash, LOW_COMPLEXITY_SALT),
+            position: entry.pos_flags & POS_MASK,
+            reverse: entry.pos_flags & REVERSE_BIT != 0,
+        }
+    }
+
+    /// Calls `visit` with the start in `run` and the codes of every open syncmer of a clean run of
+    /// at least k bases: every k-mer whose least canonical s-mer lies alone at its middle.
+    fn open_syncmers(&self, run: &[u8], s: usize, mut visit: impl FnMut(usize, u64, u64)) {
+        let k = usize::from(self.scheme.k);
+        let middle = (k - s) / 2;
+        let (kmer_bits, smer_bits) = (kmer_mask(k as u32), kmer_mask(s as u32));
+        let (mut forward, mut reverse, mut smer_fwd, mut smer_rev) = (0u64, 0u64, 0u64, 0u64);
+        let mut queue: VecDeque<(u64, usize)> = VecDeque::new();
+        for (index, &byte) in run.iter().enumerate() {
+            let code = clean_base_code(byte);
+            forward = ((forward << 2) | code) & kmer_bits;
+            reverse = (reverse >> 2) | ((3 - code) << (2 * (k - 1)));
+            smer_fwd = ((smer_fwd << 2) | code) & smer_bits;
+            smer_rev = (smer_rev >> 2) | ((3 - code) << (2 * (s - 1)));
+            if index + 1 >= s {
+                let order = smer_order(smer_fwd.min(smer_rev));
+                while queue.back().is_some_and(|(back, _)| *back > order) {
+                    queue.pop_back();
+                }
+                queue.push_back((order, index + 1 - s));
+            }
+            if index + 1 < k {
+                continue;
+            }
+            let at = index + 1 - k;
+            while queue.front().is_some_and(|&(_, smer)| smer < at) {
+                queue.pop_front();
+            }
+            let (least, smer) = queue[0];
+            if smer == at + middle && queue.get(1).is_none_or(|(next, _)| *next != least) {
+                visit(at, forward, reverse);
+            }
+        }
+    }
 }
 
 /// A k-mer of a sequence in 2-bit code (A 0, C 1, G 2, T 3), read on both strands.
@@ -1195,6 +1382,19 @@ const DENSITY_BASES: usize = 1 << 16;
 /// The low 60 bits of a hash, which the overflow tier keeps.
 const LOW_BITS: u64 = (1 << 60) - 1;
 
+/// The order of an anchor in its window: its class and least 7-mer rank, its jamhash, and its
+/// canonical code, so that only equal anchors tie.
+type AnchorOrder = (u16, u64, u64);
+
+/// A k-mer of a run, kept while windows that hold it are open.
+#[derive(Clone, Copy, Debug, Default)]
+struct RunKmer {
+    forward: u64,
+    reverse: u64,
+    raw: u64,
+    passes: bool,
+}
+
 /// The rank of every 7-mer code: canonical 7-mers ordered by jamhash, then by code, so a 7-mer
 /// and its reverse complement share one rank and distinct pairs never tie.
 fn ranks() -> &'static [u16] {
@@ -1210,6 +1410,24 @@ fn ranks() -> &'static [u16] {
         }
         ranks
     })
+}
+
+/// The class of an anchor of `bases` bases read as `anchor`, the same on both strands: open (0)
+/// when its least 7-mer rank lies alone at its middle, closed (1) when at either end, else 2,
+/// in the top bits, and that least rank in the low 13.
+fn anchor_class(anchor: u64, bases: usize) -> u16 {
+    let ranks = ranks();
+    let last = bases - RANK_BASES;
+    let rank_at = |at: usize| ranks[((anchor >> (2 * (last - at))) & 0x3fff) as usize];
+    let least = (0..=last).map(rank_at).min().unwrap_or(0);
+    let middle = last / 2;
+    let open = (0..=last).all(|at| (at == middle) == (rank_at(at) == least));
+    let class = match open {
+        true => 0,
+        false if rank_at(0) == least || rank_at(last) == least => 1,
+        false => 2,
+    };
+    (class << 13) | least
 }
 
 /// The gate of the main tier of open-closed seeds with k <= w: open k-mers whose least 7-mer rank
@@ -1262,6 +1480,14 @@ impl RankGate {
             raw | (u64::from(raw >> 60 == 0) << 60)
         }
     }
+}
+
+/// The order of canonical s-mers of open syncmers: an invertible mix, so distinct s-mers never
+/// tie.
+#[inline]
+fn smer_order(canonical: u64) -> u64 {
+    let mixed = (canonical ^ 0x9e37_79b9_7f4a_7c15).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed ^ (mixed >> 31)
 }
 
 /// The reverse complement of a 2-bit k-mer of `k` bases.

@@ -705,3 +705,224 @@ fn branchless_base_helpers_match_table() {
         }
     }
 }
+
+/// Schemes of every seed kind: open-closed with k <= w (gated) and k > w (mod-minimizer).
+fn kind_schemes() -> Vec<SeedScheme> {
+    let with = |k, w, kind| SeedScheme {
+        kind,
+        ..scheme(k, w, 1.0)
+    };
+    let closed = SeedKind::OpenClosed { gate_bits: 4 };
+    vec![
+        with(21, 10, SeedKind::Minimizer),
+        with(25, 100, SeedKind::Minimizer),
+        with(25, 100, closed),
+        with(25, 100, SeedKind::OpenClosed { gate_bits: 3 }),
+        with(11, 30, closed),
+        with(21, 10, closed),
+        with(17, 4, closed),
+        with(21, 20, closed),
+        with(21, 10, SeedKind::OpenSyncmer { s: 17 }),
+        with(21, 10, SeedKind::OpenSyncmer { s: 13 }),
+        with(16, 10, SeedKind::OpenSyncmer { s: 10 }),
+    ]
+}
+
+/// The seeds of the reverse complement of a contig are those of the contig, mirrored.
+#[test]
+fn kinds_strand_symmetric() {
+    let mut draws = rng(0x5eed);
+    for scheme in kind_schemes() {
+        let seeder = Seeder::new(scheme).unwrap();
+        let k = u64::from(scheme.k);
+        for length in [30usize, 120, 5_000] {
+            let mut contig = random_bases(&mut draws, length);
+            if length > 2_500 {
+                contig[2_500] = b'N';
+            }
+            let mut forward = Vec::new();
+            seeder.seeds(&contig, |seed| {
+                forward.push((seed.hash, seed.position, seed.reverse))
+            });
+            let mut backward = Vec::new();
+            seeder.seeds(&reverse_complement(&contig), |seed| {
+                let mirrored = length as u64 - k - seed.position;
+                backward.push((seed.hash, mirrored, !seed.reverse))
+            });
+            forward.sort_unstable();
+            backward.sort_unstable();
+            assert!(length < 1_000 || forward.len() > 1, "{scheme:?}");
+            assert_eq!(forward, backward, "{scheme:?} length {length}");
+        }
+    }
+}
+
+/// Every window of w k-mers of a clean run holds a seed, for minimizers and open-closed seeds.
+#[test]
+fn windows_hold_seeds() {
+    let mut draws = rng(0x9a9);
+    let windowed = kind_schemes().into_iter();
+    for scheme in windowed.filter(|s| !matches!(s.kind, SeedKind::OpenSyncmer { .. })) {
+        let scheme = SeedScheme {
+            min_entropy: 0.0,
+            ..scheme
+        };
+        let seeder = Seeder::new(scheme).unwrap();
+        for length in [usize::from(scheme.k) + 2, 6_000] {
+            let contig = random_bases(&mut draws, length);
+            let mut positions = Vec::new();
+            seeder.seeds(&contig, |seed| positions.push(seed.position));
+            let w = u64::from(scheme.w);
+            let kmers = (length + 1 - usize::from(scheme.k)) as u64;
+            assert!(positions.is_sorted_by(|a, b| a < b), "{scheme:?}");
+            let mut next = 0u64;
+            for &position in &positions {
+                assert!(position < next + w, "{scheme:?} gap before {position}");
+                next = position + 1;
+            }
+            assert!(next + w > kmers, "{scheme:?} gap at the end");
+        }
+    }
+}
+
+#[test]
+fn kinds_checked() {
+    let with = |k, w, kind| SeedScheme {
+        kind,
+        ..scheme(k, w, 1.0)
+    };
+    let closed = SeedKind::OpenClosed { gate_bits: 4 };
+    assert!(with(24, 100, closed).validate().is_err());
+    assert!(with(7, 100, closed).validate().is_err());
+    assert!(with(20, 10, closed).validate().is_err());
+    assert!(with(13, 5, closed).validate().is_err());
+    assert!(
+        with(21, 10, SeedKind::OpenClosed { gate_bits: 0 })
+            .validate()
+            .is_err()
+    );
+    assert!(
+        with(21, 10, SeedKind::OpenSyncmer { s: 16 })
+            .validate()
+            .is_err()
+    );
+    assert!(
+        with(21, 10, SeedKind::OpenSyncmer { s: 21 })
+            .validate()
+            .is_err()
+    );
+    assert!(Seeder::new(with(22, 10, closed)).is_err());
+    for scheme in kind_schemes() {
+        assert!(scheme.validate().is_ok(), "{scheme:?}");
+    }
+}
+
+/// Every seed carries the hash that the query side gives its k-mer. Open-closed seeds with
+/// k <= w lie mostly in the main tier, their query k-mers mostly not; open syncmer probes are
+/// exactly the seeds.
+#[test]
+fn seeds_meet_queries() {
+    let contig = random_bases(&mut rng(31), 20_000);
+    for scheme in kind_schemes() {
+        let seeder = Seeder::new(scheme).unwrap();
+        let mut queried = vec![0u64; contig.len()];
+        seeder.query_kmers(&contig, |kmer| queried[kmer.position as usize] = kmer.hash);
+        let mut batched = Vec::new();
+        seeder.query_kmer_hashes(&contig, |chunk| batched.extend_from_slice(chunk));
+        assert_eq!(batched, queried[..batched.len()], "{scheme:?}");
+        let mut seeds = Vec::new();
+        seeder.seeds(&contig, |seed| seeds.push(seed));
+        let at = |seed: &Kmer| queried[seed.position as usize];
+        assert!(seeds.iter().all(|seed| at(seed) == seed.hash), "{scheme:?}");
+        let main = |hashes: &[u64]| {
+            hashes.iter().filter(|hash| **hash >> 60 == 0).count() as f64 / hashes.len() as f64
+        };
+        let seed_hashes: Vec<u64> = seeds.iter().map(|seed| seed.hash).collect();
+        match scheme.kind {
+            SeedKind::OpenClosed { .. } if u16::from(scheme.k) <= scheme.w => {
+                let (stored, looked) = (main(&seed_hashes), main(&batched));
+                let least = if scheme.w >= 100 { 0.9 } else { 0.6 };
+                assert!(
+                    stored > least && looked < 0.1,
+                    "{scheme:?} {stored} {looked}"
+                );
+            }
+            SeedKind::OpenSyncmer { .. } => {
+                assert_eq!(main(&seed_hashes), 1.0);
+                let mut probed: Vec<u64> = Vec::new();
+                seeder.probe_hashes_batched::<64>(&contig, |chunk| probed.extend_from_slice(chunk));
+                assert_eq!(probed, seed_hashes, "{scheme:?}");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The density of open-closed seeds lies between the bound 1 / w and that of minimizers, and
+/// matches the seeds of another random contig.
+#[test]
+fn densities_expected() {
+    let contig = random_bases(&mut rng(41), 100_000);
+    for scheme in kind_schemes() {
+        let density = Seeder::new(scheme).unwrap().density();
+        assert_eq!(density, scheme.expected_density());
+        let every = SeedScheme {
+            min_entropy: 0.0,
+            ..scheme
+        };
+        let mut seeds = 0;
+        Seeder::new(every).unwrap().seeds(&contig, |_| seeds += 1);
+        let measured = seeds as f64 / (contig.len() + 1 - usize::from(scheme.k)) as f64;
+        assert!(
+            (measured / density - 1.0).abs() < 0.08,
+            "{scheme:?} {measured} {density}"
+        );
+        if let SeedKind::OpenClosed { .. } = scheme.kind {
+            let w = f64::from(scheme.w);
+            assert!(
+                density > 1.0 / w && density < 2.0 / (w + 1.0),
+                "{scheme:?} {density}"
+            );
+        }
+    }
+}
+
+/// A 7-mer and its reverse complement share a rank, and every rank holds one such pair; the
+/// gate agrees with the class of each k-mer.
+#[test]
+fn ranks_pair_strands() {
+    let ranks = ranks();
+    let mut seen = vec![0u8; usize::from(RANK_COUNT)];
+    for code in 0..1u64 << 14 {
+        assert_eq!(ranks[code as usize], ranks[reverse_code(code, 7) as usize]);
+        seen[usize::from(ranks[code as usize])] += 1;
+    }
+    assert!(seen.iter().all(|&count| count == 2));
+    let gate = RankGate::new(4, 25);
+    let mut draws = rng(43);
+    for _ in 0..20_000 {
+        let kmer = rand::RngExt::random::<u64>(&mut draws) & kmer_mask(25);
+        let class = anchor_class(kmer, 25);
+        let expected = class >> 13 == 0 && class & 0x1fff < RANK_COUNT >> 4;
+        assert_eq!(gate.opens(kmer), expected);
+    }
+}
+
+/// The prefix bits follow w, and minimizers of w 100 keep their jamhash as the index hash.
+#[test]
+fn prefix_follows_window() {
+    let bits = |w| scheme(21, w, 1.0).prefix_bits();
+    assert_eq!(
+        [6, 7, 12, 24, 99, 100, 199, 200, 400].map(bits),
+        [0, 1, 1, 2, 3, 4, 4, 5, 6]
+    );
+    let seeder = Seeder::new(scheme(25, 100, 1.0)).unwrap();
+    let mut draws = rng(47);
+    for _ in 0..1_000 {
+        let hash = rand::RngExt::random::<u64>(&mut draws);
+        assert_eq!(seeder.tier_hash(hash), hash);
+    }
+    let narrow = Seeder::new(scheme(21, 10, 1.0)).unwrap();
+    assert_eq!(narrow.tier_hash(1 << 62), (1 << 63) >> 4);
+    assert_eq!(narrow.tier_hash(1 << 63), 1 << 63);
+}
