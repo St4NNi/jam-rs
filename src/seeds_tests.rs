@@ -6,7 +6,12 @@ use super::*;
 use crate::test_support::{random_bases, rng};
 
 fn scheme(k: u8, w: u16, min_entropy: f64) -> SeedScheme {
-    SeedScheme { k, w, min_entropy }
+    SeedScheme {
+        k,
+        w,
+        min_entropy,
+        ..SeedScheme::default()
+    }
 }
 
 fn collect(sequence: &[u8], scheme: SeedScheme) -> Vec<Kmer> {
@@ -116,7 +121,7 @@ fn single_kmer_windows() {
         }
         let (forward, reverse) = encode(kmer);
         expected.push(Kmer {
-            hash: seeder.index_hash(jamhash::jamhash_u64(forward.min(reverse))),
+            hash: seeder.tier_hash(jamhash::jamhash_u64(forward.min(reverse))),
             position: start as u64,
             reverse: reverse < forward,
         });
@@ -183,7 +188,7 @@ fn low_entropy_skipped() {
             .filter(|seed| {
                 let kmer = &sequence[seed.position as usize..seed.position as usize + 21];
                 let (forward, reverse) = encode(kmer);
-                seed.hash == seeder.index_hash(jamhash::jamhash_u64(forward.min(reverse)))
+                seed.hash == seeder.tier_hash(jamhash::jamhash_u64(forward.min(reverse)))
             })
             .count()
     };
@@ -311,7 +316,7 @@ fn query_kmers_complete() {
         let (forward, reverse) = encode(&query[start..start + 15]);
         assert_eq!(kmer.reverse, reverse < forward);
         let hash = jamhash::jamhash_u64(forward.min(reverse));
-        assert_eq!(kmer.hash, seeder.index_hash(hash));
+        assert_eq!(kmer.hash, seeder.tier_hash(hash));
     }
 }
 
@@ -558,7 +563,7 @@ fn queue_seeds(seeder: &Seeder, contig: &[u8]) -> Vec<Kmer> {
     let mut low_seeds = Vec::new();
     let mut emit_all = |selected: Option<Candidate>| {
         if let Some(selected) = selected.filter(|selected| selected.passes) {
-            let hash = seeder.index_hash(selected.kmer.hash);
+            let hash = seeder.tier_hash(selected.kmer.hash);
             seeds.push(Kmer {
                 hash,
                 ..selected.kmer
@@ -567,7 +572,7 @@ fn queue_seeds(seeder: &Seeder, contig: &[u8]) -> Vec<Kmer> {
     };
     let mut keep_low = |selected: Option<Candidate>| {
         if let Some(selected) = selected {
-            let hash = seeder.index_hash(selected.kmer.hash ^ LOW_COMPLEXITY_SALT);
+            let hash = seeder.tier_hash(selected.kmer.hash ^ LOW_COMPLEXITY_SALT);
             low_seeds.push(Kmer {
                 hash,
                 ..selected.kmer

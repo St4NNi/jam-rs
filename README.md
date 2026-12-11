@@ -196,6 +196,8 @@ Builds `NAME.jam` and `NAME.jamseq` (neither file may already exist).
 - `-t, --threads N`: worker threads (default: all cores).
 - `-k, --k K`: k-mer length, 1 to 32 (default: `25`, or `21` with `--singleton`).
 - `-w, --window W`: k-mers per minimizer window (default: `100`, or `10` with `--singleton`).
+- `--seed-kind KIND`: how seeds are chosen: `minimizer` (default), `open-closed` and `open-closed-3` (open-closed minimizers by 7-mer ranks, with a main tier of 1/16 or 1/8 of the ranks; need an odd `k` of at least 9 when `k <= w`), or `open-syncmer` (for `jam screen` only; `jam search` refuses such indexes).
+- `--syncmer-s S`: bases per s-mer of `open-syncmer` seeds, below `k` with `k - S` even (default: `k - 4`).
 - `--sketch-only`: write only the sketch part and no `.jamseq` (supports `--level sketch` only; ignores `--chunks`).
 - `--chunks N`: split packed sequences into `NAME.1.jamseq`..`NAME.N.jamseq` (default: `1`; entries stay whole).
 - `--temp-dir DIR`: directory for temporary spill files (default: output directory).

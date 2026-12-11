@@ -447,7 +447,7 @@ mod tests {
                     hash ^= 0x6c6f_7720_636f_6d70;
                 }
                 Kmer {
-                    hash: seeder.index_hash(hash),
+                    hash: seeder.tier_hash(hash),
                     position: code.position as u64,
                     reverse: code.reverse < code.forward,
                 }
@@ -493,6 +493,7 @@ mod tests {
                         k,
                         w: 50,
                         min_entropy,
+                        ..SeedScheme::default()
                     })
                     .unwrap();
                     let mut got_qk = Vec::new();
@@ -605,6 +606,7 @@ mod tests {
             k: k as u8,
             w: 10,
             min_entropy: 1.0,
+            ..SeedScheme::default()
         })
         .unwrap();
 
@@ -627,7 +629,7 @@ mod tests {
                 hash ^= 0x6c6f_7720_636f_6d70;
             }
             Kmer {
-                hash: seeder.index_hash(hash),
+                hash: seeder.tier_hash(hash),
                 position: position as u64,
                 reverse: reverse < forward,
             }

@@ -467,6 +467,7 @@ mod tests {
             k: 5,
             w: 3,
             min_entropy: 0.0,
+            ..SeedScheme::default()
         })
         .unwrap()
     }
@@ -525,6 +526,7 @@ mod tests {
             k: 15,
             w: 10,
             min_entropy: 0.0,
+            ..SeedScheme::default()
         })
         .unwrap();
         let query = random_bases(&mut rng(4), 40);
