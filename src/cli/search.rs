@@ -1513,13 +1513,12 @@ mod tests {
         }
     }
 
-    /// A reading of the free RAM for one run: 4,608 MiB at the start, 256 MiB less at any later
-    /// reading, as the batch and the tables of the run take it; and the stage 3 budget of d3ced19
-    /// for one search on the first reading, 3,072 MiB.
+    /// Free RAM for one run: 4,608 MiB across the two start reads (pre-open and post-open), then
+    /// 256 MiB less at any later read; stage 3 budget for one search at start is 3,072 MiB.
     fn start_free() -> (impl Fn() -> Option<u64>, u64) {
         let reads = AtomicUsize::new(0);
         let free = move || {
-            let later = reads.fetch_add(1, Ordering::Relaxed) > 0;
+            let later = reads.fetch_add(1, Ordering::Relaxed) > 1;
             Some((4_608u64 - if later { 256 } else { 0 }) << 20)
         };
         (free, 3_072 << 20)
