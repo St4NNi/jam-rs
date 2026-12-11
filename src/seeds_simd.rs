@@ -683,9 +683,8 @@ mod tests {
             for seq in &edge_seqs {
                 for min_entropy in [0.0, 1.0, 1.5, 2.0] {
                     let seeder = Seeder::new(SeedScheme {
-                        k,
-                        w: 50,
                         min_entropy,
+                        ..SeedScheme::for_window(k, 50)
                     })
                     .unwrap();
                     let mut got_qk = Vec::new();
@@ -794,12 +793,7 @@ mod tests {
         query[30] = b'N';
         query[50..60].make_ascii_lowercase();
         let k = 15usize;
-        let seeder = Seeder::new(SeedScheme {
-            k: k as u8,
-            w: 10,
-            min_entropy: 1.0,
-        })
-        .unwrap();
+        let seeder = Seeder::new(SeedScheme::for_window(k as u8, 10)).unwrap();
 
         let ref_kmer = |forward: u64, reverse: u64, position: usize| -> Kmer {
             let canonical = forward.min(reverse);

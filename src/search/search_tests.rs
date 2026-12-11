@@ -443,10 +443,7 @@ fn windows_same_hits() {
         let directory = tempfile::tempdir().unwrap();
         let inputs = write_entries(directory.path(), &entries);
         let mut options = build_options(directory.path(), 2);
-        options.parameters.scheme = SeedScheme {
-            w,
-            ..options.parameters.scheme
-        };
+        options.parameters.scheme = SeedScheme::for_window(options.parameters.scheme.k, w);
         let output = directory.path().join("shard.jam");
         build_shard(&inputs, &output, &options).unwrap();
         (Shard::open(&output).unwrap(), directory)
@@ -1123,10 +1120,7 @@ fn shared_shards_same() {
 fn shared_lookups_bounded() {
     let directories = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let (entries, query) = planted_entries();
-    let wide = SeedScheme {
-        w: 10,
-        ..parameters().scheme
-    };
+    let wide = SeedScheme::for_window(parameters().scheme.k, 10);
     let shards = [
         gated_shard(directories[0].path(), &entries),
         shard_with_scheme(directories[1].path(), &entries, wide),

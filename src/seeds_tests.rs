@@ -7,7 +7,10 @@ use crate::test_support::{random_bases, rng};
 use std::collections::BTreeSet;
 
 fn scheme(k: u8, w: u16, min_entropy: f64) -> SeedScheme {
-    SeedScheme { k, w, min_entropy }
+    SeedScheme {
+        min_entropy,
+        ..SeedScheme::for_window(k, w)
+    }
 }
 
 fn collect(sequence: &[u8], scheme: SeedScheme) -> Vec<Kmer> {
@@ -156,6 +159,24 @@ fn scheme_ranges_checked() {
     for scheme in schemes() {
         assert!(scheme.validate().is_ok(), "{scheme:?}");
     }
+    // A gate of 1 to 8192 ranks is required with k <= w, and none with k > w.
+    for gate_ranks in [0, 1, 511, 512, 513, 640, 768, 1024, 8192, 8193] {
+        let gated = SeedScheme {
+            gate_ranks,
+            ..scheme(25, 100, 1.0)
+        };
+        let ungated = SeedScheme {
+            gate_ranks,
+            ..scheme(21, 10, 1.0)
+        };
+        let valid = (1..=8192).contains(&gate_ranks);
+        assert_eq!(gated.validate().is_ok(), valid, "{gate_ranks}");
+        assert_eq!(Seeder::new(gated).is_ok(), valid, "{gate_ranks}");
+        assert_eq!(ungated.validate().is_ok(), gate_ranks == 0, "{gate_ranks}");
+    }
+    assert_eq!(scheme(25, 100, 1.0).gate_ranks, DEFAULT_GATE);
+    assert_eq!(scheme(21, 10, 1.0).gate_ranks, 0);
+    assert_eq!(SeedScheme::default(), SeedScheme::for_window(25, 100));
 }
 
 #[test]
@@ -697,11 +718,18 @@ fn windows_hold_seeds() {
 }
 
 /// Every seed carries the hash that the query side gives its k-mer. Seeds with k <= w lie
-/// mostly in the main tier, their query k-mers mostly not; with k > w all lie in it.
+/// mostly in the main tier at the default gate and at 512 ranks, their query k-mers at most the
+/// gate's share of ranks; with k > w all lie in it.
 #[test]
 fn seeds_meet_queries() {
     let contig = random_bases(&mut rng(31), 20_000);
-    for scheme in schemes() {
+    let narrow = (schemes().into_iter())
+        .filter(|scheme| scheme.gate_ranks != 0)
+        .map(|scheme| SeedScheme {
+            gate_ranks: 512,
+            ..scheme
+        });
+    for scheme in schemes().into_iter().chain(narrow) {
         let seeder = Seeder::new(scheme).unwrap();
         let mut queried = vec![0u64; contig.len()];
         seeder.query_kmers(&contig, |kmer| queried[kmer.position as usize] = kmer.hash);
@@ -723,12 +751,47 @@ fn seeds_meet_queries() {
                 20.. => 0.6,
                 _ => 0.25,
             };
+            let share = f64::from(scheme.gate_ranks) / f64::from(RANK_COUNT);
             assert!(
-                stored > least && looked < 0.1,
+                stored > least && looked < share,
                 "{scheme:?} {stored} {looked}"
             );
         } else {
             assert_eq!(main(&seed_hashes), 1.0, "{scheme:?}");
+        }
+    }
+}
+
+/// The gate splits the tiers without moving seeds: every threshold selects the same positions
+/// and strands at the same density, and the query side gives each seed its hash.
+#[test]
+fn gate_preserves_positions() {
+    let contig = random_bases(&mut rng(37), 20_000);
+    for (k, w) in [(25, 100), (11, 30), (9, 9)] {
+        let mut first: Option<Vec<(u64, bool)>> = None;
+        let mut last_main = 0;
+        for gate_ranks in [512, 640, 768, 1024] {
+            let gated = SeedScheme {
+                gate_ranks,
+                ..scheme(k, w, 1.0)
+            };
+            let seeder = Seeder::new(gated).unwrap();
+            assert_eq!(seeder.density(), scheme(k, w, 1.0).expected_density());
+            let mut queried = vec![0u64; contig.len()];
+            seeder.query_kmers(&contig, |kmer| queried[kmer.position as usize] = kmer.hash);
+            let mut seeds = Vec::new();
+            seeder.seeds(&contig, |seed| seeds.push(seed));
+            let at = |seed: &Kmer| queried[seed.position as usize];
+            assert!(seeds.iter().all(|seed| at(seed) == seed.hash), "{gated:?}");
+            let places: Vec<(u64, bool)> = seeds.iter().map(|s| (s.position, s.reverse)).collect();
+            assert_eq!(
+                first.get_or_insert_with(|| places.clone()),
+                &places,
+                "{gated:?}"
+            );
+            let main = seeds.iter().filter(|seed| seed.hash >> 60 == 0).count();
+            assert!(main >= last_main, "{gated:?} {main}");
+            last_main = main;
         }
     }
 }
@@ -771,13 +834,24 @@ fn ranks_pair_strands() {
         seen[usize::from(ranks[code as usize])] += 1;
     }
     assert!(seen.iter().all(|&count| count == 2));
-    let gate = RankGate::new(25);
     let mut draws = rng(43);
+    let mut kmers = Vec::new();
     for _ in 0..20_000 {
         let kmer = rand::RngExt::random::<u64>(&mut draws) & kmer_mask(25);
-        let class = anchor_class(kmer, 25);
-        let expected = class >> 13 == 0 && class & 0x1fff < RANK_COUNT >> 4;
-        assert_eq!(gate.opens(kmer), expected);
+        // The middle 7-mer, or its reverse complement, again at the start: a tied minimum.
+        let middle = (kmer >> (2 * 9)) & 0x3fff;
+        let copy = [middle, reverse_code(middle, 7)][kmers.len() % 2];
+        kmers.extend([kmer, (kmer & kmer_mask(18)) | (copy << (2 * 18))]);
+    }
+    for gate_ranks in [1, 511, 512, 513, 640, 768, 1024, 8192] {
+        let gate = RankGate::new(25, gate_ranks);
+        for &kmer in &kmers {
+            let reverse = reverse_code(kmer, 25);
+            let opens = anchor_class(kmer, 25) < gate_ranks;
+            assert_eq!(anchor_class(reverse, 25), anchor_class(kmer, 25));
+            assert_eq!(gate.opens(kmer), opens, "{gate_ranks} {kmer:x}");
+            assert_eq!(gate.opens(reverse), opens, "{gate_ranks} {kmer:x}");
+        }
     }
 }
 

@@ -1,5 +1,5 @@
 //! Canonical k-mers, their index hashes, and the seeds of a contig: open-closed mod-minimizers
-//! with a 4-bit rank gate, and salted seeds of low-complexity stretches.
+//! with a rank gate, and salted seeds of low-complexity stretches.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -36,19 +36,34 @@ pub struct SeedScheme {
     pub w: u16,
     /// The lowest Shannon entropy (bits, 0 to 2) of an ordinary seed.
     pub min_entropy: f64,
+    /// Open k-mers whose least 7-mer rank lies below this value form the main tier: 1 to 8192
+    /// with k <= w, else 0 (no gate).
+    pub gate_ranks: u16,
 }
+
+/// The rank gate of the main tier with k <= w.
+pub const DEFAULT_GATE: u16 = 768;
 
 impl Default for SeedScheme {
     fn default() -> Self {
-        Self {
-            k: 25,
-            w: 100,
-            min_entropy: 1.0,
-        }
+        Self::for_window(25, 100)
     }
 }
 
 impl SeedScheme {
+    /// The scheme of k and w with the default entropy limit and the default gate where k <= w.
+    pub fn for_window(k: u8, w: u16) -> Self {
+        Self {
+            k,
+            w,
+            min_entropy: 1.0,
+            gate_ranks: match u16::from(k) <= w {
+                true => DEFAULT_GATE,
+                false => 0,
+            },
+        }
+    }
+
     /// Checks that every value lies in its range and that the anchors are odd and at least 9.
     pub fn validate(&self) -> Result<(), SeedError> {
         if !(9..=32).contains(&self.k) {
@@ -68,7 +83,15 @@ impl SeedScheme {
                 "the anchor (k when k <= w, else 7 + (k - 7) mod w) must be odd and at least 9",
             ));
         }
-        Ok(())
+        match u16::from(self.k) <= self.w {
+            true if !(1..=RANK_COUNT).contains(&self.gate_ranks) => Err(SeedError::Scheme(
+                "the gate ranks must be 1 to 8192 when k <= w",
+            )),
+            false if self.gate_ranks != 0 => {
+                Err(SeedError::Scheme("the gate ranks must be 0 when k > w"))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Bases of the anchors that order the windows: k when k <= w, else 7 + (k - 7) mod w, so the
@@ -138,8 +161,8 @@ impl Seeder {
                 }
             }
         }
-        let gate = (u16::from(scheme.k) <= scheme.w)
-            .then(|| Box::new(RankGate::new(usize::from(scheme.k))));
+        let gate = (scheme.gate_ranks != 0)
+            .then(|| Box::new(RankGate::new(usize::from(scheme.k), scheme.gate_ranks)));
         Ok(Self {
             scheme,
             passes,
@@ -740,7 +763,7 @@ impl Seeder {
         debug_assert!(scan.passes[at]);
         let (forward, reverse) = code_pair(&scan.codes[at..], scan.k);
         let canonical = forward.min(reverse);
-        let opens = self.gate.is_none() || scan.orders[at] < GATE_LIMIT;
+        let opens = self.gate.is_none() || scan.orders[at] < self.scheme.gate_ranks;
         debug_assert!(
             self.gate
                 .as_ref()
@@ -1062,7 +1085,7 @@ fn salt_of(pos_flags: u64) -> u64 {
 const RANK_BASES: usize = 7;
 
 /// Canonical 7-mers, each with its own rank.
-const RANK_COUNT: u16 = 8192;
+pub(crate) const RANK_COUNT: u16 = 8192;
 
 /// Bases of the fixed random sequence on which seed density is measured once per scheme.
 const DENSITY_BASES: usize = 1 << 18;
@@ -1138,15 +1161,8 @@ fn anchor_class(anchor: u64, bases: usize) -> u16 {
     (class << 13) | least
 }
 
-/// Bits of the rank gate of the main tier: it holds the open k-mers whose least 7-mer rank lies in
-/// the lowest 1/16 of the ranks.
-const GATE_BITS: u8 = 4;
-
-/// Anchor orders below this value are open with a least rank that opens the gate.
-const GATE_LIMIT: u16 = RANK_COUNT >> GATE_BITS;
-
 /// The gate of the main tier of open-closed seeds with k <= w: open k-mers whose least 7-mer rank
-/// lies below `GATE_LIMIT`.
+/// lies below the gate ranks of the scheme.
 struct RankGate {
     ranks: &'static [u16; 1 << 14],
     /// One bit per 7-mer code whose rank lies below the gate (2 KiB).
@@ -1155,11 +1171,11 @@ struct RankGate {
 }
 
 impl RankGate {
-    fn new(k: usize) -> Self {
+    fn new(k: usize, gate_ranks: u16) -> Self {
         let ranks = ranks();
         let mut below = [0u64; 256];
         for (code, &rank) in ranks.iter().enumerate() {
-            if rank < GATE_LIMIT {
+            if rank < gate_ranks {
                 below[code >> 6] |= 1 << (code & 63);
             }
         }

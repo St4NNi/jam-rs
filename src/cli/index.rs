@@ -12,6 +12,7 @@ use crate::index::{
 };
 use crate::index::{Location, Shard, ShardOptions};
 use crate::screen::{FILTER_WARNING_BYTES, KeyFilter};
+use crate::seeds::SeedScheme;
 use bytesize::ByteSize;
 use clap::{Args, Subcommand};
 use std::collections::BTreeMap;
@@ -97,6 +98,10 @@ struct BuildArgs {
     /// --singleton builds]
     #[arg(short, long)]
     window: Option<u16>,
+    /// Open k-mers whose least 7-mer rank lies below N form the main tier; only with k <= w
+    /// [default: 768 when k <= w]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=8192))]
+    gate_ranks: Option<u16>,
 }
 
 /// The options of `jam index reshard`.
@@ -431,13 +436,16 @@ const SINGLETON_W: u16 = 10;
 
 fn build_options(args: &BuildArgs, threads: usize, temp_dir: PathBuf) -> BuildOptions {
     let mut parameters = Parameters::default();
+    let (mut k, mut w) = (parameters.scheme.k, parameters.scheme.w);
     // A singleton index of small sequences is screened against assemblies, which finds more with
     // the denser seeds of k 21 and w 10.
     if args.singleton {
-        (parameters.scheme.k, parameters.scheme.w) = (SINGLETON_K, SINGLETON_W);
+        (k, w) = (SINGLETON_K, SINGLETON_W);
     }
-    parameters.scheme.k = args.k.unwrap_or(parameters.scheme.k);
-    parameters.scheme.w = args.window.unwrap_or(parameters.scheme.w);
+    parameters.scheme = SeedScheme::for_window(args.k.unwrap_or(k), args.window.unwrap_or(w));
+    if let Some(gate_ranks) = args.gate_ranks {
+        parameters.scheme.gate_ranks = gate_ranks;
+    }
     BuildOptions {
         parameters,
         bucket_bits: None,
@@ -473,6 +481,7 @@ fn summary_line(output: &Path, manifest: &Manifest) -> String {
 mod tests {
     use super::*;
     use crate::cli::{Cli, Command};
+    use crate::seeds::DEFAULT_GATE;
     use clap::Parser;
 
     /// A singleton build is dense unless `-k` or `-w` says otherwise; other builds keep the
@@ -492,14 +501,36 @@ mod tests {
                 panic!("not a build");
             };
             let scheme = build_options(&build, 1, PathBuf::new()).parameters.scheme;
-            (scheme.k, scheme.w)
+            (scheme.k, scheme.w, scheme.gate_ranks)
         };
         let default = Parameters::default().scheme;
-        assert_eq!(scheme(&[]), (default.k, default.w));
-        assert_eq!(scheme(&["--singleton"]), (21, 10));
-        assert_eq!(scheme(&["--singleton", "-k", "25"]), (25, 10));
-        assert_eq!(scheme(&["--singleton", "-w", "100"]), (21, 100));
-        assert_eq!(scheme(&["-k", "21"]), (21, default.w));
+        assert_eq!(scheme(&[]), (default.k, default.w, DEFAULT_GATE));
+        assert_eq!(scheme(&["--singleton"]), (21, 10, 0));
+        assert_eq!(scheme(&["--singleton", "-k", "25"]), (25, 10, 0));
+        assert_eq!(
+            scheme(&["--singleton", "-w", "100"]),
+            (21, 100, DEFAULT_GATE)
+        );
+        assert_eq!(scheme(&["-k", "21"]), (21, default.w, DEFAULT_GATE));
+        assert_eq!(scheme(&["--gate-ranks", "512"]), (25, 100, 512));
+        // A gate with k > w parses, and the build rejects the scheme.
+        assert_eq!(
+            scheme(&["--singleton", "--gate-ranks", "512"]),
+            (21, 10, 512)
+        );
+        for bad in ["0", "8193"] {
+            let words = [
+                "jam",
+                "index",
+                "build",
+                "-o",
+                "x.jam",
+                "a.fa",
+                "--gate-ranks",
+                bad,
+            ];
+            assert!(Cli::try_parse_from(words).is_err(), "{bad}");
+        }
         // The filter file is only for singleton indexes.
         let words = ["jam", "index", "build", "-o", "x.jam", "a.fa", "--filter"];
         assert!(Cli::try_parse_from(words).is_err());

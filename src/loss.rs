@@ -390,11 +390,7 @@ mod tests {
     #[test]
     fn bad_seeding_rejected() {
         for (k, w) in [(0, 100), (33, 100), (25, 0)] {
-            let scheme = SeedScheme {
-                k,
-                w,
-                ..SeedScheme::default()
-            };
+            let scheme = SeedScheme::for_window(k, w);
             let error = MissModel::new(scheme, 0).unwrap_err();
             assert!(matches!(error, LossError::Seeds(_)), "{k} {w}");
         }

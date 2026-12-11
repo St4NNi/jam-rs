@@ -602,9 +602,8 @@ mod tests {
     fn seeder() -> Seeder {
         // The smallest k: its anchor is 7 + (9 - 7) mod 3 = 9 bases.
         Seeder::new(SeedScheme {
-            k: 9,
-            w: 3,
             min_entropy: 0.0,
+            ..SeedScheme::for_window(9, 3)
         })
         .unwrap()
     }
@@ -661,9 +660,8 @@ mod tests {
         };
         // A k-mer of 15 query bases with the eighth of 16 removed: one indel, many substitutions.
         let wide = Seeder::new(SeedScheme {
-            k: 15,
-            w: 10,
             min_entropy: 0.0,
+            ..SeedScheme::for_window(15, 10)
         })
         .unwrap();
         let query = random_bases(&mut rng(4), 40);

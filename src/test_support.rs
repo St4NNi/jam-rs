@@ -163,11 +163,7 @@ pub fn write_entries(directory: &Path, entries: &[Vec<Vec<u8>>]) -> Vec<EntryInp
 /// enough seeds.
 pub fn parameters() -> Parameters {
     Parameters {
-        scheme: SeedScheme {
-            k: 21,
-            w: 20,
-            ..SeedScheme::default()
-        },
+        scheme: SeedScheme::for_window(21, 20),
         bin_bits: 8,
         ..Parameters::default()
     }
@@ -195,10 +191,7 @@ pub fn test_shard(directory: &Path, entries: &[Vec<Vec<u8>>]) -> Shard {
 /// As `test_shard`, with w 25 at least k, so seeds outside the gated main tier go to the
 /// overflow tier.
 pub fn gated_shard(directory: &Path, entries: &[Vec<Vec<u8>>]) -> Shard {
-    let scheme = SeedScheme {
-        w: 25,
-        ..parameters().scheme
-    };
+    let scheme = SeedScheme::for_window(parameters().scheme.k, 25);
     shard_with_scheme(directory, entries, scheme)
 }
 

@@ -230,11 +230,7 @@ fn windows_same_report() {
     let contigs = [("chromosome", contig)];
     let report = |w| {
         let directory = tempfile::tempdir().unwrap();
-        let scheme = SeedScheme {
-            k: 21,
-            w,
-            ..SeedScheme::default()
-        };
+        let scheme = SeedScheme::for_window(21, w);
         let entries: [(&str, &[&[u8]]); 2] = [("plasmid", &[&plasmid]), ("other", &[&other])];
         let shard = index_with(directory.path(), &entries, scheme);
         let config = ScreenConfig::default();
@@ -253,9 +249,8 @@ fn smallest_seeds_exact() {
     let plasmid = random_bases(&mut rng(19), 10_000);
     let directory = tempfile::tempdir().unwrap();
     let scheme = SeedScheme {
-        k: 9,
-        w: 10,
         min_entropy: 0.0,
+        ..SeedScheme::for_window(9, 10)
     };
     let shard = index_with(directory.path(), &[("plasmid", &[&plasmid])], scheme);
     let config = ScreenConfig::new(DecisionRule {

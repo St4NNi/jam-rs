@@ -935,12 +935,7 @@ mod unit_tests {
 
     #[test]
     fn streaming_weak_bin_verify_matches_reference_edge_cases() {
-        let seeder = Seeder::new(SeedScheme {
-            k: 25,
-            w: 100,
-            min_entropy: 1.0,
-        })
-        .unwrap();
+        let seeder = Seeder::new(SeedScheme::for_window(25, 100)).unwrap();
         let k = usize::from(seeder.scheme().k);
         let mut random = rng(0x10ca_7e01);
 
@@ -1029,9 +1024,8 @@ mod unit_tests {
 
         // The smallest k, with one k-mer at the start of chunk 1.
         let smallest = Seeder::new(SeedScheme {
-            k: 9,
-            w: 9,
             min_entropy: 0.0,
+            ..SeedScheme::for_window(9, 9)
         })
         .unwrap();
         let mut small_bases = vec![b'N'; VERIFY_CHUNK_BASES + 20];

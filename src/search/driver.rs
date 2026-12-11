@@ -564,10 +564,9 @@ impl<'a> Searcher<'a> {
         (most_bytes, other): (u64, Option<&SharedQuery>),
         files: &[&SeedFile],
     ) -> SharedQuery {
-        // With k > w no rank gate splits the tiers, so every lookup is main-tier and kept.
-        let scheme = self.seeder.scheme();
+        // Without a rank gate no tier split exists, so every lookup is main-tier and kept.
         let filter = match files {
-            _ if u16::from(scheme.k) > scheme.w => LookupFilter::None,
+            _ if self.seeder.scheme().gate_ranks == 0 => LookupFilter::None,
             [] => LookupFilter::None,
             [file] => LookupFilter::Overflow(file),
             files => LookupFilter::AnyOverflow(files),
