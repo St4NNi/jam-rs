@@ -2886,7 +2886,9 @@ mod tests {
                     .collect();
                 assert_eq!(*slices[0].start(), 0);
                 assert_eq!(*slices[slices.len() - 1].end(), last);
-                let joined = slices.windows(2).all(|two| *two[0].end() + 1 == *two[1].start());
+                let joined = slices
+                    .windows(2)
+                    .all(|two| *two[0].end() + 1 == *two[1].start());
                 assert!(joined, "{key_bits} {slice_bits}");
             }
         }

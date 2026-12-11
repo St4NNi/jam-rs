@@ -80,10 +80,10 @@ fn check_every_seed(shard: &Shard, entries: &[Vec<Vec<u8>>]) {
 /// Checks that the seeds file holds a seed in an entry at a seed location.
 fn check_seed_file(file: &SeedFile, hash: u64, entry: u32, expected: SeedLocation) {
     let stored = file
-        .find_hash(hash)
+        .find_key(hash)
         .unwrap()
         .expect("seed in the seeds file");
-    assert_eq!(stored.overflow, is_overflow_hash(hash));
+    assert_eq!(stored.overflow, file.widths().is_overflow(hash));
     let sets = file.read_color_sets([stored.color_set]).unwrap();
     let set = sets.entries(stored.color_set).unwrap();
     let rank = set.binary_search(&entry).expect("entry in the color set") as u32;
@@ -634,10 +634,10 @@ fn two_tier_salted_and_short_runs_found() {
     let directory = tempfile::tempdir().unwrap();
     let mut random = rng(0x271e);
     let mut seq = random_bases(&mut random, 40_000);
-    // Low-complexity homopolymer and dinucleotide runs produce salted seeds.
+    // Low-complexity homopolymer and dinucleotide runs produce seeds of the overflow tier.
     seq.extend(std::iter::repeat_n(b'A', 600));
     seq.extend(b"AT".repeat(200));
-    // Short clean runs separated by N produce seeds whose hashes often have top 4 bits != 0.
+    // Short clean runs separated by N produce seeds, many of them in the overflow tier.
     for _ in 0..40 {
         seq.push(b'N');
         seq.extend(random_bases(&mut random, 28));
@@ -717,11 +717,11 @@ fn reshard_merges_every_width() {
     let entries = generated_entries(4);
     let inputs = write_entries(directory.path(), &entries);
     let schemes = [
-        crate::seeds::SeedScheme::default(),
-        crate::seeds::SeedScheme::for_window(21, 10),
-        crate::seeds::SeedScheme::for_window(32, 7),
+        (crate::seeds::SeedScheme::default(), (46, 49)),
+        (crate::seeds::SeedScheme::for_window(21, 10), (41, 0)),
+        (crate::seeds::SeedScheme::for_window(32, 7), (64, 0)),
     ];
-    for (case, scheme) in schemes.into_iter().enumerate() {
+    for (case, (scheme, (main, overflow))) in schemes.into_iter().enumerate() {
         let mut options = options(directory.path(), 2);
         options.parameters.scheme = scheme;
         let build = |name: &str, range: std::ops::Range<usize>, bucket_bits| {
@@ -746,9 +746,69 @@ fn reshard_merges_every_width() {
         let path = merged.join(&index.shards[0].file);
         assert_same_shard(&whole, &path);
         let shard = Shard::open(&path).unwrap();
-        let widths = shard.manifest().parameters.key_widths();
-        assert_eq!(shard.seed_file().widths(), widths);
+        let widths = shard.seed_file().widths();
+        assert_eq!((widths.main, widths.overflow), (main, overflow));
         check_every_seed(&shard, &entries);
+    }
+}
+
+/// Every stored key of either tier decodes to a canonical k-mer of the entries, for a gated scheme,
+/// a screen scheme of 41-bit keys and 32-mers of 64-bit keys.
+#[test]
+fn stored_keys_decode() {
+    use crate::seeds::{SeedScheme, kmers, rank_word, strand_word, unmix_key};
+    let directory = tempfile::tempdir().unwrap();
+    let entries = generated_entries(3);
+    let inputs = write_entries(directory.path(), &entries);
+    let schemes = [
+        SeedScheme::default(),
+        SeedScheme::for_window(21, 10),
+        SeedScheme::for_window(32, 7),
+    ];
+    for (case, scheme) in schemes.into_iter().enumerate() {
+        let (k, widths) = (usize::from(scheme.k), scheme.tier_widths());
+        let mut canonical = std::collections::HashSet::new();
+        for sequence in entries.iter().flatten() {
+            kmers(sequence, scheme.k, |code| {
+                canonical.insert(code.canonical());
+            });
+        }
+        let mut options = options(directory.path(), 2);
+        options.parameters.scheme = scheme;
+        let path = directory.path().join(format!("decode-{case}.jam"));
+        build_shard(&inputs, &path, &options).unwrap();
+        let shard = Shard::open(&path).unwrap();
+        let file = shard.seed_file();
+        let mut decoded = 0;
+        for overflow in [false, true] {
+            let bucket_bits = match overflow {
+                false => file.bucket_bits(),
+                true => file.overflow_bucket_bits(),
+            };
+            let key_bits = widths.bits(overflow);
+            let buckets: Vec<u32> = (0..1 << bucket_bits).collect();
+            let mut visit = |bucket: u32, part: SketchBucket<'_>| {
+                part.for_each_check(|_, check| {
+                    let mixed = (u64::from(bucket) << (key_bits - bucket_bits)) | check;
+                    let key = unmix_key(mixed, key_bits);
+                    let word = match overflow || scheme.gate_ranks == 0 {
+                        true => strand_word(key, k),
+                        false => rank_word(key, k),
+                    };
+                    assert!(canonical.contains(&word), "{scheme:?} {word:#x}");
+                    decoded += 1;
+                });
+                Ok(())
+            };
+            match (overflow, bucket_bits) {
+                (_, 0) => Ok(()),
+                (false, _) => file.read_sketch_buckets(&buckets, &mut visit),
+                (true, _) => file.read_overflow_sketch_buckets(&buckets, &mut visit),
+            }
+            .unwrap();
+        }
+        assert_eq!(decoded, file.seed_count(), "{scheme:?}");
+        assert_eq!(file.overflow_seed_count() > 0, scheme.gate_ranks > 0);
     }
 }
 

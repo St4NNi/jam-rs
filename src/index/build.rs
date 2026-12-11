@@ -10,7 +10,7 @@ use super::manifest::{
     sha256_hex,
 };
 use super::packed::PackedWriter;
-use super::seed_file::{SeedLocation, seed_key};
+use super::seed_file::SeedLocation;
 use super::seed_writer::WrittenSeeds;
 use super::sequence_file::{
     INDEX_EXTENSION, Piece, Place, place_entries, sequence_file_names, write_sequence_files,
@@ -275,6 +275,12 @@ fn write_seeds(
             ..parameters
         }
         .validate()?;
+        let key_bits = parameters.key_widths().main;
+        if u32::from(bits) > key_bits {
+            return Err(IndexError::Input(format!(
+                "bucket bits must not pass the {key_bits} bits of a main-tier key"
+            )));
+        }
     }
     let (totals, written) = spill.write(
         path,
@@ -658,7 +664,7 @@ fn seed_contig(context: &Context, start: u64, sequence: &[u8], records: &mut Vec
     context.seeder.seeds(sequence, |seed| {
         let bin = ((start + seed.position) >> bin_bits) as u32;
         let location = SeedLocation { bin };
-        records.push((seed_key(seed.hash), location.value()));
+        records.push((seed.hash, location.value()));
     });
 }
 

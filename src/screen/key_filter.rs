@@ -8,7 +8,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use crate::index::{IndexError, SEED_HEADER_BYTES, SeedFile, seed_key, tagged_key};
+use crate::index::{IndexError, SEED_HEADER_BYTES, SeedFile, tagged_key};
 use crate::seeds::KeyWidths;
 use crate::storage::{LocalFile, MappedFile, ReadAt};
 use rayon::prelude::*;
@@ -347,10 +347,9 @@ impl KeyFilter {
         }
     }
 
-    /// Appends every `(seed_key(hash), hash)` pair from `hashes` whose key may be held by this
-    /// filter to `hits`, computing `seed_key` inline inside the prefetched probe loop without an
-    /// intermediate staging copy.
-    pub(crate) fn filter_hashes(&self, hashes: &[u64], hits: &mut Vec<(u64, u64)>) {
+    /// Appends every seed key of `hashes` that this filter may hold to `hits`, inside the
+    /// prefetched probe loop without an intermediate staging copy.
+    pub(crate) fn filter_hashes(&self, hashes: &[u64], hits: &mut Vec<u64>) {
         if hashes.is_empty() {
             return;
         }
@@ -364,10 +363,9 @@ impl KeyFilter {
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
-        for &hash in hashes {
-            let key = seed_key(hash);
+        for &key in hashes {
             if self.may_hold_scalar(key) {
-                hits.push((key, hash));
+                hits.push(key);
             }
         }
     }
@@ -436,10 +434,10 @@ impl KeyFilter {
     }
 
     /// Fused direct-hash software-prefetched AVX2 filter probe (`PROBE_CHUNK = 256`,
-    /// `PREFETCH_AHEAD = 24`) computing `seed_key(hash)` inline in a compact 32-slot prefetch ring.
+    /// `PREFETCH_AHEAD = 24`) in a compact 32-slot prefetch ring.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    unsafe fn filter_hashes_avx2(&self, hashes: &[u64], hits: &mut Vec<(u64, u64)>) {
+    unsafe fn filter_hashes_avx2(&self, hashes: &[u64], hits: &mut Vec<u64>) {
         use std::arch::x86_64::*;
 
         const PROBE_CHUNK: usize = 256;
@@ -460,8 +458,7 @@ impl KeyFilter {
         for chunk in hashes.chunks(PROBE_CHUNK) {
             let len = chunk.len();
             let prime = len.min(PREFETCH_AHEAD);
-            for (i, &hash) in chunk[..prime].iter().enumerate() {
-                let key = seed_key(hash);
+            for (i, &key) in chunk[..prime].iter().enumerate() {
                 let filter = layout.filter_of(key);
                 let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
@@ -475,7 +472,7 @@ impl KeyFilter {
             let steady = len.saturating_sub(PREFETCH_AHEAD);
             for i in 0..steady {
                 let next = i + PREFETCH_AHEAD;
-                let next_key = seed_key(chunk[next]);
+                let next_key = chunk[next];
                 let filter = layout.filter_of(next_key);
                 let mixed = next_key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
@@ -488,15 +485,14 @@ impl KeyFilter {
                 let slot = i & RING_MASK;
                 // SAFETY: `ptrs[slot]` points to 32 readable bytes within `self.blocks`.
                 if unsafe { test_block_avx2(ptrs[slot], lows[slot], salts, ones) } {
-                    let hash = chunk[i];
-                    hits.push((seed_key(hash), hash));
+                    hits.push(chunk[i]);
                 }
             }
-            for (offset, &hash) in chunk[steady..].iter().enumerate() {
+            for (offset, &key) in chunk[steady..].iter().enumerate() {
                 let slot = (steady + offset) & RING_MASK;
                 // SAFETY: `ptrs[slot]` points to 32 readable bytes within `self.blocks`.
                 if unsafe { test_block_avx2(ptrs[slot], lows[slot], salts, ones) } {
-                    hits.push((seed_key(hash), hash));
+                    hits.push(key);
                 }
             }
         }
@@ -504,7 +500,7 @@ impl KeyFilter {
 
     /// Fused direct-hash software-prefetched scalar fallback for non-AVX2 x86_64 CPUs.
     #[cfg(target_arch = "x86_64")]
-    fn filter_hashes_prefetch_scalar(&self, hashes: &[u64], hits: &mut Vec<(u64, u64)>) {
+    fn filter_hashes_prefetch_scalar(&self, hashes: &[u64], hits: &mut Vec<u64>) {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 
         const PROBE_CHUNK: usize = 256;
@@ -521,8 +517,7 @@ impl KeyFilter {
         for chunk in hashes.chunks(PROBE_CHUNK) {
             let len = chunk.len();
             let prime = len.min(PREFETCH_AHEAD);
-            for (i, &hash) in chunk[..prime].iter().enumerate() {
-                let key = seed_key(hash);
+            for (i, &key) in chunk[..prime].iter().enumerate() {
                 let filter = layout.filter_of(key);
                 let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
@@ -536,7 +531,7 @@ impl KeyFilter {
             let steady = len.saturating_sub(PREFETCH_AHEAD);
             for i in 0..steady {
                 let next = i + PREFETCH_AHEAD;
-                let next_key = seed_key(chunk[next]);
+                let next_key = chunk[next];
                 let filter = layout.filter_of(next_key);
                 let mixed = next_key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
                 let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
@@ -556,11 +551,10 @@ impl KeyFilter {
                     u32::from_le_bytes(*word) & (1u32 << (low.wrapping_mul(salt) >> 27)) != 0
                 });
                 if hit {
-                    let hash = chunk[i];
-                    hits.push((seed_key(hash), hash));
+                    hits.push(chunk[i]);
                 }
             }
-            for (offset, &hash) in chunk[steady..].iter().enumerate() {
+            for (offset, &key) in chunk[steady..].iter().enumerate() {
                 let slot = (steady + offset) & RING_MASK;
                 // SAFETY: `ptrs[slot]` points to 32 readable bytes on little-endian x86_64.
                 let bytes = unsafe { std::slice::from_raw_parts(ptrs[slot], BLOCK_BYTES) };
@@ -570,7 +564,7 @@ impl KeyFilter {
                     u32::from_le_bytes(*word) & (1u32 << (low.wrapping_mul(salt) >> 27)) != 0
                 });
                 if hit {
-                    hits.push((seed_key(hash), hash));
+                    hits.push(key);
                 }
             }
         }
@@ -871,7 +865,6 @@ fn read_header(bytes: &[u8], wanted: Identity, layout: &Layout) -> Result<Vec<u3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::TIER_KEY_BITS;
     use crate::seeds::SeedScheme;
     use crate::test_support::{gated_shard, random_bases, rng, shard_with_scheme, test_shard};
 
@@ -1091,7 +1084,6 @@ mod tests {
     /// both `Blocks::Built` and `Blocks::Mapped`, as well as single-missing-lane blocks.
     #[test]
     fn avx2_may_hold_and_filter_batch_match_scalar() {
-        use crate::index::seed_key;
         use crate::seeds::Seeder;
 
         let mut r = rng(0xbf11_2026);
@@ -1117,7 +1109,7 @@ mod tests {
         let mut stored_keys = Vec::new();
         for seq in [&entry0, &entry1] {
             seeder.seeds(seq, |kmer| {
-                stored_keys.push((seed_key(kmer.hash), kmer.hash));
+                stored_keys.push((kmer.hash, kmer.hash));
             });
         }
         assert!(!stored_keys.is_empty());
@@ -1128,7 +1120,7 @@ mod tests {
             let hash = i
                 .wrapping_mul(0x9e37_79b9_7f4a_7c15)
                 .wrapping_add(0x517c_c1b7_2722_0a95);
-            let raw = hash >> (64 - TIER_KEY_BITS);
+            let raw = hash >> (64 - seed_file.widths().main);
             let key = tagged_key((i & 7) == 0, raw);
             probe_pairs.push((key, hash));
         }
@@ -1270,14 +1262,13 @@ mod tests {
         for filter in [&built, &mapped] {
             for &len in &lengths {
                 let slice = &raw_hashes[..len];
-                let pairs: Vec<(u64, u64)> = slice.iter().map(|&h| (seed_key(h), h)).collect();
-                let expected_scalar: Vec<(u64, u64)> = pairs
-                    .iter()
-                    .copied()
-                    .filter(|&(key, _)| filter.may_hold_scalar(key))
+                let pairs: Vec<(u64, u64)> = slice.iter().map(|&key| (key, key)).collect();
+                let expected_scalar: Vec<u64> = (slice.iter().copied())
+                    .filter(|&key| filter.may_hold_scalar(key))
                     .collect();
                 let mut got_batch = Vec::new();
                 filter.filter_batch(&pairs, &mut got_batch);
+                let got_batch: Vec<u64> = got_batch.into_iter().map(|(key, _)| key).collect();
                 let mut got_hashes = Vec::new();
                 filter.filter_hashes(slice, &mut got_hashes);
                 assert_eq!(

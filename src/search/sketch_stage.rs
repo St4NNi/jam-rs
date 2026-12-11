@@ -8,7 +8,7 @@ use super::control::SearchControl;
 use super::error::SearchError;
 use super::query::QueryKmers;
 use crate::FastMap;
-use crate::index::{ColorSetId, ColorSets, SeedFile, StoredSeed, seed_key};
+use crate::index::{ColorSetId, ColorSets, SeedFile, StoredSeed};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
@@ -308,9 +308,9 @@ fn find_known_seeds(
     let mut keys: Vec<(u64, u32)> = Vec::with_capacity(distinct.len());
     for (seed, query_seed) in distinct.iter().enumerate() {
         if let Some(ahead) = distinct.get(seed + FILTER_PREFETCH_AHEAD) {
-            seed_file.prefetch_key(seed_key(ahead.hash));
+            seed_file.prefetch_key(ahead.hash);
         }
-        let key = seed_key(query_seed.hash);
+        let key = query_seed.hash;
         if seed_file.may_hold_key(key) {
             keys.push((key, seed as u32));
         }
@@ -362,7 +362,7 @@ fn find_known_seeds(
     })
 }
 
-/// Keeps the lookups, pairs of k-mer hash and query start, whose seed keys the sketch part holds.
+/// Keeps the lookups, pairs of seed key and query start, whose keys the sketch part holds.
 #[cfg(test)]
 pub fn keep_found(seed_file: &SeedFile, lookups: &mut Vec<(u64, u32)>) -> Result<(), SearchError> {
     keep_found_seeds(seed_file, lookups).map(drop)
@@ -392,21 +392,20 @@ fn keep_found_inner(
 ) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
     let mut keys: Vec<u64> = Vec::with_capacity(lookups.len());
     if filter {
-        for (index, &(hash, _)) in lookups.iter().enumerate() {
+        for (index, &(key, _)) in lookups.iter().enumerate() {
             if let Some(&(ahead, _)) = lookups.get(index + FILTER_PREFETCH_AHEAD) {
-                seed_file.prefetch_key(seed_key(ahead));
+                seed_file.prefetch_key(ahead);
             }
-            let key = seed_key(hash);
             if seed_file.may_hold_key(key) {
                 keys.push(key);
             }
         }
     } else {
-        keys.extend(lookups.iter().map(|&(hash, _)| seed_key(hash)));
+        keys.extend(lookups.iter().map(|&(key, _)| key));
     }
     let held = held_seeds_filtered(seed_file, keys)?;
     let is_held = |key| held.binary_search_by_key(&key, |&(held, _)| held).is_ok();
-    lookups.retain(|&(hash, _)| is_held(seed_key(hash)));
+    lookups.retain(|&(key, _)| is_held(key));
     Ok(held)
 }
 
@@ -432,10 +431,9 @@ pub(crate) fn held_seeds_sorted(
     let held = (lookups.par_chunks(CHUNK_SEEDS).enumerate())
         .map(|(chunk, piece)| {
             let before = (chunk * CHUNK_SEEDS).checked_sub(1);
-            let before = before.map(|last| seed_key(lookups[last].0));
+            let before = before.map(|last| lookups[last].0);
             let mut keys: Vec<u64> = Vec::with_capacity(piece.len());
-            for &(hash, _) in piece {
-                let key = seed_key(hash);
+            for &(key, _) in piece {
                 if before != Some(key) && keys.last() != Some(&key) {
                     keys.push(key);
                 }
@@ -663,18 +661,18 @@ mod tests {
         let file = shard.seed_file();
         let seeder = Seeder::new(shard.manifest().parameters.scheme).unwrap();
         let (mut all, _, _) = QueryKmers::all_lookups(&seeder, &entry, false, &LookupPlan::full(1));
-        all.sort_unstable_by_key(|&(hash, _)| seed_key(hash));
+        all.sort_unstable_by_key(|&(key, _)| key);
         let screened = |lookups: &[(u64, u32)]| {
-            let keys = lookups.iter().map(|&(hash, _)| seed_key(hash));
+            let keys = lookups.iter().map(|&(key, _)| key);
             keys.filter(|&key| file.may_hold_key(key)).collect()
         };
         let held = held_seeds_filtered(file, screened(&all)).unwrap();
         let is_held = |key| held.binary_search_by_key(&key, |&(held, _)| held).is_ok();
         // A held lookup from the chunk boundary on, moved to just before it.
         let at = (CHUNK_SEEDS..all.len())
-            .find(|&at| is_held(seed_key(all[at].0)))
+            .find(|&at| is_held(all[at].0))
             .unwrap();
-        let key = seed_key(all[at].0);
+        let key = all[at].0;
         for copies in [3, CHUNK_SEEDS + 2] {
             let mut lookups = all[at + 2 - CHUNK_SEEDS..].to_vec();
             let repeat = std::iter::repeat_n(lookups[CHUNK_SEEDS - 2], copies);

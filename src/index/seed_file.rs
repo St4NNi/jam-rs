@@ -14,63 +14,17 @@ use super::color_offsets::{
 use super::manifest::Parameters;
 use super::pages::{BucketSlot, PartTable};
 use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
-use crate::seeds::{KeyWidths, OVERFLOW_TAG, RANK_COUNT};
+use crate::seeds::{KeyWidths, RANK_COUNT};
 use crate::storage::{ReadAt, read_exact_ahead, will_need_ranges};
 use integer_encoding::VarInt;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Bits of a seed's hash stored within one tier (bucket bits, then check value).
-pub const TIER_KEY_BITS: u32 = 44;
-
-/// Mask for the 44-bit key within a tier.
-const TIER_KEY_MASK: u64 = (1 << TIER_KEY_BITS) - 1;
-
-/// Bits of the 44-bit hash slice that move to the low end so the top bits select even buckets.
-const KEY_TAIL_BITS: u32 = TIER_KEY_BITS - MAX_BUCKET_BITS as u32;
-
-/// Whether a 64-bit jamhash belongs to the overflow tier (top 4 bits non-zero).
-#[inline]
-pub fn is_overflow_hash(hash: u64) -> bool {
-    (hash >> 60) != 0
-}
-
-/// Whether a tagged seed key belongs to the overflow tier.
-#[inline]
-pub fn is_overflow_key(key: u64) -> bool {
-    (key & OVERFLOW_TAG) != 0
-}
-
-/// The key within its tier for a tagged seed key.
-#[inline]
-pub fn tier_key(key: u64) -> u64 {
-    key & !OVERFLOW_TAG
-}
-
-/// Tags a key within its tier with its tier flag.
+/// The seed key of the key `raw` within the overflow tier when `overflow`, else the main tier.
 #[inline]
 pub fn tagged_key(overflow: bool, raw: u64) -> u64 {
     (u64::from(overflow) << 63) | raw
-}
-
-/// The tagged key of a seed or query k-mer hash:
-/// - Main tier (`hash >> 60 == 0`): bit 63 is 0, bits 0..44 hold bits 4..48 from the MSB
-///   (bits 59..16), rotated so uniform lower bits select buckets.
-/// - Overflow tier (`hash >> 60 != 0`): bit 63 is 1, bits 0..44 hold bits 0..44 from the MSB
-///   (bits 63..20), rotated so uniform lower bits select buckets.
-#[inline]
-pub fn seed_key(hash: u64) -> u64 {
-    if is_overflow_hash(hash) {
-        let top = hash >> (64 - TIER_KEY_BITS);
-        let tail = top >> (TIER_KEY_BITS - KEY_TAIL_BITS);
-        let raw = ((top << KEY_TAIL_BITS) & TIER_KEY_MASK) | tail;
-        OVERFLOW_TAG | raw
-    } else {
-        let top = (hash >> (64 - 4 - TIER_KEY_BITS)) & TIER_KEY_MASK;
-        let tail = top >> (TIER_KEY_BITS - KEY_TAIL_BITS);
-        ((top << KEY_TAIL_BITS) & TIER_KEY_MASK) | tail
-    }
 }
 
 pub(crate) const MAGIC: [u8; 16] = *b"jam open-closed\0";
@@ -114,8 +68,8 @@ pub(crate) const FILTER_BITS_AT: usize = GATE_RANKS_AT + 4;
 pub(crate) const OVERFLOW_KEY_AT: usize = GATE_RANKS_AT + 5;
 /// The bits that the keys of a tier may have.
 pub(crate) const KEY_WIDTHS: std::ops::RangeInclusive<u32> = 8..=64;
-/// Seed keys are rotated hash bits, as `seed_key` builds them.
-pub(crate) const ROTATED_HASH: u8 = 1;
+/// Seed keys are exact, reversible codes of canonical k-mers, as `Seeder` builds them.
+pub(crate) const EXACT_REVERSIBLE: u8 = 1;
 /// The overflow filter is a split-block Bloom filter.
 pub(crate) const SPLIT_BLOOM: u8 = 1;
 /// Bits of the in-RAM split-block Bloom filter per overflow seed (1.75 bytes per overflow seed).
@@ -350,7 +304,7 @@ pub struct StoredSeed {
     pub place: u32,
     /// Its color set.
     pub color_set: ColorSetId,
-    /// Whether the seed lies in the overflow tier (`hash >> 60 != 0`).
+    /// Whether the seed lies in the overflow tier.
     pub overflow: bool,
 }
 
@@ -785,12 +739,12 @@ impl SeedFile {
         self.main_seeds + self.overflow_seeds
     }
 
-    /// Stored seeds in the main tier (`hash >> 60 == 0`).
+    /// Stored seeds in the main tier.
     pub fn main_seed_count(&self) -> u64 {
         self.main_seeds
     }
 
-    /// Stored seeds in the overflow tier (`hash >> 60 != 0`).
+    /// Stored seeds in the overflow tier.
     pub fn overflow_seed_count(&self) -> u64 {
         self.overflow_seeds
     }
@@ -844,25 +798,23 @@ impl SeedFile {
         (self.locators.as_ref()).map(|_| self.sections[6].start..self.sections[8].end)
     }
 
-    /// Finds the stored seed of a single 64-bit hash, checking the in-RAM overflow filter first
-    /// when `hash >> 60 != 0`.
-    pub fn find_hash(&self, hash: u64) -> Result<Option<StoredSeed>, IndexError> {
-        let key = seed_key(hash);
+    /// Finds the stored seed of a single seed key, checking the in-RAM overflow filter first for
+    /// an overflow-tier key.
+    pub fn find_key(&self, key: u64) -> Result<Option<StoredSeed>, IndexError> {
         if !self.may_hold_key(key) {
             return Ok(None);
         }
         Ok(self.find_seeds(&[key])?[0])
     }
 
-    /// Finds the stored seed of each 64-bit hash in `hashes`, in input order.
-    pub fn find_hashes(&self, hashes: &[u64]) -> Result<Vec<Option<StoredSeed>>, IndexError> {
-        let mut results = vec![None; hashes.len()];
-        let mut active: Vec<(u64, usize)> = Vec::with_capacity(hashes.len());
-        for (index, &hash) in hashes.iter().enumerate() {
-            if let Some(&ahead) = hashes.get(index + PREFETCH_AHEAD) {
-                self.prefetch_key(seed_key(ahead));
+    /// Finds the stored seed of each seed key in `keys`, in input order.
+    pub fn find_keys(&self, keys: &[u64]) -> Result<Vec<Option<StoredSeed>>, IndexError> {
+        let mut results = vec![None; keys.len()];
+        let mut active: Vec<(u64, usize)> = Vec::with_capacity(keys.len());
+        for (index, &key) in keys.iter().enumerate() {
+            if let Some(&ahead) = keys.get(index + PREFETCH_AHEAD) {
+                self.prefetch_key(ahead);
             }
-            let key = seed_key(hash);
             if self.may_hold_key(key) {
                 active.push((key, index));
             }
@@ -2010,7 +1962,7 @@ pub(crate) fn header_sections(
     let field = |at: usize| u64_at(header, at).unwrap_or_default();
     let gate_ranks = header_gate(header);
     let widths = header_widths(header);
-    let encoded = header[KEY_KIND_AT] == ROTATED_HASH
+    let encoded = header[KEY_KIND_AT] == EXACT_REVERSIBLE
         && header[FILTER_KIND_AT] == SPLIT_BLOOM
         && header[FILTER_BITS_AT] == FILTER_BITS
         && gate_ranks <= RANK_COUNT

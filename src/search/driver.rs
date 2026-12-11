@@ -26,7 +26,7 @@ use super::times::{PartStart, PartTime, SearchTimes};
 use crate::FastMap;
 use crate::align::Interval;
 use crate::decide::DecisionRule;
-use crate::index::{PackedSequence, SeedFile, SeedLocation, Shard, StoredSeed, seed_key};
+use crate::index::{PackedSequence, SeedFile, SeedLocation, Shard, StoredSeed};
 use crate::loss::{MaxMiss, MissModel};
 use crate::seeds::{SeedScheme, Seeder, low_complexity_mask};
 use crate::storage::lock;
@@ -314,7 +314,7 @@ struct SharedLookups {
 impl SharedLookups {
     /// Sorts `kept` once by seed key, in place.
     fn new(mut kept: Vec<(u64, u32)>, exact: u64, made: MadeLookups) -> Self {
-        kept.par_sort_unstable_by_key(|&(hash, _)| seed_key(hash));
+        kept.par_sort_unstable_by_key(|&(key, _)| key);
         Self { kept, exact, made }
     }
 }
@@ -381,8 +381,7 @@ fn masked_stretches(query: &[u8]) -> Vec<Interval> {
 /// found in one pass over both.
 fn held_lookups(lookups: &[(u64, u32)], held: &[(u64, StoredSeed)]) -> Vec<(u64, u32)> {
     let mut next = 0;
-    let is_held = |&&(hash, _): &&(u64, u32)| {
-        let key = seed_key(hash);
+    let is_held = |&&(key, _): &&(u64, u32)| {
         while held.get(next).is_some_and(|&(held, _)| held < key) {
             next += 1;
         }
@@ -834,10 +833,8 @@ impl<'a> Searcher<'a> {
                             |lookups| {
                                 control.check()?;
                                 match &held {
-                                    Some(held) => lookups.retain(|&(hash, _)| {
-                                        held.held
-                                            .binary_search_by_key(&seed_key(hash), |&(k, _)| k)
-                                            .is_ok()
+                                    Some(held) => lookups.retain(|&(key, _)| {
+                                        held.held.binary_search_by_key(&key, |&(k, _)| k).is_ok()
                                     }),
                                     None => known.extend(keep_found_filtered(seeds, lookups)?),
                                 }

@@ -73,17 +73,16 @@ pub(super) fn found_seeds(
         .enumerate()
         .map(|(index, piece)| {
             control.check()?;
-            let mut hashes = Vec::new();
+            let mut keys = Vec::new();
             let bases = &batch.bases[piece.start as usize..piece.end() as usize];
             seeder.query_kmer_hashes_batched::<HASH_BATCH>(bases, |chunk| {
-                filter.filter_hashes(chunk, &mut hashes);
+                filter.filter_hashes(chunk, &mut keys);
             });
-            hashes.sort_unstable();
-            hashes.dedup();
-            let keys: Vec<u64> = hashes.iter().map(|&(key, _)| key).collect();
+            keys.sort_unstable();
+            keys.dedup();
             let stored = seed_file.find_seeds(&keys)?;
-            let mut found: Vec<PieceSeed> = (hashes.iter().zip(stored))
-                .filter_map(|(&(_, hash), stored)| {
+            let mut found: Vec<PieceSeed> = (keys.iter().zip(stored))
+                .filter_map(|(&hash, stored)| {
                     Some(PieceSeed {
                         hash,
                         piece: index as u32,
@@ -135,7 +134,7 @@ pub(super) fn survey(
 }
 
 /// The seeds of one piece that each entry holds, by the color sets of the stored seeds. Their
-/// keys keep enough hash bits that false seed hits are rare.
+/// keys are exact codes of their k-mers, so no seed hit is false.
 fn shared_seeds(color_sets: &ColorSets, found: &[PieceSeed]) -> FastMap<u32, u64> {
     let mut shared: FastMap<u32, u64> = FastMap::default();
     for same in found.chunk_by(|a, b| a.stored.color_set == b.stored.color_set) {

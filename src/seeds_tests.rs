@@ -758,6 +758,44 @@ fn seeds_meet_queries() {
     }
 }
 
+/// A 25-mer below the entropy limit whose middle 7-mer opens the gate is a seed of the overflow
+/// tier on both the index and the query side, and the shard of a contig of it finds it there.
+#[test]
+fn low_entropy_overflow() {
+    let scheme = SeedScheme::default();
+    let seeder = Seeder::new(scheme).unwrap();
+    let gate = seeder.gate.as_deref().unwrap();
+    // Nine bases of one kind on each side of a 7-mer of a rank below the gate.
+    let planted = |rank: usize, base: u64| {
+        let flank = (0..9).fold(0, |word, _| (word << 2) | base);
+        (flank << 32) | (u64::from(rank_codes()[rank]) << 18) | flank
+    };
+    let ranks = 0..usize::from(scheme.gate_ranks);
+    let mut words = ranks.flat_map(|rank| (0..4).map(move |base| planted(rank, base)));
+    let low_open = |word| !seeder.passes_entropy(word) && gate.open_rank(word).is_some();
+    let word = words.find(|&word| low_open(word)).unwrap();
+    let bases: Vec<u8> = (0..25)
+        .rev()
+        .map(|at| b"ACGT"[(word >> (2 * at)) as usize & 3])
+        .collect();
+    let mut key = None;
+    seeder.query_kmers(&bases, |kmer| key = Some(kmer.hash));
+    let key = key.unwrap();
+    assert!(seeder.widths().is_overflow(key));
+    let contig = [random_bases(&mut rng(41), 300), b"N".to_vec(), bases].concat();
+    let mut seeds = Vec::new();
+    seeder.seeds(&contig, |seed| seeds.push(seed));
+    assert!(
+        seeds
+            .iter()
+            .any(|seed| seed.position == 301 && seed.hash == key)
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let shard = crate::test_support::shard_with_scheme(directory.path(), &[vec![contig]], scheme);
+    let stored = shard.seed_file().find_seeds(&[key]).unwrap()[0];
+    assert!(stored.is_some_and(|stored| stored.overflow));
+}
+
 /// The gate splits the tiers without moving seeds: every threshold selects the same positions
 /// and strands at the same density, and the query side gives each seed its hash.
 #[test]

@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::seed_mismatches::LookupPlan;
-use crate::index::{SeedFile, is_overflow_key, seed_key};
-use crate::seeds::{Kmer, Seeder};
+use crate::index::SeedFile;
+use crate::seeds::{KeyWidths, Kmer, Seeder};
 use rayon::prelude::*;
 use std::convert::Infallible;
 use std::ops::Range;
@@ -12,33 +12,33 @@ use std::ops::Range;
 /// One distinct query k-mer and where it occurs on the query.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DistinctKmer {
-    /// jamhash of the canonical k-mer, salted below the entropy limit, as the index stores it.
+    /// The seed key of the canonical k-mer, as the index stores it.
     pub hash: u64,
     /// Its starts on the query, as a range into `QueryKmers::positions`.
     positions: Range<u32>,
 }
 
-/// Lookups made, counting repeats, and those of them whose hash lies in the main tier.
+/// Lookups made, counting repeats, and those of them whose key lies in the main tier.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MadeLookups {
     /// Total lookups made, counting repeats.
     pub all: u64,
-    /// Lookups whose index hash lies in the main tier.
+    /// Lookups whose seed key lies in the main tier.
     pub main: u64,
 }
 
 impl MadeLookups {
-    /// The lookups of these hashes.
-    pub fn of(hashes: impl Iterator<Item = u64>) -> Self {
+    /// The lookups of these seed keys of the key widths `widths`.
+    pub fn of(keys: impl Iterator<Item = u64>, widths: KeyWidths) -> Self {
         let mut made = Self::default();
-        hashes.for_each(|hash| made.count(hash));
+        keys.for_each(|key| made.count(key, widths));
         made
     }
 
     #[inline]
-    fn count(&mut self, hash: u64) {
+    fn count(&mut self, key: u64, widths: KeyWidths) {
         self.all += 1;
-        self.main += u64::from(hash >> 60 == 0);
+        self.main += u64::from(!widths.is_overflow(key));
     }
 
     fn add(&mut self, other: Self) {
@@ -188,7 +188,7 @@ impl QueryKmers {
                 let positions = start..(start + chunk).min(query.len());
                 let sink = chunk_lookups(seeder, &scanned, (plan, filter), positions);
                 let made = sink.kept.iter();
-                let mut keys: Vec<u64> = made.map(|&(hash, _)| seed_key(hash)).collect();
+                let mut keys: Vec<u64> = made.map(|&(key, _)| key).collect();
                 keys.sort_unstable();
                 keys.dedup();
                 (sink.made.all, keys)
@@ -443,7 +443,7 @@ fn chunk_lookups<'a>(
         LookupFilter::None => positions.len() * per_position,
         LookupFilter::Overflow(_) | LookupFilter::AnyOverflow(_) | LookupFilter::Held(_, _) => 0,
     };
-    let mut sink = LookupSink::new(filter, capacity);
+    let mut sink = LookupSink::new(filter, capacity, seeder.widths());
     let sampled = plan.are_sampled(positions.start as u64..positions.end as u64);
     for (position, sampled) in positions.zip(sampled) {
         lookups_at(seeder, scanned, plan, (position, sampled), &mut sink);
@@ -458,6 +458,7 @@ const FILTER_AHEAD: usize = 16;
 /// The lookups of one chunk as they are made, applying `filter` inline to keep buffers small.
 struct LookupSink<'a> {
     filter: LookupFilter<'a>,
+    widths: KeyWidths,
     ring: [(u64, u32); FILTER_AHEAD],
     /// Where the oldest waiting lookup lies in `ring`, and how many wait.
     first: usize,
@@ -470,9 +471,10 @@ struct LookupSink<'a> {
 }
 
 impl<'a> LookupSink<'a> {
-    fn new(filter: LookupFilter<'a>, capacity: usize) -> Self {
+    fn new(filter: LookupFilter<'a>, capacity: usize, widths: KeyWidths) -> Self {
         Self {
             filter,
+            widths,
             ring: [(0, 0); FILTER_AHEAD],
             first: 0,
             waiting: 0,
@@ -495,11 +497,11 @@ impl<'a> LookupSink<'a> {
 
     #[inline]
     fn push(&mut self, hash: u64, position: u32) {
-        self.made.count(hash);
+        self.made.count(hash, self.widths);
         match self.filter {
             LookupFilter::None => self.kept.push((hash, position)),
             LookupFilter::Held(words, shift) => {
-                let slot = held_slot(seed_key(hash), shift);
+                let slot = held_slot(hash, shift);
                 if (words[(slot / 64) as usize] >> (slot % 64)) & 1 != 0 {
                     self.keep((hash, position));
                 }
@@ -524,12 +526,11 @@ impl<'a> LookupSink<'a> {
         prefetch: impl Fn(u64),
         allows: impl Fn(u64) -> bool,
     ) {
-        let key = seed_key(hash);
-        if !is_overflow_key(key) {
+        if !self.widths.is_overflow(hash) {
             self.keep((hash, position));
             return;
         }
-        prefetch(key);
+        prefetch(hash);
         if self.waiting == FILTER_AHEAD {
             self.test(&allows);
         }
@@ -541,7 +542,7 @@ impl<'a> LookupSink<'a> {
     #[inline(always)]
     fn test(&mut self, allows: impl Fn(u64) -> bool) {
         let lookup = self.ring[self.first];
-        if allows(seed_key(lookup.0)) {
+        if allows(lookup.0) {
             self.keep(lookup);
         }
         self.first = (self.first + 1) % FILTER_AHEAD;
@@ -839,11 +840,7 @@ mod tests {
             assert!(lookup_bound(&plan, 2_000, k) >= all.lookups(), "{plan:?}");
             let (count, keys) = QueryKmers::made_keys(&seeder, &query, false, (&plan, None));
             assert_eq!(count, all.lookups());
-            let mut expected: Vec<u64> = (all.distinct().iter())
-                .map(|kmer| seed_key(kmer.hash))
-                .collect();
-            expected.sort_unstable();
-            expected.dedup();
+            let expected: Vec<u64> = all.distinct().iter().map(|kmer| kmer.hash).collect();
             assert_eq!(keys, expected);
         }
     }
@@ -873,26 +870,28 @@ mod tests {
         // Main-tier lookups pass the waiting overflow ones, so the order differs.
         kept.sort_unstable();
         assert_eq!((kept_exact, kept_made), (exact, made));
-        assert_eq!(made, MadeLookups::of(all.iter().map(|lookup| lookup.0)));
+        let widths = seeder.widths();
+        let counted = MadeLookups::of(all.iter().map(|lookup| lookup.0), widths);
+        assert_eq!(made, counted);
         let allowed = |key| files.iter().any(|file| file.may_hold_key(key));
         let mut expected: Vec<(u64, u32)> = (all.iter().copied())
-            .filter(|&(hash, _)| allowed(seed_key(hash)))
+            .filter(|&(key, _)| allowed(key))
             .collect();
         expected.sort_unstable();
         assert_eq!(kept, expected);
         assert!(kept.len() < all.len());
         let main = |lookups: &[(u64, u32)]| {
             (lookups.iter())
-                .filter(|lookup| !is_overflow_key(seed_key(lookup.0)))
+                .filter(|lookup| !widths.is_overflow(lookup.0))
                 .count()
         };
         assert_eq!(main(&kept), main(&all));
-        let kept_keys: Vec<u64> = kept.iter().map(|lookup| seed_key(lookup.0)).collect();
+        let kept_keys: Vec<u64> = kept.iter().map(|lookup| lookup.0).collect();
         for (file, other) in [(files[0], files[1]), (files[1], files[0])] {
-            let keys = all.iter().map(|lookup| seed_key(lookup.0)).collect();
+            let keys = all.iter().map(|lookup| lookup.0).collect();
             let held = held_seeds_filtered(file, keys).unwrap();
             assert!(held.iter().all(|(key, _)| kept_keys.contains(key)));
-            let own = |&&(key, _): &&(u64, _)| is_overflow_key(key) && !other.may_hold_key(key);
+            let own = |&&(key, _): &&(u64, _)| widths.is_overflow(key) && !other.may_hold_key(key);
             assert!(held.iter().any(|held| own(&held)));
         }
     }
@@ -917,7 +916,8 @@ mod tests {
             let (made, pieces) =
                 make(&seeder, &scanned, (&plan, LookupFilter::None), 0..query.len());
             assert_eq!(all, pieces);
-            assert_eq!(MadeLookups::of(all.iter().map(|lookup| lookup.0)), made);
+            let counted = MadeLookups::of(all.iter().map(|lookup| lookup.0), seeder.widths());
+            assert_eq!(counted, made);
             assert_eq!(exact, kmers);
             assert!(peak >= (all.capacity() * size_of::<(u64, u32)>()) as u64);
             let bound = lookup_bound(&plan, query.len() as u64, k);

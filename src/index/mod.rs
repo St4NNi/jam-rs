@@ -40,8 +40,7 @@ pub use packed::{Contig, PackedSequence};
 pub use plan::{Part, Pin, Place, Plan, part_pins};
 pub use reshard::{ReshardOptions, Split, reshard};
 pub use seed_file::{
-    ColorSetId, ColorSets, SEED_HEADER_BYTES, SeedFile, SeedLocation, StoredSeed, TIER_KEY_BITS,
-    is_overflow_hash, is_overflow_key, seed_key, tagged_key, tier_key,
+    ColorSetId, ColorSets, SEED_HEADER_BYTES, SeedFile, SeedLocation, StoredSeed, tagged_key,
 };
 pub use shard::{ContigTables, Shard, ShardStats};
 pub use sources::{IndexHead, LoadPlan, Location, SeedLoad, ShardOptions};

@@ -8,10 +8,10 @@ use super::bits::u32_at;
 use super::color_offsets::encode_color_offsets;
 use super::pages::{PartLayout, PartTable};
 use super::seed_file::{
-    BUCKET_BITS_AT, CRCS_AT, ENTRIES_AT, FILTER_BITS, FILTER_BITS_AT, FILTER_KIND_AT,
-    GATE_RANKS_AT, HEADER_BYTES, HEADER_CRC_AT, KEY_BITS_AT, KEY_KIND_AT, MAGIC, MANIFEST_AT,
-    OVERFLOW_BUCKET_BITS_AT, OVERFLOW_KEY_AT, OverflowFilter, PAGE_BITS, PAGE_BITS_AT, PAGES_AT,
-    ROTATED_HASH, SECTIONS, SECTIONS_AT, SEED_HEADER_BYTES, SPLIT_BLOOM, VERSION, VERSION_AT,
+    BUCKET_BITS_AT, CRCS_AT, ENTRIES_AT, EXACT_REVERSIBLE, FILTER_BITS, FILTER_BITS_AT,
+    FILTER_KIND_AT, GATE_RANKS_AT, HEADER_BYTES, HEADER_CRC_AT, KEY_BITS_AT, KEY_KIND_AT, MAGIC,
+    MANIFEST_AT, OVERFLOW_BUCKET_BITS_AT, OVERFLOW_KEY_AT, OverflowFilter, PAGE_BITS, PAGE_BITS_AT,
+    PAGES_AT, SECTIONS, SECTIONS_AT, SEED_HEADER_BYTES, SPLIT_BLOOM, VERSION, VERSION_AT,
 };
 use super::{AtPath, IndexError};
 use crate::seeds::KeyWidths;
@@ -1275,7 +1275,7 @@ impl HeaderFields {
         header[PAGE_BITS_AT] = self.shape.page_bits as u8;
         let gate = self.shape.gate_ranks;
         header[GATE_RANKS_AT..GATE_RANKS_AT + 2].copy_from_slice(&gate.to_le_bytes());
-        header[KEY_KIND_AT] = ROTATED_HASH;
+        header[KEY_KIND_AT] = EXACT_REVERSIBLE;
         header[FILTER_KIND_AT] = SPLIT_BLOOM;
         header[FILTER_BITS_AT] = FILTER_BITS;
         header[OVERFLOW_KEY_AT] = self.shape.widths.overflow as u8;
@@ -1314,7 +1314,7 @@ mod tests {
     use super::*;
     use crate::index::buckets::{encode_locator_bucket, encode_sketch_bucket};
     use crate::index::seed_file::{
-        ColorSetId, SeedFile, encode_color_set, header_sections, seed_key, tagged_key,
+        ColorSetId, SeedFile, encode_color_set, header_sections, tagged_key,
     };
     use crate::seeds::DEFAULT_GATE;
     use crate::storage::{LocalFile, ReadAt};
@@ -1546,17 +1546,18 @@ mod tests {
         }
     }
 
+    /// Keys of both tiers are found in any order, and the overflow filter rejects almost every
+    /// absent overflow key without reading a bucket.
     #[test]
-    fn two_tier_hashes_exact_and_filter_rejects() {
+    fn tier_keys_exact() {
         let directory = tempfile::tempdir().unwrap();
         let mut draws = rng(0x71e2);
-        let low_hashes: Vec<u64> = (0..500).map(|_| draws.random::<u64>() >> 4).collect();
-        let high_hashes: Vec<u64> = (0..200)
-            .map(|i| ((1 + (i % 15)) << 60) | (draws.random::<u64>() >> 4))
-            .collect();
+        let mut key = |overflow| tagged_key(overflow, draws.random::<u64>() >> 20);
+        let main_keys: Vec<u64> = (0..500).map(|_| key(false)).collect();
+        let overflow_keys: Vec<u64> = (0..200).map(|_| key(true)).collect();
         let mut seeds = Seeds::new();
-        for &hash in low_hashes.iter().chain(&high_hashes) {
-            seeds.insert(seed_key(hash), (0, vec![vec![1]]));
+        for &key in main_keys.iter().chain(&overflow_keys) {
+            seeds.insert(key, (0, vec![vec![1]]));
         }
         let shape = SeedFileShape {
             bucket_bits: 8,
@@ -1568,23 +1569,20 @@ mod tests {
             locators: true,
         };
         let file = write(directory.path(), &seeds, &[], shape);
-        assert_eq!(file.main_seed_count(), low_hashes.len() as u64);
-        assert_eq!(file.overflow_seed_count(), high_hashes.len() as u64);
-        let all: Vec<u64> = low_hashes.iter().chain(&high_hashes).copied().collect();
-        let found = file.find_hashes(&all).unwrap();
-        for (&hash, stored) in all.iter().zip(&found) {
+        assert_eq!(file.main_seed_count(), main_keys.len() as u64);
+        assert_eq!(file.overflow_seed_count(), overflow_keys.len() as u64);
+        let all: Vec<u64> = overflow_keys.iter().chain(&main_keys).copied().collect();
+        let found = file.find_keys(&all).unwrap();
+        for (&key, stored) in all.iter().zip(&found) {
             let stored = stored.expect("stored seed missing");
-            assert_eq!(stored.overflow, (hash >> 60) != 0);
-            assert_eq!(file.find_hash(hash).unwrap(), Some(stored));
+            assert_eq!(stored.overflow, WIDTHS.is_overflow(key));
+            assert_eq!(file.find_key(key).unwrap(), Some(stored));
         }
-        // Main tier uses bits 4..48 from MSB, so flipping bit 16 changes the key.
-        let low = low_hashes[0];
-        assert_ne!(seed_key(low), seed_key(low ^ (1 << 16)));
-        // Overflow Bloom filter rejects >99% of absent high hashes without touching buckets.
+        assert_eq!(file.find_key(main_keys[0] ^ 1).unwrap(), None);
+        // Overflow Bloom filter rejects >99% of absent overflow keys without touching buckets.
         let mut rejected = 0usize;
-        for i in 0..10_000u64 {
-            let probe = ((1 + (i % 15)) << 60) | (draws.random::<u64>() >> 4);
-            let key = seed_key(probe);
+        for _ in 0..10_000u64 {
+            let key = tagged_key(true, draws.random::<u64>() >> 20);
             if !seeds.contains_key(&key) && !file.may_hold_key(key) {
                 rejected += 1;
             }
@@ -1761,7 +1759,7 @@ mod tests {
             (GATE_RANKS_AT, gate(8193)),
             (
                 GATE_RANKS_AT,
-                vec![0, 0, ROTATED_HASH, SPLIT_BLOOM, FILTER_BITS, 0],
+                vec![0, 0, EXACT_REVERSIBLE, SPLIT_BLOOM, FILTER_BITS, 0],
             ),
         ] {
             let mut damaged = bytes.clone();
