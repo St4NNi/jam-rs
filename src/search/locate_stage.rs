@@ -939,7 +939,6 @@ mod unit_tests {
             k: 25,
             w: 100,
             min_entropy: 1.0,
-            ..SeedScheme::default()
         })
         .unwrap();
         let k = usize::from(seeder.scheme().k);
@@ -1033,7 +1032,6 @@ mod unit_tests {
             k: 1,
             w: 1,
             min_entropy: 0.0,
-            ..SeedScheme::default()
         })
         .unwrap();
         let mut k1_bases = vec![b'N'; VERIFY_CHUNK_BASES + 10];

@@ -430,7 +430,6 @@ mod tests {
             .into_iter()
             .map(|code| {
                 let canonical = code.canonical();
-                let mut hash = jamhash::jamhash_u64(canonical);
                 let mut counts = [0usize; 4];
                 for shift in 0..k_usize {
                     counts[((canonical >> (2 * shift)) & 3) as usize] += 1;
@@ -443,11 +442,7 @@ mod tests {
                         -p * p.log2()
                     })
                     .sum();
-                if entropy < min_entropy {
-                    hash ^= 0x6c6f_7720_636f_6d70;
-                }
                 Kmer {
-                    hash: seeder.tier_hash(hash),
                     position: code.position as u64,
                     reverse: code.reverse < code.forward,
                 }
@@ -487,13 +482,11 @@ mod tests {
                 kmers(seq, k, |code| got_codes.push(code));
                 let exp_codes = scalar_kmers_ref(seq, k);
                 assert_eq!(got_codes, exp_codes, "kmers k={k} len={}", seq.len());
-
                 for min_entropy in [0.0, 1.0, 1.5, 2.0] {
                     let seeder = Seeder::new(SeedScheme {
                         k,
                         w: 50,
                         min_entropy,
-                        ..SeedScheme::default()
                     })
                     .unwrap();
                     let mut got_qk = Vec::new();
@@ -606,13 +599,11 @@ mod tests {
             k: k as u8,
             w: 10,
             min_entropy: 1.0,
-            ..SeedScheme::default()
         })
         .unwrap();
 
         let ref_kmer = |forward: u64, reverse: u64, position: usize| -> Kmer {
             let canonical = forward.min(reverse);
-            let mut hash = jamhash::jamhash_u64(canonical);
             let mut counts = [0usize; 4];
             for shift in 0..k {
                 counts[((canonical >> (2 * shift)) & 3) as usize] += 1;
@@ -625,11 +616,7 @@ mod tests {
                     -p * p.log2()
                 })
                 .sum();
-            if entropy < 1.0 {
-                hash ^= 0x6c6f_7720_636f_6d70;
-            }
             Kmer {
-                hash: seeder.tier_hash(hash),
                 position: position as u64,
                 reverse: reverse < forward,
             }

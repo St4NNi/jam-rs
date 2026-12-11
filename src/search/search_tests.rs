@@ -444,7 +444,6 @@ fn kinds_same_hits() {
         let inputs = write_entries(directory.path(), &entries);
         let mut options = build_options(directory.path(), 2);
         options.parameters.scheme = SeedScheme {
-            kind,
             w,
             ..options.parameters.scheme
         };
@@ -481,8 +480,6 @@ fn kinds_same_hits() {
     ] {
         assert_eq!(hits(&shard_of(kind, w).0), expected, "{kind:?} w {w}");
     }
-    let (syncmers, _directory) = shard_of(SeedKind::OpenSyncmer { s: 17 }, 20);
-    assert!(Searcher::new(&syncmers).is_err());
 }
 
 #[test]

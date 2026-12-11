@@ -27,10 +27,6 @@ pub struct MissModel {
     w: usize,
     /// The expected share of k-mers that are seeds.
     density: f64,
-    /// Whether the scheme uses standard minimizers (preserves floating-point order).
-    minimizer: bool,
-    /// Whether every clean window of w + k - 1 bases is guaranteed to hold a seed.
-    has_window: bool,
     /// Mismatches a query k-mer may have against a seed and still hit it (0, 1 or 2).
     mismatches: usize,
 }
@@ -44,8 +40,6 @@ impl MissModel {
             k: usize::from(scheme.k),
             w: usize::from(scheme.w),
             density: scheme.expected_density(),
-            minimizer: matches!(scheme.kind, SeedKind::Minimizer),
-            has_window: scheme.has_window(),
             mismatches: mismatches.min(2),
         })
     }
@@ -407,20 +401,6 @@ mod tests {
             let error = MissModel::new(scheme, 0).unwrap_err();
             assert!(matches!(error, LossError::Seeds(_)), "{k} {w}");
         }
-    }
-
-    #[test]
-    fn syncmer_bound_conservative() {
-        let scheme = SeedScheme {
-            k: 21,
-            w: 10,
-            kind: SeedKind::OpenSyncmer { s: 15 },
-            ..SeedScheme::default()
-        };
-        let model = MissModel::new(scheme, 0).unwrap();
-        assert_eq!(model.miss_upper_bound(10_000, 1.0), 1.0);
-        assert_eq!(model.hit_miss_bound(1.0, 5_000, 10_000, 1), 1.0);
-        assert_eq!(model.hit_miss_bound(1.0, 5_000, 10_000, 0), 0.0);
     }
 
     #[test]

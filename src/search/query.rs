@@ -63,7 +63,6 @@ pub(crate) enum LookupFilter<'a> {
 #[derive(Clone, Debug)]
 pub struct QueryKmers {
     length: u64,
-    scheme: SeedScheme,
     /// The expected share of k-mers that are seeds.
     density: f64,
     kmers: u64,
@@ -228,7 +227,6 @@ impl QueryKmers {
         }
         Self {
             length: length as u64,
-            scheme: seeder.scheme(),
             density: seeder.density(),
             kmers: exact,
             lookups,
@@ -538,7 +536,6 @@ mod tests {
             k: 5,
             w: 3,
             min_entropy: 0.0,
-            ..SeedScheme::default()
         })
         .unwrap()
     }
@@ -597,7 +594,6 @@ mod tests {
             k: 15,
             w: 10,
             min_entropy: 0.0,
-            ..SeedScheme::default()
         })
         .unwrap();
         let query = random_bases(&mut rng(4), 40);

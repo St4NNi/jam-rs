@@ -12,7 +12,6 @@ use crate::index::{
 };
 use crate::index::{Location, Shard, ShardOptions};
 use crate::screen::{FILTER_WARNING_BYTES, KeyFilter};
-use crate::seeds::SeedKind;
 use bytesize::ByteSize;
 use clap::{Args, Subcommand, ValueEnum};
 use std::collections::BTreeMap;
@@ -96,26 +95,6 @@ struct BuildArgs {
     /// K-mers per minimizer window [default: 100; 10 for --singleton builds]
     #[arg(short, long)]
     window: Option<u16>,
-    /// How seeds are chosen among the k-mers
-    #[arg(long, value_enum, default_value_t = KindArg::Minimizer)]
-    seed_kind: KindArg,
-    /// Bases per s-mer of open syncmers, below k with k - s even [default: k - 4]
-    #[arg(long, value_name = "S")]
-    syncmer_s: Option<u8>,
-}
-
-/// The seed kinds of `--seed-kind`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
-enum KindArg {
-    /// The k-mer of the smallest hash in each window
-    Minimizer,
-    /// Open-closed seeds with a main tier of 1/16 of the 7-mer ranks
-    OpenClosed,
-    /// Open-closed seeds with a main tier of 1/8 of the 7-mer ranks
-    #[value(name = "open-closed-3")]
-    OpenClosedWide,
-    /// Open syncmers, for jam screen only
-    OpenSyncmer,
 }
 
 /// The options of `jam index reshard`.
@@ -457,15 +436,6 @@ fn build_options(args: &BuildArgs, threads: usize, temp_dir: PathBuf) -> BuildOp
     }
     parameters.scheme.k = args.k.unwrap_or(parameters.scheme.k);
     parameters.scheme.w = args.window.unwrap_or(parameters.scheme.w);
-    let k = parameters.scheme.k;
-    parameters.scheme.kind = match args.seed_kind {
-        KindArg::Minimizer => SeedKind::Minimizer,
-        KindArg::OpenClosed => SeedKind::OpenClosed { gate_bits: 4 },
-        KindArg::OpenClosedWide => SeedKind::OpenClosed { gate_bits: 3 },
-        KindArg::OpenSyncmer => SeedKind::OpenSyncmer {
-            s: args.syncmer_s.unwrap_or(k.saturating_sub(4)),
-        },
-    };
     BuildOptions {
         parameters,
         bucket_bits: None,

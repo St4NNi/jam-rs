@@ -53,7 +53,6 @@ fn table(record: &StatsRecord) -> String {
     let rows = [
         ("k", parameters.scheme.k.to_string()),
         ("minimizer window", parameters.scheme.w.to_string()),
-        ("seed kind", format!("{:?}", parameters.scheme.kind)),
         ("bin bases", (1u64 << parameters.bin_bits).to_string()),
         ("entries", record.stats.entries.to_string()),
         ("contigs", record.stats.contigs.to_string()),

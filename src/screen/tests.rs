@@ -250,7 +250,6 @@ fn small_syncmer_exact() {
         k: 9,
         w: 10,
         min_entropy: 0.0,
-        kind: SeedKind::OpenSyncmer { s: 1 },
     };
     let shard = index_with(directory.path(), &[("plasmid", &[&plasmid])], scheme);
     let config = ScreenConfig::new(DecisionRule {
@@ -2033,7 +2032,6 @@ fn dedup_custom_band_width_case4b_parity() {
 fn dedup_dropped_c0_interleaved_diagonals_case4b_parity() {
     use super::dedup::{LocatedCandidate, build_dedup_plan};
     use crate::search::{AlignStageConfig, ContigWindows, LocatedEntry, PreparedQuery};
-    use crate::seeds::Seeder;
 
     let directory = tempfile::tempdir().unwrap();
     let mut r = rng(0xca55_0015);
@@ -2535,8 +2533,6 @@ fn dedup_indel_mosaic_case4b_reused_and_parity() {
             .map(|(i, &b)| if i % step == step / 2 { flip(b) } else { b })
             .collect()
     };
-    let scheme = crate::test_support::parameters().scheme;
-    let seeder = crate::seeds::Seeder::new(scheme).unwrap();
     let mut best_23 = random_bases(&mut rd, 23);
     let mut best_hash = u64::MAX;
     for _ in 0..20_000 {
