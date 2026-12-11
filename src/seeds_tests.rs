@@ -6,6 +6,7 @@ use super::*;
 use crate::test_support::{random_bases, rng};
 
 fn scheme(k: u8, w: u16, min_entropy: f64) -> SeedScheme {
+    SeedScheme { k, w, min_entropy }
 }
 
 fn collect(sequence: &[u8], scheme: SeedScheme) -> Vec<Kmer> {
@@ -116,6 +117,8 @@ fn low_entropy_skipped() {
             .filter(|seed| {
                 let kmer = &sequence[seed.position as usize..seed.position as usize + 21];
                 let (forward, reverse) = encode(kmer);
+                let canonical = forward.min(reverse);
+                seed.hash == seeder.index_hash(canonical, jamhash::jamhash_u64(canonical), 0)
             })
             .count()
     };
@@ -135,6 +138,22 @@ fn scheme_ranges_checked() {
     assert!(scheme(21, 10, 2.5).validate().is_err());
     assert!(scheme(21, 10, f64::NAN).validate().is_err());
     assert!(scheme(21, 10, 1.0).validate().is_ok());
+    // Anchors of 7 + (k - 7) mod w bases when k > w, else k bases, must be odd and at least 9.
+    for (k, w) in [
+        (8, 100),
+        (24, 100),
+        (20, 10),
+        (13, 5),
+        (22, 10),
+        (25, 1),
+        (25, 2),
+    ] {
+        assert!(scheme(k, w, 1.0).validate().is_err(), "{k} {w}");
+    }
+    assert!(Seeder::new(scheme(22, 10, 1.0)).is_err());
+    for scheme in schemes() {
+        assert!(scheme.validate().is_ok(), "{scheme:?}");
+    }
 }
 
 #[test]
@@ -147,9 +166,12 @@ fn salted_run_seeds() {
         sequence.extend(random_bases(&mut rng(4), 500));
         sequence
     };
+    let seeder = Seeder::new(scheme).unwrap();
+    let raw = jamhash::jamhash_u64(0);
     let salted = |sequence: &[u8]| -> Vec<Kmer> {
         collect(sequence, scheme)
             .into_iter()
+            .filter(|seed| seed.hash == seeder.index_hash(0, raw, LOW_COMPLEXITY_SALT))
             .collect()
     };
     // A run shorter than a minimizer window still gets one salted seed.
@@ -166,9 +188,11 @@ fn salted_run_seeds() {
     assert!(
         collect(&sequence, scheme)
             .iter()
+            .all(|seed| seed.hash != seeder.index_hash(0, raw, 0))
     );
     // The query side salts every k-mer below the limit, so it finds the run's seed.
     let mut query = Vec::new();
+    seeder.query_kmers(&[b'A'; 1200], |kmer| query.push(kmer.hash));
     assert_eq!(query.len(), 1200 - 20);
     assert!(query.iter().all(|hash| *hash == seeds[0].hash));
 }
@@ -237,6 +261,9 @@ fn query_kmers_complete() {
         let start = kmer.position as usize;
         let (forward, reverse) = encode(&query[start..start + 15]);
         assert_eq!(kmer.reverse, reverse < forward);
+        let canonical = forward.min(reverse);
+        let hash = jamhash::jamhash_u64(canonical);
+        assert_eq!(kmer.hash, seeder.index_hash(canonical, hash, 0));
     }
 }
 
@@ -299,6 +326,8 @@ fn two_neighbours_cover() {
 #[test]
 fn entropy_counts_match() {
     let sequence = random_bases(&mut rng(13), 2000);
+    for (k, w) in [(9u8, 10), (15, 10), (25, 10), (32, 23)] {
+        let seeder = Seeder::new(scheme(k, w, 1.3)).unwrap();
         for kmer in sequence.windows(usize::from(k)).step_by(7) {
             assert_eq!(
                 seeder.passes_entropy(encode(kmer).0),
@@ -473,12 +502,32 @@ fn branchless_base_helpers_match_table() {
     }
 }
 
+/// Open-closed schemes with k <= w (gated main tier) and k > w (mod-minimizers): the defaults of
+/// indexes and singletons, the smallest k, and anchors shorter than k.
+fn schemes() -> Vec<SeedScheme> {
+    [
+        (25, 100),
+        (21, 10),
+        (21, 20),
+        (15, 10),
+        (9, 9),
+        (9, 3),
+        (31, 100),
+        (11, 30),
+        (17, 4),
     ]
+    .into_iter()
+    .map(|(k, w)| scheme(k, w, 1.0))
+    .collect()
 }
 
 /// The seeds of the reverse complement of a contig are those of the contig, mirrored.
 #[test]
+fn strands_symmetric() {
     let mut draws = rng(0x5eed);
+    // At k 9 a reverse palindrome of 10 bases (1 in 1024 starts) makes two neighbouring k-mers
+    // of one canonical code; the leftmost wins that exact tie, which mirroring moves.
+    for scheme in schemes().into_iter().filter(|scheme| scheme.k >= 11) {
         let seeder = Seeder::new(scheme).unwrap();
         let k = u64::from(scheme.k);
         for length in [30usize, 120, 5_000] {
@@ -503,9 +552,11 @@ fn branchless_base_helpers_match_table() {
     }
 }
 
+/// Every window of w k-mers of a clean run holds a seed.
 #[test]
 fn windows_hold_seeds() {
     let mut draws = rng(0x9a9);
+    for scheme in schemes() {
         let scheme = SeedScheme {
             min_entropy: 0.0,
             ..scheme
@@ -528,9 +579,12 @@ fn windows_hold_seeds() {
     }
 }
 
+/// Every seed carries the hash that the query side gives its k-mer. Seeds with k <= w lie
+/// mostly in the main tier, their query k-mers mostly not; with k > w all lie in it.
 #[test]
 fn seeds_meet_queries() {
     let contig = random_bases(&mut rng(31), 20_000);
+    for scheme in schemes() {
         let seeder = Seeder::new(scheme).unwrap();
         let mut queried = vec![0u64; contig.len()];
         seeder.query_kmers(&contig, |kmer| queried[kmer.position as usize] = kmer.hash);
@@ -545,6 +599,19 @@ fn seeds_meet_queries() {
             hashes.iter().filter(|hash| **hash >> 60 == 0).count() as f64 / hashes.len() as f64
         };
         let seed_hashes: Vec<u64> = seeds.iter().map(|seed| seed.hash).collect();
+        if u16::from(scheme.k) <= scheme.w {
+            let (stored, looked) = (main(&seed_hashes), main(&batched));
+            let least = match scheme.w {
+                100.. => 0.9,
+                20.. => 0.6,
+                _ => 0.25,
+            };
+            assert!(
+                stored > least && looked < 0.1,
+                "{scheme:?} {stored} {looked}"
+            );
+        } else {
+            assert_eq!(main(&seed_hashes), 1.0, "{scheme:?}");
         }
     }
 }
@@ -554,6 +621,7 @@ fn seeds_meet_queries() {
 #[test]
 fn densities_expected() {
     let contig = random_bases(&mut rng(41), 100_000);
+    for scheme in schemes() {
         let density = Seeder::new(scheme).unwrap().density();
         assert_eq!(density, scheme.expected_density());
         let every = SeedScheme {
@@ -566,6 +634,11 @@ fn densities_expected() {
         assert!(
             (measured / density - 1.0).abs() < 0.08,
             "{scheme:?} {measured} {density}"
+        );
+        let w = f64::from(scheme.w);
+        assert!(
+            density > 1.0 / w && density < 2.0 / (w + 1.0),
+            "{scheme:?} {density}"
         );
     }
 }
@@ -581,6 +654,7 @@ fn ranks_pair_strands() {
         seen[usize::from(ranks[code as usize])] += 1;
     }
     assert!(seen.iter().all(|&count| count == 2));
+    let gate = RankGate::new(25);
     let mut draws = rng(43);
     for _ in 0..20_000 {
         let kmer = rand::RngExt::random::<u64>(&mut draws) & kmer_mask(25);
@@ -590,11 +664,290 @@ fn ranks_pair_strands() {
     }
 }
 
+/// Homopolymers give strictly rising seeds through the tied windows.
 #[test]
+fn homopolymer_seeds() {
+    let oc = scheme(25, 100, 0.0);
     let seeder = Seeder::new(oc).unwrap();
     let homo = vec![b'A'; 10_000];
     let mut positions = Vec::new();
     seeder.seeds(&homo, |seed| positions.push(seed.position));
     assert!(!positions.is_empty());
     assert!(positions.windows(2).all(|w| w[0] < w[1]));
+}
+
+/// A k-mer of a run, kept while windows that hold it are open, for `reference_run`.
+#[derive(Clone, Copy, Debug, Default)]
+struct RunKmer {
+    forward: u64,
+    reverse: u64,
+    raw: u64,
+    passes: bool,
+    selected: bool,
+}
+
+/// The order of an anchor in its window: class and least 7-mer rank, jamhash, canonical code.
+type AnchorOrder = (u16, u64, u64);
+
+/// The seeds of a contig as the first open-closed selection chose them, anchor by anchor with a
+/// rank queue and a window queue: the reference that `Seeder::seeds` must match exactly.
+fn reference_seeds(seeder: &Seeder, contig: &[u8]) -> Vec<Kmer> {
+    let k = usize::from(seeder.scheme.k);
+    let mut low = (
+        StreamingMinimizer::new(usize::from(seeder.scheme.w)),
+        Vec::new(),
+    );
+    let mut seeds = Vec::new();
+    for (offset, run) in clean_runs(contig).filter(|(_, run)| run.len() >= k) {
+        reference_run(seeder, run, offset, &mut seeds, &mut low);
+    }
+    seeds.extend(low.1);
+    seeds
+}
+
+/// The seeds of one clean run for `reference_seeds`, with O(w) working memory.
+fn reference_run(
+    seeder: &Seeder,
+    run: &[u8],
+    offset: usize,
+    seeds: &mut Vec<Kmer>,
+    (low_min, low_seeds): &mut LowRuns,
+) {
+    let (k, w) = (usize::from(seeder.scheme.k), usize::from(seeder.scheme.w));
+    let anchor = seeder.scheme.anchor_bases();
+    let kmers = run.len() + 1 - k;
+    let r_len = anchor - RANK_BASES + 1;
+    let r_mid = (anchor - RANK_BASES) / 2;
+    let ranks = ranks();
+    let (kmer_bits, anchor_bits) = (kmer_mask(k as u32), kmer_mask(anchor as u32));
+    let (mut forward, mut reverse, mut anchor_fwd, mut anchor_rev) = (0u64, 0u64, 0u64, 0u64);
+    let mut rmer_fwd = 0u64;
+    let mut rmer_ranks = vec![0u16; r_len];
+    let mut rank_q: VecDeque<(u16, usize)> = VecDeque::new();
+    let mut ring = vec![RunKmer::default(); w];
+    let mut orders = vec![AnchorOrder::default(); kmers + k - anchor];
+    let mut queue: VecDeque<(AnchorOrder, usize)> = VecDeque::new();
+    let kmer_order = |ring: &[RunKmer], at: usize| {
+        let kmer = ring[at % w];
+        (kmer.raw, kmer.forward.min(kmer.reverse), at)
+    };
+    let mut emit_slot = |slot: RunKmer, at: usize| {
+        if slot.selected {
+            let canonical = slot.forward.min(slot.reverse);
+            seeds.push(Kmer {
+                hash: seeder.index_hash(canonical, slot.raw, 0),
+                position: (offset + at) as u64,
+                reverse: slot.reverse < slot.forward,
+            });
+        }
+    };
+    for (index, &byte) in run.iter().enumerate() {
+        let code = u64::from(base_code(byte).unwrap());
+        forward = ((forward << 2) | code) & kmer_bits;
+        reverse = (reverse >> 2) | ((3 - code) << (2 * (k - 1)));
+        anchor_fwd = ((anchor_fwd << 2) | code) & anchor_bits;
+        anchor_rev = (anchor_rev >> 2) | ((3 - code) << (2 * (anchor - 1)));
+        rmer_fwd = ((rmer_fwd << 2) | code) & 0x3fff;
+        if index + 1 >= RANK_BASES {
+            let r_at = index + 1 - RANK_BASES;
+            let rank = ranks[rmer_fwd as usize];
+            rmer_ranks[r_at % r_len] = rank;
+            while rank_q.back().is_some_and(|&(back, _)| back > rank) {
+                rank_q.pop_back();
+            }
+            rank_q.push_back((rank, r_at));
+        }
+        let kmer = (index + 1 >= k).then(|| {
+            let at = index + 1 - k;
+            if at >= w {
+                emit_slot(ring[at % w], at - w);
+            }
+            let canonical = forward.min(reverse);
+            let kmer = RunKmer {
+                forward,
+                reverse,
+                raw: jamhash::jamhash_u64(canonical),
+                passes: seeder.passes_entropy(canonical),
+                selected: false,
+            };
+            ring[at % w] = kmer;
+            kmer
+        });
+        if index + 1 >= anchor {
+            let a_at = index + 1 - anchor;
+            while rank_q.front().is_some_and(|&(_, pos)| pos < a_at) {
+                rank_q.pop_front();
+            }
+            let (least_r, r_pos) = rank_q[0];
+            let open =
+                r_pos == a_at + r_mid && rank_q.get(1).is_none_or(|&(next, _)| next != least_r);
+            let class = if open {
+                0u16
+            } else if rmer_ranks[a_at % r_len] == least_r
+                || rmer_ranks[(a_at + r_len - 1) % r_len] == least_r
+            {
+                1u16
+            } else {
+                2u16
+            };
+            let canonical = anchor_fwd.min(anchor_rev);
+            let order = (
+                (class << 13) | least_r,
+                jamhash::jamhash_u64(canonical),
+                canonical,
+            );
+            orders[a_at] = order;
+            while queue.back().is_some_and(|(back, _)| *back > order) {
+                queue.pop_back();
+            }
+            queue.push_back((order, a_at));
+        }
+        let Some(kmer) = kmer else {
+            continue;
+        };
+        let at = index + 1 - k;
+        let entry = MinEntry {
+            hash: kmer.raw,
+            pos_flags: (offset + at) as u64
+                | (u64::from(kmer.reverse < kmer.forward) << REVERSE_SHIFT),
+        };
+        let low = match kmer.passes {
+            true => low_min.finish(),
+            false => low_min.push(entry),
+        };
+        low_seeds.extend(low.map(|best| seeder.low_seed(best)));
+        if at + 1 < w {
+            continue;
+        }
+        let first = at + 1 - w;
+        while queue.front().is_some_and(|&(_, q_at)| q_at < first) {
+            queue.pop_front();
+        }
+        let least = queue[0].0;
+        let ties = queue.iter().take_while(|(order, _)| *order == least);
+        let selected = ties.map(|&(_, anchor_at)| first + (anchor_at - first) % w);
+        let best = match anchor == k {
+            true => queue[0].1,
+            false => selected.min_by_key(|&pos| kmer_order(&ring, pos)).unwrap(),
+        };
+        if ring[best % w].passes {
+            ring[best % w].selected = true;
+        }
+    }
+    // A run shorter than one window selects once among the anchors whose k-mer it holds.
+    if kmers < w {
+        let anchors = (0..kmers + k - anchor).filter(|at| at % w < kmers);
+        if let Some(best) = anchors.min_by_key(|&at| (orders[at], kmer_order(&ring, at % w)))
+            && ring[best % w].passes
+        {
+            ring[best % w].selected = true;
+        }
+    }
+    for pos in kmers.saturating_sub(w)..kmers {
+        emit_slot(ring[pos % w], pos);
+    }
+    low_seeds.extend(low_min.finish().map(|best| seeder.low_seed(best)));
+}
+
+/// The seeds of the block scanner, with and without AVX2, are exactly those of the reference in
+/// the same order, for every scheme on mixed contigs, also shorter than one k-mer or one window.
+#[test]
+fn seeds_match_reference() {
+    let mut draws = rng(0xc0ffee);
+    let (mut seeds, mut salted) = (0, 0);
+    for scheme in schemes() {
+        let seeder = Seeder::new(scheme).unwrap();
+        let k = usize::from(scheme.k);
+        for length in [0, 1, 5, 24, 25, 26, 130, 3000, 40_000] {
+            let contig = mixed_contig(&mut draws, length);
+            let mut found = Vec::new();
+            seeder.seeds(&contig, |seed| found.push(seed));
+            assert_eq!(
+                found,
+                reference_seeds(&seeder, &contig),
+                "{scheme:?} {length}"
+            );
+            let mut portable = Vec::new();
+            seeder.seeds_with(&contig, simd::portable(), |seed| portable.push(seed));
+            assert_eq!(portable, found, "{scheme:?} {length}");
+            seeds += found.len();
+            let low = |seed: &&Kmer| {
+                let at = seed.position as usize;
+                !seeder.passes_entropy(encode(&contig[at..at + k]).0)
+            };
+            salted += found.iter().filter(low).count();
+        }
+    }
+    assert!(
+        seeds > 20_000 && salted > 1_000,
+        "{seeds} seeds, {salted} salted"
+    );
+}
+
+/// Runs that end at, before or after the edges of scanner blocks, short runs, homopolymers,
+/// periodic repeats and broken runs give exactly the seeds of the reference on both paths.
+#[test]
+fn blocks_match_reference() {
+    let mut draws = rng(0xb10c);
+    for scheme in schemes() {
+        let seeder = Seeder::new(scheme).unwrap();
+        let (k, w) = (usize::from(scheme.k), usize::from(scheme.w));
+        let windows = [
+            1,
+            BLOCK_WINDOWS - 1,
+            BLOCK_WINDOWS,
+            BLOCK_WINDOWS + 1,
+            2 * BLOCK_WINDOWS + 17,
+        ];
+        let mut lengths: Vec<usize> = windows.iter().map(|count| count + w + k - 2).collect();
+        lengths.extend([k, k + w / 2, w + k - 2, w + k - 1, w + k]);
+        let mut contigs: Vec<Vec<u8>> = lengths
+            .iter()
+            .map(|&n| random_bases(&mut draws, n))
+            .collect();
+        contigs.push(vec![b'A'; 10_000]);
+        contigs.push(b"ACGT".repeat(2_000));
+        contigs.push(b"ACGTACG".repeat(2_000));
+        contigs.push(mixed_contig(&mut draws, 20_000));
+        let mut broken = random_bases(&mut draws, 9_000);
+        for at in [100, 101, 4_200, 4_200 + k, 8_990] {
+            broken[at] = b'N';
+        }
+        contigs.push(broken);
+        for contig in &contigs {
+            let mut found = Vec::new();
+            seeder.seeds(contig, |seed| found.push(seed));
+            let expected = reference_seeds(&seeder, contig);
+            assert_eq!(found, expected, "{scheme:?} length {}", contig.len());
+            let mut portable = Vec::new();
+            seeder.seeds_with(contig, simd::portable(), |seed| portable.push(seed));
+            assert_eq!(portable, expected, "{scheme:?} length {}", contig.len());
+        }
+    }
+}
+
+/// The entropy limit treats a k-mer and its reverse complement alike for every k, so rolling
+/// counts on either strand decide the same.
+#[test]
+fn entropy_strand_symmetric() {
+    for k in 9..=32u8 {
+        // k 10 has no w with a valid anchor; every other k has one below 64.
+        let Some(w) = (1..64).find(|&w| scheme(k, w, 1.0).validate().is_ok()) else {
+            assert_eq!(k, 10);
+            continue;
+        };
+        for min_entropy in [0.5, 1.0, 1.2, 1.5, 1.9] {
+            let seeder = Seeder::build(scheme(k, w, min_entropy)).unwrap();
+            let k = usize::from(k);
+            for a in 0..=k {
+                for c in 0..=k - a {
+                    for g in 0..=k - a - c {
+                        let t = k - a - c - g;
+                        let both = (seeder.passes_counts(a, c, g), seeder.passes_counts(t, g, c));
+                        assert_eq!(both.0, both.1, "k {k} {a} {c} {g} {min_entropy}");
+                    }
+                }
+            }
+        }
+    }
 }

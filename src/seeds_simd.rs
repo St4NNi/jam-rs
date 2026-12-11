@@ -617,6 +617,7 @@ mod tests {
                 for shift in 0..k_usize {
                     counts[((canonical >> (2 * shift)) & 3) as usize] += 1;
                 }
+                counts.sort_unstable();
                 let entropy: f64 = counts
                     .iter()
                     .filter(|&&c| c > 0)
@@ -625,7 +626,12 @@ mod tests {
                         -p * p.log2()
                     })
                     .sum();
+                let salt = match entropy < min_entropy {
+                    true => 0x6c6f_7720_636f_6d70,
+                    false => 0,
+                };
                 Kmer {
+                    hash: seeder.index_hash(canonical, jamhash::jamhash_u64(canonical), salt),
                     position: code.position as u64,
                     reverse: code.reverse < code.forward,
                 }
@@ -665,6 +671,11 @@ mod tests {
                 kmers(seq, k, |code| got_codes.push(code));
                 let exp_codes = scalar_kmers_ref(seq, k);
                 assert_eq!(got_codes, exp_codes, "kmers k={k} len={}", seq.len());
+            }
+        }
+        // Seeders take odd k of at least 9 with k <= w.
+        for k in [9u8, 15, 21, 25, 31] {
+            for seq in &edge_seqs {
                 for min_entropy in [0.0, 1.0, 1.5, 2.0] {
                     let seeder = Seeder::new(SeedScheme {
                         k,
@@ -791,6 +802,7 @@ mod tests {
             for shift in 0..k {
                 counts[((canonical >> (2 * shift)) & 3) as usize] += 1;
             }
+            counts.sort_unstable();
             let entropy: f64 = counts
                 .iter()
                 .filter(|&&c| c > 0)
@@ -799,7 +811,12 @@ mod tests {
                     -p * p.log2()
                 })
                 .sum();
+            let salt = match entropy < 1.0 {
+                true => 0x6c6f_7720_636f_6d70,
+                false => 0,
+            };
             Kmer {
+                hash: seeder.index_hash(canonical, jamhash::jamhash_u64(canonical), salt),
                 position: position as u64,
                 reverse: reverse < forward,
             }
@@ -857,5 +874,72 @@ mod tests {
         let mut got_indel_sub = Vec::new();
         seeder.query_neighbours_indel(&query, true, |km| got_indel_sub.push(km));
         assert_eq!(got_indel_sub.len(), got_indel.len() * (1 + k * 3));
+    }
+
+    /// The AVX2 and the portable passes of the open-closed scanner agree on random ranks and
+    /// orders, also on tails shorter than one vector and on runs of equal values.
+    #[test]
+    fn scanner_passes_agree() {
+        let mut draws = rng(0xa5a5);
+        let portable = Avx2Flag(false);
+        for len in [3usize, 15, 16, 17, 100, 1_000, 4_200] {
+            let mut ranks: Vec<u16> = (0..len).map(|_| draws.random_range(0..8192)).collect();
+            ranks[len / 2..]
+                .iter_mut()
+                .step_by(3)
+                .for_each(|rank| *rank = 7);
+            for half in [1usize, 2, 4, 9, 12] {
+                if len < 2 * half + 1 {
+                    continue;
+                }
+                let mut sides = (ranks.clone(), ranks.clone());
+                let mut spare = Vec::new();
+                sliding_least(&mut sides.0, half, &mut spare, has_avx2());
+                sliding_least(&mut sides.1, half, &mut spare, portable);
+                let direct: Vec<u16> = ranks
+                    .windows(half)
+                    .map(|run| *run.iter().min().unwrap())
+                    .collect();
+                assert_eq!((&sides.0, &sides.1), (&direct, &direct), "{len} {half}");
+                let anchors = len - 2 * half;
+                let mut orders = (vec![0u16; anchors], vec![0u16; anchors]);
+                anchor_orders(&ranks, &sides.0, half, &mut orders.0, has_avx2());
+                anchor_orders(&ranks, &sides.0, half, &mut orders.1, portable);
+                let expected: Vec<u16> = ranks
+                    .windows(2 * half + 1)
+                    .map(|anchor| {
+                        let least = *anchor.iter().min().unwrap();
+                        let alone = anchor.iter().filter(|&&rank| rank == least).count() == 1;
+                        let class = match (
+                            anchor[half] == least && alone,
+                            anchor[0] == least || anchor[2 * half] == least,
+                        ) {
+                            (true, _) => 0,
+                            (false, true) => 1,
+                            (false, false) => 2,
+                        };
+                        (class << 13) | least
+                    })
+                    .collect();
+                assert_eq!(
+                    (&orders.0, &orders.1),
+                    (&expected, &expected),
+                    "{len} {half}"
+                );
+                let mut keys = (Vec::new(), Vec::new());
+                pack_keys(&orders.0, &mut keys.0, &mut keys.1);
+                let mut lefts = (keys.0.clone(), keys.0.clone());
+                let mut spare = Vec::new();
+                let width = anchors.min(37);
+                sliding_least(&mut lefts.0, width, &mut spare, has_avx2());
+                sliding_least(&mut lefts.1, width, &mut spare, portable);
+                let direct: Vec<u32> = keys
+                    .0
+                    .windows(width)
+                    .map(|run| *run.iter().min().unwrap())
+                    .collect();
+                assert_eq!((&lefts.0, &lefts.1), (&direct, &direct), "{len} {half}");
+            }
+        }
     }
 }
