@@ -25,6 +25,8 @@ pub enum LossError {
 pub struct MissModel {
     k: usize,
     w: usize,
+    /// The expected share of k-mers that are seeds.
+    density: f64,
     /// Mismatches a query k-mer may have against a seed and still hit it (0, 1 or 2).
     mismatches: usize,
 }
@@ -37,6 +39,7 @@ impl MissModel {
         Ok(Self {
             k: usize::from(scheme.k),
             w: usize::from(scheme.w),
+            density: scheme.expected_density(),
             mismatches: mismatches.min(2),
         })
     }
@@ -202,6 +205,11 @@ impl MissModel {
     /// The k-mer size of the model.
     pub fn k(&self) -> usize {
         self.k
+    }
+
+    /// The expected share of k-mers that are seeds.
+    pub fn density(&self) -> f64 {
+        self.density
     }
 }
 

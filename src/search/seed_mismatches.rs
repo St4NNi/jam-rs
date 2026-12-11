@@ -149,10 +149,11 @@ fn at_most(k: usize, mismatches: usize, identity: f64) -> f64 {
 
 /// The most query k-mers on which a full level 2 counts as cheap: those at which the plan by
 /// hits needs level 2 on every k-mer at 80% identity and coverage 0.5,
-/// 8 / (0.5 * 2 / (w + 1) * P(at most 2 substitutions at 80%)), about 8,226 with k 25 and w 100.
-/// From 80% identity and coverage 0.5 up, the plan by hits never holds more level-2 k-mers.
-pub fn full_two_limit(k: usize, w: usize) -> u64 {
-    let per_kmer = 2.0 / (w as f64 + 1.0) * at_most(k, 2, LIMIT_IDENTITY);
+/// 8 / (0.5 * density * P(at most 2 substitutions at 80%)), about 8,226 with k 25 and minimizers
+/// of w 100 (density 2 / 101). From 80% identity and coverage 0.5 up, the plan by hits never
+/// holds more level-2 k-mers.
+pub fn full_two_limit(k: usize, density: f64) -> u64 {
+    let per_kmer = density * at_most(k, 2, LIMIT_IDENTITY);
     (EXPECTED_HITS / (LIMIT_COVERAGE * per_kmer)).ceil() as u64
 }
 
@@ -192,14 +193,14 @@ fn planned(
     circular: bool,
     two_at_level_two: bool,
 ) -> LookupPlan {
-    let (k, w) = (models[0].k(), models[0].w());
+    let (k, density) = (models[0].k(), models[0].density());
     let starts = if circular {
         length
     } else {
         (length + 1).saturating_sub(k as u64)
     };
     let required = rule.min_query_coverage.required_bases(length).min(length);
-    let per_start = required as f64 * 2.0 / (w as f64 + 1.0);
+    let per_start = required as f64 * density;
     let chance = |r: usize| at_most(k, r, rule.min_identity);
     let plan = |full: usize, sampled: u64, proven: bool| {
         let added = match sampled {
@@ -215,7 +216,7 @@ fn planned(
             expected_hits: per_start * (chance(full) + added),
         }
     };
-    let cheap = |r: usize| r < 2 || starts <= full_two_limit(k, w);
+    let cheap = |r: usize| r < 2 || starts <= full_two_limit(k, density);
     let one_hit = if two_at_level_two {
         one_hit_budget(budget)
     } else {
@@ -423,7 +424,7 @@ mod tests {
     /// is not cheap; indels stop after 1,100 k-mers.
     #[test]
     fn plan_boundaries() {
-        let limit = full_two_limit(25, 100);
+        let limit = full_two_limit(25, 2.0 / 101.0);
         assert_eq!(limit, 8_226);
         let at = |identity, kmers: u64| plan(identity, kmers + 24);
         let one_hit = |kmers: u64| {

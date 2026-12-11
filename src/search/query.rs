@@ -23,8 +23,8 @@ pub struct DistinctKmer {
 #[derive(Clone, Debug)]
 pub struct QueryKmers {
     length: u64,
-    /// The minimizer window of the seed scheme, in k-mers.
-    window: u64,
+    /// The expected share of k-mers that are seeds.
+    density: f64,
     kmers: u64,
     lookups: u64,
     distinct: Vec<DistinctKmer>,
@@ -175,7 +175,7 @@ impl QueryKmers {
         }
         Self {
             length: length as u64,
-            window: u64::from(seeder.scheme().w),
+            density: seeder.density(),
             kmers: exact,
             lookups,
             distinct,
@@ -210,10 +210,10 @@ impl QueryKmers {
     }
 
     /// The containment estimate: the share of the query held by the entry, as the query starts
-    /// with a seed hit over the seed hits of a full exact match (query k-mers times 2 / (w + 1)),
-    /// at most 1. Mutations remove seed hits, so they lower it.
+    /// with a seed hit over the seed hits of a full exact match (query k-mers times the seed
+    /// density), at most 1. Mutations remove seed hits, so they lower it.
     pub fn containment_estimate(&self, hit_positions: u64) -> f64 {
-        let expected = self.kmers as f64 * 2.0 / (self.window as f64 + 1.0);
+        let expected = self.kmers as f64 * self.density;
         if expected <= 0.0 {
             return 0.0;
         }
