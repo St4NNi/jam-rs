@@ -67,7 +67,7 @@ jam screen plasmids.jam --assemblies assemblies.txt -c 0.8 -o screen.jsonl
 
 ## Working with S3
 
-Any shard path in `jam search`, `jam serve`, `jam stats`, `jam index reshard`, `jam index warm`, or `jam index copy` can be an `s3://bucket/prefix/NAME.jam` URL. jam-rs never sends `HEAD` requests (which some institutional S3 gateways reject with `403`) and locks every object to its ETag via `If-Match`. Because bucket starts live inside each 64 KiB page rather than in RAM, opening an S3 shard keeps only compact 8-byte page rows and the small overflow Bloom filter in memory while `.jamseq` sequences and Stage-2 locators stay purely on S3.
+Any shard path in `jam search`, `jam serve`, `jam stats`, `jam index reshard`, `jam index warm`, or `jam index copy` can be an `s3://bucket/prefix/NAME.jam` URL. jam-rs never sends `HEAD` requests (which some institutional S3 gateways reject with `403`) and locks every object to its ETag via `If-Match`. Because bucket starts live inside each 64 KiB page rather than in RAM, opening an S3 shard keeps only small directory metadata (manifest, 8-byte page rows, page CRCs, and the overflow Bloom filter) in memory while `.jamseq` sequences and uncached index pages stay on S3.
 
 Configure credentials and custom endpoints through standard environment variables:
 
@@ -152,7 +152,7 @@ See [ARCHITECTURE.md](ARCHITECTURE.md#distributed-search-servers-jam-serve) for 
 
 ## Benchmarks at a glance
 
-Measured on **8 physical cores and a 16 GiB cgroup** (cold cache, common segment-rule CIGAR scorer at half-query coverage; recorded on the earlier 0.11 minimizer RC builds `d2faf3e`/`d7994ff` prior to the unified open-closed mod-minimizer and in-page page-table overhaul — full tables will be refreshed on the rebuilt shards):
+Measured on **8 physical cores and a 16 GiB cgroup** (cold cache, common segment-rule CIGAR scorer at half-query coverage; recorded on earlier 0.11 minimizer RC builds prior to the unified open-closed mod-minimizer and in-page bucket-table overhaul, with per-table revisions in [BENCHMARKS.md](BENCHMARKS.md); full tables will be refreshed on the rebuilt shards):
 
 | Collection | Workload | jam-rs 0.11 | Comparator | Notes |
 | --- | --- | ---: | ---: | --- |

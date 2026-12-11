@@ -352,7 +352,7 @@ fn scanned(seeder: &Seeder, query: &[u8], circular: bool) -> (Vec<u8>, u64) {
 }
 
 /// The number of lookups of `plan` at the query positions `positions`, made in parallel chunks,
-/// and those of them that the overflow filter of `index` allows.
+/// and those of them that `filter` allows.
 fn make(
     seeder: &Seeder,
     scanned: &[u8],
@@ -383,8 +383,8 @@ fn chunk_positions(seeder: &Seeder, plan: &LookupPlan) -> usize {
     (CHUNK_LOOKUPS / per_position).clamp(1, CHUNK_POSITIONS) as usize
 }
 
-/// The lookups of `plan` at the query positions `positions` that the overflow filter of `index`
-/// allows. Without an index they go into a buffer of the most they make.
+/// The lookups of `plan` at the query positions `positions` that `filter` allows. With
+/// `LookupFilter::None` they go into a buffer sized for the most they make.
 fn chunk_lookups<'a>(
     seeder: &Seeder,
     scanned: &[u8],

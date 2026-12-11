@@ -6,7 +6,7 @@
 
 This document collects measured index build, search speed, memory, accuracy, and server latency results for **jam-rs 0.11** alongside `LexicMap v0.10.0`, `megablast` (`BLAST 2.17.0+`), and `minimap2 2.31-r1302`.
 
-> **Revision note:** The multi-collection tables below (`n1000`, GTDB, AllTheBacteria, and `jam serve`) were recorded on the pre-unification 0.11 minimizer release-candidate builds (`d2faf3e` / `d7994ff`) prior to switching to unified open-closed mod-minimizers, trailing in-page bucket tables, and inline fused lookup filtering. Those tables will be re-measured once the benchmark shards are rebuilt in place.
+> **Revision note:** The multi-collection tables below (`n1000`, GTDB, AllTheBacteria, and `jam serve`) were recorded on earlier pre-unification 0.11 minimizer builds (see the exact commit revision noted beside each table) prior to switching to unified open-closed mod-minimizers, trailing in-page bucket tables, and inline fused lookup filtering. Those tables will be re-measured once the benchmark shards are rebuilt in place.
 
 All numbers below come from recorded runs with exact binary revisions, storage regimes, repeat counts, and caveats stated next to each table. No cross-scale extrapolations are mixed into measured tables.
 

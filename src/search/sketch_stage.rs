@@ -161,7 +161,7 @@ pub fn sketch_stage(
 }
 
 /// As `sketch_stage`, with the stored seeds of some seed keys found already (`known`, ascending
-/// by key, as `keep_found_seeds` gives them), whose buckets are not read again.
+/// by key, as `keep_found_filtered` gives them), whose buckets are not read again.
 pub fn sketch_stage_known(
     seed_file: &SeedFile,
     query: &QueryKmers,

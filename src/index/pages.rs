@@ -94,15 +94,15 @@ impl BucketSlot {
         let Ok(data_end) = usize::try_from(self.data_end) else {
             return false;
         };
-        let mut prev = 0usize;
+        let mut previous = 0usize;
         for slot in 1..self.count as usize {
             let Some(start) = u16_at(page_bytes, data_end + 2 * (slot - 1)).map(usize::from) else {
                 return false;
             };
-            if start < prev || start > data_end {
+            if start < previous || start > data_end {
                 return false;
             }
-            prev = start;
+            previous = start;
         }
         true
     }
@@ -376,13 +376,13 @@ impl PartLayout {
         last.data_end = data_end as u32;
         let end = self.table.byte_len();
         if !self.starts.is_empty() {
-            let mut buf = [0u8; 4096];
-            for chunk in self.starts.chunks(buf.len() / 2) {
-                for (i, &start) in chunk.iter().enumerate() {
-                    buf[2 * i..2 * i + 2].copy_from_slice(&start.to_le_bytes());
+            let mut buffer = [0u8; 4096];
+            for chunk in self.starts.chunks(buffer.len() / 2) {
+                for (index, &start) in chunk.iter().enumerate() {
+                    buffer[2 * index..2 * index + 2].copy_from_slice(&start.to_le_bytes());
                 }
                 let len = chunk.len() * 2;
-                emit(&buf[..len])?;
+                emit(&buffer[..len])?;
                 self.written += len as u64;
             }
             self.starts.clear();

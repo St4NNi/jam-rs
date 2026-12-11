@@ -75,7 +75,7 @@ impl SeedScheme {
     /// anchor that wins a window lies inside the k-mer it selects.
     fn anchor_bases(&self) -> usize {
         let (k, w) = (usize::from(self.k), usize::from(self.w));
-        match k <= w || k < RANK_BASES {
+        match k <= w {
             true => k,
             false => RANK_BASES + (k - RANK_BASES) % w,
         }
@@ -90,7 +90,7 @@ impl SeedScheme {
 /// A hashed canonical k-mer at a position of a sequence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Kmer {
-    /// jamhash of the canonical k-mer, salted for k-mers below the entropy limit.
+    /// Index hash of the canonical k-mer (tier-gated, or salted below the entropy limit).
     pub hash: u64,
     /// Start of the k-mer in the sequence.
     pub position: u64,
@@ -754,7 +754,7 @@ impl Seeder {
     }
 
     /// Marks the k-mers of the block that reach the entropy limit, with rolling base counts, and
-    /// feeds the first `kmers` at `offset` to the salted seeds. With k <= w the others take
+    /// feeds the first `kmers` at `offset` to the salted seeds. When anchor == k, the others take
     /// `LOW_ORDER`, so they yield to every k-mer above the limit in a window.
     fn low_kmers(&self, scan: &mut BlockScan, kmers: usize, offset: usize, low: &mut LowRuns) {
         let k = scan.k;
@@ -1224,7 +1224,7 @@ const BLOCK_WINDOWS: usize = 4096;
 // The anchors of a block, at most BLOCK_WINDOWS + w + k, must fit the index bits of window keys.
 const _: () = assert!(BLOCK_WINDOWS + u16::MAX as usize + 32 <= simd::INDEX_MASK as usize);
 
-/// The order of an anchor whose k-mer lies below the entropy limit, with k <= w: above every
+/// The order of an anchor whose k-mer lies below the entropy limit, when anchor == k: above every
 /// order of `simd::anchor_orders` (class 3), so such k-mers yield to the others in a window.
 const LOW_ORDER: u16 = 0x7fff;
 
@@ -1323,7 +1323,7 @@ impl BlockScan {
     }
 
     /// The k-mer that window `at` of the block selects, or `None` when it keeps the k-mer of
-    /// the last window examined or, with k <= w, holds only k-mers below the entropy limit.
+    /// the last window examined or, when anchor == k, holds only k-mers below the entropy limit.
     #[inline(always)]
     fn window_kmer(&mut self, at: usize) -> Option<usize> {
         let keys = WindowKeys {
@@ -1530,6 +1530,7 @@ struct StreamingMinimizer {
 
 impl StreamingMinimizer {
     fn new(w: usize) -> Self {
+        debug_assert!(w >= 2);
         Self {
             w,
             ring: Vec::new(),
@@ -1571,9 +1572,6 @@ impl StreamingMinimizer {
 
     #[inline(always)]
     fn push(&mut self, entry: MinEntry) -> Option<MinEntry> {
-        if self.w == 1 {
-            return Some(entry);
-        }
         let cur_slot = self.slot;
         if cur_slot == 0 {
             self.start_block(entry);

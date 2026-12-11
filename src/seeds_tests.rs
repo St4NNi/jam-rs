@@ -654,11 +654,14 @@ fn low_windows_covered() {
                 let held = positions
                     .iter()
                     .filter(|&&at| (start..start + kmers).contains(&at));
+                let mut seen = false;
                 let mut next = 0u64;
                 for at in held.map(|at| at - start) {
+                    seen = true;
                     assert!(at < next + w, "{scheme:?} gap before {}", start + at);
                     next = at + 1;
                 }
+                assert!(seen, "{scheme:?} empty run at {offset}");
                 assert!(next + w > kmers, "{scheme:?} gap at the end of {offset}");
             }
         }
@@ -681,6 +684,7 @@ fn windows_hold_seeds() {
             seeder.seeds(&contig, |seed| positions.push(seed.position));
             let w = u64::from(scheme.w);
             let kmers = (length + 1 - usize::from(scheme.k)) as u64;
+            assert!(!positions.is_empty(), "{scheme:?} empty on len {length}");
             assert!(positions.is_sorted_by(|a, b| a < b), "{scheme:?}");
             let mut next = 0u64;
             for &position in &positions {

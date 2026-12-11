@@ -1879,6 +1879,7 @@ impl SeedFile {
                         {
                             self.check_page_crc(check, first_page + offset, page_slice, what)?;
                         }
+                        let mut checked_page = None;
                         for &range_idx in &non_empty[items.clone()] {
                             while next_index < range_idx {
                                 visit(next_index, &[])?;
@@ -1888,10 +1889,13 @@ impl SeedFile {
                             let at = (range.start - full_span.start) as usize;
                             let len = (range.end - range.start) as usize;
                             let slice = &span_bytes[at..at + len];
-                            if let Some(slot) = slots.get(range_idx)
-                                && !slot.check_trailer(slice)
+                            if checked_page != Some(range.start)
+                                && let Some(slot) = slots.get(range_idx)
                             {
-                                return Err(IndexError::format("seeds bucket start table"));
+                                if !slot.check_trailer(slice) {
+                                    return Err(IndexError::format("seeds bucket start table"));
+                                }
+                                checked_page = Some(range.start);
                             }
                             visit(range_idx, slice)?;
                             next_index = range_idx + 1;
