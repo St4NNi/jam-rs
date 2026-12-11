@@ -333,12 +333,13 @@ pub fn lookup_bound(plan: &LookupPlan, length: u64, k: u8) -> u64 {
         .saturating_add(sampled.saturating_mul(extra))
 }
 
-/// The query with the first k - 1 bases appended when it is circular, and its query k-mers.
+/// The query with the first k bases appended when it is circular, so the last start has the k + 1
+/// bases of its deletion lookups, and its query k-mers.
 fn scanned(seeder: &Seeder, query: &[u8], circular: bool) -> (Vec<u8>, u64) {
     let k = usize::from(seeder.scheme().k);
     let mut scanned = query.to_vec();
     if circular {
-        scanned.extend_from_slice(&query[..(k - 1).min(query.len())]);
+        scanned.extend_from_slice(&query[..k.min(query.len())]);
     }
     let mut exact = 0;
     seeder.query_kmers(&scanned, |kmer| {
@@ -631,6 +632,42 @@ mod tests {
         assert_eq!(circular.kmers(), 12);
         let all: Vec<u32> = (0..circular.distinct().len() as u32).collect();
         assert_eq!(circular.sorted_positions(&all), (0..12).collect::<Vec<_>>());
+    }
+
+    /// Every rotation of a circular query makes the same lookups at the same starts, deletions at
+    /// the last start included, also when the query has k bases or holds an N.
+    #[test]
+    fn circular_indels_rotate() {
+        let seeder = seeder();
+        for (query, exact) in [
+            (&b"ACGTTGCAAGGT"[..], 12),
+            (b"ACGTTGCAA", 9),
+            (b"ACGTTNCAAGGT", 3),
+        ] {
+            let length = query.len();
+            let rotated = |r: usize| {
+                let turned = [&query[r..], &query[..r]].concat();
+                let kmers = QueryKmers::with_indel_neighbours(&seeder, &turned, true);
+                assert_eq!(kmers.kmers(), exact, "{r}");
+                let mut moved: Vec<(u32, u64)> = (pairs(&kmers).into_iter())
+                    .map(|(at, hash)| ((at as usize + r) as u32 % length as u32, hash))
+                    .collect();
+                moved.sort_unstable();
+                (moved, kmers.lookups())
+            };
+            let (first, lookups) = rotated(0);
+            assert!(first.iter().all(|&(at, _)| (at as usize) < length));
+            if exact == length as u64 {
+                assert_eq!(lookups, 1_360 * length as u64);
+                for start in 0..length as u32 {
+                    let made = first.iter().filter(|(at, _)| *at == start).count();
+                    assert_eq!(made, 1_360, "{start}");
+                }
+            }
+            for r in 1..length {
+                assert_eq!(rotated(r), (first.clone(), lookups), "{r}");
+            }
+        }
     }
 
     #[test]
