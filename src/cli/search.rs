@@ -433,12 +433,13 @@ impl<'a> LocalRun<'a> {
             .enumerate()
         {
             let parts = (limit, made.iter().flatten().next());
-            // The seed files of every shard of this scheme, so only lookups one may hold are kept.
-            let files: Vec<_> = (0..self.shards.len())
-                .filter(|&other| self.first_of[other] == shard)
-                .map(|other| self.searchers[other].shard().seed_file())
-                .collect();
             let shared = share_part.then(|| {
+                // The seed files of every shard of this scheme, so only lookups one may hold are
+                // kept; with no room for lookups none are made, so none are needed.
+                let files: Vec<_> = (0..self.shards.len())
+                    .filter(|&other| limit > 0 && self.first_of[other] == shard)
+                    .map(|other| self.searchers[other].shard().seed_file())
+                    .collect();
                 install(self.pool, || {
                     let circular = self.args.circular;
                     searcher.share_query_for(sequence, circular, config, parts, &files)

@@ -13,8 +13,8 @@ use crate::index::{
 };
 use crate::seeds::{SeedScheme, reverse_complement};
 use crate::test_support::{
-    build_options, diverged, gated_shard, no_stop, random_bases, rng, search_config, search_events,
-    search_with, test_shard, without_times, write_entries,
+    build_options, diverged, gated_shard, no_stop, parameters, random_bases, rng, search_config,
+    search_events, search_with, shard_with_scheme, test_shard, without_times, write_entries,
 };
 use rand::RngExt;
 use std::collections::BTreeMap;
@@ -1115,6 +1115,35 @@ fn shared_shards_same() {
         }
     }
     assert!(filtered.holds_lookups() && all.holds_lookups());
+}
+
+/// The lookups made once for the shards of a seed scheme keep at most the bytes of the bound of
+/// its plan, unfiltered, filtered with k <= w, and with k > w where every lookup is main-tier.
+#[test]
+fn shared_lookups_bounded() {
+    let directories = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let (entries, query) = planted_entries();
+    let wide = SeedScheme {
+        w: 10,
+        ..parameters().scheme
+    };
+    let shards = [
+        gated_shard(directories[0].path(), &entries),
+        shard_with_scheme(directories[1].path(), &entries, wide),
+    ];
+    let config = config(SearchStage::Align);
+    let length = query.len() as u64;
+    for shard in &shards {
+        let searcher = Searcher::new(shard).unwrap();
+        let bytes = searcher.shared_bytes(length, false, &config, config.threads);
+        let bound = searcher.lookup_bound(length, false, &config);
+        let files = [shard.seed_file()];
+        for files in [&files[..0], &files[..]] {
+            let shared = searcher.share_query_for(&query, false, &config, (bytes, None), files);
+            let kept = shared.kept_bytes().unwrap();
+            assert!(kept <= bound * size_of::<(u64, u32)>() as u64 && kept <= bytes);
+        }
+    }
 }
 
 /// Candidates in more than one slice of stage 2 are all located and aligned; a stop at the first

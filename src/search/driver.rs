@@ -287,7 +287,7 @@ impl<'a> LazyPrepared<'a> {
 }
 
 /// The parts of the search of one query that depend only on the query, its settings and the
-/// seed scheme, made by `Searcher::share_query` once for all shards of that scheme.
+/// seed scheme, made by `Searcher::share_query_for` once for all shards of that scheme.
 pub struct SharedQuery {
     scheme: SeedScheme,
     length: usize,
@@ -305,10 +305,8 @@ pub struct SharedQuery {
 
 /// The lookups of a query made once for all shards of its seed scheme.
 struct SharedLookups {
-    /// The kept lookups with their query starts, by seed key, then hash and query start.
+    /// The kept lookups with their query starts, ascending by seed key.
     kept: Vec<(u64, u32)>,
-    /// The distinct seed keys of `kept`, ascending.
-    keys: Vec<u64>,
     /// The query k-mers.
     exact: u64,
     /// All lookups made, kept or not.
@@ -316,22 +314,10 @@ struct SharedLookups {
 }
 
 impl SharedLookups {
-    /// Sorts `kept` once by seed key and takes its distinct keys in one pass.
+    /// Sorts `kept` once by seed key, in place.
     fn new(mut kept: Vec<(u64, u32)>, exact: u64, made: MadeLookups) -> Self {
-        kept.par_sort_unstable_by_key(|&(hash, position)| (seed_key(hash), hash, position));
-        let mut keys: Vec<u64> = Vec::new();
-        for &(hash, _) in &kept {
-            let key = seed_key(hash);
-            if keys.last() != Some(&key) {
-                keys.push(key);
-            }
-        }
-        Self {
-            kept,
-            keys,
-            exact,
-            made,
-        }
+        kept.par_sort_unstable_by_key(|&(hash, _)| seed_key(hash));
+        Self { kept, exact, made }
     }
 }
 
@@ -340,6 +326,13 @@ impl SharedQuery {
     #[cfg(test)]
     pub(super) fn holds_lookups(&self) -> bool {
         lock(&self.lookups).is_some()
+    }
+
+    /// The bytes that the kept lookups take, in tests.
+    #[cfg(test)]
+    pub(super) fn kept_bytes(&self) -> Option<u64> {
+        let lookups = lock(&self.lookups).clone()?;
+        Some((lookups.kept.capacity() * size_of::<(u64, u32)>()) as u64)
     }
 
     /// Whether stage 3 query tables have been built, in tests.
@@ -524,8 +517,8 @@ impl<'a> Searcher<'a> {
         lookup_bound(&self.plan(length, circular, config), length, k)
     }
 
-    /// The most bytes that the lookups of a query of `length` bases made once for all shards take
-    /// on `threads` threads, while they are made and while they are held.
+    /// The most bytes that the lookups of a query of `length` bases made once for all shards of
+    /// the seed scheme take on `threads` threads, while they are made and while they are kept.
     pub fn shared_bytes(
         &self,
         length: u64,
@@ -571,7 +564,10 @@ impl<'a> Searcher<'a> {
         (most_bytes, other): (u64, Option<&SharedQuery>),
         files: &[&SeedFile],
     ) -> SharedQuery {
+        // With k > w no rank gate splits the tiers, so every lookup is main-tier and kept.
+        let scheme = self.seeder.scheme();
         let filter = match files {
+            _ if u16::from(scheme.k) > scheme.w => LookupFilter::None,
             [] => LookupFilter::None,
             [file] => LookupFilter::Overflow(file),
             files => LookupFilter::AnyOverflow(files),
@@ -596,7 +592,7 @@ impl<'a> Searcher<'a> {
                 })
             });
             let lookups = (lookups.flatten())
-                .map(|(kept, exact, made)| SharedLookups::new(kept, exact, made));
+                .map(|(kept, exact, made, _)| SharedLookups::new(kept, exact, made));
             (prepared, lookups)
         };
         let made = match config.threads {
@@ -796,7 +792,7 @@ impl<'a> Searcher<'a> {
                         let kept = match &held {
                             Some(held) => held_lookups(&all.kept, &held.held),
                             None => {
-                                let found = held_seeds_sorted(seeds, &all.keys)?;
+                                let found = held_seeds_sorted(seeds, &all.kept)?;
                                 let kept = held_lookups(&all.kept, &found);
                                 known.extend(found);
                                 kept
