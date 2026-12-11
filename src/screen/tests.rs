@@ -62,6 +62,14 @@ pub(super) fn plasmids(directory: &Path, plasmids: &[(&str, &[u8])]) -> Shard {
     index_of(directory, &entries)
 }
 
+/// Whether the seeder of the test shards selects the k-mer at `at` of `sequence`.
+fn planted_seed(sequence: &[u8], at: usize) -> bool {
+    let seeder = crate::seeds::Seeder::new(crate::test_support::parameters().scheme).unwrap();
+    let mut found = false;
+    seeder.seeds(sequence, |seed| found |= seed.position == at as u64);
+    found
+}
+
 pub(super) fn write_assembly(directory: &Path, contigs: &[(&str, Vec<u8>)]) -> std::path::PathBuf {
     let mut fasta = Vec::new();
     for (name, sequence) in contigs {
@@ -211,7 +219,7 @@ fn planted_plasmid_found() {
     );
 }
 
-/// Indexes of k 21 with w 10 (mod-minimizers) and with w 20 and 30 (gated main tier) report the
+/// Indexes of k 21 with w 10 and 20 (k > w, no gate) and with w 30 (gated main tier) report the
 /// planted plasmid with the same placement.
 #[test]
 fn windows_same_report() {
@@ -2054,10 +2062,9 @@ fn dedup_dropped_c0_interleaved_diagonals_case4b_parity() {
             .collect()
     };
 
-    // Anchor 1..3 block: 23 exact bases at `(c_off = 400, q_off = 500)` give exactly 3 strided
-    // 15-mers (`400, 404, 408`) AND one Stage-1/Stage-2 seed (`k = 21, w = 20` from
-    // `test_support::parameters()`). Pick a 21-mer of window order 0, which every window holding
-    // it selects, so Stage 1 and Stage 2 keep and locate both `c0_rep` and `c0_fol` from it.
+    // Anchors 1..3: 23 exact bases at `(c_off = 400, q_off = 500)` give 3 strided 15-mers and one
+    // seed (`k = 21, w = 20`): a 21-mer of the least window order, which the seeder must select
+    // in both plasmids (asserted below), so Stage 1 and Stage 2 locate `c0_rep` and `c0_fol`.
     let mut best_23 = random_bases(&mut r, 23);
     let mut best_order = u16::MAX;
     for _ in 0..200_000 {
@@ -2157,6 +2164,8 @@ fn dedup_dropped_c0_interleaved_diagonals_case4b_parity() {
     scrub_15(&mut fol_seq[..15_500 - 3_152]);
     scrub_15(&mut fol_seq[15_500 + 2_423 + 3_152..]);
 
+    assert!(planted_seed(&rep_seq, 48 + c0_in_core + 400));
+    assert!(planted_seed(&fol_seq, 15_500 + 400));
     let shard = plasmids(
         directory.path(),
         &[("c0_rep", &rep_seq), ("c0_fol", &fol_seq)],
@@ -2533,6 +2542,7 @@ fn dedup_indel_mosaic_case4b_reused_and_parity() {
             .map(|(i, &b)| if i % step == step / 2 { flip(b) } else { b })
             .collect()
     };
+    // A 21-mer of the least window order, as above, selected in both plasmids (asserted below).
     let mut best_23 = random_bases(&mut rd, 23);
     let mut best_order = u16::MAX;
     for _ in 0..200_000 {
@@ -2613,6 +2623,8 @@ fn dedup_indel_mosaic_case4b_reused_and_parity() {
     scrub_15(&mut fol_seq[..15_500 - c0_in_core]);
     scrub_15(&mut fol_seq[15_500 + 2_440 + c0_in_core..]);
 
+    assert!(planted_seed(&rep_seq, 48 + c0_in_core + 400));
+    assert!(planted_seed(&fol_seq, 15_500 + 400));
     let drift_shard = plasmids(
         drift_dir.path(),
         &[("dc_rep", &rep_seq), ("dc_fol", &fol_seq)],
