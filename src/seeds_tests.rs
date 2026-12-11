@@ -847,6 +847,9 @@ fn seeds_meet_queries() {
                     "{scheme:?} {stored} {looked}"
                 );
             }
+            SeedKind::OpenClosed { .. } => {
+                assert_eq!(main(&seed_hashes), 1.0, "{scheme:?}");
+            }
             SeedKind::OpenSyncmer { .. } => {
                 assert_eq!(main(&seed_hashes), 1.0);
                 let mut probed: Vec<u64> = Vec::new();

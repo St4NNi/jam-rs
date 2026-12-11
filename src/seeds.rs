@@ -139,8 +139,10 @@ impl SeedScheme {
     /// Top jamhash bits that must be zero for a seed of the main tier, so a wider window keeps
     /// about the same share of seeds in the main tier: 4 bits at w = 100, 1 bit at w = 10.
     pub fn prefix_bits(&self) -> u32 {
-        if let SeedKind::OpenSyncmer { .. } = self.kind {
-            return 0;
+        match self.kind {
+            SeedKind::OpenSyncmer { .. } => return 0,
+            SeedKind::OpenClosed { .. } if u16::from(self.k) > self.w => return 0,
+            _ => {}
         }
         match self.w {
             0..=6 => 0,
