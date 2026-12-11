@@ -1,10 +1,10 @@
-//! Canonical k-mers, their index hashes, and the seeds of a contig: open-closed mod-minimizers
-//! with a rank gate, and salted seeds of low-complexity stretches.
+//! Canonical k-mers, their exact seed keys, and the seeds of a contig: open-closed mod-minimizers
+//! with a rank gate, and seeds of low-complexity stretches.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
 //! K-mers below the entropy limit yield to the others in mixed windows; full low-complexity windows
-//! and all-low clean runs get salted seeds, and the query side salts such k-mers too.
+//! and all-low clean runs get seeds of their own, which never enter the main tier.
 
 #[path = "seeds_simd.rs"]
 mod simd;
@@ -169,10 +169,11 @@ impl KeyWidths {
 /// The tag of an overflow-tier seed key, so the keys of both tiers sort main tier first.
 pub(crate) const OVERFLOW_TAG: u64 = 1 << 63;
 
-/// A hashed canonical k-mer at a position of a sequence.
+/// A canonical k-mer with its seed key at a position of a sequence.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Kmer {
-    /// Index hash of the canonical k-mer (tier-gated, or salted below the entropy limit).
+    /// The seed key of the canonical k-mer: its exact code within its tier, with the tag of the
+    /// overflow tier where it lies there.
     pub hash: u64,
     /// Start of the k-mer in the sequence.
     pub position: u64,
@@ -187,6 +188,8 @@ pub struct Seeder {
     passes: Vec<u64>,
     /// The rank gate of the main tier of open-closed seeds with k <= w.
     gate: Option<Box<RankGate>>,
+    /// Bits of the keys of each tier.
+    widths: KeyWidths,
     /// The expected share of k-mers that are seeds.
     density: f64,
 }
@@ -226,6 +229,7 @@ impl Seeder {
             scheme,
             passes,
             gate,
+            widths: scheme.tier_widths(),
             density: 0.0,
         })
     }
@@ -258,14 +262,35 @@ impl Seeder {
         self.scheme
     }
 
-    /// The index hash of a k-mer, from the canonical k-mer, its jamhash and the salt of a k-mer
-    /// below the entropy limit (else 0): zero top 4 bits for the main tier. Ordinary seeds get it
-    /// through the same `tier_hash` from their anchor order, so seeds and queries meet.
+    /// Bits of the keys of each tier.
+    pub fn widths(&self) -> KeyWidths {
+        self.widths
+    }
+
+    /// The seed key of a k-mer read as `forward` and `reverse` that `passes` the entropy limit or
+    /// not; only one that passes may open the gate of the main tier. Ordinary seeds get their key
+    /// through the same `ranked_key` from their anchor order, so seeds and queries meet.
     #[inline(always)]
-    pub(crate) fn index_hash(&self, canonical: u64, raw: u64, salt: u64) -> u64 {
-        match &self.gate {
-            Some(gate) => gate.hash(canonical, raw, salt),
-            None => (raw ^ salt) >> 4,
+    fn seed_key(&self, forward: u64, reverse: u64, passes: bool) -> u64 {
+        let rank = match &self.gate {
+            Some(gate) if passes => gate.open_rank(forward.min(reverse)),
+            _ => None,
+        };
+        self.ranked_key(forward, reverse, rank)
+    }
+
+    /// The seed key of a k-mer read as `forward` and `reverse`: in the main tier with the `rank`
+    /// of its middle 7-mer when it opens the gate, or when the scheme has none; else tagged in the
+    /// overflow tier.
+    #[inline(always)]
+    fn ranked_key(&self, forward: u64, reverse: u64, rank: Option<u16>) -> u64 {
+        let (k, widths) = (usize::from(self.scheme.k), self.widths);
+        match (rank, &self.gate) {
+            (Some(rank), _) => mix_key(rank_key(forward, reverse, rank, k), widths.main),
+            (None, None) => mix_key(strand_key(forward, reverse, k), widths.main),
+            (None, Some(_)) => {
+                OVERFLOW_TAG | mix_key(strand_key(forward, reverse, k), widths.overflow)
+            }
         }
     }
 
@@ -314,37 +339,21 @@ impl Seeder {
             }
             start = end + 1;
         }
-        low.seeds.into_iter().for_each(emit);
+        for entry in low.seeds {
+            emit(self.low_seed(entry, contig));
+        }
     }
 
-    /// The canonical k-mer and the packed position, strand and entropy flags of a k-mer read as
-    /// `forward` and `reverse` with base counts `counts` at `position`.
+    /// The seed key and the packed position and strand flag of a k-mer read as `forward` and
+    /// `reverse` with base counts `counts` at `position`.
     #[inline(always)]
-    fn make_canon_flags(
-        &self,
-        forward: u64,
-        reverse: u64,
-        counts: u32,
-        position: u64,
-    ) -> (u64, u64) {
+    fn key_flags(&self, forward: u64, reverse: u64, counts: u32, position: u64) -> (u64, u64) {
         debug_assert!(position <= POS_MASK);
-        // The canonical k-mer is the reverse complement when it is the smaller: its A, C and
-        // G are the T, G and C of the k-mer read on the run.
-        let backward = reverse < forward;
-        let canonical = if backward { reverse } else { forward };
-        let a = (counts & 0xff) as usize;
-        let c = ((counts >> 8) & 0xff) as usize;
-        let g = ((counts >> 16) & 0xff) as usize;
-        let t = (counts >> 24) as usize;
-        let (c0, c1, c2) = if backward { (t, g, c) } else { (a, c, g) };
-        let passes = self.passes_counts(c0, c1, c2);
-        let pos_flags =
-            position | (u64::from(backward) << REVERSE_SHIFT) | (u64::from(passes) << PASSES_SHIFT);
-        (canonical, pos_flags)
+        let pos_flags = position | (u64::from(reverse < forward) << REVERSE_SHIFT);
+        (self.counted_key(forward, reverse, counts), pos_flags)
     }
 
-    /// Calls `emit` for every k-mer of a query, in order. A k-mer below the entropy limit gets the
-    /// salted hash, as the seeds of low-complexity runs do.
+    /// Calls `emit` for every k-mer of a query, in order, with the key that a seed of it has.
     pub fn query_kmers(&self, query: &[u8], mut emit: impl FnMut(Kmer)) {
         let k = usize::from(self.scheme.k);
         let mask = kmer_mask(k as u32);
@@ -375,14 +384,9 @@ impl Seeder {
                 counts += COUNT_DELTA[first_code as usize];
                 forward = ((forward << 2) | first_code) & mask;
                 reverse = (reverse >> 2) | rev_base[first_code as usize];
-                let (canon, pf) = self.make_canon_flags(forward, reverse, counts, pos);
-                let salt = if pf & PASSES_BIT == 0 {
-                    LOW_COMPLEXITY_SALT
-                } else {
-                    0
-                };
+                let (hash, pf) = self.key_flags(forward, reverse, counts, pos);
                 emit(Kmer {
-                    hash: self.index_hash(canon, jamhash::jamhash_u64(canon), salt),
+                    hash,
                     position: pos,
                     reverse: pf & REVERSE_BIT != 0,
                 });
@@ -398,7 +402,7 @@ impl Seeder {
                         forward = ((forward << 2) | code0 as u64) & mask;
                         reverse = (reverse >> 2) | rev_base[code0];
                         pos += 1;
-                        let (canon0, pf0) = self.make_canon_flags(forward, reverse, counts, pos);
+                        let (h0, pf0) = self.key_flags(forward, reverse, counts, pos);
 
                         let out1 = ((forward >> rev_shift) & 3) as usize;
                         let code1 = usize::from(c1);
@@ -406,7 +410,7 @@ impl Seeder {
                         forward = ((forward << 2) | code1 as u64) & mask;
                         reverse = (reverse >> 2) | rev_base[code1];
                         pos += 1;
-                        let (canon1, pf1) = self.make_canon_flags(forward, reverse, counts, pos);
+                        let (h1, pf1) = self.key_flags(forward, reverse, counts, pos);
 
                         let out2 = ((forward >> rev_shift) & 3) as usize;
                         let code2 = usize::from(c2);
@@ -414,7 +418,7 @@ impl Seeder {
                         forward = ((forward << 2) | code2 as u64) & mask;
                         reverse = (reverse >> 2) | rev_base[code2];
                         pos += 1;
-                        let (canon2, pf2) = self.make_canon_flags(forward, reverse, counts, pos);
+                        let (h2, pf2) = self.key_flags(forward, reverse, counts, pos);
 
                         let out3 = ((forward >> rev_shift) & 3) as usize;
                         let code3 = usize::from(c3);
@@ -422,16 +426,7 @@ impl Seeder {
                         forward = ((forward << 2) | code3 as u64) & mask;
                         reverse = (reverse >> 2) | rev_base[code3];
                         pos += 1;
-                        let (canon3, pf3) = self.make_canon_flags(forward, reverse, counts, pos);
-
-                        let h0 =
-                            self.index_hash(canon0, jamhash::jamhash_u64(canon0), salt_of(pf0));
-                        let h1 =
-                            self.index_hash(canon1, jamhash::jamhash_u64(canon1), salt_of(pf1));
-                        let h2 =
-                            self.index_hash(canon2, jamhash::jamhash_u64(canon2), salt_of(pf2));
-                        let h3 =
-                            self.index_hash(canon3, jamhash::jamhash_u64(canon3), salt_of(pf3));
+                        let (h3, pf3) = self.key_flags(forward, reverse, counts, pos);
 
                         emit(Kmer {
                             hash: h0,
@@ -461,8 +456,7 @@ impl Seeder {
                         forward = ((forward << 2) | code as u64) & mask;
                         reverse = (reverse >> 2) | rev_base[code];
                         pos += 1;
-                        let (canon, pf) = self.make_canon_flags(forward, reverse, counts, pos);
-                        let hash = self.index_hash(canon, jamhash::jamhash_u64(canon), salt_of(pf));
+                        let (hash, pf) = self.key_flags(forward, reverse, counts, pos);
                         emit(Kmer {
                             hash,
                             position: pos,
@@ -475,9 +469,9 @@ impl Seeder {
         }
     }
 
-    /// Streams the salted canonical hashes of every k-mer of `query` in order, invoking `emit`
-    /// with non-empty slices of up to `BATCH` hashes so callers can probe filters in prefetched
-    /// batches without per-k-mer position/strand packing or closure branches.
+    /// Streams the seed keys of every k-mer of `query` in order, invoking `emit` with non-empty
+    /// slices of up to `BATCH` keys so callers can probe filters in prefetched batches without
+    /// per-k-mer position/strand packing or closure branches.
     pub(crate) fn query_kmer_hashes_batched<const BATCH: usize>(
         &self,
         query: &[u8],
@@ -515,8 +509,7 @@ impl Seeder {
                 counts += COUNT_DELTA[first_code as usize];
                 forward = ((forward << 2) | first_code) & mask;
                 reverse = (reverse >> 2) | rev_base[first_code as usize];
-                let (canon, salt) = self.canon_and_salt(forward, reverse, counts);
-                batch[n] = self.index_hash(canon, jamhash::jamhash_u64(canon), salt);
+                batch[n] = self.counted_key(forward, reverse, counts);
                 n += 1;
                 if n == BATCH {
                     emit(&batch);
@@ -532,34 +525,14 @@ impl Seeder {
                             emit(&batch[..n]);
                             n = 0;
                         }
-                        let mut canons = [0u64; 8];
-                        let mut salts = [0u64; 8];
-                        for lane in 0..8 {
-                            let code = usize::from(octet[lane]);
+                        for (lane, &code) in octet.iter().enumerate() {
+                            let code = usize::from(code);
                             let out = ((forward >> rev_shift) & 3) as usize;
                             counts = counts + COUNT_DELTA[code] - COUNT_DELTA[out];
                             forward = ((forward << 2) | code as u64) & mask;
                             reverse = (reverse >> 2) | rev_base[code];
-                            let (canon, salt) = self.canon_and_salt(forward, reverse, counts);
-                            canons[lane] = canon;
-                            salts[lane] = salt;
+                            batch[n + lane] = self.counted_key(forward, reverse, counts);
                         }
-                        batch[n] =
-                            self.index_hash(canons[0], jamhash::jamhash_u64(canons[0]), salts[0]);
-                        batch[n + 1] =
-                            self.index_hash(canons[1], jamhash::jamhash_u64(canons[1]), salts[1]);
-                        batch[n + 2] =
-                            self.index_hash(canons[2], jamhash::jamhash_u64(canons[2]), salts[2]);
-                        batch[n + 3] =
-                            self.index_hash(canons[3], jamhash::jamhash_u64(canons[3]), salts[3]);
-                        batch[n + 4] =
-                            self.index_hash(canons[4], jamhash::jamhash_u64(canons[4]), salts[4]);
-                        batch[n + 5] =
-                            self.index_hash(canons[5], jamhash::jamhash_u64(canons[5]), salts[5]);
-                        batch[n + 6] =
-                            self.index_hash(canons[6], jamhash::jamhash_u64(canons[6]), salts[6]);
-                        batch[n + 7] =
-                            self.index_hash(canons[7], jamhash::jamhash_u64(canons[7]), salts[7]);
                         n += 8;
                         if n == BATCH {
                             emit(&batch);
@@ -572,8 +545,7 @@ impl Seeder {
                         counts = counts + COUNT_DELTA[code] - COUNT_DELTA[out];
                         forward = ((forward << 2) | code as u64) & mask;
                         reverse = (reverse >> 2) | rev_base[code];
-                        let (canon, salt) = self.canon_and_salt(forward, reverse, counts);
-                        batch[n] = self.index_hash(canon, jamhash::jamhash_u64(canon), salt);
+                        batch[n] = self.counted_key(forward, reverse, counts);
                         n += 1;
                         if n == BATCH {
                             emit(&batch);
@@ -589,23 +561,27 @@ impl Seeder {
         }
     }
 
-    /// Streams salted canonical hashes in non-empty slices of up to 64 hashes.
+    /// Streams the seed keys of every k-mer of `query` in non-empty slices of up to 64 keys.
     pub(crate) fn query_kmer_hashes(&self, query: &[u8], emit: impl FnMut(&[u64])) {
         self.query_kmer_hashes_batched::<64>(query, emit);
     }
 
+    /// The seed key of a k-mer read as `forward` and `reverse` with base counts `counts` of
+    /// `forward`.
     #[inline(always)]
-    fn canon_and_salt(&self, forward: u64, reverse: u64, counts: u32) -> (u64, u64) {
-        let backward = reverse < forward;
-        let canonical = if backward { reverse } else { forward };
+    fn counted_key(&self, forward: u64, reverse: u64, counts: u32) -> u64 {
         let a = (counts & 0xff) as usize;
         let c = ((counts >> 8) & 0xff) as usize;
         let g = ((counts >> 16) & 0xff) as usize;
         let t = (counts >> 24) as usize;
-        let (c0, c1, c2) = if backward { (t, g, c) } else { (a, c, g) };
-        let fails = u64::from(!self.passes_counts(c0, c1, c2));
-        let salt = fails.wrapping_neg() & LOW_COMPLEXITY_SALT;
-        (canonical, salt)
+        // The canonical k-mer is the reverse complement when it is the smaller: its A, C and
+        // G are the T, G and C of the k-mer read on the run.
+        let (c0, c1, c2) = if reverse < forward {
+            (t, g, c)
+        } else {
+            (a, c, g)
+        };
+        self.seed_key(forward, reverse, self.passes_counts(c0, c1, c2))
     }
 
     /// Calls `emit` for every k-mer with one substitution against a k-mer of the query (3 k per
@@ -724,15 +700,11 @@ impl Seeder {
         }
     }
 
-    /// The hash and strand of one query k-mer, salted below the entropy limit.
+    /// The seed key and strand of one query k-mer.
     fn query_kmer(&self, code: KmerCode) -> Kmer {
-        let canonical = code.canonical();
-        let salt = match self.passes_entropy(canonical) {
-            true => 0,
-            false => LOW_COMPLEXITY_SALT,
-        };
+        let passes = self.passes_entropy(code.canonical());
         Kmer {
-            hash: self.index_hash(canonical, jamhash::jamhash_u64(canonical), salt),
+            hash: self.seed_key(code.forward, code.reverse, passes),
             position: code.position as u64,
             reverse: code.reverse < code.forward,
         }
@@ -789,7 +761,7 @@ impl Seeder {
         }
         let short = low.minimizer.finish();
         if !low.passing {
-            low.seeds.extend(short.map(|best| self.low_seed(best)));
+            low.seeds.extend(short);
         }
     }
 
@@ -816,20 +788,18 @@ impl Seeder {
     }
 
     /// Emits the k-mer at `at` of the block at `offset`, above the entropy limit, as a seed. With
-    /// k <= w its anchor order tells whether it opens the gate of the main tier.
+    /// k <= w its anchor order is the rank of its middle 7-mer when it opens the gate.
     #[inline]
     fn emit_kmer(&self, scan: &BlockScan, at: usize, offset: usize, emit: &mut impl FnMut(Kmer)) {
         debug_assert!(scan.passes[at]);
         let (forward, reverse) = code_pair(&scan.codes[at..], scan.k);
-        let canonical = forward.min(reverse);
-        let opens = self.gate.is_none() || scan.orders[at] < self.scheme.gate_ranks;
+        let order = scan.orders[at];
+        let rank = (order < self.scheme.gate_ranks).then_some(order);
         debug_assert!(
-            self.gate
-                .as_ref()
-                .is_none_or(|gate| gate.opens(canonical) == opens)
+            (self.gate.as_ref()).is_none_or(|gate| gate.open_rank(forward.min(reverse)) == rank)
         );
         emit(Kmer {
-            hash: tier_hash(jamhash::jamhash_u64(canonical), opens),
+            hash: self.ranked_key(forward, reverse, rank),
             position: (offset + at) as u64,
             reverse: reverse < forward,
         });
@@ -868,7 +838,7 @@ impl Seeder {
     }
 
     /// Pushes the k-mer at the start of `codes`, below the entropy limit, to the minimizer of
-    /// its low-complexity stretch, which gives the salted seeds of full windows.
+    /// its low-complexity stretch, which gives the seeds of full windows.
     #[cold]
     fn push_low(&self, codes: &[u8], position: usize, low: &mut LowRuns) {
         let (forward, reverse) = code_pair(codes, usize::from(self.scheme.k));
@@ -877,14 +847,19 @@ impl Seeder {
             pos_flags: position as u64 | (u64::from(reverse < forward) << REVERSE_SHIFT),
         };
         let full = low.minimizer.push(entry);
-        low.seeds.extend(full.map(|best| self.low_seed(best)));
+        low.seeds.extend(full);
     }
 
-    /// The salted seed of a low-complexity run; a salted index hash needs no canonical k-mer.
-    fn low_seed(&self, entry: MinEntry) -> Kmer {
+    /// The seed of a low-complexity stretch at `entry`, its k-mer read again from `contig`. Below
+    /// the entropy limit, it takes the overflow tier of a gated scheme.
+    fn low_seed(&self, entry: MinEntry, contig: &[u8]) -> Kmer {
+        let position = entry.pos_flags & POS_MASK;
+        let bases = &contig[position as usize..][..usize::from(self.scheme.k)];
+        let code = |word, &base: &u8| (word << 2) | u64::from(CODE[usize::from(base)]);
+        let forward = bases.iter().fold(0, code);
         Kmer {
-            hash: self.index_hash(0, entry.hash, LOW_COMPLEXITY_SALT),
-            position: entry.pos_flags & POS_MASK,
+            hash: self.seed_key(forward, reverse_code(forward, bases.len()), false),
+            position,
             reverse: entry.pos_flags & REVERSE_BIT != 0,
         }
     }
@@ -1089,10 +1064,6 @@ const DUST_WINDOW: usize = 64;
 /// The DUST score limit, ten times the mean pairs of equal triplets per triplet (sdust `-t`).
 const DUST_LIMIT: u64 = 20;
 
-/// Mixed into the hash of a seed of a low-complexity run, so it differs from the hash of the same
-/// k-mer as an ordinary seed.
-const LOW_COMPLEXITY_SALT: u64 = 0x6c6f_7720_636f_6d70;
-
 /// The code of every byte that is not A, C, G or T.
 const OTHER: u8 = 4;
 
@@ -1131,15 +1102,6 @@ fn kmer_mask(k: u32) -> u64 {
     }
 }
 
-/// The salt of a k-mer by its packed flags: 0 when it passes the entropy limit.
-#[inline(always)]
-fn salt_of(pos_flags: u64) -> u64 {
-    match pos_flags & PASSES_BIT {
-        0 => LOW_COMPLEXITY_SALT,
-        _ => 0,
-    }
-}
-
 /// Bases of the ranked parts of the anchors of open-closed seeds.
 const RANK_BASES: usize = 7;
 
@@ -1170,9 +1132,6 @@ fn cached_density(scheme: SeedScheme) -> Option<f64> {
     }
     Some(density)
 }
-
-/// The low 60 bits of a hash, which the overflow tier keeps.
-const LOW_BITS: u64 = (1 << 60) - 1;
 
 /// The rank of every 7-mer code: canonical 7-mers ordered by jamhash, then by code, so a 7-mer
 /// and its reverse complement share one rank and distinct pairs never tie.
@@ -1256,40 +1215,23 @@ impl RankGate {
         Self { ranks, below, k }
     }
 
-    /// Whether the k-mer `kmer` (either strand) is open with its rank below the gate. Most fail
-    /// on the bit of their middle 7-mer; the rest end at the first other 7-mer of no higher rank.
+    /// The rank of the middle 7-mer of the k-mer `kmer` (either strand) when the k-mer is open with
+    /// that rank below the gate. Most fail on the bit of their middle 7-mer; the rest end at the
+    /// first other 7-mer of no higher rank.
     #[inline]
-    fn opens(&self, kmer: u64) -> bool {
+    fn open_rank(&self, kmer: u64) -> Option<u16> {
         let last = self.k - RANK_BASES;
         let code_at = |at: usize| ((kmer >> (2 * (last - at))) & 0x3fff) as usize;
         let middle = code_at(last / 2);
         if (self.below[middle >> 6] >> (middle & 63)) & 1 == 0 {
-            return false;
+            return None;
         }
         let rank = self.ranks[middle];
-        (0..=last)
-            .filter(|&at| at != last / 2)
-            .all(|at| self.ranks[code_at(at)] > rank)
-    }
-
-    /// The index hash of a k-mer: its jamhash shifted into the main tier when it opens the gate,
-    /// else its jamhash with a non-zero top nibble; salted ones keep 0x6 there.
-    #[inline]
-    fn hash(&self, canonical: u64, raw: u64, salt: u64) -> u64 {
-        match salt {
-            0 => tier_hash(raw, self.opens(canonical)),
-            _ => ((raw ^ salt) & LOW_BITS) | (6 << 60),
-        }
-    }
-}
-
-/// The index hash of an ordinary k-mer from its jamhash: shifted into the main tier when it opens
-/// the rank gate, else with a non-zero top nibble.
-#[inline(always)]
-fn tier_hash(raw: u64, opens: bool) -> u64 {
-    match opens {
-        true => raw >> 4,
-        false => raw | (u64::from(raw >> 60 == 0) << 60),
+        let others = (0..=last).filter(|&at| at != last / 2);
+        others
+            .map(code_at)
+            .all(|code| self.ranks[code] > rank)
+            .then_some(rank)
     }
 }
 
@@ -1408,11 +1350,11 @@ const _: () = assert!(BLOCK_WINDOWS + u16::MAX as usize + 32 <= simd::INDEX_MASK
 /// order of `simd::anchor_orders` (class 3), so such k-mers yield to the others in a window.
 const LOW_ORDER: u16 = 0x7fff;
 
-/// The salted seeds of the low-complexity stretches of a contig: the minima of full windows of
-/// k-mers below the entropy limit, and that of a clean run that holds no other k-mer.
+/// The seeds of the low-complexity stretches of a contig: the minima of full windows of k-mers
+/// below the entropy limit, and that of a clean run that holds no other k-mer.
 struct LowRuns {
     minimizer: StreamingMinimizer,
-    seeds: Vec<Kmer>,
+    seeds: Vec<MinEntry>,
     /// Whether the current clean run holds a k-mer that reaches the entropy limit.
     passing: bool,
 }
@@ -1679,18 +1621,15 @@ fn code_pair(codes: &[u8], bases: usize) -> (u64, u64) {
         })
 }
 
-/// Position and flags packed into one `u64`: position in bits 0..62, reverse in bit 62,
-/// entropy-pass in bit 63.
+/// Position and flag packed into one `u64`: position in bits 0..62, reverse in bit 62.
 const POS_MASK: u64 = (1u64 << 62) - 1;
 const REVERSE_SHIFT: u32 = 62;
-const PASSES_SHIFT: u32 = 63;
 const REVERSE_BIT: u64 = 1u64 << REVERSE_SHIFT;
-const PASSES_BIT: u64 = 1u64 << PASSES_SHIFT;
 
 /// One k-mer candidate in a streaming minimizer window (16 bytes).
 #[derive(Clone, Copy, Default)]
 struct MinEntry {
-    /// The window order key, the jamhash of the canonical k-mer; seeds carry its index hash.
+    /// The window order key, the jamhash of the canonical k-mer.
     hash: u64,
     pos_flags: u64,
 }

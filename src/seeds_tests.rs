@@ -120,9 +120,7 @@ fn low_entropy_skipped() {
             .into_iter()
             .filter(|seed| {
                 let kmer = &sequence[seed.position as usize..seed.position as usize + 21];
-                let (forward, reverse) = encode(kmer);
-                let canonical = forward.min(reverse);
-                seed.hash == seeder.index_hash(canonical, jamhash::jamhash_u64(canonical), 0)
+                seeder.passes_entropy(encode(kmer).0)
             })
             .count()
     };
@@ -180,7 +178,7 @@ fn scheme_ranges_checked() {
 }
 
 #[test]
-fn salted_run_seeds() {
+fn low_run_seeds() {
     let scheme = scheme(21, 100, 1.0);
     let flank = random_bases(&mut rng(3), 500);
     let with_run = |length: usize| {
@@ -190,39 +188,35 @@ fn salted_run_seeds() {
         sequence
     };
     let seeder = Seeder::new(scheme).unwrap();
-    let raw = jamhash::jamhash_u64(0);
-    let salted = |sequence: &[u8]| -> Vec<Kmer> {
+    let mut poly = 0;
+    seeder.query_kmers(&[b'A'; 21], |kmer| poly = kmer.hash);
+    assert!(seeder.widths().is_overflow(poly));
+    let low = |sequence: &[u8]| -> Vec<Kmer> {
         collect(sequence, scheme)
             .into_iter()
-            .filter(|seed| seed.hash == seeder.index_hash(0, raw, LOW_COMPLEXITY_SALT))
+            .filter(|seed| seed.hash == poly)
             .collect()
     };
     // A dip shorter than a window yields to the ordinary seeds around it, with no gap.
     let dip = with_run(50);
-    assert!(salted(&dip).is_empty());
+    assert!(low(&dip).is_empty());
     let mut positions: Vec<u64> = collect(&dip, scheme)
         .iter()
         .map(|seed| seed.position)
         .collect();
     positions.sort_unstable();
     assert!(positions.windows(2).all(|pair| pair[1] - pair[0] <= 100));
-    // A clean run of only such k-mers, shorter than a window, gets one salted seed.
-    assert_eq!(salted(&[b'A'; 50]).len(), 1);
+    // A clean run of only such k-mers, shorter than a window, gets one seed of its own.
+    assert_eq!(low(&[b'A'; 50]).len(), 1);
     let sequence = with_run(1200);
-    let seeds = salted(&sequence);
+    let seeds = low(&sequence);
     assert!(seeds.len() >= 12);
     assert!(
         seeds
             .iter()
             .all(|seed| (480..500 + 1200).contains(&(seed.position as usize)))
     );
-    // The ordinary seeds of the same sequence never include that k-mer.
-    assert!(
-        collect(&sequence, scheme)
-            .iter()
-            .all(|seed| seed.hash != seeder.index_hash(0, raw, 0))
-    );
-    // The query side salts every k-mer below the limit, so it finds the run's seed.
+    // The query side gives every k-mer its exact key, so it finds the run's seed.
     let mut query = Vec::new();
     seeder.query_kmers(&[b'A'; 1200], |kmer| query.push(kmer.hash));
     assert_eq!(query.len(), 1200 - 20);
@@ -302,9 +296,8 @@ fn query_kmers_complete() {
         let start = kmer.position as usize;
         let (forward, reverse) = encode(&query[start..start + 15]);
         assert_eq!(kmer.reverse, reverse < forward);
-        let canonical = forward.min(reverse);
-        let hash = jamhash::jamhash_u64(canonical);
-        assert_eq!(kmer.hash, seeder.index_hash(canonical, hash, 0));
+        let key = unmix_key(kmer.hash, seeder.widths().main);
+        assert_eq!(strand_word(key, 15), forward.min(reverse));
     }
 }
 
@@ -657,8 +650,8 @@ fn low_prefix_shared() {
     }
 }
 
-/// With the entropy limit, every window of w k-mers of a clean run holds a seed, ordinary or
-/// salted, and so does a clean run shorter than one window.
+/// With the entropy limit, every window of w k-mers of a clean run holds a seed, ordinary or of a
+/// low-complexity stretch, and so does a clean run shorter than one window.
 #[test]
 fn low_windows_covered() {
     let mut draws = rng(0x10c0);
@@ -741,7 +734,10 @@ fn seeds_meet_queries() {
         let at = |seed: &Kmer| queried[seed.position as usize];
         assert!(seeds.iter().all(|seed| at(seed) == seed.hash), "{scheme:?}");
         let main = |hashes: &[u64]| {
-            hashes.iter().filter(|hash| **hash >> 60 == 0).count() as f64 / hashes.len() as f64
+            let main = hashes
+                .iter()
+                .filter(|hash| !seeder.widths().is_overflow(**hash));
+            main.count() as f64 / hashes.len() as f64
         };
         let seed_hashes: Vec<u64> = seeds.iter().map(|seed| seed.hash).collect();
         if u16::from(scheme.k) <= scheme.w {
@@ -789,7 +785,11 @@ fn gate_preserves_positions() {
                 &places,
                 "{gated:?}"
             );
-            let main = seeds.iter().filter(|seed| seed.hash >> 60 == 0).count();
+            let widths = seeder.widths();
+            let main = seeds
+                .iter()
+                .filter(|seed| !widths.is_overflow(seed.hash))
+                .count();
             assert!(main >= last_main, "{gated:?} {main}");
             last_main = main;
         }
@@ -849,8 +849,16 @@ fn ranks_pair_strands() {
             let reverse = reverse_code(kmer, 25);
             let opens = anchor_class(kmer, 25) < gate_ranks;
             assert_eq!(anchor_class(reverse, 25), anchor_class(kmer, 25));
-            assert_eq!(gate.opens(kmer), opens, "{gate_ranks} {kmer:x}");
-            assert_eq!(gate.opens(reverse), opens, "{gate_ranks} {kmer:x}");
+            assert_eq!(
+                gate.open_rank(kmer).is_some(),
+                opens,
+                "{gate_ranks} {kmer:x}"
+            );
+            assert_eq!(
+                gate.open_rank(reverse).is_some(),
+                opens,
+                "{gate_ranks} {kmer:x}"
+            );
         }
     }
 }
@@ -908,13 +916,17 @@ fn reference_seeds(seeder: &Seeder, contig: &[u8]) -> Vec<Kmer> {
     for (offset, run) in clean_runs(contig).filter(|(_, run)| run.len() >= k) {
         reference_run(seeder, run, offset, &mut seeds, &mut low);
     }
-    seeds.extend(low.seeds);
+    seeds.extend(
+        low.seeds
+            .into_iter()
+            .map(|entry| seeder.low_seed(entry, contig)),
+    );
     seeds
 }
 
 /// The seeds of one clean run for `reference_seeds`, with a ring of w k-mers and the anchor
 /// orders of the run. Each window selects its k-mer above the entropy limit of least `KmerOrder`;
-/// salted seeds come from full windows of k-mers below it, or from a run of only such k-mers.
+/// the other seeds come from full windows of k-mers below it, or from a run of only such k-mers.
 fn reference_run(
     seeder: &Seeder,
     run: &[u8],
@@ -938,9 +950,8 @@ fn reference_run(
     let mut queue: VecDeque<KmerOrder> = VecDeque::new();
     let mut emit_slot = |slot: RunKmer, at: usize| {
         if slot.selected {
-            let canonical = slot.forward.min(slot.reverse);
             seeds.push(Kmer {
-                hash: seeder.index_hash(canonical, slot.raw, 0),
+                hash: seeder.seed_key(slot.forward, slot.reverse, true),
                 position: (offset + at) as u64,
                 reverse: slot.reverse < slot.forward,
             });
@@ -1023,8 +1034,7 @@ fn reference_run(
                 pos_flags: (offset + at) as u64
                     | (u64::from(kmer.reverse < kmer.forward) << REVERSE_SHIFT),
             };
-            let full = low.minimizer.push(entry);
-            low.seeds.extend(full.map(|best| seeder.low_seed(best)));
+            low.seeds.extend(low.minimizer.push(entry));
         }
         if at + 1 < w {
             continue;
@@ -1047,7 +1057,7 @@ fn reference_run(
     }
     let short = low.minimizer.finish();
     if !low.passing {
-        low.seeds.extend(short.map(|best| seeder.low_seed(best)));
+        low.seeds.extend(short);
     }
 }
 

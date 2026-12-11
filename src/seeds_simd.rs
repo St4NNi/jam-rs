@@ -631,12 +631,8 @@ mod tests {
                         -p * p.log2()
                     })
                     .sum();
-                let salt = match entropy < min_entropy {
-                    true => 0x6c6f_7720_636f_6d70,
-                    false => 0,
-                };
                 Kmer {
-                    hash: seeder.index_hash(canonical, jamhash::jamhash_u64(canonical), salt),
+                    hash: seeder.seed_key(code.forward, code.reverse, entropy >= min_entropy),
                     position: code.position as u64,
                     reverse: code.reverse < code.forward,
                 }
@@ -810,12 +806,8 @@ mod tests {
                     -p * p.log2()
                 })
                 .sum();
-            let salt = match entropy < 1.0 {
-                true => 0x6c6f_7720_636f_6d70,
-                false => 0,
-            };
             Kmer {
-                hash: seeder.index_hash(canonical, jamhash::jamhash_u64(canonical), salt),
+                hash: seeder.seed_key(forward, reverse, entropy >= 1.0),
                 position: position as u64,
                 reverse: reverse < forward,
             }
