@@ -25,7 +25,8 @@ const CLOSE_SLACK: f64 = 0.075;
 /// The seeds a stretch of `bases` bases shares with an entry at `identity`: the seed density
 /// times the chance that a k-mer has no difference.
 pub(super) fn expected_seeds(seeder: &Seeder, bases: f64, identity: f64) -> f64 {
-    bases * seeder.density() * identity.powi(i32::from(seeder.scheme().k))
+    seeder.scheme().expected_in(bases, seeder.density())
+        * identity.powi(i32::from(seeder.scheme().k))
 }
 
 /// A distinct k-mer of one piece of a batch that the sketch part holds.

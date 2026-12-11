@@ -13,9 +13,9 @@ use serde::{Deserialize, Serialize};
 use simd::clean_base_code;
 #[cfg(test)]
 use simd::is_acgt;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
 
 /// Errors of the seeds module.
@@ -125,14 +125,31 @@ impl SeedScheme {
         }
     }
 
-    /// The expected share of k-mers that are seeds: 2 / (w + 1) for minimizers, 1 / (k - s + 1)
-    /// for open syncmers, and the share measured on a fixed random sequence for open-closed seeds.
+    /// Whether every clean window of w + k - 1 bases is guaranteed to hold a seed.
+    pub fn has_window(&self) -> bool {
+        !matches!(self.kind, SeedKind::OpenSyncmer { .. })
+    }
+
+    /// Expected seeds among `count` k-mers, preserving the minimizer division order.
+    pub fn expected_in(&self, count: f64, density: f64) -> f64 {
+        match self.kind {
+            SeedKind::Minimizer => count * 2.0 / (f64::from(self.w) + 1.0),
+            _ => count * density,
+        }
+    }
+
+    /// The expected share of k-mers that are seeds: 2 / (w + 1) for minimizers, tie-aware density
+    /// for open syncmers, and the cached density on a fixed random sequence for open-closed seeds.
     pub fn expected_density(&self) -> f64 {
         let minimizer = 2.0 / (f64::from(self.w) + 1.0);
         match self.kind {
             SeedKind::Minimizer => minimizer,
-            SeedKind::OpenSyncmer { s } => 1.0 / (f64::from(self.k.saturating_sub(s)) + 1.0),
-            SeedKind::OpenClosed { .. } => Seeder::new(*self).map_or(minimizer, |s| s.density),
+            SeedKind::OpenSyncmer { s } if s >= 8 => {
+                1.0 / (f64::from(self.k.saturating_sub(s)) + 1.0)
+            }
+            SeedKind::OpenSyncmer { .. } | SeedKind::OpenClosed { .. } => {
+                cached_density(*self).unwrap_or(minimizer)
+            }
         }
     }
 
@@ -187,16 +204,7 @@ impl Seeder {
     /// Prepares the entropy table, the rank gate and the seed density of a valid scheme.
     pub fn new(scheme: SeedScheme) -> Result<Self, SeedError> {
         let mut seeder = Self::build(scheme)?;
-        seeder.density = match scheme.kind {
-            SeedKind::OpenClosed { .. } => {
-                let every = SeedScheme {
-                    min_entropy: 0.0,
-                    ..scheme
-                };
-                Self::build(every)?.measured_density()
-            }
-            _ => scheme.expected_density(),
-        };
+        seeder.density = scheme.expected_density();
         Ok(seeder)
     }
 
@@ -988,7 +996,6 @@ impl Seeder {
             StreamingMinimizer::new(usize::from(self.scheme.w)),
             Vec::new(),
         );
-        let mut chosen = Vec::new();
         let mut start = 0;
         while start < contig.len() {
             let end = start + find_non_acgt(&contig[start..]);
@@ -1002,51 +1009,55 @@ impl Seeder {
                                 forward,
                                 reverse,
                             };
-                            chosen.push(self.query_kmer(code));
+                            emit(self.query_kmer(code));
                         });
                     }
-                    _ => self.open_closed(run, start, &mut chosen, (&mut low.0, &mut low.1)),
+                    _ => self.open_closed(run, start, emit, (&mut low.0, &mut low.1)),
                 }
-                chosen.sort_unstable_by_key(|seed| seed.position);
-                chosen.dedup_by_key(|seed| seed.position);
-                chosen.drain(..).for_each(&mut *emit);
             }
             start = end + 1;
         }
         low.1.into_iter().for_each(emit);
     }
 
-    /// Adds to `chosen` the open-closed seeds of a clean run of at least k bases at `offset`. In
-    /// each window of w k-mers the anchor of the least order selects the k-mer at its offset in
-    /// the window modulo w; equal anchors go to the k-mer of the least jamhash, so strands agree.
+    /// Emits the open-closed seeds of a clean run of at least k bases at `offset`, in ascending
+    /// position order and using O(w) working memory via streaming 7-mer rank and window deques.
     fn open_closed(
         &self,
         run: &[u8],
         offset: usize,
-        chosen: &mut Vec<Kmer>,
+        emit: &mut impl FnMut(Kmer),
         (low_min, low_seeds): (&mut StreamingMinimizer, &mut Vec<Kmer>),
     ) {
         let (k, w) = (usize::from(self.scheme.k), usize::from(self.scheme.w));
         let anchor = self.scheme.anchor_bases();
-        let span = w + k - anchor;
         let kmers = run.len() + 1 - k;
+        let r_len = anchor - RANK_BASES + 1;
+        let r_mid = (anchor - RANK_BASES) / 2;
+        let ranks = ranks();
         let (kmer_bits, anchor_bits) = (kmer_mask(k as u32), kmer_mask(anchor as u32));
         let (mut forward, mut reverse, mut anchor_fwd, mut anchor_rev) = (0u64, 0u64, 0u64, 0u64);
+        let mut rmer_fwd = 0u64;
+        let mut rmer_ranks = vec![0u16; r_len];
+        let mut rank_q: VecDeque<(u16, usize)> = VecDeque::with_capacity(r_len);
         let mut ring = vec![RunKmer::default(); w];
-        let mut orders = vec![AnchorOrder::default(); span];
-        let mut queue: VecDeque<(AnchorOrder, usize)> = VecDeque::new();
+        let mut orders = if kmers < w {
+            vec![AnchorOrder::default(); kmers + k - anchor]
+        } else {
+            Vec::new()
+        };
+        let mut queue: VecDeque<(AnchorOrder, usize)> = VecDeque::with_capacity(w + k - anchor);
         let kmer_order = |ring: &[RunKmer], at: usize| {
             let kmer = ring[at % w];
             (kmer.raw, kmer.forward.min(kmer.reverse), at)
         };
-        let mut choose = |ring: &[RunKmer], at: usize| {
-            let kmer = ring[at % w];
-            if kmer.passes {
-                let canonical = kmer.forward.min(kmer.reverse);
-                chosen.push(Kmer {
-                    hash: self.index_hash(canonical, kmer.raw, 0),
+        let emit_slot = |slot: RunKmer, at: usize, emit: &mut dyn FnMut(Kmer)| {
+            if slot.selected {
+                let canonical = slot.forward.min(slot.reverse);
+                emit(Kmer {
+                    hash: self.index_hash(canonical, slot.raw, 0),
                     position: (offset + at) as u64,
-                    reverse: kmer.reverse < kmer.forward,
+                    reverse: slot.reverse < slot.forward,
                 });
             }
         };
@@ -1056,30 +1067,62 @@ impl Seeder {
             reverse = (reverse >> 2) | ((3 - code) << (2 * (k - 1)));
             anchor_fwd = ((anchor_fwd << 2) | code) & anchor_bits;
             anchor_rev = (anchor_rev >> 2) | ((3 - code) << (2 * (anchor - 1)));
+            rmer_fwd = ((rmer_fwd << 2) | code) & 0x3fff;
+            if index + 1 >= RANK_BASES {
+                let r_at = index + 1 - RANK_BASES;
+                let rank = ranks[rmer_fwd as usize];
+                rmer_ranks[r_at % r_len] = rank;
+                while rank_q.back().is_some_and(|&(back, _)| back > rank) {
+                    rank_q.pop_back();
+                }
+                rank_q.push_back((rank, r_at));
+            }
             let kmer = (index + 1 >= k).then(|| {
+                let at = index + 1 - k;
+                if at >= w {
+                    emit_slot(ring[at % w], at - w, emit);
+                }
                 let canonical = forward.min(reverse);
                 let kmer = RunKmer {
                     forward,
                     reverse,
                     raw: jamhash::jamhash_u64(canonical),
                     passes: self.passes_entropy(canonical),
+                    selected: false,
                 };
-                ring[(index + 1 - k) % w] = kmer;
+                ring[at % w] = kmer;
                 kmer
             });
             if index + 1 >= anchor {
-                let at = index + 1 - anchor;
+                let a_at = index + 1 - anchor;
+                while rank_q.front().is_some_and(|&(_, pos)| pos < a_at) {
+                    rank_q.pop_front();
+                }
+                let (least_r, r_pos) = rank_q[0];
+                let open = r_pos == a_at + r_mid
+                    && rank_q.get(1).is_none_or(|&(next, _)| next != least_r);
+                let class = if open {
+                    0u16
+                } else if rmer_ranks[a_at % r_len] == least_r
+                    || rmer_ranks[(a_at + r_len - 1) % r_len] == least_r
+                {
+                    1u16
+                } else {
+                    2u16
+                };
                 let canonical = anchor_fwd.min(anchor_rev);
                 let raw = match kmer.filter(|_| anchor == k) {
                     Some(kmer) => kmer.raw,
                     None => jamhash::jamhash_u64(canonical),
                 };
-                let order = (anchor_class(anchor_fwd, anchor), raw, canonical);
-                orders[at % span] = order;
+                let order = ((class << 13) | least_r, raw, canonical);
+                if kmers < w {
+                    orders[a_at] = order;
+                }
                 while queue.back().is_some_and(|(back, _)| *back > order) {
                     queue.pop_back();
                 }
-                queue.push_back((order, at));
+                queue.push_back((order, a_at));
             }
             let Some(kmer) = kmer else {
                 continue;
@@ -1099,23 +1142,38 @@ impl Seeder {
                 continue;
             }
             let first = at + 1 - w;
-            while queue.front().is_some_and(|&(_, at)| at < first) {
+            while queue.front().is_some_and(|&(_, q_at)| q_at < first) {
                 queue.pop_front();
             }
-            let least = queue[0].0;
-            let ties = queue.iter().take_while(|(order, _)| *order == least);
-            let selected = ties.map(|&(_, anchor_at)| first + (anchor_at - first) % w);
-            if let Some(best) = selected.min_by_key(|&at| kmer_order(&ring, at)) {
-                choose(&ring, best);
+            let best = if anchor == k {
+                queue[0].1
+            } else {
+                let least = queue[0].0;
+                if queue.get(1).is_none_or(|(next, _)| *next != least) {
+                    first + (queue[0].1 - first) % w
+                } else {
+                    let ties = queue.iter().take_while(|(order, _)| *order == least);
+                    let selected = ties.map(|&(_, anchor_at)| first + (anchor_at - first) % w);
+                    selected
+                        .min_by_key(|&pos| kmer_order(&ring, pos))
+                        .unwrap_or(first)
+                }
+            };
+            if ring[best % w].passes {
+                ring[best % w].selected = true;
             }
         }
         // A run shorter than one window selects once among the anchors whose k-mer it holds.
         if kmers < w {
             let anchors = (0..kmers + k - anchor).filter(|at| at % w < kmers);
-            let best = anchors.min_by_key(|&at| (orders[at], kmer_order(&ring, at % w)));
-            if let Some(best) = best {
-                choose(&ring, best % w);
+            if let Some(best) = anchors.min_by_key(|&at| (orders[at], kmer_order(&ring, at % w)))
+                && ring[best % w].passes
+            {
+                ring[best % w].selected = true;
             }
+        }
+        for pos in kmers.saturating_sub(w)..kmers {
+            emit_slot(ring[pos % w], pos, emit);
         }
         low_seeds.extend(low_min.finish().map(|best| self.low_seed(best)));
     }
@@ -1419,8 +1477,34 @@ const RANK_BASES: usize = 7;
 /// Canonical 7-mers, each with its own rank.
 const RANK_COUNT: u16 = 8192;
 
-/// Bases of the fixed random sequence on which the density of open-closed seeds is measured.
-const DENSITY_BASES: usize = 1 << 16;
+/// Bases of the fixed random sequence on which seed density is measured once per scheme.
+const DENSITY_BASES: usize = 1 << 18;
+
+/// Cached measured densities keyed by `(k, w, s)` with `s = 0` for open-closed.
+type DensityCache = Mutex<HashMap<(u8, u16, u8), f64>>;
+
+/// Process-wide cache of measured densities, keyed by (k, w, s) with s = 0 for open-closed.
+fn cached_density(scheme: SeedScheme) -> Option<f64> {
+    static CACHE: OnceLock<DensityCache> = OnceLock::new();
+    let key = match scheme.kind {
+        SeedKind::OpenClosed { .. } => (scheme.k, scheme.w, 0),
+        SeedKind::OpenSyncmer { s } => (scheme.k, 0, s),
+        SeedKind::Minimizer => return None,
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&density) = cache.lock().ok()?.get(&key) {
+        return Some(density);
+    }
+    let every = SeedScheme {
+        min_entropy: 0.0,
+        ..scheme
+    };
+    let density = Seeder::build(every).ok()?.measured_density();
+    if let Ok(mut map) = cache.lock() {
+        map.insert(key, density);
+    }
+    Some(density)
+}
 
 /// The low 60 bits of a hash, which the overflow tier keeps.
 const LOW_BITS: u64 = (1 << 60) - 1;
@@ -1436,6 +1520,7 @@ struct RunKmer {
     reverse: u64,
     raw: u64,
     passes: bool,
+    selected: bool,
 }
 
 /// The rank of every 7-mer code: canonical 7-mers ordered by jamhash, then by code, so a 7-mer
@@ -1458,6 +1543,7 @@ fn ranks() -> &'static [u16] {
 /// The class of an anchor of `bases` bases read as `anchor`, the same on both strands: open (0)
 /// when its least 7-mer rank lies alone at its middle, closed (1) when at either end, else 2,
 /// in the top bits, and that least rank in the low 13.
+#[cfg(test)]
 fn anchor_class(anchor: u64, bases: usize) -> u16 {
     let ranks = ranks();
     let last = bases - RANK_BASES;

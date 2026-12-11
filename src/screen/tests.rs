@@ -241,6 +241,30 @@ fn kinds_same_report() {
     assert_eq!(report(SeedKind::OpenSyncmer { s: 13 }), expected);
 }
 
+/// A valid small-s open-syncmer index keeps an exact match under full identity and coverage.
+#[test]
+fn small_syncmer_exact() {
+    let plasmid = random_bases(&mut rng(19), 10_000);
+    let directory = tempfile::tempdir().unwrap();
+    let scheme = SeedScheme {
+        k: 9,
+        w: 10,
+        min_entropy: 0.0,
+        kind: SeedKind::OpenSyncmer { s: 1 },
+    };
+    let shard = index_with(directory.path(), &[("plasmid", &[&plasmid])], scheme);
+    let config = ScreenConfig::new(DecisionRule {
+        min_identity: 1.0,
+        min_fragment_identity: 0.0,
+        min_query_coverage: "1.0".parse().unwrap(),
+        min_contig_coverage: 1.0,
+        min_contig_identity: 1.0,
+        ..DecisionRule::default()
+    });
+    let (reported, _) = screen(&shard, directory.path(), &[("c1", plasmid.clone())], &config);
+    assert_eq!(names(&reported), ["plasmid"]);
+}
+
 /// An entry that passes a limit of stage 3 is aligned again with the limit raised, and reported
 /// as with the default limits; without room in the memory budget, it is aligned within its
 /// limits, and the summary of the assembly counts it.

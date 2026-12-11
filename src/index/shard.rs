@@ -149,8 +149,9 @@ pub struct ShardStats {
     pub bases: u64,
     /// Stored seeds of the sketch.
     pub seeds: u64,
-    /// Stored seeds of the main and of the overflow tier.
+    /// Stored seeds of the main tier.
     pub main_seeds: u64,
+    /// Stored seeds of the overflow tier.
     pub overflow_seeds: u64,
     /// Distinct color sets of the sketch.
     pub color_sets: u64,
@@ -162,8 +163,9 @@ pub struct ShardStats {
     pub locator_bytes: u64,
     /// Bytes of the packed sequences of all entries.
     pub packed_bytes: u64,
-    /// Bytes in RAM of the page tables of the seeds file, and of its overflow filter.
+    /// Bytes in RAM of the page tables of the seeds file.
     pub table_bytes: u64,
+    /// Bytes in RAM of the overflow filter of the seeds file.
     pub filter_bytes: u64,
 }
 

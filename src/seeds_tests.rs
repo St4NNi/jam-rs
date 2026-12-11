@@ -929,3 +929,31 @@ fn prefix_follows_window() {
     assert_eq!(narrow.tier_hash(1 << 62), (1 << 63) >> 4);
     assert_eq!(narrow.tier_hash(1 << 63), 1 << 63);
 }
+
+/// Small-s open syncmers account for s-mer ties in density, and open-closed handles homopolymers.
+#[test]
+fn syncmer_tie_density() {
+    let small = SeedScheme {
+        k: 9,
+        w: 10,
+        min_entropy: 0.0,
+        kind: SeedKind::OpenSyncmer { s: 1 },
+    };
+    let density = small.expected_density();
+    assert!(
+        (density - 1.0 / 512.0).abs() < 0.001,
+        "expected ~1/512, got {density}"
+    );
+    let oc = SeedScheme {
+        k: 25,
+        w: 100,
+        min_entropy: 0.0,
+        kind: SeedKind::OpenClosed { gate_bits: 4 },
+    };
+    let seeder = Seeder::new(oc).unwrap();
+    let homo = vec![b'A'; 10_000];
+    let mut positions = Vec::new();
+    seeder.seeds(&homo, |seed| positions.push(seed.position));
+    assert!(!positions.is_empty());
+    assert!(positions.windows(2).all(|w| w[0] < w[1]));
+}

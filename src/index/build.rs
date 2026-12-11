@@ -103,6 +103,16 @@ pub fn build_shard(
     options: &BuildOptions,
 ) -> Result<Manifest, IndexError> {
     options.parameters.validate()?;
+    if options.sketch_only
+        && matches!(
+            options.parameters.scheme.kind,
+            crate::seeds::SeedKind::OpenSyncmer { .. }
+        )
+    {
+        return Err(IndexError::Input(
+            "open-syncmer shards require locators (drop --sketch-only)".into(),
+        ));
+    }
     if options.threads == 0 {
         return Err(IndexError::Input("at least one thread is needed".into()));
     }
