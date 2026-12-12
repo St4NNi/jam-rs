@@ -22,7 +22,7 @@
 
 **jam-rs** (*just another minimizer*) finds and aligns query sequences (plasmids, genes, contigs; roughly 1 kb to a few Mb) across hundreds of thousands of genome and metagenome assemblies, returning full base-level alignments with CIGAR strings and coverage/identity decisions.
 
-Earlier versions of `jam` stood for "just another minhasher", because they focused on fast MinHash sketching. Since most real workflows needed base-level alignment right after sketching, `jam` moved to window-sampled seeds: open-closed mod-minimizers that order each window of k-mers by the ranks of their 7-mers, with a 4-bit rank gate that puts most seeds in a main tier that most query k-mers skip. Like minimizers (essentially MinHash applied over a rolling fixed-size window), they let `--level sketch` and `--level locate` still work as accurate MinHash alternatives while anchoring full alignment directly.
+Earlier versions of `jam` stood for "just another minhasher", because they focused on fast MinHash sketching. Since most real workflows needed base-level alignment right after sketching, `jam` moved to window-sampled seeds: open-closed mod-minimizers that order each window of k-mers by the ranks of their 7-mers, with a rank gate (768 of the 8,192 ranks by default) that puts most seeds in a main tier that most query k-mers skip. Like minimizers (essentially MinHash applied over a rolling fixed-size window), they let `--level sketch` and `--level locate` still work as accurate MinHash alternatives while anchoring full alignment directly.
 
 It also runs the reverse workflow (`jam screen`) to stream assemblies past an indexed catalog of small sequences, reads indexes straight from S3 byte ranges, and serves sharded indexes across clusters over [iroh](https://www.iroh.computer).
 
@@ -107,8 +107,8 @@ A `jam search` runs as a three-stage funnel, reading more data at each stage and
 ```text
 Query FASTA --> [ 1. Sketch ] --> [ 2. Locate ] --> [ 3. Align & Decide ] --> Matches
                 k-mer/neighbor    16 kb bin hits,    15-mer anchors + chains,
-                lookups, pruning  collision check,   WFA / banded DP, mosaic
-                                  merged windows     coverage & identity
+                lookups, pruning  merged windows     WFA / banded DP, mosaic
+                                                     coverage & identity
 ```
 
 Use `--level sketch` (fast containment estimates, similar to `sourmash search --containment`), `--level locate` (candidate contig windows), or `--level align` (default: full alignments and coverage/identity decisions).
