@@ -178,11 +178,13 @@ impl QueryTable {
         scratch: &mut TableScratch,
     ) -> Result<(Self, Option<Self>), AlignmentError> {
         if build_low {
-            let (table, low) = if parallel {
+            let (mut table, mut low) = if parallel {
                 Self::split(query, circular, anchors, chains)?
             } else {
                 Self::split_serial(query, circular, anchors, chains)?
             };
+            table.query.make_ascii_uppercase();
+            low.query.make_ascii_uppercase();
             return Ok((table, Some(low)));
         }
         let shape = scan_into_kept(query, circular, anchors, chains, parallel, scratch)?;
@@ -205,6 +207,48 @@ impl QueryTable {
     #[cfg(test)]
     fn get(&self, key: u64) -> &[u32] {
         &self.occurrences[self.occurrence_range(key)]
+    }
+
+    pub(crate) fn has_kmer(&self, key: u64) -> bool {
+        !self.occurrence_range(key).is_empty()
+    }
+
+    /// The first occurrence is forward if this orientation passed the entropy test.
+    pub(crate) fn has_forward(&self, key: u64) -> bool {
+        self.occurrences[self.occurrence_range(key)]
+            .first()
+            .is_some_and(|position| position & REVERSE == 0)
+    }
+
+    /// Both strands contribute positions. A palindrome occurs twice at the same position.
+    pub(crate) fn kmer_span(&self, key: u64) -> Option<(u32, u32, usize)> {
+        let range = self.occurrence_range(key);
+        if range.is_empty() {
+            return None;
+        }
+        let positions = &self.occurrences[range.clone()];
+        let codes = &self.left[range];
+        let (mut first, mut last) = (u32::MAX, 0);
+        // Each preceding-base group is sorted. Long repeats need only its two endpoints.
+        let mut start = 0;
+        while start < positions.len() {
+            let code = codes[start];
+            let end = start + 1 + codes[start + 1..].partition_point(|&next| next == code);
+            first = first.min(positions[start] & !REVERSE);
+            last = last.max(positions[end - 1] & !REVERSE);
+            start = end;
+        }
+        Some((first, last, positions.len()))
+    }
+
+    /// Opposite orientations can round to different sides of an entropy threshold.
+    pub(crate) fn combined_maximum(&self, low: &Self) -> usize {
+        low.slots
+            .iter()
+            .filter(|slot| slot.key != EMPTY)
+            .fold(self.max_occurrences, |maximum, slot| {
+                maximum.max(slot.count as usize + self.multiplicity(slot.key))
+            })
     }
 
     /// Whether the Bloom-like bit filter accepts `hash`.
@@ -1013,6 +1057,7 @@ fn scan_into_kept(
     if circular && query.len() >= a {
         scratch.scanned.extend_from_slice(&query[..a - 1]);
     }
+    scratch.scanned.make_ascii_uppercase();
     let scanned = &scratch.scanned;
     let before = |start: usize| match start.checked_sub(1) {
         Some(at) => query[at],
@@ -1107,8 +1152,11 @@ impl TableShape {
             pairs.sort_unstable();
         }
         let same_kmer = |a: &KmerPair, b: &KmerPair| a.1 == b.1;
-        let distinct = pairs.chunk_by(same_kmer).count();
-        let max_occurrences = pairs.chunk_by(same_kmer).map(<[_]>::len).max().unwrap_or(0);
+        let (distinct, max_occurrences) = pairs
+            .chunk_by(same_kmer)
+            .fold((0usize, 0usize), |(count, maximum), group| {
+                (count + 1, maximum.max(group.len()))
+            });
         let slots = (distinct * 2).next_power_of_two().max(16);
         let empty = Slot {
             key: EMPTY,
@@ -1178,8 +1226,11 @@ impl TableShape {
         }
         let pairs = &scratch.kept;
         let same_kmer = |a: &KmerPair, b: &KmerPair| a.1 == b.1;
-        let distinct = pairs.chunk_by(same_kmer).count();
-        let max_occurrences = pairs.chunk_by(same_kmer).map(<[_]>::len).max().unwrap_or(0);
+        let (distinct, max_occurrences) = pairs
+            .chunk_by(same_kmer)
+            .fold((0usize, 0usize), |(count, maximum), group| {
+                (count + 1, maximum.max(group.len()))
+            });
         let slots = (distinct * 2).next_power_of_two().max(16);
         let empty = Slot {
             key: EMPTY,

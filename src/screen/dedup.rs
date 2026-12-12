@@ -5,7 +5,7 @@
 
 use super::ScreenError;
 use crate::align::{
-    Anchor, AnchorConfig, CHAINING_BYTES, Chain, DRIFT_MARGIN, FIRST_EXTENSION, QueryTable, Strand,
+    Anchor, CHAINING_BYTES, Chain, DRIFT_MARGIN, FIRST_EXTENSION, QueryTable, Strand,
     anchor_bytes_for, chain_anchor_slice, find_subslice_anchors, split_by_drift,
 };
 use crate::decide::Fragment;
@@ -303,66 +303,6 @@ struct KmerMeta {
     count: u32,
 }
 
-/// Exact base-composition entropy filter matching `align::anchors::EntropyLimit`.
-struct AnchorEntropyLimit {
-    a: usize,
-    passes: Vec<bool>,
-}
-
-impl AnchorEntropyLimit {
-    fn new(anchors: AnchorConfig) -> Self {
-        let a = usize::from(anchors.a);
-        let side = a + 1;
-        let mut passes = vec![false; side * side * side];
-        for count_a in 0..=a {
-            for count_c in 0..=a - count_a {
-                for count_g in 0..=a - count_a - count_c {
-                    let counts = [count_a, count_c, count_g, a - count_a - count_c - count_g];
-                    passes[(count_a * side + count_c) * side + count_g] =
-                        base_entropy(counts, a) >= anchors.min_entropy;
-                }
-            }
-        }
-        Self { a, passes }
-    }
-
-    #[inline(always)]
-    fn holds(&self, kmer: u64) -> bool {
-        let mask = (u64::MAX >> (64 - 2 * self.a)) & 0x5555_5555_5555_5555;
-        let (high, low) = ((kmer >> 1) & mask, kmer & mask);
-        let t = (high & low).count_ones() as usize;
-        let g = (high & !low).count_ones() as usize;
-        let c = (!high & low & mask).count_ones() as usize;
-        let side = self.a + 1;
-        self.passes[((self.a - t - g - c) * side + c) * side + g]
-    }
-}
-
-fn base_entropy(counts: [usize; 4], k: usize) -> f64 {
-    counts
-        .iter()
-        .filter(|&&count| count > 0)
-        .map(|&count| {
-            let share = count as f64 / k as f64;
-            -share * share.log2()
-        })
-        .sum()
-}
-
-/// Exact replica of `align::anchors::period`: whether `query` is a pure repeat of period <= `a`.
-fn query_is_periodic(query: &[u8], circular: bool, a: usize) -> bool {
-    if query.is_empty() || query.iter().any(|&base| base_code(base).is_none()) {
-        return false;
-    }
-    (1..=a.min(query.len())).any(|candidate| {
-        (!circular || query.len().is_multiple_of(candidate))
-            && query
-                .iter()
-                .enumerate()
-                .all(|(at, base)| base.eq_ignore_ascii_case(&query[at % candidate]))
-    })
-}
-
 /// Summary of matching `a`-mers inside a window's `[hit_lo..hit_hi]` slice.
 struct HitSliceStats {
     anchor_count: usize,
@@ -418,7 +358,7 @@ impl BatchKmerSet {
         let bases = query.bases();
         let a = config.anchors.a;
         let a_usize = usize::from(a);
-        if query_is_periodic(bases, false, a_usize) {
+        if query.table().is_periodic() {
             return None;
         }
 
@@ -439,7 +379,6 @@ impl BatchKmerSet {
         let mut filter = std::mem::take(&mut scratch.filter);
         filter.clear();
         filter.resize(filter_words, 0u64);
-        let entropy = (!low_complexity_walks).then(|| AnchorEntropyLimit::new(config.anchors));
         let stride = usize::from(config.anchors.stride);
         let mut max_occurrences = 0usize;
         let mut max_silent_acgt_run = 0u64;
@@ -467,9 +406,7 @@ impl BatchKmerSet {
                 let mut silent_start = 0usize;
                 silent_phase.fill(0);
                 kmers(run, a, |kmer| {
-                    if let Some(ref limit) = entropy
-                        && !limit.holds(kmer.forward)
-                    {
+                    if !low_complexity_walks && !query.table().has_forward(kmer.forward) {
                         return;
                     }
                     let silent_end = kmer.position + a_usize - 1;

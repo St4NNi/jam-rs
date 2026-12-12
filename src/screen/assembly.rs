@@ -19,7 +19,7 @@ use super::{RetainedContig, ScreenConfig, ScreenError, write_contigs, write_reta
 use crate::decide::Fragment;
 use crate::index::{ColorSets, Shard};
 use crate::loss::MissModel;
-use crate::search::QueryKmers;
+use crate::search::{AlignStageWorkspace, QueryKmers};
 use crate::search::{SearchControl, Stopped, install};
 use crate::seeds::Seeder;
 use crate::storage::lock;
@@ -64,6 +64,7 @@ pub struct Screener<'a> {
     anchor_budget: Arc<AnchorBudget>,
     /// Reusable per-worker batch scratches avoiding repeated oversize `mmap`/`munmap` churn.
     scratches: Mutex<Vec<BatchScratch>>,
+    align_pool: AlignStageWorkspace,
     /// The threads that survey and align the batches, when the caller is not one of them.
     pool: Option<&'a rayon::ThreadPool>,
 }
@@ -195,6 +196,7 @@ impl<'a> Screener<'a> {
             admission,
             anchor_budget,
             scratches: Mutex::default(),
+            align_pool: AlignStageWorkspace::default(),
             pool: None,
         })
     }
@@ -511,6 +513,7 @@ impl<'a> Screener<'a> {
             dedup_windows: self.config.dedup_windows,
             admission: &self.admission,
             anchor_budget: &self.anchor_budget,
+            align_pool: &self.align_pool,
             control,
         };
         let mut ready = Vec::new();

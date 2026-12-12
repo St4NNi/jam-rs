@@ -51,6 +51,7 @@ pub(super) struct BatchAlignment<'a> {
     pub dedup_windows: bool,
     pub admission: &'a MemoryAdmission,
     pub anchor_budget: &'a Arc<AnchorBudget>,
+    pub align_pool: &'a AlignStageWorkspace,
     pub control: SearchControl<'a>,
 }
 
@@ -285,9 +286,10 @@ impl BatchAlignment<'_> {
             jobs.push(Stage3Job::GroupRep(group_id));
         }
 
+        let workspace = self.align_pool;
         let job_results: Vec<Result<Stage3JobOut, ScreenError>> = jobs
             .par_iter()
-            .map_init(AlignStageWorkspace::default, |workspace, job| match *job {
+            .map(|job| match *job {
                 Stage3Job::DirectCandidate(index) => {
                     let outcome = self.align_single_first_pass(
                         &batch,
@@ -402,7 +404,7 @@ impl BatchAlignment<'_> {
         if !fallbacks.is_empty() {
             let fallback_results: Vec<Result<(usize, FirstPass), ScreenError>> = fallbacks
                 .par_iter()
-                .map_init(AlignStageWorkspace::default, |workspace, &index| {
+                .map(|&index| {
                     let outcome = self.align_single_first_pass(
                         &batch,
                         &query,
@@ -485,7 +487,6 @@ impl BatchAlignment<'_> {
         } = pending;
         let mut turned = Vec::new();
         let mut work = FragmentWork::default();
-        let align_workspace = AlignStageWorkspace::default();
         for retry in retries {
             let (fragments, retry_align, limited) = self.retry_located(
                 &batch,
@@ -495,7 +496,7 @@ impl BatchAlignment<'_> {
                 retry.align,
                 threads,
                 pool,
-                &align_workspace,
+                self.align_pool,
             )?;
             turned.extend(fragments);
             work.align.add(&retry_align);

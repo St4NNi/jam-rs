@@ -90,9 +90,8 @@ impl PreparedQuery {
         if query.is_empty() {
             return Err(AlignStageError::EmptyQuery);
         }
-        let bases = query.to_ascii_uppercase();
         let (table, low) = QueryTable::build_into(
-            &bases,
+            query,
             circular,
             config.anchors,
             config.chains,
@@ -125,6 +124,10 @@ impl PreparedQuery {
     /// The anchor and chaining table built for this query.
     pub(crate) fn table(&self) -> &QueryTable {
         &self.table
+    }
+
+    pub(crate) fn low_table(&self) -> Option<&QueryTable> {
+        self.low.as_ref()
     }
 
     /// The number of query bases.
@@ -167,6 +170,26 @@ mod tests {
         let mut other = config;
         other.anchors.a = 17;
         assert!(homopolymer.check(&other).is_err());
+    }
+
+    #[test]
+    fn scratch_uppercase() {
+        let config = AlignStageConfig::default();
+        let mut scratch = TableScratch::default();
+        let bases = b"acgtacgtacgtacgtRYaaaaaaaaaaaaaaaa";
+        for low in [false, true] {
+            for circular in [false, true] {
+                let built =
+                    PreparedQuery::build_into(bases, circular, &config, low, false, &mut scratch)
+                        .unwrap();
+                assert_eq!(built.bases(), bases.to_ascii_uppercase());
+                assert_eq!(
+                    built.low.as_ref().map(QueryTable::query),
+                    low.then(|| built.bases())
+                );
+                built.recycle(&mut scratch);
+            }
+        }
     }
 
     #[test]

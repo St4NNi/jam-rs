@@ -99,7 +99,11 @@ impl AlignStageWorkspace {
         let idle = || lock(&self.idle);
         let mut buffers = idle().pop().unwrap_or_default();
         let result = work(&mut buffers);
-        idle().push(buffers);
+        let limit = 2 * rayon::current_num_threads();
+        let mut idle = idle();
+        if idle.len() < limit {
+            idle.push(buffers);
+        }
         result
     }
 }
