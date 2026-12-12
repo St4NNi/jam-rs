@@ -5,6 +5,7 @@
 use crate::index::{AtPath, IndexError, OverflowFilter, SEED_HEADER_BYTES, SeedFile, bloom_place};
 #[cfg(target_arch = "x86_64")]
 use crate::index::{BLOOM_SALTS as SALTS, bloom_hash};
+use crate::index::{LoadPlan, Location, Shard, ShardOptions};
 use crate::seeds::{HASH_BATCH, KeyWidths, SeedScheme, Seeder};
 use crate::storage::{LocalFile, MappedFile, ReadAt};
 use rayon::prelude::*;
@@ -157,14 +158,16 @@ impl Layout {
 
     /// The layout of the filters of the shard with the seeds `seed_file`.
     fn of_shard(seed_file: &SeedFile, count: u64) -> Result<Self, IndexError> {
+        Self::dimensions(identity(seed_file), seed_file.widths(), count)
+    }
+
+    fn dimensions(wanted: Identity, widths: KeyWidths, count: u64) -> Result<Self, IndexError> {
         let invalid = || IndexError::Input("invalid filter dimensions".into());
+        let main = SeedFile::header_main(&wanted.index_header);
         let mut layout = Self::of(
-            seed_file
-                .main_seed_count()
-                .checked_sub(count)
-                .ok_or_else(invalid)?,
-            seed_file.bucket_bits(),
-            seed_file.widths(),
+            main.checked_sub(count).ok_or_else(invalid)?,
+            wanted.bucket_bits,
+            widths,
         )
         .ok_or_else(invalid)?;
         layout.file_bytes = layout
@@ -323,6 +326,63 @@ impl KeyFilter {
         ram_budget: u64,
         warn: impl FnOnce(String),
     ) -> Result<Option<Self>, IndexError> {
+        let wanted = identity(seed_file);
+        let scheme = seed_file.scheme()?;
+        let mut filter = Self::load(index, wanted, scheme, limit, ram_budget, warn)?;
+        if let Some(filter) = &mut filter {
+            filter.overflow = Arc::clone(&seed_file.overflow_filter);
+        }
+        Ok(filter)
+    }
+
+    pub(crate) fn open_shard(
+        index: &Path,
+        options: &ShardOptions,
+    ) -> Result<(Shard, Result<Option<Self>, IndexError>), IndexError> {
+        let location = Location::File(index.to_owned());
+        let head = location.head()?;
+        let scheme = head.manifest.parameters.scheme;
+        let wanted = Identity {
+            bucket_bits: head.manifest.parameters.bucket_bits.into(),
+            seeds: head.manifest.stored_seeds,
+            index_header: head.header,
+        };
+        let tmpfs = LocalFile::open(index).is_ok_and(|file| file.is_tmpfs());
+        let plan = LoadPlan::choose(&head, tmpfs, options.ram_budget);
+        let budget = options.ram_budget - plan.ram_bytes;
+        let mut options = options.clone();
+        options.ram_budget = plan.ram_bytes;
+        let open = || Shard::open_with_head(&location, &options, head);
+        let warn = |warning| eprintln!("jam: warning: {warning}");
+        let load = || Self::load(index, wanted, scheme, FILTER_WARNING_BYTES, budget, warn);
+        let (shard, filter) = if rayon::current_thread_index().is_some() {
+            rayon::join(open, load)
+        } else {
+            (open(), load())
+        };
+        let shard = shard?;
+        let filter = filter.and_then(|mut filter| {
+            if let Some(filter) = &mut filter {
+                if identity(shard.seed_file()) != wanted {
+                    return Err(IndexError::Format(
+                        "filter was built for another index".into(),
+                    ));
+                }
+                filter.overflow = Arc::clone(&shard.seed_file().overflow_filter);
+            }
+            Ok(filter)
+        });
+        Ok((shard, filter))
+    }
+
+    fn load(
+        index: &Path,
+        wanted: Identity,
+        scheme: SeedScheme,
+        limit: u64,
+        ram_budget: u64,
+        warn: impl FnOnce(String),
+    ) -> Result<Option<Self>, IndexError> {
         let path = Self::path_of(index);
         let file = match std::fs::File::open(&path) {
             Ok(file) => file,
@@ -330,7 +390,6 @@ impl KeyFilter {
             Err(source) => return Err(IndexError::File { path, source }),
         };
         let failed = |why: &str| IndexError::Format(format!("{} {why}", path.display()));
-        let wanted = identity(seed_file);
         let local = LocalFile::open(&path).ok();
         let preload = local
             .as_ref()
@@ -349,12 +408,16 @@ impl KeyFilter {
             }
             map
         };
-        let scheme = seed_file.scheme()?;
+        #[cfg(target_os = "linux")]
+        if !preload {
+            let _ = map.advise(memmap2::Advice::Sequential);
+        }
         let Some(head) = map.get(..HEADER_BYTES) else {
             return Err(failed("is cut short"));
         };
         let count = u64::from_le_bytes(head[52..60].try_into().unwrap());
-        let layout = Layout::of_shard(seed_file, count).map_err(|_| failed("is damaged"))?;
+        let layout = Layout::dimensions(wanted, scheme.tier_widths(), count)
+            .map_err(|_| failed("is damaged"))?;
         let crcs = read_header(&map, wanted, &layout).map_err(failed)?;
         if map.len() as u64 != layout.file_bytes {
             return Err(failed("is cut short"));
@@ -391,11 +454,15 @@ impl KeyFilter {
                 .iter()
                 .map(|bytes| u64::from_le_bytes(*bytes)),
         );
+        #[cfg(target_os = "linux")]
+        if !preload {
+            let _ = map.advise(memmap2::Advice::Random);
+        }
         Ok(Some(Self {
             bits,
             blocks: Blocks::Mapped(map),
             scheme,
-            overflow: Arc::clone(&seed_file.overflow_filter),
+            overflow: Arc::default(),
             exceptions: Vec::new(),
             layout,
             use_avx2: has_avx2(),
@@ -1283,6 +1350,20 @@ mod tests {
         let path = KeyFilter::write(&index_one, seeds_one, u64::MAX, drop).unwrap();
         std::fs::copy(&path, KeyFilter::path_of(&index_two)).unwrap();
         assert!(KeyFilter::open(&index_two, seeds_two, u64::MAX, drop).is_err());
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let options = ShardOptions {
+                ram_budget: 1 << 20,
+                ..Default::default()
+            };
+            let (_, wrong) = KeyFilter::open_shard(&index_two, &options).unwrap();
+            assert!(wrong.is_err());
+            let (_, right) = KeyFilter::open_shard(&index_one, &options).unwrap();
+            assert!(right.unwrap().is_some());
+        });
         assert!(
             KeyFilter::open(&index_one, seeds_one, u64::MAX, drop)
                 .unwrap()

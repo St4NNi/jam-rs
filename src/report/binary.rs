@@ -204,6 +204,8 @@ pub struct BinaryScreenWriter<W: Write> {
     block_contigs_map: RandomMap<String, u32>,
     block_contigs: Vec<String>,
     entry_buf: Vec<u8>,
+    contig_ids: Vec<u32>,
+    raw: Vec<u8>,
     entry_count: u32,
     entry_blocks_written: u32,
     summaries: Vec<WireSummary>,
@@ -229,6 +231,8 @@ impl<W: Write> BinaryScreenWriter<W> {
             block_contigs_map: RandomMap::new(),
             block_contigs: Vec::new(),
             entry_buf: Vec::new(),
+            contig_ids: Vec::new(),
+            raw: Vec::new(),
             entry_count: 0,
             entry_blocks_written: 0,
             summaries: Vec::new(),
@@ -267,16 +271,16 @@ impl<W: Write> BinaryScreenWriter<W> {
         let location = (self.entry_blocks_written, self.entry_count);
         let plasmid_id = self.entries_dict.intern(&entry.entry);
         let assembly_id = self.assemblies_dict.intern(&entry.assembly);
-        let contig_name_ids: Vec<u32> = entry
-            .contigs
-            .iter()
-            .map(|c| self.intern_block_contig(&c.name))
-            .collect();
+        self.contig_ids.clear();
+        for contig in &entry.contigs {
+            let id = self.intern_block_contig(&contig.name);
+            self.contig_ids.push(id);
+        }
         encode_entry(
             entry,
             plasmid_id,
             assembly_id,
-            &contig_name_ids,
+            &self.contig_ids,
             &mut self.entry_buf,
         );
         self.entry_count += 1;
@@ -340,7 +344,8 @@ impl<W: Write> BinaryScreenWriter<W> {
         if !self.entries_dict.has_pending() && !self.assemblies_dict.has_pending() {
             return Ok(());
         }
-        let mut raw = Vec::new();
+        let mut raw = std::mem::take(&mut self.raw);
+        raw.clear();
         let mut total = 0u32;
         for table in [&mut self.entries_dict, &mut self.assemblies_dict] {
             put_var_u64(table.pending.len() as u64, &mut raw);
@@ -351,7 +356,9 @@ impl<W: Write> BinaryScreenWriter<W> {
                 raw.extend_from_slice(bytes);
             }
         }
-        self.write_block(BlockKind::Dictionary, total, &raw)
+        self.write_block(BlockKind::Dictionary, total, &raw)?;
+        self.raw = raw;
+        Ok(())
     }
 
     fn flush_entries(&mut self) -> Result<(), BinaryError> {
@@ -359,7 +366,8 @@ impl<W: Write> BinaryScreenWriter<W> {
             return Ok(());
         }
         self.flush_dictionary()?;
-        let mut raw = Vec::with_capacity(16 + self.entry_buf.len());
+        let mut raw = std::mem::take(&mut self.raw);
+        raw.clear();
         put_var_u64(self.block_contigs.len() as u64, &mut raw);
         for name in self.block_contigs.drain(..) {
             let bytes = name.as_bytes();
@@ -373,7 +381,9 @@ impl<W: Write> BinaryScreenWriter<W> {
         self.entry_buf.clear();
         self.entry_count = 0;
         self.entry_blocks_written += 1;
-        self.write_block(BlockKind::Entries, count, &raw)
+        self.write_block(BlockKind::Entries, count, &raw)?;
+        self.raw = raw;
+        Ok(())
     }
 
     fn flush_summaries(&mut self) -> Result<(), BinaryError> {

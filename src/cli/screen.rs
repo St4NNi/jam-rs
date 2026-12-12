@@ -9,21 +9,20 @@ use super::{CliError, output_writer, read_list};
 use crate::RandomMap;
 use crate::report::BinaryScreenWriter;
 use crate::screen::{
-    AcceptFilter, AssemblyFailure, AssemblySummary, CompactEntry, FILTER_WARNING_BYTES, KeyFilter,
-    ScreenConfig, ScreenEntry, Screener,
+    AcceptFilter, AssemblyFailure, AssemblySummary, CompactEntry, KeyFilter, ScreenConfig,
+    ScreenEntry, Screener,
 };
 use crate::search::{SearchControl, Stopped};
+use crate::storage::lock;
 use clap::{Args, ValueEnum};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::sync_channel;
 
 /// Maximum threads per Rayon pool; larger thread counts split across independent pools when
 /// screening multiple assemblies to avoid cross-core work-stealing contention.
 const POOL_THREADS: usize = 16;
-
-/// Maximum assemblies kept open concurrently per pool to keep cores saturated without bloating RAM.
-const MAX_CONCURRENT_ASSEMBLIES: usize = 3;
 
 /// Records held between the screening threads and the writer.
 const RECORD_QUEUE: usize = 64;
@@ -99,6 +98,25 @@ enum Line {
     Entry(ScreenEntry),
     Summary(AssemblySummary),
     Failure(AssemblyFailure),
+    Json(Vec<u8>, bool),
+}
+
+impl Line {
+    fn encode(self, format: ScreenFormat, mut bytes: Vec<u8>) -> Result<Self, serde_json::Error> {
+        bytes.clear();
+        let failed = matches!(self, Self::Failure(_));
+        match self {
+            Self::Entry(entry) if format == ScreenFormat::Compact => {
+                serde_json::to_writer(&mut bytes, &CompactEntry::from(entry))?
+            }
+            Self::Entry(entry) => serde_json::to_writer(&mut bytes, &entry)?,
+            Self::Summary(summary) => serde_json::to_writer(&mut bytes, &summary)?,
+            Self::Failure(failure) => serde_json::to_writer(&mut bytes, &failure)?,
+            Self::Json(..) => unreachable!(),
+        }
+        bytes.push(b'\n');
+        Ok(Self::Json(bytes, failed))
+    }
 }
 
 /// Screens every assembly of the list on the threads and writes the records as they come, on
@@ -144,31 +162,28 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
     let ram_budget = screen_budget(free_room(), pool_count);
     let mut storage = ShardStorage::new()?;
     storage.set_ram_load(ram_budget, false);
-    let paths = std::slice::from_ref(&args.index);
-    let mut shards = pools[0].install(|| storage.open_all(paths, &CacheArgs::default(), false))?;
-    let shard = shards
-        .pop()
-        .ok_or_else(|| CliError::Usage("no shard".into()))?;
-    // A local index may have a filter file, which saves building the seed key filter.
     let index = &args.index;
-    let filter_budget = ram_budget.saturating_sub(shard.ram_bytes());
-    let filter = if is_s3(index) {
-        None
+    let (shard, filter) = if is_s3(index) {
+        let paths = std::slice::from_ref(index);
+        let mut shards =
+            pools[0].install(|| storage.open_all(paths, &CacheArgs::default(), false))?;
+        let shard = shards
+            .pop()
+            .ok_or_else(|| CliError::Usage("no shard".into()))?;
+        (shard, None)
     } else {
-        let warn = |warning| eprintln!("jam: warning: {warning}");
-        let opened = pools[0].install(|| {
-            KeyFilter::open_with(
-                index,
-                shard.seed_file(),
-                FILTER_WARNING_BYTES,
-                filter_budget,
-                warn,
-            )
-        });
-        opened.unwrap_or_else(|why| {
+        let options = storage.local_options(ram_budget);
+        let (shard, opened) = pools[0]
+            .install(|| KeyFilter::open_shard(index, &options))
+            .map_err(|source| CliError::Shard {
+                path: index.clone(),
+                source,
+            })?;
+        let filter = opened.unwrap_or_else(|why| {
             eprintln!("jam: not using the filter file: {why}; building the filter instead");
             None
-        })
+        });
+        (shard, filter)
     };
     // Process-wide stage-3 memory budget; `Screener`'s memory admission coordinates concurrent
     // limit-raising retries across open assemblies so one raise can use full room without OOM.
@@ -179,6 +194,8 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
         _ if filter.is_some() => Screener::new_with(&shard, config, filter)?,
         _ => pool_of(threads)?.install(|| Screener::new_with(&shard, config, filter))?,
     };
+    let screener = screener.with_feeders(threads);
+    let buffers = Mutex::new(Vec::new());
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let mut writer = output_writer(args.output.as_deref())?;
@@ -189,15 +206,10 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
         // Feeder threads stay outside their Rayon pool so `MemoryAdmission` retries never block
         // pool workers.
         for pool in &pools {
-            let p_threads = pool.current_num_threads();
-            let feeders = if pool_count == 1 {
-                p_threads
-                    .div_ceil(4)
-                    .clamp(1, MAX_CONCURRENT_ASSEMBLIES)
-                    .min(assemblies.len().max(1))
-            } else {
-                2.min(assemblies.len().div_ceil(pool_count).max(1))
-            };
+            let feeders = pool
+                .current_num_threads()
+                .min(assemblies.len().div_ceil(pool_count));
+            let buffers = &buffers;
             for _ in 0..feeders {
                 let sender = sender.clone();
                 scope.spawn(move || {
@@ -205,7 +217,15 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
                         let Some(path) = take() else {
                             break;
                         };
-                        screen_one(screener, path, pool, stop, &sender);
+                        screen_one(screener, path, pool, stop, |line| {
+                            let record = if format == ScreenFormat::Bin {
+                                Ok(line)
+                            } else {
+                                let bytes = lock(buffers).pop().unwrap_or_default();
+                                line.encode(format, bytes)
+                            };
+                            sender.send(record).is_ok()
+                        });
                     }
                 });
             }
@@ -220,11 +240,13 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
                     let mut bin = BinaryScreenWriter::new(&mut writer)
                         .map_err(|e| CliError::Output(std::io::Error::other(e)))?;
                     for line in &receiver {
+                        let line = line?;
                         let is_failure = matches!(line, Line::Failure(_));
                         let result = match line {
                             Line::Entry(entry) => bin.write_entry(&entry).map(|_| ()),
                             Line::Summary(summary) => bin.write_summary(&summary),
                             Line::Failure(failure) => bin.write_failure(&failure),
+                            Line::Json(..) => unreachable!(),
                         };
                         result.map_err(|e| CliError::Output(std::io::Error::other(e)))?;
                         failed += usize::from(is_failure);
@@ -234,16 +256,13 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
                 }
                 ScreenFormat::Json | ScreenFormat::Compact => {
                     for line in &receiver {
-                        let is_failure = matches!(line, Line::Failure(_));
-                        let text = match line {
-                            Line::Entry(entry) if format == ScreenFormat::Compact => {
-                                serde_json::to_string(&CompactEntry::from(entry))?
-                            }
-                            Line::Entry(entry) => serde_json::to_string(&entry)?,
-                            Line::Summary(summary) => serde_json::to_string(&summary)?,
-                            Line::Failure(failure) => serde_json::to_string(&failure)?,
+                        let Line::Json(bytes, is_failure) = line? else {
+                            unreachable!()
                         };
-                        writeln!(writer, "{text}")?;
+                        writer.write_all(&bytes)?;
+                        if bytes.capacity() <= 256 << 10 {
+                            lock(&buffers).push(bytes);
+                        }
                         failed += usize::from(is_failure);
                     }
                 }
@@ -298,7 +317,7 @@ fn screen_one(
     path: &Path,
     pool: &rayon::ThreadPool,
     stop: &AtomicBool,
-    lines: &SyncSender<Line>,
+    send: impl Fn(Line) -> bool,
 ) {
     let name = assembly_name(path);
     let control = SearchControl {
@@ -306,22 +325,49 @@ fn screen_one(
         stop,
     };
     let mut emit = |entry| {
-        lines.send(Line::Entry(entry)).map_err(|_| {
+        if send(Line::Entry(entry)) {
+            Ok(())
+        } else {
             stop.store(true, Ordering::Relaxed);
-            Stopped::Asked.into()
-        })
+            Err(Stopped::Asked.into())
+        }
     };
     let line = match screener.screen_assembly_in(path, &name, Some(pool), control, &mut emit) {
         Ok(summary) => Line::Summary(summary),
         Err(error) => Line::Failure(AssemblyFailure::new(&name, &error)),
     };
     // A dropped receiver means the writer failed and returns its own error.
-    let _ = lines.send(line);
+    send(line);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffered_lines_agree() {
+        let mut bytes = vec![1; 1000];
+        let mut actual = Vec::new();
+        let mut expected = String::new();
+        for name in ["second", "first", "quoted\""] {
+            let summary = AssemblySummary {
+                kind: "assembly",
+                assembly: name.to_owned(),
+                ..Default::default()
+            };
+            expected.push_str(&serde_json::to_string(&summary).unwrap());
+            expected.push('\n');
+            let Line::Json(line, false) = Line::Summary(summary)
+                .encode(ScreenFormat::Json, bytes)
+                .unwrap()
+            else {
+                panic!()
+            };
+            actual.extend_from_slice(&line);
+            bytes = line;
+        }
+        assert_eq!(actual, expected.as_bytes());
+    }
 
     #[test]
     fn colliding_names_refused() {

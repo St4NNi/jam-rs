@@ -58,12 +58,31 @@ impl Batch {
         self.bases.extend_from_slice(sequence);
     }
 
+    fn subset_len(&self, pieces: &[u32]) -> usize {
+        pieces
+            .iter()
+            .map(|&i| self.pieces[i as usize].length as usize)
+            .sum::<usize>()
+            + pieces.len().saturating_sub(1) * SPACER
+    }
+
+    pub(super) fn retained_size(&self, pieces: &[u32]) -> usize {
+        if pieces.len() == self.pieces.len() {
+            self.bases.capacity() + self.pieces.capacity() * size_of::<Piece>()
+        } else {
+            self.subset_len(pieces) + pieces.len() * size_of::<Piece>()
+        }
+    }
+
     /// A batch of only the pieces with the given indices, ascending, joined again with spacers.
     pub fn subset(self, pieces: &[u32]) -> Batch {
         if pieces.len() == self.pieces.len() {
             return self;
         }
-        let mut subset = Batch::default();
+        let mut subset = Batch {
+            pieces: Vec::with_capacity(pieces.len()),
+            bases: Vec::with_capacity(self.subset_len(pieces)),
+        };
         for &index in pieces {
             let piece = self.pieces[index as usize];
             subset.add(
@@ -145,12 +164,16 @@ pub(super) fn read_batches(
         return Ok(None);
     };
     let mut contigs = AssemblyContigs::default();
-    let (mut index, mut batch) = (0, Batch::default());
+    let empty = || Batch {
+        bases: Vec::with_capacity(batch_bases.min(READ_BUFFER)),
+        pieces: Vec::new(),
+    };
+    let (mut index, mut batch) = (0, empty());
     while let Some(record) = reader.next() {
         control.check()?;
         let record = record.map_err(|error| failed(&error))?;
         let sequence = record.seq();
-        if sequence.len() < min_bases || count_acgt(&sequence) < min_bases {
+        if !enough_acgt(&sequence, min_bases) {
             contigs.skipped += 1;
             continue;
         }
@@ -172,7 +195,7 @@ pub(super) fn read_batches(
         for piece in cut_contig(contig, length, batch_bases as u64, overlap as u64) {
             let bases = &sequence[piece.offset as usize..(piece.offset + piece.length) as usize];
             if !batch.bases.is_empty() && batch.bases.len() + SPACER + bases.len() > batch_bases {
-                visit(index, std::mem::take(&mut batch))?;
+                visit(index, std::mem::replace(&mut batch, empty()))?;
                 index += 1;
             }
             batch.add(piece, bases);
@@ -202,13 +225,22 @@ pub(super) fn visit_contigs(
         control.check()?;
         let record = record.map_err(|error| failed(&error))?;
         let sequence = record.seq();
-        if sequence.len() < min_bases || count_acgt(&sequence) < min_bases {
+        if !enough_acgt(&sequence, min_bases) {
             continue;
         }
         visit(contig, record.id(), &sequence)?;
         contig += 1;
     }
     Ok(())
+}
+
+fn enough_acgt(sequence: &[u8], mut needed: usize) -> bool {
+    needed == 0
+        || sequence.len() >= needed
+            && sequence.chunks(256).any(|chunk| {
+                needed = needed.saturating_sub(count_acgt(chunk));
+                needed == 0
+            })
 }
 
 fn input_error(path: &Path, error: &dyn std::fmt::Display) -> ScreenError {
@@ -224,10 +256,7 @@ fn open_fasta(
     let mut source = BufReader::with_capacity(READ_BUFFER, file);
     let magic = source.fill_buf().map_err(|error| failed(&error))?;
     let decoded: Box<dyn Read + Send> = if magic.starts_with(&[0x1f, 0x8b]) {
-        Box::new(BufReader::with_capacity(
-            READ_BUFFER,
-            flate2::bufread::MultiGzDecoder::new(source),
-        ))
+        Box::new(flate2::bufread::MultiGzDecoder::new(source))
     } else {
         Box::new(source)
     };
@@ -243,6 +272,17 @@ mod tests {
     use super::*;
 
     type Seen = Vec<(Vec<u8>, Vec<Piece>)>;
+
+    #[test]
+    fn threshold_matches_count() {
+        let sequence = b"acGTnN".repeat(100);
+        for len in [0, 1, 255, 256, 257, 600] {
+            let count = count_acgt(&sequence[..len]);
+            for need in 0..=len + 1 {
+                assert_eq!(enough_acgt(&sequence[..len], need), count >= need);
+            }
+        }
+    }
 
     fn batches(fasta: &[u8], batch_bases: usize) -> (Seen, AssemblyContigs) {
         let directory = tempfile::tempdir().unwrap();

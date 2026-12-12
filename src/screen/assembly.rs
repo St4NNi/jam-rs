@@ -5,7 +5,7 @@
 
 use super::batch::{AssemblyContigs, Batch, ContigSink, read_batches};
 use super::decision::decide_entries;
-use super::dedup::{AnchorBudget, MemoryAdmission};
+use super::dedup::{AnchorBudget, MemoryAdmission, MemoryPermit as AlignPermit};
 use super::fragments::{
     BatchAlignment, BatchFirstPass, BatchScratch, EntryContig, FragmentWork, ScreenFragment,
 };
@@ -35,8 +35,61 @@ use std::time::Instant;
 /// 16-thread pools without wave stalls while keeping peak `PreparedQuery` memory bounded.
 const MAX_CONCURRENT_BATCHES: usize = 16;
 
-/// Maximum reusable per-worker batch scratches retained across batches and assemblies.
-const MAX_SCRATCH_POOL: usize = 32;
+struct ScreenAdmission {
+    retained: AtomicUsize,
+    cap: usize,
+    alignments: MemoryAdmission,
+    scratches: usize,
+}
+
+impl ScreenAdmission {
+    fn new(threads: usize, budget: u64) -> Self {
+        Self {
+            retained: AtomicUsize::new(0),
+            cap: (budget / 8).min(384 << 20) as usize,
+            alignments: MemoryAdmission::new(if threads >= 4 { 4 } else { 2 }),
+            scratches: threads.clamp(1, 16),
+        }
+    }
+
+    fn retain(&self, limit: usize) -> RetainGuard<'_> {
+        RetainGuard {
+            admission: self,
+            used: AtomicUsize::new(0),
+            limit,
+        }
+    }
+}
+
+struct RetainGuard<'a> {
+    admission: &'a ScreenAdmission,
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl RetainGuard<'_> {
+    fn reserve(&self, bytes: usize) -> bool {
+        if !try_reserve_bytes(&self.used, bytes, self.limit) {
+            return false;
+        }
+        if try_reserve_bytes(&self.admission.retained, bytes, self.admission.cap) {
+            return true;
+        }
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+        false
+    }
+
+    fn release(&self, bytes: usize) {
+        self.used.fetch_sub(bytes, Ordering::Relaxed);
+        self.admission.retained.fetch_sub(bytes, Ordering::Relaxed);
+    }
+}
+
+impl Drop for RetainGuard<'_> {
+    fn drop(&mut self) {
+        self.release(self.used.load(Ordering::Relaxed));
+    }
+}
 
 /// Atomically reserves `add` bytes out of `max` from a shared `AtomicUsize` retention budget.
 fn try_reserve_bytes(used: &AtomicUsize, add: usize, max: usize) -> bool {
@@ -60,6 +113,7 @@ pub struct Screener<'a> {
     filter: KeyFilter,
     /// Process-wide memory admission bounding concurrent limit-raising retries across assemblies.
     admission: MemoryAdmission,
+    screen: ScreenAdmission,
     /// Shared nonblocking budget for Pass-1 cached anchors across concurrent batches.
     anchor_budget: Arc<AnchorBudget>,
     /// Reusable per-worker batch scratches avoiding repeated oversize `mmap`/`munmap` churn.
@@ -189,6 +243,10 @@ impl<'a> Screener<'a> {
         let anchor_budget = AnchorBudget::default_shared();
         Ok(Self {
             shard,
+            screen: ScreenAdmission::new(
+                rayon::current_thread_index().map_or(1, |_| rayon::current_num_threads()),
+                config.align.memory_budget,
+            ),
             config,
             seeder,
             model,
@@ -199,6 +257,11 @@ impl<'a> Screener<'a> {
             align_pool: AlignStageWorkspace::default(),
             pool: None,
         })
+    }
+
+    pub(crate) fn with_feeders(mut self, threads: usize) -> Self {
+        self.screen = ScreenAdmission::new(threads, self.config.align.memory_budget);
+        self
     }
 
     /// Hands the batches to the threads of `pool`. A caller outside the pool then waits for its
@@ -236,13 +299,14 @@ impl<'a> Screener<'a> {
             ..AssemblySummary::default()
         };
         let started = Instant::now();
+        let retention = self.screen.retain(self.config.retained_bytes);
         let Some(SurveyedAssembly {
             contigs,
             surveyed,
             found,
             retained_batches,
             retained_contigs,
-        }) = self.survey_assembly(path, pool, control, &mut summary)?
+        }) = self.survey_assembly(path, pool, control, &mut summary, &retention)?
         else {
             return Ok(summary);
         };
@@ -274,6 +338,12 @@ impl<'a> Screener<'a> {
             return Ok(summary);
         }
         let started = Instant::now();
+        // Only feeders can wait. A Rayon worker may be needed by another permit holder.
+        let permit: Option<AlignPermit<'_>> = if rayon::current_thread_index().is_none() {
+            self.screen.alignments.acquire(1, control)?
+        } else {
+            None
+        };
         let found = self.align_assembly(
             path,
             pool,
@@ -284,6 +354,7 @@ impl<'a> Screener<'a> {
             control,
             &mut summary,
         )?;
+        drop(permit);
         let entry_contig = |key: EntryContig| self.entry_contig(key);
         let reported = decide_entries(
             found,
@@ -349,6 +420,7 @@ impl<'a> Screener<'a> {
         pool: Option<&rayon::ThreadPool>,
         control: SearchControl<'_>,
         summary: &mut AssemblySummary,
+        retention: &RetainGuard<'_>,
     ) -> Result<Option<SurveyedAssembly>, ScreenError> {
         let rule = &self.config.rule;
         let limits = SurveyLimits {
@@ -359,7 +431,6 @@ impl<'a> Screener<'a> {
         let seed_file = self.shard.seed_file();
         let survey_only = self.config.survey_only;
         let max_retained = self.config.retained_bytes;
-        let retained_bytes = AtomicUsize::new(0);
         let survey_batch = |batch: Batch| {
             let found = found_seeds(seed_file, &self.filter, &self.seeder, &batch, control)?;
             let counted = survey(&self.seeder, &batch, &found, limits, control)?;
@@ -376,12 +447,11 @@ impl<'a> Screener<'a> {
                 return Ok((counted, BatchSeeds::default(), None));
             }
             let retained = if max_retained > 0 {
-                let subset = batch.subset(&pieces);
-                let size = subset.bases.len();
-                if try_reserve_bytes(&retained_bytes, size, max_retained) {
+                let size = batch.retained_size(&pieces) + pieces.capacity() * size_of::<u32>();
+                if retention.reserve(size) {
                     Some(RetainedBatch {
+                        batch: batch.subset(&pieces),
                         original_pieces: pieces,
-                        batch: subset,
                     })
                 } else {
                     None
@@ -398,8 +468,14 @@ impl<'a> Screener<'a> {
             |id: u32, header: &[u8], sequence: &[u8]| -> Result<(), ScreenError> {
                 let mut guard = lock(&contig_buffer);
                 if let Some((list, contig_used)) = guard.as_mut() {
-                    let bytes = header.len().saturating_add(sequence.len());
-                    if try_reserve_bytes(&retained_bytes, bytes, max_retained) {
+                    let grow = if list.len() == list.capacity() {
+                        list.len().max(4)
+                    } else {
+                        0
+                    };
+                    let bytes = header.len() + sequence.len() + grow * size_of::<RetainedContig>();
+                    if retention.reserve(bytes) {
+                        list.reserve_exact(grow);
                         *contig_used = contig_used.saturating_add(bytes);
                         list.push(RetainedContig {
                             id,
@@ -410,7 +486,7 @@ impl<'a> Screener<'a> {
                         let prev = *contig_used;
                         *guard = None;
                         if prev > 0 {
-                            retained_bytes.fetch_sub(prev, Ordering::Relaxed);
+                            retention.release(prev);
                         }
                     }
                 }
@@ -718,7 +794,7 @@ impl<'a> Screener<'a> {
 
     fn return_scratch(&self, scratch: BatchScratch) {
         let mut pool = lock(&self.scratches);
-        if pool.len() < MAX_SCRATCH_POOL {
+        if pool.len() < self.screen.scratches {
             pool.push(scratch);
         }
     }
@@ -819,5 +895,29 @@ impl<'a> Screener<'a> {
         let contig_name = packed.contig_name(contig as usize)?;
         let contig_name = String::from_utf8_lossy(&contig_name);
         Ok((format!("{}/{contig_name}", record.name), length))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retention_is_shared() {
+        let screen = ScreenAdmission::new(8, 800);
+        let first = screen.retain(90);
+        {
+            let second = screen.retain(100);
+            assert!(second.reserve(80));
+            assert!(!first.reserve(21));
+            assert!(first.reserve(20));
+            second.release(5);
+            assert!(first.reserve(5));
+        }
+        assert!(first.reserve(65));
+        assert!(!first.reserve(1));
+        drop(first);
+        assert!(screen.retain(100).reserve(100));
+        assert_eq!(ScreenAdmission::new(2, u64::MAX).cap, 384 << 20);
     }
 }

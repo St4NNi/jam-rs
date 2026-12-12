@@ -59,13 +59,16 @@ pub fn run() -> Result<(), CliError> {
 /// The output of a command: the file at `path`, buffered, or the standard output.
 fn output_writer(path: Option<&Path>) -> Result<Box<dyn Write>, CliError> {
     let Some(path) = path else {
-        return Ok(Box::new(std::io::stdout()));
+        return Ok(Box::new(BufWriter::with_capacity(
+            256 << 10,
+            std::io::stdout(),
+        )));
     };
     let file = File::create(path).map_err(|source| CliError::File {
         path: path.to_path_buf(),
         source,
     })?;
-    Ok(Box::new(BufWriter::new(file)))
+    Ok(Box::new(BufWriter::with_capacity(256 << 10, file)))
 }
 
 /// The thread count of `--threads`, checked: all cores when not given.

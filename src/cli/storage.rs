@@ -199,6 +199,15 @@ impl ShardStorage {
         })
     }
 
+    pub(super) fn local_options(&self, ram_budget: u64) -> ShardOptions {
+        ShardOptions {
+            tables: Some(Arc::clone(&self.tables)),
+            ram_budget,
+            network_only: self.network_only,
+            ..ShardOptions::default()
+        }
+    }
+
     /// Open all shards with one cache. Servers warm missing plans when given a disk budget.
     /// Reopens keep the cache and use disk pins only when they still fit.
     pub(super) fn open_all(
@@ -305,12 +314,7 @@ impl ShardStorage {
             ram_budget: per_shard,
             network_only: self.network_only,
         };
-        let local = ShardOptions {
-            tables: Some(Arc::clone(&self.tables)),
-            ram_budget: per_shard,
-            network_only: self.network_only,
-            ..ShardOptions::default()
-        };
+        let local = self.local_options(per_shard);
         let open = |(path, location, head): (&PathBuf, Location, Option<(_, Option<Plan>, _)>)| {
             let shard = match head {
                 None => Shard::open_with(&location, &local),

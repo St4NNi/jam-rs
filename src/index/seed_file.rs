@@ -900,6 +900,10 @@ impl SeedFile {
         &self.header
     }
 
+    pub(crate) fn header_main(header: &[u8; SEED_HEADER_BYTES]) -> u64 {
+        u64_at(header, MAIN_SEEDS_AT).unwrap()
+    }
+
     /// Bits of a main-tier key that select a bucket.
     pub fn bucket_bits(&self) -> u32 {
         self.bucket_bits
