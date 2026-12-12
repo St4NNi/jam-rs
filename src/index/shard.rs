@@ -587,7 +587,9 @@ mod tests {
             // A second open takes the kept table itself.
             let again = shard.packed(0).unwrap();
             assert!(Arc::ptr_eq(again.table_arc(), &kept));
-            assert!(Arc::ptr_eq(again.name_ends.get().unwrap(), &ends));
+            // One name block; local files recheck the header on their first name read.
+            assert_eq!(ends.len(), 1);
+            assert!(again.name_ends.get().is_none());
         }
         let [one, two] =
             [&shards[0], &shards[1]].map(|shard| tables.get(shard.number, 0).unwrap().0);
