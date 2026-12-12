@@ -409,7 +409,7 @@ impl<'a> LocalRun<'a> {
         // One shard can trigger the pass, but all shards prepare keys and keep their results.
         (self.shared_pass || self.searchers.iter().any(benefits)).then(|| {
             self.searchers.iter().fold(0u64, |total, searcher| {
-                total.saturating_add(searcher.lookup_bound(
+                total.saturating_add(searcher.filtered_bound(
                     length,
                     self.args.circular,
                     &self.config,
@@ -571,9 +571,18 @@ impl<'a> LocalRun<'a> {
         let pairs: Vec<(&[u8], bool)> = (batch.iter())
             .map(|(_, sequence)| (sequence.as_slice(), self.args.circular))
             .collect();
+        let mut remaining = batch_keys(self.plan.batch);
         let mut prepared: Vec<Vec<Option<PreparedKmers>>> = (self.searchers.iter())
             .map(|searcher| match (shares, batch.len()) {
-                (true, 2..) => install(self.pool, || searcher.prepare_kmers(&pairs, &self.config)),
+                (true, 2..) => {
+                    let prepared = install(self.pool, || {
+                        searcher.prepare_batch(&pairs, &self.config, remaining)
+                    });
+                    if let Some(shared) = prepared.iter().flatten().next() {
+                        remaining = remaining.saturating_sub(shared.held_keys());
+                    }
+                    prepared
+                }
                 _ => batch.iter().map(|_| None).collect(),
             })
             .collect();
@@ -850,7 +859,7 @@ fn each_query(
     }
 }
 
-/// Each lookup can leave one distinct key and its stored seed in each shard's batch.
+/// Each filtered key can leave one stored seed and a membership bitset in its shard.
 /// The budget counts these together across all shards.
 fn batch_keys(bytes: u64) -> u64 {
     bytes / 32
@@ -858,7 +867,7 @@ fn batch_keys(bytes: u64) -> u64 {
 
 /// Calls `search` with batches of query records (name, the first word of the id, and bases), in
 /// file order, and whether they share a lookup pass, and sums the incomplete queries it returns.
-/// A batch holds queries whose `lookups` (their most distinct seed keys) sum to at most the keys
+/// A batch holds queries whose estimated filtered lookups sum to at most the keys
 /// of `budget`, or queries without a pass (`lookups` gives `None`), and in both cases of at most
 /// its bases together, or one query; with no keys every query is alone. Fails on a file without
 /// records.
@@ -1421,7 +1430,7 @@ mod tests {
         let length = query.len() as u64;
         assert!(!searchers[0].shares_lookups(length, false, &config));
         assert!(searchers[1].shares_lookups(length, false, &config));
-        let bound = searchers[0].lookup_bound(length, false, &config);
+        let bound = searchers[0].filtered_bound(length, false, &config);
         assert_eq!(run.shared_pass_lookups(&query), Some(2 * bound));
     }
 

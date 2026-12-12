@@ -161,6 +161,10 @@ impl PreparedKmers {
         lock(&self.seeds).clone()
     }
 
+    pub(crate) fn held_keys(&self) -> u64 {
+        self.held().map_or(0, |seeds| seeds.held.len() as u64)
+    }
+
     /// Whether the held seeds of the batch are still kept, in tests.
     #[cfg(test)]
     pub(super) fn holds_seeds(&self) -> bool {
@@ -592,22 +596,34 @@ impl<'a> Searcher<'a> {
     }
 
     fn lookup_reservation(&self, bound: u64, threads: usize, shards: usize) -> u64 {
+        let filtered = self.seeder.scheme().gate_ranks != 0 && shards != 0;
+        lookups_bytes(self.filtered_keys(bound, shards), threads, filtered)
+    }
+
+    fn filtered_keys(&self, bound: u64, shards: usize) -> u64 {
         let gate = self.seeder.scheme().gate_ranks;
         if gate == 0 || shards == 0 {
-            return lookups_bytes(bound, threads, false);
+            return bound;
         }
-        // Allow the gate's share plus half a percent per filter. The limit is enforced on growth.
         let share = (f64::from(gate) / 8192.0 + shards as f64 * 0.005).min(1.0);
-        let estimated = ((bound as f64 * share).ceil() as u64).min(bound);
-        lookups_bytes(estimated, threads, true)
+        ((bound as f64 * share).ceil() as u64).min(bound)
+    }
+
+    /// Estimated keys after one shard's filter. Buffer growth enforces the actual limit.
+    pub(crate) fn filtered_bound(&self, length: u64, circular: bool, config: &SearchConfig) -> u64 {
+        self.filtered_keys(self.lookup_bound(length, circular, config), 1)
     }
 
     /// Whether a query of `length` bases gains from a shared lookup pass: when its own pass could
     /// read more sketch bytes than making its lookups again costs, at `SKETCH_BYTES_PER_LOOKUP`.
     pub fn shares_lookups(&self, length: u64, circular: bool, config: &SearchConfig) -> bool {
         let sketch = self.shard.seed_file().sketch_part();
-        let bound = self.lookup_bound(length, circular, config);
-        sketch.end - sketch.start >= bound.saturating_mul(SKETCH_BYTES_PER_LOOKUP)
+        let keys = self.filtered_bound(length, circular, config);
+        Self::share_sketch(sketch.end - sketch.start, keys)
+    }
+
+    fn share_sketch(bytes: u64, keys: u64) -> bool {
+        bytes >= keys.saturating_mul(SKETCH_BYTES_PER_LOOKUP)
     }
 
     /// Make shared lookups without filtering them for a particular set of shards.
@@ -699,6 +715,15 @@ impl<'a> Searcher<'a> {
         queries: &[(&[u8], bool)],
         config: &SearchConfig,
     ) -> Vec<Option<PreparedKmers>> {
+        self.prepare_batch(queries, config, u64::MAX)
+    }
+
+    pub(crate) fn prepare_batch(
+        &self,
+        queries: &[(&[u8], bool)],
+        config: &SearchConfig,
+        limit: u64,
+    ) -> Vec<Option<PreparedKmers>> {
         let pass = || {
             let start = PartStart::now();
             let (mut keys, mut counts) = (Vec::new(), Vec::with_capacity(queries.len()));
@@ -710,13 +735,16 @@ impl<'a> Searcher<'a> {
                 let length = query.len() as u64;
                 let plan = self.plan(length, circular, config);
                 let index = Some(self.shard.seed_file());
-                let count = QueryKmers::append_keys(
+                let Some(count) = QueryKmers::append_keys(
                     &self.seeder,
                     query,
                     circular,
                     (&plan, index),
                     &mut keys,
-                );
+                    limit,
+                ) else {
+                    return Ok(vec![None; queries.len()]);
+                };
                 counts.push(Some(count));
             }
             let held = held_seeds_filtered(self.shard.seed_file(), keys)?;
@@ -1943,6 +1971,35 @@ mod tests {
                 assert_eq!(searcher.plan(length, circular, &config), plan);
             }
         }
+    }
+
+    #[test]
+    fn filtered_pass_fits() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = random_bases(&mut rng(117), 900);
+        let shard = crate::test_support::shard_with_scheme(
+            directory.path(),
+            &[vec![data.clone()]],
+            SeedScheme::default(),
+        );
+        let searcher = Searcher::new(&shard).unwrap();
+        let mut config = SearchConfig::default();
+        config.rule.min_identity = 0.8;
+        let length = data.len() as u64;
+        let raw = searcher.lookup_bound(length, false, &config);
+        let keys = searcher.filtered_bound(length, false, &config);
+        let sketch = 920_000_000;
+        assert_eq!(raw, 10_432_800);
+        assert!(!Searcher::share_sketch(sketch, raw));
+        assert!(Searcher::share_sketch(sketch, keys), "{keys}");
+        assert_eq!(keys, (raw * 13).div_ceil(100));
+        let queries = [(data.as_slice(), false); 2];
+        assert!(
+            searcher
+                .prepare_batch(&queries, &config, 1)
+                .iter()
+                .all(Option::is_none)
+        );
     }
 
     #[test]

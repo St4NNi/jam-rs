@@ -222,7 +222,8 @@ impl QueryKmers {
         plan: (&LookupPlan, Option<&SeedFile>),
     ) -> (u64, Vec<u64>) {
         let mut keys = Vec::new();
-        let count = Self::append_keys(seeder, query, circular, plan, &mut keys);
+        let count = Self::append_keys(seeder, query, circular, plan, &mut keys, u64::MAX)
+            .expect("unlimited key count");
         crate::radix::sort_u64(&mut keys);
         keys.dedup();
         (count, keys)
@@ -235,25 +236,40 @@ impl QueryKmers {
         circular: bool,
         (plan, index): (&LookupPlan, Option<&SeedFile>),
         keys: &mut Vec<u64>,
-    ) -> u64 {
+        limit: u64,
+    ) -> Option<u64> {
         let (scanned, _) = scanned(seeder, query, circular);
         let chunk = chunk_positions(seeder, plan);
         let filter = index.map_or(LookupFilter::None, LookupFilter::Overflow);
-        let pieces: Vec<LookupSink<u64>> = (0..query.len().div_ceil(chunk))
-            .into_par_iter()
-            .map(|index| {
-                let start = index * chunk;
-                let positions = start..(start + chunk).min(query.len());
-                chunk_lookups(seeder, &scanned, (plan, filter), positions)
-            })
-            .collect();
-        keys.reserve(pieces.iter().map(|piece| piece.kept.len()).sum());
+        let workers = rayon::current_num_threads();
         let mut count = 0;
-        for piece in pieces {
-            count += piece.made.all;
-            keys.extend(piece.kept);
+        let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        for first in (0..query.len()).step_by(chunk * workers) {
+            let pieces: Vec<LookupSink<u64>> =
+                (0..(query.len() - first).div_ceil(chunk).min(workers))
+                    .into_par_iter()
+                    .map(|index| {
+                        let start = first + index * chunk;
+                        let positions = start..(start + chunk).min(query.len());
+                        chunk_lookups(seeder, &scanned, (plan, filter), positions)
+                    })
+                    .collect();
+            let needed = pieces
+                .iter()
+                .try_fold(keys.len(), |n, piece| n.checked_add(piece.kept.len()))?;
+            if needed > limit {
+                return None;
+            }
+            if needed > keys.capacity() {
+                let target = keys.capacity().saturating_mul(2).max(needed).min(limit);
+                keys.reserve_exact(target - keys.len());
+            }
+            for piece in pieces {
+                count += piece.made.all;
+                keys.extend(piece.kept);
+            }
         }
-        count
+        Some(count)
     }
 
     /// The table of a query of `length` bases with `exact` query k-mers, from the `lookups`
