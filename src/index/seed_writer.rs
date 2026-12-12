@@ -119,18 +119,8 @@ struct FinishedDirectPart {
 /// Writes a seeds file; main buckets arrive in ascending order, then overflow buckets in ascending
 /// order. Main and overflow sketch buckets stream directly into the final file.
 pub(crate) struct SeedWriter {
-    shape: SeedFileShape,
-    out: StreamOutput,
-    main_sketch: Option<StreamDirectPart>,
-    finished_main_sketch: Option<FinishedDirectPart>,
-    overflow_sketch: Option<StreamDirectPart>,
-    locators: Option<(StreamDirectPart, LocatorFile)>,
-    overflow_locators: Option<(StreamDirectPart, LocatorFile)>,
-    next_bucket: usize,
-    next_overflow_bucket: usize,
-    main_seeds: u64,
-    overflow_seeds: u64,
-    locations: u64,
+    writer: StreamingSeedWriter,
+    locators: Option<TierPair<LocatorFile>>,
     _temporary: Option<tempfile::TempDir>,
 }
 
@@ -145,7 +135,6 @@ impl SeedWriter {
         if !PAGE_BITS.contains(&shape.page_bits) {
             return Err(IndexError::Input("pages must be 64 bytes to 64 KiB".into()));
         }
-        let has_overflow = shape.overflow_bucket_bits > 0;
         let temporary = shape
             .locators
             .then(|| {
@@ -155,33 +144,16 @@ impl SeedWriter {
                     .at(temporary_directory)
             })
             .transpose()?;
-        let temporary_part = |path| {
-            LocatorFile::create(path).map(|file| (StreamDirectPart::new(0, shape.page_bits), file))
-        };
         let locators = temporary
             .as_ref()
-            .map(|dir| temporary_part(dir.path().join("locators")))
+            .map(|directory| {
+                LocatorFile::create(directory.path().join("locators"))
+                    .map(|file| TierPair::new(file, 0, shape, true))
+            })
             .transpose()?;
-        let overflow_locators = temporary
-            .as_ref()
-            .filter(|_| has_overflow)
-            .map(|dir| temporary_part(dir.path().join("overflow-locators")))
-            .transpose()?;
-        let out = StreamOutput::new(SeedSink::file(path)?, shape.page_bits)?;
-        let main_start = out.written;
         Ok(Self {
-            shape,
-            out,
-            main_sketch: Some(StreamDirectPart::new(main_start, shape.page_bits)),
-            finished_main_sketch: None,
-            overflow_sketch: None,
+            writer: StreamingSeedWriter::create_file(path, shape)?,
             locators,
-            overflow_locators,
-            next_bucket: 0,
-            next_overflow_bucket: 0,
-            main_seeds: 0,
-            overflow_seeds: 0,
-            locations: 0,
             _temporary: temporary,
         })
     }
@@ -193,16 +165,8 @@ impl SeedWriter {
         sketch: &[u8],
         locators: &[u8],
     ) -> Result<(), IndexError> {
-        if self.finished_main_sketch.is_some()
-            || bucket < self.next_bucket
-            || bucket >= 1 << self.shape.bucket_bits
-        {
-            return Err(IndexError::format("seeds buckets out of order"));
-        }
-        while self.next_bucket < bucket {
-            self.push_one(&[], &[])?;
-        }
-        self.push_one(sketch, locators)
+        self.writer.push_sketch_bucket(bucket, sketch)?;
+        self.push_locators(false, bucket, locators)
     }
 
     /// Appends the overflow sketch and locator buckets of `bucket`; skipped buckets are empty.
@@ -213,63 +177,20 @@ impl SeedWriter {
         sketch: &[u8],
         locators: &[u8],
     ) -> Result<(), IndexError> {
-        if self.shape.overflow_bucket_bits == 0
-            || bucket < self.next_overflow_bucket
-            || bucket >= 1 << self.shape.overflow_bucket_bits
-        {
-            return Err(IndexError::format("seeds overflow buckets out of order"));
-        }
-        if self.finished_main_sketch.is_none() {
-            self.finish_main_tier()?;
-        }
-        while self.next_overflow_bucket < bucket {
-            self.push_one_overflow(&[], &[])?;
-        }
-        self.push_one_overflow(sketch, locators)
+        self.writer.push_overflow_sketch(bucket, sketch)?;
+        self.push_locators(true, bucket, locators)
     }
 
-    fn push_one(&mut self, sketch: &[u8], locators: &[u8]) -> Result<(), IndexError> {
-        self.main_seeds += u64::from(u32_at(sketch, 0).unwrap_or_default());
-        if let Some(part) = &mut self.main_sketch {
-            part.push(sketch, &mut self.out)?;
+    fn push_locators(
+        &mut self,
+        overflow: bool,
+        bucket: usize,
+        bytes: &[u8],
+    ) -> Result<(), IndexError> {
+        if let Some(tiers) = &mut self.locators {
+            tiers.push(overflow, bucket, bytes)?;
+            self.writer.locations += u64::from(u32_at(bytes, 4).unwrap_or_default());
         }
-        if let Some((part, file)) = &mut self.locators {
-            self.locations += u64::from(u32_at(locators, 4).unwrap_or_default());
-            part.push(locators, file)?;
-        }
-        self.next_bucket += 1;
-        Ok(())
-    }
-
-    fn finish_main_tier(&mut self) -> Result<(), IndexError> {
-        if self.finished_main_sketch.is_some() {
-            return Ok(());
-        }
-        while self.next_bucket < 1 << self.shape.bucket_bits {
-            self.push_one(&[], &[])?;
-        }
-        if let Some(main) = self.main_sketch.take() {
-            self.finished_main_sketch = Some(main.finish(&mut self.out)?);
-        }
-        if self.shape.overflow_bucket_bits > 0 {
-            let page = 1u64 << self.shape.page_bits;
-            let ov_start = self.out.written.next_multiple_of(page);
-            self.out.pad_to(ov_start)?;
-            self.overflow_sketch = Some(StreamDirectPart::new(ov_start, self.shape.page_bits));
-        }
-        Ok(())
-    }
-
-    fn push_one_overflow(&mut self, sketch: &[u8], locators: &[u8]) -> Result<(), IndexError> {
-        self.overflow_seeds += u64::from(u32_at(sketch, 0).unwrap_or_default());
-        if let Some(part) = &mut self.overflow_sketch {
-            part.push(sketch, &mut self.out)?;
-        }
-        if let Some((part, file)) = &mut self.overflow_locators {
-            self.locations += u64::from(u32_at(locators, 4).unwrap_or_default());
-            part.push(locators, file)?;
-        }
-        self.next_overflow_bucket += 1;
         Ok(())
     }
 
@@ -281,144 +202,37 @@ impl SeedWriter {
         overflow_filter: &OverflowFilter,
         multi_color_sets: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
     ) -> Result<WrittenSeeds, IndexError> {
-        self.finish_main_tier()?;
-        if self.shape.overflow_bucket_bits > 0 {
-            while self.next_overflow_bucket < 1 << self.shape.overflow_bucket_bits {
-                self.push_one_overflow(&[], &[])?;
+        self.writer
+            .finish_sketch_part(overflow_filter, multi_color_sets)?;
+        let locators = if let Some(mut tiers) = self.locators {
+            let mut parts = tiers.finish()?;
+            let out = &mut self.writer.tiers.sink;
+            parts.main.start += out.written;
+            if let Some(overflow) = &mut parts.overflow {
+                overflow.start += out.written;
             }
-        }
-        let main_sketch = self
-            .finished_main_sketch
-            .take()
-            .ok_or_else(|| IndexError::format("missing main sketch"))?;
-        let overflow_sketch = (self.overflow_sketch.take())
-            .map(|part| part.finish(&mut self.out))
-            .transpose()?;
-        let page = 1u64 << self.shape.page_bits;
-        let mut sections = [(0u64, 0u64); SECTIONS];
-        let mut crcs = [0u32; SECTIONS];
-        // Section 0: main sketch buckets (already streamed).
-        sections[0] = (main_sketch.start, main_sketch.bytes);
-        crcs[0] = main_sketch.crc;
-        // Section 1: overflow sketch buckets (already streamed).
-        sections[1] = match &overflow_sketch {
-            Some(part) => (part.start, part.bytes),
-            None => (self.out.written, 0),
+            out.copy_file(tiers.sink)?;
+            Some(parts)
+        } else {
+            None
         };
-        crcs[1] = overflow_sketch.as_ref().map_or(0, |part| part.crc);
-        // Section 2: overflow Bloom filter.
-        let filter_len = overflow_filter.byte_len();
-        if filter_len > 0 {
-            let at = self.out.written.next_multiple_of(8);
-            self.out.pad_to(at)?;
-            let mut hasher = crc32fast::Hasher::new();
-            overflow_filter.write_with(|bytes| {
-                hasher.update(bytes);
-                self.out.write_bytes(bytes)
-            })?;
-            sections[2] = (at, filter_len);
-            crcs[2] = hasher.finalize();
-        } else {
-            sections[2] = (self.out.written, 0);
-        }
-        // Section 3: Elias-Fano multi-entry color-set offsets.
-        let multi_count = multi_color_sets.len() as u64;
-        let ef_offsets = encode_color_offsets(multi_color_sets.clone().map(<[u8]>::len));
-        let mut offsets_page_crcs = Vec::new();
-        if !ef_offsets.is_empty() {
-            let at = self.out.written.next_multiple_of(page);
-            self.out.pad_to(at)?;
-            let mut page_acc = PageCrcAccumulator::new(self.shape.page_bits);
-            page_acc.update(&ef_offsets);
-            offsets_page_crcs = page_acc.finish();
-            self.out.write_bytes(&ef_offsets)?;
-            sections[3] = (at, ef_offsets.len() as u64);
-            crcs[3] = crc32fast::hash(&ef_offsets);
-        } else {
-            sections[3] = (self.out.written, 0);
-        }
-        // Section 4: multi-entry color sets.
-        let mut color_sets_page_crcs = Vec::new();
-        if multi_count > 0 {
-            let at = self.out.written.next_multiple_of(page);
-            self.out.pad_to(at)?;
-            let mut hasher = crc32fast::Hasher::new();
-            let mut page_acc = PageCrcAccumulator::new(self.shape.page_bits);
-            let mut set_bytes = 0u64;
-            for bytes in multi_color_sets {
-                hasher.update(bytes);
-                page_acc.update(bytes);
-                self.out.write_bytes(bytes)?;
-                set_bytes += bytes.len() as u64;
-            }
-            color_sets_page_crcs = page_acc.finish();
-            sections[4] = (at, set_bytes);
-            crcs[4] = hasher.finalize();
-        } else {
-            sections[4] = (self.out.written, 0);
-        }
-        let (directory, crc) = self.out.write_directory(
-            &main_sketch,
-            overflow_sketch.as_ref(),
-            &[&offsets_page_crcs, &color_sets_page_crcs],
-        )?;
-        sections[5] = directory;
-        crcs[5] = crc;
-        let mut pages = [
-            main_sketch.table.page_count() as u32,
-            overflow_sketch
-                .as_ref()
-                .map_or(0, |part| part.table.page_count() as u32),
-            0,
-            0,
-        ];
-        let locators_written = self.locators.is_some();
-        let mut copy = |(part, mut file): (StreamDirectPart, LocatorFile)| {
-            let mut part = part.finish(&mut file)?;
-            part.start = self.out.written.next_multiple_of(page);
-            self.out.pad_to(part.start)?;
-            self.out.copy_file(file)?;
-            Ok::<_, IndexError>(part)
-        };
-        if let Some(main) = self.locators.map(&mut copy).transpose()? {
-            let overflow = self.overflow_locators.map(copy).transpose()?;
-            sections[6] = (main.start, main.bytes);
-            crcs[6] = main.crc;
-            pages[2] = main.table.page_count() as u32;
-            sections[7] = (self.out.written, 0);
-            if let Some(part) = &overflow {
-                sections[7] = (part.start, part.bytes);
-                crcs[7] = part.crc;
-                pages[3] = part.table.page_count() as u32;
-            }
-            (sections[8], crcs[8]) = self.out.write_directory(&main, overflow.as_ref(), &[])?;
-        } else {
-            sections[6..].fill((self.out.written, 0));
-        }
-        let header_fields = HeaderFields {
-            shape: self.shape,
-            main_seeds: self.main_seeds,
-            overflow_seeds: self.overflow_seeds,
-            locations: self.locations,
-            multi_color_sets: multi_count,
-        };
-        let header = header_fields.encode(&sections, &crcs, pages);
-        let SeedSink::File { file, path } = self.out.sink else {
+        let (header, meta) = self.writer.finish_sections(locators)?;
+        let out = self.writer.tiers.sink;
+        let SeedSink::File { file, path } = out.sink else {
             unreachable!("SeedWriter always writes a local file");
         };
         let file = file
             .into_inner()
             .map_err(|error| error.into_error())
             .at(&path)?;
-        let part = |at: usize| sections[at].0..sections[at].0 + sections[at].1;
         Ok(WrittenSeeds {
             file,
             path,
             header,
-            end: self.out.written,
-            sha256: hex::encode(self.out.digest.finalize()),
-            sketch_part: part(0).start..part(5).end,
-            locator_part: locators_written.then(|| part(6).start..part(8).end),
+            end: out.written,
+            sha256: meta.sha256,
+            sketch_part: meta.sketch_part,
+            locator_part: meta.locator_part,
         })
     }
 }
@@ -440,15 +254,7 @@ impl WrittenSeeds {
     pub(crate) fn append_manifest(mut self, manifest: &[u8]) -> Result<(), IndexError> {
         let path = &self.path;
         self.file.write_all_at(manifest, self.end).at(path)?;
-        let fields = [self.end, manifest.len() as u64];
-        for (index, value) in fields.into_iter().enumerate() {
-            let at = MANIFEST_AT + 8 * index;
-            self.header[at..at + 8].copy_from_slice(&value.to_le_bytes());
-        }
-        let crc = crc32fast::hash(manifest).to_le_bytes();
-        self.header[MANIFEST_AT + 16..MANIFEST_AT + 20].copy_from_slice(&crc);
-        let header_crc = crc32fast::hash(&self.header[..HEADER_CRC_AT]);
-        self.header[HEADER_CRC_AT..].copy_from_slice(&header_crc.to_le_bytes());
+        set_manifest(&mut self.header, self.end, manifest);
         self.file.write_all_at(&self.header, 0).at(path)?;
         self.file.sync_all().at(path)
     }
@@ -723,9 +529,8 @@ impl<S: PartSink> TierPair<S> {
     }
 }
 
-/// Two-stage zero-temp seeds writer that streams Sections 0..5 (Pass 2A) directly to `SeedSink`
-/// and then streams optional Sections 6..8 (Pass 2B) directly to `SeedSink` without any temporary
-/// locator file. Produces bytes bit-for-bit identical to [`SeedWriter`].
+/// Streams sketch and locator tiers in separate passes without temporary files.
+/// Produces bytes bit-for-bit identical to [`SeedWriter`].
 pub(crate) struct StreamingSeedWriter {
     shape: SeedFileShape,
     tiers: TierPair<StreamOutput>,
@@ -839,17 +644,17 @@ impl StreamingSeedWriter {
         // Section 3: Elias-Fano multi-entry color-set offsets.
         let multi_count = multi_color_sets.len() as u64;
         self.multi_color_sets = multi_count;
-        let ef_offsets = encode_color_offsets(multi_color_sets.clone().map(<[u8]>::len));
+        let offsets = encode_color_offsets(multi_color_sets.clone().map(<[u8]>::len));
         let mut offsets_page_crcs = Vec::new();
-        if !ef_offsets.is_empty() {
+        if !offsets.is_empty() {
             let at = out.written.next_multiple_of(page);
             out.pad_to(at)?;
-            let mut page_acc = PageCrcAccumulator::new(self.shape.page_bits);
-            page_acc.update(&ef_offsets);
-            offsets_page_crcs = page_acc.finish();
-            out.write_bytes(&ef_offsets)?;
-            self.sections[3] = (at, ef_offsets.len() as u64);
-            self.crcs[3] = crc32fast::hash(&ef_offsets);
+            let mut page_checksums = PageCrcAccumulator::new(self.shape.page_bits);
+            page_checksums.update(&offsets);
+            offsets_page_crcs = page_checksums.finish();
+            out.write_bytes(&offsets)?;
+            self.sections[3] = (at, offsets.len() as u64);
+            self.crcs[3] = crc32fast::hash(&offsets);
         } else {
             self.sections[3] = (out.written, 0);
         }
@@ -859,15 +664,15 @@ impl StreamingSeedWriter {
             let at = out.written.next_multiple_of(page);
             out.pad_to(at)?;
             let mut hasher = crc32fast::Hasher::new();
-            let mut page_acc = PageCrcAccumulator::new(self.shape.page_bits);
+            let mut page_checksums = PageCrcAccumulator::new(self.shape.page_bits);
             let mut set_bytes = 0u64;
             for bytes in multi_color_sets {
                 hasher.update(bytes);
-                page_acc.update(bytes);
+                page_checksums.update(bytes);
                 out.write_bytes(bytes)?;
                 set_bytes += bytes.len() as u64;
             }
-            color_sets_page_crcs = page_acc.finish();
+            color_sets_page_crcs = page_checksums.finish();
             self.sections[4] = (at, set_bytes);
             self.crcs[4] = hasher.finalize();
         } else {
@@ -951,15 +756,7 @@ impl StreamingSeedWriter {
         let manifest = build_manifest(meta)?;
         let manifest_start = out.written;
         out.write_raw(&manifest)?;
-        let fields = [manifest_start, manifest.len() as u64];
-        for (index, value) in fields.into_iter().enumerate() {
-            let at = MANIFEST_AT + 8 * index;
-            header[at..at + 8].copy_from_slice(&value.to_le_bytes());
-        }
-        let crc = crc32fast::hash(&manifest).to_le_bytes();
-        header[MANIFEST_AT + 16..MANIFEST_AT + 20].copy_from_slice(&crc);
-        let header_crc = crc32fast::hash(&header[..HEADER_CRC_AT]);
-        header[HEADER_CRC_AT..].copy_from_slice(&header_crc.to_le_bytes());
+        set_manifest(&mut header, manifest_start, &manifest);
         out.finish_with_header(&header)
     }
 
@@ -992,6 +789,18 @@ impl StreamingSeedWriter {
         };
         Ok((header, meta))
     }
+}
+
+fn set_manifest(header: &mut [u8], manifest_start: u64, manifest: &[u8]) {
+    let fields = [manifest_start, manifest.len() as u64];
+    for (index, value) in fields.into_iter().enumerate() {
+        let at = MANIFEST_AT + 8 * index;
+        header[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    let crc = crc32fast::hash(manifest).to_le_bytes();
+    header[MANIFEST_AT + 16..MANIFEST_AT + 20].copy_from_slice(&crc);
+    let header_crc = crc32fast::hash(&header[..HEADER_CRC_AT]);
+    header[HEADER_CRC_AT..].copy_from_slice(&header_crc.to_le_bytes());
 }
 
 fn write_zeros<E>(mut count: u64, mut write: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
@@ -1195,15 +1004,15 @@ mod tests {
         }
         let mut filter = OverflowFilter::new(overflow.len() as u64);
         if shape.overflow_bucket_bits > 0 {
-            let ov_check_bits = widths.overflow - shape.overflow_bucket_bits;
-            let ov_bucket_of = |key: &u64| widths.payload(*key) >> ov_check_bits;
+            let overflow_check_bits = widths.overflow - shape.overflow_bucket_bits;
+            let overflow_bucket = |key: &u64| widths.payload(*key) >> overflow_check_bits;
             for &(key, _) in &overflow {
                 filter.insert(widths.payload(*key));
             }
-            for group in overflow.chunk_by(|a, b| ov_bucket_of(a.0) == ov_bucket_of(b.0)) {
-                let (sketch, locators) = encode_group(group, ov_check_bits);
+            for group in overflow.chunk_by(|a, b| overflow_bucket(a.0) == overflow_bucket(b.0)) {
+                let (sketch, locators) = encode_group(group, overflow_check_bits);
                 writer
-                    .push_overflow_bucket(ov_bucket_of(group[0].0) as usize, &sketch, &locators)
+                    .push_overflow_bucket(overflow_bucket(group[0].0) as usize, &sketch, &locators)
                     .unwrap();
             }
         }
@@ -1294,13 +1103,13 @@ mod tests {
             })
             .unwrap();
             assert_eq!(next, wanted_main.len());
-            let mut ov_buckets: Vec<u32> = wanted_overflow
+            let mut overflow_buckets: Vec<u32> = wanted_overflow
                 .iter()
                 .map(|(seed, _)| seed.bucket)
                 .collect();
-            ov_buckets.dedup();
+            overflow_buckets.dedup();
             let mut next = 0;
-            file.read_overflow_locator_buckets(&ov_buckets, |bucket, part| {
+            file.read_overflow_locator_buckets(&overflow_buckets, |bucket, part| {
                 while let Some((seed, lists)) =
                     wanted_overflow.get(next).filter(|w| w.0.bucket == bucket)
                 {
@@ -1906,7 +1715,7 @@ mod tests {
             (true, false, 0, (41, 0)),
             (false, false, 0, (64, 0)),
         ];
-        for (case_idx, (locators, has_ov, gate_ranks, (main, overflow))) in
+        for (case_index, (locators, has_overflow, gate_ranks, (main, overflow))) in
             cases.into_iter().enumerate()
         {
             let widths = KeyWidths { main, overflow };
@@ -1920,17 +1729,17 @@ mod tests {
                 .collect();
             let (overflow, main): (Vec<_>, Vec<_>) =
                 seeds.iter().partition(|(k, _)| widths.is_overflow(**k));
-            let ov_bits = if has_ov { 3 } else { 0 };
+            let overflow_bits = if has_overflow { 3 } else { 0 };
             let shape = SeedFileShape {
                 bucket_bits: 4,
-                overflow_bucket_bits: ov_bits,
+                overflow_bucket_bits: overflow_bits,
                 widths,
                 page_bits: 8,
                 gate_ranks,
                 entries: u64::from(TEST_ENTRIES),
                 locators,
             };
-            let ref_path = dir.path().join(format!("ref-{case_idx}.jam"));
+            let ref_path = dir.path().join(format!("ref-{case_index}.jam"));
             let mut ref_w = SeedWriter::create(&ref_path, dir.path(), shape).unwrap();
             let check_bits = widths.main - shape.bucket_bits;
             let mut main_buckets = Vec::new();
@@ -1944,22 +1753,22 @@ mod tests {
                 ref_w.push_bucket(bucket, &sk, &loc).unwrap();
                 main_buckets.push((bucket, sk, loc));
             }
-            let mut ov_buckets = Vec::new();
-            if has_ov {
-                let ov_check = widths.overflow - ov_bits;
-                for bucket in 0..(1usize << ov_bits) {
+            let mut overflow_buckets = Vec::new();
+            if has_overflow {
+                let overflow_check = widths.overflow - overflow_bits;
+                for bucket in 0..(1usize << overflow_bits) {
                     let group: Vec<_> = overflow
                         .iter()
                         .copied()
-                        .filter(|(k, _)| (widths.payload(**k) >> ov_check) as usize == bucket)
+                        .filter(|(k, _)| (widths.payload(**k) >> overflow_check) as usize == bucket)
                         .collect();
-                    let (sk, loc) = encode_group(&group, ov_check);
+                    let (sk, loc) = encode_group(&group, overflow_check);
                     ref_w.push_overflow_bucket(bucket, &sk, &loc).unwrap();
-                    ov_buckets.push((bucket, sk, loc));
+                    overflow_buckets.push((bucket, sk, loc));
                 }
             }
             let mut active_filter = OverflowFilter::new(0);
-            if has_ov {
+            if has_overflow {
                 active_filter = OverflowFilter::new(overflow.len() as u64);
                 for (key, _) in &overflow {
                     active_filter.insert(widths.payload(**key));
@@ -1977,12 +1786,12 @@ mod tests {
             assert_eq!(written, (widths.main as u8, widths.overflow as u8));
 
             // 1. StreamingSeedWriter -> local file (zero temp files).
-            let file_path = dir.path().join(format!("stream-{case_idx}.jam"));
+            let file_path = dir.path().join(format!("stream-{case_index}.jam"));
             let mut sw = StreamingSeedWriter::create_file(&file_path, shape).unwrap();
             for (bucket, sk, _) in &main_buckets {
                 sw.push_sketch_bucket(*bucket, sk).unwrap();
             }
-            for (bucket, sk, _) in &ov_buckets {
+            for (bucket, sk, _) in &overflow_buckets {
                 sw.push_overflow_sketch(*bucket, sk).unwrap();
             }
             sw.finish_sketch_part(&active_filter, encoded_sets.iter().map(Vec::as_slice))
@@ -1991,7 +1800,7 @@ mod tests {
                 for (bucket, _, loc) in &main_buckets {
                     sw.push_locator_bucket(*bucket, loc).unwrap();
                 }
-                for (bucket, _, loc) in &ov_buckets {
+                for (bucket, _, loc) in &overflow_buckets {
                     sw.push_overflow_locator(*bucket, loc).unwrap();
                 }
             }
@@ -2008,7 +1817,7 @@ mod tests {
 
             // 2. StreamingSeedWriter -> S3 multipart upload (small 4 KiB parts to exercise
             // multi-part streaming + Part 1 header patching).
-            let key = format!("stream-s3-{case_idx}.jam");
+            let key = format!("stream-s3-{case_index}.jam");
             let upload = s3_cfg
                 .start_multipart_upload_with_part_bytes(&format!("s3://bucket/{key}"), 4096)
                 .unwrap();
@@ -2016,7 +1825,7 @@ mod tests {
             for (bucket, sk, _) in &main_buckets {
                 s3w.push_sketch_bucket(*bucket, sk).unwrap();
             }
-            for (bucket, sk, _) in &ov_buckets {
+            for (bucket, sk, _) in &overflow_buckets {
                 s3w.push_overflow_sketch(*bucket, sk).unwrap();
             }
             s3w.finish_sketch_part(&active_filter, encoded_sets.iter().map(Vec::as_slice))
@@ -2025,7 +1834,7 @@ mod tests {
                 for (bucket, _, loc) in &main_buckets {
                     s3w.push_locator_bucket(*bucket, loc).unwrap();
                 }
-                for (bucket, _, loc) in &ov_buckets {
+                for (bucket, _, loc) in &overflow_buckets {
                     s3w.push_overflow_locator(*bucket, loc).unwrap();
                 }
             }
