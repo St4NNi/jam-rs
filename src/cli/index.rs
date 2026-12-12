@@ -143,6 +143,9 @@ struct ReshardArgs {
 struct WarmArgs {
     /// The index file: NAME.jam or s3://bucket/prefix/NAME.jam
     shard: PathBuf,
+    /// Maximum concurrent S3 downloads
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=512))]
+    s3_requests: Option<u16>,
     /// The cache directory to fill; search and serve read the pins from there
     #[arg(long)]
     cache: PathBuf,
@@ -223,7 +226,10 @@ fn run_copy(args: &CopyArgs) -> Result<(), CliError> {
 
 fn run_warm(args: &WarmArgs) -> Result<(), CliError> {
     let started = Instant::now();
-    let storage = ShardStorage::new()?;
+    let mut storage = ShardStorage::new()?;
+    if let Some(requests) = args.s3_requests {
+        storage.limit_requests(usize::from(requests));
+    }
     let location = storage.location(&args.shard)?;
     let failed = |source| CliError::Shard {
         path: args.shard.clone(),

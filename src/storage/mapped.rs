@@ -66,11 +66,16 @@ impl MappedFile {
         }
         let mut map = memmap2::MmapMut::map_anon(size)?;
         advise_huge_page_mut(&map);
-        map.par_chunks_mut(COPY_CHUNK)
-            .enumerate()
-            .try_for_each(|(index, chunk)| {
-                source.read_exact_at((index * COPY_CHUNK) as u64, chunk)
-            })?;
+        let copy = |(index, chunk): (usize, &mut [u8])| {
+            source.read_exact_at((index * COPY_CHUNK) as u64, chunk)
+        };
+        if rayon::current_thread_index().is_some() {
+            map.par_chunks_mut(COPY_CHUNK)
+                .enumerate()
+                .try_for_each(copy)?;
+        } else {
+            map.chunks_mut(COPY_CHUNK).enumerate().try_for_each(copy)?;
+        }
         Ok(Self {
             map: Some(map.make_read_only()?),
             in_ram: true,

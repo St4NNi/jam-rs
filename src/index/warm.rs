@@ -6,19 +6,22 @@
 use super::manifest::{EntryRecord, FileRecord, sha256_range};
 use super::packed::{HEADER_PAGE, header_page_intact};
 use super::plan::{PLAN_FILE, Pin, Plan, etag_file, header_starts};
-use super::seed_file::{HEADER_BYTES, verify_part};
+use super::seed_file::{HEADER_BYTES, header_sections, verify_part};
 use super::sources::{IndexHead, Location};
 use super::{AtPath, IndexError};
 use crate::RandomSet;
-use crate::storage::{LocalFile, ReadAt};
-use rayon::prelude::*;
+use crate::storage::{BlockCache, LocalFile, ReadAt};
+use crc32fast::Hasher;
+use futures_util::{StreamExt, TryStreamExt, stream};
+use sha2::{Digest, Sha256};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// Bytes of one ranged read while downloading.
 const DOWNLOAD_CHUNK: usize = 8 << 20;
 /// Ranged reads in flight while downloading.
-const DOWNLOAD_THREADS: usize = 64;
+const DOWNLOAD_LIMIT: usize = 512;
 
 /// Downloads every pin of `plan` from the index at `location` (head `head`) into `cache`, checks
 /// each, and writes the plan. The old plan and its pins that `plan` lacks go first, so the disk
@@ -32,38 +35,36 @@ pub fn warm(
     Pin::total(plan.pins.iter())?;
     location.keep_etags(cache)?;
     remove_obsolete(plan, cache)?;
-    let threads = rayon::ThreadPoolBuilder::new()
-        .num_threads(DOWNLOAD_THREADS)
-        .build()?;
+    let memory = plan.cache_budget().0;
+    let room = BlockCache::fetch_room(memory).min(memory).max(HEADER_PAGE);
     let seeds = FileRecord {
         path: head.file.clone(),
         bytes: head.bytes,
         sha256: head.digest.clone(),
     };
     let files = &head.manifest.sequence_files;
-    threads.install(|| {
-        (plan.pins.par_iter()).try_for_each(|pin| {
-            let file = (files.iter().position(|file| file.path == pin.file))
-                .map(|place| (&head.manifest.entries[..], place));
-            let record = match file {
-                Some((_, place)) => &files[place],
-                None if pin.file == head.file => &seeds,
-                None => return Err(IndexError::Input(format!("no file {}", pin.file))),
-            };
-            let pages =
-                (file.zip(pin.pages)).map(|((_, place), _)| header_starts(&head.manifest, place));
-            let pinned = Pinned {
-                pin,
-                record,
-                file,
-                pages,
-            };
-            let path = plan.pin_path(cache, pin);
-            if is_complete(location, &path, &pinned) {
-                return Ok(());
-            }
-            download(location, &pinned, &path)
-        })
+    plan.pins.iter().try_for_each(|pin| {
+        let file = (files.iter().position(|file| file.path == pin.file))
+            .map(|place| (&head.manifest.entries[..], place));
+        let record = match file {
+            Some((_, place)) => &files[place],
+            None if pin.file == head.file => &seeds,
+            None => return Err(IndexError::Input(format!("no file {}", pin.file))),
+        };
+        let pages =
+            (file.zip(pin.pages)).map(|((_, place), _)| header_starts(&head.manifest, place));
+        let pinned = Pinned {
+            pin,
+            record,
+            file,
+            pages,
+            header: &head.header,
+        };
+        let path = plan.pin_path(cache, pin);
+        if is_complete(location, &path, &pinned) {
+            return Ok(());
+        }
+        download(location, &pinned, &path, room)
     })?;
     plan.write(cache)
 }
@@ -75,12 +76,13 @@ struct Pinned<'a> {
     record: &'a FileRecord,
     file: Option<(&'a [EntryRecord], usize)>,
     pages: Option<Vec<u64>>,
+    header: &'a [u8; HEADER_BYTES as usize],
 }
 
 /// Whether the pin file at `path` is there and intact, as `verify_pin` checks it, and its
 /// object on S3 still has the ETag that the pin was downloaded under.
 fn is_complete(location: &Location, path: &Path, pinned: &Pinned<'_>) -> bool {
-    let intact = LocalFile::open(path).is_ok_and(|f| verify_pin(location, &f, pinned).is_ok());
+    let intact = LocalFile::open(path).is_ok_and(|f| verify_pin(&f, pinned).is_ok());
     let etag = std::fs::read_to_string(etag_file(path)).ok();
     let (file, bytes) = (&pinned.pin.file, pinned.record.bytes);
     intact && (location.verify_etag(file, bytes, etag.as_deref())).is_ok()
@@ -89,11 +91,7 @@ fn is_complete(location: &Location, path: &Path, pinned: &Pinned<'_>) -> bool {
 /// Checks a pin file: its size; for a sequence file the digest of the whole file, else of each
 /// packed sequence the range holds; for the seeds file the CRC-32 of every section that the
 /// range holds, with the header from the pin when it starts the file, else from `location`.
-fn verify_pin(
-    location: &Location,
-    file: &LocalFile,
-    pinned: &Pinned<'_>,
-) -> Result<(), IndexError> {
+fn verify_pin(file: &LocalFile, pinned: &Pinned<'_>) -> Result<(), IndexError> {
     let Pinned { pin, record, .. } = *pinned;
     if file.size() != pin.bytes() {
         return Err(IndexError::format(format!(
@@ -128,15 +126,22 @@ fn verify_pin(
         return Ok(());
     }
     let mut header = [0u8; HEADER_BYTES as usize];
-    match pin.start {
-        0 => file.read_exact_at(0, &mut header)?,
-        _ => (location.open(&pin.file, record.bytes)?).read_exact_at(0, &mut header)?,
+    if pin.start == 0 {
+        file.read_exact_at(0, &mut header)?;
+        if &header != pinned.header {
+            return Err(damaged());
+        }
     }
-    verify_part(&header, file, pin.start..pin.end)
+    verify_part(pinned.header, file, pin.start..pin.end)
 }
 
 /// Downloads the range of `pin` into a partial file, checks it, and moves it to `path`.
-fn download(location: &Location, pinned: &Pinned<'_>, path: &Path) -> Result<(), IndexError> {
+fn download(
+    location: &Location,
+    pinned: &Pinned<'_>,
+    path: &Path,
+    room: u64,
+) -> Result<(), IndexError> {
     let Pinned { pin, record, .. } = *pinned;
     let etag_path = etag_file(path);
     let _ = std::fs::remove_file(&etag_path);
@@ -154,31 +159,152 @@ fn download(location: &Location, pinned: &Pinned<'_>, path: &Path) -> Result<(),
     let partial = stage.path().join("pin");
     let file = std::fs::File::create_new(&partial).at(&partial)?;
     file.set_len(pin.bytes()).at(&partial)?;
-    if let Some(starts) = &pinned.pages {
-        (starts.par_iter().enumerate()).try_for_each(|(index, &start)| {
-            let mut page = vec![0; HEADER_PAGE as usize];
-            source.read_exact_at(start, &mut page)?;
-            file.write_all_at(&page, index as u64 * HEADER_PAGE)
-                .at(&partial)
-        })?;
-    }
-    let chunks = match pinned.pages {
-        Some(_) => 0,
-        None => pin.bytes().div_ceil(DOWNLOAD_CHUNK as u64),
+    let damaged = || IndexError::Checksum(format!("the pin of {} is damaged", pin.file));
+    let bytes = pin.bytes();
+    let chunk = if let Some(starts) = &pinned.pages {
+        if starts.len() as u64 * HEADER_PAGE != bytes {
+            return Err(damaged());
+        }
+        HEADER_PAGE
+    } else {
+        (DOWNLOAD_CHUNK as u64).min((room / 2).max(HEADER_PAGE))
     };
-    (0..chunks).into_par_iter().try_for_each(|chunk| {
-        let at = chunk * DOWNLOAD_CHUNK as u64;
-        let mut buffer = vec![0; (pin.bytes() - at).min(DOWNLOAD_CHUNK as u64) as usize];
-        source.read_exact_at(pin.start + at, &mut buffer)?;
-        file.write_all_at(&buffer, at).at(&partial)
-    })?;
+    let count = bytes.div_ceil(chunk);
+    let range = |index: u64| {
+        let offset = index * chunk;
+        let start = pinned
+            .pages
+            .as_ref()
+            .map_or_else(|| pin.start + offset, |pages| pages[index as usize]);
+        start..start + chunk.min(bytes - offset)
+    };
+    let mut sections = Vec::new();
+    if pinned.file.is_none() {
+        let (ranges, crcs) = header_sections(pinned.header)?;
+        for (range, crc) in ranges.into_iter().zip(crcs) {
+            if pin.start <= range.start && range.end <= pin.end {
+                sections.push((range, crc, Hasher::new()));
+            }
+        }
+    }
+    let mut digests = Vec::new();
+    let mut overlapping = false;
+    if let Some((entries, place)) = pinned.file
+        && pinned.pages.is_none()
+    {
+        if bytes == record.bytes {
+            digests.push((0..bytes, &record.sha256));
+        } else {
+            for sequence in entries.iter().filter_map(|entry| entry.sequence.as_ref()) {
+                if sequence.file == place
+                    && pin.start <= sequence.offset
+                    && sequence.range().end <= pin.end
+                {
+                    digests.push((sequence.range(), &sequence.sha256));
+                }
+            }
+            digests.sort_unstable_by_key(|(range, _)| range.start);
+            overlapping = digests
+                .windows(2)
+                .any(|pair| pair[0].0.end > pair[1].0.start);
+            if overlapping {
+                digests.clear();
+            }
+        }
+    }
+    let mut digests = digests.into_iter().peekable();
+    let mut digest = Sha256::new();
+    let mut write = |index: u64, data: &[u8]| {
+        let offset = index * chunk;
+        let start = pin.start + offset;
+        let end = start + data.len() as u64;
+        if pinned.pages.is_some() {
+            if !header_page_intact(data) {
+                return Err(damaged());
+            }
+        } else if pinned.file.is_none() {
+            if start == 0 && !data.starts_with(pinned.header) {
+                return Err(damaged());
+            }
+            for (section, _, total) in &mut sections {
+                combine(total, section, start, data);
+            }
+        } else {
+            while let Some((sequence, expected)) = digests.peek() {
+                if sequence.start >= end {
+                    break;
+                }
+                let from = sequence.start.saturating_sub(start) as usize;
+                let to = (sequence.end.min(end) - start) as usize;
+                digest.update(&data[from..to]);
+                if sequence.end > end {
+                    break;
+                }
+                if hex::encode(digest.finalize_reset()) != **expected {
+                    return Err(damaged());
+                }
+                digests.next();
+            }
+        }
+        file.write_all_at(data, offset).at(&partial)
+    };
+    if let Location::S3 { config, .. } = location {
+        let limit = config
+            .request_limit()
+            .min(DOWNLOAD_LIMIT)
+            .min((room / (2 * chunk)).max(1) as usize);
+        let reads = stream::iter(0..count).map(|index| {
+            let read = source.read_bytes(range(index));
+            async move { Ok::<_, IndexError>((index, read.await?)) }
+        });
+        // Header pages are independent. Digests of contiguous ranges need file order.
+        let mut reads = if pinned.pages.is_some() {
+            reads.buffer_unordered(limit).boxed()
+        } else {
+            reads.buffered(limit).boxed()
+        };
+        config.runtime().block_on(async {
+            while let Some((index, data)) = reads.try_next().await? {
+                write(index, &data)?;
+            }
+            Ok::<_, IndexError>(())
+        })?;
+    } else {
+        let mut buffer = vec![0; chunk as usize];
+        for index in 0..count {
+            let range = range(index);
+            let data = &mut buffer[..(range.end - range.start) as usize];
+            source.read_exact_at(range.start, data)?;
+            write(index, data)?;
+        }
+    }
     file.sync_all().at(&partial)?;
+    if digests.next().is_some()
+        || sections
+            .into_iter()
+            .any(|(_, crc, total)| total.finalize() != crc)
+    {
+        return Err(damaged());
+    }
     drop(file);
-    verify_pin(location, &LocalFile::open(&partial)?, pinned)?;
+    // Overlapping sequence records cannot share one streaming SHA-256 state.
+    if overlapping {
+        verify_pin(&LocalFile::open(&partial)?, pinned)?;
+    }
     std::fs::rename(&partial, path).at(path)?;
     match etag {
         Some(etag) => std::fs::write(&etag_path, etag).at(&etag_path),
         None => Ok(()),
+    }
+}
+
+fn combine(total: &mut Hasher, section: &Range<u64>, offset: u64, bytes: &[u8]) {
+    let start = section.start.saturating_sub(offset);
+    let end = section.end.saturating_sub(offset).min(bytes.len() as u64);
+    if start < end {
+        let mut part = Hasher::new();
+        part.update(&bytes[start as usize..end as usize]);
+        total.combine(&part);
     }
 }
 
@@ -217,6 +343,21 @@ mod tests {
     use crate::test_support::{
         build_options, random_bases, rng, runtime, serve_directory, test_shard, write_entries,
     };
+
+    #[test]
+    fn section_chunks_match() {
+        let bytes: Vec<_> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        for range in [0..0, 0..100_000, 513..89_781, 4012..4096, 4096..8192] {
+            let mut crc = Hasher::new();
+            for (i, chunk) in bytes.chunks(4096).enumerate() {
+                combine(&mut crc, &range, (i * 4096) as u64, chunk);
+            }
+            assert_eq!(
+                crc.finalize(),
+                crc32fast::hash(&bytes[range.start as usize..range.end as usize])
+            );
+        }
+    }
 
     #[test]
     fn warm_then_read() {
@@ -307,7 +448,7 @@ mod tests {
             .map(|_| vec![random_bases(&mut rng, 20_000)])
             .collect();
         test_shard(directory.path(), &entries);
-        let (server, _) = serve_directory(directory.path());
+        let (server, asked) = serve_directory(directory.path());
         let endpoint = Some(server.address.as_str());
         let config = S3Config::new("local", endpoint, true, S3Limits::default(), runtime());
         let location = Location::s3("s3://bucket/shard.jam", &config.unwrap().unsigned()).unwrap();
@@ -315,7 +456,18 @@ mod tests {
         let cache = directory.path().join("cache");
         let all = [Part::Sketch, Part::Locators, Part::Packed(None)];
         let wide = Plan::choose(&head, 1 << 30, 1 << 30, &all).unwrap();
+        asked.lock().unwrap().clear();
         warm(&location, &head, &wide, &cache).unwrap();
+        // One ETag probe and one range per seed pin, including the locators.
+        assert_eq!(
+            asked
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|key| *key == "shard.jam")
+                .count(),
+            4
+        );
         let narrow = Plan::choose(&head, 1 << 30, 1 << 30, &[Part::Sketch]).unwrap();
         warm(&location, &head, &narrow, &cache).unwrap();
         for pin in &wide.pins[1..] {

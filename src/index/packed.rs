@@ -858,11 +858,14 @@ fn decode_table(head: &[u8], header: &PackedHeader) -> Result<TableHeader, Index
 /// `table_bytes` are known from the manifest and the table fits `MAX_COMBINED_TABLE`.
 pub(crate) fn read_table_sized(
     source: &dyn ReadAt,
-    contigs: u64,
+    contigs: impl Into<Option<u64>>,
     table_bytes: u64,
 ) -> Result<TableHeader, IndexError> {
+    // Peer tasks omit the contig count. All name offsets fit inside the header page.
+    let contigs = contigs.into();
+    let start = contigs.map_or(HEADER_PAGE, table_start);
     let size = source.size();
-    let Some(total) = (table_start(contigs).checked_add(table_bytes))
+    let Some(total) = (start.checked_add(table_bytes))
         .map(|end| end.max(HEADER_PAGE))
         .filter(|&end| table_bytes <= MAX_COMBINED_TABLE && end <= size)
     else {
@@ -870,7 +873,8 @@ pub(crate) fn read_table_sized(
     };
     with_bytes(source, 0..total, &[], |bytes| {
         let header = parse_header_bytes(bytes, size)?;
-        if header.contigs != contigs || header.table_bytes != table_bytes {
+        if contigs.is_some_and(|count| header.contigs != count) || header.table_bytes != table_bytes
+        {
             return Err(IndexError::format("packed sequence contig table"));
         }
         decode_table(bytes, &header)

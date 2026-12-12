@@ -312,7 +312,21 @@ struct LazyPrepared<'a> {
     slot: &'a PreparedSlot,
 }
 
+const PARALLEL_PREP_MIN: usize = 100_000;
+
 impl<'a> LazyPrepared<'a> {
+    /// Only the search that owns a private slot calls this, before launching entry workers.
+    /// A failed build stays lazy so a dropped candidate cannot change the search outcome.
+    fn prepare(&self) {
+        if self.query.len() >= PARALLEL_PREP_MIN
+            && rayon::current_thread_index().is_some()
+            && let Ok(mut prepared) = PreparedQuery::new(self.query, self.circular, self.config)
+        {
+            prepared.low_complexity = self.masked.to_vec();
+            let _ = self.slot.built.set(prepared);
+        }
+    }
+
     fn get(&self) -> Result<&'a PreparedQuery, AlignStageError> {
         self.slot
             .get_or_build(self.query, self.circular, self.config, self.masked)
@@ -1067,6 +1081,16 @@ impl<'a> Searcher<'a> {
         }
         if config.last_stage == SearchStage::Sketch {
             return summary;
+        }
+        if !sketch.candidates.is_empty()
+            && request
+                .shared
+                .and_then(|shared| shared.prepared.as_ref())
+                .is_none()
+            && let Some(lazy) = request.prepared
+            && control.check().is_ok()
+        {
+            lazy.prepare();
         }
         let locate = LocateRequest {
             query: query_kmers,
@@ -2218,6 +2242,35 @@ mod tests {
             );
             assert_eq!(kept, expected);
             assert_eq!(made.all, all.len() as u64);
+        }
+    }
+
+    #[test]
+    fn large_query_prepared() {
+        let query = random_bases(&mut rng(45), PARALLEL_PREP_MIN);
+        let config = AlignStageConfig::default();
+        let serial = PreparedQuery::new_serial(&query, false, &config).unwrap();
+        for workers in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            let slot = PreparedSlot::default();
+            let lazy = LazyPrepared {
+                query: &query,
+                circular: false,
+                config: &config,
+                masked: &[],
+                slot: &slot,
+            };
+            pool.install(|| lazy.prepare());
+            let prepared = slot.built.get().unwrap();
+            assert!(std::ptr::eq(prepared, lazy.get().unwrap()));
+            assert!(prepared.bases() == serial.bases());
+            assert_eq!(
+                prepared.table().max_occurrences(),
+                serial.table().max_occurrences()
+            );
         }
     }
 

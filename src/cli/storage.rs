@@ -402,6 +402,10 @@ impl ShardStorage {
         )?)
     }
 
+    pub(super) fn limit_requests(&mut self, requests: usize) {
+        self.requests = self.requests.min(requests);
+    }
+
     pub(super) fn s3(&self) -> Result<&S3Config, CliError> {
         if let Some(config) = self.s3.get() {
             return Ok(config);

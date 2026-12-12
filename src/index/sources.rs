@@ -341,7 +341,7 @@ pub(crate) struct ShardFiles {
     location: Location,
     /// The sequence files.
     files: Vec<FileRecord>,
-    cache: Option<Arc<BlockCache>>,
+    pub(super) cache: Option<Arc<BlockCache>>,
     /// The pins of the plan with their local files, by file name relative to the shard.
     pins: RandomMap<String, Vec<(Pin, PathBuf)>>,
     /// Where the header pages of the manifest's entries start, by sequence file name, for the

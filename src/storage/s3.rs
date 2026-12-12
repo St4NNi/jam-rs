@@ -194,6 +194,10 @@ impl S3Config {
         )
     }
 
+    pub(crate) fn request_limit(&self) -> usize {
+        self.limits.max_in_flight.max(1)
+    }
+
     /// The tokio runtime handle backing S3 requests on this config.
     pub(crate) fn runtime(&self) -> &Handle {
         &self.runtime

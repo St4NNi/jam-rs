@@ -7,13 +7,13 @@ use super::protocol::{
     AlignCompleted, AlignReply, AlignTask, MAX_MESSAGE_BYTES, OutboundFrame, Reply, SearchRequest,
     WireLimitNote, alignment_windows_within_limits,
 };
-use crate::index::{IndexError, Location, PackedSequence, Shard};
+use crate::index::{IndexError, Location, Shard};
 use crate::report::{Record, ReportError};
 use crate::search::{
     AlignStageWork, ContigWindows, EntryEvent, LimitNote, LocatedEntry, PreparedQuery,
     SearchConfig, SearchControl, SearchStage, Searcher, install,
 };
-use crate::storage::{ReadAt, S3Config, S3Limits, S3Object, SliceSource, lock};
+use crate::storage::{S3Config, S3Limits, S3Object, lock};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -183,23 +183,25 @@ impl ServedShard {
             });
         }
         let s3 = self.s3_for_remote(runtime)?;
-        let source: Arc<dyn ReadAt> = Arc::new(
-            S3Object::open(s3, &task.sequence_location, task.sequence_file_bytes)
-                .map_err(IndexError::from)?,
-        );
+        let object = S3Object::open(s3, &task.sequence_location, task.sequence_file_bytes)
+            .map_err(IndexError::from)?
+            .bind_changes(s3.changes());
         if control.check().is_err() {
             return Ok(AlignReply::Refused {
                 reason: "search stopped".into(),
             });
         }
-        let slice = SliceSource::new(source, task.sequence_offset..end)?;
-        let table = PackedSequence::read_contig_table(&slice)?;
-        if table.encoded_bytes() != task.sequence_table_bytes {
+        let packed = self.current().shard().peer_sequence(
+            object,
+            &task.sequence_location,
+            task.sequence_offset..end,
+            task.sequence_table_bytes,
+        )?;
+        if packed.table_arc().encoded_bytes() != task.sequence_table_bytes {
             return Ok(AlignReply::Refused {
                 reason: "sequence contig table length differs from task".into(),
             });
         }
-        let packed = PackedSequence::open(Arc::new(slice), table);
         let located = LocatedEntry {
             entry: task.entry,
             coverage_bound: task.coverage_bound,

@@ -5,7 +5,7 @@
 
 use super::IndexError;
 use super::contig_table::ContigTable;
-use super::manifest::{EntryRecord, Manifest, SequenceRecord};
+use super::manifest::{EntryRecord, Manifest, SequenceRecord, sha256_hex};
 #[cfg(test)]
 use super::manifest::{sha256_range, verify_source};
 use super::packed::{self, PackedSequence};
@@ -14,7 +14,7 @@ use super::plan::Plan;
 use super::seed_file::HEADER_BYTES;
 use super::seed_file::{SeedFile, check_parameters};
 use super::sources::{IndexHead, Location, ShardFiles, ShardOptions};
-use crate::storage::{ReadAt, ReadCost, SliceSource, will_need_ranges};
+use crate::storage::{Checked, ReadAt, ReadCost, S3Object, SliceSource, will_need_ranges};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -394,6 +394,30 @@ impl Shard {
         let mut packed = PackedSequence::open_checked(Arc::new(source), table, ends);
         packed.cache = blocks.map(|blocks| (blocks, self.number, entry));
         Ok(packed)
+    }
+
+    pub(crate) fn peer_sequence(
+        &self,
+        object: S3Object,
+        location: &str,
+        range: Range<u64>,
+        table_bytes: u64,
+    ) -> Result<PackedSequence, IndexError> {
+        let object = Arc::new(object);
+        let source: Arc<dyn ReadAt> = if let Some(cache) = &self.files.cache {
+            let digest = sha256_hex(&[location.as_bytes(), &object.size().to_le_bytes()]);
+            let cached = cache.wrap(object.clone(), &digest, Some(packed::BLOCK_BYTES))?;
+            Arc::new(Checked::new(Arc::new(cached), object))
+        } else {
+            object
+        };
+        let slice = SliceSource::new(source, range)?;
+        let (table, ends) = packed::read_table_sized(&slice, None, table_bytes)?;
+        Ok(PackedSequence::open_checked(
+            Arc::new(slice),
+            Arc::new(table),
+            ends,
+        ))
     }
 
     pub(crate) fn is_remote(&self) -> bool {

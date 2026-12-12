@@ -692,6 +692,90 @@ async fn fast_lane_and_dynamic_memory_budget() {
     router.shutdown().await.unwrap();
 }
 
+#[test]
+fn remote_alignment_cached() {
+    use super::protocol::{AlignReply, AlignTask};
+    use crate::index::{Location, ShardOptions};
+    use crate::storage::{BlockCache, CacheConfig, S3Config, S3Limits};
+    use crate::test_support::{no_stop, runtime, serve_directory};
+
+    let directory = tempfile::tempdir().unwrap();
+    build(directory.path(), "alpha", 11);
+    let (store, asked) = serve_directory(directory.path());
+    let s3 = S3Config::new(
+        "local",
+        Some(&store.address),
+        true,
+        S3Limits::default(),
+        runtime(),
+    )
+    .unwrap()
+    .unsigned();
+    let location = Location::s3("s3://bucket/alpha.jam", &s3).unwrap();
+    let cache = BlockCache::open(
+        &CacheConfig {
+            read_ahead: 4,
+            ..CacheConfig::new(8 << 20, 4096)
+        },
+        runtime(),
+    )
+    .unwrap();
+    let shard = Shard::open_with(
+        &location,
+        &ShardOptions {
+            cache: Some(cache.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let served = ServedShard::new("alpha".into(), shard)
+        .unwrap()
+        .with_location(location);
+    let target = served.sequence_target(served.current().shard(), 0).unwrap();
+    let config = search_config(1);
+    let task = AlignTask {
+        shard: "alpha".into(),
+        query_name: "q".into(),
+        bases: query(),
+        circular: false,
+        settings: SearchSettings::of(&config),
+        deadline_ms: None,
+        entry: 0,
+        entry_name: target.entry_name,
+        coverage_bound: QUERY_LENGTH as u64,
+        containment_estimate: 1.0,
+        sequence_location: target.location,
+        sequence_file_bytes: target.file_bytes,
+        sequence_offset: target.offset,
+        sequence_bytes: target.bytes,
+        sequence_table_bytes: target.table_bytes,
+        alignment_windows: vec![(0, vec![(0, 20_000)])],
+    };
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let query =
+            crate::search::Searcher::prepare_remote_query(&task.bases, false, &config.align)
+                .unwrap();
+        let align = || {
+            let reply = served
+                .align_remote(&task, &query, &config, no_stop(), &runtime())
+                .unwrap();
+            let AlignReply::Completed(reply) = reply else {
+                panic!("alignment refused")
+            };
+            reply.confirmed.unwrap()
+        };
+        let first = align();
+        let before = asked.lock().unwrap().len();
+        assert!(first == align());
+        assert_eq!(asked.lock().unwrap().len(), before);
+    });
+    cache.close().unwrap();
+}
+
 /// Over S3-backed shards, a peer that finishes its own shard early steals stage-3 alignment
 /// entries from an overloaded coordinator shard and produces identical output to local search.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
