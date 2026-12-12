@@ -29,6 +29,8 @@ pub(super) struct Pass<'a> {
     pub(super) contig: &'a [u8],
     pub(super) config: AlignmentConfig,
     pub(super) stride: usize,
+    /// When true, the final two waves of a score-only pass store `[M, D, I]` for checkpoints.
+    pub(super) plain_end: bool,
 }
 
 impl AlignmentWorkspace {
@@ -128,7 +130,12 @@ impl AlignmentWorkspace {
             return Ok(());
         };
         self.skip_empty_waves(active_first - first_wave, carry);
-        let mut rebase = RebaseState::new(carry.base);
+        let mut rebase = RebaseState::new(carry.base, pass.config, query_len);
+        let gap_open_score = pass.config.gap_open();
+        let gotoh = !TRACEBACK
+            && S::REBASED
+            && gap_open_score <= pass.config.gap_extend_score
+            && pass.config.gap_extend_score < 0;
         #[cfg(test)]
         let forced_violation = TEST_HOOKS.get().violation_wave;
         let [first_buffer, second_buffer, third_buffer] = &mut self.waves;
@@ -136,9 +143,14 @@ impl AlignmentWorkspace {
             (first_buffer, second_buffer, third_buffer);
         let mut older_range = carry.older;
         let mut previous_range = carry.previous;
+        let (mut older_h, mut prev_h) = (false, false);
         for wave in active_first..=active_last {
             let current_range = wave_range(query_len, contig_len, pass.config, wave);
+            let mut current_h = false;
             if let Some(current_range) = current_range {
+                let store_h = gotoh && (!pass.plain_end || wave + 2 <= last_wave);
+                let read_h = gotoh && older_h && prev_h;
+                current_h = store_h;
                 if S::REBASED {
                     rebase.start_wave();
                     // The next wave loads these cells with vector loads, so they are written a
@@ -178,11 +190,13 @@ impl AlignmentWorkspace {
                 unsafe {
                     fill_wave::<S, VECTOR, TRACEBACK, BEST>(
                         pass,
+                        gap_open_score,
                         cells,
                         bytemuck::cast_slice_mut(&mut current_buffer[..]),
                         &mut self.compact_cells,
                         best,
                         &mut rebase,
+                        (read_h, store_h),
                     );
                 }
                 if BEST && !TRACEBACK && current_range.end == query_len {
@@ -210,11 +224,14 @@ impl AlignmentWorkspace {
                         return Err(RebaseViolation);
                     }
                 }
+            } else if S::REBASED {
+                rebase.reset_horizon();
             }
             (older_buffer, previous_buffer, current_buffer) =
                 (previous_buffer, current_buffer, older_buffer);
             older_range = previous_range;
             previous_range = current_range;
+            (older_h, prev_h) = (prev_h, current_h);
         }
         carry.older = older_range;
         carry.previous = previous_range;
@@ -292,20 +309,24 @@ struct WaveCells<'a, S> {
 
 /// Fills the cells of one wave: vector blocks over the rows whose neighbours all lie in the two
 /// waves before, scalar cells at the edges. Callers must enable AVX2 when VECTOR is true.
+#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 unsafe fn fill_wave<S: WaveScore, const VECTOR: bool, const TRACEBACK: bool, const BEST: bool>(
     pass: Pass<'_>,
+    gap_open_score: i32,
     cells: WaveCells<'_, S>,
     current: &mut [S],
     traceback: &mut [u8],
     best: &mut BestCell,
     rebase: &mut RebaseState,
+    gotoh: (bool, bool),
 ) {
     let Pass {
         query,
         contig,
         config,
         stride,
+        ..
     } = pass;
     let WaveCells {
         wave,
@@ -314,7 +335,6 @@ unsafe fn fill_wave<S: WaveScore, const VECTOR: bool, const TRACEBACK: bool, con
         older,
         previous,
     } = cells;
-    let gap_open_score = config.gap_open();
     let scalar = |row: usize,
                   current: &mut [S],
                   traceback: &mut [u8],
@@ -336,6 +356,7 @@ unsafe fn fill_wave<S: WaveScore, const VECTOR: bool, const TRACEBACK: bool, con
             wave_base,
             best,
             rebase,
+            gotoh.1,
         );
     };
     let mut row = current_range.start;
@@ -371,6 +392,7 @@ unsafe fn fill_wave<S: WaveScore, const VECTOR: bool, const TRACEBACK: bool, con
                 wave_base,
                 best,
                 rebase,
+                gotoh,
             )
         };
     }

@@ -238,6 +238,7 @@ impl AlignmentWorkspace {
             contig,
             config,
             stride,
+            plain_end: false,
         };
         let last_wave = query.len() + contig.len();
         let mut best = BestCell::default();
@@ -524,6 +525,7 @@ impl AlignmentWorkspace {
             contig,
             config,
             stride: layout.stride,
+            plain_end: false,
         };
         let mut best = BestCell::default();
         let mut carry = WaveCarry::default();
@@ -601,8 +603,12 @@ impl AlignmentWorkspace {
             // SAFETY: forwarded from this function's contract.
             unsafe {
                 if layout.score_first {
+                    let chunk_pass = Pass {
+                        plain_end: last < last_wave,
+                        ..pass
+                    };
                     self.fill_waves_selected::<VECTOR, false, true>(
-                        pass,
+                        chunk_pass,
                         width,
                         (first, last),
                         &mut carry,

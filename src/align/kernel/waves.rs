@@ -91,6 +91,7 @@ pub(super) trait WaveScore: bytemuck::Pod {
         wave_base: usize,
         best: &mut BestCell,
         rebase: &mut RebaseState,
+        gotoh: (bool, bool),
     ) -> usize;
 }
 
@@ -125,6 +126,7 @@ impl WaveScore for i32 {
         wave_base: usize,
         best: &mut BestCell,
         _rebase: &mut RebaseState,
+        _gotoh: (bool, bool),
     ) -> usize {
         let block = |row| super::avx2::Block {
             query,
@@ -187,6 +189,7 @@ pub(super) fn fill_wave_scalar<S: WaveScore, const TRACEBACK: bool, const BEST: 
     wave_base: usize,
     best: &mut BestCell,
     rebase: &mut RebaseState,
+    store_h: bool,
 ) {
     let base = rebase.base;
     let contig_index = wave - row;
@@ -248,7 +251,14 @@ pub(super) fn fill_wave_scalar<S: WaveScore, const TRACEBACK: bool, const BEST: 
             cell.previous[INSERTION as usize] = state;
         }
     }
-    current[wave_offset] = S::write(cell.scores[MATCH as usize], base);
+    let plane0 = if store_h {
+        cell.scores[MATCH as usize]
+            .max(cell.scores[DELETION as usize])
+            .max(cell.scores[INSERTION as usize])
+    } else {
+        cell.scores[MATCH as usize]
+    };
+    current[wave_offset] = S::write(plane0, base);
     current[stride + wave_offset] = S::write(cell.scores[DELETION as usize], base);
     current[2 * stride + wave_offset] = S::write(cell.scores[INSERTION as usize], base);
     if S::REBASED {

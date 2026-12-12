@@ -121,6 +121,7 @@ impl super::waves::WaveScore for Offset16 {
         wave_base: usize,
         best: &mut super::geometry::BestCell,
         rebase: &mut RebaseState,
+        gotoh: (bool, bool),
     ) -> usize {
         let blocks = super::rebased_avx2::Span {
             query,
@@ -134,6 +135,7 @@ impl super::waves::WaveScore for Offset16 {
             older,
             previous,
             wave_base,
+            gotoh,
         };
         // SAFETY: forwarded from this function's contract.
         unsafe {
@@ -182,26 +184,56 @@ pub(super) struct RebaseState {
     /// the current wave, as `i16::MIN` and `i16::MAX` when there were none.
     pub(super) vector_max: i32,
     pub(super) vector_low: i32,
-    /// The same for scalar cells: largest best-state offset (`i32::MIN` if none).
+    /// The same for scalar cells: largest best-state offset and smallest stored offset.
     scalar_max: i32,
+    scalar_min: i32,
     /// Set when a value is not representable; the pass result must be discarded.
     pub(super) violation: bool,
-    /// Whether the current wave tracks its smallest winning candidate: only a base in the
-    /// sentinel range can meet an unrepresentable one.
+    /// Whether the current wave tracks its maximum or smallest winning candidate.
+    pub(super) track_max: bool,
     pub(super) check_low: bool,
+    /// Remaining waves guaranteed not to cross rebase or sentinel limits.
+    safe_waves: usize,
+    checked_streak: u8,
+    previous_max: i32,
+    previous_low: i32,
+    match_score: i32,
+    max_drop: i32,
+    #[cfg(target_arch = "x86_64")]
+    pub(super) vectors: Option<super::rebased_avx2::ScoreVectors>,
     #[cfg(test)]
     limits: RebaseLimits,
 }
 
 impl RebaseState {
-    pub(super) fn new(base: i32) -> Self {
+    pub(super) fn new(base: i32, config: AlignmentConfig, query_len: usize) -> Self {
+        let bounded = base == 0
+            && query_len.saturating_mul(config.match_score.max(0) as usize) <= i16::MAX as usize;
+        #[cfg(test)]
+        let bounded = bounded && TEST_HOOKS.get().limits.is_none();
+        let max_drop = config
+            .mismatch_score
+            .saturating_neg()
+            .max(config.gap_open().saturating_neg())
+            .max(config.gap_extend_score.saturating_neg())
+            .max(1);
         Self {
             base,
             vector_max: i32::from(i16::MIN),
             vector_low: i32::from(i16::MAX),
             scalar_max: i32::MIN,
+            scalar_min: i32::MAX,
             violation: false,
+            track_max: !bounded,
             check_low: false,
+            safe_waves: if bounded { usize::MAX } else { 0 },
+            checked_streak: 0,
+            previous_max: i32::MIN,
+            previous_low: i32::MAX,
+            match_score: config.match_score.max(1),
+            max_drop,
+            #[cfg(target_arch = "x86_64")]
+            vectors: None,
             #[cfg(test)]
             limits: TEST_HOOKS.get().limits.unwrap_or(LIMITS),
         }
@@ -219,11 +251,23 @@ impl RebaseState {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn reset_horizon(&mut self) {
+        if self.safe_waves != usize::MAX {
+            self.safe_waves = 0;
+            self.checked_streak = 0;
+        }
+    }
+
+    #[inline(always)]
     pub(super) fn start_wave(&mut self) {
         self.vector_max = i32::from(i16::MIN);
         self.vector_low = i32::from(i16::MAX);
         self.scalar_max = i32::MIN;
-        self.check_low = self.base > SENTINEL_BASE;
+        self.scalar_min = i32::MAX;
+        let checked = self.safe_waves == 0;
+        self.track_max = checked;
+        self.check_low = checked && self.base > SENTINEL_BASE;
     }
 
     /// Records a scalar cell, whose scores are `cell.scores` in the score domain.
@@ -235,17 +279,19 @@ impl RebaseState {
         for score in cell.scores {
             if score > 0 {
                 let offset = score - self.base;
+                self.scalar_min = self.scalar_min.min(offset);
                 if offset > i32::from(i16::MAX)
                     || (self.base > SENTINEL_BASE && offset < LOW_VIOLATION)
                 {
                     self.violation = true;
                 }
+            } else {
+                self.scalar_min = i32::from(OFFSET_FLOOR);
             }
         }
     }
 
     /// Ends a wave: checks representability and moves the base to keep the wave maximum in range.
-    /// `current` and `previous` are the two waves the next wave reads.
     #[inline(always)]
     pub(super) fn finish_wave(
         &mut self,
@@ -255,6 +301,25 @@ impl RebaseState {
         previous_range: Option<WaveRange>,
         stride: usize,
     ) {
+        if self.violation {
+            return;
+        }
+        if !self.track_max {
+            if self.safe_waves != usize::MAX {
+                self.safe_waves = self.safe_waves.saturating_sub(1);
+                if self.scalar_max > i32::MIN {
+                    let up = ((self.limits().high - self.scalar_max).max(0) / self.match_score)
+                        as usize
+                        * 2;
+                    self.safe_waves = self.safe_waves.min(up);
+                }
+                if self.base > SENTINEL_BASE && self.scalar_min < i32::MAX {
+                    let down = ((self.scalar_min - LOW_VIOLATION).max(0) / self.max_drop) as usize;
+                    self.safe_waves = self.safe_waves.min(down.saturating_sub(1));
+                }
+            }
+            return;
+        }
         let wave_max = if self.vector_max > i32::from(i16::MIN) {
             self.vector_max.max(self.scalar_max)
         } else {
@@ -262,18 +327,22 @@ impl RebaseState {
         };
         if self.base > SENTINEL_BASE && self.vector_low < LOW_VIOLATION {
             self.violation = true;
-        }
-        if self.violation || wave_max == i32::MIN {
             return;
         }
         let limits = self.limits();
-        let delta = if wave_max > limits.high {
+        let delta = if wave_max == i32::MIN {
+            0
+        } else if wave_max > limits.high {
             wave_max - limits.settle
         } else if self.base > 0 && wave_max < limits.low {
             -(limits.settle - wave_max).min(self.base)
         } else {
-            return;
+            0
         };
+        if delta == 0 {
+            self.update_horizon(wave_max, limits);
+            return;
+        }
         self.shift(
             current,
             current_range,
@@ -284,12 +353,51 @@ impl RebaseState {
         );
         self.base += delta;
         self.write_pads(current, current_range, stride);
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.vectors = None;
+        }
+        self.checked_streak = 0;
+        self.safe_waves = 0;
         #[cfg(test)]
         update_hooks(|hooks| {
             hooks.highest_base = hooks.highest_base.max(self.base);
             hooks.shifts_up += usize::from(delta > 0);
             hooks.shifts_down += usize::from(delta < 0);
         });
+    }
+
+    /// Two consecutive measured waves bound both `older` and `previous` for the next horizon.
+    fn update_horizon(&mut self, wave_max: i32, limits: RebaseLimits) {
+        let wave_max = match (wave_max, self.base) {
+            (i32::MIN, 0) => 0,
+            (i32::MIN, _) => {
+                self.checked_streak = 0;
+                return;
+            }
+            (max, _) => max,
+        };
+        let wave_low = self.vector_low.min(self.scalar_min);
+        if self.checked_streak == 0 {
+            (self.previous_max, self.previous_low, self.checked_streak) = (wave_max, wave_low, 1);
+            return;
+        }
+        let high = self.previous_max.max(wave_max);
+        let mut horizon = ((limits.high - high).max(0) / self.match_score) as usize * 2;
+        if self.base > 0 {
+            let low_max = self.previous_max.min(wave_max);
+            horizon = horizon.min(((low_max - limits.low).max(0) / self.max_drop) as usize);
+        }
+        if self.base > SENTINEL_BASE {
+            let low = self.previous_low.min(wave_low);
+            let safe = ((low - LOW_VIOLATION).max(0) / self.max_drop) as usize;
+            horizon = horizon.min(safe.saturating_sub(1));
+        }
+        if horizon > 0 {
+            (self.safe_waves, self.checked_streak) = (horizon, 0);
+        } else {
+            (self.previous_max, self.previous_low) = (wave_max, wave_low);
+        }
     }
 
     /// Sets the spare cells around each plane of `wave` to zero under the current base. The next

@@ -8,6 +8,16 @@ use super::rebased::{Offset16, RebaseState, zero_offset};
 use super::waves::{ScoreWave, WAVE_PAD};
 use std::arch::x86_64::*;
 
+/// Loop-invariant SIMD constants hoisted across all waves of one i16 pass.
+#[derive(Clone, Copy)]
+pub(super) struct ScoreVectors {
+    pub(super) floor: __m256i,
+    pub(super) gap_open: __m256i,
+    pub(super) gap_extend: __m256i,
+    pub(super) match_score: __m256i,
+    pub(super) mismatch_score: __m256i,
+}
+
 /// The inputs of rows `span.0..=span.1` of one wave.
 #[derive(Clone, Copy)]
 pub(super) struct Span<'a> {
@@ -22,18 +32,16 @@ pub(super) struct Span<'a> {
     pub(super) older: ScoreWave<'a, Offset16>,
     pub(super) previous: ScoreWave<'a, Offset16>,
     pub(super) wave_base: usize,
+    /// `(read_h, store_h)`: whether inputs and outputs store `H = max(M, D, I)` in plane 0.
+    pub(super) gotoh: (bool, bool),
 }
 
-/// The offset that a block compares against to skip the best-cell search.
-#[inline]
-fn threshold_offset(best_score: i32, base: i32) -> i16 {
-    (best_score.max(1) - 1 - base).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
-}
-
+/// Synthesizes `previous[row - 1 .. row + 15]` from `previous_left` and `left`.
 #[target_feature(enable = "avx2")]
 #[inline]
-unsafe fn threshold_vector(best_score: i32, base: i32) -> __m256i {
-    _mm256_set1_epi16(threshold_offset(best_score, base))
+fn shift_above(previous_left: __m256i, left: __m256i) -> __m256i {
+    let joined = _mm256_permute2x128_si256::<0x21>(previous_left, left);
+    _mm256_alignr_epi8::<14>(left, joined)
 }
 
 /// The largest of sixteen i16 lanes: flipping the low 15 bits makes the unsigned minimum of the
@@ -103,6 +111,7 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
         older,
         previous,
         wave_base,
+        gotoh: (read_h, store_h),
     } = blocks;
     unsafe {
         if end + 1 - start < 16 {
@@ -116,6 +125,13 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
         debug_assert!(current.len() >= 3 * stride);
         debug_assert!(wave - end >= 1 && wave - start <= contig.len());
         let base = rebase.base;
+        let vectors = *rebase.vectors.get_or_insert_with(|| ScoreVectors {
+            floor: _mm256_set1_epi16(zero_offset(base)),
+            gap_open: _mm256_set1_epi16(gap_open_score as i16),
+            gap_extend: _mm256_set1_epi16(config.gap_extend_score as i16),
+            match_score: _mm256_set1_epi16(config.match_score as i16),
+            mismatch_score: _mm256_set1_epi16(config.mismatch_score as i16),
+        });
         let planes = |scores: ScoreWave<'_, Offset16>, shift: usize| {
             let first = scores.scores.as_ptr().cast::<i16>();
             [0, 1, 2].map(|state| {
@@ -125,7 +141,6 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
             })
         };
         let current_first = current.as_mut_ptr().cast::<i16>();
-        // The rebased configuration bounds every scoring term to i16.
         let span = SpanPlanes {
             query: query.as_ptr().wrapping_sub(1),
             contig: contig
@@ -143,58 +158,78 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
                 .as_mut_ptr()
                 .wrapping_add(wave_base)
                 .wrapping_sub(current_range.start),
-            wave,
-            base,
-            floor: _mm256_set1_epi16(zero_offset(base)),
-            gap_open: _mm256_set1_epi16(gap_open_score as i16),
-            gap_extend: _mm256_set1_epi16(config.gap_extend_score as i16),
-            match_score: _mm256_set1_epi16(config.match_score as i16),
-            mismatch_score: _mm256_set1_epi16(config.mismatch_score as i16),
+            floor: vectors.floor,
+            gap_open: vectors.gap_open,
+            gap_extend: vectors.gap_extend,
+            match_score: vectors.match_score,
+            mismatch_score: vectors.mismatch_score,
         };
         let mut stats = SpanStats {
             wave_max: _mm256_set1_epi16(i16::MIN),
             wave_low: _mm256_set1_epi16(i16::MAX),
-            threshold: if BEST {
-                threshold_vector(best.score, base)
-            } else {
-                _mm256_setzero_si256()
-            },
+            wave_best: _mm256_set1_epi16(i16::MIN),
         };
-        // Only a match can add score, and each consumes a query base. A nonnegative
-        // rebase can only lower the offset. Keep sentinel checks and forced test shifts.
-        let bounded = query.len().saturating_mul(config.match_score as usize) <= i16::MAX as usize;
-        #[cfg(test)]
-        let bounded = bounded && super::rebased::TEST_HOOKS.get().limits.is_none();
-        if bounded && !rebase.check_low {
-            fill_span_blocks::<TRACEBACK, BEST, false, false>(&span, start, end, &mut stats, best);
-        } else if BEST && base == 0 && best.score <= rebase.limits().high {
-            fill_span_blocks::<TRACEBACK, BEST, false, false>(&span, start, end, &mut stats, best);
-            if best.score > rebase.limits().high {
-                rebase.vector_max = best.score;
-            }
+        if !TRACEBACK && read_h && store_h {
+            dispatch_blocks::<false, BEST, true, true>(&span, start, end, &mut stats, rebase);
+        } else if !TRACEBACK && store_h {
+            dispatch_blocks::<false, BEST, false, true>(&span, start, end, &mut stats, rebase);
         } else {
-            if rebase.check_low {
-                fill_span_blocks::<TRACEBACK, BEST, true, true>(
-                    &span, start, end, &mut stats, best,
-                );
-                rebase.vector_low = rebase.vector_low.min(horizontal_min(stats.wave_low));
-            } else {
-                fill_span_blocks::<TRACEBACK, BEST, false, true>(
-                    &span, start, end, &mut stats, best,
-                );
+            dispatch_blocks::<TRACEBACK, BEST, false, false>(&span, start, end, &mut stats, rebase);
+        }
+        if BEST {
+            let best_offset = horizontal_max(stats.wave_best);
+            if best_offset > i32::from(i16::MIN) {
+                let wave_score = best_offset + base;
+                if wave_score > 0 && wave_score >= best.score {
+                    scan_wave_best(span.current[0], start, end, wave, base, best_offset, best);
+                }
             }
-            rebase.vector_max = rebase.vector_max.max(horizontal_max(stats.wave_max));
         }
         end + 1
     }
 }
 
-/// Fills all 16-lane blocks of `start..=end`, specialized on `CHECK_LOW` so common waves avoid
-/// tracking `wave_low` and keeping `states.raw` live across the recurrence.
+#[inline(always)]
+unsafe fn dispatch_blocks<
+    const TRACEBACK: bool,
+    const BEST: bool,
+    const READ_H: bool,
+    const STORE_H: bool,
+>(
+    span: &SpanPlanes,
+    start: usize,
+    end: usize,
+    stats: &mut SpanStats,
+    rebase: &mut RebaseState,
+) {
+    unsafe {
+        if !rebase.track_max {
+            fill_span_blocks::<TRACEBACK, BEST, READ_H, STORE_H, false, false>(
+                span, start, end, stats,
+            );
+        } else if rebase.check_low {
+            fill_span_blocks::<TRACEBACK, BEST, READ_H, STORE_H, true, true>(
+                span, start, end, stats,
+            );
+            rebase.vector_low = rebase.vector_low.min(horizontal_min(stats.wave_low));
+            rebase.vector_max = rebase.vector_max.max(horizontal_max(stats.wave_max));
+        } else {
+            fill_span_blocks::<TRACEBACK, BEST, READ_H, STORE_H, false, true>(
+                span, start, end, stats,
+            );
+            rebase.vector_max = rebase.vector_max.max(horizontal_max(stats.wave_max));
+        }
+    }
+}
+
+/// Fills all 16-lane blocks of `start..=end`, synthesizing `above` by shifting `previous_left`
+/// across consecutive blocks to eliminate one third of vector loads.
 #[inline(always)]
 unsafe fn fill_span_blocks<
     const TRACEBACK: bool,
     const BEST: bool,
+    const READ_H: bool,
+    const STORE_H: bool,
     const CHECK_LOW: bool,
     const TRACK_MAX: bool,
 >(
@@ -202,23 +237,51 @@ unsafe fn fill_span_blocks<
     start: usize,
     end: usize,
     stats: &mut SpanStats,
-    best: &mut BestCell,
 ) {
     unsafe {
         let last_block = end + 1 - 16;
-        let mut row = start;
+        let load =
+            |plane: *const i16, row: usize| _mm256_loadu_si256(plane.wrapping_add(row).cast());
+        let left0 = span.previous.map(|plane| load(plane, start));
+        let above0 = span
+            .previous
+            .map(|plane| load(plane.wrapping_sub(1), start));
+        fill_block::<TRACEBACK, BEST, READ_H, STORE_H, CHECK_LOW, TRACK_MAX>(
+            span, start, left0, above0, stats,
+        );
+        let mut previous_left = left0;
+        let mut row = start + 16;
         while row <= last_block {
-            fill_block::<TRACEBACK, BEST, CHECK_LOW, TRACK_MAX>(span, row, stats, best);
+            let left = span.previous.map(|plane| load(plane, row));
+            let above = [
+                shift_above(previous_left[0], left[0]),
+                if READ_H {
+                    left[1]
+                } else {
+                    shift_above(previous_left[1], left[1])
+                },
+                shift_above(previous_left[2], left[2]),
+            ];
+            fill_block::<TRACEBACK, BEST, READ_H, STORE_H, CHECK_LOW, TRACK_MAX>(
+                span, row, left, above, stats,
+            );
+            previous_left = left;
             row += 16;
         }
         if row <= end {
-            fill_block::<TRACEBACK, BEST, CHECK_LOW, TRACK_MAX>(span, last_block, stats, best);
+            let left = span.previous.map(|plane| load(plane, last_block));
+            let above = span
+                .previous
+                .map(|plane| load(plane.wrapping_sub(1), last_block));
+            fill_block::<TRACEBACK, BEST, READ_H, STORE_H, CHECK_LOW, TRACK_MAX>(
+                span, last_block, left, above, stats,
+            );
         }
     }
 }
 
 /// What every block of one span reads: the sequences and planes, where row `r` of a plane is
-/// `plane.wrapping_add(r)`, and the scores as vectors.
+/// `plane.wrapping_add(r)`, and the hoisted score vectors.
 struct SpanPlanes {
     query: *const u8,
     contig: *const u8,
@@ -226,8 +289,6 @@ struct SpanPlanes {
     previous: [*const i16; 3],
     current: [*mut i16; 3],
     trace: *mut u8,
-    wave: usize,
-    base: i32,
     floor: __m256i,
     gap_open: __m256i,
     gap_extend: __m256i,
@@ -235,12 +296,11 @@ struct SpanPlanes {
     mismatch_score: __m256i,
 }
 
-/// What the blocks of a span collect for the base policy and the best cell: the largest
-/// best-state offset, the smallest winning candidate, and the offset a block must pass.
+/// What the blocks of a span collect for the base policy and deferred best-cell scan.
 struct SpanStats {
     wave_max: __m256i,
     wave_low: __m256i,
-    threshold: __m256i,
+    wave_best: __m256i,
 }
 
 /// The three states of one block: the winning candidates, the offsets kept after the floor, and
@@ -257,13 +317,16 @@ struct BlockStates {
 unsafe fn fill_block<
     const TRACEBACK: bool,
     const BEST: bool,
+    const READ_H: bool,
+    const STORE_H: bool,
     const CHECK_LOW: bool,
     const TRACK_MAX: bool,
 >(
     span: &SpanPlanes,
     row: usize,
+    left: [__m256i; 3],
+    above: [__m256i; 3],
     stats: &mut SpanStats,
-    best: &mut BestCell,
 ) {
     unsafe {
         let query_bytes = _mm_loadu_si128(span.query.wrapping_add(row).cast());
@@ -271,13 +334,17 @@ unsafe fn fill_block<
         let equal = _mm256_cvtepi8_epi16(_mm_cmpeq_epi8(query_bytes, contig_bytes));
         let substitution = _mm256_blendv_epi8(span.mismatch_score, span.match_score, equal);
         let load = |plane: *const i16| _mm256_loadu_si256(plane.wrapping_add(row).cast());
-        let older = span.older.map(load);
-        let left = span.previous.map(load);
-        let above = span.previous.map(|plane| load(plane.wrapping_sub(1)));
-        let states = if TRACEBACK {
-            traced_states(span, substitution, older, left, above)
+        let (states, matched_best) = if TRACEBACK {
+            let s = traced_states(span, substitution, span.older.map(load), left, above);
+            let m = s.scores[0];
+            (s, m)
         } else {
-            plain_states(span, substitution, older, left, above)
+            let older = if READ_H {
+                [load(span.older[0]), left[0], left[0]]
+            } else {
+                span.older.map(load)
+            };
+            plain_states::<READ_H, STORE_H>(span, substitution, older, left, above)
         };
         for (plane, scores) in span.current.iter().zip(states.scores) {
             _mm256_storeu_si256(plane.wrapping_add(row).cast(), scores);
@@ -289,9 +356,13 @@ unsafe fn fill_block<
             );
             _mm_storeu_si128(span.trace.wrapping_add(row).cast(), trace);
         }
-        let [matched, deleted, inserted] = states.scores;
         if TRACK_MAX {
-            let maximum = _mm256_max_epi16(matched, _mm256_max_epi16(deleted, inserted));
+            let maximum = if STORE_H {
+                states.scores[0]
+            } else {
+                let [matched, deleted, inserted] = states.scores;
+                _mm256_max_epi16(matched, _mm256_max_epi16(deleted, inserted))
+            };
             stats.wave_max = _mm256_max_epi16(stats.wave_max, maximum);
         }
         // Under a sentinel-range base the smallest winning candidate reveals values that the
@@ -301,10 +372,8 @@ unsafe fn fill_block<
             let low = _mm256_min_epi16(matched, _mm256_min_epi16(deleted, inserted));
             stats.wave_low = _mm256_min_epi16(stats.wave_low, low);
         }
-        // A block whose lanes all lie at or below the threshold, the best score as a clamped
-        // offset, cannot change the best cell.
-        if BEST && _mm256_movemask_epi8(_mm256_cmpgt_epi16(matched, stats.threshold)) != 0 {
-            consider_block(span, row, matched, stats, best);
+        if BEST {
+            stats.wave_best = _mm256_max_epi16(stats.wave_best, matched_best);
         }
     }
 }
@@ -357,60 +426,88 @@ unsafe fn traced_states(
     }
 }
 
-/// The states of a block without traceback. Adding one constant keeps the maximum, so the two
-/// candidates that share a gap score meet before the add.
+/// Score-only recurrence; when `READ_H`/`STORE_H` hold, plane 0 carries `H = max(M, D, I)`.
 #[inline(always)]
-unsafe fn plain_states(
+unsafe fn plain_states<const READ_H: bool, const STORE_H: bool>(
     span: &SpanPlanes,
     substitution: __m256i,
     [older_m, older_d, older_i]: [__m256i; 3],
     [left_m, left_d, left_i]: [__m256i; 3],
     [above_m, above_d, above_i]: [__m256i; 3],
-) -> BlockStates {
+) -> (BlockStates, __m256i) {
     unsafe {
         let (floor, open, extend) = (span.floor, span.gap_open, span.gap_extend);
-        let diagonal = _mm256_max_epi16(_mm256_max_epi16(older_m, older_d), older_i);
+        let diagonal = if READ_H {
+            older_m
+        } else {
+            _mm256_max_epi16(_mm256_max_epi16(older_m, older_d), older_i)
+        };
         let matched = _mm256_adds_epi16(diagonal, substitution);
+        let (left_open, above_open) = if READ_H {
+            (left_m, above_m)
+        } else {
+            (
+                _mm256_max_epi16(left_m, left_i),
+                _mm256_max_epi16(above_m, above_d),
+            )
+        };
         let deleted = _mm256_max_epi16(
-            _mm256_adds_epi16(_mm256_max_epi16(left_m, left_i), open),
+            _mm256_adds_epi16(left_open, open),
             _mm256_adds_epi16(left_d, extend),
         );
         let inserted = _mm256_max_epi16(
-            _mm256_adds_epi16(_mm256_max_epi16(above_m, above_d), open),
+            _mm256_adds_epi16(above_open, open),
             _mm256_adds_epi16(above_i, extend),
         );
         let raw = [matched, deleted, inserted];
-        BlockStates {
-            raw,
-            scores: raw.map(|state| _mm256_max_epi16(state, floor)),
-            trace: _mm256_setzero_si256(),
+        let mut scores = raw.map(|state| _mm256_max_epi16(state, floor));
+        let matched = scores[0];
+        if STORE_H {
+            scores[0] = _mm256_max_epi16(scores[0], _mm256_max_epi16(scores[1], scores[2]));
         }
+        (
+            BlockStates {
+                raw,
+                scores,
+                trace: _mm256_setzero_si256(),
+            },
+            matched,
+        )
     }
 }
 
-/// Offers the best lane of a block that passed the threshold to the best cell, and raises the
-/// threshold when the best cell changes.
-#[inline(always)]
-unsafe fn consider_block(
-    span: &SpanPlanes,
-    row: usize,
-    matched: __m256i,
-    stats: &mut SpanStats,
+/// Finds the earliest row in `start..=end` achieving `best_offset`, preserving exact tie-breaking.
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn scan_wave_best(
+    plane0: *const i16,
+    start: usize,
+    end: usize,
+    wave: usize,
+    base: i32,
+    best_offset: i32,
     best: &mut BestCell,
 ) {
-    unsafe {
-        // MINPOS reports the first minimum. On equal scores the lower half wins.
-        let flipped = _mm256_xor_si256(matched, _mm256_set1_epi16(0x7fff));
-        let lower = _mm_cvtsi128_si32(_mm_minpos_epu16(_mm256_castsi256_si128(flipped)));
-        let upper = _mm_cvtsi128_si32(_mm_minpos_epu16(_mm256_extracti128_si256::<1>(flipped)));
-        let (minimum, start) = if lower as u16 <= upper as u16 {
-            (lower, row)
-        } else {
-            (upper, row + 8)
-        };
-        let score = i32::from((minimum ^ 0x7fff) as i16) + span.base;
-        let row = start + (minimum >> 16) as usize;
-        best.consider_match(row, span.wave - row, score);
-        stats.threshold = threshold_vector(best.score, span.base);
+    let target = _mm256_set1_epi16(best_offset as i16);
+    let score = best_offset + base;
+    let mut row = start;
+    while row + 16 <= end + 1 {
+        // SAFETY: `row..row + 16` lies inside `start..=end`, all stored in `plane0`.
+        let values = unsafe { _mm256_loadu_si256(plane0.wrapping_add(row).cast()) };
+        let matches = _mm256_movemask_epi8(_mm256_cmpeq_epi16(values, target)) as u32;
+        if matches != 0 {
+            let winner = row + (matches.trailing_zeros() >> 1) as usize;
+            best.consider_match(winner, wave - winner, score);
+            return;
+        }
+        row += 16;
+    }
+    while row <= end {
+        // SAFETY: `row <= end` lies inside `start..=end`.
+        if unsafe { *plane0.wrapping_add(row) } == best_offset as i16 {
+            best.consider_match(row, wave - row, score);
+            return;
+        }
+        row += 1;
     }
 }
