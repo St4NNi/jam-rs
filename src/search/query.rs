@@ -4,7 +4,7 @@
 
 use super::driver::HeldBits;
 use super::seed_mismatches::LookupPlan;
-use crate::index::SeedFile;
+use crate::index::{BloomBlock, SeedFile, bloom_bits, bloom_block, bloom_mix, test_block};
 use crate::seeds::{KeyWidths, Seeder, find_non_acgt};
 use rayon::prelude::*;
 use std::borrow::Cow;
@@ -463,50 +463,54 @@ fn chunk_lookups(
     (plan, filter): (&LookupPlan, LookupFilter<'_>),
     positions: Range<usize>,
 ) -> LookupSink {
-    let widths = seeder.widths();
+    let chunk = LookupChunk {
+        seeder,
+        scanned,
+        plan,
+        positions,
+    };
     let mut sink = LookupSink::default();
     match filter {
         LookupFilter::None => {
             let count = lookups_per_position(seeder.scheme().k)[plan.level()] as usize;
-            sink.kept = Vec::with_capacity(positions.len() * count);
+            sink.kept = Vec::with_capacity(chunk.positions.len() * count);
             sink.peak = sink.kept.capacity();
-            sink.generate(seeder, scanned, plan, positions, |_| None::<()>, |_| true);
+            chunk.direct(&mut sink, true);
         }
         LookupFilter::Overflow(file) => {
             let filter = file.overflow_filter();
-            sink.generate(
-                seeder,
-                scanned,
-                plan,
-                positions,
-                |key| {
-                    widths
-                        .is_overflow(key)
-                        .then(|| filter.prefetch(widths.payload(key)))
-                },
-                |probe| filter.allows(probe),
-            );
+            let blocks = filter.blocks();
+            if blocks.is_empty() {
+                chunk.direct(&mut sink, false);
+            } else {
+                chunk.overflow(
+                    &mut sink,
+                    &[blocks],
+                    #[cfg(target_arch = "x86_64")]
+                    filter.uses_avx2(),
+                );
+            }
         }
         LookupFilter::AnyOverflow(files) => {
-            debug_assert!(files.iter().all(|file| file.widths() == widths));
+            debug_assert!(files.iter().all(|file| file.widths() == seeder.widths()));
             let group = SeedFile::overflow_group(files);
-            sink.generate(
-                seeder,
-                scanned,
-                plan,
-                positions,
-                |key| widths.is_overflow(key).then(|| widths.payload(key)),
-                |raw| group.allows(raw),
-            );
+            if group.blocks().is_empty() {
+                chunk.direct(&mut sink, false);
+            } else {
+                chunk.overflow(
+                    &mut sink,
+                    group.blocks(),
+                    #[cfg(target_arch = "x86_64")]
+                    group.uses_avx2(),
+                );
+            }
         }
         LookupFilter::Held(bits) => {
-            sink.generate(
-                seeder,
-                scanned,
-                plan,
-                positions,
-                |key| Some(bits.prefetch(key)),
-                |probe| probe.allows(),
+            chunk.generate::<false, _>(
+                &mut sink,
+                bits.prefetch(0),
+                |key| (bits.prefetch(key), 0),
+                |probe, _| probe.allows(),
             );
         }
     }
@@ -521,6 +525,182 @@ fn chunk_lookups(
 /// Lookups whose filter block is prefetched before they are tested.
 const FILTER_AHEAD: usize = 16;
 
+struct LookupChunk<'a> {
+    seeder: &'a Seeder,
+    scanned: &'a [u8],
+    plan: &'a LookupPlan,
+    positions: Range<usize>,
+}
+
+impl LookupChunk<'_> {
+    fn direct(&self, sink: &mut LookupSink, keep_overflow: bool) {
+        let widths = self.seeder.widths();
+        self.emit(
+            #[inline(always)]
+            |key, position| {
+                sink.made.count(key, widths);
+                if keep_overflow || !widths.is_overflow(key) {
+                    sink.keep((key, position));
+                }
+            },
+        );
+    }
+
+    fn overflow(
+        &self,
+        sink: &mut LookupSink,
+        blocks: &[&[BloomBlock]],
+        #[cfg(target_arch = "x86_64")] use_avx2: bool,
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            // SAFETY: All participating filters detected AVX2 at construction.
+            return unsafe { self.overflow_avx2(sink, blocks) };
+        }
+        self.probe(sink, blocks, bloom_bits, test_block);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn overflow_avx2(&self, sink: &mut LookupSink, blocks: &[&[BloomBlock]]) {
+        use crate::index::{bloom_mask, bloom_ones_avx2, bloom_salts_avx2, test_block_avx2};
+        let salts = bloom_salts_avx2();
+        let ones = bloom_ones_avx2();
+        self.probe(
+            sink,
+            blocks,
+            |low| bloom_mask(low, salts, ones),
+            |block, mask| test_block_avx2(block, mask),
+        );
+    }
+
+    #[inline(always)]
+    fn probe<M: Copy>(
+        &self,
+        sink: &mut LookupSink,
+        blocks: &[&[BloomBlock]],
+        mask: impl Fn(u32) -> M,
+        test: impl Fn(&BloomBlock, M) -> bool,
+    ) {
+        const STORED: usize = 8;
+        let first = &blocks[0][0];
+        if let [single] = blocks {
+            self.generate::<true, _>(
+                sink,
+                first,
+                #[inline(always)]
+                |key| {
+                    let (mixed, low) = bloom_mix(key);
+                    (bloom_block(single, mixed).prefetch(), low)
+                },
+                #[inline(always)]
+                |block, low| test(block, mask(low)),
+            );
+        } else if blocks.len() <= STORED {
+            self.generate::<true, _>(
+                sink,
+                [first; STORED],
+                #[inline(always)]
+                |key| {
+                    let (mixed, low) = bloom_mix(key);
+                    let mut pending = [first; STORED];
+                    for (place, shard) in pending.iter_mut().zip(blocks) {
+                        *place = bloom_block(shard, mixed).prefetch();
+                    }
+                    (pending, low)
+                },
+                #[inline(always)]
+                |pending, low| {
+                    let bits = mask(low);
+                    pending[..blocks.len()]
+                        .iter()
+                        .any(|block| test(block, bits))
+                },
+            );
+        } else {
+            // Recompute the addresses from the mixed key to keep the ring independent of shard count.
+            self.generate::<true, _>(
+                sink,
+                0,
+                #[inline(always)]
+                |key| {
+                    let (mixed, low) = bloom_mix(key);
+                    for shard in blocks {
+                        bloom_block(shard, mixed).prefetch();
+                    }
+                    (mixed, low)
+                },
+                #[inline(always)]
+                |mixed, low| {
+                    let bits = mask(low);
+                    blocks
+                        .iter()
+                        .any(|shard| test(bloom_block(shard, mixed), bits))
+                },
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn generate<const OVERFLOW: bool, T: Copy>(
+        &self,
+        sink: &mut LookupSink,
+        initial: T,
+        prefetch: impl Fn(u64) -> (T, u32),
+        allows: impl Fn(T, u32) -> bool,
+    ) {
+        let widths = self.seeder.widths();
+        let mut keys = [0; FILTER_AHEAD];
+        let mut positions = [0; FILTER_AHEAD];
+        let mut probes = [initial; FILTER_AHEAD];
+        let mut lows = [0; FILTER_AHEAD];
+        let mut count = 0usize;
+        self.emit(
+            #[inline(always)]
+            |key, position| {
+                sink.made.count(key, widths);
+                if OVERFLOW && !widths.is_overflow(key) {
+                    sink.keep((key, position));
+                    return;
+                }
+                let (probe, low) = prefetch(if OVERFLOW { widths.payload(key) } else { key });
+                let slot = count % FILTER_AHEAD;
+                if count >= FILTER_AHEAD && allows(probes[slot], lows[slot]) {
+                    sink.keep((keys[slot], positions[slot]));
+                }
+                keys[slot] = key;
+                positions[slot] = position;
+                probes[slot] = probe;
+                lows[slot] = low;
+                count += 1;
+            },
+        );
+        for index in count.saturating_sub(FILTER_AHEAD)..count {
+            let slot = index % FILTER_AHEAD;
+            if allows(probes[slot], lows[slot]) {
+                sink.keep((keys[slot], positions[slot]));
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn emit(&self, mut emit: impl FnMut(u64, u32)) {
+        let sampled = self
+            .plan
+            .are_sampled(self.positions.start as u64..self.positions.end as u64);
+        for (position, sampled) in self.positions.clone().zip(sampled) {
+            let level = self.plan.full + usize::from(sampled);
+            self.seeder.emit_lookups(
+                &self.scanned[position..],
+                level,
+                self.plan.indels,
+                #[inline(always)]
+                |hash| emit(hash, position as u32),
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 struct LookupSink {
     made: MadeLookups,
@@ -530,44 +710,6 @@ struct LookupSink {
 }
 
 impl LookupSink {
-    fn generate<T: Copy>(
-        &mut self,
-        seeder: &Seeder,
-        scanned: &[u8],
-        plan: &LookupPlan,
-        positions: Range<usize>,
-        prefetch: impl Fn(u64) -> Option<T>,
-        allows: impl Fn(T) -> bool,
-    ) {
-        let widths = seeder.widths();
-        let mut ring = [None; FILTER_AHEAD];
-        let mut next = 0;
-        let sampled = plan.are_sampled(positions.start as u64..positions.end as u64);
-        for (position, sampled) in positions.zip(sampled) {
-            let level = plan.full + usize::from(sampled);
-            seeder.emit_lookups(&scanned[position..], level, plan.indels, |hash| {
-                self.made.count(hash, widths);
-                let lookup = (hash, position as u32);
-                // Main-tier lookups are kept at once, so they pass overflow lookups that still wait.
-                let Some(probe) = prefetch(hash) else {
-                    self.keep(lookup);
-                    return;
-                };
-                if let Some((old, pending)) = ring[next].replace((lookup, probe))
-                    && allows(pending)
-                {
-                    self.keep(old);
-                }
-                next = (next + 1) % FILTER_AHEAD;
-            });
-        }
-        for &(lookup, probe) in ring[next..].iter().chain(&ring[..next]).flatten() {
-            if allows(probe) {
-                self.keep(lookup);
-            }
-        }
-    }
-
     #[inline(always)]
     fn keep(&mut self, lookup: (u64, u32)) {
         if self.kept.len() == self.kept.capacity() {
@@ -876,6 +1018,75 @@ mod tests {
             assert_eq!(count, all.lookups());
             let expected: Vec<u64> = all.distinct().iter().map(|kmer| kmer.hash).collect();
             assert_eq!(keys, expected);
+        }
+    }
+
+    #[test]
+    fn probe_paths_agree() {
+        let directory = tempfile::tempdir().unwrap();
+        let entry = random_bases(&mut rng(33), 2_000);
+        let scheme = SeedScheme {
+            gate_ranks: 64,
+            ..SeedScheme::for_window(25, 100)
+        };
+        let shard = shard_with_scheme(directory.path(), &[vec![entry.clone()]], scheme);
+        let file = shard.seed_file();
+        let blocks = file.overflow_filter().blocks();
+        assert!(!blocks.is_empty());
+        let other = tempfile::tempdir().unwrap();
+        let second = shard_with_scheme(
+            other.path(),
+            &[vec![random_bases(&mut rng(34), 2_000)]],
+            scheme,
+        );
+        let mut files = [second.seed_file(); 12];
+        files[11] = file;
+        let tables = files.map(|file| file.overflow_filter().blocks());
+        let blank = tempfile::tempdir().unwrap();
+        let empty_shard = shard_with_scheme(blank.path(), &[vec![vec![b'N'; 200]]], scheme);
+        let empty_file = empty_shard.seed_file();
+        assert!(empty_file.overflow_filter().blocks().is_empty());
+        let seeder = Seeder::new(scheme).unwrap();
+        let plan = LookupPlan::full(1);
+        for length in [1, 15, 16, 17, 256] {
+            let positions = 0..length;
+            let make = |filter| chunk_lookups(&seeder, &entry, (&plan, filter), positions.clone());
+            let chunk = LookupChunk {
+                seeder: &seeder,
+                scanned: &entry,
+                plan: &plan,
+                positions: positions.clone(),
+            };
+            for count in [1, 4, 12] {
+                let group = &files[12 - count..];
+                let mut scalar = LookupSink::default();
+                chunk.probe(&mut scalar, &tables[12 - count..], bloom_bits, test_block);
+                let mut actual = make(LookupFilter::AnyOverflow(group));
+                if count == 1 {
+                    let single = make(LookupFilter::Overflow(file));
+                    assert_eq!(single.made, actual.made);
+                    assert!(single.kept == actual.kept);
+                }
+                assert_eq!(scalar.made, actual.made);
+                assert!(scalar.kept == actual.kept);
+                let mut expected = make(LookupFilter::None);
+                expected
+                    .kept
+                    .retain(|&(key, _)| group.iter().any(|file| file.may_hold_key(key)));
+                expected.kept.sort_unstable();
+                actual.kept.sort_unstable();
+                assert!(actual.kept == expected.kept);
+            }
+            let empty = make(LookupFilter::AnyOverflow(&[]));
+            let single = make(LookupFilter::Overflow(empty_file));
+            assert!(single.kept == empty.kept);
+            assert_eq!(empty.made.main as usize, empty.kept.len());
+            assert!(
+                empty
+                    .kept
+                    .iter()
+                    .all(|&(key, _)| !file.widths().is_overflow(key))
+            );
         }
     }
 

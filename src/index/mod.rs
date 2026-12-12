@@ -39,9 +39,13 @@ pub use manifest::{EntryRecord, FileRecord, Manifest, Parameters, SequenceRecord
 pub use packed::{Contig, PackedSequence};
 pub use plan::{Part, Pin, Place, Plan, part_pins};
 pub use reshard::{ReshardOptions, Split, reshard};
-pub(crate) use seed_file::bloom_place;
 #[cfg(target_arch = "x86_64")]
-pub(crate) use seed_file::{BLOOM_SALTS, bloom_hash};
+pub(crate) use seed_file::{
+    BLOOM_SALTS, bloom_hash, bloom_mask, bloom_ones_avx2, bloom_salts_avx2, test_block_avx2,
+};
+pub(crate) use seed_file::{
+    BloomBlock, bloom_bits, bloom_block, bloom_mix, bloom_place, test_block,
+};
 pub use seed_file::{
     ColorSetId, ColorSets, SEED_HEADER_BYTES, SeedFile, SeedLocation, StoredSeed, tagged_key,
 };

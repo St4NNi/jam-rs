@@ -600,6 +600,7 @@ impl Seeder {
     }
 
     /// Emits all keys at the first start, retaining the multiplicity of indel variants.
+    #[inline(always)]
     pub(crate) fn emit_lookups(
         &self,
         query: &[u8],
@@ -623,10 +624,14 @@ impl Seeder {
             }
         }
         if level >= 2 && indels {
-            window.indels(k, |code| {
-                emit(self.query_hash(code.forward, code.reverse));
-                Substitutions::new(self, code).emit_one_change(&mut emit);
-            });
+            window.indels(
+                k,
+                #[inline(always)]
+                |code| {
+                    emit(self.query_hash(code.forward, code.reverse));
+                    Substitutions::new(self, code).emit_one_change(&mut emit);
+                },
+            );
         }
     }
 
@@ -832,6 +837,7 @@ impl QueryWindow {
         })
     }
 
+    #[inline(always)]
     fn indels(&self, k: usize, mut emit: impl FnMut(KmerCode)) {
         for at in 1..k - 1 {
             let shift = 2 * (k - 1 - at);
@@ -922,6 +928,7 @@ impl<'a> Substitutions<'a> {
         self.seeder.ranked_key(code.forward, code.reverse, rank)
     }
 
+    #[inline(always)]
     fn emit_one_change(&self, emit: &mut impl FnMut(u64)) {
         let flank = self.seeder.keys.flank;
         for base in 0..=flank {
@@ -940,6 +947,7 @@ impl<'a> Substitutions<'a> {
         }
     }
 
+    #[inline(always)]
     fn emit_two_changes(&self, emit: &mut impl FnMut(u64)) {
         let flank = self.seeder.keys.flank;
         for first in 0..flank {

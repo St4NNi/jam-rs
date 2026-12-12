@@ -438,7 +438,11 @@ fn find_held<const SCREEN: bool>(
                     keys.push(key);
                 }
             }
-            if SCREEN {
+            if SCREEN
+                && piece
+                    .last()
+                    .is_some_and(|&(key, _)| seed_file.widths().is_overflow(key))
+            {
                 screen_keys(seed_file, &mut keys, |&key| key);
             }
             read_held(seed_file, &keys, keys.iter().copied())
@@ -679,6 +683,12 @@ mod tests {
             keys.filter(|&key| file.may_hold_key(key)).collect()
         };
         let held = held_seeds_filtered(file, screened(&all)).unwrap();
+        let split = all.partition_point(|&(key, _)| !file.widths().is_overflow(key));
+        assert!(split > CHUNK_SEEDS);
+        assert_eq!(
+            find_held::<true>(file, &all[..split]).unwrap(),
+            held_seeds_filtered(file, screened(&all[..split])).unwrap()
+        );
         let is_held = |key| held.binary_search_by_key(&key, |&(held, _)| held).is_ok();
         // A held lookup from the chunk boundary on, moved to just before it.
         let at = (CHUNK_SEEDS..all.len())

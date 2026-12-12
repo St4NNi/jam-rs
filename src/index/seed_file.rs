@@ -121,7 +121,15 @@ pub(crate) struct OverflowFilter {
 /// One 256-bit block of the overflow filter, aligned so that it never spans two cache lines.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 #[repr(C, align(32))]
-struct BloomBlock([u32; 8]);
+pub(crate) struct BloomBlock([u32; 8]);
+
+impl BloomBlock {
+    #[inline(always)]
+    pub(crate) fn prefetch(&self) -> &Self {
+        prefetch_read(std::ptr::from_ref(self).cast());
+        self
+    }
+}
 
 impl Default for OverflowFilter {
     fn default() -> Self {
@@ -159,6 +167,15 @@ impl OverflowFilter {
     /// Encoded size in bytes.
     pub(crate) fn byte_len(&self) -> u64 {
         (self.blocks.len() * BLOOM_BLOCK_BYTES) as u64
+    }
+
+    pub(crate) fn blocks(&self) -> &[BloomBlock] {
+        &self.blocks
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn uses_avx2(&self) -> bool {
+        self.use_avx2
     }
 
     /// Inserts a key of the overflow tier.
@@ -201,7 +218,7 @@ impl OverflowFilter {
         #[cfg(target_arch = "x86_64")]
         if self.use_avx2 {
             // SAFETY: Runtime detection selects AVX2. BloomBlock guarantees 32-byte alignment.
-            return unsafe { test_block_avx2(block, bloom_mask(low)) };
+            return unsafe { test_raw_avx2(block, low, bloom_salts_avx2(), bloom_ones_avx2()) };
         }
         test_block(block, bloom_bits(low))
     }
@@ -292,67 +309,71 @@ impl<'a> AnyOverflow<'a> {
         group
     }
 
-    #[inline]
-    pub(crate) fn allows(&self, raw: u64) -> bool {
-        let (mixed, low) = bloom_mix(raw);
-        #[cfg(target_arch = "x86_64")]
-        if self.use_avx2 && !self.blocks.is_empty() {
-            // SAFETY: Every nonempty filter detected AVX2 when it was built or loaded.
-            return unsafe { self.allows_avx2(mixed, low) };
-        }
-        let bits = bloom_bits(low);
-        self.any_block(mixed, |block| test_block(block, bits))
+    pub(crate) fn blocks(&self) -> &[&'a [BloomBlock]] {
+        &self.blocks
     }
 
     #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2")]
-    unsafe fn allows_avx2(&self, mixed: u64, low: u32) -> bool {
-        let mask = bloom_mask(low);
-        self.any_block(mixed, |block| test_block_avx2(block, mask))
-    }
-
-    #[inline(always)]
-    fn any_block(&self, mixed: u64, test: impl Fn(&BloomBlock) -> bool) -> bool {
-        const AHEAD: usize = 4;
-        let mut pending = [None; AHEAD];
-        for (index, blocks) in self.blocks.iter().enumerate() {
-            let block = bloom_block(blocks, mixed);
-            prefetch_read(std::ptr::from_ref(block).cast());
-            if pending[index % AHEAD].replace(block).is_some_and(&test) {
-                return true;
-            }
-        }
-        pending.into_iter().flatten().any(test)
+    pub(crate) fn uses_avx2(&self) -> bool {
+        self.use_avx2
     }
 }
 
 #[inline(always)]
-fn bloom_block(blocks: &[BloomBlock], mixed: u64) -> &BloomBlock {
+pub(crate) fn bloom_block(blocks: &[BloomBlock], mixed: u64) -> &BloomBlock {
     let index = bloom_index(mixed, blocks.len() as u64);
     &blocks[index as usize]
 }
 
 #[inline(always)]
-fn test_block(block: &BloomBlock, bits: [u32; 8]) -> bool {
+pub(crate) fn test_block(block: &BloomBlock, bits: [u32; 8]) -> bool {
     block.0.iter().zip(bits).all(|(word, bit)| word & bit != 0)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-fn bloom_mask(low: u32) -> std::arch::x86_64::__m256i {
-    use std::arch::x86_64::*;
-
+pub(crate) fn bloom_salts_avx2() -> std::arch::x86_64::__m256i {
     // SAFETY: The salts occupy exactly 32 bytes and the load permits unaligned data.
-    let salts = unsafe { _mm256_loadu_si256(BLOOM_SALTS.as_ptr().cast()) };
-    let products = _mm256_mullo_epi32(_mm256_set1_epi32(low as i32), salts);
-    _mm256_sllv_epi32(_mm256_set1_epi32(1), _mm256_srli_epi32::<27>(products))
+    unsafe { std::arch::x86_64::_mm256_loadu_si256(BLOOM_SALTS.as_ptr().cast()) }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
-fn test_block_avx2(block: &BloomBlock, mask: std::arch::x86_64::__m256i) -> bool {
+pub(crate) fn bloom_ones_avx2() -> std::arch::x86_64::__m256i {
+    std::arch::x86_64::_mm256_set1_epi32(1)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) fn bloom_mask(
+    low: u32,
+    salts: std::arch::x86_64::__m256i,
+    ones: std::arch::x86_64::__m256i,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let products = _mm256_mullo_epi32(_mm256_set1_epi32(low as i32), salts);
+    _mm256_sllv_epi32(ones, _mm256_srli_epi32::<27>(products))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn test_raw_avx2(
+    block: &BloomBlock,
+    low: u32,
+    salts: std::arch::x86_64::__m256i,
+    ones: std::arch::x86_64::__m256i,
+) -> bool {
+    test_block_avx2(block, bloom_mask(low, salts, ones))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(crate) fn test_block_avx2(block: &BloomBlock, mask: std::arch::x86_64::__m256i) -> bool {
     use std::arch::x86_64::*;
 
     // SAFETY: BloomBlock consists of eight words aligned to 32 bytes.
@@ -368,7 +389,7 @@ pub(crate) fn bloom_hash(key: u64, blocks: u64) -> (u64, u32) {
 }
 
 #[inline(always)]
-fn bloom_mix(key: u64) -> (u64, u32) {
+pub(crate) fn bloom_mix(key: u64) -> (u64, u32) {
     let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     (mixed, (mixed as u32) ^ ((mixed >> 32) as u32))
 }
@@ -379,7 +400,7 @@ fn bloom_index(mixed: u64, blocks: u64) -> u64 {
 }
 
 #[inline(always)]
-fn bloom_bits(low: u32) -> [u32; 8] {
+pub(crate) fn bloom_bits(low: u32) -> [u32; 8] {
     BLOOM_SALTS.map(|salt| 1u32 << (low.wrapping_mul(salt) >> 27))
 }
 
@@ -2384,7 +2405,12 @@ mod tests {
                     assert_eq!(filter.allows(filter.prefetch(raw)), scalar);
                     expected |= scalar;
                 }
-                assert_eq!(group.allows(raw), expected);
+                let (mixed, low) = bloom_mix(raw);
+                let held = group
+                    .blocks()
+                    .iter()
+                    .any(|blocks| test_block(bloom_block(blocks, mixed), bloom_bits(low)));
+                assert_eq!(held, expected);
             }
         }
     }
