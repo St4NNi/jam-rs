@@ -428,7 +428,12 @@ impl<'a> LocalRun<'a> {
         let bytes = (0..self.shards.len()).map(|shard| {
             self.parts_of[shard].1.then(|| {
                 let searcher = &self.searchers[shard];
-                searcher.shared_bytes_for(length, self.args.circular, config, self.workers, true)
+                let shards = self
+                    .first_of
+                    .iter()
+                    .filter(|&&first| first == shard)
+                    .count();
+                searcher.shared_estimate(length, self.args.circular, config, self.workers, shards)
             })
         });
         shared_bytes(bytes, self.plan.together)

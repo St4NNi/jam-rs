@@ -16,7 +16,9 @@ use super::locate_stage::{
     read_frequent_locations_by_slice, will_need_entry,
 };
 use super::located::LocatedEntry;
-use super::query::{LookupFilter, MadeLookups, QueryKmers, held_slot, lookup_bound, lookups_bytes};
+use super::query::{
+    LookupFilter, MadeLookups, QueryKmers, held_slot, lookup_bound, lookup_waves, lookups_bytes,
+};
 use super::seed_mismatches::{LookupPlan, lookup_plan, search_bound, target_length};
 use super::sketch_stage::{
     CHUNK_SEEDS, PossibleEntry, SketchLimits, SketchWork, held_seed, held_seeds_filtered,
@@ -558,8 +560,7 @@ impl<'a> Searcher<'a> {
         self.shared_bytes_for(length, circular, config, threads, false)
     }
 
-    /// As `shared_bytes`, for lookups filtered by the seed files of the shards when `has_files`:
-    /// a filtered buffer grows by doubling, which `share_query_for` does with a rank gate only.
+    /// The lookup reservation with one filter when `has_files`, or without filtering.
     pub fn shared_bytes_for(
         &self,
         length: u64,
@@ -568,12 +569,30 @@ impl<'a> Searcher<'a> {
         threads: usize,
         has_files: bool,
     ) -> u64 {
-        let filtered = has_files && self.seeder.scheme().gate_ranks != 0;
-        lookups_bytes(
-            self.lookup_bound(length, circular, config),
-            threads,
-            filtered,
-        )
+        self.shared_estimate(length, circular, config, threads, usize::from(has_files))
+    }
+
+    pub(crate) fn shared_estimate(
+        &self,
+        length: u64,
+        circular: bool,
+        config: &SearchConfig,
+        threads: usize,
+        shards: usize,
+    ) -> u64 {
+        let bound = self.lookup_bound(length, circular, config);
+        self.lookup_reservation(bound, threads, shards)
+    }
+
+    fn lookup_reservation(&self, bound: u64, threads: usize, shards: usize) -> u64 {
+        let gate = self.seeder.scheme().gate_ranks;
+        if gate == 0 || shards == 0 {
+            return lookups_bytes(bound, threads, false);
+        }
+        // Allow the gate's share plus half a percent per filter. The limit is enforced on growth.
+        let share = (f64::from(gate) / 8192.0 + shards as f64 * 0.005).min(1.0);
+        let estimated = ((bound as f64 * share).ceil() as u64).min(bound);
+        lookups_bytes(estimated, threads, true)
     }
 
     /// Whether a query of `length` bases gains from a shared lookup pass: when its own pass could
@@ -625,18 +644,19 @@ impl<'a> Searcher<'a> {
                 }
                 _ => None,
             };
-            let lookups = searchable.then(|| {
+            let lookups = (searchable && most_bytes > 0).then(|| {
                 let length = query.len() as u64;
                 let plan = self.plan(length, circular, config);
                 let bound = lookup_bound(&plan, length, self.seeder.scheme().k);
-                let filtered = !filter.keeps_all();
-                let bytes = lookups_bytes(bound, rayon::current_num_threads(), filtered);
-                (bytes <= most_bytes).then(|| {
-                    QueryKmers::all_lookups_filtered(&self.seeder, query, circular, (&plan, filter))
-                })
+                let bytes =
+                    self.lookup_reservation(bound, rayon::current_num_threads(), files.len());
+                if bytes > most_bytes {
+                    return None;
+                }
+                lookup_waves(&self.seeder, query, circular, (&plan, filter), most_bytes)
             });
             let lookups = (lookups.flatten())
-                .map(|(kept, exact, made, _)| SharedLookups::new(kept, exact, made));
+                .map(|batch| SharedLookups::new(batch.kept, batch.exact, batch.made));
             (prepared, lookups)
         };
         let made = match config.threads {

@@ -1165,9 +1165,8 @@ fn shared_shards_same() {
     assert!(filtered.holds_lookups() && all.holds_lookups());
 }
 
-/// The lookups made once for the shards of a seed scheme keep at most the bytes of the bound of
-/// its plan, unfiltered, filtered with k <= w, and with k > w where every lookup is main-tier.
-/// They are made with exactly the bytes charged for them, and not with one byte less.
+/// A gated reservation accounts for every participating filter. The unfiltered case still
+/// reserves every lookup. Requests below either reservation skip sharing.
 #[test]
 fn shared_lookups_bounded() {
     let directories = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
@@ -1182,18 +1181,21 @@ fn shared_lookups_bounded() {
     for shard in &shards {
         let searcher = Searcher::new(shard).unwrap();
         let bound = searcher.lookup_bound(length, false, &config);
-        let gated = shard.manifest().parameters.scheme.gate_ranks != 0;
+        let gate = shard.manifest().parameters.scheme.gate_ranks;
         let unfiltered = searcher.shared_bytes(length, false, &config, config.threads);
         assert_eq!(unfiltered, lookups_bytes(bound, config.threads, false));
-        let files = [shard.seed_file()];
-        for files in [&files[..0], &files[..]] {
-            let has_files = !files.is_empty();
+        let files = [shard.seed_file(); 4];
+        for files in [&files[..0], &files[..1], &files[..]] {
             let bytes =
-                searcher.shared_bytes_for(length, false, &config, config.threads, has_files);
-            assert_eq!(
-                bytes,
-                lookups_bytes(bound, config.threads, has_files && gated)
-            );
+                searcher.shared_estimate(length, false, &config, config.threads, files.len());
+            if gate != 0 && !files.is_empty() {
+                let share = f64::from(gate) / 8192.0 + files.len() as f64 * 0.005;
+                let kept = (bound as f64 * share).ceil() as u64;
+                assert_eq!(bytes, lookups_bytes(kept, config.threads, true));
+                assert!(bytes < unfiltered);
+            } else {
+                assert_eq!(bytes, unfiltered);
+            }
             let share =
                 |most| searcher.share_query_for(&query, false, &config, (most, None), files);
             let kept = share(bytes).kept_bytes().unwrap();

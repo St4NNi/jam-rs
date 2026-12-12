@@ -171,20 +171,22 @@ impl QueryKmers {
         plan: &LookupPlan,
     ) -> (Vec<(u64, u32)>, u64, u64) {
         let (all, exact, _, peak) =
-            lookup_waves(seeder, query, circular, (plan, LookupFilter::None));
+            Self::all_lookups_filtered(seeder, query, circular, (plan, LookupFilter::None));
         (all, exact, peak)
     }
 
     /// As `all_lookups`, keeping the lookups that `filter` allows, with the counts of all lookups
     /// made, kept or not, before the most bytes held. A filtered buffer starts empty and grows by
     /// the kept lookups only, to the bound of the plan at most.
+    #[cfg(test)]
     pub(super) fn all_lookups_filtered(
         seeder: &Seeder,
         query: &[u8],
         circular: bool,
         (plan, filter): (&LookupPlan, LookupFilter<'_>),
     ) -> (Vec<(u64, u32)>, u64, MadeLookups, u64) {
-        lookup_waves(seeder, query, circular, (plan, filter))
+        let wave = lookup_waves(seeder, query, circular, (plan, filter), u64::MAX).unwrap();
+        (wave.kept, wave.exact, wave.made, wave.peak)
     }
 
     /// The number of lookups that `plan` makes on `query`, and the distinct seed keys of those
@@ -380,51 +382,101 @@ fn scanned<'a>(seeder: &Seeder, query: &'a [u8], circular: bool) -> (Cow<'a, [u8
     (scanned, exact)
 }
 
-/// The lookups of `plan` on `query` that `filter` allows, the query k-mers, the lookups made and
-/// the most bytes held, made in waves of one chunk per thread. Only an unfiltered buffer is sized
-/// for the bound of the plan at once; a filtered one grows to that bound at most.
-fn lookup_waves(
+pub(super) struct SharedBatch {
+    pub kept: Vec<(u64, u32)>,
+    pub exact: u64,
+    pub made: MadeLookups,
+    #[cfg(test)]
+    peak: u64,
+}
+
+/// Keep one wave of chunks beside the result. If the estimate is too low, drop the entire
+/// batch before growing past the reservation and let each shard make its own lookups.
+pub(super) fn lookup_waves(
     seeder: &Seeder,
     query: &[u8],
     circular: bool,
     (plan, filter): (&LookupPlan, LookupFilter<'_>),
-) -> (Vec<(u64, u32)>, u64, MadeLookups, u64) {
-    let (scanned, exact) = scanned(seeder, query, circular);
+    max_bytes: u64,
+) -> Option<SharedBatch> {
+    let workers = rayon::current_num_threads().max(1);
+    let room = max_bytes.checked_sub(lookups_bytes(0, workers, false))?;
+    let slots = room / size_of::<(u64, u32)>() as u64;
     let bound = lookup_bound(plan, query.len() as u64, seeder.scheme().k);
-    let bound = usize::try_from(bound).unwrap_or(usize::MAX);
-    let capacity = if filter.keeps_all() { bound } else { 0 };
-    let mut all = Vec::with_capacity(capacity);
-    let chunk = chunk_positions(seeder, plan);
-    let firsts: Vec<usize> = (0..query.len()).step_by(chunk).collect();
-    let (mut peak, mut made) = (0, MadeLookups::default());
-    for wave in firsts.chunks(rayon::current_num_threads().max(1)) {
-        let pieces: Vec<LookupSink> = (wave.par_iter())
-            .map(|&start| {
+    let filtered = !filter.keeps_all();
+    let limit = if filtered {
+        bound.min(slots / 2)
+    } else if bound <= slots {
+        bound
+    } else {
+        return None;
+    };
+    let limit = usize::try_from(limit).ok()?;
+    let mut all = Vec::new();
+    if !filtered {
+        all.try_reserve_exact(limit).ok()?;
+    }
+    let (scanned, exact) = scanned(seeder, query, circular);
+    // A filtered chunk can hold its old and new storage during growth or shrinking.
+    let chunk = if filtered {
+        (chunk_positions(seeder, plan) / 2).max(1)
+    } else {
+        chunk_positions(seeder, plan)
+    };
+    let mut made = MadeLookups::default();
+    #[cfg(test)]
+    let mut peak = all.capacity();
+    for first in (0..query.len()).step_by(chunk * workers) {
+        let count = (query.len() - first).div_ceil(chunk).min(workers);
+        let pieces: Vec<LookupSink> = (0..count)
+            .into_par_iter()
+            .map(|index| {
+                let start = first + index * chunk;
                 let positions = start..query.len().min(start + chunk);
-                chunk_lookups(seeder, &scanned, (plan, filter), positions)
+                let mut sink = chunk_lookups(seeder, &scanned, (plan, filter), positions);
+                if filtered {
+                    #[cfg(test)]
+                    let before = sink.kept.capacity();
+                    sink.kept.shrink_to_fit();
+                    #[cfg(test)]
+                    sink.record_peak(before);
+                }
+                sink
             })
             .collect();
-        // The chunks of a wave may all reach their peaks at once.
-        peak = peak.max(all.capacity() + pieces.iter().map(|sink| sink.peak).sum::<usize>());
-        let mut held: usize = pieces.iter().map(|sink| sink.kept.capacity()).sum();
-        for sink in pieces {
-            let needed = all.len() + sink.kept.len();
-            let before = all.capacity();
-            // Doubling past half the bound could pass it, so the buffer takes the bound at once.
-            if needed > before && needed > bound / 2 {
-                all.reserve_exact(bound.saturating_sub(all.len()));
-            }
-            let piece = sink.kept.capacity();
-            made.add(sink.made);
-            all.extend(sink.kept);
-            // A buffer that grows holds its old and its new allocation while it moves.
+        #[cfg(test)]
+        {
+            peak = peak.max(all.capacity() + pieces.iter().map(|sink| sink.peak).sum::<usize>());
+        }
+        let needed = pieces.iter().try_fold(all.len(), |count, piece| {
+            count.checked_add(piece.kept.len())
+        })?;
+        if needed > limit {
+            return None;
+        }
+        let before = all.capacity();
+        if needed > before {
+            let target = before.saturating_mul(2).max(needed).min(limit);
+            all.try_reserve_exact(target - all.len()).ok()?;
+        }
+        #[cfg(test)]
+        {
+            let held: usize = pieces.iter().map(|sink| sink.kept.capacity()).sum();
             let moving = if all.capacity() > before { before } else { 0 };
             peak = peak.max(all.capacity() + moving + held);
-            held -= piece;
+        }
+        for sink in pieces {
+            made.add(sink.made);
+            all.extend(sink.kept);
         }
     }
-    let peak = peak.max(all.capacity()) * size_of::<(u64, u32)>();
-    (all, exact, made, peak as u64)
+    Some(SharedBatch {
+        kept: all,
+        exact,
+        made,
+        #[cfg(test)]
+        peak: (peak * size_of::<(u64, u32)>()) as u64,
+    })
 }
 
 /// The number of lookups of `plan` at the query positions `positions`, made in parallel chunks,
@@ -473,12 +525,21 @@ fn chunk_lookups(
         plan,
         positions,
     };
-    let mut sink = LookupSink::default();
+    let bound =
+        chunk.positions.len() * lookups_per_position(seeder.scheme().k)[plan.level()] as usize;
+    let capacity = if filter.keeps_all() {
+        bound
+    } else {
+        4096.min(bound / 16)
+    };
+    let mut sink = LookupSink {
+        kept: Vec::with_capacity(capacity),
+        #[cfg(test)]
+        peak: capacity,
+        ..LookupSink::default()
+    };
     match filter {
         LookupFilter::None => {
-            let count = lookups_per_position(seeder.scheme().k)[plan.level()] as usize;
-            sink.kept = Vec::with_capacity(chunk.positions.len() * count);
-            sink.peak = sink.kept.capacity();
             chunk.direct(&mut sink, true);
         }
         LookupFilter::Overflow(file) => {
@@ -517,11 +578,6 @@ fn chunk_lookups(
                 |probe, _| probe.allows(),
             );
         }
-    }
-    if !filter.keeps_all() {
-        let before = sink.kept.capacity();
-        sink.kept.shrink_to_fit();
-        sink.record_peak(before);
     }
     sink
 }
@@ -719,12 +775,14 @@ struct LookupSink {
     made: MadeLookups,
     kept: Vec<(u64, u32)>,
     /// Both allocations count while the buffer moves.
+    #[cfg(test)]
     peak: usize,
 }
 
 impl LookupSink {
     #[inline(always)]
     fn keep(&mut self, lookup: (u64, u32)) {
+        #[cfg(test)]
         if self.kept.len() == self.kept.capacity() {
             let before = self.kept.capacity();
             self.kept.reserve(1);
@@ -733,6 +791,7 @@ impl LookupSink {
         self.kept.push(lookup);
     }
 
+    #[cfg(test)]
     fn record_peak(&mut self, before: usize) {
         if self.kept.capacity() != before {
             self.peak = self.peak.max(before + self.kept.capacity());
@@ -1240,11 +1299,19 @@ mod tests {
                     LookupFilter::AnyOverflow(&files),
                 ];
                 for filter in filters {
-                    let (kept, _, made, peak) = pool.install(|| {
-                        QueryKmers::all_lookups_filtered(&seeder, &entry, false, (&plan, filter))
-                    });
                     let filtered = !filter.keeps_all();
                     let charged = lookups_bytes(bound, threads, filtered);
+                    let run = |limit| {
+                        pool.install(|| {
+                            lookup_waves(&seeder, &entry, false, (&plan, filter), limit)
+                        })
+                    };
+                    let SharedBatch {
+                        kept, made, peak, ..
+                    } = run(charged).unwrap();
+                    if all_kept && filtered {
+                        assert!(run(lookups_bytes(bound / 2, threads, true)).is_none());
+                    }
                     assert_eq!(kept.len() as u64 == made.all, all_kept || !filtered);
                     assert!(kept.capacity() as u64 <= bound, "{threads} {full}");
                     let retained = (kept.capacity() * size_of::<(u64, u32)>()) as u64;
