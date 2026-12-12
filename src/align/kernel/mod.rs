@@ -275,13 +275,6 @@ impl AlignmentWorkspace {
         probe: WfaProbe<'_>,
         query_clean: bool,
     ) -> Result<RawAlignment, AlignmentError> {
-        /// Minimum unknown-base run length to consider as an impassable score barrier.
-        const MIN_DEAD_RUN: usize = 16;
-        /// Minimum flanking prefix/suffix bases checked outside a candidate unknown run.
-        const MIN_DEAD_FLANK: usize = 512;
-        /// Maximum consecutive dead-zone trims attempted from each end.
-        const MAX_DEAD_STEPS: usize = 8;
-
         let min_step_loss =
             (-i64::from(config.mismatch_score)).min(-i64::from(config.gap_extend_score));
         let can_trim = !query_clean
@@ -292,58 +285,13 @@ impl AlignmentWorkspace {
             && config.max_cells > (config.band_width as usize).saturating_add(1);
 
         if can_trim {
-            let mut q0 = 0usize;
-            let mut q1 = query.len();
-            let mut prefix_best: i32 = 0;
-            let mut suffix_best: i32 = 0;
-
-            for _ in 0..MAX_DEAD_STEPS {
-                let left_limit = MIN_DEAD_FLANK.max(probe.left.saturating_sub(q0));
-                let Some((rel_s, rel_e)) =
-                    left_unknown_run(&query[q0..q1], left_limit, MIN_DEAD_RUN)
-                else {
-                    break;
-                };
-                let (u_start, u_end) = (q0 + rel_s, q0 + rel_e);
-                let deltas = crossing_deltas(u_end - u_start, config);
-                let Some((flank_best, exit_score)) =
-                    self.flank_crossing(query, contig, q0, u_start, config, false, deltas)
-                else {
-                    break;
-                };
-                if exit_score >= 0 {
-                    break;
-                }
-                prefix_best = prefix_best.max(flank_best);
-                q0 = u_end;
-                if q0 >= q1 {
-                    break;
-                }
-            }
-
-            for _ in 0..MAX_DEAD_STEPS {
-                if q0 >= q1 {
-                    break;
-                }
-                let right_limit = MIN_DEAD_FLANK.max(probe.right.saturating_sub(query.len() - q1));
-                let Some((rel_s, rel_e)) =
-                    right_unknown_run(&query[q0..q1], right_limit, MIN_DEAD_RUN)
-                else {
-                    break;
-                };
-                let (v_start, v_end) = (q0 + rel_s, q0 + rel_e);
-                let deltas = crossing_deltas(v_end - v_start, config);
-                let Some((flank_best, exit_score)) =
-                    self.flank_crossing(query, contig, v_end, q1, config, true, deltas)
-                else {
-                    break;
-                };
-                if exit_score >= 0 {
-                    break;
-                }
-                suffix_best = suffix_best.max(flank_best);
-                q1 = v_start;
-            }
+            let (q0, prefix_best) = self
+                .trim_spacer(query, contig, config, probe.left, false)
+                .unwrap_or((0, 0));
+            let (q1, suffix_best) = self
+                .trim_spacer(query, contig, config, probe.right, true)
+                .filter(|&(start, _)| start > q0)
+                .unwrap_or((query.len(), 0));
 
             if (q0 > 0 || q1 < query.len())
                 && q0 < q1
@@ -491,6 +439,31 @@ impl AlignmentWorkspace {
         .map(|(score, _)| score)
     }
 
+    /// Only the innermost complete spacer can discard all adjacent contigs in one pass.
+    fn trim_spacer(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+        reach: usize,
+        right: bool,
+    ) -> Option<(usize, i32)> {
+        const MIN_DEAD_FLANK: usize = 512;
+        let (start, end) = inner_spacer(query, reach.max(MIN_DEAD_FLANK), right)?;
+        let (lo, hi, cut) = if right {
+            (end, query.len(), start)
+        } else {
+            (0, start, end)
+        };
+        let len = hi - lo;
+        if len > 1024 || len * 2 >= query.len() {
+            return None;
+        }
+        let deltas = crossing_deltas(end - start, config);
+        let (best, exit) = self.flank_crossing(query, contig, lo, hi, config, right, deltas)?;
+        (exit < 0).then_some((cut, best))
+    }
+
     /// Computes `(flank_best, exit_score)` for `query[q_lo..q_hi]` adjacent to an unknown run.
     /// `exit_score < 0` certifies that no path can cross the unknown run with positive score.
     #[allow(clippy::too_many_arguments)]
@@ -624,70 +597,33 @@ fn is_known_base(byte: u8) -> bool {
     matches!(byte | 0x20, b'a' | b'c' | b'g' | b't')
 }
 
-/// First contiguous unknown-base run `[start..end]` in `slice` with `start <= max_start` and
-/// `end - start >= min_len`. Strides by `min_len` to skip clean regions in `O(limit / min_len)`.
-fn left_unknown_run(slice: &[u8], max_start: usize, min_len: usize) -> Option<(usize, usize)> {
-    let limit = max_start.min(slice.len());
-    let mut pos = min_len.checked_sub(1)?;
-    let stop = slice.len().min(limit.saturating_add(min_len));
-    while pos < stop {
-        if is_known_base(slice[pos]) {
-            pos += min_len;
-            continue;
-        }
-        let (mut start, mut end) = (pos, pos + 1);
-        while start > 0 && !is_known_base(slice[start - 1]) {
-            start -= 1;
-        }
-        if start > limit {
-            return None;
-        }
-        while end < slice.len() && !is_known_base(slice[end]) {
-            end += 1;
-        }
-        if end - start >= min_len {
-            return Some((start, end));
-        }
-        pos = end + min_len - 1;
-    }
-    None
-}
-
-/// Last contiguous unknown-base run `[start..end]` in `slice` with `slice.len() - end <= max_tail`
-/// and `end - start >= min_len`.
-fn right_unknown_run(slice: &[u8], max_tail: usize, min_len: usize) -> Option<(usize, usize)> {
-    let len = slice.len();
-    if len < min_len {
-        return None;
-    }
-    let min_end = len.saturating_sub(max_tail);
-    let floor = min_end.saturating_sub(min_len) + min_len;
-    let mut pos = len - min_len;
+/// Scans from the inner limit toward the chosen end. Each complete run spans a sampled base.
+fn inner_spacer(query: &[u8], limit: usize, right: bool) -> Option<(usize, usize)> {
+    const MIN_DEAD_RUN: usize = 16;
+    let len = query.len();
+    let known = |at: usize| is_known_base(query[if right { len - 1 - at } else { at }]);
+    let limit = limit.min(len);
+    let mut pos = limit.checked_sub(MIN_DEAD_RUN)?;
     loop {
-        if is_known_base(slice[pos]) {
-            if pos < floor {
-                return None;
-            }
-            pos -= min_len;
+        if known(pos) {
+            pos = pos.checked_sub(MIN_DEAD_RUN)?;
             continue;
         }
         let (mut start, mut end) = (pos, pos + 1);
-        while end < len && !is_known_base(slice[end]) {
-            end += 1;
-        }
-        if end < min_end {
-            return None;
-        }
-        while start > 0 && !is_known_base(slice[start - 1]) {
+        while start > 0 && !known(start - 1) {
             start -= 1;
         }
-        if end - start >= min_len {
-            return Some((start, end));
+        while end < len && end <= limit && !known(end) {
+            end += 1;
         }
-        if start < floor {
-            return None;
+        if end <= limit && end - start >= MIN_DEAD_RUN {
+            return Some(if right {
+                (len - end, len - start)
+            } else {
+                (start, end)
+            });
         }
-        pos = start - min_len;
+        pos = start.checked_sub(MIN_DEAD_RUN)?;
     }
 }
 

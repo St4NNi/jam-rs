@@ -676,6 +676,29 @@ fn extreme_penalties_match() {
 }
 
 #[test]
+fn innermost_spacer_trim() {
+    let unit = [&[b'C'; 16][..], &[b'N'; 64]].concat();
+    let flank = unit.repeat(9);
+    let mut tail = flank.clone();
+    tail.reverse();
+    let query = [&flank[..], &[b'A'; 600], &tail].concat();
+    let contig = vec![b'A'; query.len()];
+    let mut workspace = AlignmentWorkspace::default();
+    let mut cut = |reach, right| {
+        workspace
+            .trim_spacer(&query, &contig, config(), reach, right)
+            .map(|(cut, _)| cut)
+    };
+    let reach = flank.len();
+    assert_eq!(cut(reach, false), Some(reach));
+    assert_eq!(cut(reach, true), Some(query.len() - reach));
+    // A spacer extending past the limit cannot be used as a shorter barrier.
+    let earlier = reach - unit.len();
+    assert_eq!(cut(reach - 1, false), Some(earlier));
+    assert_eq!(cut(reach - 1, true), Some(query.len() - earlier));
+}
+
+#[test]
 fn spacer_crossing_exact() {
     let mut r = rng(0x64a0_c055);
     let (mut fast, mut scalar) = (AlignmentWorkspace::default(), AlignmentWorkspace::scalar());

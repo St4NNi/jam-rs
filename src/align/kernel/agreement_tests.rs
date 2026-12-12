@@ -109,6 +109,71 @@ fn avx2() -> bool {
     vector
 }
 
+#[test]
+fn match_beats_gap() {
+    use super::fill::{Pass, ScoreWidth};
+    use super::geometry::BestCell;
+    use super::waves::{WAVE_PAD, prepare_wave};
+
+    if !avx2() {
+        return;
+    }
+
+    fn score<const VECTOR: bool>() -> (usize, usize, i32) {
+        let mut workspace = AlignmentWorkspace::default();
+        let mut pass = Pass {
+            query: b"AAAGTTTTTTTTTTTT",
+            contig: b"CCCCGAAACCCCCTCC",
+            config: AlignmentConfig::default(),
+            stride: 96,
+            plain_end: true,
+        };
+        let width = if VECTOR {
+            ScoreWidth::I16
+        } else {
+            ScoreWidth::I32
+        };
+        for wave in &mut workspace.waves {
+            prepare_wave(wave, 3 * pass.stride);
+        }
+        let mut carry = WaveCarry::default();
+        let mut best = BestCell::default();
+        // Isolate wave 17 since the deletion's predecessor wins over both cells globally.
+        // SAFETY: the caller checked AVX2 and the default scores fit the rebased kernel.
+        unsafe {
+            workspace
+                .fill_waves_selected::<VECTOR, false, false>(
+                    pass,
+                    width,
+                    (0, 16),
+                    &mut carry,
+                    &mut best,
+                )
+                .unwrap();
+            pass.plain_end = false;
+            workspace
+                .fill_waves_selected::<VECTOR, false, true>(
+                    pass,
+                    width,
+                    (17, 17),
+                    &mut carry,
+                    &mut best,
+                )
+                .unwrap();
+        }
+        if !VECTOR {
+            let scores: &[i32] = bytemuck::cast_slice(&workspace.waves[1]);
+            let at = WAVE_PAD + 4 - carry.previous.unwrap().start;
+            assert_eq!((scores[at], scores[pass.stride + at]), (0, best.score));
+        }
+        (best.query_index, best.contig_index, best.score)
+    }
+
+    let scalar = score::<false>();
+    assert_eq!(scalar, (14, 3, 2));
+    assert_eq!(score::<true>(), scalar);
+}
+
 fn align(
     mut workspace: AlignmentWorkspace,
     query: &[u8],

@@ -168,6 +168,9 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
             wave_max: _mm256_set1_epi16(i16::MIN),
             wave_low: _mm256_set1_epi16(i16::MAX),
             wave_best: _mm256_set1_epi16(i16::MIN),
+            threshold: (best.score.max(1) - 1 - base)
+                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            match_row: None,
         };
         if !TRACEBACK && read_h && store_h {
             dispatch_blocks::<false, BEST, true, true>(&span, start, end, &mut stats, rebase);
@@ -176,7 +179,11 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
         } else {
             dispatch_blocks::<TRACEBACK, BEST, false, false>(&span, start, end, &mut stats, rebase);
         }
-        if BEST {
+        if BEST && !TRACEBACK && store_h {
+            if let Some(row) = stats.match_row {
+                best.consider_match(row, wave - row, base + i32::from(stats.threshold));
+            }
+        } else if BEST {
             let best_offset = horizontal_max(stats.wave_best);
             if best_offset > i32::from(i16::MIN) {
                 let wave_score = best_offset + base;
@@ -296,11 +303,13 @@ struct SpanPlanes {
     mismatch_score: __m256i,
 }
 
-/// What the blocks of a span collect for the base policy and deferred best-cell scan.
+/// What the blocks of a span collect for the base policy and best cell.
 struct SpanStats {
     wave_max: __m256i,
     wave_low: __m256i,
     wave_best: __m256i,
+    threshold: i16,
+    match_row: Option<usize>,
 }
 
 /// The three states of one block: the winning candidates, the offsets kept after the floor, and
@@ -372,7 +381,17 @@ unsafe fn fill_block<
             let low = _mm256_min_epi16(matched, _mm256_min_epi16(deleted, inserted));
             stats.wave_low = _mm256_min_epi16(stats.wave_low, low);
         }
-        if BEST {
+        if BEST && STORE_H {
+            // H can tie the best match with a gap. Keep the first winning match in row order,
+            // accepting ties with earlier waves but only strict improvements within this span.
+            let higher = _mm256_cmpgt_epi16(matched_best, _mm256_set1_epi16(stats.threshold));
+            if _mm256_movemask_epi8(higher) != 0 {
+                stats.threshold = horizontal_max(matched_best) as i16;
+                let winners = _mm256_cmpeq_epi16(matched_best, _mm256_set1_epi16(stats.threshold));
+                let lane = _mm256_movemask_epi8(winners).trailing_zeros() / 2;
+                stats.match_row = Some(row + lane as usize);
+            }
+        } else if BEST {
             stats.wave_best = _mm256_max_epi16(stats.wave_best, matched_best);
         }
     }
