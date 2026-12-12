@@ -267,12 +267,13 @@ impl OverflowFilter {
         Ok(())
     }
 
-    /// Reads the filter directly from `source` into its final block buffer and verifies its CRC-32.
+    /// Verifies the filter CRC before converting the blocks to native byte order.
     pub(crate) fn read_from(
         source: &dyn ReadAt,
         section: &Range<u64>,
         overflow_seeds: u64,
         expected_crc: u32,
+        fetched: Option<Vec<BloomBlock>>,
     ) -> Result<Self, IndexError> {
         let expected = Self::block_count(overflow_seeds);
         let expected_bytes = (expected * BLOOM_BLOCK_BYTES) as u64;
@@ -282,9 +283,15 @@ impl OverflowFilter {
         if expected == 0 {
             return Ok(Self::default());
         }
-        let mut blocks = vec![BloomBlock::default(); expected];
+        let mut blocks = match fetched {
+            Some(blocks) => blocks,
+            None => {
+                let mut blocks = vec![BloomBlock::default(); expected];
+                read_exact_ahead(source, section.start, bytemuck::cast_slice_mut(&mut blocks))?;
+                blocks
+            }
+        };
         let raw = bytemuck::cast_slice_mut::<BloomBlock, u8>(&mut blocks);
-        read_exact_ahead(source, section.start, raw)?;
         if crc32fast::hash(raw) != expected_crc {
             return Err(IndexError::Checksum("seeds overflow filter".into()));
         }
@@ -651,11 +658,18 @@ pub struct SeedFile {
 }
 
 impl SeedFile {
-    /// Reads and checks the header, and reads the bucket tables, page CRCs and overflow filter
-    /// directly into their final RAM allocations without intermediate copies.
+    /// Reads and checks the header, bucket tables, page CRCs and overflow filter.
     pub fn open(source: Arc<dyn ReadAt>) -> Result<Self, IndexError> {
         let mut header = [0u8; SEED_HEADER_BYTES];
         source.read_exact_at(0, &mut header)?;
+        Self::open_header(source, header, None)
+    }
+
+    pub(crate) fn open_header(
+        source: Arc<dyn ReadAt>,
+        header: [u8; SEED_HEADER_BYTES],
+        fetched: Option<Metadata>,
+    ) -> Result<Self, IndexError> {
         let (sections, crcs) = header_sections(&header)?;
         let manifest = header_manifest(&header);
         let field = |at: usize| u64_at(&header, at).unwrap_or_default();
@@ -690,7 +704,18 @@ impl SeedFile {
         let page_bytes = 1u64 << page_bits;
         let section_pages =
             |idx: usize| (sections[idx].end - sections[idx].start).div_ceil(page_bytes) as usize;
-        // Read Section 5 (sketch directory) directly into PartTables and page CRC vectors.
+        let mut fetched = match fetched {
+            None if source.read_cost() == ReadCost::Request => {
+                Some(Metadata::load(source.as_ref(), &header, &mut [])?)
+            }
+            other => other,
+        };
+        let filter = fetched
+            .as_mut()
+            .map(|data| std::mem::take(&mut data.filter));
+        let tables = fetched
+            .as_ref()
+            .map_or(source.as_ref(), |data| data as &dyn ReadAt);
         let mut sketch_hasher = crc32fast::Hasher::new();
         let mut at = sections[5].start;
         let expected_sketch_dir = PartTable::encoded_bytes(sketch_pages)
@@ -704,7 +729,7 @@ impl SeedFile {
             return Err(IndexError::format("seeds sketch directory"));
         }
         let sketch = PartTable::read_from(
-            source.as_ref(),
+            tables,
             at,
             page_bits,
             buckets,
@@ -715,7 +740,7 @@ impl SeedFile {
         at += PartTable::encoded_bytes(sketch_pages) as u64;
         let overflow_sketch = if overflow_bucket_bits > 0 {
             let part = PartTable::read_from(
-                source.as_ref(),
+                tables,
                 at,
                 page_bits,
                 overflow_buckets,
@@ -731,35 +756,23 @@ impl SeedFile {
             }
             None
         };
-        let sketch_page_crcs = read_u32_vec(
-            source.as_ref(),
-            &mut at,
-            section_pages(0),
-            &mut sketch_hasher,
-        )?;
-        let overflow_sketch_page_crcs = read_u32_vec(
-            source.as_ref(),
-            &mut at,
-            section_pages(1),
-            &mut sketch_hasher,
-        )?;
-        let offsets_page_crcs = read_u32_vec(
-            source.as_ref(),
-            &mut at,
-            section_pages(3),
-            &mut sketch_hasher,
-        )?;
-        let color_sets_page_crcs = read_u32_vec(
-            source.as_ref(),
-            &mut at,
-            section_pages(4),
-            &mut sketch_hasher,
-        )?;
+        let sketch_page_crcs = read_u32_vec(tables, &mut at, section_pages(0), &mut sketch_hasher)?;
+        let overflow_sketch_page_crcs =
+            read_u32_vec(tables, &mut at, section_pages(1), &mut sketch_hasher)?;
+        let offsets_page_crcs =
+            read_u32_vec(tables, &mut at, section_pages(3), &mut sketch_hasher)?;
+        let color_sets_page_crcs =
+            read_u32_vec(tables, &mut at, section_pages(4), &mut sketch_hasher)?;
         if at != sections[5].end || sketch_hasher.finalize() != crcs[5] {
             return Err(IndexError::Checksum("seeds sketch directory".into()));
         }
-        let overflow_filter =
-            OverflowFilter::read_from(source.as_ref(), &sections[2], overflow_seeds, crcs[2])?;
+        let overflow_filter = OverflowFilter::read_from(
+            source.as_ref(),
+            &sections[2],
+            overflow_seeds,
+            crcs[2],
+            filter,
+        )?;
         // Read Section 8 (locator directory) when locators are present.
         let (locators, overflow_locators, locator_page_crcs, overflow_locator_page_crcs) =
             if locator_pages > 0 {
@@ -776,7 +789,7 @@ impl SeedFile {
                     return Err(IndexError::format("seeds locator directory"));
                 }
                 let loc = PartTable::read_from(
-                    source.as_ref(),
+                    tables,
                     at,
                     page_bits,
                     buckets,
@@ -787,7 +800,7 @@ impl SeedFile {
                 at += PartTable::encoded_bytes(locator_pages) as u64;
                 let ov_loc = if overflow_bucket_bits > 0 {
                     let part = PartTable::read_from(
-                        source.as_ref(),
+                        tables,
                         at,
                         page_bits,
                         overflow_buckets,
@@ -803,10 +816,8 @@ impl SeedFile {
                     }
                     None
                 };
-                let loc_crcs =
-                    read_u32_vec(source.as_ref(), &mut at, section_pages(6), &mut loc_hasher)?;
-                let ov_loc_crcs =
-                    read_u32_vec(source.as_ref(), &mut at, section_pages(7), &mut loc_hasher)?;
+                let loc_crcs = read_u32_vec(tables, &mut at, section_pages(6), &mut loc_hasher)?;
+                let ov_loc_crcs = read_u32_vec(tables, &mut at, section_pages(7), &mut loc_hasher)?;
                 if at != sections[8].end || loc_hasher.finalize() != crcs[8] {
                     return Err(IndexError::Checksum("seeds locator directory".into()));
                 }
@@ -1068,11 +1079,37 @@ impl SeedFile {
         let main_keys = &keys[..split];
         let overflow_keys = &keys[split..];
         let mut found = vec![None; keys.len()];
-        if !main_keys.is_empty() {
-            let mut buckets: Vec<u32> = main_keys.iter().map(|&key| self.bucket(key)).collect();
-            buckets.dedup();
+        let mut main: Vec<_> = main_keys.iter().map(|&key| self.bucket(key)).collect();
+        main.dedup();
+        let mut candidates = Vec::new();
+        if self.overflow_sketch.is_some() {
+            for (offset, &key) in overflow_keys.iter().enumerate() {
+                if let Some(&ahead) = overflow_keys.get(offset + PREFETCH_AHEAD) {
+                    self.overflow_filter.prefetch(self.widths.payload(ahead));
+                }
+                let raw = self.widths.payload(key);
+                if self.overflow_filter.may_hold(raw) {
+                    candidates.push((split + offset, raw));
+                }
+            }
+        }
+        let mut overflow: Vec<_> = candidates
+            .iter()
+            .map(|&(_, raw)| self.overflow_bucket(raw))
+            .collect();
+        overflow.dedup();
+        let together = !main.is_empty()
+            && !overflow.is_empty()
+            && self.source.read_cost() == ReadCost::Request;
+        if together && let Some(table) = &self.overflow_sketch {
+            let mut hints = Vec::with_capacity(main.len() + overflow.len());
+            self.collect_bucket_hints(&self.sketch, &self.sections[0], &main, &mut hints);
+            self.collect_bucket_hints(table, &self.sections[1], &overflow, &mut hints);
+            will_need_ranges(self.source.as_ref(), &mut hints);
+        }
+        if !main.is_empty() {
             let mut next = 0usize;
-            self.read_sketch_buckets(&buckets, |bucket, seeds| {
+            self.main_sketch(&main, !together, |bucket, seeds| {
                 visit(BucketScan {
                     file: self,
                     bucket,
@@ -1084,36 +1121,19 @@ impl SeedFile {
                 Ok(())
             })?;
         }
-        if !overflow_keys.is_empty() && self.overflow_sketch.is_some() {
-            let mut candidates: Vec<(usize, u64)> = Vec::new();
-            for (offset, &key) in overflow_keys.iter().enumerate() {
-                if let Some(&ahead) = overflow_keys.get(offset + PREFETCH_AHEAD) {
-                    self.overflow_filter.prefetch(self.widths.payload(ahead));
-                }
-                let raw = self.widths.payload(key);
-                if self.overflow_filter.may_hold(raw) {
-                    candidates.push((split + offset, raw));
-                }
-            }
-            if !candidates.is_empty() {
-                let mut buckets: Vec<u32> = candidates
-                    .iter()
-                    .map(|&(_, raw)| self.overflow_bucket(raw))
-                    .collect();
-                buckets.dedup();
-                let mut next = 0usize;
-                self.read_overflow_sketch_buckets(&buckets, |bucket, seeds| {
-                    visit(BucketScan {
-                        file: self,
-                        bucket,
-                        seeds,
-                        next: &mut next,
-                        found: &mut found,
-                        keys: BucketKeys::Overflow(&candidates),
-                    });
-                    Ok(())
-                })?;
-            }
+        if !overflow.is_empty() {
+            let mut next = 0usize;
+            self.overflow_sketch(&overflow, !together, |bucket, seeds| {
+                visit(BucketScan {
+                    file: self,
+                    bucket,
+                    seeds,
+                    next: &mut next,
+                    found: &mut found,
+                    keys: BucketKeys::Overflow(&candidates),
+                });
+                Ok(())
+            })?;
         }
         Ok(found)
     }
@@ -1122,6 +1142,15 @@ impl SeedFile {
     pub fn read_sketch_buckets(
         &self,
         buckets: &[u32],
+        visit: impl FnMut(u32, SketchBucket<'_>) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        self.main_sketch(buckets, true, visit)
+    }
+
+    fn main_sketch(
+        &self,
+        buckets: &[u32],
+        hint: bool,
         mut visit: impl FnMut(u32, SketchBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         let check_bits = self.widths.main - self.bucket_bits;
@@ -1132,7 +1161,7 @@ impl SeedFile {
             &ranges,
             &slots,
             "sketch",
-            true,
+            hint,
             |index, bytes| visit(buckets[index], SketchBucket::decode(bytes, check_bits)?),
         )
     }
@@ -1141,6 +1170,15 @@ impl SeedFile {
     pub fn read_overflow_sketch_buckets(
         &self,
         buckets: &[u32],
+        visit: impl FnMut(u32, SketchBucket<'_>) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        self.overflow_sketch(buckets, true, visit)
+    }
+
+    fn overflow_sketch(
+        &self,
+        buckets: &[u32],
+        hint: bool,
         mut visit: impl FnMut(u32, SketchBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         let Some(table) = &self.overflow_sketch else {
@@ -1158,7 +1196,7 @@ impl SeedFile {
             &ranges,
             &slots,
             "overflow sketch",
-            true,
+            hint,
             |index, bytes| visit(buckets[index], SketchBucket::decode(bytes, check_bits)?),
         )
     }
@@ -2444,6 +2482,86 @@ impl BucketScan<'_> {
             }
         }
     }
+}
+
+/// Only held between the ranged reads and decoding the two directories.
+#[derive(Clone, Debug)]
+pub(crate) struct Metadata {
+    filter: Vec<BloomBlock>,
+    directories: [(u64, Vec<u8>); 2],
+}
+
+impl Metadata {
+    pub(crate) fn load(
+        source: &dyn ReadAt,
+        header: &[u8; SEED_HEADER_BYTES],
+        manifest: &mut [u8],
+    ) -> Result<Self, IndexError> {
+        let (sections, _) = header_sections(header)?;
+        let (range, _) = header_manifest(header);
+        let bits = u32::from(header[PAGE_BITS_AT]);
+        if !PAGE_BITS.contains(&bits) {
+            return Err(IndexError::format("seeds file parameters"));
+        }
+        check_sections(&sections, bits, &range, range.end)?;
+        let length = |n: usize| sections[n].end - sections[n].start;
+        let blocks = OverflowFilter::block_count(u64_at(header, OVERFLOW_SEEDS_AT).unwrap_or(0));
+        if length(2) != (blocks * BLOOM_BLOCK_BYTES) as u64 {
+            return Err(IndexError::format("seeds overflow filter"));
+        }
+        let pages = |i| u32_at(header, PAGES_AT + 4 * i).unwrap_or(0) as usize;
+        let directory = |n: usize, first: usize, parts: &[usize]| {
+            let rows = pages(first) + pages(first + 1);
+            let checks: u64 = parts.iter().map(|&i| length(i).div_ceil(1 << bits)).sum();
+            let bytes = PartTable::encoded_bytes(rows) as u64 + 4 * checks;
+            if length(n) != bytes {
+                return Err(IndexError::format("seeds directory"));
+            }
+            Ok((sections[n].start, vec![0; bytes as usize]))
+        };
+        let mut directories = [directory(5, 0, &[0, 1, 3, 4])?, directory(8, 2, &[6, 7])?];
+        let mut filter = vec![BloomBlock::default(); blocks];
+        let mut reads = Vec::new();
+        add_chunks(&mut reads, range.start, manifest);
+        add_chunks(
+            &mut reads,
+            sections[2].start,
+            bytemuck::cast_slice_mut(&mut filter),
+        );
+        for (start, bytes) in &mut directories {
+            add_chunks(&mut reads, *start, bytes);
+        }
+        source.read_ranges_at(&mut reads)?;
+        Ok(Self {
+            filter,
+            directories,
+        })
+    }
+}
+
+impl ReadAt for Metadata {
+    fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        let (start, bytes) = &self.directories[usize::from(offset >= self.directories[1].0)];
+        bytes.read_exact_at(offset - start, buffer)
+    }
+
+    fn size(&self) -> u64 {
+        self.directories[1].0 + self.directories[1].1.len() as u64
+    }
+}
+
+pub(crate) fn add_chunks<'a>(
+    reads: &mut Vec<(u64, &'a mut [u8])>,
+    start: u64,
+    bytes: &'a mut [u8],
+) {
+    let part = ReadCost::Request.part_bytes() as usize;
+    reads.extend(
+        bytes
+            .chunks_mut(part)
+            .enumerate()
+            .map(|(i, chunk)| (start + (i * part) as u64, chunk)),
+    );
 }
 
 /// Reads `count` little-endian u32 values directly from `source` at `*offset`, advancing `*offset`

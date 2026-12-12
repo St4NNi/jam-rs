@@ -76,7 +76,9 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
             .map_err(crate::search::SearchError::from)?,
     );
     // Only startup can borrow the search pool. Refreshes always need dedicated workers.
-    let open_pool = args.cache.open_pool(is_s3(&args.shard), None)?;
+    let open_pool = args
+        .cache
+        .open_pool(usize::from(is_s3(&args.shard)), None)?;
     let mut shards = pool.install(|| {
         lock(&storage).open_all(std::slice::from_ref(&args.shard), &args.cache, true)
     })?;

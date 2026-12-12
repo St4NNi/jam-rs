@@ -237,7 +237,11 @@ impl Shard {
     /// Opens the shard at `location` as `options` say. Only headers and sizes are checked;
     /// `verify` reads everything.
     pub fn open_with(location: &Location, options: &ShardOptions) -> Result<Self, IndexError> {
-        Self::open_with_head(location, options, location.head()?)
+        Self::open_with_head(
+            location,
+            options,
+            location.shard_head(options.pins.is_none())?,
+        )
     }
 
     /// Opens the shard at `location` as `options` say, with the head of its seeds file already
@@ -258,7 +262,7 @@ impl Shard {
     pub(crate) fn open_with_plan(
         location: &Location,
         options: &ShardOptions,
-        head: IndexHead,
+        mut head: IndexHead,
         plan: Option<&Plan>,
     ) -> Result<Self, IndexError> {
         let started = Instant::now();
@@ -266,7 +270,15 @@ impl Shard {
         let manifest = &head.manifest;
         let parameters = manifest.parameters;
         let entries = manifest.entries.len() as u64;
-        let seeds = SeedFile::open(files.open_seeds()?)?;
+        let source = files.open_seeds()?;
+        let seeds = if matches!(location, Location::S3 { .. }) {
+            if location.changes() != head.changes {
+                return Err(std::io::Error::other(crate::storage::ChangedError).into());
+            }
+            SeedFile::open_header(source, head.header, head.metadata.take())?
+        } else {
+            SeedFile::open(source)?
+        };
         check_parameters(seeds.header(), &parameters)?;
         if seeds.entry_count() != entries
             || seeds.bucket_bits() != u32::from(parameters.bucket_bits)

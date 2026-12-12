@@ -232,15 +232,12 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
         adjust(&mut config);
     }
     // One thread pool for the whole run; the searches run on it and build none of their own.
-    let pool = match args.threads {
-        Some(threads) => Some(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .map_err(crate::search::SearchError::from)?,
-        ),
-        None => None,
-    };
+    let pool = Some(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(args.threads.unwrap_or(0))
+            .build()
+            .map_err(crate::search::SearchError::from)?,
+    );
     let inputs = args.inputs()?;
     let on_s3 = inputs.shards.iter().any(|path| is_s3(path));
     let at_once = match (args.shards_at_once, on_s3) {
@@ -253,7 +250,9 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     let initial_free = hooks.free.map_or_else(free_room, |free| free());
     storage.set_ram_load(super::memory::search_budget(initial_free), true);
     let shards = {
-        let extra = args.cache.open_pool(on_s3, pool.as_ref())?;
+        let extra = args
+            .cache
+            .open_pool(if on_s3 { inputs.shards.len() } else { 0 }, pool.as_ref())?;
         install(extra.as_ref().or(pool.as_ref()), || {
             open_shards(&inputs.shards, &mut storage, &args.cache)
         })?

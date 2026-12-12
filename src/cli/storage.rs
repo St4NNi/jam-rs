@@ -57,11 +57,15 @@ impl CacheArgs {
     /// Local preloads also use Rayon, so an open without an idle pool needs its own workers.
     pub(super) fn open_pool(
         &self,
-        remote: bool,
+        remote: usize,
         idle: Option<&rayon::ThreadPool>,
     ) -> Result<Option<rayon::ThreadPool>, CliError> {
-        let threads = self.requests().clamp(1, 8);
-        if idle.is_some_and(|pool| !remote || pool.current_num_threads() >= threads) {
+        let threads = if remote == 0 {
+            self.requests().clamp(1, 8)
+        } else {
+            remote.clamp(1, 32).min(self.requests().max(1))
+        };
+        if idle.is_some_and(|pool| remote == 0 || pool.current_num_threads() >= threads) {
             return Ok(None);
         }
         let pool = rayon::ThreadPoolBuilder::new()
@@ -229,18 +233,15 @@ impl ShardStorage {
         let remote = located
             .iter()
             .any(|(_, location)| matches!(location, Location::S3 { .. }));
-        let heads: Vec<_> = if remote {
-            located
-                .par_iter()
-                .map(|(_, location)| match location {
-                    Location::S3 { .. } => location.head().map(Some),
-                    Location::File(_) => Ok(None),
-                })
-                .collect()
+        let parallel = remote && located.len() > 1 && rayon::current_thread_index().is_some();
+        let read = |(_, location): &(_, Location)| match location {
+            Location::S3 { .. } => location.shard_head(args.cache.is_none()).map(Some),
+            Location::File(_) => Ok(None),
+        };
+        let heads: Vec<_> = if parallel {
+            located.par_iter().map(read).collect()
         } else {
-            std::iter::repeat_with(|| Ok(None))
-                .take(located.len())
-                .collect()
+            located.iter().map(read).collect()
         };
         for ((path, location), head) in located.into_iter().zip(heads) {
             let failed = |source| CliError::Shard {
@@ -323,7 +324,7 @@ impl ShardStorage {
             })
         };
         // Shards open at the same time, as opening one on S3 waits for several reads in turn.
-        if !remote || opened.len() <= 1 {
+        if !parallel {
             return opened.into_iter().map(open).collect();
         }
         let shards: Vec<_> = opened.into_par_iter().map(open).collect();
@@ -574,15 +575,22 @@ mod tests {
             .num_threads(1)
             .build()
             .unwrap();
-        assert!(args.open_pool(false, Some(&search)).unwrap().is_none());
-        let local = args.open_pool(false, None).unwrap().unwrap();
+        assert!(args.open_pool(0, Some(&search)).unwrap().is_none());
+        let local = args.open_pool(0, None).unwrap().unwrap();
         assert_eq!(local.install(rayon::current_num_threads), 8);
-        let pool = args.open_pool(true, Some(&search)).unwrap().unwrap();
-        assert_eq!(pool.current_num_threads(), 8);
-        assert!(args.open_pool(true, Some(&pool)).unwrap().is_none());
+        let pool = args.open_pool(10, Some(&search)).unwrap().unwrap();
+        assert_eq!(pool.current_num_threads(), 10);
+        assert_eq!(
+            args.open_pool(50, None)
+                .unwrap()
+                .unwrap()
+                .current_num_threads(),
+            32
+        );
+        assert!(args.open_pool(10, Some(&pool)).unwrap().is_none());
         args.s3_requests = Some(1);
-        assert!(args.open_pool(true, Some(&search)).unwrap().is_none());
-        let reopen = args.open_pool(true, None).unwrap().unwrap();
+        assert!(args.open_pool(10, Some(&search)).unwrap().is_none());
+        let reopen = args.open_pool(10, None).unwrap().unwrap();
         assert_eq!(reopen.current_num_threads(), 1);
         assert!(reopen.install(|| search.current_thread_index().is_none()));
     }

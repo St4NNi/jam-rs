@@ -6,6 +6,7 @@
 use super::manifest::{FileRecord, Manifest};
 use super::packed::{BLOCK_BYTES, HEADER_PAGE};
 use super::plan::{Pin, Place, Plan, etag_file, header_starts};
+use super::seed_file::{Metadata, SEED_HEADER_BYTES};
 use super::shard::ContigTables;
 use super::{AtPath, IndexError};
 use crate::RandomMap;
@@ -83,18 +84,30 @@ impl Location {
     /// The head of the index file at this location: its header and manifest. On S3 the first
     /// read learns the ETag of the object, or sends the known one.
     pub fn head(&self) -> Result<IndexHead, IndexError> {
+        self.shard_head(false)
+    }
+
+    pub(crate) fn shard_head(&self, prefetch: bool) -> Result<IndexHead, IndexError> {
+        let mut header = [0; SEED_HEADER_BYTES];
+        let mut metadata = None;
+        let changes = self.changes();
         // The size is not known before the header is read. The reads of an S3 object are bound
         // to one ETag, so they also check the object for this process.
         let file = self.file_name();
         let (manifest, digest, bytes) = match self.object(&file, u64::MAX)? {
             Some(object) => {
-                let head = Manifest::read_from(&object)?;
+                let object = object.bind_changes(changes);
+                let head =
+                    Manifest::read_head(&object, &mut header, prefetch.then_some(&mut metadata))?;
                 object.pass_check();
                 head
             }
-            None => Manifest::read_from(self.open(&file, 0)?.as_ref())?,
+            None => Manifest::read_head(self.open(&file, 0)?.as_ref(), &mut header, None)?,
         };
         Ok(IndexHead {
+            header,
+            metadata,
+            changes,
             manifest,
             digest,
             bytes,
@@ -205,6 +218,9 @@ impl std::fmt::Display for Location {
 /// version of the index, the size of the file and its name.
 #[derive(Clone, Debug)]
 pub struct IndexHead {
+    pub(crate) header: [u8; SEED_HEADER_BYTES],
+    pub(crate) metadata: Option<Metadata>,
+    pub(crate) changes: u64,
     pub manifest: Manifest,
     pub digest: String,
     pub bytes: u64,

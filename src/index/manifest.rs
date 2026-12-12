@@ -9,9 +9,10 @@ use super::seed_file::{
     EXACT_REVERSIBLE, FILTER_BITS, HEADER_BYTES, PAGE_BITS, SPLIT_BLOOM, check_parameters,
     header_manifest, header_sections,
 };
+use super::seed_file::{Metadata, add_chunks};
 use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
 use crate::seeds::{KeyWidths, SeedScheme};
-use crate::storage::ReadAt;
+use crate::storage::{ReadAt, ReadCost};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ops::Range;
@@ -199,18 +200,36 @@ impl Manifest {
     /// SHA-256 digest of its bytes, which names the shard, and the size of the seeds file.
     pub fn read_from(source: &dyn ReadAt) -> Result<(Self, String, u64), IndexError> {
         let mut header = [0u8; HEADER_BYTES as usize];
-        source.read_exact_at(0, &mut header)?;
-        header_sections(&header)?;
-        let (range, crc) = header_manifest(&header);
+        Self::read_head(source, &mut header, None)
+    }
+
+    pub(crate) fn read_head(
+        source: &dyn ReadAt,
+        header: &mut [u8; HEADER_BYTES as usize],
+        metadata: Option<&mut Option<Metadata>>,
+    ) -> Result<(Self, String, u64), IndexError> {
+        source.read_exact_at(0, header)?;
+        header_sections(header)?;
+        let (range, crc) = header_manifest(header);
         let length = usize::try_from(range.end - range.start)
             .map_err(|_| IndexError::format("seeds file manifest"))?;
         let mut bytes = vec![0u8; length];
-        source.read_exact_at(range.start, &mut bytes)?;
+        if let Some(slot) = metadata {
+            *slot = Some(Metadata::load(source, header, &mut bytes)?);
+        } else if source.read_cost() == ReadCost::Request
+            && length as u64 > ReadCost::Request.part_bytes()
+        {
+            let mut reads = Vec::new();
+            add_chunks(&mut reads, range.start, &mut bytes);
+            source.read_ranges_at(&mut reads)?;
+        } else {
+            source.read_exact_at(range.start, &mut bytes)?;
+        }
         if length == 0 || crc32fast::hash(&bytes) != crc {
             return Err(IndexError::Checksum("seeds file manifest".into()));
         }
         let manifest = Self::parse(&bytes)?;
-        check_parameters(&header, &manifest.parameters)?;
+        check_parameters(header, &manifest.parameters)?;
         Ok((manifest, sha256_hex(&[&bytes]), range.end))
     }
 }
@@ -395,6 +414,77 @@ mod tests {
         assert!(Manifest::read_from(&other).is_err());
         let file = SeedFile::open(Arc::new(other)).unwrap();
         assert!(check_parameters(file.header(), &manifest.parameters).is_err());
+    }
+
+    #[test]
+    fn remote_metadata_batch() {
+        use crate::index::seed_file::MANIFEST_AT;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Remote(Vec<u8>, AtomicUsize);
+
+        impl ReadAt for Remote {
+            fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+                assert_eq!((offset, buffer.len() as u64), (0, HEADER_BYTES));
+                assert_eq!(self.1.fetch_add(1, Ordering::Relaxed), 0);
+                self.0.read_exact_at(offset, buffer)
+            }
+            fn size(&self) -> u64 {
+                self.0.size()
+            }
+            fn read_cost(&self) -> ReadCost {
+                ReadCost::Request
+            }
+            fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
+                assert_eq!(self.1.fetch_add(1, Ordering::Relaxed), 1);
+                assert!(ranges.len() >= 4);
+                assert!(
+                    ranges
+                        .iter()
+                        .all(|(at, bytes)| *at > 0 && bytes.len() <= 4 << 20)
+                );
+                self.0.read_ranges_at(ranges)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let shard = gated_shard(directory.path(), &[vec![random_bases(&mut rng(2), 20_000)]]);
+        let mut bytes = std::fs::read(directory.path().join("shard.jam")).unwrap();
+        let mut manifest = shard.manifest().clone();
+        manifest.entries[0].name = "a".repeat(4 << 20);
+        let encoded = manifest.to_bytes().unwrap();
+        let start = shard.seed_file().manifest_range().start as usize;
+        bytes.truncate(start);
+        bytes.extend_from_slice(&encoded);
+        bytes[MANIFEST_AT + 8..MANIFEST_AT + 16]
+            .copy_from_slice(&(encoded.len() as u64).to_le_bytes());
+        bytes[MANIFEST_AT + 16..MANIFEST_AT + 20]
+            .copy_from_slice(&crc32fast::hash(&encoded).to_le_bytes());
+        let crc = crc32fast::hash(&bytes[..HEADER_CRC_AT]);
+        bytes[HEADER_CRC_AT..HEADER_BYTES as usize].copy_from_slice(&crc.to_le_bytes());
+        let open = |bytes| {
+            let source = Arc::new(Remote(bytes, AtomicUsize::new(0)));
+            let mut header = [0; HEADER_BYTES as usize];
+            let mut metadata = None;
+            let (read, _, _) =
+                Manifest::read_head(source.as_ref(), &mut header, Some(&mut metadata))?;
+            assert!(read == manifest);
+            SeedFile::open_header(source, header, metadata)
+        };
+        let file = open(bytes.clone()).unwrap();
+        let (sections, _) = header_sections(file.header()).unwrap();
+        for range in [
+            &sections[2],
+            &sections[5],
+            &sections[8],
+            &file.manifest_range(),
+        ] {
+            if !range.is_empty() {
+                let mut damaged = bytes.clone();
+                damaged[range.end as usize - 1] ^= 1;
+                assert!(matches!(open(damaged), Err(IndexError::Checksum(_))));
+            }
+        }
     }
 
     #[test]
