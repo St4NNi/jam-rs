@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 /// Main tier spill partitions: 2^12 = 4,096 files (top 12 bits of a main-tier key).
@@ -31,6 +31,7 @@ const MAX_OVERFLOW_RUN: usize = (1 << 28) - 1;
 const WRITE_ROUND: usize = 64;
 /// Limit encoded color sets retained by one worker before a merge.
 const LOCAL_FLUSH_BYTES: usize = 16 << 20;
+/// Limit dense location counts to eight megabytes per worker before switching to sparse counts.
 const DENSE_ENTRIES: u64 = 1_000_000;
 /// Minimum slice length for LSD radix sort of `SpillRecord` slices.
 const SPILL_RADIX_THRESHOLD: usize = 256;
@@ -516,8 +517,9 @@ fn count_color_sets(
             };
             (units, AtomicUsize::new(0))
         });
+    let cancelled = AtomicBool::new(false);
     // Claim partitions dynamically while keeping one counter per worker across both tiers.
-    let totals = rayon::broadcast(|_| {
+    let count = || {
         let mut scratch = Pass1Scratch::default();
         if entries <= DENSE_ENTRIES {
             scratch.entry_counts.resize(entries as usize, 0);
@@ -525,6 +527,9 @@ fn count_color_sets(
         let mut counts = [0u64; 2];
         for (seeds, (units, next)) in counts.iter_mut().zip(&tiers) {
             loop {
+                if cancelled.load(Ordering::Relaxed) {
+                    return Ok(counts);
+                }
                 let unit = next.fetch_add(1, Ordering::Relaxed);
                 if unit >= units.count() {
                     break;
@@ -566,7 +571,9 @@ fn count_color_sets(
             }
         }
         Ok::<_, IndexError>(counts)
-    });
+    };
+    let totals =
+        rayon::broadcast(|_| count().inspect_err(|_| cancelled.store(true, Ordering::Relaxed)));
     let (mut main_seeds, mut overflow_seeds) = (0, 0);
     for total in totals {
         let [main, overflow] = total?;

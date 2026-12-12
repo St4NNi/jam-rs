@@ -432,16 +432,16 @@ impl StreamDirectPart {
             self.page_crcs.update(bytes);
             out.write_bytes(bytes)
         })?;
-        // The layout pads every page, including the last, before closing the part.
         let page_bytes = self.page_crcs.page_bytes as u64;
         let page_crcs = self.page_crcs.finish();
-        debug_assert_eq!(page_crcs.len() as u64 * page_bytes, table.byte_len());
+        let mut remaining = table.byte_len();
         let mut crc = crc32fast::Hasher::new();
         for &checksum in &page_crcs {
-            crc.combine(&crc32fast::Hasher::new_with_initial_len(
-                checksum, page_bytes,
-            ));
+            let bytes = remaining.min(page_bytes);
+            crc.combine(&crc32fast::Hasher::new_with_initial_len(checksum, bytes));
+            remaining -= bytes;
         }
+        debug_assert_eq!(remaining, 0);
         Ok(FinishedDirectPart {
             start: self.start,
             bytes: table.byte_len(),

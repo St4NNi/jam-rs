@@ -10,6 +10,7 @@ use std::mem::MaybeUninit;
 const SKETCH_HEADER_BYTES: usize = 8;
 const LOCATOR_HEADER_BYTES: usize = 12;
 const MAX_ESCAPES: usize = (1 << 24) - 1;
+/// Limit the stack histogram to eight kibibytes and sort larger values instead.
 const HISTOGRAM_SIZE: usize = 2048;
 /// Minimum Elias-Fano group size at which `SketchBucket::find` switches from linear scan to binary
 /// search over the sorted low parts of the group.
@@ -87,14 +88,14 @@ pub(crate) fn encode_sketch_bucket(
     seeds: &[(u64, u32)],
     check_bits: u32,
     out: &mut Vec<u8>,
-    widths: &mut Vec<u32>,
+    scratch: &mut Vec<u32>,
 ) {
     if seeds.is_empty() {
         return;
     }
-    widths.clear();
-    widths.extend(seeds.iter().map(|&(_, id)| id));
-    let (width, escapes, escape_bytes) = choose_width_in(widths);
+    scratch.clear();
+    scratch.extend(seeds.iter().map(|&(_, id)| id));
+    let (width, escapes, escape_bytes) = choose_width_in(scratch);
     let count = seeds.len() as u64;
     let (high_bits, low_bits) = check_split(count, check_bits);
     let bits = (1u64 << high_bits) + count * u64::from(1 + low_bits + width);
@@ -420,14 +421,14 @@ pub(crate) fn encode_locator_bucket(
     pair_locations: &[u32],
     locations: &[u32],
     out: &mut Vec<u8>,
-    widths: &mut Vec<u32>,
+    scratch: &mut Vec<u32>,
 ) {
     if seed_pairs.is_empty() {
         return;
     }
-    widths.clear();
-    widths.extend_from_slice(locations);
-    let (width, escapes, escape_bytes) = choose_width_in(widths);
+    scratch.clear();
+    scratch.extend_from_slice(locations);
+    let (width, escapes, escape_bytes) = choose_width_in(scratch);
     let bits = pair_locations.len() as u64 + locations.len() as u64 * u64::from(1 + width);
     out.reserve_exact(
         LOCATOR_HEADER_BYTES + escapes * escape_bytes as usize + bits.div_ceil(8) as usize,

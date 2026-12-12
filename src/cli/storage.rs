@@ -54,14 +54,14 @@ impl CacheArgs {
         self.s3_requests.map_or(REQUESTS, usize::from)
     }
 
-    /// Only a command with an idle search pool can lend it to S3 opens.
+    /// Local preloads also use Rayon, so an open without an idle pool needs its own workers.
     pub(super) fn open_pool(
         &self,
         remote: bool,
         idle: Option<&rayon::ThreadPool>,
     ) -> Result<Option<rayon::ThreadPool>, CliError> {
         let threads = self.requests().clamp(1, 8);
-        if !remote || idle.is_some_and(|pool| pool.current_num_threads() >= threads) {
+        if idle.is_some_and(|pool| !remote || pool.current_num_threads() >= threads) {
             return Ok(None);
         }
         let pool = rayon::ThreadPoolBuilder::new()
@@ -567,7 +567,9 @@ mod tests {
             .num_threads(1)
             .build()
             .unwrap();
-        assert!(args.open_pool(false, None).unwrap().is_none());
+        assert!(args.open_pool(false, Some(&search)).unwrap().is_none());
+        let local = args.open_pool(false, None).unwrap().unwrap();
+        assert_eq!(local.install(rayon::current_num_threads), 8);
         let pool = args.open_pool(true, Some(&search)).unwrap().unwrap();
         assert_eq!(pool.current_num_threads(), 8);
         assert!(args.open_pool(true, Some(&pool)).unwrap().is_none());

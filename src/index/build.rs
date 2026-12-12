@@ -16,7 +16,7 @@ use super::sequence_file::{
 };
 use super::spill::{SeedSpill, SeedTotals, SpillScratch};
 use super::{AtPath, IndexError};
-use crate::seeds::{SeedScratch, Seeder};
+use crate::seeds::{SeedScheme, SeedScratch, Seeder};
 use crate::storage::lock;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -665,14 +665,16 @@ fn seed_batch(context: &Context, batch: &Batch, records: &mut Vec<(u64, u32)>) {
 // A build owns its Rayon pool. File, record and handed-off batches use the same
 // scheme, and no scanner borrow spans a Rayon scheduling point.
 thread_local! {
-    static SCANNER: RefCell<Option<SeedScratch>> = const { RefCell::new(None) };
+    static SCANNER: RefCell<Option<(SeedScheme, SeedScratch)>> = const { RefCell::new(None) };
 }
 
 /// Adds the seed records of a contig that starts at `start` in the entry.
 fn seed_contig(context: &Context, start: u64, sequence: &[u8], records: &mut Vec<(u64, u32)>) {
     let bin_bits = context.parameters.bin_bits;
     SCANNER.with_borrow_mut(|slot| {
-        let scratch = slot.get_or_insert_with(|| SeedScratch::new(context.parameters.scheme));
+        let scheme = context.parameters.scheme;
+        let (cached, scratch) = slot.get_or_insert_with(|| (scheme, SeedScratch::new(scheme)));
+        debug_assert_eq!(*cached, scheme);
         context.seeder.seeds_into(sequence, scratch, |seed| {
             let bin = ((start + seed.position) >> bin_bits) as u32;
             let location = SeedLocation { bin };

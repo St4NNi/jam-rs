@@ -6,6 +6,7 @@ use rayon::prelude::*;
 
 const PARALLEL_FROM: usize = 1 << 16;
 const RADIX_FROM: usize = 512;
+const WIDE_RADIX_FROM: usize = 4_096;
 
 pub(crate) fn sort_u64(keys: &mut [u64]) {
     parallel(keys, |&key| key, |_| {});
@@ -98,7 +99,7 @@ pub(crate) fn sort_positions(records: &mut [(u64, u32)]) {
 
 /// Wider digits save passes on large partitions. Keep small histograms for shorter runs.
 pub(crate) fn sort_keys<T: Copy>(records: &mut [T], scratch: &mut Vec<T>, key: impl Fn(&T) -> u64) {
-    if records.len() >= 4_096 {
+    if records.len() >= WIDE_RADIX_FROM {
         sort_digits::<_, 2048, 6>(records, scratch, key);
     } else {
         sort_digits::<_, 256, 8>(records, scratch, key);

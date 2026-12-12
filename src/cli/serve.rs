@@ -18,6 +18,7 @@ use std::io::{ErrorKind, Write};
 use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -74,28 +75,28 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
             .build()
             .map_err(crate::search::SearchError::from)?,
     );
-    // Holding the storage lock on a search worker could steal a search that needs the lock.
+    // Only startup can borrow the search pool. Refreshes always need dedicated workers.
     let open_pool = args.cache.open_pool(is_s3(&args.shard), None)?;
-    let mut shards = install(open_pool.as_ref(), || {
+    let mut shards = pool.install(|| {
         lock(&storage).open_all(std::slice::from_ref(&args.shard), &args.cache, true)
     })?;
     let shard = shards
         .pop()
         .ok_or_else(|| CliError::Usage("no shard".into()))?;
     let location = lock(&storage).location(&args.shard)?;
+    let ram_budget = lock(&storage).ram_budget();
+    let budget = Arc::new(AtomicU64::new(ram_budget));
     let name = shard_name(&args.shard);
     let shard = ServedShard::new(name, shard)?
         .with_location(location)
-        .with_reopen(reopen(&storage, args, open_pool));
+        .with_reopen(reopen(&storage, args, open_pool, Arc::clone(&budget)));
     let mut config = SearchConfig {
         threads: args.threads.unwrap_or(0),
         ..SearchConfig::default()
     };
-    let ram_budget = lock(&storage).ram_budget();
     config.align.memory_budget = align_budget(ram_budget, args.searches);
-    let budget_storage = Arc::clone(&storage);
     let dynamic_budget = Arc::new(move |active_searches: usize| {
-        let taken = lock(&budget_storage).ram_budget();
+        let taken = budget.load(Ordering::Relaxed);
         dynamic_align_budget(taken, active_searches.max(1))
     });
     let limits = ServerLimits {
@@ -137,6 +138,7 @@ fn reopen(
     storage: &Arc<Mutex<ShardStorage>>,
     args: &ServeArgs,
     pool: Option<rayon::ThreadPool>,
+    budget: Arc<AtomicU64>,
 ) -> Reopen {
     let (storage, shard, cache) = (
         Arc::downgrade(storage),
@@ -146,7 +148,10 @@ fn reopen(
     Box::new(move || {
         let storage = storage.upgrade()?;
         let opened = install(pool.as_ref(), || {
-            lock(&storage).open_all(std::slice::from_ref(&shard), &cache, true)
+            let mut storage = lock(&storage);
+            let opened = storage.open_all(std::slice::from_ref(&shard), &cache, true);
+            budget.store(storage.ram_budget(), Ordering::Relaxed);
+            opened
         });
         opened
             .map(|mut shards| shards.pop())
