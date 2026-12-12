@@ -2,9 +2,9 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
+use crate::index::{AtPath, IndexError, OverflowFilter, SEED_HEADER_BYTES, SeedFile, bloom_place};
 #[cfg(target_arch = "x86_64")]
 use crate::index::{BLOOM_SALTS as SALTS, bloom_hash};
-use crate::index::{IndexError, OverflowFilter, SEED_HEADER_BYTES, SeedFile, bloom_place};
 use crate::seeds::{KeyWidths, SeedScheme};
 use crate::storage::{LocalFile, MappedFile, ReadAt};
 use rayon::prelude::*;
@@ -30,6 +30,9 @@ const CHUNK_BUCKETS: u32 = 4096;
 const EXTENSION: &str = "jamfilter";
 const MAGIC: [u8; 8] = *b"JAMFILT1";
 const VERSION: u32 = 3;
+// The high byte of bits per seed was zero before the filters were partitioned by scheme.
+const LAYOUT_AT: usize = 35;
+const LAYOUT_TAG: u8 = 1;
 /// Bytes of the file header; a copy of the seeds file header of the index follows, then the table
 /// of filters (offset and CRC-32 of each, 16 bytes), then the filters, each on its own page, as
 /// blocks of eight little-endian words.
@@ -281,7 +284,7 @@ impl KeyFilter {
         seed_file: &SeedFile,
         limit: u64,
         warn: impl FnOnce(String),
-    ) -> Result<Option<Self>, String> {
+    ) -> Result<Option<Self>, IndexError> {
         Self::open_with(index, seed_file, limit, 0, warn)
     }
 
@@ -293,14 +296,14 @@ impl KeyFilter {
         limit: u64,
         ram_budget: u64,
         warn: impl FnOnce(String),
-    ) -> Result<Option<Self>, String> {
+    ) -> Result<Option<Self>, IndexError> {
         let path = Self::path_of(index);
         let file = match std::fs::File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("{}: {error}", path.display())),
+            Err(source) => return Err(IndexError::File { path, source }),
         };
-        let failed = |why: &str| format!("{} {why}", path.display());
+        let failed = |why: &str| IndexError::Format(format!("{} {why}", path.display()));
         let wanted = identity(seed_file);
         let local = LocalFile::open(&path).ok();
         let preload = local
@@ -310,19 +313,17 @@ impl KeyFilter {
         // renamed, so an old mapping keeps the old pages.
         let map = if preload {
             let local = local.expect("checked above");
-            let loaded = MappedFile::read_from(&local).map_err(|e| failed(&e.to_string()))?;
+            let loaded = MappedFile::read_from(&local).at(&path)?;
             loaded.into_mmap().ok_or_else(|| failed("is empty"))?
         } else {
-            let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| failed(&e.to_string()))?;
+            let map = unsafe { memmap2::Mmap::map(&file) }.at(&path)?;
             #[cfg(target_os = "linux")]
             if map.len() >= (2 << 20) {
                 let _ = map.advise(memmap2::Advice::HugePage);
             }
             map
         };
-        let scheme = seed_file
-            .scheme()
-            .map_err(|error| failed(&error.to_string()))?;
+        let scheme = seed_file.scheme()?;
         let Some(head) = map.get(..HEADER_BYTES) else {
             return Err(failed("is cut short"));
         };
@@ -693,7 +694,8 @@ fn header(identity: Identity, layout: &Layout, crcs: &[u32], exceptions: &[u8]) 
     head[12..16].copy_from_slice(&identity.bucket_bits.to_le_bytes());
     head[16..24].copy_from_slice(&identity.seeds.to_le_bytes());
     head[24..32].copy_from_slice(&layout.filters.to_le_bytes());
-    head[32..36].copy_from_slice(&(BITS_PER_SEED as u32).to_le_bytes());
+    head[32..LAYOUT_AT].copy_from_slice(&BITS_PER_SEED.to_le_bytes()[..3]);
+    head[LAYOUT_AT] = LAYOUT_TAG;
     head[36..44].copy_from_slice(&layout.blocks.to_le_bytes());
     head[44..48].copy_from_slice(&crc32fast::hash(exceptions).to_le_bytes());
     head[48..52].copy_from_slice(&crc32fast::hash(&table).to_le_bytes());
@@ -718,9 +720,13 @@ fn read_header(bytes: &[u8], wanted: Identity, layout: &Layout) -> Result<Vec<u3
     };
     let head = bytes.get(..HEADER_BYTES).ok_or(DAMAGED)?;
     let field = |at: usize| u32_at(head, at).ok_or(DAMAGED);
-    if head[..8] != MAGIC
-        || field(8)? != VERSION
-        || field(32)? != BITS_PER_SEED as u32
+    if head[..8] != MAGIC || field(8)? != VERSION {
+        return Err(DAMAGED);
+    }
+    if head[LAYOUT_AT] != LAYOUT_TAG {
+        return Err("uses an older layout and must be rebuilt with `jam index filter`");
+    }
+    if head[32..LAYOUT_AT] != BITS_PER_SEED.to_le_bytes()[..3]
         || field(60)? != crc32fast::hash(&head[..60])
     {
         return Err(DAMAGED);
@@ -873,6 +879,29 @@ mod tests {
                 std::fs::write(sidecar, bytes).unwrap();
                 assert!(KeyFilter::open(&index, file, u64::MAX, drop).is_err());
             }
+        }
+    }
+
+    #[test]
+    fn rejects_legacy_layout() {
+        let directory = tempfile::tempdir().unwrap();
+        let shard = test_shard(directory.path(), &[vec![random_bases(&mut rng(7), 8_000)]]);
+        let index = directory.path().join("shard.jam");
+        let file = shard.seed_file();
+        let path = KeyFilter::write(&index, file, u64::MAX, drop).unwrap();
+        let open = || KeyFilter::open(&index, file, u64::MAX, drop);
+        assert!(open().unwrap().is_some());
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes[8..12], 3u32.to_le_bytes());
+        assert_eq!(bytes[LAYOUT_AT], LAYOUT_TAG);
+        for tag in [0, LAYOUT_TAG + 1] {
+            bytes[LAYOUT_AT] = tag;
+            // An old writer produced a valid header checksum for its own layout.
+            let checksum = crc32fast::hash(&bytes[..60]);
+            bytes[60..64].copy_from_slice(&checksum.to_le_bytes());
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(matches!(open(), Err(IndexError::Format(message))
+                if message.contains("older layout") && message.contains("jam index filter")));
         }
     }
 
