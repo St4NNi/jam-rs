@@ -7,15 +7,12 @@ use super::manifest::Manifest;
 use super::packed::{BASES_AT, BLOCK_BYTES};
 use super::sources::IndexHead;
 use super::{AtPath, IndexError};
+use crate::storage::BlockCache;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// The file name of the plan in the directory of a shard in the cache directory.
 pub(crate) const PLAN_FILE: &str = "plan.json";
-
-/// RAM that a plan leaves at least to the block cache (64 MiB) and to the buffers of reads in
-/// flight (32 MiB), so a pin goes in RAM only if this much stays.
-pub const CACHE_RESERVE: u64 = 96 << 20;
 
 /// A part of a shard that can be pinned.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,10 +71,23 @@ pub struct Pin {
 }
 
 impl Pin {
-    /// Bytes of the pin file.
+    /// Bytes of the pin file, saturated for an invalid range.
     pub fn bytes(&self) -> u64 {
-        self.pages
-            .map_or(self.end - self.start, |pages| pages * BASES_AT)
+        self.checked_bytes().unwrap_or(u64::MAX)
+    }
+
+    fn checked_bytes(&self) -> Option<u64> {
+        let span = self.end.checked_sub(self.start)?;
+        match self.pages {
+            Some(pages) => pages.checked_mul(BASES_AT).filter(|&bytes| bytes <= span),
+            None => Some(span),
+        }
+    }
+
+    /// Check individual pin ranges as well as their sum before reserving any space.
+    pub(crate) fn total<'a>(mut pins: impl Iterator<Item = &'a Self>) -> Result<u64, IndexError> {
+        pins.try_fold(0u64, |sum, pin| sum.checked_add(pin.checked_bytes()?))
+            .ok_or_else(|| IndexError::format("invalid pin range or total size"))
     }
 }
 
@@ -126,6 +136,7 @@ impl Plan {
                 path.display()
             )));
         }
+        Pin::total(plan.pins.iter())?;
         Ok(Some(plan))
     }
 
@@ -151,7 +162,7 @@ impl Plan {
 
     /// The plan for the shard of `head` within `memory` and `disk` bytes: `parts`, or else by
     /// value per byte the headers, the sketch and the locators while the budgets last, each in
-    /// RAM if it fits with `CACHE_RESERVE` left, else on disk. Packed sequences go on disk; a pin
+    /// RAM if it leaves room for the cache, else on disk. Packed sequences go on disk; a pin
     /// in RAM also takes disk bytes, as it is loaded from its file.
     pub fn choose(
         head: &IndexHead,
@@ -170,38 +181,45 @@ impl Plan {
         } else {
             parts
         };
+        let mut selected = Vec::new();
+        let mut disk_left = disk;
         for part in chosen {
             let pins = part_pins(head, part, Place::Ssd)?;
-            let bytes: u64 = pins.iter().map(Pin::bytes).sum();
-            let (memory_left, disk_left) = plan.cache_budget();
-            let place = match part {
-                _ if bytes > disk_left && parts.is_empty() => continue,
-                _ if bytes > disk_left => {
-                    return Err(IndexError::Input(format!(
-                        "pinning {part} needs {bytes} bytes of disk, {disk_left} are left"
-                    )));
+            let bytes = Pin::total(pins.iter())?;
+            if bytes > disk_left {
+                if parts.is_empty() {
+                    continue;
                 }
-                Part::Packed(_) => Place::Ssd,
-                _ if bytes.saturating_add(CACHE_RESERVE) <= memory_left => Place::Ram,
-                _ => Place::Ssd,
-            };
-            plan.pins
-                .extend(pins.into_iter().map(|pin| Pin { place, ..pin }));
+                return Err(IndexError::Input(format!(
+                    "pinning {part} needs {bytes} bytes of disk, {disk_left} are left"
+                )));
+            }
+            disk_left -= bytes;
+            selected.push((part, pins, bytes));
+        }
+        // Only the disk left after all pins determines the size of the write pool.
+        let mut available = memory.saturating_sub(BlockCache::minimum_ram(disk_left));
+        for (part, mut pins, bytes) in selected {
+            if !matches!(part, Part::Packed(_)) && bytes <= available {
+                available -= bytes;
+                pins.iter_mut().for_each(|pin| pin.place = Place::Ram);
+            }
+            plan.pins.extend(pins);
         }
         Ok(plan)
     }
 
     /// The RAM and disk bytes that the pins leave of the budgets, for the block cache.
     pub fn cache_budget(&self) -> (u64, u64) {
-        let ram: u64 = (self.pins.iter())
-            .filter(|pin| pin.place == Place::Ram)
-            .map(Pin::bytes)
-            .sum();
-        let disk: u64 = self.pins.iter().map(Pin::bytes).sum();
-        (
-            self.memory.saturating_sub(ram),
-            self.disk.saturating_sub(disk),
-        )
+        let (mut ram, mut disk) = (self.memory, self.disk);
+        for pin in &self.pins {
+            let bytes = pin.bytes();
+            disk = disk.saturating_sub(bytes);
+            if pin.place == Place::Ram {
+                ram = ram.saturating_sub(bytes);
+            }
+        }
+        (ram, disk)
     }
 
     /// The local file of a pin in `cache`, by part and range, as one file may hold several.
@@ -249,7 +267,8 @@ pub fn part_pins(head: &IndexHead, part: &Part, place: Place) -> Result<Vec<Pin>
             match pins.last_mut() {
                 Some(last)
                     if last.file == file.path
-                        && last.end.next_multiple_of(BLOCK_BYTES) == sequence.offset =>
+                        && last.end.checked_next_multiple_of(BLOCK_BYTES)
+                            == Some(sequence.offset) =>
                 {
                     last.end = sequence.range().end;
                 }
@@ -319,17 +338,22 @@ mod tests {
             .iter())
         .map(Pin::bytes)
         .sum();
-        let (total, reserve) = (headers + sketch + locators, CACHE_RESERVE);
+        let (total, reserve) = (headers + sketch + locators, BlockCache::minimum_ram(0));
         let pin = |part: &str, place| (part.to_string(), place);
         // Room for all in RAM: headers, sketch and locators, in this order.
-        let (pinned, budget) = places(total + reserve, total + 100, &[]);
+        let with_disk = BlockCache::minimum_ram(100);
+        let (pinned, budget) = places(total + with_disk, total + 100, &[]);
         let all = [
             ("headers", Place::Ram),
             ("sketch", Place::Ram),
             ("locators", Place::Ram),
         ];
         assert_eq!(pinned, all.map(|(part, place)| pin(part, place)));
-        assert_eq!(budget, (reserve, 100));
+        assert_eq!(budget, (with_disk, 100));
+        assert_eq!(
+            places(total + with_disk - 1, total + 100, &[]).0[2].1,
+            Place::Ssd
+        );
         // The locators do not fit the RAM left, so they go on disk.
         let (pinned, budget) = places(headers + sketch + reserve, total, &[]);
         assert_eq!(pinned[1], pin("sketch", Place::Ram));

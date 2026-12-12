@@ -129,7 +129,7 @@ impl BlockCache {
                 .with_capacity(disk.bytes as usize)
                 .build()?;
             let writers = (disk.bytes >> 30).clamp(1, DISK_WRITERS);
-            let buffers = (disk.bytes / 16).clamp(DISK_MIN_BUFFER, DISK_BUFFER);
+            let buffers = Self::write_buffers(disk.bytes);
             // Each writer has a buffer of its share; all room fits the buffer of one writer.
             let room = u32::try_from(buffers / writers).unwrap_or(u32::MAX);
             disk_room = Some((Arc::new(Semaphore::new(room as usize)), room));
@@ -205,6 +205,20 @@ impl BlockCache {
     /// Bytes of fetches in flight at once for a RAM budget of `ram_bytes`, besides the blocks.
     pub fn fetch_room(ram_bytes: u64) -> u64 {
         (ram_bytes / 8).clamp(*FETCH_ROOM.start(), *FETCH_ROOM.end())
+    }
+
+    /// The whole write pool, shared by the flushers of the disk level.
+    pub(crate) fn write_buffers(disk: u64) -> u64 {
+        match disk {
+            0 => 0,
+            _ => (disk / 16).clamp(DISK_MIN_BUFFER, DISK_BUFFER),
+        }
+    }
+
+    /// The least room for blocks, their fetches and the disk level's write buffers.
+    pub(crate) fn minimum_ram(disk: u64) -> u64 {
+        let blocks = 64 << 20;
+        blocks + Self::fetch_room(blocks) + Self::write_buffers(disk)
     }
 
     /// Writes the blocks still on their way to the disk level, so the next run finds them.

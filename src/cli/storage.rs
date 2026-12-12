@@ -5,7 +5,8 @@
 
 use super::CliError;
 use super::memory::{MemoryPlan, available, default_budget};
-use crate::index::{ContigTables, Location, Place, Plan, Shard, ShardOptions, warm};
+use crate::RandomMap;
+use crate::index::{ContigTables, Location, Pin, Place, Plan, Shard, ShardOptions, warm};
 use crate::storage::{BlockCache, CacheConfig, DiskConfig, S3Config, S3Limits};
 use bytesize::ByteSize;
 use clap::Args;
@@ -14,8 +15,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::runtime::Runtime;
 
-/// The least RAM of the block cache; pins that leave less, with its fetch room, do not fit.
-const MIN_CACHE_RAM: u64 = 64 << 20;
 /// Bytes per block of the block cache, the size of most S3 reads.
 const BLOCK_BYTES: u64 = 64 << 10;
 /// S3 requests in flight at once when the command line does not say, and the most it may say.
@@ -76,8 +75,10 @@ pub(super) struct ShardStorage {
     ram_load: u64,
     /// When true, auto-preload into RAM only for files on network filesystems such as CephFS.
     network_only: bool,
-    /// The RAM budget, the RAM pins and the RAM of the block cache, once it is opened.
-    budget: Option<(u64, u64, u64)>,
+    /// The cache keeps its original allocation across shard replacements.
+    budget: Option<CacheBudget>,
+    /// Old pin files survive a manifest change and may still be open in active searches.
+    reserved: RandomMap<PathBuf, u64>,
     /// The decoded contig tables that all shards opened here keep together.
     tables: Arc<ContigTables>,
     /// Dropped last so S3 clients and block cache close before the Tokio runtime shuts down.
@@ -101,6 +102,7 @@ impl ShardStorage {
             ram_load: 0,
             network_only: false,
             budget: None,
+            reserved: RandomMap::new(),
             // The share of the RAM free now; a search sets it again by its plan once its shards
             // are open. An entry of 1,000 assemblies holds about 2.3 MB of them. The stage 3
             // budget does not count them again: the bytes they hold are in use when it reads the
@@ -135,7 +137,7 @@ impl ShardStorage {
 
     /// The RAM budget of the pins and the block cache once it is open, else 0.
     pub(super) fn ram_budget(&self) -> u64 {
-        self.budget.map_or(0, |(memory, _, _)| memory)
+        self.budget.map_or(0, |budget| budget.memory)
     }
 
     /// Sets the bytes that the contig tables of all shards may hold together.
@@ -152,14 +154,15 @@ impl ShardStorage {
 
     /// A line on the RAM budget and how it is shared, once the block cache is open.
     pub(super) fn budget_line(&self) -> Option<String> {
-        let (memory, pins, cache) = self.budget?;
+        let budget = self.budget?;
         let size = |bytes| ByteSize(bytes).display().iec().to_string();
         Some(format!(
-            "jam: memory budget {}: {} pinned in RAM, {} block cache, {} for reads in flight",
-            size(memory),
-            size(pins),
-            size(cache),
-            size(BlockCache::fetch_room(cache))
+            "jam: memory budget {}: {} pinned in RAM, {} block cache, {} for reads in flight, {} for writes",
+            size(budget.memory),
+            size(budget.ram_pins),
+            size(budget.cache_ram),
+            size(BlockCache::fetch_room(budget.cache_ram)),
+            size(BlockCache::write_buffers(budget.cache_disk))
         ))
     }
 
@@ -174,10 +177,8 @@ impl ShardStorage {
         })
     }
 
-    /// Opens the shards at `paths`: pins of their plans from the cache directory, the rest
-    /// through one block cache with the budgets the pins leave. With `warm_unplanned`, a shard
-    /// without a plan first gets the default plan if `--disk` is given (for a server). Shards
-    /// opened again while the earlier ones keep the block cache read their pins from disk.
+    /// Open all shards with one cache. Servers warm missing plans when given a disk budget.
+    /// Reopens keep the cache and use disk pins only when they still fit.
     pub(super) fn open_all(
         &mut self,
         paths: &[PathBuf],
@@ -220,28 +221,53 @@ impl ShardStorage {
             };
             let head = head.map_err(failed)?;
             let mut plan = None;
+            let mut download = false;
             if let (Some(head), Some(cache)) = (&head, &args.cache) {
                 plan = Plan::read(cache, &head.digest).map_err(failed)?;
                 if let (None, true, Some(disk)) = (&plan, warm_unplanned, args.disk) {
                     let memory = (args.memory.map(|size| size.as_u64()))
                         .unwrap_or_else(|| default_budget(self.searches));
-                    let chosen = Plan::choose(head, memory, disk.as_u64(), &[])?;
-                    warm(&location, head, &chosen, cache).map_err(failed)?;
-                    plan = Some(chosen);
+                    plan = Some(Plan::choose(head, memory, disk.as_u64(), &[])?);
+                    download = true;
                 }
                 plans.extend(plan.clone());
             }
-            opened.push((path, location, head.map(|head| (head, plan))));
+            opened.push((path, location, head.map(|head| (head, plan, download))));
         }
         // The pins of all plans are admitted together before any is loaded. A shard opened
         // again keeps the block cache; its RAM pins stay on disk while the earlier one runs.
         let remote = opened.iter().any(|(_, _, head)| head.is_some());
-        let budget = remote
-            .then(|| self.cache_budget(&plans, args))
-            .transpose()?;
         let again = self.cache.is_some();
-        if let (false, Some(budget)) = (again, budget) {
+        if remote && !again {
+            let budget = self.cache_budget(&plans, args)?;
             self.cache = Some(self.block_cache(budget, args)?);
+            self.budget = Some(budget);
+        }
+        if let (Some(budget), Some(cache)) = (self.budget, &args.cache) {
+            let disk = args.disk.map_or(budget.disk, |size| size.as_u64());
+            let mut room = disk.saturating_sub(budget.cache_disk);
+            for bytes in self.reserved.values() {
+                room = room.saturating_sub(*bytes);
+            }
+            for (path, location, remote) in &mut opened {
+                let Some((head, slot, download)) = remote else {
+                    continue;
+                };
+                let Some(plan) = slot else { continue };
+                if !self.reserve_pins(cache, plan, &mut room) {
+                    *slot = None;
+                    continue;
+                }
+                if *download {
+                    warm(location, head, plan, cache).map_err(|source| CliError::Shard {
+                        path: path.to_path_buf(),
+                        source,
+                    })?;
+                }
+                if again {
+                    plan.pins.iter_mut().for_each(|pin| pin.place = Place::Ssd);
+                }
+            }
         }
         let per_shard = self.ram_load / (opened.len().max(1) as u64);
         let options = ShardOptions {
@@ -257,15 +283,10 @@ impl ShardStorage {
             network_only: self.network_only,
             ..ShardOptions::default()
         };
-        let open = |(path, location, head): (&PathBuf, Location, Option<(_, Option<Plan>)>)| {
+        let open = |(path, location, head): (&PathBuf, Location, Option<(_, Option<Plan>, _)>)| {
             let shard = match head {
                 None => Shard::open_with(&location, &local),
-                Some((head, mut plan)) => {
-                    let pins = plan
-                        .iter_mut()
-                        .filter(|_| again)
-                        .flat_map(|plan| &mut plan.pins);
-                    pins.for_each(|pin| pin.place = Place::Ssd);
+                Some((head, plan, _)) => {
                     Shard::open_with_plan(&location, &options, head, plan.as_ref())
                 }
             };
@@ -277,6 +298,28 @@ impl ShardStorage {
         // Shards open at the same time, as opening one on S3 waits for several reads in turn.
         let shards: Vec<_> = opened.into_par_iter().map(open).collect();
         shards.into_iter().collect()
+    }
+
+    /// Reuse a reservation only for the same file. A new manifest has its own directory.
+    fn reserve_pins(&mut self, cache: &Path, plan: &Plan, room: &mut u64) -> bool {
+        let mut left = *room;
+        for pin in &plan.pins {
+            let held = self
+                .reserved
+                .get(&plan.pin_path(cache, pin))
+                .copied()
+                .unwrap_or(0);
+            let Some(rest) = left.checked_sub(pin.bytes().saturating_sub(held)) else {
+                return false;
+            };
+            left = rest;
+        }
+        for pin in &plan.pins {
+            let held = self.reserved.entry(plan.pin_path(cache, pin)).or_default();
+            *held = (*held).max(pin.bytes());
+        }
+        *room = left;
+        true
     }
 
     /// The budgets of the command line, else of the plans, shared by the pins of all `plans`
@@ -308,7 +351,6 @@ impl ShardStorage {
         budget: CacheBudget,
         args: &CacheArgs,
     ) -> Result<Arc<BlockCache>, CliError> {
-        self.budget = Some((budget.memory, budget.ram_pins, budget.cache_ram));
         let mut config = CacheConfig {
             read_ahead: self.requests,
             ..CacheConfig::new(budget.cache_ram, BLOCK_BYTES)
@@ -343,25 +385,28 @@ impl ShardStorage {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CacheBudget {
     memory: u64,
+    disk: u64,
     ram_pins: u64,
     cache_ram: u64,
     cache_disk: u64,
 }
 
 impl CacheBudget {
-    /// The shares of `memory` and `disk` that the pins of all `plans` leave to the block cache,
-    /// which needs `MIN_CACHE_RAM` and the room of its fetches at least.
+    /// Reserve the pins, the disk write pool and fetches before sizing the RAM cache.
     fn admit(memory: u64, disk: u64, plans: &[Plan]) -> Result<Self, CliError> {
         let pins = || plans.iter().flat_map(|plan| &plan.pins);
-        fn total(mut bytes: impl Iterator<Item = u64>) -> Result<u64, CliError> {
-            (bytes.try_fold(0u64, u64::checked_add))
-                .ok_or_else(|| CliError::Usage("the pins of the plans overflow".into()))
-        }
         let ram = pins().filter(|pin| pin.place == Place::Ram);
-        let ram_pins = total(ram.map(|pin| pin.bytes()))?;
-        let disk_pins = total(pins().map(|pin| pin.bytes()))?;
+        let ram_pins = Pin::total(ram)?;
+        let disk_pins = Pin::total(pins())?;
         let size = |bytes| ByteSize(bytes).display().iec().to_string();
-        let minimum = MIN_CACHE_RAM + BlockCache::fetch_room(MIN_CACHE_RAM);
+        let Some(cache_disk) = disk.checked_sub(disk_pins) else {
+            return Err(CliError::Usage(format!(
+                "the disk budget {} is less than the {} of the pins",
+                size(disk),
+                size(disk_pins)
+            )));
+        };
+        let minimum = BlockCache::minimum_ram(cache_disk);
         let left = (memory.checked_sub(ram_pins)).filter(|left| *left >= minimum);
         let Some(left) = left else {
             let required = ram_pins.saturating_add(minimum);
@@ -372,24 +417,11 @@ impl CacheBudget {
                 size(required)
             )));
         };
-        let Some(cache_disk) = disk.checked_sub(disk_pins) else {
-            return Err(CliError::Usage(format!(
-                "the disk budget {} is less than the {} of the pins",
-                size(disk),
-                size(disk_pins)
-            )));
-        };
+        let left = left - BlockCache::write_buffers(cache_disk);
         let cache_ram = left - BlockCache::fetch_room(left);
-        let held = (ram_pins.checked_add(cache_ram))
-            .and_then(|held| held.checked_add(BlockCache::fetch_room(cache_ram)));
-        if held.is_none_or(|held| held > memory) {
-            return Err(CliError::Usage(format!(
-                "the memory budget {} does not hold the pins and the block cache",
-                size(memory)
-            )));
-        }
         Ok(Self {
             memory,
+            disk,
             ram_pins,
             cache_ram,
             cache_disk,
@@ -496,7 +528,6 @@ impl Drop for ShardStorage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::Pin;
     use crate::test_support::{random_bases, rng, runtime, serve_directory, test_shard};
 
     #[test]
@@ -552,8 +583,7 @@ mod tests {
     #[test]
     fn aggregate_pins_fit() {
         let mib = 1u64 << 20;
-        let minimum = MIN_CACHE_RAM + BlockCache::fetch_room(MIN_CACHE_RAM);
-        assert_eq!(minimum, 96 * mib);
+        assert_eq!(BlockCache::minimum_ram(0), 96 * mib);
         let pin = |bytes: u64, place| Pin {
             part: "sketch".into(),
             file: "shard.jam".into(),
@@ -573,7 +603,11 @@ mod tests {
         let alone = CacheBudget::admit(1 << 30, 1 << 30, std::slice::from_ref(&big)).unwrap();
         assert_eq!((alone.ram_pins, alone.cache_disk), (600 * mib, 324 * mib));
         assert!(
-            alone.ram_pins + alone.cache_ram + BlockCache::fetch_room(alone.cache_ram) <= 1 << 30
+            alone.ram_pins
+                + alone.cache_ram
+                + BlockCache::fetch_room(alone.cache_ram)
+                + BlockCache::write_buffers(alone.cache_disk)
+                <= 1 << 30
         );
         let both = [big.clone(), big];
         assert!(matches!(
@@ -582,9 +616,21 @@ mod tests {
         ));
         // Exactly the least room after the pins, and one byte short of it.
         let pins = [plan(vec![pin(500 * mib, Place::Ram)])];
-        let exact = CacheBudget::admit(500 * mib + minimum, 1 << 30, &pins).unwrap();
-        assert_eq!(exact.cache_ram, MIN_CACHE_RAM);
-        assert!(CacheBudget::admit(500 * mib + minimum - 1, 1 << 30, &pins).is_err());
+        for (disk, buffers) in [(0, 0), (64, 16), (512, 32), (4096, 128)] {
+            let memory = (500 + 96 + buffers) * mib;
+            let disk = (500 + disk) * mib;
+            let exact = CacheBudget::admit(memory, disk, &pins).unwrap();
+            assert_eq!(exact.cache_ram, 64 * mib);
+            assert!(CacheBudget::admit(memory - 1, disk, &pins).is_err());
+        }
+        for (start, end, pages) in [(2, 1, None), (2, 1, Some(1)), (0, u64::MAX, Some(u64::MAX))] {
+            let malformed = Pin {
+                start,
+                pages,
+                ..pin(end, Place::Ssd)
+            };
+            assert!(CacheBudget::admit(u64::MAX, u64::MAX, &[plan(vec![malformed])]).is_err());
+        }
         let huge = [plan(vec![pin(u64::MAX, Place::Ram), pin(1, Place::Ram)])];
         assert!(CacheBudget::admit(u64::MAX, u64::MAX, &huge).is_err());
         assert!(CacheBudget::admit(1 << 30, 500 * mib - 1, &pins).is_err());
@@ -626,6 +672,19 @@ mod tests {
         assert!(plan.unwrap().pins.iter().any(|pin| pin.place == Place::Ram));
         let entry = first[0].manifest().entries[0].name.clone();
         assert_eq!(second[0].manifest().entries[0].name, entry);
+
+        // A different manifest needs new files while both previous shards still hold theirs.
+        let next = directory.path().join("next");
+        std::fs::create_dir(&next).unwrap();
+        let replacement = test_shard(&next, &[vec![random_bases(&mut rng, 40_000)]]);
+        let paths = [PathBuf::from("s3://bucket/next/shard.jam")];
+        let reopened = storage.open_all(&paths, &args, true).unwrap();
+        assert_eq!(reopened[0].digest(), replacement.digest());
+        assert!(reopened[0].packed(0).is_ok());
+        let directory = args.cache.as_ref().unwrap().join(replacement.digest());
+        assert!(!directory.exists());
+        assert!(Arc::ptr_eq(&cache, storage.cache.as_ref().unwrap()));
+        assert_eq!(storage.budget, budget);
     }
 
     #[test]

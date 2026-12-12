@@ -29,6 +29,7 @@ pub fn warm(
     plan: &Plan,
     cache: &Path,
 ) -> Result<(), IndexError> {
+    Pin::total(plan.pins.iter())?;
     location.keep_etags(cache)?;
     remove_obsolete(plan, cache)?;
     let threads = rayon::ThreadPoolBuilder::new()

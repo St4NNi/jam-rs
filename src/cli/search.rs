@@ -398,11 +398,19 @@ impl<'a> LocalRun<'a> {
 
     fn shared_pass_lookups(&self, sequence: &[u8]) -> Option<u64> {
         let length = sequence.len() as u64;
-        let bound = |searcher: &Searcher<'_>| {
-            (self.shared_pass || searcher.shares_lookups(length, self.args.circular, &self.config))
-                .then(|| searcher.lookup_bound(length, self.args.circular, &self.config))
+        let benefits = |searcher: &Searcher<'_>| {
+            searcher.shares_lookups(length, self.args.circular, &self.config)
         };
-        self.searchers.iter().map(bound).max().unwrap_or(Some(0))
+        // One shard can trigger the pass, but all shards prepare keys and keep their results.
+        (self.shared_pass || self.searchers.iter().any(benefits)).then(|| {
+            self.searchers.iter().fold(0u64, |total, searcher| {
+                total.saturating_add(searcher.lookup_bound(
+                    length,
+                    self.args.circular,
+                    &self.config,
+                ))
+            })
+        })
     }
 
     fn max_lookups(&self, sequence: &[u8]) -> u64 {
@@ -826,10 +834,8 @@ fn each_query(
     }
 }
 
-/// The most distinct seed keys that the shared pass of one batch holds in `bytes`: 32 bytes
-/// each, the key and, should all be found, its stored seed. A query makes at most one distinct
-/// key per lookup, so the lookup bounds of the plans count its keys. A query with more keys is
-/// searched alone.
+/// Each lookup can leave one distinct key and its stored seed in each shard's batch.
+/// The budget counts these together across all shards.
 fn batch_keys(bytes: u64) -> u64 {
     bytes / 32
 }
@@ -1360,6 +1366,36 @@ mod tests {
         for (bytes, wanted) in [(0, 0), (31, 0), (32, 1)] {
             assert_eq!(batch_keys(bytes), wanted, "{bytes}");
         }
+    }
+
+    #[test]
+    fn charge_every_shard() {
+        let small = tempfile::tempdir().unwrap();
+        let large = tempfile::tempdir().unwrap();
+        let mut random = rng(94);
+        let shards =
+            [(small.path(), 500), (large.path(), 1_000_000)].map(|(dir, size)| super::NamedShard {
+                name: dir.display().to_string(),
+                shard: test_shard(dir, &[vec![random_bases(&mut random, size)]]),
+            });
+        let searchers = shards
+            .each_ref()
+            .map(|open| super::Searcher::new(&open.shard).unwrap());
+        let paths = [
+            small.path().join("shard.jam"),
+            large.path().join("shard.jam"),
+        ];
+        let args = search_args(&paths, Path::new("queries.fa"), "1", Path::new("out"));
+        let mut config = SearchConfig::default();
+        config.rule.min_identity = 1.0;
+        let plan = MemoryPlan::of(None, 0, 1);
+        let run = super::LocalRun::new(&args, false, config, None, &shards, &searchers, plan, 1);
+        let query = [b'A'; 1_024];
+        let length = query.len() as u64;
+        assert!(!searchers[0].shares_lookups(length, false, &config));
+        assert!(searchers[1].shares_lookups(length, false, &config));
+        let bound = searchers[0].lookup_bound(length, false, &config);
+        assert_eq!(run.shared_pass_lookups(&query), Some(2 * bound));
     }
 
     /// The arguments of `jam search` on `shard` and `queries` with `threads`, written to `out`.

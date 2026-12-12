@@ -419,11 +419,16 @@ impl ShardFiles {
         self.location.changes() != self.changes
     }
 
-    /// Eagerly preloads any `.jamseq` sequence files selected by `load_plan` so their RAM is
-    /// committed before downstream memory budgets inspect live cgroup headroom.
+    /// Commit RAM before searches can race to copy the same pin or measure free memory.
     pub(crate) fn preload_sequences(&self) -> Result<(), IndexError> {
         for &index in &self.load_plan.sequences {
-            let _ = self.sequence(index)?;
+            self.sequence(index)?;
+        }
+        for (index, file) in self.files.iter().enumerate() {
+            let mut pins = self.pins.get(&file.path).into_iter().flatten();
+            if pins.any(|(pin, _)| pin.place == Place::Ram) {
+                self.sequence(index)?;
+            }
         }
         Ok(())
     }
@@ -606,6 +611,28 @@ mod tests {
     use super::*;
     use crate::index::Shard;
     use crate::test_support::{random_bases, rng, test_shard};
+
+    #[test]
+    fn preload_ram_headers() {
+        let directory = tempfile::tempdir().unwrap();
+        let shard = test_shard(directory.path(), &[vec![vec![b'A'; 2_000]]]);
+        let location = Location::File(directory.path().join("shard.jam"));
+        let head = shard.head();
+        let cache = directory.path().join("cache");
+        let mut plan =
+            Plan::choose(head, 1 << 30, 1 << 30, &[crate::index::Part::Headers]).unwrap();
+        crate::index::warm(&location, head, &plan, &cache).unwrap();
+        let options = ShardOptions {
+            pins: Some(cache),
+            ..ShardOptions::default()
+        };
+        for place in [Place::Ram, Place::Ssd] {
+            plan.pins[0].place = place;
+            let files = ShardFiles::new(&location, &options, head, Some(&plan)).unwrap();
+            files.preload_sequences().unwrap();
+            assert_eq!(files.opened[0].get().is_some(), place == Place::Ram);
+        }
+    }
 
     #[test]
     fn load_plan_tiers() {
