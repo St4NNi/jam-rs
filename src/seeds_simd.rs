@@ -566,26 +566,6 @@ mod tests {
     use crate::test_support::{random_bases, rng};
     use rand::RngExt;
 
-    #[test]
-    fn packing_matches_reference() {
-        use crate::seeds::{KeySpec, rank_key, ranks, reverse_code, strand_key};
-
-        let keys = KeySpec::new(9);
-        let ranks = ranks();
-        for forward in 0..1 << 18 {
-            let reverse = reverse_code(forward, 9);
-            let rank = ranks[((forward >> 2) & 0x3fff) as usize];
-            assert_eq!(
-                keys.strand_odd(forward, reverse),
-                strand_key(forward, reverse, 9)
-            );
-            assert_eq!(
-                keys.rank_code(forward, reverse, rank),
-                rank_key(forward, reverse, rank, 9)
-            );
-        }
-    }
-
     fn scalar_find_non_acgt(bytes: &[u8]) -> usize {
         bytes
             .iter()

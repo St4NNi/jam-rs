@@ -600,7 +600,7 @@ fn with_bytes<T>(
     {
         return result;
     }
-    let damaged = || IndexError::format("packed sequence contig table");
+    let damaged = || IndexError::format("packed sequence bytes");
     let length = usize::try_from(length).map_err(|_| damaged())?;
     let mut page;
     let mut buffer = Vec::new();

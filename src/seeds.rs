@@ -190,9 +190,9 @@ pub struct Seeder {
     gate: Option<Box<RankGate>>,
     /// Bits of the keys of each tier.
     widths: KeyWidths,
-    keys: KeySpec,
-    main_mix: MixSpec,
-    strand_mix: MixSpec,
+    keys: KeyPacking,
+    main_mix: KeyMixer,
+    strand_mix: KeyMixer,
     /// The expected share of k-mers that are seeds.
     density: f64,
 }
@@ -234,9 +234,9 @@ impl Seeder {
             passes,
             gate,
             widths,
-            keys: KeySpec::new(k),
-            main_mix: MixSpec::new(widths.main),
-            strand_mix: MixSpec::new(widths.bits(widths.overflow != 0)),
+            keys: KeyPacking::new(k),
+            main_mix: KeyMixer::new(widths.main),
+            strand_mix: KeyMixer::new(widths.bits(widths.overflow != 0)),
             density: 0.0,
         })
     }
@@ -475,13 +475,15 @@ impl Seeder {
         reverses: [u64; 8],
         lanes: &mut [u64],
     ) {
+        // The strand choice saves one bit, so a packed 25-mer needs 49 bits.
+        debug_assert_eq!(self.widths.overflow, 49);
         self.emit_octet(
             gate,
             forwards,
             reverses,
             lanes,
-            KeySpec::new(25),
-            MixSpec::new(49),
+            KeyPacking::new(25),
+            KeyMixer::new(49),
         )
     }
 
@@ -492,8 +494,8 @@ impl Seeder {
         forwards: [u64; 8],
         reverses: [u64; 8],
         lanes: &mut [u64],
-        keys: KeySpec,
-        mixer: MixSpec,
+        keys: KeyPacking,
+        mixer: KeyMixer,
     ) {
         let mut hits = 0u8;
         for lane in 0..8 {
@@ -519,12 +521,14 @@ impl Seeder {
 
     /// Calls `emit` for every k-mer with one substitution against a k-mer of the query (3 k per
     /// query k-mer), at the start of the query k-mer, so a seed with one mismatch is found too.
+    #[cfg(test)]
     pub fn query_neighbours(&self, query: &[u8], mut emit: impl FnMut(Kmer)) {
         kmers(query, self.scheme.k, |code| {
             self.substitutions(code, &mut emit)
         });
     }
 
+    #[cfg(test)]
     fn substitutions(&self, code: KmerCode, emit: &mut impl FnMut(Kmer)) {
         for base in 0..usize::from(self.scheme.k) {
             for change in 1..4u64 {
@@ -535,6 +539,7 @@ impl Seeder {
 
     /// Calls `emit` for every k-mer with two substitutions against a k-mer of the query (9 k (k - 1)
     /// / 2 per query k-mer), at the start of the query k-mer, so a seed with two mismatches is found.
+    #[cfg(test)]
     pub fn query_neighbours_two(&self, query: &[u8], mut emit: impl FnMut(Kmer)) {
         let k = usize::from(self.scheme.k);
         kmers(query, self.scheme.k, |code| {
@@ -576,6 +581,7 @@ impl Seeder {
     }
 
     /// Calls `emit` for each internal indel at the first start, optionally with one substitution.
+    #[cfg(test)]
     pub fn query_neighbours_indel_at(
         &self,
         query: &[u8],
@@ -610,16 +616,16 @@ impl Seeder {
             emit(self.query_hash(forward, code.reverse));
             if level >= 1 {
                 let changes = Substitutions::new(self, code);
-                changes.emit_sub_one(&mut emit);
+                changes.emit_one_change(&mut emit);
                 if level >= 2 {
-                    changes.emit_sub_two(&mut emit);
+                    changes.emit_two_changes(&mut emit);
                 }
             }
         }
         if level >= 2 && indels {
             window.indels(k, |code| {
                 emit(self.query_hash(code.forward, code.reverse));
-                Substitutions::new(self, code).emit_sub_one(&mut emit);
+                Substitutions::new(self, code).emit_one_change(&mut emit);
             });
         }
     }
@@ -876,7 +882,7 @@ impl<'a> Substitutions<'a> {
             }
         }
         let reversed = code.forward & keys.middle_high != 0;
-        let packed = keys.strand_word(if reversed { code.reverse } else { code.forward });
+        let packed = keys.pack_strand(if reversed { code.reverse } else { code.forward });
         Self {
             seeder,
             code,
@@ -916,7 +922,7 @@ impl<'a> Substitutions<'a> {
         self.seeder.ranked_key(code.forward, code.reverse, rank)
     }
 
-    fn emit_sub_one(&self, emit: &mut impl FnMut(u64)) {
+    fn emit_one_change(&self, emit: &mut impl FnMut(u64)) {
         let flank = self.seeder.keys.flank;
         for base in 0..=flank {
             let hits = self.hits(base);
@@ -934,7 +940,7 @@ impl<'a> Substitutions<'a> {
         }
     }
 
-    fn emit_sub_two(&self, emit: &mut impl FnMut(u64)) {
+    fn emit_two_changes(&self, emit: &mut impl FnMut(u64)) {
         let flank = self.seeder.keys.flank;
         for first in 0..flank {
             let inside = self.middle.contains(&first);
@@ -1380,7 +1386,7 @@ impl RankGate {
 }
 
 #[derive(Clone, Copy)]
-struct KeySpec {
+struct KeyPacking {
     flank: usize,
     middle_high: u64,
     middle_low: u64,
@@ -1393,7 +1399,7 @@ struct KeySpec {
     rank_shift: usize,
 }
 
-impl KeySpec {
+impl KeyPacking {
     const fn new(k: usize) -> Self {
         let flank = k - 1;
         let rank_flank = k - RANK_BASES;
@@ -1420,11 +1426,11 @@ impl KeySpec {
         } else {
             reverse
         };
-        self.strand_word(word)
+        self.pack_strand(word)
     }
 
     #[inline(always)]
-    fn strand_word(self, word: u64) -> u64 {
+    fn pack_strand(self, word: u64) -> u64 {
         ((word & self.middle_low) << self.flank)
             | ((word >> 2) & self.left_mask)
             | (word & self.right_mask)
@@ -1444,12 +1450,12 @@ impl KeySpec {
 }
 
 #[derive(Clone, Copy)]
-struct MixSpec {
+struct KeyMixer {
     mask: u64,
     shift: u32,
 }
 
-impl MixSpec {
+impl KeyMixer {
     const fn new(width: u32) -> Self {
         Self {
             mask: u64::MAX >> (64 - width),
@@ -1544,7 +1550,7 @@ pub(crate) fn splitmix(value: u64) -> u64 {
 /// pick even buckets: the steps of splitmix64 within `width` bits, each of them invertible.
 #[cfg(test)]
 pub(crate) fn mix_key(key: u64, width: u32) -> u64 {
-    MixSpec::new(width).mix(key)
+    KeyMixer::new(width).mix(key)
 }
 
 /// The key of `width` bits that `mix_key` spreads to `mixed`. One xorshift undoes another, as the

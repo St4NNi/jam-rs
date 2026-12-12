@@ -219,7 +219,9 @@ impl SeedWriter {
         let (header, meta) = self.writer.finish_sections(locators)?;
         let out = self.writer.tiers.sink;
         let SeedSink::File { file, path } = out.sink else {
-            unreachable!("SeedWriter always writes a local file");
+            return Err(IndexError::Input(
+                "seed writer requires a local file".into(),
+            ));
         };
         let file = file
             .into_inner()
@@ -1517,6 +1519,7 @@ mod tests {
     /// `read_ranges_at` (cold multi-span I/O) and persistent `with_mapped` (warm page-cache I/O).
     struct BatchedMapped {
         bytes: Vec<u8>,
+        hints: std::sync::Mutex<Vec<(u64, u64)>>,
         batched_calls: std::sync::atomic::AtomicU64,
         batched_ranges: std::sync::atomic::AtomicU64,
         mapped_calls: std::sync::atomic::AtomicU64,
@@ -1526,6 +1529,7 @@ mod tests {
         fn new(bytes: Vec<u8>) -> Self {
             Self {
                 bytes,
+                hints: Default::default(),
                 batched_calls: Default::default(),
                 batched_ranges: Default::default(),
                 mapped_calls: Default::default(),
@@ -1533,6 +1537,7 @@ mod tests {
         }
 
         fn reset_counts(&self) {
+            self.hints.lock().unwrap().clear();
             self.batched_calls.store(0, Ordering::Relaxed);
             self.batched_ranges.store(0, Ordering::Relaxed);
             self.mapped_calls.store(0, Ordering::Relaxed);
@@ -1540,6 +1545,10 @@ mod tests {
     }
 
     impl ReadAt for BatchedMapped {
+        fn will_need(&self, offset: u64, length: u64) {
+            self.hints.lock().unwrap().push((offset, length));
+        }
+
         fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
             self.bytes.read_exact_at(offset, buffer)
         }
@@ -1608,6 +1617,8 @@ mod tests {
         let sparse_expected: Vec<_> = sparse_idx.iter().map(|&i| expected[i]).collect();
         let sparse_got = file.find_seeds(&sparse_keys).unwrap();
         assert_eq!(sparse_got, sparse_expected);
+        let sparse_hints = source.hints.lock().unwrap().clone();
+        assert!(!sparse_hints.is_empty());
         assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
         assert!(source.batched_ranges.load(Ordering::Relaxed) >= 2);
         assert!(file.page_crc_checks() > 0);
@@ -1617,6 +1628,7 @@ mod tests {
         source.reset_counts();
         file.reset_page_crc_checks();
         assert_eq!(file.find_seeds(&sparse_keys).unwrap(), sparse_expected);
+        assert_eq!(*source.hints.lock().unwrap(), sparse_hints);
         assert_eq!(source.batched_calls.load(Ordering::Relaxed), 0);
         assert!(source.mapped_calls.load(Ordering::Relaxed) >= 1);
         assert_eq!(file.page_crc_checks(), 0);
@@ -1627,6 +1639,7 @@ mod tests {
         source.reset_counts();
         file.reset_page_crc_checks();
         assert_eq!(file.find_seeds(&keys).unwrap(), expected);
+        let all_hints = source.hints.lock().unwrap().clone();
         assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
         assert!(source.mapped_calls.load(Ordering::Relaxed) >= 1);
         assert!(file.page_crc_checks() > 0);
@@ -1635,6 +1648,7 @@ mod tests {
         source.reset_counts();
         file.reset_page_crc_checks();
         assert_eq!(file.find_seeds(&keys).unwrap(), expected);
+        assert_eq!(*source.hints.lock().unwrap(), all_hints);
         assert_eq!(source.batched_calls.load(Ordering::Relaxed), 0);
         assert_eq!(file.page_crc_checks(), 0);
 

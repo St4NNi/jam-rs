@@ -558,6 +558,7 @@ impl FilterChunk {
                 if self.split && route(key) as u64 != filter {
                     return;
                 }
+                debug_assert_eq!(route(key) as u64, filter);
                 let (block, bits) = bloom_place(key, layout.blocks);
                 add(block as usize, bits);
             });
@@ -731,6 +732,28 @@ mod tests {
                 .is_some()
         );
         assert!(open(&index_low, shard_low.seed_file()).is_err());
+    }
+
+    #[test]
+    fn routes_by_bucket() {
+        use rand::RngExt;
+
+        let widths = SeedScheme::default().tier_widths();
+        let main_bits = 16;
+        let layout = Layout::of(200_000_000, main_bits, widths).unwrap();
+        assert_eq!(layout.filters, 8);
+        let used = layout.filters.trailing_zeros();
+        let route = layout.routing();
+        let mut draws = rng(0x6302);
+        for (overflow, bucket_bits) in [(false, main_bits), (true, 12)] {
+            let check_bits = widths.bits(overflow) - bucket_bits;
+            for _ in 0..1024 {
+                let bucket = draws.random_range(0..1u64 << bucket_bits);
+                let check = draws.random_range(0..1u64 << check_bits);
+                let key = tagged_key(overflow, (bucket << check_bits) | check);
+                assert_eq!(route(key) as u64, bucket >> (bucket_bits - used));
+            }
+        }
     }
 
     #[test]

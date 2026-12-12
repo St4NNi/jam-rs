@@ -488,6 +488,7 @@ fn chunk_lookups(
             );
         }
         LookupFilter::AnyOverflow(files) => {
+            debug_assert!(files.iter().all(|file| file.widths() == widths));
             let group = SeedFile::overflow_group(files);
             sink.generate(
                 seeder,
@@ -547,7 +548,7 @@ impl LookupSink {
             seeder.emit_lookups(&scanned[position..], level, plan.indels, |hash| {
                 self.made.count(hash, widths);
                 let lookup = (hash, position as u32);
-                // Main-tier lookups pass waiting overflow probes in the same order as before.
+                // Main-tier lookups are kept at once, so they pass overflow lookups that still wait.
                 let Some(probe) = prefetch(hash) else {
                     self.keep(lookup);
                     return;
@@ -608,7 +609,7 @@ mod tests {
     use super::*;
     use crate::index::Shard;
     use crate::seeds::SeedScheme;
-    use crate::test_support::{gated_shard, random_bases, rng};
+    use crate::test_support::{gated_shard, random_bases, rng, shard_with_scheme};
 
     fn seeder() -> Seeder {
         // The smallest k: its anchor is 7 + (9 - 7) mod 3 = 9 bases.
@@ -980,13 +981,14 @@ mod tests {
     /// the bytes charged for them.
     #[test]
     fn filtered_buffer_bounded() {
-        let directory = tempfile::tempdir().unwrap();
         let entry = random_bases(&mut rng(12), 20_000);
-        let shard = gated_shard(directory.path(), &[vec![entry.clone()]]);
-        let files = [shard.seed_file()];
+        let entries = [vec![entry.clone()]];
         // With k > w every lookup is main-tier and kept; with k <= w the gate drops most.
-        let gated = Seeder::new(shard.manifest().parameters.scheme).unwrap();
+        let gated = Seeder::new(SeedScheme::for_window(21, 25)).unwrap();
         for (seeder, all_kept) in [(seeder(), true), (gated, false)] {
+            let directory = tempfile::tempdir().unwrap();
+            let shard = shard_with_scheme(directory.path(), &entries, seeder.scheme());
+            let files = [shard.seed_file()];
             let k = seeder.scheme().k;
             for (threads, full) in [(1, 0), (3, 0), (3, 1), (8, 1)] {
                 let plan = LookupPlan::full(full);

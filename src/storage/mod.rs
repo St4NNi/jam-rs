@@ -26,6 +26,7 @@ pub use s3::{ChangeHook, S3Config, S3Limits, S3MultipartUpload, S3Object};
 pub use slice::SliceSource;
 
 use std::io;
+use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Positional reads from an immutable file or object, shared by many threads.
@@ -217,17 +218,18 @@ const HINT_LIMIT: u64 = 2 << 20;
 /// close together by its read cost. It never changes what is read.
 pub fn will_need_ranges(source: &dyn ReadAt, ranges: &mut [(u64, u64)]) {
     ranges.sort_unstable();
-    hint_sorted(source, ranges.iter().copied());
+    hint_sorted(source, ranges.iter().map(|&(start, end)| start..end));
 }
 
-pub(crate) fn hint_sorted(source: &dyn ReadAt, ranges: impl Iterator<Item = (u64, u64)>) {
+/// Input ranges must be in ascending order by start offset.
+pub(crate) fn hint_sorted(source: &dyn ReadAt, ranges: impl Iterator<Item = Range<u64>>) {
     let cost = source.read_cost();
     let (gap, limit) = (
         cost.join_gap().max(HINT_GAP),
         cost.join_limit().max(HINT_LIMIT),
     );
     let mut joined: Option<(u64, u64)> = None;
-    for (start, end) in ranges {
+    for Range { start, end } in ranges {
         match &mut joined {
             Some(last)
                 if start <= last.1.saturating_add(gap) && end.max(last.1) - last.0 <= limit =>

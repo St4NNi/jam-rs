@@ -1577,6 +1577,13 @@ impl SeedFile {
             return Ok(());
         }
 
+        if hint {
+            // Verified pages can still be evicted from the page cache.
+            hint_sorted(
+                self.source.as_ref(),
+                spans.iter().map(|span| span.range.clone()),
+            );
+        }
         let cold_spans = spans.iter().filter(|span| span.has_unverified).count();
         let use_batched_cold = cold_spans >= 2
             && self
@@ -1739,14 +1746,6 @@ impl SeedFile {
                 next_index += 1;
             }
             return Ok(());
-        }
-
-        if hint && cold_spans > 0 {
-            let cold = spans.iter().filter(|span| span.has_unverified);
-            hint_sorted(
-                self.source.as_ref(),
-                cold.map(|span| (span.range.start, span.range.end)),
-            );
         }
 
         let mut buffer = Vec::new();

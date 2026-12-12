@@ -1250,6 +1250,31 @@ fn rank_tables_fixed() {
     }
 }
 
+#[test]
+fn packing_matches_reference() {
+    let ranks = ranks();
+    let check = |k, forward: u64| {
+        let keys = KeyPacking::new(k);
+        let reverse = reverse_code(forward, k);
+        let rank = ranks[((forward >> (k - RANK_BASES)) & 0x3fff) as usize];
+        assert_eq!(
+            keys.strand_odd(forward, reverse),
+            strand_key(forward, reverse, k)
+        );
+        assert_eq!(
+            keys.rank_code(forward, reverse, rank),
+            rank_key(forward, reverse, rank, k)
+        );
+    };
+    for forward in 0..1 << 18 {
+        check(9, forward);
+    }
+    let mut draws = rng(0x5eed_0025);
+    for _ in 0..20_000 {
+        check(25, rand::RngExt::random::<u64>(&mut draws) & kmer_mask(25));
+    }
+}
+
 /// Every canonical 9-mer has a reversible key outside the main tier, and one in it under each gate
 /// that its middle 7-mer opens. Each rank holds 16 of them, so 8192 ranks fill all 17 bits.
 #[test]

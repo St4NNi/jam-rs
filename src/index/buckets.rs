@@ -107,6 +107,7 @@ pub(crate) fn encode_sketch_bucket(seeds: &[(u64, u32)], check_bits: u32, out: &
     let mut group = 0u64;
     for &(check, _) in seeds {
         let high = check >> low_bits;
+        debug_assert!(high >= group);
         writer.push_zeros(high - group);
         group = high;
         writer.push(1, 1);

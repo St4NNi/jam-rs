@@ -356,7 +356,9 @@ pub fn keep_found(seed_file: &SeedFile, lookups: &mut Vec<(u64, u32)>) -> Result
     keep_found_filtered(seed_file, lookups).map(drop)
 }
 
-/// Keeps every matching pair, including repeated positions of the same indel.
+/// The shard's overflow filter must have already screened the lookups.
+/// Sorts them in place by key and position and keeps every matching pair,
+/// including repeated positions of the same indel.
 pub(crate) fn keep_found_filtered(
     seed_file: &SeedFile,
     lookups: &mut Vec<(u64, u32)>,
