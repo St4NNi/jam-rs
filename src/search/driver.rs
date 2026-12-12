@@ -505,6 +505,7 @@ impl std::ops::Deref for ShardRef<'_> {
 /// Searches one shard.
 pub struct Searcher<'a> {
     shard: ShardRef<'a>,
+    workspace: AlignStageWorkspace,
     /// The miss models of the shard's k and w, for seeds hit with 0, 1 and 2 mismatches.
     models: [MissModel; 3],
     seeder: Seeder,
@@ -539,6 +540,7 @@ impl<'a> Searcher<'a> {
         };
         Ok(Self {
             shard,
+            workspace: AlignStageWorkspace::default(),
             models: [model(0)?, model(1)?, model(2)?],
             seeder,
             plans: Mutex::default(),
@@ -1003,7 +1005,6 @@ impl<'a> Searcher<'a> {
             if held.is_none() && config.last_stage != SearchStage::Sketch {
                 seeds.prepare_locators(&own_known);
             }
-            let workspace = AlignStageWorkspace::default();
             let passed = Mutex::new(Vec::new());
             let names = self
                 .shard
@@ -1013,7 +1014,7 @@ impl<'a> Searcher<'a> {
                 names: names.as_ref().map(|queue| (queue, self.shard())),
                 config,
                 prepared,
-                workspace: &workspace,
+                workspace: &self.workspace,
                 control,
                 events,
                 low_complexity,
@@ -1741,12 +1742,15 @@ impl Searcher<'static> {
         prepared.low_complexity = masked_stretches(query);
         Ok(prepared)
     }
+}
 
+impl Searcher<'_> {
     /// Aligns and decides one already-located entry against an open `PackedSequence` (used by
     /// cross-shard stage-3 work stealing), including limit raises, last-resort within-limits
     /// handling, and `LimitNote` recording matching `Searcher::align_again`.
     #[allow(clippy::type_complexity)]
     pub fn align_remote_entry(
+        &self,
         packed: &PackedSequence,
         prepared: &PreparedQuery,
         located: &LocatedEntry,
@@ -1763,7 +1767,6 @@ impl Searcher<'static> {
         ),
         SearchError,
     > {
-        let workspace = AlignStageWorkspace::default();
         let mut align_work = AlignStageWork {
             entries: 1,
             ..AlignStageWork::default()
@@ -1785,7 +1788,7 @@ impl Searcher<'static> {
                     located,
                     config: align,
                     rule: &config.rule,
-                    workspace: &workspace,
+                    workspace: &self.workspace,
                     control,
                 },
                 kept,

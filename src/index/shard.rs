@@ -13,7 +13,7 @@ use super::plan::Plan;
 #[cfg(test)]
 use super::seed_file::HEADER_BYTES;
 use super::seed_file::{SeedFile, check_parameters};
-use super::sources::{IndexHead, Location, ShardFiles, ShardOptions};
+use super::sources::{IndexHead, Location, SeedLoad, ShardFiles, ShardOptions};
 use crate::storage::{Checked, ReadAt, ReadCost, S3Object, SliceSource, will_need_ranges};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -280,7 +280,15 @@ impl Shard {
         let manifest = &head.manifest;
         let parameters = manifest.parameters;
         let entries = manifest.entries.len() as u64;
-        let source = files.open_seeds()?;
+        let load = files.load_plan();
+        let (source, sequences) =
+            if !matches!(load.seeds, SeedLoad::Stream) && !load.sequences.is_empty() {
+                let (source, sequences) =
+                    rayon::join(|| files.open_seeds(), || files.preload_sequences());
+                (source?, Some(sequences))
+            } else {
+                (files.open_seeds()?, None)
+            };
         let mut seeds = if matches!(location, Location::S3 { .. }) {
             if location.changes() != head.changes {
                 return Err(std::io::Error::other(crate::storage::ChangedError).into());
@@ -302,7 +310,14 @@ impl Shard {
                 "the seeds file differs from the manifest",
             ));
         }
-        files.preload_sequences()?;
+        sequences.unwrap_or_else(|| files.preload_sequences())?;
+        if match &load.seeds {
+            SeedLoad::Whole => true,
+            SeedLoad::Ranges(ranges) => ranges.contains(&manifest.sketch_part),
+            SeedLoad::Stream => false,
+        } {
+            seeds.index_colors(options.ram_budget.saturating_sub(load.ram_bytes));
+        }
         // Only whole-file anonymous copies are immutable. Neither tmpfs nor a file mmap qualifies.
         let mut verified = vec![None; manifest.sequence_files.len()];
         for &index in &files.load_plan().sequences {

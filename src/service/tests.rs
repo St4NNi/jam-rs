@@ -1422,18 +1422,19 @@ async fn stolen_entry_preserves_limit_notes_and_summary_error() {
         let mut raise_cfg = search_config(1);
         raise_cfg.align.max_fragment_bytes = 1;
         let prepared = Searcher::prepare_remote_query(&q, false, &raise_cfg.align).unwrap();
-        let (_, _, incomplete_raise, raised, limited_raise) = Searcher::align_remote_entry(
-            &packed, &prepared, &located, "heavy_e0", &raise_cfg, control,
-        )
-        .unwrap();
+        let (_, _, incomplete_raise, raised, limited_raise) = searcher
+            .align_remote_entry(
+                &packed, &prepared, &located, "heavy_e0", &raise_cfg, control,
+            )
+            .unwrap();
         assert!(!incomplete_raise);
         assert!(limited_raise.is_empty());
 
         let mut within_cfg = search_config(1);
         within_cfg.align.max_fragment_bytes = 1;
         within_cfg.align.memory_budget = 0;
-        let (_, work_within, incomplete_within, raised_within, limited_within) =
-            Searcher::align_remote_entry(
+        let (_, work_within, incomplete_within, raised_within, limited_within) = searcher
+            .align_remote_entry(
                 &packed,
                 &prepared,
                 &located,

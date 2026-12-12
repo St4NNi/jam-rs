@@ -648,6 +648,7 @@ pub struct SeedFile {
     overflow_sketch_pages: VerifiedSection,
     offsets_pages: VerifiedSection,
     color_sets_pages: VerifiedSection,
+    mapped_offsets: Option<ColorOffsetTable>,
     pinned_colors: OnceLock<Option<PinnedColors>>,
     color_reads: AtomicU64,
     color_calls: AtomicU64,
@@ -881,6 +882,7 @@ impl SeedFile {
             overflow_sketch_pages: VerifiedSection::new(overflow_sketch_page_crcs),
             offsets_pages: VerifiedSection::new(offsets_page_crcs),
             color_sets_pages: VerifiedSection::new(color_sets_page_crcs),
+            mapped_offsets: None,
             pinned_colors: OnceLock::new(),
             color_reads: AtomicU64::new(0),
             color_calls: AtomicU64::new(0),
@@ -1673,14 +1675,48 @@ impl SeedFile {
                 self.source.read_ranges_at(batch)?;
             }
         }
-        for (page, chunk) in sec3_bytes.chunks(page_bytes).enumerate() {
-            self.check_page_crc(&self.offsets_pages, page, chunk, "color set offsets")?;
-            self.offsets_pages.verified.mark_verified(page);
-        }
+        let offsets = self.decode_offsets(&sec3_bytes, sec4_len)?;
         for (page, chunk) in data.chunks(page_bytes).enumerate() {
             self.check_page_crc(&self.color_sets_pages, page, chunk, "color set")?;
             self.color_sets_pages.verified.mark_verified(page);
         }
+        Ok(PinnedColors {
+            entries: self.entries,
+            offsets,
+            data,
+        })
+    }
+
+    /// Keep only the flat offsets. The mapped sets retain their usual per-page CRC checks.
+    pub(super) fn index_colors(&mut self, room: u64) {
+        let (offsets, data) = (&self.sections[3], &self.sections[4]);
+        let length = data.end - data.start;
+        if self.multi_color_sets == 0
+            || length > u64::from(u32::MAX)
+            || self.multi_color_sets.saturating_add(1).saturating_mul(4) > room
+        {
+            return;
+        }
+        let mut table = None;
+        self.source
+            .with_mapped(offsets.start, data.end - offsets.start, &mut |bytes| {
+                // A damaged unrequested block must not fail the whole shard at open.
+                let raw = &bytes[..(offsets.end - offsets.start) as usize];
+                table = self.decode_offsets(raw, length as usize).ok();
+            });
+        self.mapped_offsets = table;
+    }
+
+    fn decode_offsets(
+        &self,
+        sec3_bytes: &[u8],
+        sec4_len: usize,
+    ) -> Result<ColorOffsetTable, IndexError> {
+        for (page, chunk) in sec3_bytes.chunks(1 << self.page_bits).enumerate() {
+            self.check_page_crc(&self.offsets_pages, page, chunk, "color set offsets")?;
+            self.offsets_pages.verified.mark_verified(page);
+        }
+        let sec3_len = sec3_bytes.len();
         let multi = self.multi_color_sets as usize;
         let dir_bytes = directory_bytes(self.multi_color_sets);
         let blocks = multi.div_ceil(EF_BLOCK);
@@ -1724,15 +1760,10 @@ impl SeedFile {
                 off64.extend_from_slice(&decoded_block[1..]);
             }
         }
-        let offsets = if use_u32 {
+        Ok(if use_u32 {
             ColorOffsetTable::U32(off32)
         } else {
             ColorOffsetTable::U64(off64)
-        };
-        Ok(PinnedColors {
-            entries: self.entries,
-            offsets,
-            data,
         })
     }
 
@@ -1848,13 +1879,49 @@ impl SeedFile {
             }
             return Ok(read);
         }
+        let set_ranges = self.color_ranges(multis)?;
+        if set_ranges.windows(2).any(|w| w[0].start > w[1].start) {
+            return Err(IndexError::format("color set ranges out of order"));
+        }
+        read.ids.extend_from_slice(multis);
+        self.read_checked_ranges(
+            &self.sections[4],
+            &self.color_sets_pages,
+            &set_ranges,
+            &[],
+            "color set",
+            true,
+            |_, bytes| {
+                decode_color_set(bytes, self.entries, &mut read.entries)
+                    .ok_or_else(|| IndexError::format("color set"))?;
+                read.starts.push(read.entries.len());
+                Ok(())
+            },
+        )?;
+        Ok(read)
+    }
+
+    fn color_ranges(&self, multis: &[ColorSetId]) -> Result<Vec<Range<u64>>, IndexError> {
+        let sec4 = &self.sections[4];
+        if let Some(offsets) = &self.mapped_offsets {
+            self.source.version()?;
+            return multis
+                .iter()
+                .map(|id| {
+                    let rank = (u64::from(id.0) - self.entries) as usize;
+                    let range = offsets
+                        .range(rank)
+                        .ok_or_else(|| IndexError::format("color set offsets"))?;
+                    Ok(sec4.start + range.start as u64..sec4.start + range.end as u64)
+                })
+                .collect();
+        }
         let mut blocks: Vec<u64> = multis
             .iter()
             .map(|id| (u64::from(id.0) - self.entries) / EF_BLOCK as u64)
             .collect();
         blocks.dedup();
         let sec3 = &self.sections[3];
-        let sec4 = &self.sections[4];
         let sec3_len = sec3.end - sec3.start;
         let sec4_len = sec4.end - sec4.start;
         let dir_bytes = directory_bytes(self.multi_color_sets);
@@ -1915,25 +1982,7 @@ impl SeedFile {
                 Ok(())
             },
         )?;
-        if set_ranges.windows(2).any(|w| w[0].start > w[1].start) {
-            return Err(IndexError::format("color set ranges out of order"));
-        }
-        read.ids.extend_from_slice(multis);
-        self.read_checked_ranges(
-            sec4,
-            &self.color_sets_pages,
-            &set_ranges,
-            &[],
-            "color set",
-            true,
-            |_, bytes| {
-                decode_color_set(bytes, self.entries, &mut read.entries)
-                    .ok_or_else(|| IndexError::format("color set"))?;
-                read.starts.push(read.entries.len());
-                Ok(())
-            },
-        )?;
-        Ok(read)
+        Ok(set_ranges)
     }
 
     /// The bytes of the manifest in the file.
@@ -3318,6 +3367,21 @@ mod tests {
             .map(ColorSetId)
             .chain([ColorSetId(0), ColorSetId(18)]);
         let expected = local.read_color_sets(ids.clone()).unwrap();
+        let mut mapped = SeedFile::open(local.source.clone()).unwrap();
+        mapped.index_colors(0);
+        assert!(mapped.mapped_offsets.is_none());
+        mapped.index_colors(u64::MAX);
+        assert!(matches!(
+            mapped.mapped_offsets,
+            Some(ColorOffsetTable::U32(_))
+        ));
+        for _ in 0..2 {
+            let read = mapped.read_color_sets(ids.clone()).unwrap();
+            assert_eq!(read.ids, expected.ids);
+            assert_eq!(read.starts, expected.starts);
+            assert_eq!(read.entries, expected.entries);
+        }
+        assert!(mapped.pinned_colors.get().is_none());
         let file = open();
         for _ in 0..128 {
             let set = file.read_color_sets(ids.clone()).unwrap();

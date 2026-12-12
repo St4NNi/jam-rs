@@ -191,7 +191,8 @@ impl ServedShard {
                 reason: "search stopped".into(),
             });
         }
-        let packed = self.current().shard().peer_sequence(
+        let searcher = self.current();
+        let packed = searcher.shard().peer_sequence(
             object,
             &task.sequence_location,
             task.sequence_offset..end,
@@ -215,7 +216,7 @@ impl ServedShard {
                 })
                 .collect(),
         };
-        let (event, work, resource_incomplete, raised, limited) = Searcher::align_remote_entry(
+        let (event, work, resource_incomplete, raised, limited) = searcher.align_remote_entry(
             &packed,
             prepared,
             &located,

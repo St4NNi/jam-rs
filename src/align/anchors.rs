@@ -545,7 +545,6 @@ fn prefetch_read<T>(ptr: *const T) {
 
 /// Appends sorted anchors directly from clean 2-bit packed chunks (`A=0, C=1, G=2, T=3`,
 /// LSB-first per byte), starting at `start_base` for `window_len` bases.
-#[allow(dead_code)]
 pub(crate) fn find_packed_anchors(
     table: &QueryTable,
     chunks: &[&[u8]],
@@ -942,8 +941,7 @@ fn read_packed_quad(chunks: &[&[u8]], chunk_index: &mut usize, byte_index: &mut 
 
 /// Direct 2-bit strided k-mer scanner over clean packed chunks (`A=0, C=1, G=2, T=3`, LSB-first).
 /// Avoids unpacking to ASCII, validating, and repacking on clean windows.
-#[allow(dead_code)]
-pub(crate) fn scan_packed_strided(
+fn scan_packed_strided(
     chunks: &[&[u8]],
     start_base: usize,
     base_len: usize,
