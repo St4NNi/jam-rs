@@ -1727,20 +1727,16 @@ mod tests {
         });
         let file = SeedFile::open(network.clone()).unwrap();
         network.reset_counts();
-        assert!(file.prefetch_sketch(sparse_keys.iter().copied()));
+        assert_eq!(file.find_seeds(&sparse_keys).unwrap(), sparse_expected);
         assert!(!network.hints.lock().unwrap().is_empty());
         network.reset_counts();
         file.will_need_locator_buckets(&main_buckets, &[]);
         assert!(!network.hints.lock().unwrap().is_empty());
         network.reset_counts();
-        assert_eq!(
-            file.lookup_seeds(&sparse_keys, false).unwrap(),
-            sparse_expected
-        );
         file.read_locator_buckets_prehinted(&main_buckets, |_, _| Ok(()))
             .unwrap();
         assert!(network.hints.lock().unwrap().is_empty());
-        assert!(file.prefetch_sketch(sparse_keys.iter().copied()));
+        assert_eq!(file.find_seeds(&sparse_keys).unwrap(), sparse_expected);
         file.will_need_locator_buckets(&main_buckets, &[]);
         assert!(network.hints.lock().unwrap().is_empty());
 

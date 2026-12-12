@@ -378,7 +378,6 @@ fn find_known_seeds(
     }
     if !keys.is_empty() {
         screen_keys(seed_file, &mut keys, |&(key, _)| key);
-        let prefetched = seed_file.prefetch_sketch(keys.iter().map(|&(key, _)| key));
         let threads = rayon::current_num_threads();
         let chunks = sketch_chunks(seed_file, &keys, threads, |pair| pair.0)
             .into_par_iter()
@@ -386,12 +385,7 @@ fn find_known_seeds(
             .map(|chunk| {
                 control.check()?;
                 let ascending: Vec<_> = chunk.iter().map(|&(key, _)| key).collect();
-                read_held(
-                    seed_file,
-                    &ascending,
-                    chunk.iter().map(|&(_, seed)| seed),
-                    prefetched,
-                )
+                read_held(seed_file, &ascending, chunk.iter().map(|&(_, seed)| seed))
             })
             .collect::<Result<Vec<_>, SearchError>>()?;
         let known_count = seeds.len();
@@ -477,10 +471,9 @@ pub(crate) fn held_seeds_filtered(
 ) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
     crate::radix::sort_u64(&mut keys);
     keys.dedup();
-    let prefetched = seed_file.prefetch_sketch(keys.iter().copied());
     let held = sketch_chunks(seed_file, &keys, rayon::current_num_threads(), |&key| key)
         .into_par_iter()
-        .map(|chunk| read_held(seed_file, chunk, chunk.iter().copied(), prefetched))
+        .map(|chunk| read_held(seed_file, chunk, chunk.iter().copied()))
         .collect::<Result<Vec<_>, SearchError>>()?;
     Ok(held.concat())
 }
@@ -520,12 +513,6 @@ fn find_held<const SCREEN: bool>(
     seed_file: &SeedFile,
     lookups: &[(u64, u32)],
 ) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
-    let prefetched = seed_file.prefetch_sketch(
-        lookups
-            .chunk_by(|a, b| a.0 == b.0)
-            .map(|group| group[0].0)
-            .filter(|&key| !SCREEN || seed_file.may_hold_key(key)),
-    );
     let threads = rayon::current_num_threads();
     let held = sketch_chunks(seed_file, lookups, threads, |pair| pair.0)
         .into_par_iter()
@@ -552,7 +539,7 @@ fn find_held<const SCREEN: bool>(
             {
                 screen_keys(seed_file, &mut keys, |&key| key);
             }
-            read_held(seed_file, &keys, keys.iter().copied(), prefetched)
+            read_held(seed_file, &keys, keys.iter().copied())
         })
         .collect::<Result<Vec<_>, SearchError>>()?;
     Ok(held.concat())
@@ -562,9 +549,8 @@ fn read_held<T>(
     seed_file: &SeedFile,
     keys: &[u64],
     labels: impl Iterator<Item = T>,
-    prefetched: bool,
 ) -> Result<Vec<(T, StoredSeed)>, SearchError> {
-    let stored = seed_file.lookup_seeds(keys, !prefetched)?;
+    let stored = seed_file.find_seeds(keys)?;
     Ok(labels
         .zip(stored)
         .filter_map(|(label, stored)| Some((label, stored?)))

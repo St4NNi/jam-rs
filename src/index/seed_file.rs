@@ -1145,36 +1145,27 @@ impl SeedFile {
     /// verified once, and overflow keys are tested against the in-RAM overflow filter before any
     /// overflow bucket read.
     pub fn find_seeds(&self, keys: &[u64]) -> Result<Vec<Option<StoredSeed>>, IndexError> {
-        self.lookup_seeds(keys, true)
-    }
-
-    pub(crate) fn lookup_seeds(
-        &self,
-        keys: &[u64],
-        hint: bool,
-    ) -> Result<Vec<Option<StoredSeed>>, IndexError> {
         if !keys.is_sorted() {
             return Err(IndexError::Input("seed keys to look up must ascend".into()));
         }
         #[cfg(target_arch = "x86_64")]
         if self.use_popcnt {
             // SAFETY: the CPU feature was checked when the file opened.
-            return unsafe { self.find_popcnt(keys, hint) };
+            return unsafe { self.find_popcnt(keys) };
         }
-        self.find_sorted(keys, hint, |scan| scan.find())
+        self.find_sorted(keys, |scan| scan.find())
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "popcnt")]
-    fn find_popcnt(&self, keys: &[u64], hint: bool) -> Result<Vec<Option<StoredSeed>>, IndexError> {
+    fn find_popcnt(&self, keys: &[u64]) -> Result<Vec<Option<StoredSeed>>, IndexError> {
         // The visitor inherits POPCNT even though the reader calls it from generic I/O code.
-        self.find_sorted(keys, hint, |scan| scan.find())
+        self.find_sorted(keys, |scan| scan.find())
     }
 
     fn find_sorted(
         &self,
         keys: &[u64],
-        hint: bool,
         visit: impl Fn(BucketScan<'_>),
     ) -> Result<Vec<Option<StoredSeed>>, IndexError> {
         let split = keys.partition_point(|&key| !self.widths.is_overflow(key));
@@ -1200,8 +1191,7 @@ impl SeedFile {
             .map(|&(_, raw)| self.overflow_bucket(raw))
             .collect();
         overflow.dedup();
-        let together = hint
-            && !main.is_empty()
+        let together = !main.is_empty()
             && !overflow.is_empty()
             && self.source.read_cost() == ReadCost::Request;
         if together && let Some(table) = &self.overflow_sketch {
@@ -1212,7 +1202,7 @@ impl SeedFile {
         }
         if !main.is_empty() {
             let mut next = 0usize;
-            self.main_sketch(&main, hint && !together, |bucket, seeds| {
+            self.main_sketch(&main, !together, |bucket, seeds| {
                 visit(BucketScan {
                     file: self,
                     bucket,
@@ -1226,7 +1216,7 @@ impl SeedFile {
         }
         if !overflow.is_empty() {
             let mut next = 0usize;
-            self.overflow_sketch(&overflow, hint && !together, |bucket, seeds| {
+            self.overflow_sketch(&overflow, !together, |bucket, seeds| {
                 visit(BucketScan {
                     file: self,
                     bucket,
@@ -1402,27 +1392,6 @@ impl SeedFile {
         }
     }
 
-    /// Hint screened, ascending keys before splitting the network reads across workers.
-    pub(crate) fn prefetch_sketch(&self, keys: impl Iterator<Item = u64>) -> bool {
-        let part = self.sketch_part();
-        if self.source.read_cost_at(part.start, part.end - part.start) != ReadCost::Network {
-            return false;
-        }
-        let mut keys = keys.peekable();
-        let main = std::iter::from_fn(|| keys.next_if(|&key| !self.widths.is_overflow(key)));
-        self.hint_buckets(
-            &self.sketch,
-            0,
-            &self.sketch_pages,
-            main.map(|key| self.bucket(key)),
-        );
-        if let Some(table) = &self.overflow_sketch {
-            let buckets = keys.map(|key| self.overflow_bucket(self.widths.payload(key)));
-            self.hint_buckets(table, 1, &self.overflow_sketch_pages, buckets);
-        }
-        true
-    }
-
     /// Prefetch both locator tiers before parallel reads start.
     pub fn will_need_locator_buckets(&self, main_buckets: &[u32], overflow_buckets: &[u32]) {
         let mut hints = Vec::new();
@@ -1444,7 +1413,7 @@ impl SeedFile {
             {
                 self.collect_bucket_hints(table, section, buckets, &mut hints);
             } else {
-                self.hint_buckets(table, index, check, buckets.iter().copied());
+                self.hint_buckets(table, index, check, buckets);
             }
         }
         if !hints.is_empty() {
@@ -1457,12 +1426,12 @@ impl SeedFile {
         table: &PartTable,
         index: usize,
         check: &VerifiedSection,
-        buckets: impl Iterator<Item = u32>,
+        buckets: &[u32],
     ) {
         let section = &self.sections[index];
         let mut cursor = 0;
         let mut previous = None;
-        let ranges = buckets.filter_map(|bucket| {
+        let ranges = buckets.iter().filter_map(move |&bucket| {
             if previous.replace(bucket) == Some(bucket) {
                 return None;
             }
@@ -1478,29 +1447,22 @@ impl SeedFile {
         &self,
         section: &Range<u64>,
         check: &VerifiedSection,
-        ranges: impl Iterator<Item = Range<u64>>,
+        ranges: impl DoubleEndedIterator<Item = Range<u64>> + Clone,
     ) {
-        let mut pages = Vec::<Range<u64>>::new();
-        let mut previous = None;
-        let hint = |pages: &[Range<u64>]| hint_sorted(self.source.as_ref(), pages.iter().cloned());
-        for range in ranges {
+        let pages = ranges.flat_map(|range| {
             let first = (range.start - section.start) >> self.page_bits;
             let last = (range.end - 1 - section.start) >> self.page_bits;
-            for page in first..=last {
-                if previous.replace(page) == Some(page) || check.verified.is_verified(page as usize)
-                {
-                    continue;
-                }
-                let start = section.start + (page << self.page_bits);
-                // The normal hint gap could bridge a verified page between two cold ones.
-                if pages.len() == IO_BATCH_GROUPS || pages.last().is_some_and(|p| p.end != start) {
-                    hint(&pages);
-                    pages.clear();
-                }
-                pages.push(start..(start + (1 << self.page_bits)).min(section.end));
+            first..=last
+        });
+        let mut previous = None;
+        let cold_pages = pages.filter_map(move |page| {
+            if previous.replace(page) == Some(page) || check.verified.is_verified(page as usize) {
+                return None;
             }
-        }
-        hint(&pages);
+            let start = section.start + (page << self.page_bits);
+            Some(start..(start + (1 << self.page_bits)).min(section.end))
+        });
+        hint_sorted(self.source.as_ref(), cold_pages);
     }
 
     fn collect_bucket_hints(
@@ -2107,15 +2069,15 @@ impl SeedFile {
                 Ok(())
             };
 
-        if hint && cold_spans != 0 && (cost == ReadCost::Network || !use_batched_cold) {
+        if hint && cold_spans != 0 {
             let cold = spans
                 .iter()
                 .filter(|span| span.has_unverified)
                 .map(|span| span.range.clone());
-            if cost == ReadCost::Request {
-                hint_sorted(self.source.as_ref(), cold);
-            } else {
+            if cost == ReadCost::Network {
                 self.hint_cold(section, check, cold);
+            } else if !use_batched_cold {
+                hint_sorted(self.source.as_ref(), cold);
             }
         }
         if use_batched_cold {
@@ -3101,45 +3063,44 @@ mod tests {
         assert_eq!(READ_BUFFER.take().capacity(), 0);
     }
 
-    #[test]
-    fn network_batches_align() {
-        use crate::test_support::{random_bases, rng, test_shard};
+    #[derive(Default)]
+    struct Reads {
+        batches: std::sync::Mutex<Vec<Range<u64>>>,
+        hints: std::sync::Mutex<Vec<Range<u64>>>,
+    }
 
-        #[derive(Default)]
-        struct Reads {
-            batches: std::sync::Mutex<Vec<Range<u64>>>,
-            hints: std::sync::Mutex<Vec<Range<u64>>>,
+    impl ReadAt for Reads {
+        fn size(&self) -> u64 {
+            10 << 20
         }
-
-        impl ReadAt for Reads {
-            fn size(&self) -> u64 {
-                10 << 20
-            }
-            fn read_cost(&self) -> ReadCost {
-                ReadCost::Network
-            }
-            fn prefers_batched_reads(&self, _: u64, _: u64) -> bool {
-                true
-            }
-            fn will_need(&self, start: u64, length: u64) {
-                self.hints.lock().unwrap().push(start..start + length);
-            }
-            fn read_exact_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
-                panic!("expected batched reads")
-            }
-            fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
-                for (offset, bytes) in ranges {
-                    self.batches
-                        .lock()
-                        .unwrap()
-                        .push(*offset..*offset + bytes.len() as u64);
-                    for (i, page) in bytes.chunks_mut(1 << 16).enumerate() {
-                        page.fill((*offset >> 16) as u8 + i as u8);
-                    }
+        fn read_cost(&self) -> ReadCost {
+            ReadCost::Network
+        }
+        fn prefers_batched_reads(&self, _: u64, _: u64) -> bool {
+            true
+        }
+        fn will_need(&self, start: u64, length: u64) {
+            self.hints.lock().unwrap().push(start..start + length);
+        }
+        fn read_exact_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+            panic!("expected batched reads")
+        }
+        fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
+            for (offset, bytes) in ranges {
+                self.batches
+                    .lock()
+                    .unwrap()
+                    .push(*offset..*offset + bytes.len() as u64);
+                for (i, page) in bytes.chunks_mut(1 << 16).enumerate() {
+                    page.fill((*offset >> 16) as u8 + i as u8);
                 }
-                Ok(())
             }
+            Ok(())
         }
+    }
+
+    fn network_reads() -> (SeedFile, Arc<Reads>) {
+        use crate::test_support::{random_bases, rng, test_shard};
 
         let directory = tempfile::tempdir().unwrap();
         let data = random_bases(&mut rng(79), 2000);
@@ -3148,6 +3109,31 @@ mod tests {
         let reads = Arc::new(Reads::default());
         file.source = reads.clone();
         file.page_bits = 16;
+        (file, reads)
+    }
+
+    #[test]
+    fn cold_hints_coalesce() {
+        let (file, reads) = network_reads();
+        let page = 1 << file.page_bits;
+        let section = page..6 * page;
+        let check = VerifiedSection::new(vec![0; 5]);
+        for index in [0, 2, 4] {
+            check.verified.mark_verified(index);
+        }
+        file.hint_cold(&section, &check, std::iter::once(section.clone()));
+        let joined = 2 * page..5 * page;
+        assert_eq!(*reads.hints.lock().unwrap(), std::slice::from_ref(&joined));
+        reads.hints.lock().unwrap().clear();
+        check.verified.mark_verified(1);
+        check.verified.mark_verified(3);
+        file.hint_cold(&section, &check, std::iter::once(section.clone()));
+        assert!(reads.hints.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn network_batches_align() {
+        let (file, reads) = network_reads();
         let part = (1 << 16)..(9 << 20);
         let crcs = (1..144)
             .map(|id| crc32fast::hash(&vec![id; 1 << 16]))
@@ -3169,7 +3155,10 @@ mod tests {
             *reads.batches.lock().unwrap(),
             [part.start..4 << 20, 4 << 20..8 << 20, 8 << 20..part.end]
         );
-        assert_eq!(*reads.hints.lock().unwrap(), ranges);
+        assert_eq!(
+            *reads.hints.lock().unwrap(),
+            [part.start..4 << 20, 89 << 16..part.end]
+        );
         reads.hints.lock().unwrap().clear();
         file.reset_page_crc_checks();
         run(&check, &ranges).unwrap();
@@ -3179,7 +3168,7 @@ mod tests {
         mixed.verified.mark_verified(1);
         let span = part.start..4 << 16;
         run(&mixed, std::slice::from_ref(&span)).unwrap();
-        assert_eq!(*reads.hints.lock().unwrap(), &ranges[..2]);
+        assert_eq!(*reads.hints.lock().unwrap(), std::slice::from_ref(&span));
         check.crcs[1] ^= 1;
         let cold = (2 << 16)..(3 << 16);
         let cold = std::slice::from_ref(&cold);
