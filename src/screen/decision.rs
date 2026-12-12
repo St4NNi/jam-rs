@@ -11,6 +11,7 @@ use crate::align::Interval;
 use crate::decide::{DecisionRule, Fragment};
 use crate::search::SearchControl;
 use crate::{FastMap, FastSet};
+use rayon::prelude::*;
 
 /// How an entry contig aligns to one assembly contig.
 #[derive(Clone, Copy, Debug)]
@@ -51,14 +52,15 @@ fn aligned_bases<'a>(fragments: impl Iterator<Item = &'a Fragment>) -> FastMap<u
 /// enough identity (the contig rule) and, with a margin, when no other entry contig is closer to
 /// it by more than the margin.
 fn contig_scores(
-    found: &FastMap<EntryContig, Vec<Fragment>>,
+    found: &[(EntryContig, Vec<Fragment>)],
     contigs: &[AssemblyContig],
     rule: &DecisionRule,
     closest_margin: Option<f64>,
 ) -> ContigScores {
     let mut scores = FastMap::default();
     let mut best: FastMap<u32, f64> = FastMap::default();
-    for (&key, fragments) in found {
+    let measure = |(key, fragments): &(EntryContig, Vec<Fragment>)| {
+        let mut measured = Vec::new();
         let aligned = aligned_bases(fragments.iter());
         let mut pairing: FastMap<u32, (u64, u64)> = FastMap::default();
         for fragment in fragments {
@@ -75,7 +77,19 @@ fn contig_scores(
                 continue;
             }
             let score = aligned / length * identity;
-            scores.insert((key, contig), ContigScore { identity, score });
+            measured.push(((*key, contig), ContigScore { identity, score }));
+        }
+        measured
+    };
+    let measured: Vec<_> = if rayon::current_thread_index().is_some() {
+        found.par_iter().map(measure).collect()
+    } else {
+        found.iter().map(measure).collect()
+    };
+    for records in measured {
+        for ((key, contig), record) in records {
+            scores.insert((key, contig), record);
+            let score = record.score;
             let top = best.entry(contig).or_insert(score);
             *top = top.max(score);
         }
@@ -112,12 +126,12 @@ fn contig_scores(
 
 /// The name and length of an entry contig.
 pub(super) type EntryContigName<'a> =
-    dyn Fn(EntryContig) -> Result<(String, u64), ScreenError> + 'a;
+    dyn Fn(EntryContig) -> Result<(String, u64), ScreenError> + Sync + 'a;
 
 /// Decides every entry contig from its fragments over the contigs of the assembly and returns
 /// those that are reported, by entry and contig.
 pub(super) fn decide_entries(
-    mut found: FastMap<EntryContig, Vec<Fragment>>,
+    found: FastMap<EntryContig, Vec<Fragment>>,
     contigs: &[AssemblyContig],
     rule: &DecisionRule,
     closest_margin: Option<f64>,
@@ -125,19 +139,17 @@ pub(super) fn decide_entries(
     control: SearchControl<'_>,
     entry_contig: &EntryContigName<'_>,
 ) -> Result<Vec<ScreenEntry>, ScreenError> {
-    let scores = contig_scores(&found, contigs, rule, closest_margin);
-    let mut keys: Vec<EntryContig> = found.keys().copied().collect();
-    keys.sort_unstable();
-    let mut reported = Vec::new();
-    for key in keys {
+    let mut entries: Vec<_> = found.into_iter().collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    let scores = contig_scores(&entries, contigs, rule, closest_margin);
+    let decide = |(key, mut fragments): (EntryContig, Vec<Fragment>)| -> Result<_, ScreenError> {
         control.check()?;
-        let mut fragments = found.remove(&key).unwrap_or_default();
         if let Some(allowed) = &scores.allowed {
             let allowed = allowed.get(&key);
             fragments
                 .retain(|fragment| allowed.is_some_and(|set| set.contains(&fragment.contig_index)));
             if fragments.is_empty() {
-                continue;
+                return Ok(None);
             }
         }
         let (name, length) = entry_contig(key)?;
@@ -151,7 +163,7 @@ pub(super) fn decide_entries(
         control.check()?;
         let decision = decision?;
         if !decision.qualifies {
-            continue;
+            return Ok(None);
         }
         let mosaic = decision.mosaic;
         let aligned = aligned_bases(
@@ -180,7 +192,7 @@ pub(super) fn decide_entries(
             })
             .collect();
         let counts = decision.counts;
-        reported.push(ScreenEntry {
+        Ok(Some(ScreenEntry {
             kind: "entry",
             entry: name,
             entry_length: length,
@@ -196,7 +208,13 @@ pub(super) fn decide_entries(
             primary: mosaic.primary,
             alternatives: mosaic.alternatives,
             gaps: mosaic.gaps,
-        });
-    }
-    Ok(reported)
+        }))
+    };
+    // Indexed collection keeps both reports and the first error in entry order.
+    let results: Vec<_> = if rayon::current_thread_index().is_some() {
+        entries.into_par_iter().map(decide).collect()
+    } else {
+        entries.into_iter().map(decide).collect()
+    };
+    results.into_iter().filter_map(Result::transpose).collect()
 }

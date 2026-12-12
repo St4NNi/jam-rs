@@ -35,7 +35,7 @@ use crate::storage::lock;
 use place::Collected;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
 use window::PreparedWindow;
 
@@ -90,18 +90,22 @@ impl AlignStageError {
 /// can share one workspace.
 #[derive(Default)]
 pub struct AlignStageWorkspace {
-    idle: Mutex<Vec<WindowWorkspace>>,
+    idle: OnceLock<Vec<Mutex<Vec<WindowWorkspace>>>>,
 }
 
 impl AlignStageWorkspace {
     /// Runs `work` with buffers that no other thread uses meanwhile.
     fn lend<T>(&self, work: impl FnOnce(&mut WindowWorkspace) -> T) -> T {
-        let idle = || lock(&self.idle);
+        let worker = rayon::current_thread_index();
+        let slots = self.idle.get_or_init(|| {
+            let count = worker.map_or(1, |_| rayon::current_num_threads());
+            (0..count).map(|_| Mutex::default()).collect()
+        });
+        let idle = || lock(&slots[worker.unwrap_or(0) % slots.len()]);
         let mut buffers = idle().pop().unwrap_or_default();
         let result = work(&mut buffers);
-        let limit = 2 * rayon::current_num_threads();
         let mut idle = idle();
-        if idle.len() < limit {
+        if idle.len() < 2 {
             idle.push(buffers);
         }
         result

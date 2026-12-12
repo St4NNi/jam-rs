@@ -248,30 +248,15 @@ fn counted_entries(
 /// The seed hits (indices into `QueryKmers::distinct` of the batch) of each kept entry, from the
 /// pieces it is kept for. `kept` maps an entry to its kept pieces, ascending.
 pub(super) fn kept_seed_hits(
-    kmers: &QueryKmers,
-    found: &[PieceSeed],
-    color_sets: &ColorSets,
+    mut resolved: Vec<(u32, u32, u32)>,
+    found: &FoundSeeds,
     kept: &FastMap<u32, Vec<u32>>,
 ) -> Vec<(u32, Vec<u32>)> {
-    if found.is_empty() || kept.is_empty() {
+    if resolved.is_empty() || kept.is_empty() {
         return Vec::new();
     }
-    let distinct = kmers.distinct();
-    let resolve = |seed: &PieceSeed| -> Option<(u32, u32, u32)> {
-        let idx = distinct
-            .binary_search_by_key(&seed.hash, |entry| entry.hash)
-            .ok()? as u32;
-        Some((seed.stored.color_set.0, seed.piece, idx))
-    };
-    let mut resolved: Vec<(u32, u32, u32)> = if found.len() >= 1_024 {
-        found.par_iter().filter_map(resolve).collect()
-    } else {
-        found.iter().filter_map(resolve).collect()
-    };
-    if resolved.is_empty() {
-        return Vec::new();
-    }
-    if resolved.len() >= 4_096 {
+    let color_sets = &found.color_sets;
+    if resolved.len() >= 4_096 && rayon::current_thread_index().is_some() {
         resolved.par_sort_unstable_by_key(|&(cs, piece, _)| (cs, piece));
     } else {
         resolved.sort_unstable_by_key(|&(cs, piece, _)| (cs, piece));
@@ -310,7 +295,8 @@ pub(super) fn kept_seed_hits(
         }
     };
 
-    let seed_hits: FastMap<u32, Vec<u32>> = if groups.len() >= 64 {
+    let parallel = rayon::current_thread_index().is_some();
+    let seed_hits: FastMap<u32, Vec<u32>> = if groups.len() >= 64 && parallel {
         groups
             .into_par_iter()
             .fold(FastMap::default, |mut local, same| {
@@ -338,7 +324,7 @@ pub(super) fn kept_seed_hits(
         .into_iter()
         .filter(|(_, seeds)| !seeds.is_empty())
         .collect();
-    if seed_hits.len() >= 64 {
+    if seed_hits.len() >= 64 && parallel {
         seed_hits.par_iter_mut().for_each(|(_, seeds)| {
             seeds.sort_unstable();
             seeds.dedup();
@@ -359,18 +345,26 @@ pub(super) fn query_seeds(
     kmers: &QueryKmers,
     found: &[PieceSeed],
     color_sets: ColorSets,
-) -> FoundSeeds {
-    let mut seeds: Vec<(u32, StoredSeed)> = found
+) -> (Vec<(u32, u32, u32)>, FoundSeeds) {
+    let distinct = kmers.distinct();
+    let resolve = |seed: &PieceSeed| {
+        // QueryKmers::surveyed was built from exactly these hashes.
+        let index = distinct
+            .binary_search_by_key(&seed.hash, |key| key.hash)
+            .unwrap();
+        (seed.stored.color_set.0, seed.piece, index as u32)
+    };
+    let resolved: Vec<_> = if found.len() >= 1024 && rayon::current_thread_index().is_some() {
+        found.par_iter().map(resolve).collect()
+    } else {
+        found.iter().map(resolve).collect()
+    };
+    let mut seeds: Vec<_> = found
         .iter()
-        .filter_map(|seed| {
-            let distinct = kmers.distinct();
-            let index = distinct
-                .binary_search_by_key(&seed.hash, |seed| seed.hash)
-                .ok()?;
-            Some((index as u32, seed.stored))
-        })
+        .zip(&resolved)
+        .map(|(seed, &(_, _, index))| (index, seed.stored))
         .collect();
     seeds.sort_unstable_by_key(|&(seed, _)| seed);
     seeds.dedup_by_key(|&mut (seed, _)| seed);
-    FoundSeeds::new(seeds, color_sets)
+    (resolved, FoundSeeds::new(seeds, color_sets))
 }

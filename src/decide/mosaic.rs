@@ -387,6 +387,13 @@ impl IntervalSet {
 /// base before it, or after it at the fragment start.
 fn new_counts(fragment: &Fragment, spanned: &IntervalSet) -> Result<EditCounts, DecideError> {
     let segments = &fragment.query_segments;
+    if spanned.0.is_empty()
+        || segments
+            .iter()
+            .all(|&part| spanned.inside(part).next().is_none())
+    {
+        return Ok(fragment.counts());
+    }
     let mut bases = Vec::new();
     let mut new_in = |offset: u64, length: u64| -> Result<u64, DecideError> {
         bases.clear();
@@ -464,16 +471,23 @@ fn covered_intervals(query_length: u64, fragment: &Fragment) -> Result<Vec<Inter
 
     let mut offset = 0u64;
     let mut support = Vec::new();
+    let mut start = 0;
     for run in &fragment.alignment.runs {
         let length = u64::from(run.length());
         match run.operation() {
-            EditOperation::Match | EditOperation::Substitution => {
-                project_segments(segments, offset, length, &mut support)?;
+            EditOperation::Match | EditOperation::Substitution => offset += length,
+            EditOperation::Insertion => {
+                if start < offset {
+                    project_segments(segments, start, offset - start, &mut support)?;
+                }
                 offset += length;
+                start = offset;
             }
-            EditOperation::Insertion => offset += length,
             EditOperation::Deletion => {}
         }
+    }
+    if start < offset {
+        project_segments(segments, start, offset - start, &mut support)?;
     }
     if offset != segment_bases {
         return Err(DecideError::QuerySpanMismatch);

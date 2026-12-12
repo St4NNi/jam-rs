@@ -356,15 +356,17 @@ impl<'a> Screener<'a> {
         )?;
         drop(permit);
         let entry_contig = |key: EntryContig| self.entry_contig(key);
-        let reported = decide_entries(
-            found,
-            &contigs.list,
-            &self.config.rule,
-            self.config.closest_margin,
-            name,
-            control,
-            &entry_contig,
-        )?;
+        let reported = install(pool, || {
+            decide_entries(
+                found,
+                &contigs.list,
+                &self.config.rule,
+                self.config.closest_margin,
+                name,
+                control,
+                &entry_contig,
+            )
+        })?;
         let raw_reported = reported.len() as u64;
         if self.config.accept.is_active() {
             summary.raw_reported_entries = Some(raw_reported);
@@ -442,7 +444,11 @@ impl<'a> Screener<'a> {
             pieces.sort_unstable();
             pieces.dedup();
             let (mut seeds, color_sets) = found;
-            seeds.retain(|seed| pieces.binary_search(&seed.piece).is_ok());
+            let mut selected = pieces.iter().copied().peekable();
+            seeds.retain(|seed| {
+                while selected.next_if(|&piece| piece < seed.piece).is_some() {}
+                selected.peek() == Some(&seed.piece)
+            });
             if seeds.is_empty() {
                 return Ok((counted, BatchSeeds::default(), None));
             }
@@ -811,8 +817,8 @@ impl<'a> Screener<'a> {
         scratch: &mut BatchScratch,
     ) -> Result<BatchFirstPass, ScreenError> {
         let kmers = QueryKmers::surveyed(batch.bases.len(), seeds.iter().map(|seed| seed.hash));
-        let seed_hits = kept_seed_hits(&kmers, &seeds, &color_sets, kept);
-        let query_seeds = query_seeds(&kmers, &seeds, color_sets);
+        let (resolved, query_seeds) = query_seeds(&kmers, &seeds, color_sets);
+        let seed_hits = kept_seed_hits(resolved, &query_seeds, kept);
         aligner.first_pass(
             batch,
             &kmers,
@@ -886,6 +892,9 @@ impl<'a> Screener<'a> {
     /// entry has more than one contig.
     fn entry_contig(&self, (entry, contig): EntryContig) -> Result<(String, u64), ScreenError> {
         let record = &self.shard.manifest().entries[entry as usize];
+        if record.contigs == 1 && contig == 0 {
+            return Ok((record.name.clone(), record.bases));
+        }
         let packed = self.shard.packed(entry)?;
         let range = packed.contig_range(contig as usize)?;
         let length = range.end - range.start;

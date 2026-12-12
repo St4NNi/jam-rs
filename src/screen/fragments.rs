@@ -12,7 +12,8 @@ use super::dedup::{
 use super::turn::{slice_alignment, swap_roles};
 use crate::FastMap;
 use crate::align::{
-    Alignment, AlignmentConfig, CHAINING_BYTES, Interval, TableScratch, anchor_bytes_for,
+    Alignment, AlignmentConfig, AlignmentError, CHAINING_BYTES, Interval, TableScratch,
+    anchor_bytes_for,
 };
 use crate::decide::{DecisionRule, Fragment};
 use crate::index::{SeedLocation, Shard};
@@ -89,10 +90,43 @@ enum Stage3Job {
     },
 }
 
+struct TurnedGroup {
+    source: Interval,
+    contig: u32,
+    parts: Result<Vec<(u32, Alignment)>, AlignmentError>,
+}
+
+impl TurnedGroup {
+    fn append(
+        &self,
+        output: &mut Vec<ScreenFragment>,
+        entry: u32,
+        target: Option<(u32, u64, u64)>,
+    ) -> Result<(), ScreenError> {
+        for (contig, part) in self.parts.as_ref().map_err(Clone::clone)? {
+            let mut alignment = part.clone();
+            let mut entry_contig = self.contig;
+            if let Some((follower, from, to)) = target {
+                // Both strands cut in batch coordinates. After the swap, only the query moves.
+                let interval = alignment.query_interval;
+                alignment.query_interval =
+                    Interval::new(interval.start - from + to, interval.end - from + to)?;
+                entry_contig = follower;
+            }
+            output.push(ScreenFragment {
+                entry,
+                entry_contig,
+                fragment: Fragment::new(*contig, vec![alignment.query_interval], alignment),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Outcome of aligning a shared group's representative window once.
 enum GroupOutcome {
     Ok {
-        fragments: Vec<Fragment>,
+        fragments: Vec<TurnedGroup>,
         align_work: AlignWork,
         limited: Option<Limited>,
         frag_bytes: usize,
@@ -321,7 +355,7 @@ impl BatchAlignment<'_> {
                 }
                 Stage3Job::GroupRep(group_id) => {
                     let outcome =
-                        self.align_group_rep(&query, &located, &plan, group_id, workspace)?;
+                        self.align_group_rep(&batch, &query, &located, &plan, group_id, workspace)?;
                     Ok(Stage3JobOut::Group(group_id, outcome))
                 }
                 Stage3Job::UniqueWindow {
@@ -557,6 +591,7 @@ impl BatchAlignment<'_> {
     /// zero-loss projection invariants for any flank-trimmed followers.
     fn align_group_rep(
         &self,
+        batch: &Batch,
         query: &PreparedQuery,
         located: &[LocatedCandidate],
         plan: &DedupPlan,
@@ -614,6 +649,14 @@ impl BatchAlignment<'_> {
             limited.as_ref(),
             group.any_trimmed || group.any_chain_isolated,
         )?;
+        let fragments = fragments
+            .into_iter()
+            .map(|fragment| TurnedGroup {
+                source: fragment.alignment.contig_interval,
+                contig: fragment.contig_index,
+                parts: cut_at_contigs(batch, &fragment.alignment, &self.align.band.alignment),
+            })
+            .collect();
         Ok(GroupOutcome::Ok {
             fragments,
             align_work,
@@ -723,7 +766,10 @@ impl BatchAlignment<'_> {
                     limited,
                     ..
                 }) => {
-                    let turned = self.turn_fragments(batch, entry, fragments)?;
+                    let mut turned = Vec::new();
+                    for fragment in fragments {
+                        fragment.append(&mut turned, entry, None)?;
+                    }
                     Ok(FirstPass::Done {
                         fragments: turned,
                         align: *align_work,
@@ -826,19 +872,7 @@ impl BatchAlignment<'_> {
                                 .saturating_add(prepared_bytes_upper(len, align_work.anchors));
                         }
                         for fragment in fragments {
-                            for (contig, alignment) in
-                                cut_at_contigs(batch, &fragment.alignment, scores)?
-                            {
-                                turned.push(ScreenFragment {
-                                    entry,
-                                    entry_contig: fragment.contig_index,
-                                    fragment: Fragment::new(
-                                        contig,
-                                        vec![alignment.query_interval],
-                                        alignment,
-                                    ),
-                                });
-                            }
+                            fragment.append(&mut turned, entry, None)?;
                         }
                         total_align.add(align_work);
                         total_frag_bytes = total_frag_bytes.saturating_add(*frag_bytes);
@@ -907,7 +941,7 @@ impl BatchAlignment<'_> {
                         let more_permissive_left = follower.cut_left && !rep.cut_left;
                         let more_permissive_right = follower.cut_right && !rep.cut_right;
                         for fragment in fragments {
-                            let ci = fragment.alignment.contig_interval;
+                            let ci = fragment.source;
                             if ci.start < rep_core_abs || ci.end > rep_core_end {
                                 return Ok(FirstPass::Fallback(cand_index));
                             }
@@ -922,21 +956,11 @@ impl BatchAlignment<'_> {
                             {
                                 return Ok(FirstPass::Fallback(cand_index));
                             }
-                            let mut shifted = fragment.alignment.clone();
-                            let start = ci.start - rep_core_abs + fol_core_abs;
-                            let end = ci.end - rep_core_abs + fol_core_abs;
-                            shifted.contig_interval = Interval::new(start, end)?;
-                            for (contig, alignment) in cut_at_contigs(batch, &shifted, scores)? {
-                                turned.push(ScreenFragment {
-                                    entry,
-                                    entry_contig: follower.contig,
-                                    fragment: Fragment::new(
-                                        contig,
-                                        vec![alignment.query_interval],
-                                        alignment,
-                                    ),
-                                });
-                            }
+                            fragment.append(
+                                &mut turned,
+                                entry,
+                                Some((follower.contig, rep_core_abs, fol_core_abs)),
+                            )?;
                         }
                         total_frag_bytes = total_frag_bytes.saturating_add(*frag_bytes);
                     }
@@ -1237,7 +1261,7 @@ pub(super) fn cut_at_contigs(
     batch: &Batch,
     alignment: &Alignment,
     scores: &AlignmentConfig,
-) -> Result<Vec<(u32, Alignment)>, ScreenError> {
+) -> Result<Vec<(u32, Alignment)>, AlignmentError> {
     let interval = alignment.query_interval;
     let first = batch
         .pieces
@@ -1293,4 +1317,60 @@ fn owned_part(piece: &Piece, start: u64, end: u64) -> Option<(u64, u64)> {
         _ => owned_start,
     };
     (kept_start < kept_end).then(|| (to_batch(kept_start), to_batch(kept_end)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::align::{Strand, parse_cigar};
+
+    #[test]
+    fn projection_commutes() {
+        let scores = AlignmentConfig::default();
+        let pieces = [(0, 24), (88, 25)]
+            .into_iter()
+            .map(|(start, length)| Piece {
+                start,
+                length,
+                contig: start as u32,
+                offset: 100,
+                owned: (100, 100 + length),
+                previous_end: 0,
+            })
+            .collect();
+        let batch = Batch {
+            pieces,
+            ..Default::default()
+        };
+        for strand in [Strand::Forward, Strand::Reverse] {
+            let alignment = Alignment {
+                strand,
+                score: 0,
+                query_interval: Interval::new(0, 113).unwrap(),
+                contig_interval: Interval::new(200, 314).unwrap(),
+                runs: parse_cigar("10=2I10=3D80=1X10=").unwrap(),
+            };
+            alignment.validate().unwrap();
+            let group = TurnedGroup {
+                contig: 1,
+                source: alignment.contig_interval,
+                parts: cut_at_contigs(&batch, &alignment, &scores),
+            };
+            for to in [0, 500] {
+                let mut shifted = alignment.clone();
+                shifted.contig_interval = Interval::new(to + 10, to + 124).unwrap();
+                let expected = cut_at_contigs(&batch, &shifted, &scores).unwrap();
+                let mut projected = Vec::new();
+                group.append(&mut projected, 9, Some((3, 190, to))).unwrap();
+                assert_eq!((expected.len(), projected.len()), (2, 2));
+                for (got, (contig, part)) in projected.iter().zip(expected) {
+                    assert_eq!((got.entry, got.entry_contig), (9, 3));
+                    assert_eq!(
+                        got.fragment,
+                        Fragment::new(contig, vec![part.query_interval], part)
+                    );
+                }
+            }
+        }
+    }
 }

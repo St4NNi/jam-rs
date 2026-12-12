@@ -10,6 +10,7 @@ use super::events::DropReason;
 use super::located::{ContigWindows, LocatedEntry};
 use super::query::QueryKmers;
 use super::sketch_stage::{FoundSeeds, PossibleEntry};
+use crate::FastMap;
 use crate::index::{PackedSequence, SeedFile, SeedLocation, Shard, StoredSeed};
 use crate::storage::ReadCost;
 use rayon::prelude::*;
@@ -259,12 +260,7 @@ pub(super) fn frequent_slice_groups(
     if num_slices <= 1 || frequent_seeds.is_empty() {
         return (0..num_slices).map(|s| s..s + 1).collect();
     }
-    let mut entry_slice = vec![u32::MAX; entry_count as usize];
-    for (idx, possible) in candidates.iter().enumerate() {
-        if let Some(slot) = entry_slice.get_mut(possible.entry as usize) {
-            *slot = (idx / slice_size) as u32;
-        }
-    }
+    let entry_slice = Slots::new(candidates, entry_count, slice_size);
     let mut pairs_per_slice = vec![0usize; num_slices];
     for &seed in frequent_seeds {
         let Some(stored) = found.stored(seed) else {
@@ -275,10 +271,7 @@ pub(super) fn frequent_slice_groups(
             .entries(stored.color_set)
             .unwrap_or_default()
         {
-            if let Some(&slice_idx) = entry_slice
-                .get(entry as usize)
-                .filter(|&&slot| slot != u32::MAX)
-            {
+            if let Some(&slice_idx) = entry_slice.get(entry) {
                 pairs_per_slice[slice_idx as usize] += 1;
             }
         }
@@ -300,15 +293,51 @@ pub(super) fn frequent_slice_groups(
     groups
 }
 
+enum Slots {
+    Dense(Vec<u32>),
+    Sparse(FastMap<u32, u32>),
+}
+
+impl Slots {
+    fn new(candidates: &[PossibleEntry], count: u64, size: usize) -> Self {
+        if (candidates.len() as u64).saturating_mul(64) < count {
+            let mut slots = FastMap::default();
+            slots.reserve(candidates.len());
+            for (index, candidate) in candidates.iter().enumerate() {
+                if u64::from(candidate.entry) < count {
+                    slots.insert(candidate.entry, (index / size) as u32);
+                }
+            }
+            Self::Sparse(slots)
+        } else {
+            let mut slots = vec![u32::MAX; count as usize];
+            for (index, candidate) in candidates.iter().enumerate() {
+                if let Some(slot) = slots.get_mut(candidate.entry as usize) {
+                    *slot = (index / size) as u32;
+                }
+            }
+            Self::Dense(slots)
+        }
+    }
+
+    fn get(&self, entry: u32) -> Option<&u32> {
+        match self {
+            Self::Dense(slots) => slots.get(entry as usize),
+            Self::Sparse(slots) => slots.get(&entry),
+        }
+        .filter(|&&slot| slot != u32::MAX)
+    }
+}
+
 /// Builds `(entry, slot)` pairs sorted ascending by `entry` for candidates whose entry id fits in
 /// `slots`, matching `slots` even if synthetic inputs repeat an entry id.
-fn build_candidates_by_entry(candidates: &[PossibleEntry], slots: &[u32]) -> Vec<(u32, u32)> {
+fn build_candidates_by_entry(candidates: &[PossibleEntry], slots: &Slots) -> Vec<(u32, u32)> {
     let mut by_entry: Vec<(u32, u32)> = candidates
         .iter()
         .enumerate()
         .filter_map(|(slot, possible)| {
             let slot = slot as u32;
-            (slots.get(possible.entry as usize) == Some(&slot)).then_some((possible.entry, slot))
+            (slots.get(possible.entry) == Some(&slot)).then_some((possible.entry, slot))
         })
         .collect();
     by_entry.sort_unstable_by_key(|&(entry, _)| entry);
@@ -317,7 +346,7 @@ fn build_candidates_by_entry(candidates: &[PossibleEntry], slots: &[u32]) -> Vec
 
 /// Whether any entry in sorted `entries` is present in `slots` (using binary search when
 /// `entries` is much larger than `candidates_by_entry`).
-fn color_set_hits_any(entries: &[u32], slots: &[u32], candidates_by_entry: &[(u32, u32)]) -> bool {
+fn color_set_hits_any(entries: &[u32], slots: &Slots, candidates_by_entry: &[(u32, u32)]) -> bool {
     if entries.len() > candidates_by_entry.len().saturating_mul(16) {
         let mut lo = 0usize;
         for &(cand_entry, _) in candidates_by_entry {
@@ -331,9 +360,7 @@ fn color_set_hits_any(entries: &[u32], slots: &[u32], candidates_by_entry: &[(u3
         }
         false
     } else {
-        entries
-            .iter()
-            .any(|&e| slots.get(e as usize).is_some_and(|&s| s != u32::MAX))
+        entries.iter().any(|&e| slots.get(e).is_some())
     }
 }
 
@@ -417,12 +444,7 @@ pub(super) fn read_frequent_locations_by_slice(
         return Ok(empty_slices());
     }
     let started = Instant::now();
-    let mut slots = vec![u32::MAX; seed_file.entry_count() as usize];
-    for (slot, possible) in candidates.iter().enumerate() {
-        if let Some(entry_slot) = slots.get_mut(possible.entry as usize) {
-            *entry_slot = slot as u32;
-        }
-    }
+    let slots = Slots::new(candidates, seed_file.entry_count(), 1);
     let candidates_by_entry = build_candidates_by_entry(candidates, &slots);
     let filter_frequent = |&seed: &u32| {
         let stored = found.stored(seed)?;
@@ -504,7 +526,7 @@ pub(super) fn merge_entry_locations(target: &mut [EntryLocations], extra: Vec<En
 
 struct SliceSeeds {
     stored: Vec<(StoredSeed, u32)>,
-    slots: Vec<u32>,
+    slots: Slots,
     by_entry: Vec<(u32, u32)>,
 }
 
@@ -525,12 +547,7 @@ fn slice_seeds(
     found: &FoundSeeds,
     candidates: &[PossibleEntry],
 ) -> SliceSeeds {
-    let mut slots = vec![u32::MAX; seed_file.entry_count() as usize];
-    for (slot, possible) in candidates.iter().enumerate() {
-        if let Some(entry_slot) = slots.get_mut(possible.entry as usize) {
-            *entry_slot = slot as u32;
-        }
-    }
+    let slots = Slots::new(candidates, seed_file.entry_count(), 1);
     let candidates_by_entry = build_candidates_by_entry(candidates, &slots);
     let max_found_seed = found.entries().last().map_or(0, |&(seed, _)| seed as usize);
     let stored: Vec<(StoredSeed, u32)> = if max_found_seed <= SEED_BITSET_MAX_INDEX {
@@ -661,7 +678,7 @@ fn read_chunk(
     seed_file: &SeedFile,
     found: &FoundSeeds,
     chunk: &[(StoredSeed, u32)],
-    slots: &[u32],
+    slots: &Slots,
     candidates_by_entry: &[(u32, u32)],
 ) -> Result<(u64, CandidateLocations), SearchError> {
     let split = chunk.partition_point(|(seed, _)| !seed.overflow);
@@ -685,8 +702,7 @@ fn read_chunk(
                     .color_sets
                     .entries(stored.color_set)
                     .unwrap_or_default();
-                let slot_of =
-                    |entry: u32| slots.get(entry as usize).filter(|&&slot| slot != u32::MAX);
+                let slot_of = |entry: u32| slots.get(entry);
                 if entries.len() > candidates_by_entry.len().saturating_mul(16) {
                     ranks_buf.clear();
                     let mut lo = 0usize;
@@ -790,6 +806,24 @@ mod unit_tests {
     use super::*;
     use crate::test_support::rng;
     use rand::RngExt;
+
+    #[test]
+    fn sparse_slots_agree() {
+        let candidates = [7, 3, 7, u32::MAX].map(|entry| PossibleEntry {
+            entry,
+            coverage_bound: 0,
+            containment_estimate: 0.0,
+            seed_hits: Vec::new(),
+        });
+        for size in [1, 2, 4] {
+            let dense = Slots::new(&candidates, 256, size);
+            let sparse = Slots::new(&candidates, 257, size);
+            for entry in (0..258).chain([u32::MAX]) {
+                assert_eq!(dense.get(entry), sparse.get(entry));
+            }
+            assert_eq!(sparse.get(7), Some(&((2 / size) as u32)));
+        }
+    }
 
     #[test]
     fn merge_entry_locations_matches_sort() {
