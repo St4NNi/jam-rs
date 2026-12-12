@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::counts::{count_failed, count_in_flight, count_s3};
-use super::etags::{EtagBook, Latch, Start, changed_error, version_of};
+use super::etags::{EtagBook, Latch, Start, Tag, changed_error, version_of};
 use super::{ReadAt, ReadCost, StorageError, checked_end, lock};
 use crate::RandomMap;
 use base64::Engine as _;
@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::task::JoinSet;
@@ -138,8 +138,8 @@ impl S3Config {
             .connect_timeout(connect_timeout)
             .tcp_keepalive(Duration::from_secs(30))
             .read_timeout(limits.request_timeout)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(limits.max_in_flight.clamp(1, 128))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(limits.max_in_flight.max(1))
             .build()
             .map_err(|error| StorageError::Config(error.to_string()))?;
         let upload_http = build_upload_client(upload_concurrency)?;
@@ -1061,6 +1061,7 @@ pub struct S3Object {
     operator: Operator,
     runtime: Handle,
     etags: Arc<EtagBook>,
+    cached: OnceLock<Arc<Tag>>,
     location: String,
     key: String,
     size: u64,
@@ -1083,6 +1084,7 @@ impl S3Object {
             operator: config.operator(bucket)?,
             runtime: config.runtime.clone(),
             etags: Arc::clone(&config.etags),
+            cached: OnceLock::new(),
             location: location.to_string(),
             key: key.to_string(),
             size,
@@ -1109,13 +1111,30 @@ impl S3Object {
         self.bound
     }
 
+    fn tag(&self) -> io::Result<Option<Arc<Tag>>> {
+        if self.bound.is_some_and(|at| self.changes() != at) {
+            return Err(changed_error());
+        }
+        if let Some(tag) = self.cached.get().filter(|tag| tag.valid()) {
+            return Ok(Some(Arc::clone(tag)));
+        }
+        let tag = self.etags.tag(&self.location, self.bound)?;
+        // Bound handles reopen after replacement. A refreshed handle can still
+        // read the new tag directly from the book.
+        if let Some(tag) = &tag {
+            let _ = self.cached.set(Arc::clone(tag));
+        }
+        Ok(tag)
+    }
+
     /// One GET of `range`. It sends the known ETag as `If-Match`; without one it learns the ETag
     /// from the answer.
     fn get(&self, range: Range<u64>) -> io::Result<Vec<u8>> {
-        let known = self.etags.etag_at(&self.location, self.bound)?;
+        let tag = self.tag()?;
+        let known = tag.as_ref().map(|tag| tag.text.as_str());
         let key = &self.key;
         let read = async {
-            if let Some(etag) = &known {
+            if let Some(etag) = known {
                 let read = (self.operator.read_with(key)).range(range).if_match(etag);
                 return Ok((read.await?.to_vec(), None));
             }
@@ -1130,7 +1149,7 @@ impl S3Object {
         let (bytes, seen) = read.map_err(|error| {
             count_failed();
             match error.kind() {
-                opendal::ErrorKind::ConditionNotMatch => self.changed(known.as_deref()),
+                opendal::ErrorKind::ConditionNotMatch => self.changed(known),
                 _ => opendal_io_error(error),
             }
         })?;
@@ -1142,7 +1161,9 @@ impl S3Object {
                 Err(Some(old)) => return Err(self.changed(Some(&old))),
                 Err(None) => return Err(changed_error()),
             }
-        } else if self.bound.is_some_and(|at| self.etags.changes() != at) {
+        } else if tag.is_some_and(|tag| !tag.valid())
+            || self.bound.is_some_and(|at| self.etags.changes() != at)
+        {
             return Err(changed_error());
         }
         Ok(bytes)
@@ -1184,7 +1205,7 @@ impl S3Object {
 
     /// Whether the ETag of the object is known.
     pub(crate) fn is_known(&self) -> bool {
-        self.etags.version(&self.location).is_some()
+        self.tag().is_ok_and(|tag| tag.is_some())
     }
 
     /// How often an object of the config was found replaced.
@@ -1277,13 +1298,19 @@ impl ReadAt for S3Object {
             return Ok(0);
         }
         // The first byte teaches the ETag if no read has yet.
-        if let Some(version) = self.etags.version_at(&self.location, self.bound)? {
-            return Ok(version);
+        if let Some(tag) = self.tag()? {
+            return Ok(tag.version);
         }
-        self.get(0..1)?;
-        self.etags
-            .version_at(&self.location, self.bound)?
-            .ok_or_else(changed_error)
+        match self.begin_check() {
+            Start::Passed => {}
+            Start::Wait(latch) => latch.wait()?,
+            Start::Run(latch) => {
+                let result = self.get(0..1).map(drop);
+                self.etags.end_check(&self.location, &latch, &result);
+                result?;
+            }
+        }
+        self.tag()?.map(|tag| tag.version).ok_or_else(changed_error)
     }
 }
 

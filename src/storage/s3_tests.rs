@@ -60,6 +60,52 @@ fn exact_ranges_read() {
 }
 
 #[test]
+fn cold_versions_share() {
+    let data = pattern(512);
+    let version = version_of(&etag_of(&data));
+    let server = store(data);
+    let config = config(&server, quick());
+    let location = "s3://bucket/entry.packed";
+    let object = Arc::new(S3Object::open(&config, location, 512).unwrap());
+    let start = Barrier::new(8);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                start.wait();
+                assert_eq!(object.version().unwrap(), version);
+            });
+        }
+    });
+    let checked = crate::storage::Checked::new(object.clone(), object);
+    checked.read_exact_at(1, &mut [0]).unwrap();
+    assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn forgotten_tag_expires() {
+    let server = store(pattern(512));
+    let config = config(&server, quick());
+    let location = "s3://bucket/entry.packed";
+    let object = S3Object::open(&config, location, 512).unwrap();
+    let bound = S3Object::open(&config, location, 512)
+        .unwrap()
+        .bind_changes(0);
+    assert!(object.adopt("old"));
+    assert_eq!(object.version().unwrap(), version_of("old"));
+    assert_eq!(bound.version().unwrap(), version_of("old"));
+    config.forget_etag(location);
+    assert!(object.adopt("new"));
+    assert_eq!(object.version().unwrap(), version_of("new"));
+    assert_eq!(bound.version().unwrap(), version_of("new"));
+    assert!(is_changed(&object.read_exact_at(0, &mut [0]).unwrap_err()));
+    assert!(is_changed(&bound.version().unwrap_err()));
+    assert_eq!(
+        object.version().unwrap(),
+        version_of(&etag_of(&pattern(512)))
+    );
+}
+
+#[test]
 fn cache_merges_runs() {
     let data = pattern(50_000);
     let server = store(data.clone());

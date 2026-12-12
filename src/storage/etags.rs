@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 /// The name of the log file in the cache directory.
@@ -35,6 +35,27 @@ pub fn is_changed(error: &io::Error) -> bool {
 pub(crate) fn version_of(etag: &str) -> u64 {
     let digest = Sha256::digest(etag.as_bytes());
     u64::from_le_bytes(digest[..8].try_into().unwrap_or_default())
+}
+
+/// Shared by the book and its readers. Removal invalidates every cached copy.
+pub(crate) struct Tag {
+    pub text: String,
+    pub version: u64,
+    valid: AtomicBool,
+}
+
+impl Tag {
+    fn new(text: String) -> Arc<Self> {
+        Arc::new(Self {
+            version: version_of(&text),
+            text,
+            valid: AtomicBool::new(true),
+        })
+    }
+
+    pub fn valid(&self) -> bool {
+        self.valid.load(Ordering::Acquire)
+    }
 }
 
 /// The known ETag of each object by its `s3://` location.
@@ -88,7 +109,7 @@ enum Check {
 struct Inner {
     checks: RandomMap<String, Check>,
     /// Each ETag with its version number.
-    etags: RandomMap<String, (String, u64)>,
+    etags: RandomMap<String, Arc<Tag>>,
     log: Option<(PathBuf, File)>,
 }
 
@@ -98,33 +119,15 @@ impl EtagBook {
         lock(&self.inner)
             .etags
             .get(location)
-            .map(|(etag, _)| etag.clone())
+            .map(|tag| tag.text.clone())
     }
 
-    /// The ETag of `location`, failing once `changes` moves past `bound`.
-    pub(crate) fn etag_at(&self, location: &str, bound: Option<u64>) -> io::Result<Option<String>> {
+    pub(crate) fn tag(&self, location: &str, bound: Option<u64>) -> io::Result<Option<Arc<Tag>>> {
         let inner = lock(&self.inner);
-        if bound.is_some_and(|at| self.changes.load(Ordering::Acquire) != at) {
+        if bound.is_some_and(|at| self.changes() != at) {
             return Err(changed_error());
         }
-        Ok(inner.etags.get(location).map(|(etag, _)| etag.clone()))
-    }
-
-    /// The version number of the ETag of `location`, if it is known.
-    pub(crate) fn version(&self, location: &str) -> Option<u64> {
-        lock(&self.inner)
-            .etags
-            .get(location)
-            .map(|(_, version)| *version)
-    }
-
-    /// The ETag version of `location`, failing once `changes` moves past `bound`.
-    pub(crate) fn version_at(&self, location: &str, bound: Option<u64>) -> io::Result<Option<u64>> {
-        let inner = lock(&self.inner);
-        if bound.is_some_and(|at| self.changes.load(Ordering::Acquire) != at) {
-            return Err(changed_error());
-        }
-        Ok(inner.etags.get(location).map(|(_, version)| *version))
+        Ok(inner.etags.get(location).cloned())
     }
 
     /// Records `seen` as the ETag of `location` if none is known. Fails with the known ETag
@@ -149,16 +152,16 @@ impl EtagBook {
         if bound.is_some_and(|at| self.changes.load(Ordering::Acquire) != at) {
             return Err(None);
         }
-        if let Some((known, _)) = inner.etags.get(location) {
-            return if known == seen {
+        if let Some(known) = inner.etags.get(location) {
+            return if known.text == seen {
                 Ok(())
             } else {
-                Err(Some(known.clone()))
+                Err(Some(known.text.clone()))
             };
         }
         inner
             .etags
-            .insert(location.to_string(), (seen.to_string(), version_of(seen)));
+            .insert(location.to_string(), Tag::new(seen.to_string()));
         inner.append(location, seen);
         Ok(())
     }
@@ -166,10 +169,8 @@ impl EtagBook {
     /// Forgets the ETag of `location`, if it is still `old`, and counts the change.
     pub(crate) fn changed(&self, location: &str, old: Option<&str>) {
         let mut inner = lock(&self.inner);
-        if inner.etags.get(location).map(|(etag, _)| etag.as_str()) == old {
-            inner.etags.remove(location);
-            inner.checks.remove(location);
-            inner.append(location, "");
+        if inner.etags.get(location).map(|tag| tag.text.as_str()) == old {
+            inner.remove(location);
             self.changes.fetch_add(1, Ordering::Release);
         }
     }
@@ -193,9 +194,7 @@ impl EtagBook {
     /// Marks the check of `location` as passed when its ETag is known and no check runs.
     pub(crate) fn pass_check(&self, location: &str) {
         let mut inner = lock(&self.inner);
-        if inner.etags.contains_key(location) && !inner.checks.contains_key(location) {
-            inner.checks.insert(location.to_string(), Check::Passed);
-        }
+        inner.pass_check(location);
     }
 
     /// Ends the check of `location` that `latch` belongs to. A passed check is not run again; a
@@ -204,10 +203,10 @@ impl EtagBook {
         let mut inner = lock(&self.inner);
         let running = matches!(inner.checks.get(location), Some(Check::Running(l)) if std::ptr::eq(&**l, latch));
         if running {
-            match result {
-                Ok(()) => inner.checks.insert(location.to_string(), Check::Passed),
-                Err(_) => inner.checks.remove(location),
-            };
+            inner.checks.remove(location);
+            if result.is_ok() {
+                inner.pass_check(location);
+            }
         }
         let failure = result
             .as_ref()
@@ -220,9 +219,8 @@ impl EtagBook {
     /// Forgets the ETag of `location` without counting a change.
     pub(crate) fn forget(&self, location: &str) {
         let mut inner = lock(&self.inner);
-        if inner.etags.remove(location).is_some() {
-            inner.checks.remove(location);
-            inner.append(location, "");
+        if inner.etags.contains_key(location) {
+            inner.remove(location);
         }
     }
 
@@ -251,8 +249,10 @@ impl EtagBook {
             };
         }
         for (location, etag) in loaded {
-            let version = version_of(&etag);
-            inner.etags.entry(location).or_insert((etag, version));
+            inner
+                .etags
+                .entry(location)
+                .or_insert_with(|| Tag::new(etag));
         }
         inner.log = Some((path, file));
         Ok(())
@@ -260,6 +260,20 @@ impl EtagBook {
 }
 
 impl Inner {
+    fn remove(&mut self, location: &str) {
+        if let Some(tag) = self.etags.remove(location) {
+            tag.valid.store(false, Ordering::Release);
+        }
+        self.checks.remove(location);
+        self.append(location, "");
+    }
+
+    fn pass_check(&mut self, location: &str) {
+        if self.etags.contains_key(location) && !self.checks.contains_key(location) {
+            self.checks.insert(location.to_string(), Check::Passed);
+        }
+    }
+
     /// Appends a line to the log; an empty `etag` forgets the location. Best effort, as a lost
     /// line only means the ETag is learned again.
     fn append(&mut self, location: &str, etag: &str) {
