@@ -136,6 +136,17 @@ impl Server {
         config: SearchConfig,
         limits: ServerLimits,
     ) -> Self {
+        Self::with_pool(endpoint, shard, peers, config, limits, None)
+    }
+
+    pub(crate) fn with_pool(
+        endpoint: Endpoint,
+        shard: ServedShard,
+        peers: Vec<EndpointAddr>,
+        config: SearchConfig,
+        limits: ServerLimits,
+        pool: Option<Arc<rayon::ThreadPool>>,
+    ) -> Self {
         let fast_permits = usize::from(limits.searches >= 2);
         let general_permits = limits.searches.saturating_sub(fast_permits);
         let total_threads = match config.threads {
@@ -150,14 +161,16 @@ impl Server {
                 .build()
                 .ok()
                 .map(Arc::new);
-            let general = rayon::ThreadPoolBuilder::new()
-                .num_threads(total_threads)
-                .build()
-                .ok()
-                .map(Arc::new);
+            let general = pool.or_else(|| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(total_threads)
+                    .build()
+                    .ok()
+                    .map(Arc::new)
+            });
             (fast, general)
         } else {
-            (None, None)
+            (None, pool)
         };
         let steal_pool = Arc::new(
             rayon::ThreadPoolBuilder::new()
@@ -476,7 +489,8 @@ impl Server {
         }
         // Avoid flushing the shared contig-table cache while other searches run concurrently.
         config.pause_tables_on_raise = active <= 1;
-        let pool = if used_fast_lane || (is_fast && active > 1) {
+        let pool = if self.state.fast_pool.is_some() && (used_fast_lane || (is_fast && active > 1))
+        {
             self.state.fast_pool.clone()
         } else {
             self.state.general_pool.clone()

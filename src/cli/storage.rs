@@ -117,6 +117,7 @@ impl ShardStorage {
             return Ok(runtime);
         }
         let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(self.requests.clamp(1, 8))
             .enable_all()
             .max_blocking_threads(MAX_REQUESTS + OTHER_BLOCKING)
             .build()
@@ -208,12 +209,22 @@ impl ShardStorage {
             located.push((path, location));
         }
         // The heads of shards on S3 are read at the same time, each with a few requests.
-        let heads: Vec<_> = (located.par_iter())
-            .map(|(_, location)| match location {
-                Location::S3 { .. } => location.head().map(Some),
-                Location::File(_) => Ok(None),
-            })
-            .collect();
+        let remote = located
+            .iter()
+            .any(|(_, location)| matches!(location, Location::S3 { .. }));
+        let heads: Vec<_> = if remote {
+            located
+                .par_iter()
+                .map(|(_, location)| match location {
+                    Location::S3 { .. } => location.head().map(Some),
+                    Location::File(_) => Ok(None),
+                })
+                .collect()
+        } else {
+            std::iter::repeat_with(|| Ok(None))
+                .take(located.len())
+                .collect()
+        };
         for ((path, location), head) in located.into_iter().zip(heads) {
             let failed = |source| CliError::Shard {
                 path: path.clone(),
@@ -236,7 +247,6 @@ impl ShardStorage {
         }
         // The pins of all plans are admitted together before any is loaded. A shard opened
         // again keeps the block cache; its RAM pins stay on disk while the earlier one runs.
-        let remote = opened.iter().any(|(_, _, head)| head.is_some());
         let again = self.cache.is_some();
         if remote && !again {
             let budget = self.cache_budget(&plans, args)?;
@@ -296,6 +306,9 @@ impl ShardStorage {
             })
         };
         // Shards open at the same time, as opening one on S3 waits for several reads in turn.
+        if opened.len() <= 1 {
+            return opened.into_iter().map(open).collect();
+        }
         let shards: Vec<_> = opened.into_par_iter().map(open).collect();
         shards.into_iter().collect()
     }
@@ -529,6 +542,21 @@ impl Drop for ShardStorage {
 mod tests {
     use super::*;
     use crate::test_support::{random_bases, rng, runtime, serve_directory, test_shard};
+
+    #[test]
+    fn local_storage_lazy() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = test_shard(directory.path(), &[vec![random_bases(&mut rng(19), 2_000)]]);
+        let mut storage = ShardStorage::new().unwrap();
+        let paths = [directory.path().join("shard.jam")];
+        let opened = storage
+            .open_all(&paths, &CacheArgs::default(), false)
+            .unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].digest(), local.digest());
+        assert!(storage.runtime.get().is_none());
+        assert!(storage.s3.get().is_none());
+    }
 
     #[test]
     fn serve_warms_unplanned() {

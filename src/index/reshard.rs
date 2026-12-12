@@ -537,12 +537,13 @@ pub fn reshard(
         if let Some(cfg) = config {
             return Ok(cfg.clone());
         }
+        let limits = crate::storage::S3Limits::default();
         let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(limits.max_in_flight.clamp(1, 8))
             .enable_all()
             .build()
             .map_err(IndexError::Io)?;
-        let cfg =
-            S3Config::from_environment(crate::storage::S3Limits::default(), rt.handle().clone())?;
+        let cfg = S3Config::from_environment(limits, rt.handle().clone())?;
         *runtime = Some(rt);
         *config = Some(cfg.clone());
         Ok(cfg)

@@ -252,7 +252,9 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     storage.set_searches(at_once);
     let initial_free = hooks.free.map_or_else(free_room, |free| free());
     storage.set_ram_load(super::memory::search_budget(initial_free), true);
-    let shards = open_shards(&inputs.shards, &mut storage, &args.cache)?;
+    let shards = install(pool.as_ref(), || {
+        open_shards(&inputs.shards, &mut storage, &args.cache)
+    })?;
     if let Some(line) = storage.budget_line().filter(|_| args.verbose > 0) {
         eprintln!("{line}");
     }
@@ -774,7 +776,7 @@ fn run_remote(args: &SearchArgs, server: &EndpointAddr) -> Result<(), CliError> 
         .deadline
         .map(|seconds| (seconds * 1_000.0).ceil() as u64);
     let mut sink = Sink::new(args)?;
-    let runtime = tokio::runtime::Runtime::new().map_err(ServiceError::from)?;
+    let runtime = client_runtime().map_err(ServiceError::from)?;
     let endpoint = runtime.block_on(bind(SecretKey::generate(), &[]))?;
     let incomplete = each_query(query, |name, sequence| {
         let request = SearchRequest {
@@ -792,6 +794,12 @@ fn run_remote(args: &SearchArgs, server: &EndpointAddr) -> Result<(), CliError> 
         0 => Ok(()),
         count => Err(CliError::Incomplete(count)),
     }
+}
+
+fn client_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
 }
 
 /// Writes the records of one remote search as they arrive; returns 1 when a shard did not
@@ -1220,6 +1228,17 @@ mod tests {
     use clap::Parser;
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn client_drives_tasks() {
+        let runtime = super::client_runtime().unwrap();
+        assert_eq!(
+            runtime.handle().runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::CurrentThread
+        );
+        let task = runtime.spawn(async { tokio::task::yield_now().await });
+        runtime.block_on(task).unwrap();
+    }
 
     #[test]
     fn hint_when_over() {

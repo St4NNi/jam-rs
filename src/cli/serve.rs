@@ -68,8 +68,15 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
         storage.set_ram_load(ram_load, false);
     }
     let storage = Arc::new(Mutex::new(storage));
-    let mut shards =
-        lock(&storage).open_all(std::slice::from_ref(&args.shard), &args.cache, true)?;
+    let pool = Arc::new(
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(args.threads.unwrap_or(0))
+            .build()
+            .map_err(crate::search::SearchError::from)?,
+    );
+    let mut shards = pool.install(|| {
+        lock(&storage).open_all(std::slice::from_ref(&args.shard), &args.cache, true)
+    })?;
     let shard = shards
         .pop()
         .ok_or_else(|| CliError::Usage("no shard".into()))?;
@@ -77,7 +84,7 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
     let name = shard_name(&args.shard);
     let shard = ServedShard::new(name, shard)?
         .with_location(location)
-        .with_reopen(reopen(&storage, args));
+        .with_reopen(reopen(&storage, args, Arc::clone(&pool)));
     let mut config = SearchConfig {
         threads: args.threads.unwrap_or(0),
         ..SearchConfig::default()
@@ -93,16 +100,27 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
         searches: args.searches,
         queue: args.queue,
     };
-    let runtime = tokio::runtime::Runtime::new().map_err(ServiceError::from)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(args.searches.min(8))
+        .enable_all()
+        .build()
+        .map_err(ServiceError::from)?;
     runtime.block_on(async {
         let endpoint = bind(key, &args.bind).await?;
         let id = endpoint.id();
         let sockets = endpoint.bound_sockets();
         let addresses: Vec<String> = sockets.iter().map(|at| format!("{id}@{at}")).collect();
         println!("{}", addresses.join(" "));
-        let router = Server::new(endpoint, shard, args.peer.clone(), config, limits)
-            .with_memory_budget(dynamic_budget)
-            .spawn();
+        let router = Server::with_pool(
+            endpoint,
+            shard,
+            args.peer.clone(),
+            config,
+            limits,
+            Some(pool),
+        )
+        .with_memory_budget(dynamic_budget)
+        .spawn();
         let stopped = stop_signal().await;
         let shutdown = router.shutdown().await;
         stopped.map_err(ServiceError::from)?;
@@ -113,7 +131,11 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
 
 /// Opens the shard again, with a fresh read of its manifest, for when an object of it on S3 was
 /// replaced.
-fn reopen(storage: &Arc<Mutex<ShardStorage>>, args: &ServeArgs) -> Reopen {
+fn reopen(
+    storage: &Arc<Mutex<ShardStorage>>,
+    args: &ServeArgs,
+    pool: Arc<rayon::ThreadPool>,
+) -> Reopen {
     let (storage, shard, cache) = (
         Arc::downgrade(storage),
         args.shard.clone(),
@@ -121,7 +143,8 @@ fn reopen(storage: &Arc<Mutex<ShardStorage>>, args: &ServeArgs) -> Reopen {
     );
     Box::new(move || {
         let storage = storage.upgrade()?;
-        let opened = lock(&storage).open_all(std::slice::from_ref(&shard), &cache, true);
+        let opened =
+            pool.install(|| lock(&storage).open_all(std::slice::from_ref(&shard), &cache, true));
         opened
             .map(|mut shards| shards.pop())
             .unwrap_or_else(|error| {
