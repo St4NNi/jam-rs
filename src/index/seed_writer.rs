@@ -82,52 +82,29 @@ impl PageCrcAccumulator {
     }
 }
 
-/// Streams a bucket part directly into an open `Output`, tracking its `PartLayout`, section
-/// CRC-32, and per-page CRC-32s.
-struct DirectPart {
-    start: u64,
-    layout: PartLayout,
-    crc: crc32fast::Hasher,
-    page_crcs: PageCrcAccumulator,
+trait PartSink {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), IndexError>;
 }
 
-impl DirectPart {
-    fn new(start: u64, page_bits: u32) -> Self {
-        Self {
-            start,
-            layout: PartLayout::new(page_bits),
-            crc: crc32fast::Hasher::new(),
-            page_crcs: PageCrcAccumulator::new(page_bits),
-        }
-    }
+/// Locators wait on disk while the sketches stream to their destination.
+struct LocatorFile {
+    file: BufWriter<File>,
+    path: PathBuf,
+}
 
-    fn push(&mut self, bucket: &[u8], out: &mut Output, path: &Path) -> Result<(), IndexError> {
-        let (crc, page_crcs) = (&mut self.crc, &mut self.page_crcs);
-        let mut emit = |bytes: &[u8]| {
-            crc.update(bytes);
-            page_crcs.update(bytes);
-            out.write_bytes(bytes).at(path)
-        };
-        self.layout.place(bucket.len() as u64, &mut emit)?;
-        if !bucket.is_empty() {
-            emit(bucket)?;
-        }
-        Ok(())
-    }
-
-    fn finish(mut self, out: &mut Output, path: &Path) -> Result<FinishedDirectPart, IndexError> {
-        let table = self.layout.finish(|bytes| {
-            self.crc.update(bytes);
-            self.page_crcs.update(bytes);
-            out.write_bytes(bytes).at(path)
-        })?;
-        Ok(FinishedDirectPart {
-            start: self.start,
-            bytes: table.byte_len(),
-            table,
-            crc: self.crc.finalize(),
-            page_crcs: self.page_crcs.finish(),
+impl LocatorFile {
+    fn create(path: PathBuf) -> Result<Self, IndexError> {
+        let file = File::create_new(&path).at(&path)?;
+        Ok(Self {
+            file: BufWriter::with_capacity(1 << 20, file),
+            path,
         })
+    }
+}
+
+impl PartSink for LocatorFile {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), IndexError> {
+        self.file.write_all(bytes).at(&self.path)
     }
 }
 
@@ -139,84 +116,16 @@ struct FinishedDirectPart {
     page_crcs: Vec<u32>,
 }
 
-/// One locator part written to a temporary file while sketch buckets stream into the final file.
-struct PartFile {
-    file: BufWriter<File>,
-    path: PathBuf,
-    layout: PartLayout,
-    crc: crc32fast::Hasher,
-    page_crcs: PageCrcAccumulator,
-}
-
-impl PartFile {
-    fn create(path: PathBuf, page_bits: u32) -> Result<Self, IndexError> {
-        let file = File::create_new(&path).at(&path)?;
-        Ok(Self {
-            file: BufWriter::with_capacity(1 << 20, file),
-            path,
-            layout: PartLayout::new(page_bits),
-            crc: crc32fast::Hasher::new(),
-            page_crcs: PageCrcAccumulator::new(page_bits),
-        })
-    }
-
-    fn push(&mut self, bucket: &[u8]) -> Result<(), IndexError> {
-        let (crc, page_crcs) = (&mut self.crc, &mut self.page_crcs);
-        let (file, path) = (&mut self.file, &self.path);
-        let mut emit = |bytes: &[u8]| {
-            crc.update(bytes);
-            page_crcs.update(bytes);
-            file.write_all(bytes).at(path)
-        };
-        self.layout.place(bucket.len() as u64, &mut emit)?;
-        if !bucket.is_empty() {
-            emit(bucket)?;
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> Result<FinishedPart, IndexError> {
-        let path = self.path;
-        let table = self.layout.finish(|bytes| {
-            self.crc.update(bytes);
-            self.page_crcs.update(bytes);
-            self.file.write_all(bytes).at(&path)
-        })?;
-        let mut file = self
-            .file
-            .into_inner()
-            .map_err(|error| error.into_error())
-            .at(&path)?;
-        file.seek(SeekFrom::Start(0)).at(&path)?;
-        Ok(FinishedPart {
-            bytes: table.byte_len(),
-            table,
-            crc: self.crc.finalize(),
-            page_crcs: self.page_crcs.finish(),
-            file,
-        })
-    }
-}
-
-struct FinishedPart {
-    table: PartTable,
-    bytes: u64,
-    crc: u32,
-    page_crcs: Vec<u32>,
-    file: File,
-}
-
 /// Writes a seeds file; main buckets arrive in ascending order, then overflow buckets in ascending
 /// order. Main and overflow sketch buckets stream directly into the final file.
 pub(crate) struct SeedWriter {
-    path: PathBuf,
     shape: SeedFileShape,
-    out: Output,
-    main_sketch: Option<DirectPart>,
+    out: StreamOutput,
+    main_sketch: Option<StreamDirectPart>,
     finished_main_sketch: Option<FinishedDirectPart>,
-    overflow_sketch: Option<DirectPart>,
-    locators: Option<PartFile>,
-    overflow_locators: Option<PartFile>,
+    overflow_sketch: Option<StreamDirectPart>,
+    locators: Option<(StreamDirectPart, LocatorFile)>,
+    overflow_locators: Option<(StreamDirectPart, LocatorFile)>,
     next_bucket: usize,
     next_overflow_bucket: usize,
     main_seeds: u64,
@@ -246,30 +155,24 @@ impl SeedWriter {
                     .at(temporary_directory)
             })
             .transpose()?;
+        let temporary_part = |path| {
+            LocatorFile::create(path).map(|file| (StreamDirectPart::new(0, shape.page_bits), file))
+        };
         let locators = temporary
             .as_ref()
-            .map(|dir| PartFile::create(dir.path().join("locators"), shape.page_bits))
+            .map(|dir| temporary_part(dir.path().join("locators")))
             .transpose()?;
         let overflow_locators = temporary
             .as_ref()
             .filter(|_| has_overflow)
-            .map(|dir| PartFile::create(dir.path().join("overflow-locators"), shape.page_bits))
+            .map(|dir| temporary_part(dir.path().join("overflow-locators")))
             .transpose()?;
-        let file = File::create_new(path).at(path)?;
-        let mut out = Output {
-            file: BufWriter::with_capacity(1 << 20, file),
-            written: 0,
-            digest: Sha256::new(),
-        };
-        out.write_header_placeholder().at(path)?;
-        let page = 1u64 << shape.page_bits;
-        let main_start = HEADER_BYTES.next_multiple_of(page);
-        out.pad_to(main_start).at(path)?;
+        let out = StreamOutput::new(SeedSink::file(path)?, shape.page_bits)?;
+        let main_start = out.written;
         Ok(Self {
-            path: path.to_path_buf(),
             shape,
             out,
-            main_sketch: Some(DirectPart::new(main_start, shape.page_bits)),
+            main_sketch: Some(StreamDirectPart::new(main_start, shape.page_bits)),
             finished_main_sketch: None,
             overflow_sketch: None,
             locators,
@@ -328,11 +231,11 @@ impl SeedWriter {
     fn push_one(&mut self, sketch: &[u8], locators: &[u8]) -> Result<(), IndexError> {
         self.main_seeds += u64::from(u32_at(sketch, 0).unwrap_or_default());
         if let Some(part) = &mut self.main_sketch {
-            part.push(sketch, &mut self.out, &self.path)?;
+            part.push(sketch, &mut self.out)?;
         }
-        if let Some(part) = &mut self.locators {
+        if let Some((part, file)) = &mut self.locators {
             self.locations += u64::from(u32_at(locators, 4).unwrap_or_default());
-            part.push(locators)?;
+            part.push(locators, file)?;
         }
         self.next_bucket += 1;
         Ok(())
@@ -346,13 +249,13 @@ impl SeedWriter {
             self.push_one(&[], &[])?;
         }
         if let Some(main) = self.main_sketch.take() {
-            self.finished_main_sketch = Some(main.finish(&mut self.out, &self.path)?);
+            self.finished_main_sketch = Some(main.finish(&mut self.out)?);
         }
         if self.shape.overflow_bucket_bits > 0 {
             let page = 1u64 << self.shape.page_bits;
             let ov_start = self.out.written.next_multiple_of(page);
-            self.out.pad_to(ov_start).at(&self.path)?;
-            self.overflow_sketch = Some(DirectPart::new(ov_start, self.shape.page_bits));
+            self.out.pad_to(ov_start)?;
+            self.overflow_sketch = Some(StreamDirectPart::new(ov_start, self.shape.page_bits));
         }
         Ok(())
     }
@@ -360,11 +263,11 @@ impl SeedWriter {
     fn push_one_overflow(&mut self, sketch: &[u8], locators: &[u8]) -> Result<(), IndexError> {
         self.overflow_seeds += u64::from(u32_at(sketch, 0).unwrap_or_default());
         if let Some(part) = &mut self.overflow_sketch {
-            part.push(sketch, &mut self.out, &self.path)?;
+            part.push(sketch, &mut self.out)?;
         }
-        if let Some(part) = &mut self.overflow_locators {
+        if let Some((part, file)) = &mut self.overflow_locators {
             self.locations += u64::from(u32_at(locators, 4).unwrap_or_default());
-            part.push(locators)?;
+            part.push(locators, file)?;
         }
         self.next_overflow_bucket += 1;
         Ok(())
@@ -389,10 +292,9 @@ impl SeedWriter {
             .take()
             .ok_or_else(|| IndexError::format("missing main sketch"))?;
         let overflow_sketch = (self.overflow_sketch.take())
-            .map(|part| part.finish(&mut self.out, &self.path))
+            .map(|part| part.finish(&mut self.out))
             .transpose()?;
         let page = 1u64 << self.shape.page_bits;
-        let path = self.path.clone();
         let mut sections = [(0u64, 0u64); SECTIONS];
         let mut crcs = [0u32; SECTIONS];
         // Section 0: main sketch buckets (already streamed).
@@ -408,11 +310,11 @@ impl SeedWriter {
         let filter_len = overflow_filter.byte_len();
         if filter_len > 0 {
             let at = self.out.written.next_multiple_of(8);
-            self.out.pad_to(at).at(&path)?;
+            self.out.pad_to(at)?;
             let mut hasher = crc32fast::Hasher::new();
             overflow_filter.write_with(|bytes| {
                 hasher.update(bytes);
-                self.out.write_bytes(bytes).at(&path)
+                self.out.write_bytes(bytes)
             })?;
             sections[2] = (at, filter_len);
             crcs[2] = hasher.finalize();
@@ -425,11 +327,11 @@ impl SeedWriter {
         let mut offsets_page_crcs = Vec::new();
         if !ef_offsets.is_empty() {
             let at = self.out.written.next_multiple_of(page);
-            self.out.pad_to(at).at(&path)?;
+            self.out.pad_to(at)?;
             let mut page_acc = PageCrcAccumulator::new(self.shape.page_bits);
             page_acc.update(&ef_offsets);
             offsets_page_crcs = page_acc.finish();
-            self.out.write_bytes(&ef_offsets).at(&path)?;
+            self.out.write_bytes(&ef_offsets)?;
             sections[3] = (at, ef_offsets.len() as u64);
             crcs[3] = crc32fast::hash(&ef_offsets);
         } else {
@@ -439,14 +341,14 @@ impl SeedWriter {
         let mut color_sets_page_crcs = Vec::new();
         if multi_count > 0 {
             let at = self.out.written.next_multiple_of(page);
-            self.out.pad_to(at).at(&path)?;
+            self.out.pad_to(at)?;
             let mut hasher = crc32fast::Hasher::new();
             let mut page_acc = PageCrcAccumulator::new(self.shape.page_bits);
             let mut set_bytes = 0u64;
             for bytes in multi_color_sets {
                 hasher.update(bytes);
                 page_acc.update(bytes);
-                self.out.write_bytes(bytes).at(&path)?;
+                self.out.write_bytes(bytes)?;
                 set_bytes += bytes.len() as u64;
             }
             color_sets_page_crcs = page_acc.finish();
@@ -455,94 +357,44 @@ impl SeedWriter {
         } else {
             sections[4] = (self.out.written, 0);
         }
-        // Section 5: sketch directory (main & overflow sketch tables + page CRCs).
-        {
-            let at = self.out.written.next_multiple_of(8);
-            self.out.pad_to(at).at(&path)?;
-            let mut hasher = crc32fast::Hasher::new();
-            let mut write_dir = |bytes: &[u8]| -> Result<(), IndexError> {
-                hasher.update(bytes);
-                self.out.write_bytes(bytes).at(&path)
-            };
-            main_sketch.table.write_with(&mut write_dir)?;
-            if let Some(part) = &overflow_sketch {
-                part.table.write_with(&mut write_dir)?;
-            }
-            write_u32_slice(&main_sketch.page_crcs, &mut write_dir)?;
-            if let Some(part) = &overflow_sketch {
-                write_u32_slice(&part.page_crcs, &mut write_dir)?;
-            }
-            write_u32_slice(&offsets_page_crcs, &mut write_dir)?;
-            write_u32_slice(&color_sets_page_crcs, &mut write_dir)?;
-            sections[5] = (at, self.out.written - at);
-            crcs[5] = hasher.finalize();
-        }
-        // Sections 6..=8: optional locator part.
-        let locators = self.locators.map(PartFile::finish).transpose()?;
-        let overflow_locators = self.overflow_locators.map(PartFile::finish).transpose()?;
-        let locators_written = locators.is_some();
-        let (loc_pages, ov_loc_pages) = if let Some(part) = locators {
-            let loc_at = self.out.written.next_multiple_of(page);
-            self.out.pad_to(loc_at).at(&path)?;
-            let loc_bytes = part.bytes;
-            let loc_crc = part.crc;
-            let loc_table = part.table;
-            let loc_page_crcs = part.page_crcs;
-            self.out.copy_file(part.file).at(&path)?;
-            sections[6] = (loc_at, loc_bytes);
-            crcs[6] = loc_crc;
-            let ov_meta = if let Some(ov) = overflow_locators {
-                let ov_at = self.out.written.next_multiple_of(page);
-                self.out.pad_to(ov_at).at(&path)?;
-                let ov_bytes = ov.bytes;
-                let ov_crc = ov.crc;
-                let ov_table = ov.table;
-                let ov_page_crcs = ov.page_crcs;
-                self.out.copy_file(ov.file).at(&path)?;
-                sections[7] = (ov_at, ov_bytes);
-                crcs[7] = ov_crc;
-                Some((ov_table, ov_page_crcs))
-            } else {
-                sections[7] = (self.out.written, 0);
-                None
-            };
-            let dir_at = self.out.written.next_multiple_of(8);
-            self.out.pad_to(dir_at).at(&path)?;
-            let mut hasher = crc32fast::Hasher::new();
-            let mut write_dir = |bytes: &[u8]| -> Result<(), IndexError> {
-                hasher.update(bytes);
-                self.out.write_bytes(bytes).at(&path)
-            };
-            loc_table.write_with(&mut write_dir)?;
-            if let Some((ov_table, _)) = &ov_meta {
-                ov_table.write_with(&mut write_dir)?;
-            }
-            write_u32_slice(&loc_page_crcs, &mut write_dir)?;
-            if let Some((_, ov_page_crcs)) = &ov_meta {
-                write_u32_slice(ov_page_crcs, &mut write_dir)?;
-            }
-            sections[8] = (dir_at, self.out.written - dir_at);
-            crcs[8] = hasher.finalize();
-            (
-                loc_table.page_count() as u32,
-                ov_meta
-                    .as_ref()
-                    .map_or(0, |(table, _)| table.page_count() as u32),
-            )
-        } else {
-            sections[6] = (self.out.written, 0);
-            sections[7] = (self.out.written, 0);
-            sections[8] = (self.out.written, 0);
-            (0, 0)
-        };
-        let pages = [
+        let (directory, crc) = self.out.write_directory(
+            &main_sketch,
+            overflow_sketch.as_ref(),
+            &[&offsets_page_crcs, &color_sets_page_crcs],
+        )?;
+        sections[5] = directory;
+        crcs[5] = crc;
+        let mut pages = [
             main_sketch.table.page_count() as u32,
             overflow_sketch
                 .as_ref()
                 .map_or(0, |part| part.table.page_count() as u32),
-            loc_pages,
-            ov_loc_pages,
+            0,
+            0,
         ];
+        let locators_written = self.locators.is_some();
+        let mut copy = |(part, mut file): (StreamDirectPart, LocatorFile)| {
+            let mut part = part.finish(&mut file)?;
+            part.start = self.out.written.next_multiple_of(page);
+            self.out.pad_to(part.start)?;
+            self.out.copy_file(file)?;
+            Ok::<_, IndexError>(part)
+        };
+        if let Some(main) = self.locators.map(&mut copy).transpose()? {
+            let overflow = self.overflow_locators.map(copy).transpose()?;
+            sections[6] = (main.start, main.bytes);
+            crcs[6] = main.crc;
+            pages[2] = main.table.page_count() as u32;
+            sections[7] = (self.out.written, 0);
+            if let Some(part) = &overflow {
+                sections[7] = (part.start, part.bytes);
+                crcs[7] = part.crc;
+                pages[3] = part.table.page_count() as u32;
+            }
+            (sections[8], crcs[8]) = self.out.write_directory(&main, overflow.as_ref(), &[])?;
+        } else {
+            sections[6..].fill((self.out.written, 0));
+        }
         let header_fields = HeaderFields {
             shape: self.shape,
             main_seeds: self.main_seeds,
@@ -551,7 +403,11 @@ impl SeedWriter {
             multi_color_sets: multi_count,
         };
         let header = header_fields.encode(&sections, &crcs, pages);
-        let file = (self.out.file.into_inner())
+        let SeedSink::File { file, path } = self.out.sink else {
+            unreachable!("SeedWriter always writes a local file");
+        };
+        let file = file
+            .into_inner()
             .map_err(|error| error.into_error())
             .at(&path)?;
         let part = |at: usize| sections[at].0..sections[at].0 + sections[at].1;
@@ -617,6 +473,16 @@ pub(crate) enum SeedSink {
     },
 }
 
+impl SeedSink {
+    fn file(path: &Path) -> Result<Self, IndexError> {
+        let file = File::create_new(path).at(path)?;
+        Ok(Self::File {
+            file: BufWriter::with_capacity(1 << 20, file),
+            path: path.to_path_buf(),
+        })
+    }
+}
+
 struct StreamOutput {
     sink: SeedSink,
     written: u64,
@@ -624,6 +490,61 @@ struct StreamOutput {
 }
 
 impl StreamOutput {
+    fn new(sink: SeedSink, page_bits: u32) -> Result<Self, IndexError> {
+        let mut out = Self {
+            sink,
+            written: 0,
+            digest: Sha256::new(),
+        };
+        out.write_header_placeholder()?;
+        out.pad_to(HEADER_BYTES.next_multiple_of(1 << page_bits))?;
+        Ok(out)
+    }
+
+    fn copy_file(&mut self, source: LocatorFile) -> Result<(), IndexError> {
+        let path = &source.path;
+        let mut file = source
+            .file
+            .into_inner()
+            .map_err(|error| error.into_error())
+            .at(path)?;
+        file.seek(SeekFrom::Start(0)).at(path)?;
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            let read = file.read(&mut buffer).at(path)?;
+            if read == 0 {
+                return Ok(());
+            }
+            self.write_bytes(&buffer[..read])?;
+        }
+    }
+
+    fn write_directory(
+        &mut self,
+        main: &FinishedDirectPart,
+        overflow: Option<&FinishedDirectPart>,
+        extra: &[&[u32]],
+    ) -> Result<((u64, u64), u32), IndexError> {
+        let start = self.written.next_multiple_of(8);
+        self.pad_to(start)?;
+        let mut hasher = crc32fast::Hasher::new();
+        let mut write = |bytes: &[u8]| {
+            hasher.update(bytes);
+            self.write_bytes(bytes)
+        };
+        let parts = std::iter::once(main).chain(overflow);
+        for part in parts.clone() {
+            part.table.write_with(&mut write)?;
+        }
+        for part in parts {
+            write_u32_slice(&part.page_crcs, &mut write)?;
+        }
+        for checksums in extra {
+            write_u32_slice(checksums, &mut write)?;
+        }
+        Ok(((start, self.written - start), hasher.finalize()))
+    }
+
     fn write_raw(&mut self, bytes: &[u8]) -> Result<(), IndexError> {
         if bytes.is_empty() {
             return Ok(());
@@ -638,14 +559,6 @@ impl StreamOutput {
 
     fn write_header_placeholder(&mut self) -> Result<(), IndexError> {
         self.write_raw(&ZERO_PAGE[..SEED_HEADER_BYTES])
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), IndexError> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        self.digest.update(bytes);
-        self.write_raw(bytes)
     }
 
     fn pad_to(&mut self, at: u64) -> Result<(), IndexError> {
@@ -669,6 +582,16 @@ impl StreamOutput {
     }
 }
 
+impl PartSink for StreamOutput {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), IndexError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.digest.update(bytes);
+        self.write_raw(bytes)
+    }
+}
+
 struct StreamDirectPart {
     start: u64,
     layout: PartLayout,
@@ -686,7 +609,7 @@ impl StreamDirectPart {
         }
     }
 
-    fn push(&mut self, bucket: &[u8], out: &mut StreamOutput) -> Result<(), IndexError> {
+    fn push(&mut self, bucket: &[u8], out: &mut impl PartSink) -> Result<(), IndexError> {
         let (crc, page_crcs) = (&mut self.crc, &mut self.page_crcs);
         let mut emit = |bytes: &[u8]| {
             crc.update(bytes);
@@ -700,7 +623,7 @@ impl StreamDirectPart {
         Ok(())
     }
 
-    fn finish(mut self, out: &mut StreamOutput) -> Result<FinishedDirectPart, IndexError> {
+    fn finish(mut self, out: &mut impl PartSink) -> Result<FinishedDirectPart, IndexError> {
         let table = self.layout.finish(|bytes| {
             self.crc.update(bytes);
             self.page_crcs.update(bytes);
@@ -718,7 +641,7 @@ impl StreamDirectPart {
 
 /// Two-stage zero-temp seeds writer that streams Sections 0..5 (Pass 2A) directly to `SeedSink`
 /// and then streams optional Sections 6..8 (Pass 2B) directly to `SeedSink` without any temporary
-/// locator `PartFile`. Produces bytes bit-for-bit identical to [`SeedWriter`].
+/// locator file. Produces bytes bit-for-bit identical to [`SeedWriter`].
 pub(crate) struct StreamingSeedWriter {
     shape: SeedFileShape,
     out: StreamOutput,
@@ -746,12 +669,7 @@ pub(crate) struct StreamingSeedWriter {
 impl StreamingSeedWriter {
     /// Creates a streaming writer targeting a new local file at `path` (zero temporary files).
     pub(crate) fn create_file(path: &Path, shape: SeedFileShape) -> Result<Self, IndexError> {
-        let file = File::create_new(path).at(path)?;
-        let sink = SeedSink::File {
-            file: BufWriter::with_capacity(1 << 20, file),
-            path: path.to_path_buf(),
-        };
-        Self::create(sink, shape)
+        Self::create(SeedSink::file(path)?, shape)
     }
 
     /// Creates a streaming writer targeting an S3 multipart upload (zero local disk/tmpfs).
@@ -771,15 +689,8 @@ impl StreamingSeedWriter {
         if !PAGE_BITS.contains(&shape.page_bits) {
             return Err(IndexError::Input("pages must be 64 bytes to 64 KiB".into()));
         }
-        let mut out = StreamOutput {
-            sink,
-            written: 0,
-            digest: Sha256::new(),
-        };
-        out.write_header_placeholder()?;
-        let page = 1u64 << shape.page_bits;
-        let main_start = HEADER_BYTES.next_multiple_of(page);
-        out.pad_to(main_start)?;
+        let out = StreamOutput::new(sink, shape.page_bits)?;
+        let main_start = out.written;
         Ok(Self {
             shape,
             out,
@@ -967,28 +878,11 @@ impl StreamingSeedWriter {
         } else {
             self.sections[4] = (self.out.written, 0);
         }
-        // Section 5: sketch directory.
-        {
-            let at = self.out.written.next_multiple_of(8);
-            self.out.pad_to(at)?;
-            let mut hasher = crc32fast::Hasher::new();
-            let mut write_dir = |bytes: &[u8]| -> Result<(), IndexError> {
-                hasher.update(bytes);
-                self.out.write_bytes(bytes)
-            };
-            main_sketch.table.write_with(&mut write_dir)?;
-            if let Some(part) = &overflow_sketch {
-                part.table.write_with(&mut write_dir)?;
-            }
-            write_u32_slice(&main_sketch.page_crcs, &mut write_dir)?;
-            if let Some(part) = &overflow_sketch {
-                write_u32_slice(&part.page_crcs, &mut write_dir)?;
-            }
-            write_u32_slice(&offsets_page_crcs, &mut write_dir)?;
-            write_u32_slice(&color_sets_page_crcs, &mut write_dir)?;
-            self.sections[5] = (at, self.out.written - at);
-            self.crcs[5] = hasher.finalize();
-        }
+        (self.sections[5], self.crcs[5]) = self.out.write_directory(
+            &main_sketch,
+            overflow_sketch.as_ref(),
+            &[&offsets_page_crcs, &color_sets_page_crcs],
+        )?;
         self.main_sketch_pages = main_sketch.table.page_count() as u32;
         self.overflow_sketch_pages = overflow_sketch
             .as_ref()
@@ -1118,23 +1012,8 @@ impl StreamingSeedWriter {
             } else {
                 self.sections[7] = (self.out.written, 0);
             }
-            let dir_at = self.out.written.next_multiple_of(8);
-            self.out.pad_to(dir_at)?;
-            let mut hasher = crc32fast::Hasher::new();
-            let mut write_dir = |bytes: &[u8]| -> Result<(), IndexError> {
-                hasher.update(bytes);
-                self.out.write_bytes(bytes)
-            };
-            loc.table.write_with(&mut write_dir)?;
-            if let Some(ov) = &ov_loc {
-                ov.table.write_with(&mut write_dir)?;
-            }
-            write_u32_slice(&loc.page_crcs, &mut write_dir)?;
-            if let Some(ov) = &ov_loc {
-                write_u32_slice(&ov.page_crcs, &mut write_dir)?;
-            }
-            self.sections[8] = (dir_at, self.out.written - dir_at);
-            self.crcs[8] = hasher.finalize();
+            (self.sections[8], self.crcs[8]) =
+                self.out.write_directory(&loc, ov_loc.as_ref(), &[])?;
             (
                 loc.table.page_count() as u32,
                 ov_loc.as_ref().map_or(0, |ov| ov.table.page_count() as u32),
@@ -1178,46 +1057,6 @@ impl StreamingSeedWriter {
         let header_crc = crc32fast::hash(&header[..HEADER_CRC_AT]);
         header[HEADER_CRC_AT..].copy_from_slice(&header_crc.to_le_bytes());
         self.out.finish_with_header(&header)
-    }
-}
-
-struct Output {
-    file: BufWriter<File>,
-    written: u64,
-    digest: Sha256,
-}
-
-impl Output {
-    fn write_header_placeholder(&mut self) -> std::io::Result<()> {
-        self.file.write_all(&ZERO_PAGE[..SEED_HEADER_BYTES])?;
-        self.written = HEADER_BYTES;
-        Ok(())
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) -> std::io::Result<()> {
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        self.file.write_all(bytes)?;
-        self.digest.update(bytes);
-        self.written += bytes.len() as u64;
-        Ok(())
-    }
-
-    fn pad_to(&mut self, at: u64) -> std::io::Result<()> {
-        let padding = at.saturating_sub(self.written);
-        write_zeros(padding, |zeros| self.write_bytes(zeros))
-    }
-
-    fn copy_file(&mut self, mut file: File) -> std::io::Result<()> {
-        let mut buffer = vec![0u8; 1 << 20];
-        loop {
-            let read = file.read(&mut buffer)?;
-            if read == 0 {
-                return Ok(());
-            }
-            self.write_bytes(&buffer[..read])?;
-        }
     }
 }
 
