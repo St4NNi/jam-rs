@@ -1613,6 +1613,38 @@ impl SeedFile {
             .as_ref()
     }
 
+    /// Copy the requested colors into the query so retaining its hits cannot pin a batch.
+    pub(crate) fn read_shared_colors<'a>(
+        &self,
+        ids: &[ColorSetId],
+        cached: impl Fn(ColorSetId) -> Option<&'a [u32]>,
+    ) -> Result<ColorSets, IndexError> {
+        let missing: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|&id| cached(id).is_none())
+            .collect();
+        if missing.len() == ids.len() {
+            return self.read_color_sets(missing);
+        }
+        self.source.version()?;
+        let fresh = self.read_color_sets(missing)?;
+        let mut sets = ColorSets {
+            ids: ids.to_vec(),
+            starts: Vec::with_capacity(ids.len() + 1),
+            entries: Vec::with_capacity(ids.len()),
+        };
+        sets.starts.push(0);
+        for &id in ids {
+            let entries = cached(id)
+                .or_else(|| fresh.entries(id))
+                .ok_or_else(|| IndexError::format("missing color set"))?;
+            sets.entries.extend_from_slice(entries);
+            sets.starts.push(sets.entries.len());
+        }
+        Ok(sets)
+    }
+
     /// Reads the color sets with these ids. Singletons (`id < entries`) are answered directly in
     /// RAM with zero I/O; multi-entry sets are located via Elias-Fano block offsets.
     pub fn read_color_sets(

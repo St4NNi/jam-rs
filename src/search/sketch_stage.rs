@@ -11,6 +11,8 @@ use crate::FastMap;
 use crate::index::{ColorSetId, ColorSets, SeedFile, StoredSeed};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Distinct query k-mers that one parallel step looks up or expands.
@@ -153,21 +155,22 @@ pub fn sketch_stage(
     limits: SketchLimits,
     control: SearchControl<'_>,
 ) -> Result<SketchOutcome, SearchError> {
-    sketch_stage_known(seed_file, query, &[], bound, limits, control)
+    sketch_stage_known(seed_file, query, &[], None, bound, limits, control)
 }
 
 /// As `sketch_stage`, with the stored seeds of some seed keys found already (`known`, ascending
 /// by key, as `keep_found_filtered` gives them), whose buckets are not read again.
-pub fn sketch_stage_known(
+pub(super) fn sketch_stage_known(
     seed_file: &SeedFile,
     query: &QueryKmers,
     known: &[(u64, StoredSeed)],
+    cache: Option<&ColorCache>,
     bound: &CoverageBound,
     limits: SketchLimits,
     control: SearchControl<'_>,
 ) -> Result<SketchOutcome, SearchError> {
     let started = Instant::now();
-    let found = find_known_seeds(seed_file, query, known, control)?;
+    let found = find_known_seeds(seed_file, query, known, cache, control)?;
     let mut work = SketchWork {
         query_kmers: query.kmers(),
         lookups: query.lookups(),
@@ -290,7 +293,62 @@ pub fn find_query_seeds(
     query: &QueryKmers,
     control: SearchControl<'_>,
 ) -> Result<FoundSeeds, SearchError> {
-    find_known_seeds(seed_file, query, &[], control)
+    find_known_seeds(seed_file, query, &[], None, control)
+}
+
+type ColorSlot = OnceLock<(ColorSetId, Box<[u32]>)>;
+
+/// Slots never change owners. Collisions and sets that do not fit use normal reads.
+#[derive(Debug)]
+pub(super) struct ColorCache {
+    slots: Box<[ColorSlot]>,
+    remaining: AtomicU64,
+}
+
+impl ColorCache {
+    pub(super) fn new(bytes: u64) -> Option<Self> {
+        let count = bytes as usize / (2 * size_of::<ColorSlot>());
+        (count > 0).then(|| Self {
+            slots: (0..count).map(|_| OnceLock::new()).collect(),
+            remaining: AtomicU64::new(bytes - (count * size_of::<ColorSlot>()) as u64),
+        })
+    }
+
+    fn slot(&self, id: ColorSetId) -> &ColorSlot {
+        &self.slots[id.0 as usize % self.slots.len()]
+    }
+
+    #[cfg(test)]
+    pub(super) fn populated(&self) -> bool {
+        self.slots.iter().any(|slot| slot.get().is_some())
+    }
+
+    fn get(&self, id: ColorSetId) -> Option<&[u32]> {
+        let (stored, entries) = self.slot(id).get()?;
+        (*stored == id).then_some(entries)
+    }
+
+    fn read(&self, file: &SeedFile, ids: &[ColorSetId]) -> Result<ColorSets, SearchError> {
+        let sets = file.read_shared_colors(ids, |id| self.get(id))?;
+        for &id in ids {
+            let slot = self.slot(id);
+            if u64::from(id.0) < file.entry_count() || slot.get().is_some() {
+                continue;
+            }
+            if let Some(entries) = sets.entries(id) {
+                let bytes = size_of_val(entries) as u64;
+                let reserved =
+                    self.remaining
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |room| {
+                            room.checked_sub(bytes)
+                        });
+                if reserved.is_ok() && slot.set((id, entries.into())).is_err() {
+                    self.remaining.fetch_add(bytes, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(sets)
+    }
 }
 
 /// Number of overflow-filter probes to prefetch ahead when filtering query seeds in batches.
@@ -303,6 +361,7 @@ fn find_known_seeds(
     seed_file: &SeedFile,
     query: &QueryKmers,
     known: &[(u64, StoredSeed)],
+    cache: Option<&ColorCache>,
     control: SearchControl<'_>,
 ) -> Result<FoundSeeds, SearchError> {
     let distinct = query.distinct();
@@ -340,7 +399,10 @@ fn find_known_seeds(
         .par_chunks(CHUNK_SEEDS)
         .map(|ids| {
             control.check()?;
-            Ok(seed_file.read_color_sets(ids.iter().copied())?)
+            match cache {
+                Some(cache) => cache.read(seed_file, ids),
+                None => Ok(seed_file.read_color_sets(ids.iter().copied())?),
+            }
         })
         .collect::<Result<Vec<_>, SearchError>>()?;
     Ok(FoundSeeds {
@@ -679,6 +741,31 @@ mod tests {
     }
 
     #[test]
+    fn colors_stay_bounded() {
+        let directory = tempfile::tempdir().unwrap();
+        let entry = random_bases(&mut rng(436), 2_000);
+        let entries = vec![vec![entry]; 24];
+        let shard = gated_shard(directory.path(), &entries);
+        let file = shard.seed_file();
+        let multi = ColorSetId(entries.len() as u32);
+        let ids = [ColorSetId(0), multi];
+        let small = ColorCache::new(2 * size_of::<ColorSlot>() as u64).unwrap();
+        let cache = ColorCache::new(1024).unwrap();
+        assert!(!cache.populated());
+        let first = cache.read(file, &ids).unwrap();
+        let after = cache.remaining.load(Ordering::Relaxed);
+        assert_eq!(cache.get(multi).unwrap().len(), entries.len());
+        let second = cache.read(file, &ids).unwrap();
+        assert_eq!(cache.remaining.load(Ordering::Relaxed), after);
+        let uncached = small.read(file, &ids).unwrap();
+        assert!(!small.populated());
+        for id in ids {
+            assert_eq!(first.entries(id), second.entries(id));
+            assert_eq!(first.entries(id), uncached.entries(id));
+        }
+    }
+
+    #[test]
     fn known_seeds_merge() {
         let directory = tempfile::tempdir().unwrap();
         let entry = random_bases(&mut rng(0x700), 12_000);
@@ -700,7 +787,7 @@ mod tests {
                 .step_by(stride)
                 .map(|&(seed, stored)| (query.distinct()[seed as usize].hash, stored))
                 .collect();
-            let found = find_known_seeds(file, &query, &known, control).unwrap();
+            let found = find_known_seeds(file, &query, &known, None, control).unwrap();
             assert_eq!(found.entries(), expected.entries());
         }
     }

@@ -22,7 +22,7 @@ use super::query::{
 };
 use super::seed_mismatches::{LookupPlan, lookup_plan, search_bound, target_length};
 use super::sketch_stage::{
-    CHUNK_SEEDS, PossibleEntry, SketchLimits, SketchWork, held_seed, held_seeds_sorted,
+    CHUNK_SEEDS, ColorCache, PossibleEntry, SketchLimits, SketchWork, held_seed, held_seeds_sorted,
     keep_found_filtered, sketch_stage_known,
 };
 use super::times::{PartStart, PartTime, SearchTimes};
@@ -156,6 +156,7 @@ struct HeldSeeds {
     held: Vec<(u64, StoredSeed)>,
     bits: HeldBits,
     lookups: Vec<Mutex<Option<SharedBatch>>>,
+    colors: Option<ColorCache>,
     bytes: u64,
 }
 
@@ -769,11 +770,20 @@ impl<'a> Searcher<'a> {
                 })
                 .collect();
             let lookups = batch.queries.into_iter().map(Mutex::new).collect();
+            let multis = held
+                .iter()
+                .filter(|(_, seed)| u64::from(seed.color_set.0) >= file.entry_count())
+                .count();
+            let color_bytes = limit
+                .saturating_sub(bytes as u64)
+                .min(4 << 20)
+                .min(multis as u64 * 128);
             let seeds = Arc::new(Mutex::new(Some(Arc::new(HeldSeeds {
                 held,
                 bits,
                 lookups,
-                bytes: bytes as u64,
+                colors: ColorCache::new(color_bytes),
+                bytes: bytes as u64 + color_bytes,
             }))));
             let time = start.finish();
             let total: u64 = counts.iter().flatten().sum();
@@ -1075,6 +1085,7 @@ impl<'a> Searcher<'a> {
             self.shard.seed_file(),
             query_kmers,
             known,
+            held.as_ref().and_then(|held| held.colors.as_ref()),
             &bound,
             self.sketch_limits(config),
             control,
@@ -2179,6 +2190,44 @@ mod tests {
                 .iter()
                 .all(Option::is_none)
         );
+    }
+
+    #[test]
+    fn colors_follow_guard() {
+        let directory = tempfile::tempdir().unwrap();
+        let normal = random_bases(&mut rng(439), 800);
+        let repeat = vec![b'A'; 800];
+        let entries = vec![vec![normal.clone(), repeat.clone()]; 2];
+        let shard = test_shard(directory.path(), &entries);
+        let searcher = Searcher::new(&shard).unwrap();
+        let mut config = crate::test_support::search_config(2);
+        config.last_stage = SearchStage::Sketch;
+        let queries = [
+            (&repeat[..], false),
+            (&normal[..], false),
+            (&normal[..], false),
+        ];
+        let limit = 64 << 20;
+        let batch = searcher.prepare_batch(&queries, &config, limit);
+        let prepared = batch[0].as_ref().unwrap();
+        assert!(prepared.held_bytes() <= limit);
+        let held = prepared.held().unwrap();
+        let cache = held.colors.as_ref().unwrap();
+        assert!(!cache.populated());
+        let stop = AtomicBool::new(false);
+        let control = SearchControl {
+            deadline: None,
+            stop: &stop,
+        };
+        for (index, ((query, circular), prepared)) in queries.into_iter().zip(batch).enumerate() {
+            let (sender, _receiver) = std::sync::mpsc::sync_channel(32);
+            let parts = (prepared, None, BatchParts::default());
+            let summary = searcher
+                .search_prepared(query, circular, &config, control, &sender, parts)
+                .unwrap();
+            assert_eq!(summary.sketch.seeds_found > 0, index != 0);
+            assert_eq!(cache.populated(), index != 0);
+        }
     }
 
     #[test]
