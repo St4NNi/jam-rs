@@ -19,7 +19,7 @@ use tokio::runtime::Runtime;
 const BLOCK_BYTES: u64 = 64 << 10;
 /// S3 requests in flight at once when the command line does not say, and the most it may say.
 /// The block cache fetches as many hinted ranges at once, each on a thread of the runtime.
-const REQUESTS: usize = 512;
+const REQUESTS: usize = 256;
 const MAX_REQUESTS: usize = 4096;
 /// Threads of the runtime for other blocking work, such as the disk level of the block cache.
 const OTHER_BLOCKING: usize = 256;
@@ -43,7 +43,7 @@ pub(super) struct CacheArgs {
     /// Disk in the cache directory for pins and the block cache [default: the plan's, else 0]
     #[arg(long, requires = "cache")]
     disk: Option<ByteSize>,
-    /// S3 requests in flight at once, up to 4096 [default: 512]
+    /// S3 requests in flight at once, up to 4096 [default: 256]
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..=MAX_REQUESTS as i64))]
     s3_requests: Option<u16>,
 }
@@ -92,6 +92,7 @@ pub(super) struct ShardStorage {
     fit: usize,
     /// Searches that run at the same time, which the default RAM budget leaves room for.
     searches: usize,
+    pub(super) pinned_searches: Option<usize>,
     /// Maximum anonymous RAM bytes to preload across shards opened in one `open_all` call.
     ram_load: u64,
     /// When true, auto-preload into RAM only for files on network filesystems such as CephFS.
@@ -120,6 +121,7 @@ impl ShardStorage {
             requests: REQUESTS.min(fit),
             fit,
             searches: 1,
+            pinned_searches: None,
             ram_load: 0,
             network_only: false,
             budget: None,
@@ -149,6 +151,10 @@ impl ShardStorage {
     /// Leaves room in the default RAM budget for `searches` searches at the same time.
     pub(super) fn set_searches(&mut self, searches: usize) {
         self.searches = searches;
+    }
+
+    pub(super) fn searches(&self) -> usize {
+        self.searches
     }
 
     /// Sets the automatic RAM preload budget across shards opened by `open_all`.
@@ -276,6 +282,19 @@ impl ShardStorage {
         // again keeps the block cache; its RAM pins stay on disk while the earlier one runs.
         let again = self.cache.is_some();
         if remote && !again {
+            if let (Some(count), Some(cache)) = (self.pinned_searches, &args.cache)
+                && plans.iter().any(|plan| {
+                    plan.pins.iter().any(|pin| {
+                        matches!(pin.part.as_str(), "headers" | "sketch" | "locators")
+                            && plan
+                                .pin_path(cache, pin)
+                                .metadata()
+                                .is_ok_and(|file| file.len() == pin.bytes())
+                    })
+                })
+            {
+                self.searches = count;
+            }
             let budget = self.cache_budget(&plans, args)?;
             self.cache = Some(self.block_cache(budget, args)?);
             self.budget = Some(budget);
@@ -638,15 +657,20 @@ mod tests {
             s3_requests: None,
         };
         let paths = [PathBuf::from("s3://bucket/shard.jam")];
-        let open = |warm_unplanned| {
+        let open = |warm_unplanned: bool| {
             let mut storage = ShardStorage::new().unwrap();
+            if !warm_unplanned {
+                storage.set_searches(4);
+                storage.pinned_searches = Some(8);
+            }
             assert!(storage.s3.set(config.clone()).is_ok());
             storage.open_all(&paths, &args, warm_unplanned).unwrap();
+            storage.searches()
         };
         // A search reads through the block cache alone; a server warms the default plan.
-        open(false);
+        assert_eq!(open(false), 4);
         assert_eq!(Plan::read(&cache, local.digest()).unwrap(), None);
-        open(true);
+        assert_eq!(open(true), 1);
         let plan = Plan::read(&cache, local.digest()).unwrap().unwrap();
         let parts: Vec<(&str, Place)> = (plan.pins.iter())
             .map(|pin| (pin.part.as_str(), pin.place))
@@ -657,10 +681,11 @@ mod tests {
             ("locators", Place::Ram),
         ];
         assert_eq!(parts, all);
+        assert_eq!(open(false), 8);
         // The next start finds the plan and reads the seeds from the pins alone: the seeds file
         // only gets the reads of its header and manifest, which also check it.
         let before = asked.lock().unwrap().len();
-        open(true);
+        assert_eq!(open(true), 1);
         let asked = asked.lock().unwrap();
         let seeds = asked[before..].iter().filter(|k| *k == "shard.jam").count();
         assert_eq!(seeds, 2);

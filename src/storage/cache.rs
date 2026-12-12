@@ -21,13 +21,10 @@ use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 
 /// The largest block size, so that a fetched run of blocks stays small.
 const MAX_BLOCK_BYTES: u64 = 1 << 20;
-/// Most bytes of blocks fetched with one request while most read-ahead places are free, so that
-/// more requests fly; else up to the part size of the source's read cost.
-const FILL_BYTES: u64 = 1 << 20;
 /// Bytes of fetches in flight at once: an eighth of the RAM budget, within these bounds. Each
 /// fetch takes room for its bytes before it reads, so many large parts at once stay bounded.
 const FETCH_ROOM: RangeInclusive<u64> = (32 << 20)..=(1 << 30);
@@ -45,9 +42,6 @@ const DISK_WRITERS: u64 = 4;
 const DISK_BUFFER: u64 = 128 << 20;
 /// The smallest write buffers, the default of foyer.
 const DISK_MIN_BUFFER: u64 = 16 << 20;
-/// Bytes that one block takes in a write buffer of the disk level at most, besides its data:
-/// a header and the key, padded to a page.
-const DISK_OVERHEAD: u64 = 4096;
 /// Hinted ranges per place that may be fetched or wait for a place; a further hint waits until
 /// one of them ends, so hints never pile up without bound.
 const HINTS_PER_PLACE: usize = 4;
@@ -100,10 +94,6 @@ pub struct BlockCache {
     /// The lock of the disk level directory, held while the cache is open; `None` without a
     /// disk level.
     disk_lock: Option<File>,
-    /// Room in the write buffer of the disk level, in bytes. A block takes room before it is
-    /// inserted and gives it back once written, so foyer never drops a write for a full buffer.
-    disk_room: Option<(Arc<Semaphore>, u32)>,
-    pending: Mutex<Option<OwnedSemaphorePermit>>,
     scheduled: Mutex<FastSet<(BlockKey, u64)>>,
     /// Places for hinted ranges fetched ahead, if hints fetch at all.
     read_ahead: Option<Arc<Semaphore>>,
@@ -132,12 +122,13 @@ impl BlockCache {
     ) -> Result<Arc<Self>, StorageError> {
         let block_bytes = checked_block_bytes(config.block_bytes)?;
         let mut storage = HybridCacheBuilder::new()
-            .with_policy(HybridCachePolicy::WriteOnInsertion)
+            .with_policy(HybridCachePolicy::WriteOnEviction)
+            .with_flush_on_close(true)
             .memory(config.ram_bytes as usize)
             .with_weighter(|_: &BlockKey, block: &Vec<u8>| block.len().max(MIN_CHARGE))
             .storage()
             .with_spawner(Spawner::from(runtime.clone()));
-        let (mut lock, mut disk_room) = (None, None);
+        let mut lock = None;
         if let Some(disk) = &config.disk {
             lock = Some(lock_directory(disk)?);
             let device = FsDeviceBuilder::new(&disk.directory)
@@ -145,9 +136,6 @@ impl BlockCache {
                 .build()?;
             let writers = (disk.bytes >> 30).clamp(1, DISK_WRITERS);
             let buffers = Self::write_buffers(disk.bytes);
-            // Each writer has a buffer of its share; all room fits the buffer of one writer.
-            let room = u32::try_from(buffers / writers).unwrap_or(u32::MAX);
-            disk_room = Some((Arc::new(Semaphore::new(room as usize)), room));
             storage = storage
                 .with_io_engine_config(PsyncIoEngineConfig::new())
                 .with_engine_config(
@@ -164,8 +152,6 @@ impl BlockCache {
             block_bytes,
             ram_bytes: config.ram_bytes,
             disk_lock: lock,
-            disk_room,
-            pending: Mutex::default(),
             scheduled: Mutex::default(),
             read_ahead: (config.read_ahead > 0)
                 .then(|| Arc::new(Semaphore::new(config.read_ahead))),
@@ -204,20 +190,9 @@ impl BlockCache {
         })
     }
 
-    /// Keep a full part for long spans. A run fits half a writer buffer so two
-    /// groups can alternate between inserting and draining.
-    fn batch(&self, file: FileKey, length: u64) -> u64 {
-        let mut blocks = file.batch();
-        if length < file.part_bytes
-            && let Some(places) = &self.read_ahead
-            && places.available_permits() * 2 > self.places
-        {
-            blocks = blocks.min(FILL_BYTES / file.block_bytes);
-        }
-        if let Some((_, room)) = self.disk_room {
-            blocks = blocks.min(u64::from(room) / 2 / (file.block_bytes + DISK_OVERHEAD));
-        }
-        blocks
+    /// Fetch one source part at a time within the reserved RAM for reads.
+    fn batch(&self, file: FileKey) -> u64 {
+        file.batch()
             .min(u64::from(self.fetch_room.1) / file.block_bytes)
             .max(1)
     }
@@ -271,12 +246,19 @@ impl BlockCache {
         mut consume: impl FnMut(u64, &[Block]),
     ) -> io::Result<()> {
         let last = *blocks.end();
+        // A foreground stream larger than RAM can overrun the eviction writer.
+        // Let it drain between parts. Background hints never wait on disk writes.
+        let oversized =
+            self.disk_lock.is_some() && last - *blocks.start() >= self.ram_bytes / file.block_bytes;
         for start in blocks.step_by(batch as usize) {
             let end = last.min(start + batch - 1);
             consume(
                 start,
                 &self.fill_async(inner, file, start, end, true).await?,
             );
+            if oversized && end < last {
+                self.blocks.storage().wait().await;
+            }
         }
         Ok(())
     }
@@ -391,14 +373,6 @@ impl BlockCache {
         if bytes.len() as u64 != stop - start {
             return Err(super::past_the_end());
         }
-        let charge = bytes.len() as u64 + run.len() as u64 * DISK_OVERHEAD;
-        let permit = match &self.disk_room {
-            Some((room, _)) => Arc::clone(room)
-                .acquire_many_owned(charge as u32)
-                .await
-                .ok(),
-            None => None,
-        };
         // A slice would keep the entire part alive after all its other blocks left RAM.
         if run.len() == 1 {
             run[0] = Some(self.blocks.insert(file.block(first), bytes.into()));
@@ -406,24 +380,6 @@ impl BlockCache {
             for (at, chunk) in bytes.chunks(file.block_bytes as usize).enumerate() {
                 let key = file.block(first + at as u64);
                 run[at] = Some(self.blocks.insert(key, chunk.to_vec()));
-            }
-        }
-        if let (Some(permit), Some((_, capacity))) = (permit, &self.disk_room) {
-            let mut pending = lock(&self.pending);
-            match pending.as_mut() {
-                Some(group) => group.merge(permit),
-                None => *pending = Some(permit),
-            }
-            if pending
-                .as_ref()
-                .is_some_and(|group| group.num_permits() >= *capacity as usize / 2)
-            {
-                let group = pending.take();
-                let blocks = self.blocks.clone();
-                self.runtime.spawn(async move {
-                    blocks.storage().wait().await;
-                    drop(group);
-                });
             }
         }
         Ok(())
@@ -440,7 +396,7 @@ impl BlockCache {
             digest: file,
             version,
             block_bytes,
-            part_bytes: FILL_BYTES,
+            part_bytes: ReadCost::Local.part_bytes(),
         };
         for block in 0..size.div_ceil(block_bytes) {
             self.blocks.remove(&file.block(block));
@@ -479,7 +435,7 @@ impl ReadAt for CachedSource {
             return Ok(());
         }
         let file = self.versioned()?;
-        let part = self.cache.batch(file, end - offset) * file.block_bytes;
+        let part = self.cache.batch(file) * file.block_bytes;
         let second = (offset / file.block_bytes * file.block_bytes).saturating_add(part);
         if self.cache.read_ahead.is_some() && second < end {
             self.will_need(second, (end - second).min(PARTS_AHEAD * part));
@@ -488,20 +444,82 @@ impl ReadAt for CachedSource {
     }
 
     fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
-        if ranges.is_empty() {
-            return Ok(());
+        match ranges {
+            [] => return Ok(()),
+            [(offset, buffer)] => return self.read_exact_at(*offset, buffer),
+            _ => {}
         }
         let file = self.versioned()?;
+        let mut parts = Vec::new();
+        for (offset, buffer) in ranges {
+            checked_end(*offset, buffer.len(), self.size())?;
+            let mut rest = &mut **buffer;
+            let mut at = *offset;
+            while !rest.is_empty() {
+                let start = (at % file.block_bytes) as usize;
+                let length = rest.len().min(file.block_bytes as usize - start);
+                let (out, tail) = rest.split_at_mut(length);
+                parts.push(BlockPart {
+                    number: at / file.block_bytes,
+                    start,
+                    out,
+                });
+                rest = tail;
+                at += length as u64;
+            }
+        }
+        parts.sort_unstable_by_key(|part| part.number);
         let limit = match self.cache.places {
             0 => PARTS_AHEAD as usize,
             places => places,
         };
-        self.cache.runtime.block_on(
-            stream::iter(ranges)
-                .map(|(offset, buffer)| self.read(file, *offset, buffer))
+        self.cache.runtime.block_on(async {
+            let mut missing = Vec::new();
+            let total = parts.len();
+            let mut reads = stream::iter(parts)
+                .map(|part| async move { (self.cache.find(file.block(part.number)).await, part) })
+                .buffered(limit);
+            while let Some((block, mut part)) = reads.next().await {
+                match block {
+                    Some(block) => part.copy(&block),
+                    None => missing.push(part),
+                }
+            }
+            count_blocks((total - missing.len()) as u64, 0);
+            let gap = self.inner.read_cost().join_gap() / file.block_bytes;
+            let batch = self.cache.batch(file);
+            let mut runs = Vec::new();
+            let mut rest = missing.as_mut_slice();
+            while let Some(first) = rest.first() {
+                let start = first.number;
+                let mut end = start;
+                let mut count = 1;
+                for part in &rest[1..] {
+                    if part.number - start >= batch || part.number - end > gap + 1 {
+                        break;
+                    }
+                    end = part.number;
+                    count += 1;
+                }
+                let (run, tail) = rest.split_at_mut(count);
+                runs.push(self.cache.fill_batches(
+                    self.inner.as_ref(),
+                    file,
+                    start..=end,
+                    batch,
+                    |first, blocks| {
+                        for part in &mut *run {
+                            part.copy(&blocks[(part.number - first) as usize]);
+                        }
+                    },
+                ));
+                rest = tail;
+            }
+            stream::iter(runs)
                 .buffer_unordered(limit)
-                .try_for_each(|()| async { Ok(()) }),
-        )
+                .try_for_each(|()| async { Ok(()) })
+                .await
+        })
     }
 
     fn size(&self) -> u64 {
@@ -530,7 +548,7 @@ impl ReadAt for CachedSource {
         if offset >= end {
             return;
         }
-        let (block_bytes, batch) = (file.block_bytes, cache.batch(file, end - offset));
+        let (block_bytes, batch) = (file.block_bytes, cache.batch(file));
         let last = (end - 1) / block_bytes;
         // Each batch of blocks is fetched on its own, so long ranges use many requests at once.
         for start in (offset / block_bytes..=last).step_by(batch as usize) {
@@ -578,7 +596,7 @@ impl CachedSource {
         let block_bytes = file.block_bytes;
         let blocks = offset / block_bytes..=(end - 1) / block_bytes;
         let mut written = 0;
-        let batch = self.cache.batch(file, end - offset);
+        let batch = self.cache.batch(file);
         self.cache
             .fill_batches(self.inner.as_ref(), file, blocks, batch, |first, batch| {
                 for (at, block) in batch.iter().enumerate() {
@@ -599,6 +617,19 @@ impl CachedSource {
             version,
             ..self.file
         })
+    }
+}
+
+struct BlockPart<'a> {
+    number: u64,
+    start: usize,
+    out: &'a mut [u8],
+}
+
+impl BlockPart<'_> {
+    fn copy(&mut self, block: &Block) {
+        self.out
+            .copy_from_slice(&block[self.start..self.start + self.out.len()]);
     }
 }
 

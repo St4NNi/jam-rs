@@ -121,7 +121,7 @@ fn batches_stay_bounded() {
     let mut out = vec![0; data.len()];
     cached.read_exact_at(0, &mut out).unwrap();
     assert_eq!(out, data);
-    assert!(largest.load(Ordering::SeqCst) as u64 <= FILL_BYTES);
+    assert!(largest.load(Ordering::SeqCst) as u64 <= ReadCost::Local.part_bytes());
 }
 
 /// Bytes that cost much per read, as on S3.
@@ -190,6 +190,35 @@ fn reads_match_source() {
     let mut out = vec![0; 10];
     other.read_exact_at(0, &mut out).unwrap();
     assert_eq!(out, other_data[..10]);
+}
+
+#[test]
+fn joined_request_ranges() {
+    let data = random_bytes(&mut rng(234), 5 << 20);
+    let mut source = Watched::new(data.clone());
+    source.cost = ReadCost::Request;
+    let reads = source.reads.clone();
+    let config = CacheConfig {
+        read_ahead: 8,
+        ..CacheConfig::new(32 << 20, 64 << 10)
+    };
+    let cache = BlockCache::open(&config, runtime()).unwrap();
+    let cached = cache.wrap(Arc::new(source), DIGEST, None).unwrap();
+    let mut large = vec![0; 3 << 20];
+    let mut overlap = [0; 10];
+    let mut last = [0; 17];
+    let at = (3 << 20) + (256 << 10);
+    for _ in 0..2 {
+        cached
+            .read_ranges_at(&mut [(at, &mut last), (8, &mut overlap), (0, &mut large)])
+            .unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(large == data[..3 << 20]);
+        assert_eq!(overlap, data[8..18]);
+        assert_eq!(last, data[at as usize..at as usize + 17]);
+    }
+    cached.read_exact_at(0, &mut large).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -307,7 +336,7 @@ fn hints_stay_bounded() {
     let cached = cache.wrap(Arc::new(source), DIGEST, None).unwrap();
     // Each hint is one batch; the fifth waits until the first has been fetched.
     for batch in 0..5u64 {
-        cached.will_need(batch * FILL_BYTES, 4096);
+        cached.will_need(batch * ReadCost::Local.part_bytes(), 4096);
     }
     assert!(reads.load(Ordering::SeqCst) >= 1);
     wait_until(&reads, 5);
@@ -374,7 +403,7 @@ fn disk_serves_evicted() {
 fn disk_outlives_process() {
     let data = random_bytes(&mut rng(6), 40_960);
     let directory = tempfile::tempdir().unwrap();
-    // RAM holds every block, so only writing on insertion puts them on disk.
+    // RAM holds every block, so closing must flush entries that were never evicted.
     let config = CacheConfig {
         ram_bytes: 1 << 20,
         ..disk_config(directory.path())

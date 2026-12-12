@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 const EVENT_QUEUE: usize = 64;
 /// Shards searched at the same time when one is on S3, so many requests are in flight.
 const S3_SHARDS_AT_ONCE: usize = 4;
+const PINNED_SHARDS: usize = 8;
 
 /// The most bases that a batch of queries keeps queued, one query longer than this alone. The
 /// queued bases are read after the free RAM of the run, so they come out of the 1.5 GiB that
@@ -87,7 +88,7 @@ pub struct SearchArgs {
     #[arg(short, long)]
     threads: Option<usize>,
     /// Shards searched at the same time, each with its threads, which mostly wait for S3 then;
-    /// records are still written in shard order [default: 4 when a shard is on S3, else 1]
+    /// records are still written in shard order [default: 8 with S3 pins, 4 on cold S3, else 1]
     #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
     shards_at_once: Option<u16>,
     /// Seconds after which the search of each query stops
@@ -248,6 +249,9 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     };
     let mut storage = ShardStorage::new()?;
     storage.set_searches(at_once);
+    if on_s3 && args.shards_at_once.is_none() {
+        storage.pinned_searches = Some(PINNED_SHARDS);
+    }
     let initial_free = hooks.free.map_or_else(free_room, |free| free());
     let preload = super::memory::search_budget(initial_free);
     if preload > 0
@@ -266,6 +270,7 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
             open_shards(&inputs.shards, &mut storage, &args.cache)
         })?
     };
+    let at_once = storage.searches();
     if let Some(line) = storage.budget_line().filter(|_| args.verbose > 0) {
         eprintln!("{line}");
     }
