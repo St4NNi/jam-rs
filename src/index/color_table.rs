@@ -3,6 +3,8 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
+use super::IndexError;
+use super::seed_file::encode_color_set;
 use crate::FastMap;
 use crate::storage::lock;
 use integer_encoding::VarInt;
@@ -303,8 +305,20 @@ pub(crate) struct LocalColorCounter {
 }
 
 impl LocalColorCounter {
+    pub(crate) fn count(
+        &mut self,
+        members: &[u32],
+        entries: u32,
+        scratch: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
+        if encode_members(members, entries, scratch)?.is_none() {
+            self.add(scratch, 1);
+        }
+        Ok(())
+    }
+
     /// Adds `delta` occurrences of the encoded multi-entry color set `bytes`.
-    pub(crate) fn add(&mut self, bytes: &[u8], delta: u64) {
+    fn add(&mut self, bytes: &[u8], delta: u64) {
         let hash = hash64(bytes);
         self.add_hashed(bytes, hash, delta);
     }
@@ -581,9 +595,12 @@ impl ColorTable {
         self.locs.len()
     }
 
-    /// The entries of the shard: the ids below are its singletons, and its sets encode against it.
-    pub(crate) fn entries(&self) -> u32 {
-        self.base_id
+    pub(crate) fn id_of(&self, members: &[u32], scratch: &mut Vec<u8>) -> Result<u32, IndexError> {
+        if let Some(singleton) = encode_members(members, self.base_id, scratch)? {
+            return Ok(singleton);
+        }
+        self.lookup(scratch)
+            .ok_or_else(|| IndexError::format("a color set changed between two reads"))
     }
 
     /// Encoded bytes of the multi-entry color set at `rank`.
@@ -610,7 +627,7 @@ impl ColorTable {
 
     /// Looks up the assigned color-set id (`base_id + rank`) of `bytes`, verifying exact byte
     /// equality against the arena.
-    pub(crate) fn lookup(&self, bytes: &[u8]) -> Option<u32> {
+    fn lookup(&self, bytes: &[u8]) -> Option<u32> {
         let cap = self.slots.len();
         if cap == 0 {
             return None;
@@ -633,6 +650,23 @@ impl ColorTable {
             }
         }
     }
+}
+
+/// Singletons use their entry id directly. Shared sets use the same bytes in both passes.
+fn encode_members(
+    members: &[u32],
+    entries: u32,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<u32>, IndexError> {
+    if members.is_empty() || members.iter().any(|&entry| entry >= entries) {
+        return Err(IndexError::format("color set"));
+    }
+    if let [entry] = members {
+        return Ok(Some(*entry));
+    }
+    scratch.clear();
+    encode_color_set(members, entries, scratch);
+    Ok(None)
 }
 
 #[derive(Clone)]

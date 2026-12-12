@@ -7,7 +7,7 @@ use super::bits::BitWriter;
 use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
 use super::manifest::{Parameters, choose_bucket_bits};
-use super::seed_file::{OverflowFilter, encode_color_set};
+use super::seed_file::OverflowFilter;
 use super::seed_writer::{SeedFileShape, SeedWriter, WrittenSeeds};
 use super::{AtPath, IndexError};
 use crate::FastMap;
@@ -583,11 +583,7 @@ fn count_color_sets(
                         &mut scratch.entries,
                         |_, set_entries, group| {
                             seeds += 1;
-                            if set_entries.len() > 1 {
-                                encoded.clear();
-                                encode_color_set(set_entries, entries as u32, encoded);
-                                local.add(encoded, 1);
-                            }
+                            local.count(set_entries, entries as u32, encoded)?;
                             for rec in group {
                                 *local_entries.entry(rec.entry).or_default() += 1;
                             }
@@ -705,15 +701,7 @@ fn encode_unit(
         let (mut seed_pairs, mut pair_locations, mut values) = (Vec::new(), Vec::new(), Vec::new());
         let mut keys = Vec::new();
         for_each_key(group, &mut key_entries, |key, entries, records| {
-            let id = if entries.len() == 1 {
-                entries[0]
-            } else {
-                set.clear();
-                encode_color_set(entries, colors.entries(), &mut set);
-                colors
-                    .lookup(&set)
-                    .ok_or_else(|| IndexError::format("a color set changed between two reads"))?
-            };
+            let id = colors.id_of(entries, &mut set)?;
             seeds.push((key & ((1 << check_bits) - 1), id));
             if record_keys {
                 keys.push(key);

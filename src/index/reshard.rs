@@ -9,9 +9,7 @@ use super::index_file::{INDEX_FILE, INDEX_FORMAT_VERSION, IndexFile, ShardRecord
 use super::manifest::{
     FORMAT_VERSION, FileRecord, Manifest, Parameters, check_names, choose_bucket_bits, sha256_hex,
 };
-use super::seed_file::{
-    ColorSetId, OverflowFilter, PinnedColors, SeedFile, check_parameters, encode_color_set,
-};
+use super::seed_file::{ColorSetId, OverflowFilter, PinnedColors, SeedFile, check_parameters};
 use super::seed_writer::{SeedFileShape, StreamingSeedWriter};
 use super::sequence_file::{
     INDEX_EXTENSION, Piece, Place, place_entries, sequence_file_names, write_sequence_files,
@@ -1882,12 +1880,7 @@ fn count_tier(
                 |_, members| {
                     seeds += 1;
                     merge_entries(&inputs, members, &mut merged_entries);
-                    if merged_entries.len() > 1 {
-                        encoded.clear();
-                        encode_color_set(&merged_entries, entries, &mut encoded);
-                        local.add(&encoded, 1);
-                    }
-                    Ok(())
+                    local.count(&merged_entries, entries, &mut encoded)
                 },
             )?;
             seed_counter.fetch_add(seeds, Ordering::Relaxed);
@@ -2010,15 +2003,7 @@ fn encode_sketch_slice(
             }
             cur_bucket = Some(bucket);
             merge_entries(&inputs, members, &mut merged_entries);
-            let id = if merged_entries.len() == 1 {
-                merged_entries[0]
-            } else {
-                set_bytes.clear();
-                encode_color_set(&merged_entries, colors.entries(), &mut set_bytes);
-                colors
-                    .lookup(&set_bytes)
-                    .ok_or_else(|| IndexError::format("a color set changed between two reads"))?
-            };
+            let id = colors.id_of(&merged_entries, &mut set_bytes)?;
             seeds.push((key & check_mask, id));
             if tier.overflow {
                 keys.push(key);
