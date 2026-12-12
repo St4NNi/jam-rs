@@ -400,11 +400,12 @@ impl Shard {
             .filter(|_| sequence.offset.is_multiple_of(packed::BLOCK_BYTES))
             .map(|bits| (bits.clone(), sequence.offset));
         let kept = tables.and_then(|tables| tables.get(self.number, entry));
+        let blocks = tables
+            .filter(|_| network)
+            .and_then(|tables| tables.blocks(self.number, entry));
         let (table, ends) = match kept {
-            Some((table, _)) if !network => {
-                let mut packed = PackedSequence::open(Arc::new(source), table);
-                packed.verified = checked;
-                return Ok(packed);
+            Some((table, _)) if !network && checked.is_none() => {
+                return Ok(PackedSequence::open(Arc::new(source), table));
             }
             Some(kept) => kept,
             None => {
@@ -418,8 +419,7 @@ impl Shard {
         };
         let mut packed = PackedSequence::open_checked(Arc::new(source), table, ends);
         packed.verified = checked;
-        if network && let Some(blocks) = tables.and_then(|tables| tables.blocks(self.number, entry))
-        {
+        if let Some(blocks) = blocks {
             packed.cache = Some((blocks, self.number, entry));
             packed.network = Some((file, sequence.offset));
         }
@@ -672,6 +672,55 @@ mod tests {
         // One pause was left on if the guard did not end its own: nothing would be kept.
         shard.packed(0).unwrap();
         assert!(tables.usage() > 0);
+    }
+
+    #[test]
+    fn packed_reuses_headers() {
+        struct Source(Vec<u8>, ReadCost);
+
+        impl ReadAt for Source {
+            fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+                self.0.read_exact_at(offset, buffer)
+            }
+
+            fn size(&self) -> u64 {
+                self.0.size()
+            }
+
+            fn read_cost(&self) -> ReadCost {
+                self.1
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let built = test_shard(directory.path(), &[vec![random_bases(&mut rng(151), 3000)]]);
+        let bytes = std::fs::read(built.sequence_path(0).unwrap()).unwrap();
+        for cost in [ReadCost::Network, ReadCost::Local] {
+            let tables = Arc::new(ContigTables::new(64 << 20));
+            let options = ShardOptions {
+                tables: Some(tables.clone()),
+                ..Default::default()
+            };
+            let location = Location::File(directory.path().join("shard.jam"));
+            let mut shard = Shard::open_with(&location, &options).unwrap();
+            shard
+                .files
+                .set_sequence(0, Arc::new(Source(bytes.clone(), cost)));
+            if cost == ReadCost::Local {
+                let count = bytes.len().div_ceil(packed::BLOCK_BYTES as usize);
+                shard.verified[0] = Some((0..count).map(|_| AtomicU16::new(0)).collect());
+            }
+            let first = shard.packed(0).unwrap();
+            assert!(first.cache.is_none());
+            assert!(read(&tables.tables).blocks.is_none());
+            let next = shard.packed(0).unwrap();
+            assert_eq!(next.cache.is_some(), cost == ReadCost::Network);
+            assert_eq!(next.verified.is_some(), cost == ReadCost::Local);
+            assert!(Arc::ptr_eq(
+                first.name_ends.get().unwrap(),
+                next.name_ends.get().unwrap()
+            ));
+        }
     }
 
     #[test]

@@ -583,6 +583,11 @@ impl ShardFiles {
         self.location.local_path(&self.files.get(file)?.path)
     }
 
+    #[cfg(test)]
+    pub(super) fn set_sequence(&self, file: usize, source: Arc<dyn ReadAt>) {
+        assert!(self.opened[file].set(source).is_ok());
+    }
+
     /// The source of sequence file `file`, opened once, through the cache if there is one. It
     /// is cached in the checked blocks of the packed sequences, so a window reads few bytes.
     pub(crate) fn sequence(&self, file: usize) -> Result<Arc<dyn ReadAt>, IndexError> {

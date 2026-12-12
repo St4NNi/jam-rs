@@ -89,6 +89,7 @@ const RETAINED_BYTES: usize = 2 << 20;
 const STREAM_BYTES: usize = 4 << 20;
 // Amortize the overflow sketch scan across level-two and indel windows.
 const PAIR_WINDOWS: u64 = 4096;
+const REMOTE_WINDOWS: u64 = 65_536;
 
 thread_local! {
     static READ_BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
@@ -649,11 +650,13 @@ pub struct SeedFile {
     color_sets_pages: VerifiedSection,
     pinned_colors: OnceLock<Option<PinnedColors>>,
     color_reads: AtomicU64,
+    color_calls: AtomicU64,
     locators: Option<PartTable>,
     overflow_locators: Option<PartTable>,
     locator_pages: VerifiedSection,
     overflow_locator_pages: VerifiedSection,
     cold_locators: AtomicU64,
+    locator_calls: AtomicU64,
     warm_limit: OnceLock<u64>,
     warmed: [OnceLock<()>; 2],
     /// The most bytes of one lent span, `MAP_BYTES`.
@@ -880,11 +883,13 @@ impl SeedFile {
             color_sets_pages: VerifiedSection::new(color_sets_page_crcs),
             pinned_colors: OnceLock::new(),
             color_reads: AtomicU64::new(0),
+            color_calls: AtomicU64::new(0),
             locators,
             overflow_locators,
             locator_pages: VerifiedSection::new(locator_page_crcs),
             overflow_locator_pages: VerifiedSection::new(overflow_locator_page_crcs),
             cold_locators: AtomicU64::new(0),
+            locator_calls: AtomicU64::new(0),
             warm_limit: OnceLock::new(),
             warmed: Default::default(),
             map_bytes: MAP_BYTES,
@@ -1018,7 +1023,15 @@ impl SeedFile {
             return;
         }
         let previous = self.pair_windows.fetch_add(windows, Ordering::Relaxed);
-        if previous.saturating_add(windows) >= PAIR_WINDOWS {
+        let section = &self.sections[1];
+        let cost = self
+            .source
+            .read_cost_at(section.start, section.end - section.start);
+        let threshold = match cost {
+            ReadCost::Local => PAIR_WINDOWS,
+            ReadCost::Network | ReadCost::Request => REMOTE_WINDOWS,
+        };
+        if previous.saturating_add(windows) >= threshold {
             // A failed optional scan must leave ordinary checked lookups in charge.
             self.overflow_pairs
                 .get_or_init(|| self.build_pairs().ok().flatten());
@@ -1325,7 +1338,7 @@ impl SeedFile {
         let Some(table) = self.locators.as_ref() else {
             return;
         };
-        if !self.can_warm(6) {
+        if !self.can_warm(6) || self.locator_calls.fetch_add(1, Ordering::Relaxed) == 0 {
             return;
         }
         let split = held.partition_point(|(_, seed)| !seed.overflow);
@@ -1344,7 +1357,7 @@ impl SeedFile {
                 };
                 covered += slot.pages.end.saturating_sub(slot.pages.start.max(end));
                 end = slot.pages.end;
-                if (covered >> self.page_bits) * 5 >= table.page_count() as u64 {
+                if (covered >> self.page_bits) * 2 >= table.page_count() as u64 {
                     self.warm_locator(6);
                     break;
                 }
@@ -1397,7 +1410,13 @@ impl SeedFile {
     }
 
     fn finish_locators(&self, overflow: bool) {
-        if self.cold_locators.load(Ordering::Relaxed) >= 512 {
+        let Some(table) = self.locators.as_ref() else {
+            return;
+        };
+        if self.locator_calls.load(Ordering::Relaxed) >= 4
+            && self.cold_locators.load(Ordering::Relaxed)
+                >= (table.page_count() as u64 / 2).max(512)
+        {
             self.warm_locator(6);
         }
         if overflow && self.warmed[0].get().is_some() {
@@ -1732,12 +1751,12 @@ impl SeedFile {
         if let Some(colors) = self.pinned_colors.get() {
             return colors.as_ref();
         }
-        if self.color_cost() == ReadCost::Local {
+        if self.color_cost() != ReadCost::Network {
             return None;
         }
         let count = count as u64;
         let previous = self.color_reads.fetch_add(count, Ordering::Relaxed);
-        if count < 16 && previous.saturating_add(count) < 64 {
+        if self.color_calls.fetch_add(1, Ordering::Relaxed) < 3 || previous < 2048 {
             return None;
         }
         self.pinned_colors
@@ -3061,7 +3080,13 @@ mod tests {
             let mut large =
                 SeedFile::open(Arc::new(NetworkFile(file.source.clone(), cost))).unwrap();
             large.sections[1].end = large.sections[1].start + (limit << 20) + 1;
-            large.prepare_pairs(PAIR_WINDOWS);
+            if cost != ReadCost::Local {
+                large.prepare_pairs(REMOTE_WINDOWS - 1);
+                assert!(large.overflow_pairs.get().is_none());
+                large.prepare_pairs(1);
+            } else {
+                large.prepare_pairs(PAIR_WINDOWS);
+            }
             assert!(!probe(&large, 2, 0));
             assert!(matches!(large.overflow_pairs.get(), Some(None)));
             assert_eq!(large.page_crc_checks(), 0);
@@ -3239,9 +3264,10 @@ mod tests {
             .collect();
         let small = open(bytes - 1);
         small.prepare_locators(&held);
+        small.prepare_locators(&held);
         assert!(small.warmed[0].get().is_none());
         let file = open(bytes);
-        file.prepare_locators(&[]);
+        file.prepare_locators(&held);
         assert!(file.warmed[0].get().is_none());
         file.prepare_locators(&held);
         let pages = file.locator_pages.crcs.len();
@@ -3251,7 +3277,15 @@ mod tests {
         file.read_locator_buckets(&[0], |_, _| Ok(())).unwrap();
         assert_eq!(file.page_crc_checks(), pages as u64);
         let file = open(bytes);
-        file.cold_locators.store(511, Ordering::Relaxed);
+        for _ in 0..3 {
+            file.prepare_locators(&[]);
+        }
+        let threshold = (pages as u64 / 2).max(512);
+        file.cold_locators.store(threshold, Ordering::Relaxed);
+        file.finish_locators(false);
+        assert!(file.warmed[0].get().is_none());
+        file.prepare_locators(&[]);
+        file.cold_locators.store(threshold - 1, Ordering::Relaxed);
         file.finish_locators(false);
         assert!(file.warmed[0].get().is_none());
         file.read_locator_buckets(&[0], |_, _| Ok(())).unwrap();
@@ -3285,8 +3319,8 @@ mod tests {
             .chain([ColorSetId(0), ColorSetId(18)]);
         let expected = local.read_color_sets(ids.clone()).unwrap();
         let file = open();
-        for _ in 0..63 {
-            let set = file.read_color_sets([ColorSetId(18)]).unwrap();
+        for _ in 0..128 {
+            let set = file.read_color_sets(ids.clone()).unwrap();
             assert_eq!(
                 set.entries(ColorSetId(18)),
                 expected.entries(ColorSetId(18))
@@ -3300,11 +3334,19 @@ mod tests {
             ReadCost::Request,
         )))
         .unwrap();
-        remote.read_color_sets((18..33).map(ColorSetId)).unwrap();
-        assert!(remote.pinned_colors.get().is_none());
-        for source in [file, open(), remote] {
+        let cold = open();
+        for source in [&cold, &remote] {
+            for _ in 0..3 {
+                assert!(source.hot_colors(2048).is_none());
+            }
+        }
+        for source in [&file, &cold, &remote] {
             let read = source.read_color_sets(ids.clone()).unwrap();
-            assert!(matches!(source.pinned_colors.get(), Some(Some(_))));
+            if source.color_cost() == ReadCost::Network {
+                assert!(matches!(source.pinned_colors.get(), Some(Some(_))));
+            } else {
+                assert!(source.pinned_colors.get().is_none());
+            }
             assert_eq!(read.ids, expected.ids);
             assert_eq!(read.starts, expected.starts);
             assert_eq!(read.entries, expected.entries);

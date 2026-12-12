@@ -797,11 +797,11 @@ impl Blocks {
         let names = bytes / 5;
         Self {
             bases: foyer::CacheBuilder::new(bytes - names)
-                .with_shards(1)
+                .with_shards(if bytes - names >= 1 << 20 { 16 } else { 1 })
                 .with_weighter(|_: &BlockKey, data: &Arc<[u8]>| data.len() + 64)
                 .build(),
             names: foyer::CacheBuilder::new(names)
-                .with_shards(1)
+                .with_shards(if names >= 1 << 20 { 8 } else { 1 })
                 .with_weighter(|_: &BlockKey, data: &Arc<[Vec<u8>]>| name_weight(data))
                 .build(),
         }

@@ -249,7 +249,15 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     let mut storage = ShardStorage::new()?;
     storage.set_searches(at_once);
     let initial_free = hooks.free.map_or_else(free_room, |free| free());
-    storage.set_ram_load(super::memory::search_budget(initial_free), true);
+    let preload = super::memory::search_budget(initial_free);
+    if preload > 0
+        && inputs.shards.iter().any(|path| {
+            !is_s3(path) && crate::storage::LocalFile::open(path).is_ok_and(|file| file.is_ceph())
+        })
+        && multiple_queries(inputs.query)
+    {
+        storage.set_ram_load(preload, true);
+    }
     let shards = {
         let extra = args
             .cache
@@ -888,6 +896,17 @@ fn batch_keys(bytes: u64) -> u64 {
     bytes / 32
 }
 
+// Only peek through a separate reader for regular files. Pipes must be consumed once.
+fn multiple_queries(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(mut reader) = needletail::parse_fastx_file(path) else {
+        return false;
+    };
+    (0..2).all(|_| matches!(reader.next(), Some(Ok(_))))
+}
+
 /// Calls `search` with batches of query records (name, the first word of the id, and bases), in
 /// file order, and whether they share a lookup pass, and sums the incomplete queries it returns.
 /// A batch holds queries whose estimated filtered lookups sum to at most the keys
@@ -1300,6 +1319,16 @@ mod tests {
                 .unwrap()
                 .contains("about 1,250 bases.")
         );
+    }
+
+    #[test]
+    fn preload_needs_reuse() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("queries.fa");
+        std::fs::write(&path, b">first\nAA\n").unwrap();
+        assert!(!super::multiple_queries(&path));
+        std::fs::write(&path, b">first\nAA\n>second\nCC\n").unwrap();
+        assert!(super::multiple_queries(&path));
     }
 
     /// Queries with a shared pass fill a batch up to the budget of keys, queries without one

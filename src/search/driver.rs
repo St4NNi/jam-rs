@@ -922,8 +922,8 @@ impl<'a> Searcher<'a> {
                 masked: &masked,
                 slot: shared_slot.unwrap_or(&own_slot),
             });
+            let seeds = self.shard.seed_file();
             let query_kmers = {
-                let seeds = self.shard.seed_file();
                 // The stored seeds of the held keys, so stage 1 reads no bucket again.
                 let mut known = Vec::new();
                 let shared_lookups = shared.and_then(|shared| lock(&shared.lookups).clone());
@@ -995,6 +995,9 @@ impl<'a> Searcher<'a> {
                     return Ok(summary);
                 }
             };
+            if held.is_none() && config.last_stage != SearchStage::Sketch {
+                seeds.prepare_locators(&own_known);
+            }
             let workspace = AlignStageWorkspace::default();
             let passed = Mutex::new(Vec::new());
             let names = self
