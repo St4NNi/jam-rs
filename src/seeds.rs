@@ -520,18 +520,17 @@ impl Seeder {
     /// Calls `emit` for every k-mer with one substitution against a k-mer of the query (3 k per
     /// query k-mer), at the start of the query k-mer, so a seed with one mismatch is found too.
     pub fn query_neighbours(&self, query: &[u8], mut emit: impl FnMut(Kmer)) {
-        let k = usize::from(self.scheme.k);
         kmers(query, self.scheme.k, |code| {
-            for base in 0..k {
-                for change in 1..4u64 {
-                    emit(self.query_kmer(KmerCode {
-                        forward: code.forward ^ (change << (2 * (k - 1 - base))),
-                        reverse: code.reverse ^ (change << (2 * base)),
-                        ..code
-                    }));
-                }
-            }
+            self.substitutions(code, &mut emit)
         });
+    }
+
+    fn substitutions(&self, code: KmerCode, emit: &mut impl FnMut(Kmer)) {
+        for base in 0..usize::from(self.scheme.k) {
+            for change in 1..4u64 {
+                emit(self.query_kmer(code.changed(self.keys.flank, base, change)));
+            }
+        }
     }
 
     /// Calls `emit` for every k-mer with two substitutions against a k-mer of the query (9 k (k - 1)
@@ -561,75 +560,67 @@ impl Seeder {
     /// Calls `emit` for every k-mer one indel away from the query at a start of the query: a
     /// base inserted into, or removed from, the inside of k bases. With `substituted`, also every
     /// k-mer one substitution away from those.
-    pub fn query_neighbours_indel(&self, query: &[u8], substituted: bool, emit: impl FnMut(Kmer)) {
-        self.indel_neighbours(query, 0..query.len(), substituted, emit);
+    #[cfg(test)]
+    pub fn query_neighbours_indel(
+        &self,
+        query: &[u8],
+        substituted: bool,
+        mut emit: impl FnMut(Kmer),
+    ) {
+        for start in 0..query.len() {
+            self.query_neighbours_indel_at(&query[start..], substituted, |mut kmer| {
+                kmer.position = start as u64;
+                emit(kmer);
+            });
+        }
     }
 
-    /// As `query_neighbours_indel`, for the first start of `query` only.
+    /// Calls `emit` for each internal indel at the first start, optionally with one substitution.
     pub fn query_neighbours_indel_at(
         &self,
         query: &[u8],
         substituted: bool,
-        emit: impl FnMut(Kmer),
-    ) {
-        self.indel_neighbours(query, 0..1, substituted, emit);
-    }
-
-    /// The k-mers one indel away (and with `substituted` one substitution more) at `starts`.
-    fn indel_neighbours(
-        &self,
-        query: &[u8],
-        starts: Range<usize>,
-        substituted: bool,
         mut emit: impl FnMut(Kmer),
     ) {
         let k = usize::from(self.scheme.k);
-        let codes: Vec<u8> = query.iter().map(|&byte| CODE[usize::from(byte)]).collect();
-        let clean = |range: Range<usize>| {
-            range.end <= codes.len() && codes[range].iter().all(|&code| code != OTHER)
+        if let Some(window) = QueryWindow::new(query, k) {
+            window.indels(k, |code| {
+                emit(self.query_kmer(code));
+                if substituted {
+                    self.substitutions(code, &mut emit);
+                }
+            });
+        }
+    }
+
+    /// Emits all keys at the first start, retaining the multiplicity of indel variants.
+    pub(crate) fn emit_lookups(
+        &self,
+        query: &[u8],
+        level: usize,
+        indels: bool,
+        mut emit: impl FnMut(u64),
+    ) {
+        let k = usize::from(self.scheme.k);
+        let Some(window) = QueryWindow::new(query, k) else {
+            return;
         };
-        let mut push = |position: usize, bases: &mut dyn Iterator<Item = u8>| {
-            let forward = bases.fold(0u64, |word, code| (word << 2) | u64::from(code));
-            let reverse = reverse_code(forward, k);
-            let code = KmerCode {
-                position,
-                forward,
-                reverse,
-            };
-            emit(self.query_kmer(code));
-            if substituted {
-                for base in 0..k {
-                    for change in 1..4u64 {
-                        emit(self.query_kmer(KmerCode {
-                            forward: forward ^ (change << (2 * (k - 1 - base))),
-                            reverse: reverse ^ (change << (2 * base)),
-                            position,
-                        }));
-                    }
+        if let Some(forward) = window.exact {
+            let code = KmerCode::first(forward, k);
+            emit(self.query_hash(forward, code.reverse));
+            if level >= 1 {
+                let changes = Substitutions::new(self, code);
+                changes.emit_sub_one(&mut emit);
+                if level >= 2 {
+                    changes.emit_sub_two(&mut emit);
                 }
             }
-        };
-        for start in starts.start..starts.end.min(codes.len()) {
-            if clean(start..start + k - 1) {
-                let kept = &codes[start..start + k - 1];
-                for at in 1..k - 1 {
-                    for added in 0..4u8 {
-                        let mut bases = kept[..at]
-                            .iter()
-                            .copied()
-                            .chain([added])
-                            .chain(kept[at..].iter().copied());
-                        push(start, &mut bases);
-                    }
-                }
-            }
-            if clean(start..start + k + 1) {
-                let longer = &codes[start..start + k + 1];
-                for at in 1..k {
-                    let mut bases = longer[..at].iter().chain(&longer[at + 1..]).copied();
-                    push(start, &mut bases);
-                }
-            }
+        }
+        if level >= 2 && indels {
+            window.indels(k, |code| {
+                emit(self.query_hash(code.forward, code.reverse));
+                Substitutions::new(self, code).emit_sub_one(&mut emit);
+            });
         }
     }
 
@@ -805,6 +796,183 @@ impl Seeder {
     }
 }
 
+/// One start can have insertion neighbours even when its last base is missing or ambiguous.
+struct QueryWindow {
+    kept: u64,
+    exact: Option<u64>,
+    trailing: Option<u64>,
+}
+
+impl QueryWindow {
+    #[inline]
+    fn new(query: &[u8], k: usize) -> Option<Self> {
+        let mut codes = [OTHER; 33];
+        for (code, &byte) in codes[..=k].iter_mut().zip(query) {
+            *code = CODE[usize::from(byte)];
+        }
+        let mut kept = 0;
+        for &code in &codes[..k - 1] {
+            if code == OTHER {
+                return None;
+            }
+            kept = (kept << 2) | u64::from(code);
+        }
+        let exact = (codes[k - 1] != OTHER).then_some((kept << 2) | u64::from(codes[k - 1]));
+        let trailing = (codes[k] != OTHER).then_some(u64::from(codes[k]));
+        Some(Self {
+            kept,
+            exact,
+            trailing,
+        })
+    }
+
+    fn indels(&self, k: usize, mut emit: impl FnMut(KmerCode)) {
+        for at in 1..k - 1 {
+            let shift = 2 * (k - 1 - at);
+            let mask = (1 << shift) - 1;
+            let split = ((self.kept & !mask) << 2) | (self.kept & mask);
+            for added in 0..4 {
+                emit(KmerCode::first(split | (added << shift), k));
+            }
+        }
+        if let (Some(forward), Some(trailing)) = (self.exact, self.trailing) {
+            // At k = 32 the prefix keeps the two bits shifted out of the longer word.
+            let longer = (forward << 2) | trailing;
+            for at in 1..k {
+                let mask = (1 << (2 * (k - at))) - 1;
+                emit(KmerCode::first((forward & !mask) | (longer & mask), k));
+            }
+        }
+    }
+}
+
+struct Substitutions<'a> {
+    seeder: &'a Seeder,
+    code: KmerCode,
+    base_hit: bool,
+    middle_hits: u32,
+    middle: Range<usize>,
+    packed: u64,
+    reversed: bool,
+}
+
+impl<'a> Substitutions<'a> {
+    #[inline]
+    fn new(seeder: &'a Seeder, code: KmerCode) -> Self {
+        let keys = seeder.keys;
+        let center = keys.flank / 2;
+        let mut middle = center..center + 1;
+        let mut middle_hits = 0;
+        let mut base_hit = false;
+        if let Some(gate) = &seeder.gate {
+            middle = center - 3..center + 4;
+            let word = ((code.forward >> keys.rank_flank) & 0x3fff) as usize;
+            base_hit = gate.below_hit(word);
+            for base in 0..RANK_BASES {
+                for change in 1..4 {
+                    let mutated = word ^ (change << (2 * (RANK_BASES - 1 - base)));
+                    middle_hits |= u32::from(gate.below_hit(mutated)) << (base * 3 + change - 1);
+                }
+            }
+        }
+        let reversed = code.forward & keys.middle_high != 0;
+        let packed = keys.strand_word(if reversed { code.reverse } else { code.forward });
+        Self {
+            seeder,
+            code,
+            base_hit,
+            middle_hits,
+            middle,
+            packed,
+            reversed,
+        }
+    }
+
+    #[inline(always)]
+    fn hits(&self, base: usize) -> u32 {
+        if self.middle.contains(&base) {
+            (self.middle_hits >> ((base - self.middle.start) * 3)) & 7
+        } else {
+            u32::from(self.base_hit) * 7
+        }
+    }
+
+    #[inline(always)]
+    fn packed_shift(&self, base: usize) -> usize {
+        let flank = self.seeder.keys.flank;
+        let shift = 2 * if self.reversed { base } else { flank - base };
+        shift - 2 * usize::from(shift > flank)
+    }
+
+    #[inline(always)]
+    fn hash(&self, code: KmerCode, hit: bool) -> u64 {
+        let mut rank = None;
+        if hit && let Some(gate) = &self.seeder.gate {
+            let middle = ((code.forward >> self.seeder.keys.rank_flank) & 0x3fff) as usize;
+            rank = gate
+                .open_rank_rest(code.forward, middle)
+                .filter(|_| self.seeder.passes_entropy(code.forward));
+        }
+        self.seeder.ranked_key(code.forward, code.reverse, rank)
+    }
+
+    fn emit_sub_one(&self, emit: &mut impl FnMut(u64)) {
+        let flank = self.seeder.keys.flank;
+        for base in 0..=flank {
+            let hits = self.hits(base);
+            if flank.is_multiple_of(2) && hits == 0 && base != flank / 2 {
+                let shift = self.packed_shift(base);
+                for change in 1..4 {
+                    emit(self.seeder.mix_strand(self.packed ^ (change << shift)));
+                }
+            } else {
+                for change in 1..4 {
+                    let code = self.code.changed(flank, base, change);
+                    emit(self.hash(code, hits & (1 << (change - 1)) != 0));
+                }
+            }
+        }
+    }
+
+    fn emit_sub_two(&self, emit: &mut impl FnMut(u64)) {
+        let flank = self.seeder.keys.flank;
+        for first in 0..flank {
+            let inside = self.middle.contains(&first);
+            let first_hits = self.hits(first);
+            for second in first + 1..=flank {
+                let other = self.middle.contains(&second);
+                // Only an odd k has a fixed strand when both substitutions miss the center.
+                if flank.is_multiple_of(2) && !inside && !other && !self.base_hit {
+                    let left = self.packed_shift(first);
+                    let right = self.packed_shift(second);
+                    for a in 1..4 {
+                        let packed = self.packed ^ (a << left);
+                        for b in 1..4 {
+                            emit(self.seeder.mix_strand(packed ^ (b << right)));
+                        }
+                    }
+                    continue;
+                }
+                let second_hits = self.hits(second);
+                for a in 1..4 {
+                    let changed = self.code.changed(flank, first, a);
+                    for b in 1..4 {
+                        let code = changed.changed(flank, second, b);
+                        let hash = if inside && other {
+                            self.seeder.query_hash(code.forward, code.reverse)
+                        } else if other {
+                            self.hash(code, second_hits & (1 << (b - 1)) != 0)
+                        } else {
+                            self.hash(code, first_hits & (1 << (a - 1)) != 0)
+                        };
+                        emit(hash);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// A k-mer of a sequence in 2-bit code (A 0, C 1, G 2, T 3), read on both strands.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KmerCode {
@@ -817,6 +985,24 @@ pub struct KmerCode {
 }
 
 impl KmerCode {
+    #[inline(always)]
+    fn first(forward: u64, k: usize) -> Self {
+        Self {
+            position: 0,
+            forward,
+            reverse: reverse_code(forward, k),
+        }
+    }
+
+    #[inline(always)]
+    fn changed(self, flank: usize, base: usize, change: u64) -> Self {
+        Self {
+            forward: self.forward ^ (change << (2 * (flank - base))),
+            reverse: self.reverse ^ (change << (2 * base)),
+            ..self
+        }
+    }
+
     /// The canonical k-mer: the smaller of the k-mer and its reverse complement.
     pub fn canonical(self) -> u64 {
         self.forward.min(self.reverse)

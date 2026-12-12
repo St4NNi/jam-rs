@@ -4,8 +4,9 @@
 
 use super::seed_mismatches::LookupPlan;
 use crate::index::SeedFile;
-use crate::seeds::{KeyWidths, Kmer, Seeder};
+use crate::seeds::{KeyWidths, Seeder, find_non_acgt};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::ops::Range;
 
@@ -29,6 +30,7 @@ pub struct MadeLookups {
 
 impl MadeLookups {
     /// The lookups of these seed keys of the key widths `widths`.
+    #[cfg(test)]
     pub fn of(keys: impl Iterator<Item = u64>, widths: KeyWidths) -> Self {
         let mut made = Self::default();
         keys.for_each(|key| made.count(key, widths));
@@ -87,11 +89,13 @@ impl QueryKmers {
     }
 
     /// As `with_neighbours`, adding every k-mer two substitutions away too.
+    #[cfg(test)]
     pub fn with_two_neighbours(seeder: &Seeder, query: &[u8], circular: bool) -> Self {
         Self::planned(seeder, query, circular, &LookupPlan::full(2))
     }
 
     /// As `with_two_neighbours`, adding every k-mer one indel and at most one substitution away.
+    #[cfg(test)]
     pub fn with_indel_neighbours(seeder: &Seeder, query: &[u8], circular: bool) -> Self {
         Self::planned(seeder, query, circular, &LookupPlan::full(3))
     }
@@ -100,7 +104,7 @@ impl QueryKmers {
     /// query position, and those of the next level at its sampled positions.
     pub fn planned(seeder: &Seeder, query: &[u8], circular: bool, plan: &LookupPlan) -> Self {
         let keep = |_: &mut Vec<(u64, u32)>| Ok::<(), Infallible>(());
-        let kept = Self::filtered(seeder, query, circular, (plan, None), keep);
+        let kept = Self::filtered_with(seeder, query, circular, (plan, LookupFilter::None), keep);
         match kept {
             Ok(kmers) => kmers,
             Err(never) => match never {},
@@ -110,6 +114,7 @@ impl QueryKmers {
     /// As `planned`, making lookups in parallel position batches passed to `keep`, so only kept
     /// lookups stay in memory. With an `index`, lookups rejected by its overflow filter are
     /// dropped as they are made before `keep` runs.
+    #[cfg(test)]
     pub fn filtered<E>(
         seeder: &Seeder,
         query: &[u8],
@@ -147,6 +152,7 @@ impl QueryKmers {
     /// them, the number of query k-mers, and the most bytes held while they were made, which
     /// `lookups_bytes` bounds. They go into one buffer of the bound of the plan; the chunks are
     /// made in waves of one per thread, and each wave is moved into the buffer before the next.
+    #[cfg(test)]
     pub fn all_lookups(
         seeder: &Seeder,
         query: &[u8],
@@ -335,16 +341,19 @@ pub fn lookup_bound(plan: &LookupPlan, length: u64, k: u8) -> u64 {
 
 /// The query with the first k bases appended when it is circular, so the last start has the k + 1
 /// bases of its deletion lookups, and its query k-mers.
-fn scanned(seeder: &Seeder, query: &[u8], circular: bool) -> (Vec<u8>, u64) {
+fn scanned<'a>(seeder: &Seeder, query: &'a [u8], circular: bool) -> (Cow<'a, [u8]>, u64) {
     let k = usize::from(seeder.scheme().k);
-    let mut scanned = query.to_vec();
-    if circular {
-        scanned.extend_from_slice(&query[..k.min(query.len())]);
+    let scanned = if circular {
+        Cow::Owned([query, &query[..k.min(query.len())]].concat())
+    } else {
+        Cow::Borrowed(query)
+    };
+    let (mut exact, mut start) = (0, 0);
+    while start < query.len() {
+        let run = find_non_acgt(&scanned[start..]);
+        exact += run.saturating_sub(k - 1).min(query.len() - start) as u64;
+        start += run + 1;
     }
-    let mut exact = 0;
-    seeder.query_kmers(&scanned, |kmer| {
-        exact += u64::from(kmer.position < query.len() as u64);
-    });
     (scanned, exact)
 }
 
@@ -446,7 +455,10 @@ fn chunk_lookups<'a>(
     let mut sink = LookupSink::new(filter, capacity, seeder.widths());
     let sampled = plan.are_sampled(positions.start as u64..positions.end as u64);
     for (position, sampled) in positions.zip(sampled) {
-        lookups_at(seeder, scanned, plan, (position, sampled), &mut sink);
+        let level = plan.full + usize::from(sampled);
+        seeder.emit_lookups(&scanned[position..], level, plan.indels, |hash| {
+            sink.push(hash, position as u32);
+        });
     }
     sink.finish();
     sink
@@ -593,39 +605,6 @@ pub fn lookups_bytes(lookups: u64, threads: usize, filtered: bool) -> u64 {
         .saturating_mul(size_of::<(u64, u32)>() as u64)
 }
 
-/// Adds to `made` the lookups that `plan` makes at query position `position` (with whether it is
-/// sampled), each on the bases from there alone
-/// (k, or k + 1 for the indel lookups, fewer at the end), so a position gets exactly the lookups
-/// that enumerating the whole query gives it. An indel lookup also starts at the last k - 1 bases.
-fn lookups_at(
-    seeder: &Seeder,
-    scanned: &[u8],
-    plan: &LookupPlan,
-    (position, sampled): (usize, bool),
-    made: &mut LookupSink<'_>,
-) {
-    let k = usize::from(seeder.scheme().k);
-    let bases = &scanned[position..(position + k + 1).min(scanned.len())];
-    let level = plan.full + usize::from(sampled);
-    let mut push = |kmer: Kmer| {
-        if kmer.position == 0 {
-            made.push(kmer.hash, position as u32);
-        }
-    };
-    if bases.len() >= k {
-        seeder.query_kmers(&bases[..k], &mut push);
-        if level >= 1 {
-            seeder.query_neighbours(&bases[..k], &mut push);
-        }
-        if level >= 2 {
-            seeder.query_neighbours_two(&bases[..k], &mut push);
-        }
-    }
-    if level >= 2 && plan.indels {
-        seeder.query_neighbours_indel_at(bases, true, &mut push);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::sketch_stage::held_seeds_filtered;
@@ -641,6 +620,62 @@ mod tests {
             ..SeedScheme::for_window(9, 3)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn emitted_lookups_match() {
+        let mut draws = rng(0x10_0c);
+        for (k, w) in [(9, 3), (21, 10), (25, 10), (31, 10), (32, 7)] {
+            for window in [w, 100] {
+                if k == 32 && window == 100 {
+                    continue;
+                }
+                let seeder = Seeder::new(SeedScheme::for_window(k, window)).unwrap();
+                let mut query = random_bases(&mut draws, usize::from(k) + 4);
+                query[..4].make_ascii_lowercase();
+                for circular in [true, false] {
+                    if !circular {
+                        query[usize::from(k) + 1] = b'N';
+                    }
+                    let (bases, exact) = scanned(&seeder, &query, circular);
+                    assert_eq!(matches!(bases, Cow::Borrowed(_)), !circular);
+                    for level in 0..=3 {
+                        let mut expected = Vec::new();
+                        let mut add = |kmer: crate::seeds::Kmer| {
+                            if kmer.position < query.len() as u64 {
+                                expected.push((kmer.hash, kmer.position as u32));
+                            }
+                        };
+                        seeder.query_kmers(&bases, &mut add);
+                        if level >= 1 {
+                            seeder.query_neighbours(&bases, &mut add);
+                        }
+                        if level >= 2 {
+                            seeder.query_neighbours_two(&bases, &mut add);
+                        }
+                        if level == 3 {
+                            seeder.query_neighbours_indel(&bases, true, &mut add);
+                        }
+                        if level == 0 {
+                            assert_eq!(exact, expected.len() as u64);
+                        }
+                        let (mut got, count, _) = QueryKmers::all_lookups(
+                            &seeder,
+                            &query,
+                            circular,
+                            &LookupPlan::full(level),
+                        );
+                        assert_eq!(exact, count);
+                        expected.sort_unstable();
+                        got.sort_unstable();
+                        assert!(
+                            got == expected,
+                            "k={k} w={window} circular={circular} level={level}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -914,8 +949,12 @@ mod tests {
             let (all, exact, peak) =
                 pool.install(|| QueryKmers::all_lookups(&seeder, &query, false, &plan));
             let (scanned, kmers) = scanned(&seeder, &query, false);
-            let (made, pieces) =
-                make(&seeder, &scanned, (&plan, LookupFilter::None), 0..query.len());
+            let (made, pieces) = make(
+                &seeder,
+                &scanned,
+                (&plan, LookupFilter::None),
+                0..query.len(),
+            );
             assert_eq!(all, pieces);
             let counted = MadeLookups::of(all.iter().map(|lookup| lookup.0), seeder.widths());
             assert_eq!(counted, made);
