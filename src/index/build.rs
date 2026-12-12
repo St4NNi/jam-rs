@@ -15,11 +15,12 @@ use super::seed_writer::WrittenSeeds;
 use super::sequence_file::{
     INDEX_EXTENSION, Piece, Place, place_entries, sequence_file_names, write_sequence_files,
 };
-use super::spill::{SeedSpill, SeedTotals};
+use super::spill::{SeedSpill, SeedTotals, SpillScratch};
 use super::{AtPath, IndexError};
-use crate::seeds::Seeder;
+use crate::seeds::{SeedScratch, Seeder};
 use crate::storage::lock;
 use rayon::prelude::*;
+use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -149,6 +150,7 @@ pub fn build_shard(
             } else {
                 index_files(inputs, &context)?
             };
+            rayon::broadcast(|_| SCANNER.with_borrow_mut(|slot| *slot = None));
             check_names(entries.iter().map(|entry| entry.name.as_str()))?;
             let (index, chunk_paths) = partial.split_last().unwrap_or((&partial[0], &[]));
             let pieces = context.packed.as_deref().unwrap_or(Path::new(""));
@@ -360,7 +362,7 @@ fn index_files(inputs: &[EntryInput], context: &Context) -> Result<Vec<BuiltEntr
     let built = Mutex::new(Vec::with_capacity(inputs.len()));
     let error = Mutex::new(None);
     let work = || {
-        let mut spill_scratch = Vec::new();
+        let mut spill_scratch = SpillScratch::default();
         while !failed.load(Ordering::Relaxed) {
             let Some(&(_, index)) = order.get(next.fetch_add(1, Ordering::Relaxed)) else {
                 return;
@@ -421,7 +423,7 @@ fn index_file(
     input: &EntryInput,
     index: usize,
     context: &Context,
-    spill_scratch: &mut Vec<(u64, u32)>,
+    spill_scratch: &mut SpillScratch,
 ) -> Result<BuiltEntry, IndexError> {
     let mut entry = EntryBuilder::new(context, index);
     let batch_error = BatchError::default();
@@ -489,14 +491,16 @@ fn index_records(inputs: &[EntryInput], context: &Context) -> Result<Vec<BuiltEn
         let entries = round
             .par_iter()
             .enumerate()
-            .with_max_len(1)
-            .map_init(Vec::new, |spill_scratch, (offset, (name, sequence))| {
-                let mut entry = EntryBuilder::new(context, first + offset);
-                if let Some(batch) = entry.add_contig(name, sequence)? {
-                    entry.seed_batch(&batch);
-                }
-                entry.finish(String::from_utf8_lossy(name).into_owned(), spill_scratch)
-            })
+            .map_init(
+                SpillScratch::default,
+                |spill_scratch, (offset, (name, sequence))| {
+                    let mut entry = EntryBuilder::new(context, first + offset);
+                    if let Some(batch) = entry.add_contig(name, sequence)? {
+                        entry.seed_batch(&batch);
+                    }
+                    entry.finish(String::from_utf8_lossy(name).into_owned(), spill_scratch)
+                },
+            )
             .collect::<Result<Vec<_>, IndexError>>()?;
         built.extend(entries);
         round.clear();
@@ -571,10 +575,10 @@ impl<'a> EntryBuilder<'a> {
     }
 
     /// Spills any buffered inline seed records of this entry and frees their buffer.
-    fn flush_records(&mut self, spill_scratch: &mut Vec<(u64, u32)>) -> Result<(), IndexError> {
+    fn flush_records(&mut self, spill_scratch: &mut SpillScratch) -> Result<(), IndexError> {
         self.context
             .spill
-            .push_entry_with_scratch(self.entry, &mut self.records, spill_scratch)
+            .push_buffered(self.entry, &mut self.records, spill_scratch)
     }
 
     /// Seeds and spills a batch on another thread of `scope`, or on this one when too many bases
@@ -584,7 +588,7 @@ impl<'a> EntryBuilder<'a> {
         batch: Batch,
         scope: &rayon::Scope<'s>,
         error: &'s BatchError,
-        spill_scratch: &mut Vec<(u64, u32)>,
+        spill_scratch: &mut SpillScratch,
     ) -> Result<(), IndexError>
     where
         'a: 's,
@@ -621,7 +625,7 @@ impl<'a> EntryBuilder<'a> {
     fn finish(
         mut self,
         name: String,
-        spill_scratch: &mut Vec<(u64, u32)>,
+        spill_scratch: &mut SpillScratch,
     ) -> Result<BuiltEntry, IndexError> {
         self.flush_records(spill_scratch)?;
         self.records = Vec::new();
@@ -658,13 +662,22 @@ fn seed_batch(context: &Context, batch: &Batch, records: &mut Vec<(u64, u32)>) {
     }
 }
 
+// A build owns its Rayon pool. File, record and handed-off batches use the same
+// scheme, and no scanner borrow spans a Rayon scheduling point.
+thread_local! {
+    static SCANNER: RefCell<Option<SeedScratch>> = const { RefCell::new(None) };
+}
+
 /// Adds the seed records of a contig that starts at `start` in the entry.
 fn seed_contig(context: &Context, start: u64, sequence: &[u8], records: &mut Vec<(u64, u32)>) {
     let bin_bits = context.parameters.bin_bits;
-    context.seeder.seeds(sequence, |seed| {
-        let bin = ((start + seed.position) >> bin_bits) as u32;
-        let location = SeedLocation { bin };
-        records.push((seed.hash, location.value()));
+    SCANNER.with_borrow_mut(|slot| {
+        let scratch = slot.get_or_insert_with(|| SeedScratch::new(context.parameters.scheme));
+        context.seeder.seeds_into(sequence, scratch, |seed| {
+            let bin = ((start + seed.position) >> bin_bits) as u32;
+            let location = SeedLocation { bin };
+            records.push((seed.hash, location.value()));
+        });
     });
 }
 

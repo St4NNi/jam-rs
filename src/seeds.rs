@@ -186,6 +186,8 @@ pub struct Seeder {
     scheme: SeedScheme,
     /// Bitset of whether a k-mer passes the entropy limit, by its count of A, C and G (T is the rest).
     passes: Vec<u64>,
+    /// Every composition with at most this many of each base passes.
+    safe_max: u8,
     /// The rank gate of the main tier of open-closed seeds with k <= w.
     gate: Option<Box<RankGate>>,
     /// Bits of the keys of each tier.
@@ -215,13 +217,17 @@ impl Seeder {
         let side = k + 1;
         let total = side * side * side;
         let mut passes = vec![0u64; total.div_ceil(64)];
+        let mut safe_max = scheme.k;
         for a in 0..=k {
             for c in 0..=k - a {
                 for g in 0..=k - a - c {
-                    let entropy = shannon_entropy([a, c, g, k - a - c - g], k);
-                    if entropy >= scheme.min_entropy {
+                    let counts = [a, c, g, k - a - c - g];
+                    if shannon_entropy(counts, k) >= scheme.min_entropy {
                         let idx = (a * side + c) * side + g;
                         passes[idx >> 6] |= 1u64 << (idx & 63);
+                    } else {
+                        let largest = a.max(c).max(g).max(counts[3]);
+                        safe_max = safe_max.min(largest as u8 - 1);
                     }
                 }
             }
@@ -232,6 +238,7 @@ impl Seeder {
         Ok(Self {
             scheme,
             passes,
+            safe_max,
             gate,
             widths,
             keys: KeyPacking::new(k),
@@ -341,28 +348,40 @@ impl Seeder {
     /// mod-minimizer among the k-mers above the entropy limit of each window of w k-mers of a clean
     /// run, or of a run shorter than one. Seeds of low-complexity stretches follow.
     pub fn seeds(&self, contig: &[u8], emit: impl FnMut(Kmer)) {
-        self.seeds_with(contig, simd::has_avx2(), emit);
+        self.seeds_into(contig, &mut SeedScratch::new(self.scheme), emit);
     }
 
-    /// As `seeds`, with or without AVX2.
-    fn seeds_with(&self, contig: &[u8], use_avx2: simd::Avx2Flag, mut emit: impl FnMut(Kmer)) {
+    pub(crate) fn seeds_into(
+        &self,
+        contig: &[u8],
+        scratch: &mut SeedScratch,
+        emit: impl FnMut(Kmer),
+    ) {
+        self.seeds_with(contig, scratch, simd::has_avx2(), emit);
+    }
+
+    fn seeds_with(
+        &self,
+        contig: &[u8],
+        scratch: &mut SeedScratch,
+        use_avx2: simd::Avx2Flag,
+        mut emit: impl FnMut(Kmer),
+    ) {
         let k = usize::from(self.scheme.k);
-        let mut scan = BlockScan::new(self.scheme);
-        let mut low = LowRuns {
-            minimizer: StreamingMinimizer::new(usize::from(self.scheme.w)),
-            seeds: Vec::new(),
-            passing: false,
-        };
+        let SeedScratch { scan, low } = scratch;
+        low.seeds.clear();
+        low.minimizer.reset();
+        low.passing = false;
         let mut start = 0;
         while start < contig.len() {
             let end = start + simd::scan_bases(&contig[start..], use_avx2);
             if end - start >= k {
                 let run = &contig[start..end];
-                self.open_closed(run, start, &mut emit, &mut low, &mut scan, use_avx2);
+                self.open_closed(run, start, &mut emit, low, scan, use_avx2);
             }
             start = end + 1;
         }
-        for entry in low.seeds {
+        for &entry in &low.seeds {
             emit(self.low_seed(entry, contig));
         }
     }
@@ -686,7 +705,7 @@ impl Seeder {
                     let Some(best) = scan.window_kmer(at) else {
                         continue;
                     };
-                    let Some(best) = scan.passes[best]
+                    let Some(best) = (scan.all_pass || scan.passes[best])
                         .then_some(best)
                         .or_else(|| scan.passing_kmer(at))
                     else {
@@ -716,7 +735,7 @@ impl Seeder {
         emit: &mut impl FnMut(Kmer),
     ) {
         let w = scan.w;
-        let held = |at: &usize| at % w < kmers && scan.passes[at % w];
+        let held = |at: &usize| at % w < kmers && (scan.all_pass || scan.passes[at % w]);
         let orders = &scan.orders;
         let Some(least) = (0..orders.len()).filter(held).map(|at| orders[at]).min() else {
             return;
@@ -732,7 +751,7 @@ impl Seeder {
     /// k <= w its anchor order is the rank of its middle 7-mer when it opens the gate.
     #[inline]
     fn emit_kmer(&self, scan: &BlockScan, at: usize, offset: usize, emit: &mut impl FnMut(Kmer)) {
-        debug_assert!(scan.passes[at]);
+        debug_assert!(scan.all_pass || scan.passes[at]);
         let (forward, reverse) = code_pair(&scan.codes[at..], scan.k);
         let order = scan.orders[at];
         let rank = (order < self.scheme.gate_ranks).then_some(order);
@@ -750,21 +769,34 @@ impl Seeder {
         let k = scan.k;
         let delta = |code: u8| COUNT_DELTA[usize::from(code & 3)];
         let codes = &scan.codes;
-        scan.passes.resize(codes.len() + 1 - k, true);
-        let mut all_pass = true;
-        if self.scheme.min_entropy != 0.0 {
+        scan.all_pass = true;
+        if self.safe_max < self.scheme.k {
+            // Each byte holds at most 32. Adding the bias sets its high bit exactly above
+            // the safe count and cannot carry into the next byte.
+            let bias = 0x0101_0101 * u32::from(127 - self.safe_max);
             let mut counts: u32 = codes[..k - 1].iter().map(|&code| delta(code)).sum();
-            for ((pass, &incoming), &outgoing) in
-                scan.passes.iter_mut().zip(&codes[k - 1..]).zip(codes)
-            {
+            for (at, (&incoming, &outgoing)) in codes[k - 1..].iter().zip(codes).enumerate() {
                 counts += delta(incoming);
-                let (a, c, g) = (counts & 0xff, (counts >> 8) & 0xff, (counts >> 16) & 0xff);
-                *pass = self.passes_counts(a as usize, c as usize, g as usize);
-                all_pass &= *pass;
+                let pass = (counts + bias) & 0x8080_8080 == 0
+                    || self.passes_counts(
+                        (counts & 255) as usize,
+                        ((counts >> 8) & 255) as usize,
+                        ((counts >> 16) & 255) as usize,
+                    );
                 counts -= delta(outgoing);
+                if scan.all_pass {
+                    if pass {
+                        continue;
+                    }
+                    scan.all_pass = false;
+                    scan.passes.clear();
+                    scan.passes.reserve(codes.len() + 1 - k);
+                    scan.passes.resize(at, true);
+                }
+                scan.passes.push(pass);
             }
         }
-        if all_pass {
+        if scan.all_pass {
             low.passing = true;
             low.minimizer.reset();
             return;
@@ -1731,6 +1763,25 @@ const _: () = assert!(BLOCK_WINDOWS + u16::MAX as usize + 32 <= simd::INDEX_MASK
 /// order of `simd::anchor_orders` (class 3), so such k-mers yield to the others in a window.
 const LOW_ORDER: u16 = 0x7fff;
 
+/// Reusable contig buffers for one seed scheme.
+pub(crate) struct SeedScratch {
+    scan: BlockScan,
+    low: LowRuns,
+}
+
+impl SeedScratch {
+    pub(crate) fn new(scheme: SeedScheme) -> Self {
+        Self {
+            scan: BlockScan::new(scheme),
+            low: LowRuns {
+                minimizer: StreamingMinimizer::new(usize::from(scheme.w)),
+                seeds: Vec::new(),
+                passing: false,
+            },
+        }
+    }
+}
+
 /// The seeds of the low-complexity stretches of a contig: the minima of full windows of k-mers
 /// below the entropy limit, and that of a clean run that holds no other k-mer.
 struct LowRuns {
@@ -1754,6 +1805,7 @@ struct BlockScan {
     codes: Vec<u8>,
     /// Whether each k-mer of the block reaches the entropy limit.
     passes: Vec<bool>,
+    all_pass: bool,
     quads: Vec<u8>,
     ranks: Vec<u16>,
     /// The least rank of the `half` 7-mers from each 7-mer on.
@@ -1787,6 +1839,7 @@ impl BlockScan {
             half: (anchor - RANK_BASES) / 2,
             codes: Vec::new(),
             passes: Vec::new(),
+            all_pass: true,
             quads: Vec::new(),
             ranks: Vec::new(),
             sides: Vec::new(),

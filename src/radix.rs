@@ -96,47 +96,58 @@ pub(crate) fn sort_positions(records: &mut [(u64, u32)]) {
     }
 }
 
-/// Stable least-significant-byte passes over the varying bytes of each key.
+/// Wider digits save passes on large partitions. Keep small histograms for shorter runs.
 pub(crate) fn sort_keys<T: Copy>(records: &mut [T], scratch: &mut Vec<T>, key: impl Fn(&T) -> u64) {
-    let first = key(&records[0]);
-    let mut key_diff = 0u64;
-    for record in &records[1..] {
-        key_diff |= key(record) ^ first;
+    if records.len() >= 4_096 {
+        sort_digits::<_, 2048, 6>(records, scratch, key);
+    } else {
+        sort_digits::<_, 256, 8>(records, scratch, key);
     }
-    if key_diff == 0 {
-        return;
-    }
+}
 
-    let mut shifts = [0; 8];
-    let mut passes = 0;
-    for shift in (0..64).step_by(8) {
-        if (key_diff >> shift) & 0xff != 0 {
-            shifts[passes] = shift;
-            passes += 1;
-        }
-    }
-    let shifts = &shifts[..passes];
-    let mut histograms = [[0u32; 256]; 8];
+fn sort_digits<T: Copy, const BUCKETS: usize, const PASSES: usize>(
+    records: &mut [T],
+    scratch: &mut Vec<T>,
+    key: impl Fn(&T) -> u64,
+) {
+    let bits = BUCKETS.ilog2();
+    let mask = (BUCKETS - 1) as u64;
+    let first = key(&records[0]);
+    let mut varying = 0u64;
+    let mut histograms = [[0u32; BUCKETS]; PASSES];
     for record in records.iter() {
         let value = key(record);
-        for (index, &shift) in shifts.iter().enumerate() {
-            histograms[index][((value >> shift) & 0xff) as usize] += 1;
+        varying |= value ^ first;
+        for (digit, counts) in histograms.iter_mut().enumerate() {
+            counts[((value >> (digit as u32 * bits)) & mask) as usize] += 1;
         }
+    }
+    if varying == 0 {
+        return;
     }
     if scratch.len() < records.len() {
         scratch.resize(records.len(), records[0]);
     }
     let buffer = &mut scratch[..records.len()];
     let mut in_scratch = false;
-    for (&shift, offsets) in shifts.iter().zip(&mut histograms) {
-        prefix_sum_256(offsets);
+    for (digit, offsets) in histograms.iter_mut().enumerate() {
+        let shift = digit as u32 * bits;
+        if (varying >> shift) & mask == 0 {
+            continue;
+        }
+        let mut sum = 0u32;
+        for slot in offsets.iter_mut() {
+            let count = *slot;
+            *slot = sum;
+            sum += count;
+        }
         let (source, destination): (&[T], &mut [T]) = if in_scratch {
             (buffer, records)
         } else {
             (records, buffer)
         };
         for record in source {
-            let bucket = ((key(record) >> shift) & 0xff) as usize;
+            let bucket = ((key(record) >> shift) & mask) as usize;
             destination[offsets[bucket] as usize] = *record;
             offsets[bucket] += 1;
         }
@@ -144,17 +155,6 @@ pub(crate) fn sort_keys<T: Copy>(records: &mut [T], scratch: &mut Vec<T>, key: i
     }
     if in_scratch {
         records.copy_from_slice(buffer);
-    }
-}
-
-/// Converts a 256-bucket frequency histogram into exclusive prefix sums in place.
-#[inline]
-fn prefix_sum_256(hist: &mut [u32; 256]) {
-    let mut sum = 0u32;
-    for slot in hist.iter_mut() {
-        let count = *slot;
-        *slot = sum;
-        sum += count;
     }
 }
 

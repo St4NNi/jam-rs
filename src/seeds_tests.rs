@@ -15,6 +15,7 @@ impl Seeder {
         Self {
             scheme,
             passes: Vec::new(),
+            safe_max: 0,
             gate: None,
             widths,
             keys: KeyPacking::new(10),
@@ -1138,7 +1139,12 @@ fn seeds_match_reference() {
                 "{scheme:?} {length}"
             );
             let mut portable = Vec::new();
-            seeder.seeds_with(&contig, simd::portable(), |seed| portable.push(seed));
+            seeder.seeds_with(
+                &contig,
+                &mut SeedScratch::new(scheme),
+                simd::portable(),
+                |seed| portable.push(seed),
+            );
             assert_eq!(portable, found, "{scheme:?} {length}");
             seeds += found.len();
             let low = |seed: &&Kmer| {
@@ -1185,14 +1191,50 @@ fn blocks_match_reference() {
             broken[at] = b'N';
         }
         contigs.push(broken);
+        contigs.push(Vec::new());
+        contigs.push(random_bases(&mut draws, BLOCK_WINDOWS * 2));
+        let mut scratch = SeedScratch::new(scheme);
         for contig in &contigs {
             let mut found = Vec::new();
             seeder.seeds(contig, |seed| found.push(seed));
             let expected = reference_seeds(&seeder, contig);
             assert_eq!(found, expected, "{scheme:?} length {}", contig.len());
             let mut portable = Vec::new();
-            seeder.seeds_with(contig, simd::portable(), |seed| portable.push(seed));
+            seeder.seeds_with(contig, &mut scratch, simd::portable(), |seed| {
+                portable.push(seed)
+            });
             assert_eq!(portable, expected, "{scheme:?} length {}", contig.len());
+            let mut reused = Vec::new();
+            seeder.seeds_into(contig, &mut scratch, |seed| reused.push(seed));
+            assert_eq!(reused, expected, "{scheme:?} length {}", contig.len());
+        }
+    }
+}
+
+#[test]
+fn entropy_safe_maximum() {
+    for (k, w) in [(9, 10), (21, 10), (25, 100), (32, 23)] {
+        for minimum in [0.0, 0.5, 1.0, 1.5, 1.9, 2.0] {
+            let seeder = Seeder::build(scheme(k, w, minimum)).unwrap();
+            let k = usize::from(k);
+            let bound = usize::from(seeder.safe_max);
+            let mut exact = bound == k;
+            for a in 0..=k {
+                for c in 0..=k - a {
+                    for g in 0..=k - a - c {
+                        let largest = a.max(c).max(g).max(k - a - c - g);
+                        let pass = seeder.passes_counts(a, c, g);
+                        assert!(largest > bound || pass);
+                        exact |= largest == bound + 1 && !pass;
+                    }
+                }
+            }
+            assert!(exact);
+            if minimum == 0.0 {
+                assert_eq!(bound, k);
+            } else if k == 25 && minimum == 1.0 {
+                assert_eq!(bound, 12);
+            }
         }
     }
 }

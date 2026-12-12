@@ -45,6 +45,13 @@ struct SpillRecord {
     location: u32,
 }
 
+/// Buffers shared by both tiers and successive batches of an entry worker.
+#[derive(Default)]
+pub(crate) struct SpillScratch {
+    radix: Vec<(u64, u32)>,
+    bytes: Vec<u8>,
+}
+
 /// Reusable per-thread buffers for reading and radix-sorting spill partitions.
 #[derive(Default)]
 struct SpillReadScratch {
@@ -147,32 +154,37 @@ impl SeedSpill {
         entry: u32,
         records: &mut Vec<(u64, u32)>,
     ) -> Result<(), IndexError> {
-        let mut scratch = Vec::new();
-        self.push_entry_with_scratch(entry, records, &mut scratch)
+        self.push_buffered(entry, records, &mut SpillScratch::default())
     }
 
-    /// As [`Self::push_entry`], reusing `scratch` as the LSD radix-sort ping-pong buffer.
-    pub(crate) fn push_entry_with_scratch(
+    /// As [`Self::push_entry`], reusing the worker's sort and output buffers.
+    pub(crate) fn push_buffered(
         &self,
         entry: u32,
         records: &mut Vec<(u64, u32)>,
-        scratch: &mut Vec<(u64, u32)>,
+        scratch: &mut SpillScratch,
     ) -> Result<(), IndexError> {
         if records.is_empty() {
             return Ok(());
         }
-        radix_sort_key_locs(records, scratch);
+        radix_sort_key_locs(records, &mut scratch.radix);
         records.dedup();
         let split = records.partition_point(|&(key, _)| !self.widths.is_overflow(key));
         let (main, overflow) = records.split_at(split);
-        self.push_tier(entry, main, 0)?;
-        self.push_tier(entry, overflow, 1)?;
+        self.push_tier(entry, main, 0, &mut scratch.bytes)?;
+        self.push_tier(entry, overflow, 1, &mut scratch.bytes)?;
         records.clear();
         Ok(())
     }
 
     /// Spills the records of one tier, ascending by key, as runs in the files their keys pick.
-    fn push_tier(&self, entry: u32, records: &[(u64, u32)], tier: usize) -> Result<(), IndexError> {
+    fn push_tier(
+        &self,
+        entry: u32,
+        records: &[(u64, u32)],
+        tier: usize,
+        bytes: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
         let split = self.splits[tier];
         let (paths, writers) = (&self.paths[tier], &self.writers[tier]);
         let prefix = |record: &(u64, u32)| self.widths.payload(record.0) >> split.rest();
@@ -181,7 +193,6 @@ impl SeedSpill {
             _ => MAX_OVERFLOW_RUN,
         };
         let high = split.high();
-        let mut bytes = Vec::new();
         for group in records.chunk_by(|a, b| prefix(a) == prefix(b)) {
             let top = prefix(&group[0]);
             let file = (top >> split.part_bits) as usize;
@@ -197,13 +208,13 @@ impl SeedSpill {
                     bytes.extend_from_slice(&packed.to_le_bytes());
                 }
                 if high != 0 {
-                    let mut writer = BitWriter::new(&mut bytes);
+                    let mut writer = BitWriter::new(bytes);
                     for &(key, _) in chunk {
                         writer.push(self.widths.payload(key) >> 32, high);
                     }
                     writer.finish();
                 }
-                lock(&writers[file]).write_all(&bytes).at(&paths[file])?;
+                lock(&writers[file]).write_all(bytes).at(&paths[file])?;
             }
         }
         Ok(())
@@ -832,7 +843,7 @@ mod tests {
 
     #[test]
     fn equal_key_partition() {
-        let records: Vec<_> = (0..1024)
+        let records: Vec<_> = (0..4_096)
             .rev()
             .map(|index| SpillRecord {
                 key: 42,
@@ -853,7 +864,7 @@ mod tests {
         let mut random = rng(0x5a11_0001);
         let mut scratch = Vec::new();
         // Empty, single, below threshold, boundary, medium, and large random slices.
-        for len in [0usize, 1, 2, 17, 255, 256, 257, 1_000, 12_345] {
+        for len in [0usize, 1, 2, 17, 255, 256, 257, 4_095, 4_096, 12_345] {
             // Main-partition pattern: constant top 12 bits, 32 varying key bits.
             let prefix = 0xabc_u64 << 32;
             let main: Vec<SpillRecord> = (0..len)
@@ -900,7 +911,7 @@ mod tests {
         assert_spill_radix_matches(same, &mut scratch);
 
         // Full 64-bit random keys + full 32-bit entry and location.
-        let full: Vec<SpillRecord> = (0..2_048)
+        let full: Vec<SpillRecord> = (0..8_192)
             .map(|_| SpillRecord {
                 key: random.random::<u64>(),
                 entry: random.random::<u32>(),
@@ -915,7 +926,7 @@ mod tests {
         let mut random = rng(0x5a11_0002);
         let mut scratch = Vec::new();
         // Empty, small, threshold boundary, medium, and large overflow-mixed tagged keys.
-        for len in [0usize, 1, 2, 100, 511, 512, 513, 2_000, 15_000] {
+        for len in [0usize, 1, 2, 100, 511, 512, 513, 4_095, 4_096, 15_000] {
             let mixed: Vec<(u64, u32)> = (0..len)
                 .map(|_| {
                     let overflow = u64::from(random.random_range(0..4u32) == 0) << 63;
