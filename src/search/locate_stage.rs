@@ -196,15 +196,15 @@ fn locate(
 }
 
 /// Shard::hint_entries orders headers and base ranges together by file and offset.
-/// Refill half the window on expensive stores to merge across small batches while
+/// Refill half the window on request stores to merge across small batches while
 /// keeping the other half in flight. No hint goes past the original lookahead.
 pub(super) fn prefetch_batch(taken: usize, entries: usize, cost: ReadCost) -> Option<Range<usize>> {
     if taken == 0 {
         return Some(0..entries.min(ENTRIES_AHEAD));
     }
     let batch = match cost {
-        ReadCost::Local => 32,
-        ReadCost::Network | ReadCost::Request => ENTRIES_AHEAD / 2,
+        ReadCost::Local | ReadCost::Network => 32,
+        ReadCost::Request => ENTRIES_AHEAD / 2,
     };
     let start = taken + ENTRIES_AHEAD - batch;
     (taken.is_multiple_of(batch) && start < entries).then(|| start..(start + batch).min(entries))
@@ -249,7 +249,7 @@ pub(super) const DEFAULT_FREQUENT_PAIR_BUDGET: usize = 8_000_000;
 /// Prefetches all main and overflow locator buckets referenced by `stored` (which must be sorted
 /// by `(overflow, bucket, place)`) in one coalesced batch before parallel chunk reads begin.
 fn prefetch_locator_buckets(seed_file: &SeedFile, stored: &[(StoredSeed, u32)]) {
-    if stored.is_empty() || seed_file.locator_cost() == ReadCost::Local {
+    if stored.is_empty() || seed_file.locator_cost() != ReadCost::Request {
         return;
     }
     let split = stored.partition_point(|(seed, _)| !seed.overflow);
@@ -258,6 +258,26 @@ fn prefetch_locator_buckets(seed_file: &SeedFile, stored: &[(StoredSeed, u32)]) 
     let mut overflow_buckets: Vec<u32> = stored[split..].iter().map(|(s, _)| s.bucket).collect();
     overflow_buckets.dedup();
     seed_file.will_need_locator_buckets(&main_buckets, &overflow_buckets);
+}
+
+fn locate_chunks<'a>(
+    file: &SeedFile,
+    mut stored: &'a [(StoredSeed, u32)],
+    threads: usize,
+) -> Vec<&'a [(StoredSeed, u32)]> {
+    let target = (stored.len() / (threads * 4)).clamp(128, CHUNK_SEEDS);
+    let mut chunks = Vec::new();
+    while stored.len() > target {
+        let page = file.locator_page(stored[target - 1].0);
+        let extra = stored[target..].partition_point(|item| file.locator_page(item.0) == page);
+        let (chunk, rest) = stored.split_at(target + extra);
+        chunks.push(chunk);
+        stored = rest;
+    }
+    if !stored.is_empty() {
+        chunks.push(stored);
+    }
+    chunks
 }
 
 /// Groups consecutive `slice_size` slices of `candidates` into super-slices whose total
@@ -481,8 +501,8 @@ pub(super) fn read_frequent_locations_by_slice(
     }
     stored.par_sort_unstable_by_key(|(seed, _)| (seed.overflow, seed.bucket, seed.place));
     prefetch_locator_buckets(seed_file, &stored);
-    let chunks = stored
-        .par_chunks(CHUNK_SEEDS)
+    let chunks = locate_chunks(seed_file, &stored, rayon::current_num_threads())
+        .into_par_iter()
         .map(|chunk| {
             control.check()?;
             read_chunk(seed_file, found, chunk, &slots, &candidates_by_entry)
@@ -675,8 +695,8 @@ pub fn read_entry_locations(
     }
     stored.par_sort_unstable_by_key(|(seed, _)| (seed.overflow, seed.bucket, seed.place));
     prefetch_locator_buckets(seed_file, &stored);
-    let chunks = stored
-        .par_chunks(CHUNK_SEEDS)
+    let chunks = locate_chunks(seed_file, &stored, rayon::current_num_threads())
+        .into_par_iter()
         .map(|chunk| {
             control.check()?;
             read_chunk(seed_file, found, chunk, &slots, &candidates_by_entry)

@@ -599,8 +599,13 @@ impl ReadAt for LocalFile {
             };
         }
         #[cfg(target_os = "linux")]
-        if !self.on_ceph && !uring_disabled() {
-            return self.read_ranges_uring(ranges);
+        {
+            if self.on_ceph {
+                return self.read_ceph_ranges(ranges);
+            }
+            if !uring_disabled() {
+                return self.read_ranges_uring(ranges);
+            }
         }
         self.read_ranges_fallback(ranges)
     }
@@ -650,7 +655,7 @@ impl ReadAt for LocalFile {
             }
             // SAFETY: the same immutable file contract as for the local mapping applies.
             let map = unsafe { memmap2::Mmap::map(&self.file) }.ok()?;
-            let _ = map.advise(memmap2::Advice::Normal);
+            let _ = map.advise(memmap2::Advice::Random);
             Some(map)
         });
         let Some(bytes) = map.as_ref().and_then(|map| slice_at(map, offset, length)) else {
@@ -673,6 +678,163 @@ impl ReadAt for LocalFile {
         {
             let _ = (offset, length);
             false
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod ceph {
+    use super::{LocalFile, ReadAt};
+    use crate::storage::lock;
+    use std::collections::VecDeque;
+    use std::io;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex, Once, PoisonError};
+
+    const CEPH_WORKERS: usize = 24;
+    const CEPH_STACK: usize = 256 << 10;
+
+    struct CephPool {
+        queue: Mutex<Queue>,
+        ready: Condvar,
+    }
+
+    struct Queue {
+        jobs: VecDeque<Ticket>,
+        idle: usize,
+    }
+
+    struct ReadJob<'file, 'buffer> {
+        source: &'file LocalFile,
+        ranges: *mut (u64, &'buffer mut [u8]),
+        count: usize,
+        next: AtomicUsize,
+        error: Mutex<Option<io::Error>>,
+        workers: Mutex<usize>,
+        finished: Condvar,
+    }
+
+    struct Ticket(*const ());
+
+    // SAFETY: each ticket owns one worker count until its last access. The caller
+    // holds the job and exclusive ranges until all tickets have been returned.
+    unsafe impl Send for Ticket {}
+
+    impl LocalFile {
+        pub(super) fn read_ceph_ranges(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
+            static START: Once = Once::new();
+            static POOL: CephPool = CephPool {
+                queue: Mutex::new(Queue {
+                    jobs: VecDeque::new(),
+                    idle: 0,
+                }),
+                ready: Condvar::new(),
+            };
+            START.call_once(|| POOL.start());
+            let job = ReadJob {
+                source: self,
+                count: ranges.len(),
+                ranges: ranges.as_mut_ptr(),
+                next: AtomicUsize::new(0),
+                error: Mutex::new(None),
+                workers: Mutex::new(0),
+                finished: Condvar::new(),
+            };
+            let wait = Wait(&job);
+            {
+                let mut queue = lock(&POOL.queue);
+                let count = queue.idle.min(job.count - 1);
+                queue.jobs.reserve(count);
+                let mut workers = lock(&job.workers);
+                for _ in 0..count {
+                    queue
+                        .jobs
+                        .push_back(Ticket(std::ptr::from_ref(&job).cast()));
+                    *workers += 1;
+                    queue.idle -= 1;
+                    POOL.ready.notify_one();
+                }
+            }
+            job.read()?;
+            drop(wait);
+            lock(&job.error).take().map_or(Ok(()), Err)
+        }
+    }
+
+    impl CephPool {
+        fn start(&'static self) {
+            let mut queue = lock(&self.queue);
+            for _ in 0..CEPH_WORKERS {
+                if std::thread::Builder::new()
+                    .stack_size(CEPH_STACK)
+                    .spawn(|| self.work())
+                    .is_err()
+                {
+                    break;
+                }
+                queue.idle += 1;
+            }
+        }
+
+        fn work(&self) {
+            let mut queue = lock(&self.queue);
+            loop {
+                let Some(ticket) = queue.jobs.pop_front() else {
+                    queue = self
+                        .ready
+                        .wait(queue)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    continue;
+                };
+                drop(queue);
+                // SAFETY: Wait keeps the job alive until we release the workers lock.
+                let job = unsafe { &*ticket.0.cast::<ReadJob<'_, '_>>() };
+                let result = catch_unwind(AssertUnwindSafe(|| job.read()))
+                    .unwrap_or_else(|_| Err(io::Error::other("CephFS reader panicked")));
+                if let Err(error) = result {
+                    lock(&job.error).get_or_insert(error);
+                }
+                {
+                    let mut workers = lock(&job.workers);
+                    *workers -= 1;
+                    if *workers == 0 {
+                        job.finished.notify_one();
+                    }
+                }
+                queue = lock(&self.queue);
+                queue.idle += 1;
+            }
+        }
+    }
+
+    impl ReadJob<'_, '_> {
+        fn read(&self) -> io::Result<()> {
+            loop {
+                let index = self.next.fetch_add(1, Ordering::Relaxed);
+                if index >= self.count {
+                    return Ok(());
+                }
+                // SAFETY: each in-bounds index is claimed once. The original mutable
+                // slices are disjoint and the caller waits before reusing them.
+                let (offset, buffer) = unsafe { &mut *self.ranges.add(index) };
+                self.source.read_exact_at(*offset, buffer)?;
+            }
+        }
+    }
+
+    struct Wait<'job, 'file, 'buffer>(&'job ReadJob<'file, 'buffer>);
+
+    impl Drop for Wait<'_, '_, '_> {
+        fn drop(&mut self) {
+            let mut workers = lock(&self.0.workers);
+            while *workers != 0 {
+                workers = self
+                    .0
+                    .finished
+                    .wait(workers)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
     }
 }
@@ -733,6 +895,53 @@ mod tests {
         file.on_ceph = false;
         read(&file);
         assert!(uring_disabled() || THREAD_RING.with_borrow(Option::is_some));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ceph_concurrent_ranges() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ranges");
+        let data: Vec<_> = (0..=255u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let mut file = LocalFile::open(&path).unwrap();
+        file.on_ceph = true;
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..8 {
+                        let mut bytes = [0; 256];
+                        let mut ranges: Vec<_> = bytes
+                            .chunks_mut(2)
+                            .enumerate()
+                            .map(|(index, pair)| (2 * index as u64, pair))
+                            .rev()
+                            .collect();
+                        file.read_ranges_at(&mut ranges).unwrap();
+                        assert_eq!(bytes[..], data);
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ceph_short_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ranges");
+        std::fs::write(&path, [1; 128]).unwrap();
+        let mut file = LocalFile::open(&path).unwrap();
+        file.on_ceph = true;
+        std::fs::write(&path, [1; 127]).unwrap();
+        let mut bytes = [0; 128];
+        let mut ranges: Vec<_> = bytes
+            .chunks_mut(1)
+            .enumerate()
+            .map(|(index, byte)| (index as u64, byte))
+            .collect();
+        let error = file.read_ranges_at(&mut ranges).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

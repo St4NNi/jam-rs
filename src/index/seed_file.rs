@@ -947,6 +947,15 @@ impl SeedFile {
         Some(self.sections[section].start + table.locate(bucket as usize)?.pages.start)
     }
 
+    pub(crate) fn locator_page(&self, seed: StoredSeed) -> Option<u64> {
+        let (table, section) = if seed.overflow {
+            (self.overflow_locators.as_ref()?, 7)
+        } else {
+            (self.locators.as_ref()?, 6)
+        };
+        Some(self.sections[section].start + table.locate(seed.bucket as usize)?.pages.start)
+    }
+
     /// The check value of a main-tier key: its bits after the bucket bits.
     fn check(&self, key: u64) -> u64 {
         key & ((1u64 << (self.widths.main - self.bucket_bits)) - 1)
@@ -1309,7 +1318,7 @@ impl SeedFile {
         let length = section.end - section.start;
         length > 0
             && self.source.read_cost_at(section.start, length) == ReadCost::Network
-            && length <= *self.warm_limit.get_or_init(crate::storage::warm_map_cap)
+            && self.source.size() <= *self.warm_limit.get_or_init(crate::storage::warm_map_cap)
     }
 
     pub(crate) fn prepare_locators(&self, held: &[(u64, StoredSeed)]) {
@@ -2073,14 +2082,14 @@ impl SeedFile {
                 Ok(())
             };
 
-        if hint && cold_spans != 0 {
+        if hint && cold_spans != 0 && !use_batched_cold {
             let cold = spans
                 .iter()
                 .filter(|span| span.has_unverified)
                 .map(|span| span.range.clone());
             if cost == ReadCost::Network {
                 self.hint_cold(section, check, cold);
-            } else if !use_batched_cold {
+            } else {
                 hint_sorted(self.source.as_ref(), cold);
             }
         }
@@ -3162,11 +3171,7 @@ mod tests {
             *reads.batches.lock().unwrap(),
             [part.start..4 << 20, 4 << 20..8 << 20, 8 << 20..part.end]
         );
-        assert_eq!(
-            *reads.hints.lock().unwrap(),
-            [part.start..4 << 20, 89 << 16..part.end]
-        );
-        reads.hints.lock().unwrap().clear();
+        assert!(reads.hints.lock().unwrap().is_empty());
         file.reset_page_crc_checks();
         run(&check, &ranges).unwrap();
         assert_eq!(file.page_crc_checks(), 0);
@@ -3175,7 +3180,7 @@ mod tests {
         mixed.verified.mark_verified(1);
         let span = part.start..4 << 16;
         run(&mixed, std::slice::from_ref(&span)).unwrap();
-        assert_eq!(*reads.hints.lock().unwrap(), std::slice::from_ref(&span));
+        assert!(reads.hints.lock().unwrap().is_empty());
         check.crcs[1] ^= 1;
         let cold = (2 << 16)..(3 << 16);
         let cold = std::slice::from_ref(&cold);
@@ -3209,7 +3214,7 @@ mod tests {
         let data = random_bases(&mut rng(79), 200_000);
         let shard = test_shard(directory.path(), &[vec![data]]);
         let local = shard.seed_file();
-        let bytes = local.sections[6].end - local.sections[6].start;
+        let bytes = local.source.size();
         let open = |limit| {
             let file = SeedFile::open(Arc::new(NetworkFile(
                 local.source.clone(),
