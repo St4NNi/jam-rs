@@ -17,8 +17,8 @@ use crate::storage::lock;
 use clap::{Args, ValueEnum};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::sync_channel;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 /// Maximum threads per Rayon pool; larger thread counts split across independent pools when
 /// screening multiple assemblies to avoid cross-core work-stealing contention.
@@ -119,8 +119,8 @@ impl Line {
     }
 }
 
-/// Screens every assembly of the list on the threads and writes the records as they come, on
-/// this thread. Fails after all records are written when an assembly could not be screened.
+/// Screens the assemblies on feeder threads. Runs that previously had one feeder keep input order.
+/// Fails after all records are written when an assembly could not be screened.
 pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
     if let Some(note) = args.rule.rule().identity_note() {
         eprintln!("jam: {note}");
@@ -196,13 +196,12 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
     };
     let screener = screener.with_feeders(threads);
     let buffers = Mutex::new(Vec::new());
-    let next = AtomicUsize::new(0);
+    let queue = Mutex::new(assembly_queue(&assemblies, threads));
     let stop = AtomicBool::new(false);
     let mut writer = output_writer(args.output.as_deref())?;
     let (sender, receiver) = sync_channel(RECORD_QUEUE);
     let failed = std::thread::scope(|scope| {
-        let (screener, assemblies, next, stop) = (&screener, &assemblies, &next, &stop);
-        let take = move || assemblies.get(next.fetch_add(1, Ordering::Relaxed));
+        let (screener, queue, stop) = (&screener, &queue, &stop);
         // Feeder threads stay outside their Rayon pool so `MemoryAdmission` retries never block
         // pool workers.
         for pool in &pools {
@@ -214,7 +213,7 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
                 let sender = sender.clone();
                 scope.spawn(move || {
                     while !stop.load(Ordering::Relaxed) {
-                        let Some(path) = take() else {
+                        let Some((path, mut turn)) = lock(queue).next() else {
                             break;
                         };
                         screen_one(screener, path, pool, stop, |line| {
@@ -224,7 +223,7 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
                                 let bytes = lock(buffers).pop().unwrap_or_default();
                                 line.encode(format, bytes)
                             };
-                            sender.send(record).is_ok()
+                            turn.send(&sender, record)
                         });
                     }
                 });
@@ -311,13 +310,44 @@ fn check_names(assemblies: &[PathBuf], contig_dir: bool) -> Result<(), CliError>
     Ok(())
 }
 
+// The old single feeder wrote assemblies in list order through four threads. Link only
+// outstanding assemblies, so even a large first assembly can stream through the bounded queue.
+fn assembly_queue(paths: &[PathBuf], threads: usize) -> impl Iterator<Item = (&Path, OutputTurn)> {
+    let mut previous = None;
+    paths.iter().map(move |path| {
+        let next = (2..=4).contains(&threads).then(|| sync_channel(0));
+        let (done, receiver) = next.unzip();
+        let turn = OutputTurn {
+            previous: std::mem::replace(&mut previous, receiver),
+            _done: done,
+        };
+        (path.as_path(), turn)
+    })
+}
+
+struct OutputTurn {
+    previous: Option<Receiver<()>>,
+    // Disconnect on completion, failure or unwind to release the next feeder.
+    _done: Option<SyncSender<()>>,
+}
+
+impl OutputTurn {
+    fn send<T>(&mut self, writer: &SyncSender<T>, record: T) -> bool {
+        // Only the first send waits, after the feeder has returned its alignment permit.
+        if let Some(previous) = self.previous.take() {
+            let _ = previous.recv();
+        }
+        writer.send(record).is_ok()
+    }
+}
+
 /// Screens one assembly and sends its entry records and its summary, or its failure record.
 fn screen_one(
     screener: &Screener<'_>,
     path: &Path,
     pool: &rayon::ThreadPool,
     stop: &AtomicBool,
-    send: impl Fn(Line) -> bool,
+    mut send: impl FnMut(Line) -> bool,
 ) {
     let name = assembly_name(path);
     let control = SearchControl {
@@ -343,6 +373,42 @@ fn screen_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn feeders_preserve_order() {
+        let paths = ["second", "first", "last", "other"].map(PathBuf::from);
+        for threads in 2..=4 {
+            let jobs: Vec<_> = assembly_queue(&paths, threads).collect();
+            let (writer, output) = sync_channel(paths.len() * 2);
+            std::thread::scope(|scope| {
+                for (path, mut turn) in jobs.into_iter().rev() {
+                    let writer = &writer;
+                    scope.spawn(move || {
+                        assert!(turn.send(writer, (path, 1)));
+                        assert!(turn.send(writer, (path, 2)));
+                    });
+                }
+            });
+            drop(writer);
+            let expected = paths
+                .iter()
+                .flat_map(|p| [(p.as_path(), 1), (p.as_path(), 2)]);
+            assert!(output.into_iter().eq(expected));
+        }
+    }
+
+    #[test]
+    fn disconnected_writer_releases() {
+        let paths = ["one", "two"].map(PathBuf::from);
+        let mut jobs = assembly_queue(&paths, 2);
+        let (_, mut first) = jobs.next().unwrap();
+        let (_, mut next) = jobs.next().unwrap();
+        let (writer, output) = sync_channel(0);
+        drop(output);
+        assert!(!first.send(&writer, ()));
+        drop(first);
+        assert!(!next.send(&writer, ()));
+    }
 
     #[test]
     fn buffered_lines_agree() {
