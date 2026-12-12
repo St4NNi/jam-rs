@@ -102,6 +102,10 @@ struct BuildArgs {
     /// [default: 768 when k <= w]
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=8192))]
     gate_ranks: Option<u16>,
+    /// Bases per seed bin as a power of two, 4 to 20; smaller bins such as 12 narrow the windows
+    /// of fragmented assemblies [default: 14]
+    #[arg(long, value_name = "B", value_parser = clap::value_parser!(u8).range(4..=20))]
+    bin_bits: Option<u8>,
 }
 
 /// The options of `jam index reshard`.
@@ -446,6 +450,7 @@ fn build_options(args: &BuildArgs, threads: usize, temp_dir: PathBuf) -> BuildOp
     if let Some(gate_ranks) = args.gate_ranks {
         parameters.scheme.gate_ranks = gate_ranks;
     }
+    parameters.bin_bits = args.bin_bits.unwrap_or(parameters.bin_bits);
     BuildOptions {
         parameters,
         bucket_bits: None,
@@ -535,6 +540,27 @@ mod tests {
         let words = ["jam", "index", "build", "-o", "x.jam", "a.fa", "--filter"];
         assert!(Cli::try_parse_from(words).is_err());
         assert!(Cli::try_parse_from(words.iter().chain(&["--singleton"])).is_ok());
+    }
+
+    /// `--bin-bits` sets the bin size of a build from 4 to 20 bits; without it the default stays.
+    #[test]
+    fn bin_bits_parsed() {
+        let parse = |bits: Option<&str>| {
+            let mut words = vec!["jam", "index", "build", "-o", "x.jam", "a.fa"];
+            words.extend(bits.map(|bits| ["--bin-bits", bits]).into_iter().flatten());
+            let Command::Index(args) = Cli::try_parse_from(words)?.command else {
+                panic!("not an index command");
+            };
+            let IndexCommand::Build(build) = args.command else {
+                panic!("not a build");
+            };
+            Ok::<_, clap::Error>(build_options(&build, 1, PathBuf::new()).parameters.bin_bits)
+        };
+        assert_eq!(parse(None).unwrap(), Parameters::default().bin_bits);
+        assert_eq!(parse(Some("12")).unwrap(), 12);
+        for bad in ["3", "21"] {
+            assert!(parse(Some(bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

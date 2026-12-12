@@ -10,7 +10,7 @@ use super::query::lookups_bytes;
 use crate::align::{Strand, format_cigar};
 use crate::decide::{Fragment, QueryCoverage};
 use crate::index::{
-    BuildOptions, ContigTables, EntryInput, Location, Shard, ShardOptions, build_shard,
+    BuildOptions, ContigTables, EntryInput, Location, Parameters, Shard, ShardOptions, build_shard,
 };
 use crate::seeds::{SeedScheme, reverse_complement};
 use crate::test_support::{
@@ -434,44 +434,66 @@ fn planted_entries() -> (Vec<Vec<Vec<u8>>>, Vec<u8>) {
     (entries, query)
 }
 
+/// The alignments of the query in planted entries 0 and 1 of a shard built with `parameters`:
+/// entry, contig and query intervals and the CIGAR of each fragment.
+fn planted_hits(parameters: Parameters) -> Vec<(u32, u64, u64, u64, u64, String)> {
+    let (entries, query) = planted_entries();
+    let directory = tempfile::tempdir().unwrap();
+    let inputs = write_entries(directory.path(), &entries);
+    let options = BuildOptions {
+        parameters,
+        ..build_options(directory.path(), 2)
+    };
+    let output = directory.path().join("shard.jam");
+    build_shard(&inputs, &output, &options).unwrap();
+    let shard = Shard::open(&output).unwrap();
+    let (_, events) = search_events(&shard, &query, false, &config(SearchStage::Align), false);
+    let mut hits = Vec::new();
+    for entry in [0, 1] {
+        for fragment in fragments(last_event(&events, entry)) {
+            let alignment = &fragment.alignment;
+            let (contig, query) = (alignment.contig_interval, alignment.query_interval);
+            let cigar = format_cigar(&alignment.runs);
+            hits.push((
+                entry,
+                contig.start,
+                contig.end,
+                query.start,
+                query.end,
+                cigar,
+            ));
+        }
+    }
+    hits
+}
+
 /// Shards of open-closed seeds with k > w (mod-minimizers) and k <= w (gated main tier) confirm
 /// the planted entries with the same alignments.
 #[test]
 fn windows_same_hits() {
-    let (entries, query) = planted_entries();
-    let shard_of = |w| {
-        let directory = tempfile::tempdir().unwrap();
-        let inputs = write_entries(directory.path(), &entries);
-        let mut options = build_options(directory.path(), 2);
-        options.parameters.scheme = SeedScheme::for_window(options.parameters.scheme.k, w);
-        let output = directory.path().join("shard.jam");
-        build_shard(&inputs, &output, &options).unwrap();
-        (Shard::open(&output).unwrap(), directory)
-    };
-    let hits = |shard: &Shard| {
-        let (_, events) = search_events(shard, &query, false, &config(SearchStage::Align), false);
-        let mut hits = Vec::new();
-        for entry in [0, 1] {
-            for fragment in fragments(last_event(&events, entry)) {
-                let alignment = &fragment.alignment;
-                let (contig, query) = (alignment.contig_interval, alignment.query_interval);
-                let cigar = format_cigar(&alignment.runs);
-                hits.push((
-                    entry,
-                    contig.start,
-                    contig.end,
-                    query.start,
-                    query.end,
-                    cigar,
-                ));
-            }
-        }
-        hits
-    };
-    let expected = hits(&shard_of(20).0);
+    let expected = planted_hits(parameters());
     assert_eq!(expected.len(), 2);
     for w in [25, 10, 100] {
-        assert_eq!(hits(&shard_of(w).0), expected, "w {w}");
+        let scheme = SeedScheme::for_window(parameters().scheme.k, w);
+        let hits = planted_hits(Parameters {
+            scheme,
+            ..parameters()
+        });
+        assert_eq!(hits, expected, "w {w}");
+    }
+}
+
+/// Bins of 2,048, 4,096 and 16,384 bases give the alignments of bins of 256 bases: the query
+/// crosses the bin start 16,384 of entry 0, whose first bin of 16,384 bases spans both contigs.
+#[test]
+fn bin_sizes_same_hits() {
+    let expected = planted_hits(parameters());
+    for bin_bits in [11, 12, 14] {
+        let hits = planted_hits(Parameters {
+            bin_bits,
+            ..parameters()
+        });
+        assert_eq!(hits, expected, "bin bits {bin_bits}");
     }
 }
 

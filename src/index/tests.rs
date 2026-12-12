@@ -150,6 +150,37 @@ fn every_seed_found() {
     assert!(largest > Some(2));
 }
 
+/// Bins of 2,048, 4,096 and 16,384 bases keep every seed in the bin of its start, also where a
+/// bin spans two contigs and for seeds that start on the first base of a bin.
+#[test]
+fn bin_sizes_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let entries = generated_entries(4);
+    let inputs = write_entries(directory.path(), &entries);
+    let mut on_bin_start = 0;
+    for bin_bits in [11, 12, 14] {
+        let output = directory.path().join(format!("bins{bin_bits}"));
+        let mut options = options(directory.path(), 2);
+        options.parameters.bin_bits = bin_bits;
+        build_shard(&inputs, &output, &options).unwrap();
+        let shard = Shard::open(&output.with_extension("jam")).unwrap();
+        assert_eq!(shard.manifest().parameters.bin_bits, bin_bits);
+        check_every_seed(&shard, &entries);
+        let seeder = Seeder::new(options.parameters.scheme).unwrap();
+        for contigs in &entries {
+            let mut start = 0u64;
+            for sequence in contigs {
+                seeder.seeds(sequence, |seed| {
+                    on_bin_start +=
+                        usize::from((start + seed.position).is_multiple_of(1 << bin_bits));
+                });
+                start += sequence.len() as u64;
+            }
+        }
+    }
+    assert!(on_bin_start > 0);
+}
+
 #[test]
 fn threads_keep_output() {
     let directory = tempfile::tempdir().unwrap();

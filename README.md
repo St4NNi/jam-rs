@@ -197,6 +197,7 @@ Builds `NAME.jam` and `NAME.jamseq` (neither file may already exist).
 - `-k, --k K`: k-mer length, 9 to 32 (default: `25`, or `21` with `--singleton`).
 - `-w, --window W`: k-mers per window (default: `100`, or `10` with `--singleton`). Seeds are open-closed mod-minimizers by 7-mer ranks; the anchor of `k` bases (`k <= w`) or `7 + (k - 7) mod w` bases (`k > w`) must be odd and at least 9.
 - `--gate-ranks N`: with `k <= w`, open k-mers whose least 7-mer rank lies below `N` form the main tier, 1 to 8192 (default: `768`). Not allowed with `k > w`.
+- `--bin-bits B`: bases per seed bin as a power of two, 4 to 20 (default: `14`, bins of 16 kb). Smaller bins such as `12` store more seed locations but narrow the windows that stage 3 aligns, which helps fragmented metagenome assemblies.
 - `--sketch-only`: write only the sketch part and no `.jamseq` (supports `--level sketch` only; ignores `--chunks`).
 - `--chunks N`: split packed sequences into `NAME.1.jamseq`..`NAME.N.jamseq` (default: `1`; entries stay whole).
 - `--temp-dir DIR`: directory for temporary spill files (default: output directory).
