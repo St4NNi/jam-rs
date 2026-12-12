@@ -535,7 +535,8 @@ fn find_anchors_range(
         anchors.reserve_exact(expected);
     }
     thread_local! {
-        static REVERSE_ANCHORS: std::cell::Cell<Vec<Anchor>> = const { std::cell::Cell::new(Vec::new()) };
+        static REVERSE_ANCHORS: std::cell::Cell<Vec<Anchor>> =
+            const { std::cell::Cell::new(Vec::new()) };
     }
     let mut reverse = REVERSE_ANCHORS.take();
     let filter_len = table.filter.len();

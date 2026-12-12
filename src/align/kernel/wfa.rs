@@ -290,8 +290,8 @@ unsafe fn fold_slice_avx2<const REVERSE: bool>(src: &[u8], dst: *mut u8, unknown
         }
     }
     while i < len {
-        // SAFETY: `i < len` and `dst` has `len` writable bytes.
         let at = if REVERSE { len - i - 1 } else { i };
+        // SAFETY: `i < len` and `dst` has `len` writable bytes.
         unsafe { *dst.add(at) = fold_base_scalar(*sp.add(i), unknown) };
         i += 1;
     }

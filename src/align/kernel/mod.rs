@@ -531,7 +531,7 @@ fn reverse_into<const COMPLEMENT: bool>(sequence: &[u8], output: &mut Vec<u8>, v
     output.reserve(sequence.len());
     #[cfg(target_arch = "x86_64")]
     if vector {
-        // SAFETY: the caller checked AVX2 support.
+        // SAFETY: the caller checked AVX2 support and we reserved space for the whole sequence.
         unsafe { reverse_blocks::<COMPLEMENT>(sequence, output) };
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -557,6 +557,8 @@ fn reverse_block(block: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256
     _mm256_permute4x64_epi64::<0x4e>(_mm256_shuffle_epi8(block, order))
 }
 
+/// # Safety
+/// Callers must enable AVX2 and reserve at least `sequence.len()` spare bytes in `output`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn reverse_blocks<const COMPLEMENT: bool>(sequence: &[u8], output: &mut Vec<u8>) {

@@ -186,7 +186,10 @@ impl AlignmentWorkspace {
     ) -> Result<Alignment, AlignmentError> {
         let contig = match core.strand {
             Strand::Forward => input.contig,
-            Strand::Reverse => &self.reverse,
+            Strand::Reverse => {
+                debug_assert_eq!(self.reverse.len(), input.contig.len());
+                &self.reverse
+            }
         };
         complete(
             &mut self.endpoint,

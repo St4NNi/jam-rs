@@ -107,7 +107,7 @@ pub(super) struct Cell {
     pub(super) previous: [u8; 3],
 }
 
-/// The best cell so far: the highest score, then the smallest (row, column, state), so the
+/// The best cell so far: the highest score, then the smallest (row, column), so the
 /// result does not depend on the order the cells are visited in.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct BestCell {

@@ -485,6 +485,8 @@ impl BatchAlignment<'_> {
         } = pending;
         let mut turned = Vec::new();
         let mut work = FragmentWork::default();
+        // Raised cell limits can grow buffers beyond the first-pass budget.
+        let align_workspace = AlignStageWorkspace::default();
         for retry in retries {
             let (fragments, retry_align, limited) = self.retry_located(
                 &batch,
@@ -494,7 +496,7 @@ impl BatchAlignment<'_> {
                 retry.align,
                 threads,
                 pool,
-                self.align_pool,
+                &align_workspace,
             )?;
             turned.extend(fragments);
             work.align.add(&retry_align);
@@ -1017,6 +1019,11 @@ impl BatchAlignment<'_> {
         pool: Option<&rayon::ThreadPool>,
         workspace: &AlignStageWorkspace,
     ) -> Result<(Vec<ScreenFragment>, AlignWork, bool), ScreenError> {
+        #[cfg(test)]
+        assert!(
+            !std::ptr::eq(workspace, self.align_pool),
+            "retry buffers must stay out of the first-pass pool"
+        );
         let total_budget = self.admission.budget();
         let multi_contig = candidate.located.alignment_windows.len() > 1;
         let mut kept_contigs: Vec<Option<(Vec<Fragment>, usize)>> =
