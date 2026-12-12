@@ -326,6 +326,61 @@ fn warm_all(config: &S3Config, cache: &Path, parts: &[Part], memory: u64, shards
     }
 }
 
+/// Whole frames keep name reads on their own cache page. A base hint would fetch another page.
+#[test]
+fn locate_skips_bases() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let entry = random_bases(&mut rng(201), 4 * 16_368);
+    let query = entry[..QUERY_LENGTH].to_vec();
+    let inputs = write_entries(root, &[vec![entry]]);
+    build_shard(&inputs, &root.join("shard0.jam"), &build_options(root, 2)).unwrap();
+    let (server, store) = serve_slow(directory.path());
+    let s3 = S3Config::new(
+        "local",
+        Some(&server.address),
+        true,
+        S3Limits::default(),
+        runtime(),
+    )
+    .unwrap()
+    .unsigned();
+    let location = Location::s3("s3://bucket/shard0.jam", &s3).unwrap();
+    let cache = CacheConfig {
+        read_ahead: 8,
+        ..CacheConfig::new(64 << 20, 64 << 10)
+    };
+    let cache = BlockCache::open(&cache, runtime()).unwrap();
+    let options = ShardOptions {
+        cache: Some(cache.clone()),
+        ..ShardOptions::default()
+    };
+    let shard = Shard::open_with(&location, &options).unwrap();
+    let config = SearchConfig {
+        last_stage: super::SearchStage::Locate,
+        ..config(2)
+    };
+    let (summary, _) = search_events(&shard, &query, false, &config, false);
+    cache.close().unwrap();
+    assert!(summary.locate.alignment_windows > 0);
+    assert_eq!(
+        (
+            summary.locate.unverified_entries,
+            summary.locate.verified_bins
+        ),
+        (0, 0)
+    );
+    let (requests, _) = counts(&[shard], &store);
+    assert!(requests.contains_key("packed header"));
+    assert!(requests.contains_key("packed names"));
+    assert!(
+        requests
+            .keys()
+            .all(|part| !part.contains("bases") && !part.contains("more")),
+        "{requests:?}"
+    );
+}
+
 /// A search of two shards on the store gives the results of a local search, from an empty block
 /// cache and with pinned parts. Prints the requests by part for each way.
 #[test]

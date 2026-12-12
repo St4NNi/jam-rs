@@ -165,8 +165,8 @@ pub struct QueryTotals {
     /// Seeded, possible, located and confirmed entries.
     counts: [u64; 4],
     miss: f64,
-    /// Whether the pruning was off in a shard, as the seed miss bound reached --max-miss.
-    unpruned: bool,
+    /// Whether a shard exceeded the user's miss target.
+    over_budget: bool,
     /// Seconds of the sketch, locate and align stages.
     seconds: [f64; 3],
 }
@@ -181,7 +181,7 @@ impl QueryTotals {
             error: None,
             counts: [0; 4],
             miss: 0.0,
-            unpruned: false,
+            over_budget: false,
             seconds: [0.0; 3],
         }
     }
@@ -204,7 +204,7 @@ impl QueryTotals {
             *total += count;
         }
         self.miss = self.miss.max(summary.sketch.total_miss);
-        self.unpruned |= summary.sketch.miss_over_budget;
+        self.over_budget |= summary.sketch.miss_over_budget;
         let times = &summary.times;
         let sketch = times.prepare_query.wall_seconds + times.sketch.wall_seconds;
         let seconds = [sketch, summary.locate.seconds, summary.align.seconds];
@@ -213,9 +213,9 @@ impl QueryTotals {
         }
     }
 
-    /// Whether the miss bound of the query reached `--max-miss` in some shard.
+    /// Whether the miss bound of the query exceeded `--max-miss` in some shard.
     pub fn over_target(&self) -> bool {
-        self.unpruned
+        self.over_budget
     }
 
     /// The largest miss chance over the shards so far.
@@ -248,7 +248,11 @@ impl QueryTotals {
         let [seeded, possible, located, confirmed] = self.counts;
         let [sketch, locate, align] = self.seconds;
         let (status, miss) = (self.status_text(), self.miss);
-        let pruning = if self.unpruned { "; pruning off" } else { "" };
+        let pruning = if self.over_budget {
+            "; pruning off"
+        } else {
+            ""
+        };
         format!(
             "{}: {status}; {seeded} seeded, {possible} possible, {located} located, \
              {confirmed} confirmed; miss {miss:e}; sketch {sketch:.3} s, locate {locate:.3} s, \

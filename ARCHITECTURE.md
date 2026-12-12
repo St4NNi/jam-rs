@@ -106,7 +106,7 @@ Query k-mer key (exact canonical k-mer)
                                                    `-- hit  (~0.1%)  --> Overflow tier buckets
 ```
 
-Seed keys are exact and reversible (`key_kind = 1` in the header and the manifest), so two different canonical k-mers never share a key and Stage 2 needs no check for hash collisions:
+Seed keys are exact and reversible (`key_kind = 2` in the header and the manifest). Two different canonical k-mers never share a key. Stage 2 needs no check for hash collisions.
 
 - **Main tier keys**: the rank of the middle 7-mer in the bits of `T - 1` (10 bits at `T = 768`, 9 at `T = 512`) and both flanks of the strand whose middle 7-mer is canonical (`2 (k - 7)` bits): 46 bits at `k = 25, T = 768` and 45 bits at `T = 512`.
 - **Overflow and ungated keys**: the whole canonical k-mer, `2k - 1` bits for odd `k` (the strand whose middle base is `A` or `C` stores that base in one bit) or `2k` bits for even `k`: 49 bits at `k = 25`, 41 bits for the `k = 21` screen scheme, and 64 bits at `k = 32`.

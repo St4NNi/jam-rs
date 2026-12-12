@@ -910,7 +910,7 @@ impl<'a> Searcher<'a> {
         let mut summary = self.empty_summary(length, plan.full);
         summary.times.prepare_query = start.finish();
         let (miss_upper_bound, total_miss) = (bound.seed_miss_bound(), bound.total_miss());
-        let miss_over_budget = !bound.prunes();
+        let miss_over_budget = total_miss > budget.chance();
         let sketch_work = |base: SketchWork| SketchWork {
             low_complexity_bases: low_complexity,
             sampled_kmers: plan.sampled,
@@ -1073,7 +1073,12 @@ impl<'a> Searcher<'a> {
                     )
                 };
                 let prefetch = |index: usize, possible: &PossibleEntry| {
-                    will_need_entry(&self.shard, possible.entry, &locations[index], reach);
+                    if config.last_stage == SearchStage::Align {
+                        will_need_entry(&self.shard, possible.entry, &locations[index], reach);
+                    } else {
+                        self.shard
+                            .will_need_bases(possible.entry, std::iter::empty());
+                    }
                 };
                 stolen_resource_incomplete |= queue.run(finish, prefetch, &mut summary);
             }

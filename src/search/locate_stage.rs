@@ -47,6 +47,11 @@ pub struct LocateWork {
     pub seed_locations: u64,
     /// Entries dropped by the second pruning or for lack of seed hits.
     pub dropped_entries: u64,
+    /// Reserved `jam/3` counters. Exact keys need no verification reads.
+    #[serde(default)]
+    pub unverified_entries: u64,
+    #[serde(default)]
+    pub verified_bins: u64,
     /// Bins with seed hits, over all located entries.
     pub candidate_bins: u64,
     /// Alignment windows, over all located entries.
@@ -62,6 +67,8 @@ impl LocateWork {
         self.lookups += other.lookups;
         self.seed_locations += other.seed_locations;
         self.dropped_entries += other.dropped_entries;
+        self.unverified_entries += other.unverified_entries;
+        self.verified_bins += other.verified_bins;
         self.candidate_bins += other.candidate_bins;
         self.alignment_windows += other.alignment_windows;
         self.seconds += other.seconds;
@@ -167,10 +174,8 @@ fn locate(
     }))
 }
 
-/// Asks for what the later stages will read of a candidate entry with seed locations
-/// `locations`: its contig table, its header page, and the bases of its seed bins with `reach`
-/// bases (the flank, at least k) on each side, from the first, as far as the share of the block
-/// cache lasts. These hold each bin with k bases on each side and the alignment window around it.
+/// Prefetch the table and the bases around each bin for alignment, up to the entry's
+/// share of the cache. The reach covers at least one k-mer on each side.
 pub fn will_need_entry(shard: &Shard, entry: u32, locations: &[(u32, SeedLocation)], reach: u64) {
     let bin_bits = u32::from(shard.manifest().parameters.bin_bits);
     let mut bins: Vec<u32> = locations.iter().map(|(_, location)| location.bin).collect();

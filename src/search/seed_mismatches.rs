@@ -49,7 +49,7 @@ pub struct LookupPlan {
     pub starts: u64,
     /// Whether the k-mers with level-2 lookups also look up the k-mers one indel away.
     pub indels: bool,
-    /// Whether the proven bound of level `full` meets the miss target.
+    /// Whether level `full` meets the planner's threshold for pruning.
     pub proven: bool,
     /// The seed hits that a copy at the identity limit is expected to give on the required bases.
     pub expected_hits: f64,
@@ -502,10 +502,8 @@ mod tests {
         assert_eq!(shape, (2, 0, false, false));
     }
 
-    /// SecY (1,299 bases) at 95%: level 2 with two hit starts at 0.001 (bound 0.000454314, total
-    /// 0.000865524) and at 0.01. At 0.0001 no level is proven, so it keeps full level 2 with one
-    /// hit start. At 1,000 bases and 0.001 level 2 would need one hit start, so the plan is by
-    /// hits. At 80% and 1 Mb two fit 0.001 only with a wider pruning allowance, so one stays.
+    /// At 1,299 bases and 95% identity, two starts fit 0.001. At 0.0001 full level 2
+    /// keeps one hit start and turns off pruning, even though the total meets the target.
     #[test]
     fn hit_threshold_chosen() {
         let models = models();
@@ -530,7 +528,9 @@ mod tests {
             |(full, sampled, proven, hits, _): (usize, bool, bool, u64, CoverageBound)| {
                 (full, sampled, proven, hits)
             };
-        assert_eq!(summary(at(0.95, 0.0001, 1_299)), (2, false, false, 1));
+        let tight = at(0.95, 0.0001, 1_299);
+        assert!(!tight.4.prunes() && tight.4.total_miss() <= 0.0001);
+        assert_eq!(summary(tight), (2, false, false, 1));
         // One hit start at level 1 must meet 0.001 here; two at level 2 meet 0.01.
         assert_eq!(summary(at(0.95, 0.01, 1_299)), (2, false, true, 2));
         assert_eq!(summary(at(0.95, 0.001, 1_000)), (1, false, false, 1));

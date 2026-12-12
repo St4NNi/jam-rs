@@ -69,7 +69,7 @@ pub(crate) const OVERFLOW_KEY_AT: usize = GATE_RANKS_AT + 5;
 /// The bits that the keys of a tier may have.
 pub(crate) const KEY_WIDTHS: std::ops::RangeInclusive<u32> = 8..=64;
 /// Seed keys are exact, reversible codes of canonical k-mers, as `Seeder` builds them.
-pub(crate) const EXACT_REVERSIBLE: u8 = 1;
+pub(crate) const EXACT_REVERSIBLE: u8 = 2;
 /// The overflow filter is a split-block Bloom filter.
 pub(crate) const SPLIT_BLOOM: u8 = 1;
 /// Bits of the in-RAM split-block Bloom filter per overflow seed (1.75 bytes per overflow seed).

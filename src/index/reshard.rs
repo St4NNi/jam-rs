@@ -26,6 +26,7 @@ use super::sequence_file::{
 use super::sources::Location;
 use super::{AtPath, IndexError};
 use crate::FastMap;
+use crate::seeds::KeyWidths;
 use crate::storage::{LocalFile, ReadAt, ReadCost, S3Config, checked_end, lock};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -1404,11 +1405,10 @@ fn write_shard(
     for input in &active {
         input.set_prefetch_chunks(PREFETCH_MAX_CHUNKS);
     }
-    // Pass 1: sketch-only count & frequency-rank color sets.
-    let (mut colors, main_seeds, overflow_seeds) =
-        count_and_rank(&active, entry_count as u32, pool)?;
     let parameters = shards[0].manifest.parameters;
     let widths = parameters.key_widths();
+    let (mut colors, main_seeds, overflow_seeds) =
+        count_and_rank(&active, widths, entry_count as u32, pool)?;
     let bucket_bits = choose_bucket_bits(main_seeds).min(widths.main as u8);
     let overflow_bucket_bits = if overflow_seeds == 0 {
         0
@@ -1424,7 +1424,7 @@ fn write_shard(
         entries: entry_count,
         locators,
     };
-    let writer = match dest {
+    let mut writer = match dest {
         ShardDestination::Local { directory, .. } => {
             let path = directory.join(format!("{name}.{INDEX_EXTENSION}"));
             StreamingSeedWriter::create_file(&path, shape)?
@@ -1442,31 +1442,22 @@ fn write_shard(
             StreamingSeedWriter::create_s3(upload, shape)?
         }
     };
-    // Pass 2A: stream Sections 0..5 (sketch buckets, Bloom filter, EF offsets, color sets, sketch
-    // directory).
-    let (written_main, mut writer) = stream_merge_sketch_tier(
-        &active,
-        u32::from(bucket_bits),
-        main_seeds,
-        &colors,
-        writer,
-        pool,
-    )?;
-    let mut overflow_filter = OverflowFilter::default();
-    let mut written_overflow = 0u64;
-    if overflow_bucket_bits > 0 {
-        let (count, filter, returned_writer) = stream_merge_overflow_sketch(
+    let main = MergeTier::new(false, widths, main_seeds, shape.bucket_bits);
+    let overflow = MergeTier::new(true, widths, overflow_seeds, shape.overflow_bucket_bits);
+    let written_main = stream_sketch(&active, main, &colors, &mut writer, None, pool)?;
+    let mut overflow_filter = OverflowFilter::new(overflow_seeds);
+    let written_overflow = if overflow_bucket_bits > 0 {
+        stream_sketch(
             &active,
-            u32::from(overflow_bucket_bits),
+            overflow,
             &colors,
-            writer,
-            overflow_seeds,
+            &mut writer,
+            Some(&mut overflow_filter),
             pool,
-        )?;
-        written_overflow = count;
-        overflow_filter = filter;
-        writer = returned_writer;
-    }
+        )?
+    } else {
+        0
+    };
     // Drop lookup hash slots/tags and stale Pass 2A prefetch chunks before writing Sections 3..5.
     colors.drop_lookup();
     for input in &active {
@@ -1492,16 +1483,9 @@ fn write_shard(
         for input in &active {
             input.set_prefetch_chunks(LOCATOR_PREFETCH_CHUNKS);
         }
-        writer =
-            stream_merge_locator_tier(&active, u32::from(bucket_bits), main_seeds, writer, pool)?;
+        stream_locators(&active, main, &mut writer, pool)?;
         if overflow_bucket_bits > 0 {
-            writer = stream_merge_overflow_locators(
-                &active,
-                u32::from(overflow_bucket_bits),
-                overflow_seeds,
-                writer,
-                pool,
-            )?;
+            stream_locators(&active, overflow, &mut writer, pool)?;
         }
         for input in &active {
             input.clear_prefetch();
@@ -1805,10 +1789,35 @@ fn run_sliding_slices<T: Send>(
     })
 }
 
-/// Pass 1: sketch-only parallel k-way merge across key-range slices to count exact main and
-/// overflow distinct seeds and frequency-rank shared multi-entry color sets.
+/// The output scheme fixes the key width even when a slice has no active inputs.
+#[derive(Clone, Copy)]
+struct MergeTier {
+    overflow: bool,
+    key_bits: u32,
+    bucket_bits: u32,
+    slice_bits: u32,
+}
+
+impl MergeTier {
+    fn new(overflow: bool, widths: KeyWidths, seeds: u64, bucket_bits: u32) -> Self {
+        let limit = if overflow { 10 } else { MAIN_SLICE_BITS };
+        Self {
+            overflow,
+            key_bits: widths.bits(overflow),
+            bucket_bits,
+            slice_bits: choose_slice_bits(seeds, bucket_bits.min(limit)),
+        }
+    }
+
+    fn keys(self, slice: usize) -> RangeInclusive<u64> {
+        slice_keys(slice, self.slice_bits, self.key_bits)
+    }
+}
+
+/// Count distinct seeds and rank shared color sets across both tiers.
 fn count_and_rank(
     active: &[ActiveInput<'_>],
+    widths: KeyWidths,
     base_id: u32,
     pool: &rayon::ThreadPool,
 ) -> Result<(ColorTable, u64, u64), IndexError> {
@@ -1819,14 +1828,13 @@ fn count_and_rank(
         .iter()
         .map(|input| input.seeds.bucket_bits())
         .max()
-        .unwrap_or(0)
-        .min(MAIN_SLICE_BITS);
+        .unwrap_or(0);
     let est_main: u64 = active
         .iter()
         .map(|input| input.seeds.main_seed_count())
         .sum();
-    let main_bits = choose_slice_bits(est_main, max_main_bits);
-    count_tier(active, false, main_bits, &main_seeds, &counter, base_id, pool)?;
+    let main = MergeTier::new(false, widths, est_main, max_main_bits);
+    count_tier(active, main, &main_seeds, &counter, base_id, pool)?;
     let max_ov_bits = active
         .iter()
         .map(|input| input.seeds.overflow_bucket_bits())
@@ -1837,8 +1845,8 @@ fn count_and_rank(
             .iter()
             .map(|input| input.seeds.overflow_seed_count())
             .sum();
-        let ov_bits = choose_slice_bits(est_ov, max_ov_bits.min(10));
-        count_tier(active, true, ov_bits, &overflow_seeds, &counter, base_id, pool)?;
+        let overflow = MergeTier::new(true, widths, est_ov, max_ov_bits);
+        count_tier(active, overflow, &overflow_seeds, &counter, base_id, pool)?;
     }
     for input in active {
         input.clear_prefetch();
@@ -1853,15 +1861,13 @@ fn count_and_rank(
 
 fn count_tier(
     active: &[ActiveInput<'_>],
-    overflow: bool,
-    slice_bits: u32,
+    tier: MergeTier,
     seed_counter: &AtomicU64,
     counter: &ColorCounter,
     entries: u32,
     pool: &rayon::ThreadPool,
 ) -> Result<(), IndexError> {
-    let slices = 1usize << slice_bits;
-    let key_bits = tier_bits(active, overflow);
+    let slices = 1usize << tier.slice_bits;
     let (workers, window) = slice_plan(active, pool.current_num_threads());
     let single_pool = (slices == 1).then_some(pool);
     run_sliding_slices(
@@ -1869,9 +1875,9 @@ fn count_tier(
         workers,
         window,
         |slice| {
-            let keys = slice_keys(slice, slice_bits, key_bits);
+            let keys = tier.keys(slice);
             let inputs = read_active_slices(active, slice, single_pool, |input| {
-                read_sketch_slice(input, overflow, keys.clone())
+                read_sketch_slice(input, tier.overflow, keys.clone())
             })?;
             let mut local = LocalColorCounter::default();
             let mut encoded = Vec::new();
@@ -1905,18 +1911,16 @@ fn count_tier(
     )
 }
 
-/// Pass 2A (main tier): parallel streaming k-way merge of sketch buckets directly into
-/// `StreamingSeedWriter`.
-fn stream_merge_sketch_tier(
+/// Stream the sketch buckets in order, inserting overflow keys into the filter.
+fn stream_sketch(
     active: &[ActiveInput<'_>],
-    out_bucket_bits: u32,
-    main_seeds: u64,
+    tier: MergeTier,
     colors: &ColorTable,
-    mut writer: StreamingSeedWriter,
+    writer: &mut StreamingSeedWriter,
+    mut filter: Option<&mut OverflowFilter>,
     pool: &rayon::ThreadPool,
-) -> Result<(u64, StreamingSeedWriter), IndexError> {
-    let slice_bits = choose_slice_bits(main_seeds, out_bucket_bits.min(MAIN_SLICE_BITS));
-    let slices = 1usize << slice_bits;
+) -> Result<u64, IndexError> {
+    let slices = 1usize << tier.slice_bits;
     let (workers, window) = slice_plan(active, pool.current_num_threads());
     let single_pool = (slices == 1).then_some(pool);
     let mut total_seeds = 0u64;
@@ -1924,166 +1928,65 @@ fn stream_merge_sketch_tier(
         slices,
         workers,
         window,
-        |slice| {
-            encode_sketch_slice(
-                active,
-                false,
-                slice,
-                slice_bits,
-                out_bucket_bits,
-                colors,
-                false,
-                single_pool,
-            )
-        },
+        |slice| encode_sketch_slice(active, tier, slice, colors, single_pool),
         |_, buckets| {
             for bucket in buckets {
-                writer.push_sketch_bucket(bucket.bucket, &bucket.sketch)?;
-                total_seeds += bucket.seeds;
-            }
-            Ok(())
-        },
-    )?;
-    Ok((total_seeds, writer))
-}
-
-/// Pass 2A (overflow tier): parallel streaming k-way merge of overflow sketch buckets directly
-/// into `StreamingSeedWriter` + `OverflowFilter`.
-fn stream_merge_overflow_sketch(
-    active: &[ActiveInput<'_>],
-    out_bucket_bits: u32,
-    colors: &ColorTable,
-    mut writer: StreamingSeedWriter,
-    overflow_seeds: u64,
-    pool: &rayon::ThreadPool,
-) -> Result<(u64, OverflowFilter, StreamingSeedWriter), IndexError> {
-    let slice_bits = choose_slice_bits(overflow_seeds, out_bucket_bits.min(10));
-    let slices = 1usize << slice_bits;
-    let (workers, window) = slice_plan(active, pool.current_num_threads());
-    let single_pool = (slices == 1).then_some(pool);
-    let mut total_seeds = 0u64;
-    let mut filter = OverflowFilter::new(overflow_seeds);
-    run_sliding_slices(
-        slices,
-        workers,
-        window,
-        |slice| {
-            encode_sketch_slice(
-                active,
-                true,
-                slice,
-                slice_bits,
-                out_bucket_bits,
-                colors,
-                true,
-                single_pool,
-            )
-        },
-        |_, buckets| {
-            for bucket in buckets {
-                for &key in &bucket.keys {
-                    filter.insert(key);
+                if let Some(filter) = &mut filter {
+                    for &key in &bucket.keys {
+                        filter.insert(key);
+                    }
+                    writer.push_overflow_sketch_bucket(bucket.bucket, &bucket.sketch)?;
+                } else {
+                    writer.push_sketch_bucket(bucket.bucket, &bucket.sketch)?;
                 }
-                writer.push_overflow_sketch_bucket(bucket.bucket, &bucket.sketch)?;
                 total_seeds += bucket.seeds;
             }
             Ok(())
         },
     )?;
-    Ok((total_seeds, filter, writer))
+    Ok(total_seeds)
 }
 
-/// Pass 2B (main tier): parallel streaming k-way merge of locator buckets directly into
-/// `StreamingSeedWriter` (zero temporary `PartFile`).
-fn stream_merge_locator_tier(
+/// Stream locators in the same slices as their sketch buckets.
+fn stream_locators(
     active: &[ActiveInput<'_>],
-    out_bucket_bits: u32,
-    main_seeds: u64,
-    mut writer: StreamingSeedWriter,
+    tier: MergeTier,
+    writer: &mut StreamingSeedWriter,
     pool: &rayon::ThreadPool,
-) -> Result<StreamingSeedWriter, IndexError> {
-    let slice_bits = choose_slice_bits(main_seeds, out_bucket_bits.min(MAIN_SLICE_BITS));
-    let slices = 1usize << slice_bits;
+) -> Result<(), IndexError> {
+    let slices = 1usize << tier.slice_bits;
     let (workers, window) = slice_plan(active, pool.current_num_threads());
     let single_pool = (slices == 1).then_some(pool);
     run_sliding_slices(
         slices,
         workers,
         window,
-        |slice| {
-            encode_locator_slice(
-                active,
-                false,
-                slice,
-                slice_bits,
-                out_bucket_bits,
-                single_pool,
-            )
-        },
+        |slice| encode_locator_slice(active, tier, slice, single_pool),
         |_, buckets| {
             for bucket in buckets {
-                writer.push_locator_bucket(bucket.bucket, &bucket.locators)?;
+                if tier.overflow {
+                    writer.push_overflow_locator_bucket(bucket.bucket, &bucket.locators)?;
+                } else {
+                    writer.push_locator_bucket(bucket.bucket, &bucket.locators)?;
+                }
             }
             Ok(())
         },
-    )?;
-    Ok(writer)
+    )
 }
 
-/// Pass 2B (overflow tier): parallel streaming k-way merge of overflow locator buckets directly
-/// into `StreamingSeedWriter`.
-fn stream_merge_overflow_locators(
-    active: &[ActiveInput<'_>],
-    out_bucket_bits: u32,
-    overflow_seeds: u64,
-    mut writer: StreamingSeedWriter,
-    pool: &rayon::ThreadPool,
-) -> Result<StreamingSeedWriter, IndexError> {
-    let slice_bits = choose_slice_bits(overflow_seeds, out_bucket_bits.min(10));
-    let slices = 1usize << slice_bits;
-    let (workers, window) = slice_plan(active, pool.current_num_threads());
-    let single_pool = (slices == 1).then_some(pool);
-    run_sliding_slices(
-        slices,
-        workers,
-        window,
-        |slice| {
-            encode_locator_slice(
-                active,
-                true,
-                slice,
-                slice_bits,
-                out_bucket_bits,
-                single_pool,
-            )
-        },
-        |_, buckets| {
-            for bucket in buckets {
-                writer.push_overflow_locator_bucket(bucket.bucket, &bucket.locators)?;
-            }
-            Ok(())
-        },
-    )?;
-    Ok(writer)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn encode_sketch_slice(
     active: &[ActiveInput<'_>],
-    overflow: bool,
+    tier: MergeTier,
     slice: usize,
-    slice_bits: u32,
-    out_bucket_bits: u32,
     colors: &ColorTable,
-    record_keys: bool,
     single_pool: Option<&rayon::ThreadPool>,
 ) -> Result<Vec<EncodedSketchBucket>, IndexError> {
-    let key_bits = tier_bits(active, overflow);
-    let keys = slice_keys(slice, slice_bits, key_bits);
+    let keys = tier.keys(slice);
     let inputs = read_active_slices(active, slice, single_pool, |input| {
-        read_sketch_slice(input, overflow, keys.clone())
+        read_sketch_slice(input, tier.overflow, keys.clone())
     })?;
-    let check_bits = key_bits - out_bucket_bits;
+    let check_bits = tier.key_bits - tier.bucket_bits;
     let check_mask = (1u64 << check_bits) - 1;
     let mut encoded_buckets = Vec::new();
     let mut cur_bucket: Option<usize> = None;
@@ -2135,7 +2038,7 @@ fn encode_sketch_slice(
                     .ok_or_else(|| IndexError::format("a color set changed between two reads"))?
             };
             seeds.push((key & check_mask, id));
-            if record_keys {
+            if tier.overflow {
                 keys.push(key);
             }
             Ok(())
@@ -2149,20 +2052,17 @@ fn encode_sketch_slice(
 
 fn encode_locator_slice(
     active: &[ActiveInput<'_>],
-    overflow: bool,
+    tier: MergeTier,
     slice: usize,
-    slice_bits: u32,
-    out_bucket_bits: u32,
     single_pool: Option<&rayon::ThreadPool>,
 ) -> Result<Vec<EncodedLocatorBucket>, IndexError> {
-    let key_bits = tier_bits(active, overflow);
-    let keys = slice_keys(slice, slice_bits, key_bits);
+    let keys = tier.keys(slice);
     let inputs = read_active_slices(active, slice, single_pool, |input| {
-        read_locator_slice(input, overflow, keys.clone())
+        read_locator_slice(input, tier.overflow, keys.clone())
     })?;
     // Track per-input pair cursor (each seed is visited strictly once in ascending seed_idx order).
     let mut pair_cursors = vec![0usize; inputs.len()];
-    let check_bits = key_bits - out_bucket_bits;
+    let check_bits = tier.key_bits - tier.bucket_bits;
     let mut encoded_buckets = Vec::new();
     let mut cur_bucket: Option<usize> = None;
     let mut seed_pairs: Vec<u32> = Vec::new();
@@ -2239,13 +2139,6 @@ fn slice_keys(slice: usize, slice_bits: u32, key_bits: u32) -> RangeInclusive<u6
     let span = 1u128 << key_bits.saturating_sub(slice_bits);
     let start = slice as u128 * span;
     start as u64..=(start + span - 1) as u64
-}
-
-/// Bits of the keys of a tier of `active`, whose inputs share one seed scheme.
-fn tier_bits(active: &[ActiveInput<'_>], overflow: bool) -> u32 {
-    active
-        .first()
-        .map_or(0, |input| input.seeds.widths().bits(overflow))
 }
 
 /// Reads the surviving seeds and mapped output entry ids of `input` in `key_range` (Pass 1 & 2A).
@@ -3759,8 +3652,13 @@ mod tests {
         let seeds_4 = AtomicU64::new(0);
         let counter_1 = ColorCounter::new();
         let counter_4 = ColorCounter::new();
-        count_tier(&active, false, 4, &seeds_1, &counter_1, 24, &pool_1).unwrap();
-        count_tier(&active, false, 4, &seeds_4, &counter_4, 24, &pool_4).unwrap();
+        let widths = opened[0].manifest.parameters.key_widths();
+        let tier = MergeTier {
+            slice_bits: 4,
+            ..MergeTier::new(false, widths, 0, 4)
+        };
+        count_tier(&active, tier, &seeds_1, &counter_1, 24, &pool_1).unwrap();
+        count_tier(&active, tier, &seeds_4, &counter_4, 24, &pool_4).unwrap();
         assert_eq!(
             seeds_4.load(Ordering::Relaxed),
             seeds_1.load(Ordering::Relaxed)

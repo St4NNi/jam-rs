@@ -97,6 +97,36 @@ fn small_shard(directory: &std::path::Path) -> (Shard, Vec<u8>) {
 }
 
 #[test]
+fn tight_miss_budget() {
+    let directory = tempfile::tempdir().unwrap();
+    let query = random_bases(&mut rng(31), 1_299);
+    let shard = shard_with_scheme(
+        directory.path(),
+        &[vec![query.clone()]],
+        SeedScheme::default(),
+    );
+    let config = SearchConfig {
+        max_miss: crate::loss::MaxMiss::new(0.0001).unwrap(),
+        threads: 2,
+        ..SearchConfig::default()
+    };
+    let (summary, _) = search_events(&shard, &query, false, &config, false);
+    assert_eq!(summary.seed_mismatches, 2);
+    assert_eq!(summary.sketch.sampled_kmers, 0);
+    assert_eq!(summary.sketch.min_hit_starts, 1);
+    assert_eq!(summary.align.confirmed_entries, 1);
+    assert!((0.00004..0.00006).contains(&summary.sketch.total_miss));
+    assert!(!summary.sketch.miss_over_budget);
+    let crate::report::Record::Summary(record) = crate::report::Record::summary("q", &summary)
+    else {
+        unreachable!()
+    };
+    let mut totals = crate::report::QueryTotals::new("q");
+    totals.add(&record);
+    assert!(!totals.over_target());
+}
+
+#[test]
 fn level_ends_search() {
     let directory = tempfile::tempdir().unwrap();
     let (shard, query) = small_shard(directory.path());

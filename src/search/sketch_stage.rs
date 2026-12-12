@@ -84,7 +84,7 @@ pub struct SketchWork {
     /// The modeled total chance of missing a qualifying entry: `miss_upper_bound` plus the chance
     /// the coverage pruning spends; at most --max-miss while the pruning is on.
     pub total_miss: f64,
-    /// Whether `miss_upper_bound` leaves no room under --max-miss, so the pruning was off.
+    /// Whether the total modeled miss chance exceeds the user's `--max-miss` budget.
     pub miss_over_budget: bool,
 }
 

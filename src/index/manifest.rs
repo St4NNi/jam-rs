@@ -354,7 +354,7 @@ mod tests {
         manifest.entries[0].sequence.as_mut().unwrap().offset = 4096;
         assert!(Manifest::parse(&manifest.to_bytes().unwrap()).is_ok());
         let parameters = manifest.parameters;
-        for (key_kind, filter_kind, filter_bits) in [(2, 1, 14), (1, 0, 14), (1, 1, 13)] {
+        for (key_kind, filter_kind, filter_bits) in [(1, 1, 14), (2, 0, 14), (2, 1, 13)] {
             manifest.parameters = Parameters {
                 key_kind,
                 filter_kind,

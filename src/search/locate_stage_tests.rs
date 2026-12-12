@@ -1,4 +1,4 @@
-//! Tests of stage 2: false seed hits, the second pruning and the alignment windows.
+//! Tests of stage 2 reporting, the second pruning and alignment windows.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -20,6 +20,27 @@ use crate::test_support::{
 use std::ops::Range;
 
 const FLANK: u64 = 1_000;
+
+#[test]
+fn locate_wire_layout() {
+    let work = LocateWork {
+        entries: 1,
+        lookups: 2,
+        seed_locations: 3,
+        dropped_entries: 4,
+        candidate_bins: 7,
+        alignment_windows: 8,
+        seconds: 9.0,
+        ..LocateWork::default()
+    };
+    let layout = ([1u64, 2, 3, 4, 0, 0, 7, 8], 9.0f64);
+    let bytes = postcard::to_allocvec(&layout).unwrap();
+    assert_eq!(postcard::to_allocvec(&work).unwrap(), bytes);
+    assert_eq!(postcard::from_bytes::<LocateWork>(&bytes).unwrap(), work);
+    let json = serde_json::to_value(work).unwrap();
+    assert_eq!(json["unverified_entries"], 0);
+    assert_eq!(json["verified_bins"], 0);
+}
 
 fn kmers(query: &[u8]) -> QueryKmers {
     QueryKmers::new(&Seeder::new(parameters().scheme).unwrap(), query, false)

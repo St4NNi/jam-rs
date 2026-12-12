@@ -1752,7 +1752,7 @@ mod tests {
             (KEY_BITS_AT, vec![65]),
             (KEY_BITS_AT, vec![8]),
             (OVERFLOW_KEY_AT, vec![7]),
-            (KEY_KIND_AT, vec![2]),
+            (KEY_KIND_AT, vec![1]),
             (FILTER_KIND_AT, vec![0]),
             (FILTER_BITS_AT, vec![13]),
             (OVERFLOW_KEY_AT, vec![0]),
