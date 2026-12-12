@@ -289,7 +289,9 @@ impl PackedSequence {
 
     /// Opens a packed sequence with the contig table of its entry, and hints its header.
     pub fn open(source: Arc<dyn ReadAt>, table: impl Into<Arc<ContigTable>>) -> Self {
-        source.will_need(0, HEADER_PAGE);
+        if !source.with_mapped(0, HEADER_PAGE, &mut |_| {}) {
+            source.will_need(0, HEADER_PAGE);
+        }
         Self {
             source,
             table: table.into(),

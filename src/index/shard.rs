@@ -378,7 +378,7 @@ impl Shard {
         let blocks = tables.filter(|_| network).and_then(ContigTables::blocks);
         let kept = tables.and_then(|tables| tables.get(self.number, entry));
         let (table, ends) = match kept {
-            Some((table, _)) if self.is_remote() => {
+            Some((table, _)) if !network => {
                 return Ok(PackedSequence::open(Arc::new(source), table));
             }
             Some(kept) => kept,
