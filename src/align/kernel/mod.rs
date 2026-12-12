@@ -206,6 +206,7 @@ impl AlignmentWorkspace {
                 cap: 160,
                 left: 0,
                 right: 0,
+                anchor: None,
             },
         )
     }
@@ -243,6 +244,10 @@ impl AlignmentWorkspace {
         const MAX_DEAD_FLANK: usize = 512;
         /// Maximum consecutive dead-zone trims attempted from each end.
         const MAX_DEAD_STEPS: usize = 4;
+
+        if let Some(raw) = self.split_alignment(query, contig, config, probe) {
+            return Ok(raw);
+        }
 
         let min_step_loss =
             (-i64::from(config.mismatch_score)).min(-i64::from(config.gap_extend_score));

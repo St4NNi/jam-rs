@@ -11,6 +11,65 @@ use crate::seeds::reverse_complement;
 use crate::test_support::{random_bases, rng, with_substitutions};
 use rand::RngExt;
 
+#[test]
+fn embedded_chain_agreement() {
+    let mut random = rng(553);
+    let query = random_bases(&mut random, 2256);
+    let config = BandConfig::default();
+    let table = QueryTable::new(
+        &query,
+        false,
+        AnchorConfig::default(),
+        ChainConfig::default(),
+    )
+    .unwrap();
+    let mut workspace = AlignmentWorkspace::default();
+    for step in [0, 200, 50] {
+        let mut window = random_bases(&mut random, query.len());
+        window[128..2128].copy_from_slice(&query[128..2128]);
+        if step != 0 {
+            for at in (158..2128).step_by(step) {
+                window[at] = if query[at] == b'A' { b'C' } else { b'A' };
+            }
+        }
+        for strand in [Strand::Forward, Strand::Reverse] {
+            let anchors: Vec<_> = (128..=2113)
+                .step_by(4)
+                .chain([2113])
+                .filter(|&at| query[at..at + 15] == window[at..at + 15])
+                .map(|at| Anchor {
+                    query: at as u32,
+                    contig: at as u32,
+                    strand,
+                })
+                .collect();
+            let chain = Chain {
+                strand,
+                offsets: anchors.iter().map(|anchor| anchor.query - 128).collect(),
+                anchors,
+                score: 100,
+            };
+            let target = if strand.is_reverse() {
+                reverse_complement(&window)
+            } else {
+                window.clone()
+            };
+            let actual =
+                align_chain(&chain, &target, 41, &table, config, &mut workspace, 128).unwrap();
+            let pair = AlignmentInput {
+                query: &query,
+                query_offset: 0,
+                contig: &target,
+                contig_offset: 41,
+            };
+            let expected = AlignmentWorkspace::scalar()
+                .align(pair, strand, config.alignment)
+                .unwrap();
+            assert_eq!(actual, Some(expected));
+        }
+    }
+}
+
 /// The alignments of every chain part of `window`, best chains first. Windows start at contig
 /// position 0.
 fn alignments(query: &[u8], window: &[u8], circular: bool) -> Vec<Alignment> {

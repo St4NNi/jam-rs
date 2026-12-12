@@ -113,11 +113,12 @@ fn long_probe_agreement() {
         cap: 512,
         left: 200,
         right: 200,
+        anchor: None,
     };
-    assert_eq!(probe.penalty(query.len(), config), 0);
+    assert_eq!(probe.penalty(query.len(), config), 512);
     let trimmed = probe.trimmed(200, 200);
     let penalty = trimmed.penalty(query.len(), config);
-    assert_eq!(penalty, 357);
+    assert_eq!(penalty, 512);
     let mut workspace = AlignmentWorkspace::default();
     let raw = wfa::wfa_local_fast(
         &mut workspace.wfa,

@@ -9,6 +9,75 @@ use crate::align::{bases_match, format_cigar};
 use crate::test_support::{random_bases, rng};
 use rand::RngExt;
 
+#[test]
+fn split_matches_band() {
+    let config = AlignmentConfig::default();
+    let probe = WfaProbe {
+        left: 128,
+        right: 128,
+        cap: 512,
+        anchor: Some((5128, 5128)),
+    };
+    let mut query = vec![b'N'; 10_256];
+    query[128..10_128].copy_from_slice(&random_bases(&mut rng(564), 10_000));
+    let mut workspace = AlignmentWorkspace::default();
+    for changes in [0, 50, 200] {
+        let mut contig = query.clone();
+        for offset in 0..changes {
+            let at = 128 + 80 % (10_000 / changes) + offset * (10_000 / changes);
+            contig[at] = if query[at] == b'A' { b'C' } else { b'A' };
+        }
+        let actual = workspace
+            .split_alignment(&query, &contig, config, probe)
+            .unwrap_or_else(|| panic!("unexpected fallback for {changes} substitutions"));
+        let expected = workspace.align_raw(&query, &contig, config).unwrap();
+        assert_eq!(actual.query_interval, expected.query_interval);
+        assert_eq!(actual.contig_interval, expected.contig_interval);
+        assert_eq!((actual.score, actual.runs), (expected.score, expected.runs));
+    }
+    let repeat = vec![b'A'; query.len()];
+    assert!(
+        workspace
+            .split_alignment(&repeat, &repeat, config, probe)
+            .is_none()
+    );
+}
+
+#[test]
+fn dense_probe_finishes() {
+    let config = AlignmentConfig::default();
+    let query = random_bases(&mut rng(176), 1000);
+    let probe = WfaProbe {
+        cap: 512,
+        left: 0,
+        right: 0,
+        anchor: None,
+    };
+    let mut workspace = AlignmentWorkspace::default();
+    for changes in [15, 20, 30, 40, 50] {
+        let mut contig = query.clone();
+        for index in 0..changes {
+            let at = 10 + index * 1000 / changes;
+            contig[at] = if query[at] == b'A' { b'C' } else { b'A' };
+        }
+        let actual = wfa_local_fast(
+            &mut workspace.wfa,
+            &query,
+            &contig,
+            config,
+            probe.penalty(query.len(), config),
+            196_608,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        let expected = workspace.align_raw(&query, &contig, config).unwrap();
+        assert_eq!(actual.query_interval, expected.query_interval);
+        assert_eq!(actual.contig_interval, expected.contig_interval);
+        assert_eq!((actual.score, actual.runs), (expected.score, expected.runs));
+    }
+}
+
 fn verify_runs(query: &[u8], contig: &[u8], runs: &[EditRun], config: AlignmentConfig) -> i32 {
     let (mut qi, mut ci, mut score) = (0usize, 0usize, 0i32);
     let mut previous: Option<EditOperation> = None;

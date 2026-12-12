@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::endpoints::AffinePath;
-use super::{AlignmentConfig, RawAlignment};
-use crate::align::cigar::{MAX_RUN_LENGTH, push_run_len};
+use super::{AlignmentConfig, AlignmentWorkspace, RawAlignment, band_contig_span};
+use crate::align::cigar::{MAX_RUN_LENGTH, append_runs, push_run_len};
 use crate::align::{AlignmentError, EditOperation, EditRun, known_bases};
 use std::mem::size_of;
 
@@ -2150,6 +2150,7 @@ pub(in crate::align) struct WfaProbe {
     pub(in crate::align) cap: i32,
     pub(in crate::align) left: usize,
     pub(in crate::align) right: usize,
+    pub(in crate::align) anchor: Option<(usize, usize)>,
 }
 
 impl WfaProbe {
@@ -2157,6 +2158,7 @@ impl WfaProbe {
         Self {
             left: self.left.saturating_sub(prefix),
             right: self.right.saturating_sub(suffix),
+            anchor: None,
             ..self
         }
     }
@@ -2168,20 +2170,194 @@ impl WfaProbe {
         let Some(costs) = LocalPenalties::from_config(config) else {
             return 0;
         };
-        let flank = self.left.max(self.right);
-        let cap = if length >= 4096 && flank <= 64 {
-            self.cap
-        } else {
-            self.cap.min(160)
-        };
-        let substitution = config.match_score.saturating_sub(config.mismatch_score);
-        let penalty =
-            ((length as u64).saturating_mul(substitution as u64) / 70).clamp(18, cap as u64) as i32;
-        if flank > (penalty / costs.sm) as usize + 32 {
-            return 0;
-        }
-        penalty
+        let divisor = if self.cap > 160 { 20 } else { 70 };
+        (length as u64)
+            .saturating_mul(costs.sub as u64)
+            .div_ceil(divisor)
+            .clamp(18, self.cap as u64) as i32
     }
+}
+
+impl AlignmentWorkspace {
+    /// Split on a confirmed chain diagonal. The three disjoint query pieces each supply an
+    /// upper bound, so the two joins must attain all three bounds without a gap.
+    pub(super) fn split_alignment(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+        probe: WfaProbe,
+    ) -> Option<RawAlignment> {
+        let (row, column) = probe.anchor?;
+        let diagonal = column as i64 - row as i64;
+        if (
+            config.match_score,
+            config.mismatch_score,
+            config.gap_open_score,
+            config.gap_extend_score,
+        ) != (2, -3, -5, -1)
+            || config.max_cells <= config.band_width as usize
+            || diagonal.abs_diff(config.diagonal_offset) > u64::from(config.band_width)
+            || query.len().max(contig.len()) > MAX_WFA_LEN
+            || probe.left.max(probe.right) > 512
+            || query.get(row..row + 8)? != contig.get(column..column + 8)?
+        {
+            return None;
+        }
+        // Put both cuts in matching runs. A substitution beside a fixed cut can make the
+        // flank end early even when joining across it is optimal.
+        let matches = |at: usize, length: usize| {
+            let Some(word) = query.get(at..at + length) else {
+                return false;
+            };
+            let Some(offset) = at.checked_add_signed(diagonal as isize) else {
+                return false;
+            };
+            contig.get(offset..offset + length) == Some(word)
+        };
+        let start = (probe.left + 24..probe.left + 80).find(|&at| matches(at - 8, 26))?;
+        let limit = query.len().checked_sub(probe.right + 24)?;
+        let end = (limit.saturating_sub(56).max(10)..=limit)
+            .rev()
+            .find(|&at| matches(at - 10, 18))?;
+        if row < start + 16 || row + 16 > end {
+            return None;
+        }
+        let first = column.checked_sub(row - start)?;
+        let last = column + (end - row);
+        let middle = &query[start..end];
+        let target = contig.get(first..last)?;
+        if !known_bases(middle) || !known_bases(target) {
+            return None;
+        }
+        let mut runs = Vec::new();
+        if middle == target {
+            push_run_len(&mut runs, EditOperation::Match, middle.len() as u64);
+        } else {
+            let cap = probe.penalty(query.len(), config);
+            self.folded.clear();
+            self.folded.extend(query[start..row].iter().rev());
+            self.folded.extend(contig[first..column].iter().rev());
+            let (left, reversed) = self.folded.split_at(row - start);
+            let before = self.wfa.outward(left, reversed, config, cap)?;
+            let after = self
+                .wfa
+                .outward(&query[row..end], &contig[column..last], config, cap)?;
+            append_runs(&mut runs, before.into_iter().rev()).ok()?;
+            append_runs(&mut runs, after).ok()?;
+        }
+        let score = interior_score(query, contig, start, end, &runs, config)?;
+        let mut left = self.flank_trace(query, contig, 0, start, config)?;
+        let right = self.flank_trace(query, contig, end, query.len(), config)?;
+        if (left.query_interval.1, left.contig_interval.1) != (start, first)
+            || (right.query_interval.0, right.contig_interval.0) != (end, last)
+        {
+            return None;
+        }
+        // A zero-score prefix in the right piece could restart locally and change traceback.
+        // Exclude every such tie. Both remaining flanks use the original DP state order.
+        if self.flank_max_score(
+            query,
+            contig,
+            end + 1,
+            query.len(),
+            config,
+            i64::from(right.score),
+        )? >= right.score
+        {
+            return None;
+        }
+        left.score += score + right.score;
+        left.query_interval.1 = right.query_interval.1;
+        left.contig_interval.1 = right.contig_interval.1;
+        append_runs(&mut left.runs, runs).ok()?;
+        append_runs(&mut left.runs, right.runs).ok()?;
+        Some(left)
+    }
+
+    fn flank_trace(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        start: usize,
+        end: usize,
+        mut config: AlignmentConfig,
+    ) -> Option<RawAlignment> {
+        let (low, high, diagonal) = band_contig_span(start, end, contig.len(), config)?;
+        config.diagonal_offset = diagonal;
+        let mut raw = self
+            .align_raw(&query[start..end], &contig[low..high], config)
+            .ok()?;
+        raw.query_interval = (raw.query_interval.0 + start, raw.query_interval.1 + start);
+        raw.contig_interval = (raw.contig_interval.0 + low, raw.contig_interval.1 + low);
+        Some(raw)
+    }
+}
+
+impl WfaWorkspace {
+    /// Restart at zero deficit on each fixed piece. The independent score proof below covers
+    /// paths that cross the cuts elsewhere, including paths outside the reached wavefronts.
+    fn outward(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+        cap: i32,
+    ) -> Option<Vec<EditRun>> {
+        let mut runs = Vec::new();
+        for (part, target) in query.chunks(1536).zip(contig.chunks(1536)) {
+            let path = wfa_global(self, part, target, config, cap, 196_608).ok()??;
+            append_runs(&mut runs, path.runs).ok()?;
+        }
+        Some(runs)
+    }
+}
+
+/// Each isolated substitution has a query word absent from every allowed diagonal. A path
+/// must lose at least five points per word. Only an ungapped path can attain that bound.
+fn interior_score(
+    query: &[u8],
+    contig: &[u8],
+    start: usize,
+    end: usize,
+    runs: &[EditRun],
+    config: AlignmentConfig,
+) -> Option<i32> {
+    let occurrences = |from, to| {
+        let (low, high, _) = band_contig_span(from, to, contig.len(), config)?;
+        Some(
+            contig[low..high]
+                .windows(to - from)
+                .filter(|word| word.eq_ignore_ascii_case(&query[from..to]))
+                .take(2)
+                .count(),
+        )
+    };
+    // The first twelve bases are outside all charged words and pin the only tying diagonal.
+    if occurrences(start, start + 12)? != 1 {
+        return None;
+    }
+    let mut at = start;
+    let mut score = 2 * (end - start) as i32;
+    let mut earliest = start + 18;
+    for run in runs {
+        match run.operation() {
+            EditOperation::Match => {}
+            EditOperation::Substitution if run.length() == 1 => {
+                if at < earliest || at + 10 > end || occurrences(at - 6, at + 7)? != 0 {
+                    return None;
+                }
+                // A deletion costs at least 6. An insertion touching t separated words costs
+                // at least 5 + 3(2t - 1) > 5t, even across a flank cut. Clipping into a word
+                // loses at least three query bases per word, including the end guards.
+                earliest = at + 14;
+                score -= 5;
+            }
+            _ => return None,
+        }
+        at += run.length() as usize;
+    }
+    (at == end).then_some(score)
 }
 
 /// Computes the exact banded local affine alignment matching the DP kernel, or returns `Ok(None)`

@@ -158,15 +158,23 @@ fn align_chain_kernel_with_buf(
             || (query_span >= 256 && coverage.saturating_mul(2) < geometry.span)
         {
             0
-        } else if geometry.band <= 256 && coverage.saturating_mul(5) >= geometry.span * 4 {
+        } else if geometry.band <= 256 && coverage.saturating_mul(2) >= geometry.span {
             512
         } else {
             160
         };
+        let middle = chain.anchors.len() / 2;
+        let anchor = (cap > 0 && geometry.span >= 256).then(|| {
+            (
+                left as usize + chain.offsets[middle] as usize,
+                (u64::from(chain.anchors[middle].contig) - contig_low) as usize,
+            )
+        });
         let probe = WfaProbe {
             cap,
             left: left as usize,
             right: right as usize,
+            anchor,
         };
         let alignment = match workspace.align_probed(input, chain.strand, scores, probe) {
             Ok(alignment) => alignment,

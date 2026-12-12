@@ -10,6 +10,52 @@ use super::tests::mutate;
 use super::*;
 use crate::test_support::{random_bases, rng};
 
+#[test]
+fn anchored_trace_agreement() {
+    let config = AlignmentConfig::default();
+    let mut random = rng(178);
+    let mut workspace = AlignmentWorkspace::default();
+    for case in 0..20 {
+        let query = if case < 2 {
+            b"AC".repeat(628)
+        } else {
+            random_bases(&mut random, 1256)
+        };
+        let mut contig = query.clone();
+        contig[..128].copy_from_slice(&random_bases(&mut random, 128));
+        contig[1128..].copy_from_slice(&random_bases(&mut random, 128));
+        match case % 4 {
+            0 => {
+                contig.insert(800, contig[799]);
+            }
+            1 => {
+                contig.remove(803);
+            }
+            2 => {
+                contig[177..182].fill(b'N');
+            }
+            _ => {}
+        }
+        let pair = AlignmentInput {
+            query: &query,
+            contig: &contig,
+            query_offset: 7,
+            contig_offset: 29,
+        };
+        let probe = WfaProbe {
+            left: 128,
+            right: 128,
+            cap: 512,
+            anchor: Some((628, 628)),
+        };
+        for strand in [Strand::Forward, Strand::Reverse] {
+            let actual = workspace.align_probed(pair, strand, config, probe);
+            let expected = AlignmentWorkspace::scalar().align(pair, strand, config);
+            assert_eq!(actual, expected, "case {case}, {strand:?}");
+        }
+    }
+}
+
 /// Whether the host runs the AVX2 kernels; tests that compare them say so when it does not.
 fn avx2() -> bool {
     let vector = Backend::Detected.vector();
