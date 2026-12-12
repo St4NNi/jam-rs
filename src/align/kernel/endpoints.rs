@@ -441,6 +441,169 @@ pub(in crate::align) fn affine_path(
     affine_path_scalar(workspace, query, contig, config, end)
 }
 
+/// A fixed-end walk gap. An unsupported width, score, or ambiguous bound asks the caller
+/// to run the full corner matrix, including its scalar fallback.
+pub(in crate::align) fn narrow_path(
+    workspace: &mut EndpointWorkspace,
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+) -> Option<AffinePath> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let (rows, columns) = (query.len() + 1, contig.len() + 1);
+        let cells = rows.checked_mul(columns)?;
+        if rows.abs_diff(columns) > 15
+            || cells > config.max_cells
+            || (rows + columns - 1).checked_mul(16)? > cells
+            || !is_x86_feature_detected!("avx2")
+            || !can_use_i16(rows, columns, config)
+            || (rows + columns) as i64 * i64::from(config.gap_open().min(config.mismatch_score))
+                <= i64::from(NEGATIVE_I16)
+        {
+            return None;
+        }
+        // SAFETY: the CPU, matrix bounds and the score of every possible path were checked.
+        unsafe { narrow_corner(workspace, query, contig, config) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (workspace, query, contig, config);
+        None
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn narrow_corner(
+    workspace: &mut EndpointWorkspace,
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+) -> Option<AffinePath> {
+    use std::arch::x86_64::*;
+    let (rows, columns) = (query.len(), contig.len());
+    workspace
+        .previous
+        .resize(16 * (rows + columns + 1), INITIAL_PREVIOUS);
+    workspace.folded.clear();
+    workspace
+        .folded
+        .extend(query.iter().map(|&base| fold_base(base, QUERY_UNKNOWN)));
+    workspace.folded.extend(
+        contig
+            .iter()
+            .rev()
+            .map(|&base| fold_base(base, CONTIG_UNKNOWN)),
+    );
+    let (forward, reversed) = workspace.folded.split_at(rows);
+    let absent = _mm256_set1_epi16(NEGATIVE_I16);
+    let open = _mm256_set1_epi16(config.gap_open() as i16);
+    let extend = _mm256_set1_epi16(config.gap_extend_score as i16);
+    let reward = _mm256_set1_epi16(config.match_score as i16);
+    let mismatch = _mm256_set1_epi16(config.mismatch_score as i16);
+    let lanes = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let mut older = [[NEGATIVE_I16; 18]; 3];
+    let mut previous = older;
+    previous[0][8] = 0;
+    // Lane i has row - column = 2i - 14 - parity. The two guard lanes supply unreachable
+    // neighbors. Coordinates beyond the bottom or right edge cannot reach the corner.
+    for wave in 1..=rows + columns {
+        let parity = wave & 1;
+        let first = (wave / 2) as isize - 7;
+        let valid = _mm256_cmpgt_epi16(_mm256_set1_epi16(15 + parity as i16), lanes);
+        let bytes = |bases: &[u8], start: isize| {
+            if start >= 0 && start as usize + 16 <= bases.len() {
+                // SAFETY: all sixteen bytes are in the slice.
+                unsafe { _mm_loadu_si128(bases.as_ptr().add(start as usize).cast()) }
+            } else {
+                let edge: [u8; 16] = std::array::from_fn(|lane| {
+                    bases
+                        .get((start + lane as isize) as usize)
+                        .copied()
+                        .unwrap_or(0)
+                });
+                // SAFETY: the local array holds exactly sixteen bytes.
+                unsafe { _mm_loadu_si128(edge.as_ptr().cast()) }
+            }
+        };
+        let left = bytes(forward, first - 1);
+        let right = bytes(reversed, columns as isize - wave as isize + first);
+        let same = _mm256_cvtepi8_epi16(_mm_cmpeq_epi8(left, right));
+        let paired = _mm256_blendv_epi8(mismatch, reward, same);
+        let load = |plane: &[i16; 18], start: usize| {
+            // SAFETY: every start is 0, 1 or 2 in a plane of eighteen scores.
+            unsafe { _mm256_loadu_si256(plane.as_ptr().add(start).cast()) }
+        };
+        // SAFETY: this function enables AVX2. Each state retains the scalar tie order.
+        let (diagonal, paired_state) = unsafe {
+            choose_avx2_i16::<0>(load(&older[0], 1), load(&older[1], 1), load(&older[2], 1))
+        };
+        let matches = _mm256_blendv_epi8(
+            _mm256_adds_epi16(diagonal, paired),
+            absent,
+            _mm256_cmpeq_epi16(diagonal, absent),
+        );
+        let gap =
+            |state: usize, start, cost| _mm256_adds_epi16(load(&previous[state], start), cost);
+        // SAFETY: this function enables AVX2.
+        let (deletions, deletion_state) = unsafe {
+            choose_avx2_i16::<2>(
+                gap(0, 2 - parity, open),
+                gap(1, 2 - parity, extend),
+                gap(2, 2 - parity, open),
+            )
+        };
+        // SAFETY: this function enables AVX2.
+        let (insertions, insertion_state) = unsafe {
+            choose_avx2_i16::<4>(
+                gap(0, 1 - parity, open),
+                gap(1, 1 - parity, open),
+                gap(2, 1 - parity, extend),
+            )
+        };
+        for (plane, values) in older.iter_mut().zip([matches, deletions, insertions]) {
+            let scores = _mm256_blendv_epi8(absent, values, valid);
+            // SAFETY: lanes 1 through 16 lie between the two guard scores.
+            unsafe { _mm256_storeu_si256(plane.as_mut_ptr().add(1).cast(), scores) };
+        }
+        std::mem::swap(&mut older, &mut previous);
+        let trace = _mm256_or_si256(
+            paired_state,
+            _mm256_or_si256(deletion_state, insertion_state),
+        );
+        let packed = _mm_packus_epi16(
+            _mm256_castsi256_si128(trace),
+            _mm256_extracti128_si256::<1>(trace),
+        );
+        // SAFETY: every wave owns sixteen bytes in the pre-sized trace.
+        unsafe {
+            _mm_storeu_si128(
+                workspace.previous.as_mut_ptr().add(16 * wave).cast(),
+                packed,
+            )
+        };
+    }
+    let lane = (rows + 15 - columns) / 2 + 1;
+    let (score, state) = maximum(previous.map(|plane| i32::from(plane[lane])));
+    // Twice the unscaled penalty. Leaving the band costs two opens and at least
+    // 32 - |target diagonal| extensions. Equality could hide a preferred traceback.
+    let reward = i64::from(config.match_score);
+    let penalty = reward * (rows + columns) as i64 - 2 * i64::from(score);
+    let outside = -4 * i64::from(config.gap_open_score)
+        + (32 - rows.abs_diff(columns)) as i64 * (reward - 2 * i64::from(config.gap_extend_score));
+    if penalty >= outside {
+        return None;
+    }
+    let best = EndCell {
+        row: rows,
+        column: columns,
+        score,
+        state,
+    };
+    trace_endpoint_wave::<true>(workspace, query, contig, best).ok()
+}
+
 /// Scalar row-major implementation of `affine_path`, used as fallback and test oracle.
 fn affine_path_scalar(
     workspace: &mut EndpointWorkspace,
@@ -1000,7 +1163,7 @@ unsafe fn affine_path_avx2_i16(
     if best.state > INSERTION {
         return Err(AlignmentError::NoAlignment);
     }
-    trace_endpoint_wave(workspace, query, contig, best)
+    trace_endpoint_wave::<false>(workspace, query, contig, best)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1301,12 +1464,12 @@ unsafe fn affine_path_avx2(
     if best.state > INSERTION {
         return Err(AlignmentError::NoAlignment);
     }
-    trace_endpoint_wave(workspace, query, contig, best)
+    trace_endpoint_wave::<false>(workspace, query, contig, best)
 }
 
 /// Traces the runs from `(0, 0)` to `best` through the wave-packed `workspace.previous`.
 #[cfg(target_arch = "x86_64")]
-fn trace_endpoint_wave(
+fn trace_endpoint_wave<const NARROW: bool>(
     workspace: &mut EndpointWorkspace,
     query: &[u8],
     contig: &[u8],
@@ -1319,7 +1482,12 @@ fn trace_endpoint_wave(
     while row > 0 || column > 0 {
         let w = row + column;
         let r_min = w.saturating_sub(columns - 1);
-        let packed = workspace.previous[wave_offset(w, rows, columns) + (row - r_min)];
+        let index = if NARROW {
+            16 * w + (row + 15 - column) / 2
+        } else {
+            wave_offset(w, rows, columns) + (row - r_min)
+        };
+        let packed = workspace.previous[index];
         let previous = (packed >> (2 * state)) & 3;
         match state {
             MATCH if row > 0 && column > 0 => {
@@ -1482,6 +1650,56 @@ mod avx2_tests {
     use super::*;
     use crate::test_support::{random_bases, rng};
     use rand::RngExt;
+
+    #[test]
+    fn narrow_corner_exact() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut random = rng(757);
+        let config = AlignmentConfig::default();
+        let mut workspace = EndpointWorkspace::default();
+        for difference in -15isize..=15 {
+            for mut query in [random_bases(&mut random, 157), vec![b'A'; 157]] {
+                let mut contig = query.clone();
+                if difference > 0 {
+                    contig.splice(58..58, random_bases(&mut random, difference as usize));
+                } else {
+                    query.splice(58..58, random_bases(&mut random, difference.unsigned_abs()));
+                }
+                query[96] = b'N';
+                contig.make_ascii_lowercase();
+                let expected =
+                    affine_path(&mut workspace, &query, &contig, config, PathEnd::Corner).unwrap();
+                let actual = narrow_path(&mut workspace, &query, &contig, config).unwrap();
+                assert_eq!((actual.score, actual.runs), (expected.score, expected.runs));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_outside_tie() {
+        let config = AlignmentConfig::default();
+        let query = random_bases(&mut rng(437), 512);
+        let mut contig = query.clone();
+        for at in (10..370).step_by(30) {
+            contig[at] = b'N';
+        }
+        contig.remove(390);
+        contig.insert(470, b'N');
+        let mut workspace = EndpointWorkspace::default();
+        let expected =
+            affine_path(&mut workspace, &query, &contig, config, PathEnd::Corner).unwrap();
+        assert_eq!(1024 - expected.score, 74);
+        assert!(narrow_path(&mut workspace, &query, &contig, config).is_none());
+        let mut shifted = query.clone();
+        shifted.extend_from_slice(&[b'N'; 15]);
+        shifted[40] = b'N';
+        shifted[260] = b'N';
+        let path = affine_path(&mut workspace, &query, &shifted, config, PathEnd::Corner).unwrap();
+        assert_eq!(1039 - path.score, 45);
+        assert!(narrow_path(&mut workspace, &query, &shifted, config).is_none());
+    }
 
     #[test]
     fn avx2_affine_path_matches_scalar_exhaustive() {

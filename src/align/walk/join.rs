@@ -10,7 +10,9 @@ use super::ungapped::{oriented_alignment, walk_alignment};
 use crate::align::BandConfig;
 use crate::align::anchors::QueryTable;
 use crate::align::cigar::{append_runs, counts};
-use crate::align::kernel::{EndpointWorkspace, PathEnd, WfaWorkspace, affine_path, wfa_global};
+use crate::align::kernel::{
+    EndpointWorkspace, PathEnd, WfaWorkspace, affine_path, narrow_path, wfa_global,
+};
 use crate::align::{
     Alignment, AlignmentConfig, AlignmentError, EditCounts, EditRun, bases_match,
     bases_match_mask_u64,
@@ -1312,7 +1314,9 @@ impl JoinScratch {
             alignment,
             WFA_MAX_PENALTY,
             max_pool,
-        )? {
+        )?
+        .or_else(|| narrow_path(&mut self.matrix, &self.piece, contig, alignment))
+        {
             Some(path) => path,
             None => affine_path(
                 &mut self.matrix,

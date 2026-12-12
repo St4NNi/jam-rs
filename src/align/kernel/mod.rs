@@ -23,7 +23,7 @@ mod waves;
 mod wfa;
 
 use super::{Alignment, AlignmentError, EditOperation, EditRun, Interval, Strand};
-pub(super) use endpoints::{EndpointWorkspace, PathEnd, affine_path};
+pub(super) use endpoints::{EndpointWorkspace, PathEnd, affine_path, narrow_path};
 use geometry::WaveCarry;
 use waves::WaveChunk;
 pub(super) use wfa::{WfaProbe, WfaWorkspace, wfa_global};

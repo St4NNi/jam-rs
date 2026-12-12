@@ -122,6 +122,9 @@ impl QueryTable {
         anchors: AnchorConfig,
         chains: ChainConfig,
     ) -> Result<(Self, Self), AlignmentError> {
+        if rayon::current_thread_index().is_none() {
+            return Self::split_serial(query, circular, anchors, chains);
+        }
         let (shape, passes, scanned, kept, low) =
             scan_pairs(query, circular, anchors, chains, true, true)?;
         let low_scanned = scanned.clone();
@@ -162,9 +165,10 @@ impl QueryTable {
             let (table, low) = Self::split(query, circular, anchors, chains)?;
             return Ok((table, Some(low)));
         }
+        let parallel = rayon::current_thread_index().is_some();
         let (shape, _, scanned, kept, _) =
-            scan_pairs(query, circular, anchors, chains, false, true)?;
-        Ok((shape.table(kept, scanned, None, true), None))
+            scan_pairs(query, circular, anchors, chains, false, parallel)?;
+        Ok((shape.table(kept, scanned, None, parallel), None))
     }
 
     /// Builds the main table (and optional low-complexity table) reusing `scratch` buffers.
@@ -177,6 +181,7 @@ impl QueryTable {
         parallel: bool,
         scratch: &mut TableScratch,
     ) -> Result<(Self, Option<Self>), AlignmentError> {
+        let parallel = parallel && rayon::current_thread_index().is_some();
         if build_low {
             let (mut table, mut low) = if parallel {
                 Self::split(query, circular, anchors, chains)?
@@ -963,6 +968,34 @@ type KmerPair = (u64, u64, u8, u32);
 /// Query positions that one thread scans for k-mers at a time.
 const SCAN_PIECE: usize = 1 << 16;
 
+/// Eight in-place splits partition by the high byte without a second pair buffer. Sorting
+/// each leaf by the full tuple preserves both probing order and the preceding-base groups.
+fn sort_pairs(pairs: &mut [KmerPair], parallel: bool) {
+    fn partition(pairs: &mut [KmerPair], bit: u64) {
+        if bit < 1 << 56 || pairs.len() < 2 {
+            pairs.sort_unstable();
+            return;
+        }
+        let (mut low, mut high) = (0, pairs.len());
+        while low < high {
+            if pairs[low].0 & bit == 0 {
+                low += 1;
+            } else {
+                high -= 1;
+                pairs.swap(low, high);
+            }
+        }
+        let (left, right) = pairs.split_at_mut(low);
+        rayon::join(|| partition(left, bit >> 1), || partition(right, bit >> 1));
+    }
+
+    if parallel && pairs.len() >= SCAN_PIECE {
+        partition(pairs, 1 << 63);
+    } else {
+        pairs.sort_unstable();
+    }
+}
+
 /// Scans `query` on all threads into k-mer pairs passing the entropy limit and, when `build_low`
 /// is true, pairs below it.
 type ScannedPairs = (
@@ -1167,11 +1200,7 @@ impl TableShape {
         below: Option<EntropyLimit>,
         parallel: bool,
     ) -> QueryTable {
-        if parallel {
-            pairs.par_sort_unstable();
-        } else {
-            pairs.sort_unstable();
-        }
+        sort_pairs(&mut pairs, parallel);
         let same_kmer = |a: &KmerPair, b: &KmerPair| a.1 == b.1;
         let (distinct, max_occurrences) = pairs
             .chunk_by(same_kmer)
@@ -1240,11 +1269,7 @@ impl TableShape {
 
     /// Builds a `QueryTable` from `scratch.kept` while reusing all scratch vec capacities.
     fn table_from_scratch(self, scratch: &mut TableScratch, parallel: bool) -> QueryTable {
-        if parallel {
-            scratch.kept.par_sort_unstable();
-        } else {
-            scratch.kept.sort_unstable();
-        }
+        sort_pairs(&mut scratch.kept, parallel);
         let pairs = &scratch.kept;
         let same_kmer = |a: &KmerPair, b: &KmerPair| a.1 == b.1;
         let (distinct, max_occurrences) = pairs
@@ -1591,6 +1616,41 @@ mod tests {
             }
         }
         assert!(total_anchors > 10_000, "{total_anchors}");
+    }
+
+    #[test]
+    fn prefix_table_exact() {
+        let mut query = random_bases(&mut rng(257), 86_000);
+        query.copy_within(0..10_000, 30_000);
+        query[50_000..70_000].fill(b'A');
+        let anchors = AnchorConfig::default();
+        let chains = ChainConfig::default();
+        let (main, low) = QueryTable::split_serial(&query, true, anchors, chains).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let (high, below) = pool
+            .install(|| QueryTable::split(&query, true, anchors, chains))
+            .unwrap();
+        for (serial, parallel) in [(&main, &high), (&low, &below)] {
+            let slot = |s: &Slot| (s.key, s.start, s.count);
+            assert!(
+                serial
+                    .slots
+                    .iter()
+                    .map(slot)
+                    .eq(parallel.slots.iter().map(slot))
+            );
+            assert_eq!(serial.filter, parallel.filter);
+            assert_eq!(serial.occurrences, parallel.occurrences);
+            assert_eq!(serial.left, parallel.left);
+            assert_eq!(serial.max_occurrences, parallel.max_occurrences);
+            let (mut expected, mut actual) = (Vec::new(), Vec::new());
+            find_anchors(serial, &query[500..1500], &mut expected, None, 16);
+            find_anchors(parallel, &query[500..1500], &mut actual, None, 16);
+            assert_eq!(actual, expected);
+        }
     }
 
     #[test]
