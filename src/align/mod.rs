@@ -14,6 +14,8 @@ mod walk;
 
 pub use anchors::{Anchor, AnchorConfig, QueryTable};
 pub(crate) use anchors::{TableScratch, find_subslice_anchors};
+#[allow(unused_imports)]
+pub(crate) use anchors::{find_packed_anchors, scan_packed_strided};
 pub use chain_alignment::{BandConfig, align_chain};
 pub(crate) use chain_alignment::{DRIFT_MARGIN, FIRST_EXTENSION};
 pub use chains::{

@@ -10,6 +10,14 @@ use super::{AlignmentError, Strand};
 use crate::seeds::{base_code, complement, kmers};
 use jamhash::jamhash_u64;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Monotonic identifier distinguishing every `QueryTable` instance for chain-alignment caching.
+static NEXT_TABLE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_table_id() -> u64 {
+    NEXT_TABLE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// How anchors are found.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,6 +90,8 @@ const MAX_RECYCLED_SLOTS: usize = 4 << 20;
 /// byte), then its reverse occurrences.
 pub struct QueryTable {
     pub(crate) silent_runs: Option<(u64, u64)>,
+    table_id: u64,
+    query_clean: bool,
     anchors: AnchorConfig,
     chains: ChainConfig,
     query_length: u32,
@@ -190,7 +200,9 @@ impl QueryTable {
                 Self::split_serial(query, circular, anchors, chains)?
             };
             table.query.make_ascii_uppercase();
+            table.query_clean = super::known_bases(table.query());
             low.query.make_ascii_uppercase();
+            low.query_clean = super::known_bases(low.query());
             return Ok((table, Some(low)));
         }
         let shape = scan_into_kept(query, circular, anchors, chains, parallel, scratch)?;
@@ -385,6 +397,16 @@ impl QueryTable {
         &self.query[..self.query_length as usize]
     }
 
+    /// Unique identifier of this query table instance.
+    pub(in crate::align) fn table_id(&self) -> u64 {
+        self.table_id
+    }
+
+    /// Whether every base of `self.query()` is an upper-case `A`, `C`, `G`, or `T`.
+    pub(in crate::align) fn query_clean(&self) -> bool {
+        self.query_clean
+    }
+
     /// The number of query bases.
     pub fn query_length(&self) -> u32 {
         self.query_length
@@ -521,11 +543,66 @@ fn prefetch_read<T>(ptr: *const T) {
     let _ = ptr;
 }
 
+/// Appends sorted anchors directly from clean 2-bit packed chunks (`A=0, C=1, G=2, T=3`,
+/// LSB-first per byte), starting at `start_base` for `window_len` bases.
+#[allow(dead_code)]
+pub(crate) fn find_packed_anchors(
+    table: &QueryTable,
+    chunks: &[&[u8]],
+    start_base: usize,
+    window_len: usize,
+    anchors: &mut Vec<Anchor>,
+    above: Option<usize>,
+    expected: usize,
+) {
+    let _ = collect_anchors(
+        table,
+        AnchorSource::Packed { chunks, start_base },
+        window_len,
+        anchors,
+        above,
+        expected,
+        usize::MAX,
+    );
+}
+
+enum AnchorSource<'a> {
+    Ascii {
+        slice: &'a [u8],
+        base_offset: usize,
+    },
+    Packed {
+        chunks: &'a [&'a [u8]],
+        start_base: usize,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn find_anchors_range(
     table: &QueryTable,
     slice: &[u8],
     base_offset: usize,
+    window_len: usize,
+    anchors: &mut Vec<Anchor>,
+    above: Option<usize>,
+    expected: usize,
+    max_anchors: usize,
+) -> bool {
+    collect_anchors(
+        table,
+        AnchorSource::Ascii { slice, base_offset },
+        window_len,
+        anchors,
+        above,
+        expected,
+        max_anchors,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_anchors(
+    table: &QueryTable,
+    source: AnchorSource<'_>,
     window_len: usize,
     anchors: &mut Vec<Anchor>,
     above: Option<usize>,
@@ -617,9 +694,9 @@ fn find_anchors_range(
     };
     let mut within_cap = true;
     if filter_len * size_of::<u64>() <= 16_384 {
-        scan_strided_offset(
-            slice,
-            base_offset,
+        scan_anchor_source(
+            source,
+            window_len,
             table.anchors.a,
             table.anchors.stride,
             |start, forward| {
@@ -652,9 +729,9 @@ fn find_anchors_range(
                 .all(|&index| append(batch[index as usize], anchors, reverse))
         };
 
-        scan_strided_offset(
-            slice,
-            base_offset,
+        scan_anchor_source(
+            source,
+            window_len,
             table.anchors.a,
             table.anchors.stride,
             |start, forward| {
@@ -819,6 +896,125 @@ unsafe fn find_non_acgt_avx2(bytes: &[u8]) -> usize {
         offset += 32;
     }
     offset + find_non_acgt_swar(&bytes[offset..])
+}
+
+fn scan_anchor_source(
+    source: AnchorSource<'_>,
+    window_len: usize,
+    a: u8,
+    stride: u8,
+    visit: impl FnMut(usize, u64) -> bool,
+) {
+    match source {
+        AnchorSource::Ascii { slice, base_offset } => {
+            scan_strided_offset(slice, base_offset, a, stride, visit);
+        }
+        AnchorSource::Packed { chunks, start_base } => {
+            scan_packed_strided(chunks, start_base, window_len, a, stride, visit);
+        }
+    }
+}
+
+/// Reverses the four 2-bit bases in one packed byte from LSB-first to MSB-first k-mer order.
+static PACKED_QUAD: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut byte = 0;
+    while byte < 256 {
+        table[byte] = (((byte & 0x03) << 6)
+            | ((byte & 0x0c) << 2)
+            | ((byte & 0x30) >> 2)
+            | ((byte & 0xc0) >> 6)) as u8;
+        byte += 1;
+    }
+    table
+};
+
+#[inline(always)]
+fn read_packed_quad(chunks: &[&[u8]], chunk_index: &mut usize, byte_index: &mut usize) -> u64 {
+    let quad = u64::from(PACKED_QUAD[usize::from(chunks[*chunk_index][*byte_index])]);
+    *byte_index += 1;
+    while *chunk_index < chunks.len() && *byte_index == chunks[*chunk_index].len() {
+        *chunk_index += 1;
+        *byte_index = 0;
+    }
+    quad
+}
+
+/// Direct 2-bit strided k-mer scanner over clean packed chunks (`A=0, C=1, G=2, T=3`, LSB-first).
+/// Avoids unpacking to ASCII, validating, and repacking on clean windows.
+#[allow(dead_code)]
+pub(crate) fn scan_packed_strided(
+    chunks: &[&[u8]],
+    start_base: usize,
+    base_len: usize,
+    a: u8,
+    stride: u8,
+    mut visit: impl FnMut(usize, u64) -> bool,
+) {
+    let (a, stride) = (usize::from(a), usize::from(stride));
+    debug_assert!((8..=31).contains(&a) && stride > 0 && stride.is_power_of_two());
+    if base_len < a {
+        return;
+    }
+    let (mask, last_start) = ((1u64 << (2 * a)) - 1, base_len - a);
+    let (mut chunk_index, mut offset) = (0usize, start_base);
+    while chunk_index < chunks.len() && offset >= chunks[chunk_index].len() * 4 {
+        offset -= chunks[chunk_index].len() * 4;
+        chunk_index += 1;
+    }
+    let (mut byte_index, mut lane) = (offset >> 2, offset & 3);
+    let mut forward = 0u64;
+    for _ in 0..a {
+        forward = (forward << 2) | u64::from((chunks[chunk_index][byte_index] >> (2 * lane)) & 3);
+        lane += 1;
+        if lane == 4 {
+            lane = 0;
+            let _ = read_packed_quad(chunks, &mut chunk_index, &mut byte_index);
+        }
+    }
+    if !visit(0, forward) {
+        return;
+    }
+    let mut position = 0usize;
+    if stride == 4 && position + 4 <= last_start {
+        let shift = lane * 2;
+        let mut carry = if shift == 0 {
+            0
+        } else {
+            read_packed_quad(chunks, &mut chunk_index, &mut byte_index)
+        };
+        while position + 4 <= last_start {
+            let next = read_packed_quad(chunks, &mut chunk_index, &mut byte_index);
+            let quad = if shift == 0 {
+                next
+            } else {
+                ((carry << shift) | (next >> (8 - shift))) & 0xff
+            };
+            carry = next;
+            forward = ((forward << 8) | quad) & mask;
+            position += 4;
+            if !visit(position, forward) {
+                return;
+            }
+        }
+        return;
+    }
+    while position + stride <= last_start {
+        for _ in 0..stride {
+            forward =
+                (forward << 2) | u64::from((chunks[chunk_index][byte_index] >> (2 * lane)) & 3);
+            lane += 1;
+            if lane == 4 {
+                lane = 0;
+                let _ = read_packed_quad(chunks, &mut chunk_index, &mut byte_index);
+            }
+        }
+        forward &= mask;
+        position += stride;
+        if !visit(position, forward) {
+            return;
+        }
+    }
 }
 
 /// Forward-only strided k-mer scanner over `window`: visits valid `a`-mers (`8..=31`) at
@@ -1252,8 +1448,11 @@ impl TableShape {
                 pairs.iter().map(|pair| pair.2).collect(),
             )
         };
+        let query_clean = super::known_bases(&scanned[..self.query_length as usize]);
         QueryTable {
             silent_runs: None,
+            table_id: next_table_id(),
+            query_clean,
             anchors: self.anchors,
             chains: self.chains,
             query_length: self.query_length,
@@ -1323,8 +1522,11 @@ impl TableShape {
         if scratch.kept.capacity() > MAX_RECYCLED_SLOTS {
             scratch.kept = Vec::new();
         }
+        let query_clean = super::known_bases(&scanned[..self.query_length as usize]);
         QueryTable {
             silent_runs,
+            table_id: next_table_id(),
+            query_clean,
             anchors: self.anchors,
             chains: self.chains,
             query_length: self.query_length,
@@ -1726,6 +1928,56 @@ mod tests {
                 );
                 built.recycle(&mut scratch);
                 assert!(scratch.slots.capacity() >= 16);
+            }
+        }
+    }
+
+    #[test]
+    fn packed_anchors_match() {
+        let mut random = rng(0x2b17_a0c4);
+        let query = random_bases(&mut random, 300);
+        let prefix = random_bases(&mut random, 25);
+        let full = [
+            prefix,
+            query.clone(),
+            reverse_complement(&query),
+            random_bases(&mut random, 120),
+        ]
+        .concat();
+        let mut packed = vec![0u8; full.len().div_ceil(4)];
+        for (i, &base) in full.iter().enumerate() {
+            packed[i / 4] |= (clean_base_code(base) as u8) << (2 * (i & 3));
+        }
+        // Split across uneven byte chunks to stress multi-block cursor transitions.
+        let chunks = [&packed[..17], &packed[17..61], &packed[61..]];
+        for a in [8u8, 15, 21] {
+            for stride in [1u8, 2, 4, 8] {
+                let config = AnchorConfig {
+                    a,
+                    stride,
+                    min_entropy: 0.0,
+                };
+                let table = QueryTable::new(&query, false, config, ChainConfig::default()).unwrap();
+                for start_base in [0usize, 1, 2, 3, 12, 13, 15, 65, 67, 68] {
+                    for window_len in [0usize, usize::from(a), 50, full.len() - start_base] {
+                        let slice = &full[start_base..start_base + window_len];
+                        let (mut expected, mut actual) = (Vec::new(), Vec::new());
+                        find_anchors(&table, slice, &mut expected, None, 16);
+                        find_packed_anchors(
+                            &table,
+                            &chunks,
+                            start_base,
+                            window_len,
+                            &mut actual,
+                            None,
+                            16,
+                        );
+                        assert_eq!(
+                            actual, expected,
+                            "a={a} stride={stride} start={start_base} len={window_len}"
+                        );
+                    }
+                }
             }
         }
     }
