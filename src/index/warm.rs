@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::manifest::{EntryRecord, FileRecord, sha256_range};
-use super::packed::{BASES_AT, header_page_intact};
+use super::packed::{HEADER_PAGE, header_page_intact};
 use super::plan::{PLAN_FILE, Pin, Plan, etag_file, header_starts};
 use super::seed_file::{HEADER_BYTES, verify_part};
 use super::sources::{IndexHead, Location};
@@ -103,9 +103,9 @@ fn verify_pin(
     }
     let damaged = || IndexError::Checksum(format!("the pin of {} is damaged", pin.file));
     if let Some(starts) = &pinned.pages {
-        let mut page = vec![0u8; BASES_AT as usize];
+        let mut page = vec![0u8; HEADER_PAGE as usize];
         for index in 0..starts.len() as u64 {
-            file.read_exact_at(index * BASES_AT, &mut page)?;
+            file.read_exact_at(index * HEADER_PAGE, &mut page)?;
             if !header_page_intact(&page) {
                 return Err(damaged());
             }
@@ -156,9 +156,9 @@ fn download(location: &Location, pinned: &Pinned<'_>, path: &Path) -> Result<(),
     file.set_len(pin.bytes()).at(&partial)?;
     if let Some(starts) = &pinned.pages {
         (starts.par_iter().enumerate()).try_for_each(|(index, &start)| {
-            let mut page = vec![0; BASES_AT as usize];
+            let mut page = vec![0; HEADER_PAGE as usize];
             source.read_exact_at(start, &mut page)?;
-            file.write_all_at(&page, index as u64 * BASES_AT)
+            file.write_all_at(&page, index as u64 * HEADER_PAGE)
                 .at(&partial)
         })?;
     }

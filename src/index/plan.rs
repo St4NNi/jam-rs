@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::manifest::Manifest;
-use super::packed::{BASES_AT, BLOCK_BYTES};
+use super::packed::{BLOCK_BYTES, HEADER_PAGE};
 use super::sources::IndexHead;
 use super::{AtPath, IndexError};
 use crate::storage::BlockCache;
@@ -79,7 +79,9 @@ impl Pin {
     fn checked_bytes(&self) -> Option<u64> {
         let span = self.end.checked_sub(self.start)?;
         match self.pages {
-            Some(pages) => pages.checked_mul(BASES_AT).filter(|&bytes| bytes <= span),
+            Some(pages) => pages
+                .checked_mul(HEADER_PAGE)
+                .filter(|&bytes| bytes <= span),
             None => Some(span),
         }
     }
@@ -160,10 +162,8 @@ impl Plan {
         Ok(())
     }
 
-    /// The plan for the shard of `head` within `memory` and `disk` bytes: `parts`, or else by
-    /// value per byte the headers, the sketch and the locators while the budgets last, each in
-    /// RAM if it leaves room for the cache, else on disk. Packed sequences go on disk; a pin
-    /// in RAM also takes disk bytes, as it is loaded from its file.
+    /// Pin the requested parts, or headers, sketch and locators in priority order.
+    /// RAM pins also take disk space. Packed sequences always stay on disk.
     pub fn choose(
         head: &IndexHead,
         memory: u64,
@@ -421,7 +421,7 @@ mod tests {
             .map(|(place, file)| (file.bytes, Some(starts(place))))
             .collect();
         assert_eq!(pages, expected);
-        assert_eq!(headers.iter().map(Pin::bytes).sum::<u64>(), 3 * BASES_AT);
+        assert_eq!(headers.iter().map(Pin::bytes).sum::<u64>(), 3 * HEADER_PAGE);
     }
 
     #[test]

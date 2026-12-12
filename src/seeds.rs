@@ -3,8 +3,8 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-//! K-mers below the entropy limit yield to the others in mixed windows; full low-complexity windows
-//! and all-low clean runs get seeds of their own, which never enter the main tier.
+// K-mers below the entropy limit yield in mixed windows. Low-complexity windows and runs
+// get seeds too. A rank gate directs those seeds to the overflow tier.
 
 #[path = "seeds_simd.rs"]
 mod simd;
@@ -194,7 +194,7 @@ pub struct Seeder {
     density: f64,
 }
 
-/// Batch size emitted by [`Seeder::query_kmer_hashes_batched`].
+/// Batch size emitted by [`Seeder::query_key_batches`].
 pub(crate) const HASH_BATCH: usize = 256;
 
 impl Seeder {
@@ -244,11 +244,9 @@ impl Seeder {
         let mut state = 0x6a61_6d20_7365_6564u64;
         let bases: Vec<u8> = (0..DENSITY_BASES)
             .map(|_| {
-                // splitmix64: a Weyl sequence through a full mixer.
-                state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-                let mut mixed = (state ^ (state >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-                b"ACGT"[((mixed ^ (mixed >> 31)) >> 62) as usize]
+                let mixed = splitmix(state);
+                state = state.wrapping_add(MIX_ADD);
+                b"ACGT"[(mixed >> 62) as usize]
             })
             .collect();
         let mut seeds = 0u64;
@@ -316,7 +314,7 @@ impl Seeder {
 
     /// Calls `emit` for every seed of a contig, run by run in ascending position: the open-closed
     /// mod-minimizer among the k-mers above the entropy limit of each window of w k-mers of a clean
-    /// run, or of a run shorter than one. Salted seeds of low-complexity stretches follow.
+    /// run, or of a run shorter than one. Seeds of low-complexity stretches follow.
     pub fn seeds(&self, contig: &[u8], emit: impl FnMut(Kmer)) {
         self.seeds_with(contig, simd::has_avx2(), emit);
     }
@@ -332,7 +330,7 @@ impl Seeder {
         };
         let mut start = 0;
         while start < contig.len() {
-            let end = start + simd::find_non_acgt_with(&contig[start..], use_avx2);
+            let end = start + simd::scan_bases(&contig[start..], use_avx2);
             if end - start >= k {
                 let run = &contig[start..end];
                 self.open_closed(run, start, &mut emit, &mut low, &mut scan, use_avx2);
@@ -368,7 +366,7 @@ impl Seeder {
         let mut codes = [0u8; CODE_BLOCK];
         let mut start = 0;
         while start < query.len() {
-            let rel_end = simd::find_non_acgt_with(&query[start..], use_avx2);
+            let rel_end = simd::scan_bases(&query[start..], use_avx2);
             let end = start + rel_end;
             if rel_end >= k {
                 let run = &query[start..end];
@@ -393,7 +391,7 @@ impl Seeder {
 
                 for chunk in run[k..].chunks(CODE_BLOCK) {
                     let len = chunk.len();
-                    simd::ascii_to_2bit_with(chunk, &mut codes[..len], use_avx2);
+                    simd::encode_bases(chunk, &mut codes[..len], use_avx2);
                     let (quads, rem) = codes[..len].as_chunks::<4>();
                     for &[c0, c1, c2, c3] in quads {
                         let out0 = ((forward >> rev_shift) & 3) as usize;
@@ -472,7 +470,7 @@ impl Seeder {
     /// Streams the seed keys of every k-mer of `query` in order, invoking `emit` with non-empty
     /// slices of up to `BATCH` keys so callers can probe filters in prefetched batches without
     /// per-k-mer position/strand packing or closure branches.
-    pub(crate) fn query_kmer_hashes_batched<const BATCH: usize>(
+    pub(crate) fn query_key_batches<const BATCH: usize>(
         &self,
         query: &[u8],
         mut emit: impl FnMut(&[u64]),
@@ -494,7 +492,7 @@ impl Seeder {
         let mut start = 0usize;
 
         while start < query.len() {
-            let rel_end = simd::find_non_acgt_with(&query[start..], use_avx2);
+            let rel_end = simd::scan_bases(&query[start..], use_avx2);
             let end = start + rel_end;
             if rel_end >= k {
                 let run = &query[start..end];
@@ -518,20 +516,21 @@ impl Seeder {
 
                 for chunk in run[k..].chunks(CODE_BLOCK) {
                     let len = chunk.len();
-                    simd::ascii_to_2bit_with(chunk, &mut codes[..len], use_avx2);
+                    simd::encode_bases(chunk, &mut codes[..len], use_avx2);
                     let (octets, rem) = codes[..len].as_chunks::<8>();
                     for &octet in octets {
                         if n > BATCH - 8 {
                             emit(&batch[..n]);
                             n = 0;
                         }
-                        for (lane, &code) in octet.iter().enumerate() {
+                        let lanes = &mut batch[n..n + 8];
+                        for (lane, code) in lanes.iter_mut().zip(octet) {
                             let code = usize::from(code);
                             let out = ((forward >> rev_shift) & 3) as usize;
                             counts = counts + COUNT_DELTA[code] - COUNT_DELTA[out];
                             forward = ((forward << 2) | code as u64) & mask;
                             reverse = (reverse >> 2) | rev_base[code];
-                            batch[n + lane] = self.counted_key(forward, reverse, counts);
+                            *lane = self.counted_key(forward, reverse, counts);
                         }
                         n += 8;
                         if n == BATCH {
@@ -568,15 +567,8 @@ impl Seeder {
         let a = (counts & 0xff) as usize;
         let c = ((counts >> 8) & 0xff) as usize;
         let g = ((counts >> 16) & 0xff) as usize;
-        let t = (counts >> 24) as usize;
-        // The canonical k-mer is the reverse complement when it is the smaller: its A, C and
-        // G are the T, G and C of the k-mer read on the run.
-        let (c0, c1, c2) = if reverse < forward {
-            (t, g, c)
-        } else {
-            (a, c, g)
-        };
-        self.seed_key(forward, reverse, self.passes_counts(c0, c1, c2))
+        // Entropy uses sorted counts, so the two strands share the same threshold.
+        self.seed_key(forward, reverse, self.passes_counts(a, c, g))
     }
 
     /// Calls `emit` for every k-mer with one substitution against a k-mer of the query (3 k per
@@ -706,7 +698,7 @@ impl Seeder {
     }
 
     /// Emits the open-closed seeds of a clean run of at least k bases at `offset` in ascending
-    /// position, block by block, and records the salted seeds of its low-complexity stretches:
+    /// position, block by block, and records the seeds of its low-complexity stretches:
     /// those of full windows, and with no k-mer above the entropy limit that of the whole run.
     fn open_closed(
         &self,
@@ -800,9 +792,8 @@ impl Seeder {
         });
     }
 
-    /// Marks the k-mers of the block that reach the entropy limit, with rolling base counts, and
-    /// feeds the first `kmers` at `offset` to the salted seeds. When anchor == k, the others take
-    /// `LOW_ORDER`, so they yield to every k-mer above the limit in a window.
+    /// Record entropy passes and feed the first `kmers` to the low-complexity scanner.
+    /// When anchor == k, low-complexity k-mers take `LOW_ORDER` so they yield in mixed windows.
     fn low_kmers(&self, scan: &mut BlockScan, kmers: usize, offset: usize, low: &mut LowRuns) {
         let k = scan.k;
         let delta = |code: u8| COUNT_DELTA[usize::from(code & 3)];
@@ -894,7 +885,7 @@ pub fn kmers(sequence: &[u8], k: u8, mut visit: impl FnMut(KmerCode)) {
     let mut codes = [0u8; CODE_BLOCK];
     let mut start = 0;
     while start < sequence.len() {
-        let rel_end = simd::find_non_acgt_with(&sequence[start..], use_avx2);
+        let rel_end = simd::scan_bases(&sequence[start..], use_avx2);
         let end = start + rel_end;
         if rel_end >= k_usize {
             let run = &sequence[start..end];
@@ -915,7 +906,7 @@ pub fn kmers(sequence: &[u8], k: u8, mut visit: impl FnMut(KmerCode)) {
             });
             for chunk in run[k_usize..].chunks(CODE_BLOCK) {
                 let len = chunk.len();
-                simd::ascii_to_2bit_with(chunk, &mut codes[..len], use_avx2);
+                simd::encode_bases(chunk, &mut codes[..len], use_avx2);
                 let (quads, rem) = codes[..len].as_chunks::<4>();
                 for &[c0, c1, c2, c3] in quads {
                     let b0 = usize::from(c0);
@@ -982,7 +973,7 @@ pub(crate) fn count_acgt(bytes: &[u8]) -> usize {
 
 /// First index in `bytes` that is not an ASCII DNA base (`ACGTacgt`), or `bytes.len()`.
 pub(crate) fn find_non_acgt(bytes: &[u8]) -> usize {
-    simd::find_non_acgt_with(bytes, simd::has_avx2())
+    simd::scan_bases(bytes, simd::has_avx2())
 }
 
 /// The 2-bit code of a base (A 0, C 1, G 2, T 3, either case), `None` for any other byte.
@@ -1295,6 +1286,14 @@ pub(crate) fn strand_word(key: u64, k: usize) -> u64 {
     word.min(reverse_code(word, k))
 }
 
+/// One SplitMix64 step for sampling positions and measuring seed density.
+pub(crate) fn splitmix(value: u64) -> u64 {
+    let mut mixed = value.wrapping_add(MIX_ADD);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(MIX_FIRST);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(MIX_SECOND);
+    mixed ^ (mixed >> 31)
+}
+
 /// Spreads keys of `width` bits (1 to 64) evenly over all their values, so the top bits of a key
 /// pick even buckets: the steps of splitmix64 within `width` bits, each of them invertible.
 #[inline(always)]
@@ -1419,7 +1418,7 @@ impl BlockScan {
     /// Codes, 7-mer ranks and anchor orders of the clean `bases`, at least one anchor long.
     fn fill(&mut self, bases: &[u8], use_avx2: simd::Avx2Flag) {
         self.codes.resize(bases.len(), 0);
-        simd::ascii_to_2bit_with(bases, &mut self.codes, use_avx2);
+        simd::encode_bases(bases, &mut self.codes, use_avx2);
         simd::rank_sevenmers(&self.codes, ranks(), &mut self.quads, &mut self.ranks);
         self.sides.clone_from(&self.ranks);
         simd::sliding_least(&mut self.sides, self.half, &mut self.spare_ranks, use_avx2);

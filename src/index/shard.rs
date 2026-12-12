@@ -294,27 +294,6 @@ impl Shard {
         &self.seeds
     }
 
-    /// Bases of an entry, from the manifest without opening its sequence file.
-    pub fn entry_bases(&self, entry: u32) -> Result<u64, IndexError> {
-        let record =
-            (self.manifest().entries.get(entry as usize)).ok_or(IndexError::NoEntry(entry))?;
-        Ok(record.bases)
-    }
-
-    /// Reads bases `range` (entry coordinates) of an entry directly from its packed sequence
-    /// without decoding its contig table (used by stage-2 weak verification).
-    pub fn read_entry_bases(
-        &self,
-        entry: u32,
-        range: Range<u64>,
-        out: &mut Vec<u8>,
-    ) -> Result<(), IndexError> {
-        let (_, sequence) = self.packed_record(entry)?;
-        let file = self.files.sequence(sequence.file)?;
-        let source = SliceSource::new(file, sequence.range())?;
-        packed::read_entry_bases(&source, range, out)
-    }
-
     /// The block-indexed contig table of an entry from its packed sequence file, checked against
     /// the manifest.
     pub fn contig_table(&self, entry: u32) -> Result<ContigTable, IndexError> {

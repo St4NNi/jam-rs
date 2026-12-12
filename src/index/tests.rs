@@ -718,10 +718,9 @@ fn hit_checks_header() {
     assert!(matches!(err, IndexError::Checksum(_)), "got {err:?}");
 }
 
-/// Default assembly parameters (k=25, w=100) preserve every main-tier seed, overflow-tier seed,
-/// salted low-complexity seed, and short clean run seed with zero loss.
+/// The default scheme preserves both tiers, including low-complexity and short runs.
 #[test]
-fn two_tier_salted_and_short_runs_found() {
+fn both_tiers_found() {
     let directory = tempfile::tempdir().unwrap();
     let mut random = rng(0x271e);
     let mut seq = random_bases(&mut random, 40_000);
@@ -803,7 +802,7 @@ fn reshard_merges_mismatched_bucket_bits_without_spill() {
 /// Resharding merges inputs of different bucket bits into a direct build for a gated scheme, a
 /// screen scheme and 32-mers, whose keys differ in width and tiers.
 #[test]
-fn reshard_merges_every_width() {
+fn reshard_merges_widths() {
     let directory = tempfile::tempdir().unwrap();
     let entries = generated_entries(4);
     let inputs = write_entries(directory.path(), &entries);
@@ -1022,10 +1021,8 @@ fn width_schemes() -> [(SeedScheme, (u32, u32)); 4] {
     ]
 }
 
-/// Every key width with bins of 4,096 bases, packed frames on 4 KiB and color sets as gaps or
-/// bitmaps: parts in buckets of 8 and 12 bits merge, and a whole splits, into shards equal to
-/// direct builds, sketch-only and full. Searches and screens of the merged parts equal those of
-/// the whole, and pinned and ordinary color reads agree.
+/// At every key width, merging and splitting match direct builds with both color encodings.
+/// Searches, screens and pinned color reads agree with ordinary reads.
 #[test]
 fn formats_agree() {
     let directory = tempfile::tempdir().unwrap();

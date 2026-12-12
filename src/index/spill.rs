@@ -1,6 +1,5 @@
-//! Builds the seeds file of a shard from 8-byte seed records spilled to temporary files by tier
-//! and key range: Pass 1 counts per-entry seed locations and ranks multi-entry color sets, Pass 2
-//! encodes and streams buckets directly to the output seeds file.
+//! Spill seed records by tier and key range, count locations and rank color sets,
+//! then stream the encoded buckets to the seeds file.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -399,6 +398,7 @@ impl SeedSpill {
             0 => u32::MAX as usize,
             _ => MAX_OVERFLOW_RUN,
         };
+        let high = split.high();
         let mut bytes = Vec::new();
         for group in records.chunk_by(|a, b| prefix(a) == prefix(b)) {
             let top = prefix(&group[0]);
@@ -406,18 +406,21 @@ impl SeedSpill {
             let part = (top & ((1 << split.part_bits) - 1)) as u32;
             for chunk in group.chunks(most) {
                 bytes.clear();
-                bytes.reserve(8 + 8 * chunk.len());
+                let count = chunk.len();
+                bytes.reserve(8 + 8 * count + (count * high as usize).div_ceil(8));
                 bytes.extend_from_slice(&entry.to_le_bytes());
                 bytes.extend_from_slice(&((part << 28) | chunk.len() as u32).to_le_bytes());
                 for &(key, location) in chunk {
                     let packed = (u64::from(key as u32) << 32) | u64::from(location);
                     bytes.extend_from_slice(&packed.to_le_bytes());
                 }
-                let mut high = BitWriter::new(&mut bytes);
-                for &(key, _) in chunk {
-                    high.push(self.widths.payload(key) >> 32, split.high());
+                if high != 0 {
+                    let mut writer = BitWriter::new(&mut bytes);
+                    for &(key, _) in chunk {
+                        writer.push(self.widths.payload(key) >> 32, high);
+                    }
+                    writer.finish();
                 }
-                high.finish();
                 lock(&writers[file]).write_all(&bytes).at(&paths[file])?;
             }
         }
@@ -889,12 +892,10 @@ mod tests {
     use crate::test_support::rng;
     use rand::RngExt;
 
-    /// Keys of 41 to 64 bits, with 0 to 20 bits above the low 32 of their rest, keep every bit
-    /// through the spill files: batches below and above the radix sort threshold, parts of the
-    /// overflow tier, keys of several entries and repeated locations all read back, and a cut
-    /// run is refused.
+    /// Keys from 41 to 64 bits and repeated locations survive spills and both sort paths.
+    /// Truncated runs fail even when the extra key bits occupy a partial byte.
     #[test]
-    fn spill_keeps_whole_keys() {
+    fn spill_keeps_keys() {
         use crate::index::buckets::LocatorBucket;
         use crate::index::seed_file::SeedFile;
         use std::collections::{BTreeMap, BTreeSet};

@@ -338,11 +338,11 @@ NAME.jam (CRC-32 verified per page and per section)
 | Sec 2: Overflow Bloom filter    (256-bit split-block, 14 bits/seed, in RAM)   |
 | Sec 3: Color-set EF offsets     (block-partitioned Elias-Fano, 256 sets/block)|
 | Sec 4: Multi-entry color sets   (frequency-ranked, varint gaps or bitmaps)    |
-| Sec 5: Sketch directory         (PartTable 8 B page rows + page CRC-32s)        |
+| Sec 5: Sketch directory         (PartTable 8 B page rows + page CRC-32s)      |
 +-------------------------------------------------------------------------------+
 | Sec 6: Main locator buckets     (unary multiplicity + bit-packed seed bins)   |
 | Sec 7: Overflow locator buckets (same layout for overflow tier)               |
-| Sec 8: Locator directory        (PartTable 8 B page rows + page CRC-32s)        |
+| Sec 8: Locator directory        (PartTable 8 B page rows + page CRC-32s)      |
 +-------------------------------------------------------------------------------+
 | Trailing Manifest (postcard: parameters, entries, sequence file SHA-256/sizes)|
 +-------------------------------------------------------------------------------+

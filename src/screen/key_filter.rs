@@ -1146,7 +1146,7 @@ mod tests {
 
     /// Fused `filter_hashes` matches `filter_batch` and scalar `may_hold_scalar` across built and
     /// mapped filters for edge, prefetch-ring, chunk-boundary, and multi-chunk lengths, and
-    /// `Seeder::query_kmer_hashes_batched::<HASH_BATCH>` emits exact 256-hash batches.
+    /// `Seeder::query_key_batches::<HASH_BATCH>` emits exact 256-hash batches.
     #[test]
     fn hashes_match_pairs() {
         use crate::seeds::{HASH_BATCH, Seeder};
@@ -1179,8 +1179,8 @@ mod tests {
             );
         }
 
-        // Verify `query_kmer_hashes_batched::<HASH_BATCH>` (256) matches `query_kmers` bit-for-bit
-        // including low-complexity salted runs and N breaks.
+        // Verify `query_key_batches::<HASH_BATCH>` (256) matches `query_kmers` bit-for-bit
+        // including low-complexity runs and N breaks.
         let probe_seq = [
             entry0[..700].to_vec(),
             vec![b'A'; 80],
@@ -1192,7 +1192,7 @@ mod tests {
         seeder.query_kmers(&probe_seq, |kmer| exp_qhashes.push(kmer.hash));
         let mut got_qhashes = Vec::new();
         let mut saw_full_batch = false;
-        seeder.query_kmer_hashes_batched::<HASH_BATCH>(&probe_seq, |chunk| {
+        seeder.query_key_batches::<HASH_BATCH>(&probe_seq, |chunk| {
             assert!(!chunk.is_empty() && chunk.len() <= HASH_BATCH);
             saw_full_batch |= chunk.len() == HASH_BATCH;
             got_qhashes.extend_from_slice(chunk);

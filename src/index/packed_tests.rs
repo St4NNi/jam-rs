@@ -114,7 +114,7 @@ impl ReadAt for Hinted {
 
 /// Windows ask for their blocks of bases alone: the names are read only when asked for.
 #[test]
-fn windows_hint_no_names() {
+fn hints_skip_names() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("entry.packed");
     let contigs = contigs(4);
@@ -126,7 +126,7 @@ fn windows_hint_no_names() {
     let packed = PackedSequence::open(source.clone(), table);
     packed.will_need([(2, &(60_000..70_000)), (4, &(0..100))]);
     let hints = source.hints.lock().unwrap().clone();
-    assert_eq!(hints[0], (0, BASES_AT));
+    assert_eq!(hints[0], (0, HEADER_PAGE));
     assert!(hints.len() > 1);
     assert!(
         hints
@@ -145,7 +145,7 @@ fn empty_bad_names() {
     assert!(packed.contigs([]).unwrap().is_empty());
     let mut bytes = std::fs::read(&path).unwrap();
     assert_eq!(read_contig_table(&bytes).unwrap(), table);
-    assert_eq!(bytes.len(), BASES_AT as usize);
+    assert_eq!(bytes.len(), HEADER_PAGE as usize);
     bytes[40..48].copy_from_slice(&1u64.to_le_bytes());
     let crc = page_crc(&bytes);
     bytes[48..52].copy_from_slice(&crc.to_le_bytes());
@@ -218,7 +218,7 @@ fn damage_is_detected() {
     // Damage to the table in the header page fails the page CRC, also of a pinned page.
     let mut bytes = original.clone();
     bytes[table_start(5) as usize + 2] ^= 1;
-    assert!(!header_page_intact(&bytes[..BASES_AT as usize]));
+    assert!(!header_page_intact(&bytes[..HEADER_PAGE as usize]));
     let err = read_contig_table(&bytes).unwrap_err();
     assert!(matches!(err, IndexError::Checksum(_)), "got {err:?}");
     // Damage in a block of bases is found when that block is read.
@@ -236,7 +236,7 @@ fn damage_is_detected() {
 }
 
 #[test]
-fn entry_bases_and_contig_table_read_directly() {
+fn entry_ranges() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("entry.packed");
     let contigs = contigs(9);
@@ -244,20 +244,23 @@ fn entry_bases_and_contig_table_read_directly() {
     let source = MappedFile::open(&path, false).unwrap();
     let table = read_contig_table(&source).unwrap();
     assert_eq!(table, expected_table);
-    let packed = PackedSequence::open(Arc::new(MappedFile::open(&path, false).unwrap()), table);
-    let (mut direct, mut via_packed) = (Vec::new(), Vec::new());
+    let packed = PackedSequence::open(Arc::new(source), table);
+    let bases: Vec<u8> = contigs
+        .iter()
+        .flat_map(|(_, seq)| seq.to_ascii_uppercase())
+        .collect();
+    let mut out = Vec::new();
     for range in [0..500u64, 90..450, 16_000..17_000, 70_000..packed.bases()] {
-        read_entry_bases(&source, range.clone(), &mut direct).unwrap();
-        packed.read_bases(range, &mut via_packed).unwrap();
-        assert_eq!(direct, via_packed);
+        packed.read_bases(range.clone(), &mut out).unwrap();
+        assert_eq!(out, bases[range.start as usize..range.end as usize]);
     }
-    // An entry without non-ACGT runs reads bases with zero runs sub-section.
-    let clean_path = directory.path().join("clean.packed");
     let clean = vec![(b"c0".to_vec(), b"ACGTACGTACGT".repeat(200))];
-    write(&clean_path, &clean);
-    let clean_source = MappedFile::open(&clean_path, false).unwrap();
-    read_entry_bases(&clean_source, 10..200, &mut direct).unwrap();
-    assert_eq!(direct, clean[0].1[10..200]);
+    let clean_path = directory.path().join("clean.packed");
+    let table = write(&clean_path, &clean);
+    open(&clean_path, &table)
+        .read_bases(10..200, &mut out)
+        .unwrap();
+    assert_eq!(out, clean[0].1[10..200]);
 }
 
 /// Packing four bases at once gives the bytes and runs that packing base by base gives, for
@@ -288,7 +291,7 @@ fn quads_match_bases() {
 /// lengths up to 50_000, mixed ASCII cases, all 256 byte values in every lane, and dense/sparse
 /// non-ACGT runs (`N`, IUPAC codes).
 #[test]
-fn avx2_pack_and_unpack_match_scalar_exhaustively() {
+fn avx2_matches_scalar() {
     let mut draws = rng(0x51a0_2b17);
 
     // 1. Exhaustive byte validation across all 256 byte values at every lane 0..32.
@@ -382,7 +385,7 @@ fn avx2_pack_and_unpack_match_scalar_exhaustively() {
     }
 
     // 3. Full `.jamseq` round-trip (including non-ACGT run overlays) across 50_000 bases and both
-    // mapped (`MappedFile`) and unmapped (`Vec<u8>`) sources, plus `read_entry_bases`.
+    // mapped (`MappedFile`) and unmapped (`Vec<u8>`) sources.
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("avx2_large.packed");
     let mut seq = Vec::with_capacity(50_000);
@@ -405,9 +408,9 @@ fn avx2_pack_and_unpack_match_scalar_exhaustively() {
     let table = write(&path, &contigs);
     let raw_bytes = std::fs::read(&path).unwrap();
     let mapped_seq = open(&path, &table);
-    let unmapped_seq = PackedSequence::open(Arc::new(raw_bytes.clone()), table);
+    let unmapped_seq = PackedSequence::open(Arc::new(raw_bytes), table);
 
-    let (mut out_mapped, mut out_unmapped, mut out_direct) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut out_mapped, mut out_unmapped) = (Vec::new(), Vec::new());
     for range in [
         0..50_000u64,
         1..49_999,
@@ -420,16 +423,9 @@ fn avx2_pack_and_unpack_match_scalar_exhaustively() {
         unmapped_seq
             .read(1, range.clone(), &mut out_unmapped)
             .unwrap();
-        read_entry_bases(
-            &raw_bytes,
-            (range.start + 3)..(range.end + 3),
-            &mut out_direct,
-        )
-        .unwrap();
         let want = &expected[range.start as usize..range.end as usize];
         assert_eq!(out_mapped, want, "mapped {range:?}");
         assert_eq!(out_unmapped, want, "unmapped {range:?}");
-        assert_eq!(out_direct, want, "direct {range:?}");
     }
 }
 
@@ -440,7 +436,7 @@ fn rejects_overflow_header() {
         (16, u64::MAX, 0),
         (16, 64, u64::MAX),
     ] {
-        let mut page = [0u8; BASES_AT as usize];
+        let mut page = [0u8; HEADER_PAGE as usize];
         page[..16].copy_from_slice(&MAGIC);
         page[16..20].copy_from_slice(&VERSION.to_le_bytes());
         page[20..24].copy_from_slice(&(table_start(1) as u32).to_le_bytes());
@@ -455,7 +451,7 @@ fn rejects_overflow_header() {
         assert!(matches!(err, IndexError::Format(_)), "got {err:?}");
     }
     // Prefetch hints with overflowing manifest values must never panic.
-    let dummy = vec![0u8; BASES_AT as usize];
+    let dummy = vec![0u8; HEADER_PAGE as usize];
     assert!(stored_range(u64::MAX, u64::MAX, 0..16).is_none());
     will_need_bases(&dummy, u64::MAX, u64::MAX, u64::MAX, std::iter::once(0..16));
 }
@@ -502,13 +498,13 @@ fn table_read_coalesced() {
     let table_bytes = expected.encoded_bytes();
     will_need_bases(&*spy, 5, expected.bases(), table_bytes, std::iter::empty());
     let hints = spy.hints.lock().unwrap().clone();
-    assert_eq!(hints, vec![(0, BASES_AT)]);
+    assert_eq!(hints, vec![(0, HEADER_PAGE)]);
 
     let (table, ends) = read_table_sized(&*spy, 5, table_bytes).unwrap();
     assert_eq!(table, expected);
     assert!(!ends.is_empty());
     let reads = spy.reads.lock().unwrap().clone();
-    assert_eq!(reads, vec![(0, BASES_AT as usize)]);
+    assert_eq!(reads, vec![(0, HEADER_PAGE as usize)]);
 
     // A manifest table size or contig count of another entry is rejected cleanly.
     for (contigs, bytes) in [(5, table_bytes + 1), (4, table_bytes)] {
@@ -543,7 +539,7 @@ fn inline_table_frames() {
     assert_eq!(packed.contig_name(0).unwrap(), b"one");
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[packed.table_end() as usize] = 1;
-    let crc = page_crc(&bytes[..BASES_AT as usize]);
+    let crc = page_crc(&bytes[..HEADER_PAGE as usize]);
     bytes[48..52].copy_from_slice(&crc.to_le_bytes());
     assert!(read_contig_table(&bytes).is_err());
 }
@@ -570,34 +566,32 @@ fn table_boundaries() {
         let spy = spy(&path);
         assert_eq!(read_contig_table(&*spy).unwrap(), table);
         let mut expected = vec![(0, 4_096)];
-        if table_end > BASES_AT {
-            expected.push((BASES_AT, (table_end - BASES_AT) as usize));
+        if table_end > HEADER_PAGE {
+            expected.push((HEADER_PAGE, (table_end - HEADER_PAGE) as usize));
         }
         assert_eq!(*spy.reads.lock().unwrap(), expected);
         spy.reads.lock().unwrap().clear();
         let count = contigs.len() as u64;
         let sized = read_table_sized(&*spy, count, table.encoded_bytes()).unwrap();
         assert_eq!(sized.0, table);
-        let whole = table_end.max(BASES_AT) as usize;
+        let whole = table_end.max(HEADER_PAGE) as usize;
         assert_eq!(*spy.reads.lock().unwrap(), [(0, whole)]);
         // The runs of the third entry start in the header page and end past it.
         let header = parse_header(&*spy).unwrap();
         if header.runs_offset < header.table_bytes {
-            assert!(header.table_at + header.runs_offset < BASES_AT);
+            assert!(header.table_at + header.runs_offset < HEADER_PAGE);
         }
         let bases: Vec<u8> = contigs
             .iter()
             .flat_map(|(_, bases)| bases.clone())
             .collect();
-        let (mut out, mut direct) = (Vec::new(), Vec::new());
+        let mut out = Vec::new();
         packed.read_bases(0..packed.bases(), &mut out).unwrap();
-        read_entry_bases(&*spy, 0..packed.bases(), &mut direct).unwrap();
         assert_eq!(out, bases);
-        assert_eq!(direct, bases);
         let last = contigs.len() - 1;
         assert_eq!(packed.contig_name(last).unwrap(), contigs[last].0);
         // Damage to the table past the header page fails the CRC-32 of the table.
-        if table_end > BASES_AT {
+        if table_end > HEADER_PAGE {
             let mut bytes = std::fs::read(&path).unwrap();
             bytes[table_end as usize - 10] ^= 1;
             let err = read_contig_table(&bytes).unwrap_err();
@@ -615,9 +609,9 @@ fn old_header_rejected() {
     let table = write(&path, &contigs(6));
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[20..24].fill(0);
-    let crc = page_crc(&bytes[..BASES_AT as usize]);
+    let crc = page_crc(&bytes[..HEADER_PAGE as usize]);
     bytes[48..52].copy_from_slice(&crc.to_le_bytes());
-    assert!(header_page_intact(&bytes[..BASES_AT as usize]));
+    assert!(header_page_intact(&bytes[..HEADER_PAGE as usize]));
     let err = read_contig_table(&bytes).unwrap_err();
     assert!(matches!(err, IndexError::Format(_)), "got {err:?}");
     let mut out = Vec::new();
@@ -633,12 +627,12 @@ fn frame_one_block() {
     let path = directory.path().join("cached.packed");
     let sequence = random_bases(&mut rng(23), 50_000);
     let table = write(&path, &[(b"cached".to_vec(), sequence.clone())]);
-    let page = std::fs::read(&path).unwrap()[..BASES_AT as usize].to_vec();
+    let page = std::fs::read(&path).unwrap()[..HEADER_PAGE as usize].to_vec();
     let spy = spy(&path);
     let cache = BlockCache::open(&CacheConfig::new(1 << 20, BLOCK_BYTES), runtime()).unwrap();
     let digest = "1".repeat(64);
     let cached = Arc::new(cache.wrap(spy.clone(), &digest, None).unwrap());
-    let pinned = PinnedPages::new(Arc::new(page), vec![0], BASES_AT, cached);
+    let pinned = PinnedPages::new(Arc::new(page), vec![0], HEADER_PAGE, cached);
     let (read, ends) = read_table_sized(&pinned, 1, table.encoded_bytes()).unwrap();
     assert!(spy.reads.lock().unwrap().is_empty());
     let packed = PackedSequence::open_checked(Arc::new(pinned), Arc::new(read), ends);

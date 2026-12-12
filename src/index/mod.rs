@@ -111,7 +111,7 @@ impl<T> AtPath<T> for io::Result<T> {
     }
 }
 
-/// The most bucket bits a shard may use, so a check value keeps at least 16 bits.
+/// The most bucket bits a shard may use. A 41-bit key then has 13 check bits.
 pub const MAX_BUCKET_BITS: u8 = 28;
 
 /// The fewest bucket bits a shard uses.

@@ -1,6 +1,5 @@
-//! Writes the seeds of an index file bucket by bucket: main and overflow sketch buckets stream
-//! directly into the final file with zero sketch temp copy, while optional locator buckets stream
-//! to temporary files and append after the sketch directory; the manifest follows.
+//! Write sketch buckets to the index file, then append optional locator buckets
+//! and the manifest after the sketch directory.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -10,7 +9,7 @@ use super::pages::{PartLayout, PartTable};
 use super::seed_file::{
     BUCKET_BITS_AT, CRCS_AT, ENTRIES_AT, EXACT_REVERSIBLE, FILTER_BITS, FILTER_BITS_AT,
     FILTER_KIND_AT, GATE_RANKS_AT, HEADER_BYTES, HEADER_CRC_AT, KEY_BITS_AT, KEY_KIND_AT, MAGIC,
-    MANIFEST_AT, OVERFLOW_BUCKET_BITS_AT, OVERFLOW_KEY_AT, OverflowFilter, PAGE_BITS, PAGE_BITS_AT,
+    MANIFEST_AT, OVERFLOW_BUCKETS_AT, OVERFLOW_KEY_AT, OverflowFilter, PAGE_BITS, PAGE_BITS_AT,
     PAGES_AT, SECTIONS, SECTIONS_AT, SEED_HEADER_BYTES, SPLIT_BLOOM, VERSION, VERSION_AT,
 };
 use super::{AtPath, IndexError};
@@ -826,7 +825,7 @@ impl StreamingSeedWriter {
     }
 
     /// Streams overflow sketch bucket `bucket` directly to output; skipped buckets are empty.
-    pub(crate) fn push_overflow_sketch_bucket(
+    pub(crate) fn push_overflow_sketch(
         &mut self,
         bucket: usize,
         sketch: &[u8],
@@ -1024,7 +1023,7 @@ impl StreamingSeedWriter {
     }
 
     /// Streams overflow locator bucket `bucket` directly to output; skipped buckets are empty.
-    pub(crate) fn push_overflow_locator_bucket(
+    pub(crate) fn push_overflow_locator(
         &mut self,
         bucket: usize,
         locators: &[u8],
@@ -1270,7 +1269,7 @@ impl HeaderFields {
         header[..16].copy_from_slice(&MAGIC);
         header[VERSION_AT..VERSION_AT + 4].copy_from_slice(&VERSION.to_le_bytes());
         header[BUCKET_BITS_AT] = self.shape.bucket_bits as u8;
-        header[OVERFLOW_BUCKET_BITS_AT] = self.shape.overflow_bucket_bits as u8;
+        header[OVERFLOW_BUCKETS_AT] = self.shape.overflow_bucket_bits as u8;
         header[KEY_BITS_AT] = self.shape.widths.main as u8;
         header[PAGE_BITS_AT] = self.shape.page_bits as u8;
         let gate = self.shape.gate_ranks;
@@ -2211,7 +2210,7 @@ mod tests {
                 sw.push_sketch_bucket(*bucket, sk).unwrap();
             }
             for (bucket, sk, _) in &ov_buckets {
-                sw.push_overflow_sketch_bucket(*bucket, sk).unwrap();
+                sw.push_overflow_sketch(*bucket, sk).unwrap();
             }
             sw.finish_sketch_part(&active_filter, encoded_sets.iter().map(Vec::as_slice))
                 .unwrap();
@@ -2220,7 +2219,7 @@ mod tests {
                     sw.push_locator_bucket(*bucket, loc).unwrap();
                 }
                 for (bucket, _, loc) in &ov_buckets {
-                    sw.push_overflow_locator_bucket(*bucket, loc).unwrap();
+                    sw.push_overflow_locator(*bucket, loc).unwrap();
                 }
             }
             let mut stream_sha = String::new();
@@ -2245,7 +2244,7 @@ mod tests {
                 s3w.push_sketch_bucket(*bucket, sk).unwrap();
             }
             for (bucket, sk, _) in &ov_buckets {
-                s3w.push_overflow_sketch_bucket(*bucket, sk).unwrap();
+                s3w.push_overflow_sketch(*bucket, sk).unwrap();
             }
             s3w.finish_sketch_part(&active_filter, encoded_sets.iter().map(Vec::as_slice))
                 .unwrap();
@@ -2254,7 +2253,7 @@ mod tests {
                     s3w.push_locator_bucket(*bucket, loc).unwrap();
                 }
                 for (bucket, _, loc) in &ov_buckets {
-                    s3w.push_overflow_locator_bucket(*bucket, loc).unwrap();
+                    s3w.push_overflow_locator(*bucket, loc).unwrap();
                 }
             }
             let s3_etag = s3w

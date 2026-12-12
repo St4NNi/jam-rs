@@ -1,14 +1,7 @@
-//! Reshards an index: input shards into output shards of contiguous entry groups, balanced by their
-//! seed locations, using a zero-spill, zero-temp two-stage streaming key-order merge over sorted
-//! input buckets.
+//! Merge sorted seed buckets into shards balanced by seed locations. Sketches and
+//! locators stream in key order to local files or S3 without temporary files.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
-
-//! Entries keep their packed sequences; each output shard streams Sections 0..5 (sketch, Bloom
-//! filter, color sets, sketch directory) directly to its local file or S3 multipart upload, drops
-//! the in-RAM color table and pinned color sets, and then streams Sections 6..8 (locators, locator
-//! directory) and the manifest directly with zero temporary files. The output depends only on the
-//! inputs and the split, never on the thread count or output sink.
 
 use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
@@ -1888,13 +1881,7 @@ fn count_tier(
                 |i| &inputs[i].keys,
                 |_, members| {
                     seeds += 1;
-                    merged_entries.clear();
-                    for &(input_idx, seed_idx) in members {
-                        let s = &inputs[input_idx];
-                        merged_entries.extend_from_slice(
-                            &s.entries[s.entry_offsets[seed_idx]..s.entry_offsets[seed_idx + 1]],
-                        );
-                    }
+                    merge_entries(&inputs, members, &mut merged_entries);
                     if merged_entries.len() > 1 {
                         encoded.clear();
                         encode_color_set(&merged_entries, entries, &mut encoded);
@@ -1935,7 +1922,7 @@ fn stream_sketch(
                     for &key in &bucket.keys {
                         filter.insert(key);
                     }
-                    writer.push_overflow_sketch_bucket(bucket.bucket, &bucket.sketch)?;
+                    writer.push_overflow_sketch(bucket.bucket, &bucket.sketch)?;
                 } else {
                     writer.push_sketch_bucket(bucket.bucket, &bucket.sketch)?;
                 }
@@ -1965,7 +1952,7 @@ fn stream_locators(
         |_, buckets| {
             for bucket in buckets {
                 if tier.overflow {
-                    writer.push_overflow_locator_bucket(bucket.bucket, &bucket.locators)?;
+                    writer.push_overflow_locator(bucket.bucket, &bucket.locators)?;
                 } else {
                     writer.push_locator_bucket(bucket.bucket, &bucket.locators)?;
                 }
@@ -2022,12 +2009,7 @@ fn encode_sketch_slice(
                 flush(prev, &mut seeds, &mut keys, &mut encoded_buckets);
             }
             cur_bucket = Some(bucket);
-            merged_entries.clear();
-            for &(input_idx, seed_idx) in members {
-                let s = &inputs[input_idx];
-                let range = s.entry_offsets[seed_idx]..s.entry_offsets[seed_idx + 1];
-                merged_entries.extend_from_slice(&s.entries[range]);
-            }
+            merge_entries(&inputs, members, &mut merged_entries);
             let id = if merged_entries.len() == 1 {
                 merged_entries[0]
             } else {
@@ -2048,6 +2030,16 @@ fn encode_sketch_slice(
         flush(prev, &mut seeds, &mut keys, &mut encoded_buckets);
     }
     Ok(encoded_buckets)
+}
+
+/// Counting and writing must encode the same ordered set of output entries.
+fn merge_entries(inputs: &[SketchSlice], members: &[(usize, usize)], entries: &mut Vec<u32>) {
+    entries.clear();
+    for &(input, seed) in members {
+        let slice = &inputs[input];
+        let range = slice.entry_offsets[seed]..slice.entry_offsets[seed + 1];
+        entries.extend_from_slice(&slice.entries[range]);
+    }
 }
 
 fn encode_locator_slice(

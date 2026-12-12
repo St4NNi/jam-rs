@@ -41,16 +41,9 @@ pub(super) fn clean_base_code(byte: u8) -> u64 {
     u64::from(shifted ^ (shifted >> 1))
 }
 
-/// Returns the index of the first byte in `bytes` that is not `ACGTacgt`, or `bytes.len()`.
-#[cfg(test)]
+/// Return the length of the initial ACGT run with the selected CPU path.
 #[inline]
-pub(super) fn find_non_acgt(bytes: &[u8]) -> usize {
-    find_non_acgt_with(bytes, has_avx2())
-}
-
-/// As `find_non_acgt`, using a hoisted runtime AVX2 witness token.
-#[inline]
-pub(super) fn find_non_acgt_with(bytes: &[u8], use_avx2: Avx2Flag) -> usize {
+pub(super) fn scan_bases(bytes: &[u8], use_avx2: Avx2Flag) -> usize {
     #[cfg(target_arch = "x86_64")]
     if use_avx2.0 && bytes.len() >= 32 {
         // SAFETY: `Avx2Flag` is only constructed by `has_avx2()`, which checks
@@ -156,7 +149,7 @@ unsafe fn find_non_acgt_avx2(bytes: &[u8]) -> usize {
 /// Converts a slice `src` of clean ASCII bases (`ACGTacgt`) into 2-bit codes (A 0, C 1, G 2, T 3)
 /// stored in `dst`, using a hoisted runtime AVX2 witness token.
 #[inline]
-pub(super) fn ascii_to_2bit_with(src: &[u8], dst: &mut [u8], use_avx2: Avx2Flag) {
+pub(super) fn encode_bases(src: &[u8], dst: &mut [u8], use_avx2: Avx2Flag) {
     assert_eq!(src.len(), dst.len());
     #[cfg(target_arch = "x86_64")]
     if use_avx2.0 && src.len() >= 32 {
@@ -496,7 +489,7 @@ pub(super) const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::seeds::{Kmer, KmerCode, SeedScheme, Seeder, base_code, kmers};
+    use crate::seeds::{Kmer, KmerCode, SeedScheme, Seeder, base_code, find_non_acgt, kmers};
     use crate::test_support::{random_bases, rng};
     use rand::RngExt;
 
@@ -576,7 +569,7 @@ mod tests {
             assert_eq!(out_swar, expected, "swar len={len}");
 
             let mut out_dispatch = vec![0xFFu8; len];
-            ascii_to_2bit_with(&seq, &mut out_dispatch, has_avx2());
+            encode_bases(&seq, &mut out_dispatch, has_avx2());
             assert_eq!(out_dispatch, expected, "avx2/dispatch len={len}");
         }
     }
@@ -693,7 +686,7 @@ mod tests {
                         seq.len()
                     );
                     let mut got_hashes = Vec::new();
-                    seeder.query_kmer_hashes_batched::<64>(seq, |chunk| {
+                    seeder.query_key_batches::<64>(seq, |chunk| {
                         assert!(!chunk.is_empty() && chunk.len() <= 64);
                         got_hashes.extend_from_slice(chunk);
                     });

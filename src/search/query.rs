@@ -488,11 +488,12 @@ impl<'a> LookupSink<'a> {
     /// each move.
     #[inline(always)]
     fn keep(&mut self, lookup: (u64, u32)) {
-        let before = self.kept.capacity();
-        self.kept.push(lookup);
-        if self.kept.capacity() != before {
+        if self.kept.len() == self.kept.capacity() {
+            let before = self.kept.capacity();
+            self.kept.reserve(1);
             self.peak = self.peak.max(before + self.kept.capacity());
         }
+        self.kept.push(lookup);
     }
 
     #[inline]

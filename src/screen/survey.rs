@@ -75,7 +75,7 @@ pub(super) fn found_seeds(
             control.check()?;
             let mut keys = Vec::new();
             let bases = &batch.bases[piece.start as usize..piece.end() as usize];
-            seeder.query_kmer_hashes_batched::<HASH_BATCH>(bases, |chunk| {
+            seeder.query_key_batches::<HASH_BATCH>(bases, |chunk| {
                 filter.filter_hashes(chunk, &mut keys);
             });
             keys.sort_unstable();

@@ -391,7 +391,7 @@ mod tests {
         assert_eq!(proven(one, 5_000, false).allowance, 2_231);
         assert_eq!(proven(one, 10_000, false).allowance, 2_355);
         assert_eq!(proven(one, 50_000, false).allowance, 2_603);
-        // One more hit never lowers a proven bound either, so a key collision cannot drop an entry.
+        // One more hit never lowers a proven bound either.
         let bound = proven(one, 10_000, false);
         let mut random = crate::test_support::rng(5);
         let mut hits: Vec<u32> = Vec::new();

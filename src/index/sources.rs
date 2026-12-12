@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::manifest::{FileRecord, Manifest};
-use super::packed::{BASES_AT, BLOCK_BYTES};
+use super::packed::{BLOCK_BYTES, HEADER_PAGE};
 use super::plan::{Pin, Place, Plan, etag_file, header_starts};
 use super::shard::ContigTables;
 use super::{AtPath, IndexError};
@@ -501,7 +501,9 @@ impl ShardFiles {
                 Place::Ssd => Arc::new(file),
             };
             source = match pages {
-                Some(pages) => Arc::new(PinnedPages::new(local, pages.clone(), BASES_AT, source)),
+                Some(pages) => {
+                    Arc::new(PinnedPages::new(local, pages.clone(), HEADER_PAGE, source))
+                }
                 None => Arc::new(PinnedSource::new(local, pin.start..pin.end, source)),
             };
         }
@@ -741,13 +743,14 @@ mod tests {
         }
 
         // Packed sequence reads return identical bases across all three load tiers.
-        let mut a = Vec::new();
-        let mut b = Vec::new();
-        let mut c = Vec::new();
-        streamed.read_entry_bases(0, 100..2_000, &mut a).unwrap();
-        partial.read_entry_bases(0, 100..2_000, &mut b).unwrap();
-        full.read_entry_bases(0, 100..2_000, &mut c).unwrap();
-        assert_eq!(a, b);
-        assert_eq!(a, c);
+        for shard in [streamed, partial, full] {
+            let mut bases = Vec::new();
+            shard
+                .packed(0)
+                .unwrap()
+                .read_bases(100..2_000, &mut bases)
+                .unwrap();
+            assert_eq!(bases, entries[0][0][100..2_000]);
+        }
     }
 }

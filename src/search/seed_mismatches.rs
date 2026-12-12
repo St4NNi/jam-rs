@@ -6,6 +6,7 @@
 use super::bound::CoverageBound;
 use crate::decide::DecisionRule;
 use crate::loss::{MaxMiss, MissModel};
+use crate::seeds::splitmix;
 use std::ops::Range;
 
 /// The seed hits that a qualifying copy is expected to give on the required bases before a plan
@@ -90,11 +91,11 @@ impl LookupPlan {
             return u32::MAX;
         }
         let target = self.sampled as f64 / self.starts as f64 * STRATUM as f64;
-        let extra = unit(mix(stratum ^ STRATUM_SALT)) < target.fract();
+        let extra = unit(splitmix(stratum ^ STRATUM_SALT)) < target.fract();
         let count = target as usize + usize::from(extra);
         let mut order: [(u64, u32); STRATUM as usize] = std::array::from_fn(|at| {
             (
-                mix((stratum * STRATUM + at as u64) ^ POSITION_SALT),
+                splitmix((stratum * STRATUM + at as u64) ^ POSITION_SALT),
                 at as u32,
             )
         });
@@ -122,14 +123,6 @@ impl LookupPlan {
             known.1 >> (position % STRATUM) & 1 == 1
         })
     }
-}
-
-/// The splitmix64 finalizer.
-fn mix(value: u64) -> u64 {
-    let mut z = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
 }
 
 /// A hash as a number from 0 up to 1.
@@ -182,7 +175,7 @@ fn one_hit_budget(budget: MaxMiss) -> MaxMiss {
     MaxMiss::new(chance).unwrap_or(budget)
 }
 
-/// As `lookup_plan`; with `two_at_level_two` false, every level counts with one hit start at
+/// As `lookup_plan`; with `two_hits_allowed` false, every level counts with one hit start at
 /// `budget`, as before the hit threshold. Otherwise a tighter budget than the default never
 /// makes fewer lookups than the default plan, and a looser one never more.
 fn planned(
@@ -191,7 +184,7 @@ fn planned(
     budget: MaxMiss,
     length: u64,
     circular: bool,
-    two_at_level_two: bool,
+    two_hits_allowed: bool,
 ) -> LookupPlan {
     let (k, density) = (models[0].k(), models[0].density());
     let starts = if circular {
@@ -218,12 +211,12 @@ fn planned(
     };
     let cheap = |r: usize| r < 2 || starts <= full_two_limit(k, density);
     let proves = |budget: MaxMiss, r: usize| {
-        let one_hit = match two_at_level_two {
+        let one_hit = match two_hits_allowed {
             true => one_hit_budget(budget),
             false => budget,
         };
         let two_hits = || {
-            two_at_level_two && two_hit_bound(models, rule, budget, length, circular, r).is_some()
+            two_hits_allowed && two_hit_bound(models, rule, budget, length, circular, r).is_some()
         };
         let bound = level_bound(models, rule, length, r);
         cheap(r) && (bound <= one_hit.chance() || bound <= budget.chance() && two_hits())
@@ -253,7 +246,7 @@ fn planned(
     let proved = |budget| (0..3).find(|&r| proves(budget, r));
     let normal = |budget| proved(budget).map_or_else(by_hits, |r| plan(r, 0, true));
     let default = MaxMiss::default();
-    if !two_at_level_two || budget == default {
+    if !two_hits_allowed || budget == default {
         return normal(budget);
     }
     let normal = normal(default);
@@ -543,7 +536,7 @@ mod tests {
     /// level-2 lookups, than the plan of bd3c74f at its default 0.0001 (level 2 with one hit
     /// start), at 95% and 80% identity.
     #[test]
-    fn no_more_lookups_than_before() {
+    fn lookup_ceiling() {
         use crate::search::query::lookup_bound;
         let models = models();
         let old_budget = MaxMiss::new(0.0001).unwrap();

@@ -209,9 +209,8 @@ impl Manifest {
     }
 }
 
-/// The fewest bucket bits (8 to 28) that hold at most 256 seeds per bucket on average, given an
-/// upper bound of the distinct seeds. A query k-mer then matches a stored seed by chance at most
-/// about 256 / 65,536 = 0.4% of the time, and the directory costs at most 8 / 256 bytes per seed.
+/// Target at most 256 keys per bucket on average within the supported range.
+/// The remaining key bits distinguish every key in the bucket.
 pub(crate) fn choose_bucket_bits(seeds: u64) -> u8 {
     (MIN_BUCKET_BITS..MAX_BUCKET_BITS)
         .find(|bits| seeds <= 256 << bits)

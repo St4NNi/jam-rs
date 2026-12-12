@@ -37,7 +37,7 @@ pub(crate) const PAGE_BITS: Range<u32> = 6..17;
 pub(crate) const SECTIONS: usize = 9;
 pub(crate) const VERSION_AT: usize = 16;
 pub(crate) const BUCKET_BITS_AT: usize = 20;
-pub(crate) const OVERFLOW_BUCKET_BITS_AT: usize = 21;
+pub(crate) const OVERFLOW_BUCKETS_AT: usize = 21;
 pub(crate) const KEY_BITS_AT: usize = 22;
 pub(crate) const PAGE_BITS_AT: usize = 23;
 pub(crate) const ENTRIES_AT: usize = 24;
@@ -478,7 +478,7 @@ impl SeedFile {
         let field = |at: usize| u64_at(&header, at).unwrap_or_default();
         let page_count = |index: usize| u32_at(&header, PAGES_AT + 4 * index).unwrap_or(0) as usize;
         let bucket_bits = u32::from(header[BUCKET_BITS_AT]);
-        let overflow_bucket_bits = u32::from(header[OVERFLOW_BUCKET_BITS_AT]);
+        let overflow_bucket_bits = u32::from(header[OVERFLOW_BUCKETS_AT]);
         let widths = header_widths(&header);
         let page_bits = u32::from(header[PAGE_BITS_AT]);
         let bucket_range = u32::from(MIN_BUCKET_BITS)..=u32::from(MAX_BUCKET_BITS);

@@ -224,7 +224,7 @@ fn low_run_seeds() {
 }
 
 #[test]
-fn salted_seed_minima() {
+fn low_complexity_minima() {
     // Random sequence, homopolymers, skewed two-base repeats, a short all-low run, a stretch of
     // more than one block of windows, and breaks, against every k-mer's entropy computed alone.
     let mut sequence = random_bases(&mut rng(7), 3000);
@@ -511,7 +511,7 @@ fn mixed_contig(draws: &mut rand::rngs::StdRng, length: usize) -> Vec<u8> {
 }
 
 #[test]
-fn branchless_base_helpers_match_table() {
+fn base_codes_match() {
     for byte in 0..=u8::MAX {
         let valid = CODE[usize::from(byte)] != OTHER;
         assert_eq!(is_acgt(byte), valid, "byte {byte}");
@@ -727,7 +727,7 @@ fn seeds_meet_queries() {
         let mut queried = vec![0u64; contig.len()];
         seeder.query_kmers(&contig, |kmer| queried[kmer.position as usize] = kmer.hash);
         let mut batched = Vec::new();
-        seeder.query_kmer_hashes_batched::<64>(&contig, |chunk| batched.extend_from_slice(chunk));
+        seeder.query_key_batches::<64>(&contig, |chunk| batched.extend_from_slice(chunk));
         assert_eq!(batched, queried[..batched.len()], "{scheme:?}");
         let mut seeds = Vec::new();
         seeder.seeds(&contig, |seed| seeds.push(seed));
@@ -1104,7 +1104,7 @@ fn reference_run(
 #[test]
 fn seeds_match_reference() {
     let mut draws = rng(0xc0ffee);
-    let (mut seeds, mut salted) = (0, 0);
+    let (mut seeds, mut low_count) = (0, 0);
     for scheme in schemes() {
         let seeder = Seeder::new(scheme).unwrap();
         let k = usize::from(scheme.k);
@@ -1125,12 +1125,12 @@ fn seeds_match_reference() {
                 let at = seed.position as usize;
                 !seeder.passes_entropy(encode(&contig[at..at + k]).0)
             };
-            salted += found.iter().filter(low).count();
+            low_count += found.iter().filter(low).count();
         }
     }
     assert!(
-        seeds > 20_000 && salted > 1_000,
-        "{seeds} seeds, {salted} salted"
+        seeds > 20_000 && low_count > 1_000,
+        "{seeds} seeds, {low_count} low-complexity"
     );
 }
 

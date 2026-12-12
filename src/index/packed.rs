@@ -18,7 +18,7 @@ const VERSION: u32 = 1;
 /// Bytes of the header fields at the front of the header page.
 const HEADER_BYTES: u64 = 72;
 /// Bytes of the header page at the front of every packed sequence.
-pub(crate) const BASES_AT: u64 = 4096;
+pub(crate) const HEADER_PAGE: u64 = 4096;
 /// Bytes of one stored block: packed bases, then their CRC-32.
 pub(crate) const BLOCK_BYTES: u64 = 4096;
 /// Packed bases of one block, so 16,368 bases.
@@ -26,7 +26,7 @@ const BLOCK_DATA: u64 = BLOCK_BYTES - 4;
 /// Fewest contigs whose names form one name block.
 const NAME_BLOCK: u64 = 256;
 /// Name blocks whose ends fit the header page after the header fields.
-const INDEX_SLOTS: u64 = (BASES_AT - HEADER_BYTES) / 8;
+const INDEX_SLOTS: u64 = (HEADER_PAGE - HEADER_BYTES) / 8;
 /// The zstd level of name blocks: level 3 compresses fast with near-optimal ratio on contig names.
 const NAME_LEVEL: i32 = 3;
 
@@ -183,7 +183,7 @@ impl PackedWriter {
         }
         header[56..64].copy_from_slice(&table_bytes.to_le_bytes());
         header[64..72].copy_from_slice(&runs_offset.to_le_bytes());
-        let header_crc = page_crc(&header[..BASES_AT as usize]);
+        let header_crc = page_crc(&header[..HEADER_PAGE as usize]);
         header[48..52].copy_from_slice(&header_crc.to_le_bytes());
         let block_crcs = (self.packed.chunks(BLOCK_DATA as usize))
             .map(|block| crc32fast::hash(block).to_le_bytes())
@@ -285,7 +285,7 @@ impl PackedSequence {
 
     /// Opens a packed sequence with the contig table of its entry, and hints its header.
     pub fn open(source: Arc<dyn ReadAt>, table: impl Into<Arc<ContigTable>>) -> Self {
-        source.will_need(0, BASES_AT);
+        source.will_need(0, HEADER_PAGE);
         Self {
             source,
             table: table.into(),
@@ -579,13 +579,13 @@ impl PackedHeader {
 fn parse_header(source: &dyn ReadAt) -> Result<PackedHeader, IndexError> {
     let size = source.size();
     let mut mapped_result: Option<Result<PackedHeader, IndexError>> = None;
-    let lent = source.with_mapped(0, BASES_AT, &mut |bytes| {
+    let lent = source.with_mapped(0, HEADER_PAGE, &mut |bytes| {
         mapped_result = Some(parse_header_bytes(bytes, size));
     });
     if lent && let Some(result) = mapped_result {
         return result;
     }
-    let mut header = [0u8; BASES_AT as usize];
+    let mut header = [0u8; HEADER_PAGE as usize];
     source.read_exact_at(0, &mut header)?;
     parse_header_bytes(&header, size)
 }
@@ -593,7 +593,7 @@ fn parse_header(source: &dyn ReadAt) -> Result<PackedHeader, IndexError> {
 /// Parses and checks the header page at the front of `head`, the first bytes of a packed
 /// sequence of `file_size` bytes.
 fn parse_header_bytes(head: &[u8], file_size: u64) -> Result<PackedHeader, IndexError> {
-    let Some(header) = head.get(..BASES_AT as usize) else {
+    let Some(header) = head.get(..HEADER_PAGE as usize) else {
         return Err(IndexError::format("packed sequence header truncated"));
     };
     if header[..16] != MAGIC || u32_at(header, 16) != Some(VERSION) {
@@ -619,7 +619,7 @@ fn parse_header_bytes(head: &[u8], file_size: u64) -> Result<PackedHeader, Index
         || total_size != Some(file_size)
         || !name_ends.is_sorted()
         || name_ends.last().copied().unwrap_or(0) != names
-        || (table_end < BASES_AT && header[table_end as usize..].iter().any(|&byte| byte != 0))
+        || (table_end < HEADER_PAGE && header[table_end as usize..].iter().any(|&byte| byte != 0))
     {
         return Err(IndexError::format("packed sequence layout"));
     }
@@ -642,16 +642,16 @@ const MAX_COMBINED_TABLE: u64 = 4 << 20;
 /// Reads and checks the header name-block ends and block-indexed contig table from `source`.
 /// The table bytes in the header page are reused: only a table past the page needs a second read.
 pub(crate) fn read_table_header(source: &dyn ReadAt) -> Result<TableHeader, IndexError> {
-    let mut head = vec![0u8; BASES_AT as usize];
+    let mut head = vec![0u8; HEADER_PAGE as usize];
     copy_at(source, 0, &mut head)?;
     let header = parse_header_bytes(&head, source.size())?;
-    if header.table_end() > BASES_AT {
+    if header.table_end() > HEADER_PAGE {
         let end = usize::try_from(header.table_end())
             .map_err(|_| IndexError::format("packed sequence contig table"))?;
         head.try_reserve_exact(end - head.len())
             .map_err(|_| IndexError::format("packed sequence contig table"))?;
         head.resize(end, 0);
-        copy_at(source, BASES_AT, &mut head[BASES_AT as usize..])?;
+        copy_at(source, HEADER_PAGE, &mut head[HEADER_PAGE as usize..])?;
     }
     decode_table(&head, header)
 }
@@ -687,7 +687,7 @@ pub(crate) fn read_table_sized(
 ) -> Result<TableHeader, IndexError> {
     let size = source.size();
     let Some(total) = (table_start(contigs).checked_add(table_bytes))
-        .map(|end| end.max(BASES_AT))
+        .map(|end| end.max(HEADER_PAGE))
         .filter(|&end| table_bytes <= MAX_COMBINED_TABLE && end <= size)
     else {
         return read_table_header(source);
@@ -714,47 +714,6 @@ pub(crate) fn read_table_sized(
 /// Reads and checks the block-indexed contig table of a packed sequence from `source`.
 pub(crate) fn read_contig_table(source: &dyn ReadAt) -> Result<ContigTable, IndexError> {
     read_table_header(source).map(|(table, _)| table)
-}
-
-/// Reads bases `range` (entry coordinates) from `source` without decoding the contig table.
-/// Reads only the header page, the touched 4 KiB base blocks, and the runs sub-section when
-/// non-empty.
-pub(crate) fn read_entry_bases(
-    source: &dyn ReadAt,
-    range: Range<u64>,
-    out: &mut Vec<u8>,
-) -> Result<(), IndexError> {
-    out.clear();
-    let header = parse_header(source)?;
-    if range.start > range.end || range.end > header.bases {
-        return Err(IndexError::Input(format!(
-            "bases {range:?} lie outside the entry"
-        )));
-    }
-    let Some(stored) = stored_range(header.bases, header.table_end(), range.clone()) else {
-        return Ok(());
-    };
-    let bases_at = header.table_end().next_multiple_of(BLOCK_BYTES);
-    if header.runs_offset < header.table_bytes {
-        let runs_len = (header.table_bytes - header.runs_offset) as usize;
-        let mut base_bytes = vec![0u8; (stored.end - stored.start) as usize];
-        let mut run_bytes = vec![0u8; runs_len];
-        source.read_ranges_at(&mut [
-            (stored.start, &mut base_bytes),
-            (header.table_at + header.runs_offset, &mut run_bytes),
-        ])?;
-        unpack_stored_bytes(&base_bytes, &stored, bases_at, &range, out)?;
-        let runs = ContigTable::decode_runs(&run_bytes, header.bases)?;
-        let first = runs.partition_point(|run| run.start + u64::from(run.length) <= range.start);
-        for run in runs[first..].iter().take_while(|run| run.start < range.end) {
-            let from = run.start.max(range.start) - range.start;
-            let to = (run.start + u64::from(run.length)).min(range.end) - range.start;
-            out[from as usize..to as usize].fill(run.byte);
-        }
-    } else {
-        unpack_stored(source, stored, bases_at, range, out)?;
-    }
-    Ok(())
 }
 
 /// Reads and unpacks stored 2-bit base blocks `stored` (where packed bases start at `bases_at`)
@@ -1009,7 +968,7 @@ pub(crate) fn will_need_bases(
     ranges: impl IntoIterator<Item = Range<u64>>,
 ) {
     let table_end = table_start(contigs).saturating_add(table_bytes);
-    let head_end = table_end.max(BASES_AT).min(source.size());
+    let head_end = table_end.max(HEADER_PAGE).min(source.size());
     let mut stored = vec![(0, head_end)];
     for range in ranges {
         let range = range.start.min(bases)..range.end.min(bases);
@@ -1043,7 +1002,7 @@ fn page_crc(page: &[u8]) -> u32 {
 
 /// Whether `page` is a header page of this format with an intact CRC-32.
 pub(crate) fn header_page_intact(page: &[u8]) -> bool {
-    page.len() == BASES_AT as usize
+    page.len() == HEADER_PAGE as usize
         && page[..16] == MAGIC
         && u32_at(page, 16) == Some(VERSION)
         && u32_at(page, 48) == Some(page_crc(page))
