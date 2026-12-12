@@ -2082,7 +2082,11 @@ impl SeedFile {
         }
         if use_batched_cold {
             let mut cold = spans.iter().filter(|span| span.has_unverified);
-            let dense = if cost == ReadCost::Network && cold_spans > 1 {
+            // Only small sections read whole 4 MiB blocks, and only when 3/4 of a block is wanted.
+            let dense = if cost == ReadCost::Network
+                && cold_spans > 1
+                && section.end - section.start <= crate::storage::warm_map_cap()
+            {
                 let first = cold.next().unwrap();
                 let mut bytes = first.range.end - first.range.start;
                 let mut end = first.range.end;
@@ -2090,7 +2094,7 @@ impl SeedFile {
                     bytes += span.range.end - span.range.start;
                     end = span.range.end;
                 }
-                bytes.saturating_mul(4) >= end - first.range.start
+                bytes.saturating_mul(4) >= (end - first.range.start).saturating_mul(3)
             } else {
                 false
             };
@@ -3140,8 +3144,7 @@ mod tests {
             .collect();
         let mut check = VerifiedSection::new(crcs);
         let ranges: Vec<_> = (1..144u64)
-            .step_by(2)
-            .filter(|id| !(64..89).contains(id))
+            .filter(|id| *id != 2 && !(64..89).contains(id))
             .map(|i| (i << 16)..((i + 1) << 16))
             .collect();
         let run = |check: &VerifiedSection, ranges: &[Range<u64>]| {
@@ -3177,6 +3180,21 @@ mod tests {
         check.crcs[1] ^= 1;
         run(&check, cold).unwrap();
         assert!(check.verified.is_verified(1));
+        // Under 3/4 of the pages, or a section over the warm map cap, keeps the plain join gap.
+        let (file, reads) = network_reads();
+        let sparse: Vec<_> = ranges
+            .iter()
+            .filter(|r| r.start >> 16 & 1 == 1)
+            .cloned()
+            .collect();
+        let huge = part.start..part.start + (64 << 30);
+        for (section, ranges) in [(&part, &sparse[..]), (&huge, &ranges[..])] {
+            let check = VerifiedSection::new(check.crcs.clone());
+            file.read_checked_ranges(section, &check, ranges, &[], "test", false, |_, _| Ok(()))
+                .unwrap();
+            let batches = std::mem::take(&mut *reads.batches.lock().unwrap());
+            assert_eq!(batches, [part.start..64 << 16, 89 << 16..part.end]);
+        }
     }
 
     #[test]
