@@ -4,9 +4,11 @@
 
 use super::plan::{Part, Place, Plan, part_pins};
 use super::*;
-use crate::seeds::Seeder;
+use crate::screen::{ScreenConfig, Screener};
+use crate::seeds::{SeedScheme, Seeder};
 use crate::test_support::{
-    build_options, fasta_text, random_bases, rng, runtime, test_shard, write_entries,
+    build_options, fasta_text, no_stop, random_bases, rng, runtime, search_config, search_events,
+    test_shard, with_substitutions, without_times, write_entries,
 };
 use rand::RngExt;
 use std::path::{Path, PathBuf};
@@ -363,8 +365,14 @@ fn dense_sets_resharded() {
         build_shard(&inputs[range], &direct, &options).unwrap();
         assert_same_shard(&direct, &split.join(&record.file));
     }
-    let shard = Shard::open(&whole).unwrap();
-    let ids: Vec<ColorSetId> = (24..shard.manifest().color_sets as u32)
+    assert_colors_agree(&Shard::open(&whole).unwrap());
+}
+
+/// Checks that pinned and ordinary reads of every multi-entry color set of `shard` agree, and
+/// that the shard holds sets of both encodings, gaps and bitmaps.
+fn assert_colors_agree(shard: &Shard) {
+    let entries = shard.manifest().entries.len() as u32;
+    let ids: Vec<ColorSetId> = (entries..shard.manifest().color_sets as u32)
         .map(ColorSetId)
         .collect();
     let read = shard.seed_file().read_color_sets(ids.clone()).unwrap();
@@ -375,7 +383,7 @@ fn dense_sets_resharded() {
         pinned.decode_into(id, &mut members).unwrap();
         assert_eq!(read.entries(id), Some(&members[..]));
         bytes.clear();
-        seed_file::encode_color_set(&members, 24, &mut bytes);
+        seed_file::encode_color_set(&members, entries, &mut bytes);
         dense += usize::from(bytes[0] == 0);
     }
     assert!(dense > 0 && dense < ids.len(), "{dense} of {}", ids.len());
@@ -997,4 +1005,158 @@ fn reshard_splits_mismatched_bucket_bits_and_honors_umask() {
         let actual_mode = std::fs::metadata(&split_dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(actual_mode, expected_mode);
     }
+}
+
+/// Seed schemes of every key width: gates of 768 and 512 ranks (main keys of 46 and 45 bits,
+/// overflow keys of 49), the screen scheme (41 bits) and ungated 32-mers (64 bits).
+fn width_schemes() -> [(SeedScheme, (u32, u32)); 4] {
+    let gated = |gate_ranks| SeedScheme {
+        gate_ranks,
+        ..SeedScheme::default()
+    };
+    [
+        (gated(768), (46, 49)),
+        (gated(512), (45, 49)),
+        (SeedScheme::for_window(21, 10), (41, 0)),
+        (SeedScheme::for_window(32, 7), (64, 0)),
+    ]
+}
+
+/// Every key width with bins of 4,096 bases, packed frames on 4 KiB and color sets as gaps or
+/// bitmaps: parts in buckets of 8 and 12 bits merge, and a whole splits, into shards equal to
+/// direct builds, sketch-only and full. Searches and screens of the merged parts equal those of
+/// the whole, and pinned and ordinary color reads agree.
+#[test]
+fn formats_agree() {
+    let directory = tempfile::tempdir().unwrap();
+    let entries = generated_entries(12);
+    let inputs = write_entries(directory.path(), &entries);
+    let contig = &entries[7][1];
+    let query = contig[1_000..9_000].to_vec();
+    let assembly = directory.path().join("assembly.fa");
+    let copy = with_substitutions(&mut rng(7), contig, 0.995);
+    std::fs::write(&assembly, [&b">copy\n"[..], &copy, b"\n"].concat()).unwrap();
+    for (case, (scheme, (main, overflow))) in width_schemes().into_iter().enumerate() {
+        for sketch_only in [false, true] {
+            let mut options = options(directory.path(), 2);
+            options.parameters.scheme = scheme;
+            options.parameters.bin_bits = 12;
+            options.sketch_only = sketch_only;
+            let path = |name: &str| {
+                directory
+                    .path()
+                    .join(format!("{name}-{case}-{sketch_only}"))
+            };
+            let build = |name: &str, range: std::ops::Range<usize>, bucket_bits| {
+                let options = BuildOptions {
+                    bucket_bits,
+                    ..options.clone()
+                };
+                build_shard(&inputs[range], &path(name), &options).unwrap();
+                path(name).with_extension("jam")
+            };
+            let whole = build("whole", 0..12, None);
+            let parts = [
+                build("narrow", 0..5, Some(8)),
+                build("wide", 5..12, Some(12)),
+            ];
+            let resharded = |inputs: &[PathBuf], name: &str, shards| {
+                let options = reshard_options(directory.path(), Split::Shards(shards), false);
+                let index = reshard(inputs, &path(name), &options).unwrap();
+                let shard = |record: &ShardRecord| path(name).join(&record.file);
+                (index.shards.iter())
+                    .map(|record| (shard(record), record.first_entry as usize, record.entries))
+                    .collect::<Vec<_>>()
+            };
+            let merged = resharded(&parts, "merged", 1).remove(0).0;
+            assert_same_shard(&whole, &merged);
+            for (split, first, count) in resharded(std::slice::from_ref(&whole), "split", 2) {
+                let direct = build(
+                    &format!("direct{first}"),
+                    first..first + count as usize,
+                    None,
+                );
+                assert_same_shard(&direct, &split);
+            }
+            let [whole, merged] = [whole, merged].map(|path| Shard::open(&path).unwrap());
+            let widths = whole.seed_file().widths();
+            assert_eq!((widths.main, widths.overflow), (main, overflow));
+            assert_colors_agree(&whole);
+            if sketch_only {
+                continue;
+            }
+            let searched = |shard: &Shard| {
+                let (summary, events) =
+                    search_events(shard, &query, false, &search_config(2), false);
+                assert!(events.contains_key(&7), "{case}: {events:?}");
+                (without_times(summary), format!("{events:?}"))
+            };
+            assert_eq!(searched(&merged), searched(&whole), "{case}");
+            let screened = |shard: &Shard| {
+                let screener = Screener::new(shard, ScreenConfig::default()).unwrap();
+                let mut reported = Vec::new();
+                let sink = &mut |report| {
+                    reported.push(report);
+                    Ok(())
+                };
+                screener
+                    .screen_assembly(&assembly, "assembly", no_stop(), sink)
+                    .unwrap();
+                assert!(!reported.is_empty(), "{case}");
+                serde_json::to_string(&reported).unwrap()
+            };
+            assert_eq!(screened(&merged), screened(&whole), "{case}");
+        }
+    }
+}
+
+/// Damage to the manifest, a packed header page, a contig table past its header page or the
+/// color sets of a shard with bins of 4,096 bases is found when they are read.
+#[test]
+fn shard_damage_found() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut entries = generated_entries(12);
+    // Isolated bases N make runs, whose contig table ends past the header page.
+    entries[0][0].extend(b"AN".repeat(2_000));
+    let inputs = write_entries(directory.path(), &entries);
+    let mut options = options(directory.path(), 2);
+    options.parameters.bin_bits = 12;
+    let path = directory.path().join("shard.jam");
+    build_shard(&inputs, &path, &options).unwrap();
+    let opened = || Shard::open(&path);
+    let shard = opened().unwrap();
+    let packed = shard.sequence_path(0).unwrap();
+    let offset = shard.manifest().entries[0]
+        .sequence
+        .as_ref()
+        .unwrap()
+        .offset;
+    let manifest = shard.seed_file().manifest_range();
+    let colors = shard.seed_file().color_set_bytes().unwrap();
+    let ids: Vec<ColorSetId> = (12..shard.manifest().color_sets as u32)
+        .map(ColorSetId)
+        .collect();
+    drop(shard);
+    let damaged = |file: &Path, at: u64, found: &dyn Fn() -> bool| {
+        let original = std::fs::read(file).unwrap();
+        let mut bytes = original.clone();
+        bytes[at as usize] ^= 1;
+        std::fs::write(file, &bytes).unwrap();
+        assert!(found(), "{} byte {at}", file.display());
+        std::fs::write(file, &original).unwrap();
+    };
+    damaged(&path, manifest.start + 5, &|| opened().is_err());
+    damaged(&packed, offset + 30, &|| {
+        opened().unwrap().packed(0).is_err()
+    });
+    damaged(&packed, offset + 4_200, &|| {
+        opened().unwrap().packed(0).is_err()
+    });
+    damaged(&path, colors.end - 1, &|| {
+        let shard = opened().unwrap();
+        shard.seed_file().read_color_sets(ids.clone()).is_err()
+    });
+    let shard = opened().unwrap();
+    assert!(shard.packed(0).is_ok());
+    assert!(shard.seed_file().read_color_sets(ids.clone()).is_ok());
 }
