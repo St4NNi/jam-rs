@@ -74,6 +74,23 @@ impl LookupFilter<'_> {
         matches!(self, Self::None)
     }
 
+    fn prepare_pairs(self, plan: &LookupPlan, exact: u64) {
+        let windows = match plan.full {
+            0 => return,
+            1 => plan.sampled.min(exact),
+            _ => exact,
+        };
+        match self {
+            Self::None | Self::Held(_) => {}
+            Self::Overflow(file) => file.prepare_pairs(windows),
+            Self::AnyOverflow(files) => {
+                for file in files {
+                    file.prepare_pairs(windows);
+                }
+            }
+        }
+    }
+
     fn rejects_window(self, window: &QueryWindow, mode: usize) -> bool {
         match self {
             Self::None | Self::Held(_) => false,
@@ -197,6 +214,7 @@ impl QueryKmers {
         mut keep: impl FnMut(&mut Vec<(u64, u32)>) -> Result<(), E>,
     ) -> Result<Self, E> {
         let (scanned, exact) = scanned(seeder, query, circular);
+        filter.prepare_pairs(plan, exact);
         let per_position = lookups_per_position(seeder.scheme().k)[plan.level()];
         let batch = (BATCH_LOOKUPS / per_position).max(1) as usize;
         let (mut kmers, mut lookups) = (Vec::new(), MadeLookups::default());
@@ -270,9 +288,10 @@ impl QueryKmers {
         keys: &mut Vec<u64>,
         limit: u64,
     ) -> Option<u64> {
-        let (scanned, _) = scanned(seeder, query, circular);
+        let (scanned, exact) = scanned(seeder, query, circular);
         let chunk = chunk_positions(seeder, plan);
         let filter = index.map_or(LookupFilter::None, LookupFilter::Overflow);
+        filter.prepare_pairs(plan, exact);
         let workers = rayon::current_num_threads();
         let mut count = 0;
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
@@ -566,6 +585,7 @@ pub(super) fn batch_lookups(
         unique += count;
         fanout += count * group.len() as u64;
     }
+    let pair_windows = sorted.len() - sorted.partition_point(|&((mode, ..), _)| mode < 2);
     drop(sorted);
     windows.offsets.push((windows.occurrences.len() as u32, 0));
     let workers = rayon::current_num_threads();
@@ -576,6 +596,7 @@ pub(super) fn batch_lookups(
     if room <= 8 {
         return Ok(None);
     }
+    file.prepare_pairs(pair_windows as u64);
     windows.collect(results, unique, fanout, room)
 }
 
@@ -753,6 +774,7 @@ pub(super) fn lookup_waves(
         all.try_reserve_exact(limit).ok()?;
     }
     let (scanned, exact) = scanned(seeder, query, circular);
+    filter.prepare_pairs(plan, exact);
     // A filtered chunk can hold its old and new storage during growth or shrinking.
     let chunk = if filtered {
         (chunk_positions(seeder, plan) / 2).max(1)
@@ -1226,6 +1248,7 @@ mod tests {
             chunk_lookups(&seeder, &query[..length], (&plan, filter), 0..1)
         };
         let all = emit(26, LookupFilter::None);
+        LookupFilter::AnyOverflow(&files).prepare_pairs(&plan, 4096);
         let group = emit(26, LookupFilter::AnyOverflow(&files));
         let single = emit(26, LookupFilter::Overflow(files[1]));
         assert_eq!(all.made, group.made);

@@ -85,7 +85,10 @@ const IO_BATCH_GROUPS: usize = 64;
 /// Maximum scratch buffer bytes read per `read_ranges_at` batch before processing and reusing the
 /// buffer (always allowing at least one group).
 const IO_BATCH_BYTES: usize = 16 << 20;
+const RETAINED_BYTES: usize = 2 << 20;
 const STREAM_BYTES: usize = 4 << 20;
+// Amortize the overflow sketch scan across level-two and indel windows.
+const PAIR_WINDOWS: u64 = 4096;
 
 thread_local! {
     static READ_BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
@@ -96,7 +99,7 @@ struct ReadScratch(Vec<u8>);
 
 impl Drop for ReadScratch {
     fn drop(&mut self) {
-        if self.0.capacity() <= IO_BATCH_BYTES {
+        if self.0.capacity() <= RETAINED_BYTES {
             READ_BUFFER.set(std::mem::take(&mut self.0));
         }
     }
@@ -636,6 +639,7 @@ pub struct SeedFile {
     overflow_sketch: Option<PartTable>,
     pub(crate) overflow_filter: Arc<OverflowFilter>,
     overflow_pairs: OnceLock<Option<OverflowPairs>>,
+    pair_windows: AtomicU64,
     pub(super) scheme: Option<SeedScheme>,
     #[cfg(target_arch = "x86_64")]
     use_popcnt: bool,
@@ -866,6 +870,7 @@ impl SeedFile {
             overflow_sketch,
             overflow_filter: Arc::new(overflow_filter),
             overflow_pairs: OnceLock::new(),
+            pair_windows: AtomicU64::new(0),
             scheme: None,
             #[cfg(target_arch = "x86_64")]
             use_popcnt: std::arch::is_x86_feature_detected!("popcnt"),
@@ -991,6 +996,22 @@ impl SeedFile {
         &self.overflow_filter
     }
 
+    pub(crate) fn prepare_pairs(&self, windows: u64) {
+        if windows == 0
+            || self.overflow_seeds == 0
+            || self.widths.overflow != 49
+            || self.overflow_pairs.get().is_some()
+        {
+            return;
+        }
+        let previous = self.pair_windows.fetch_add(windows, Ordering::Relaxed);
+        if previous.saturating_add(windows) >= PAIR_WINDOWS {
+            // A failed optional scan must leave ordinary checked lookups in charge.
+            self.overflow_pairs
+                .get_or_init(|| self.build_pairs().ok().flatten());
+        }
+    }
+
     pub(crate) fn rejects_window(&self, window: &QueryWindow, mode: usize) -> bool {
         if self.overflow_seed_count() == 0 {
             return true;
@@ -998,17 +1019,9 @@ impl SeedFile {
         if self.widths.overflow != 49 || mode == 0 {
             return false;
         }
-        let pairs = if mode >= 2 {
-            // A failed optional scan must leave ordinary checked lookups in charge.
-            self.overflow_pairs
-                .get_or_init(|| self.build_pairs().ok().flatten())
-        } else if let Some(pairs) = self.overflow_pairs.get() {
-            pairs
-        } else {
-            return false;
-        };
-        pairs
-            .as_ref()
+        self.overflow_pairs
+            .get()
+            .and_then(Option::as_ref)
             .is_some_and(|pairs| !window.matches_pairs(mode == 3, |key| pairs.0.may_hold(key)))
     }
 
@@ -1132,27 +1145,36 @@ impl SeedFile {
     /// verified once, and overflow keys are tested against the in-RAM overflow filter before any
     /// overflow bucket read.
     pub fn find_seeds(&self, keys: &[u64]) -> Result<Vec<Option<StoredSeed>>, IndexError> {
+        self.lookup_seeds(keys, true)
+    }
+
+    pub(crate) fn lookup_seeds(
+        &self,
+        keys: &[u64],
+        hint: bool,
+    ) -> Result<Vec<Option<StoredSeed>>, IndexError> {
         if !keys.is_sorted() {
             return Err(IndexError::Input("seed keys to look up must ascend".into()));
         }
         #[cfg(target_arch = "x86_64")]
         if self.use_popcnt {
             // SAFETY: the CPU feature was checked when the file opened.
-            return unsafe { self.find_popcnt(keys) };
+            return unsafe { self.find_popcnt(keys, hint) };
         }
-        self.find_sorted(keys, |scan| scan.find())
+        self.find_sorted(keys, hint, |scan| scan.find())
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "popcnt")]
-    fn find_popcnt(&self, keys: &[u64]) -> Result<Vec<Option<StoredSeed>>, IndexError> {
+    fn find_popcnt(&self, keys: &[u64], hint: bool) -> Result<Vec<Option<StoredSeed>>, IndexError> {
         // The visitor inherits POPCNT even though the reader calls it from generic I/O code.
-        self.find_sorted(keys, |scan| scan.find())
+        self.find_sorted(keys, hint, |scan| scan.find())
     }
 
     fn find_sorted(
         &self,
         keys: &[u64],
+        hint: bool,
         visit: impl Fn(BucketScan<'_>),
     ) -> Result<Vec<Option<StoredSeed>>, IndexError> {
         let split = keys.partition_point(|&key| !self.widths.is_overflow(key));
@@ -1178,7 +1200,8 @@ impl SeedFile {
             .map(|&(_, raw)| self.overflow_bucket(raw))
             .collect();
         overflow.dedup();
-        let together = !main.is_empty()
+        let together = hint
+            && !main.is_empty()
             && !overflow.is_empty()
             && self.source.read_cost() == ReadCost::Request;
         if together && let Some(table) = &self.overflow_sketch {
@@ -1189,7 +1212,7 @@ impl SeedFile {
         }
         if !main.is_empty() {
             let mut next = 0usize;
-            self.main_sketch(&main, !together, |bucket, seeds| {
+            self.main_sketch(&main, hint && !together, |bucket, seeds| {
                 visit(BucketScan {
                     file: self,
                     bucket,
@@ -1203,7 +1226,7 @@ impl SeedFile {
         }
         if !overflow.is_empty() {
             let mut next = 0usize;
-            self.overflow_sketch(&overflow, !together, |bucket, seeds| {
+            self.overflow_sketch(&overflow, hint && !together, |bucket, seeds| {
                 visit(BucketScan {
                     file: self,
                     bucket,
@@ -1281,17 +1304,9 @@ impl SeedFile {
         )
     }
 
-    pub(crate) fn remote_locators(&self) -> bool {
-        self.locator_part().is_some_and(|part| {
-            self.source.read_cost_at(part.start, part.end - part.start) == ReadCost::Request
-        })
-    }
-
-    pub(crate) fn batches_locators(&self) -> bool {
-        self.locator_part().is_some_and(|part| {
-            let length = part.end - part.start;
-            self.source.read_cost_at(part.start, length) != ReadCost::Request
-                && self.source.prefers_batched_reads(part.start, length)
+    pub(crate) fn locator_cost(&self) -> ReadCost {
+        self.locator_part().map_or(ReadCost::Local, |part| {
+            self.source.read_cost_at(part.start, part.end - part.start)
         })
     }
 
@@ -1387,19 +1402,105 @@ impl SeedFile {
         }
     }
 
-    /// Advises the underlying source that `main_buckets` and `overflow_buckets` will be read soon,
-    /// issuing one coalesced prefetch batch across both locator tiers before parallel reads start.
-    pub fn will_need_locator_buckets(&self, main_buckets: &[u32], overflow_buckets: &[u32]) {
-        let mut hints = Vec::with_capacity(main_buckets.len() + overflow_buckets.len());
-        if let Some(table) = &self.locators {
-            self.collect_bucket_hints(table, &self.sections[6], main_buckets, &mut hints);
+    /// Hint screened, ascending keys before splitting the network reads across workers.
+    pub(crate) fn prefetch_sketch(&self, keys: impl Iterator<Item = u64>) -> bool {
+        let part = self.sketch_part();
+        if self.source.read_cost_at(part.start, part.end - part.start) != ReadCost::Network {
+            return false;
         }
-        if let Some(table) = &self.overflow_locators {
-            self.collect_bucket_hints(table, &self.sections[7], overflow_buckets, &mut hints);
+        let mut keys = keys.peekable();
+        let main = std::iter::from_fn(|| keys.next_if(|&key| !self.widths.is_overflow(key)));
+        self.hint_buckets(
+            &self.sketch,
+            0,
+            &self.sketch_pages,
+            main.map(|key| self.bucket(key)),
+        );
+        if let Some(table) = &self.overflow_sketch {
+            let buckets = keys.map(|key| self.overflow_bucket(self.widths.payload(key)));
+            self.hint_buckets(table, 1, &self.overflow_sketch_pages, buckets);
+        }
+        true
+    }
+
+    /// Prefetch both locator tiers before parallel reads start.
+    pub fn will_need_locator_buckets(&self, main_buckets: &[u32], overflow_buckets: &[u32]) {
+        let mut hints = Vec::new();
+        for (index, table, check, buckets) in [
+            (6, &self.locators, &self.locator_pages, main_buckets),
+            (
+                7,
+                &self.overflow_locators,
+                &self.overflow_locator_pages,
+                overflow_buckets,
+            ),
+        ] {
+            let Some(table) = table else { continue };
+            let section = &self.sections[index];
+            if self
+                .source
+                .read_cost_at(section.start, section.end - section.start)
+                == ReadCost::Request
+            {
+                self.collect_bucket_hints(table, section, buckets, &mut hints);
+            } else {
+                self.hint_buckets(table, index, check, buckets.iter().copied());
+            }
         }
         if !hints.is_empty() {
             will_need_ranges(self.source.as_ref(), &mut hints);
         }
+    }
+
+    fn hint_buckets(
+        &self,
+        table: &PartTable,
+        index: usize,
+        check: &VerifiedSection,
+        buckets: impl Iterator<Item = u32>,
+    ) {
+        let section = &self.sections[index];
+        let mut cursor = 0;
+        let mut previous = None;
+        let ranges = buckets.filter_map(|bucket| {
+            if previous.replace(bucket) == Some(bucket) {
+                return None;
+            }
+            let slot = table.locate_from(bucket as usize, &mut cursor)?;
+            let start = section.start + slot.pages.start;
+            let end = (section.start + slot.pages.end).min(section.end);
+            (start < end).then_some(start..end)
+        });
+        self.hint_cold(section, check, ranges);
+    }
+
+    fn hint_cold(
+        &self,
+        section: &Range<u64>,
+        check: &VerifiedSection,
+        ranges: impl Iterator<Item = Range<u64>>,
+    ) {
+        let mut pages = Vec::<Range<u64>>::new();
+        let mut previous = None;
+        let hint = |pages: &[Range<u64>]| hint_sorted(self.source.as_ref(), pages.iter().cloned());
+        for range in ranges {
+            let first = (range.start - section.start) >> self.page_bits;
+            let last = (range.end - 1 - section.start) >> self.page_bits;
+            for page in first..=last {
+                if previous.replace(page) == Some(page) || check.verified.is_verified(page as usize)
+                {
+                    continue;
+                }
+                let start = section.start + (page << self.page_bits);
+                // The normal hint gap could bridge a verified page between two cold ones.
+                if pages.len() == IO_BATCH_GROUPS || pages.last().is_some_and(|p| p.end != start) {
+                    hint(&pages);
+                    pages.clear();
+                }
+                pages.push(start..(start + (1 << self.page_bits)).min(section.end));
+            }
+        }
+        hint(&pages);
     }
 
     fn collect_bucket_hints(
@@ -2006,19 +2107,18 @@ impl SeedFile {
                 Ok(())
             };
 
-        if use_batched_cold {
-            if hint && cost == ReadCost::Local && cold_spans < spans.len() {
-                // A joined hint must not bridge a span already queued for a batched read.
-                for warm in spans
-                    .split(|span| span.has_unverified)
-                    .filter(|run| !run.is_empty())
-                {
-                    hint_sorted(
-                        self.source.as_ref(),
-                        warm.iter().map(|span| span.range.clone()),
-                    );
-                }
+        if hint && cold_spans != 0 && (cost == ReadCost::Network || !use_batched_cold) {
+            let cold = spans
+                .iter()
+                .filter(|span| span.has_unverified)
+                .map(|span| span.range.clone());
+            if cost == ReadCost::Request {
+                hint_sorted(self.source.as_ref(), cold);
+            } else {
+                self.hint_cold(section, check, cold);
             }
+        }
+        if use_batched_cold {
             let mut cold = spans.iter().filter(|span| span.has_unverified);
             let dense = if cost == ReadCost::Network && cold_spans > 1 {
                 let first = cold.next().unwrap();
@@ -2230,12 +2330,6 @@ impl SeedFile {
             return Ok(());
         }
 
-        if hint && cold_spans != 0 {
-            hint_sorted(
-                self.source.as_ref(),
-                spans.iter().map(|span| span.range.clone()),
-            );
-        }
         let mut next_index = 0usize;
         let mut span_idx = 0usize;
         while let Some(first_span) = spans.get(span_idx) {
@@ -2969,8 +3063,12 @@ mod tests {
             rejected
         };
         assert!(!probe(&file, 1, 0));
+        file.prepare_pairs(PAIR_WINDOWS - 1);
+        assert!(!probe(&file, 2, 0));
         assert!(file.overflow_pairs.get().is_none());
+        assert_eq!(file.page_crc_checks(), 0);
         file.overflow_sketch_pages.crcs[0] ^= 1;
+        file.prepare_pairs(1);
         assert!(!probe(&file, 2, 0));
         assert!(matches!(file.overflow_pairs.get(), Some(None)));
         assert!(file.page_crc_checks() > 0);
@@ -2984,13 +3082,23 @@ mod tests {
             let mut large =
                 SeedFile::open(Arc::new(NetworkFile(file.source.clone(), cost))).unwrap();
             large.sections[1].end = large.sections[1].start + (limit << 20) + 1;
+            large.prepare_pairs(PAIR_WINDOWS);
             assert!(!probe(&large, 2, 0));
             assert!(matches!(large.overflow_pairs.get(), Some(None)));
             assert_eq!(large.page_crc_checks(), 0);
         }
+        file.prepare_pairs(PAIR_WINDOWS);
         assert!((0..32).any(|start| probe(file, 2, start)));
         assert!(file.pair_bytes().is_some_and(|bytes| bytes <= 4 << 20));
         assert!(file.page_crc_checks() > 0);
+    }
+
+    #[test]
+    fn scratch_releases_excess() {
+        drop(ReadScratch(Vec::with_capacity(RETAINED_BYTES)));
+        assert_eq!(READ_BUFFER.take().capacity(), RETAINED_BYTES);
+        drop(ReadScratch(Vec::with_capacity(RETAINED_BYTES + 1)));
+        assert_eq!(READ_BUFFER.take().capacity(), 0);
     }
 
     #[test]
@@ -2998,7 +3106,10 @@ mod tests {
         use crate::test_support::{random_bases, rng, test_shard};
 
         #[derive(Default)]
-        struct Reads(std::sync::Mutex<Vec<Range<u64>>>);
+        struct Reads {
+            batches: std::sync::Mutex<Vec<Range<u64>>>,
+            hints: std::sync::Mutex<Vec<Range<u64>>>,
+        }
 
         impl ReadAt for Reads {
             fn size(&self) -> u64 {
@@ -3010,12 +3121,15 @@ mod tests {
             fn prefers_batched_reads(&self, _: u64, _: u64) -> bool {
                 true
             }
+            fn will_need(&self, start: u64, length: u64) {
+                self.hints.lock().unwrap().push(start..start + length);
+            }
             fn read_exact_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
                 panic!("expected batched reads")
             }
             fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
                 for (offset, bytes) in ranges {
-                    self.0
+                    self.batches
                         .lock()
                         .unwrap()
                         .push(*offset..*offset + bytes.len() as u64);
@@ -3052,12 +3166,20 @@ mod tests {
         };
         run(&check, &ranges).unwrap();
         assert_eq!(
-            *reads.0.lock().unwrap(),
+            *reads.batches.lock().unwrap(),
             [part.start..4 << 20, 4 << 20..8 << 20, 8 << 20..part.end]
         );
+        assert_eq!(*reads.hints.lock().unwrap(), ranges);
+        reads.hints.lock().unwrap().clear();
         file.reset_page_crc_checks();
         run(&check, &ranges).unwrap();
         assert_eq!(file.page_crc_checks(), 0);
+        assert!(reads.hints.lock().unwrap().is_empty());
+        let mixed = VerifiedSection::new(check.crcs.clone());
+        mixed.verified.mark_verified(1);
+        let span = part.start..4 << 16;
+        run(&mixed, std::slice::from_ref(&span)).unwrap();
+        assert_eq!(*reads.hints.lock().unwrap(), &ranges[..2]);
         check.crcs[1] ^= 1;
         let cold = (2 << 16)..(3 << 16);
         let cold = std::slice::from_ref(&cold);

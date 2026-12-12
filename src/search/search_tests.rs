@@ -1037,12 +1037,18 @@ fn overflow_pairs_match() {
     assert_eq!(file.pair_bytes(), None);
     let reference = Shard::open(&directory.path().join("shard.jam")).unwrap();
     reference.seed_file().disable_pairs();
+    let mut first = true;
     for identity in [0.80, 0.95] {
         let mut config = config(SearchStage::Align);
         config.rule.min_identity = identity;
         for bases in [&query, &reverse_complement(&query)] {
             let (expected, events) = search_events(&reference, bases, false, &config, false);
             let (found, actual) = search_events(&shard, bases, false, &config, false);
+            if first {
+                assert_eq!(file.pair_bytes(), None);
+                file.prepare_pairs(4096);
+                first = false;
+            }
             assert!(file.pair_bytes().is_some());
             assert!(found.align.confirmed_entries > 0);
             assert_eq!(without_times(found), without_times(expected));

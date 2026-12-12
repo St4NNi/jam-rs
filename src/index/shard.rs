@@ -94,18 +94,25 @@ impl ContigTables {
             .map(|kept| kept.value().clone())
     }
 
-    fn blocks(&self) -> Option<std::sync::Weak<packed::Blocks>> {
-        if let Some(blocks) = &read(&self.tables).blocks {
+    fn blocks(&self, shard: u64, entry: u32) -> Option<std::sync::Weak<packed::Blocks>> {
+        let tables = read(&self.tables);
+        if let Some(blocks) = &tables.blocks {
             return Some(Arc::downgrade(blocks));
         }
+        if !tables.entries.contains(&(shard, entry)) {
+            return None;
+        }
+        drop(tables);
         let mut tables = write(&self.tables);
         let total = self.bytes();
-        let budget = (total / 4).min(80 << 20);
+        // Blocks assigns one fifth to names, leaving at most 32 MiB for bases.
+        let budget = (total / 4).min(40 << 20);
         if budget < 5 * packed::BLOCK_BYTES as usize || self.raising.load(Ordering::SeqCst) != 0 {
             return None;
         }
         if tables.blocks.is_none() {
-            *tables = table_cache(total - budget);
+            tables.entries.resize(total - budget).ok()?;
+            tables.budget = total - budget;
             tables.blocks = Some(Arc::new(packed::Blocks::new(budget)));
         }
         tables.blocks.as_ref().map(Arc::downgrade)
@@ -119,8 +126,7 @@ impl ContigTables {
             return;
         }
         let tables = read(&self.tables);
-        let budget = tables.entries.capacity();
-        let shard_cap = budget / table_shards(budget);
+        let shard_cap = tables.budget / tables.entries.shards();
         if table_weight(table) > shard_cap {
             return;
         }
@@ -136,6 +142,8 @@ type KeptTable = (Arc<ContigTable>, Arc<[u64]>);
 
 struct TableCache {
     entries: foyer::Cache<(u64, u32), KeptTable>,
+    // Foyer reports the original capacity even after resizing its shards.
+    budget: usize,
     blocks: Option<Arc<packed::Blocks>>,
 }
 
@@ -156,6 +164,7 @@ fn table_cache(bytes: usize) -> TableCache {
         .build();
     TableCache {
         entries,
+        budget: bytes,
         blocks: None,
     }
 }
@@ -376,7 +385,9 @@ impl Shard {
         let source = SliceSource::new(file, sequence.range())?;
         let tables = self.tables.as_deref();
         let network = !self.is_remote() && source.read_cost() == ReadCost::Network;
-        let blocks = tables.filter(|_| network).and_then(ContigTables::blocks);
+        let blocks = tables
+            .filter(|_| network)
+            .and_then(|tables| tables.blocks(self.number, entry));
         let kept = tables.and_then(|tables| tables.get(self.number, entry));
         let (table, ends) = match kept {
             Some((table, _)) if !network => {
@@ -594,10 +605,10 @@ mod tests {
         let [one, two] =
             [&shards[0], &shards[1]].map(|shard| tables.get(shard.number, 0).unwrap().0);
         assert_eq!((one.contig_count(), two.contig_count()), (1, 2));
-        let blocks = tables.blocks().unwrap();
+        let blocks = tables.blocks(shards[0].number, 0).unwrap();
         shards[0].pause_tables();
         assert!(blocks.upgrade().is_none());
-        assert!(tables.blocks().is_none());
+        assert!(tables.blocks(shards[0].number, 0).is_none());
         assert_eq!(tables.usage(), 0);
         shards[1].packed(0).unwrap();
         assert_eq!(tables.usage(), 0);
@@ -643,6 +654,20 @@ mod tests {
         // One pause was left on if the guard did not end its own: nothing would be kept.
         shard.packed(0).unwrap();
         assert!(tables.usage() > 0);
+    }
+
+    #[test]
+    fn blocks_require_reuse() {
+        let tables = ContigTables::new(256 << 20);
+        let table = Arc::new(ContigTable::new([1_000u64], Vec::new()));
+        assert!(tables.blocks(0, 0).is_none());
+        tables.keep(0, 0, &(table, Arc::from([])));
+        assert!(tables.blocks(0, 1).is_none());
+        assert!(tables.blocks(1, 0).is_none());
+        assert!(read(&tables.tables).blocks.is_none());
+        assert!(tables.blocks(0, 0).is_some());
+        assert!(tables.get(0, 0).is_some());
+        assert_eq!(tables.bytes() - read(&tables.tables).budget, 40 << 20);
     }
 
     #[test]

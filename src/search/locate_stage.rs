@@ -11,6 +11,7 @@ use super::located::{ContigWindows, LocatedEntry};
 use super::query::QueryKmers;
 use super::sketch_stage::{FoundSeeds, PossibleEntry};
 use crate::index::{PackedSequence, SeedFile, SeedLocation, Shard, StoredSeed};
+use crate::storage::ReadCost;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -231,7 +232,7 @@ pub(super) const DEFAULT_FREQUENT_PAIR_BUDGET: usize = 8_000_000;
 /// Prefetches all main and overflow locator buckets referenced by `stored` (which must be sorted
 /// by `(overflow, bucket, place)`) in one coalesced batch before parallel chunk reads begin.
 fn prefetch_locator_buckets(seed_file: &SeedFile, stored: &[(StoredSeed, u32)]) {
-    if stored.is_empty() || seed_file.batches_locators() {
+    if stored.is_empty() || seed_file.locator_cost() == ReadCost::Local {
         return;
     }
     let split = stored.partition_point(|(seed, _)| !seed.overflow);

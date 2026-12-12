@@ -905,7 +905,7 @@ mod tests {
         ColorSetId, SeedFile, encode_color_set, header_sections, tagged_key,
     };
     use crate::seeds::DEFAULT_GATE;
-    use crate::storage::{LocalFile, ReadAt};
+    use crate::storage::{LocalFile, ReadAt, ReadCost};
     use crate::test_support::rng;
     use rand::RngExt;
     use std::collections::BTreeMap;
@@ -1441,7 +1441,6 @@ mod tests {
         assert_eq!(second_locs, first_locs);
 
         // Only request-backed copies must be rechecked after a page was verified.
-        use crate::storage::ReadCost;
         struct UnmappedBytes(Vec<u8>, ReadCost);
         impl ReadAt for UnmappedBytes {
             fn read_cost(&self) -> ReadCost {
@@ -1544,6 +1543,7 @@ mod tests {
     /// `read_ranges_at` (cold multi-span I/O) and persistent `with_mapped` (warm page-cache I/O).
     struct BatchedMapped {
         bytes: Vec<u8>,
+        cost: ReadCost,
         hints: std::sync::Mutex<Vec<(u64, u64)>>,
         batched_calls: std::sync::atomic::AtomicU64,
         batched_ranges: std::sync::atomic::AtomicU64,
@@ -1554,6 +1554,7 @@ mod tests {
         fn new(bytes: Vec<u8>) -> Self {
             Self {
                 bytes,
+                cost: ReadCost::Local,
                 hints: Default::default(),
                 batched_calls: Default::default(),
                 batched_ranges: Default::default(),
@@ -1570,6 +1571,10 @@ mod tests {
     }
 
     impl ReadAt for BatchedMapped {
+        fn read_cost(&self) -> ReadCost {
+            self.cost
+        }
+
         fn will_need(&self, offset: u64, length: u64) {
             self.hints.lock().unwrap().push((offset, length));
         }
@@ -1663,9 +1668,8 @@ mod tests {
         source.reset_counts();
         file.reset_page_crc_checks();
         assert_eq!(file.find_seeds(&keys).unwrap(), expected);
-        let hints = source.hints.lock().unwrap().clone();
-        assert!(!hints.is_empty());
-        assert_eq!(hints, source.mapped.lock().unwrap()[1..]);
+        assert!(source.hints.lock().unwrap().is_empty());
+        assert!(source.mapped.lock().unwrap().len() > 1);
         assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
         assert!(file.page_crc_checks() > 0);
 
@@ -1716,6 +1720,29 @@ mod tests {
         assert_eq!(locs_warm, locs_cold);
         assert_eq!(source.batched_calls.load(Ordering::Relaxed), 0);
         assert_eq!(file.page_crc_checks(), 0);
+
+        let network = Arc::new(BatchedMapped {
+            cost: ReadCost::Network,
+            ..BatchedMapped::new(bytes.clone())
+        });
+        let file = SeedFile::open(network.clone()).unwrap();
+        network.reset_counts();
+        assert!(file.prefetch_sketch(sparse_keys.iter().copied()));
+        assert!(!network.hints.lock().unwrap().is_empty());
+        network.reset_counts();
+        file.will_need_locator_buckets(&main_buckets, &[]);
+        assert!(!network.hints.lock().unwrap().is_empty());
+        network.reset_counts();
+        assert_eq!(
+            file.lookup_seeds(&sparse_keys, false).unwrap(),
+            sparse_expected
+        );
+        file.read_locator_buckets_prehinted(&main_buckets, |_, _| Ok(()))
+            .unwrap();
+        assert!(network.hints.lock().unwrap().is_empty());
+        assert!(file.prefetch_sketch(sparse_keys.iter().copied()));
+        file.will_need_locator_buckets(&main_buckets, &[]);
+        assert!(network.hints.lock().unwrap().is_empty());
 
         // 6. Corrupted page on cold batched path fails CRC and stays unverified on retry.
         let mut bad_bytes = bytes;

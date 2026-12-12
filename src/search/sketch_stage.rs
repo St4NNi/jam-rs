@@ -378,12 +378,20 @@ fn find_known_seeds(
     }
     if !keys.is_empty() {
         screen_keys(seed_file, &mut keys, |&(key, _)| key);
-        let chunks = keys
-            .par_chunks(CHUNK_SEEDS)
+        let prefetched = seed_file.prefetch_sketch(keys.iter().map(|&(key, _)| key));
+        let threads = rayon::current_num_threads();
+        let chunks = sketch_chunks(seed_file, &keys, threads, |pair| pair.0)
+            .into_par_iter()
+            .flat_map_iter(|chunk| chunk.chunks(CHUNK_SEEDS))
             .map(|chunk| {
                 control.check()?;
                 let ascending: Vec<_> = chunk.iter().map(|&(key, _)| key).collect();
-                read_held(seed_file, &ascending, chunk.iter().map(|&(_, seed)| seed))
+                read_held(
+                    seed_file,
+                    &ascending,
+                    chunk.iter().map(|&(_, seed)| seed),
+                    prefetched,
+                )
             })
             .collect::<Result<Vec<_>, SearchError>>()?;
         let known_count = seeds.len();
@@ -469,19 +477,25 @@ pub(crate) fn held_seeds_filtered(
 ) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
     crate::radix::sort_u64(&mut keys);
     keys.dedup();
-    let held = sketch_chunks(seed_file, &keys, rayon::current_num_threads())
+    let prefetched = seed_file.prefetch_sketch(keys.iter().copied());
+    let held = sketch_chunks(seed_file, &keys, rayon::current_num_threads(), |&key| key)
         .into_par_iter()
-        .map(|chunk| read_held(seed_file, chunk, chunk.iter().copied()))
+        .map(|chunk| read_held(seed_file, chunk, chunk.iter().copied(), prefetched))
         .collect::<Result<Vec<_>, SearchError>>()?;
     Ok(held.concat())
 }
 
-fn sketch_chunks<'a>(file: &SeedFile, mut keys: &'a [u64], threads: usize) -> Vec<&'a [u64]> {
-    let target = (keys.len() / (threads * 4)).max(CHUNK_SEEDS);
+fn sketch_chunks<'a, T>(
+    file: &SeedFile,
+    mut keys: &'a [T],
+    threads: usize,
+    key: impl Fn(&T) -> u64,
+) -> Vec<&'a [T]> {
+    let target = (keys.len() / (threads * 4)).max(128);
     let mut chunks = Vec::new();
     while keys.len() > target {
-        let page = file.sketch_page(keys[target - 1]);
-        let extra = keys[target..].partition_point(|&key| file.sketch_page(key) == page);
+        let page = file.sketch_page(key(&keys[target - 1]));
+        let extra = keys[target..].partition_point(|item| file.sketch_page(key(item)) == page);
         let (current, rest) = keys.split_at(target + extra);
         chunks.push(current);
         keys = rest;
@@ -494,7 +508,7 @@ fn sketch_chunks<'a>(file: &SeedFile, mut keys: &'a [u64], threads: usize) -> Ve
 
 /// As `held_seeds_filtered`, for the seed keys of `lookups` (ascending by seed key) not yet
 /// screened. Each parallel chunk screens its distinct keys by the overflow filter of `seed_file`
-/// and looks them up, leaving a key that the chunk before ends with to that chunk.
+/// and looks them up. Equal keys share a page and stay in the same chunk.
 pub(crate) fn held_seeds_sorted(
     seed_file: &SeedFile,
     lookups: &[(u64, u32)],
@@ -506,10 +520,25 @@ fn find_held<const SCREEN: bool>(
     seed_file: &SeedFile,
     lookups: &[(u64, u32)],
 ) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
-    let held = (lookups.par_chunks(CHUNK_SEEDS).enumerate())
-        .map(|(chunk, piece)| {
-            let before = (chunk * CHUNK_SEEDS).checked_sub(1);
-            let before = before.map(|last| lookups[last].0);
+    let prefetched = seed_file.prefetch_sketch(
+        lookups
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|group| group[0].0)
+            .filter(|&key| !SCREEN || seed_file.may_hold_key(key)),
+    );
+    let threads = rayon::current_num_threads();
+    let held = sketch_chunks(seed_file, lookups, threads, |pair| pair.0)
+        .into_par_iter()
+        // A single page can own millions of lookups. Bound each worker's scratch space.
+        .flat_map_iter(|chunk| {
+            let mut previous = None;
+            chunk.chunks(CHUNK_SEEDS).map(move |piece| {
+                let before = previous;
+                previous = piece.last().map(|item| item.0);
+                (before, piece)
+            })
+        })
+        .map(|(before, piece)| {
             let mut keys: Vec<u64> = Vec::with_capacity(piece.len());
             for &(key, _) in piece {
                 if before != Some(key) && keys.last() != Some(&key) {
@@ -523,7 +552,7 @@ fn find_held<const SCREEN: bool>(
             {
                 screen_keys(seed_file, &mut keys, |&key| key);
             }
-            read_held(seed_file, &keys, keys.iter().copied())
+            read_held(seed_file, &keys, keys.iter().copied(), prefetched)
         })
         .collect::<Result<Vec<_>, SearchError>>()?;
     Ok(held.concat())
@@ -533,8 +562,9 @@ fn read_held<T>(
     seed_file: &SeedFile,
     keys: &[u64],
     labels: impl Iterator<Item = T>,
+    prefetched: bool,
 ) -> Result<Vec<(T, StoredSeed)>, SearchError> {
-    let stored = seed_file.find_seeds(keys)?;
+    let stored = seed_file.lookup_seeds(keys, !prefetched)?;
     Ok(labels
         .zip(stored)
         .filter_map(|(label, stored)| Some((label, stored?)))
@@ -729,14 +759,23 @@ mod tests {
         seeder.seeds(&entry, |seed| keys.push(seed.hash));
         keys.sort_unstable();
         keys.dedup();
-        let chunks = sketch_chunks(file, &keys, 2);
-        assert!(chunks.len() > 1);
-        assert_eq!(chunks.concat(), keys);
-        for pair in chunks.windows(2) {
-            assert_ne!(
-                file.sketch_page(*pair[0].last().unwrap()),
-                file.sketch_page(pair[1][0])
-            );
+        let small: Vec<_> = keys
+            .iter()
+            .step_by(keys.len() / 1800)
+            .take(1800)
+            .copied()
+            .collect();
+        assert_eq!(small.len(), 1800);
+        for (input, threads) in [(&keys, 2), (&small, 8)] {
+            let chunks = sketch_chunks(file, input, threads, |&key| key);
+            assert!(chunks.len() > 1);
+            assert_eq!(chunks.concat(), *input);
+            for pair in chunks.windows(2) {
+                assert_ne!(
+                    file.sketch_page(*pair[0].last().unwrap()),
+                    file.sketch_page(pair[1][0])
+                );
+            }
         }
     }
 

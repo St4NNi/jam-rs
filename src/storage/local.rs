@@ -19,8 +19,6 @@ const HUGE_PAGE_MIN: usize = 2 << 20;
 /// Maximum concurrent `io_uring` read SQEs submitted in one `submit_and_wait` call.
 #[cfg(target_os = "linux")]
 const URING_BATCH: usize = 64;
-#[cfg(target_os = "linux")]
-const CEPH_URING_BATCH: usize = 8;
 
 /// Maximum consecutive `EAGAIN` (or zero-progress) retries when zero SQEs are in flight
 /// (`completed == consumed`) before abandoning the ring for the current batch and falling back
@@ -470,12 +468,7 @@ impl LocalFile {
                     }
                 }
                 let mut done = 0usize;
-                let depth = if self.on_ceph {
-                    CEPH_URING_BATCH
-                } else {
-                    URING_BATCH
-                };
-                for chunk in ranges.chunks_mut(depth) {
+                for chunk in ranges.chunks_mut(URING_BATCH) {
                     let chunk_len = chunk.len();
                     let mut pending = [0usize; URING_BATCH];
                     let mut submitted = 0usize;

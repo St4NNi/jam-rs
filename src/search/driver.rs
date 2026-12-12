@@ -32,7 +32,7 @@ use crate::decide::DecisionRule;
 use crate::index::{PackedSequence, SeedFile, SeedLocation, Shard, StoredSeed};
 use crate::loss::{MaxMiss, MissModel};
 use crate::seeds::{SeedScheme, Seeder, low_complexity_mask};
-use crate::storage::lock;
+use crate::storage::{ReadCost, lock};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -1217,7 +1217,7 @@ impl<'a> Searcher<'a> {
                 }
                 let next = cand_start + (local_slice_idx + 1) * self.locate_slice;
                 if next < sketch.candidates.len()
-                    && seed_file.remote_locators()
+                    && seed_file.locator_cost() == ReadCost::Request
                     && control.check().is_ok()
                 {
                     let end = (next + self.locate_slice).min(sketch.candidates.len());
