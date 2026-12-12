@@ -295,11 +295,15 @@ impl<'a> ContigJob<'a> {
             })?;
             Ok((window, read_work))
         };
-        let read: Vec<Result<_, AlignStageError>> = spans
-            .par_iter()
-            .zip(held.into_par_iter())
-            .map(read)
-            .collect();
+        let read: Vec<Result<_, AlignStageError>> = if spans.len() <= 1 {
+            spans.iter().zip(held).map(read).collect()
+        } else {
+            spans
+                .par_iter()
+                .zip(held.into_par_iter())
+                .map(read)
+                .collect()
+        };
         let (k, reach) = (u64::from(config.anchors.a), edge_reach(config));
         let mut prepared = Vec::with_capacity(spans.len());
         let (mut bytes, mut grown) = (0usize, false);
@@ -349,11 +353,8 @@ impl<'a> ContigJob<'a> {
             })
             .collect();
         preserved.clear();
-        let aligned: Vec<Result<AlignedWindow, AlignStageError>> = prepared
-            .par_iter()
-            .zip(spans.par_iter())
-            .zip(held.into_par_iter())
-            .map(|((window, span), kept)| {
+        let align =
+            |((window, span), kept): ((&PreparedWindow, &Range<u64>), Option<PreservedWindow>)| {
                 if let Some(kept) = kept {
                     return Ok(AlignedWindow::Preserved(kept));
                 }
@@ -368,8 +369,22 @@ impl<'a> ContigJob<'a> {
                 workspace
                     .lend(|buffers| self.align_window(window, output, buffers, workspace))
                     .map(AlignedWindow::Fresh)
-            })
-            .collect();
+            };
+        let aligned: Vec<Result<AlignedWindow, AlignStageError>> = if prepared.len() <= 1 {
+            prepared
+                .iter()
+                .zip(spans.iter())
+                .zip(held)
+                .map(align)
+                .collect()
+        } else {
+            prepared
+                .par_iter()
+                .zip(spans.par_iter())
+                .zip(held.into_par_iter())
+                .map(align)
+                .collect()
+        };
         // Joins are made only while no window has grown, as their fragments would be dropped.
         let joined = aligned
             .iter()
@@ -379,21 +394,34 @@ impl<'a> ContigJob<'a> {
                 Ok(AlignedWindow::Preserved(_)) => false,
             })
             .unwrap_or(aligned.len());
-        let joins: Vec<Result<Option<Vec<Fragment>>, AlignStageError>> = prepared[..joined]
-            .par_iter()
-            .zip(aligned[..joined].par_iter())
-            .map(|(window, output)| {
+        let join =
+            |(window, output): (&PreparedWindow, &Result<AlignedWindow, AlignStageError>)| {
                 let held = match output {
                     Ok(AlignedWindow::Preserved(kept)) if kept.joined.is_some() => return Ok(None),
                     Ok(AlignedWindow::Preserved(kept)) => &kept.fragments[..],
                     Ok(AlignedWindow::Fresh(output)) => &output.fragments[..],
                     Err(_) => &[][..],
                 };
+                if window.walks.is_empty() {
+                    return Ok(Some(Vec::new()));
+                }
                 workspace
                     .lend(|buffers| walks::join_short_walks(self, window, held, &mut buffers.joins))
                     .map(Some)
-            })
-            .collect();
+            };
+        let joins: Vec<Result<Option<Vec<Fragment>>, AlignStageError>> = if joined <= 1 {
+            prepared[..joined]
+                .iter()
+                .zip(&aligned[..joined])
+                .map(join)
+                .collect()
+        } else {
+            prepared[..joined]
+                .par_iter()
+                .zip(aligned[..joined].par_iter())
+                .map(join)
+                .collect()
+        };
         let mut joins = joins.into_iter();
         let mut grown = false;
         let mut resolved = Vec::with_capacity(aligned.len());

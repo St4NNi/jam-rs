@@ -429,10 +429,8 @@ impl EntryRequest<'_> {
         // Contigs are prepared and aligned on all threads, as an entry may hold thousands of
         // contigs with one window each. A kept list is moved, so its fragments keep the bytes
         // they hold and are charged as when aligned.
-        let prepared: Vec<_> = windows
-            .par_iter()
-            .zip(reused.into_par_iter())
-            .map(|(windows, reused)| {
+        let prepare =
+            |(windows, reused): (&super::ContigWindows, Option<(Vec<Fragment>, usize)>)| {
                 let mut work = AlignWork::default();
                 if let Some((list, _)) = reused {
                     return (None, Some(Ok(list)), work);
@@ -466,8 +464,16 @@ impl EntryRequest<'_> {
                     Ok(round) => (Some(round), None, work),
                     Err(error) => (None, Some(Err(error)), work),
                 }
-            })
-            .collect();
+            };
+        let prepared: Vec<_> = if windows.len() <= 1 {
+            windows.iter().zip(reused).map(prepare).collect()
+        } else {
+            windows
+                .par_iter()
+                .zip(reused.into_par_iter())
+                .map(prepare)
+                .collect()
+        };
         let (mut rounds, mut results) = (Vec::new(), Vec::new());
         let mut work = AlignWork::default();
         for (round, result, contig_work) in prepared {
@@ -508,27 +514,29 @@ impl EntryRequest<'_> {
             let taken: Vec<(usize, contig::ContigRound)> = (part.iter())
                 .filter_map(|&at| Some((at, rounds[at].take()?.0)))
                 .collect();
-            let aligned: Vec<_> = taken
-                .into_par_iter()
-                .map(|(at, contig_round)| {
-                    let mut contig_work = AlignWork::default();
-                    let mut fragments = collected(config);
-                    let result = control
-                        .check()
-                        .map_err(AlignStageError::from)
-                        .and_then(|()| self.job(windows[at].contig, precomputed))
-                        .and_then(|job| {
-                            job.finish(contig_round, workspace, &mut fragments, &mut contig_work)
-                        });
-                    let bytes = fragments.needed();
-                    (
-                        at,
-                        result.and_then(|()| fragments.into_list()),
-                        bytes,
-                        contig_work,
-                    )
-                })
-                .collect();
+            let align = |(at, contig_round): (usize, contig::ContigRound)| {
+                let mut contig_work = AlignWork::default();
+                let mut fragments = collected(config);
+                let result = control
+                    .check()
+                    .map_err(AlignStageError::from)
+                    .and_then(|()| self.job(windows[at].contig, precomputed))
+                    .and_then(|job| {
+                        job.finish(contig_round, workspace, &mut fragments, &mut contig_work)
+                    });
+                let bytes = fragments.needed();
+                (
+                    at,
+                    result.and_then(|()| fragments.into_list()),
+                    bytes,
+                    contig_work,
+                )
+            };
+            let aligned: Vec<_> = if taken.len() <= 1 {
+                taken.into_iter().map(align).collect()
+            } else {
+                taken.into_par_iter().map(align).collect()
+            };
             for (at, result, bytes, contig_work) in aligned {
                 work.add(&contig_work);
                 needed[at] = bytes;

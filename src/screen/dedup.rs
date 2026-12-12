@@ -1092,45 +1092,45 @@ fn chain_part_needed_margin(params: &DedupParams, part: &Chain, frag: &Fragment)
     Some(needed)
 }
 
-/// Exact indel-tolerant Case 4B reach proof using `find_anchors_in_subslice`, `chain_anchor_slice`,
-/// and `split_by_drift` on `rep`'s `[hit_lo..hit_hi]` slice (handling both unique and repeated
-/// batch `a`-mers). Because callers guarantee `no_walks == true` (`dense_above == None`,
-/// `low == None`), `align_work.widenings == 0`, `align_work.redundant_chains == 0`, and
-/// `align_work.chains == align_work.alignments == fragments.len()`, matching `anchors.len() ==
-/// align_work.anchors` and `parts.len() == fragments.len()` (with `min_chain_identity <= 0.0`
-/// whenever `parts.len() > 1`) proves every `parts[i]` aligned 1-to-1 to `fragments[i]` with zero
-/// leftover re-alignments.
-fn exact_chains_needed_margin(
+/// Cached anchors are sorted by oriented contig start within each strand.
+fn slice_anchors(
+    anchors: &[Anchor],
+    slice: Range<usize>,
+    window: usize,
+    length: usize,
+) -> (&[Anchor], &[Anchor]) {
+    fn inside(anchors: &[Anchor], range: Range<usize>, length: usize) -> &[Anchor] {
+        let start = anchors.partition_point(|anchor| (anchor.contig as usize) < range.start);
+        let tail = &anchors[start..];
+        &tail[..tail.partition_point(|anchor| anchor.contig as usize + length <= range.end)]
+    }
+    let split = anchors.partition_point(|anchor| anchor.strand == Strand::Forward);
+    let reverse = window - slice.end..window - slice.start;
+    (
+        inside(&anchors[..split], slice, length),
+        inside(&anchors[split..], reverse, length),
+    )
+}
+
+/// Without walks or redundant chains, matching the anchor and fragment counts pairs
+/// every drift-split part with the fragment it produced.
+fn exact_margin(
     query: &PreparedQuery,
     params: &DedupParams,
-    hit_slice: &[u8],
-    hit_lo: usize,
-    window_len: usize,
+    (forward, reverse): (&[Anchor], &[Anchor]),
     expected_anchors: u64,
     fragments: &[Fragment],
 ) -> Option<u64> {
     let table = query.table();
-    let mut anchors = Vec::new();
-    let max_anchors = usize::try_from(expected_anchors).unwrap_or(usize::MAX);
-    if !find_subslice_anchors(
-        table,
-        hit_slice,
-        hit_lo,
-        window_len,
-        max_anchors,
-        &mut anchors,
-    ) || anchors.len() as u64 != expected_anchors
-    {
+    if (forward.len() + reverse.len()) as u64 != expected_anchors {
         return None;
     }
-    let split = anchors.partition_point(|anchor| anchor.strand == Strand::Forward);
-    let (fwd, rev) = anchors.split_at(split);
     let mut raw_chains = Vec::new();
-    if !fwd.is_empty() {
-        raw_chains.extend(chain_anchor_slice(table, fwd, params.max_examined).ok()?);
+    if !forward.is_empty() {
+        raw_chains.extend(chain_anchor_slice(table, forward, params.max_examined).ok()?);
     }
-    if !rev.is_empty() {
-        raw_chains.extend(chain_anchor_slice(table, rev, params.max_examined).ok()?);
+    if !reverse.is_empty() {
+        raw_chains.extend(chain_anchor_slice(table, reverse, params.max_examined).ok()?);
     }
     let fewest = table.fewest_anchors();
     let max_drift = u32::try_from(params.max_drift).ok()?;
@@ -1173,6 +1173,17 @@ pub(super) fn verify_trimmed_projection(
     } else {
         (rep.hit_lo, rep.hit_hi)
     };
+    let cached = plan
+        .cached_anchors
+        .get(&(rep.cand_index, rep.contig_slot, rep.range_slot))
+        .map(|anchors| {
+            slice_anchors(
+                anchors,
+                slice_lo..slice_hi,
+                rep.window_len(),
+                params.a as usize,
+            )
+        });
     let mut cached_slice_buf: Option<Vec<u8>> = None;
     let mut cached_stats: Option<HitSliceStats> = None;
     let load_slice_buf = |slot: &mut Option<Vec<u8>>| -> Result<(), ScreenError> {
@@ -1200,6 +1211,8 @@ pub(super) fn verify_trimmed_projection(
         let bound = (hit_span / params.stride as usize + 1).saturating_mul(bounds.max_occurrences);
         if anchor_bytes_for(bound, params.min_anchors) <= CHAINING_BYTES {
             true
+        } else if let Some((forward, reverse)) = cached {
+            anchor_bytes_for(forward.len() + reverse.len(), params.min_anchors) <= CHAINING_BYTES
         } else {
             load_slice_buf(&mut cached_slice_buf)?;
             let slice_buf = cached_slice_buf.as_deref().unwrap_or(&[]);
@@ -1261,30 +1274,36 @@ pub(super) fn verify_trimmed_projection(
     let Some(bounds) = bounds else {
         return Ok((false, no_walks));
     };
-    load_slice_buf(&mut cached_slice_buf)?;
-    let slice_buf = cached_slice_buf.as_deref().unwrap_or(&[]);
-
-    // Exact indel-tolerant proof: replay `find_anchors_in_subslice` + `chain_anchor_slice` +
-    // `split_by_drift` on `rep`'s hit slice (or core slice when `rep.chain_isolated`, subtracting
-    // verified non-linkable outer noise anchors) to get each chain part's exact geometry and reach,
-    // even when batch k-mers occur multiple times across a large metagenomic assembly.
     if align_work.redundant_chains == 0
-        && let Some(expected_slice_anchors) =
-            align_work.anchors.checked_sub(rep.outer_noise_anchors)
-        && let Some(needed) = exact_chains_needed_margin(
-            query,
-            params,
-            slice_buf,
-            slice_lo,
-            rep.window_len(),
-            expected_slice_anchors,
-            fragments,
-        )
-        && params.core_margin >= needed
+        && let Some(expected) = align_work.anchors.checked_sub(rep.outer_noise_anchors)
     {
-        return Ok((true, no_walks));
+        let mut scanned = Vec::new();
+        let strands = if cached.is_some() {
+            cached
+        } else {
+            load_slice_buf(&mut cached_slice_buf)?;
+            find_subslice_anchors(
+                query.table(),
+                cached_slice_buf.as_deref().unwrap_or(&[]),
+                slice_lo,
+                rep.window_len(),
+                usize::try_from(expected).unwrap_or(usize::MAX),
+                &mut scanned,
+            )
+            .then(|| {
+                scanned.split_at(scanned.partition_point(|anchor| anchor.strand == Strand::Forward))
+            })
+        };
+        if let Some(strands) = strands
+            && let Some(needed) = exact_margin(query, params, strands, expected, fragments)
+            && params.core_margin >= needed
+        {
+            return Ok((true, no_walks));
+        }
     }
 
+    load_slice_buf(&mut cached_slice_buf)?;
+    let slice_buf = cached_slice_buf.as_deref().unwrap_or(&[]);
     let stats =
         cached_stats.get_or_insert_with(|| bounds.hit_slice_stats(query, slice_buf, slice_lo));
     let HitSliceStats {
@@ -2286,6 +2305,37 @@ mod tests {
                     assert_eq!(got, expected, "a={a} low={low_complexity_walks}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn cached_slice_exact() {
+        let config = AlignStageConfig::default();
+        let bases = random_bases(&mut rng(592), 300);
+        let query = PreparedQuery::new(&bases, false, &config).unwrap();
+        let window = [bases.clone(), reverse_complement(&bases)].concat();
+        let mut all = Vec::new();
+        assert!(find_subslice_anchors(
+            query.table(),
+            &window,
+            0,
+            window.len(),
+            usize::MAX,
+            &mut all
+        ));
+        for range in [0..600, 13..584, 76..319, 301..311, 221..499] {
+            let mut scanned = Vec::new();
+            assert!(find_subslice_anchors(
+                query.table(),
+                &window[range.clone()],
+                range.start,
+                window.len(),
+                usize::MAX,
+                &mut scanned
+            ));
+            let (forward, reverse) =
+                slice_anchors(&all, range, window.len(), config.anchors.a as usize);
+            assert!(forward.iter().chain(reverse).eq(scanned.iter()));
         }
     }
 
