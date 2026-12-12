@@ -64,10 +64,10 @@ fn saturating_add_avx2(left: __m256i, right: __m256i) -> __m256i {
 /// instantiation of `fill_waves`. Callers must enable AVX2 and prove that rows `row..row + 8`
 /// lie in the current wave, that `row > 0`, and that `row + 7 < wave`.
 #[inline(always)]
-pub(super) unsafe fn fill_wave_avx2<const TRACEBACK: bool>(
+pub(super) unsafe fn fill_wave_avx2<const TRACEBACK: bool, const BEST: bool>(
     block: Block<'_>,
     current: &mut [i32],
-    traceback: &mut [u16],
+    traceback: &mut [u8],
     best: &mut BestCell,
 ) {
     let Block {
@@ -115,17 +115,17 @@ pub(super) unsafe fn fill_wave_avx2<const TRACEBACK: bool>(
             // SAFETY: the wave layout stores this wave's cells contiguously, and rows row..=row+7
             // lie inside current_range, so the eight cells are inside the laid-out traceback.
             let cells = traceback.as_mut_ptr().add(wave_base + wave_offset);
-            _mm_storeu_si128(cells.cast(), pack_traceback(&states));
+            _mm_storel_epi64(cells.cast(), pack_traceback(&states));
         }
-        consider_block(&block, states.scores, best);
+        if BEST {
+            consider_block(&block, matched, best);
+        }
     }
 }
 
-/// The three states of eight cells: the scores kept after the zero floor, which states are
-/// positive, and the state each came from.
+/// The scores and predecessor states of eight cells.
 struct BlockStates {
     scores: [__m256i; 3],
-    positive: [__m256i; 3],
     previous: [__m256i; 3],
 }
 
@@ -172,82 +172,50 @@ unsafe fn block_states(block: &Block<'_>, substitution: __m256i) -> BlockStates 
             _mm256_add_epi32(load_wave(previous, DELETION as usize, row - 1), open),
             _mm256_add_epi32(load_wave(previous, INSERTION as usize, row - 1), extend),
         );
-        let match_positive = _mm256_cmpgt_epi32(match_raw, zero);
-        let deletion_positive = _mm256_cmpgt_epi32(deletion_raw, zero);
-        let insertion_positive = _mm256_cmpgt_epi32(insertion_raw, zero);
         BlockStates {
-            scores: [
-                _mm256_and_si256(match_raw, match_positive),
-                _mm256_and_si256(deletion_raw, deletion_positive),
-                _mm256_and_si256(insertion_raw, insertion_positive),
-            ],
-            positive: [match_positive, deletion_positive, insertion_positive],
+            scores: [match_raw, deletion_raw, insertion_raw]
+                .map(|score| _mm256_max_epi32(score, zero)),
             previous: [match_previous, deletion_previous, insertion_previous],
         }
     }
 }
 
-/// The traceback cells of eight states: bit `s` marks a positive state `s`, and bits `3 + 2s`
-/// and `4 + 2s` hold the state it came from.
+/// Two predecessor bits per state, packed in row order.
 #[inline(always)]
 unsafe fn pack_traceback(states: &BlockStates) -> __m128i {
-    let [match_positive, deletion_positive, insertion_positive] = states.positive;
-    let [match_previous, deletion_previous, insertion_previous] = states.previous;
+    let [matched, deleted, inserted] = states.previous;
     unsafe {
-        let mut trace = _mm256_and_si256(match_positive, _mm256_set1_epi32(1));
-        trace = _mm256_or_si256(
-            trace,
-            _mm256_slli_epi32::<3>(_mm256_and_si256(match_previous, match_positive)),
+        let trace = _mm256_or_si256(
+            matched,
+            _mm256_or_si256(
+                _mm256_slli_epi32::<2>(deleted),
+                _mm256_slli_epi32::<4>(inserted),
+            ),
         );
-        trace = _mm256_or_si256(
-            trace,
-            _mm256_and_si256(deletion_positive, _mm256_set1_epi32(2)),
+        let words = _mm_packus_epi32(
+            _mm256_castsi256_si128(trace),
+            _mm256_extracti128_si256::<1>(trace),
         );
-        trace = _mm256_or_si256(
-            trace,
-            _mm256_slli_epi32::<5>(_mm256_and_si256(deletion_previous, deletion_positive)),
-        );
-        trace = _mm256_or_si256(
-            trace,
-            _mm256_and_si256(insertion_positive, _mm256_set1_epi32(4)),
-        );
-        trace = _mm256_or_si256(
-            trace,
-            _mm256_slli_epi32::<7>(_mm256_and_si256(insertion_previous, insertion_positive)),
-        );
-        // Traces use nine bits, so unsigned saturation to 16 bits is exact. Packing places
-        // lanes 0..3 and 4..7 in separate 128-bit halves; the permutation joins them in order.
-        let zero = _mm256_setzero_si256();
-        let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi32(trace, zero));
-        _mm256_castsi256_si128(packed)
+        _mm_packus_epi16(words, words)
     }
 }
 
 /// Offers the best lane of a block to the best cell. A block below the current best score
 /// cannot change it, as the best cell only changes for a higher score or an equal, earlier cell.
 #[inline(always)]
-unsafe fn consider_block(block: &Block<'_>, scores: [__m256i; 3], best: &mut BestCell) {
+unsafe fn consider_block(block: &Block<'_>, matched: __m256i, best: &mut BestCell) {
     unsafe {
-        let [matched, deleted, inserted] = scores;
-        let (lane_best, _) = choose_avx2(matched, deleted, inserted);
-        let mut block_best = _mm256_max_epi32(
-            lane_best,
-            _mm256_permute2x128_si256::<0x01>(lane_best, lane_best),
-        );
+        let mut block_best =
+            _mm256_max_epi32(matched, _mm256_permute2x128_si256::<0x01>(matched, matched));
         block_best = _mm256_max_epi32(block_best, _mm256_shuffle_epi32::<0x4e>(block_best));
         block_best = _mm256_max_epi32(block_best, _mm256_shuffle_epi32::<0xb1>(block_best));
         let block_score = _mm256_extract_epi32::<0>(block_best);
         if block_score > 0 && block_score >= best.score {
-            let mut lanes = [[0i32; 8]; 3];
-            _mm256_storeu_si256(lanes[0].as_mut_ptr().cast(), matched);
-            _mm256_storeu_si256(lanes[1].as_mut_ptr().cast(), deleted);
-            _mm256_storeu_si256(lanes[2].as_mut_ptr().cast(), inserted);
-            let best_lanes = _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(
-                lane_best, block_best,
-            )));
+            let best_lanes =
+                _mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(matched, block_best)));
             let lane = best_lanes.trailing_zeros() as usize;
-            let scores = [lanes[0][lane], lanes[1][lane], lanes[2][lane]];
-            best.consider_lane(block.wave, block.row, lane, scores);
+            let row = block.row + lane;
+            best.consider_match(row, block.wave - row, block_score);
         }
     }
 }

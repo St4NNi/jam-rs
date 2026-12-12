@@ -4,8 +4,7 @@
 
 use super::fill::{Pass, ScoreWidth};
 use super::geometry::{
-    BestCell, DELETION, INSERTION, MATCH, START, WaveCarry, traceback_positive, traceback_previous,
-    wave_range,
+    BestCell, DELETION, INSERTION, MATCH, START, WaveCarry, traceback_previous, wave_range,
 };
 use super::{AlignmentConfig, AlignmentWorkspace};
 use crate::align::{AlignmentError, EditOperation};
@@ -108,9 +107,6 @@ impl AlignmentWorkspace {
                 })
                 .ok_or(AlignmentError::TracebackOutsideBand)?;
             let traceback = self.compact_cells[index];
-            if state > INSERTION || !traceback_positive(traceback, state) {
-                break true;
-            }
             let previous = traceback_previous(traceback, state);
             match state {
                 MATCH if query_index > 0 && contig_index > 0 => {

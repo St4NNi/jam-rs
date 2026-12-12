@@ -126,6 +126,29 @@ fn unknown_bases_unmatched() {
 }
 
 #[test]
+fn zero_cost_ties() {
+    let query = b"ACGT".repeat(32);
+    let mut contig = query.clone();
+    contig.splice(40..40, [b'N'; 19]);
+    contig.extend_from_slice(&[b'N'; 20]);
+    for max_cells in [100, usize::MAX] {
+        let config = AlignmentConfig {
+            gap_open_score: 0,
+            gap_extend_score: 0,
+            mismatch_score: 0,
+            band_width: 48,
+            max_cells,
+            ..AlignmentConfig::default()
+        };
+        let result = assert_paths_agree(&query, &contig, Strand::Forward, config).unwrap();
+        assert_eq!(result.score, 256);
+        assert_eq!(result.query_interval.end, 3 + 128);
+        assert_eq!(result.contig_interval.end, 17 + 147);
+        assert_eq!(result.counts().matches, 128);
+    }
+}
+
+#[test]
 fn checkpoints_match_resident() {
     let mut rng = rng(0x1234_5678_9abc_def1);
     for case in 0..48u64 {

@@ -259,7 +259,9 @@ impl AlignmentWorkspace {
             .map_or(Some(1), |length| length.checked_add(2))
             .ok_or(AlignmentError::LengthOverflow)?;
         self.wave_offsets.resize(offsets, total);
-        self.compact_cells.resize(total, 0);
+        if self.compact_cells.len() < total {
+            self.compact_cells.resize(total, 0);
+        }
         Ok(total)
     }
 
@@ -288,7 +290,7 @@ unsafe fn fill_wave<S: WaveScore, const VECTOR: bool, const TRACEBACK: bool, con
     pass: Pass<'_>,
     cells: WaveCells<'_, S>,
     current: &mut [S],
-    traceback: &mut [u16],
+    traceback: &mut [u8],
     best: &mut BestCell,
     rebase: &mut RebaseState,
 ) {
@@ -308,10 +310,10 @@ unsafe fn fill_wave<S: WaveScore, const VECTOR: bool, const TRACEBACK: bool, con
     let gap_open_score = config.gap_open();
     let scalar = |row: usize,
                   current: &mut [S],
-                  traceback: &mut [u16],
+                  traceback: &mut [u8],
                   best: &mut BestCell,
                   rebase: &mut RebaseState| {
-        fill_wave_scalar::<S, TRACEBACK>(
+        fill_wave_scalar::<S, TRACEBACK, BEST>(
             query,
             contig,
             config,

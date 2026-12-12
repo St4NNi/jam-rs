@@ -107,12 +107,6 @@ pub(super) struct Cell {
     pub(super) previous: [u8; 3],
 }
 
-impl Cell {
-    pub(super) fn best_score(self) -> (i32, u8) {
-        best_score(self.scores)
-    }
-}
-
 /// The best cell so far: the highest score, then the smallest (row, column, state), so the
 /// result does not depend on the order the cells are visited in.
 #[derive(Clone, Copy, Debug, Default)]
@@ -124,31 +118,19 @@ pub(super) struct BestCell {
 }
 
 impl BestCell {
-    /// Offers lane `lane` of a vector block that starts at `row` of `wave`. Lanes run in query
-    /// order, so the first lane with the block maximum is the earliest cell; later ones lose.
+    // A gap never beats its predecessor, which also wins a tie by its earlier coordinates.
     #[inline(always)]
-    pub(super) fn consider_lane(&mut self, wave: usize, row: usize, lane: usize, scores: [i32; 3]) {
-        let query_index = row + lane;
-        let cell = Cell {
-            scores,
-            previous: [0; 3],
-        };
-        self.consider(query_index, wave - query_index, cell);
-    }
-
-    pub(super) fn consider(&mut self, query_index: usize, contig_index: usize, cell: Cell) {
-        let (score, state) = cell.best_score();
+    pub(super) fn consider_match(&mut self, query_index: usize, contig_index: usize, score: i32) {
         if score > self.score
             || (score == self.score
                 && score > 0
-                && (query_index, contig_index, state)
-                    < (self.query_index, self.contig_index, self.state))
+                && (query_index, contig_index) < (self.query_index, self.contig_index))
         {
             *self = Self {
                 score,
                 query_index,
                 contig_index,
-                state,
+                state: MATCH,
             };
         }
     }
@@ -175,27 +157,14 @@ pub(super) fn best_score(scores: [i32; 3]) -> (i32, u8) {
     ])
 }
 
-/// The traceback of one cell in nine bits: bit `s` marks a positive state `s`, and bits
-/// `3 + 2s` and `4 + 2s` hold the state it came from.
-pub(super) fn encode_traceback(cell: Cell) -> u16 {
-    let mut traceback = 0u16;
-    for state in 0..=INSERTION {
-        let index = state as usize;
-        if cell.scores[index] > 0 {
-            debug_assert!(cell.previous[index] <= START);
-            traceback |= 1 << state;
-            traceback |= u16::from(cell.previous[index]) << (3 + 2 * state);
-        }
-    }
-    traceback
-}
-
-/// Whether `state` of a traceback cell scored positive.
-pub(super) fn traceback_positive(traceback: u16, state: u8) -> bool {
-    traceback & (1 << state) != 0
+/// Positive gaps come from positive scores. A match from zero records START, so the
+/// traceback only needs the two predecessor bits of each state.
+pub(super) fn encode_traceback(cell: Cell) -> u8 {
+    let [matched, deleted, inserted] = cell.previous;
+    matched | (deleted << 2) | (inserted << 4)
 }
 
 /// The state that `state` of a traceback cell came from.
-pub(super) fn traceback_previous(traceback: u16, state: u8) -> u8 {
-    ((traceback >> (3 + 2 * state)) & 3) as u8
+pub(super) fn traceback_previous(traceback: u8, state: u8) -> u8 {
+    (traceback >> (2 * state)) & 3
 }

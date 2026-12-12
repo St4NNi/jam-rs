@@ -87,7 +87,7 @@ pub(super) trait WaveScore: bytemuck::Pod {
         older: ScoreWave<'_, Self>,
         previous: ScoreWave<'_, Self>,
         current: &mut [Self],
-        traceback: &mut [u16],
+        traceback: &mut [u8],
         wave_base: usize,
         best: &mut BestCell,
         rebase: &mut RebaseState,
@@ -121,7 +121,7 @@ impl WaveScore for i32 {
         older: ScoreWave<'_, Self>,
         previous: ScoreWave<'_, Self>,
         current: &mut [Self],
-        traceback: &mut [u16],
+        traceback: &mut [u8],
         wave_base: usize,
         best: &mut BestCell,
         _rebase: &mut RebaseState,
@@ -146,12 +146,22 @@ impl WaveScore for i32 {
                 .checked_add(Self::LANES - 1)
                 .is_some_and(|last| last <= end)
             {
-                super::avx2::fill_wave_avx2::<TRACEBACK>(block(row), current, traceback, best);
+                super::avx2::fill_wave_avx2::<TRACEBACK, BEST>(
+                    block(row),
+                    current,
+                    traceback,
+                    best,
+                );
                 row += Self::LANES;
             }
             if row <= end && end + 1 - start >= Self::LANES {
                 let last = end + 1 - Self::LANES;
-                super::avx2::fill_wave_avx2::<TRACEBACK>(block(last), current, traceback, best);
+                super::avx2::fill_wave_avx2::<TRACEBACK, BEST>(
+                    block(last),
+                    current,
+                    traceback,
+                    best,
+                );
                 row = end + 1;
             }
         }
@@ -161,7 +171,7 @@ impl WaveScore for i32 {
 
 /// Fills one cell of a wave with the scalar recurrence.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fill_wave_scalar<S: WaveScore, const TRACEBACK: bool>(
+pub(super) fn fill_wave_scalar<S: WaveScore, const TRACEBACK: bool, const BEST: bool>(
     query: &[u8],
     contig: &[u8],
     config: AlignmentConfig,
@@ -173,7 +183,7 @@ pub(super) fn fill_wave_scalar<S: WaveScore, const TRACEBACK: bool>(
     older: Option<ScoreWave<'_, S>>,
     previous: Option<ScoreWave<'_, S>>,
     current: &mut [S],
-    traceback: &mut [u16],
+    traceback: &mut [u8],
     wave_base: usize,
     best: &mut BestCell,
     rebase: &mut RebaseState,
@@ -247,5 +257,7 @@ pub(super) fn fill_wave_scalar<S: WaveScore, const TRACEBACK: bool>(
     if TRACEBACK {
         traceback[trace_index] = encode_traceback(cell);
     }
-    best.consider(row, contig_index, cell);
+    if BEST {
+        best.consider_match(row, contig_index, cell.scores[MATCH as usize]);
+    }
 }

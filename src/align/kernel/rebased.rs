@@ -117,7 +117,7 @@ impl super::waves::WaveScore for Offset16 {
         older: super::waves::ScoreWave<'_, Self>,
         previous: super::waves::ScoreWave<'_, Self>,
         current: &mut [Self],
-        traceback: &mut [u16],
+        traceback: &mut [u8],
         wave_base: usize,
         best: &mut super::geometry::BestCell,
         rebase: &mut RebaseState,
@@ -208,7 +208,7 @@ impl RebaseState {
     }
 
     #[inline(always)]
-    fn limits(&self) -> RebaseLimits {
+    pub(super) fn limits(&self) -> RebaseLimits {
         #[cfg(test)]
         {
             self.limits

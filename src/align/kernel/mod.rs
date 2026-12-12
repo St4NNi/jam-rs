@@ -126,8 +126,8 @@ impl Backend {
 #[derive(Debug, Default)]
 pub struct AlignmentWorkspace {
     backend: Backend,
-    /// Traceback cells of the resident waves, two bytes each.
-    compact_cells: Vec<u16>,
+    /// Traceback cells of the resident waves, one byte each.
+    compact_cells: Vec<u8>,
     /// The score planes of three consecutive waves.
     waves: [Vec<WaveChunk>; 3],
     /// First and last wave of each chunk of a checkpointed pass.
