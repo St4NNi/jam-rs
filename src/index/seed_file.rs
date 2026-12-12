@@ -15,6 +15,7 @@ use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
 use crate::seeds::{KeyWidths, RANK_COUNT};
 use crate::storage::{ReadAt, ReadCost, hint_sorted, read_exact_ahead, will_need_ranges};
 use integer_encoding::VarInt;
+use std::cell::Cell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -82,6 +83,21 @@ const IO_BATCH_GROUPS: usize = 64;
 /// buffer (always allowing at least one group).
 const IO_BATCH_BYTES: usize = 16 << 20;
 const STREAM_BYTES: usize = 4 << 20;
+
+thread_local! {
+    static READ_BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+}
+
+// Take ownership while visiting ranges so recursive lookups can use their own buffer.
+struct ReadScratch(Vec<u8>);
+
+impl Drop for ReadScratch {
+    fn drop(&mut self) {
+        if self.0.capacity() <= IO_BATCH_BYTES {
+            READ_BUFFER.set(std::mem::take(&mut self.0));
+        }
+    }
+}
 
 /// Issues a non-faulting L1/L2/L3 read prefetch hint for `ptr` on x86_64.
 #[inline(always)]
@@ -1285,7 +1301,7 @@ impl SeedFile {
                 ranges.push((section.start + (index * STREAM_BYTES) as u64, chunk));
             }
         }
-        if self.source.read_cost() == ReadCost::Request {
+        if self.color_cost() == ReadCost::Request {
             // Direct S3 sources read a range list serially. Keep the workers outside Rayon
             // because its other threads may already be waiting for this pin.
             std::thread::scope(|scope| {
@@ -1377,11 +1393,17 @@ impl SeedFile {
         self.sections[index].clone()
     }
 
+    fn color_cost(&self) -> ReadCost {
+        let start = self.sections[3].start;
+        self.source
+            .read_cost_at(start, self.sections[4].end - start)
+    }
+
     fn hot_colors(&self, count: usize) -> Option<&PinnedColors> {
         if let Some(colors) = self.pinned_colors.get() {
             return colors.as_ref();
         }
-        if self.source.read_cost() == ReadCost::Local {
+        if self.color_cost() == ReadCost::Local {
             return None;
         }
         let count = count as u64;
@@ -1580,16 +1602,7 @@ impl SeedFile {
 
     /// Reads `ranges` (ascending by start, all inside `section`), verifies every touched page's
     /// CRC-32, and calls `visit(index, bytes)` in input order.
-    ///
-    /// - For mapped RAM/tmpfs sources or already-verified warm pages, `with_mapped` slices
-    ///   directly into the persistent mapping with zero copies, zero syscalls, and hardware
-    ///   prefetching `PREFETCH_AHEAD` buckets ahead.
-    /// - For non-tmpfs block storage (`prefers_batched_reads`) with 2+ unverified spans, cold
-    ///   spans are coalesced and submitted concurrently via `read_ranges_at` (Linux `io_uring`),
-    ///   CRC-verified, and recorded in `check.verified` so subsequent reads hit the warm mapped
-    ///   path.
-    /// - Non-mapped/remote sources batch coalesced groups through `read_ranges_at` and always
-    ///   verify full pages on every read.
+    /// Local and network files remember verified pages. Request-backed reads recheck each copy.
     #[allow(clippy::too_many_arguments)]
     fn read_checked_ranges(
         &self,
@@ -1672,14 +1685,35 @@ impl SeedFile {
             return Ok(());
         }
 
+        let cost = self
+            .source
+            .read_cost_at(section.start, section.end - section.start);
+        let mut scratch = ReadScratch(READ_BUFFER.take());
+        let buffer = &mut scratch.0;
         let cold_spans = spans.iter().filter(|span| span.has_unverified).count();
-        let use_batched_cold = cold_spans >= 2
+        let min_cold = if cost == ReadCost::Network { 1 } else { 2 };
+        let use_batched_cold = cost != ReadCost::Request
+            && cold_spans >= min_cold
             && self
                 .source
                 .prefers_batched_reads(section.start, section.end - section.start);
 
+        let verify_copy =
+            |page, bytes: &[u8], slot: Option<&BucketSlot>| -> Result<(), IndexError> {
+                if cost == ReadCost::Request || !check.verified.is_verified(page) {
+                    self.check_page_crc(check, page, bytes, what)?;
+                    if slot.is_some_and(|s| !s.check_trailer(bytes)) {
+                        return Err(IndexError::format("seeds bucket start table"));
+                    }
+                    if cost != ReadCost::Request {
+                        check.verified.mark_verified(page);
+                    }
+                }
+                Ok(())
+            };
+
         if use_batched_cold {
-            if hint && cold_spans < spans.len() {
+            if hint && cost == ReadCost::Local && cold_spans < spans.len() {
                 // A joined hint must not bridge a span already queued for a batched read.
                 for warm in spans
                     .split(|span| span.has_unverified)
@@ -1691,10 +1725,18 @@ impl SeedFile {
                     );
                 }
             }
-            let cost = self.source.read_cost();
             let (gap, limit) = (cost.join_gap(), cost.join_limit());
-            let mut buffer = Vec::new();
             let mut warm_buf = Vec::new();
+            let warm_mapped = spans
+                .iter()
+                .find(|span| !span.has_unverified)
+                .is_some_and(|span| {
+                    self.source.with_warm_mapped(
+                        span.range.start,
+                        span.range.end - span.range.start,
+                        &mut |_| {},
+                    )
+                });
             let mut cold_groups: Vec<Range<u64>> = Vec::new();
             let mut cold_group_offsets: Vec<usize> = Vec::new();
             let mut cold_map: Vec<Option<(usize, usize)>> = Vec::new();
@@ -1709,7 +1751,7 @@ impl SeedFile {
                 let mut window_end = span_idx;
                 while window_end < spans.len() {
                     let span = &spans[window_end];
-                    if !span.has_unverified {
+                    if !span.has_unverified && warm_mapped {
                         cold_map.push(None);
                         window_end += 1;
                         continue;
@@ -1824,7 +1866,7 @@ impl SeedFile {
                         };
                         if self
                             .source
-                            .with_mapped(span.range.start, span_len, &mut visit_warm)
+                            .with_warm_mapped(span.range.start, span_len, &mut visit_warm)
                         {
                             visited?;
                         } else {
@@ -1848,14 +1890,12 @@ impl SeedFile {
             return Ok(());
         }
 
-        if hint {
-            // Verified pages can still be evicted from the page cache.
+        if hint && cold_spans != 0 {
             hint_sorted(
                 self.source.as_ref(),
                 spans.iter().map(|span| span.range.clone()),
             );
         }
-        let mut buffer = Vec::new();
         let mut next_index = 0usize;
         let mut span_idx = 0usize;
         while let Some(first_span) = spans.get(span_idx) {
@@ -1879,7 +1919,8 @@ impl SeedFile {
                 let full_bytes = &mut buffer[..length];
                 self.source.read_exact_at(full_start, full_bytes)?;
                 for (offset, page_slice) in full_bytes.chunks(page_bytes as usize).enumerate() {
-                    self.check_page_crc(check, first_page + offset, page_slice, what)?;
+                    let slot = slots.get(non_empty[members.start]).filter(|_| offset == 0);
+                    verify_copy(first_page + offset, page_slice, slot)?;
                 }
                 for &range_index in &non_empty[members] {
                     while next_index < range_index {
@@ -1897,7 +1938,8 @@ impl SeedFile {
             }
             let (mut end, mut next_span) = (first_span.range.end, span_idx + 1);
             let fits = |end: u64, span: &CheckedSpan| {
-                span.range.end.max(end) - first_span.range.start <= self.map_bytes
+                (cost != ReadCost::Network || span.range.start <= end)
+                    && span.range.end.max(end) - first_span.range.start <= self.map_bytes
             };
             while let Some(span) = spans.get(next_span).filter(|s| fits(end, s)) {
                 end = end.max(span.range.end);
@@ -2003,7 +2045,12 @@ impl SeedFile {
                     Ok(())
                 });
             };
-            if !self.source.with_mapped(base, length, &mut lent) {
+            let mapped = if cold_spans == 0 {
+                self.source.with_warm_mapped(base, length, &mut lent)
+            } else {
+                self.source.with_mapped(base, length, &mut lent)
+            };
+            if !mapped {
                 break;
             }
             visited?;
@@ -2027,7 +2074,6 @@ impl SeedFile {
                     _ => full_spans.push((full_start..full_end, item..item + 1)),
                 }
             }
-            let cost = self.source.read_cost();
             let (gap, limit) = (cost.join_gap(), cost.join_limit());
             let mut groups: Vec<(Range<u64>, Range<usize>)> = Vec::new();
             for (index, (span, _)) in full_spans.iter().enumerate() {
@@ -2061,7 +2107,7 @@ impl SeedFile {
                 if buffer.len() < batch_bytes {
                     buffer.resize(batch_bytes, 0);
                 }
-                if batch.len() == 1 {
+                if batch.len() == 1 && cost != ReadCost::Network {
                     self.source
                         .read_exact_at(batch[0].0.start, &mut buffer[..batch_bytes])?;
                 } else {
@@ -2090,9 +2136,9 @@ impl SeedFile {
                         for (offset, page_slice) in
                             span_bytes.chunks(page_bytes as usize).enumerate()
                         {
-                            self.check_page_crc(check, first_page + offset, page_slice, what)?;
+                            let slot = slots.get(non_empty[items.start]).filter(|_| offset == 0);
+                            verify_copy(first_page + offset, page_slice, slot)?;
                         }
-                        let mut checked_page = None;
                         for &range_index in &non_empty[items.clone()] {
                             while next_index < range_index {
                                 visit(next_index, &[])?;
@@ -2102,14 +2148,6 @@ impl SeedFile {
                             let at = (range.start - full_span.start) as usize;
                             let len = (range.end - range.start) as usize;
                             let slice = &span_bytes[at..at + len];
-                            if checked_page != Some(range.start)
-                                && let Some(slot) = slots.get(range_index)
-                            {
-                                if !slot.check_trailer(slice) {
-                                    return Err(IndexError::format("seeds bucket start table"));
-                                }
-                                checked_page = Some(range.start);
-                            }
                             visit(range_index, slice)?;
                             next_index = range_index + 1;
                         }

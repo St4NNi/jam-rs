@@ -19,6 +19,8 @@ const HUGE_PAGE_MIN: usize = 2 << 20;
 /// Maximum concurrent `io_uring` read SQEs submitted in one `submit_and_wait` call.
 #[cfg(target_os = "linux")]
 const URING_BATCH: usize = 64;
+#[cfg(target_os = "linux")]
+const CEPH_URING_BATCH: usize = 8;
 
 /// Maximum consecutive `EAGAIN` (or zero-progress) retries when zero SQEs are in flight
 /// (`completed == consumed`) before abandoning the ring for the current batch and falling back
@@ -293,6 +295,7 @@ pub struct LocalFile {
     on_tmpfs: bool,
     /// Lazy persistent whole-file read-only mapping for `with_mapped`.
     map: OnceLock<Option<memmap2::Mmap>>,
+    warm_map: OnceLock<Option<memmap2::Mmap>>,
 }
 
 /// The `f_type` of CephFS in `statfs`.
@@ -328,6 +331,10 @@ pub(crate) fn is_tmpfs_file(file: &File) -> bool {
     }
 }
 
+pub(crate) fn warm_map_cap() -> u64 {
+    (crate::cli::memory::available().unwrap_or_default() / 4).min(4 << 30)
+}
+
 impl LocalFile {
     /// Opens the file at `path` for reading.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
@@ -357,6 +364,7 @@ impl LocalFile {
             on_ceph,
             on_tmpfs,
             map: OnceLock::new(),
+            warm_map: OnceLock::new(),
         })
     }
 
@@ -462,7 +470,12 @@ impl LocalFile {
                     }
                 }
                 let mut done = 0usize;
-                for chunk in ranges.chunks_mut(URING_BATCH) {
+                let depth = if self.on_ceph {
+                    CEPH_URING_BATCH
+                } else {
+                    URING_BATCH
+                };
+                for chunk in ranges.chunks_mut(depth) {
                     let chunk_len = chunk.len();
                     let mut pending = [0usize; URING_BATCH];
                     let mut submitted = 0usize;
@@ -634,13 +647,32 @@ impl ReadAt for LocalFile {
         true
     }
 
+    fn with_warm_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        if !self.on_ceph {
+            return self.with_mapped(offset, length, visit);
+        }
+        let map = self.warm_map.get_or_init(|| {
+            if self.size == 0 || self.size > warm_map_cap() {
+                return None;
+            }
+            // SAFETY: the same immutable file contract as for the local mapping applies.
+            let map = unsafe { memmap2::Mmap::map(&self.file) }.ok()?;
+            let _ = map.advise(memmap2::Advice::Normal);
+            Some(map)
+        });
+        let Some(bytes) = map.as_ref().and_then(|map| slice_at(map, offset, length)) else {
+            return false;
+        };
+        visit(bytes);
+        true
+    }
+
     fn prefers_batched_reads(&self, offset: u64, length: u64) -> bool {
         #[cfg(target_os = "linux")]
         {
-            !self.on_ceph
-                && !self.on_tmpfs
+            !self.on_tmpfs
                 && self.size > 0
-                && !uring_disabled()
+                && (self.on_ceph || !uring_disabled())
                 && usize::try_from(length)
                     .is_ok_and(|bytes| checked_end(offset, bytes, self.size).is_ok())
         }
@@ -675,6 +707,14 @@ mod tests {
         assert!(!file.with_mapped(9_701, 300, &mut |_| {}));
         // A temporary directory is not on CephFS.
         assert_eq!(file.read_cost(), ReadCost::Local);
+        let mut network = file;
+        network.on_ceph = true;
+        network.on_tmpfs = false;
+        assert!(!network.with_mapped(0, 300, &mut |_| panic!()));
+        assert!(network.with_warm_mapped(9700, 300, &mut |bytes| assert_eq!(bytes, &data[9700..])));
+        assert!(!network.with_warm_mapped(9701, 300, &mut |_| panic!()));
+        #[cfg(target_os = "linux")]
+        assert!(network.prefers_batched_reads(0, 300));
         assert!(LocalFile::open(directory.path().join("missing")).is_err());
     }
 

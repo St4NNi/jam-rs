@@ -32,6 +32,32 @@ impl PinnedSource {
         let start = offset.max(self.range.start).min(end);
         start..end.min(self.range.end).max(start)
     }
+
+    fn lend(&self, offset: u64, length: u64, warm: bool, visit: &mut dyn FnMut(&[u8])) -> bool {
+        let Some(end) = offset
+            .checked_add(length)
+            .filter(|&end| end <= self.rest.size())
+        else {
+            return false;
+        };
+        let place = if self.range.start <= offset && end <= self.range.end {
+            Some(offset - self.range.start)
+        } else if end <= self.range.start || offset >= self.range.end {
+            None
+        } else {
+            return false;
+        };
+        let (source, at) = place.map_or((&self.rest, offset), |at| (&self.pinned, at));
+        let lent = if warm {
+            source.with_warm_mapped(at, length, visit)
+        } else {
+            source.with_mapped(at, length, visit)
+        };
+        if lent && place.is_some() {
+            count_pinned();
+        }
+        lent
+    }
 }
 
 impl ReadAt for PinnedSource {
@@ -82,23 +108,24 @@ impl ReadAt for PinnedSource {
         self.pinned.read_cost()
     }
 
+    fn read_cost_at(&self, offset: u64, length: u64) -> ReadCost {
+        if self.range.start <= offset
+            && offset
+                .checked_add(length)
+                .is_some_and(|end| end <= self.range.end)
+        {
+            self.pinned.read_cost_at(offset - self.range.start, length)
+        } else {
+            self.rest.read_cost_at(offset, length)
+        }
+    }
+
     fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
-        let Some(end) = offset.checked_add(length) else {
-            return false;
-        };
-        if self.range.start <= offset && end <= self.range.end {
-            let lent = self
-                .pinned
-                .with_mapped(offset - self.range.start, length, visit);
-            if lent {
-                count_pinned();
-            }
-            return lent;
-        }
-        if end <= self.range.start || offset >= self.range.end {
-            return self.rest.with_mapped(offset, length, visit);
-        }
-        false
+        self.lend(offset, length, false, visit)
+    }
+
+    fn with_warm_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        self.lend(offset, length, true, visit)
     }
 
     fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
@@ -192,6 +219,29 @@ impl PinnedPages {
         let stop = self.starts.get(next).map_or(end, |&start| start.min(end));
         (stop, None)
     }
+
+    fn lend(&self, offset: u64, length: u64, warm: bool, visit: &mut dyn FnMut(&[u8])) -> bool {
+        let Some(end) = offset
+            .checked_add(length)
+            .filter(|&end| end <= self.rest.size())
+        else {
+            return false;
+        };
+        let (stop, place) = self.piece(offset, end);
+        if stop != end {
+            return false;
+        }
+        let (source, at) = place.map_or((&self.rest, offset), |at| (&self.pinned, at));
+        let lent = if warm {
+            source.with_warm_mapped(at, length, visit)
+        } else {
+            source.with_mapped(at, length, visit)
+        };
+        if lent && place.is_some() {
+            count_pinned();
+        }
+        lent
+    }
 }
 
 impl ReadAt for PinnedPages {
@@ -237,6 +287,24 @@ impl ReadAt for PinnedPages {
     /// Most bytes are not in the pages, so reads cost what those of the rest cost.
     fn read_cost(&self) -> ReadCost {
         self.rest.read_cost()
+    }
+
+    fn read_cost_at(&self, offset: u64, length: u64) -> ReadCost {
+        if let Some(end) = offset.checked_add(length)
+            && let (stop, Some(place)) = self.piece(offset, end)
+            && stop == end
+        {
+            return self.pinned.read_cost_at(place, length);
+        }
+        self.rest.read_cost_at(offset, length)
+    }
+
+    fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        self.lend(offset, length, false, visit)
+    }
+
+    fn with_warm_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        self.lend(offset, length, true, visit)
     }
 
     fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
@@ -318,7 +386,19 @@ mod tests {
             fn size(&self) -> u64 {
                 self.0.size()
             }
+            fn read_cost(&self) -> ReadCost {
+                ReadCost::Request
+            }
         }
+        let mixed = PinnedSource::new(
+            Arc::new(data[3000..7000].to_vec()),
+            3000..7000,
+            Arc::new(Unmapped(rest.clone())),
+        );
+        assert_eq!(mixed.read_cost_at(3000, 4000), ReadCost::Local);
+        assert_eq!(mixed.read_cost_at(2999, 2), ReadCost::Request);
+        assert_eq!(mixed.read_cost_at(7000, 1), ReadCost::Request);
+        assert!(mixed.with_warm_mapped(3010, 10, &mut |b| assert_eq!(b, &data[3010..3020])));
         let unmapped = PinnedSource::new(
             Arc::new(Unmapped(data[3_000..7_000].to_vec())),
             3_000..7_000,
@@ -391,6 +471,10 @@ mod tests {
             rest[start as usize..(start + page) as usize].fill(0);
         }
         let source = PinnedPages::new(Arc::new(pinned), starts, page, Arc::new(rest));
+        assert!(source.with_mapped(4000, 100, &mut |b| assert_eq!(b, &data[4000..4100])));
+        assert!(source.with_warm_mapped(4150, 50, &mut |b| assert_eq!(b, &data[4150..4200])));
+        assert!(!source.with_mapped(4099, 2, &mut |_| panic!()));
+        assert!(!source.with_warm_mapped(999, 2, &mut |_| panic!()));
         assert_eq!(source.size(), 10_000);
         for (offset, length) in [
             (0, 100),

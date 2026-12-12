@@ -51,11 +51,21 @@ pub trait ReadAt: Send + Sync {
         ReadCost::Local
     }
 
+    /// The cost of this range, including any pins covering it.
+    fn read_cost_at(&self, _offset: u64, _length: u64) -> ReadCost {
+        self.read_cost()
+    }
+
     /// Calls `visit` with the bytes `offset..offset + length` without a copy and returns true,
     /// when the source maps them from a local file or holds them in memory. Otherwise it calls
     /// nothing and returns false, and the bytes must be read by `read_exact_at`.
     fn with_mapped(&self, _offset: u64, _length: u64, _visit: &mut dyn FnMut(&[u8])) -> bool {
         false
+    }
+
+    /// Lends bytes already read and verified by the caller.
+    fn with_warm_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        self.with_mapped(offset, length, visit)
     }
 
     /// Fills each `(offset, buffer)` range from the source, failing if any range lies past the
@@ -145,6 +155,14 @@ impl<T: ReadAt + ?Sized> ReadAt for Box<T> {
         (**self).with_mapped(offset, length, visit)
     }
 
+    fn with_warm_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        (**self).with_warm_mapped(offset, length, visit)
+    }
+
+    fn read_cost_at(&self, offset: u64, length: u64) -> ReadCost {
+        (**self).read_cost_at(offset, length)
+    }
+
     fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
         (**self).read_ranges_at(ranges)
     }
@@ -177,6 +195,14 @@ impl<T: ReadAt + ?Sized> ReadAt for std::sync::Arc<T> {
 
     fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
         (**self).with_mapped(offset, length, visit)
+    }
+
+    fn with_warm_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        (**self).with_warm_mapped(offset, length, visit)
+    }
+
+    fn read_cost_at(&self, offset: u64, length: u64) -> ReadCost {
+        (**self).read_cost_at(offset, length)
     }
 
     fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
@@ -222,8 +248,15 @@ pub fn will_need_ranges(source: &dyn ReadAt, ranges: &mut [(u64, u64)]) {
 }
 
 /// Input ranges must be in ascending order by start offset.
-pub(crate) fn hint_sorted(source: &dyn ReadAt, ranges: impl Iterator<Item = Range<u64>>) {
-    let cost = source.read_cost();
+pub(crate) fn hint_sorted(
+    source: &dyn ReadAt,
+    ranges: impl DoubleEndedIterator<Item = Range<u64>> + Clone,
+) {
+    let Some(first) = ranges.clone().next() else {
+        return;
+    };
+    let end = ranges.clone().next_back().map_or(first.end, |r| r.end);
+    let cost = source.read_cost_at(first.start, end - first.start);
     let (gap, limit) = (
         cost.join_gap().max(HINT_GAP),
         cost.join_limit().max(HINT_LIMIT),

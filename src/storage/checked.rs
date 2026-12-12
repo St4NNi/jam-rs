@@ -67,6 +67,9 @@ impl ReadAt for Checked {
     }
 
     fn version(&self) -> io::Result<u64> {
+        if self.object.changes() != self.changes {
+            return Err(changed_error());
+        }
         self.inner.version()
     }
 
@@ -83,6 +86,17 @@ impl ReadAt for Checked {
             return false;
         }
         self.inner.with_mapped(offset, length, visit)
+    }
+
+    fn read_cost_at(&self, offset: u64, length: u64) -> ReadCost {
+        self.inner.read_cost_at(offset, length)
+    }
+
+    fn with_warm_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        if self.object.changes() != self.changes || !self.passed.load(Ordering::Acquire) {
+            return false;
+        }
+        self.inner.with_warm_mapped(offset, length, visit)
     }
 
     fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {

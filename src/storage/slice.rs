@@ -69,6 +69,21 @@ impl ReadAt for SliceSource {
             .with_mapped(self.range.start + offset, length, visit)
     }
 
+    fn read_cost_at(&self, offset: u64, length: u64) -> ReadCost {
+        self.inner
+            .read_cost_at(self.range.start.saturating_add(offset), length)
+    }
+
+    fn with_warm_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        let fits = usize::try_from(length)
+            .is_ok_and(|bytes| checked_end(offset, bytes, self.size()).is_ok());
+        if !fits {
+            return false;
+        }
+        self.inner
+            .with_warm_mapped(self.range.start + offset, length, visit)
+    }
+
     fn prefers_batched_reads(&self, offset: u64, length: u64) -> bool {
         let fits = usize::try_from(length)
             .is_ok_and(|bytes| checked_end(offset, bytes, self.size()).is_ok());

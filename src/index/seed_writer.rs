@@ -1440,10 +1440,13 @@ mod tests {
         assert_eq!(mapped.page_crc_checks(), 0);
         assert_eq!(second_locs, first_locs);
 
-        // 2. Non-mapped source keeps per-read page CRC checks intact, while mapped `Vec<u8>`
-        // caches verified pages like any in-memory mapping.
-        struct UnmappedBytes(Vec<u8>);
+        // Only request-backed copies must be rechecked after a page was verified.
+        use crate::storage::ReadCost;
+        struct UnmappedBytes(Vec<u8>, ReadCost);
         impl ReadAt for UnmappedBytes {
+            fn read_cost(&self) -> ReadCost {
+                self.1
+            }
             fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
                 self.0.read_exact_at(offset, buffer)
             }
@@ -1451,7 +1454,16 @@ mod tests {
                 self.0.size()
             }
         }
-        let remote_like = SeedFile::open(Arc::new(UnmappedBytes(bytes.clone()))).unwrap();
+        for cost in [ReadCost::Local, ReadCost::Network] {
+            let file = SeedFile::open(Arc::new(UnmappedBytes(bytes.clone(), cost))).unwrap();
+            assert_eq!(file.find_seeds(&[sample_key]).unwrap()[0], first_found[0]);
+            assert!(file.page_crc_checks() > 0);
+            file.reset_page_crc_checks();
+            assert_eq!(file.find_seeds(&[sample_key]).unwrap()[0], first_found[0]);
+            assert_eq!(file.page_crc_checks(), 0);
+        }
+        let remote_like =
+            SeedFile::open(Arc::new(UnmappedBytes(bytes.clone(), ReadCost::Request))).unwrap();
         remote_like.reset_page_crc_checks();
         assert_eq!(
             remote_like.find_seeds(&[sample_key]).unwrap()[0],
@@ -1640,7 +1652,7 @@ mod tests {
         source.reset_counts();
         file.reset_page_crc_checks();
         assert_eq!(file.find_seeds(&sparse_keys).unwrap(), sparse_expected);
-        assert!(!source.hints.lock().unwrap().is_empty());
+        assert!(source.hints.lock().unwrap().is_empty());
         assert_eq!(source.batched_calls.load(Ordering::Relaxed), 0);
         assert!(!source.mapped.lock().unwrap().is_empty());
         assert_eq!(file.page_crc_checks(), 0);
@@ -1653,7 +1665,7 @@ mod tests {
         assert_eq!(file.find_seeds(&keys).unwrap(), expected);
         let hints = source.hints.lock().unwrap().clone();
         assert!(!hints.is_empty());
-        assert_eq!(hints, *source.mapped.lock().unwrap());
+        assert_eq!(hints, source.mapped.lock().unwrap()[1..]);
         assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
         assert!(file.page_crc_checks() > 0);
 
@@ -1661,7 +1673,7 @@ mod tests {
         source.reset_counts();
         file.reset_page_crc_checks();
         assert_eq!(file.find_seeds(&keys).unwrap(), expected);
-        assert!(!source.hints.lock().unwrap().is_empty());
+        assert!(source.hints.lock().unwrap().is_empty());
         assert_eq!(source.batched_calls.load(Ordering::Relaxed), 0);
         assert_eq!(file.page_crc_checks(), 0);
 
