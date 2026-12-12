@@ -199,14 +199,13 @@ impl BatchAlignment<'_> {
             frequent_seeds: &[],
             flank: self.flank,
         };
-        let query = PreparedQuery::build_into(
-            &batch.bases,
-            false,
-            self.align,
-            self.low_complexity_walks,
-            parallel_query,
-            &mut scratch.table,
-        )?;
+        if seed_hits.is_empty() {
+            return Ok(BatchFirstPass {
+                fragments: Vec::new(),
+                work: FragmentWork::default(),
+                pending: None,
+            });
+        }
         let candidates: Vec<PossibleEntry> = (seed_hits.into_iter())
             .map(|(entry, seed_hits)| PossibleEntry {
                 entry,
@@ -217,23 +216,44 @@ impl BatchAlignment<'_> {
             .collect();
         let seed_file = self.shard.seed_file();
         let mut work = FragmentWork::default();
-        let locations = read_entry_locations(
-            seed_file,
-            &request,
-            found,
-            &candidates,
-            self.control,
-            &mut work.locate,
-        )?;
+        let prepare = || {
+            PreparedQuery::build_into(
+                &batch.bases,
+                false,
+                self.align,
+                self.low_complexity_walks,
+                parallel_query,
+                &mut scratch.table,
+            )
+        };
+        let locate = || {
+            let locations = read_entry_locations(
+                seed_file,
+                &request,
+                found,
+                &candidates,
+                self.control,
+                &mut work.locate,
+            )?;
 
-        // Stage 2 runs once per candidate entry; located entries retain `(located, packed)` so
-        // retries never re-locate or re-decode contig tables.
-        let located_results: Vec<Result<(Option<LocatedCandidate>, LocateWork), ScreenError>> =
-            (candidates.par_iter().zip(&locations))
-                .map_init(LocateWorkspace::default, |locate, (possible, locs)| {
-                    self.locate_one(&request, possible, locs, locate)
-                })
-                .collect();
+            // Stage 2 runs once per candidate entry; located entries retain `(located, packed)` so
+            // retries never re-locate or re-decode contig tables.
+            let located_results: Vec<Result<(Option<LocatedCandidate>, LocateWork), ScreenError>> =
+                (candidates.par_iter().zip(&locations))
+                    .map_init(LocateWorkspace::screen, |locate, (possible, locs)| {
+                        self.locate_one(&request, possible, locs, locate)
+                    })
+                    .collect();
+            Ok::<_, ScreenError>(located_results)
+        };
+        let (query, locations) = if rayon::current_thread_index().is_some() {
+            rayon::join(prepare, locate)
+        } else {
+            let (mut prepare, mut locate) = (prepare, locate);
+            (prepare(), locate())
+        };
+        let query = query?;
+        let located_results = locations?;
         let mut located = Vec::with_capacity(located_results.len());
         for result in located_results {
             let (candidate, locate_work) = result?;

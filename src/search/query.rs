@@ -93,7 +93,29 @@ impl QueryKmers {
         Self::planned(seeder, query, circular, &LookupPlan::full(0))
     }
 
+    /// Screening only needs sorted distinct indices. Coverage is decided on the entry.
+    pub(crate) fn surveyed(length: usize, hashes: impl Iterator<Item = u64>) -> Self {
+        let mut keys: Vec<_> = hashes.collect();
+        keys.sort_unstable();
+        keys.dedup();
+        Self {
+            length: length as u64,
+            density: 0.0,
+            kmers: 0,
+            lookups: MadeLookups::default(),
+            distinct: keys
+                .into_iter()
+                .map(|hash| DistinctKmer {
+                    hash,
+                    positions: 0..0,
+                })
+                .collect(),
+            positions: Vec::new(),
+        }
+    }
+
     /// Keep all positions of survey hits, counting every valid start for containment.
+    #[cfg(test)]
     pub(crate) fn matched_kmers(
         seeder: &Seeder,
         query: &[u8],
@@ -997,6 +1019,14 @@ mod tests {
                 .collect();
             for hashes in [crate::FastSet::default(), selected] {
                 let found = QueryKmers::matched_kmers(&seeder, &query, &hashes);
+                let surveyed = QueryKmers::surveyed(query.len(), hashes.iter().copied());
+                assert!(
+                    surveyed
+                        .distinct()
+                        .iter()
+                        .map(|seed| seed.hash)
+                        .eq(found.distinct().iter().map(|seed| seed.hash))
+                );
                 assert_eq!(found.length(), full.length());
                 assert_eq!(found.kmers(), full.kmers());
                 assert_eq!(found.lookups, full.lookups);

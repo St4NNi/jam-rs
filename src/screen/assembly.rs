@@ -97,7 +97,7 @@ type BatchSeeds = (Vec<PieceSeed>, ColorSets);
 /// costs time in proportion to its length, with the kept pieces of each entry and the found seeds
 /// renumbered to it.
 fn kept_subset(
-    batch: &Batch,
+    batch: Batch,
     kept: &FastMap<u32, Vec<u32>>,
     (seeds, color_sets): BatchSeeds,
 ) -> (Batch, FastMap<u32, Vec<u32>>, BatchSeeds) {
@@ -119,7 +119,7 @@ fn kept_subset(
 
 /// As `kept_subset`, built directly from a `RetainedBatch` captured during pass 1.
 fn kept_subset_retained(
-    retained: &RetainedBatch,
+    retained: RetainedBatch,
     kept: &FastMap<u32, Vec<u32>>,
     (seeds, color_sets): BatchSeeds,
 ) -> (Batch, FastMap<u32, Vec<u32>>, BatchSeeds) {
@@ -360,9 +360,9 @@ impl<'a> Screener<'a> {
         let survey_only = self.config.survey_only;
         let max_retained = self.config.retained_bytes;
         let retained_bytes = AtomicUsize::new(0);
-        let survey_batch = |batch: &Batch| {
-            let found = found_seeds(seed_file, &self.filter, &self.seeder, batch, control)?;
-            let counted = survey(&self.seeder, batch, &found, limits, control)?;
+        let survey_batch = |batch: Batch| {
+            let found = found_seeds(seed_file, &self.filter, &self.seeder, &batch, control)?;
+            let counted = survey(&self.seeder, &batch, &found, limits, control)?;
             if survey_only {
                 return Ok::<_, ScreenError>((counted, BatchSeeds::default(), None));
             }
@@ -423,8 +423,8 @@ impl<'a> Screener<'a> {
             pool,
             control,
             sink,
-            |_, batch| Some(batch.clone()),
-            |batch| survey_batch(&batch),
+            |_, batch| Some(batch),
+            survey_batch,
         )?;
         let Some(contigs) = contigs else {
             return Ok(None);
@@ -525,7 +525,7 @@ impl<'a> Screener<'a> {
             if let Some(retained) = retained_batches.get_mut(index).and_then(Option::take) {
                 let batch_seeds = std::mem::take(&mut seeds[index]);
                 let (batch, kept_map, batch_seeds) =
-                    kept_subset_retained(&retained, kept_pieces, batch_seeds);
+                    kept_subset_retained(retained, kept_pieces, batch_seeds);
                 ready.push((index, batch, kept_map, batch_seeds));
             } else {
                 missing.insert(index);
@@ -734,9 +734,7 @@ impl<'a> Screener<'a> {
         parallel_query: bool,
         scratch: &mut BatchScratch,
     ) -> Result<BatchFirstPass, ScreenError> {
-        let hashes = seeds.iter().map(|seed| seed.hash).collect();
-        let kmers = QueryKmers::matched_kmers(&self.seeder, &batch.bases, &hashes);
-        drop(hashes);
+        let kmers = QueryKmers::surveyed(batch.bases.len(), seeds.iter().map(|seed| seed.hash));
         let seed_hits = kept_seed_hits(&kmers, &seeds, &color_sets, kept);
         let query_seeds = query_seeds(&kmers, &seeds, color_sets);
         aligner.first_pass(
@@ -759,7 +757,7 @@ impl<'a> Screener<'a> {
         pool: Option<&rayon::ThreadPool>,
         control: SearchControl<'_>,
         contig_sink: Option<&mut ContigSink<'_>>,
-        mut item: impl FnMut(usize, &Batch) -> Option<T> + Send,
+        mut item: impl FnMut(usize, Batch) -> Option<T> + Send,
         work: impl Fn(T) -> Result<R, ScreenError> + Sync + Send,
     ) -> Result<(Option<AssemblyContigs>, Vec<R>), ScreenError> {
         let threads = pool.map_or_else(rayon::current_num_threads, |pool| {

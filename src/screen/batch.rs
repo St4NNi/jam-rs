@@ -59,7 +59,10 @@ impl Batch {
     }
 
     /// A batch of only the pieces with the given indices, ascending, joined again with spacers.
-    pub fn subset(&self, pieces: &[u32]) -> Batch {
+    pub fn subset(self, pieces: &[u32]) -> Batch {
+        if pieces.len() == self.pieces.len() {
+            return self;
+        }
         let mut subset = Batch::default();
         for &index in pieces {
             let piece = self.pieces[index as usize];
@@ -123,7 +126,7 @@ pub(super) type ContigSink<'a> =
     dyn FnMut(u32, &[u8], &[u8]) -> Result<(), ScreenError> + Send + 'a;
 
 /// Receives every batch with its index.
-pub(super) type BatchVisit<'a> = dyn FnMut(usize, &Batch) -> Result<(), ScreenError> + 'a;
+pub(super) type BatchVisit<'a> = dyn FnMut(usize, Batch) -> Result<(), ScreenError> + 'a;
 
 /// Passes the contigs of an assembly (plain or gzip FASTA) to `visit` in batches of at most
 /// `batch_bases` bases, the same on every read, cutting longer ones in pieces overlapping by
@@ -169,15 +172,14 @@ pub(super) fn read_batches(
         for piece in cut_contig(contig, length, batch_bases as u64, overlap as u64) {
             let bases = &sequence[piece.offset as usize..(piece.offset + piece.length) as usize];
             if !batch.bases.is_empty() && batch.bases.len() + SPACER + bases.len() > batch_bases {
-                visit(index, &batch)?;
+                visit(index, std::mem::take(&mut batch))?;
                 index += 1;
-                batch = Batch::default();
             }
             batch.add(piece, bases);
         }
     }
     if !batch.bases.is_empty() {
-        visit(index, &batch)?;
+        visit(index, batch)?;
     }
     Ok(Some(contigs))
 }
@@ -255,7 +257,7 @@ mod tests {
             crate::test_support::no_stop(),
             &mut |index, batch| {
                 assert_eq!(index, seen.len());
-                seen.push((batch.bases.clone(), batch.pieces.clone()));
+                seen.push((batch.bases, batch.pieces));
                 Ok(())
             },
             None,

@@ -483,6 +483,32 @@ impl PackedSequence {
         Some((blocks.upgrade()?, (*shard, *entry, block)))
     }
 
+    /// Borrow complete mapped blocks, including checksums, and the window's offset in them.
+    /// Only clean windows with identical packed bytes and offsets can share a verified read.
+    pub(crate) fn with_packed<T>(
+        &self,
+        contig: usize,
+        range: Range<u64>,
+        mut visit: impl FnMut(u64, &[u8]) -> T,
+    ) -> Option<T> {
+        let start = self.contig_range(contig).ok()?.start;
+        let absolute = start + range.start..start + range.end;
+        if self.cache.is_some()
+            || !self.windows.is_empty()
+            || self.table.runs_in(absolute.clone()).next().is_some()
+        {
+            return None;
+        }
+        let stored = self.stored_range(absolute.clone())?;
+        self.check_header().ok()?;
+        let mut result = None;
+        self.source
+            .with_mapped(stored.start, stored.end - stored.start, &mut |bytes| {
+                result = Some(visit(absolute.start % (4 * BLOCK_DATA), bytes));
+            });
+        result
+    }
+
     /// Replaces `out` with bases `range` of a contig (contig coordinates) as upper case ASCII.
     pub fn read(
         &self,

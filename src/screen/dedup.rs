@@ -308,6 +308,14 @@ impl BatchBounds {
             || table.max_occurrences(),
             |low| table.combined_maximum(low),
         );
+        if !include_low && let Some((max_silent_run, max_stride_run)) = table.silent_runs {
+            return Some(Self {
+                max_silent_run,
+                max_stride_run,
+                max_occurrences,
+                include_low,
+            });
+        }
         let mut max_silent_run = 0u64;
         let mut max_stride_run = 0u64;
         // A power-of-two u8 stride has at most 128 phases.
@@ -321,7 +329,10 @@ impl BatchBounds {
             }
             let end = start + rel_end;
             let run = &bases[start..end];
-            if run.len() < a_usize {
+            if include_low {
+                max_silent_run = max_silent_run.max(run.len().min(a_usize - 1) as u64);
+                max_stride_run = max_stride_run.max(run.len().min(a_usize + stride - 2) as u64);
+            } else if run.len() < a_usize {
                 let run_len = run.len() as u64;
                 max_silent_run = max_silent_run.max(run_len);
                 max_stride_run = max_stride_run.max(run_len);
@@ -329,7 +340,7 @@ impl BatchBounds {
                 let mut silent_start = 0usize;
                 silent_phase.fill(0);
                 kmers(run, a, |kmer| {
-                    if !include_low && !table.has_forward(kmer.forward) {
+                    if !table.has_forward(kmer.forward) {
                         return;
                     }
                     let silent_end = kmer.position + a_usize - 1;
@@ -1361,6 +1372,87 @@ enum WindowScan {
 
 type CoreBucketKey = (usize, bool, bool, u8, u64);
 
+/// A hash only nominates an earlier scan. Identical checked blocks, offset, length and
+/// cut flags imply the same clean bases, anchor phases and trimming decisions.
+fn packed_matches(
+    located: &[LocatedCandidate],
+    tasks: &[(WindowRef, bool)],
+    control: SearchControl<'_>,
+) -> Result<Vec<Option<usize>>, ScreenError> {
+    let packed = |window: WindowRef| &located[window.cand_index].packed;
+    let hash = |&(window, skip): &(WindowRef, bool)| {
+        packed(window).with_packed(window.contig as usize, window.range(), |offset, bytes| {
+            let mut hasher = fast_hasher();
+            bytes.hash(&mut hasher);
+            (
+                window.window_len(),
+                window.cut_left,
+                window.cut_right,
+                skip,
+                offset,
+                hasher.finish(),
+            )
+        })
+    };
+    let hashes: Vec<_> = if rayon::current_thread_index().is_some() {
+        tasks.par_iter().map(hash).collect()
+    } else {
+        tasks.iter().map(hash).collect()
+    };
+    let mut first = FastMap::default();
+    let mut matches = vec![None; tasks.len()];
+    for (index, key) in hashes.into_iter().enumerate() {
+        control.check()?;
+        let Some(key) = key else { continue };
+        let earlier = *first.entry(key).or_insert(index);
+        if earlier == index {
+            continue;
+        }
+        let (window, other) = (tasks[index].0, tasks[earlier].0);
+        let equal =
+            packed(window).with_packed(window.contig as usize, window.range(), |_, bytes| {
+                packed(other).with_packed(other.contig as usize, other.range(), |_, previous| {
+                    bytes == previous
+                })
+            });
+        if equal == Some(Some(true)) {
+            matches[index] = Some(earlier);
+        }
+    }
+    Ok(matches)
+}
+
+impl WindowScan {
+    fn shared(&self, window: WindowRef) -> Self {
+        match self {
+            Self::Empty { .. } => Self::Empty { win_ref: window },
+            Self::HasHits {
+                win_ref,
+                eff_cut_left,
+                eff_cut_right,
+                stride_phase,
+                core_hash,
+                ..
+            } => Self::HasHits {
+                win_ref: WindowRef {
+                    cand_index: window.cand_index,
+                    contig_slot: window.contig_slot,
+                    range_slot: window.range_slot,
+                    contig: window.contig,
+                    range_start: window.range_start,
+                    range_end: window.range_end,
+                    ..*win_ref
+                },
+                eff_cut_left: *eff_cut_left,
+                eff_cut_right: *eff_cut_right,
+                stride_phase: *stride_phase,
+                core_hash: *core_hash,
+                cached_anchors: None,
+            },
+        }
+    }
+}
+
 /// Builds a batch-wide zero-loss per-window deduplication plan across all candidates (including
 /// multi-window and multi-contig candidates), with empty-window skipping and flank-isolated core
 /// projection.
@@ -1554,22 +1646,26 @@ fn build_plan_inner(
     // zero-hit or zero-linkable empty windows, trim isolated silent or noise-only flanks, and
     // hash canonical cores.
     let mut anchor_guard = BudgetGuard::new(anchor_budget);
-    let scanned: Vec<Result<WindowScan, ScreenError>> = eligible_tasks
+    let matches = packed_matches(located, &eligible_tasks, control)?;
+    let scanned: Vec<_> = eligible_tasks
         .par_iter()
+        .zip(&matches)
         .map_init(
             ScanScratch::default,
-            |scratch, &(win_ref, can_skip_empty)| {
-                scan_window(
-                    &located[win_ref.cand_index],
-                    win_ref,
-                    can_skip_empty,
-                    query,
-                    bounds.as_ref(),
-                    &params,
-                    scratch,
-                    &anchor_guard,
-                    control,
-                )
+            |scratch, (&(win_ref, can_skip_empty), earlier)| {
+                earlier.is_none().then(|| {
+                    scan_window(
+                        &located[win_ref.cand_index],
+                        win_ref,
+                        can_skip_empty,
+                        query,
+                        bounds.as_ref(),
+                        &params,
+                        scratch,
+                        &anchor_guard,
+                        control,
+                    )
+                })
             },
         )
         .collect();
@@ -1577,8 +1673,11 @@ fn build_plan_inner(
     let mut parsed: Vec<WindowScan> = Vec::with_capacity(scanned.len());
     let mut freq: FastMap<CoreBucketKey, usize> = FastMap::default();
     let mut cached_count = 0usize;
-    for item in scanned {
-        let item = item?;
+    for (index, item) in scanned.into_iter().enumerate() {
+        let item = match item {
+            Some(item) => item?,
+            None => parsed[matches[index].unwrap()].shared(eligible_tasks[index].0),
+        };
         if let WindowScan::HasHits {
             win_ref,
             eff_cut_left,
@@ -1622,11 +1721,9 @@ fn build_plan_inner(
     struct PendingGroup {
         members: Vec<WindowRef>,
     }
-    let mut buckets: FastMap<CoreBucketKey, Vec<usize>> = FastMap::default();
-    let mut rep_bases: FastMap<usize, Vec<u8>> = FastMap::default();
+    let mut buckets: FastMap<CoreBucketKey, usize> = FastMap::default();
     let mut pending_groups: Vec<PendingGroup> = Vec::new();
     let mut retained_rep_bytes = 0usize;
-    let mut cand_buf: Vec<u8> = Vec::new();
     let mut raw_cached: Vec<((usize, usize, usize), Vec<Anchor>)> =
         Vec::with_capacity(cached_count);
 
@@ -1662,29 +1759,12 @@ fn build_plan_inner(
                 if freq.get(&bucket_key).copied().unwrap_or(0) <= 1 || core_len > max_rep_bytes {
                     continue;
                 }
-                control.check()?;
-                cand_buf.clear();
-                let abs_lo = win_ref.range_start + win_ref.core_lo as u64;
-                let abs_hi = win_ref.range_start + win_ref.core_hi as u64;
-                located[win_ref.cand_index].packed.read(
-                    win_ref.contig as usize,
-                    abs_lo..abs_hi,
-                    &mut cand_buf,
-                )?;
-                let matched = buckets.get(&bucket_key).and_then(|gids| {
-                    gids.iter().copied().find(|&gid| {
-                        rep_bases
-                            .get(&gid)
-                            .is_some_and(|bases| bases.as_slice() == cand_buf.as_slice())
-                    })
-                });
-                if let Some(gid) = matched {
+                if let Some(&gid) = buckets.get(&bucket_key) {
                     pending_groups[gid].members.push(win_ref);
-                } else if retained_rep_bytes.saturating_add(cand_buf.len()) <= max_rep_bytes {
+                } else if retained_rep_bytes.saturating_add(core_len) <= max_rep_bytes {
                     let gid = pending_groups.len();
-                    retained_rep_bytes = retained_rep_bytes.saturating_add(cand_buf.len());
-                    buckets.entry(bucket_key).or_default().push(gid);
-                    rep_bases.insert(gid, cand_buf.clone());
+                    retained_rep_bytes += core_len;
+                    buckets.insert(bucket_key, gid);
                     pending_groups.push(PendingGroup {
                         members: vec![win_ref],
                     });
@@ -1692,7 +1772,39 @@ fn build_plan_inner(
             }
         }
     }
-    drop(rep_bases);
+    // Admission and member order are fixed before parallel verification. Hash collisions
+    // retain their independent plan. No representative outlives its bucket.
+    let verify = |group: &mut PendingGroup| -> Result<(), ScreenError> {
+        let read = |window: WindowRef, out: &mut Vec<u8>| {
+            control.check()?;
+            let start = window.core_abs_start();
+            let end = window.range_start + window.core_hi as u64;
+            located[window.cand_index]
+                .packed
+                .read(window.contig as usize, start..end, out)?;
+            Ok::<_, ScreenError>(())
+        };
+        let first = group.members[0];
+        let mut bases = Vec::with_capacity(first.core_hi - first.core_lo);
+        read(first, &mut bases)?;
+        let mut buffer = Vec::new();
+        let mut kept = 1;
+        for index in 1..group.members.len() {
+            let window = group.members[index];
+            read(window, &mut buffer)?;
+            if bases == buffer {
+                group.members[kept] = window;
+                kept += 1;
+            }
+        }
+        group.members.truncate(kept);
+        Ok(())
+    };
+    if rayon::current_thread_index().is_some() {
+        pending_groups.par_iter_mut().try_for_each(verify)?;
+    } else {
+        pending_groups.iter_mut().try_for_each(verify)?;
+    }
 
     // Finalize groups with >= 2 members and pick the optimal representative per group:
     // - without low-complexity walks: shortest full window (fastest Stage-3 scan/chaining)
@@ -2550,6 +2662,18 @@ mod tests {
         assert!(bounds.max_silent_run >= 90);
         assert!(bounds.max_stride_run >= bounds.max_silent_run);
         assert!(bounds.max_stride_run < 160);
+        let built = PreparedQuery::build_into(
+            &query_bases,
+            false,
+            &config,
+            false,
+            false,
+            &mut Default::default(),
+        )
+        .unwrap();
+        let fused = BatchBounds::build(&built, false).unwrap();
+        assert_eq!(fused.max_silent_run, bounds.max_silent_run);
+        assert_eq!(fused.max_stride_run, bounds.max_stride_run);
     }
 
     #[test]

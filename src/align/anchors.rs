@@ -81,6 +81,7 @@ const MAX_RECYCLED_SLOTS: usize = 4 << 20;
 /// a k-mer come first, ordered by the code of the query base before them (4 for none or another
 /// byte), then its reverse occurrences.
 pub struct QueryTable {
+    pub(crate) silent_runs: Option<(u64, u64)>,
     anchors: AnchorConfig,
     chains: ChainConfig,
     query_length: u32,
@@ -1252,6 +1253,7 @@ impl TableShape {
             )
         };
         QueryTable {
+            silent_runs: None,
             anchors: self.anchors,
             chains: self.chains,
             query_length: self.query_length,
@@ -1269,6 +1271,7 @@ impl TableShape {
 
     /// Builds a `QueryTable` from `scratch.kept` while reusing all scratch vec capacities.
     fn table_from_scratch(self, scratch: &mut TableScratch, parallel: bool) -> QueryTable {
+        let silent_runs = (!self.circular).then(|| self.silent_runs(scratch));
         sort_pairs(&mut scratch.kept, parallel);
         let pairs = &scratch.kept;
         let same_kmer = |a: &KmerPair, b: &KmerPair| a.1 == b.1;
@@ -1321,6 +1324,7 @@ impl TableShape {
             scratch.kept = Vec::new();
         }
         QueryTable {
+            silent_runs,
             anchors: self.anchors,
             chains: self.chains,
             query_length: self.query_length,
@@ -1334,6 +1338,39 @@ impl TableShape {
             query: scanned,
             below: None,
         }
+    }
+
+    /// Before partitioning, pairs are in query order with the forward occurrence first.
+    fn silent_runs(self, scratch: &TableScratch) -> (u64, u64) {
+        let stride = usize::from(self.anchors.stride);
+        let mut positions = scratch
+            .kept
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| pair[0].3 as usize)
+            .peekable();
+        let (mut silent, mut strided, mut start) = (0, 0, 0);
+        let phases = &mut [0usize; 128][..stride];
+        while start < scratch.scanned.len() {
+            let end = start + find_non_acgt(&scratch.scanned[start..]);
+            let mut last = start;
+            phases.fill(start);
+            while let Some(at) = positions.next_if(|&at| at < end) {
+                let until = at + usize::from(self.anchors.a) - 1;
+                let phase = &mut phases[at & (stride - 1)];
+                silent = silent.max(until - last);
+                strided = strided.max(until - *phase);
+                last = at + 1;
+                *phase = last;
+            }
+            silent = silent.max(end - last);
+            for &phase in phases.iter() {
+                strided = strided.max(end - phase);
+            }
+            start = end + 1;
+        }
+        (silent as u64, strided as u64)
     }
 }
 

@@ -76,25 +76,48 @@ pub(super) fn found_seeds(
             let mut keys = Vec::new();
             let bases = &batch.bases[piece.start as usize..piece.end() as usize];
             seeder.query_key_batches::<HASH_BATCH>(bases, |chunk| {
-                filter.filter_hashes(chunk, &mut keys);
+                let widths = seed_file.widths();
+                if widths.overflow == 0 {
+                    filter.filter_hashes(chunk, &mut keys);
+                    return;
+                }
+                let mut main = [0; HASH_BATCH];
+                let mut count = 0;
+                for &key in chunk {
+                    if !widths.is_overflow(key) {
+                        main[count] = key;
+                        count += 1;
+                    } else if seed_file.may_hold_key(key) {
+                        keys.push(key);
+                    }
+                }
+                filter.filter_hashes(&main[..count], &mut keys);
             });
             keys.sort_unstable();
             keys.dedup();
-            let stored = seed_file.find_seeds(&keys)?;
-            let mut found: Vec<PieceSeed> = (keys.iter().zip(stored))
-                .filter_map(|(&hash, stored)| {
-                    Some(PieceSeed {
-                        hash,
-                        piece: index as u32,
-                        stored: stored?,
-                    })
-                })
-                .collect();
-            found.sort_unstable_by_key(|seed| (seed.stored.color_set.0, seed.hash));
-            Ok(found)
+            Ok(keys
+                .into_iter()
+                .map(|hash| (hash, index as u32))
+                .collect::<Vec<_>>())
         })
         .collect::<Result<Vec<_>, ScreenError>>()?;
-    let found = pieces.concat();
+    control.check()?;
+    let mut pieces: Vec<_> = pieces.into_iter().flatten().collect();
+    pieces.sort_unstable();
+    let groups = || pieces.chunk_by(|a, b| a.0 == b.0);
+    let keys: Vec<_> = groups().map(|same| same[0].0).collect();
+    let stored = seed_file.find_seeds(&keys)?;
+    let mut found = Vec::new();
+    for (same, stored) in groups().zip(stored) {
+        if let Some(stored) = stored {
+            found.extend(same.iter().map(|&(hash, piece)| PieceSeed {
+                hash,
+                piece,
+                stored,
+            }));
+        }
+    }
+    found.sort_unstable_by_key(|seed| (seed.piece, seed.stored.color_set.0, seed.hash));
     let color_sets = seed_file.read_color_sets(found.iter().map(|seed| seed.stored.color_set))?;
     Ok((found, color_sets))
 }

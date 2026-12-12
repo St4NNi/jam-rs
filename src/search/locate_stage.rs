@@ -90,6 +90,17 @@ pub struct LocateWorkspace {
     pub packed: Option<PackedSequence>,
     positions: Vec<u32>,
     bins: Vec<u32>,
+    screen: bool,
+}
+
+impl LocateWorkspace {
+    /// Screening uses the entry's aligned coverage and never the batch's seed coverage.
+    pub(crate) fn screen() -> Self {
+        Self {
+            screen: true,
+            ..Self::default()
+        }
+    }
 }
 
 /// The query, bound and settings that every entry of one search shares in stage 2.
@@ -144,16 +155,24 @@ fn locate(
     let LocateWorkspace {
         positions, bins, ..
     } = workspace;
-    positions.clear();
-    for same in locations.chunk_by(|a, b| a.0 == b.0) {
-        positions.extend_from_slice(request.query.positions(same[0].0));
-    }
-    positions.sort_unstable();
-    positions.dedup();
-    let coverage_bound = request.bound.bound(positions);
-    if !request.bound.keeps(coverage_bound) {
-        return Ok(LocateOutcome::Dropped(DropReason::CoverageBound));
-    }
+    let (coverage_bound, containment_estimate) = if workspace.screen {
+        (0, 0.0)
+    } else {
+        positions.clear();
+        for same in locations.chunk_by(|a, b| a.0 == b.0) {
+            positions.extend_from_slice(request.query.positions(same[0].0));
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        let bound = request.bound.bound(positions);
+        if !request.bound.keeps(bound) {
+            return Ok(LocateOutcome::Dropped(DropReason::CoverageBound));
+        }
+        (
+            bound,
+            request.query.containment_estimate(positions.len() as u64),
+        )
+    };
     if locations.is_empty() {
         return Ok(LocateOutcome::Dropped(DropReason::NoSeedHits));
     }
@@ -162,14 +181,13 @@ fn locate(
     bins.sort_unstable();
     bins.dedup();
     let bin_bits = u32::from(shard.manifest().parameters.bin_bits);
-    let hit_starts = positions.len() as u64;
     let packed = shard.packed(possible.entry)?;
     let alignment_windows = alignment_windows(&packed, &workspace.bins, bin_bits, request.flank)?;
     workspace.packed = Some(packed);
     Ok(LocateOutcome::Located(LocatedEntry {
         entry: possible.entry,
         coverage_bound,
-        containment_estimate: request.query.containment_estimate(hit_starts),
+        containment_estimate,
         alignment_windows,
     }))
 }
