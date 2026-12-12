@@ -13,7 +13,7 @@ use super::events::{Completion, DropReason, EntryEvent, LimitNote, SearchStage};
 use super::locate_stage::{
     DEFAULT_FREQUENT_PAIR_BUDGET, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace,
     entry_ranges, frequent_slice_groups, hint_slice, locate_entry, merge_entry_locations,
-    read_entry_locations, read_frequent_locations_by_slice,
+    prefetch_batch, read_entry_locations, read_frequent_locations_by_slice,
 };
 use super::located::LocatedEntry;
 use super::query::{
@@ -1246,7 +1246,19 @@ impl<'a> Searcher<'a> {
                         worker,
                     )
                 };
-                let prefetch = |indices: std::ops::Range<usize>| {
+                // Reordering workers would change single-thread events, stop points and
+                // which entries are offered to the stealer. Order only the reads.
+                let cost = if config.last_stage != SearchStage::Align {
+                    ReadCost::Local
+                } else if self.shard.is_remote() {
+                    ReadCost::Request
+                } else {
+                    seed_file.locator_cost()
+                };
+                let prefetch = |taken| {
+                    let Some(indices) = prefetch_batch(taken, slice.len(), cost) else {
+                        return;
+                    };
                     self.shard.hint_entries(indices.map(|index| {
                         let ranges = if config.last_stage == SearchStage::Align {
                             entry_ranges(&self.shard, &locations[index], reach)
@@ -1936,23 +1948,19 @@ impl<'a> EntryQueue<'a> {
         }
     }
 
-    /// Runs `finish` for every entry on the workers of the current thread pool, then adds their
-    /// work to `summary`. The first error, by worker, decides how the search ended. Returns
-    /// whether any stolen entry ended `ResourceIncomplete`, which the caller applies only after
-    /// all slices and `align_again` finish so fatal errors/stops keep precedence and later slices
-    /// are never aborted. Taking an entry calls `prefetch` (with its place) for the entry
-    /// `ENTRIES_AHEAD` later, so many reads are in flight while the workers compute.
+    /// Accumulates worker results and the first worker error. Defer a stolen entry's
+    /// `ResourceIncomplete` until all slices and retries finish, so a later stop or failure
+    /// takes precedence. Taking an entry advances the bounded prefetch window.
     fn run<F, P>(&self, finish: F, prefetch: P, summary: &mut SearchSummary) -> bool
     where
         F: Fn(usize, usize, &PossibleEntry, &mut Worker) -> Result<(), Halt> + Sync,
-        P: Fn(std::ops::Range<usize>) + Sync,
+        P: Fn(usize) + Sync,
     {
         let workers = rayon::current_num_threads().min(self.candidates.len());
-        let initial = ENTRIES_AHEAD.min(self.candidates.len());
-        prefetch(0..initial);
+        prefetch(0);
         let ends: Vec<WorkerEnd> = (0..workers)
             .into_par_iter()
-            .map(|_| self.work_on(&finish, &prefetch, ENTRIES_AHEAD))
+            .map(|_| self.work_on(&finish, &prefetch))
             .collect();
         let mut resource_incomplete = false;
         for end in ends {
@@ -1968,10 +1976,10 @@ impl<'a> EntryQueue<'a> {
         resource_incomplete
     }
 
-    fn work_on<F, P>(&self, finish: &F, prefetch: &P, ahead: usize) -> WorkerEnd
+    fn work_on<F, P>(&self, finish: &F, prefetch: &P) -> WorkerEnd
     where
         F: Fn(usize, usize, &PossibleEntry, &mut Worker) -> Result<(), Halt>,
-        P: Fn(std::ops::Range<usize>),
+        P: Fn(usize),
     {
         let mut worker = Worker::default();
         while let Some((index, possible)) = self.take_indexed() {
@@ -1979,10 +1987,7 @@ impl<'a> EntryQueue<'a> {
                 self.unfinished(possible.entry, SearchStage::Locate);
                 continue;
             }
-            let start = index + 1 + ahead.saturating_sub(32);
-            if (index + 1).is_multiple_of(32) && start < self.candidates.len() {
-                prefetch(start..(start + 32).min(self.candidates.len()));
-            }
+            prefetch(index + 1);
             let backlog = self.candidates.len().saturating_sub(index + 1);
             let result = match self.control.check() {
                 Err(stopped) => Err(Halt {

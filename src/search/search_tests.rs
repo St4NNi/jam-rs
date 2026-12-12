@@ -6,6 +6,7 @@ use super::align_stage::AlignStageConfig;
 use super::control::{SearchControl, Stopped};
 use super::driver::{BatchParts, SearchConfig, Searcher};
 use super::events::{Completion, DropReason, EntryEvent, SearchStage};
+use super::locate_stage::prefetch_batch;
 use super::query::lookups_bytes;
 use crate::align::{Strand, format_cigar};
 use crate::decide::{Fragment, QueryCoverage};
@@ -13,6 +14,7 @@ use crate::index::{
     BuildOptions, ContigTables, EntryInput, Location, Parameters, Shard, ShardOptions, build_shard,
 };
 use crate::seeds::{SeedScheme, reverse_complement};
+use crate::storage::ReadCost;
 use crate::test_support::{
     build_options, diverged, gated_shard, no_stop, parameters, random_bases, rng, search_config,
     search_events, search_with, shard_with_scheme, test_shard, without_times, write_entries,
@@ -1245,6 +1247,28 @@ fn shared_lookups_bounded() {
             let kept = share(bytes).kept_bytes().unwrap();
             assert!(kept <= bound * size_of::<(u64, u32)>() as u64 && kept <= bytes);
             assert_eq!(share(bytes - 1).kept_bytes(), None);
+        }
+    }
+}
+
+#[test]
+fn prefetch_stays_bounded() {
+    let ahead = super::driver::ENTRIES_AHEAD;
+    for cost in [ReadCost::Request, ReadCost::Network, ReadCost::Local] {
+        for entries in [1, 31, 32, ahead - 1, ahead, ahead + 1, 1073, 4096] {
+            let mut next = 0;
+            for taken in 0..entries {
+                if let Some(batch) = prefetch_batch(taken, entries, cost) {
+                    assert_eq!(batch.start, next);
+                    assert!(batch.end <= entries.min(taken + ahead));
+                    if taken != 0 && cost == ReadCost::Local {
+                        assert!(batch.len() <= 32);
+                    }
+                    next = batch.end;
+                }
+                assert!(next > taken);
+            }
+            assert_eq!(next, entries);
         }
     }
 }

@@ -5,8 +5,9 @@
 
 use super::driver::SearchConfig;
 use super::events::EntryEvent;
+use super::locate_stage::prefetch_batch;
 use crate::index::{Location, Part, Place, Plan, Shard, ShardOptions, build_shard, warm};
-use crate::storage::{BlockCache, CacheConfig, S3Config, S3Limits};
+use crate::storage::{BlockCache, CacheConfig, ReadCost, S3Config, S3Limits};
 use crate::test_support::{
     Reply, build_options, diverged, etag_of, random_bases, rng, runtime, search_events, serve,
     without_times, write_entries,
@@ -323,6 +324,125 @@ fn warm_all(config: &S3Config, cache: &Path, parts: &[Part], memory: u64, shards
         // A budget of RAM is room for all parts, so the searches read the pins from RAM.
         assert!(memory == 0 || plan.pins.iter().all(|pin| pin.place == Place::Ram));
         warm(&location, &head, &plan, cache).unwrap();
+    }
+}
+
+#[test]
+fn refill_requests_merge() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let query = random_bases(&mut rng(672), 256);
+    let entries = vec![vec![query.clone()]; 2048];
+    let inputs = write_entries(root, &entries);
+    build_shard(&inputs, &root.join("shard0.jam"), &build_options(root, 2)).unwrap();
+    let (server, store) = serve_slow(root);
+    let remote = S3Config::new(
+        "local",
+        Some(&server.address),
+        true,
+        S3Limits::default(),
+        runtime(),
+    )
+    .unwrap()
+    .unsigned();
+    let location = Location::s3("s3://bucket/shard0.jam", &remote).unwrap();
+    // After the initial window, coverage order interleaves 32 groups of eight adjacent
+    // entries. Consecutive groups lie farther apart than the request join gap.
+    let order: Vec<u32> = (0..512)
+        .chain((0..8).flat_map(|lane| (0..32).map(move |group| 512 + group * 48 + lane)))
+        .collect();
+    let requests = |cost| {
+        let config = CacheConfig {
+            read_ahead: 8,
+            ..CacheConfig::new(64 << 20, 64 << 10)
+        };
+        let cache = BlockCache::open(&config, runtime()).unwrap();
+        let options = ShardOptions {
+            cache: Some(cache.clone()),
+            ..ShardOptions::default()
+        };
+        let shard = Shard::open_with(&location, &options).unwrap();
+        let file = &shard.manifest().sequence_files[0].path;
+        store.reset();
+        let mut bases = Vec::new();
+        for (taken, &entry) in order.iter().enumerate() {
+            if let Some(indices) = prefetch_batch(taken, order.len(), cost) {
+                shard.hint_entries(indices.map(|at| (order[at], std::iter::once(0..256))));
+            }
+            shard
+                .packed(entry)
+                .unwrap()
+                .read_bases(0..256, &mut bases)
+                .unwrap();
+            assert!(bases == query);
+        }
+        cache.close().unwrap();
+        let log = store.log.lock().unwrap();
+        log.iter().filter(|(key, _, _)| key == file).count()
+    };
+    // The local refill size retains the original schedule on the same cold S3 store.
+    let original = requests(ReadCost::Local);
+    let merged = requests(ReadCost::Request);
+    eprintln!("cold sequence requests before {original}, after {merged}");
+    assert!(merged * 2 < original, "{merged} vs {original}");
+}
+
+#[test]
+fn refill_preserves_limits() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let mut random = rng(991);
+    let query = random_bases(&mut random, 512);
+    let entries: Vec<_> = (0..544)
+        .map(|_| vec![diverged(&mut random, &query, 0.99)])
+        .collect();
+    let inputs = write_entries(root, &entries);
+    let file = root.join("shard0.jam");
+    build_shard(&inputs, &file, &build_options(root, 2)).unwrap();
+    let local = Shard::open(&file).unwrap();
+    let (server, _) = serve_slow(root);
+    let remote = S3Config::new(
+        "local",
+        Some(&server.address),
+        true,
+        S3Limits::default(),
+        runtime(),
+    )
+    .unwrap()
+    .unsigned();
+    let shards = open_s3(&remote, None, 1);
+    let mut settings = config(1);
+    settings.frequent_seed_entries = Some(entries.len() as u64);
+    for limited in [false, true] {
+        if limited {
+            settings.align.max_fragment_bytes = 1;
+            settings.align.memory_budget = settings.align.footprint(1) + 64;
+        }
+        let run = |shard: &Shard| {
+            let searcher = super::Searcher::new(shard).unwrap();
+            let (sender, receiver) = std::sync::mpsc::sync_channel(4 * entries.len());
+            let summary = searcher
+                .search(
+                    &query,
+                    false,
+                    &settings,
+                    crate::test_support::no_stop(),
+                    &sender,
+                )
+                .unwrap();
+            drop(sender);
+            assert!(summary.sketch.possible_entries > 512);
+            if limited {
+                assert!(summary.align.limited_entries > 0);
+            } else {
+                assert!(summary.align.confirmed_entries > 512);
+            }
+            (
+                without_times(summary),
+                receiver.into_iter().collect::<Vec<_>>(),
+            )
+        };
+        assert!(run(&local) == run(&shards[0]), "limited {limited}");
     }
 }
 

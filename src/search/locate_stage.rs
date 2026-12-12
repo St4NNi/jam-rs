@@ -5,6 +5,7 @@
 
 use super::bound::CoverageBound;
 use super::control::SearchControl;
+use super::driver::ENTRIES_AHEAD;
 use super::error::SearchError;
 use super::events::DropReason;
 use super::located::{ContigWindows, LocatedEntry};
@@ -192,6 +193,21 @@ fn locate(
         containment_estimate,
         alignment_windows,
     }))
+}
+
+/// Shard::hint_entries orders headers and base ranges together by file and offset.
+/// Refill half the window on expensive stores to merge across small batches while
+/// keeping the other half in flight. No hint goes past the original lookahead.
+pub(super) fn prefetch_batch(taken: usize, entries: usize, cost: ReadCost) -> Option<Range<usize>> {
+    if taken == 0 {
+        return Some(0..entries.min(ENTRIES_AHEAD));
+    }
+    let batch = match cost {
+        ReadCost::Local => 32,
+        ReadCost::Network | ReadCost::Request => ENTRIES_AHEAD / 2,
+    };
+    let start = taken + ENTRIES_AHEAD - batch;
+    (taken.is_multiple_of(batch) && start < entries).then(|| start..(start + batch).min(entries))
 }
 
 /// Bases around each bin, up to the entry's share of the cache.
