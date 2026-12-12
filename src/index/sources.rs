@@ -269,8 +269,31 @@ impl LoadPlan {
     /// Selects the highest-value shard parts that fit inside `ram_budget`: skips copying on
     /// `tmpfs` (already in RAM), then prefers whole `.jam`, else sketch/locators, then `.jamseq`.
     pub fn choose(head: &IndexHead, on_tmpfs: bool, ram_budget: u64) -> Self {
+        Self::choose_for(head, on_tmpfs, ram_budget, false)
+    }
+
+    /// Like [`Self::choose`], preloading only the sketch range when `sketch_only` is true.
+    pub fn choose_for(
+        head: &IndexHead,
+        on_tmpfs: bool,
+        ram_budget: u64,
+        sketch_only: bool,
+    ) -> Self {
         if on_tmpfs || ram_budget == 0 {
             return Self::stream();
+        }
+        if sketch_only {
+            let sketch = &head.manifest.sketch_part;
+            let len = sketch.end.saturating_sub(sketch.start);
+            return if len > 0 && len <= ram_budget {
+                Self {
+                    seeds: SeedLoad::Ranges(vec![sketch.clone()]),
+                    sequences: Vec::new(),
+                    ram_bytes: len,
+                }
+            } else {
+                Self::stream()
+            };
         }
         let mut left = ram_budget;
         let mut ram_bytes = 0u64;
@@ -334,6 +357,8 @@ pub struct ShardOptions {
     pub ram_budget: u64,
     /// When true, apply `ram_budget` only on network filesystems such as CephFS.
     pub network_only: bool,
+    /// When true, preload only the sketch range and skip locators and sequence files.
+    pub sketch_only: bool,
 }
 
 /// The file sources of one open shard.
@@ -386,7 +411,7 @@ impl ShardFiles {
         };
         let allow_ram = pins.is_empty() && (!options.network_only || on_ceph);
         let load_plan = if allow_ram {
-            LoadPlan::choose(head, on_tmpfs, options.ram_budget)
+            LoadPlan::choose_for(head, on_tmpfs, options.ram_budget, options.sketch_only)
         } else {
             LoadPlan::stream()
         };
@@ -718,6 +743,22 @@ mod tests {
         let smallest = sketch_len.min(loc_len);
         assert_eq!(
             LoadPlan::choose(&head, false, smallest - 1),
+            LoadPlan::stream()
+        );
+
+        // Sketch-only mode skips locators and .jamseq even when full shard fits.
+        let survey = LoadPlan::choose_for(&head, false, seeds_len + seq_len, true);
+        assert_eq!(
+            survey.seeds,
+            SeedLoad::Ranges(vec![head.manifest.sketch_part.clone()])
+        );
+        assert!(survey.sequences.is_empty() && survey.ram_bytes == sketch_len);
+        assert_eq!(
+            LoadPlan::choose_for(&head, false, sketch_len - 1, true),
+            LoadPlan::stream()
+        );
+        assert_eq!(
+            LoadPlan::choose_for(&head, true, seeds_len + seq_len, true),
             LoadPlan::stream()
         );
     }

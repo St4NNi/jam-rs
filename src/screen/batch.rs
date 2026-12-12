@@ -141,8 +141,7 @@ pub(super) struct AssemblyContigs {
 }
 
 /// Receives every searched contig: its id, the header line of its record and its bases.
-pub(super) type ContigSink<'a> =
-    dyn FnMut(u32, &[u8], &[u8]) -> Result<(), ScreenError> + Send + 'a;
+pub(super) type ContigSink<'a> = dyn FnMut(u32, &[u8], &[u8]) -> Result<(), ScreenError> + 'a;
 
 /// Receives every batch with its index.
 pub(super) type BatchVisit<'a> = dyn FnMut(usize, Batch) -> Result<(), ScreenError> + 'a;

@@ -10,6 +10,9 @@ use crate::search::SearchControl;
 use std::io::Write;
 use std::path::Path;
 
+/// Write buffer size for gzip contig output to avoid small writes on network filesystems.
+const WRITE_BUFFER: usize = 256 << 10;
+
 /// One searched contig buffered in memory during pass 1 for `--contig-dir`.
 pub(super) struct RetainedContig {
     pub id: u32,
@@ -76,15 +79,22 @@ fn write_gzip_contigs(
         &mut flate2::write::GzEncoder<std::io::BufWriter<&std::fs::File>>,
     ) -> Result<(), ScreenError>,
 ) -> Result<(), ScreenError> {
-    std::fs::create_dir_all(directory)?;
     let output = directory.join(if name.ends_with(".gz") {
         name.to_string()
     } else {
         format!("{name}.gz")
     });
-    let file = tempfile::NamedTempFile::new_in(directory)?;
+    // Avoid a per-assembly stat/mkdir when the caller already created the directory.
+    let file = match tempfile::NamedTempFile::new_in(directory) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(directory)?;
+            tempfile::NamedTempFile::new_in(directory)?
+        }
+        Err(error) => return Err(error.into()),
+    };
     let mut encoder = flate2::write::GzEncoder::new(
-        std::io::BufWriter::new(file.as_file()),
+        std::io::BufWriter::with_capacity(WRITE_BUFFER, file.as_file()),
         flate2::Compression::fast(),
     );
     write_all(&mut encoder)?;

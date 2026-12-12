@@ -172,7 +172,8 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
             .ok_or_else(|| CliError::Usage("no shard".into()))?;
         (shard, None)
     } else {
-        let options = storage.local_options(ram_budget);
+        let mut options = storage.local_options(ram_budget);
+        options.sketch_only = args.survey_only;
         let (shard, opened) = pools[0]
             .install(|| KeyFilter::open_shard(index, &options))
             .map_err(|source| CliError::Shard {
@@ -195,6 +196,12 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
         _ => pool_of(threads)?.install(|| Screener::new_with(&shard, config, filter))?,
     };
     let screener = screener.with_feeders(threads);
+    if let Some(directory) = &args.contig_dir {
+        std::fs::create_dir_all(directory).map_err(|source| CliError::File {
+            path: directory.clone(),
+            source,
+        })?;
+    }
     let buffers = Mutex::new(Vec::new());
     let queue = Mutex::new(assembly_queue(&assemblies, threads));
     let stop = AtomicBool::new(false);

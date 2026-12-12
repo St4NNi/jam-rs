@@ -7,7 +7,7 @@ use crate::index::{AtPath, IndexError, OverflowFilter, SEED_HEADER_BYTES, SeedFi
 use crate::index::{BLOOM_SALTS as SALTS, bloom_hash};
 use crate::index::{LoadPlan, Location, Shard, ShardOptions};
 use crate::seeds::{HASH_BATCH, KeyWidths, SeedScheme, Seeder};
-use crate::storage::{LocalFile, MappedFile, ReadAt};
+use crate::storage::{LocalFile, ReadAt};
 use rayon::prelude::*;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -28,6 +28,9 @@ pub const FILTER_WARNING_BYTES: u64 = 8 << 30;
 /// Buckets read at once while a filter is built.
 const CHUNK_BUCKETS: u32 = 4096;
 
+/// Chunk size for single-pass filter preload so CRC-32 runs while bytes stay in L2/L3 cache.
+const PRELOAD_CHUNK: usize = 2 << 20;
+
 const EXTENSION: &str = "jamfilter";
 const MAGIC: [u8; 8] = *b"JAMFILT1";
 const VERSION: u32 = 3;
@@ -47,6 +50,9 @@ const TABLE_ENTRY_BYTES: usize = 16;
 const BLOCK_BYTES: usize = 32;
 const PAGE: u64 = 4096;
 
+/// Metadata validated while loading or preloading a filter mapping.
+type MapMeta = (Layout, u64, bool, u32);
+
 /// Split block Bloom filters: each key sets one bit in each of the eight words of one block of
 /// the filter of its bucket range. They never miss a stored key.
 pub struct KeyFilter {
@@ -62,16 +68,38 @@ pub struct KeyFilter {
 struct ExceptionBits([u64; 1024]);
 
 impl ExceptionBits {
-    fn new(scheme: SeedScheme, keys: impl ExactSizeIterator<Item = u64>) -> Option<Box<Self>> {
-        if keys.len() == 0 {
+    fn build(
+        scheme: SeedScheme,
+        len: usize,
+        key_at: impl Fn(usize) -> u64 + Sync,
+    ) -> Option<Box<Self>> {
+        if len == 0 {
             return None;
         }
-        let mut bits = Box::new(Self([0; 1024]));
-        for key in keys {
-            let (left, right) = scheme.endpoint_orders(key);
+        let add = |bits: &mut Self, index: usize| {
+            let (left, right) = scheme.endpoint_orders(key_at(index));
             let (word, bit) = Self::place(left, right);
             bits.0[word] |= bit;
+        };
+        if len >= 4096 && rayon::current_thread_index().is_some() {
+            let empty = || Box::new(Self([0; 1024]));
+            let fold = |mut local: Box<Self>, index| {
+                add(&mut local, index);
+                local
+            };
+            let merge = |mut first: Box<Self>, second: Box<Self>| {
+                first.0.iter_mut().zip(second.0).for_each(|(a, b)| *a |= b);
+                first
+            };
+            return Some(
+                (0..len)
+                    .into_par_iter()
+                    .fold(empty, fold)
+                    .reduce(empty, merge),
+            );
         }
+        let mut bits = Box::new(Self([0; 1024]));
+        (0..len).for_each(|index| add(&mut bits, index));
         Some(bits)
     }
 
@@ -226,7 +254,7 @@ impl KeyFilter {
             blocks: Blocks::Built(blocks),
             scheme,
             overflow: Arc::clone(&seed_file.overflow_filter),
-            bits: ExceptionBits::new(scheme, exceptions.iter().copied()),
+            bits: ExceptionBits::build(scheme, exceptions.len(), |index| exceptions[index]),
             exceptions,
             layout,
             use_avx2: has_avx2(),
@@ -347,9 +375,15 @@ impl KeyFilter {
             seeds: head.manifest.stored_seeds,
             index_header: head.header,
         };
+        let filter_path = Self::path_of(index);
+        let filter_ram = LocalFile::open(&filter_path)
+            .ok()
+            .filter(|file| file.is_ceph() && file.size() > 0 && file.size() <= options.ram_budget)
+            .map_or(0, |file| file.size());
         let tmpfs = LocalFile::open(index).is_ok_and(|file| file.is_tmpfs());
-        let plan = LoadPlan::choose(&head, tmpfs, options.ram_budget);
-        let budget = options.ram_budget - plan.ram_bytes;
+        let shard_budget = options.ram_budget.saturating_sub(filter_ram);
+        let plan = LoadPlan::choose_for(&head, tmpfs, shard_budget, options.sketch_only);
+        let budget = options.ram_budget.saturating_sub(plan.ram_bytes);
         let mut options = options.clone();
         options.ram_budget = plan.ram_bytes;
         let open = || Shard::open_with_head(&location, &options, head);
@@ -390,28 +424,26 @@ impl KeyFilter {
             Err(source) => return Err(IndexError::File { path, source }),
         };
         let failed = |why: &str| IndexError::Format(format!("{} {why}", path.display()));
-        let local = LocalFile::open(&path).ok();
-        let preload = local
-            .as_ref()
-            .is_some_and(|f| f.is_ceph() && f.size() > 0 && f.size() <= ram_budget);
+        let file_size = file.metadata().at(&path)?.len();
+        if file_size > 0
+            && file_size <= ram_budget
+            && LocalFile::open(&path).is_ok_and(|local| local.is_ceph())
+        {
+            let (map, meta) = Self::preload_map(&file, file_size, &path, wanted, scheme)?;
+            if let Some(warning) = size_warning(meta.0.file_bytes, limit) {
+                warn(warning);
+            }
+            return Self::finish_map(map, meta, scheme, &path).map(Some);
+        }
         // The file must not change while it is mapped; it is written under another name and
         // renamed, so an old mapping keeps the old pages.
-        let map = if preload {
-            let local = local.expect("checked above");
-            let loaded = MappedFile::read_from(&local).at(&path)?;
-            loaded.into_mmap().ok_or_else(|| failed("is empty"))?
-        } else {
-            let map = unsafe { memmap2::Mmap::map(&file) }.at(&path)?;
-            #[cfg(target_os = "linux")]
-            if map.len() >= (2 << 20) {
-                let _ = map.advise(memmap2::Advice::HugePage);
-            }
-            map
-        };
+        let map = unsafe { memmap2::Mmap::map(&file) }.at(&path)?;
         #[cfg(target_os = "linux")]
-        if !preload {
-            let _ = map.advise(memmap2::Advice::Sequential);
+        if map.len() >= (2 << 20) {
+            let _ = map.advise(memmap2::Advice::HugePage);
         }
+        #[cfg(target_os = "linux")]
+        let _ = map.advise(memmap2::Advice::Sequential);
         let Some(head) = map.get(..HEADER_BYTES) else {
             return Err(failed("is cut short"));
         };
@@ -435,30 +467,32 @@ impl KeyFilter {
         } else {
             crcs.iter().enumerate().all(check)
         };
-        let tail = &map[layout.start(layout.filters) as usize..];
+        let tail_crc = crc32fast::hash(&map[layout.start(layout.filters) as usize..]);
+        #[cfg(target_os = "linux")]
+        let _ = map.advise(memmap2::Advice::Random);
+        Self::finish_map(map, (layout, count, intact, tail_crc), scheme, &path).map(Some)
+    }
+
+    fn finish_map(
+        map: memmap2::Mmap,
+        (layout, count, intact, tail_crc): MapMeta,
+        scheme: SeedScheme,
+        path: &Path,
+    ) -> Result<Self, IndexError> {
+        let tail = map[layout.start(layout.filters) as usize..]
+            .as_chunks::<8>()
+            .0;
         if !intact
             || (scheme.gate_ranks > 0 && count != 0)
-            || head[44..48] != crc32fast::hash(tail).to_le_bytes()
+            || map[44..48] != tail_crc.to_le_bytes()
             || !tail
-                .as_chunks::<8>()
-                .0
                 .windows(2)
-                .all(|pair| u64::from_le_bytes(pair[0]) < u64::from_le_bytes(pair[1]))
+                .all(|p| u64::from_le_bytes(p[0]) < u64::from_le_bytes(p[1]))
         {
-            return Err(failed("is damaged"));
+            return Err(IndexError::Format(format!("{} is damaged", path.display())));
         }
-        let bits = ExceptionBits::new(
-            scheme,
-            tail.as_chunks::<8>()
-                .0
-                .iter()
-                .map(|bytes| u64::from_le_bytes(*bytes)),
-        );
-        #[cfg(target_os = "linux")]
-        if !preload {
-            let _ = map.advise(memmap2::Advice::Random);
-        }
-        Ok(Some(Self {
+        let bits = ExceptionBits::build(scheme, tail.len(), |i| u64::from_le_bytes(tail[i]));
+        Ok(Self {
             bits,
             blocks: Blocks::Mapped(map),
             scheme,
@@ -466,7 +500,72 @@ impl KeyFilter {
             exceptions: Vec::new(),
             layout,
             use_avx2: has_avx2(),
-        }))
+        })
+    }
+
+    /// Reads the filter into huge-page anonymous RAM and hashes each chunk while hot in cache.
+    fn preload_map(
+        file: &std::fs::File,
+        file_size: u64,
+        path: &Path,
+        wanted: Identity,
+        scheme: SeedScheme,
+    ) -> Result<(memmap2::Mmap, MapMeta), IndexError> {
+        let failed = |why: &str| IndexError::Format(format!("{} {why}", path.display()));
+        if file_size < HEADER_BYTES as u64 {
+            return Err(failed("is cut short"));
+        }
+        let mut head = [0u8; HEADER_BYTES];
+        file.read_exact_at(&mut head, 0).at(path)?;
+        let count = u64::from_le_bytes(head[52..60].try_into().unwrap());
+        let layout = Layout::dimensions(wanted, scheme.tier_widths(), count)
+            .map_err(|_| failed("is damaged"))?;
+        if file_size != layout.file_bytes {
+            return Err(failed("is cut short"));
+        }
+        let total = usize::try_from(layout.file_bytes).map_err(|_| failed("is damaged"))?;
+        let mut map = memmap2::MmapMut::map_anon(total).at(path)?;
+        #[cfg(target_os = "linux")]
+        if total >= (2 << 20) {
+            let _ = map.advise(memmap2::Advice::HugePage);
+        }
+        let data_start = layout.data_start as usize;
+        map[..HEADER_BYTES].copy_from_slice(&head);
+        file.read_exact_at(&mut map[HEADER_BYTES..data_start], HEADER_BYTES as u64)
+            .at(path)?;
+        let crcs = read_header(&map[..data_start], wanted, &layout).map_err(failed)?;
+        let read_hashed = |base: u64, target: &mut [u8]| -> Result<u32, IndexError> {
+            let mut hasher = crc32fast::Hasher::new();
+            for (index, chunk) in target.chunks_mut(PRELOAD_CHUNK).enumerate() {
+                file.read_exact_at(chunk, base + (index * PRELOAD_CHUNK) as u64)
+                    .at(path)?;
+                hasher.update(chunk);
+            }
+            Ok(hasher.finalize())
+        };
+        let (stride, filter_bytes) = (layout.stride as usize, layout.blocks as usize * BLOCK_BYTES);
+        let (filters, tail) = map[data_start..].split_at_mut(layout.filters as usize * stride);
+        let read_part = |(filter, part): (usize, &mut [u8])| -> Result<bool, IndexError> {
+            let start = layout.start(filter as u64);
+            Ok(read_hashed(start, &mut part[..filter_bytes])? == crcs[filter])
+        };
+        let intact = if rayon::current_thread_index().is_some() {
+            filters
+                .par_chunks_mut(stride)
+                .enumerate()
+                .map(read_part)
+                .try_reduce(|| true, |a, b| Ok(a && b))?
+        } else {
+            filters
+                .chunks_mut(stride)
+                .enumerate()
+                .try_fold(true, |ok, item| Ok::<_, IndexError>(ok & read_part(item)?))?
+        };
+        let tail_crc = read_hashed(layout.start(layout.filters), tail)?;
+        Ok((
+            map.make_read_only().at(path)?,
+            (layout, count, intact, tail_crc),
+        ))
     }
 
     /// Whether the shard may store `key`; `false` only for keys it does not store.
@@ -1654,5 +1753,28 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn preload_matches_mapped() {
+        let directory = tempfile::tempdir().unwrap();
+        let records = vec![random_bases(&mut rng(991), 12_000), vec![b'A'; 400]];
+        let shard = test_shard(directory.path(), &[records]);
+        let (index, seed_file) = (directory.path().join("shard.jam"), shard.seed_file());
+        let path = KeyFilter::write(&index, seed_file, u64::MAX, drop).unwrap();
+        let (wanted, scheme) = (identity(seed_file), seed_file.scheme().unwrap());
+        let load = |target: &Path| {
+            let file = std::fs::File::open(target).unwrap();
+            let size = file.metadata().unwrap().len();
+            KeyFilter::preload_map(&file, size, target, wanted, scheme).unwrap()
+        };
+        let (map, (layout, _, intact, tail_crc)) = rayon::join(|| load(&path), || ()).0;
+        assert!(intact && &*map == std::fs::read(&path).unwrap().as_slice());
+        assert_eq!(map[44..48], tail_crc.to_le_bytes());
+        let mut corrupt = map.to_vec();
+        corrupt[layout.data_start as usize] ^= 0xff;
+        let bad_path = directory.path().join("bad.jamfilter");
+        std::fs::write(&bad_path, &corrupt).unwrap();
+        assert!(!load(&bad_path).1.2);
     }
 }

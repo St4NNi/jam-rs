@@ -785,7 +785,7 @@ fn single_pass_retention_matches_streaming_fallback() {
         &random_bases(&mut rng(0x103), 1_000),
         &plasmid_a,
         b"\n>noise\n",
-        &random_bases(&mut rng(0x104), 4_000),
+        &random_bases(&mut rng(0x104), 12_000),
         b"\n>c2\n",
         &reverse_complement(&plasmid_b),
         b"\n",
@@ -832,10 +832,22 @@ fn single_pass_retention_matches_streaming_fallback() {
             .unwrap();
         s
     };
+    let expected = read_gz(&dir_fallback.join("assembly.gz"));
+    assert_eq!(read_gz(&dir_retained.join("assembly.gz")), expected);
+    // Tight retention budget smaller than the full assembly still matches streaming fallback.
+    let dir_tight = directory.path().join("contigs_tight");
+    let tight_cfg = ScreenConfig {
+        contig_dir: Some(dir_tight.clone()),
+        retained_bytes: 16_000,
+        ..retained_cfg
+    };
+    let (rep_tight, sum_tight) = screen_path(&shard, &gz_path, &tight_cfg);
     assert_eq!(
-        read_gz(&dir_retained.join("assembly.gz")),
-        read_gz(&dir_fallback.join("assembly.gz"))
+        serde_json::to_string(&rep_tight).unwrap(),
+        serde_json::to_string(&rep_fallback).unwrap()
     );
+    assert_eq!(sum_tight.reported_contigs, sum_fallback.reported_contigs);
+    assert_eq!(read_gz(&dir_tight.join("assembly.gz")), expected);
 }
 
 #[test]

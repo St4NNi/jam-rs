@@ -332,6 +332,7 @@ impl ShardStorage {
             tables: Some(Arc::clone(&self.tables)),
             ram_budget: per_shard,
             network_only: self.network_only,
+            ..ShardOptions::default()
         };
         let local = self.local_options(per_shard);
         let open = |(path, location, head): (&PathBuf, Location, Option<(_, Option<Plan>, _)>)| {

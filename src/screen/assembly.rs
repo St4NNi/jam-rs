@@ -25,6 +25,8 @@ use crate::seeds::Seeder;
 use crate::storage::lock;
 use crate::{FastMap, FastSet};
 use rayon::prelude::*;
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
@@ -121,6 +123,68 @@ pub struct Screener<'a> {
     align_pool: AlignStageWorkspace,
     /// The threads that survey and align the batches, when the caller is not one of them.
     pool: Option<&'a rayon::ThreadPool>,
+}
+
+struct ContigHold<'a>(Option<RetainedContig>, usize, &'a RetainGuard<'a>);
+
+impl<'a> ContigHold<'a> {
+    fn reserve(contig: RetainedContig, retention: &'a RetainGuard<'a>) -> Option<Arc<Self>> {
+        let bytes = contig.header.len() + contig.sequence.len() + size_of::<RetainedContig>();
+        retention
+            .reserve(bytes)
+            .then(|| Arc::new(Self(Some(contig), bytes, retention)))
+    }
+}
+
+impl Drop for ContigHold<'_> {
+    fn drop(&mut self) {
+        if self.1 > 0 {
+            self.2.release(self.1);
+        }
+    }
+}
+
+enum BatchContig<'a> {
+    Single(Vec<u8>),
+    Multi(Option<Arc<ContigHold<'a>>>),
+}
+
+type BatchContigs<'a> = Vec<(u32, BatchContig<'a>)>;
+
+fn retain_matches<'a>(
+    batch: &Batch,
+    counted: &[Surveyed],
+    contigs: BatchContigs<'a>,
+    retention: &'a RetainGuard<'a>,
+) -> (Vec<Arc<ContigHold<'a>>>, bool) {
+    if counted.is_empty() || contigs.is_empty() {
+        return (Vec::new(), false);
+    }
+    let matched: FastSet<u32> = counted.iter().map(|hit| hit.contig).collect();
+    let (mut kept, mut missed) = (Vec::new(), false);
+    for (id, item) in contigs.into_iter().filter(|(id, _)| matched.contains(id)) {
+        let hold = match item {
+            BatchContig::Single(header) => {
+                let index = batch.pieces.binary_search_by_key(&id, |piece| piece.contig);
+                let piece = batch.pieces[index.unwrap()];
+                let sequence = batch.bases[piece.start as usize..piece.end() as usize].to_vec();
+                ContigHold::reserve(
+                    RetainedContig {
+                        id,
+                        header,
+                        sequence,
+                    },
+                    retention,
+                )
+            }
+            BatchContig::Multi(hold) => hold,
+        };
+        match hold {
+            Some(hold) => kept.push(hold),
+            None => missed = true,
+        }
+    }
+    (kept, missed)
 }
 
 /// Hit pieces of a batch retained from pass 1 so stage 2/3 can align without re-reading the file.
@@ -416,13 +480,13 @@ impl<'a> Screener<'a> {
     }
 
     /// Reads the batches of the assembly and surveys each. `None` for an empty file.
-    fn survey_assembly(
+    fn survey_assembly<'r>(
         &self,
         path: &Path,
         pool: Option<&rayon::ThreadPool>,
         control: SearchControl<'_>,
         summary: &mut AssemblySummary,
-        retention: &RetainGuard<'_>,
+        retention: &'r RetainGuard<'r>,
     ) -> Result<Option<SurveyedAssembly>, ScreenError> {
         let rule = &self.config.rule;
         let limits = SurveyLimits {
@@ -433,11 +497,13 @@ impl<'a> Screener<'a> {
         let seed_file = self.shard.seed_file();
         let survey_only = self.config.survey_only;
         let max_retained = self.config.retained_bytes;
-        let survey_batch = |batch: Batch| {
+        let retain_contigs = self.config.contig_dir.is_some() && max_retained > 0;
+        let survey_batch = |(batch, contigs): (Batch, BatchContigs<'r>)| {
             let found = found_seeds(seed_file, &self.filter, &self.seeder, &batch, control)?;
             let counted = survey(&self.seeder, &batch, &found, limits, control)?;
+            let kept = retain_matches(&batch, &counted, contigs, retention);
             if survey_only {
-                return Ok::<_, ScreenError>((counted, BatchSeeds::default(), None));
+                return Ok::<_, ScreenError>((counted, BatchSeeds::default(), None, kept));
             }
             // Only the pieces that count for some entry can be aligned.
             let mut pieces: Vec<u32> = counted.iter().map(|counted| counted.piece).collect();
@@ -450,7 +516,7 @@ impl<'a> Screener<'a> {
                 selected.peek() == Some(&seed.piece)
             });
             if seeds.is_empty() {
-                return Ok((counted, BatchSeeds::default(), None));
+                return Ok((counted, BatchSeeds::default(), None, kept));
             }
             let retained = if max_retained > 0 {
                 let size = batch.retained_size(&pieces) + pieces.capacity() * size_of::<u32>();
@@ -465,47 +531,13 @@ impl<'a> Screener<'a> {
             } else {
                 None
             };
-            Ok((counted, (seeds, color_sets), retained))
+            Ok((counted, (seeds, color_sets), retained, kept))
         };
-        let retain_contigs = self.config.contig_dir.is_some() && max_retained > 0;
-        let contig_buffer: Mutex<Option<(Vec<RetainedContig>, usize)>> =
-            Mutex::new(retain_contigs.then(|| (Vec::new(), 0usize)));
-        let mut contig_sink =
-            |id: u32, header: &[u8], sequence: &[u8]| -> Result<(), ScreenError> {
-                let mut guard = lock(&contig_buffer);
-                if let Some((list, contig_used)) = guard.as_mut() {
-                    let grow = if list.len() == list.capacity() {
-                        list.len().max(4)
-                    } else {
-                        0
-                    };
-                    let bytes = header.len() + sequence.len() + grow * size_of::<RetainedContig>();
-                    if retention.reserve(bytes) {
-                        list.reserve_exact(grow);
-                        *contig_used = contig_used.saturating_add(bytes);
-                        list.push(RetainedContig {
-                            id,
-                            header: header.to_vec(),
-                            sequence: sequence.to_vec(),
-                        });
-                    } else {
-                        let prev = *contig_used;
-                        *guard = None;
-                        if prev > 0 {
-                            retention.release(prev);
-                        }
-                    }
-                }
-                Ok(())
-            };
-        let sink: Option<&mut ContigSink<'_>> =
-            retain_contigs.then_some(&mut contig_sink as &mut ContigSink<'_>);
         let (contigs, done) = self.streamed_batches(
             path,
             pool,
             control,
-            sink,
-            |_, batch| Some(batch),
+            retain_contigs.then_some(retention),
             survey_batch,
         )?;
         let Some(contigs) = contigs else {
@@ -514,12 +546,29 @@ impl<'a> Screener<'a> {
         let mut surveyed = Vec::with_capacity(done.len());
         let mut kept_seeds = Vec::with_capacity(done.len());
         let mut retained_batches = Vec::with_capacity(done.len());
-        for (counts, seeds, retained) in done {
+        let (mut missed_contig, mut kept_map) =
+            (false, FastMap::<u32, Arc<ContigHold<'_>>>::default());
+        for (counts, seeds, retained, (kept, missed)) in done {
             surveyed.push(counts);
             kept_seeds.push(seeds);
             retained_batches.push(retained);
+            missed_contig |= missed;
+            for hold in kept {
+                kept_map.entry(hold.0.as_ref().unwrap().id).or_insert(hold);
+            }
         }
-        let retained_contigs = lock(&contig_buffer).take().map(|(list, _)| list);
+        let retained_contigs = (retain_contigs && !missed_contig).then(|| {
+            let mut list: Vec<RetainedContig> = kept_map
+                .into_values()
+                .map(|arc| {
+                    let mut hold = Arc::try_unwrap(arc).ok().unwrap();
+                    hold.1 = 0;
+                    hold.0.take().unwrap()
+                })
+                .collect();
+            list.sort_unstable_by_key(|contig| contig.id);
+            list
+        });
         summary.contigs = contigs.list.len() as u64;
         summary.bases = contigs.bases;
         summary.skipped_contigs = contigs.skipped;
@@ -833,37 +882,72 @@ impl<'a> Screener<'a> {
     /// `item`, and hands each item to `work` on the threads as soon as one is free, a bounded number
     /// ahead of the work. Returns the contigs (`None` for an empty file) and the results in batch
     /// order.
-    fn streamed_batches<T: Send, R: Send>(
+    fn streamed_batches<'r, R: Send>(
         &self,
         path: &Path,
         pool: Option<&rayon::ThreadPool>,
         control: SearchControl<'_>,
-        contig_sink: Option<&mut ContigSink<'_>>,
-        mut item: impl FnMut(usize, Batch) -> Option<T> + Send,
-        work: impl Fn(T) -> Result<R, ScreenError> + Sync + Send,
+        retention: Option<&'r RetainGuard<'r>>,
+        work: impl Fn((Batch, BatchContigs<'r>)) -> Result<R, ScreenError> + Sync + Send,
     ) -> Result<(Option<AssemblyContigs>, Vec<R>), ScreenError> {
         let threads = pool.map_or_else(rayon::current_num_threads, |pool| {
             pool.current_num_threads()
         });
-        let (sender, receiver) =
-            sync_channel::<(usize, T)>(threads.clamp(2, MAX_CONCURRENT_BATCHES));
+        let (sender, receiver) = sync_channel::<(usize, (Batch, BatchContigs<'r>))>(
+            threads.clamp(2, MAX_CONCURRENT_BATCHES),
+        );
+        let batch_bases = self.config.batch_bases as u64;
         std::thread::scope(|scope| {
             let reader = scope.spawn(move || {
                 let mut sent = 0;
+                let pending: RefCell<VecDeque<(u32, u64, BatchContig<'r>)>> = RefCell::default();
+                let mut contig_sink = |id: u32, header: &[u8], sequence: &[u8]| {
+                    let len = sequence.len() as u64;
+                    let item = if len <= batch_bases {
+                        BatchContig::Single(header.to_vec())
+                    } else {
+                        let contig = RetainedContig {
+                            id,
+                            header: header.to_vec(),
+                            sequence: sequence.to_vec(),
+                        };
+                        BatchContig::Multi(ContigHold::reserve(contig, retention.unwrap()))
+                    };
+                    pending.borrow_mut().push_back((id, len, item));
+                    Ok(())
+                };
+                let sink = retention.map(|_| &mut contig_sink as &mut ContigSink<'_>);
                 read_batches(
                     path,
                     self.config.batch_bases,
                     self.config.overlap(),
                     self.config.rule.min_fragment_columns as usize,
                     control,
-                    &mut |index, batch| {
-                        let Some(item) = item(index, batch) else {
-                            return Ok(());
-                        };
+                    &mut |_, batch| {
+                        let mut contigs = Vec::new();
+                        if retention.is_some() {
+                            let mut queue = pending.borrow_mut();
+                            for piece in &batch.pieces {
+                                while queue.front().is_some_and(|&(id, _, _)| id < piece.contig) {
+                                    queue.pop_front();
+                                }
+                                let item = if piece.offset + piece.length == queue[0].1 {
+                                    let (id, _, item) = queue.pop_front().unwrap();
+                                    (id, item)
+                                } else if let (id, _, BatchContig::Multi(hold)) = &queue[0] {
+                                    (*id, BatchContig::Multi(hold.clone()))
+                                } else {
+                                    continue;
+                                };
+                                contigs.push(item);
+                            }
+                        }
                         sent += 1;
-                        sender.send((sent, item)).map_err(|_| Stopped::Asked.into())
+                        sender
+                            .send((sent, (batch, contigs)))
+                            .map_err(|_| Stopped::Asked.into())
                     },
-                    contig_sink,
+                    sink,
                 )
             });
             // A failed item drops the receiver, which stops the reader.
