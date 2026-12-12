@@ -2,6 +2,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
+use super::driver::HeldBits;
 use super::seed_mismatches::LookupPlan;
 use crate::index::SeedFile;
 use crate::seeds::{KeyWidths, Seeder, find_non_acgt};
@@ -51,7 +52,7 @@ impl MadeLookups {
 
 /// Inline filter applied as lookups are generated inside each chunk.
 #[derive(Clone, Copy)]
-pub(crate) enum LookupFilter<'a> {
+pub(super) enum LookupFilter<'a> {
     /// Keep every generated lookup.
     None,
     /// Drop overflow lookups rejected by the shard's overflow Bloom filter.
@@ -59,7 +60,13 @@ pub(crate) enum LookupFilter<'a> {
     /// Drop overflow lookups rejected by the overflow filters of all these shards.
     AnyOverflow(&'a [&'a SeedFile]),
     /// Keep only lookups whose seed key sets a bit in the batch `HeldBits` table.
-    Held(&'a [u64], u32),
+    Held(&'a HeldBits),
+}
+
+impl LookupFilter<'_> {
+    pub(super) fn keeps_all(self) -> bool {
+        matches!(self, Self::None)
+    }
 }
 
 /// The query k-mers of one query. On a circular query the k-mers over the end are included, so
@@ -127,7 +134,7 @@ impl QueryKmers {
     }
 
     /// As `filtered`, applying `filter` inline as lookups are generated.
-    pub(crate) fn filtered_with<E>(
+    pub(super) fn filtered_with<E>(
         seeder: &Seeder,
         query: &[u8],
         circular: bool,
@@ -167,7 +174,7 @@ impl QueryKmers {
     /// As `all_lookups`, keeping the lookups that `filter` allows, with the counts of all lookups
     /// made, kept or not, before the most bytes held. A filtered buffer starts empty and grows by
     /// the kept lookups only, to the bound of the plan at most.
-    pub(crate) fn all_lookups_filtered(
+    pub(super) fn all_lookups_filtered(
         seeder: &Seeder,
         query: &[u8],
         circular: bool,
@@ -369,16 +376,13 @@ fn lookup_waves(
     let (scanned, exact) = scanned(seeder, query, circular);
     let bound = lookup_bound(plan, query.len() as u64, seeder.scheme().k);
     let bound = usize::try_from(bound).unwrap_or(usize::MAX);
-    let capacity = match filter {
-        LookupFilter::None => bound,
-        LookupFilter::Overflow(_) | LookupFilter::AnyOverflow(_) | LookupFilter::Held(_, _) => 0,
-    };
+    let capacity = if filter.keeps_all() { bound } else { 0 };
     let mut all = Vec::with_capacity(capacity);
     let chunk = chunk_positions(seeder, plan);
     let firsts: Vec<usize> = (0..query.len()).step_by(chunk).collect();
     let (mut peak, mut made) = (0, MadeLookups::default());
     for wave in firsts.chunks(rayon::current_num_threads().max(1)) {
-        let pieces: Vec<LookupSink<'_>> = (wave.par_iter())
+        let pieces: Vec<LookupSink> = (wave.par_iter())
             .map(|&start| {
                 let positions = start..query.len().min(start + chunk);
                 chunk_lookups(seeder, &scanned, (plan, filter), positions)
@@ -418,7 +422,7 @@ fn make(
     let chunk = chunk_positions(seeder, plan);
     let end = positions.end;
     let firsts: Vec<usize> = positions.step_by(chunk).collect();
-    let pieces: Vec<LookupSink<'_>> = (firsts.into_par_iter())
+    let pieces: Vec<LookupSink> = (firsts.into_par_iter())
         .map(|start| {
             let positions = start..(start + chunk).min(end);
             chunk_lookups(seeder, scanned, (plan, filter), positions)
@@ -441,142 +445,129 @@ fn chunk_positions(seeder: &Seeder, plan: &LookupPlan) -> usize {
 
 /// The lookups of `plan` at the query positions `positions` that `filter` allows. With
 /// `LookupFilter::None` they go into a buffer sized for the most they make.
-fn chunk_lookups<'a>(
+fn chunk_lookups(
     seeder: &Seeder,
     scanned: &[u8],
-    (plan, filter): (&LookupPlan, LookupFilter<'a>),
+    (plan, filter): (&LookupPlan, LookupFilter<'_>),
     positions: Range<usize>,
-) -> LookupSink<'a> {
-    let per_position = lookups_per_position(seeder.scheme().k)[plan.level()] as usize;
-    let capacity = match filter {
-        LookupFilter::None => positions.len() * per_position,
-        LookupFilter::Overflow(_) | LookupFilter::AnyOverflow(_) | LookupFilter::Held(_, _) => 0,
-    };
-    let mut sink = LookupSink::new(filter, capacity, seeder.widths());
-    let sampled = plan.are_sampled(positions.start as u64..positions.end as u64);
-    for (position, sampled) in positions.zip(sampled) {
-        let level = plan.full + usize::from(sampled);
-        seeder.emit_lookups(&scanned[position..], level, plan.indels, |hash| {
-            sink.push(hash, position as u32);
-        });
+) -> LookupSink {
+    let widths = seeder.widths();
+    let mut sink = LookupSink::default();
+    match filter {
+        LookupFilter::None => {
+            let count = lookups_per_position(seeder.scheme().k)[plan.level()] as usize;
+            sink.kept = Vec::with_capacity(positions.len() * count);
+            sink.peak = sink.kept.capacity();
+            sink.generate(seeder, scanned, plan, positions, |_| None::<()>, |_| true);
+        }
+        LookupFilter::Overflow(file) => {
+            let filter = file.overflow_filter();
+            sink.generate(
+                seeder,
+                scanned,
+                plan,
+                positions,
+                |key| {
+                    widths
+                        .is_overflow(key)
+                        .then(|| filter.prefetch(widths.payload(key)))
+                },
+                |probe| filter.allows(probe),
+            );
+        }
+        LookupFilter::AnyOverflow(files) => {
+            let group = SeedFile::overflow_group(files);
+            sink.generate(
+                seeder,
+                scanned,
+                plan,
+                positions,
+                |key| widths.is_overflow(key).then(|| widths.payload(key)),
+                |raw| group.allows(raw),
+            );
+        }
+        LookupFilter::Held(bits) => {
+            sink.generate(
+                seeder,
+                scanned,
+                plan,
+                positions,
+                |key| Some(bits.prefetch(key)),
+                |probe| probe.allows(),
+            );
+        }
     }
-    sink.finish();
+    if !filter.keeps_all() {
+        let before = sink.kept.capacity();
+        sink.kept.shrink_to_fit();
+        sink.record_peak(before);
+    }
     sink
 }
 
-/// Lookups whose overflow filter block is prefetched before they are tested.
+/// Lookups whose filter block is prefetched before they are tested.
 const FILTER_AHEAD: usize = 16;
 
-/// The lookups of one chunk as they are made, applying `filter` inline to keep buffers small.
-struct LookupSink<'a> {
-    filter: LookupFilter<'a>,
-    widths: KeyWidths,
-    ring: [(u64, u32); FILTER_AHEAD],
-    /// Where the oldest waiting lookup lies in `ring`, and how many wait.
-    first: usize,
-    waiting: usize,
-    /// Lookups made, kept or not.
+#[derive(Default)]
+struct LookupSink {
     made: MadeLookups,
     kept: Vec<(u64, u32)>,
-    /// The most lookups that `kept` held at once, its old and new allocations while it moved.
+    /// Both allocations count while the buffer moves.
     peak: usize,
 }
 
-impl<'a> LookupSink<'a> {
-    fn new(filter: LookupFilter<'a>, capacity: usize, widths: KeyWidths) -> Self {
-        Self {
-            filter,
-            widths,
-            ring: [(0, 0); FILTER_AHEAD],
-            first: 0,
-            waiting: 0,
-            made: MadeLookups::default(),
-            kept: Vec::with_capacity(capacity),
-            peak: capacity,
+impl LookupSink {
+    fn generate<T: Copy>(
+        &mut self,
+        seeder: &Seeder,
+        scanned: &[u8],
+        plan: &LookupPlan,
+        positions: Range<usize>,
+        prefetch: impl Fn(u64) -> Option<T>,
+        allows: impl Fn(T) -> bool,
+    ) {
+        let widths = seeder.widths();
+        let mut ring = [None; FILTER_AHEAD];
+        let mut next = 0;
+        let sampled = plan.are_sampled(positions.start as u64..positions.end as u64);
+        for (position, sampled) in positions.zip(sampled) {
+            let level = plan.full + usize::from(sampled);
+            seeder.emit_lookups(&scanned[position..], level, plan.indels, |hash| {
+                self.made.count(hash, widths);
+                let lookup = (hash, position as u32);
+                // Main-tier lookups pass waiting overflow probes in the same order as before.
+                let Some(probe) = prefetch(hash) else {
+                    self.keep(lookup);
+                    return;
+                };
+                if let Some((old, pending)) = ring[next].replace((lookup, probe))
+                    && allows(pending)
+                {
+                    self.keep(old);
+                }
+                next = (next + 1) % FILTER_AHEAD;
+            });
+        }
+        for &(lookup, probe) in ring[next..].iter().chain(&ring[..next]).flatten() {
+            if allows(probe) {
+                self.keep(lookup);
+            }
         }
     }
 
-    /// Keeps a filtered lookup in `kept`, which grows by doubling, counting both allocations of
-    /// each move.
     #[inline(always)]
     fn keep(&mut self, lookup: (u64, u32)) {
         if self.kept.len() == self.kept.capacity() {
             let before = self.kept.capacity();
             self.kept.reserve(1);
-            self.peak = self.peak.max(before + self.kept.capacity());
+            self.record_peak(before);
         }
         self.kept.push(lookup);
     }
 
-    #[inline]
-    fn push(&mut self, hash: u64, position: u32) {
-        self.made.count(hash, self.widths);
-        match self.filter {
-            LookupFilter::None => self.kept.push((hash, position)),
-            LookupFilter::Held(words, shift) => {
-                let slot = held_slot(hash, shift);
-                if (words[(slot / 64) as usize] >> (slot % 64)) & 1 != 0 {
-                    self.keep((hash, position));
-                }
-            }
-            LookupFilter::Overflow(index) => {
-                let prefetch = |key| index.prefetch_key(key);
-                self.screen((hash, position), prefetch, |key| index.may_hold_key(key));
-            }
-            LookupFilter::AnyOverflow(files) => {
-                let prefetch = |key| files.iter().for_each(|file| file.prefetch_key(key));
-                self.screen((hash, position), prefetch, |key| any_holds(files, key));
-            }
-        }
-    }
-
-    /// Keeps a main-tier lookup at once; an overflow lookup waits in `ring` while its filter
-    /// blocks are prefetched, and is kept when `allows` its seed key.
-    #[inline(always)]
-    fn screen(
-        &mut self,
-        (hash, position): (u64, u32),
-        prefetch: impl Fn(u64),
-        allows: impl Fn(u64) -> bool,
-    ) {
-        if !self.widths.is_overflow(hash) {
-            self.keep((hash, position));
-            return;
-        }
-        prefetch(hash);
-        if self.waiting == FILTER_AHEAD {
-            self.test(&allows);
-        }
-        self.ring[(self.first + self.waiting) % FILTER_AHEAD] = (hash, position);
-        self.waiting += 1;
-    }
-
-    /// Tests the oldest waiting lookup, keeping it when `allows` its seed key.
-    #[inline(always)]
-    fn test(&mut self, allows: impl Fn(u64) -> bool) {
-        let lookup = self.ring[self.first];
-        if allows(lookup.0) {
-            self.keep(lookup);
-        }
-        self.first = (self.first + 1) % FILTER_AHEAD;
-        self.waiting -= 1;
-    }
-
-    /// Tests the lookups that still wait.
-    fn finish(&mut self) {
-        while self.waiting > 0 {
-            match self.filter {
-                LookupFilter::Overflow(index) => self.test(|key| index.may_hold_key(key)),
-                LookupFilter::AnyOverflow(files) => self.test(|key| any_holds(files, key)),
-                LookupFilter::None | LookupFilter::Held(_, _) => break,
-            }
-        }
-        if !matches!(self.filter, LookupFilter::None) {
-            let before = self.kept.capacity();
-            self.kept.shrink_to_fit();
-            if self.kept.capacity() != before {
-                self.peak = self.peak.max(before + self.kept.capacity());
-            }
+    fn record_peak(&mut self, before: usize) {
+        if self.kept.capacity() != before {
+            self.peak = self.peak.max(before + self.kept.capacity());
         }
     }
 }
@@ -586,12 +577,6 @@ impl<'a> LookupSink<'a> {
 #[inline(always)]
 pub(crate) fn held_slot(key: u64, shift: u32) -> u64 {
     key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> shift
-}
-
-/// Whether the overflow filter of one of `files` allows the seed key `key`.
-#[inline(always)]
-fn any_holds(files: &[&SeedFile], key: u64) -> bool {
-    files.iter().any(|file| file.may_hold_key(key))
 }
 
 /// The most bytes that `QueryKmers::all_lookups` holds for `lookups` lookups (a bound of the
@@ -1007,7 +992,7 @@ mod tests {
                     let (kept, _, made, peak) = pool.install(|| {
                         QueryKmers::all_lookups_filtered(&seeder, &entry, false, (&plan, filter))
                     });
-                    let filtered = !matches!(filter, LookupFilter::None);
+                    let filtered = !filter.keeps_all();
                     let charged = lookups_bytes(bound, threads, filtered);
                     assert_eq!(kept.len() as u64 == made.all, all_kept || !filtered);
                     assert!(kept.capacity() as u64 <= bound, "{threads} {full}");

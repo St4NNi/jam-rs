@@ -205,7 +205,7 @@ impl BatchParts<'_> {
 /// One bit for each value of the top bits of a hash of a seed key, set for the held keys, about 16
 /// bits per held key: a lookup whose bit is clear is not held, so most need no binary search.
 #[derive(Debug)]
-struct HeldBits {
+pub(super) struct HeldBits {
     words: Vec<u64>,
     /// Right shift of the hash of a seed key that gives its bit, as `held_slot` takes it.
     shift: u32,
@@ -224,11 +224,40 @@ impl HeldBits {
         Self { words, shift }
     }
 
+    #[inline(always)]
+    pub(super) fn prefetch(&self, key: u64) -> HeldProbe<'_> {
+        let slot = held_slot(key, self.shift);
+        let word = &self.words[(slot / 64) as usize];
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            // SAFETY: SSE is available on x86_64 and the referenced word is live.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(word).cast()) };
+        }
+        HeldProbe {
+            word,
+            mask: 1 << (slot % 64),
+        }
+    }
+
     /// Whether the seed key `key` may be held; false only when it is not.
     #[cfg(test)]
     fn may_hold(&self, key: u64) -> bool {
         let slot = held_slot(key, self.shift);
         (self.words[(slot / 64) as usize] >> (slot % 64)) & 1 == 1
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HeldProbe<'a> {
+    word: &'a u64,
+    mask: u64,
+}
+
+impl HeldProbe<'_> {
+    #[inline(always)]
+    pub(super) fn allows(self) -> bool {
+        self.word & self.mask != 0
     }
 }
 
@@ -601,7 +630,7 @@ impl<'a> Searcher<'a> {
                 let length = query.len() as u64;
                 let plan = self.plan(length, circular, config);
                 let bound = lookup_bound(&plan, length, self.seeder.scheme().k);
-                let filtered = !matches!(filter, LookupFilter::None);
+                let filtered = !filter.keeps_all();
                 let bytes = lookups_bytes(bound, rayon::current_num_threads(), filtered);
                 (bytes <= most_bytes).then(|| {
                     QueryKmers::all_lookups_filtered(&self.seeder, query, circular, (&plan, filter))
@@ -822,7 +851,7 @@ impl<'a> Searcher<'a> {
                     })(),
                     None => {
                         let filter = match &held {
-                            Some(held) => LookupFilter::Held(&held.bits.words, held.bits.shift),
+                            Some(held) => LookupFilter::Held(&held.bits),
                             None => LookupFilter::Overflow(seeds),
                         };
                         QueryKmers::filtered_with(
@@ -1901,6 +1930,41 @@ mod tests {
             .count();
         assert!(passed < 10_000, "{passed}");
         assert!(!HeldBits::new(&[]).may_hold(1 << 40));
+    }
+
+    #[test]
+    fn held_probes_match() {
+        let seeder = Seeder::new(SeedScheme::default()).unwrap();
+        let query = random_bases(&mut rng(0x71a1), 129);
+        let plan = LookupPlan::full(1);
+        let (all, _, _) = QueryKmers::all_lookups(&seeder, &query, true, &plan);
+        let stored = StoredSeed {
+            bucket: 0,
+            place: 0,
+            color_set: ColorSetId(0),
+            overflow: false,
+        };
+        for size in [0, 1, 15, 16, 17, all.len()] {
+            let held: Vec<_> = all
+                .iter()
+                .take(size)
+                .map(|&(key, _)| (key, stored))
+                .collect();
+            let bits = HeldBits::new(&held);
+            let expected: Vec<_> = all
+                .iter()
+                .copied()
+                .filter(|&(key, _)| bits.may_hold(key))
+                .collect();
+            let (kept, _, made, _) = QueryKmers::all_lookups_filtered(
+                &seeder,
+                &query,
+                true,
+                (&plan, LookupFilter::Held(&bits)),
+            );
+            assert_eq!(kept, expected);
+            assert_eq!(made.all, all.len() as u64);
+        }
     }
 
     /// Concurrent Rayon tasks contending on `PreparedSlot::get_or_build` for a large query must
