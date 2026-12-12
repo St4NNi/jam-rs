@@ -311,22 +311,63 @@ pub(super) fn rank_sevenmers(
     table: &[u16; 1 << 14],
     quads: &mut Vec<u8>,
     ranks: &mut Vec<u16>,
+    use_avx2: Avx2Flag,
 ) {
     let packs = codes.len() - 3;
     quads.resize(packs, 0);
     let quads = &mut quads[..packs];
-    let (first, second) = (&codes[..packs], &codes[1..packs + 1]);
-    let (third, fourth) = (&codes[2..packs + 2], &codes[3..packs + 3]);
-    for at in 0..packs {
-        quads[at] = (first[at] << 6) | (second[at] << 4) | (third[at] << 2) | fourth[at];
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2.0 {
+        // SAFETY: The flag records runtime AVX2 support.
+        unsafe { pack_quads_avx2(codes, quads) };
+    } else {
+        pack_quads(codes, quads);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = use_avx2;
+        pack_quads(codes, quads);
     }
     let count = packs - 3;
     ranks.resize(count, 0);
     let (heads, tails, ranks) = (&quads[..count], &quads[3..count + 3], &mut ranks[..count]);
     for at in 0..count {
         let code = (usize::from(heads[at]) << 6) | usize::from(tails[at] & 0x3f);
-        ranks[at] = table[code & 0x3fff];
+        ranks[at] = table[code];
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_quads_avx2(codes: &[u8], quads: &mut [u8]) {
+    pack_quads(codes, quads);
+}
+
+#[inline(always)]
+fn pack_quads(codes: &[u8], quads: &mut [u8]) {
+    let packs = quads.len();
+    let (first, second) = (&codes[..packs], &codes[1..packs + 1]);
+    let (third, fourth) = (&codes[2..packs + 2], &codes[3..packs + 3]);
+    for at in 0..packs {
+        quads[at] = (first[at] << 6) | (second[at] << 4) | (third[at] << 2) | fourth[at];
+    }
+}
+
+/// Read the first pass directly from ranks, which anchor ordering still needs intact.
+pub(super) fn sliding_least_from<'a>(
+    ranks: &'a [u16],
+    width: usize,
+    sides: &'a mut Vec<u16>,
+    spare: &mut Vec<u16>,
+    use_avx2: Avx2Flag,
+) -> &'a [u16] {
+    if width == 1 {
+        return ranks;
+    }
+    sides.resize(ranks.len() - 1, 0);
+    least_pass_with(sides, ranks, 1, use_avx2);
+    least_remaining(sides, width, spare, use_avx2, 2);
+    sides
 }
 
 /// Replaces `values` by the least of each run of `width` (at least 1) values, by doubling the
@@ -337,7 +378,16 @@ pub(super) fn sliding_least<T: Copy + Ord + Default>(
     spare: &mut Vec<T>,
     use_avx2: Avx2Flag,
 ) {
-    let mut step = 1;
+    least_remaining(values, width, spare, use_avx2, 1);
+}
+
+fn least_remaining<T: Copy + Ord + Default>(
+    values: &mut Vec<T>,
+    width: usize,
+    spare: &mut Vec<T>,
+    use_avx2: Avx2Flag,
+    mut step: usize,
+) {
     while step < width {
         let reach = (2 * step).min(width) - step;
         let len = values.len() - reach;
@@ -468,7 +518,30 @@ unsafe fn anchor_orders_avx2(
 /// the index counted from the end in `rights`, so the least key is the leftmost and the
 /// rightmost anchor of the least order.
 #[inline]
-pub(super) fn pack_keys(orders: &[u16], lefts: &mut Vec<u32>, rights: &mut Vec<u32>) {
+pub(super) fn pack_keys(
+    orders: &[u16],
+    lefts: &mut Vec<u32>,
+    rights: &mut Vec<u32>,
+    use_avx2: Avx2Flag,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2.0 {
+        // SAFETY: The flag records runtime AVX2 support.
+        return unsafe { pack_keys_avx2(orders, lefts, rights) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
+    pack_orders(orders, lefts, rights);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn pack_keys_avx2(orders: &[u16], lefts: &mut Vec<u32>, rights: &mut Vec<u32>) {
+    pack_orders(orders, lefts, rights);
+}
+
+#[inline(always)]
+fn pack_orders(orders: &[u16], lefts: &mut Vec<u32>, rights: &mut Vec<u32>) {
     let len = orders.len();
     lefts.resize(len, 0);
     rights.resize(len, 0);
@@ -931,7 +1004,7 @@ mod tests {
                     "{len} {half}"
                 );
                 let mut keys = (Vec::new(), Vec::new());
-                pack_keys(&orders.0, &mut keys.0, &mut keys.1);
+                pack_keys(&orders.0, &mut keys.0, &mut keys.1, has_avx2());
                 let mut lefts = (keys.0.clone(), keys.0.clone());
                 let mut spare = Vec::new();
                 let width = anchors.min(37);

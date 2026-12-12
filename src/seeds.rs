@@ -367,129 +367,9 @@ impl Seeder {
         }
     }
 
-    /// The seed key and the packed position and strand flag of a k-mer read as `forward` and
-    /// `reverse` with base counts `counts` at `position`.
-    #[inline(always)]
-    fn key_flags(&self, forward: u64, reverse: u64, counts: u32, position: u64) -> (u64, u64) {
-        debug_assert!(position <= POS_MASK);
-        let pos_flags = position | (u64::from(reverse < forward) << REVERSE_SHIFT);
-        (self.counted_key(forward, reverse, counts), pos_flags)
-    }
-
     /// Calls `emit` for every k-mer of a query, in order, with the key that a seed of it has.
     pub fn query_kmers(&self, query: &[u8], mut emit: impl FnMut(Kmer)) {
-        let k = usize::from(self.scheme.k);
-        let mask = kmer_mask(k as u32);
-        let rev_shift = 2 * (k - 1);
-        let rev_base = [
-            3u64 << rev_shift,
-            2u64 << rev_shift,
-            1u64 << rev_shift,
-            0u64,
-        ];
-        let use_avx2 = simd::has_avx2();
-        let mut codes = [0u8; CODE_BLOCK];
-        let mut start = 0;
-        while start < query.len() {
-            let rel_end = simd::scan_bases(&query[start..], use_avx2);
-            let end = start + rel_end;
-            if rel_end >= k {
-                let run = &query[start..end];
-                let (mut forward, mut reverse, mut counts) = (0u64, 0u64, 0u32);
-                for &byte in &run[..k - 1] {
-                    let code = clean_base_code(byte);
-                    counts += COUNT_DELTA[code as usize];
-                    forward = (forward << 2) | code;
-                    reverse = (reverse >> 2) | rev_base[code as usize];
-                }
-                let mut pos = start as u64;
-                let first_code = clean_base_code(run[k - 1]);
-                counts += COUNT_DELTA[first_code as usize];
-                forward = ((forward << 2) | first_code) & mask;
-                reverse = (reverse >> 2) | rev_base[first_code as usize];
-                let (hash, pf) = self.key_flags(forward, reverse, counts, pos);
-                emit(Kmer {
-                    hash,
-                    position: pos,
-                    reverse: pf & REVERSE_BIT != 0,
-                });
-
-                for chunk in run[k..].chunks(CODE_BLOCK) {
-                    let len = chunk.len();
-                    simd::encode_bases(chunk, &mut codes[..len], use_avx2);
-                    let (quads, rem) = codes[..len].as_chunks::<4>();
-                    for &[c0, c1, c2, c3] in quads {
-                        let out0 = ((forward >> rev_shift) & 3) as usize;
-                        let code0 = usize::from(c0);
-                        counts = counts + COUNT_DELTA[code0] - COUNT_DELTA[out0];
-                        forward = ((forward << 2) | code0 as u64) & mask;
-                        reverse = (reverse >> 2) | rev_base[code0];
-                        pos += 1;
-                        let (h0, pf0) = self.key_flags(forward, reverse, counts, pos);
-
-                        let out1 = ((forward >> rev_shift) & 3) as usize;
-                        let code1 = usize::from(c1);
-                        counts = counts + COUNT_DELTA[code1] - COUNT_DELTA[out1];
-                        forward = ((forward << 2) | code1 as u64) & mask;
-                        reverse = (reverse >> 2) | rev_base[code1];
-                        pos += 1;
-                        let (h1, pf1) = self.key_flags(forward, reverse, counts, pos);
-
-                        let out2 = ((forward >> rev_shift) & 3) as usize;
-                        let code2 = usize::from(c2);
-                        counts = counts + COUNT_DELTA[code2] - COUNT_DELTA[out2];
-                        forward = ((forward << 2) | code2 as u64) & mask;
-                        reverse = (reverse >> 2) | rev_base[code2];
-                        pos += 1;
-                        let (h2, pf2) = self.key_flags(forward, reverse, counts, pos);
-
-                        let out3 = ((forward >> rev_shift) & 3) as usize;
-                        let code3 = usize::from(c3);
-                        counts = counts + COUNT_DELTA[code3] - COUNT_DELTA[out3];
-                        forward = ((forward << 2) | code3 as u64) & mask;
-                        reverse = (reverse >> 2) | rev_base[code3];
-                        pos += 1;
-                        let (h3, pf3) = self.key_flags(forward, reverse, counts, pos);
-
-                        emit(Kmer {
-                            hash: h0,
-                            position: pf0 & POS_MASK,
-                            reverse: pf0 & REVERSE_BIT != 0,
-                        });
-                        emit(Kmer {
-                            hash: h1,
-                            position: pf1 & POS_MASK,
-                            reverse: pf1 & REVERSE_BIT != 0,
-                        });
-                        emit(Kmer {
-                            hash: h2,
-                            position: pf2 & POS_MASK,
-                            reverse: pf2 & REVERSE_BIT != 0,
-                        });
-                        emit(Kmer {
-                            hash: h3,
-                            position: pf3 & POS_MASK,
-                            reverse: pf3 & REVERSE_BIT != 0,
-                        });
-                    }
-                    for &c in rem {
-                        let out = ((forward >> rev_shift) & 3) as usize;
-                        let code = usize::from(c);
-                        counts = counts + COUNT_DELTA[code] - COUNT_DELTA[out];
-                        forward = ((forward << 2) | code as u64) & mask;
-                        reverse = (reverse >> 2) | rev_base[code];
-                        pos += 1;
-                        let (hash, pf) = self.key_flags(forward, reverse, counts, pos);
-                        emit(Kmer {
-                            hash,
-                            position: pos,
-                            reverse: pf & REVERSE_BIT != 0,
-                        });
-                    }
-                }
-            }
-            start = end + 1;
-        }
+        kmers(query, self.scheme.k, |code| emit(self.query_kmer(code)));
     }
 
     /// Streams the seed keys of every k-mer of `query` in order, invoking `emit` with non-empty
@@ -501,99 +381,140 @@ impl Seeder {
         mut emit: impl FnMut(&[u64]),
     ) {
         const { assert!(BATCH >= 8) };
-        let k = usize::from(self.scheme.k);
-        let mask = kmer_mask(k as u32);
-        let rev_shift = 2 * (k - 1);
-        let rev_base = [
-            3u64 << rev_shift,
-            2u64 << rev_shift,
-            1u64 << rev_shift,
-            0u64,
-        ];
-        let use_avx2 = simd::has_avx2();
-        let mut codes = [0u8; CODE_BLOCK];
         let mut batch = [0u64; BATCH];
-        let mut n = 0usize;
-        let mut start = 0usize;
-
-        while start < query.len() {
-            let rel_end = simd::scan_bases(&query[start..], use_avx2);
-            let end = start + rel_end;
-            if rel_end >= k {
-                let run = &query[start..end];
-                let (mut forward, mut reverse, mut counts) = (0u64, 0u64, 0u32);
-                for &byte in &run[..k - 1] {
-                    let code = clean_base_code(byte);
-                    counts += COUNT_DELTA[code as usize];
-                    forward = (forward << 2) | code;
-                    reverse = (reverse >> 2) | rev_base[code as usize];
-                }
-                let first_code = clean_base_code(run[k - 1]);
-                counts += COUNT_DELTA[first_code as usize];
-                forward = ((forward << 2) | first_code) & mask;
-                reverse = (reverse >> 2) | rev_base[first_code as usize];
-                batch[n] = self.counted_key(forward, reverse, counts);
-                n += 1;
-                if n == BATCH {
-                    emit(&batch);
-                    n = 0;
-                }
-
-                for chunk in run[k..].chunks(CODE_BLOCK) {
-                    let len = chunk.len();
-                    simd::encode_bases(chunk, &mut codes[..len], use_avx2);
-                    let (octets, rem) = codes[..len].as_chunks::<8>();
-                    for &octet in octets {
-                        if n > BATCH - 8 {
-                            emit(&batch[..n]);
-                            n = 0;
-                        }
-                        let lanes = &mut batch[n..n + 8];
-                        for (lane, code) in lanes.iter_mut().zip(octet) {
-                            let code = usize::from(code);
-                            let out = ((forward >> rev_shift) & 3) as usize;
-                            counts = counts + COUNT_DELTA[code] - COUNT_DELTA[out];
-                            forward = ((forward << 2) | code as u64) & mask;
-                            reverse = (reverse >> 2) | rev_base[code];
-                            *lane = self.counted_key(forward, reverse, counts);
-                        }
-                        n += 8;
-                        if n == BATCH {
-                            emit(&batch);
-                            n = 0;
-                        }
+        match &self.gate {
+            None => {
+                let mut count = 0;
+                kmers(query, self.scheme.k, |code| {
+                    batch[count] = self.ranked_key(code.forward, code.reverse, None);
+                    count += 1;
+                    if count == BATCH {
+                        emit(&batch);
+                        count = 0;
                     }
-                    for &c in rem {
-                        let out = ((forward >> rev_shift) & 3) as usize;
-                        let code = usize::from(c);
-                        counts = counts + COUNT_DELTA[code] - COUNT_DELTA[out];
-                        forward = ((forward << 2) | code as u64) & mask;
-                        reverse = (reverse >> 2) | rev_base[code];
-                        batch[n] = self.counted_key(forward, reverse, counts);
-                        n += 1;
-                        if n == BATCH {
-                            emit(&batch);
-                            n = 0;
-                        }
-                    }
+                });
+                if count != 0 {
+                    emit(&batch[..count]);
                 }
             }
-            start = end + 1;
-        }
-        if n > 0 {
-            emit(&batch[..n]);
+            Some(gate) if self.scheme.k == 25 => {
+                self.gated_batches(query, &mut batch, emit, |forward, reverse, lanes| {
+                    self.emit_octet_k25(gate, forward, reverse, lanes)
+                });
+            }
+            Some(gate) => self.gated_batches(query, &mut batch, emit, |forward, reverse, lanes| {
+                self.emit_octet(gate, forward, reverse, lanes, self.keys, self.strand_mix)
+            }),
         }
     }
 
-    /// The seed key of a k-mer read as `forward` and `reverse` with base counts `counts` of
-    /// `forward`.
+    fn gated_batches(
+        &self,
+        query: &[u8],
+        batch: &mut [u64],
+        mut emit: impl FnMut(&[u64]),
+        mut octet: impl FnMut([u64; 8], [u64; 8], &mut [u64]),
+    ) {
+        let k = usize::from(self.scheme.k);
+        let mask = kmer_mask(k as u32);
+        let shift = 2 * (k - 1);
+        let use_avx2 = simd::has_avx2();
+        let mut codes = [0u8; CODE_BLOCK];
+        let (mut count, mut start) = (0, 0);
+        while start < query.len() {
+            let end = start + simd::scan_bases(&query[start..], use_avx2);
+            let run = &query[start..end];
+            start = end + 1;
+            if run.len() < k {
+                continue;
+            }
+            let (mut forward, mut reverse) = (0, 0);
+            let mut roll = |code: u64| {
+                forward = ((forward << 2) | code) & mask;
+                reverse = (reverse >> 2) | ((3 ^ code) << shift);
+                (forward, reverse)
+            };
+            for &byte in &run[..k - 1] {
+                roll(clean_base_code(byte));
+            }
+            let mut rest = &run[k - 1..];
+            while !rest.is_empty() {
+                let len = rest.len().min(CODE_BLOCK).min(batch.len() - count);
+                simd::encode_bases(&rest[..len], &mut codes[..len], use_avx2);
+                rest = &rest[len..];
+                let (octets, tail) = codes[..len].as_chunks::<8>();
+                for bases in octets {
+                    let (mut forwards, mut reverses) = ([0; 8], [0; 8]);
+                    for lane in 0..8 {
+                        (forwards[lane], reverses[lane]) = roll(u64::from(bases[lane]));
+                    }
+                    octet(forwards, reverses, &mut batch[count..count + 8]);
+                    count += 8;
+                }
+                for &base in tail {
+                    let (forward, reverse) = roll(u64::from(base));
+                    batch[count] = self.query_hash(forward, reverse);
+                    count += 1;
+                }
+                if count == batch.len() {
+                    emit(batch);
+                    count = 0;
+                }
+            }
+        }
+        if count != 0 {
+            emit(&batch[..count]);
+        }
+    }
+
     #[inline(always)]
-    fn counted_key(&self, forward: u64, reverse: u64, counts: u32) -> u64 {
-        let a = (counts & 0xff) as usize;
-        let c = ((counts >> 8) & 0xff) as usize;
-        let g = ((counts >> 16) & 0xff) as usize;
-        // Entropy uses sorted counts, so the two strands share the same threshold.
-        self.seed_key(forward, reverse, self.passes_counts(a, c, g))
+    fn emit_octet_k25(
+        &self,
+        gate: &RankGate,
+        forwards: [u64; 8],
+        reverses: [u64; 8],
+        lanes: &mut [u64],
+    ) {
+        self.emit_octet(
+            gate,
+            forwards,
+            reverses,
+            lanes,
+            KeySpec::new(25),
+            MixSpec::new(49),
+        )
+    }
+
+    #[inline(always)]
+    fn emit_octet(
+        &self,
+        gate: &RankGate,
+        forwards: [u64; 8],
+        reverses: [u64; 8],
+        lanes: &mut [u64],
+        keys: KeySpec,
+        mixer: MixSpec,
+    ) {
+        let mut hits = 0u8;
+        for lane in 0..8 {
+            let forward = forwards[lane];
+            let middle = ((forward & keys.rank_middle) >> keys.rank_flank) as usize;
+            hits |= u8::from(gate.below_hit(middle)) << lane;
+            lanes[lane] = OVERFLOW_TAG | mixer.mix(keys.strand_odd(forward, reverses[lane]));
+        }
+        while hits != 0 {
+            let lane = hits.trailing_zeros() as usize;
+            hits &= hits - 1;
+            let forward = forwards[lane];
+            let middle = ((forward & keys.rank_middle) >> keys.rank_flank) as usize;
+            if let Some(rank) = gate.open_rank_rest(forward, middle)
+                && self.passes_entropy(forward)
+            {
+                lanes[lane] = self
+                    .main_mix
+                    .mix(keys.rank_code(forward, reverses[lane], rank));
+            }
+        }
     }
 
     /// Calls `emit` for every k-mer with one substitution against a k-mer of the query (3 k per
@@ -820,13 +741,24 @@ impl Seeder {
         let k = scan.k;
         let delta = |code: u8| COUNT_DELTA[usize::from(code & 3)];
         let codes = &scan.codes;
-        let mut counts: u32 = codes[..k - 1].iter().map(|&code| delta(code)).sum();
-        scan.passes.clear();
-        for (&incoming, &outgoing) in codes[k - 1..].iter().zip(codes) {
-            counts += delta(incoming);
-            let (a, c, g) = (counts & 0xff, (counts >> 8) & 0xff, (counts >> 16) & 0xff);
-            (scan.passes).push(self.passes_counts(a as usize, c as usize, g as usize));
-            counts -= delta(outgoing);
+        scan.passes.resize(codes.len() + 1 - k, true);
+        let mut all_pass = true;
+        if self.scheme.min_entropy != 0.0 {
+            let mut counts: u32 = codes[..k - 1].iter().map(|&code| delta(code)).sum();
+            for ((pass, &incoming), &outgoing) in
+                scan.passes.iter_mut().zip(&codes[k - 1..]).zip(codes)
+            {
+                counts += delta(incoming);
+                let (a, c, g) = (counts & 0xff, (counts >> 8) & 0xff, (counts >> 16) & 0xff);
+                *pass = self.passes_counts(a as usize, c as usize, g as usize);
+                all_pass &= *pass;
+                counts -= delta(outgoing);
+            }
+        }
+        if all_pass {
+            low.passing = true;
+            low.minimizer.reset();
+            return;
         }
         if scan.anchor == k {
             for (order, &passes) in scan.orders.iter_mut().zip(&scan.passes) {
@@ -1543,12 +1475,22 @@ impl BlockScan {
     fn fill(&mut self, bases: &[u8], use_avx2: simd::Avx2Flag) {
         self.codes.resize(bases.len(), 0);
         simd::encode_bases(bases, &mut self.codes, use_avx2);
-        simd::rank_sevenmers(&self.codes, ranks(), &mut self.quads, &mut self.ranks);
-        self.sides.clone_from(&self.ranks);
-        simd::sliding_least(&mut self.sides, self.half, &mut self.spare_ranks, use_avx2);
+        simd::rank_sevenmers(
+            &self.codes,
+            ranks(),
+            &mut self.quads,
+            &mut self.ranks,
+            use_avx2,
+        );
+        let sides = simd::sliding_least_from(
+            &self.ranks,
+            self.half,
+            &mut self.sides,
+            &mut self.spare_ranks,
+            use_avx2,
+        );
         self.orders.resize(bases.len() + 1 - self.anchor, 0);
-        let (ranks, sides) = (&self.ranks, &self.sides);
-        simd::anchor_orders(ranks, sides, self.half, &mut self.orders, use_avx2);
+        simd::anchor_orders(&self.ranks, sides, self.half, &mut self.orders, use_avx2);
         self.tie_run = None;
         self.previous = WindowKeys::NONE;
         self.kmer_keys.clear();
@@ -1556,7 +1498,7 @@ impl BlockScan {
 
     /// The least keys of the windows of the block, one per window.
     fn window_keys(&mut self, count: usize, use_avx2: simd::Avx2Flag) {
-        simd::pack_keys(&self.orders, &mut self.lefts, &mut self.rights);
+        simd::pack_keys(&self.orders, &mut self.lefts, &mut self.rights, use_avx2);
         simd::sliding_least(&mut self.lefts, self.span, &mut self.spare_keys, use_avx2);
         simd::sliding_least(&mut self.rights, self.span, &mut self.spare_keys, use_avx2);
         debug_assert_eq!(self.lefts.len(), count);
