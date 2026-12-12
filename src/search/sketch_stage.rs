@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
 /// Distinct query k-mers that one parallel step looks up or expands.
-const CHUNK_SEEDS: usize = 4096;
+pub(super) const CHUNK_SEEDS: usize = 4096;
 
 /// The limits of stage 1.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -306,39 +306,33 @@ fn find_known_seeds(
     control: SearchControl<'_>,
 ) -> Result<FoundSeeds, SearchError> {
     let distinct = query.distinct();
-    let mut keys: Vec<(u64, u32)> = Vec::with_capacity(distinct.len());
+    let mut known = known;
+    let mut seeds = Vec::with_capacity(known.len().min(distinct.len()));
+    let mut keys = Vec::new();
     for (seed, query_seed) in distinct.iter().enumerate() {
-        if let Some(ahead) = distinct.get(seed + FILTER_PREFETCH_AHEAD) {
-            seed_file.prefetch_key(ahead.hash);
-        }
         let key = query_seed.hash;
-        if seed_file.may_hold_key(key) {
+        if let Some(stored) = held_seed(&mut known, key) {
+            seeds.push((seed as u32, stored));
+        } else {
             keys.push((key, seed as u32));
         }
     }
-    debug_assert!(keys.is_sorted_by(|one, two| one.0 < two.0));
-    let mut seeds = Vec::with_capacity(keys.len());
-    keys.retain(|&(key, seed)| {
-        match known.binary_search_by_key(&key, |&(known, _)| known) {
-            Ok(index) => seeds.push((seed, known[index].1)),
-            Err(_) => return true,
+    if !keys.is_empty() {
+        screen_keys(seed_file, &mut keys, |&(key, _)| key);
+        let chunks = keys
+            .par_chunks(CHUNK_SEEDS)
+            .map(|chunk| {
+                control.check()?;
+                let ascending: Vec<_> = chunk.iter().map(|&(key, _)| key).collect();
+                read_held(seed_file, &ascending, chunk.iter().map(|&(_, seed)| seed))
+            })
+            .collect::<Result<Vec<_>, SearchError>>()?;
+        let known_count = seeds.len();
+        seeds.extend(chunks.into_iter().flatten());
+        if known_count != 0 && known_count < seeds.len() {
+            seeds.par_sort_unstable_by_key(|&(seed, _)| seed);
         }
-        false
-    });
-    let chunks = keys
-        .par_chunks(CHUNK_SEEDS)
-        .map(|chunk| {
-            control.check()?;
-            let ascending: Vec<u64> = chunk.iter().map(|&(key, _)| key).collect();
-            let stored = seed_file.find_seeds(&ascending)?.into_iter();
-            let found = chunk.iter().zip(stored);
-            Ok(found
-                .filter_map(|(&(_, seed), stored)| Some((seed, stored?)))
-                .collect::<Vec<_>>())
-        })
-        .collect::<Result<Vec<_>, SearchError>>()?;
-    seeds.extend(chunks.into_iter().flatten());
-    seeds.par_sort_unstable_by_key(|(seed, _)| *seed);
+    }
     let mut ids: Vec<ColorSetId> = seeds.iter().map(|(_, stored)| stored.color_set).collect();
     ids.par_sort_unstable();
     ids.dedup();
@@ -358,48 +352,48 @@ fn find_known_seeds(
 /// Keeps the lookups, pairs of seed key and query start, whose keys the sketch part holds.
 #[cfg(test)]
 pub fn keep_found(seed_file: &SeedFile, lookups: &mut Vec<(u64, u32)>) -> Result<(), SearchError> {
-    keep_found_seeds(seed_file, lookups).map(drop)
+    screen_keys(seed_file, lookups, |&(key, _)| key);
+    keep_found_filtered(seed_file, lookups).map(drop)
 }
 
-/// As `keep_found`, returning the held keys with their stored seeds, ascending by key.
-#[cfg(test)]
-pub fn keep_found_seeds(
-    seed_file: &SeedFile,
-    lookups: &mut Vec<(u64, u32)>,
-) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
-    keep_found_inner(seed_file, lookups, true)
-}
-
-/// As `keep_found_seeds`, for lookups already screened by `seed_file`'s overflow filter.
+/// Keeps every matching pair, including repeated positions of the same indel.
 pub(crate) fn keep_found_filtered(
     seed_file: &SeedFile,
     lookups: &mut Vec<(u64, u32)>,
 ) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
-    keep_found_inner(seed_file, lookups, false)
+    lookups.par_sort_unstable();
+    let held = find_held::<false>(seed_file, lookups)?;
+    let mut remaining = held.as_slice();
+    lookups.retain(|&(key, _)| held_seed(&mut remaining, key).is_some());
+    Ok(held)
 }
 
-fn keep_found_inner(
-    seed_file: &SeedFile,
-    lookups: &mut Vec<(u64, u32)>,
-    filter: bool,
-) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
-    let mut keys: Vec<u64> = Vec::with_capacity(lookups.len());
-    if filter {
-        for (index, &(key, _)) in lookups.iter().enumerate() {
-            if let Some(&(ahead, _)) = lookups.get(index + FILTER_PREFETCH_AHEAD) {
-                seed_file.prefetch_key(ahead);
-            }
-            if seed_file.may_hold_key(key) {
-                keys.push(key);
-            }
+/// Seek through increasing keys without consuming a match, since positions can repeat.
+#[inline]
+pub(super) fn held_seed(held: &mut &[(u64, StoredSeed)], key: u64) -> Option<StoredSeed> {
+    if held.first()?.0 < key {
+        let mut reach = 1;
+        while held.get(reach).is_some_and(|item| item.0 < key) {
+            reach *= 2;
         }
-    } else {
-        keys.extend(lookups.iter().map(|&(key, _)| key));
+        let count = held[..reach.min(held.len())].partition_point(|item| item.0 < key);
+        *held = &held[count..];
     }
-    let held = held_seeds_filtered(seed_file, keys)?;
-    let is_held = |key| held.binary_search_by_key(&key, |&(held, _)| held).is_ok();
-    lookups.retain(|&(key, _)| is_held(key));
-    Ok(held)
+    held.first().filter(|item| item.0 == key).map(|item| item.1)
+}
+
+fn screen_keys<T: Copy>(file: &SeedFile, items: &mut Vec<T>, key: impl Fn(&T) -> u64) {
+    let mut kept = 0;
+    for index in 0..items.len() {
+        if let Some(ahead) = items.get(index + FILTER_PREFETCH_AHEAD) {
+            file.prefetch_key(key(ahead));
+        }
+        if file.may_hold_key(key(&items[index])) {
+            items[kept] = items[index];
+            kept += 1;
+        }
+    }
+    items.truncate(kept);
 }
 
 /// The seed keys among `keys`, already screened by `seed_file`'s overflow filter, that the sketch
@@ -411,13 +405,24 @@ pub(crate) fn held_seeds_filtered(
 ) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
     keys.par_sort_unstable();
     keys.dedup();
-    find_held(seed_file, &keys)
+    let held = keys
+        .par_chunks(CHUNK_SEEDS)
+        .map(|chunk| read_held(seed_file, chunk, chunk.iter().copied()))
+        .collect::<Result<Vec<_>, SearchError>>()?;
+    Ok(held.concat())
 }
 
 /// As `held_seeds_filtered`, for the seed keys of `lookups` (ascending by seed key) not yet
 /// screened. Each parallel chunk screens its distinct keys by the overflow filter of `seed_file`
 /// and looks them up, leaving a key that the chunk before ends with to that chunk.
 pub(crate) fn held_seeds_sorted(
+    seed_file: &SeedFile,
+    lookups: &[(u64, u32)],
+) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
+    find_held::<true>(seed_file, lookups)
+}
+
+fn find_held<const SCREEN: bool>(
     seed_file: &SeedFile,
     lookups: &[(u64, u32)],
 ) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
@@ -431,40 +436,24 @@ pub(crate) fn held_seeds_sorted(
                     keys.push(key);
                 }
             }
-            let mut kept = 0;
-            for index in 0..keys.len() {
-                if let Some(&ahead) = keys.get(index + FILTER_PREFETCH_AHEAD) {
-                    seed_file.prefetch_key(ahead);
-                }
-                if seed_file.may_hold_key(keys[index]) {
-                    keys[kept] = keys[index];
-                    kept += 1;
-                }
+            if SCREEN {
+                screen_keys(seed_file, &mut keys, |&key| key);
             }
-            keys.truncate(kept);
-            held_chunk(seed_file, &keys)
+            read_held(seed_file, &keys, keys.iter().copied())
         })
         .collect::<Result<Vec<_>, SearchError>>()?;
     Ok(held.concat())
 }
 
-/// The keys among `keys` (ascending and distinct) that the sketch part holds, with their stored
-/// seeds, looked up in parallel chunks.
-fn find_held(seed_file: &SeedFile, keys: &[u64]) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
-    let held = keys
-        .par_chunks(CHUNK_SEEDS)
-        .map(|chunk| held_chunk(seed_file, chunk))
-        .collect::<Result<Vec<_>, SearchError>>()?;
-    Ok(held.concat())
-}
-
-/// The keys among `keys` (ascending and distinct) that the sketch part holds, with their stored
-/// seeds.
-fn held_chunk(seed_file: &SeedFile, keys: &[u64]) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
+fn read_held<T>(
+    seed_file: &SeedFile,
+    keys: &[u64],
+    labels: impl Iterator<Item = T>,
+) -> Result<Vec<(T, StoredSeed)>, SearchError> {
     let stored = seed_file.find_seeds(keys)?;
-    let held = keys.iter().zip(stored);
-    Ok(held
-        .filter_map(|(&key, stored)| Some((key, stored?)))
+    Ok(labels
+        .zip(stored)
+        .filter_map(|(label, stored)| Some((label, stored?)))
         .collect())
 }
 
@@ -589,7 +578,8 @@ fn expand(
         .par_chunks(CHUNK_SEEDS)
         .map(|seeds| {
             control.check()?;
-            let mut hits = Vec::new();
+            let count = seeds.iter().map(|found| found.entries as usize).sum();
+            let mut hits = Vec::with_capacity(count);
             for found in seeds {
                 if let Some(entries) = color_sets.entries(found.color_set) {
                     hits.extend(entries.iter().map(|&entry| (entry, found.seed)));
@@ -643,6 +633,33 @@ mod tests {
     use super::*;
     use crate::seeds::Seeder;
     use crate::test_support::{gated_shard, random_bases, rng};
+
+    #[test]
+    fn known_seeds_merge() {
+        let directory = tempfile::tempdir().unwrap();
+        let entry = random_bases(&mut rng(0x700), 12_000);
+        let shard = gated_shard(directory.path(), &[vec![entry.clone()]]);
+        let file = shard.seed_file();
+        let seeder = Seeder::new(shard.manifest().parameters.scheme).unwrap();
+        let query = QueryKmers::new(&seeder, &entry, false);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let control = SearchControl {
+            deadline: None,
+            stop: &stop,
+        };
+        let expected = find_query_seeds(file, &query, control).unwrap();
+        assert!(expected.len() > 10);
+        for stride in [1, 2, 9] {
+            let known: Vec<_> = expected
+                .entries()
+                .iter()
+                .step_by(stride)
+                .map(|&(seed, stored)| (query.distinct()[seed as usize].hash, stored))
+                .collect();
+            let found = find_known_seeds(file, &query, &known, control).unwrap();
+            assert_eq!(found.entries(), expected.entries());
+        }
+    }
 
     /// Lookups whose seed key repeats over a chunk boundary, or fills a whole chunk, give each
     /// held key once, ascending, as screening and sorting the keys anew does.

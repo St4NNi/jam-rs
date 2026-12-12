@@ -440,10 +440,14 @@ pub struct ColorSets {
 impl ColorSets {
     /// Joins color sets read in parts, whose ids ascend from part to part.
     pub fn concat(parts: Vec<ColorSets>) -> Self {
+        let sets = parts.iter().map(|part| part.ids.len()).sum();
+        let entries = parts.iter().map(|part| part.entries.len()).sum();
         let mut joined = Self {
-            starts: vec![0],
-            ..Self::default()
+            ids: Vec::with_capacity(sets),
+            starts: Vec::with_capacity(sets + 1),
+            entries: Vec::with_capacity(entries),
         };
+        joined.starts.push(0);
         for part in parts {
             let offset = joined.entries.len();
             joined.ids.extend(part.ids);

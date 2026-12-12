@@ -224,6 +224,18 @@ impl QueryKmers {
         mut kmers: Vec<(u64, u32)>,
     ) -> Self {
         kmers.par_sort_unstable();
+        Self::from_kept_sorted(seeder, length, exact, lookups, kmers)
+    }
+
+    /// A shard's subsequence of shared lookups is already sorted by key and position.
+    pub(super) fn from_kept_sorted(
+        seeder: &Seeder,
+        length: usize,
+        exact: u64,
+        lookups: MadeLookups,
+        kmers: Vec<(u64, u32)>,
+    ) -> Self {
+        debug_assert!(kmers.is_sorted());
         let mut distinct: Vec<DistinctKmer> = Vec::new();
         for (index, &(hash, _)) in kmers.iter().enumerate() {
             match distinct.last_mut() {

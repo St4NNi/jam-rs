@@ -19,8 +19,8 @@ use super::located::LocatedEntry;
 use super::query::{LookupFilter, MadeLookups, QueryKmers, held_slot, lookup_bound, lookups_bytes};
 use super::seed_mismatches::{LookupPlan, lookup_plan, search_bound, target_length};
 use super::sketch_stage::{
-    PossibleEntry, SketchLimits, SketchWork, held_seeds_filtered, held_seeds_sorted,
-    keep_found_filtered, sketch_stage_known,
+    CHUNK_SEEDS, PossibleEntry, SketchLimits, SketchWork, held_seed, held_seeds_filtered,
+    held_seeds_sorted, keep_found_filtered, sketch_stage_known,
 };
 use super::times::{PartStart, PartTime, SearchTimes};
 use crate::FastMap;
@@ -341,9 +341,9 @@ struct SharedLookups {
 }
 
 impl SharedLookups {
-    /// Sorts `kept` once by seed key, in place.
+    /// Sorting by both key and position lets each shard keep its subsequence in order.
     fn new(mut kept: Vec<(u64, u32)>, exact: u64, made: MadeLookups) -> Self {
-        kept.par_sort_unstable_by_key(|&(key, _)| key);
+        kept.par_sort_unstable();
         Self { kept, exact, made }
     }
 }
@@ -406,17 +406,19 @@ fn masked_stretches(query: &[u8]) -> Vec<Interval> {
         .collect()
 }
 
-/// The lookups among `lookups` (ascending by seed key) whose seed keys `held` (ascending) holds,
-/// found in one pass over both.
+/// Each chunk starts at its first possible held key and keeps matching pairs in order.
 fn held_lookups(lookups: &[(u64, u32)], held: &[(u64, StoredSeed)]) -> Vec<(u64, u32)> {
-    let mut next = 0;
-    let is_held = |&&(key, _): &&(u64, u32)| {
-        while held.get(next).is_some_and(|&(held, _)| held < key) {
-            next += 1;
-        }
-        held.get(next).is_some_and(|&(held, _)| held == key)
-    };
-    lookups.iter().filter(is_held).copied().collect()
+    lookups
+        .par_chunks(CHUNK_SEEDS)
+        .flat_map_iter(|chunk| {
+            let start = held.partition_point(|item| item.0 < chunk[0].0);
+            let mut remaining = &held[start..];
+            chunk
+                .iter()
+                .copied()
+                .filter(move |&(key, _)| held_seed(&mut remaining, key).is_some())
+        })
+        .collect()
 }
 
 /// The work of stage 3, summed over entries.
@@ -545,6 +547,7 @@ impl<'a> Searcher<'a> {
 
     /// The most bytes that the lookups of a query of `length` bases made once for all shards of
     /// the seed scheme take on `threads` threads, while they are made and while they are kept.
+    #[cfg(test)]
     pub fn shared_bytes(
         &self,
         length: u64,
@@ -581,12 +584,8 @@ impl<'a> Searcher<'a> {
         sketch.end - sketch.start >= bound.saturating_mul(SKETCH_BYTES_PER_LOOKUP)
     }
 
-    /// The parts of the search of `query` that do not depend on the shard, made once for all
-    /// shards of this seed scheme: the low-complexity stretches, the query prepared for stage 3,
-    /// and all lookups of its plan, when the bytes they take (`shared_bytes`) are at most
-    /// `most_bytes`. The prepared query of `other`, the parts of another seed scheme made for
-    /// the same query and settings, is taken instead of preparing it again. `other` must be made
-    /// for this same query: only its length is compared, not its bases.
+    /// Make shared lookups without filtering them for a particular set of shards.
+    #[cfg(test)]
     pub fn share_query(
         &self,
         query: &[u8],
@@ -597,9 +596,9 @@ impl<'a> Searcher<'a> {
         self.share_query_for(query, circular, config, parts, &[])
     }
 
-    /// As `share_query`, keeping only the lookups that one of `files` may hold: main-tier ones,
-    /// and overflow ones that the overflow filter of one of them allows. `files` must hold the
-    /// seed file of every shard searched with these parts; with none, all lookups are kept.
+    /// Share lookups across every shard listed in `files`, retaining all when the list is empty.
+    /// The prepared query of `other` can be reused across schemes for the same query and settings.
+    /// Only length is compared, so the caller must ensure that the bases match.
     pub fn share_query_for(
         &self,
         query: &[u8],
@@ -839,13 +838,13 @@ impl<'a> Searcher<'a> {
                             None => {
                                 let found = held_seeds_sorted(seeds, &all.kept)?;
                                 let kept = held_lookups(&all.kept, &found);
-                                known.extend(found);
+                                known = found;
                                 kept
                             }
                         };
                         let length = query.len();
                         let seeder = &self.seeder;
-                        Ok(QueryKmers::from_kept(
+                        Ok(QueryKmers::from_kept_sorted(
                             seeder, length, all.exact, all.made, kept,
                         ))
                     })(),
@@ -872,8 +871,10 @@ impl<'a> Searcher<'a> {
                         )
                     }
                 };
-                known.sort_unstable_by_key(|&(key, _)| key);
-                known.dedup_by_key(|&mut (key, _)| key);
+                if !known.is_sorted_by(|left, right| left.0 < right.0) {
+                    known.par_sort_unstable_by_key(|&(key, _)| key);
+                    known.dedup_by_key(|&mut (key, _)| key);
+                }
                 kmers.map(|kmers| (kmers, known))
             };
             let (query_kmers, own_known) = match query_kmers {
@@ -1908,6 +1909,39 @@ mod tests {
                 assert_eq!(searcher.plan(length, circular, &config), plan);
             }
         }
+    }
+
+    #[test]
+    fn shared_positions_repeat() {
+        let stored = StoredSeed {
+            bucket: 0,
+            place: 0,
+            color_set: ColorSetId(0),
+            overflow: false,
+        };
+        let held: Vec<_> = (0..100_000).step_by(5).map(|key| (key, stored)).collect();
+        let mut pairs = vec![(5, 1); CHUNK_SEEDS + 1];
+        pairs.extend(
+            (0..10_000)
+                .rev()
+                .map(|position| (u64::from(position % 11) * 991, position)),
+        );
+        let shared = SharedLookups::new(pairs, 0, MadeLookups::default());
+        let kept = held_lookups(&shared.kept, &held);
+        let expected: Vec<_> = shared
+            .kept
+            .iter()
+            .copied()
+            .filter(|&(key, _)| key % 5 == 0)
+            .collect();
+        assert!(kept.is_sorted());
+        assert_eq!(kept, expected);
+        let seeder = Seeder::new(SeedScheme::default()).unwrap();
+        let query = QueryKmers::from_kept_sorted(&seeder, 10_000, 0, shared.made, kept);
+        let count: usize = (0..query.distinct().len())
+            .map(|index| query.positions(index as u32).len())
+            .sum();
+        assert_eq!(count, expected.len());
     }
 
     /// The bits never drop a held key and drop most keys that are not held.
