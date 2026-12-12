@@ -27,13 +27,14 @@ pub(crate) fn bits_needed(value: u64) -> u32 {
 
 /// The value of `width` bits (at most 57) that starts at bit `bit` of a bit-packed array, the
 /// first value in the low bits. Bits past the end read as zero.
+#[inline]
 pub(crate) fn read_bits(bytes: &[u8], bit: u64, width: u32) -> u64 {
     if width == 0 {
         return 0;
     }
     let start = (bit / 8) as usize;
-    let word = match bytes.get(start..start.saturating_add(8)) {
-        Some(word) => u64::from_le_bytes(word.try_into().unwrap_or_default()),
+    let word = match bytes.get(start..).and_then(|tail| tail.first_chunk::<8>()) {
+        Some(word) => u64::from_le_bytes(*word),
         None => {
             let mut word = [0u8; 8];
             let tail = bytes.get(start..).unwrap_or_default();
@@ -47,49 +48,50 @@ pub(crate) fn read_bits(bytes: &[u8], bit: u64, width: u32) -> u64 {
 /// Appends values of a fixed width to a bit-packed array.
 pub(crate) struct BitWriter<'a> {
     out: &'a mut Vec<u8>,
-    start: usize,
-    bits: u64,
+    buffer: u64,
+    fill: u32,
 }
 
 impl<'a> BitWriter<'a> {
-    /// Starts a bit-packed array at the end of `out`.
     pub(crate) fn new(out: &'a mut Vec<u8>) -> Self {
-        let start = out.len();
         Self {
             out,
-            start,
-            bits: 0,
+            buffer: 0,
+            fill: 0,
         }
     }
 
     /// Appends the low `width` bits (at most 57) of `value`.
+    #[inline]
     pub(crate) fn push(&mut self, value: u64, width: u32) {
-        if width == 0 {
-            return;
+        let masked = value & ((1u64 << width) - 1);
+        let next = self.fill + width;
+        self.buffer |= masked << self.fill;
+        if next >= 64 {
+            self.out.extend_from_slice(&self.buffer.to_le_bytes());
+            self.buffer = masked >> (64 - self.fill);
+            self.fill = next - 64;
+        } else {
+            self.fill = next;
         }
-        let end = self.start + (self.bits + u64::from(width)).div_ceil(8) as usize;
-        if self.out.len() < end {
-            self.out.resize(end, 0);
-        }
-        let mut value = value & ((1u64 << width) - 1);
-        let mut bit = self.bits;
-        let mut left = width;
-        while left > 0 {
-            let byte = self.start + (bit / 8) as usize;
-            let shift = (bit % 8) as u32;
-            let take = left.min(8 - shift);
-            self.out[byte] |= ((value & ((1 << take) - 1)) as u8) << shift;
-            value >>= take;
-            bit += u64::from(take);
-            left -= take;
-        }
-        self.bits = bit;
     }
 
-    /// Ends the array at its last whole byte.
+    #[inline]
+    pub(crate) fn push_zeros(&mut self, zeros: u64) {
+        let next = u64::from(self.fill) + zeros;
+        if next >= 64 {
+            self.out.extend_from_slice(&self.buffer.to_le_bytes());
+            self.buffer = 0;
+            let bytes = (next / 64 - 1) as usize * 8;
+            self.out.resize(self.out.len() + bytes, 0);
+        }
+        self.fill = (next % 64) as u32;
+    }
+
     pub(crate) fn finish(self) {
-        let end = self.start + self.bits.div_ceil(8) as usize;
-        self.out.resize(end, 0);
+        let bytes = self.fill.div_ceil(8) as usize;
+        self.out
+            .extend_from_slice(&self.buffer.to_le_bytes()[..bytes]);
     }
 }
 

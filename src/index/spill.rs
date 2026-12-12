@@ -3,7 +3,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::bits::{BitWriter, read_bits};
+use super::bits::BitWriter;
 use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
 use super::manifest::{Parameters, choose_bucket_bits};
@@ -602,21 +602,81 @@ fn read_spill_file(
         let end = (at.checked_add(pairs + tail))
             .filter(|&end| end <= bytes.len())
             .ok_or_else(damaged)?;
-        let high_bits = &bytes[at + pairs..end];
         out.reserve(count);
         let (chunks, _) = bytes[at..at + pairs].as_chunks::<8>();
-        for (index, &chunk) in chunks.iter().enumerate() {
-            let packed = u64::from_le_bytes(chunk);
-            let above = read_bits(high_bits, index as u64 * u64::from(high), high);
-            out.push(SpillRecord {
-                key: key_prefix | (above << 32) | ((packed >> 32) & low_mask),
-                entry,
-                location: packed as u32,
-            });
+        if high == 0 {
+            for &chunk in chunks {
+                let packed = u64::from_le_bytes(chunk);
+                out.push(SpillRecord {
+                    key: key_prefix
+                        | if rest < 32 {
+                            (packed >> 32) & low_mask
+                        } else {
+                            packed >> 32
+                        },
+                    entry,
+                    location: packed as u32,
+                });
+            }
+        } else {
+            let mut reader = BitReader::new(&bytes[at + pairs..end], high);
+            for &chunk in chunks {
+                let packed = u64::from_le_bytes(chunk);
+                out.push(SpillRecord {
+                    key: key_prefix | (reader.read() << 32) | (packed >> 32),
+                    entry,
+                    location: packed as u32,
+                });
+            }
         }
         at = end;
     }
     Ok(())
+}
+
+/// The run length check covers the entire high-bit stream. Only its last word can be short.
+struct BitReader<'a> {
+    bytes: &'a [u8],
+    buffer: u64,
+    fill: u32,
+    width: u32,
+    mask: u64,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(bytes: &'a [u8], width: u32) -> Self {
+        Self {
+            bytes,
+            buffer: 0,
+            fill: 0,
+            width,
+            mask: (1 << width) - 1,
+        }
+    }
+
+    #[inline]
+    fn read(&mut self) -> u64 {
+        let mut value = self.buffer;
+        if self.fill < self.width {
+            let word = if let Some((head, tail)) = self.bytes.split_first_chunk::<8>() {
+                self.bytes = tail;
+                u64::from_le_bytes(*head)
+            } else {
+                let mut padded = [0; 8];
+                padded[..self.bytes.len()].copy_from_slice(self.bytes);
+                self.bytes = &[];
+                u64::from_le_bytes(padded)
+            };
+            value |= word << self.fill;
+            let used = self.width - self.fill;
+            self.buffer = word >> used;
+            self.fill = 64 - used;
+        } else {
+            self.buffer >>= self.width;
+            self.fill -= self.width;
+        }
+        value & self.mask
+    }
 }
 
 fn read_path_records(

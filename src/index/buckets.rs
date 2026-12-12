@@ -75,40 +75,44 @@ pub(crate) fn encode_sketch_bucket(seeds: &[(u64, u32)], check_bits: u32, out: &
     if seeds.is_empty() {
         return;
     }
-    let ids: Vec<u32> = seeds.iter().map(|(_, id)| *id).collect();
-    let (width, escapes, escape_bytes) = choose_width(&ids);
+    let mut sorted: Vec<u32> = seeds.iter().map(|(_, id)| *id).collect();
+    let (width, escapes, escape_bytes) = choose_width_in(&mut sorted);
+    let count = seeds.len() as u64;
+    let (high_bits, low_bits) = check_split(count, check_bits);
+    let bits = (1u64 << high_bits) + count * u64::from(1 + low_bits + width);
+    out.reserve_exact(
+        SKETCH_HEADER_BYTES + escapes * escape_bytes as usize + bits.div_ceil(8) as usize,
+    );
     out.extend_from_slice(&(seeds.len() as u32).to_le_bytes());
     out.extend_from_slice(&pack_header(width, escapes, escape_bytes).to_le_bytes());
     let direct = (1u64 << width) - escapes as u64;
-    let mut escaped = 0u64;
-    let mut values = Vec::with_capacity(ids.len());
-    for &id in &ids {
-        if u64::from(id) < direct {
-            values.push(u64::from(id));
-        } else {
-            values.push(direct + escaped);
-            escaped += 1;
-            push_le_var(out, id, escape_bytes);
+    if escapes > 0 {
+        for &(_, id) in seeds {
+            if u64::from(id) >= direct {
+                push_le_var(out, id, escape_bytes);
+            }
         }
     }
-    let (high_bits, low_bits) = check_split(seeds.len() as u64, check_bits);
     let mut writer = BitWriter::new(out);
     let mut group = 0u64;
-    for (check, _) in seeds {
-        while group < check >> low_bits {
-            writer.push(0, 1);
-            group += 1;
-        }
+    for &(check, _) in seeds {
+        let high = check >> low_bits;
+        writer.push_zeros(high - group);
+        group = high;
         writer.push(1, 1);
     }
-    for _ in group..1 << high_bits {
-        writer.push(0, 1);
+    writer.push_zeros((1 << high_bits) - group);
+    for &(check, _) in seeds {
+        writer.push(check, low_bits);
     }
-    for (check, _) in seeds {
-        writer.push(*check, low_bits);
-    }
-    for value in values {
-        writer.push(value, width);
+    let mut escaped = 0u64;
+    for &(_, id) in seeds {
+        if u64::from(id) < direct {
+            writer.push(u64::from(id), width);
+        } else {
+            writer.push(direct + escaped, width);
+            escaped += 1;
+        }
     }
     writer.finish();
 }
@@ -307,11 +311,10 @@ fn check_split(seeds: u64, check_bits: u32) -> (u32, u32) {
 
 /// The id width, escape count, and escaped-value byte width (1..=4) with the fewest bits for
 /// these values.
-fn choose_width(ids: &[u32]) -> (u32, usize, u32) {
-    if ids.is_empty() {
+fn choose_width_in(sorted: &mut [u32]) -> (u32, usize, u32) {
+    if sorted.is_empty() {
         return (0, 0, 1);
     }
-    let mut sorted = ids.to_vec();
     sorted.sort_unstable();
     let count = sorted.len();
     let max_u32 = sorted[count - 1];
@@ -358,7 +361,11 @@ pub(crate) fn encode_locator_bucket(
     if seed_pairs.is_empty() {
         return;
     }
-    let (width, escapes, escape_bytes) = choose_width(locations);
+    let (width, escapes, escape_bytes) = choose_width_in(&mut locations.to_vec());
+    let bits = pair_locations.len() as u64 + locations.len() as u64 * u64::from(1 + width);
+    out.reserve_exact(
+        LOCATOR_HEADER_BYTES + escapes * escape_bytes as usize + bits.div_ceil(8) as usize,
+    );
     out.extend_from_slice(&(pair_locations.len() as u32).to_le_bytes());
     out.extend_from_slice(&(locations.len() as u32).to_le_bytes());
     out.extend_from_slice(&pack_header(width, escapes, escape_bytes).to_le_bytes());
@@ -373,8 +380,9 @@ pub(crate) fn encode_locator_bucket(
     let mut writer = BitWriter::new(out);
     for counts in [seed_pairs, pair_locations] {
         for &count in counts {
-            for flag in 1..=count {
-                writer.push(u64::from(flag == count), 1);
+            if count > 0 {
+                writer.push_zeros(u64::from(count - 1));
+                writer.push(1, 1);
             }
         }
     }
@@ -1068,7 +1076,11 @@ mod tests {
             vec![15, 15, 15, 15, 16, 16, 16, 100_000],
         ];
         for case in &edge_cases {
-            assert_eq!(choose_width(case), choose_width_naive(case), "{case:?}");
+            assert_eq!(
+                choose_width_in(&mut case.to_vec()),
+                choose_width_naive(case),
+                "{case:?}"
+            );
         }
         let mut draws = rng(0xc005e);
         for _ in 0..400 {
@@ -1097,7 +1109,10 @@ mod tests {
                     },
                 })
                 .collect();
-            assert_eq!(choose_width(&values), choose_width_naive(&values));
+            assert_eq!(
+                choose_width_in(&mut values.clone()),
+                choose_width_naive(&values)
+            );
         }
     }
 
@@ -1117,7 +1132,7 @@ mod tests {
             let mut ids = vec![0u32; 64];
             ids[11] = outlier;
             ids[53] = outlier.saturating_sub(1).max(16);
-            let (width, escapes, escape_bytes) = choose_width(&ids);
+            let (width, escapes, escape_bytes) = choose_width_in(&mut ids.clone());
             assert!(escapes >= 1, "outlier={outlier}");
             assert_eq!(escape_bytes, expected_escape_bytes, "outlier={outlier}");
             assert!(width <= 8);
