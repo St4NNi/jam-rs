@@ -20,6 +20,7 @@ pub(crate) const INDEX_EXTENSION: &str = "jam";
 pub(crate) const SEQUENCE_EXTENSION: &str = "jamseq";
 /// Chunks written at once.
 const WRITERS: usize = 8;
+static ZERO_BLOCK: [u8; BLOCK_BYTES as usize] = [0; BLOCK_BYTES as usize];
 
 /// The names of the sequence files of the index `name`: `NAME.jamseq` for one chunk, else
 /// `NAME.1.jamseq` to `NAME.N.jamseq`.
@@ -146,9 +147,9 @@ fn write_chunk<'a>(
     let mut buffer = vec![0u8; 1 << 20];
     let mut written = 0u64;
     for (piece, place) in members {
-        let padding = vec![0u8; (place.offset - written) as usize];
-        digest.update(&padding);
-        out.write_all(&padding).at(path)?;
+        let padding = &ZERO_BLOCK[..(place.offset - written) as usize];
+        digest.update(padding);
+        out.write_all(padding).at(path)?;
         let mut source = std::fs::File::open(&piece.path).at(&piece.path)?;
         source.seek(SeekFrom::Start(piece.offset)).at(&piece.path)?;
         let mut left = piece.bytes;

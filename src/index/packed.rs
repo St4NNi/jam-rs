@@ -809,6 +809,9 @@ unsafe fn pack_clean_avx2(src: &[u8], out: &mut Vec<u8>) -> usize {
 
     let len = src.len();
     let ptr = src.as_ptr();
+    let start = out.len();
+    out.reserve(len / 4);
+    let output = out.as_mut_ptr();
     let mut pos = 0usize;
     while pos + 32 <= len {
         // SAFETY: `pos + 32 <= len`.
@@ -825,9 +828,17 @@ unsafe fn pack_clean_avx2(src: &[u8], out: &mut Vec<u8>) -> usize {
         let lo = _mm256_cvtsi256_si32(packed) as u32;
         let hi = _mm256_extract_epi32(packed, 4) as u32;
         let word = u64::from(lo) | (u64::from(hi) << 32);
-        out.extend_from_slice(&word.to_le_bytes());
+        // SAFETY: Each complete 32-base chunk fits eight bytes in the reserved tail.
+        unsafe {
+            output
+                .add(start + pos / 4)
+                .cast::<u64>()
+                .write_unaligned(word.to_le());
+        }
         pos += 32;
     }
+    // SAFETY: Only complete chunks were consumed, each initializing its eight bytes.
+    unsafe { out.set_len(start + pos / 4) };
     pos
 }
 

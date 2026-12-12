@@ -403,7 +403,6 @@ impl PartSink for StreamOutput {
 struct StreamDirectPart {
     start: u64,
     layout: PartLayout,
-    crc: crc32fast::Hasher,
     page_crcs: PageCrcAccumulator,
 }
 
@@ -412,16 +411,13 @@ impl StreamDirectPart {
         Self {
             start,
             layout: PartLayout::new(page_bits),
-            crc: crc32fast::Hasher::new(),
             page_crcs: PageCrcAccumulator::new(page_bits),
         }
     }
 
     fn push(&mut self, bucket: &[u8], out: &mut impl PartSink) -> Result<(), IndexError> {
-        let (crc, page_crcs) = (&mut self.crc, &mut self.page_crcs);
         let mut emit = |bytes: &[u8]| {
-            crc.update(bytes);
-            page_crcs.update(bytes);
+            self.page_crcs.update(bytes);
             out.write_bytes(bytes)
         };
         self.layout.place(bucket.len() as u64, &mut emit)?;
@@ -433,16 +429,25 @@ impl StreamDirectPart {
 
     fn finish(mut self, out: &mut impl PartSink) -> Result<FinishedDirectPart, IndexError> {
         let table = self.layout.finish(|bytes| {
-            self.crc.update(bytes);
             self.page_crcs.update(bytes);
             out.write_bytes(bytes)
         })?;
+        // The layout pads every page, including the last, before closing the part.
+        let page_bytes = self.page_crcs.page_bytes as u64;
+        let page_crcs = self.page_crcs.finish();
+        debug_assert_eq!(page_crcs.len() as u64 * page_bytes, table.byte_len());
+        let mut crc = crc32fast::Hasher::new();
+        for &checksum in &page_crcs {
+            crc.combine(&crc32fast::Hasher::new_with_initial_len(
+                checksum, page_bytes,
+            ));
+        }
         Ok(FinishedDirectPart {
             start: self.start,
             bytes: table.byte_len(),
             table,
-            crc: self.crc.finalize(),
-            page_crcs: self.page_crcs.finish(),
+            crc: crc.finalize(),
+            page_crcs,
         })
     }
 }
@@ -974,13 +979,20 @@ mod tests {
         let checks: Vec<(u64, u32)> = (group.iter())
             .map(|(key, (id, _))| (**key & ((1 << check_bits) - 1), *id))
             .collect();
-        encode_sketch_bucket(&checks, check_bits, &mut sketch);
+        let mut widths = Vec::new();
+        encode_sketch_bucket(&checks, check_bits, &mut sketch, &mut widths);
         let seed_pairs: Vec<u32> = group.iter().map(|(_, (_, l))| l.len() as u32).collect();
         let lists = group.iter().flat_map(|(_, (_, lists))| lists);
         let pair_locations: Vec<u32> = lists.clone().map(|list| list.len() as u32).collect();
         let values: Vec<u32> = lists.flatten().copied().collect();
         let mut locators = Vec::new();
-        encode_locator_bucket(&seed_pairs, &pair_locations, &values, &mut locators);
+        encode_locator_bucket(
+            &seed_pairs,
+            &pair_locations,
+            &values,
+            &mut locators,
+            &mut widths,
+        );
         (sketch, locators)
     }
 
@@ -1290,6 +1302,7 @@ mod tests {
             &[(key & ((1 << check_bits) - 1), 1)],
             check_bits,
             &mut bucket,
+            &mut Vec::new(),
         );
         let mut bytes = std::fs::read(directory.path().join("seeds-10")).unwrap();
         bytes[(file.sketch_part().start as usize) + bucket.len() - 1] ^= 1;

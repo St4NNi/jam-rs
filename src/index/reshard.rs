@@ -1978,15 +1978,16 @@ fn encode_sketch_slice(
     let mut keys: Vec<u64> = Vec::new();
     let mut merged_entries: Vec<u32> = Vec::new();
     let mut set_bytes: Vec<u8> = Vec::new();
-    let flush = |bucket: usize,
-                 seeds: &mut Vec<(u64, u32)>,
-                 keys: &mut Vec<u64>,
-                 out: &mut Vec<EncodedSketchBucket>| {
+    let mut widths = Vec::new();
+    let mut flush = |bucket: usize,
+                     seeds: &mut Vec<(u64, u32)>,
+                     keys: &mut Vec<u64>,
+                     out: &mut Vec<EncodedSketchBucket>| {
         if seeds.is_empty() {
             return;
         }
         let mut sketch = Vec::new();
-        encode_sketch_bucket(seeds, check_bits, &mut sketch);
+        encode_sketch_bucket(seeds, check_bits, &mut sketch, &mut widths);
         out.push(EncodedSketchBucket {
             bucket,
             seeds: seeds.len() as u64,
@@ -2057,16 +2058,23 @@ fn encode_locator_slice(
     let mut seed_pairs: Vec<u32> = Vec::new();
     let mut pair_locations: Vec<u32> = Vec::new();
     let mut values: Vec<u32> = Vec::new();
-    let flush = |bucket: usize,
-                 seed_pairs: &mut Vec<u32>,
-                 pair_locations: &mut Vec<u32>,
-                 values: &mut Vec<u32>,
-                 out: &mut Vec<EncodedLocatorBucket>| {
+    let mut widths = Vec::new();
+    let mut flush = |bucket: usize,
+                     seed_pairs: &mut Vec<u32>,
+                     pair_locations: &mut Vec<u32>,
+                     values: &mut Vec<u32>,
+                     out: &mut Vec<EncodedLocatorBucket>| {
         if seed_pairs.is_empty() {
             return;
         }
         let mut locators = Vec::new();
-        encode_locator_bucket(seed_pairs, pair_locations, values, &mut locators);
+        encode_locator_bucket(
+            seed_pairs,
+            pair_locations,
+            values,
+            &mut locators,
+            &mut widths,
+        );
         out.push(EncodedLocatorBucket { bucket, locators });
         seed_pairs.clear();
         pair_locations.clear();

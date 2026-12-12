@@ -5,10 +5,12 @@
 
 use super::IndexError;
 use super::bits::{BitWriter, bits_needed, read_bits, u32_at};
+use std::mem::MaybeUninit;
 
 const SKETCH_HEADER_BYTES: usize = 8;
 const LOCATOR_HEADER_BYTES: usize = 12;
 const MAX_ESCAPES: usize = (1 << 24) - 1;
+const HISTOGRAM_SIZE: usize = 2048;
 /// Minimum Elias-Fano group size at which `SketchBucket::find` switches from linear scan to binary
 /// search over the sorted low parts of the group.
 const GROUP_BINARY_SEARCH_MIN: u64 = 8;
@@ -81,12 +83,18 @@ fn decoded_value(bytes: &[u8], header: usize, value: u64, direct: u64, escape_by
 /// Appends the sketch bucket of `seeds`, as (check value, color set id) with check values of
 /// `check_bits` bits, ascending and distinct. An empty bucket has no bytes. Check values are
 /// stored as Elias-Fano lists: the high part of each in unary, the low part at a fixed width.
-pub(crate) fn encode_sketch_bucket(seeds: &[(u64, u32)], check_bits: u32, out: &mut Vec<u8>) {
+pub(crate) fn encode_sketch_bucket(
+    seeds: &[(u64, u32)],
+    check_bits: u32,
+    out: &mut Vec<u8>,
+    widths: &mut Vec<u32>,
+) {
     if seeds.is_empty() {
         return;
     }
-    let mut sorted: Vec<u32> = seeds.iter().map(|(_, id)| *id).collect();
-    let (width, escapes, escape_bytes) = choose_width_in(&mut sorted);
+    widths.clear();
+    widths.extend(seeds.iter().map(|&(_, id)| id));
+    let (width, escapes, escape_bytes) = choose_width_in(widths);
     let count = seeds.len() as u64;
     let (high_bits, low_bits) = check_split(count, check_bits);
     let bits = (1u64 << high_bits) + count * u64::from(1 + low_bits + width);
@@ -332,13 +340,49 @@ fn check_split(seeds: u64, check_bits: u32) -> (u32, u32) {
 
 /// The id width, escape count, and escaped-value byte width (1..=4) with the fewest bits for
 /// these values.
-fn choose_width_in(sorted: &mut [u32]) -> (u32, usize, u32) {
-    if sorted.is_empty() {
+fn choose_width_in(values: &mut [u32]) -> (u32, usize, u32) {
+    let Some(&maximum) = values.iter().max() else {
         return (0, 0, 1);
+    };
+    if maximum as usize >= HISTOGRAM_SIZE || values.len() > u32::MAX as usize {
+        return sorted_width(values, maximum);
     }
-    sorted.sort_unstable();
-    let count = sorted.len();
-    let max_u32 = sorted[count - 1];
+    let used = maximum as usize + 1;
+    let mut histogram = [MaybeUninit::uninit(); HISTOGRAM_SIZE];
+    let suffix = histogram[..used].write_copy_of_slice(&[0u32; HISTOGRAM_SIZE][..used]);
+    for &value in values.iter() {
+        suffix[value as usize] += 1;
+    }
+    for value in (1..used).rev() {
+        suffix[value - 1] += suffix[value];
+    }
+    // Every candidate width is smaller than the direct width, so slots <= maximum.
+    best_width(values.len(), maximum, |direct, _| {
+        suffix[direct as usize] as usize
+    })
+}
+
+fn sorted_width(values: &mut [u32], maximum: u32) -> (u32, usize, u32) {
+    values.sort_unstable();
+    let count = values.len();
+    best_width(count, maximum, |direct, escapes| {
+        let remaining = &values[..count - escapes];
+        if remaining
+            .last()
+            .is_none_or(|&value| u64::from(value) < direct)
+        {
+            escapes
+        } else {
+            count - remaining.partition_point(|&value| u64::from(value) < direct)
+        }
+    })
+}
+
+fn best_width(
+    count: usize,
+    max_u32: u32,
+    at_least: impl Fn(u64, usize) -> usize,
+) -> (u32, usize, u32) {
     let max = u64::from(max_u32);
     let escape_bytes = bytes_for_value(max_u32);
     let escape_bits = u64::from(escape_bytes) * 8;
@@ -353,18 +397,16 @@ fn choose_width_in(sorted: &mut [u32]) -> (u32, usize, u32) {
         let max_escapes = ((best_cost - 1 - base_cost) / escape_bits)
             .min(slots)
             .min(count.min(MAX_ESCAPES) as u64) as usize;
-        // Least fixed point of f(e) = count(v >= slots - e): any valid escape count e* >= f(e)
-        // monotonically, so jumping directly via partition_point finds the unique minimum.
-        let mut escapes = count - sorted.partition_point(|&id| u64::from(id) < slots);
+        // Find the least fixed point. Each escape takes one more direct code.
+        let mut escapes = 0;
         while escapes <= max_escapes {
-            let direct = slots - escapes as u64;
-            if escapes == count || u64::from(sorted[count - 1 - escapes]) < direct {
+            let needed = at_least(slots - escapes as u64, escapes);
+            if needed == escapes {
                 let cost = base_cost + escape_bits * escapes as u64;
                 (best, best_cost) = ((width, escapes, escape_bytes), cost);
                 break;
             }
-            let cut = sorted[..count - escapes].partition_point(|&id| u64::from(id) < direct);
-            escapes = count - cut;
+            escapes = needed;
         }
     }
     best
@@ -378,11 +420,14 @@ pub(crate) fn encode_locator_bucket(
     pair_locations: &[u32],
     locations: &[u32],
     out: &mut Vec<u8>,
+    widths: &mut Vec<u32>,
 ) {
     if seed_pairs.is_empty() {
         return;
     }
-    let (width, escapes, escape_bytes) = choose_width_in(&mut locations.to_vec());
+    widths.clear();
+    widths.extend_from_slice(locations);
+    let (width, escapes, escape_bytes) = choose_width_in(widths);
     let bits = pair_locations.len() as u64 + locations.len() as u64 * u64::from(1 + width);
     out.reserve_exact(
         LOCATOR_HEADER_BYTES + escapes * escape_bytes as usize + bits.div_ceil(8) as usize,
@@ -1014,7 +1059,7 @@ mod tests {
                 })
                 .collect();
             let mut bytes = vec![7];
-            encode_sketch_bucket(&seeds, check_bits, &mut bytes);
+            encode_sketch_bucket(&seeds, check_bits, &mut bytes, &mut Vec::new());
             let bucket = SketchBucket::decode(&bytes[1..], check_bits).unwrap();
             assert_eq!(bucket.len() as usize, seeds.len());
             for (place, &(check, id)) in seeds.iter().enumerate() {
@@ -1045,7 +1090,13 @@ mod tests {
         let total: u32 = pair_locations.iter().sum();
         let locations: Vec<u32> = (0..total).map(|_| draws.random_range(0..1 << 21)).collect();
         let mut bytes = vec![9; 3];
-        encode_locator_bucket(&seed_pairs, &pair_locations, &locations, &mut bytes);
+        encode_locator_bucket(
+            &seed_pairs,
+            &pair_locations,
+            &locations,
+            &mut bytes,
+            &mut Vec::new(),
+        );
         let bucket = LocatorBucket::decode(&bytes[3..]).unwrap();
         let mut visited = Vec::new();
         bucket
@@ -1127,6 +1178,19 @@ mod tests {
             }
         }
         best
+    }
+
+    #[test]
+    fn histogram_matches_sort() {
+        for maximum in [0, 1, 2, 7, 255, 256, 2047, 2048] {
+            for repeats in [1, 2, 7, 32, 127] {
+                let mut values = vec![0; repeats];
+                values.extend([maximum / 2, maximum / 2, maximum, maximum]);
+                let expected = sorted_width(&mut values.clone(), maximum);
+                assert_eq!(choose_width_in(&mut values), expected);
+                assert_eq!(choose_width_naive(&values), expected);
+            }
+        }
     }
 
     #[test]
@@ -1222,7 +1286,7 @@ mod tests {
                 .map(|(i, &id)| ((i as u64) * 37 + 5, id))
                 .collect();
             let mut sbytes = Vec::new();
-            encode_sketch_bucket(&seeds, 20, &mut sbytes);
+            encode_sketch_bucket(&seeds, 20, &mut sbytes, &mut Vec::new());
             let packed = u32_at(&sbytes, 4).unwrap();
             let (dec_w, dec_e, dec_eb) = unpack_header(packed);
             assert_eq!(
@@ -1239,7 +1303,13 @@ mod tests {
             let seed_pairs = vec![1u32; ids.len()];
             let pair_locations = vec![1u32; ids.len()];
             let mut lbytes = Vec::new();
-            encode_locator_bucket(&seed_pairs, &pair_locations, &ids, &mut lbytes);
+            encode_locator_bucket(
+                &seed_pairs,
+                &pair_locations,
+                &ids,
+                &mut lbytes,
+                &mut Vec::new(),
+            );
             let lpacked = u32_at(&lbytes, 8).unwrap();
             let (lw, le, leb) = unpack_header(lpacked);
             assert_eq!((lw, le as usize, leb), (width, escapes, escape_bytes));
@@ -1257,7 +1327,7 @@ mod tests {
         // Edge case: all zeros (no escapes) and empty buckets.
         let zero_seeds: Vec<(u64, u32)> = (0..10u64).map(|i| (i * 13, 0)).collect();
         let mut bytes = Vec::new();
-        encode_sketch_bucket(&zero_seeds, 16, &mut bytes);
+        encode_sketch_bucket(&zero_seeds, 16, &mut bytes, &mut Vec::new());
         assert_eq!(unpack_header(u32_at(&bytes, 4).unwrap()), (0, 0, 1));
         let bucket = SketchBucket::decode(&bytes, 16).unwrap();
         for (place, &(check, id)) in zero_seeds.iter().enumerate() {
@@ -1273,14 +1343,14 @@ mod tests {
         // buckets of width=0..2).
         let all_escaped_seeds = vec![(10u64, 255u32)];
         let mut buf = Vec::new();
-        encode_sketch_bucket(&all_escaped_seeds, 16, &mut buf);
+        encode_sketch_bucket(&all_escaped_seeds, 16, &mut buf, &mut Vec::new());
         assert_eq!(
             SketchBucket::decode(&buf, 16).unwrap().find(10),
             Some((0, 255))
         );
         // Empty locator bucket.
         let mut empty_loc = Vec::new();
-        encode_locator_bucket(&[], &[], &[], &mut empty_loc);
+        encode_locator_bucket(&[], &[], &[], &mut empty_loc, &mut Vec::new());
         assert!(empty_loc.is_empty());
         assert!(LocatorBucket::decode(&empty_loc).is_ok());
     }
@@ -1370,7 +1440,7 @@ mod tests {
             seeds.push(((next_high << low_bits) | 9, 1_000_000));
             seeds.push(((next_high << low_bits) | 15, 2));
             let mut encoded = Vec::new();
-            encode_sketch_bucket(&seeds, check_bits, &mut encoded);
+            encode_sketch_bucket(&seeds, check_bits, &mut encoded, &mut Vec::new());
             let bucket = SketchBucket::decode(&encoded, check_bits).unwrap();
             for (place, &(check, id)) in seeds.iter().enumerate() {
                 assert_eq!(
@@ -1404,7 +1474,13 @@ mod tests {
         locations[211] = (1 << 24) + 7;
         locations[499] = u32::MAX;
         let mut bytes = Vec::new();
-        encode_locator_bucket(&seed_pairs, &pair_locations, &locations, &mut bytes);
+        encode_locator_bucket(
+            &seed_pairs,
+            &pair_locations,
+            &locations,
+            &mut bytes,
+            &mut Vec::new(),
+        );
         // Fixed 32-bit encoding would take 12 + (500 + 500 + 500*32)/8 = 2137 bytes.
         // With escapes, width=6 and 3 escapes take only ~520 bytes.
         assert!(

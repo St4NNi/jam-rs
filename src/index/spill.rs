@@ -664,12 +664,19 @@ fn encode_unit(
     let mut encoded = Vec::new();
     let mut set = Vec::new();
     let mut key_entries = Vec::new();
+    let mut seeds = Vec::new();
+    let mut seed_pairs = Vec::new();
+    let mut pair_locations = Vec::new();
+    let mut values = Vec::new();
+    let mut widths = Vec::new();
     for group in scratch
         .records
         .chunk_by(|a, b| bucket_of(a) == bucket_of(b))
     {
-        let mut seeds = Vec::new();
-        let (mut seed_pairs, mut pair_locations, mut values) = (Vec::new(), Vec::new(), Vec::new());
+        seeds.clear();
+        seed_pairs.clear();
+        pair_locations.clear();
+        values.clear();
         let mut keys = Vec::new();
         for_each_key(group, &mut key_entries, |key, entries, records| {
             let id = colors.id_of(entries, &mut set)?;
@@ -677,10 +684,12 @@ fn encode_unit(
             if record_keys {
                 keys.push(key);
             }
-            seed_pairs.push(entries.len() as u32);
-            for pair in records.chunk_by(|a, b| a.entry == b.entry) {
-                pair_locations.push(pair.len() as u32);
-                values.extend(pair.iter().map(|record| record.location));
+            if locators {
+                seed_pairs.push(entries.len() as u32);
+                for pair in records.chunk_by(|a, b| a.entry == b.entry) {
+                    pair_locations.push(pair.len() as u32);
+                    values.extend(pair.iter().map(|record| record.location));
+                }
             }
             Ok(())
         })?;
@@ -691,9 +700,15 @@ fn encode_unit(
             locators: Vec::new(),
             keys,
         };
-        encode_sketch_bucket(&seeds, check_bits, &mut bucket.sketch);
+        encode_sketch_bucket(&seeds, check_bits, &mut bucket.sketch, &mut widths);
         if locators {
-            encode_locator_bucket(&seed_pairs, &pair_locations, &values, &mut bucket.locators);
+            encode_locator_bucket(
+                &seed_pairs,
+                &pair_locations,
+                &values,
+                &mut bucket.locators,
+                &mut widths,
+            );
         }
         encoded.push(bucket);
     }

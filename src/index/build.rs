@@ -7,7 +7,6 @@
 
 use super::manifest::{
     EntryRecord, FORMAT_VERSION, FileRecord, Manifest, Parameters, SequenceRecord, check_names,
-    sha256_hex,
 };
 use super::packed::PackedWriter;
 use super::seed_file::SeedLocation;
@@ -20,6 +19,7 @@ use super::{AtPath, IndexError};
 use crate::seeds::{SeedScratch, Seeder};
 use crate::storage::lock;
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -687,18 +687,21 @@ fn write_packed(writer: PackedWriter, path: &Path) -> Result<SequenceRecord, Ind
     let packed = writer.finish()?;
     let table_bytes = packed.table_bytes();
     let file = std::fs::File::create_new(path).at(path)?;
-    let parts = packed.parts();
+    let mut digest = Sha256::new();
+    let mut bytes = 0;
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
-    for part in &parts {
+    for part in packed.parts() {
         out.write_all(part).at(path)?;
+        digest.update(part);
+        bytes += part.len() as u64;
     }
     out.flush().at(path)?;
     Ok(SequenceRecord {
         file: 0,
         offset: 0,
-        bytes: parts.iter().map(|part| part.len() as u64).sum(),
+        bytes,
         table_bytes,
-        sha256: sha256_hex(&parts),
+        sha256: hex::encode(digest.finalize()),
     })
 }
 
