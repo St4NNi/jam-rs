@@ -47,6 +47,16 @@ pub(crate) struct BucketSlot {
 }
 
 impl BucketSlot {
+    #[inline]
+    fn start_of(&self, bytes: &[u8], slot: u32) -> Option<usize> {
+        if slot == 0 {
+            return Some(0);
+        }
+        let end = usize::try_from(self.data_end).ok()?;
+        let start = u16_at(bytes, end + 2 * (slot as usize - 1)).map(usize::from)?;
+        (start <= end).then_some(start)
+    }
+
     /// The bucket within the bytes of its pages, or `None` when the start table is damaged.
     pub(crate) fn slice<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
         let data_end = usize::try_from(self.data_end).ok()?;
@@ -56,16 +66,12 @@ impl BucketSlot {
         if self.count <= 1 {
             return bytes.get(..data_end);
         }
-        let start_of = |slot: u32| match slot {
-            0 => Some(0),
-            _ => u16_at(bytes, data_end + 2 * (slot as usize - 1)).map(usize::from),
-        };
-        let start = start_of(self.index)?;
+        let start = self.start_of(bytes, self.index)?;
         let end = match self.index + 1 < self.count {
-            true => start_of(self.index + 1)?,
+            true => self.start_of(bytes, self.index + 1)?,
             false => data_end,
         };
-        (start <= end && end <= data_end).then(|| &bytes[start..end])
+        bytes.get(start..end)
     }
 
     /// Where the start of the bucket lies in its pages, for a prefetch before the slice.
@@ -78,12 +84,7 @@ impl BucketSlot {
 
     /// Start offset of this bucket inside its first page, for two-stage prefetching.
     pub(crate) fn start_in(&self, bytes: &[u8]) -> Option<usize> {
-        if self.index == 0 || self.count <= 1 {
-            return Some(0);
-        }
-        let data_end = usize::try_from(self.data_end).ok()?;
-        let start = u16_at(bytes, data_end + 2 * (self.index as usize - 1)).map(usize::from)?;
-        (start <= data_end).then_some(start)
+        self.start_of(bytes, self.index)
     }
 
     /// Checks that every bucket start in the page trailer is non-decreasing and within `data_end`.
@@ -91,15 +92,12 @@ impl BucketSlot {
         if self.count <= 1 {
             return true;
         }
-        let Ok(data_end) = usize::try_from(self.data_end) else {
-            return false;
-        };
         let mut previous = 0usize;
-        for slot in 1..self.count as usize {
-            let Some(start) = u16_at(page_bytes, data_end + 2 * (slot - 1)).map(usize::from) else {
+        for slot in 1..self.count {
+            let Some(start) = self.start_of(page_bytes, slot) else {
                 return false;
             };
-            if start < previous || start > data_end {
+            if start < previous {
                 return false;
             }
             previous = start;
@@ -222,6 +220,39 @@ impl PartTable {
             .pages
             .partition_point(|row| row.starts_before <= bucket)
             .checked_sub(1)?;
+        Some(self.slot(bucket, first))
+    }
+
+    /// Reuse the last page for ascending lookups. Continuation rows have equal start counts.
+    pub(crate) fn locate_from(&self, bucket: usize, cursor: &mut usize) -> Option<BucketSlot> {
+        let bucket = u32::try_from(bucket).ok().filter(|b| *b < self.buckets)?;
+        let mut first = *cursor;
+        if self
+            .pages
+            .get(first)
+            .is_none_or(|row| row.starts_before > bucket)
+        {
+            first = 0;
+        }
+        if self.next_before(first) <= bucket {
+            let mut step = 1;
+            first += 1;
+            while self
+                .pages
+                .get(first + step)
+                .is_some_and(|row| row.starts_before <= bucket)
+            {
+                first += step;
+                step *= 2;
+            }
+            let end = (first + step).min(self.pages.len());
+            first += self.pages[first + 1..end].partition_point(|row| row.starts_before <= bucket);
+        }
+        *cursor = first;
+        Some(self.slot(bucket, first))
+    }
+
+    fn slot(&self, bucket: u32, first: usize) -> BucketSlot {
         let count = self.count(first);
         let mut last = first;
         while count == 1 && last + 1 < self.pages.len() && self.count(last + 1) == 0 {
@@ -231,7 +262,7 @@ impl PartTable {
         let data_end = ((last - first) as u64) * page_bytes + u64::from(self.pages[last].data_end);
         let start = (first as u64) << self.page_bits;
         let end = ((last as u64) + 1) << self.page_bits;
-        Some(BucketSlot {
+        BucketSlot {
             pages: if data_end == 0 {
                 start..start
             } else {
@@ -240,7 +271,7 @@ impl PartTable {
             index: bucket - self.pages[first].starts_before,
             count,
             data_end,
-        })
+        }
     }
 
     /// Writes the table: the page rows.

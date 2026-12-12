@@ -13,7 +13,7 @@ use super::manifest::Parameters;
 use super::pages::{BucketSlot, PartTable};
 use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
 use crate::seeds::{KeyWidths, RANK_COUNT};
-use crate::storage::{ReadAt, read_exact_ahead, will_need_ranges};
+use crate::storage::{ReadAt, hint_sorted, read_exact_ahead, will_need_ranges};
 use integer_encoding::VarInt;
 use std::ops::Range;
 use std::sync::Arc;
@@ -1454,9 +1454,10 @@ impl SeedFile {
         }
         let mut ranges = Vec::with_capacity(buckets.len());
         let mut slots = Vec::with_capacity(buckets.len());
+        let mut cursor = 0;
         for &bucket in buckets {
             let slot = table
-                .locate(bucket as usize)
+                .locate_from(bucket as usize, &mut cursor)
                 .ok_or_else(|| IndexError::Input(format!("bucket {bucket} is not in this file")))?;
             ranges.push(start + slot.pages.start..start + slot.pages.end);
             slots.push(slot);
@@ -1521,8 +1522,8 @@ impl SeedFile {
             has_unverified: bool,
         }
         let page_bytes = 1u64 << self.page_bits;
-        let mut spans: Vec<CheckedSpan> = Vec::new();
-        let mut non_empty: Vec<usize> = Vec::new();
+        let mut spans: Vec<CheckedSpan> = Vec::with_capacity(ranges.len());
+        let mut non_empty: Vec<usize> = Vec::with_capacity(ranges.len());
         for (index, range) in ranges.iter().enumerate() {
             if range.is_empty() {
                 continue;
@@ -1661,8 +1662,8 @@ impl SeedFile {
                     let span = &spans[s_idx];
                     if let Some((buf_off, span_len)) = cold_map[offset_in_window] {
                         let span_bytes = &buffer[buf_off..buf_off + span_len];
-                        for &range_idx in &non_empty[span.members.clone()] {
-                            let range = &ranges[range_idx];
+                        for &range_index in &non_empty[span.members.clone()] {
+                            let range = &ranges[range_index];
                             let first_page =
                                 ((range.start - section.start) >> self.page_bits) as usize;
                             let last_page =
@@ -1676,44 +1677,41 @@ impl SeedFile {
                                     let page_slice = &span_bytes[at..at + len];
                                     self.check_page_crc(check, page, page_slice, what)?;
                                     if page == first_page
-                                        && let Some(slot) = slots.get(range_idx)
+                                        && let Some(slot) = slots.get(range_index)
                                         && !slot.check_trailer(page_slice)
                                     {
-                                        return Err(IndexError::format(
-                                            "seeds bucket start table",
-                                        ));
+                                        return Err(IndexError::format("seeds bucket start table"));
                                     }
                                     check.verified.mark_verified(page);
                                 }
                             }
-                            while next_index < range_idx {
+                            while next_index < range_index {
                                 visit(next_index, &[])?;
                                 next_index += 1;
                             }
                             let at = (range.start - span.range.start) as usize;
                             let len = (range.end - range.start) as usize;
-                            visit(range_idx, &span_bytes[at..at + len])?;
-                            next_index = range_idx + 1;
+                            visit(range_index, &span_bytes[at..at + len])?;
+                            next_index = range_index + 1;
                         }
                     } else {
                         let span_len = span.range.end - span.range.start;
                         let mut visited: Result<(), IndexError> = Ok(());
                         let mut visit_warm = |span_bytes: &[u8]| {
-                            visited =
-                                non_empty[span.members.clone()]
-                                    .iter()
-                                    .try_for_each(|&range_idx| {
-                                        while next_index < range_idx {
-                                            visit(next_index, &[])?;
-                                            next_index += 1;
-                                        }
-                                        let range = &ranges[range_idx];
-                                        let at = (range.start - span.range.start) as usize;
-                                        let len = (range.end - range.start) as usize;
-                                        visit(range_idx, &span_bytes[at..at + len])?;
-                                        next_index = range_idx + 1;
-                                        Ok(())
-                                    });
+                            visited = non_empty[span.members.clone()].iter().try_for_each(
+                                |&range_index| {
+                                    while next_index < range_index {
+                                        visit(next_index, &[])?;
+                                        next_index += 1;
+                                    }
+                                    let range = &ranges[range_index];
+                                    let at = (range.start - span.range.start) as usize;
+                                    let len = (range.end - range.start) as usize;
+                                    visit(range_index, &span_bytes[at..at + len])?;
+                                    next_index = range_index + 1;
+                                    Ok(())
+                                },
+                            );
                         };
                         if self
                             .source
@@ -1741,12 +1739,12 @@ impl SeedFile {
             return Ok(());
         }
 
-        if hint {
-            let mut hints: Vec<(u64, u64)> = spans
-                .iter()
-                .map(|span| (span.range.start, span.range.end))
-                .collect();
-            will_need_ranges(self.source.as_ref(), &mut hints);
+        if hint && cold_spans > 0 {
+            let cold = spans.iter().filter(|span| span.has_unverified);
+            hint_sorted(
+                self.source.as_ref(),
+                cold.map(|span| (span.range.start, span.range.end)),
+            );
         }
 
         let mut buffer = Vec::new();
@@ -1775,16 +1773,16 @@ impl SeedFile {
                 for (offset, page_slice) in full_bytes.chunks(page_bytes as usize).enumerate() {
                     self.check_page_crc(check, first_page + offset, page_slice, what)?;
                 }
-                for &range_idx in &non_empty[members] {
-                    while next_index < range_idx {
+                for &range_index in &non_empty[members] {
+                    while next_index < range_index {
                         visit(next_index, &[])?;
                         next_index += 1;
                     }
-                    let range = &ranges[range_idx];
+                    let range = &ranges[range_index];
                     let at = (range.start - full_start) as usize;
                     let len = (range.end - range.start) as usize;
-                    visit(range_idx, &full_bytes[at..at + len])?;
-                    next_index = range_idx + 1;
+                    visit(range_index, &full_bytes[at..at + len])?;
+                    next_index = range_index + 1;
                 }
                 span_idx += 1;
                 continue;
@@ -1841,9 +1839,7 @@ impl SeedFile {
                     }
                 };
                 if items_end - items_start > 1 {
-                    for item_pos in
-                        items_start..(items_start + 2 * PREFETCH_AHEAD).min(items_end)
-                    {
+                    for item_pos in items_start..(items_start + 2 * PREFETCH_AHEAD).min(items_end) {
                         prefetch_trailer(item_pos);
                     }
                     for item_pos in items_start..(items_start + PREFETCH_AHEAD).min(items_end) {
@@ -1862,36 +1858,39 @@ impl SeedFile {
                         if item_pos + PREFETCH_AHEAD < items_end {
                             prefetch_payload(item_pos + PREFETCH_AHEAD);
                         }
-                        let range_idx = non_empty[item_pos];
-                        let range = &ranges[range_idx];
-                        let first_page = ((range.start - section.start) >> self.page_bits) as usize;
-                        let last_page =
-                            ((range.end - 1 - section.start) >> self.page_bits) as usize;
-                        for page in first_page..=last_page {
-                            if !check.verified.is_verified(page) {
-                                let p_start = section.start + ((page as u64) << self.page_bits);
-                                let p_end = (p_start + page_bytes).min(section.end);
-                                let at = (p_start - span.range.start) as usize;
-                                let len = (p_end - p_start) as usize;
-                                let page_slice = &span_bytes[at..at + len];
-                                self.check_page_crc(check, page, page_slice, what)?;
-                                if page == first_page
-                                    && let Some(slot) = slots.get(range_idx)
-                                    && !slot.check_trailer(page_slice)
-                                {
-                                    return Err(IndexError::format("seeds bucket start table"));
+                        let range_index = non_empty[item_pos];
+                        let range = &ranges[range_index];
+                        if span.has_unverified {
+                            let first_page =
+                                ((range.start - section.start) >> self.page_bits) as usize;
+                            let last_page =
+                                ((range.end - 1 - section.start) >> self.page_bits) as usize;
+                            for page in first_page..=last_page {
+                                if !check.verified.is_verified(page) {
+                                    let p_start = section.start + ((page as u64) << self.page_bits);
+                                    let p_end = (p_start + page_bytes).min(section.end);
+                                    let at = (p_start - span.range.start) as usize;
+                                    let len = (p_end - p_start) as usize;
+                                    let page_slice = &span_bytes[at..at + len];
+                                    self.check_page_crc(check, page, page_slice, what)?;
+                                    if page == first_page
+                                        && let Some(slot) = slots.get(range_index)
+                                        && !slot.check_trailer(page_slice)
+                                    {
+                                        return Err(IndexError::format("seeds bucket start table"));
+                                    }
+                                    check.verified.mark_verified(page);
                                 }
-                                check.verified.mark_verified(page);
                             }
                         }
-                        while next_index < range_idx {
+                        while next_index < range_index {
                             visit(next_index, &[])?;
                             next_index += 1;
                         }
                         let at = (range.start - span.range.start) as usize;
                         let len = (range.end - range.start) as usize;
-                        visit(range_idx, &span_bytes[at..at + len])?;
-                        next_index = range_idx + 1;
+                        visit(range_index, &span_bytes[at..at + len])?;
+                        next_index = range_index + 1;
                     }
                     Ok(())
                 });
@@ -1986,25 +1985,25 @@ impl SeedFile {
                             self.check_page_crc(check, first_page + offset, page_slice, what)?;
                         }
                         let mut checked_page = None;
-                        for &range_idx in &non_empty[items.clone()] {
-                            while next_index < range_idx {
+                        for &range_index in &non_empty[items.clone()] {
+                            while next_index < range_index {
                                 visit(next_index, &[])?;
                                 next_index += 1;
                             }
-                            let range = &ranges[range_idx];
+                            let range = &ranges[range_index];
                             let at = (range.start - full_span.start) as usize;
                             let len = (range.end - range.start) as usize;
                             let slice = &span_bytes[at..at + len];
                             if checked_page != Some(range.start)
-                                && let Some(slot) = slots.get(range_idx)
+                                && let Some(slot) = slots.get(range_index)
                             {
                                 if !slot.check_trailer(slice) {
                                     return Err(IndexError::format("seeds bucket start table"));
                                 }
                                 checked_page = Some(range.start);
                             }
-                            visit(range_idx, slice)?;
-                            next_index = range_idx + 1;
+                            visit(range_index, slice)?;
+                            next_index = range_index + 1;
                         }
                     }
                 }

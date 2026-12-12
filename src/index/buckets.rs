@@ -197,16 +197,10 @@ impl<'a> SketchBucket<'a> {
         let bits = self.bits;
         let low_bits = self.low_bits;
         let group = check >> low_bits;
-        // The seeds of a high part follow the zero that ends the group before it.
-        let position = match group.checked_sub(1) {
-            None => 0,
-            Some(before) => select(bits, 0, self.upper_bits, before, false)? + 1,
-        };
-        let start_place = position.checked_sub(group)?;
-        let group_len = count_ones_run(bits, position, self.upper_bits);
-        if group_len == 0 {
+        if group >= self.upper_bits - u64::from(self.seeds) {
             return None;
         }
+        let (start_place, group_len) = select_zero_run(bits, self.upper_bits, group)?;
         let wanted = check & ((1u64 << low_bits) - 1);
         let low_stride = u64::from(low_bits);
         if group_len < GROUP_BINARY_SEARCH_MIN {
@@ -721,17 +715,8 @@ impl<'a> LocatorBucket<'a> {
     }
 }
 
-/// Bit position (0..64) of the 0-based `rank`-th set bit in `word`.
-#[inline]
-#[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
-fn select_in_word(word: u64, rank: u32) -> u32 {
-    // SAFETY: `bmi2` target feature is enabled at compile time.
-    unsafe { std::arch::x86_64::_pdep_u64(1u64 << rank, word) }.trailing_zeros()
-}
-
 /// Branchless broadword (SWAR) bit position (0..64) of the 0-based `rank`-th set bit in `word`.
 #[inline]
-#[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
 fn select_in_word(word: u64, mut rank: u32) -> u32 {
     let s2 = word - ((word >> 1) & 0x5555_5555_5555_5555);
     let s4 = (s2 & 0x3333_3333_3333_3333) + ((s2 >> 2) & 0x3333_3333_3333_3333);
@@ -792,6 +777,64 @@ fn mask_bits(width: u32) -> u64 {
     } else {
         (1u64 << width) - 1
     }
+}
+
+/// The first seed and length of a nonempty unary group.
+#[inline]
+fn select_zero_run(bits: &[u8], upper_bits: u64, group: u64) -> Option<(u64, u64)> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("popcnt") {
+        // SAFETY: the CPU supports popcnt.
+        return unsafe { zero_run_popcnt(bits, upper_bits, group) };
+    }
+    zero_run_scalar(bits, upper_bits, group)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+fn zero_run_popcnt(bits: &[u8], upper_bits: u64, group: u64) -> Option<(u64, u64)> {
+    zero_run_scalar(bits, upper_bits, group)
+}
+
+#[inline(always)]
+fn zero_run_scalar(bits: &[u8], upper_bits: u64, group: u64) -> Option<(u64, u64)> {
+    if group == 0 {
+        let length = count_ones_run(bits, 0, upper_bits);
+        return (length > 0).then_some((0, length));
+    }
+    let mut left = group;
+    let mut offset = 0;
+    while offset < upper_bits {
+        let raw = read_word_padded(bits, (offset / 8) as usize);
+        let width = (upper_bits - offset).min(64) as u32;
+        let zeros = !raw & mask_bits(width);
+        let count = u64::from(zeros.count_ones());
+        if left > count {
+            left -= count;
+            offset += 64;
+            continue;
+        }
+        let bit = if left == 1 {
+            zeros.trailing_zeros()
+        } else {
+            select_in_word(zeros, (left - 1) as u32)
+        };
+        let start = offset + u64::from(bit + 1);
+        let available = width - bit - 1;
+        let mut length = 0;
+        if available > 0 {
+            let tail = raw >> (bit + 1);
+            if tail & 1 == 0 {
+                return None;
+            }
+            length = u64::from(tail.trailing_ones().min(available));
+        }
+        if length == u64::from(available) && start + length < upper_bits {
+            length += count_ones_run(bits, start + length, upper_bits);
+        }
+        return (length > 0).then_some((start - group, length));
+    }
+    None
 }
 
 /// Number of consecutive 1-bits starting at bit `start` before `end`, using word-level scans.
@@ -1205,6 +1248,41 @@ mod tests {
         encode_locator_bucket(&[], &[], &[], &mut empty_loc);
         assert!(empty_loc.is_empty());
         assert!(LocatorBucket::decode(&empty_loc).is_ok());
+    }
+
+    #[test]
+    fn unary_groups_match() {
+        for prefix in 0..64 {
+            let lengths = [prefix, 0, 1, 0, 63, 64, 65, 130, 0, 0, 3];
+            let mut bits = Vec::new();
+            let mut writer = BitWriter::new(&mut bits);
+            let mut upper = 0;
+            for length in lengths {
+                for _ in 0..length {
+                    writer.push(1, 1);
+                }
+                writer.push(0, 1);
+                upper += length + 1;
+            }
+            writer.push(u64::MAX, 57);
+            writer.finish();
+            for group in 0..=lengths.len() as u64 {
+                let position = if group == 0 {
+                    0
+                } else {
+                    select(&bits, 0, upper, group - 1, false).unwrap() + 1
+                };
+                let length = count_ones_run(&bits, position, upper);
+                let expected = (length > 0).then_some((position - group, length));
+                assert_eq!(zero_run_scalar(&bits, upper, group), expected);
+                assert_eq!(select_zero_run(&bits, upper, group), expected);
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("popcnt") {
+                    // SAFETY: the CPU supports popcnt.
+                    assert_eq!(unsafe { zero_run_popcnt(&bits, upper, group) }, expected);
+                }
+            }
+        }
     }
 
     #[test]

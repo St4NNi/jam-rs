@@ -35,8 +35,10 @@ fn check_layout(lengths: &[u64], page_bits: u32) {
     let part_bytes = part.len() as u64;
     let decoded = PartTable::decode(&encoded, page_bits, lengths.len(), pages, part_bytes).unwrap();
     assert_eq!(decoded, table);
+    let mut cursor = 0;
     for (bucket, bytes) in expected.iter().enumerate() {
         let slot = decoded.locate(bucket).unwrap();
+        assert_eq!(decoded.locate_from(bucket, &mut cursor).unwrap(), slot);
         let fits = bytes.len() as u64 <= page_bytes;
         if fits && !slot.pages.is_empty() {
             assert_eq!(

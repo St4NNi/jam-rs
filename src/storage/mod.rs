@@ -217,13 +217,17 @@ const HINT_LIMIT: u64 = 2 << 20;
 /// close together by its read cost. It never changes what is read.
 pub fn will_need_ranges(source: &dyn ReadAt, ranges: &mut [(u64, u64)]) {
     ranges.sort_unstable();
+    hint_sorted(source, ranges.iter().copied());
+}
+
+pub(crate) fn hint_sorted(source: &dyn ReadAt, ranges: impl Iterator<Item = (u64, u64)>) {
     let cost = source.read_cost();
     let (gap, limit) = (
         cost.join_gap().max(HINT_GAP),
         cost.join_limit().max(HINT_LIMIT),
     );
     let mut joined: Option<(u64, u64)> = None;
-    for &(start, end) in ranges.iter() {
+    for (start, end) in ranges {
         match &mut joined {
             Some(last)
                 if start <= last.1.saturating_add(gap) && end.max(last.1) - last.0 <= limit =>
