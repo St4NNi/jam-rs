@@ -1826,7 +1826,7 @@ fn count_and_rank(
         .map(|input| input.seeds.main_seed_count())
         .sum();
     let main_bits = choose_slice_bits(est_main, max_main_bits);
-    count_tier(active, false, main_bits, &main_seeds, &counter, pool)?;
+    count_tier(active, false, main_bits, &main_seeds, &counter, base_id, pool)?;
     let max_ov_bits = active
         .iter()
         .map(|input| input.seeds.overflow_bucket_bits())
@@ -1838,7 +1838,7 @@ fn count_and_rank(
             .map(|input| input.seeds.overflow_seed_count())
             .sum();
         let ov_bits = choose_slice_bits(est_ov, max_ov_bits.min(10));
-        count_tier(active, true, ov_bits, &overflow_seeds, &counter, pool)?;
+        count_tier(active, true, ov_bits, &overflow_seeds, &counter, base_id, pool)?;
     }
     for input in active {
         input.clear_prefetch();
@@ -1857,6 +1857,7 @@ fn count_tier(
     slice_bits: u32,
     seed_counter: &AtomicU64,
     counter: &ColorCounter,
+    entries: u32,
     pool: &rayon::ThreadPool,
 ) -> Result<(), IndexError> {
     let slices = 1usize << slice_bits;
@@ -1890,7 +1891,7 @@ fn count_tier(
                     }
                     if merged_entries.len() > 1 {
                         encoded.clear();
-                        encode_color_set(&merged_entries, &mut encoded);
+                        encode_color_set(&merged_entries, entries, &mut encoded);
                         local.add(&encoded, 1);
                     }
                     Ok(())
@@ -2128,7 +2129,7 @@ fn encode_sketch_slice(
                 merged_entries[0]
             } else {
                 set_bytes.clear();
-                encode_color_set(&merged_entries, &mut set_bytes);
+                encode_color_set(&merged_entries, colors.entries(), &mut set_bytes);
                 colors
                     .lookup(&set_bytes)
                     .ok_or_else(|| IndexError::format("a color set changed between two reads"))?
@@ -3758,8 +3759,8 @@ mod tests {
         let seeds_4 = AtomicU64::new(0);
         let counter_1 = ColorCounter::new();
         let counter_4 = ColorCounter::new();
-        count_tier(&active, false, 4, &seeds_1, &counter_1, &pool_1).unwrap();
-        count_tier(&active, false, 4, &seeds_4, &counter_4, &pool_4).unwrap();
+        count_tier(&active, false, 4, &seeds_1, &counter_1, 24, &pool_1).unwrap();
+        count_tier(&active, false, 4, &seeds_4, &counter_4, 24, &pool_4).unwrap();
         assert_eq!(
             seeds_4.load(Ordering::Relaxed),
             seeds_1.load(Ordering::Relaxed)

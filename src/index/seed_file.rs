@@ -2083,23 +2083,38 @@ fn check_sections(
     Ok(())
 }
 
-/// Appends a multi-entry color set (entries ascending and distinct) in its file encoding: the
-/// count, then the gap before each entry, all varints.
-pub(crate) fn encode_color_set(entries: &[u32], out: &mut Vec<u8>) {
+/// Appends a multi-entry color set (members ascending, distinct and below `entries`) in its file
+/// encoding: the count, then the gap before each member, all varints; or, only when that is
+/// shorter, a zero byte and a bitmap of one bit per entry of the shard, the lowest bit first.
+pub(crate) fn encode_color_set(members: &[u32], entries: u32, out: &mut Vec<u8>) {
+    let start = out.len();
     let mut buffer = [0u8; 10];
     let mut put = |value: u64| {
         let used = value.encode_var(&mut buffer);
         out.extend_from_slice(&buffer[..used]);
     };
-    put(entries.len() as u64);
+    put(members.len() as u64);
     let mut next = 0u64;
-    for &entry in entries {
-        put(u64::from(entry) - next);
-        next = u64::from(entry) + 1;
+    for &member in members {
+        put(u64::from(member) - next);
+        next = u64::from(member) + 1;
+    }
+    let dense = 1 + entries.div_ceil(8) as usize;
+    if dense < out.len() - start {
+        out.truncate(start);
+        out.resize(start + dense, 0);
+        for &member in members {
+            out[start + 1 + member as usize / 8] |= 1 << (member % 8);
+        }
     }
 }
 
+/// Appends the members of a color set of a shard of `entries` entries to `out`, ascending; `None`
+/// when `bytes` are no valid encoding.
 fn decode_color_set(bytes: &[u8], entries: u64, out: &mut Vec<u32>) -> Option<()> {
+    if let Some((0, bitmap)) = bytes.split_first() {
+        return decode_bitmap(bitmap, entries, out);
+    }
     let (count, mut at) = u64::decode_var(bytes)?;
     let mut next = 0u64;
     for _ in 0..count {
@@ -2110,4 +2125,90 @@ fn decode_color_set(bytes: &[u8], entries: u64, out: &mut Vec<u32>) -> Option<()
         next = entry + 1;
     }
     (at == bytes.len() && count > 0).then_some(())
+}
+
+/// Appends the members of a dense color set, one bit per entry of `entries`, to `out`: at least
+/// two, and no bit set past the last entry.
+fn decode_bitmap(bitmap: &[u8], entries: u64, out: &mut Vec<u32>) -> Option<()> {
+    let tail = entries % 8;
+    if bitmap.len() as u64 != entries.div_ceil(8) || (tail > 0 && *bitmap.last()? >> tail != 0) {
+        return None;
+    }
+    let first = out.len();
+    let (words, rest) = bitmap.as_chunks::<8>();
+    let mut last = [0u8; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    for (index, word) in words.iter().chain([&last]).enumerate() {
+        let mut word = u64::from_le_bytes(*word);
+        while word != 0 {
+            let member = index as u64 * 64 + u64::from(word.trailing_zeros());
+            out.push(u32::try_from(member).ok()?);
+            word &= word - 1;
+        }
+    }
+    (out.len() - first >= 2).then_some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The encoding of `members` in a shard of `entries` entries, checked to decode back. Both
+    /// sides start after other bytes, which stay.
+    fn encoded(members: &[u32], entries: u32) -> Vec<u8> {
+        let mut bytes = vec![7];
+        encode_color_set(members, entries, &mut bytes);
+        let mut decoded = vec![9];
+        decode_color_set(&bytes[1..], u64::from(entries), &mut decoded).unwrap();
+        assert_eq!((bytes[0], decoded[0]), (7, 9));
+        assert_eq!(decoded[1..], *members);
+        bytes.split_off(1)
+    }
+
+    /// The bitmap replaces the gaps only when it is strictly shorter, so a tie keeps the gaps.
+    #[test]
+    fn dense_only_shorter() {
+        for (entries, tie) in [(1_000, 125), (100, 13)] {
+            // Members 0, 1, 2 and on take a count byte and a zero gap byte each.
+            let gaps = encoded(&(0..tie).collect::<Vec<_>>(), entries);
+            let bitmap = encoded(&(0..=tie).collect::<Vec<_>>(), entries);
+            let length = 1 + entries.div_ceil(8) as usize;
+            assert_eq!((gaps[0], gaps.len()), (tie as u8, length));
+            assert_eq!((bitmap[0], bitmap.len()), (0, length));
+        }
+    }
+
+    /// Dense sets read back ascending across byte and word ends, up to the last entry in a
+    /// partial last byte and word (130 entries) or a full last byte in a partial word (1,000).
+    #[test]
+    fn dense_sets_ascending() {
+        for entries in [130, 1_000] {
+            let members: Vec<u32> = (0..entries).filter(|member| member % 3 != 1).collect();
+            assert_eq!(members.last(), Some(&(entries - 1)));
+            assert_eq!(encoded(&members, entries)[0], 0);
+        }
+    }
+
+    /// Dense sets of a wrong length, with a bit past the last entry, or of fewer than two members
+    /// are rejected.
+    #[test]
+    fn dense_damage_rejected() {
+        let bitmap = encoded(&(0..60).collect::<Vec<_>>(), 100);
+        assert_eq!(bitmap[0], 0);
+        let rejected = |bytes: &[u8]| decode_color_set(bytes, 100, &mut Vec::new()).is_none();
+        assert!(rejected(&bitmap[..13]));
+        assert!(rejected(&[&bitmap[..], &[0]].concat()));
+        // Entry 100 would be bit 4 of the last byte, which holds entries 96 to 99.
+        let mut past = bitmap.clone();
+        past[13] |= 1 << 4;
+        assert!(rejected(&past));
+        let mut few = vec![0u8; 14];
+        assert!(rejected(&few));
+        few[3] = 1;
+        assert!(rejected(&few));
+        few[5] = 4;
+        let mut two = Vec::new();
+        decode_color_set(&few, 100, &mut two).unwrap();
+        assert_eq!(two, [16, 34]);
+    }
 }

@@ -1438,7 +1438,7 @@ mod tests {
         let encoded: Vec<Vec<u8>> = (multi_sets.iter())
             .map(|set| {
                 let mut bytes = Vec::new();
-                encode_color_set(set, &mut bytes);
+                encode_color_set(set, TEST_ENTRIES, &mut bytes);
                 bytes
             })
             .collect();
@@ -2142,7 +2142,7 @@ mod tests {
             let encoded_sets: Vec<Vec<u8>> = (multi_sets.iter())
                 .map(|set| {
                     let mut bytes = Vec::new();
-                    encode_color_set(set, &mut bytes);
+                    encode_color_set(set, TEST_ENTRIES, &mut bytes);
                     bytes
                 })
                 .collect();

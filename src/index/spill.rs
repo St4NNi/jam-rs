@@ -691,7 +691,7 @@ fn count_color_sets(
                             seeds += 1;
                             if set_entries.len() > 1 {
                                 encoded.clear();
-                                encode_color_set(set_entries, encoded);
+                                encode_color_set(set_entries, entries as u32, encoded);
                                 local.add(encoded, 1);
                             }
                             for rec in group {
@@ -851,7 +851,7 @@ fn encode_unit(
                 entries[0]
             } else {
                 set.clear();
-                encode_color_set(entries, &mut set);
+                encode_color_set(entries, colors.entries(), &mut set);
                 colors
                     .lookup(&set)
                     .ok_or_else(|| IndexError::format("a color set changed between two reads"))?

@@ -581,6 +581,11 @@ impl ColorTable {
         self.locs.len()
     }
 
+    /// The entries of the shard: the ids below are its singletons, and its sets encode against it.
+    pub(crate) fn entries(&self) -> u32 {
+        self.base_id
+    }
+
     /// Encoded bytes of the multi-entry color set at `rank`.
     #[inline]
     pub(crate) fn get(&self, rank: usize) -> &[u8] {

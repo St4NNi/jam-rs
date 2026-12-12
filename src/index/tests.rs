@@ -329,6 +329,58 @@ fn splits_equal_direct() {
     assert!(error.unwrap_err().to_string().contains("used twice"));
 }
 
+/// Color sets switch between gaps and bitmaps with the entries of their shard: parts of 8
+/// entries hold bitmaps only, a whole of 24 both. Merged parts and a split whole equal direct
+/// builds, and pinned and ordinary reads of every set of the whole agree.
+#[test]
+fn dense_sets_resharded() {
+    let directory = tempfile::tempdir().unwrap();
+    let entries = generated_entries(24);
+    let inputs = write_entries(directory.path(), &entries);
+    let options = options(directory.path(), 2);
+    let whole = directory.path().join("whole.jam");
+    build_shard(&inputs, &whole, &options).unwrap();
+    let parts: Vec<PathBuf> = (0..3)
+        .map(|part| {
+            let path = directory.path().join(format!("part{part}.jam"));
+            build_shard(&inputs[8 * part..8 * part + 8], &path, &options).unwrap();
+            path
+        })
+        .collect();
+    let merged = directory.path().join("merged");
+    let options_of = |split| reshard_options(directory.path(), split, false);
+    let index = reshard(&parts, &merged, &options_of(Split::Shards(1))).unwrap();
+    assert_same_shard(&whole, &merged.join(&index.shards[0].file));
+    let split = directory.path().join("split");
+    let index = reshard(
+        std::slice::from_ref(&whole),
+        &split,
+        &options_of(Split::Shards(3)),
+    );
+    for (number, record) in index.unwrap().shards.iter().enumerate() {
+        let range = record.first_entry as usize..(record.first_entry + record.entries) as usize;
+        let direct = directory.path().join(format!("direct{number}.jam"));
+        build_shard(&inputs[range], &direct, &options).unwrap();
+        assert_same_shard(&direct, &split.join(&record.file));
+    }
+    let shard = Shard::open(&whole).unwrap();
+    let ids: Vec<ColorSetId> = (24..shard.manifest().color_sets as u32)
+        .map(ColorSetId)
+        .collect();
+    let read = shard.seed_file().read_color_sets(ids.clone()).unwrap();
+    let pinned = shard.seed_file().extract_pinned_colors().unwrap();
+    let (mut members, mut bytes, mut dense) = (Vec::new(), Vec::new(), 0);
+    for &id in &ids {
+        members.clear();
+        pinned.decode_into(id, &mut members).unwrap();
+        assert_eq!(read.entries(id), Some(&members[..]));
+        bytes.clear();
+        seed_file::encode_color_set(&members, 24, &mut bytes);
+        dense += usize::from(bytes[0] == 0);
+    }
+    assert!(dense > 0 && dense < ids.len(), "{dense} of {}", ids.len());
+}
+
 #[test]
 fn forced_bucket_bits() {
     let directory = tempfile::tempdir().unwrap();
