@@ -160,8 +160,14 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
                 _mm256_setzero_si256()
             },
         };
-        // With a zero base only a new global maximum can cross the upper limit.
-        if BEST && base == 0 && best.score <= rebase.limits().high {
+        // Only a match can add score, and each consumes a query base. A nonnegative
+        // rebase can only lower the offset. Keep sentinel checks and forced test shifts.
+        let bounded = query.len().saturating_mul(config.match_score as usize) <= i16::MAX as usize;
+        #[cfg(test)]
+        let bounded = bounded && super::rebased::TEST_HOOKS.get().limits.is_none();
+        if bounded && !rebase.check_low {
+            fill_span_blocks::<TRACEBACK, BEST, false, false>(&span, start, end, &mut stats, best);
+        } else if BEST && base == 0 && best.score <= rebase.limits().high {
             fill_span_blocks::<TRACEBACK, BEST, false, false>(&span, start, end, &mut stats, best);
             if best.score > rebase.limits().high {
                 rebase.vector_max = best.score;

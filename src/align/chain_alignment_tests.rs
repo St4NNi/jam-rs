@@ -212,6 +212,113 @@ fn whole_linear_copy() {
 }
 
 #[test]
+fn doubled_flank_agrees() {
+    let mut random = rng(625);
+    let config = BandConfig::default();
+    let mut query = random_bases(&mut random, 1300);
+    let mut contig = [
+        query[512..650].to_vec(),
+        random_bases(&mut random, 65),
+        query[650..788].to_vec(),
+    ]
+    .concat();
+    for clipped in [true, false] {
+        let start = if clipped { 0 } else { 512 };
+        if !clipped {
+            // The local winner at 256 is away from either edge, but the wider band contains
+            // an independent, stronger hit. Taking the first winner would change the CIGAR.
+            contig = vec![b'N'; 1365];
+            query[256..512].fill(b'N');
+            contig[..230].copy_from_slice(&query[..230]);
+            contig[512..555].copy_from_slice(&query[512..555]);
+            contig[838..853].copy_from_slice(&query[773..788]);
+        }
+        let table = QueryTable::new(
+            &query,
+            false,
+            AnchorConfig::default(),
+            ChainConfig::default(),
+        )
+        .unwrap();
+        for strand in [Strand::Forward, Strand::Reverse] {
+            let chain = Chain {
+                strand,
+                score: 100,
+                offsets: vec![0, 261],
+                anchors: vec![
+                    Anchor {
+                        query: 512,
+                        contig: start,
+                        strand,
+                    },
+                    Anchor {
+                        query: 773,
+                        contig: start + 326,
+                        strand,
+                    },
+                ],
+            };
+            let window = if strand.is_reverse() {
+                reverse_complement(&contig)
+            } else {
+                contig.clone()
+            };
+            let geometry = ChainGeometry::new(&chain, window.len() as u64, &table, config, 512);
+            assert_eq!(geometry.margin, 129);
+            let small = geometry.stretch(256);
+            let large = geometry.stretch(512);
+            assert_eq!(geometry.covers_band(&small, &large), clipped);
+            let reference = |s: &Stretch| {
+                let (lo, hi) = if strand.is_reverse() {
+                    (
+                        window.len() - s.contig_high as usize,
+                        window.len() - s.contig_low as usize,
+                    )
+                } else {
+                    (s.contig_low as usize, s.contig_high as usize)
+                };
+                let input = AlignmentInput {
+                    query: &query[s.query_start as usize..(s.query_start + s.query_span) as usize],
+                    contig: &window[lo..hi],
+                    query_offset: s.query_start,
+                    contig_offset: lo as u64 + 11,
+                };
+                let scores = AlignmentConfig {
+                    band_width: geometry.band,
+                    diagonal_offset: start as i64 - s.contig_low as i64 - s.left as i64
+                        + geometry.centre,
+                    ..config.alignment
+                };
+                AlignmentWorkspace::scalar()
+                    .align(input, strand, scores)
+                    .unwrap()
+            };
+            let expected = reference(&large);
+            let earlier = reference(&small);
+            assert_eq!(earlier == expected, clipped);
+            if !clipped {
+                assert!(earlier.query_interval.start - small.query_start > geometry.margin);
+                assert!(
+                    small.query_start + small.query_span - earlier.query_interval.end
+                        > geometry.margin
+                );
+            }
+            let actual = align_chain(
+                &chain,
+                &window,
+                11,
+                &table,
+                config,
+                &mut AlignmentWorkspace::default(),
+                512,
+            )
+            .unwrap();
+            assert_eq!(actual, Some(expected));
+        }
+    }
+}
+
+#[test]
 fn drift_long_deletion() {
     // A band wider than the drift margin and a chain drifting 1,000 bases: the alignment pairs
     // the whole query with 1,000 contig bases between.

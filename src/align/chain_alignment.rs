@@ -110,18 +110,30 @@ fn align_chain_kernel_with_buf(
     // A window that reaches at most the margin beyond the chain always counts as run into: the
     // chain itself starts within the margin. So the first window reaches past the margin.
     let mut narrow = FIRST_EXTENSION;
+    let mut intermediate = false;
     while narrow <= geometry.margin {
-        narrow = narrow.saturating_mul(4);
+        narrow = narrow.saturating_mul(2);
+        intermediate = !intermediate;
     }
     let mut narrow = narrow.min(geometry.extension);
     loop {
+        let next = narrow.saturating_mul(2).min(geometry.extension);
+        let stretch = geometry.stretch(narrow);
+        // An interior optimum alone cannot exclude a better match in the additional flanks
+        // of the original fourfold step. Only omit rows wholly outside the band.
+        if intermediate && narrow < next && !geometry.covers_band(&stretch, &geometry.stretch(next))
+        {
+            narrow = next;
+            intermediate = false;
+            continue;
+        }
         let Stretch {
             query_start,
             left,
             query_span,
             contig_low,
             contig_high,
-        } = geometry.stretch(narrow);
+        } = stretch;
         let (forward_low, forward_high) = if chain.strand.is_reverse() {
             (
                 window.len() as u64 - contig_high,
@@ -188,7 +200,8 @@ fn align_chain_kernel_with_buf(
         let runs_into_edge = (left < widest.left && aligned_start <= geometry.margin)
             || (right < widest_right && query_span - aligned_end <= geometry.margin);
         if runs_into_edge && narrow < geometry.extension {
-            narrow = narrow.saturating_mul(4).min(geometry.extension);
+            narrow = next;
+            intermediate = !intermediate;
             continue;
         }
         // An alignment of the whole query that stops within an anchor length of both ends is
@@ -439,6 +452,24 @@ impl ChainGeometry {
             band,
             extension: reach.min(length),
         }
+    }
+
+    fn covers_band(&self, inner: &Stretch, outer: &Stretch) -> bool {
+        if self.circular
+            || inner.contig_low != outer.contig_low
+            || inner.contig_high != outer.contig_high
+        {
+            return false;
+        }
+        // In inner coordinates the band is row + diagonal +/- width. At row zero only
+        // column zero may remain on a clipped left edge. Beyond the right edge no cell fits.
+        let diagonal =
+            (self.first_contig - inner.contig_low) as i64 - inner.left as i64 + self.centre;
+        let width = i64::from(self.band);
+        let columns = (inner.contig_high - inner.contig_low) as i64;
+        (inner.left == outer.left || diagonal + width <= 0)
+            && (inner.query_span - inner.left == outer.query_span - outer.left
+                || inner.query_span as i64 + diagonal - width >= columns)
     }
 
     /// The stretch of an alignment that may extend by `extension` query bases beyond the chain.

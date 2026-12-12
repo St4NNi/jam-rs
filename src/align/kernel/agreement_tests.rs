@@ -253,6 +253,32 @@ fn scores_filled_first() {
 }
 
 #[test]
+fn score_bound_agrees() {
+    let mut random = rng(761);
+    for match_score in [2, 7, 127] {
+        let limit = (i16::MAX as i32 / match_score) as usize;
+        let bases = random_bases(&mut random, limit + 1);
+        for length in [limit, limit + 1] {
+            let query = &bases[..length];
+            for max_cells in [4096, usize::MAX] {
+                let config = AlignmentConfig {
+                    match_score,
+                    max_cells,
+                    band_width: 32,
+                    ..Default::default()
+                };
+                let aligned = assert_paths_agree(query, query, Strand::Forward, config).unwrap();
+                assert_eq!(aligned.score, length as i32 * match_score);
+                let mut changed = query.to_vec();
+                changed[length / 2] = b'N';
+                let reverse = crate::seeds::reverse_complement(&changed);
+                assert_paths_agree(query, &reverse, Strand::Reverse, config).unwrap();
+            }
+        }
+    }
+}
+
+#[test]
 fn base_shifts_exact() {
     if !avx2() {
         return;
