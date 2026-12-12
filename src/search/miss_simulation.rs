@@ -179,7 +179,13 @@ struct Losses {
     dropped: u64,
 }
 
-fn measure(change: Change, length: usize, identity: f64, one_mismatch: bool, trials: u64) {
+fn measure(
+    change: Change,
+    length: usize,
+    identity: f64,
+    one_mismatch: bool,
+    trials: u64,
+) -> Losses {
     let scheme = SeedScheme::default();
     let seeder = Seeder::new(scheme).unwrap();
     let model = MissModel::new(scheme, usize::from(one_mismatch)).unwrap();
@@ -209,6 +215,7 @@ fn measure(change: Change, length: usize, identity: f64, one_mismatch: bool, tri
         losses.dropped,
         bound.seed_miss_bound(),
     );
+    losses
 }
 
 /// Prints, per change, identity, query length and lookup mode: trials, entries without a seed
@@ -238,6 +245,20 @@ fn adversarial_losses() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn repeat_worker_stack() {
+    // Less headroom exposes a histogram per split without depending on which jobs get stolen.
+    for (stack, trials, unseeded) in [(2 * 1024 * 1024, 500, 119), (192 * 1024, 50, 12)] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .stack_size(stack)
+            .build()
+            .unwrap();
+        let losses = pool.install(|| measure(Change::Repeat(100), 1_000, 0.95, true, trials));
+        assert_eq!((losses.unseeded, losses.dropped), (unseeded, 0));
     }
 }
 

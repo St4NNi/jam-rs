@@ -106,6 +106,8 @@ pub(crate) fn sort_keys<T: Copy>(records: &mut [T], scratch: &mut Vec<T>, key: i
     }
 }
 
+// Inlining makes each recursive Rayon split reserve the 48 KiB histogram, even before a leaf.
+#[inline(never)]
 fn sort_digits<T: Copy, const BUCKETS: usize, const PASSES: usize>(
     records: &mut [T],
     scratch: &mut Vec<T>,
