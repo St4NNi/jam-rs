@@ -1,16 +1,16 @@
-//! Split-block Bloom filters for screening stored keys by bucket range.
-//! Each filter starts on its own page in the mapped `.jamfilter` file.
+//! Split-block Bloom filters with exact endpoint exceptions for screen queries.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
 #[cfg(target_arch = "x86_64")]
 use crate::index::{BLOOM_SALTS as SALTS, bloom_hash};
-use crate::index::{IndexError, SEED_HEADER_BYTES, SeedFile, bloom_place, tagged_key};
-use crate::seeds::KeyWidths;
+use crate::index::{IndexError, OverflowFilter, SEED_HEADER_BYTES, SeedFile, bloom_place};
+use crate::seeds::{KeyWidths, SeedScheme};
 use crate::storage::{LocalFile, MappedFile, ReadAt};
 use rayon::prelude::*;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Bits of the filter per stored seed: about one false hit in 185 missing keys.
@@ -29,7 +29,7 @@ const CHUNK_BUCKETS: u32 = 4096;
 
 const EXTENSION: &str = "jamfilter";
 const MAGIC: [u8; 8] = *b"JAMFILT1";
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 /// Bytes of the file header; a copy of the seeds file header of the index follows, then the table
 /// of filters (offset and CRC-32 of each, 16 bytes), then the filters, each on its own page, as
 /// blocks of eight little-endian words.
@@ -49,6 +49,9 @@ pub struct KeyFilter {
     blocks: Blocks,
     layout: Layout,
     use_avx2: bool,
+    scheme: SeedScheme,
+    overflow: Arc<OverflowFilter>,
+    exceptions: Vec<u64>,
 }
 
 /// Detects whether this CPU supports AVX2 at runtime.
@@ -125,13 +128,22 @@ impl Layout {
     }
 
     /// The layout of the filters of the shard with the seeds `seed_file`.
-    fn of_shard(seed_file: &SeedFile) -> Result<Self, IndexError> {
-        Self::of(
-            seed_file.seed_count(),
+    fn of_shard(seed_file: &SeedFile, count: u64) -> Result<Self, IndexError> {
+        let invalid = || IndexError::Input("invalid filter dimensions".into());
+        let mut layout = Self::of(
+            seed_file
+                .main_seed_count()
+                .checked_sub(count)
+                .ok_or_else(invalid)?,
             seed_file.bucket_bits(),
             seed_file.widths(),
         )
-        .ok_or_else(|| IndexError::Input("too many seeds for a filter".into()))
+        .ok_or_else(invalid)?;
+        layout.file_bytes = layout
+            .file_bytes
+            .checked_add(count.checked_mul(8).ok_or_else(invalid)?)
+            .ok_or_else(invalid)?;
+        Ok(layout)
     }
 
     /// Capture routing once per probe loop. A shift of 64 only occurs with one filter,
@@ -161,18 +173,29 @@ struct Identity {
 }
 
 impl KeyFilter {
-    /// Reads every sketch bucket of `seed_file` and adds the key of each stored seed.
+    /// Partition main keys by anchor order and reuse the resident overflow filter.
     pub fn new(seed_file: &SeedFile) -> Result<Self, IndexError> {
-        let layout = Layout::of_shard(seed_file)?;
+        let scheme = seed_file.scheme()?;
+        let exceptions = exceptions(seed_file, scheme)?;
+        let layout = Layout::of_shard(seed_file, exceptions.len() as u64)?;
         let mut blocks = vec![[0; 8]; (layout.filters * layout.blocks) as usize];
-        blocks
-            .par_chunks_mut(layout.blocks as usize)
-            .enumerate()
-            .try_for_each(|(filter, output)| {
-                build_filter(seed_file, &layout, filter as u64, output)
-            })?;
+        let build = |(filter, output): (usize, &mut [[u32; 8]])| {
+            build_filter(seed_file, &layout, filter as u64, output, &exceptions)
+        };
+        let width = layout.blocks as usize;
+        if rayon::current_thread_index().is_some() {
+            blocks
+                .par_chunks_mut(width)
+                .enumerate()
+                .try_for_each(build)?;
+        } else {
+            blocks.chunks_mut(width).enumerate().try_for_each(build)?;
+        }
         Ok(Self {
             blocks: Blocks::Built(blocks),
+            scheme,
+            overflow: Arc::clone(&seed_file.overflow_filter),
+            exceptions,
             layout,
             use_avx2: has_avx2(),
         })
@@ -187,7 +210,8 @@ impl KeyFilter {
 
     /// The size of the filter file of an index with the seeds `seed_file`.
     pub fn file_bytes(seed_file: &SeedFile) -> Result<u64, IndexError> {
-        Ok(Layout::of_shard(seed_file)?.file_bytes)
+        let keys = exceptions(seed_file, seed_file.scheme()?)?;
+        Ok(Layout::of_shard(seed_file, keys.len() as u64)?.file_bytes)
     }
 
     /// Build and replace the filter file atomically so concurrent readers keep valid maps.
@@ -198,7 +222,8 @@ impl KeyFilter {
         limit: u64,
         warn: impl FnOnce(String),
     ) -> Result<PathBuf, IndexError> {
-        let layout = Layout::of_shard(seed_file)?;
+        let exceptions = exceptions(seed_file, seed_file.scheme()?)?;
+        let layout = Layout::of_shard(seed_file, exceptions.len() as u64)?;
         if let Some(warning) = size_warning(layout.file_bytes, limit) {
             warn(warning);
         }
@@ -214,21 +239,32 @@ impl KeyFilter {
         let staged = stage.path().join("filter");
         let file = std::fs::File::create_new(&staged)?;
         file.set_len(layout.file_bytes)?;
-        let crcs = (0..layout.filters)
-            .into_par_iter()
-            .map(|filter| {
-                let mut blocks = vec![[0; 8]; layout.blocks as usize];
-                build_filter(seed_file, &layout, filter, &mut blocks)?;
-                #[cfg(target_endian = "big")]
-                for word in blocks.iter_mut().flatten() {
-                    *word = word.to_le();
-                }
-                let bytes = bytemuck::cast_slice(&blocks);
-                file.write_all_at(bytes, layout.start(filter))?;
-                Ok(crc32fast::hash(bytes))
-            })
-            .collect::<Result<Vec<u32>, IndexError>>()?;
-        file.write_all_at(&header(identity, &layout, &crcs), 0)?;
+        let write = |filter| {
+            let mut blocks = vec![[0; 8]; layout.blocks as usize];
+            build_filter(seed_file, &layout, filter, &mut blocks, &exceptions)?;
+            #[cfg(target_endian = "big")]
+            for word in blocks.iter_mut().flatten() {
+                *word = word.to_le();
+            }
+            let bytes = bytemuck::cast_slice(&blocks);
+            file.write_all_at(bytes, layout.start(filter))?;
+            Ok::<_, IndexError>(crc32fast::hash(bytes))
+        };
+        let crcs = if rayon::current_thread_index().is_some() {
+            (0..layout.filters)
+                .into_par_iter()
+                .map(write)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            (0..layout.filters)
+                .map(write)
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        #[cfg(target_endian = "big")]
+        let exceptions: Vec<_> = exceptions.into_iter().map(u64::to_le).collect();
+        let bytes = bytemuck::cast_slice(&exceptions);
+        file.write_all_at(bytes, layout.start(layout.filters))?;
+        file.write_all_at(&header(identity, &layout, &crcs, bytes), 0)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&staged, &path)?;
@@ -284,8 +320,14 @@ impl KeyFilter {
             }
             map
         };
-        let layout = (Layout::of(wanted.seeds, wanted.bucket_bits, seed_file.widths()))
-            .ok_or_else(|| failed("cannot fit an index of this size"))?;
+        let scheme = seed_file
+            .scheme()
+            .map_err(|error| failed(&error.to_string()))?;
+        let Some(head) = map.get(..HEADER_BYTES) else {
+            return Err(failed("is cut short"));
+        };
+        let count = u64::from_le_bytes(head[52..60].try_into().unwrap());
+        let layout = Layout::of_shard(seed_file, count).map_err(|_| failed("is damaged"))?;
         let crcs = read_header(&map, wanted, &layout).map_err(failed)?;
         if map.len() as u64 != layout.file_bytes {
             return Err(failed("is cut short"));
@@ -294,15 +336,32 @@ impl KeyFilter {
             warn(warning);
         }
         let filter_bytes = (layout.blocks as usize) * BLOCK_BYTES;
-        let intact = crcs.par_iter().enumerate().all(|(filter, &crc)| {
+        let check = |(filter, &crc): (usize, &u32)| {
             let start = layout.start(filter as u64) as usize;
             crc32fast::hash(&map[start..start + filter_bytes]) == crc
-        });
-        if !intact {
+        };
+        let intact = if rayon::current_thread_index().is_some() {
+            crcs.par_iter().enumerate().all(check)
+        } else {
+            crcs.iter().enumerate().all(check)
+        };
+        let tail = &map[layout.start(layout.filters) as usize..];
+        if !intact
+            || (scheme.gate_ranks > 0 && count != 0)
+            || head[44..48] != crc32fast::hash(tail).to_le_bytes()
+            || !tail
+                .as_chunks::<8>()
+                .0
+                .windows(2)
+                .all(|pair| u64::from_le_bytes(pair[0]) < u64::from_le_bytes(pair[1]))
+        {
             return Err(failed("is damaged"));
         }
         Ok(Some(Self {
             blocks: Blocks::Mapped(map),
+            scheme,
+            overflow: Arc::clone(&seed_file.overflow_filter),
+            exceptions: Vec::new(),
             layout,
             use_avx2: has_avx2(),
         }))
@@ -319,9 +378,32 @@ impl KeyFilter {
         self.may_hold_scalar(key)
     }
 
+    /// Only a main key passing the endpoint predicate needs a Bloom probe.
+    #[inline]
+    fn alternate(&self, key: u64) -> Option<bool> {
+        let widths = self.layout.widths;
+        if widths.is_overflow(key) {
+            return Some(self.overflow.may_hold(widths.payload(key)));
+        }
+        if self.scheme.endpoint_wins(key) {
+            return None;
+        }
+        Some(match &self.blocks {
+            Blocks::Built(_) => self.exceptions.binary_search(&key).is_ok(),
+            Blocks::Mapped(map) => map[self.layout.start(self.layout.filters) as usize..]
+                .as_chunks::<8>()
+                .0
+                .binary_search_by_key(&key, |bytes| u64::from_le_bytes(*bytes))
+                .is_ok(),
+        })
+    }
+
     /// Scalar reference block test used on non-AVX2 hosts and in parity tests.
     #[inline]
     fn may_hold_scalar(&self, key: u64) -> bool {
+        if let Some(held) = self.alternate(key) {
+            return held;
+        }
         let layout = &self.layout;
         let filter = layout.routing()(key) as u64;
         let (block, bits) = bloom_place(key, layout.blocks);
@@ -379,6 +461,9 @@ impl KeyFilter {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn may_hold_avx2(&self, key: u64) -> bool {
+        if let Some(held) = self.alternate(key) {
+            return held;
+        }
         let (block, low) = self.probe()(key);
         test_block_avx2(block, low)
     }
@@ -403,27 +488,30 @@ impl KeyFilter {
         const RING: usize = 32;
         let probe = self.probe();
         let prefetch = |key| {
+            if let Some(held) = self.alternate(key) {
+                return Err(held);
+            }
             let (block, low) = probe(key);
             // SAFETY: SSE is available on x86_64 and the block is readable.
             unsafe { _mm_prefetch::<_MM_HINT_T0>(block.as_ptr().cast()) };
-            (block, low)
+            Ok((block, low))
         };
-        let mut ring = [(&[0u8; BLOCK_BYTES], 0); RING];
+        let mut ring = [Err(false); RING];
         let ahead = hashes.len().min(PREFETCH_AHEAD);
         for (slot, &key) in ring.iter_mut().zip(&hashes[..ahead]) {
             *slot = prefetch(key);
         }
         for (index, (&key, &next)) in hashes.iter().zip(&hashes[ahead..]).enumerate() {
             ring[(index + PREFETCH_AHEAD) % RING] = prefetch(next);
-            let (block, low) = ring[index % RING];
-            if test(block, low) {
+            if ring[index % RING].map_or_else(|held| held, |(block, low)| test(block, low)) {
                 record_hit(hits, key);
             }
         }
         let start = hashes.len() - ahead;
         for (offset, &key) in hashes[start..].iter().enumerate() {
-            let (block, low) = ring[(start + offset) % RING];
-            if test(block, low) {
+            if ring[(start + offset) % RING]
+                .map_or_else(|held| held, |(block, low)| test(block, low))
+            {
                 record_hit(hits, key);
             }
         }
@@ -479,40 +567,85 @@ fn size_warning(bytes: u64, limit: u64) -> Option<String> {
     })
 }
 
+/// Collect the complement exhaustively, including fallback seeds from short runs.
+fn exceptions(file: &SeedFile, scheme: SeedScheme) -> Result<Vec<u64>, IndexError> {
+    if scheme.gate_ranks > 0 || usize::from(scheme.k) <= scheme.anchor_bases() + 1 {
+        return Ok(Vec::new());
+    }
+    let count = 1u32 << file.bucket_bits();
+    let collect = |start| {
+        let mut keys = Vec::new();
+        main_keys(file, start..(start + CHUNK_BUCKETS).min(count), |key| {
+            if !scheme.endpoint_wins(key) {
+                keys.push(key);
+            }
+        })?;
+        Ok::<_, IndexError>(keys)
+    };
+    let starts = (0..count).step_by(CHUNK_BUCKETS as usize);
+    let groups = if rayon::current_thread_index().is_some() {
+        (0..count)
+            .into_par_iter()
+            .step_by(CHUNK_BUCKETS as usize)
+            .map(collect)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        starts.map(collect).collect::<Result<Vec<_>, _>>()?
+    };
+    let mut keys: Vec<_> = groups.into_iter().flatten().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    Ok(keys)
+}
+
+fn main_keys(
+    file: &SeedFile,
+    range: std::ops::Range<u32>,
+    mut visit: impl FnMut(u64),
+) -> Result<(), IndexError> {
+    let shift = file.widths().main - file.bucket_bits();
+    let buckets: Vec<_> = range.collect();
+    file.read_sketch_buckets(&buckets, |bucket, part| {
+        let prefix = u64::from(bucket) << shift;
+        part.for_each_check(|_, check| visit(prefix | check));
+        Ok(())
+    })
+}
+
 /// Each task owns its output when there are enough filters to occupy all workers.
 fn build_filter(
     seed_file: &SeedFile,
     layout: &Layout,
     filter: u64,
     blocks: &mut [[u32; 8]],
+    exceptions: &[u64],
 ) -> Result<(), IndexError> {
-    let mut chunks = Vec::new();
-    for overflow in [false, true] {
-        let bucket_bits = if overflow {
-            seed_file.overflow_bucket_bits()
-        } else {
-            seed_file.bucket_bits()
-        };
-        if bucket_bits == 0 {
-            continue;
-        }
-        let total = 1u64 << bucket_bits;
-        let split = total < layout.filters;
-        let count = (total / layout.filters).max(1) as u32;
-        let first = (filter * total / layout.filters) as u32;
-        let check_bits = layout.widths.bits(overflow) - bucket_bits;
-        for start in (first..first + count).step_by(CHUNK_BUCKETS as usize) {
-            chunks.push(FilterChunk {
-                overflow,
-                check_bits,
-                split,
-                buckets: start..(start + CHUNK_BUCKETS).min(first + count),
-            });
-        }
-    }
-    if layout.filters >= rayon::current_num_threads() as u64 {
+    let count = (1u32 << seed_file.bucket_bits()) / layout.filters as u32;
+    let first = filter as u32 * count;
+    let chunks: Vec<_> = (first..first + count)
+        .step_by(CHUNK_BUCKETS as usize)
+        .collect();
+    let insert = |start, add: &mut dyn FnMut(usize, [u32; 8])| {
+        let low = u64::from(start) << (layout.widths.main - seed_file.bucket_bits());
+        let mut next = exceptions.partition_point(|&key| key < low);
+        main_keys(
+            seed_file,
+            start..(start + CHUNK_BUCKETS).min(first + count),
+            |key| {
+                if exceptions.get(next) == Some(&key) {
+                    next += 1;
+                    return;
+                }
+                let (block, bits) = bloom_place(key, layout.blocks);
+                add(block as usize, bits);
+            },
+        )
+    };
+    if rayon::current_thread_index().is_none()
+        || layout.filters >= rayon::current_num_threads() as u64
+    {
         for chunk in chunks {
-            chunk.insert(seed_file, layout, filter, |block, bits| {
+            insert(chunk, &mut |block, bits| {
                 for (word, bit) in blocks[block].iter_mut().zip(bits) {
                     *word |= bit;
                 }
@@ -521,7 +654,7 @@ fn build_filter(
     } else {
         let shared: Vec<[AtomicU32; 8]> = (0..layout.blocks).map(|_| Default::default()).collect();
         chunks.into_par_iter().try_for_each(|chunk| {
-            chunk.insert(seed_file, layout, filter, |block, bits| {
+            insert(chunk, &mut |block, bits| {
                 for (word, bit) in shared[block].iter().zip(bits) {
                     word.fetch_or(bit, Ordering::Relaxed);
                 }
@@ -532,44 +665,6 @@ fn build_filter(
         }
     }
     Ok(())
-}
-
-struct FilterChunk {
-    overflow: bool,
-    check_bits: u32,
-    split: bool,
-    buckets: std::ops::Range<u32>,
-}
-
-impl FilterChunk {
-    fn insert(
-        self,
-        seed_file: &SeedFile,
-        layout: &Layout,
-        filter: u64,
-        mut add: impl FnMut(usize, [u32; 8]),
-    ) -> Result<(), IndexError> {
-        let buckets: Vec<u32> = self.buckets.collect();
-        let route = layout.routing();
-        let visit = |bucket: u32, part: crate::index::SketchBucket<'_>| {
-            let prefix = u64::from(bucket) << self.check_bits;
-            part.for_each_check(|_, check| {
-                let key = tagged_key(self.overflow, prefix | check);
-                if self.split && route(key) as u64 != filter {
-                    return;
-                }
-                debug_assert_eq!(route(key) as u64, filter);
-                let (block, bits) = bloom_place(key, layout.blocks);
-                add(block as usize, bits);
-            });
-            Ok(())
-        };
-        if self.overflow {
-            seed_file.read_overflow_sketch_buckets(&buckets, visit)
-        } else {
-            seed_file.read_sketch_buckets(&buckets, visit)
-        }
-    }
 }
 
 /// The identity of the shard with the seeds `seed_file`, from the header it read when it was
@@ -584,7 +679,7 @@ fn identity(seed_file: &SeedFile) -> Identity {
 
 /// Store the filter layout and checksums, a copy of the seed header, and the offset
 /// and CRC-32 of each filter.
-fn header(identity: Identity, layout: &Layout, crcs: &[u32]) -> Vec<u8> {
+fn header(identity: Identity, layout: &Layout, crcs: &[u32], exceptions: &[u8]) -> Vec<u8> {
     let mut table = Vec::with_capacity(crcs.len() * TABLE_ENTRY_BYTES);
     for (filter, crc) in crcs.iter().enumerate() {
         let offset = layout.start(filter as u64);
@@ -600,7 +695,9 @@ fn header(identity: Identity, layout: &Layout, crcs: &[u32]) -> Vec<u8> {
     head[24..32].copy_from_slice(&layout.filters.to_le_bytes());
     head[32..36].copy_from_slice(&(BITS_PER_SEED as u32).to_le_bytes());
     head[36..44].copy_from_slice(&layout.blocks.to_le_bytes());
+    head[44..48].copy_from_slice(&crc32fast::hash(exceptions).to_le_bytes());
     head[48..52].copy_from_slice(&crc32fast::hash(&table).to_le_bytes());
+    head[52..60].copy_from_slice(&(exceptions.len() as u64 / 8).to_le_bytes());
     let crc = crc32fast::hash(&head[..60]);
     head[60..64].copy_from_slice(&crc.to_le_bytes());
     head.extend_from_slice(&identity.index_header);
@@ -659,8 +756,125 @@ fn read_header(bytes: &[u8], wanted: Identity, layout: &Layout) -> Result<Vec<u3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::seeds::SeedScheme;
+    use crate::index::tagged_key;
     use crate::test_support::{gated_shard, random_bases, rng, shard_with_scheme, test_shard};
+
+    #[test]
+    fn partition_preserves_hits() {
+        use crate::index::{Shard, build_shard};
+        use crate::screen::{batch::read_batches, survey::found_seeds};
+        use crate::seeds::{Seeder, kmer_order, reverse_complement};
+        use crate::test_support::{build_options, no_stop, write_entries};
+
+        let mut random = rng(346);
+        let short = (0..100)
+            .map(|_| random_bases(&mut random, 21))
+            .find(|word| {
+                let ends = kmer_order(&word[..11]).min(kmer_order(&word[10..]));
+                word.windows(11).any(|anchor| kmer_order(anchor) < ends)
+            })
+            .unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        for scheme in [
+            SeedScheme::for_window(21, 10),
+            SeedScheme::for_window(25, 100),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            let seeder = Seeder::new(scheme).unwrap();
+            let mut records = vec![
+                short.clone(),
+                random_bases(&mut random, 15_000),
+                vec![b'A'; 500],
+                b"AC".repeat(90),
+            ];
+            let inputs = write_entries(root, &[records.clone()]);
+            let mut options = build_options(root, 2);
+            options.parameters.scheme = scheme;
+            options.singleton = scheme.gate_ranks == 0;
+            let index = root.join("shard.jam");
+            build_shard(&inputs, &index, &options).unwrap();
+            let shard = Shard::open(&index).unwrap();
+            let file = shard.seed_file();
+            let mut stored = crate::FastSet::default();
+            for record in &records {
+                seeder.seeds(record, |seed| {
+                    stored.insert(seed.hash);
+                });
+            }
+            assert_eq!(stored.len() as u64, file.seed_count());
+            let built = KeyFilter::new(file).unwrap();
+            let sidecar = pool
+                .install(|| KeyFilter::write(&index, file, u64::MAX, drop))
+                .unwrap();
+            assert_eq!(
+                sidecar.metadata().unwrap().len(),
+                KeyFilter::file_bytes(file).unwrap()
+            );
+            let mapped = KeyFilter::open(&index, file, u64::MAX, drop)
+                .unwrap()
+                .unwrap();
+            if options.singleton {
+                let mut hits = 0;
+                seeder.query_kmers(&short, |seed| {
+                    assert!(!scheme.endpoint_wins(seed.hash));
+                    assert!(built.exceptions.binary_search(&seed.hash).is_ok());
+                    hits += 1;
+                });
+                assert_eq!(hits, 1);
+            } else {
+                assert!(built.exceptions.is_empty());
+                assert!(file.overflow_seed_count() > 0);
+            }
+            records.push(reverse_complement(&records[1]));
+            records.push(random_bases(&mut random, 5000));
+            let mut expected = Vec::new();
+            for (piece, record) in records.iter().enumerate() {
+                seeder.query_kmers(record, |seed| {
+                    if stored.contains(&seed.hash) {
+                        expected.push((piece as u32, seed.hash));
+                    }
+                });
+            }
+            expected.sort_unstable();
+            expected.dedup();
+            let query = root.join("query.fa");
+            std::fs::write(&query, crate::test_support::fasta_text(0, &records)).unwrap();
+            read_batches(
+                &query,
+                100_000,
+                0,
+                1,
+                no_stop(),
+                &mut |_, batch| {
+                    for filter in [&built, &mapped] {
+                        for &key in &stored {
+                            assert!(filter.may_hold(key) && filter.may_hold_scalar(key));
+                        }
+                        let (found, _) =
+                            pool.install(|| found_seeds(file, filter, &seeder, &batch, no_stop()))?;
+                        let mut actual: Vec<_> =
+                            found.iter().map(|seed| (seed.piece, seed.hash)).collect();
+                        actual.sort_unstable();
+                        assert!(expected == actual);
+                    }
+                    Ok(())
+                },
+                None,
+            )
+            .unwrap();
+            drop(mapped);
+            if options.singleton {
+                let mut bytes = std::fs::read(&sidecar).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                std::fs::write(sidecar, bytes).unwrap();
+                assert!(KeyFilter::open(&index, file, u64::MAX, drop).is_err());
+            }
+        }
+    }
 
     /// A filter file answers as the filter built from its shard, and a filter file of another
     /// shard or a damaged one is not used.
@@ -694,7 +908,7 @@ mod tests {
         assert!(open(&index_two, shard_two.seed_file()).is_err());
         // A changed bit in the header or in a filter is found.
         let length = std::fs::metadata(&path).unwrap().len() as usize;
-        let layout = Layout::of_shard(seed_file).unwrap();
+        let layout = Layout::of_shard(seed_file, 0).unwrap();
         for at in [20, layout.data_start as usize + 5] {
             assert!(at < length);
             let mut bytes = std::fs::read(&path).unwrap();
@@ -763,7 +977,7 @@ mod tests {
         let shard = gated_shard(directory.path(), &[vec![entry]]);
         let index = directory.path().join("shard.jam");
         let seeds = shard.seed_file();
-        let layout = Layout::of_shard(seeds).unwrap();
+        let layout = Layout::of_shard(seeds, 0).unwrap();
         assert_eq!(layout.filters, 1);
         let write = |threads| {
             let pool = rayon::ThreadPoolBuilder::new()
@@ -790,6 +1004,10 @@ mod tests {
                 let prefix = u64::from(bucket) << (layout.widths.bits(overflow) - bits);
                 for place in 0..part.len() {
                     let key = tagged_key(overflow, prefix | part.check(place));
+                    if overflow {
+                        assert!(seeds.may_hold_key(key));
+                        continue;
+                    }
                     let (block, mask) = bloom_place(key, layout.blocks);
                     for (word, bit) in reference[block as usize].iter_mut().zip(mask) {
                         *word |= bit;
@@ -882,7 +1100,7 @@ mod tests {
             assert!(opened.is_err(), "{changes:?}");
         }
         // A file that ends inside its header, its table or a filter.
-        let layout = Layout::of_shard(seed_file).unwrap();
+        let layout = Layout::of_shard(seed_file, 0).unwrap();
         for length in [
             0,
             30,
@@ -1014,6 +1232,9 @@ mod tests {
         let mut full_blocks = vec![[0u32; 8]; (layout.filters * layout.blocks) as usize];
         full_blocks[flat] = bits;
         let full_filter = KeyFilter {
+            scheme: SeedScheme::default(),
+            overflow: Arc::default(),
+            exceptions: Vec::new(),
             blocks: Blocks::Built(full_blocks.clone()),
             layout,
             use_avx2: has_avx2(),
@@ -1024,6 +1245,9 @@ mod tests {
             let mut partial = full_blocks.clone();
             partial[flat][drop_lane] = 0;
             let partial_filter = KeyFilter {
+                scheme: SeedScheme::default(),
+                overflow: Arc::default(),
+                exceptions: Vec::new(),
                 blocks: Blocks::Built(partial),
                 layout,
                 use_avx2: has_avx2(),

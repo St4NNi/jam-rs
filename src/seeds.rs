@@ -96,12 +96,28 @@ impl SeedScheme {
 
     /// Bases of the anchors that order the windows: k when k <= w, else 7 + (k - 7) mod w, so the
     /// anchor that wins a window lies inside the k-mer it selects.
-    fn anchor_bases(&self) -> usize {
+    pub(crate) fn anchor_bases(&self) -> usize {
         let (k, w) = (usize::from(self.k), usize::from(self.w));
         match k <= w {
             true => k,
             false => RANK_BASES + (k - RANK_BASES) % w,
         }
+    }
+
+    /// An ungated key belongs in the Bloom filter if either endpoint ties or beats every
+    /// interior anchor. The order and the pair of endpoints are strand symmetric.
+    pub(crate) fn endpoint_wins(self, key: u64) -> bool {
+        let k = usize::from(self.k);
+        let anchor = self.anchor_bases();
+        if k <= anchor + 1 {
+            return true;
+        }
+        let word = strand_word(unmix_key(key, self.tier_widths().main), k);
+        let mask = (1u64 << (2 * anchor)) - 1;
+        let order = |at: usize| anchor_class((word >> (2 * at)) & mask, anchor);
+        let last = k - anchor;
+        let endpoint = order(0).min(order(last));
+        (1..last).all(|at| endpoint <= order(at))
     }
 
     /// The expected share of k-mers that are seeds: the cached density on a fixed random sequence.
@@ -1471,7 +1487,6 @@ pub(crate) fn kmer_order(bases: &[u8]) -> u16 {
 /// The class of an anchor of `bases` bases read as `anchor`, the same on both strands: open (0)
 /// when its least 7-mer rank lies alone at its middle, closed (1) when at either end, else 2,
 /// in the top bits, and that least rank in the low 13.
-#[cfg(test)]
 fn anchor_class(anchor: u64, bases: usize) -> u16 {
     let ranks = ranks();
     let last = bases - RANK_BASES;
@@ -1697,7 +1712,6 @@ pub(crate) fn strand_key(forward: u64, reverse: u64, k: usize) -> u64 {
 }
 
 /// The canonical k-mer of the key `key` that `strand_key` gives k-mers of `k` bases.
-#[cfg(test)]
 pub(crate) fn strand_word(key: u64, k: usize) -> u64 {
     if k.is_multiple_of(2) {
         return key;
@@ -1726,7 +1740,6 @@ pub(crate) fn mix_key(key: u64, width: u32) -> u64 {
 
 /// The key of `width` bits that `mix_key` spreads to `mixed`. One xorshift undoes another, as the
 /// shift is at least half the width.
-#[cfg(test)]
 pub(crate) fn unmix_key(mixed: u64, width: u32) -> u64 {
     let (mask, shift) = (u64::MAX >> (64 - width), width.div_ceil(2));
     let mut key = mixed ^ (mixed >> shift);
@@ -1741,9 +1754,7 @@ pub(crate) fn unmix_key(mixed: u64, width: u32) -> u64 {
 const MIX_ADD: u64 = 0x9e37_79b9_7f4a_7c15;
 const MIX_FIRST: u64 = 0xbf58_476d_1ce4_e5b9;
 const MIX_SECOND: u64 = 0x94d0_49bb_1331_11eb;
-#[cfg(test)]
 const UNMIX_FIRST: u64 = 0x96de_1b17_3f11_9089;
-#[cfg(test)]
 const UNMIX_SECOND: u64 = 0x3196_42b2_d24d_8ec3;
 
 /// Stack block size for vectorized ASCII-to-2-bit conversion in clean runs.

@@ -12,7 +12,7 @@ use super::color_offsets::{
 use super::manifest::Parameters;
 use super::pages::{BucketSlot, PartTable};
 use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
-use crate::seeds::{KeyWidths, RANK_COUNT};
+use crate::seeds::{KeyWidths, RANK_COUNT, SeedScheme};
 use crate::storage::{ReadAt, ReadCost, hint_sorted, read_exact_ahead, will_need_ranges};
 use integer_encoding::VarInt;
 use rayon::prelude::*;
@@ -630,7 +630,8 @@ pub struct SeedFile {
     manifest: (Range<u64>, u32),
     sketch: PartTable,
     overflow_sketch: Option<PartTable>,
-    overflow_filter: OverflowFilter,
+    pub(crate) overflow_filter: Arc<OverflowFilter>,
+    pub(super) scheme: Option<SeedScheme>,
     #[cfg(target_arch = "x86_64")]
     use_popcnt: bool,
     sketch_pages: VerifiedSection,
@@ -858,7 +859,8 @@ impl SeedFile {
             manifest,
             sketch,
             overflow_sketch,
-            overflow_filter,
+            overflow_filter: Arc::new(overflow_filter),
+            scheme: None,
             #[cfg(target_arch = "x86_64")]
             use_popcnt: std::arch::is_x86_feature_detected!("popcnt"),
             sketch_pages: VerifiedSection::new(sketch_page_crcs),
@@ -900,6 +902,16 @@ impl SeedFile {
     /// Bits of the keys of each tier.
     pub fn widths(&self) -> KeyWidths {
         self.widths
+    }
+
+    /// The window width is only in the manifest. Standalone readers have no shard head.
+    pub(crate) fn scheme(&self) -> Result<SeedScheme, IndexError> {
+        if let Some(scheme) = self.scheme {
+            return Ok(scheme);
+        }
+        let (manifest, _, _) = super::Manifest::read_from(self.source.as_ref())?;
+        check_parameters(&self.header, &manifest.parameters)?;
+        Ok(manifest.parameters.scheme)
     }
 
     /// The bucket of a main-tier key: its top bits.

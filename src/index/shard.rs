@@ -271,7 +271,7 @@ impl Shard {
         let parameters = manifest.parameters;
         let entries = manifest.entries.len() as u64;
         let source = files.open_seeds()?;
-        let seeds = if matches!(location, Location::S3 { .. }) {
+        let mut seeds = if matches!(location, Location::S3 { .. }) {
             if location.changes() != head.changes {
                 return Err(std::io::Error::other(crate::storage::ChangedError).into());
             }
@@ -280,6 +280,7 @@ impl Shard {
             SeedFile::open(source)?
         };
         check_parameters(seeds.header(), &parameters)?;
+        seeds.scheme = Some(parameters.scheme);
         if seeds.entry_count() != entries
             || seeds.bucket_bits() != u32::from(parameters.bucket_bits)
             || seeds.seed_count() != manifest.stored_seeds
