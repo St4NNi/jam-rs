@@ -422,18 +422,22 @@ impl Seeder {
         kmers(query, self.scheme.k, |code| emit(self.query_kmer(code)));
     }
 
-    /// Pack only endpoint winners and possible exceptions. The caller sorts the hits.
-    pub(crate) fn endpoint_keys(
+    /// Pack only endpoint winners and possible exceptions, reusing `scan`. The caller sorts hits.
+    pub(crate) fn endpoint_keys_with(
         &self,
         query: &[u8],
-        exception: Option<impl Fn(u16, u16) -> bool>,
+        table: Option<ExceptionTable<'_>>,
+        scan: &mut BlockScan,
         mut emit: impl FnMut(u64, bool),
     ) {
-        let mut scan = BlockScan::new(self.scheme);
         let k = scan.k;
         let last = k - scan.anchor;
         debug_assert!(last >= 3);
         let vector = simd::has_avx2();
+        #[cfg(target_arch = "x86_64")]
+        let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let use_avx2 = false;
         let mut start = 0;
         while start < query.len() {
             let end = start + simd::scan_bases(&query[start..], vector);
@@ -451,10 +455,7 @@ impl Seeder {
                     &mut scan.spare_ranks,
                     vector,
                 );
-                let key = |at| {
-                    let (forward, reverse) = code_pair(&scan.codes[at..], k);
-                    self.ranked_key(forward, reverse, None)
-                };
+                let key = |at: usize| self.endpoint_key(&scan.codes[at..at + k], k);
                 for at in (0..len).step_by(16) {
                     let lanes = (len - at).min(16);
                     let mut wins = simd::endpoint_mask(
@@ -463,12 +464,14 @@ impl Seeder {
                         &interior[at..],
                         vector,
                     );
-                    if let Some(check) = &exception {
-                        for i in at..at + lanes {
-                            if wins & (1 << (2 * (i - at))) == 0
-                                && check(orders[i], orders[i + last])
-                            {
-                                emit(key(i), false);
+                    if let Some(table) = table {
+                        let mut mask =
+                            table.probe_lanes(&orders[at..], &orders[at + last..], lanes, use_avx2);
+                        while mask != 0 {
+                            let lane = mask.trailing_zeros() as usize;
+                            mask &= mask - 1;
+                            if wins & (1 << (2 * lane)) == 0 {
+                                emit(key(at + lane), false);
                             }
                         }
                     }
@@ -480,6 +483,19 @@ impl Seeder {
                 }
             }
         }
+    }
+
+    #[inline(always)]
+    fn endpoint_key(&self, codes: &[u8], k: usize) -> u64 {
+        let forward = pack_codes(codes);
+        let packed = if k.is_multiple_of(2) {
+            forward.min(reverse_code(forward, k))
+        } else if forward & self.keys.middle_high == 0 {
+            self.keys.pack_strand(forward)
+        } else {
+            self.keys.pack_strand(reverse_code(forward, k))
+        };
+        self.mix_strand(packed)
     }
 
     /// A gated shard without overflow keys needs only the open, passing k-mers.
@@ -2121,9 +2137,104 @@ struct LowRuns {
     passing: bool,
 }
 
+/// Multiplicative hash constant for endpoint-pair exception bit tables.
+const EXCEPTION_FACTOR: u32 = 0x9e37_79b9;
+
+/// Word index and bit mask of the strand-symmetric endpoint pair `(left, right)`.
+#[inline(always)]
+pub(crate) fn exception_slot(left: u16, right: u16, shift: u32) -> (usize, u32) {
+    let pair = (u32::from(left.min(right)) << 16) | u32::from(left.max(right));
+    let index = pair.wrapping_mul(EXCEPTION_FACTOR) >> shift;
+    ((index >> 5) as usize, 1u32 << (index & 31))
+}
+
+/// Borrowed power-of-two exception bitset probed 16 endpoint pairs at a time.
+#[derive(Clone, Copy)]
+pub(crate) struct ExceptionTable<'a> {
+    words: &'a [u32],
+    shift: u32,
+}
+
+impl<'a> ExceptionTable<'a> {
+    pub(crate) fn new(words: &'a [u32], shift: u32) -> Self {
+        assert!((2..=27).contains(&shift) && words.len() == (1usize << (27 - shift)));
+        Self { words, shift }
+    }
+
+    /// Returns a 16-bit mask with bit `lane` set where `(left[lane], right[lane])` hits.
+    #[inline]
+    fn probe_lanes(&self, left: &[u16], right: &[u16], lanes: usize, use_avx2: bool) -> u16 {
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2
+            && lanes == 16
+            && let (Some(left), Some(right)) = (left.first_chunk::<16>(), right.first_chunk::<16>())
+        {
+            // SAFETY: Caller sets `use_avx2` only under runtime AVX2 detection; both chunks hold 16 orders.
+            return unsafe { self.probe_avx2(left, right) };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = use_avx2;
+        self.probe_scalar(left, right, lanes)
+    }
+
+    fn probe_scalar(&self, left: &[u16], right: &[u16], lanes: usize) -> u16 {
+        let mut mask = 0u16;
+        for lane in 0..lanes {
+            let (word, bit) = exception_slot(left[lane], right[lane], self.shift);
+            if self.words[word] & bit != 0 {
+                mask |= 1u16 << lane;
+            }
+        }
+        mask
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn probe_avx2(&self, left: &[u16; 16], right: &[u16; 16]) -> u16 {
+        use std::arch::x86_64::*;
+
+        // SAFETY: Each unaligned load reads one 32-byte array.
+        let left = unsafe { _mm256_loadu_si256(left.as_ptr().cast()) };
+        let right = unsafe { _mm256_loadu_si256(right.as_ptr().cast()) };
+        let low = _mm256_min_epu16(left, right);
+        let high = _mm256_max_epu16(left, right);
+        let first = _mm256_unpacklo_epi16(high, low);
+        let second = _mm256_unpackhi_epi16(high, low);
+        let base = self.words.as_ptr().cast::<i32>();
+        // SAFETY: `self.words.len() == 1 << (27 - self.shift)` bounds every gathered index.
+        let (lo, hi) = unsafe {
+            (
+                probe_eight(first, base, self.shift),
+                probe_eight(second, base, self.shift),
+            )
+        };
+        ((lo & 0x0f) | ((hi & 0x0f) << 4) | ((lo & 0xf0) << 4) | ((hi & 0xf0) << 8)) as u16
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn probe_eight(pairs: std::arch::x86_64::__m256i, base: *const i32, shift: u32) -> u32 {
+    use std::arch::x86_64::*;
+
+    let factor = _mm256_set1_epi32(EXCEPTION_FACTOR as i32);
+    let shift = _mm_cvtsi32_si128(shift as i32);
+    let index = _mm256_srl_epi32(_mm256_mullo_epi32(pairs, factor), shift);
+    let word = _mm256_srli_epi32::<5>(index);
+    let bit = _mm256_sllv_epi32(
+        _mm256_set1_epi32(1),
+        _mm256_and_si256(index, _mm256_set1_epi32(31)),
+    );
+    // SAFETY: Caller enforces `words.len() == 1 << (27 - shift)`, so every index is in bounds.
+    let loaded = unsafe { _mm256_i32gather_epi32::<4>(base, word) };
+    let miss = _mm256_cmpeq_epi32(_mm256_and_si256(loaded, bit), _mm256_setzero_si256());
+    (!_mm256_movemask_ps(_mm256_castsi256_ps(miss)) as u32) & 0xff
+}
+
 /// The working arrays of the open-closed scanner for one block of a clean run: base codes, 7-mer
 /// ranks, anchor orders and the least keys of the windows, kept across the runs of a contig.
-struct BlockScan {
+pub(crate) struct BlockScan {
     k: usize,
     w: usize,
     /// Bases per anchor.
@@ -2158,7 +2269,7 @@ struct BlockScan {
 }
 
 impl BlockScan {
-    fn new(scheme: SeedScheme) -> Self {
+    pub(crate) fn new(scheme: SeedScheme) -> Self {
         let (k, w) = (usize::from(scheme.k), usize::from(scheme.w));
         let anchor = scheme.anchor_bases();
         Self {
@@ -2380,19 +2491,50 @@ fn cached_key(cache: &mut Vec<Option<HashKey>>, codes: &[u8], k: usize, at: usiz
     *cache[at].get_or_insert_with(|| hash_key(code_pair(&codes[at..], k)))
 }
 
+#[inline(always)]
+fn pack_eight(chunk: [u8; 8]) -> u64 {
+    let word = u64::from_be_bytes(chunk);
+    let pairs = ((word >> 6) | word) & 0x000f_000f_000f_000f;
+    let quads = ((pairs >> 12) | pairs) & 0x0000_00ff_0000_00ff;
+    ((quads >> 24) | quads) & 0xffff
+}
+
+#[inline(always)]
+fn pack_four(chunk: [u8; 4]) -> u64 {
+    let word = u32::from_be_bytes(chunk);
+    let pairs = ((word >> 6) | word) & 0x000f_000f;
+    u64::from(((pairs >> 12) | pairs) & 0xff)
+}
+
+/// Packs 2-bit base codes (`0..4`) into a word, first base in the highest bits.
+#[inline(always)]
+fn pack_codes(codes: &[u8]) -> u64 {
+    if codes.len() == 21 {
+        let first = pack_eight(codes[0..8].try_into().unwrap());
+        let second = pack_eight(codes[8..16].try_into().unwrap());
+        let third = pack_four(codes[16..20].try_into().unwrap());
+        return (first << 26) | (second << 10) | (third << 2) | u64::from(codes[20]);
+    }
+    let mut word = 0u64;
+    let (eights, rest) = codes.as_chunks::<8>();
+    for &chunk in eights {
+        word = (word << 16) | pack_eight(chunk);
+    }
+    let (fours, tail) = rest.as_chunks::<4>();
+    for &chunk in fours {
+        word = (word << 8) | pack_four(chunk);
+    }
+    for &code in tail {
+        word = (word << 2) | u64::from(code);
+    }
+    word
+}
+
 /// The 2-bit codes of the first `bases` codes of `codes` as read and as reverse complement.
 #[inline]
 fn code_pair(codes: &[u8], bases: usize) -> (u64, u64) {
-    let shift = 2 * (bases - 1);
-    codes[..bases]
-        .iter()
-        .fold((0, 0), |(forward, reverse), &code| {
-            let code = u64::from(code);
-            (
-                (forward << 2) | code,
-                (reverse >> 2) | ((3 - code) << shift),
-            )
-        })
+    let forward = pack_codes(&codes[..bases]);
+    (forward, reverse_code(forward, bases))
 }
 
 /// Position and flag packed into one `u64`: position in bits 0..62, reverse in bit 62.
@@ -2523,3 +2665,85 @@ impl StreamingMinimizer {
 #[cfg(test)]
 #[path = "seeds_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+    use crate::test_support::{random_bases, rng};
+    use rand::RngExt;
+
+    #[test]
+    fn code_pair_parity() {
+        let mut random = rng(0x5eed_c0de);
+        let codes: Vec<u8> = (0..64).map(|_| random.random_range(0..4)).collect();
+        for bases in 1..=32 {
+            let shift = 2 * (bases - 1);
+            let expected = codes[..bases]
+                .iter()
+                .fold((0u64, 0u64), |(forward, reverse), &code| {
+                    let code = u64::from(code);
+                    (
+                        (forward << 2) | code,
+                        (reverse >> 2) | ((3 - code) << shift),
+                    )
+                });
+            assert_eq!(code_pair(&codes, bases), expected, "bases={bases}");
+        }
+    }
+
+    #[test]
+    fn exception_table_parity() {
+        let mut random = rng(0x5eed_e4c0);
+        for shift in [16u32, 14, 12] {
+            let mut words = vec![0u32; 1usize << (27 - shift)];
+            for _ in 0..2000 {
+                let (word, bit) = exception_slot(
+                    random.random_range(0..32768),
+                    random.random_range(0..32768),
+                    shift,
+                );
+                words[word] |= bit;
+            }
+            let table = ExceptionTable::new(&words, shift);
+            for lanes in 0..=16 {
+                let left: Vec<u16> = (0..lanes).map(|_| random.random_range(0..32768)).collect();
+                let right: Vec<u16> = (0..lanes).map(|_| random.random_range(0..32768)).collect();
+                let scalar = table.probe_scalar(&left, &right, lanes);
+                #[cfg(target_arch = "x86_64")]
+                let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+                #[cfg(not(target_arch = "x86_64"))]
+                let use_avx2 = false;
+                let vector = table.probe_lanes(&left, &right, lanes, use_avx2);
+                assert_eq!(vector, scalar, "shift={shift} lanes={lanes}");
+            }
+        }
+    }
+
+    #[test]
+    fn endpoint_keys_parity() {
+        let mut random = rng(0x5eed_e1d0);
+        let mut query = Vec::new();
+        for len in [0, 20, 21, 36, 37, 500, 4115] {
+            query.extend(random_bases(&mut random, len));
+            query.push(b'N');
+        }
+        let all_ones = vec![u32::MAX; 2048];
+        let full = ExceptionTable::new(&all_ones, 16);
+        for (k, w) in [(21, 10), (22, 11)] {
+            let scheme = SeedScheme::for_window(k, w);
+            let seeder = Seeder::new(scheme).unwrap();
+            let mut expected = Vec::new();
+            seeder.query_kmers(&query, |kmer| {
+                expected.push((kmer.hash, scheme.endpoint_wins(kmer.hash)));
+            });
+            let mut scan = BlockScan::new(scheme);
+            let mut actual = Vec::new();
+            seeder.endpoint_keys_with(&query, Some(full), &mut scan, |key, main| {
+                actual.push((key, main));
+            });
+            expected.sort_unstable();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "k={k} w={w}");
+        }
+    }
+}

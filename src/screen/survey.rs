@@ -9,7 +9,7 @@ use crate::FastMap;
 use crate::index::{ColorSets, SeedFile, StoredSeed};
 use crate::search::SearchControl;
 use crate::search::{FoundSeeds, QueryKmers};
-use crate::seeds::{HASH_BATCH, Seeder};
+use crate::seeds::{BlockScan, HASH_BATCH, Seeder};
 use rayon::prelude::*;
 
 /// The part of the expected seeds that a contig or a set of contigs must share with an entry to
@@ -67,30 +67,40 @@ pub(super) fn found_seeds(
     batch: &Batch,
     control: SearchControl<'_>,
 ) -> Result<(Vec<PieceSeed>, ColorSets), ScreenError> {
-    let pieces = batch
+    let chunks = batch
         .pieces
         .par_iter()
         .enumerate()
-        .map(|(index, piece)| {
-            control.check()?;
-            let mut keys = Vec::new();
-            let bases = &batch.bases[piece.start as usize..piece.end() as usize];
-            screen_keys(seed_file, filter, seeder, bases, &mut keys);
-            keys.sort_unstable();
-            keys.dedup();
-            Ok(keys
-                .into_iter()
-                .map(|hash| (hash, index as u32))
-                .collect::<Vec<_>>())
-        })
+        .try_fold(
+            || (BlockScan::new(seeder.scheme()), Vec::new(), Vec::new()),
+            |(mut scan, mut keys, mut pairs), (index, piece)| {
+                control.check()?;
+                keys.clear();
+                let bases = &batch.bases[piece.start as usize..piece.end() as usize];
+                screen_keys(seed_file, filter, seeder, bases, &mut scan, &mut keys);
+                pairs.extend(keys.iter().map(|&hash| (hash, index as u32)));
+                Ok::<_, ScreenError>((scan, keys, pairs))
+            },
+        )
+        .map(|result| result.map(|(_, _, pairs)| pairs))
         .collect::<Result<Vec<_>, ScreenError>>()?;
     control.check()?;
-    let mut pieces: Vec<_> = pieces.into_iter().flatten().collect();
+    let mut pieces = if chunks.len() == 1 {
+        chunks.into_iter().next().unwrap()
+    } else {
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut combined = Vec::with_capacity(total);
+        for chunk in chunks {
+            combined.extend(chunk);
+        }
+        combined
+    };
     if pieces.len() > 4096 && rayon::current_thread_index().is_some() {
         pieces.par_sort_unstable();
     } else {
         pieces.sort_unstable();
     }
+    pieces.dedup();
     let groups = || pieces.chunk_by(|a, b| a.0 == b.0);
     let keys: Vec<_> = groups().map(|same| same[0].0).collect();
     let stored = seed_file.find_seeds(&keys)?;
@@ -119,11 +129,12 @@ pub(super) fn screen_keys(
     filter: &KeyFilter,
     seeder: &Seeder,
     bases: &[u8],
+    scan: &mut BlockScan,
     keys: &mut Vec<u64>,
 ) {
     let widths = file.widths();
     if widths.overflow == 0 {
-        return filter.screen_endpoints(seeder, bases, keys);
+        return filter.screen_endpoints(seeder, bases, scan, keys);
     }
     let overflow = file.overflow_filter();
     let mut main = [0; HASH_BATCH];
@@ -141,13 +152,13 @@ pub(super) fn screen_keys(
     }
     seeder.query_key_batches::<HASH_BATCH>(bases, |chunk| {
         let mut count = 0;
-        let mut ring = [(0, None); 24];
+        let mut ring = [(0, None); 32];
         let mut slot = 0;
         for &key in chunk {
             if widths.is_overflow(key) {
                 let (old, probe) = ring[slot];
                 ring[slot] = (key, overflow.prefetch(widths.payload(key)));
-                slot = (slot + 1) % 24;
+                slot = (slot + 1) & 31;
                 if overflow.allows(probe) {
                     keys.push(old);
                 }

@@ -6,7 +6,9 @@ use crate::index::{AtPath, IndexError, OverflowFilter, SEED_HEADER_BYTES, SeedFi
 #[cfg(target_arch = "x86_64")]
 use crate::index::{BLOOM_SALTS as SALTS, bloom_hash};
 use crate::index::{LoadPlan, Location, Shard, ShardOptions};
-use crate::seeds::{HASH_BATCH, KeyWidths, SeedScheme, Seeder};
+use crate::seeds::{
+    BlockScan, ExceptionTable, HASH_BATCH, KeyWidths, SeedScheme, Seeder, exception_slot,
+};
 use crate::storage::{LocalFile, ReadAt};
 use rayon::prelude::*;
 use std::os::unix::fs::FileExt;
@@ -62,52 +64,64 @@ pub struct KeyFilter {
     scheme: SeedScheme,
     overflow: Arc<OverflowFilter>,
     exceptions: Vec<u64>,
-    bits: Option<Box<ExceptionBits>>,
+    bits: Option<ExceptionBits>,
 }
 
-struct ExceptionBits([u64; 1024]);
+struct ExceptionBits {
+    words: Vec<u32>,
+    shift: u32,
+}
 
 impl ExceptionBits {
-    fn build(
-        scheme: SeedScheme,
-        len: usize,
-        key_at: impl Fn(usize) -> u64 + Sync,
-    ) -> Option<Box<Self>> {
+    fn build(scheme: SeedScheme, len: usize, key_at: impl Fn(usize) -> u64 + Sync) -> Option<Self> {
         if len == 0 {
             return None;
         }
-        let add = |bits: &mut Self, index: usize| {
-            let (left, right) = scheme.endpoint_orders(key_at(index));
-            let (word, bit) = Self::place(left, right);
-            bits.0[word] |= bit;
-        };
+        let bit_count = len
+            .saturating_mul(16)
+            .next_power_of_two()
+            .clamp(65_536, 1 << 30);
+        let word_count = bit_count / 32;
+        let shift = 32 - bit_count.trailing_zeros();
         if len >= 4096 && rayon::current_thread_index().is_some() {
-            let empty = || Box::new(Self([0; 1024]));
-            let fold = |mut local: Box<Self>, index| {
-                add(&mut local, index);
-                local
-            };
-            let merge = |mut first: Box<Self>, second: Box<Self>| {
-                first.0.iter_mut().zip(second.0).for_each(|(a, b)| *a |= b);
-                first
-            };
-            return Some(
+            let words = if word_count <= 32_768 {
+                let empty = || vec![0u32; word_count];
+                let fold = |mut local: Vec<u32>, index| {
+                    let (left, right) = scheme.endpoint_orders(key_at(index));
+                    let (word, bit) = exception_slot(left, right, shift);
+                    local[word] |= bit;
+                    local
+                };
+                let merge = |mut first: Vec<u32>, second: Vec<u32>| {
+                    first.iter_mut().zip(second).for_each(|(a, b)| *a |= b);
+                    first
+                };
                 (0..len)
                     .into_par_iter()
                     .fold(empty, fold)
-                    .reduce(empty, merge),
-            );
+                    .reduce(empty, merge)
+            } else {
+                let atomic: Vec<AtomicU32> = (0..word_count).map(|_| AtomicU32::new(0)).collect();
+                (0..len).into_par_iter().for_each(|index| {
+                    let (left, right) = scheme.endpoint_orders(key_at(index));
+                    let (word, bit) = exception_slot(left, right, shift);
+                    atomic[word].fetch_or(bit, Ordering::Relaxed);
+                });
+                atomic.into_iter().map(AtomicU32::into_inner).collect()
+            };
+            return Some(Self { words, shift });
         }
-        let mut bits = Box::new(Self([0; 1024]));
-        (0..len).for_each(|index| add(&mut bits, index));
-        Some(bits)
+        let mut words = vec![0u32; word_count];
+        for index in 0..len {
+            let (left, right) = scheme.endpoint_orders(key_at(index));
+            let (word, bit) = exception_slot(left, right, shift);
+            words[word] |= bit;
+        }
+        Some(Self { words, shift })
     }
 
-    // Reversing a strand reverses the ranks, preserving each class and swapping endpoints.
-    fn place(left: u16, right: u16) -> (usize, u64) {
-        let pair = (u32::from(left.min(right)) << 16) | u32::from(left.max(right));
-        let index = pair.wrapping_mul(0x9e37_79b9) >> 16;
-        ((index >> 6) as usize, 1 << (index & 63))
+    fn table(&self) -> ExceptionTable<'_> {
+        ExceptionTable::new(&self.words, self.shift)
     }
 }
 
@@ -603,21 +617,22 @@ impl KeyFilter {
         }
     }
 
-    pub(super) fn screen_endpoints(&self, seeder: &Seeder, bases: &[u8], hits: &mut Vec<u64>) {
+    pub(super) fn screen_endpoints(
+        &self,
+        seeder: &Seeder,
+        bases: &[u8],
+        scan: &mut BlockScan,
+        hits: &mut Vec<u64>,
+    ) {
         let scheme = seeder.scheme();
         if usize::from(scheme.k) == scheme.anchor_bases() {
             return seeder
                 .query_key_batches::<HASH_BATCH>(bases, |keys| self.probe_main(keys, hits));
         }
-        let check = self.bits.as_ref().map(|bits| {
-            move |left, right| {
-                let (word, bit) = ExceptionBits::place(left, right);
-                bits.0[word] & bit != 0
-            }
-        });
+        let table = self.bits.as_ref().map(ExceptionBits::table);
         let mut batch = [0; HASH_BATCH];
         let mut count = 0;
-        seeder.endpoint_keys(bases, check, |key, main| {
+        seeder.endpoint_keys_with(bases, table, scan, |key, main| {
             if main {
                 batch[count] = key;
                 count += 1;
@@ -681,14 +696,14 @@ impl KeyFilter {
         // SAFETY: SALTS contains eight words.
         let salts = unsafe { _mm256_loadu_si256(SALTS.as_ptr().cast()) };
         let ones = _mm256_set1_epi32(1);
-        let mut ring = [(&[0u8; BLOCK_BYTES], 0); 24];
+        let mut ring = [(&[0u8; BLOCK_BYTES], 0); 32];
         for (slot, &key) in ring.iter_mut().zip(hashes) {
             *slot = prefetch(key);
         }
         for (i, &key) in hashes.iter().enumerate() {
-            let (block, low) = ring[i % 24];
-            if let Some(&next) = hashes.get(i + 24) {
-                ring[i % 24] = prefetch(next);
+            let (block, low) = ring[i & 31];
+            if let Some(&next) = hashes.get(i + 32) {
+                ring[i & 31] = prefetch(next);
             }
             // SAFETY: The unaligned load spans exactly one block.
             let words = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
@@ -1186,10 +1201,17 @@ mod tests {
                 seeder.query_kmers(&query, |seed| {
                     expected.push((seed.hash, scheme.endpoint_wins(seed.hash)));
                 });
+                let all_ones = vec![u32::MAX; 2048];
+                let mut scan = BlockScan::new(scheme);
                 let mut actual = Vec::new();
-                seeder.endpoint_keys(&query, Some(|_, _| true), |key, main| {
-                    actual.push((key, main));
-                });
+                seeder.endpoint_keys_with(
+                    &query,
+                    Some(ExceptionTable::new(&all_ones, 16)),
+                    &mut scan,
+                    |key, main| {
+                        actual.push((key, main));
+                    },
+                );
                 actual.sort_unstable();
                 expected.sort_unstable();
                 assert!(expected == actual);
@@ -1241,8 +1263,9 @@ mod tests {
                         #[cfg(not(target_arch = "x86_64"))]
                         filter.filter_hashes(keys, &mut want);
                     });
+                    let mut scan = BlockScan::new(scheme);
                     let mut got = Vec::new();
-                    screen_keys(file, filter, &seeder, &probe, &mut got);
+                    screen_keys(file, filter, &seeder, &probe, &mut scan, &mut got);
                     assert!(want.len() >= 2);
                     got.sort_unstable();
                     want.sort_unstable();
@@ -1776,5 +1799,27 @@ mod tests {
         let bad_path = directory.path().join("bad.jamfilter");
         std::fs::write(&bad_path, &corrupt).unwrap();
         assert!(!load(&bad_path).1.2);
+    }
+
+    #[test]
+    fn parallel_exception_bits() {
+        let scheme = SeedScheme::for_window(21, 10);
+        let seeder = Seeder::new(scheme).unwrap();
+        let mut keys = Vec::new();
+        seeder.query_kmers(&random_bases(&mut rng(4242), 80_000), |kmer| {
+            if !scheme.endpoint_wins(kmer.hash) {
+                keys.push(kmer.hash);
+            }
+        });
+        assert!(keys.len() >= 4096);
+        let serial = ExceptionBits::build(scheme, keys.len(), |index| keys[index]).unwrap();
+        let parallel = rayon::join(
+            || ExceptionBits::build(scheme, keys.len(), |index| keys[index]).unwrap(),
+            || (),
+        )
+        .0;
+        assert_eq!(serial.shift, parallel.shift);
+        assert_eq!(serial.words, parallel.words);
+        assert!(serial.words.len() >= (keys.len() * 16).next_power_of_two() / 32);
     }
 }
