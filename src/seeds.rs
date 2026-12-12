@@ -591,6 +591,7 @@ impl Seeder {
         let k = usize::from(self.scheme.k);
         if let Some(window) = QueryWindow::new(query, k) {
             window.indels(k, |code| {
+                let code = KmerCode::first(code.forward, k);
                 emit(self.query_kmer(code));
                 if substituted {
                     self.substitutions(code, &mut emit);
@@ -606,20 +607,25 @@ impl Seeder {
         query: &[u8],
         level: usize,
         indels: bool,
-        mut emit: impl FnMut(u64),
+        emit: impl FnMut(u64, bool),
     ) {
         let k = usize::from(self.scheme.k);
         let Some(window) = QueryWindow::new(query, k) else {
             return;
         };
-        if let Some(forward) = window.exact {
-            let code = KmerCode::first(forward, k);
-            emit(self.query_hash(forward, code.reverse));
+        let mut sink = ChangeSink {
+            seeder: self,
+            emit,
+            packed: [0; 4],
+            pending: 0,
+        };
+        if let Some(code) = window.exact {
+            sink.push(self.query_hash(code.forward, code.reverse));
             if level >= 1 {
                 let changes = Substitutions::new(self, code);
-                changes.emit_one_change(&mut emit);
+                changes.emit_one_change(&mut sink);
                 if level >= 2 {
-                    changes.emit_two_changes(&mut emit);
+                    changes.emit_two_changes(&mut sink);
                 }
             }
         }
@@ -628,11 +634,12 @@ impl Seeder {
                 k,
                 #[inline(always)]
                 |code| {
-                    emit(self.query_hash(code.forward, code.reverse));
-                    Substitutions::new(self, code).emit_one_change(&mut emit);
+                    sink.push(self.query_hash(code.forward, code.reverse));
+                    Substitutions::single(self, code).emit_indel_one(&mut sink);
                 },
             );
         }
+        sink.finish();
     }
 
     /// The seed key and strand of one query k-mer.
@@ -810,7 +817,8 @@ impl Seeder {
 /// One start can have insertion neighbours even when its last base is missing or ambiguous.
 struct QueryWindow {
     kept: u64,
-    exact: Option<u64>,
+    kept_reverse: u64,
+    exact: Option<KmerCode>,
     trailing: Option<u64>,
 }
 
@@ -828,10 +836,17 @@ impl QueryWindow {
             }
             kept = (kept << 2) | u64::from(code);
         }
-        let exact = (codes[k - 1] != OTHER).then_some((kept << 2) | u64::from(codes[k - 1]));
+        let kept_reverse = reverse_code(kept, k - 1);
+        let last = u64::from(codes[k - 1]);
+        let exact = (codes[k - 1] != OTHER).then_some(KmerCode {
+            position: 0,
+            forward: (kept << 2) | last,
+            reverse: kept_reverse | ((last ^ 3) << (2 * (k - 1))),
+        });
         let trailing = (codes[k] != OTHER).then_some(u64::from(codes[k]));
         Some(Self {
             kept,
+            kept_reverse,
             exact,
             trailing,
         })
@@ -843,16 +858,28 @@ impl QueryWindow {
             let shift = 2 * (k - 1 - at);
             let mask = (1 << shift) - 1;
             let split = ((self.kept & !mask) << 2) | (self.kept & mask);
+            let low = (1 << (2 * at)) - 1;
+            let reverse = ((self.kept_reverse & !low) << 2) | (self.kept_reverse & low);
             for added in 0..4 {
-                emit(KmerCode::first(split | (added << shift), k));
+                emit(KmerCode {
+                    position: 0,
+                    forward: split | (added << shift),
+                    reverse: reverse | ((added ^ 3) << (2 * at)),
+                });
             }
         }
-        if let (Some(forward), Some(trailing)) = (self.exact, self.trailing) {
+        if let (Some(code), Some(trailing)) = (self.exact, self.trailing) {
             // At k = 32 the prefix keeps the two bits shifted out of the longer word.
-            let longer = (forward << 2) | trailing;
+            let longer = (code.forward << 2) | trailing;
+            let reverse = (code.reverse >> 2) | ((trailing ^ 3) << (2 * (k - 1)));
             for at in 1..k {
                 let mask = (1 << (2 * (k - at))) - 1;
-                emit(KmerCode::first((forward & !mask) | (longer & mask), k));
+                let low = (1 << (2 * at)) - 1;
+                emit(KmerCode {
+                    position: 0,
+                    forward: (code.forward & !mask) | (longer & mask),
+                    reverse: (code.reverse & low) | (reverse & !low),
+                });
             }
         }
     }
@@ -871,21 +898,30 @@ struct Substitutions<'a> {
 impl<'a> Substitutions<'a> {
     #[inline]
     fn new(seeder: &'a Seeder, code: KmerCode) -> Self {
+        let mut changes = Self::single(seeder, code);
+        if let Some(gate) = &seeder.gate {
+            let word = ((code.forward >> seeder.keys.rank_flank) & 0x3fff) as usize;
+            for base in 0..RANK_BASES {
+                for change in 1..4 {
+                    let mutated = word ^ (change << (2 * (RANK_BASES - 1 - base)));
+                    changes.middle_hits |=
+                        u32::from(gate.below_hit(mutated)) << (base * 3 + change - 1);
+                }
+            }
+        }
+        changes
+    }
+
+    #[inline(always)]
+    fn single(seeder: &'a Seeder, code: KmerCode) -> Self {
         let keys = seeder.keys;
         let center = keys.flank / 2;
         let mut middle = center..center + 1;
-        let mut middle_hits = 0;
         let mut base_hit = false;
         if let Some(gate) = &seeder.gate {
             middle = center - 3..center + 4;
             let word = ((code.forward >> keys.rank_flank) & 0x3fff) as usize;
             base_hit = gate.below_hit(word);
-            for base in 0..RANK_BASES {
-                for change in 1..4 {
-                    let mutated = word ^ (change << (2 * (RANK_BASES - 1 - base)));
-                    middle_hits |= u32::from(gate.below_hit(mutated)) << (base * 3 + change - 1);
-                }
-            }
         }
         let reversed = code.forward & keys.middle_high != 0;
         let packed = keys.pack_strand(if reversed { code.reverse } else { code.forward });
@@ -893,7 +929,7 @@ impl<'a> Substitutions<'a> {
             seeder,
             code,
             base_hit,
-            middle_hits,
+            middle_hits: 0,
             middle,
             packed,
             reversed,
@@ -929,40 +965,65 @@ impl<'a> Substitutions<'a> {
     }
 
     #[inline(always)]
-    fn emit_one_change(&self, emit: &mut impl FnMut(u64)) {
+    fn emit_indel_one(&self, sink: &mut ChangeSink<'_, impl FnMut(u64, bool)>) {
+        self.emit_single(sink, |base, change| {
+            if self.middle.contains(&base)
+                && let Some(gate) = &self.seeder.gate
+            {
+                let shift = 2 * (self.seeder.keys.flank - base);
+                let altered = self.code.forward ^ (change << shift);
+                return gate
+                    .below_hit(((altered >> self.seeder.keys.rank_flank) & 0x3fff) as usize);
+            }
+            self.base_hit
+        });
+    }
+
+    #[inline(always)]
+    fn emit_one_change(&self, sink: &mut ChangeSink<'_, impl FnMut(u64, bool)>) {
+        self.emit_single(sink, |base, change| {
+            self.hits(base) & (1 << (change - 1)) != 0
+        });
+    }
+
+    #[inline(always)]
+    fn emit_single(
+        &self,
+        sink: &mut ChangeSink<'_, impl FnMut(u64, bool)>,
+        below: impl Fn(usize, u64) -> bool,
+    ) {
         let flank = self.seeder.keys.flank;
         for base in 0..=flank {
-            let hits = self.hits(base);
-            if flank.is_multiple_of(2) && hits == 0 && base != flank / 2 {
-                let shift = self.packed_shift(base);
-                for change in 1..4 {
-                    emit(self.seeder.mix_strand(self.packed ^ (change << shift)));
-                }
-            } else {
-                for change in 1..4 {
-                    let code = self.code.changed(flank, base, change);
-                    emit(self.hash(code, hits & (1 << (change - 1)) != 0));
+            let fixed = flank.is_multiple_of(2) && base != flank / 2;
+            let shift = self.packed_shift(base);
+            for change in 1..4 {
+                let hit = below(base, change);
+                if fixed && !hit {
+                    sink.push_strand(self.packed ^ (change << shift));
+                } else {
+                    sink.push(self.hash(self.code.changed(flank, base, change), hit));
                 }
             }
         }
     }
 
     #[inline(always)]
-    fn emit_two_changes(&self, emit: &mut impl FnMut(u64)) {
+    fn emit_two_changes(&self, sink: &mut ChangeSink<'_, impl FnMut(u64, bool)>) {
         let flank = self.seeder.keys.flank;
+        let center = flank / 2;
         for first in 0..flank {
             let inside = self.middle.contains(&first);
             let first_hits = self.hits(first);
+            let left = self.packed_shift(first);
             for second in first + 1..=flank {
                 let other = self.middle.contains(&second);
-                // Only an odd k has a fixed strand when both substitutions miss the center.
-                if flank.is_multiple_of(2) && !inside && !other && !self.base_hit {
-                    let left = self.packed_shift(first);
-                    let right = self.packed_shift(second);
+                let fixed = flank.is_multiple_of(2) && first != center && second != center;
+                let right = self.packed_shift(second);
+                if fixed && !inside && !other && !self.base_hit {
                     for a in 1..4 {
                         let packed = self.packed ^ (a << left);
                         for b in 1..4 {
-                            emit(self.seeder.mix_strand(packed ^ (b << right)));
+                            sink.push_strand(packed ^ (b << right));
                         }
                     }
                     continue;
@@ -971,18 +1032,77 @@ impl<'a> Substitutions<'a> {
                 for a in 1..4 {
                     let changed = self.code.changed(flank, first, a);
                     for b in 1..4 {
-                        let code = changed.changed(flank, second, b);
-                        let hash = if inside && other {
-                            self.seeder.query_hash(code.forward, code.reverse)
+                        let hit = if inside && other {
+                            let forward = changed.forward ^ (b << (2 * (flank - second)));
+                            let middle =
+                                ((forward >> self.seeder.keys.rank_flank) & 0x3fff) as usize;
+                            self.seeder
+                                .gate
+                                .as_ref()
+                                .is_some_and(|gate| gate.below_hit(middle))
                         } else if other {
-                            self.hash(code, second_hits & (1 << (b - 1)) != 0)
+                            second_hits & (1 << (b - 1)) != 0
                         } else {
-                            self.hash(code, first_hits & (1 << (a - 1)) != 0)
+                            first_hits & (1 << (a - 1)) != 0
                         };
-                        emit(hash);
+                        if fixed && !hit {
+                            sink.push_strand(self.packed ^ (a << left) ^ (b << right));
+                        } else {
+                            sink.push(self.hash(changed.changed(flank, second, b), hit));
+                        }
                     }
                 }
             }
+        }
+    }
+}
+
+/// Packed strand keys at one query position can be mixed together before filtering.
+struct ChangeSink<'a, F> {
+    seeder: &'a Seeder,
+    emit: F,
+    packed: [u64; 4],
+    pending: usize,
+}
+
+impl<F: FnMut(u64, bool)> ChangeSink<'_, F> {
+    #[inline(always)]
+    fn push(&mut self, key: u64) {
+        let widths = self.seeder.widths;
+        (self.emit)(widths.payload(key), widths.is_overflow(key));
+    }
+
+    #[inline(always)]
+    fn push_strand(&mut self, packed: u64) {
+        self.packed[self.pending] = packed;
+        self.pending += 1;
+        if self.pending == 4 {
+            let keys = self.seeder.strand_mix.mix_four(self.packed);
+            if self.seeder.gate.is_some() {
+                self.push_overflow(keys);
+            } else {
+                for key in keys {
+                    (self.emit)(key, false);
+                }
+            }
+            self.pending = 0;
+        }
+    }
+
+    #[inline(always)]
+    fn push_overflow(&mut self, keys: [u64; 4]) {
+        for raw in keys {
+            (self.emit)(raw, true);
+        }
+    }
+
+    #[inline(always)]
+    fn finish(mut self) {
+        for &packed in &self.packed[..self.pending] {
+            (self.emit)(
+                self.seeder.strand_mix.mix(packed),
+                self.seeder.gate.is_some(),
+            );
         }
     }
 }
@@ -999,6 +1119,7 @@ pub struct KmerCode {
 }
 
 impl KmerCode {
+    #[cfg(test)]
     #[inline(always)]
     fn first(forward: u64, k: usize) -> Self {
         Self {
@@ -1469,6 +1590,16 @@ impl KeyMixer {
             mask: u64::MAX >> (64 - width),
             shift: width.div_ceil(2),
         }
+    }
+
+    #[inline(always)]
+    fn mix_four(self, [first, second, third, fourth]: [u64; 4]) -> [u64; 4] {
+        [
+            self.mix(first),
+            self.mix(second),
+            self.mix(third),
+            self.mix(fourth),
+        ]
     }
 
     #[inline(always)]

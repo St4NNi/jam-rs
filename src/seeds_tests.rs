@@ -6,6 +6,25 @@ use super::*;
 use crate::test_support::{random_bases, rng};
 use std::collections::BTreeSet;
 
+impl Seeder {
+    /// No window gives ten bases a valid odd anchor. Only the ungated lookup code applies.
+    pub(crate) fn ten_base_lookup() -> Self {
+        let scheme = SeedScheme::for_window(10, 3);
+        assert!(Self::new(scheme).is_err());
+        let widths = scheme.tier_widths();
+        Self {
+            scheme,
+            passes: Vec::new(),
+            gate: None,
+            widths,
+            keys: KeyPacking::new(10),
+            main_mix: KeyMixer::new(widths.main),
+            strand_mix: KeyMixer::new(widths.main),
+            density: 0.0,
+        }
+    }
+}
+
 fn scheme(k: u8, w: u16, min_entropy: f64) -> SeedScheme {
     SeedScheme {
         min_entropy,

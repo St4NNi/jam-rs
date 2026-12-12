@@ -4,8 +4,12 @@
 
 use super::driver::HeldBits;
 use super::seed_mismatches::LookupPlan;
-use crate::index::{BloomBlock, SeedFile, bloom_bits, bloom_block, bloom_mix, test_block};
-use crate::seeds::{KeyWidths, Seeder, find_non_acgt};
+use crate::index::{
+    BloomBlock, SeedFile, bloom_bits, bloom_block, bloom_mix, tagged_key, test_block,
+};
+#[cfg(test)]
+use crate::seeds::KeyWidths;
+use crate::seeds::{Seeder, find_non_acgt};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::convert::Infallible;
@@ -34,14 +38,14 @@ impl MadeLookups {
     #[cfg(test)]
     pub fn of(keys: impl Iterator<Item = u64>, widths: KeyWidths) -> Self {
         let mut made = Self::default();
-        keys.for_each(|key| made.count(key, widths));
+        keys.for_each(|key| made.count(widths.is_overflow(key)));
         made
     }
 
     #[inline]
-    fn count(&mut self, key: u64, widths: KeyWidths) {
+    fn count(&mut self, overflow: bool) {
         self.all += 1;
-        self.main += u64::from(!widths.is_overflow(key));
+        self.main += u64::from(!overflow);
     }
 
     fn add(&mut self, other: Self) {
@@ -534,13 +538,12 @@ struct LookupChunk<'a> {
 
 impl LookupChunk<'_> {
     fn direct(&self, sink: &mut LookupSink, keep_overflow: bool) {
-        let widths = self.seeder.widths();
         self.emit(
             #[inline(always)]
-            |key, position| {
-                sink.made.count(key, widths);
-                if keep_overflow || !widths.is_overflow(key) {
-                    sink.keep((key, position));
+            |raw, overflow, position| {
+                sink.made.count(overflow);
+                if keep_overflow || !overflow {
+                    sink.keep((tagged_key(overflow, raw), position));
                 }
             },
         );
@@ -612,9 +615,12 @@ impl LookupChunk<'_> {
                 #[inline(always)]
                 |pending, low| {
                     let bits = mask(low);
-                    pending[..blocks.len()]
-                        .iter()
-                        .any(|block| test(block, bits))
+                    for block in &pending[..blocks.len()] {
+                        if test(block, bits) {
+                            return true;
+                        }
+                    }
+                    false
                 },
             );
         } else {
@@ -633,9 +639,12 @@ impl LookupChunk<'_> {
                 #[inline(always)]
                 |mixed, low| {
                     let bits = mask(low);
-                    blocks
-                        .iter()
-                        .any(|shard| test(bloom_block(shard, mixed), bits))
+                    for shard in blocks {
+                        if test(bloom_block(shard, mixed), bits) {
+                            return true;
+                        }
+                    }
+                    false
                 },
             );
         }
@@ -649,7 +658,6 @@ impl LookupChunk<'_> {
         prefetch: impl Fn(u64) -> (T, u32),
         allows: impl Fn(T, u32) -> bool,
     ) {
-        let widths = self.seeder.widths();
         let mut keys = [0; FILTER_AHEAD];
         let mut positions = [0; FILTER_AHEAD];
         let mut probes = [initial; FILTER_AHEAD];
@@ -657,16 +665,21 @@ impl LookupChunk<'_> {
         let mut count = 0usize;
         self.emit(
             #[inline(always)]
-            |key, position| {
-                sink.made.count(key, widths);
-                if OVERFLOW && !widths.is_overflow(key) {
-                    sink.keep((key, position));
+            |raw, overflow, position| {
+                sink.made.count(overflow);
+                if OVERFLOW && !overflow {
+                    sink.keep((raw, position));
                     return;
                 }
-                let (probe, low) = prefetch(if OVERFLOW { widths.payload(key) } else { key });
+                let key = if OVERFLOW {
+                    raw
+                } else {
+                    tagged_key(overflow, raw)
+                };
+                let (probe, low) = prefetch(key);
                 let slot = count % FILTER_AHEAD;
                 if count >= FILTER_AHEAD && allows(probes[slot], lows[slot]) {
-                    sink.keep((keys[slot], positions[slot]));
+                    sink.keep((tagged_key(OVERFLOW, keys[slot]), positions[slot]));
                 }
                 keys[slot] = key;
                 positions[slot] = position;
@@ -678,13 +691,13 @@ impl LookupChunk<'_> {
         for index in count.saturating_sub(FILTER_AHEAD)..count {
             let slot = index % FILTER_AHEAD;
             if allows(probes[slot], lows[slot]) {
-                sink.keep((keys[slot], positions[slot]));
+                sink.keep((tagged_key(OVERFLOW, keys[slot]), positions[slot]));
             }
         }
     }
 
     #[inline(always)]
-    fn emit(&self, mut emit: impl FnMut(u64, u32)) {
+    fn emit(&self, mut emit: impl FnMut(u64, bool, u32)) {
         let sampled = self
             .plan
             .are_sampled(self.positions.start as u64..self.positions.end as u64);
@@ -695,7 +708,7 @@ impl LookupChunk<'_> {
                 level,
                 self.plan.indels,
                 #[inline(always)]
-                |hash| emit(hash, position as u32),
+                |raw, overflow| emit(raw, overflow, position as u32),
             );
         }
     }
@@ -765,12 +778,25 @@ mod tests {
     #[test]
     fn emitted_lookups_match() {
         let mut draws = rng(0x10_0c);
-        for (k, w) in [(9, 3), (21, 10), (25, 10), (31, 10), (32, 7)] {
+        for (k, w) in [
+            (9, 3),
+            (10, 3),
+            (11, 5),
+            (21, 10),
+            (25, 10),
+            (31, 10),
+            (32, 7),
+        ] {
             for window in [w, 100] {
-                if k == 32 && window == 100 {
+                if k % 2 == 0 && window == 100 {
+                    assert!(Seeder::new(SeedScheme::for_window(k, window)).is_err());
                     continue;
                 }
-                let seeder = Seeder::new(SeedScheme::for_window(k, window)).unwrap();
+                let seeder = if k == 10 {
+                    Seeder::ten_base_lookup()
+                } else {
+                    Seeder::new(SeedScheme::for_window(k, window)).unwrap()
+                };
                 let mut query = random_bases(&mut draws, usize::from(k) + 4);
                 query[..4].make_ascii_lowercase();
                 for circular in [true, false] {
