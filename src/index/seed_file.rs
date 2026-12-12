@@ -584,6 +584,8 @@ pub struct SeedFile {
     sketch: PartTable,
     overflow_sketch: Option<PartTable>,
     overflow_filter: OverflowFilter,
+    #[cfg(target_arch = "x86_64")]
+    use_popcnt: bool,
     sketch_pages: VerifiedSection,
     overflow_sketch_pages: VerifiedSection,
     offsets_pages: VerifiedSection,
@@ -801,6 +803,8 @@ impl SeedFile {
             sketch,
             overflow_sketch,
             overflow_filter,
+            #[cfg(target_arch = "x86_64")]
+            use_popcnt: std::arch::is_x86_feature_detected!("popcnt"),
             sketch_pages: VerifiedSection::new(sketch_page_crcs),
             overflow_sketch_pages: VerifiedSection::new(overflow_sketch_page_crcs),
             offsets_pages: VerifiedSection::new(offsets_page_crcs),
@@ -977,6 +981,26 @@ impl SeedFile {
         if !keys.is_sorted() {
             return Err(IndexError::Input("seed keys to look up must ascend".into()));
         }
+        #[cfg(target_arch = "x86_64")]
+        if self.use_popcnt {
+            // SAFETY: the CPU feature was checked when the file opened.
+            return unsafe { self.find_popcnt(keys) };
+        }
+        self.find_sorted(keys, |scan| scan.find())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    fn find_popcnt(&self, keys: &[u64]) -> Result<Vec<Option<StoredSeed>>, IndexError> {
+        // The visitor inherits POPCNT even though the reader calls it from generic I/O code.
+        self.find_sorted(keys, |scan| scan.find())
+    }
+
+    fn find_sorted(
+        &self,
+        keys: &[u64],
+        visit: impl Fn(BucketScan<'_>),
+    ) -> Result<Vec<Option<StoredSeed>>, IndexError> {
         let split = keys.partition_point(|&key| !self.widths.is_overflow(key));
         let main_keys = &keys[..split];
         let overflow_keys = &keys[split..];
@@ -986,18 +1010,14 @@ impl SeedFile {
             buckets.dedup();
             let mut next = 0usize;
             self.read_sketch_buckets(&buckets, |bucket, seeds| {
-                while let Some(&key) = main_keys
-                    .get(next)
-                    .filter(|&&key| self.bucket(key) == bucket)
-                {
-                    found[next] = seeds.find(self.check(key)).map(|(place, id)| StoredSeed {
-                        bucket,
-                        place,
-                        color_set: ColorSetId(id),
-                        overflow: false,
-                    });
-                    next += 1;
-                }
+                visit(BucketScan {
+                    file: self,
+                    bucket,
+                    seeds,
+                    next: &mut next,
+                    found: &mut found,
+                    keys: BucketKeys::Main(main_keys),
+                });
                 Ok(())
             })?;
         }
@@ -1020,21 +1040,14 @@ impl SeedFile {
                 buckets.dedup();
                 let mut next = 0usize;
                 self.read_overflow_sketch_buckets(&buckets, |bucket, seeds| {
-                    while let Some(&(out_index, raw)) = candidates
-                        .get(next)
-                        .filter(|&&(_, raw)| self.overflow_bucket(raw) == bucket)
-                    {
-                        found[out_index] =
-                            seeds
-                                .find(self.overflow_check(raw))
-                                .map(|(place, id)| StoredSeed {
-                                    bucket,
-                                    place,
-                                    color_set: ColorSetId(id),
-                                    overflow: true,
-                                });
-                        next += 1;
-                    }
+                    visit(BucketScan {
+                        file: self,
+                        bucket,
+                        seeds,
+                        next: &mut next,
+                        found: &mut found,
+                        keys: BucketKeys::Overflow(&candidates),
+                    });
                     Ok(())
                 })?;
             }
@@ -1577,13 +1590,6 @@ impl SeedFile {
             return Ok(());
         }
 
-        if hint {
-            // Verified pages can still be evicted from the page cache.
-            hint_sorted(
-                self.source.as_ref(),
-                spans.iter().map(|span| span.range.clone()),
-            );
-        }
         let cold_spans = spans.iter().filter(|span| span.has_unverified).count();
         let use_batched_cold = cold_spans >= 2
             && self
@@ -1748,6 +1754,13 @@ impl SeedFile {
             return Ok(());
         }
 
+        if hint {
+            // Verified pages can still be evicted from the page cache.
+            hint_sorted(
+                self.source.as_ref(),
+                spans.iter().map(|span| span.range.clone()),
+            );
+        }
         let mut buffer = Vec::new();
         let mut next_index = 0usize;
         let mut span_idx = 0usize;
@@ -2055,6 +2068,65 @@ impl SeedFile {
             }
         }
         Ok(())
+    }
+}
+
+struct BucketScan<'a> {
+    file: &'a SeedFile,
+    bucket: u32,
+    seeds: SketchBucket<'a>,
+    keys: BucketKeys<'a>,
+    next: &'a mut usize,
+    found: &'a mut [Option<StoredSeed>],
+}
+
+enum BucketKeys<'a> {
+    Main(&'a [u64]),
+    Overflow(&'a [(usize, u64)]),
+}
+
+impl BucketScan<'_> {
+    #[inline(always)]
+    fn find(self) {
+        let Self {
+            file,
+            bucket,
+            seeds,
+            keys,
+            next,
+            found,
+        } = self;
+        #[inline(always)]
+        fn lookup(
+            seeds: &SketchBucket<'_>,
+            bucket: u32,
+            check: u64,
+            overflow: bool,
+        ) -> Option<StoredSeed> {
+            seeds.find(check).map(|(place, id)| StoredSeed {
+                bucket,
+                place,
+                color_set: ColorSetId(id),
+                overflow,
+            })
+        }
+        match keys {
+            BucketKeys::Main(keys) => {
+                while let Some(&key) = keys.get(*next).filter(|&&key| file.bucket(key) == bucket) {
+                    found[*next] = lookup(&seeds, bucket, file.check(key), false);
+                    *next += 1;
+                }
+            }
+            BucketKeys::Overflow(keys) => {
+                while let Some(&(index, raw)) = keys
+                    .get(*next)
+                    .filter(|&&(_, raw)| file.overflow_bucket(raw) == bucket)
+                {
+                    found[index] = lookup(&seeds, bucket, file.overflow_check(raw), true);
+                    *next += 1;
+                }
+            }
+        }
     }
 }
 

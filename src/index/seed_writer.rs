@@ -1617,8 +1617,7 @@ mod tests {
         let sparse_expected: Vec<_> = sparse_idx.iter().map(|&i| expected[i]).collect();
         let sparse_got = file.find_seeds(&sparse_keys).unwrap();
         assert_eq!(sparse_got, sparse_expected);
-        let sparse_hints = source.hints.lock().unwrap().clone();
-        assert!(!sparse_hints.is_empty());
+        assert!(source.hints.lock().unwrap().is_empty());
         assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
         assert!(source.batched_ranges.load(Ordering::Relaxed) >= 2);
         assert!(file.page_crc_checks() > 0);
@@ -1628,7 +1627,7 @@ mod tests {
         source.reset_counts();
         file.reset_page_crc_checks();
         assert_eq!(file.find_seeds(&sparse_keys).unwrap(), sparse_expected);
-        assert_eq!(*source.hints.lock().unwrap(), sparse_hints);
+        assert!(!source.hints.lock().unwrap().is_empty());
         assert_eq!(source.batched_calls.load(Ordering::Relaxed), 0);
         assert!(source.mapped_calls.load(Ordering::Relaxed) >= 1);
         assert_eq!(file.page_crc_checks(), 0);
@@ -1639,7 +1638,7 @@ mod tests {
         source.reset_counts();
         file.reset_page_crc_checks();
         assert_eq!(file.find_seeds(&keys).unwrap(), expected);
-        let all_hints = source.hints.lock().unwrap().clone();
+        assert!(source.hints.lock().unwrap().is_empty());
         assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
         assert!(source.mapped_calls.load(Ordering::Relaxed) >= 1);
         assert!(file.page_crc_checks() > 0);
@@ -1648,7 +1647,7 @@ mod tests {
         source.reset_counts();
         file.reset_page_crc_checks();
         assert_eq!(file.find_seeds(&keys).unwrap(), expected);
-        assert_eq!(*source.hints.lock().unwrap(), all_hints);
+        assert!(!source.hints.lock().unwrap().is_empty());
         assert_eq!(source.batched_calls.load(Ordering::Relaxed), 0);
         assert_eq!(file.page_crc_checks(), 0);
 

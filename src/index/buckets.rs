@@ -201,6 +201,7 @@ impl<'a> SketchBucket<'a> {
 
     /// The place of the seed with this check value among the seeds of the bucket, and its color
     /// set id.
+    #[inline(always)]
     pub fn find(&self, check: u64) -> Option<(u32, u32)> {
         if self.seeds == 0 {
             return None;
@@ -752,8 +753,16 @@ impl<'a> LocatorBucket<'a> {
     }
 }
 
-/// Branchless broadword (SWAR) bit position (0..64) of the 0-based `rank`-th set bit in `word`.
-#[inline]
+#[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+#[inline(always)]
+fn select_in_word(word: u64, rank: u32) -> u32 {
+    // SAFETY: This implementation is compiled only for targets with BMI2.
+    unsafe { std::arch::x86_64::_pdep_u64(1 << rank, word) }.trailing_zeros()
+}
+
+/// Broadword position of the zero-based `rank`-th set bit in `word`.
+#[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+#[inline(always)]
 fn select_in_word(word: u64, mut rank: u32) -> u32 {
     let s2 = word - ((word >> 1) & 0x5555_5555_5555_5555);
     let s4 = (s2 & 0x3333_3333_3333_3333) + ((s2 >> 2) & 0x3333_3333_3333_3333);
@@ -822,24 +831,8 @@ fn mask_bits(width: u32) -> u64 {
 }
 
 /// The first seed and length of a nonempty unary group.
-#[inline]
-fn select_zero_run(bits: &[u8], upper_bits: u64, group: u64) -> Option<(u64, u64)> {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("popcnt") {
-        // SAFETY: the CPU supports popcnt.
-        return unsafe { zero_run_popcnt(bits, upper_bits, group) };
-    }
-    zero_run_scalar(bits, upper_bits, group)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "popcnt")]
-fn zero_run_popcnt(bits: &[u8], upper_bits: u64, group: u64) -> Option<(u64, u64)> {
-    zero_run_scalar(bits, upper_bits, group)
-}
-
 #[inline(always)]
-fn zero_run_scalar(bits: &[u8], upper_bits: u64, group: u64) -> Option<(u64, u64)> {
+fn select_zero_run(bits: &[u8], upper_bits: u64, group: u64) -> Option<(u64, u64)> {
     if group == 0 {
         let length = count_ones_run(bits, 0, upper_bits);
         return (length > 0).then_some((0, length));
@@ -1294,6 +1287,12 @@ mod tests {
 
     #[test]
     fn unary_groups_match() {
+        #[cfg(target_arch = "x86_64")]
+        #[target_feature(enable = "popcnt")]
+        fn zero_run_popcnt(bits: &[u8], upper: u64, group: u64) -> Option<(u64, u64)> {
+            select_zero_run(bits, upper, group)
+        }
+
         for prefix in 0..64 {
             let lengths = [prefix, 0, 1, 0, 63, 64, 65, 130, 0, 0, 3];
             let mut bits = Vec::new();
@@ -1316,7 +1315,6 @@ mod tests {
                 };
                 let length = count_ones_run(&bits, position, upper);
                 let expected = (length > 0).then_some((position - group, length));
-                assert_eq!(zero_run_scalar(&bits, upper, group), expected);
                 assert_eq!(select_zero_run(&bits, upper, group), expected);
                 #[cfg(target_arch = "x86_64")]
                 if std::arch::is_x86_feature_detected!("popcnt") {
