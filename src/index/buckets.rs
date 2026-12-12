@@ -68,6 +68,16 @@ fn read_le_var(bytes: &[u8], offset: usize, escape_bytes: u32) -> u32 {
     }
 }
 
+/// The header and length checks keep every escape index inside the bucket.
+#[inline]
+fn decoded_value(bytes: &[u8], header: usize, value: u64, direct: u64, escape_bytes: u8) -> u32 {
+    if value < direct {
+        return value as u32;
+    }
+    let at = header + usize::from(escape_bytes) * (value - direct) as usize;
+    read_le_var(bytes, at, u32::from(escape_bytes))
+}
+
 /// Appends the sketch bucket of `seeds`, as (check value, color set id) with check values of
 /// `check_bits` bits, ascending and distinct. An empty bucket has no bytes. Check values are
 /// stored as Elias-Fano lists: the high part of each in unary, the low part at a fixed width.
@@ -253,19 +263,34 @@ impl<'a> SketchBucket<'a> {
             self.width,
         );
         let direct = (1u64 << self.width) - u64::from(self.escapes);
-        if value < direct {
-            return value as u32;
-        }
-        // The size check of `decode` keeps every escaped id inside the bucket.
-        let escape_bytes = usize::from(self.escape_bytes);
-        let at = SKETCH_HEADER_BYTES + escape_bytes * (value - direct) as usize;
-        read_le_var(self.bytes, at, u32::from(self.escape_bytes))
+        decoded_value(
+            self.bytes,
+            SKETCH_HEADER_BYTES,
+            value,
+            direct,
+            self.escape_bytes,
+        )
     }
 
     /// Walks every seed in the bucket in ascending order in `O(seeds)` time, calling
     /// `visit(place, check, color_set_id)`.
     pub fn for_each_seed(&self, mut visit: impl FnMut(u32, u64, u32)) {
-        self.for_each_check(|place, check| visit(place, check, self.color_set(place)));
+        let width = u64::from(self.width);
+        let width_mask = mask_bits(self.width);
+        let direct = (1u64 << self.width) - u64::from(self.escapes);
+        let mut color_bit = self.upper_bits + u64::from(self.seeds) * u64::from(self.low_bits);
+        self.for_each_check(|place, check| {
+            let value = read_masked(self.bits, color_bit, width_mask);
+            color_bit += width;
+            let color = decoded_value(
+                self.bytes,
+                SKETCH_HEADER_BYTES,
+                value,
+                direct,
+                self.escape_bytes,
+            );
+            visit(place, check, color);
+        });
     }
 
     /// Walks every seed check value in the bucket in ascending order in `O(seeds)` time without
@@ -275,22 +300,22 @@ impl<'a> SketchBucket<'a> {
             return;
         }
         let mut place = 0u32;
-        let mut bit_pos = 0u64;
-        while bit_pos < self.upper_bits && place < self.seeds {
-            let byte_idx = (bit_pos / 8) as usize;
-            let shift = (bit_pos % 8) as u32;
-            let avail = (self.upper_bits - bit_pos).min(u64::from(64 - shift)) as u32;
-            let mut word = (read_word_padded(self.bits, byte_idx) >> shift) & mask_bits(avail);
+        let low_mask = mask_bits(self.low_bits);
+        let mut low_bit = self.upper_bits;
+        let mut offset = 0u64;
+        while offset < self.upper_bits && place < self.seeds {
+            let width = (self.upper_bits - offset).min(64) as u32;
+            let mut word = read_word_padded(self.bits, (offset / 8) as usize) & mask_bits(width);
             while word != 0 && place < self.seeds {
-                let tz = word.trailing_zeros();
-                let pos = bit_pos + u64::from(tz);
-                let high = pos - u64::from(place);
-                let check = (high << self.low_bits) | self.low_part(u64::from(place));
-                visit(place, check);
+                let position = offset + u64::from(word.trailing_zeros());
+                let high = position - u64::from(place);
+                let low = read_masked(self.bits, low_bit, low_mask);
+                low_bit += u64::from(self.low_bits);
+                visit(place, (high << self.low_bits) | low);
                 place += 1;
                 word &= word - 1;
             }
-            bit_pos += u64::from(avail);
+            offset += 64;
         }
         debug_assert_eq!(place, self.seeds);
     }
@@ -450,13 +475,13 @@ impl<'a> LocatorBucket<'a> {
     fn location_at(&self, index: u64) -> u32 {
         let bit = self.pairs + self.locations + index * u64::from(self.width);
         let value = read_bits(self.bits, bit, self.width);
-        if value < self.direct {
-            return value as u32;
-        }
-        // The size check of `decode` keeps every escaped value inside the bucket.
-        let escape_bytes = usize::from(self.escape_bytes);
-        let at = LOCATOR_HEADER_BYTES + escape_bytes * (value - self.direct) as usize;
-        read_le_var(self.bytes, at, u32::from(self.escape_bytes))
+        decoded_value(
+            self.bytes,
+            LOCATOR_HEADER_BYTES,
+            value,
+            self.direct,
+            self.escape_bytes,
+        )
     }
 
     /// Appends the seed location values of the seed at `place` in the entry at `rank` of its
@@ -568,10 +593,8 @@ impl<'a> LocatorBucket<'a> {
         Ok(())
     }
 
-    /// Streams all pairs and locations of seeds in `place_start..place_end` in a single `O(N)`
-    /// forward pass (no per-seed `select` from bit 0). Appends each pair's location values into
-    /// `out_values`, pushes the new `out_values.len()` to `out_pair_offsets` after each pair, and
-    /// pushes the pair count of each seed in `place_start..place_end` to `out_seed_pairs`.
+    /// Appends pair counts, cumulative location offsets and values for the requested seed range.
+    /// Each flag and location stream advances from the first selected seed.
     pub(crate) fn decode_all_range(
         &self,
         place_start: u32,
@@ -590,14 +613,19 @@ impl<'a> LocatorBucket<'a> {
                 select(self.bits, 0, self.pairs, u64::from(before), true).ok_or_else(missing)? + 1
             }
         };
-        let mut loc = match first_pair.checked_sub(1) {
+        let first_location = match first_pair.checked_sub(1) {
             None => 0,
             Some(before) => {
                 select(self.bits, self.pairs, self.locations, before, true).ok_or_else(missing)? + 1
             }
         };
         let mut pair = first_pair;
-        let flags = self.pairs;
+        let width = u64::from(self.width);
+        let width_mask = mask_bits(self.width);
+        let direct = self.direct;
+        let mut flag_bit = self.pairs + first_location;
+        let flags_end = self.pairs + self.locations;
+        let mut value_bit = flags_end + first_location * width;
         for _ in place_start..place_end {
             let mut pairs_in_seed = 0u32;
             loop {
@@ -606,12 +634,20 @@ impl<'a> LocatorBucket<'a> {
                 }
                 pairs_in_seed += 1;
                 loop {
-                    if loc >= self.locations {
+                    if flag_bit >= flags_end {
                         return Err(missing());
                     }
-                    out_values.push(self.location_at(loc));
-                    let end_pair = read_bits(self.bits, flags + loc, 1) == 1;
-                    loc += 1;
+                    let value = read_masked(self.bits, value_bit, width_mask);
+                    value_bit += width;
+                    out_values.push(decoded_value(
+                        self.bytes,
+                        LOCATOR_HEADER_BYTES,
+                        value,
+                        direct,
+                        self.escape_bytes,
+                    ));
+                    let end_pair = read_bits(self.bits, flag_bit, 1) == 1;
+                    flag_bit += 1;
                     if end_pair {
                         out_pair_offsets.push(out_values.len());
                         break;
@@ -768,6 +804,11 @@ fn read_word_padded(bits: &[u8], byte_offset: usize) -> u64 {
             u64::from_le_bytes(buf)
         }
     }
+}
+
+#[inline]
+fn read_masked(bits: &[u8], bit: u64, mask: u64) -> u64 {
+    (read_word_padded(bits, (bit / 8) as usize) >> (bit % 8)) & mask
 }
 
 #[inline]

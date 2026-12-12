@@ -22,6 +22,7 @@ use crate::storage::{LocalFile, ReadAt, ReadCost, S3Config, checked_end, lock};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
+use std::collections::binary_heap::PeekMut;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::io::{self, Write};
 use std::ops::{Range, RangeInclusive};
@@ -48,6 +49,7 @@ const LOCATOR_PREFETCH_CHUNKS: usize = 12;
 const PREFETCH_BG_LIMIT: usize = 16;
 /// Maximum main-tier slice bits (`8,192` slices halve per-slice RAM for wide parallel windows).
 const MAIN_SLICE_BITS: u32 = 13;
+const OVERFLOW_SLICE_BITS: u32 = 10;
 /// Maximum section-4 size (1 GiB) to pre-decode into `PinnedColors` for local mmap inputs.
 const LOCAL_PIN_COLORS_MAX_BYTES: u64 = 1 << 30;
 
@@ -1791,7 +1793,11 @@ struct MergeTier {
 
 impl MergeTier {
     fn new(overflow: bool, widths: KeyWidths, seeds: u64, bucket_bits: u32) -> Self {
-        let limit = if overflow { 10 } else { MAIN_SLICE_BITS };
+        let limit = if overflow {
+            OVERFLOW_SLICE_BITS
+        } else {
+            MAIN_SLICE_BITS
+        };
         Self {
             overflow,
             key_bits: widths.bits(overflow),
@@ -1874,15 +1880,12 @@ fn count_tier(
             let mut encoded = Vec::new();
             let mut merged_entries = Vec::new();
             let mut seeds = 0u64;
-            merge_key_slices(
-                inputs.len(),
-                |i| &inputs[i].keys,
-                |_, members| {
-                    seeds += 1;
-                    merge_entries(&inputs, members, &mut merged_entries);
-                    local.count(&merged_entries, entries, &mut encoded)
-                },
-            )?;
+            let slices: Vec<_> = inputs.iter().map(|input| input.keys.as_slice()).collect();
+            merge_key_slices(&slices, |_, members| {
+                seeds += 1;
+                let members = merge_entries(&inputs, members, &mut merged_entries);
+                local.count(members, entries, &mut encoded)
+            })?;
             seed_counter.fetch_add(seeds, Ordering::Relaxed);
             counter.merge_local(local);
             Ok(())
@@ -1969,7 +1972,7 @@ fn encode_sketch_slice(
     let check_bits = tier.key_bits - tier.bucket_bits;
     let check_mask = (1u64 << check_bits) - 1;
     let mut encoded_buckets = Vec::new();
-    let mut cur_bucket: Option<usize> = None;
+    let mut current_bucket: Option<usize> = None;
     let mut seeds: Vec<(u64, u32)> = Vec::new();
     let mut keys: Vec<u64> = Vec::new();
     let mut merged_entries: Vec<u32> = Vec::new();
@@ -1991,40 +1994,48 @@ fn encode_sketch_slice(
         });
         seeds.clear();
     };
-    merge_key_slices(
-        inputs.len(),
-        |i| &inputs[i].keys,
-        |key, members| {
-            let bucket = (key >> check_bits) as usize;
-            if let Some(prev) = cur_bucket
-                && prev != bucket
-            {
-                flush(prev, &mut seeds, &mut keys, &mut encoded_buckets);
-            }
-            cur_bucket = Some(bucket);
-            merge_entries(&inputs, members, &mut merged_entries);
-            let id = colors.id_of(&merged_entries, &mut set_bytes)?;
-            seeds.push((key & check_mask, id));
-            if tier.overflow {
-                keys.push(key);
-            }
-            Ok(())
-        },
-    )?;
-    if let Some(prev) = cur_bucket {
-        flush(prev, &mut seeds, &mut keys, &mut encoded_buckets);
+    let slices: Vec<_> = inputs.iter().map(|input| input.keys.as_slice()).collect();
+    merge_key_slices(&slices, |key, members| {
+        let bucket = (key >> check_bits) as usize;
+        if let Some(previous) = current_bucket
+            && previous != bucket
+        {
+            flush(previous, &mut seeds, &mut keys, &mut encoded_buckets);
+        }
+        current_bucket = Some(bucket);
+        let members = merge_entries(&inputs, members, &mut merged_entries);
+        let id = colors.id_of(members, &mut set_bytes)?;
+        seeds.push((key & check_mask, id));
+        if tier.overflow {
+            keys.push(key);
+        }
+        Ok(())
+    })?;
+    if let Some(previous) = current_bucket {
+        flush(previous, &mut seeds, &mut keys, &mut encoded_buckets);
     }
     Ok(encoded_buckets)
 }
 
 /// Counting and writing must encode the same ordered set of output entries.
-fn merge_entries(inputs: &[SketchSlice], members: &[(usize, usize)], entries: &mut Vec<u32>) {
-    entries.clear();
-    for &(input, seed) in members {
+fn merge_entries<'a>(
+    inputs: &'a [SketchSlice],
+    members: &[(usize, usize)],
+    entries: &'a mut Vec<u32>,
+) -> &'a [u32] {
+    let entries_of = |&(input, seed): &(usize, usize)| {
         let slice = &inputs[input];
         let range = slice.entry_offsets[seed]..slice.entry_offsets[seed + 1];
-        entries.extend_from_slice(&slice.entries[range]);
+        &slice.entries[range]
+    };
+    if let [member] = members {
+        return entries_of(member);
     }
+    entries.clear();
+    for member in members {
+        entries.extend_from_slice(entries_of(member));
+    }
+    entries
 }
 
 fn encode_locator_slice(
@@ -2037,11 +2048,11 @@ fn encode_locator_slice(
     let inputs = read_active_slices(active, slice, single_pool, |input| {
         read_locator_slice(input, tier.overflow, keys.clone())
     })?;
-    // Track per-input pair cursor (each seed is visited strictly once in ascending seed_idx order).
+    // Track per-input pair cursor (each seed is visited strictly once in ascending order).
     let mut pair_cursors = vec![0usize; inputs.len()];
     let check_bits = tier.key_bits - tier.bucket_bits;
     let mut encoded_buckets = Vec::new();
-    let mut cur_bucket: Option<usize> = None;
+    let mut current_bucket: Option<usize> = None;
     let mut seed_pairs: Vec<u32> = Vec::new();
     let mut pair_locations: Vec<u32> = Vec::new();
     let mut values: Vec<u32> = Vec::new();
@@ -2053,54 +2064,49 @@ fn encode_locator_slice(
         if seed_pairs.is_empty() {
             return;
         }
-        let mut loc = Vec::new();
-        encode_locator_bucket(seed_pairs, pair_locations, values, &mut loc);
-        out.push(EncodedLocatorBucket {
-            bucket,
-            locators: loc,
-        });
+        let mut locators = Vec::new();
+        encode_locator_bucket(seed_pairs, pair_locations, values, &mut locators);
+        out.push(EncodedLocatorBucket { bucket, locators });
         seed_pairs.clear();
         pair_locations.clear();
         values.clear();
     };
-    merge_key_slices(
-        inputs.len(),
-        |i| &inputs[i].keys,
-        |key, members| {
-            let bucket = (key >> check_bits) as usize;
-            if let Some(prev) = cur_bucket
-                && prev != bucket
-            {
-                flush(
-                    prev,
-                    &mut seed_pairs,
-                    &mut pair_locations,
-                    &mut values,
-                    &mut encoded_buckets,
-                );
+    let slices: Vec<_> = inputs.iter().map(|input| input.keys.as_slice()).collect();
+    merge_key_slices(&slices, |key, members| {
+        let bucket = (key >> check_bits) as usize;
+        if let Some(previous) = current_bucket
+            && previous != bucket
+        {
+            flush(
+                previous,
+                &mut seed_pairs,
+                &mut pair_locations,
+                &mut values,
+                &mut encoded_buckets,
+            );
+        }
+        current_bucket = Some(bucket);
+        let mut pairs_for_seed = 0u32;
+        for &(input_index, seed_index) in members {
+            let input_slice = &inputs[input_index];
+            let count = input_slice.seed_pairs[seed_index] as usize;
+            let pair_start = pair_cursors[input_index];
+            let pair_end = pair_start + count;
+            pair_cursors[input_index] = pair_end;
+            for pair_index in pair_start..pair_end {
+                let location_range = input_slice.loc_pair_offsets[pair_index]
+                    ..input_slice.loc_pair_offsets[pair_index + 1];
+                pair_locations.push((location_range.end - location_range.start) as u32);
+                values.extend_from_slice(&input_slice.loc_values[location_range]);
             }
-            cur_bucket = Some(bucket);
-            let mut pairs_for_seed = 0u32;
-            for &(input_idx, seed_idx) in members {
-                let s = &inputs[input_idx];
-                let count = s.seed_pairs[seed_idx] as usize;
-                let p_start = pair_cursors[input_idx];
-                let p_end = p_start + count;
-                pair_cursors[input_idx] = p_end;
-                for pair_idx in p_start..p_end {
-                    let loc_range = s.loc_pair_offsets[pair_idx]..s.loc_pair_offsets[pair_idx + 1];
-                    pair_locations.push((loc_range.end - loc_range.start) as u32);
-                    values.extend_from_slice(&s.loc_values[loc_range]);
-                }
-                pairs_for_seed += count as u32;
-            }
-            seed_pairs.push(pairs_for_seed);
-            Ok(())
-        },
-    )?;
-    if let Some(prev) = cur_bucket {
+            pairs_for_seed += count as u32;
+        }
+        seed_pairs.push(pairs_for_seed);
+        Ok(())
+    })?;
+    if let Some(previous) = current_bucket {
         flush(
-            prev,
+            previous,
             &mut seed_pairs,
             &mut pair_locations,
             &mut values,
@@ -2137,6 +2143,7 @@ fn read_sketch_slice(
     let first_bucket = (key_range.start() >> check_bits) as u32;
     let last_bucket = (key_range.end() >> check_bits) as u32;
     let buckets: Vec<u32> = (first_bucket..=last_bucket).collect();
+    let singletons = input.seeds.entry_count();
     if let Some(pinned) = &input.pinned_colors {
         let mut out = SketchSlice {
             entry_offsets: vec![0],
@@ -2155,15 +2162,31 @@ fn read_sketch_slice(
                     return;
                 }
                 let start_entries = out.entries.len();
-                decoded.clear();
-                if let Err(e) = pinned.decode_into(ColorSetId(color_id), &mut decoded) {
-                    err = Some(e);
-                    return;
-                }
-                if input.keep_all {
-                    out.entries
-                        .extend(decoded.iter().map(|&e| input.entry_offset + e));
+                if u64::from(color_id) < singletons {
+                    let mapped = if input.keep_all {
+                        input.entry_offset + color_id
+                    } else {
+                        input.new_entries[color_id as usize]
+                    };
+                    if mapped != u32::MAX {
+                        out.entries.push(mapped);
+                    }
+                } else if input.keep_all {
+                    if let Err(error) = pinned.decode_into(ColorSetId(color_id), &mut out.entries) {
+                        err = Some(error);
+                        return;
+                    }
+                    if input.entry_offset != 0 {
+                        for entry in &mut out.entries[start_entries..] {
+                            *entry += input.entry_offset;
+                        }
+                    }
                 } else {
+                    decoded.clear();
+                    if let Err(error) = pinned.decode_into(ColorSetId(color_id), &mut decoded) {
+                        err = Some(error);
+                        return;
+                    }
                     for &entry in &decoded {
                         if let Some(&new) = input
                             .new_entries
@@ -2215,14 +2238,21 @@ fn read_sketch_slice(
     if raw_seeds.is_empty() {
         return Ok(SketchSlice::default());
     }
-    let sets = input.seeds.read_color_sets(raw_seeds.iter().map(|s| s.1))?;
+    let shared = raw_seeds
+        .iter()
+        .map(|seed| seed.1)
+        .filter(|id| u64::from(id.0) >= singletons);
+    let sets = input.seeds.read_color_sets(shared)?;
     let mut out = SketchSlice {
         entry_offsets: vec![0],
         ..SketchSlice::default()
     };
     for &(key, id) in &raw_seeds {
-        let Some(entries) = sets.entries(id) else {
-            return Err(IndexError::format("missing color set in input shard"));
+        let entries = if u64::from(id.0) < singletons {
+            std::slice::from_ref(&id.0)
+        } else {
+            sets.entries(id)
+                .ok_or_else(|| IndexError::format("missing color set in input shard"))?
         };
         let start_entries = out.entries.len();
         if input.keep_all {
@@ -2472,42 +2502,51 @@ fn read_locator_slice(
     Ok(out)
 }
 
-/// K-way merges `count` strictly ascending key slices, calling `visit(raw_key, members)` where
-/// `members` holds `(input_idx, seed_idx)` pairs in strictly ascending `input_idx` order.
-fn merge_key_slices<'a>(
-    count: usize,
-    keys_of: impl Fn(usize) -> &'a [u64],
+/// Equal keys visit inputs in ascending order, so the resulting color set stays sorted.
+fn merge_key_slices(
+    keys: &[&[u64]],
     mut visit: impl FnMut(u64, &[(usize, usize)]) -> Result<(), IndexError>,
 ) -> Result<(), IndexError> {
-    if count == 1 {
-        for (seed_idx, &key) in keys_of(0).iter().enumerate() {
-            visit(key, &[(0, seed_idx)])?;
+    if let [only] = keys {
+        for (seed, &key) in only.iter().enumerate() {
+            visit(key, &[(0, seed)])?;
         }
         return Ok(());
     }
-    let mut heap: BinaryHeap<Reverse<(u64, usize, usize)>> = BinaryHeap::with_capacity(count);
-    for input_idx in 0..count {
-        if let Some(&key) = keys_of(input_idx).first() {
-            heap.push(Reverse((key, input_idx, 0)));
+    // A very large slice can exceed 32 bits even though each bucket fits.
+    if keys.len() > u32::MAX as usize || keys.iter().any(|slice| slice.len() > u32::MAX as usize) {
+        merge_heap(keys, |index| index, |index| index, visit)
+    } else {
+        merge_heap(keys, |index| index as u32, |index| index as usize, visit)
+    }
+}
+
+fn merge_heap<Position: Copy + Ord>(
+    keys: &[&[u64]],
+    pack: impl Fn(usize) -> Position,
+    unpack: impl Fn(Position) -> usize,
+    mut visit: impl FnMut(u64, &[(usize, usize)]) -> Result<(), IndexError>,
+) -> Result<(), IndexError> {
+    let mut heap = BinaryHeap::with_capacity(keys.len());
+    for (input, slice) in keys.iter().enumerate() {
+        if let Some(&key) = slice.first() {
+            heap.push(Reverse((key, pack(input), pack(0))));
         }
     }
-    let mut members: Vec<(usize, usize)> = Vec::with_capacity(count);
-    while let Some(Reverse((key, input_idx, seed_idx))) = heap.pop() {
+    let mut members = Vec::with_capacity(keys.len());
+    while let Some(&Reverse((key, _, _))) = heap.peek() {
         members.clear();
-        members.push((input_idx, seed_idx));
-        let next = seed_idx + 1;
-        if let Some(&next_key) = keys_of(input_idx).get(next) {
-            heap.push(Reverse((next_key, input_idx, next)));
-        }
-        while let Some(&Reverse((peek_key, _, _))) = heap.peek() {
-            if peek_key != key {
+        while let Some(mut head) = heap.peek_mut() {
+            let Reverse((current, input, seed)) = *head;
+            if current != key {
                 break;
             }
-            let Reverse((_, other_idx, other_seed)) = heap.pop().unwrap();
-            members.push((other_idx, other_seed));
-            let next = other_seed + 1;
-            if let Some(&next_key) = keys_of(other_idx).get(next) {
-                heap.push(Reverse((next_key, other_idx, next)));
+            let seed = unpack(seed);
+            members.push((unpack(input), seed));
+            if let Some(&next) = keys[unpack(input)].get(seed + 1) {
+                *head = Reverse((next, input, pack(seed + 1)));
+            } else {
+                PeekMut::pop(head);
             }
         }
         visit(key, &members)?;
