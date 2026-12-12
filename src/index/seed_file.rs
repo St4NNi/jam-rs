@@ -1618,6 +1618,18 @@ impl SeedFile {
                 .prefers_batched_reads(section.start, section.end - section.start);
 
         if use_batched_cold {
+            if hint && cold_spans < spans.len() {
+                // A joined hint must not bridge a span already queued for a batched read.
+                for warm in spans
+                    .split(|span| span.has_unverified)
+                    .filter(|run| !run.is_empty())
+                {
+                    hint_sorted(
+                        self.source.as_ref(),
+                        warm.iter().map(|span| span.range.clone()),
+                    );
+                }
+            }
             let cost = self.source.read_cost();
             let (gap, limit) = (cost.join_gap(), cost.join_limit());
             let mut buffer = Vec::new();

@@ -54,6 +54,23 @@ impl CacheArgs {
         self.s3_requests.map_or(REQUESTS, usize::from)
     }
 
+    /// Only a command with an idle search pool can lend it to S3 opens.
+    pub(super) fn open_pool(
+        &self,
+        remote: bool,
+        idle: Option<&rayon::ThreadPool>,
+    ) -> Result<Option<rayon::ThreadPool>, CliError> {
+        let threads = self.requests().clamp(1, 8);
+        if !remote || idle.is_some_and(|pool| pool.current_num_threads() >= threads) {
+            return Ok(None);
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .map_err(crate::search::SearchError::from)?;
+        Ok(Some(pool))
+    }
+
     /// Explicit `--memory` cap in bytes, if given on the command line.
     pub(super) fn memory_bytes(&self) -> Option<u64> {
         self.memory.map(|size| size.as_u64())
@@ -306,7 +323,7 @@ impl ShardStorage {
             })
         };
         // Shards open at the same time, as opening one on S3 waits for several reads in turn.
-        if opened.len() <= 1 {
+        if !remote || opened.len() <= 1 {
             return opened.into_iter().map(open).collect();
         }
         let shards: Vec<_> = opened.into_par_iter().map(open).collect();
@@ -542,6 +559,24 @@ impl Drop for ShardStorage {
 mod tests {
     use super::*;
     use crate::test_support::{random_bases, rng, runtime, serve_directory, test_shard};
+
+    #[test]
+    fn bounded_shard_opens() {
+        let mut args = CacheArgs::default();
+        let search = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        assert!(args.open_pool(false, None).unwrap().is_none());
+        let pool = args.open_pool(true, Some(&search)).unwrap().unwrap();
+        assert_eq!(pool.current_num_threads(), 8);
+        assert!(args.open_pool(true, Some(&pool)).unwrap().is_none());
+        args.s3_requests = Some(1);
+        assert!(args.open_pool(true, Some(&search)).unwrap().is_none());
+        let reopen = args.open_pool(true, None).unwrap().unwrap();
+        assert_eq!(reopen.current_num_threads(), 1);
+        assert!(reopen.install(|| search.current_thread_index().is_none()));
+    }
 
     #[test]
     fn local_storage_lazy() {

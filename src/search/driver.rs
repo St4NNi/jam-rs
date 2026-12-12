@@ -345,7 +345,8 @@ struct SharedLookups {
 impl SharedLookups {
     /// Sorting by both key and position lets each shard keep its subsequence in order.
     fn new(mut kept: Vec<(u64, u32)>, exact: u64, made: MadeLookups, max_bytes: u64) -> Self {
-        // The radix buckets can together use one extra copy. Unfiltered reservations can be smaller.
+        // The radix buckets can together use one extra copy.
+        // Unfiltered reservations can be smaller.
         let slots = max_bytes / size_of::<(u64, u32)>() as u64;
         if (kept.capacity() + kept.len()) as u64 <= slots {
             crate::radix::sort_pairs(&mut kept);

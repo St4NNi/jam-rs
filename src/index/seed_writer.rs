@@ -1522,7 +1522,7 @@ mod tests {
         hints: std::sync::Mutex<Vec<(u64, u64)>>,
         batched_calls: std::sync::atomic::AtomicU64,
         batched_ranges: std::sync::atomic::AtomicU64,
-        mapped_calls: std::sync::atomic::AtomicU64,
+        mapped: std::sync::Mutex<Vec<(u64, u64)>>,
     }
 
     impl BatchedMapped {
@@ -1532,7 +1532,7 @@ mod tests {
                 hints: Default::default(),
                 batched_calls: Default::default(),
                 batched_ranges: Default::default(),
-                mapped_calls: Default::default(),
+                mapped: Default::default(),
             }
         }
 
@@ -1540,7 +1540,7 @@ mod tests {
             self.hints.lock().unwrap().clear();
             self.batched_calls.store(0, Ordering::Relaxed);
             self.batched_ranges.store(0, Ordering::Relaxed);
-            self.mapped_calls.store(0, Ordering::Relaxed);
+            self.mapped.lock().unwrap().clear();
         }
     }
 
@@ -1568,7 +1568,7 @@ mod tests {
         }
 
         fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
-            self.mapped_calls.fetch_add(1, Ordering::Relaxed);
+            self.mapped.lock().unwrap().push((offset, length));
             let start = offset as usize;
             let end = start + length as usize;
             if end > self.bytes.len() {
@@ -1629,7 +1629,7 @@ mod tests {
         assert_eq!(file.find_seeds(&sparse_keys).unwrap(), sparse_expected);
         assert!(!source.hints.lock().unwrap().is_empty());
         assert_eq!(source.batched_calls.load(Ordering::Relaxed), 0);
-        assert!(source.mapped_calls.load(Ordering::Relaxed) >= 1);
+        assert!(!source.mapped.lock().unwrap().is_empty());
         assert_eq!(file.page_crc_checks(), 0);
 
         // 3. Mixed batch over ALL keys (already-verified sparse pages + unverified remaining
@@ -1638,9 +1638,10 @@ mod tests {
         source.reset_counts();
         file.reset_page_crc_checks();
         assert_eq!(file.find_seeds(&keys).unwrap(), expected);
-        assert!(source.hints.lock().unwrap().is_empty());
+        let hints = source.hints.lock().unwrap().clone();
+        assert!(!hints.is_empty());
+        assert_eq!(hints, *source.mapped.lock().unwrap());
         assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
-        assert!(source.mapped_calls.load(Ordering::Relaxed) >= 1);
         assert!(file.page_crc_checks() > 0);
 
         // 4. Subsequent full read is 100% warm via `with_mapped` with zero CRC checks.
@@ -1663,13 +1664,17 @@ mod tests {
         source.reset_counts();
         file.reset_page_crc_checks();
         let mut locs_cold = Vec::new();
-        file.read_locator_buckets(&main_buckets, |bucket, part| {
+        file.read_locator_buckets(&main_buckets[..1], |_, _| Ok(()))
+            .unwrap();
+        source.reset_counts();
+        file.read_locator_buckets_prehinted(&main_buckets, |bucket, part| {
             part.for_each(|place, rank, value| {
                 locs_cold.push((bucket, place, rank, value));
                 Ok(())
             })
         })
         .unwrap();
+        assert!(source.hints.lock().unwrap().is_empty());
         assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
         assert!(file.page_crc_checks() > 0);
 

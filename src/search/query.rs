@@ -716,7 +716,8 @@ impl LookupChunk<'_> {
                 },
             );
         } else {
-            // Recompute the addresses from the mixed key to keep the ring independent of shard count.
+            // Recompute the addresses from the mixed key to keep the ring
+            // independent of shard count.
             self.generate::<true, _>(
                 sink,
                 0,

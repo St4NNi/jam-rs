@@ -6,7 +6,7 @@
 use super::CliError;
 use super::memory::{align_budget, dynamic_align_budget, free_room, serve_budget};
 use super::storage::{CacheArgs, ShardStorage, is_s3, shard_name};
-use crate::search::SearchConfig;
+use crate::search::{SearchConfig, install};
 use crate::service::{
     Reopen, ServedShard, Server, ServerLimits, ServiceError, bind, parse_address,
 };
@@ -74,7 +74,9 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
             .build()
             .map_err(crate::search::SearchError::from)?,
     );
-    let mut shards = pool.install(|| {
+    // Holding the storage lock on a search worker could steal a search that needs the lock.
+    let open_pool = args.cache.open_pool(is_s3(&args.shard), None)?;
+    let mut shards = install(open_pool.as_ref(), || {
         lock(&storage).open_all(std::slice::from_ref(&args.shard), &args.cache, true)
     })?;
     let shard = shards
@@ -84,7 +86,7 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
     let name = shard_name(&args.shard);
     let shard = ServedShard::new(name, shard)?
         .with_location(location)
-        .with_reopen(reopen(&storage, args, Arc::clone(&pool)));
+        .with_reopen(reopen(&storage, args, open_pool));
     let mut config = SearchConfig {
         threads: args.threads.unwrap_or(0),
         ..SearchConfig::default()
@@ -134,7 +136,7 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
 fn reopen(
     storage: &Arc<Mutex<ShardStorage>>,
     args: &ServeArgs,
-    pool: Arc<rayon::ThreadPool>,
+    pool: Option<rayon::ThreadPool>,
 ) -> Reopen {
     let (storage, shard, cache) = (
         Arc::downgrade(storage),
@@ -143,8 +145,9 @@ fn reopen(
     );
     Box::new(move || {
         let storage = storage.upgrade()?;
-        let opened =
-            pool.install(|| lock(&storage).open_all(std::slice::from_ref(&shard), &cache, true));
+        let opened = install(pool.as_ref(), || {
+            lock(&storage).open_all(std::slice::from_ref(&shard), &cache, true)
+        });
         opened
             .map(|mut shards| shards.pop())
             .unwrap_or_else(|error| {
