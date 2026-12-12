@@ -179,7 +179,7 @@ impl ShardStorage {
             size(budget.memory),
             size(budget.ram_pins),
             size(budget.cache_ram),
-            size(BlockCache::fetch_room(budget.cache_ram)),
+            size(budget.fetch_room),
             size(BlockCache::write_buffers(budget.cache_disk))
         ))
     }
@@ -394,7 +394,11 @@ impl ShardStorage {
                 bytes: budget.cache_disk,
             });
         }
-        Ok(BlockCache::open(&config, self.runtime()?.handle().clone())?)
+        Ok(BlockCache::open_reserved(
+            &config,
+            self.runtime()?.handle().clone(),
+            budget.fetch_room,
+        )?)
     }
 
     pub(super) fn s3(&self) -> Result<&S3Config, CliError> {
@@ -418,6 +422,7 @@ struct CacheBudget {
     disk: u64,
     ram_pins: u64,
     cache_ram: u64,
+    fetch_room: u64,
     cache_disk: u64,
 }
 
@@ -448,12 +453,14 @@ impl CacheBudget {
             )));
         };
         let left = left - BlockCache::write_buffers(cache_disk);
-        let cache_ram = left - BlockCache::fetch_room(left);
+        let fetch_room = BlockCache::fetch_room(left);
+        let cache_ram = left - fetch_room;
         Ok(Self {
             memory,
             disk,
             ram_pins,
             cache_ram,
+            fetch_room,
             cache_disk,
         })
     }
@@ -670,9 +677,9 @@ mod tests {
         assert!(
             alone.ram_pins
                 + alone.cache_ram
-                + BlockCache::fetch_room(alone.cache_ram)
+                + alone.fetch_room
                 + BlockCache::write_buffers(alone.cache_disk)
-                <= 1 << 30
+                == 1 << 30
         );
         let both = [big.clone(), big];
         assert!(matches!(

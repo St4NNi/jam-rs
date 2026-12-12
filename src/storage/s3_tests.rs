@@ -106,6 +106,46 @@ fn forgotten_tag_expires() {
 }
 
 #[test]
+fn ranges_overlap() {
+    let data = pattern(64 << 10);
+    let together = Barrier::new(2);
+    let server = serve({
+        let data = data.clone();
+        move |_, request| {
+            assert_eq!(request.method, "GET");
+            together.wait();
+            Reply::object(&data, request)
+        }
+    });
+    let config = config(&server, quick());
+    let object = Arc::new(S3Object::open(&config, "s3://bucket/key", data.len() as u64).unwrap());
+    assert!(object.adopt(&etag_of(&data)));
+    let cache = BlockCache::open(
+        &CacheConfig {
+            read_ahead: 2,
+            ..CacheConfig::new(1 << 20, 4096)
+        },
+        runtime(),
+    )
+    .unwrap();
+    let cached = cache.wrap(object.clone(), DIGEST, None).unwrap();
+    for source in [object.as_ref() as &dyn ReadAt, &cached] {
+        let (mut late, mut early) = ([0; 31], [0; 17]);
+        source
+            .read_ranges_at(&mut [(8192, &mut late), (0, &mut early)])
+            .unwrap();
+        assert_eq!(late, data[8192..8223]);
+        assert_eq!(early, data[..17]);
+    }
+    cached.will_need(16384, 4096);
+    cached.will_need(24576, 4096);
+    cached.read_exact_at(16384, &mut [0; 16]).unwrap();
+    cached.read_exact_at(24576, &mut [0; 16]).unwrap();
+    cache.close().unwrap();
+    assert_eq!(server.requests.load(Ordering::SeqCst), 6);
+}
+
+#[test]
 fn cache_merges_runs() {
     let data = pattern(50_000);
     let server = store(data.clone());

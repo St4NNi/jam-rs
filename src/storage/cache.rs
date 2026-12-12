@@ -4,17 +4,22 @@
 
 use super::counts::count_blocks;
 use super::{ReadAt, ReadCost, StorageError, checked_end, lock};
-use crate::FastMap;
+use crate::{FastMap, FastSet};
 use foyer::{
     BlockEngineConfig, Code, DeviceBuilder, FsDeviceBuilder, HybridCache, HybridCacheBuilder,
     HybridCacheEntry, HybridCachePolicy, PsyncIoEngineConfig, RecoverMode, Spawner,
+};
+use futures_util::{
+    StreamExt, TryStreamExt,
+    future::{join_all, try_join_all},
+    stream,
 };
 use hashbrown::hash_map::Entry;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::ops::RangeInclusive;
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -98,6 +103,8 @@ pub struct BlockCache {
     /// Room in the write buffer of the disk level, in bytes. A block takes room before it is
     /// inserted and gives it back once written, so foyer never drops a write for a full buffer.
     disk_room: Option<(Arc<Semaphore>, u32)>,
+    pending: Mutex<Option<OwnedSemaphorePermit>>,
+    scheduled: Mutex<FastSet<(BlockKey, u64)>>,
     /// Places for hinted ranges fetched ahead, if hints fetch at all.
     read_ahead: Option<Arc<Semaphore>>,
     /// Hinted ranges fetched or waiting for a place; each holds one until it ends.
@@ -107,7 +114,7 @@ pub struct BlockCache {
     /// Room for the bytes of fetches in flight, and all of it.
     fetch_room: (Arc<Semaphore>, u32),
     /// Blocks being fetched now, so another read waits for them instead of asking again.
-    in_flight: Mutex<FastMap<BlockKey, Arc<Fetch>>>,
+    in_flight: Mutex<FastMap<BlockKey, Arc<Semaphore>>>,
     runtime: Handle,
 }
 
@@ -115,6 +122,14 @@ impl BlockCache {
     /// Builds the cache; disk reads and read-ahead run on `runtime`. Fails if the block size is
     /// not between 1 byte and 1 MiB or the disk level cannot be created.
     pub fn open(config: &CacheConfig, runtime: Handle) -> Result<Arc<Self>, StorageError> {
+        Self::open_reserved(config, runtime, Self::fetch_room(config.ram_bytes))
+    }
+
+    pub(crate) fn open_reserved(
+        config: &CacheConfig,
+        runtime: Handle,
+        reserved: u64,
+    ) -> Result<Arc<Self>, StorageError> {
         let block_bytes = checked_block_bytes(config.block_bytes)?;
         let mut storage = HybridCacheBuilder::new()
             .with_policy(HybridCachePolicy::WriteOnInsertion)
@@ -150,12 +165,14 @@ impl BlockCache {
             ram_bytes: config.ram_bytes,
             disk_lock: lock,
             disk_room,
+            pending: Mutex::default(),
+            scheduled: Mutex::default(),
             read_ahead: (config.read_ahead > 0)
                 .then(|| Arc::new(Semaphore::new(config.read_ahead))),
             hints: Arc::new(Semaphore::new(config.read_ahead * HINTS_PER_PLACE)),
             places: config.read_ahead,
             fetch_room: {
-                let room = Self::fetch_room(config.ram_bytes) as u32;
+                let room = reserved as u32;
                 (Arc::new(Semaphore::new(room as usize)), room)
             },
             in_flight: Mutex::default(),
@@ -187,14 +204,22 @@ impl BlockCache {
         })
     }
 
-    /// Most blocks of `file` fetched with one request: fewer while most read-ahead places are
-    /// free, so that the parts of a long read fly at the same time.
-    fn batch(&self, file: FileKey) -> u64 {
-        let small = (FILL_BYTES / file.block_bytes).max(1);
-        match &self.read_ahead {
-            Some(places) if places.available_permits() * 2 > self.places => file.batch().min(small),
-            _ => file.batch(),
+    /// Keep a full part for long spans. A run fits half a writer buffer so two
+    /// groups can alternate between inserting and draining.
+    fn batch(&self, file: FileKey, length: u64) -> u64 {
+        let mut blocks = file.batch();
+        if length < file.part_bytes
+            && let Some(places) = &self.read_ahead
+            && places.available_permits() * 2 > self.places
+        {
+            blocks = blocks.min(FILL_BYTES / file.block_bytes);
         }
+        if let Some((_, room)) = self.disk_room {
+            blocks = blocks.min(u64::from(room) / 2 / (file.block_bytes + DISK_OVERHEAD));
+        }
+        blocks
+            .min(u64::from(self.fetch_room.1) / file.block_bytes)
+            .max(1)
     }
 
     /// The RAM budget for blocks.
@@ -237,17 +262,21 @@ impl BlockCache {
 
     /// Calls `consume(first, batch)` for the `blocks` of a source, at most one part at a time,
     /// each batch after the fetch of its missing blocks.
-    fn fill_batches(
+    async fn fill_batches(
         &self,
         inner: &dyn ReadAt,
         file: FileKey,
         blocks: RangeInclusive<u64>,
+        batch: u64,
         mut consume: impl FnMut(u64, &[Block]),
     ) -> io::Result<()> {
-        let (last, batch) = (*blocks.end(), self.batch(file));
+        let last = *blocks.end();
         for start in blocks.step_by(batch as usize) {
             let end = last.min(start + batch - 1);
-            consume(start, &self.fill(inner, file, start, end, true)?);
+            consume(
+                start,
+                &self.fill_async(inner, file, start, end, true).await?,
+            );
         }
         Ok(())
     }
@@ -255,7 +284,7 @@ impl BlockCache {
     /// The blocks `first..=last` of a source. Each run of missing blocks that no other read
     /// fetches is fetched with one request. Blocks that another read fetches are waited for if
     /// `wait` is set, else left out.
-    fn fill(
+    async fn fill_async(
         &self,
         inner: &dyn ReadAt,
         file: FileKey,
@@ -264,7 +293,7 @@ impl BlockCache {
         wait: bool,
     ) -> io::Result<Vec<Block>> {
         let keys: Vec<BlockKey> = (first..=last).map(|block| file.block(block)).collect();
-        let mut found: Vec<Option<Block>> = keys.iter().map(|key| self.find(*key)).collect();
+        let mut found = join_all(keys.iter().map(|key| self.find(*key))).await;
         if wait {
             let hits = found.iter().flatten().count() as u64;
             count_blocks(hits, keys.len() as u64 - hits);
@@ -272,9 +301,9 @@ impl BlockCache {
         let mut claim = Claim {
             cache: self,
             keys: Vec::new(),
-            fetch: Arc::default(),
+            fetch: Arc::new(Semaphore::new(0)),
         };
-        let mut others: Vec<Option<Arc<Fetch>>> = vec![None; keys.len()];
+        let mut others: Vec<Option<Arc<Semaphore>>> = vec![None; keys.len()];
         {
             let mut in_flight = lock(&self.in_flight);
             for (at, key) in keys.iter().enumerate() {
@@ -284,39 +313,47 @@ impl BlockCache {
                 match in_flight.entry(*key) {
                     Entry::Occupied(other) => others[at] = Some(Arc::clone(other.get())),
                     Entry::Vacant(place) => {
+                        if let Some(block) = self.blocks.memory().get(key) {
+                            found[at] = Some(block);
+                            continue;
+                        }
                         place.insert(Arc::clone(&claim.fetch));
                         claim.keys.push(*key);
                     }
                 }
             }
         }
+        let mut runs = Vec::new();
+        let mut rest = found.as_mut_slice();
         let mut index = 0;
-        while index < keys.len() {
-            if found[index].is_some() || others[index].is_some() {
+        while !rest.is_empty() {
+            if rest[0].is_some() || others[index].is_some() {
                 index += 1;
+                rest = &mut rest[1..];
                 continue;
             }
-            let run_end = (index..keys.len())
-                .find(|at| found[*at].is_some() || others[*at].is_some())
-                .unwrap_or(keys.len());
-            self.fetch_run(
-                inner,
-                file,
-                first + index as u64,
-                &mut found[index..run_end],
-            )?;
-            index = run_end;
+            let count = rest
+                .iter()
+                .zip(&others[index..])
+                .take_while(|(block, owner)| block.is_none() && owner.is_none())
+                .count();
+            let (run, next) = rest.split_at_mut(count);
+            runs.push(self.fetch_run(inner, file, first + index as u64, run));
+            index += count;
+            rest = next;
         }
+        try_join_all(runs).await?;
         drop(claim);
         for (at, other) in others.iter().enumerate() {
             let Some(other) = other.as_ref().filter(|_| wait) else {
                 continue;
             };
-            other.wait();
-            found[at] = self.find(keys[at]);
+            let _ = other.acquire().await;
+            found[at] = self.find(keys[at]).await;
             if found[at].is_none() {
                 // The other fetch failed, or its block already left the cache.
-                self.fetch_run(inner, file, first + at as u64, &mut found[at..=at])?;
+                self.fetch_run(inner, file, first + at as u64, &mut found[at..=at])
+                    .await?;
             }
         }
         Ok(found.into_iter().flatten().collect())
@@ -325,20 +362,20 @@ impl BlockCache {
     /// A block held in RAM, or else on the disk level. A failed disk read counts as a miss: the
     /// disk level is best effort. RAM is looked at alone first, as a lookup of the disk level
     /// can join an older one that misses a block inserted since.
-    fn find(&self, key: BlockKey) -> Option<Block> {
+    async fn find(&self, key: BlockKey) -> Option<Block> {
         if let Some(block) = self.blocks.memory().get(&key) {
             return Some(block);
         }
         self.disk_lock.as_ref()?;
         match self.blocks.get(&key).try_unwrap() {
             Ok(block) => Some(block),
-            Err(pending) => self.runtime.block_on(pending.into_future()).ok().flatten(),
+            Err(pending) => pending.into_future().await.ok().flatten(),
         }
     }
 
     /// Reads the run of missing blocks that starts at block `first` with one request, and fills
     /// `run` with them.
-    fn fetch_run(
+    async fn fetch_run(
         &self,
         inner: &dyn ReadAt,
         file: FileKey,
@@ -349,34 +386,47 @@ impl BlockCache {
         let stop = ((first + run.len() as u64) * file.block_bytes).min(inner.size());
         let (room, most) = &self.fetch_room;
         let wanted = u32::try_from(stop - start).unwrap_or(u32::MAX).min(*most);
-        let _room = self
-            .runtime
-            .block_on(Arc::clone(room).acquire_many_owned(wanted));
-        let mut bytes = vec![0; (stop - start) as usize];
-        inner.read_exact_at(start, &mut bytes)?;
-        let room = self.disk_room(bytes.len() as u64 + run.len() as u64 * DISK_OVERHEAD);
-        for (at, chunk) in bytes.chunks(file.block_bytes as usize).enumerate() {
-            let key = file.block(first + at as u64);
-            run[at] = Some(self.blocks.insert(key, chunk.to_vec()));
+        let _room = room.acquire_many(wanted).await;
+        let bytes = inner.read_bytes(start..stop).await?;
+        if bytes.len() as u64 != stop - start {
+            return Err(super::past_the_end());
         }
-        if let Some(room) = room {
-            // The room comes back once foyer has written everything inserted so far.
-            let blocks = self.blocks.clone();
-            self.runtime.spawn(async move {
-                blocks.storage().wait().await;
-                drop(room);
-            });
+        let charge = bytes.len() as u64 + run.len() as u64 * DISK_OVERHEAD;
+        let permit = match &self.disk_room {
+            Some((room, _)) => Arc::clone(room)
+                .acquire_many_owned(charge as u32)
+                .await
+                .ok(),
+            None => None,
+        };
+        // A slice would keep the entire part alive after all its other blocks left RAM.
+        if run.len() == 1 {
+            run[0] = Some(self.blocks.insert(file.block(first), bytes.into()));
+        } else {
+            for (at, chunk) in bytes.chunks(file.block_bytes as usize).enumerate() {
+                let key = file.block(first + at as u64);
+                run[at] = Some(self.blocks.insert(key, chunk.to_vec()));
+            }
+        }
+        if let (Some(permit), Some((_, capacity))) = (permit, &self.disk_room) {
+            let mut pending = lock(&self.pending);
+            match pending.as_mut() {
+                Some(group) => group.merge(permit),
+                None => *pending = Some(permit),
+            }
+            if pending
+                .as_ref()
+                .is_some_and(|group| group.num_permits() >= *capacity as usize / 2)
+            {
+                let group = pending.take();
+                let blocks = self.blocks.clone();
+                self.runtime.spawn(async move {
+                    blocks.storage().wait().await;
+                    drop(group);
+                });
+            }
         }
         Ok(())
-    }
-
-    /// Takes `bytes` of room in the write buffer of the disk level, waiting while it is full.
-    /// `None` without a disk level.
-    fn disk_room(&self, bytes: u64) -> Option<OwnedSemaphorePermit> {
-        let (room, most) = self.disk_room.as_ref()?;
-        let bytes = u32::try_from(bytes).unwrap_or(u32::MAX).min(*most);
-        let room = Arc::clone(room);
-        self.runtime.block_on(room.acquire_many_owned(bytes)).ok()
     }
 
     /// Drops the blocks of the file with SHA-256 digest `digest` and ETag version `version`,
@@ -429,26 +479,29 @@ impl ReadAt for CachedSource {
             return Ok(());
         }
         let file = self.versioned()?;
-        let block_bytes = file.block_bytes;
-        // The parts after the first are asked for, so they are fetched at the same time.
-        let part = self.cache.batch(file) * block_bytes;
-        let second = (offset / part + 1) * part;
+        let part = self.cache.batch(file, end - offset) * file.block_bytes;
+        let second = (offset / file.block_bytes * file.block_bytes).saturating_add(part);
         if self.cache.read_ahead.is_some() && second < end {
             self.will_need(second, (end - second).min(PARTS_AHEAD * part));
         }
-        let blocks = offset / block_bytes..=(end - 1) / block_bytes;
-        let mut written = 0;
-        let inner = self.inner.as_ref();
-        self.cache
-            .fill_batches(inner, file, blocks, |first, batch| {
-                for (at, block) in batch.iter().enumerate() {
-                    let block_start = (first + at as u64) * block_bytes;
-                    let from = (offset.max(block_start) - block_start) as usize;
-                    let to = (end.min(block_start + block.len() as u64) - block_start) as usize;
-                    buffer[written..written + to - from].copy_from_slice(&block[from..to]);
-                    written += to - from;
-                }
-            })
+        self.cache.runtime.block_on(self.read(file, offset, buffer))
+    }
+
+    fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let file = self.versioned()?;
+        let limit = match self.cache.places {
+            0 => PARTS_AHEAD as usize,
+            places => places,
+        };
+        self.cache.runtime.block_on(
+            stream::iter(ranges)
+                .map(|(offset, buffer)| self.read(file, *offset, buffer))
+                .buffer_unordered(limit)
+                .try_for_each(|()| async { Ok(()) }),
+        )
     }
 
     fn size(&self) -> u64 {
@@ -477,7 +530,7 @@ impl ReadAt for CachedSource {
         if offset >= end {
             return;
         }
-        let (block_bytes, batch) = (file.block_bytes, cache.batch(file));
+        let (block_bytes, batch) = (file.block_bytes, cache.batch(file, end - offset));
         let last = (end - 1) / block_bytes;
         // Each batch of blocks is fetched on its own, so long ranges use many requests at once.
         for start in (offset / block_bytes..=last).step_by(batch as usize) {
@@ -488,22 +541,57 @@ impl ReadAt for CachedSource {
             let Ok(hint) = cache.runtime.block_on(hints.acquire_owned()) else {
                 return;
             };
+            let id = (file.block(start), stop);
+            if !lock(&cache.scheduled).insert(id) {
+                continue;
+            }
+            let covered = {
+                let fetching = lock(&cache.in_flight);
+                (start..=stop).all(|block| {
+                    let key = file.block(block);
+                    fetching.contains_key(&key) || cache.blocks.memory().contains(&key)
+                })
+            };
+            if covered {
+                lock(&cache.scheduled).remove(&id);
+                continue;
+            }
             cache.runtime.clone().spawn(async move {
-                let Ok(place) = places.acquire_owned().await else {
-                    return;
-                };
-                let fetch = move || {
-                    let _hold = (place, hint);
-                    // A failed hint only means the read fetches the blocks and reports the error.
-                    let _ = cache.fill(inner.as_ref(), file, start, stop, false);
-                };
-                let _ = tokio::task::spawn_blocking(fetch).await;
+                let _hint = hint;
+                if let Ok(_place) = places.acquire_owned().await {
+                    let _ = cache
+                        .fill_async(inner.as_ref(), file, start, stop, false)
+                        .await;
+                }
+                lock(&cache.scheduled).remove(&id);
             });
         }
     }
 }
 
 impl CachedSource {
+    async fn read(&self, file: FileKey, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+        let end = checked_end(offset, buffer.len(), self.inner.size())?;
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        let block_bytes = file.block_bytes;
+        let blocks = offset / block_bytes..=(end - 1) / block_bytes;
+        let mut written = 0;
+        let batch = self.cache.batch(file, end - offset);
+        self.cache
+            .fill_batches(self.inner.as_ref(), file, blocks, batch, |first, batch| {
+                for (at, block) in batch.iter().enumerate() {
+                    let block_start = (first + at as u64) * block_bytes;
+                    let from = (offset.max(block_start) - block_start) as usize;
+                    let to = (end.min(block_start + block.len() as u64) - block_start) as usize;
+                    buffer[written..written + to - from].copy_from_slice(&block[from..to]);
+                    written += to - from;
+                }
+            })
+            .await
+    }
+
     /// The key of the file with the version that the source has now.
     fn versioned(&self) -> io::Result<FileKey> {
         let version = self.inner.version()?;
@@ -514,29 +602,12 @@ impl CachedSource {
     }
 }
 
-/// One read's fetch of some blocks, which other reads of those blocks wait for.
-#[derive(Default)]
-struct Fetch {
-    done: Mutex<bool>,
-    finished: Condvar,
-}
-
-impl Fetch {
-    /// Waits until the fetch ends, with or without its blocks.
-    fn wait(&self) {
-        let mut done = lock(&self.done);
-        while !*done {
-            done = (self.finished.wait(done)).unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-}
-
 /// Blocks that one read claimed to fetch. Dropping it, also after an error, releases them and
 /// wakes the reads that wait for them.
 struct Claim<'a> {
     cache: &'a BlockCache,
     keys: Vec<BlockKey>,
-    fetch: Arc<Fetch>,
+    fetch: Arc<Semaphore>,
 }
 
 impl Drop for Claim<'_> {
@@ -546,8 +617,7 @@ impl Drop for Claim<'_> {
             in_flight.remove(key);
         }
         drop(in_flight);
-        *lock(&self.fetch.done) = true;
-        self.fetch.finished.notify_all();
+        self.fetch.close();
     }
 }
 

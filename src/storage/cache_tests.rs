@@ -263,14 +263,14 @@ fn long_read_ahead() {
 }
 
 /// Without read-ahead, the cache fetches a source of requests in parts of 4 MiB and a local one
-/// in parts of 1 MiB. With read-ahead and all places free, the parts of 1 MiB fly at once.
+/// in parts of 1 MiB. Read-ahead also keeps full parts for long spans.
 #[test]
 fn parts_by_cost() {
     let data = random_bytes(&mut rng(12), 8 << 20);
     for (cost, read_ahead, reads) in [
         (ReadCost::Request, 0, 2),
         (ReadCost::Local, 0, 8),
-        (ReadCost::Request, 64, 8),
+        (ReadCost::Request, 64, 2),
     ] {
         let mut source = Watched::new(data.clone());
         (source.cost, source.delay) = (cost, Duration::from_millis(5));

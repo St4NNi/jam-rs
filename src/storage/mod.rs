@@ -26,14 +26,30 @@ pub use pinned::{PinnedPages, PinnedSource};
 pub use s3::{ChangeHook, S3Config, S3Limits, S3MultipartUpload, S3Object};
 pub use slice::SliceSource;
 
+use futures_util::future::BoxFuture;
 use std::io;
 use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use tokio_util::bytes::Bytes;
 
 /// Positional reads from an immutable file or object, shared by many threads.
 pub trait ReadAt: Send + Sync {
     /// Fills `buffer` with the bytes that start at `offset`, or fails.
     fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()>;
+
+    /// Fetches a cache run. Remote sources can return their received buffer directly.
+    fn read_bytes(&self, range: Range<u64>) -> BoxFuture<'_, io::Result<Bytes>> {
+        Box::pin(async move {
+            let length = range
+                .end
+                .checked_sub(range.start)
+                .filter(|_| range.end <= self.size())
+                .ok_or_else(past_the_end)?;
+            let mut bytes = vec![0; usize::try_from(length).map_err(|_| past_the_end())?];
+            self.read_exact_at(range.start, &mut bytes)?;
+            Ok(bytes.into())
+        })
+    }
 
     /// The size of the file or object in bytes.
     fn size(&self) -> u64;
@@ -137,6 +153,10 @@ impl<T: ReadAt + ?Sized> ReadAt for Box<T> {
         (**self).read_exact_at(offset, buffer)
     }
 
+    fn read_bytes(&self, range: Range<u64>) -> BoxFuture<'_, io::Result<Bytes>> {
+        (**self).read_bytes(range)
+    }
+
     fn size(&self) -> u64 {
         (**self).size()
     }
@@ -176,6 +196,10 @@ impl<T: ReadAt + ?Sized> ReadAt for Box<T> {
 impl<T: ReadAt + ?Sized> ReadAt for std::sync::Arc<T> {
     fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
         (**self).read_exact_at(offset, buffer)
+    }
+
+    fn read_bytes(&self, range: Range<u64>) -> BoxFuture<'_, io::Result<Bytes>> {
+        (**self).read_bytes(range)
     }
 
     fn size(&self) -> u64 {

@@ -8,6 +8,7 @@ use super::etags::{EtagBook, Latch, Start, Tag, changed_error, version_of};
 use super::{ReadAt, ReadCost, StorageError, checked_end, lock};
 use crate::RandomMap;
 use base64::Engine as _;
+use futures_util::{StreamExt, TryStreamExt, future::BoxFuture, stream};
 use md5::{Digest as _, Md5};
 use opendal::HttpTransporter;
 use opendal::Operator;
@@ -1127,24 +1128,36 @@ impl S3Object {
         Ok(tag)
     }
 
+    fn get(&self, range: Range<u64>) -> io::Result<Bytes> {
+        self.runtime.block_on(self.get_bytes(range))
+    }
+
     /// One GET of `range`. It sends the known ETag as `If-Match`; without one it learns the ETag
     /// from the answer.
-    fn get(&self, range: Range<u64>) -> io::Result<Vec<u8>> {
+    pub(crate) async fn get_bytes(&self, range: Range<u64>) -> io::Result<Bytes> {
+        let length = range
+            .end
+            .checked_sub(range.start)
+            .filter(|_| range.end <= self.size)
+            .ok_or_else(super::past_the_end)?;
+        if length == 0 {
+            return Ok(Bytes::new());
+        }
         let tag = self.tag()?;
         let known = tag.as_ref().map(|tag| tag.text.as_str());
         let key = &self.key;
         let read = async {
             if let Some(etag) = known {
                 let read = (self.operator.read_with(key)).range(range).if_match(etag);
-                return Ok((read.await?.to_vec(), None));
+                return Ok((read.await?.to_bytes(), None));
             }
             let reader = self.operator.reader(key).await?;
-            let bytes = reader.read(range).await?.to_vec();
+            let bytes = reader.read(range).await?.to_bytes();
             let etag = (reader.metadata()).and_then(|meta| meta.etag().map(str::to_string));
             Ok::<_, opendal::Error>((bytes, etag))
         };
         let flight = count_in_flight(self.limit);
-        let read = self.runtime.block_on(read);
+        let read = read.await;
         drop(flight);
         let (bytes, seen) = read.map_err(|error| {
             count_failed();
@@ -1154,6 +1167,12 @@ impl S3Object {
             }
         })?;
         count_s3(bytes.len() as u64);
+        if bytes.len() as u64 != length {
+            return Err(invalid(&format!(
+                "S3 returned {} bytes for a range of {length}",
+                bytes.len()
+            )));
+        }
         if known.is_none() {
             let seen = seen.ok_or_else(|| invalid(&format!("{} has no ETag", self.location)))?;
             match self.etags.settle_at(&self.location, &seen, self.bound) {
@@ -1217,17 +1236,17 @@ impl S3Object {
     /// beside the caller; else the caller waits, as the GET teaches the ETag.
     pub(crate) fn run_check(self: &Arc<Self>, latch: &Arc<Latch>) {
         let (this, latch) = (Arc::clone(self), Arc::clone(latch));
-        let check = move || {
+        let check = async move {
             let result = match this.size {
                 0 => Ok(()),
-                _ => this.get(0..1).map(drop),
+                _ => this.get_bytes(0..1).await.map(drop),
             };
             this.etags.end_check(&this.location, &latch, &result);
         };
         if self.is_known() {
-            drop(self.runtime.spawn_blocking(check))
+            drop(self.runtime.spawn(check))
         } else {
-            check()
+            self.runtime.block_on(check)
         }
     }
 
@@ -1269,20 +1288,25 @@ fn split_location(location: &str) -> Result<(&str, &str), StorageError> {
 impl ReadAt for S3Object {
     fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
         let end = checked_end(offset, buffer.len(), self.size)?;
-        if buffer.is_empty() {
-            return Ok(());
-        }
-        // A range with an end needs no HEAD request for the object size.
-        let bytes = self.get(offset..end)?;
-        if bytes.len() != buffer.len() {
-            return Err(invalid(&format!(
-                "S3 returned {} bytes for a range of {}",
-                bytes.len(),
-                buffer.len()
-            )));
-        }
-        buffer.copy_from_slice(&bytes);
+        buffer.copy_from_slice(&self.get(offset..end)?);
         Ok(())
+    }
+
+    fn read_bytes(&self, range: Range<u64>) -> BoxFuture<'_, io::Result<Bytes>> {
+        Box::pin(self.get_bytes(range))
+    }
+
+    fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
+        self.runtime.block_on(
+            stream::iter(ranges)
+                .map(|(offset, buffer)| async move {
+                    let end = checked_end(*offset, buffer.len(), self.size)?;
+                    buffer.copy_from_slice(&self.get_bytes(*offset..end).await?);
+                    Ok(())
+                })
+                .buffer_unordered(self.limit.max(1))
+                .try_for_each(|()| async { Ok(()) }),
+        )
     }
 
     fn size(&self) -> u64 {
