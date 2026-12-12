@@ -164,12 +164,15 @@ impl KeyFilter {
     /// Reads every sketch bucket of `seed_file` and adds the key of each stored seed.
     pub fn new(seed_file: &SeedFile) -> Result<Self, IndexError> {
         let layout = Layout::of_shard(seed_file)?;
-        let filters = (0..layout.filters)
-            .into_par_iter()
-            .map(|filter| build_filter(seed_file, &layout, filter))
-            .collect::<Result<Vec<_>, _>>()?;
+        let mut blocks = vec![[0; 8]; (layout.filters * layout.blocks) as usize];
+        blocks
+            .par_chunks_mut(layout.blocks as usize)
+            .enumerate()
+            .try_for_each(|(filter, output)| {
+                build_filter(seed_file, &layout, filter as u64, output)
+            })?;
         Ok(Self {
-            blocks: Blocks::Built(filters.concat()),
+            blocks: Blocks::Built(blocks),
             layout,
             use_avx2: has_avx2(),
         })
@@ -214,13 +217,15 @@ impl KeyFilter {
         let crcs = (0..layout.filters)
             .into_par_iter()
             .map(|filter| {
-                let blocks = build_filter(seed_file, &layout, filter)?;
-                let bytes: Vec<u8> = (blocks.iter().flatten())
-                    .flat_map(|word| word.to_le_bytes())
-                    .collect();
-                let offset = layout.start(filter);
-                file.write_all_at(&bytes, offset)?;
-                Ok(crc32fast::hash(&bytes))
+                let mut blocks = vec![[0; 8]; layout.blocks as usize];
+                build_filter(seed_file, &layout, filter, &mut blocks)?;
+                #[cfg(target_endian = "big")]
+                for word in blocks.iter_mut().flatten() {
+                    *word = word.to_le();
+                }
+                let bytes = bytemuck::cast_slice(&blocks);
+                file.write_all_at(bytes, layout.start(filter))?;
+                Ok(crc32fast::hash(bytes))
             })
             .collect::<Result<Vec<u32>, IndexError>>()?;
         file.write_all_at(&header(identity, &layout, &crcs), 0)?;
@@ -662,64 +667,96 @@ fn size_warning(bytes: u64, limit: u64) -> Option<String> {
     })
 }
 
-/// The blocks of filter `filter`: the keys of the stored seeds of its buckets across both tiers.
+/// Each task owns its output when there are enough filters to occupy all workers.
 fn build_filter(
     seed_file: &SeedFile,
     layout: &Layout,
     filter: u64,
-) -> Result<Vec<[u32; 8]>, IndexError> {
-    let blocks: Vec<[AtomicU32; 8]> = (0..layout.blocks).map(|_| Default::default()).collect();
-    let route = layout.routing();
-    let insert_tier =
-        |overflow: bool, tier_filters: u64, tier_index: u64| -> Result<(), IndexError> {
-            let (bucket_bits, key_bits) = match overflow {
-                true => (seed_file.overflow_bucket_bits(), layout.widths.overflow),
-                false => (seed_file.bucket_bits(), layout.widths.main),
-            };
-            if bucket_bits == 0 {
-                return Ok(());
-            }
-            let check_bits = key_bits - bucket_bits;
-            let total_buckets = 1u64 << bucket_bits;
-            let (first, count) = if total_buckets >= tier_filters {
-                let per = (total_buckets / tier_filters) as u32;
-                (tier_index as u32 * per, per)
-            } else {
-                let ratio = tier_filters / total_buckets;
-                ((tier_index / ratio) as u32, 1)
-            };
-            (0..count.div_ceil(CHUNK_BUCKETS))
-                .into_par_iter()
-                .try_for_each(|chunk| {
-                    let start = first + chunk * CHUNK_BUCKETS;
-                    let end = (first + count).min(start + CHUNK_BUCKETS);
-                    let list: Vec<u32> = (start..end).collect();
-                    let mut visit = |bucket: u32, part: crate::index::SketchBucket<'_>| {
-                        for place in 0..part.len() {
-                            let raw = (u64::from(bucket) << check_bits) | part.check(place);
-                            let key = tagged_key(overflow, raw);
-                            if route(key) as u64 != filter {
-                                continue;
-                            }
-                            let (block, bits) = bloom_place(key, layout.blocks);
-                            for (word, bit) in blocks[block as usize].iter().zip(bits) {
-                                word.fetch_or(bit, Ordering::Relaxed);
-                            }
-                        }
-                        Ok(())
-                    };
-                    if overflow {
-                        seed_file.read_overflow_sketch_buckets(&list, &mut visit)
-                    } else {
-                        seed_file.read_sketch_buckets(&list, &mut visit)
-                    }
-                })
+    blocks: &mut [[u32; 8]],
+) -> Result<(), IndexError> {
+    let mut chunks = Vec::new();
+    for overflow in [false, true] {
+        let bucket_bits = if overflow {
+            seed_file.overflow_bucket_bits()
+        } else {
+            seed_file.bucket_bits()
         };
-    insert_tier(false, layout.filters, filter)?;
-    insert_tier(true, layout.filters, filter)?;
-    Ok((blocks.into_iter())
-        .map(|block| block.map(AtomicU32::into_inner))
-        .collect())
+        if bucket_bits == 0 {
+            continue;
+        }
+        let total = 1u64 << bucket_bits;
+        let split = total < layout.filters;
+        let count = (total / layout.filters).max(1) as u32;
+        let first = (filter * total / layout.filters) as u32;
+        let check_bits = layout.widths.bits(overflow) - bucket_bits;
+        for start in (first..first + count).step_by(CHUNK_BUCKETS as usize) {
+            chunks.push(FilterChunk {
+                overflow,
+                check_bits,
+                split,
+                buckets: start..(start + CHUNK_BUCKETS).min(first + count),
+            });
+        }
+    }
+    if layout.filters >= rayon::current_num_threads() as u64 {
+        for chunk in chunks {
+            chunk.insert(seed_file, layout, filter, |block, bits| {
+                for (word, bit) in blocks[block].iter_mut().zip(bits) {
+                    *word |= bit;
+                }
+            })?;
+        }
+    } else {
+        let shared: Vec<[AtomicU32; 8]> = (0..layout.blocks).map(|_| Default::default()).collect();
+        chunks.into_par_iter().try_for_each(|chunk| {
+            chunk.insert(seed_file, layout, filter, |block, bits| {
+                for (word, bit) in shared[block].iter().zip(bits) {
+                    word.fetch_or(bit, Ordering::Relaxed);
+                }
+            })
+        })?;
+        for (block, words) in blocks.iter_mut().zip(shared) {
+            *block = words.map(AtomicU32::into_inner);
+        }
+    }
+    Ok(())
+}
+
+struct FilterChunk {
+    overflow: bool,
+    check_bits: u32,
+    split: bool,
+    buckets: std::ops::Range<u32>,
+}
+
+impl FilterChunk {
+    fn insert(
+        self,
+        seed_file: &SeedFile,
+        layout: &Layout,
+        filter: u64,
+        mut add: impl FnMut(usize, [u32; 8]),
+    ) -> Result<(), IndexError> {
+        let buckets: Vec<u32> = self.buckets.collect();
+        let route = layout.routing();
+        let visit = |bucket: u32, part: crate::index::SketchBucket<'_>| {
+            let prefix = u64::from(bucket) << self.check_bits;
+            part.for_each_check(|_, check| {
+                let key = tagged_key(self.overflow, prefix | check);
+                if self.split && route(key) as u64 != filter {
+                    return;
+                }
+                let (block, bits) = bloom_place(key, layout.blocks);
+                add(block as usize, bits);
+            });
+            Ok(())
+        };
+        if self.overflow {
+            seed_file.read_overflow_sketch_buckets(&buckets, visit)
+        } else {
+            seed_file.read_sketch_buckets(&buckets, visit)
+        }
+    }
 }
 
 /// The identity of the shard with the seeds `seed_file`, from the header it read when it was
@@ -882,6 +919,62 @@ mod tests {
                 .is_some()
         );
         assert!(open(&index_low, shard_low.seed_file()).is_err());
+    }
+
+    #[test]
+    fn filter_bytes_match() {
+        let directory = tempfile::tempdir().unwrap();
+        let entry = random_bases(&mut rng(0x6301), 32_000);
+        let shard = gated_shard(directory.path(), &[vec![entry]]);
+        let index = directory.path().join("shard.jam");
+        let seeds = shard.seed_file();
+        let layout = Layout::of_shard(seeds).unwrap();
+        assert_eq!(layout.filters, 1);
+        let write = |threads| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let file = pool
+                .install(|| KeyFilter::write(&index, seeds, u64::MAX, drop))
+                .unwrap();
+            std::fs::read(file).unwrap()
+        };
+        let plain = write(1);
+        assert!(plain == write(2));
+        let mut reference = vec![[0u32; 8]; layout.blocks as usize];
+        for overflow in [false, true] {
+            let bits = if overflow {
+                seeds.overflow_bucket_bits()
+            } else {
+                seeds.bucket_bits()
+            };
+            assert!(bits > 0);
+            let buckets: Vec<_> = (0..1 << bits).collect();
+            let visit = |bucket: u32, part: crate::index::SketchBucket<'_>| {
+                let prefix = u64::from(bucket) << (layout.widths.bits(overflow) - bits);
+                for place in 0..part.len() {
+                    let key = tagged_key(overflow, prefix | part.check(place));
+                    let (block, mask) = bloom_place(key, layout.blocks);
+                    for (word, bit) in reference[block as usize].iter_mut().zip(mask) {
+                        *word |= bit;
+                    }
+                }
+                Ok(())
+            };
+            if overflow {
+                seeds.read_overflow_sketch_buckets(&buckets, visit).unwrap();
+            } else {
+                seeds.read_sketch_buckets(&buckets, visit).unwrap();
+            }
+        }
+        let bytes: Vec<_> = reference
+            .iter()
+            .flatten()
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let start = layout.data_start as usize;
+        assert!(plain[start..start + bytes.len()] == bytes);
     }
 
     /// Two different indexes with the same seed count and bucket bits do not share a filter file:
