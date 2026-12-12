@@ -1,7 +1,5 @@
-//! The seeds of an index file (stages 1 and 2), before its manifest: main and overflow tiers of
-//! sketch buckets, an in-RAM overflow Bloom filter, fixed singleton color-set ids (`0..entries`)
-//! plus Elias-Fano indexed multi-entry color sets, page-level CRC-32 directories at the end of
-//! each part, and optional locator buckets.
+//! Read the seed index, including its sketch and locator tiers, overflow filter,
+//! ranked color sets and page checksums.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -34,16 +32,8 @@ pub const SEED_HEADER_BYTES: usize = 384;
 pub(crate) const HEADER_BYTES: u64 = SEED_HEADER_BYTES as u64;
 /// Pages from 64 bytes (for tests) to 64 KiB, so a start within a page fits 16 bits.
 pub(crate) const PAGE_BITS: Range<u32> = 6..17;
-/// Sections in file order:
-/// 0: main sketch buckets
-/// 1: overflow sketch buckets
-/// 2: overflow Bloom filter
-/// 3: multi-entry color-set Elias-Fano offsets
-/// 4: multi-entry color sets
-/// 5: sketch directory (main & overflow sketch tables + page CRCs for sections 0, 1, 3, 4)
-/// 6: main locator buckets
-/// 7: overflow locator buckets
-/// 8: locator directory (main & overflow locator tables + page CRCs for sections 6, 7)
+/// Sections 0 to 5 hold the two sketches, overflow filter, color offsets and sets,
+/// and sketch directory. Sections 6 to 8 hold both locator tiers and their directory.
 pub(crate) const SECTIONS: usize = 9;
 pub(crate) const VERSION_AT: usize = 16;
 pub(crate) const BUCKET_BITS_AT: usize = 20;
@@ -76,10 +66,8 @@ pub(crate) const SPLIT_BLOOM: u8 = 1;
 pub(crate) const FILTER_BITS: u8 = 14;
 /// Where the CRC-32 of the header bytes before it lies.
 pub(crate) const HEADER_CRC_AT: usize = SEED_HEADER_BYTES - 4;
-/// The most bytes that one mapping of a source lends to the reads of buckets and color sets.
-/// Persistent whole-file mappings (`LocalFile`, `MappedFile`) slice in O(1), so lending an entire
-/// section in one call lets hardware prefetching span the full batch. Tests override this via
-/// `with_map_bytes` to exercise multi-span splitting and oversized-span copies.
+/// Lend a whole mapped section so prefetching can span a batch. Tests lower the limit
+/// to exercise split reads and copies of oversized spans.
 const MAP_BYTES: u64 = u64::MAX;
 
 /// Number of mapped buckets or overflow filter blocks to prefetch ahead on x86_64 so DRAM misses
@@ -111,7 +99,7 @@ fn prefetch_read(ptr: *const u8) {
 /// Bytes per 256-bit Bloom block (8 little-endian u32 words).
 const BLOOM_BLOCK_BYTES: usize = 32;
 /// Odd multipliers that pick one bit in each word of a 256-bit split-block Bloom filter.
-const BLOOM_SALTS: [u32; 8] = [
+pub(crate) const BLOOM_SALTS: [u32; 8] = [
     0x47b6_137b,
     0x4497_4d91,
     0x8824_ad5b,
@@ -165,8 +153,8 @@ impl OverflowFilter {
         if self.blocks.is_empty() {
             return;
         }
-        let (block, bits) = bloom_place(raw_key, self.blocks.len());
-        let words = &mut self.blocks[block].0;
+        let (block, bits) = bloom_place(raw_key, self.blocks.len() as u64);
+        let words = &mut self.blocks[block as usize].0;
         for (word, bit) in words.iter_mut().zip(bits) {
             *word |= bit;
         }
@@ -178,9 +166,9 @@ impl OverflowFilter {
         if self.blocks.is_empty() {
             return;
         }
-        let block = bloom_block(raw_key, self.blocks.len());
-        // SAFETY: `bloom_block` always returns a value `< self.blocks.len()`.
-        prefetch_read(unsafe { self.blocks.as_ptr().add(block).cast::<u8>() });
+        let (block, _) = bloom_hash(raw_key, self.blocks.len() as u64);
+        // SAFETY: Multiplication by the block count gives an index below that count.
+        prefetch_read(unsafe { self.blocks.as_ptr().add(block as usize).cast::<u8>() });
     }
 
     /// Returns whether `raw_key` may be in the overflow tier; never returns false for a stored key.
@@ -189,8 +177,8 @@ impl OverflowFilter {
         if self.blocks.is_empty() {
             return false;
         }
-        let (block, bits) = bloom_place(raw_key, self.blocks.len());
-        let words = &self.blocks[block].0;
+        let (block, bits) = bloom_place(raw_key, self.blocks.len() as u64);
+        let words = &self.blocks[block as usize].0;
         // Each `bits[i]` has a single bit set, so `(!words[i] & bits[i]) == 0` iff that bit is 1.
         let missing = (!words[0] & bits[0])
             | (!words[1] & bits[1])
@@ -254,19 +242,21 @@ impl OverflowFilter {
     }
 }
 
-#[inline]
-fn bloom_block(raw_key: u64, blocks: usize) -> usize {
-    let mixed = raw_key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    ((u128::from(mixed) * u128::from(blocks as u64)) >> 64) as usize
+/// Block and bit selector shared by the index and screen filters.
+#[inline(always)]
+pub(crate) fn bloom_hash(key: u64, blocks: u64) -> (u64, u32) {
+    let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let block = ((u128::from(mixed) * u128::from(blocks)) >> 64) as u64;
+    (block, (mixed as u32) ^ ((mixed >> 32) as u32))
 }
 
 #[inline]
-fn bloom_place(raw_key: u64, blocks: usize) -> (usize, [u32; 8]) {
-    let mixed = raw_key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let block = ((u128::from(mixed) * u128::from(blocks as u64)) >> 64) as usize;
-    let low = (mixed as u32) ^ ((mixed >> 32) as u32);
-    let bits = BLOOM_SALTS.map(|salt| 1u32 << (low.wrapping_mul(salt) >> 27));
-    (block, bits)
+pub(crate) fn bloom_place(key: u64, blocks: u64) -> (u64, [u32; 8]) {
+    let (block, low) = bloom_hash(key, blocks);
+    (
+        block,
+        BLOOM_SALTS.map(|salt| 1u32 << (low.wrapping_mul(salt) >> 27)),
+    )
 }
 
 /// The id of a distinct color set: `0..entries` are fixed singletons `{id}`, and `entries..` are

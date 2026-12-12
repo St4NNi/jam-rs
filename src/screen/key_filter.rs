@@ -1,14 +1,11 @@
-//! A filter of the stored seed keys of a shard, so that most k-mers of an assembly are known to
-//! be missing without reading a sketch bucket. It is built from the shard, or mapped from the
-//! filter file `NAME.jamfilter` that `jam index build --filter` writes next to `NAME.jam`.
-//!
-//! The filter is split into independent filters of about 64 MiB, one for each range of sketch
-//! buckets, so they are built and checked in parallel and a key is routed by its bucket. In the
-//! file, each filter starts on its own page.
+//! Split-block Bloom filters for screening stored keys by bucket range.
+//! Each filter starts on its own page in the mapped `.jamfilter` file.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use crate::index::{IndexError, SEED_HEADER_BYTES, SeedFile, tagged_key};
+#[cfg(target_arch = "x86_64")]
+use crate::index::{BLOOM_SALTS as SALTS, bloom_hash};
+use crate::index::{IndexError, SEED_HEADER_BYTES, SeedFile, bloom_place, tagged_key};
 use crate::seeds::KeyWidths;
 use crate::storage::{LocalFile, MappedFile, ReadAt};
 use rayon::prelude::*;
@@ -29,18 +26,6 @@ pub const FILTER_WARNING_BYTES: u64 = 8 << 30;
 
 /// Buckets read at once while a filter is built.
 const CHUNK_BUCKETS: u32 = 4096;
-
-/// Odd numbers that pick one bit in each word of a block from the same key.
-const SALTS: [u32; 8] = [
-    0x47b6_137b,
-    0x4497_4d91,
-    0x8824_ad5b,
-    0xa2b7_289d,
-    0x7054_95c7,
-    0x2df1_424b,
-    0x9efc_4947,
-    0x5c6b_fb31,
-];
 
 const EXTENSION: &str = "jamfilter";
 const MAGIC: [u8; 8] = *b"JAMFILT1";
@@ -149,12 +134,15 @@ impl Layout {
         .ok_or_else(|| IndexError::Input("too many seeds for a filter".into()))
     }
 
-    /// The filter of a seed key: the top bits of its key within its tier. The mask keeps every key
-    /// within the filters, and picks the one filter after a shift of 64, which leaves all bits.
+    /// Capture routing once per probe loop. A shift of 64 only occurs with one filter,
+    /// whose zero mask discards the wrapped shift's result.
     #[inline(always)]
-    fn filter_of(&self, key: u64) -> usize {
-        let shift = self.shifts[usize::from(self.widths.is_overflow(key))];
-        (self.widths.payload(key).wrapping_shr(shift) as usize) & (self.filters as usize - 1)
+    fn routing(self) -> impl Fn(u64) -> usize {
+        let (shifts, widths, mask) = (self.shifts, self.widths, self.filters as usize - 1);
+        move |key| {
+            let shift = shifts[usize::from(widths.is_overflow(key))];
+            (widths.payload(key).wrapping_shr(shift) as usize) & mask
+        }
     }
 
     /// Where filter `filter` starts in the file.
@@ -199,10 +187,8 @@ impl KeyFilter {
         Ok(Layout::of_shard(seed_file)?.file_bytes)
     }
 
-    /// Builds the filters of the local index file `index` on all threads and writes the filter
-    /// file, through a temporary file of its own that is renamed at the end, so a mapped filter
-    /// file is never changed and writers at the same time do not mix. Calls `warn` first when the
-    /// file will be larger than `limit` bytes. Returns the path of the filter file.
+    /// Build and replace the filter file atomically so concurrent readers keep valid maps.
+    /// Warn before writing more than `limit` bytes and return the final file path.
     pub fn write(
         index: &Path,
         seed_file: &SeedFile,
@@ -332,8 +318,8 @@ impl KeyFilter {
     #[inline]
     fn may_hold_scalar(&self, key: u64) -> bool {
         let layout = &self.layout;
-        let filter = layout.filter_of(key) as u64;
-        let (block, bits) = place_of(key, layout.blocks);
+        let filter = layout.routing()(key) as u64;
+        let (block, bits) = bloom_place(key, layout.blocks);
         match &self.blocks {
             Blocks::Built(blocks) => {
                 let words = &blocks[(filter * layout.blocks + block) as usize];
@@ -359,7 +345,7 @@ impl KeyFilter {
                 // SAFETY: `self.use_avx2` is set only when `is_x86_feature_detected!("avx2")` holds.
                 unsafe { self.filter_hashes_avx2(hashes, hits) };
             } else {
-                self.filter_hashes_prefetch_scalar(hashes, hits);
+                self.filter_hashes_scalar(hashes, hits);
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
@@ -384,7 +370,7 @@ impl KeyFilter {
                 // SAFETY: `self.use_avx2` is set only when `is_x86_feature_detected!("avx2")` holds.
                 unsafe { self.filter_batch_avx2(batch, hits) };
             } else {
-                self.filter_batch_prefetch_scalar(batch, hits);
+                self.filter_batch_scalar(batch, hits);
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
@@ -413,21 +399,28 @@ impl KeyFilter {
         }
     }
 
+    /// Locate a block in a built or mapped filter with the same routing on both CPU paths.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn probe(&self) -> impl Fn(u64) -> (*const u8, u32) + '_ {
+        let (base, stride) = self.raw_blocks();
+        let route = self.layout.routing();
+        let blocks = self.layout.blocks;
+        move |key| {
+            let (block, low) = bloom_hash(key, blocks);
+            let offset = route(key) * stride + block as usize * BLOCK_BYTES;
+            // SAFETY: The mask bounds the filter and the hash bounds its block.
+            (unsafe { base.add(offset) }, low)
+        }
+    }
+
     /// Single-key AVX2 256-bit split-block Bloom test for both built and mapped filters.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     unsafe fn may_hold_avx2(&self, key: u64) -> bool {
         use std::arch::x86_64::*;
 
-        let layout = &self.layout;
-        let (base, filter_stride) = self.raw_blocks();
-        let filter = layout.filter_of(key);
-        let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let block = (((u128::from(mixed) * u128::from(layout.blocks)) >> 64) as u64) as usize;
-        let low = (mixed as u32) ^ ((mixed >> 32) as u32);
-        // SAFETY: `filter < layout.filters`, as `filter_of` masks it, and `block < layout.blocks`,
-        // so `ptr..ptr + BLOCK_BYTES` lies strictly within the backing buffer.
-        let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
+        let (ptr, low) = self.probe()(key);
         let salts = unsafe { _mm256_loadu_si256(SALTS.as_ptr().cast()) };
         let ones = _mm256_set1_epi32(1);
         unsafe { test_block_avx2(ptr, low, salts, ones) }
@@ -445,9 +438,7 @@ impl KeyFilter {
         const RING: usize = 32;
         const RING_MASK: usize = RING - 1;
 
-        let layout = &self.layout;
-        let (base, filter_stride) = self.raw_blocks();
-        let blocks = layout.blocks;
+        let probe = self.probe();
         // SAFETY: `SALTS` is `[u32; 8]` (32 readable bytes).
         let salts = unsafe { _mm256_loadu_si256(SALTS.as_ptr().cast()) };
         let ones = _mm256_set1_epi32(1);
@@ -459,27 +450,18 @@ impl KeyFilter {
             let len = chunk.len();
             let prime = len.min(PREFETCH_AHEAD);
             for (i, &key) in chunk[..prime].iter().enumerate() {
-                let filter = layout.filter_of(key);
-                let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
-                // SAFETY: `filter < layout.filters` and `block < layout.blocks`, keeping
-                // `ptr..ptr + BLOCK_BYTES` in bounds of `self.blocks`.
-                let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
+                let (ptr, low) = probe(key);
                 ptrs[i & RING_MASK] = ptr;
-                lows[i & RING_MASK] = (mixed as u32) ^ ((mixed >> 32) as u32);
+                lows[i & RING_MASK] = low;
                 _mm_prefetch::<_MM_HINT_T0>(ptr.cast());
             }
             let steady = len.saturating_sub(PREFETCH_AHEAD);
             for i in 0..steady {
                 let next = i + PREFETCH_AHEAD;
                 let next_key = chunk[next];
-                let filter = layout.filter_of(next_key);
-                let mixed = next_key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
-                // SAFETY: `filter < layout.filters` and `block < layout.blocks`.
-                let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
+                let (ptr, low) = probe(next_key);
                 ptrs[next & RING_MASK] = ptr;
-                lows[next & RING_MASK] = (mixed as u32) ^ ((mixed >> 32) as u32);
+                lows[next & RING_MASK] = low;
                 _mm_prefetch::<_MM_HINT_T0>(ptr.cast());
 
                 let slot = i & RING_MASK;
@@ -500,7 +482,7 @@ impl KeyFilter {
 
     /// Fused direct-hash software-prefetched scalar fallback for non-AVX2 x86_64 CPUs.
     #[cfg(target_arch = "x86_64")]
-    fn filter_hashes_prefetch_scalar(&self, hashes: &[u64], hits: &mut Vec<u64>) {
+    fn filter_hashes_scalar(&self, hashes: &[u64], hits: &mut Vec<u64>) {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 
         const PROBE_CHUNK: usize = 256;
@@ -508,9 +490,7 @@ impl KeyFilter {
         const RING: usize = 32;
         const RING_MASK: usize = RING - 1;
 
-        let layout = &self.layout;
-        let (base, filter_stride) = self.raw_blocks();
-        let blocks = layout.blocks;
+        let probe = self.probe();
         let mut ptrs = [std::ptr::null::<u8>(); RING];
         let mut lows = [0u32; RING];
 
@@ -518,13 +498,9 @@ impl KeyFilter {
             let len = chunk.len();
             let prime = len.min(PREFETCH_AHEAD);
             for (i, &key) in chunk[..prime].iter().enumerate() {
-                let filter = layout.filter_of(key);
-                let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
-                // SAFETY: `filter < layout.filters` and `block < layout.blocks`.
-                let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
+                let (ptr, low) = probe(key);
                 ptrs[i & RING_MASK] = ptr;
-                lows[i & RING_MASK] = (mixed as u32) ^ ((mixed >> 32) as u32);
+                lows[i & RING_MASK] = low;
                 // SAFETY: SSE is baseline on x86_64 and `_mm_prefetch` accepts any pointer.
                 unsafe { _mm_prefetch::<_MM_HINT_T0>(ptr.cast()) };
             }
@@ -532,37 +508,23 @@ impl KeyFilter {
             for i in 0..steady {
                 let next = i + PREFETCH_AHEAD;
                 let next_key = chunk[next];
-                let filter = layout.filter_of(next_key);
-                let mixed = next_key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
-                // SAFETY: `filter < layout.filters` and `block < layout.blocks`.
-                let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
+                let (ptr, low) = probe(next_key);
                 ptrs[next & RING_MASK] = ptr;
-                lows[next & RING_MASK] = (mixed as u32) ^ ((mixed >> 32) as u32);
+                lows[next & RING_MASK] = low;
                 // SAFETY: SSE is baseline on x86_64 and `_mm_prefetch` accepts any pointer.
                 unsafe { _mm_prefetch::<_MM_HINT_T0>(ptr.cast()) };
 
                 let slot = i & RING_MASK;
-                // SAFETY: `ptrs[slot]` points to 32 readable bytes on little-endian x86_64.
-                let bytes = unsafe { std::slice::from_raw_parts(ptrs[slot], BLOCK_BYTES) };
-                let (words, _) = bytes.as_chunks::<4>();
-                let low = lows[slot];
-                let hit = words.iter().zip(SALTS).all(|(word, salt)| {
-                    u32::from_le_bytes(*word) & (1u32 << (low.wrapping_mul(salt) >> 27)) != 0
-                });
+                // SAFETY: Probing the ring slot established a complete block.
+                let hit = unsafe { test_scalar_block(ptrs[slot], lows[slot]) };
                 if hit {
                     hits.push(chunk[i]);
                 }
             }
             for (offset, &key) in chunk[steady..].iter().enumerate() {
                 let slot = (steady + offset) & RING_MASK;
-                // SAFETY: `ptrs[slot]` points to 32 readable bytes on little-endian x86_64.
-                let bytes = unsafe { std::slice::from_raw_parts(ptrs[slot], BLOCK_BYTES) };
-                let (words, _) = bytes.as_chunks::<4>();
-                let low = lows[slot];
-                let hit = words.iter().zip(SALTS).all(|(word, salt)| {
-                    u32::from_le_bytes(*word) & (1u32 << (low.wrapping_mul(salt) >> 27)) != 0
-                });
+                // SAFETY: Probing the ring slot established a complete block.
+                let hit = unsafe { test_scalar_block(ptrs[slot], lows[slot]) };
                 if hit {
                     hits.push(key);
                 }
@@ -579,9 +541,7 @@ impl KeyFilter {
         const PROBE_CHUNK: usize = 64;
         const PREFETCH_AHEAD: usize = 20;
 
-        let layout = &self.layout;
-        let (base, filter_stride) = self.raw_blocks();
-        let blocks = layout.blocks;
+        let probe = self.probe();
         // SAFETY: `SALTS` is `[u32; 8]` (32 readable bytes).
         let salts = unsafe { _mm256_loadu_si256(SALTS.as_ptr().cast()) };
         let ones = _mm256_set1_epi32(1);
@@ -593,14 +553,9 @@ impl KeyFilter {
             let len = chunk.len();
             let prime = len.min(PREFETCH_AHEAD);
             for (i, &(key, _)) in chunk.iter().enumerate() {
-                let filter = layout.filter_of(key);
-                let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
-                // SAFETY: `filter < layout.filters` and `block < layout.blocks`, keeping
-                // `ptr..ptr + BLOCK_BYTES` in bounds of `self.blocks`.
-                let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
+                let (ptr, low) = probe(key);
                 ptrs[i] = ptr;
-                lows[i] = (mixed as u32) ^ ((mixed >> 32) as u32);
+                lows[i] = low;
                 if i < prime {
                     _mm_prefetch::<_MM_HINT_T0>(ptr.cast());
                 }
@@ -620,15 +575,13 @@ impl KeyFilter {
 
     /// Batched software-prefetched scalar fallback for non-AVX2 x86_64 CPUs.
     #[cfg(all(test, target_arch = "x86_64"))]
-    fn filter_batch_prefetch_scalar(&self, batch: &[(u64, u64)], hits: &mut Vec<(u64, u64)>) {
+    fn filter_batch_scalar(&self, batch: &[(u64, u64)], hits: &mut Vec<(u64, u64)>) {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
 
         const PROBE_CHUNK: usize = 64;
         const PREFETCH_AHEAD: usize = 20;
 
-        let layout = &self.layout;
-        let (base, filter_stride) = self.raw_blocks();
-        let blocks = layout.blocks;
+        let probe = self.probe();
         let mut ptrs = [std::ptr::null::<u8>(); PROBE_CHUNK];
         let mut lows = [0u32; PROBE_CHUNK];
 
@@ -636,13 +589,9 @@ impl KeyFilter {
             let len = chunk.len();
             let prime = len.min(PREFETCH_AHEAD);
             for (i, &(key, _)) in chunk.iter().enumerate() {
-                let filter = layout.filter_of(key);
-                let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                let block = (((u128::from(mixed) * u128::from(blocks)) >> 64) as u64) as usize;
-                // SAFETY: `filter < layout.filters` and `block < layout.blocks`.
-                let ptr = unsafe { base.add(filter * filter_stride + block * BLOCK_BYTES) };
+                let (ptr, low) = probe(key);
                 ptrs[i] = ptr;
-                lows[i] = (mixed as u32) ^ ((mixed >> 32) as u32);
+                lows[i] = low;
                 if i < prime {
                     // SAFETY: SSE is baseline on x86_64 and `_mm_prefetch` accepts any pointer.
                     unsafe { _mm_prefetch::<_MM_HINT_T0>(ptr.cast()) };
@@ -654,13 +603,8 @@ impl KeyFilter {
                     // SAFETY: SSE is baseline on x86_64 and `_mm_prefetch` accepts any pointer.
                     unsafe { _mm_prefetch::<_MM_HINT_T0>(ptrs[next].cast()) };
                 }
-                // SAFETY: `ptrs[i]` points to 32 readable bytes on little-endian x86_64.
-                let bytes = unsafe { std::slice::from_raw_parts(ptrs[i], BLOCK_BYTES) };
-                let (words, _) = bytes.as_chunks::<4>();
-                let low = lows[i];
-                let hit = words.iter().zip(SALTS).all(|(word, salt)| {
-                    u32::from_le_bytes(*word) & (1u32 << (low.wrapping_mul(salt) >> 27)) != 0
-                });
+                // SAFETY: Probing this key established a complete block.
+                let hit = unsafe { test_scalar_block(ptrs[i], lows[i]) };
                 if hit {
                     hits.push(pair);
                 }
@@ -672,6 +616,18 @@ impl KeyFilter {
     pub fn is_mapped(&self) -> bool {
         matches!(self.blocks, Blocks::Mapped(_))
     }
+}
+
+/// Test a readable 32-byte block on the scalar x86 path.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn test_scalar_block(block: *const u8, low: u32) -> bool {
+    // SAFETY: The caller guarantees a full block of readable bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(block, BLOCK_BYTES) };
+    let (words, _) = bytes.as_chunks::<4>();
+    words.iter().zip(SALTS).all(|(word, salt)| {
+        u32::from_le_bytes(*word) & (1u32 << (low.wrapping_mul(salt) >> 27)) != 0
+    })
 }
 
 /// Tests all 8 words of one 32-byte Bloom block at `block_ptr` against `low` in one `vptest`.
@@ -713,6 +669,7 @@ fn build_filter(
     filter: u64,
 ) -> Result<Vec<[u32; 8]>, IndexError> {
     let blocks: Vec<[AtomicU32; 8]> = (0..layout.blocks).map(|_| Default::default()).collect();
+    let route = layout.routing();
     let insert_tier =
         |overflow: bool, tier_filters: u64, tier_index: u64| -> Result<(), IndexError> {
             let (bucket_bits, key_bits) = match overflow {
@@ -741,10 +698,10 @@ fn build_filter(
                         for place in 0..part.len() {
                             let raw = (u64::from(bucket) << check_bits) | part.check(place);
                             let key = tagged_key(overflow, raw);
-                            if layout.filter_of(key) as u64 != filter {
+                            if route(key) as u64 != filter {
                                 continue;
                             }
-                            let (block, bits) = place_of(key, layout.blocks);
+                            let (block, bits) = bloom_place(key, layout.blocks);
                             for (word, bit) in blocks[block as usize].iter().zip(bits) {
                                 word.fetch_or(bit, Ordering::Relaxed);
                             }
@@ -765,17 +722,6 @@ fn build_filter(
         .collect())
 }
 
-/// The block of a key among `blocks` blocks and the bit to test in each of its words.
-fn place_of(key: u64, blocks: u64) -> (u64, [u32; 8]) {
-    let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let block = ((u128::from(mixed) * u128::from(blocks)) >> 64) as u64;
-    let low = (mixed as u32) ^ ((mixed >> 32) as u32);
-    (
-        block,
-        SALTS.map(|salt| 1u32 << (low.wrapping_mul(salt) >> 27)),
-    )
-}
-
 /// The identity of the shard with the seeds `seed_file`, from the header it read when it was
 /// opened, so a file replaced since then cannot lend its identity.
 fn identity(seed_file: &SeedFile) -> Identity {
@@ -786,10 +732,8 @@ fn identity(seed_file: &SeedFile) -> Identity {
     }
 }
 
-/// The file header, the copy of the seeds file header and the table of filters. The header holds
-/// magic, version, bucket bits, seeds, filters, bits per seed, blocks per filter, the CRC-32 of
-/// the table, and the CRC-32 of the header before it; the table the offset and CRC-32 of each
-/// filter.
+/// Store the filter layout and checksums, a copy of the seed header, and the offset
+/// and CRC-32 of each filter.
 fn header(identity: Identity, layout: &Layout, crcs: &[u32]) -> Vec<u8> {
     let mut table = Vec::with_capacity(crcs.len() * TABLE_ENTRY_BYTES);
     for (filter, crc) in crcs.iter().enumerate() {
@@ -1083,7 +1027,7 @@ mod tests {
     /// 120,000+ keys (stored seeds, both tiers, random misses, and boundary batch lengths) on
     /// both `Blocks::Built` and `Blocks::Mapped`, as well as single-missing-lane blocks.
     #[test]
-    fn avx2_may_hold_and_filter_batch_match_scalar() {
+    fn avx2_matches_scalar() {
         use crate::seeds::Seeder;
 
         let mut r = rng(0xbf11_2026);
@@ -1156,7 +1100,7 @@ mod tests {
                 #[cfg(target_arch = "x86_64")]
                 {
                     let mut got_scalar_pf = Vec::new();
-                    filter.filter_batch_prefetch_scalar(slice, &mut got_scalar_pf);
+                    filter.filter_batch_scalar(slice, &mut got_scalar_pf);
                     assert_eq!(got_scalar_pf, expected, "scalar_prefetch len={len}");
                 }
             }
@@ -1170,8 +1114,8 @@ mod tests {
         // testc argument-order bugs).
         let layout = Layout::of(100, 8, SeedScheme::default().tier_widths()).unwrap();
         let test_key = tagged_key(false, 0x0123_4567_89ab);
-        let filter_idx = layout.filter_of(test_key);
-        let (block_idx, bits) = place_of(test_key, layout.blocks);
+        let filter_idx = layout.routing()(test_key);
+        let (block_idx, bits) = bloom_place(test_key, layout.blocks);
         let flat = filter_idx * layout.blocks as usize + block_idx as usize;
         let mut full_blocks = vec![[0u32; 8]; (layout.filters * layout.blocks) as usize];
         full_blocks[flat] = bits;
@@ -1204,7 +1148,7 @@ mod tests {
     /// mapped filters for edge, prefetch-ring, chunk-boundary, and multi-chunk lengths, and
     /// `Seeder::query_kmer_hashes_batched::<HASH_BATCH>` emits exact 256-hash batches.
     #[test]
-    fn filter_hashes_matches_filter_batch_and_scalar() {
+    fn hashes_match_pairs() {
         use crate::seeds::{HASH_BATCH, Seeder};
 
         let mut r = rng(0xfa57_2560);
@@ -1279,10 +1223,10 @@ mod tests {
                 #[cfg(target_arch = "x86_64")]
                 {
                     let mut got_scalar_pf = Vec::new();
-                    filter.filter_hashes_prefetch_scalar(slice, &mut got_scalar_pf);
+                    filter.filter_hashes_scalar(slice, &mut got_scalar_pf);
                     assert_eq!(
                         got_scalar_pf, expected_scalar,
-                        "filter_hashes_prefetch_scalar len={len}"
+                        "filter_hashes_scalar len={len}"
                     );
                 }
             }
