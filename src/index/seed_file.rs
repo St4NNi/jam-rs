@@ -111,9 +111,11 @@ pub(crate) const BLOOM_SALTS: [u32; 8] = [
 ];
 
 /// Compact in-RAM split-block Bloom filter over the keys of the overflow tier.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct OverflowFilter {
     blocks: Vec<BloomBlock>,
+    #[cfg(target_arch = "x86_64")]
+    use_avx2: bool,
 }
 
 /// One 256-bit block of the overflow filter, aligned so that it never spans two cache lines.
@@ -121,12 +123,24 @@ pub(crate) struct OverflowFilter {
 #[repr(C, align(32))]
 struct BloomBlock([u32; 8]);
 
+impl Default for OverflowFilter {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
 impl OverflowFilter {
     /// An empty filter sized for `overflow_seeds` keys (0 blocks when there are none).
     pub(crate) fn new(overflow_seeds: u64) -> Self {
         let blocks = Self::block_count(overflow_seeds);
+        Self::from_blocks(vec![BloomBlock::default(); blocks])
+    }
+
+    fn from_blocks(blocks: Vec<BloomBlock>) -> Self {
         Self {
-            blocks: vec![BloomBlock::default(); blocks],
+            blocks,
+            #[cfg(target_arch = "x86_64")]
+            use_avx2: std::arch::is_x86_feature_detected!("avx2"),
         }
     }
 
@@ -160,35 +174,42 @@ impl OverflowFilter {
         }
     }
 
-    /// Issues a hardware prefetch hint for the 256-bit block that holds `raw_key`.
-    #[inline]
-    pub(crate) fn prefetch(&self, raw_key: u64) {
+    #[inline(always)]
+    fn probe(&self, raw: u64) -> Option<OverflowProbe<'_>> {
         if self.blocks.is_empty() {
-            return;
+            return None;
         }
-        let (block, _) = bloom_hash(raw_key, self.blocks.len() as u64);
-        // SAFETY: Multiplication by the block count gives an index below that count.
-        prefetch_read(unsafe { self.blocks.as_ptr().add(block as usize).cast::<u8>() });
+        let (mixed, low) = bloom_mix(raw);
+        Some(OverflowProbe {
+            block: bloom_block(&self.blocks, mixed),
+            low,
+        })
     }
 
-    /// Returns whether `raw_key` may be in the overflow tier; never returns false for a stored key.
+    #[inline(always)]
+    pub(crate) fn prefetch(&self, raw: u64) -> Option<OverflowProbe<'_>> {
+        let probe = self.probe(raw)?;
+        prefetch_read(std::ptr::from_ref(probe.block).cast());
+        Some(probe)
+    }
+
+    #[inline(always)]
+    pub(crate) fn allows(&self, probe: Option<OverflowProbe<'_>>) -> bool {
+        let Some(OverflowProbe { block, low }) = probe else {
+            return false;
+        };
+        #[cfg(target_arch = "x86_64")]
+        if self.use_avx2 {
+            // SAFETY: Runtime detection selects AVX2. BloomBlock guarantees 32-byte alignment.
+            return unsafe { test_block_avx2(block, bloom_mask(low)) };
+        }
+        test_block(block, bloom_bits(low))
+    }
+
+    /// Returns whether `raw_key` may be in the overflow tier.
     #[inline]
     pub(crate) fn may_hold(&self, raw_key: u64) -> bool {
-        if self.blocks.is_empty() {
-            return false;
-        }
-        let (block, bits) = bloom_place(raw_key, self.blocks.len() as u64);
-        let words = &self.blocks[block as usize].0;
-        // Each `bits[i]` has a single bit set, so `(!words[i] & bits[i]) == 0` iff that bit is 1.
-        let missing = (!words[0] & bits[0])
-            | (!words[1] & bits[1])
-            | (!words[2] & bits[2])
-            | (!words[3] & bits[3])
-            | (!words[4] & bits[4])
-            | (!words[5] & bits[5])
-            | (!words[6] & bits[6])
-            | (!words[7] & bits[7]);
-        missing == 0
+        self.allows(self.probe(raw_key))
     }
 
     /// Streams the encoded filter words to `write` without building an intermediate byte vector.
@@ -224,7 +245,7 @@ impl OverflowFilter {
             return Err(IndexError::format("seeds overflow filter"));
         }
         if expected == 0 {
-            return Ok(Self { blocks: Vec::new() });
+            return Ok(Self::default());
         }
         let mut blocks = vec![BloomBlock::default(); expected];
         let raw = bytemuck::cast_slice_mut::<BloomBlock, u8>(&mut blocks);
@@ -238,25 +259,134 @@ impl OverflowFilter {
                 *word = u32::from_le(*word);
             }
         }
-        Ok(Self { blocks })
+        Ok(Self::from_blocks(blocks))
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct OverflowProbe<'a> {
+    block: &'a BloomBlock,
+    low: u32,
+}
+
+pub(crate) struct AnyOverflow<'a> {
+    blocks: Vec<&'a [BloomBlock]>,
+    #[cfg(target_arch = "x86_64")]
+    use_avx2: bool,
+}
+
+impl<'a> AnyOverflow<'a> {
+    fn new(filters: impl Iterator<Item = &'a OverflowFilter>) -> Self {
+        let mut group = Self {
+            blocks: Vec::new(),
+            #[cfg(target_arch = "x86_64")]
+            use_avx2: true,
+        };
+        for filter in filters.filter(|filter| !filter.blocks.is_empty()) {
+            group.blocks.push(&filter.blocks);
+            #[cfg(target_arch = "x86_64")]
+            {
+                group.use_avx2 &= filter.use_avx2;
+            }
+        }
+        group
+    }
+
+    #[inline]
+    pub(crate) fn allows(&self, raw: u64) -> bool {
+        let (mixed, low) = bloom_mix(raw);
+        #[cfg(target_arch = "x86_64")]
+        if self.use_avx2 && !self.blocks.is_empty() {
+            // SAFETY: Every nonempty filter detected AVX2 when it was built or loaded.
+            return unsafe { self.allows_avx2(mixed, low) };
+        }
+        let bits = bloom_bits(low);
+        self.any_block(mixed, |block| test_block(block, bits))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn allows_avx2(&self, mixed: u64, low: u32) -> bool {
+        let mask = bloom_mask(low);
+        self.any_block(mixed, |block| test_block_avx2(block, mask))
+    }
+
+    #[inline(always)]
+    fn any_block(&self, mixed: u64, test: impl Fn(&BloomBlock) -> bool) -> bool {
+        const AHEAD: usize = 4;
+        let mut pending = [None; AHEAD];
+        for (index, blocks) in self.blocks.iter().enumerate() {
+            let block = bloom_block(blocks, mixed);
+            prefetch_read(std::ptr::from_ref(block).cast());
+            if pending[index % AHEAD].replace(block).is_some_and(&test) {
+                return true;
+            }
+        }
+        pending.into_iter().flatten().any(test)
+    }
+}
+
+#[inline(always)]
+fn bloom_block(blocks: &[BloomBlock], mixed: u64) -> &BloomBlock {
+    let index = bloom_index(mixed, blocks.len() as u64);
+    &blocks[index as usize]
+}
+
+#[inline(always)]
+fn test_block(block: &BloomBlock, bits: [u32; 8]) -> bool {
+    block.0.iter().zip(bits).all(|(word, bit)| word & bit != 0)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn bloom_mask(low: u32) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+
+    // SAFETY: The salts occupy exactly 32 bytes and the load permits unaligned data.
+    let salts = unsafe { _mm256_loadu_si256(BLOOM_SALTS.as_ptr().cast()) };
+    let products = _mm256_mullo_epi32(_mm256_set1_epi32(low as i32), salts);
+    _mm256_sllv_epi32(_mm256_set1_epi32(1), _mm256_srli_epi32::<27>(products))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn test_block_avx2(block: &BloomBlock, mask: std::arch::x86_64::__m256i) -> bool {
+    use std::arch::x86_64::*;
+
+    // SAFETY: BloomBlock consists of eight words aligned to 32 bytes.
+    let words = unsafe { _mm256_load_si256(block.0.as_ptr().cast()) };
+    _mm256_testc_si256(words, mask) != 0
 }
 
 /// Block and bit selector shared by the index and screen filters.
 #[inline(always)]
 pub(crate) fn bloom_hash(key: u64, blocks: u64) -> (u64, u32) {
+    let (mixed, low) = bloom_mix(key);
+    (bloom_index(mixed, blocks), low)
+}
+
+#[inline(always)]
+fn bloom_mix(key: u64) -> (u64, u32) {
     let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    let block = ((u128::from(mixed) * u128::from(blocks)) >> 64) as u64;
-    (block, (mixed as u32) ^ ((mixed >> 32) as u32))
+    (mixed, (mixed as u32) ^ ((mixed >> 32) as u32))
+}
+
+#[inline(always)]
+fn bloom_index(mixed: u64, blocks: u64) -> u64 {
+    ((u128::from(mixed) * u128::from(blocks)) >> 64) as u64
+}
+
+#[inline(always)]
+fn bloom_bits(low: u32) -> [u32; 8] {
+    BLOOM_SALTS.map(|salt| 1u32 << (low.wrapping_mul(salt) >> 27))
 }
 
 #[inline]
 pub(crate) fn bloom_place(key: u64, blocks: u64) -> (u64, [u32; 8]) {
     let (block, low) = bloom_hash(key, blocks);
-    (
-        block,
-        BLOOM_SALTS.map(|salt| 1u32 << (low.wrapping_mul(salt) >> 27)),
-    )
+    (block, bloom_bits(low))
 }
 
 /// The id of a distinct color set: `0..entries` are fixed singletons `{id}`, and `entries..` are
@@ -753,6 +883,14 @@ impl SeedFile {
     /// Bytes in RAM of the overflow filter.
     pub fn filter_bytes(&self) -> u64 {
         self.overflow_filter.byte_len()
+    }
+
+    pub(crate) fn overflow_filter(&self) -> &OverflowFilter {
+        &self.overflow_filter
+    }
+
+    pub(crate) fn overflow_group<'a>(files: &[&'a Self]) -> AnyOverflow<'a> {
+        AnyOverflow::new(files.iter().map(|file| file.overflow_filter()))
     }
 
     /// Whether the in-RAM overflow filter allows `key`; always true for main-tier keys.
@@ -2145,6 +2283,35 @@ fn decode_bitmap(bitmap: &[u8], entries: u64, out: &mut Vec<u32>) -> Option<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overflow_probes_agree() {
+        let mut filters = [0, 1, 17, 127, 4097, 8192, 0].map(OverflowFilter::new);
+        for (index, filter) in filters.iter_mut().enumerate() {
+            for key in (0..4096u64).step_by(7).skip(index).take(index * 16) {
+                filter.insert(key.wrapping_mul(0x517c_c1b7_2722_0a95));
+            }
+        }
+        for count in 0..=filters.len() {
+            let filters = &filters[..count];
+            let group = AnyOverflow::new(filters.iter());
+            for raw in [0, 1, u64::MAX, 1 << 63]
+                .into_iter()
+                .chain((0..4096u64).map(|key| key.wrapping_mul(0x517c_c1b7_2722_0a95)))
+            {
+                let mut expected = false;
+                for filter in filters {
+                    let scalar = filter
+                        .probe(raw)
+                        .is_some_and(|probe| test_block(probe.block, bloom_bits(probe.low)));
+                    assert_eq!(filter.may_hold(raw), scalar);
+                    assert_eq!(filter.allows(filter.prefetch(raw)), scalar);
+                    expected |= scalar;
+                }
+                assert_eq!(group.allows(raw), expected);
+            }
+        }
+    }
 
     /// The encoding of `members` in a shard of `entries` entries, checked to decode back. Both
     /// sides start after other bytes, which stay.
