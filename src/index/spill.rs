@@ -60,230 +60,84 @@ fn prefix_sum_256(hist: &mut [u32; 256]) {
     }
 }
 
-/// LSD radix sort for `SpillRecord` in exact `(key, entry, location)` ascending order, skipping
-/// bytes that are constant across the slice and reusing `scratch` as a ping-pong buffer.
+/// Most keys are unique. Sort the secondary fields only within equal-key runs.
 fn radix_sort_spill_records(records: &mut [SpillRecord], scratch: &mut Vec<SpillRecord>) {
-    let len = records.len();
-    if len < SPILL_RADIX_THRESHOLD || len >= u32::MAX as usize {
+    if records.len() < SPILL_RADIX_THRESHOLD || records.len() >= u32::MAX as usize {
         records.sort_unstable();
         return;
     }
-    let first = records[0];
-    let (mut loc_diff, mut entry_diff, mut key_diff) = (0u32, 0u32, 0u64);
-    for rec in &records[1..] {
-        loc_diff |= rec.location ^ first.location;
-        entry_diff |= rec.entry ^ first.entry;
-        key_diff |= rec.key ^ first.key;
-    }
-    let mut loc_shifts = [0u32; 4];
-    let mut n_loc = 0usize;
-    for byte in 0..4u32 {
-        let shift = byte * 8;
-        if (loc_diff >> shift) & 0xff != 0 {
-            loc_shifts[n_loc] = shift;
-            n_loc += 1;
+    sort_keys(records, scratch, |record| record.key);
+    let secondary = |record: &SpillRecord| (record.entry, record.location);
+    for run in records.chunk_by_mut(|left, right| left.key == right.key) {
+        match run {
+            [left, right] if secondary(left) > secondary(right) => std::mem::swap(left, right),
+            [_, _, _, ..] => run.sort_unstable_by_key(secondary),
+            _ => {}
         }
-    }
-    let mut entry_shifts = [0u32; 4];
-    let mut n_entry = 0usize;
-    for byte in 0..4u32 {
-        let shift = byte * 8;
-        if (entry_diff >> shift) & 0xff != 0 {
-            entry_shifts[n_entry] = shift;
-            n_entry += 1;
-        }
-    }
-    let mut key_shifts = [0u32; 8];
-    let mut n_key = 0usize;
-    for byte in 0..8u32 {
-        let shift = byte * 8;
-        if (key_diff >> shift) & 0xff != 0 {
-            key_shifts[n_key] = shift;
-            n_key += 1;
-        }
-    }
-    if n_loc == 0 && n_entry == 0 && n_key == 0 {
-        return;
-    }
-
-    let mut loc_hists = [[0u32; 256]; 4];
-    let mut entry_hists = [[0u32; 256]; 4];
-    let mut key_hists = [[0u32; 256]; 8];
-    for rec in records.iter() {
-        for i in 0..n_loc {
-            loc_hists[i][((rec.location >> loc_shifts[i]) & 0xff) as usize] += 1;
-        }
-        for i in 0..n_entry {
-            entry_hists[i][((rec.entry >> entry_shifts[i]) & 0xff) as usize] += 1;
-        }
-        for i in 0..n_key {
-            key_hists[i][((rec.key >> key_shifts[i]) & 0xff) as usize] += 1;
-        }
-    }
-    for hist in &mut loc_hists[..n_loc] {
-        prefix_sum_256(hist);
-    }
-    for hist in &mut entry_hists[..n_entry] {
-        prefix_sum_256(hist);
-    }
-    for hist in &mut key_hists[..n_key] {
-        prefix_sum_256(hist);
-    }
-
-    if scratch.len() < len {
-        scratch.resize(len, first);
-    }
-    let buf = &mut scratch[..len];
-    let mut in_scratch = false;
-
-    for i in 0..n_loc {
-        let shift = loc_shifts[i];
-        let offsets = &mut loc_hists[i];
-        let (src, dst): (&[SpillRecord], &mut [SpillRecord]) = if in_scratch {
-            (buf, records)
-        } else {
-            (records, buf)
-        };
-        for &rec in src {
-            let bucket = ((rec.location >> shift) & 0xff) as usize;
-            let pos = offsets[bucket] as usize;
-            offsets[bucket] = (pos + 1) as u32;
-            dst[pos] = rec;
-        }
-        in_scratch = !in_scratch;
-    }
-    for i in 0..n_entry {
-        let shift = entry_shifts[i];
-        let offsets = &mut entry_hists[i];
-        let (src, dst): (&[SpillRecord], &mut [SpillRecord]) = if in_scratch {
-            (buf, records)
-        } else {
-            (records, buf)
-        };
-        for &rec in src {
-            let bucket = ((rec.entry >> shift) & 0xff) as usize;
-            let pos = offsets[bucket] as usize;
-            offsets[bucket] = (pos + 1) as u32;
-            dst[pos] = rec;
-        }
-        in_scratch = !in_scratch;
-    }
-    for i in 0..n_key {
-        let shift = key_shifts[i];
-        let offsets = &mut key_hists[i];
-        let (src, dst): (&[SpillRecord], &mut [SpillRecord]) = if in_scratch {
-            (buf, records)
-        } else {
-            (records, buf)
-        };
-        for &rec in src {
-            let bucket = ((rec.key >> shift) & 0xff) as usize;
-            let pos = offsets[bucket] as usize;
-            offsets[bucket] = (pos + 1) as u32;
-            dst[pos] = rec;
-        }
-        in_scratch = !in_scratch;
-    }
-
-    if in_scratch {
-        records.copy_from_slice(buf);
     }
 }
 
-/// LSD radix sort for `(tagged_key, location)` pairs in exact ascending order, skipping constant
-/// bytes and reusing `scratch` as a ping-pong buffer.
 fn radix_sort_key_locs(records: &mut [(u64, u32)], scratch: &mut Vec<(u64, u32)>) {
-    let len = records.len();
-    if len < ENTRY_RADIX_THRESHOLD || len >= u32::MAX as usize {
+    if records.len() < ENTRY_RADIX_THRESHOLD || records.len() >= u32::MAX as usize {
         records.sort_unstable();
         return;
     }
-    let first = records[0];
-    let (mut key_diff, mut loc_diff) = (0u64, 0u32);
-    for &(key, loc) in &records[1..] {
-        key_diff |= key ^ first.0;
-        loc_diff |= loc ^ first.1;
-    }
-    let mut loc_shifts = [0u32; 4];
-    let mut n_loc = 0usize;
-    for byte in 0..4u32 {
-        let shift = byte * 8;
-        if (loc_diff >> shift) & 0xff != 0 {
-            loc_shifts[n_loc] = shift;
-            n_loc += 1;
+    sort_keys(records, scratch, |record| record.0);
+    for run in records.chunk_by_mut(|left, right| left.0 == right.0) {
+        if run.len() > 1 {
+            run.sort_unstable_by_key(|record| record.1);
         }
     }
-    let mut key_shifts = [0u32; 8];
-    let mut n_key = 0usize;
-    for byte in 0..8u32 {
-        let shift = byte * 8;
-        if (key_diff >> shift) & 0xff != 0 {
-            key_shifts[n_key] = shift;
-            n_key += 1;
-        }
+}
+
+/// Stable least-significant-byte passes over the varying bytes of each key.
+fn sort_keys<T: Copy>(records: &mut [T], scratch: &mut Vec<T>, key: impl Fn(&T) -> u64) {
+    let first = key(&records[0]);
+    let mut key_diff = 0u64;
+    for record in &records[1..] {
+        key_diff |= key(record) ^ first;
     }
-    if n_loc == 0 && n_key == 0 {
+    if key_diff == 0 {
         return;
     }
 
-    let mut loc_hists = [[0u32; 256]; 4];
-    let mut key_hists = [[0u32; 256]; 8];
-    for &(key, loc) in records.iter() {
-        for i in 0..n_loc {
-            loc_hists[i][((loc >> loc_shifts[i]) & 0xff) as usize] += 1;
-        }
-        for i in 0..n_key {
-            key_hists[i][((key >> key_shifts[i]) & 0xff) as usize] += 1;
+    let mut shifts = [0; 8];
+    let mut passes = 0;
+    for shift in (0..64).step_by(8) {
+        if (key_diff >> shift) & 0xff != 0 {
+            shifts[passes] = shift;
+            passes += 1;
         }
     }
-    for hist in &mut loc_hists[..n_loc] {
-        prefix_sum_256(hist);
+    let shifts = &shifts[..passes];
+    let mut histograms = [[0u32; 256]; 8];
+    for record in records.iter() {
+        let value = key(record);
+        for (index, &shift) in shifts.iter().enumerate() {
+            histograms[index][((value >> shift) & 0xff) as usize] += 1;
+        }
     }
-    for hist in &mut key_hists[..n_key] {
-        prefix_sum_256(hist);
+    if scratch.len() < records.len() {
+        scratch.resize(records.len(), records[0]);
     }
-
-    if scratch.len() < len {
-        scratch.resize(len, first);
-    }
-    let buf = &mut scratch[..len];
+    let buffer = &mut scratch[..records.len()];
     let mut in_scratch = false;
-
-    for i in 0..n_loc {
-        let shift = loc_shifts[i];
-        let offsets = &mut loc_hists[i];
-        let (src, dst) = if in_scratch {
-            (&*buf, &mut *records)
+    for (&shift, offsets) in shifts.iter().zip(&mut histograms) {
+        prefix_sum_256(offsets);
+        let (source, destination): (&[T], &mut [T]) = if in_scratch {
+            (buffer, records)
         } else {
-            (&*records, &mut *buf)
+            (records, buffer)
         };
-        for &rec in src {
-            let bucket = ((rec.1 >> shift) & 0xff) as usize;
-            let pos = offsets[bucket] as usize;
-            offsets[bucket] = (pos + 1) as u32;
-            dst[pos] = rec;
+        for record in source {
+            let bucket = ((key(record) >> shift) & 0xff) as usize;
+            destination[offsets[bucket] as usize] = *record;
+            offsets[bucket] += 1;
         }
         in_scratch = !in_scratch;
     }
-    for i in 0..n_key {
-        let shift = key_shifts[i];
-        let offsets = &mut key_hists[i];
-        let (src, dst) = if in_scratch {
-            (&*buf, &mut *records)
-        } else {
-            (&*records, &mut *buf)
-        };
-        for &rec in src {
-            let bucket = ((rec.0 >> shift) & 0xff) as usize;
-            let pos = offsets[bucket] as usize;
-            offsets[bucket] = (pos + 1) as u32;
-            dst[pos] = rec;
-        }
-        in_scratch = !in_scratch;
-    }
-
     if in_scratch {
-        records.copy_from_slice(buf);
+        records.copy_from_slice(buffer);
     }
 }
 
@@ -306,10 +160,8 @@ pub(crate) struct SeedSpill {
     widths: KeyWidths,
     /// How the files of the main and of the overflow tier split their keys.
     splits: [KeySplit; 2],
-    main_paths: Vec<PathBuf>,
-    main_writers: Vec<Mutex<BufWriter<File>>>,
-    overflow_paths: Vec<PathBuf>,
-    overflow_writers: Vec<Mutex<BufWriter<File>>>,
+    paths: [Vec<PathBuf>; 2],
+    writers: [Vec<Mutex<BufWriter<File>>>; 2],
 }
 
 impl SeedSpill {
@@ -345,10 +197,8 @@ impl SeedSpill {
             directory,
             widths,
             splits,
-            main_paths,
-            main_writers,
-            overflow_paths,
-            overflow_writers,
+            paths: [main_paths, overflow_paths],
+            writers: [main_writers, overflow_writers],
         })
     }
 
@@ -377,22 +227,16 @@ impl SeedSpill {
         records.dedup();
         let split = records.partition_point(|&(key, _)| !self.widths.is_overflow(key));
         let (main, overflow) = records.split_at(split);
-        let main_files = (&self.main_paths[..], &self.main_writers[..]);
-        self.push_tier(entry, main, self.splits[0], main_files)?;
-        let overflow_files = (&self.overflow_paths[..], &self.overflow_writers[..]);
-        self.push_tier(entry, overflow, self.splits[1], overflow_files)?;
+        self.push_tier(entry, main, 0)?;
+        self.push_tier(entry, overflow, 1)?;
         records.clear();
         Ok(())
     }
 
     /// Spills the records of one tier, ascending by key, as runs in the files their keys pick.
-    fn push_tier(
-        &self,
-        entry: u32,
-        records: &[(u64, u32)],
-        split: KeySplit,
-        (paths, writers): (&[PathBuf], &[Mutex<BufWriter<File>>]),
-    ) -> Result<(), IndexError> {
+    fn push_tier(&self, entry: u32, records: &[(u64, u32)], tier: usize) -> Result<(), IndexError> {
+        let split = self.splits[tier];
+        let (paths, writers) = (&self.paths[tier], &self.writers[tier]);
         let prefix = |record: &(u64, u32)| self.widths.payload(record.0) >> split.rest();
         let most = match split.part_bits {
             0 => u32::MAX as usize,
@@ -438,10 +282,10 @@ impl SeedSpill {
         locators: bool,
     ) -> Result<(SeedTotals, WrittenSeeds), IndexError> {
         for (writer, path) in self
-            .main_writers
+            .writers
             .into_iter()
-            .zip(&self.main_paths)
-            .chain(self.overflow_writers.into_iter().zip(&self.overflow_paths))
+            .flatten()
+            .zip(self.paths.iter().flatten())
         {
             let writer = writer.into_inner().unwrap_or_else(PoisonError::into_inner);
             writer
@@ -449,7 +293,7 @@ impl SeedSpill {
                 .map_err(|error| error.into_error())
                 .at(path)?;
         }
-        let tiers = [&self.main_paths[..], &self.overflow_paths[..]];
+        let tiers = self.paths.each_ref().map(Vec::as_slice);
         let (colors, main_seeds, overflow_seeds, entry_seed_locations) =
             count_color_sets(tiers, self.splits, entries)?;
         let widths = self.widths;
@@ -471,26 +315,28 @@ impl SeedSpill {
             entries,
             locators,
         };
-        let writer = SeedWriter::create(path, self.directory.path(), shape)?;
+        let mut writer = SeedWriter::create(path, self.directory.path(), shape)?;
         let main_units = Units {
-            paths: self.main_paths,
+            paths: tiers[0],
             split: self.splits[0],
             bucket_bits,
         };
-        let (written_main, mut writer) = stream_tier(&main_units, &colors, locators, writer)?;
-        let mut overflow_filter = OverflowFilter::default();
+        let written_main = stream_tier(&main_units, &colors, locators, &mut writer, None)?;
+        let mut overflow_filter = OverflowFilter::new(overflow_seeds);
         let mut written_overflow = 0u64;
         if overflow_bucket_bits > 0 {
             let overflow_units = Units {
-                paths: self.overflow_paths,
+                paths: tiers[1],
                 split: self.splits[1],
                 bucket_bits: overflow_bucket_bits,
             };
-            let (count, filter, returned_writer) =
-                stream_overflow(&overflow_units, &colors, locators, writer, overflow_seeds)?;
-            written_overflow = count;
-            overflow_filter = filter;
-            writer = returned_writer;
+            written_overflow = stream_tier(
+                &overflow_units,
+                &colors,
+                locators,
+                &mut writer,
+                Some(&mut overflow_filter),
+            )?;
         }
         let written = writer.finish(&overflow_filter, colors.sets())?;
         let totals = SeedTotals {
@@ -536,13 +382,13 @@ impl KeySplit {
 }
 
 /// The spill files of one tier grouped into units.
-struct Units {
-    paths: Vec<PathBuf>,
+struct Units<'a> {
+    paths: &'a [PathBuf],
     split: KeySplit,
     bucket_bits: u32,
 }
 
-impl Units {
+impl Units<'_> {
     fn count(&self) -> usize {
         1 << self.bucket_bits.min(self.split.file_bits)
     }
@@ -551,11 +397,11 @@ impl Units {
         let per_unit = self.paths.len() / self.count();
         let first = unit * per_unit;
         scratch.records.clear();
-        for part_idx in first..first + per_unit {
+        for partition in first..first + per_unit {
             let start = scratch.records.len();
             read_spill_file(
-                &self.paths[part_idx],
-                part_idx,
+                &self.paths[partition],
+                partition,
                 self.split,
                 &mut scratch.bytes,
                 &mut scratch.records,
@@ -571,7 +417,7 @@ impl Units {
 
 fn read_spill_file(
     path: &Path,
-    part_idx: usize,
+    partition: usize,
     split: KeySplit,
     bytes: &mut Vec<u8>,
     out: &mut Vec<SpillRecord>,
@@ -596,7 +442,7 @@ fn read_spill_file(
                 (raw_count & 0x0fff_ffff) as usize,
             ),
         };
-        let key_prefix = (((part_idx as u64) << split.part_bits) | part) << rest;
+        let key_prefix = (((partition as u64) << split.part_bits) | part) << rest;
         let pairs = count.checked_mul(8).ok_or_else(damaged)?;
         let tail = (count as u64 * u64::from(high)).div_ceil(8) as usize;
         let end = (at.checked_add(pairs + tail))
@@ -679,25 +525,6 @@ impl<'a> BitReader<'a> {
     }
 }
 
-fn read_path_records(
-    path: &Path,
-    part_idx: usize,
-    split: KeySplit,
-    scratch: &mut SpillReadScratch,
-) -> Result<(), IndexError> {
-    scratch.records.clear();
-    read_spill_file(
-        path,
-        part_idx,
-        split,
-        &mut scratch.bytes,
-        &mut scratch.records,
-    )?;
-    radix_sort_spill_records(&mut scratch.records, &mut scratch.radix);
-    scratch.records.dedup();
-    Ok(())
-}
-
 fn for_each_key(
     records: &[SpillRecord],
     entries: &mut Vec<u32>,
@@ -733,12 +560,16 @@ fn count_color_sets(
     }
     let count_paths =
         |paths: &[PathBuf], split: KeySplit, seed_counter: &AtomicU64| -> Result<(), IndexError> {
-            paths
-                .par_iter()
-                .enumerate()
+            let units = Units {
+                paths,
+                split,
+                bucket_bits: split.file_bits,
+            };
+            (0..units.count())
+                .into_par_iter()
                 .with_max_len(1)
-                .try_for_each_init(Pass1Scratch::default, |scratch, (part_idx, path)| {
-                    read_path_records(path, part_idx, split, &mut scratch.read)?;
+                .try_for_each_init(Pass1Scratch::default, |scratch, unit| {
+                    units.read_into(unit, &mut scratch.read)?;
                     if scratch.read.records.is_empty() {
                         return Ok(());
                     }
@@ -796,11 +627,13 @@ struct EncodedBucket {
 }
 
 fn stream_tier(
-    units: &Units,
+    units: &Units<'_>,
     colors: &ColorTable,
     locators: bool,
-    mut writer: SeedWriter,
-) -> Result<(u64, SeedWriter), IndexError> {
+    writer: &mut SeedWriter,
+    mut filter: Option<&mut OverflowFilter>,
+) -> Result<u64, IndexError> {
+    let overflow = filter.is_some();
     let all: Vec<usize> = (0..units.count()).collect();
     let (send, receive) = std::sync::mpsc::sync_channel::<Vec<Vec<EncodedBucket>>>(1);
     let (encoded, pushed) = std::thread::scope(|scope| {
@@ -808,67 +641,29 @@ fn stream_tier(
             let mut seeds = 0u64;
             for unit in receive.into_iter().flatten() {
                 for bucket in unit {
-                    writer.push_bucket(bucket.bucket, &bucket.sketch, &bucket.locators)?;
-                    seeds += bucket.seeds;
-                }
-            }
-            Ok::<_, IndexError>((seeds, writer))
-        });
-        let mut encoded = Ok(());
-        for round in all.chunks(WRITE_ROUND) {
-            let round = round
-                .par_iter()
-                .map_init(SpillReadScratch::default, |scratch, &unit| {
-                    encode_unit(units, unit, colors, locators, false, scratch)
-                })
-                .collect::<Result<Vec<_>, IndexError>>();
-            match round.map(|round| send.send(round)) {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => break,
-                Err(error) => {
-                    encoded = Err(error);
-                    break;
-                }
-            }
-        }
-        drop(send);
-        let pushed = (pushing.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-        (encoded, pushed)
-    });
-    encoded?;
-    pushed
-}
-
-fn stream_overflow(
-    units: &Units,
-    colors: &ColorTable,
-    locators: bool,
-    mut writer: SeedWriter,
-    overflow_seeds: u64,
-) -> Result<(u64, OverflowFilter, SeedWriter), IndexError> {
-    let all: Vec<usize> = (0..units.count()).collect();
-    let (send, receive) = std::sync::mpsc::sync_channel::<Vec<Vec<EncodedBucket>>>(1);
-    let (encoded, pushed) = std::thread::scope(|scope| {
-        let pushing = scope.spawn(move || {
-            let mut seeds = 0u64;
-            let mut filter = OverflowFilter::new(overflow_seeds);
-            for unit in receive.into_iter().flatten() {
-                for bucket in unit {
-                    for key in &bucket.keys {
-                        filter.insert(*key);
+                    if let Some(filter) = &mut filter {
+                        for key in bucket.keys {
+                            filter.insert(key);
+                        }
+                        writer.push_overflow_bucket(
+                            bucket.bucket,
+                            &bucket.sketch,
+                            &bucket.locators,
+                        )?;
+                    } else {
+                        writer.push_bucket(bucket.bucket, &bucket.sketch, &bucket.locators)?;
                     }
-                    writer.push_overflow_bucket(bucket.bucket, &bucket.sketch, &bucket.locators)?;
                     seeds += bucket.seeds;
                 }
             }
-            Ok::<_, IndexError>((seeds, filter, writer))
+            Ok::<_, IndexError>(seeds)
         });
         let mut encoded = Ok(());
         for round in all.chunks(WRITE_ROUND) {
             let round = round
                 .par_iter()
                 .map_init(SpillReadScratch::default, |scratch, &unit| {
-                    encode_unit(units, unit, colors, locators, true, scratch)
+                    encode_unit(units, unit, colors, locators, overflow, scratch)
                 })
                 .collect::<Result<Vec<_>, IndexError>>();
             match round.map(|round| send.send(round)) {
@@ -889,7 +684,7 @@ fn stream_overflow(
 }
 
 fn encode_unit(
-    units: &Units,
+    units: &Units<'_>,
     unit: usize,
     colors: &ColorTable,
     locators: bool,
@@ -1004,12 +799,21 @@ mod tests {
             }
             let first = *expected.keys().next().unwrap();
             let file = (first >> spill.splits[0].rest() >> spill.splits[0].part_bits) as usize;
-            lock(&spill.main_writers[file]).flush().unwrap();
-            let bytes = std::fs::read(&spill.main_paths[file]).unwrap();
+            lock(&spill.writers[0][file]).flush().unwrap();
+            let bytes = std::fs::read(&spill.paths[0][file]).unwrap();
             let cut = directory.path().join(format!("cut-{case}"));
             std::fs::write(&cut, &bytes[..bytes.len() - 1]).unwrap();
             let mut scratch = SpillReadScratch::default();
-            assert!(read_path_records(&cut, file, spill.splits[0], &mut scratch).is_err());
+            assert!(
+                read_spill_file(
+                    &cut,
+                    file,
+                    spill.splits[0],
+                    &mut scratch.bytes,
+                    &mut scratch.records
+                )
+                .is_err()
+            );
             let path = directory.path().join(format!("seeds-{case}"));
             let parameters = Parameters {
                 scheme: crate::seeds::SeedScheme {
@@ -1064,6 +868,24 @@ mod tests {
     }
 
     #[test]
+    fn equal_key_partition() {
+        let records: Vec<_> = (0..1024)
+            .rev()
+            .map(|index| SpillRecord {
+                key: 42,
+                entry: index % 17,
+                location: index / 2,
+            })
+            .collect();
+        let pairs = records
+            .iter()
+            .map(|record| (record.key, record.location))
+            .collect();
+        assert_spill_radix_matches(records, &mut Vec::new());
+        assert_entry_radix_matches(pairs, &mut Vec::new());
+    }
+
+    #[test]
     fn radix_sort_spill_records_parity() {
         let mut random = rng(0x5a11_0001);
         let mut scratch = Vec::new();
@@ -1114,7 +936,7 @@ mod tests {
         ];
         assert_spill_radix_matches(same, &mut scratch);
 
-        // Full 64-bit random keys + full 32-bit entry and location (tests all 16 byte passes).
+        // Full 64-bit random keys + full 32-bit entry and location.
         let full: Vec<SpillRecord> = (0..2_048)
             .map(|_| SpillRecord {
                 key: random.random::<u64>(),
@@ -1161,7 +983,7 @@ mod tests {
         // All-identical slice (0 varying bytes).
         assert_entry_radix_matches(vec![(0x1_0000_0000_0042, 99); 1_024], &mut scratch);
 
-        // Full 64-bit keys + full 32-bit locations (all 12 byte passes).
+        // Full 64-bit keys + full 32-bit locations.
         let full: Vec<(u64, u32)> = (0..2_048)
             .map(|_| (random.random::<u64>(), random.random::<u32>()))
             .collect();
