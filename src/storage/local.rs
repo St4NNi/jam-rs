@@ -599,7 +599,7 @@ impl ReadAt for LocalFile {
             };
         }
         #[cfg(target_os = "linux")]
-        if !uring_disabled() {
+        if !self.on_ceph && !uring_disabled() {
             return self.read_ranges_uring(ranges);
         }
         self.read_ranges_fallback(ranges)
@@ -713,7 +713,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn ceph_uses_uring() {
+    fn ceph_skips_uring() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("ranges");
         std::fs::write(&path, b"abcdef").unwrap();
@@ -728,6 +728,9 @@ mod tests {
         THREAD_RING.take();
         file.on_ceph = true;
         assert!(file.prefers_batched_reads(0, 6));
+        read(&file);
+        assert!(THREAD_RING.with_borrow(Option::is_none));
+        file.on_ceph = false;
         read(&file);
         assert!(uring_disabled() || THREAD_RING.with_borrow(Option::is_some));
     }
