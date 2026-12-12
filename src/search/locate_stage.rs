@@ -174,9 +174,12 @@ fn locate(
     }))
 }
 
-/// Prefetch the table and the bases around each bin for alignment, up to the entry's
-/// share of the cache. The reach covers at least one k-mer on each side.
-pub fn will_need_entry(shard: &Shard, entry: u32, locations: &[(u32, SeedLocation)], reach: u64) {
+/// Bases around each bin, up to the entry's share of the cache.
+pub(super) fn entry_ranges(
+    shard: &Shard,
+    locations: &[(u32, SeedLocation)],
+    reach: u64,
+) -> Vec<Range<u64>> {
     let bin_bits = u32::from(shard.manifest().parameters.bin_bits);
     let mut bins: Vec<u32> = locations.iter().map(|(_, location)| location.bin).collect();
     bins.sort_unstable();
@@ -194,7 +197,7 @@ pub fn will_need_entry(shard: &Shard, entry: u32, locations: &[(u32, SeedLocatio
         }
         ranges.push(range);
     }
-    shard.will_need_bases(entry, ranges);
+    ranges
 }
 
 /// Bytes of packed bases asked for ahead for one candidate entry at most, through a block cache

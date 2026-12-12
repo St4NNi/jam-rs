@@ -14,8 +14,9 @@ use super::plan::Plan;
 use super::seed_file::HEADER_BYTES;
 use super::seed_file::{SeedFile, check_parameters};
 use super::sources::{IndexHead, Location, ShardFiles, ShardOptions};
-use crate::storage::SliceSource;
+use crate::storage::{ReadAt, ReadCost, SliceSource, will_need_ranges};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::ops::Range;
 #[cfg(test)]
 use std::path::{Path, PathBuf};
@@ -82,38 +83,65 @@ impl ContigTables {
     /// The bytes that the kept tables take.
     #[cfg(test)]
     pub(crate) fn usage(&self) -> usize {
-        read(&self.tables).usage()
+        let tables = read(&self.tables);
+        tables.entries.usage() + tables.blocks.as_ref().map_or(0, |blocks| blocks.usage())
     }
 
-    fn get(&self, shard: u64, entry: u32) -> Option<Arc<ContigTable>> {
-        let tables = read(&self.tables);
-        tables
+    fn get(&self, shard: u64, entry: u32) -> Option<KeptTable> {
+        read(&self.tables)
+            .entries
             .get(&(shard, entry))
-            .map(|kept| Arc::clone(kept.value()))
+            .map(|kept| kept.value().clone())
+    }
+
+    fn blocks(&self) -> Option<std::sync::Weak<packed::Blocks>> {
+        if let Some(blocks) = &read(&self.tables).blocks {
+            return Some(Arc::downgrade(blocks));
+        }
+        let mut tables = write(&self.tables);
+        let total = self.bytes();
+        let budget = (total / 4).min(80 << 20);
+        if budget < 5 * packed::BLOCK_BYTES as usize || self.raising.load(Ordering::SeqCst) != 0 {
+            return None;
+        }
+        if tables.blocks.is_none() {
+            *tables = table_cache(total - budget);
+            tables.blocks = Some(Arc::new(packed::Blocks::new(budget)));
+        }
+        tables.blocks.as_ref().map(Arc::downgrade)
     }
 
     /// Keeps `table` if it fits one cache shard and no raise is in progress; older tables make
     /// room for it. A table kept while a pause began is taken out again.
-    fn keep(&self, shard: u64, entry: u32, table: &Arc<ContigTable>) {
+    fn keep(&self, shard: u64, entry: u32, table: &KeptTable) {
         let paused = || self.raising.load(Ordering::SeqCst) > 0;
         if self.bytes() == 0 || paused() {
             return;
         }
         let tables = read(&self.tables);
-        let budget = tables.capacity();
+        let budget = tables.entries.capacity();
         let shard_cap = budget / table_shards(budget);
-        if table.memory_bytes() > shard_cap {
+        if table_weight(table) > shard_cap {
             return;
         }
-        tables.insert((shard, entry), Arc::clone(table));
+        tables.entries.insert((shard, entry), table.clone());
         if paused() {
-            tables.remove(&(shard, entry));
+            tables.entries.remove(&(shard, entry));
         }
     }
 }
 
 /// Contig tables by shard number and entry, weighted by their bytes.
-type TableCache = foyer::Cache<(u64, u32), Arc<ContigTable>>;
+type KeptTable = (Arc<ContigTable>, Arc<[u64]>);
+
+struct TableCache {
+    entries: foyer::Cache<(u64, u32), KeptTable>,
+    blocks: Option<Arc<packed::Blocks>>,
+}
+
+fn table_weight(table: &KeptTable) -> usize {
+    table.0.memory_bytes() + std::mem::size_of_val(&*table.1)
+}
 
 fn table_shards(bytes: usize) -> usize {
     if bytes >= (64 << 20) { 16 } else { 1 }
@@ -122,10 +150,14 @@ fn table_shards(bytes: usize) -> usize {
 /// An empty cache of tables of at most `bytes` bytes together. Large budgets shard across 16
 /// buckets to reduce lock contention; entries above the per-shard capacity are rejected in `keep`.
 fn table_cache(bytes: usize) -> TableCache {
-    foyer::CacheBuilder::new(bytes.max(1))
+    let entries = foyer::CacheBuilder::new(bytes.max(1))
         .with_shards(table_shards(bytes))
-        .with_weighter(|_: &(u64, u32), table: &Arc<ContigTable>| table.memory_bytes())
-        .build()
+        .with_weighter(|_: &(u64, u32), table: &KeptTable| table_weight(table))
+        .build();
+    TableCache {
+        entries,
+        blocks: None,
+    }
 }
 
 /// The cache behind `lock`; a thread that panicked holding it leaves a whole cache.
@@ -329,35 +361,60 @@ impl Shard {
         let (record, sequence) = self.packed_record(entry)?;
         let file = self.files.sequence(sequence.file)?;
         let source = SliceSource::new(file, sequence.range())?;
-        let kept = (self.tables.as_ref()).and_then(|tables| tables.get(self.number, entry));
-        if let Some(table) = kept {
-            // Re-validate the header on first read so stale S3 objects or corrupt headers surface.
-            return Ok(PackedSequence::open(Arc::new(source), table));
-        }
-        let (table, name_ends) = checked_table(&source, record, sequence.table_bytes)?;
-        let table = Arc::new(table);
-        if let Some(tables) = &self.tables {
-            tables.keep(self.number, entry, &table);
-        }
-        Ok(PackedSequence::open_checked(
-            Arc::new(source),
-            table,
-            name_ends,
-        ))
+        let tables = self.tables.as_deref();
+        let network = !self.is_remote() && source.read_cost() == ReadCost::Network;
+        let blocks = tables.filter(|_| network).and_then(ContigTables::blocks);
+        let kept = tables.and_then(|tables| tables.get(self.number, entry));
+        let (table, ends) = match kept {
+            Some((table, _)) if self.is_remote() => {
+                return Ok(PackedSequence::open(Arc::new(source), table));
+            }
+            Some(kept) => kept,
+            None => {
+                let (table, ends) = checked_table(&source, record, sequence.table_bytes)?;
+                let kept = (Arc::new(table), ends);
+                if let Some(tables) = tables {
+                    tables.keep(self.number, entry, &kept);
+                }
+                kept
+            }
+        };
+        let mut packed = PackedSequence::open_checked(Arc::new(source), table, ends);
+        packed.cache = blocks.map(|blocks| (blocks, self.number, entry));
+        Ok(packed)
+    }
+
+    pub(crate) fn is_remote(&self) -> bool {
+        self.files.is_remote()
     }
 
     /// Asks for the header page and the stored blocks of bases `ranges` (entry coordinates) of
     /// the packed sequence of an entry, so later reads find them. It never changes what is read.
     pub fn will_need_bases(&self, entry: u32, ranges: impl IntoIterator<Item = Range<u64>>) {
-        let Ok((record, sequence)) = self.packed_record(entry) else {
-            return;
-        };
-        let Ok(file) = self.files.sequence(sequence.file) else {
-            return;
-        };
-        if let Ok(source) = SliceSource::new(file, sequence.range()) {
+        self.hint_entries(std::iter::once((entry, ranges)));
+    }
+
+    pub(crate) fn hint_entries<I: IntoIterator<Item = Range<u64>>>(
+        &self,
+        entries: impl Iterator<Item = (u32, I)>,
+    ) {
+        let mut files = BTreeMap::<usize, Vec<_>>::new();
+        for (entry, ranges) in entries {
+            let Ok((record, sequence)) = self.packed_record(entry) else {
+                continue;
+            };
+            let cached = (self.tables.as_ref()).and_then(|tables| tables.get(self.number, entry));
+            let header = (self.is_remote() || cached.is_none()).then_some(sequence.bytes);
             let (contigs, bases) = (record.contigs, record.bases);
-            packed::will_need_bases(&source, contigs, bases, sequence.table_bytes, ranges);
+            let stored = packed::base_hints(header, contigs, bases, sequence.table_bytes, ranges);
+            let hints = files.entry(sequence.file).or_default();
+            let offset = sequence.offset;
+            hints.extend(stored.into_iter().map(|(a, b)| (offset + a, offset + b)));
+        }
+        for (index, mut ranges) in files {
+            if let Ok(file) = self.files.sequence(index) {
+                will_need_ranges(file.as_ref(), &mut ranges);
+            }
         }
     }
 
@@ -488,15 +545,20 @@ mod tests {
             .collect();
         for shard in &shards {
             shard.packed(0).unwrap();
-            let kept = tables.get(shard.number, 0).unwrap();
+            let (kept, ends) = tables.get(shard.number, 0).unwrap();
             assert_eq!(kept.starts(), shard.contig_table(0).unwrap().starts());
             // A second open takes the kept table itself.
             let again = shard.packed(0).unwrap();
             assert!(Arc::ptr_eq(again.table_arc(), &kept));
+            assert!(Arc::ptr_eq(again.name_ends.get().unwrap(), &ends));
         }
-        let [one, two] = [&shards[0], &shards[1]].map(|shard| tables.get(shard.number, 0).unwrap());
+        let [one, two] =
+            [&shards[0], &shards[1]].map(|shard| tables.get(shard.number, 0).unwrap().0);
         assert_eq!((one.contig_count(), two.contig_count()), (1, 2));
+        let blocks = tables.blocks().unwrap();
         shards[0].pause_tables();
+        assert!(blocks.upgrade().is_none());
+        assert!(tables.blocks().is_none());
         assert_eq!(tables.usage(), 0);
         shards[1].packed(0).unwrap();
         assert_eq!(tables.usage(), 0);
@@ -556,13 +618,14 @@ mod tests {
             Vec::new(),
         ));
         assert!(huge.memory_bytes() > shard_cap && huge.memory_bytes() < budget);
+        let huge = (huge, Arc::from([]));
         tables.keep(1, 0, &huge);
         tables.keep(2, 0, &huge);
         assert_eq!(tables.usage(), 0);
 
         let small = Arc::new(ContigTable::new([1_000u64; 16], Vec::new()));
         assert!(small.memory_bytes() <= shard_cap);
-        tables.keep(1, 1, &small);
+        tables.keep(1, 1, &(small, Arc::from([])));
         assert!(tables.usage() > 0 && tables.usage() <= budget);
     }
 }

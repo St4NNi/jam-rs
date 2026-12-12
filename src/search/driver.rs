@@ -12,8 +12,8 @@ use super::error::SearchError;
 use super::events::{Completion, DropReason, EntryEvent, LimitNote, SearchStage};
 use super::locate_stage::{
     DEFAULT_FREQUENT_PAIR_BUDGET, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace,
-    frequent_slice_groups, locate_entry, merge_entry_locations, read_entry_locations,
-    read_frequent_locations_by_slice, will_need_entry,
+    entry_ranges, frequent_slice_groups, locate_entry, merge_entry_locations, read_entry_locations,
+    read_frequent_locations_by_slice,
 };
 use super::located::LocatedEntry;
 use super::query::{
@@ -1134,13 +1134,15 @@ impl<'a> Searcher<'a> {
                         worker,
                     )
                 };
-                let prefetch = |index: usize, possible: &PossibleEntry| {
-                    if config.last_stage == SearchStage::Align {
-                        will_need_entry(&self.shard, possible.entry, &locations[index], reach);
-                    } else {
-                        self.shard
-                            .will_need_bases(possible.entry, std::iter::empty());
-                    }
+                let prefetch = |indices: std::ops::Range<usize>| {
+                    self.shard.hint_entries(indices.map(|index| {
+                        let ranges = if config.last_stage == SearchStage::Align {
+                            entry_ranges(&self.shard, &locations[index], reach)
+                        } else {
+                            Vec::new()
+                        };
+                        (slice[index].entry, ranges)
+                    }));
                 };
                 stolen_resource_incomplete |= queue.run(finish, prefetch, &mut summary);
             }
@@ -1233,6 +1235,12 @@ impl<'a> Searcher<'a> {
                 }
             };
             let started = Instant::now();
+            if !self.shard.is_remote() {
+                let windows = located.alignment_windows.iter();
+                packed.will_need(
+                    windows.flat_map(|w| w.ranges.iter().map(|r| (w.contig as usize, r))),
+                );
+            }
             let error = first;
             let first = error.to_string();
             // The contigs that did not fail in the try before. They are dropped when the resident
@@ -1477,8 +1485,10 @@ impl<'a> Searcher<'a> {
         worker: &mut Worker,
         kept: Option<&mut KeptContigs>,
     ) -> Result<Result<(EntryEvent, Option<Limited>), AlignStageError>, SearchError> {
-        let windows = located.alignment_windows.iter();
-        packed.will_need(windows.flat_map(|w| w.ranges.iter().map(|r| (w.contig as usize, r))));
+        if self.shard.is_remote() {
+            let windows = located.alignment_windows.iter();
+            packed.will_need(windows.flat_map(|w| w.ranges.iter().map(|r| (w.contig as usize, r))));
+        }
         let aligned = align_packed_entry(
             &EntryRequest {
                 packed,
@@ -1806,20 +1816,11 @@ impl<'a> EntryQueue<'a> {
     fn run<F, P>(&self, finish: F, prefetch: P, summary: &mut SearchSummary) -> bool
     where
         F: Fn(usize, usize, &PossibleEntry, &mut Worker) -> Result<(), Halt> + Sync,
-        P: Fn(usize, &PossibleEntry) + Sync,
+        P: Fn(std::ops::Range<usize>) + Sync,
     {
         let workers = rayon::current_num_threads().min(self.candidates.len());
         let initial = ENTRIES_AHEAD.min(self.candidates.len());
-        if workers > 1 && initial >= 32 {
-            // Issue initial readahead hints in parallel so network-FS fadvise latency overlaps.
-            (0..initial)
-                .into_par_iter()
-                .for_each(|index| prefetch(index, &self.candidates[index]));
-        } else {
-            for (index, possible) in self.candidates.iter().enumerate().take(initial) {
-                prefetch(index, possible);
-            }
-        }
+        prefetch(0..initial);
         let ends: Vec<WorkerEnd> = (0..workers)
             .into_par_iter()
             .map(|_| self.work_on(&finish, &prefetch, ENTRIES_AHEAD))
@@ -1841,7 +1842,7 @@ impl<'a> EntryQueue<'a> {
     fn work_on<F, P>(&self, finish: &F, prefetch: &P, ahead: usize) -> WorkerEnd
     where
         F: Fn(usize, usize, &PossibleEntry, &mut Worker) -> Result<(), Halt>,
-        P: Fn(usize, &PossibleEntry),
+        P: Fn(std::ops::Range<usize>),
     {
         let mut worker = Worker::default();
         while let Some((index, possible)) = self.take_indexed() {
@@ -1849,8 +1850,9 @@ impl<'a> EntryQueue<'a> {
                 self.unfinished(possible.entry, SearchStage::Locate);
                 continue;
             }
-            if let Some(later) = self.candidates.get(index + ahead) {
-                prefetch(index + ahead, later);
+            let start = index + 1 + ahead.saturating_sub(32);
+            if (index + 1).is_multiple_of(32) && start < self.candidates.len() {
+                prefetch(start..(start + 32).min(self.candidates.len()));
             }
             let backlog = self.candidates.len().saturating_sub(index + 1);
             let result = match self.control.check() {

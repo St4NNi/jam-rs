@@ -425,9 +425,12 @@ fn store_search(length: usize) {
         eprintln!("{name}: open {opened:?}; search {searched:?}, at most {peak} at once");
         // A second search of the open shards, warm, gives the same results.
         assert_eq!(search_all(&shards, &query, 2), expected, "{name}, warm");
-        // With many candidates, the entries ahead keep many more requests in flight than the two
-        // workers. A long query has only its two hits per shard.
-        assert!(peak > 8 || length > 10_000, "{name}: {peak}");
+        // A coalesced shard can need fewer requests in total than the concurrency target.
+        let packed = searched
+            .iter()
+            .filter(|(part, _)| part.starts_with("packed"));
+        let few = packed.map(|(_, count)| count).sum::<usize>() <= 8 * SHARDS;
+        assert!(few || peak > 8 || length > 10_000, "{name}: {peak}");
         searched
     };
     let searched = cold(None, "cold");

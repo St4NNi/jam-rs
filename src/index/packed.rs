@@ -275,7 +275,9 @@ pub struct PackedSequence {
     source: Arc<dyn ReadAt>,
     table: Arc<ContigTable>,
     /// The end of each name block, set once the header page has been read and checked.
-    name_ends: OnceLock<Arc<[u64]>>,
+    pub(super) name_ends: OnceLock<Arc<[u64]>>,
+    pub(super) cache: Option<(std::sync::Weak<Blocks>, u64, u32)>,
+    windows: BTreeMap<u64, Arc<[u8]>>,
 }
 
 impl PackedSequence {
@@ -292,6 +294,8 @@ impl PackedSequence {
             source,
             table: table.into(),
             name_ends: OnceLock::new(),
+            cache: None,
+            windows: BTreeMap::new(),
         }
     }
 
@@ -308,6 +312,8 @@ impl PackedSequence {
             source,
             table,
             name_ends: checked,
+            cache: None,
+            windows: BTreeMap::new(),
         }
     }
 
@@ -390,6 +396,70 @@ impl PackedSequence {
         will_need_ranges(self.source.as_ref(), &mut stored);
     }
 
+    pub(crate) fn batch<'a>(
+        &self,
+        contig: usize,
+        spans: impl Iterator<Item = &'a Range<u64>>,
+    ) -> Result<Self, IndexError> {
+        let start = self.contig_range(contig)?.start;
+        self.check_header()?;
+        let ranges = spans.filter_map(|r| self.stored_range(start + r.start..start + r.end));
+        Ok(Self {
+            source: self.source.clone(),
+            table: self.table.clone(),
+            name_ends: self.name_ends.clone(),
+            cache: self.cache.clone(),
+            windows: self.read_blocks(ranges)?,
+        })
+    }
+
+    fn read_blocks(
+        &self,
+        ranges: impl Iterator<Item = Range<u64>>,
+    ) -> Result<BTreeMap<u64, Arc<[u8]>>, IndexError> {
+        let mut blocks = BTreeMap::new();
+        let mut missing: Vec<Range<u64>> = Vec::new();
+        for range in ranges {
+            for at in (range.start..range.end).step_by(BLOCK_BYTES as usize) {
+                if missing.last().is_some_and(|last| at < last.end) {
+                    continue;
+                }
+                if let Some((cache, key)) = self.cached(at)
+                    && let Some(data) = cache.bases.get(&key)
+                {
+                    blocks.insert(at, data.value().clone());
+                    continue;
+                }
+                let end = (at + BLOCK_BYTES).min(range.end);
+                if let Some(last) = missing.last_mut()
+                    && last.end == at
+                {
+                    last.end = end;
+                } else {
+                    missing.push(at..end);
+                }
+            }
+        }
+        let buffers = self.read_ranges(missing.iter().cloned(), false)?;
+        for (range, bytes) in missing.into_iter().zip(buffers) {
+            for (index, block) in bytes.chunks(BLOCK_BYTES as usize).enumerate() {
+                verify_blocks(block)?;
+                let at = range.start + index as u64 * BLOCK_BYTES;
+                let data = Arc::<[u8]>::from(block);
+                if let Some((cache, key)) = self.cached(at) {
+                    cache.bases.insert(key, data.clone());
+                }
+                blocks.insert(at, data);
+            }
+        }
+        Ok(blocks)
+    }
+
+    fn cached(&self, block: u64) -> Option<(Arc<Blocks>, BlockKey)> {
+        let (blocks, shard, entry) = self.cache.as_ref()?;
+        Some((blocks.upgrade()?, (*shard, *entry, block)))
+    }
+
     /// Replaces `out` with bases `range` of a contig (contig coordinates) as upper case ASCII.
     pub fn read(
         &self,
@@ -422,13 +492,24 @@ impl PackedSequence {
             return Ok(());
         };
         self.check_header()?;
-        unpack_stored(
-            self.source.as_ref(),
-            stored,
-            self.bases_at(),
-            range.clone(),
-            out,
-        )?;
+        if self.windows.is_empty() && self.cache.is_none() {
+            let source = self.source.as_ref();
+            unpack_stored(source, stored, self.bases_at(), range.clone(), out)?;
+        } else {
+            let loaded = self
+                .windows
+                .is_empty()
+                .then(|| self.read_blocks(std::iter::once(stored.clone())))
+                .transpose()?;
+            let source = loaded.as_ref().unwrap_or(&self.windows);
+            out.reserve((range.end - range.start) as usize);
+            for at in (stored.start..stored.end).step_by(BLOCK_BYTES as usize) {
+                let block = source
+                    .get(&at)
+                    .ok_or_else(|| IndexError::format("packed bases"))?;
+                unpack_stored_bytes(block, at, self.bases_at(), &range, out);
+            }
+        }
         for run in self.table.runs_in(range.clone()) {
             let from = run.start.max(range.start) - range.start;
             let to = (run.start + u64::from(run.length)).min(range.end) - range.start;
@@ -494,14 +575,35 @@ impl PackedSequence {
         let mut blocks: Vec<u64> = wanted.iter().map(|&c| u64::from(c) / size).collect();
         blocks.dedup();
         let names_at = self.names_at();
-        let ranges = blocks.iter().map(|&block| {
+        let mut decoded = BTreeMap::new();
+        let ranges = blocks.iter().filter_map(|&block| {
+            if let Some((cache, key)) = self.cached(block)
+                && let Some(names) = cache.names.get(&key)
+            {
+                decoded.insert(block, names.value().clone());
+                return None;
+            }
             let start = (block.checked_sub(1)).map_or(0, |before| ends[before as usize]);
-            names_at + start..names_at + ends[block as usize]
+            Some(names_at + start..names_at + ends[block as usize])
         });
-        let read = self.read_ranges(ranges)?;
+        let read = self.read_ranges(ranges, true)?;
+        let mut read = read.iter();
         let mut found = BTreeMap::new();
-        for (&block, bytes) in blocks.iter().zip(&read) {
-            let names = self.block_names(block, size, bytes)?;
+        for block in blocks {
+            let names = if let Some(names) = decoded.remove(&block) {
+                names
+            } else {
+                let bytes = read
+                    .next()
+                    .ok_or_else(|| IndexError::format("packed names"))?;
+                let names: Arc<[Vec<u8>]> = self.block_names(block, size, bytes)?.into();
+                if let Some((cache, key)) = self.cached(block)
+                    && name_weight(&names) <= cache.names.capacity()
+                {
+                    cache.names.insert(key, names.clone());
+                }
+                names
+            };
             let inside = wanted.iter().filter(|&&c| u64::from(c) / size == block);
             for &contig in inside {
                 let name = &names[(u64::from(contig) - block * size) as usize];
@@ -511,18 +613,20 @@ impl PackedSequence {
         Ok(found)
     }
 
-    /// Reads byte ranges, hinting all of them before reading and batching multi-range reads
-    /// through `read_ranges_at`.
+    /// Base windows were hinted by the entry queue. Name blocks still need their own hints.
     fn read_ranges(
         &self,
         ranges: impl Iterator<Item = Range<u64>>,
+        hint: bool,
     ) -> Result<Vec<Vec<u8>>, IndexError> {
         let ranges: Vec<Range<u64>> = ranges.collect();
         if ranges.is_empty() {
             return Ok(Vec::new());
         }
-        let mut hints: Vec<(u64, u64)> = ranges.iter().map(|r| (r.start, r.end)).collect();
-        will_need_ranges(self.source.as_ref(), &mut hints);
+        if hint {
+            let mut hints: Vec<(u64, u64)> = ranges.iter().map(|r| (r.start, r.end)).collect();
+            will_need_ranges(self.source.as_ref(), &mut hints);
+        }
         let mut buffers: Vec<Vec<u8>> = ranges
             .iter()
             .map(|range| vec![0u8; (range.end - range.start) as usize])
@@ -556,6 +660,38 @@ impl PackedSequence {
         }
         Ok(names)
     }
+}
+
+type BlockKey = (u64, u32, u64);
+
+pub(super) struct Blocks {
+    bases: foyer::Cache<BlockKey, Arc<[u8]>>,
+    names: foyer::Cache<BlockKey, Arc<[Vec<u8>]>>,
+}
+
+impl Blocks {
+    pub(super) fn new(bytes: usize) -> Self {
+        let names = bytes / 5;
+        Self {
+            bases: foyer::CacheBuilder::new(bytes - names)
+                .with_shards(1)
+                .with_weighter(|_: &BlockKey, data: &Arc<[u8]>| data.len() + 64)
+                .build(),
+            names: foyer::CacheBuilder::new(names)
+                .with_shards(1)
+                .with_weighter(|_: &BlockKey, data: &Arc<[Vec<u8>]>| name_weight(data))
+                .build(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn usage(&self) -> usize {
+        self.bases.usage() + self.names.usage()
+    }
+}
+
+fn name_weight(names: &[Vec<u8>]) -> usize {
+    64 + std::mem::size_of_val(names) + names.iter().map(Vec::capacity).sum::<usize>()
 }
 
 /// Parsed fields of a checked packed-sequence header page.
@@ -604,8 +740,8 @@ fn with_bytes<T>(
     let length = usize::try_from(length).map_err(|_| damaged())?;
     let mut page;
     let mut buffer = Vec::new();
-    let bytes = if length <= HEADER_PAGE as usize {
-        page = [0; HEADER_PAGE as usize];
+    let bytes = if length <= 4 * BLOCK_BYTES as usize {
+        page = [0; 4 * BLOCK_BYTES as usize];
         &mut page[..length]
     } else {
         buffer.try_reserve_exact(length).map_err(|_| damaged())?;
@@ -735,27 +871,31 @@ fn unpack_stored(
     out: &mut Vec<u8>,
 ) -> Result<(), IndexError> {
     with_bytes(source, stored.clone(), &[], |bytes| {
-        unpack_stored_bytes(bytes, &stored, bases_at, &range, out)
+        verify_blocks(bytes)?;
+        out.reserve((range.end - range.start) as usize);
+        unpack_stored_bytes(bytes, stored.start, bases_at, &range, out);
+        Ok(())
     })
 }
 
-/// Verifies every stored block's CRC-32 in `bytes` and unpacks entry coordinates `range` into
-/// `out` without allocating an intermediate packed buffer.
-fn unpack_stored_bytes(
-    bytes: &[u8],
-    stored: &Range<u64>,
-    bases_at: u64,
-    range: &Range<u64>,
-    out: &mut Vec<u8>,
-) -> Result<(), IndexError> {
+fn verify_blocks(bytes: &[u8]) -> Result<(), IndexError> {
     for block in bytes.chunks(BLOCK_BYTES as usize) {
         let (data, crc) = block.split_at(block.len().saturating_sub(4));
         if u32_at(crc, 0) != Some(crc32fast::hash(data)) {
             return Err(IndexError::Checksum("packed bases".into()));
         }
     }
-    let first_byte = (stored.start - bases_at) / BLOCK_BYTES * BLOCK_DATA;
-    out.reserve((range.end - range.start) as usize);
+    Ok(())
+}
+
+fn unpack_stored_bytes(
+    bytes: &[u8],
+    start: u64,
+    bases_at: u64,
+    range: &Range<u64>,
+    out: &mut Vec<u8>,
+) {
+    let first_byte = (start - bases_at) / BLOCK_BYTES * BLOCK_DATA;
     for (block_idx, block) in bytes.chunks(BLOCK_BYTES as usize).enumerate() {
         let data = &block[..block.len().saturating_sub(4)];
         let block_first_byte = first_byte + block_idx as u64 * BLOCK_DATA;
@@ -767,7 +907,6 @@ fn unpack_stored_bytes(
             unpack_2bit_slice(data, block_first_byte, sub_start..sub_end, out);
         }
     }
-    Ok(())
 }
 
 /// Runtime detection of x86_64 AVX2 for 2-bit sequence packing and unpacking.
@@ -972,23 +1111,23 @@ fn names_at(bases: u64, table_end: u64) -> u64 {
     names_at_checked(bases, table_end).expect("validated packed sequence layout")
 }
 
-/// Asks `source`, the packed sequence of an entry of `contigs` contigs and `bases` bases, for its
-/// header page, contig table, and the stored blocks of bases `ranges` (cut at the entry end).
-pub(crate) fn will_need_bases(
-    source: &dyn ReadAt,
+pub(crate) fn base_hints(
+    header: Option<u64>,
     contigs: u64,
     bases: u64,
     table_bytes: u64,
     ranges: impl IntoIterator<Item = Range<u64>>,
-) {
+) -> Vec<(u64, u64)> {
     let table_end = table_start(contigs).saturating_add(table_bytes);
-    let head_end = table_end.max(HEADER_PAGE).min(source.size());
-    let mut stored = vec![(0, head_end)];
+    let mut stored = Vec::new();
+    if let Some(bytes) = header {
+        stored.push((0, table_end.max(HEADER_PAGE).min(bytes)));
+    }
     for range in ranges {
         let range = range.start.min(bases)..range.end.min(bases);
         stored.extend(stored_range(bases, table_end, range).map(|r| (r.start, r.end)));
     }
-    will_need_ranges(source, &mut stored);
+    stored
 }
 
 /// Contigs per name block for an entry of `contigs` contigs: a power of two of at least

@@ -414,6 +414,10 @@ impl ShardFiles {
         &self.load_plan
     }
 
+    pub(crate) fn is_remote(&self) -> bool {
+        matches!(self.location, Location::S3 { .. })
+    }
+
     /// Whether an object was found replaced since the files were opened. Their reads then fail.
     pub(crate) fn is_stale(&self) -> bool {
         self.location.changes() != self.changes

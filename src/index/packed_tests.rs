@@ -453,11 +453,13 @@ fn rejects_overflow_header() {
     // Prefetch hints with overflowing manifest values must never panic.
     let dummy = vec![0u8; HEADER_PAGE as usize];
     assert!(stored_range(u64::MAX, u64::MAX, 0..16).is_none());
-    will_need_bases(&dummy, u64::MAX, u64::MAX, u64::MAX, std::iter::once(0..16));
+    let max = u64::MAX;
+    base_hints(Some(dummy.size()), max, max, max, std::iter::once(0..16));
 }
 
 /// Unmapped `ReadAt` wrapper counting every `read_exact_at` and `will_need` span.
 struct UnmappedSpy {
+    batches: std::sync::Mutex<Vec<usize>>,
     inner: MappedFile,
     reads: std::sync::Mutex<Vec<(u64, usize)>>,
     hints: std::sync::Mutex<Vec<(u64, u64)>>,
@@ -467,6 +469,11 @@ impl ReadAt for UnmappedSpy {
     fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
         self.reads.lock().unwrap().push((offset, buffer.len()));
         self.inner.read_exact_at(offset, buffer)
+    }
+
+    fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
+        self.batches.lock().unwrap().push(ranges.len());
+        self.inner.read_ranges_at(ranges)
     }
 
     fn size(&self) -> u64 {
@@ -481,10 +488,40 @@ impl ReadAt for UnmappedSpy {
 /// The file at `path` as an unmapped source that counts its reads and hints.
 fn spy(path: &Path) -> Arc<UnmappedSpy> {
     Arc::new(UnmappedSpy {
+        batches: Default::default(),
         inner: MappedFile::open(path, false).unwrap(),
         reads: Default::default(),
         hints: Default::default(),
     })
+}
+
+#[test]
+fn cached_windows_match() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("entry.packed");
+    let table = write(&path, &contigs(202));
+    let source = spy(&path);
+    let plain = open(&path, &table);
+    let mut packed = PackedSequence::open(source.clone(), table);
+    let cache = Arc::new(Blocks::new(1 << 20));
+    packed.cache = Some((Arc::downgrade(&cache), 1, 2));
+    let spans = [0..17_000, 60_000..70_000];
+    let batch = packed.batch(2, spans.iter()).unwrap();
+    assert_eq!(*source.batches.lock().unwrap(), [2]);
+    for sequence in [&batch, &packed] {
+        for span in &spans {
+            let (mut expected, mut actual) = (Vec::new(), Vec::new());
+            plain.read(2, span.clone(), &mut expected).unwrap();
+            sequence.read(2, span.clone(), &mut actual).unwrap();
+            assert_eq!(actual, expected);
+        }
+        assert_eq!(
+            sequence.contigs(0..5).unwrap(),
+            plain.contigs(0..5).unwrap()
+        );
+    }
+    assert_eq!(*source.batches.lock().unwrap(), [2, 1]);
+    assert!(cache.usage() <= 1 << 20);
 }
 
 /// On unmapped/remote sources, `will_need_bases` hints header + contig table and
@@ -496,7 +533,9 @@ fn table_read_coalesced() {
     let expected = write(&path, &contigs(11));
     let spy = spy(&path);
     let table_bytes = expected.encoded_bytes();
-    will_need_bases(&*spy, 5, expected.bases(), table_bytes, std::iter::empty());
+    let size = Some(spy.size());
+    let mut stored = base_hints(size, 5, expected.bases(), table_bytes, std::iter::empty());
+    will_need_ranges(&*spy, &mut stored);
     let hints = spy.hints.lock().unwrap().clone();
     assert_eq!(hints, vec![(0, HEADER_PAGE)]);
 

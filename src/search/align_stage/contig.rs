@@ -269,6 +269,20 @@ impl<'a> ContigJob<'a> {
                 Some(known.swap_remove(at))
             })
             .collect();
+        let contig = self.contig as usize;
+        let unread = || {
+            spans
+                .iter()
+                .zip(&held)
+                .filter_map(|(span, kept)| kept.is_none().then_some(span))
+        };
+        if step > config.widening.max(edge_reach(config)) {
+            self.packed.will_need(unread().map(|span| (contig, span)));
+        }
+        let batch = (spans.len() >= 2 && unread().next().is_some())
+            .then(|| self.packed.batch(contig, unread()))
+            .transpose()?;
+        let packed = batch.as_ref().unwrap_or(self.packed);
         let read = |(span, held): (&Range<u64>, Option<PreparedWindow>)| {
             if let Some(window) = held {
                 return Ok((window, AlignWork::default()));
@@ -277,7 +291,7 @@ impl<'a> ContigJob<'a> {
             let mut read_work = AlignWork::default();
             let window = workspace.lend(|buffers| {
                 let range = span.clone();
-                let (packed, query) = (self.packed, self.query);
+                let query = self.query;
                 let precomputed = self
                     .precomputed
                     .and_then(|anchors| anchors.get(self.contig, &range));
