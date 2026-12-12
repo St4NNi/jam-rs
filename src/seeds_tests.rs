@@ -191,7 +191,8 @@ fn scheme_ranges_checked() {
         assert_eq!(Seeder::new(gated).is_ok(), valid, "{gate_ranks}");
         assert_eq!(ungated.validate().is_ok(), gate_ranks == 0, "{gate_ranks}");
     }
-    assert_eq!(scheme(25, 100, 1.0).gate_ranks, DEFAULT_GATE);
+    assert_eq!(scheme(25, 100, 1.0).gate_ranks, 1024);
+    assert_eq!(SeedScheme::default().tier_widths().main, 46);
     assert_eq!(scheme(21, 10, 1.0).gate_ranks, 0);
     assert_eq!(SeedScheme::default(), SeedScheme::for_window(25, 100));
 }
@@ -1315,7 +1316,7 @@ fn nine_mers_reversible() {
         strand_word(key, k)
     });
     let rank = |word: u64| ranks()[((word >> 2) & 0x3fff) as usize];
-    for gate in [1, 512, 768, 8192] {
+    for gate in [1, 512, 768, DEFAULT_GATE, 8192] {
         let main: Vec<u64> = words.iter().copied().filter(|&w| rank(w) < gate).collect();
         let width = gated(gate).main;
         let key = |forward, reverse| rank_key(forward, reverse, rank(forward), k);

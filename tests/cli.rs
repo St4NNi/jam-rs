@@ -39,6 +39,10 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    fixture_with_gate(None)
+}
+
+fn fixture_with_gate(gate: Option<&str>) -> Fixture {
     let directory = tempfile::tempdir().unwrap();
     let mut inputs = Vec::new();
     let mut second = Vec::new();
@@ -64,6 +68,10 @@ fn fixture() -> Fixture {
         "-t".as_ref(),
         "2".as_ref(),
     ];
+    if let Some(gate) = gate {
+        arguments.push("--gate-ranks".as_ref());
+        arguments.push(gate.as_ref());
+    }
     arguments.extend(inputs.iter().map(|path| path.as_os_str()));
     let output = jam(&arguments);
     assert!(
@@ -105,6 +113,18 @@ fn search(fixture: &Fixture, extra: &[&str]) -> Vec<String> {
 
 fn json(line: &str) -> serde_json::Value {
     serde_json::from_str(line).unwrap()
+}
+
+#[test]
+fn gate_preserves_output() {
+    let previous = fixture_with_gate(Some("768"));
+    let current = fixture();
+    for format in ["json", "paf", "tsv"] {
+        let options = ["--format", format];
+        let expected = search_output(&previous, &options).0;
+        assert!(!expected.is_empty());
+        assert!(search_output(&current, &options).0 == expected, "{format}");
+    }
 }
 
 #[test]

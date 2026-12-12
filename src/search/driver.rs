@@ -344,8 +344,14 @@ struct SharedLookups {
 
 impl SharedLookups {
     /// Sorting by both key and position lets each shard keep its subsequence in order.
-    fn new(mut kept: Vec<(u64, u32)>, exact: u64, made: MadeLookups) -> Self {
-        kept.par_sort_unstable();
+    fn new(mut kept: Vec<(u64, u32)>, exact: u64, made: MadeLookups, max_bytes: u64) -> Self {
+        // The radix buckets can together use one extra copy. Unfiltered reservations can be smaller.
+        let slots = max_bytes / size_of::<(u64, u32)>() as u64;
+        if (kept.capacity() + kept.len()) as u64 <= slots {
+            crate::radix::sort_pairs(&mut kept);
+        } else {
+            kept.par_sort_unstable();
+        }
         Self { kept, exact, made }
     }
 }
@@ -656,7 +662,7 @@ impl<'a> Searcher<'a> {
                 lookup_waves(&self.seeder, query, circular, (&plan, filter), most_bytes)
             });
             let lookups = (lookups.flatten())
-                .map(|batch| SharedLookups::new(batch.kept, batch.exact, batch.made));
+                .map(|batch| SharedLookups::new(batch.kept, batch.exact, batch.made, most_bytes));
             (prepared, lookups)
         };
         let made = match config.threads {
@@ -682,7 +688,7 @@ impl<'a> Searcher<'a> {
 
     /// The seed keys that the sketch holds among the lookups of several queries, found in one
     /// pass: the keys of all of them are checked together, so close keys of different queries
-    /// share bucket reads. Only the distinct keys of each query are held during the pass. Each
+    /// share bucket reads. The pass collects keys without positions and sorts them once. Each
     /// search then makes its lookups again, by its own plan, and keeps those whose keys are held,
     /// so it is the same as without the pass. Each query gets the share of the time of the pass
     /// that its lookups make up. A query the search would reject gets `None`, and so do all when
@@ -703,10 +709,14 @@ impl<'a> Searcher<'a> {
                 let length = query.len() as u64;
                 let plan = self.plan(length, circular, config);
                 let index = Some(self.shard.seed_file());
-                let (count, mut own) =
-                    QueryKmers::made_keys(&self.seeder, query, circular, (&plan, index));
+                let count = QueryKmers::append_keys(
+                    &self.seeder,
+                    query,
+                    circular,
+                    (&plan, index),
+                    &mut keys,
+                );
                 counts.push(Some(count));
-                keys.append(&mut own);
             }
             let held = held_seeds_filtered(self.shard.seed_file(), keys)?;
             let bits = HeldBits::new(&held);
@@ -1946,7 +1956,7 @@ mod tests {
                 .rev()
                 .map(|position| (u64::from(position % 11) * 991, position)),
         );
-        let shared = SharedLookups::new(pairs, 0, MadeLookups::default());
+        let shared = SharedLookups::new(pairs, 0, MadeLookups::default(), u64::MAX);
         let kept = held_lookups(&shared.kept, &held);
         let expected: Vec<_> = shared
             .kept

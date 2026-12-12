@@ -11,6 +11,7 @@ use super::seed_file::OverflowFilter;
 use super::seed_writer::{SeedFileShape, SeedWriter, WrittenSeeds};
 use super::{AtPath, IndexError};
 use crate::FastMap;
+use crate::radix::{sort_keys, sort_positions};
 use crate::seeds::KeyWidths;
 use crate::storage::lock;
 use rayon::prelude::*;
@@ -49,17 +50,6 @@ struct SpillReadScratch {
     radix: Vec<SpillRecord>,
 }
 
-/// Converts a 256-bucket frequency histogram into exclusive prefix sums in place.
-#[inline]
-fn prefix_sum_256(hist: &mut [u32; 256]) {
-    let mut sum = 0u32;
-    for slot in hist.iter_mut() {
-        let count = *slot;
-        *slot = sum;
-        sum += count;
-    }
-}
-
 /// Most keys are unique. Sort the secondary fields only within equal-key runs.
 fn radix_sort_spill_records(records: &mut [SpillRecord], scratch: &mut Vec<SpillRecord>) {
     if records.len() < SPILL_RADIX_THRESHOLD || records.len() >= u32::MAX as usize {
@@ -83,62 +73,7 @@ fn radix_sort_key_locs(records: &mut [(u64, u32)], scratch: &mut Vec<(u64, u32)>
         return;
     }
     sort_keys(records, scratch, |record| record.0);
-    for run in records.chunk_by_mut(|left, right| left.0 == right.0) {
-        if run.len() > 1 {
-            run.sort_unstable_by_key(|record| record.1);
-        }
-    }
-}
-
-/// Stable least-significant-byte passes over the varying bytes of each key.
-fn sort_keys<T: Copy>(records: &mut [T], scratch: &mut Vec<T>, key: impl Fn(&T) -> u64) {
-    let first = key(&records[0]);
-    let mut key_diff = 0u64;
-    for record in &records[1..] {
-        key_diff |= key(record) ^ first;
-    }
-    if key_diff == 0 {
-        return;
-    }
-
-    let mut shifts = [0; 8];
-    let mut passes = 0;
-    for shift in (0..64).step_by(8) {
-        if (key_diff >> shift) & 0xff != 0 {
-            shifts[passes] = shift;
-            passes += 1;
-        }
-    }
-    let shifts = &shifts[..passes];
-    let mut histograms = [[0u32; 256]; 8];
-    for record in records.iter() {
-        let value = key(record);
-        for (index, &shift) in shifts.iter().enumerate() {
-            histograms[index][((value >> shift) & 0xff) as usize] += 1;
-        }
-    }
-    if scratch.len() < records.len() {
-        scratch.resize(records.len(), records[0]);
-    }
-    let buffer = &mut scratch[..records.len()];
-    let mut in_scratch = false;
-    for (&shift, offsets) in shifts.iter().zip(&mut histograms) {
-        prefix_sum_256(offsets);
-        let (source, destination): (&[T], &mut [T]) = if in_scratch {
-            (buffer, records)
-        } else {
-            (records, buffer)
-        };
-        for record in source {
-            let bucket = ((key(record) >> shift) & 0xff) as usize;
-            destination[offsets[bucket] as usize] = *record;
-            offsets[bucket] += 1;
-        }
-        in_scratch = !in_scratch;
-    }
-    if in_scratch {
-        records.copy_from_slice(buffer);
-    }
+    sort_positions(records);
 }
 
 /// Totals of a written seeds file.

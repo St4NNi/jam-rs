@@ -8,6 +8,7 @@ pub mod cli;
 pub mod decide;
 pub mod index;
 pub mod loss;
+mod radix;
 pub mod report;
 pub mod screen;
 pub mod search;

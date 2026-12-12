@@ -22,7 +22,7 @@
 
 **jam-rs** (*just another minimizer*) finds and aligns query sequences (plasmids, genes, contigs; roughly 1 kb to a few Mb) across hundreds of thousands of genome and metagenome assemblies, returning full base-level alignments with CIGAR strings and coverage/identity decisions.
 
-Earlier versions of `jam` stood for "just another minhasher", because they focused on fast MinHash sketching. Since most real workflows needed base-level alignment right after sketching, `jam` moved to window-sampled seeds: open-closed mod-minimizers that order each window of k-mers by the ranks of their 7-mers, with a rank gate (768 of the 8,192 ranks by default) that puts most seeds in a main tier that most query k-mers skip. Like minimizers (essentially MinHash applied over a rolling fixed-size window), they let `--level sketch` and `--level locate` still work as accurate MinHash alternatives while anchoring full alignment directly.
+Earlier versions of `jam` stood for "just another minhasher", because they focused on fast MinHash sketching. Since most real workflows needed base-level alignment right after sketching, `jam` moved to window-sampled seeds: open-closed mod-minimizers that order each window of k-mers by the ranks of their 7-mers, with a rank gate (1,024 of the 8,192 ranks by default) that puts most seeds in a main tier that most query k-mers skip. Like minimizers (essentially MinHash applied over a rolling fixed-size window), they let `--level sketch` and `--level locate` still work as accurate MinHash alternatives while anchoring full alignment directly.
 
 It also runs the reverse workflow (`jam screen`) to stream assemblies past an indexed catalog of small sequences, reads indexes straight from S3 byte ranges, and serves sharded indexes across clusters over [iroh](https://www.iroh.computer).
 
@@ -196,7 +196,7 @@ Builds `NAME.jam` and `NAME.jamseq` (neither file may already exist).
 - `-t, --threads N`: worker threads (default: all cores).
 - `-k, --k K`: k-mer length, 9 to 32 (default: `25`, or `21` with `--singleton`).
 - `-w, --window W`: k-mers per window (default: `100`, or `10` with `--singleton`). Seeds are open-closed mod-minimizers by 7-mer ranks; the anchor of `k` bases (`k <= w`) or `7 + (k - 7) mod w` bases (`k > w`) must be odd and at least 9.
-- `--gate-ranks N`: with `k <= w`, open k-mers whose least 7-mer rank lies below `N` form the main tier, 1 to 8192 (default: `768`). Not allowed with `k > w`.
+- `--gate-ranks N` sets the number of ranks in the main tier from 1 to 8192. The default is `1024` when `k <= w`. With `k > w`, the gate is disabled and this option is unavailable.
 - `--bin-bits B`: bases per seed bin as a power of two, 4 to 20 (default: `14`, bins of 16 kb). Smaller bins such as `12` store more seed locations but narrow the windows that stage 3 aligns, which helps fragmented metagenome assemblies.
 - `--sketch-only`: write only the sketch part and no `.jamseq` (supports `--level sketch` only; ignores `--chunks`).
 - `--chunks N`: split packed sequences into `NAME.1.jamseq`..`NAME.N.jamseq` (default: `1`; entries stay whole).

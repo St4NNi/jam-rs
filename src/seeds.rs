@@ -42,7 +42,7 @@ pub struct SeedScheme {
 }
 
 /// The rank gate of the main tier with k <= w.
-pub const DEFAULT_GATE: u16 = 768;
+pub const DEFAULT_GATE: u16 = 1024;
 
 impl Default for SeedScheme {
     fn default() -> Self {

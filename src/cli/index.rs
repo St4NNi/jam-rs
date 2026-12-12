@@ -99,7 +99,7 @@ struct BuildArgs {
     #[arg(short, long)]
     window: Option<u16>,
     /// Open k-mers whose least 7-mer rank lies below N form the main tier; only with k <= w
-    /// [default: 768 when k <= w]
+    /// [default: 1024 when k <= w]
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=8192))]
     gate_ranks: Option<u16>,
     /// Bases per seed bin as a power of two, 4 to 20; smaller bins such as 12 narrow the windows

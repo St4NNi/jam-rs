@@ -154,6 +154,12 @@ impl QueryKmers {
             let (count, mut made) = make(seeder, &scanned, (plan, filter), first..end);
             lookups.add(count);
             keep(&mut made)?;
+            if first == 0 && end == query.len() {
+                if made.is_sorted() {
+                    return Ok(Self::from_kept_sorted(seeder, end, exact, lookups, made));
+                }
+                return Ok(Self::from_kept(seeder, end, exact, lookups, made));
+            }
             kmers.append(&mut made);
         }
         Ok(Self::from_kept(seeder, query.len(), exact, lookups, kmers))
@@ -189,35 +195,46 @@ impl QueryKmers {
         (wave.kept, wave.exact, wave.made, wave.peak)
     }
 
-    /// The number of lookups that `plan` makes on `query`, and the distinct seed keys of those
-    /// that the overflow filter of `index` allows, ascending. Each chunk of lookups is turned
-    /// into keys at once, so the lookups are never held together.
+    /// Count all lookups and return the distinct allowed keys in ascending order.
     pub fn made_keys(
         seeder: &Seeder,
         query: &[u8],
         circular: bool,
-        (plan, index): (&LookupPlan, Option<&SeedFile>),
+        plan: (&LookupPlan, Option<&SeedFile>),
     ) -> (u64, Vec<u64>) {
-        let (scanned, _) = scanned(seeder, query, circular);
-        let chunk = chunk_positions(seeder, plan);
-        let firsts: Vec<usize> = (0..query.len()).step_by(chunk).collect();
-        let filter = index.map_or(LookupFilter::None, LookupFilter::Overflow);
-        let pieces: Vec<(u64, Vec<u64>)> = (firsts.into_par_iter())
-            .map(|start| {
-                let positions = start..(start + chunk).min(query.len());
-                let sink = chunk_lookups(seeder, &scanned, (plan, filter), positions);
-                let made = sink.kept.iter();
-                let mut keys: Vec<u64> = made.map(|&(key, _)| key).collect();
-                keys.sort_unstable();
-                keys.dedup();
-                (sink.made.all, keys)
-            })
-            .collect();
-        let count = pieces.iter().map(|(count, _)| count).sum();
-        let mut keys: Vec<u64> = pieces.into_iter().flat_map(|(_, keys)| keys).collect();
-        keys.par_sort_unstable();
+        let mut keys = Vec::new();
+        let count = Self::append_keys(seeder, query, circular, plan, &mut keys);
+        crate::radix::sort_u64(&mut keys);
         keys.dedup();
         (count, keys)
+    }
+
+    /// The batch sorts and deduplicates all queries together.
+    pub(super) fn append_keys(
+        seeder: &Seeder,
+        query: &[u8],
+        circular: bool,
+        (plan, index): (&LookupPlan, Option<&SeedFile>),
+        keys: &mut Vec<u64>,
+    ) -> u64 {
+        let (scanned, _) = scanned(seeder, query, circular);
+        let chunk = chunk_positions(seeder, plan);
+        let filter = index.map_or(LookupFilter::None, LookupFilter::Overflow);
+        let pieces: Vec<LookupSink<u64>> = (0..query.len().div_ceil(chunk))
+            .into_par_iter()
+            .map(|index| {
+                let start = index * chunk;
+                let positions = start..(start + chunk).min(query.len());
+                chunk_lookups(seeder, &scanned, (plan, filter), positions)
+            })
+            .collect();
+        keys.reserve(pieces.iter().map(|piece| piece.kept.len()).sum());
+        let mut count = 0;
+        for piece in pieces {
+            count += piece.made.all;
+            keys.extend(piece.kept);
+        }
+        count
     }
 
     /// The table of a query of `length` bases with `exact` query k-mers, from the `lookups`
@@ -229,7 +246,7 @@ impl QueryKmers {
         lookups: MadeLookups,
         mut kmers: Vec<(u64, u32)>,
     ) -> Self {
-        kmers.par_sort_unstable();
+        crate::radix::sort_pairs(&mut kmers);
         Self::from_kept_sorted(seeder, length, exact, lookups, kmers)
     }
 
@@ -513,12 +530,12 @@ fn chunk_positions(seeder: &Seeder, plan: &LookupPlan) -> usize {
 
 /// The lookups of `plan` at the query positions `positions` that `filter` allows. With
 /// `LookupFilter::None` they go into a buffer sized for the most they make.
-fn chunk_lookups(
+fn chunk_lookups<T: LookupItem>(
     seeder: &Seeder,
     scanned: &[u8],
     (plan, filter): (&LookupPlan, LookupFilter<'_>),
     positions: Range<usize>,
-) -> LookupSink {
+) -> LookupSink<T> {
     let chunk = LookupChunk {
         seeder,
         scanned,
@@ -593,7 +610,7 @@ struct LookupChunk<'a> {
 }
 
 impl LookupChunk<'_> {
-    fn direct(&self, sink: &mut LookupSink, keep_overflow: bool) {
+    fn direct(&self, sink: &mut LookupSink<impl LookupItem>, keep_overflow: bool) {
         self.emit(
             #[inline(always)]
             |raw, overflow, position| {
@@ -607,7 +624,7 @@ impl LookupChunk<'_> {
 
     fn overflow(
         &self,
-        sink: &mut LookupSink,
+        sink: &mut LookupSink<impl LookupItem>,
         blocks: &[&[BloomBlock]],
         #[cfg(target_arch = "x86_64")] use_avx2: bool,
     ) {
@@ -621,7 +638,7 @@ impl LookupChunk<'_> {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    fn overflow_avx2(&self, sink: &mut LookupSink, blocks: &[&[BloomBlock]]) {
+    fn overflow_avx2(&self, sink: &mut LookupSink<impl LookupItem>, blocks: &[&[BloomBlock]]) {
         use crate::index::{bloom_mask, bloom_ones_avx2, bloom_salts_avx2, test_block_avx2};
         let salts = bloom_salts_avx2();
         let ones = bloom_ones_avx2();
@@ -636,7 +653,7 @@ impl LookupChunk<'_> {
     #[inline(always)]
     fn probe<M: Copy>(
         &self,
-        sink: &mut LookupSink,
+        sink: &mut LookupSink<impl LookupItem>,
         blocks: &[&[BloomBlock]],
         mask: impl Fn(u32) -> M,
         test: impl Fn(&BloomBlock, M) -> bool,
@@ -709,7 +726,7 @@ impl LookupChunk<'_> {
     #[inline(always)]
     fn generate<const OVERFLOW: bool, T: Copy>(
         &self,
-        sink: &mut LookupSink,
+        sink: &mut LookupSink<impl LookupItem>,
         initial: T,
         prefetch: impl Fn(u64) -> (T, u32),
         allows: impl Fn(T, u32) -> bool,
@@ -771,15 +788,15 @@ impl LookupChunk<'_> {
 }
 
 #[derive(Default)]
-struct LookupSink {
+struct LookupSink<T = (u64, u32)> {
     made: MadeLookups,
-    kept: Vec<(u64, u32)>,
+    kept: Vec<T>,
     /// Both allocations count while the buffer moves.
     #[cfg(test)]
     peak: usize,
 }
 
-impl LookupSink {
+impl<T: LookupItem> LookupSink<T> {
     #[inline(always)]
     fn keep(&mut self, lookup: (u64, u32)) {
         #[cfg(test)]
@@ -788,7 +805,7 @@ impl LookupSink {
             self.kept.reserve(1);
             self.record_peak(before);
         }
-        self.kept.push(lookup);
+        self.kept.push(T::from_lookup(lookup));
     }
 
     #[cfg(test)]
@@ -796,6 +813,24 @@ impl LookupSink {
         if self.kept.capacity() != before {
             self.peak = self.peak.max(before + self.kept.capacity());
         }
+    }
+}
+
+trait LookupItem: Default {
+    fn from_lookup(lookup: (u64, u32)) -> Self;
+}
+
+impl LookupItem for u64 {
+    #[inline(always)]
+    fn from_lookup((key, _): (u64, u32)) -> Self {
+        key
+    }
+}
+
+impl LookupItem for (u64, u32) {
+    #[inline(always)]
+    fn from_lookup(lookup: (u64, u32)) -> Self {
+        lookup
     }
 }
 
@@ -1135,7 +1170,9 @@ mod tests {
         let plan = LookupPlan::full(1);
         for length in [1, 15, 16, 17, 256] {
             let positions = 0..length;
-            let make = |filter| chunk_lookups(&seeder, &entry, (&plan, filter), positions.clone());
+            let make = |filter| -> LookupSink {
+                chunk_lookups(&seeder, &entry, (&plan, filter), positions.clone())
+            };
             let chunk = LookupChunk {
                 seeder: &seeder,
                 scanned: &entry,
@@ -1144,7 +1181,7 @@ mod tests {
             };
             for count in [1, 4, 12] {
                 let group = &files[12 - count..];
-                let mut scalar = LookupSink::default();
+                let mut scalar: LookupSink = LookupSink::default();
                 chunk.probe(&mut scalar, &tables[12 - count..], bloom_bits, test_block);
                 let mut actual = make(LookupFilter::AnyOverflow(group));
                 if count == 1 {

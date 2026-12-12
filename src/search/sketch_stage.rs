@@ -363,7 +363,7 @@ pub(crate) fn keep_found_filtered(
     seed_file: &SeedFile,
     lookups: &mut Vec<(u64, u32)>,
 ) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
-    lookups.par_sort_unstable();
+    crate::radix::sort_pairs(lookups);
     let held = find_held::<false>(seed_file, lookups)?;
     let mut remaining = held.as_slice();
     lookups.retain(|&(key, _)| held_seed(&mut remaining, key).is_some());
@@ -405,7 +405,7 @@ pub(crate) fn held_seeds_filtered(
     seed_file: &SeedFile,
     mut keys: Vec<u64>,
 ) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
-    keys.par_sort_unstable();
+    crate::radix::sort_u64(&mut keys);
     keys.dedup();
     let held = keys
         .par_chunks(CHUNK_SEEDS)
