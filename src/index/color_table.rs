@@ -305,6 +305,10 @@ pub(crate) struct LocalColorCounter {
 }
 
 impl LocalColorCounter {
+    pub(crate) fn arena_bytes(&self) -> usize {
+        self.arena.len()
+    }
+
     pub(crate) fn count(
         &mut self,
         members: &[u32],

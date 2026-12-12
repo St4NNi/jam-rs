@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 /// Main tier spill partitions: 2^12 = 4,096 files (top 12 bits of a main-tier key).
@@ -29,6 +29,9 @@ const OVERFLOW_PARTITION_BITS: u32 = 8;
 const MAX_OVERFLOW_RUN: usize = (1 << 28) - 1;
 /// Units encoded per parallel round, so encoded buckets wait in memory only briefly.
 const WRITE_ROUND: usize = 64;
+/// Limit encoded color sets retained by one worker before a merge.
+const LOCAL_FLUSH_BYTES: usize = 16 << 20;
+const DENSE_ENTRIES: u64 = 1_000_000;
 /// Minimum slice length for LSD radix sort of `SpillRecord` slices.
 const SPILL_RADIX_THRESHOLD: usize = 256;
 /// Minimum slice length for LSD radix sort of `(key, location)` slices in `push_entry`.
@@ -482,8 +485,6 @@ fn count_color_sets(
     entries: u64,
 ) -> Result<(ColorTable, u64, u64, Vec<u64>), IndexError> {
     let counter = ColorCounter::new();
-    let main_seeds = AtomicU64::new(0);
-    let overflow_seeds = AtomicU64::new(0);
     let entry_locations: Vec<AtomicU64> =
         (0..entries as usize).map(|_| AtomicU64::new(0)).collect();
     #[derive(Default)]
@@ -491,60 +492,84 @@ fn count_color_sets(
         read: SpillReadScratch,
         entries: Vec<u32>,
         encoded: Vec<u8>,
-        local_entries: FastMap<u32, u64>,
+        local: LocalColorCounter,
+        entry_counts: Vec<u64>,
+        sparse: FastMap<u32, u64>,
     }
-    let count_paths =
-        |paths: &[PathBuf], split: KeySplit, seed_counter: &AtomicU64| -> Result<(), IndexError> {
+    let tiers =
+        [(main_paths, main_split), (overflow_paths, overflow_split)].map(|(paths, split)| {
             let units = Units {
                 paths,
                 split,
                 bucket_bits: split.file_bits,
             };
-            (0..units.count())
-                .into_par_iter()
-                .with_max_len(1)
-                .try_for_each_init(Pass1Scratch::default, |scratch, unit| {
-                    units.read_into(unit, &mut scratch.read)?;
-                    if scratch.read.records.is_empty() {
-                        return Ok(());
-                    }
-                    let mut local = LocalColorCounter::default();
-                    scratch.local_entries.clear();
-                    let mut seeds = 0u64;
-                    let encoded = &mut scratch.encoded;
-                    let local_entries = &mut scratch.local_entries;
-                    for_each_key(
-                        &scratch.read.records,
-                        &mut scratch.entries,
-                        |_, set_entries, group| {
-                            seeds += 1;
-                            local.count(set_entries, entries as u32, encoded)?;
-                            for rec in group {
-                                *local_entries.entry(rec.entry).or_default() += 1;
-                            }
-                            Ok(())
-                        },
-                    )?;
-                    seed_counter.fetch_add(seeds, Ordering::Relaxed);
-                    for (&entry, &count) in scratch.local_entries.iter() {
-                        if let Some(slot) = entry_locations.get(entry as usize) {
-                            slot.fetch_add(count, Ordering::Relaxed);
+            (units, AtomicUsize::new(0))
+        });
+    // Claim partitions dynamically while keeping one counter per worker across both tiers.
+    let totals = rayon::broadcast(|_| {
+        let mut scratch = Pass1Scratch::default();
+        if entries <= DENSE_ENTRIES {
+            scratch.entry_counts.resize(entries as usize, 0);
+        }
+        let mut counts = [0u64; 2];
+        for (seeds, (units, next)) in counts.iter_mut().zip(&tiers) {
+            loop {
+                let unit = next.fetch_add(1, Ordering::Relaxed);
+                if unit >= units.count() {
+                    break;
+                }
+                units.read_into(unit, &mut scratch.read)?;
+                for_each_key(
+                    &scratch.read.records,
+                    &mut scratch.entries,
+                    |_, members, group| {
+                        *seeds += 1;
+                        scratch
+                            .local
+                            .count(members, entries as u32, &mut scratch.encoded)?;
+                        if scratch.local.arena_bytes() >= LOCAL_FLUSH_BYTES {
+                            counter.merge_local(std::mem::take(&mut scratch.local));
                         }
-                    }
-                    counter.merge_local(local);
-                    Ok(())
-                })
-        };
-    count_paths(main_paths, main_split, &main_seeds)?;
-    count_paths(overflow_paths, overflow_split, &overflow_seeds)?;
+                        for record in group {
+                            if let Some(count) = scratch.entry_counts.get_mut(record.entry as usize)
+                            {
+                                *count += 1;
+                            } else {
+                                *scratch.sparse.entry(record.entry).or_default() += 1;
+                            }
+                        }
+                        Ok(())
+                    },
+                )?;
+            }
+        }
+        counter.merge_local(scratch.local);
+        for (slot, count) in entry_locations.iter().zip(scratch.entry_counts) {
+            if count != 0 {
+                slot.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+        for (entry, count) in scratch.sparse {
+            if let Some(slot) = entry_locations.get(entry as usize) {
+                slot.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+        Ok::<_, IndexError>(counts)
+    });
+    let (mut main_seeds, mut overflow_seeds) = (0, 0);
+    for total in totals {
+        let [main, overflow] = total?;
+        main_seeds += main;
+        overflow_seeds += overflow;
+    }
     let per_entry: Vec<u64> = entry_locations
         .into_iter()
         .map(AtomicU64::into_inner)
         .collect();
     Ok((
         counter.finish(entries as u32)?,
-        main_seeds.load(Ordering::Relaxed),
-        overflow_seeds.load(Ordering::Relaxed),
+        main_seeds,
+        overflow_seeds,
         per_entry,
     ))
 }
@@ -746,9 +771,24 @@ mod tests {
                 page_bits: 12,
                 ..Parameters::default()
             };
-            let (totals, written) = spill.write(&path, None, &parameters, 3, true).unwrap();
+            let entries = if main == 64 { DENSE_ENTRIES + 1 } else { 3 };
+            let (totals, written) = spill
+                .write(&path, None, &parameters, entries, true)
+                .unwrap();
             written.append_manifest(b"{}").unwrap();
             assert_eq!(totals.seeds, expected.len() as u64);
+            let mut locations = [0u64; 3];
+            for entries in expected.values() {
+                for (&entry, bins) in entries {
+                    locations[entry as usize] += bins.len() as u64;
+                }
+            }
+            assert_eq!(&totals.entry_seed_locations[..3], &locations);
+            assert!(
+                totals.entry_seed_locations[3..]
+                    .iter()
+                    .all(|&count| count == 0)
+            );
             let file = SeedFile::open(std::sync::Arc::new(std::fs::read(&path).unwrap())).unwrap();
             assert_eq!(file.widths(), widths);
             let keys: Vec<u64> = expected.keys().copied().collect();
