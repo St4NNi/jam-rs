@@ -407,11 +407,27 @@ pub(crate) fn held_seeds_filtered(
 ) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
     crate::radix::sort_u64(&mut keys);
     keys.dedup();
-    let held = keys
-        .par_chunks(CHUNK_SEEDS)
+    let held = sketch_chunks(seed_file, &keys, rayon::current_num_threads())
+        .into_par_iter()
         .map(|chunk| read_held(seed_file, chunk, chunk.iter().copied()))
         .collect::<Result<Vec<_>, SearchError>>()?;
     Ok(held.concat())
+}
+
+fn sketch_chunks<'a>(file: &SeedFile, mut keys: &'a [u64], threads: usize) -> Vec<&'a [u64]> {
+    let target = (keys.len() / (threads * 4)).max(CHUNK_SEEDS);
+    let mut chunks = Vec::new();
+    while keys.len() > target {
+        let page = file.sketch_page(keys[target - 1]);
+        let extra = keys[target..].partition_point(|&key| file.sketch_page(key) == page);
+        let (current, rest) = keys.split_at(target + extra);
+        chunks.push(current);
+        keys = rest;
+    }
+    if !keys.is_empty() {
+        chunks.push(keys);
+    }
+    chunks
 }
 
 /// As `held_seeds_filtered`, for the seed keys of `lookups` (ascending by seed key) not yet
@@ -639,6 +655,28 @@ mod tests {
     use super::*;
     use crate::seeds::Seeder;
     use crate::test_support::{gated_shard, random_bases, rng};
+
+    #[test]
+    fn chunks_preserve_pages() {
+        let directory = tempfile::tempdir().unwrap();
+        let entry = random_bases(&mut rng(734), 480_000);
+        let shard = gated_shard(directory.path(), &[vec![entry.clone()]]);
+        let file = shard.seed_file();
+        let seeder = Seeder::new(shard.manifest().parameters.scheme).unwrap();
+        let mut keys = Vec::new();
+        seeder.seeds(&entry, |seed| keys.push(seed.hash));
+        keys.sort_unstable();
+        keys.dedup();
+        let chunks = sketch_chunks(file, &keys, 2);
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), keys);
+        for pair in chunks.windows(2) {
+            assert_ne!(
+                file.sketch_page(*pair[0].last().unwrap()),
+                file.sketch_page(pair[1][0])
+            );
+        }
+    }
 
     #[test]
     fn known_seeds_merge() {

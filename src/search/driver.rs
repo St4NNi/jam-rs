@@ -720,6 +720,7 @@ impl<'a> Searcher<'a> {
                 counts.push(Some(count));
             }
             let held = held_seeds_filtered(self.shard.seed_file(), keys)?;
+            self.shard.seed_file().prepare_locators(&held);
             let bits = HeldBits::new(&held);
             let seeds = Arc::new(Mutex::new(Some(Arc::new(HeldSeeds { held, bits }))));
             let time = start.finish();

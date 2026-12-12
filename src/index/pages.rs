@@ -213,6 +213,13 @@ impl PartTable {
         self.pages.len()
     }
 
+    pub(crate) fn check_page(&self, page: usize, bytes: &[u8]) -> bool {
+        self.count(page) <= 1
+            || self
+                .slot(self.pages[page].starts_before, page)
+                .check_trailer(bytes)
+    }
+
     /// Where `bucket` lies, or `None` for a bucket past the last.
     pub(crate) fn locate(&self, bucket: usize) -> Option<BucketSlot> {
         let bucket = u32::try_from(bucket).ok().filter(|b| *b < self.buckets)?;

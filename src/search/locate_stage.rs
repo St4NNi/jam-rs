@@ -210,7 +210,7 @@ pub(super) const DEFAULT_FREQUENT_PAIR_BUDGET: usize = 8_000_000;
 /// Prefetches all main and overflow locator buckets referenced by `stored` (which must be sorted
 /// by `(overflow, bucket, place)`) in one coalesced batch before parallel chunk reads begin.
 fn prefetch_locator_buckets(seed_file: &SeedFile, stored: &[(StoredSeed, u32)]) {
-    if stored.is_empty() {
+    if stored.is_empty() || seed_file.batches_locators() {
         return;
     }
     let split = stored.partition_point(|(seed, _)| !seed.overflow);

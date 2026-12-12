@@ -15,6 +15,7 @@ use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
 use crate::seeds::{KeyWidths, RANK_COUNT};
 use crate::storage::{ReadAt, ReadCost, hint_sorted, read_exact_ahead, will_need_ranges};
 use integer_encoding::VarInt;
+use rayon::prelude::*;
 use std::cell::Cell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -580,10 +581,11 @@ impl VerifiedPages {
     }
 
     #[inline]
-    fn mark_verified(&self, page: usize) {
-        if let Some(word) = self.words.get(page / 64) {
-            word.fetch_or(1u64 << (page % 64), Ordering::Release);
-        }
+    fn mark_verified(&self, page: usize) -> bool {
+        let bit = 1u64 << (page % 64);
+        self.words
+            .get(page / 64)
+            .is_some_and(|word| word.fetch_or(bit, Ordering::Release) & bit == 0)
     }
 }
 
@@ -634,6 +636,9 @@ pub struct SeedFile {
     overflow_locators: Option<PartTable>,
     locator_pages: VerifiedSection,
     overflow_locator_pages: VerifiedSection,
+    cold_locators: AtomicU64,
+    warm_limit: OnceLock<u64>,
+    warmed: [OnceLock<()>; 2],
     /// The most bytes of one lent span, `MAP_BYTES`.
     map_bytes: u64,
     /// Number of page CRC-32 hashes computed in `read_checked_ranges` (for tests).
@@ -855,6 +860,9 @@ impl SeedFile {
             overflow_locators,
             locator_pages: VerifiedSection::new(locator_page_crcs),
             overflow_locator_pages: VerifiedSection::new(overflow_locator_page_crcs),
+            cold_locators: AtomicU64::new(0),
+            warm_limit: OnceLock::new(),
+            warmed: Default::default(),
             map_bytes: MAP_BYTES,
             #[cfg(test)]
             page_crc_checks: AtomicU64::new(0),
@@ -886,6 +894,19 @@ impl SeedFile {
     /// The bucket of a main-tier key: its top bits.
     pub fn bucket(&self, key: u64) -> u32 {
         (key >> (self.widths.main - self.bucket_bits)) as u32
+    }
+
+    pub(crate) fn sketch_page(&self, key: u64) -> Option<u64> {
+        let (table, bucket, section) = if self.widths.is_overflow(key) {
+            (
+                self.overflow_sketch.as_ref()?,
+                self.overflow_bucket(self.widths.payload(key)),
+                1,
+            )
+        } else {
+            (&self.sketch, self.bucket(key), 0)
+        };
+        Some(self.sections[section].start + table.locate(bucket as usize)?.pages.start)
     }
 
     /// The check value of a main-tier key: its bits after the bucket bits.
@@ -1142,6 +1163,106 @@ impl SeedFile {
         )
     }
 
+    pub(crate) fn batches_locators(&self) -> bool {
+        self.locator_part().is_some_and(|part| {
+            let length = part.end - part.start;
+            self.source.read_cost_at(part.start, length) != ReadCost::Request
+                && self.source.prefers_batched_reads(part.start, length)
+        })
+    }
+
+    fn can_warm(&self, index: usize) -> bool {
+        let section = &self.sections[index];
+        let length = section.end - section.start;
+        length > 0
+            && self.source.read_cost_at(section.start, length) == ReadCost::Network
+            && length <= *self.warm_limit.get_or_init(crate::storage::warm_map_cap)
+    }
+
+    pub(crate) fn prepare_locators(&self, held: &[(u64, StoredSeed)]) {
+        let Some(table) = self.locators.as_ref() else {
+            return;
+        };
+        if !self.can_warm(6) {
+            return;
+        }
+        let split = held.partition_point(|(_, seed)| !seed.overflow);
+        if self.warmed[0].get().is_none() {
+            let mut cursor = 0;
+            let mut previous = None;
+            let mut end = 0;
+            let mut covered = 0;
+            for (_, seed) in &held[..split] {
+                if previous == Some(seed.bucket) {
+                    continue;
+                }
+                previous = Some(seed.bucket);
+                let Some(slot) = table.locate_from(seed.bucket as usize, &mut cursor) else {
+                    continue;
+                };
+                covered += slot.pages.end.saturating_sub(slot.pages.start.max(end));
+                end = slot.pages.end;
+                if (covered >> self.page_bits) * 5 >= table.page_count() as u64 {
+                    self.warm_locator(6);
+                    break;
+                }
+            }
+        }
+        if split < held.len() && self.warmed[0].get().is_some() {
+            self.warm_locator(7);
+        }
+    }
+
+    fn warm_locator(&self, index: usize) {
+        // Claim the stream before spawning work. Other Rayon workers must never wait on it.
+        if self.warmed[index - 6].get().is_some()
+            || !self.can_warm(index)
+            || self.warmed[index - 6].set(()).is_err()
+        {
+            return;
+        }
+        let (table, check) = if index == 6 {
+            (&self.locators, &self.locator_pages)
+        } else {
+            (&self.overflow_locators, &self.overflow_locator_pages)
+        };
+        let Some(table) = table else { return };
+        let section = &self.sections[index];
+        let block = STREAM_BYTES as u64;
+        let objects = section.start / block..section.end.div_ceil(block);
+        let page_bytes = 1usize << self.page_bits;
+        objects
+            .into_par_iter()
+            .for_each_init(Vec::new, |buffer, object| {
+                let start = (object * block).max(section.start);
+                let end = ((object + 1) * block).min(section.end);
+                let first = ((start - section.start) >> self.page_bits) as usize;
+                buffer.resize((end - start) as usize, 0);
+                if self.source.read_exact_at(start, buffer).is_err() {
+                    return;
+                }
+                // Failed reads and invalid pages stay cold for the normal error path.
+                for (offset, bytes) in buffer.chunks(page_bytes).enumerate() {
+                    let page = first + offset;
+                    if !check.verified.is_verified(page)
+                        && self.check_page_crc(check, page, bytes, "locator").is_ok()
+                        && table.check_page(page, bytes)
+                    {
+                        check.verified.mark_verified(page);
+                    }
+                }
+            });
+    }
+
+    fn finish_locators(&self, overflow: bool) {
+        if self.cold_locators.load(Ordering::Relaxed) >= 512 {
+            self.warm_locator(6);
+        }
+        if overflow && self.warmed[0].get().is_some() {
+            self.warm_locator(7);
+        }
+    }
+
     /// Advises the underlying source that `main_buckets` and `overflow_buckets` will be read soon,
     /// issuing one coalesced prefetch batch across both locator tiers before parallel reads start.
     pub fn will_need_locator_buckets(&self, main_buckets: &[u32], overflow_buckets: &[u32]) {
@@ -1214,7 +1335,11 @@ impl SeedFile {
             "locator",
             hint,
             |index, bytes| visit(buckets[index], LocatorBucket::decode(bytes)?),
-        )
+        )?;
+        if !buckets.is_empty() {
+            self.finish_locators(false);
+        }
+        Ok(())
     }
 
     /// Reads the overflow locator buckets `buckets` (ascending and distinct) and calls `visit`.
@@ -1265,7 +1390,11 @@ impl SeedFile {
             "overflow locator",
             hint,
             |index, bytes| visit(buckets[index], LocatorBucket::decode(bytes)?),
-        )
+        )?;
+        if !buckets.is_empty() {
+            self.finish_locators(true);
+        }
+        Ok(())
     }
 
     /// The bytes of the multi-entry color sets and their offsets (sections 3 and 4), or `None`
@@ -1698,6 +1827,15 @@ impl SeedFile {
                 .source
                 .prefers_batched_reads(section.start, section.end - section.start);
 
+        let mark = |page| {
+            if check.verified.mark_verified(page)
+                && cost == ReadCost::Network
+                && (std::ptr::eq(check, &self.locator_pages)
+                    || std::ptr::eq(check, &self.overflow_locator_pages))
+            {
+                self.cold_locators.fetch_add(1, Ordering::Relaxed);
+            }
+        };
         let verify_copy =
             |page, bytes: &[u8], slot: Option<&BucketSlot>| -> Result<(), IndexError> {
                 if cost == ReadCost::Request || !check.verified.is_verified(page) {
@@ -1706,7 +1844,7 @@ impl SeedFile {
                         return Err(IndexError::format("seeds bucket start table"));
                     }
                     if cost != ReadCost::Request {
-                        check.verified.mark_verified(page);
+                        mark(page);
                     }
                 }
                 Ok(())
@@ -1725,7 +1863,30 @@ impl SeedFile {
                     );
                 }
             }
-            let (gap, limit) = (cost.join_gap(), cost.join_limit());
+            let mut cold = spans.iter().filter(|span| span.has_unverified);
+            let dense = if cost == ReadCost::Network && cold_spans > 1 {
+                let first = cold.next().unwrap();
+                let mut bytes = first.range.end - first.range.start;
+                let mut end = first.range.end;
+                for span in cold {
+                    bytes += span.range.end - span.range.start;
+                    end = span.range.end;
+                }
+                bytes.saturating_mul(4) >= end - first.range.start
+            } else {
+                false
+            };
+            let gap = if dense { 1 << 20 } else { cost.join_gap() };
+            let limit = cost.join_limit();
+            // The outside groups stop at this partition's pages, so adjacent sketch
+            // workers never fetch each other's boundary pages.
+            let boundary = |start: u64| {
+                if dense {
+                    (start / limit * limit).saturating_add(limit)
+                } else {
+                    start.saturating_add(limit)
+                }
+            };
             let mut warm_buf = Vec::new();
             let warm_mapped = spans
                 .iter()
@@ -1757,11 +1918,20 @@ impl SeedFile {
                         continue;
                     }
                     let span_len = (span.range.end - span.range.start) as usize;
+                    let mut group = span.range.clone();
+                    if dense {
+                        let floor = group.start / limit * limit;
+                        let ceiling = boundary(group.end - 1);
+                        group.start = floor.max(section.start).max(spans[0].range.start);
+                        group.end = ceiling
+                            .min(section.end)
+                            .min(spans.last().unwrap().range.end);
+                    }
                     let merged = if let Some(last) = cold_groups.last_mut() {
-                        let new_end = last.end.max(span.range.end);
+                        let new_end = last.end.max(group.end);
                         let delta = (new_end - last.end) as usize;
                         if span.range.start <= last.end.saturating_add(gap)
-                            && new_end - last.start <= limit
+                            && (new_end <= boundary(last.start) || dense && group.start < last.end)
                             && total_cold_bytes.saturating_add(delta) <= IO_BATCH_BYTES
                         {
                             last.end = new_end;
@@ -1781,17 +1951,23 @@ impl SeedFile {
                         window_end += 1;
                         continue;
                     }
+                    if dense && window_end > 0 {
+                        let previous = spans[window_end - 1].range.end;
+                        group.start = group.start.max(previous.min(span.range.start));
+                    }
+                    let group_len = (group.end - group.start) as usize;
                     if !cold_groups.is_empty()
                         && (cold_groups.len() >= IO_BATCH_GROUPS
-                            || total_cold_bytes.saturating_add(span_len) > IO_BATCH_BYTES)
+                            || total_cold_bytes.saturating_add(group_len) > IO_BATCH_BYTES)
                     {
                         break;
                     }
                     let group_buf_start = total_cold_bytes;
-                    cold_groups.push(span.range.clone());
+                    let offset = group_buf_start + (span.range.start - group.start) as usize;
+                    cold_groups.push(group);
                     cold_group_offsets.push(group_buf_start);
-                    total_cold_bytes += span_len;
-                    cold_map.push(Some((group_buf_start, span_len)));
+                    total_cold_bytes += group_len;
+                    cold_map.push(Some((offset, span_len)));
                     window_end += 1;
                 }
                 if total_cold_bytes > 0 {
@@ -1802,10 +1978,18 @@ impl SeedFile {
                     let mut io_ranges: Vec<(u64, &mut [u8])> =
                         Vec::with_capacity(cold_groups.len());
                     for group in &cold_groups {
-                        let len = (group.end - group.start) as usize;
-                        let (head, tail) = rem.split_at_mut(len);
-                        rem = tail;
-                        io_ranges.push((group.start, head));
+                        let mut at = group.start;
+                        while at < group.end {
+                            let end = if dense {
+                                group.end.min(boundary(at))
+                            } else {
+                                group.end
+                            };
+                            let (head, tail) = rem.split_at_mut((end - at) as usize);
+                            rem = tail;
+                            io_ranges.push((at, head));
+                            at = end;
+                        }
                     }
                     self.source.read_ranges_at(&mut io_ranges)?;
                 }
@@ -1833,7 +2017,7 @@ impl SeedFile {
                                     {
                                         return Err(IndexError::format("seeds bucket start table"));
                                     }
-                                    check.verified.mark_verified(page);
+                                    mark(page);
                                 }
                             }
                             while next_index < range_index {
@@ -2029,7 +2213,7 @@ impl SeedFile {
                                     {
                                         return Err(IndexError::format("seeds bucket start table"));
                                     }
-                                    check.verified.mark_verified(page);
+                                    mark(page);
                                 }
                             }
                         }
@@ -2506,6 +2690,134 @@ mod tests {
         fn read_cost(&self) -> ReadCost {
             self.1
         }
+    }
+
+    #[test]
+    fn network_batches_align() {
+        use crate::test_support::{random_bases, rng, test_shard};
+
+        #[derive(Default)]
+        struct Reads(std::sync::Mutex<Vec<Range<u64>>>);
+
+        impl ReadAt for Reads {
+            fn size(&self) -> u64 {
+                10 << 20
+            }
+            fn read_cost(&self) -> ReadCost {
+                ReadCost::Network
+            }
+            fn prefers_batched_reads(&self, _: u64, _: u64) -> bool {
+                true
+            }
+            fn read_exact_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+                panic!("expected batched reads")
+            }
+            fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
+                for (offset, bytes) in ranges {
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .push(*offset..*offset + bytes.len() as u64);
+                    for (i, page) in bytes.chunks_mut(1 << 16).enumerate() {
+                        page.fill((*offset >> 16) as u8 + i as u8);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let data = random_bases(&mut rng(79), 2000);
+        let shard = test_shard(directory.path(), &[vec![data]]);
+        let mut file = SeedFile::open(shard.seed_file().source.clone()).unwrap();
+        let reads = Arc::new(Reads::default());
+        file.source = reads.clone();
+        file.page_bits = 16;
+        let part = (1 << 16)..(9 << 20);
+        let crcs = (1..144)
+            .map(|id| crc32fast::hash(&vec![id; 1 << 16]))
+            .collect();
+        let mut check = VerifiedSection::new(crcs);
+        let ranges: Vec<_> = (1..144u64)
+            .step_by(2)
+            .filter(|id| !(64..89).contains(id))
+            .map(|i| (i << 16)..((i + 1) << 16))
+            .collect();
+        let run = |check: &VerifiedSection, ranges: &[Range<u64>]| {
+            file.read_checked_ranges(&part, check, ranges, &[], "test", true, |i, bytes| {
+                assert_eq!(bytes[0], (ranges[i].start >> 16) as u8);
+                Ok(())
+            })
+        };
+        run(&check, &ranges).unwrap();
+        assert_eq!(
+            *reads.0.lock().unwrap(),
+            [part.start..4 << 20, 4 << 20..8 << 20, 8 << 20..part.end]
+        );
+        file.reset_page_crc_checks();
+        run(&check, &ranges).unwrap();
+        assert_eq!(file.page_crc_checks(), 0);
+        check.crcs[1] ^= 1;
+        let cold = (2 << 16)..(3 << 16);
+        let cold = std::slice::from_ref(&cold);
+        assert!(run(&check, cold).is_err());
+        assert!(!check.verified.is_verified(1));
+        check.crcs[1] ^= 1;
+        run(&check, cold).unwrap();
+        assert!(check.verified.is_verified(1));
+    }
+
+    #[test]
+    fn locator_warming_limits() {
+        use crate::test_support::{random_bases, rng, test_shard};
+
+        let directory = tempfile::tempdir().unwrap();
+        let data = random_bases(&mut rng(79), 200_000);
+        let shard = test_shard(directory.path(), &[vec![data]]);
+        let local = shard.seed_file();
+        let bytes = local.sections[6].end - local.sections[6].start;
+        let open = |limit| {
+            let file = SeedFile::open(Arc::new(NetworkFile(
+                local.source.clone(),
+                ReadCost::Network,
+            )))
+            .unwrap();
+            file.warm_limit.set(limit).unwrap();
+            file
+        };
+        let held: Vec<_> = (0..1 << local.bucket_bits)
+            .map(|bucket| {
+                (
+                    0,
+                    StoredSeed {
+                        bucket,
+                        place: 0,
+                        color_set: ColorSetId(0),
+                        overflow: false,
+                    },
+                )
+            })
+            .collect();
+        let small = open(bytes - 1);
+        small.prepare_locators(&held);
+        assert!(small.warmed[0].get().is_none());
+        let file = open(bytes);
+        file.prepare_locators(&[]);
+        assert!(file.warmed[0].get().is_none());
+        file.prepare_locators(&held);
+        let pages = file.locator_pages.crcs.len();
+        assert!(pages > 0);
+        assert_eq!(file.page_crc_checks(), pages as u64);
+        file.prepare_locators(&held);
+        file.read_locator_buckets(&[0], |_, _| Ok(())).unwrap();
+        assert_eq!(file.page_crc_checks(), pages as u64);
+        let file = open(bytes);
+        file.cold_locators.store(511, Ordering::Relaxed);
+        file.finish_locators(false);
+        assert!(file.warmed[0].get().is_none());
+        file.read_locator_buckets(&[0], |_, _| Ok(())).unwrap();
+        assert!(file.warmed[0].get().is_some());
+        assert_eq!(file.page_crc_checks(), pages as u64);
     }
 
     #[test]

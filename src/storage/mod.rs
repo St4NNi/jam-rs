@@ -20,6 +20,7 @@ pub use counts::StorageCounts;
 pub use error::StorageError;
 pub use etags::{ChangedError, is_changed};
 pub use local::LocalFile;
+pub(crate) use local::warm_map_cap;
 pub use mapped::MappedFile;
 pub use pinned::{PinnedPages, PinnedSource};
 pub use s3::{ChangeHook, S3Config, S3Limits, S3MultipartUpload, S3Object};
