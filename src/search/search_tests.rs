@@ -1253,15 +1253,18 @@ fn shared_lookups_bounded() {
 
 #[test]
 fn prefetch_stays_bounded() {
-    let ahead = super::driver::ENTRIES_AHEAD;
-    for cost in [ReadCost::Request, ReadCost::Network, ReadCost::Local] {
+    let costs = [ReadCost::Request, ReadCost::Network, ReadCost::Local];
+    for (cost, ahead) in costs
+        .into_iter()
+        .flat_map(|cost| [256, super::driver::ENTRIES_AHEAD].map(|ahead| (cost, ahead)))
+    {
         for entries in [1, 31, 32, ahead - 1, ahead, ahead + 1, 1073, 4096] {
             let mut next = 0;
             for taken in 0..entries {
-                if let Some(batch) = prefetch_batch(taken, entries, cost) {
+                if let Some(batch) = prefetch_batch(taken, entries, cost, ahead) {
                     assert_eq!(batch.start, next);
                     assert!(batch.end <= entries.min(taken + ahead));
-                    if taken != 0 && cost == ReadCost::Local {
+                    if taken != 0 && cost != ReadCost::Request {
                         assert!(batch.len() <= 32);
                     }
                     next = batch.end;

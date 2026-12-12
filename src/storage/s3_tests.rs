@@ -107,7 +107,9 @@ fn forgotten_tag_expires() {
 
 #[test]
 fn ranges_overlap() {
-    let data = pattern(64 << 10);
+    // Two distinct requests must reach the barrier even after block coalescing.
+    let offset = ReadCost::Request.join_gap() as usize + 8192;
+    let data = pattern((offset + 4096) as u32);
     let together = Barrier::new(2);
     let server = serve({
         let data = data.clone();
@@ -132,9 +134,9 @@ fn ranges_overlap() {
     for source in [object.as_ref() as &dyn ReadAt, &cached] {
         let (mut late, mut early) = ([0; 31], [0; 17]);
         source
-            .read_ranges_at(&mut [(8192, &mut late), (0, &mut early)])
+            .read_ranges_at(&mut [(offset as u64, &mut late), (0, &mut early)])
             .unwrap();
-        assert_eq!(late, data[8192..8223]);
+        assert_eq!(late, data[offset..offset + late.len()]);
         assert_eq!(early, data[..17]);
     }
     cached.will_need(16384, 4096);

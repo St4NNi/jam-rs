@@ -286,6 +286,15 @@ pub(crate) fn hint_sorted(
         cost.join_gap().max(HINT_GAP),
         cost.join_limit().max(HINT_LIMIT),
     );
+    hint_joined(source, ranges, gap, limit);
+}
+
+pub(crate) fn hint_joined(
+    source: &dyn ReadAt,
+    ranges: impl Iterator<Item = Range<u64>>,
+    gap: u64,
+    limit: u64,
+) {
     let mut joined: Option<(u64, u64)> = None;
     for Range { start, end } in ranges {
         match &mut joined {

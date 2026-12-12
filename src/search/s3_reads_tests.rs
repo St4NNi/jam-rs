@@ -281,6 +281,7 @@ fn part_of(local: &[Shard], key: &str, start: u64, end: u64) -> &'static str {
         (false, true, false) => "packed bases",
         (false, false, true) => "packed names",
         (false, true, true) => "packed bases and names",
+        (true, true, _) => "packed header and bases",
         _ => "packed header and more",
     }
 }
@@ -366,8 +367,13 @@ fn refill_requests_merge() {
         store.reset();
         let mut bases = Vec::new();
         for (taken, &entry) in order.iter().enumerate() {
-            if let Some(indices) = prefetch_batch(taken, order.len(), cost) {
-                shard.hint_entries(indices.map(|at| (order[at], std::iter::once(0..256))));
+            if let Some(indices) =
+                prefetch_batch(taken, order.len(), cost, super::driver::ENTRIES_AHEAD)
+            {
+                shard.hint_entries(
+                    indices.map(|at| (order[at], std::iter::once(0..256))),
+                    false,
+                );
             }
             shard
                 .packed(entry)
@@ -419,7 +425,10 @@ fn refill_preserves_limits() {
             settings.align.memory_budget = settings.align.footprint(1) + 64;
         }
         let run = |shard: &Shard| {
-            let searcher = super::Searcher::new(shard).unwrap();
+            let mut searcher = super::Searcher::new(shard).unwrap();
+            if shard.is_remote() {
+                searcher = searcher.with_locate_slice(513);
+            }
             let (sender, receiver) = std::sync::mpsc::sync_channel(4 * entries.len());
             let summary = searcher
                 .search(

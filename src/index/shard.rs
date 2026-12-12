@@ -454,17 +454,25 @@ impl Shard {
         self.files.is_remote()
     }
 
+    pub(crate) fn sequence_order(&self, entry: u32) -> (usize, u64, u32) {
+        self.packed_record(entry)
+            .map_or((usize::MAX, u64::MAX, entry), |(_, sequence)| {
+                (sequence.file, sequence.offset, entry)
+            })
+    }
+
     /// Asks for the header page and the stored blocks of bases `ranges` (entry coordinates) of
     /// the packed sequence of an entry, so later reads find them. It never changes what is read.
     pub fn will_need_bases(&self, entry: u32, ranges: impl IntoIterator<Item = Range<u64>>) {
-        self.hint_entries(std::iter::once((entry, ranges)));
+        self.hint_entries(std::iter::once((entry, ranges)), false);
     }
 
     pub(crate) fn hint_entries<I: IntoIterator<Item = Range<u64>>>(
         &self,
         entries: impl Iterator<Item = (u32, I)>,
+        with_names: bool,
     ) {
-        let mut files = BTreeMap::<usize, Vec<_>>::new();
+        let mut files = BTreeMap::new();
         for (entry, ranges) in entries {
             let Ok((record, sequence)) = self.packed_record(entry) else {
                 continue;
@@ -472,10 +480,69 @@ impl Shard {
             let cached = (self.tables.as_ref()).and_then(|tables| tables.get(self.number, entry));
             let header = (self.is_remote() || cached.is_none()).then_some(sequence.bytes);
             let (contigs, bases) = (record.contigs, record.bases);
-            let stored = packed::base_hints(header, contigs, bases, sequence.table_bytes, ranges);
-            let hints = files.entry(sequence.file).or_default();
+            let mut stored = packed::base_hints(
+                header,
+                contigs,
+                bases,
+                sequence.table_bytes,
+                ranges,
+                with_names,
+            );
             let offset = sequence.offset;
-            hints.extend(stored.into_iter().map(|(a, b)| (offset + a, offset + b)));
+            let (file, hints) = match files.entry(sequence.file) {
+                std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    let Ok(file) = self.files.sequence(sequence.file) else {
+                        continue;
+                    };
+                    slot.insert((file, Vec::new()))
+                }
+            };
+            if header.is_some() && file.read_cost_at(offset, packed::HEADER_PAGE) == ReadCost::Local
+            {
+                stored[0].0 = packed::HEADER_PAGE;
+            }
+            hints.extend(
+                stored
+                    .into_iter()
+                    .filter(|(a, b)| a < b)
+                    .map(|(a, b)| (offset + a, offset + b)),
+            );
+        }
+        for (file, mut ranges) in files.into_values() {
+            if with_names && ranges.len() >= 16 && file.read_cost() == ReadCost::Request {
+                ranges.sort_unstable();
+                let span = ranges[ranges.len() - 1].1 - ranges[0].0;
+                if span <= (ranges.len() as u64) * (512 << 10) {
+                    crate::storage::hint_joined(
+                        file.as_ref(),
+                        ranges.into_iter().map(|(a, b)| a..b),
+                        512 << 10,
+                        ReadCost::Request.join_limit(),
+                    );
+                    continue;
+                }
+            }
+            will_need_ranges(file.as_ref(), &mut ranges);
+        }
+    }
+
+    pub(crate) fn hint_names<'a>(
+        &self,
+        entries: impl Iterator<Item = (u32, &'a PackedSequence, &'a [u32])>,
+    ) {
+        let mut files = BTreeMap::<usize, Vec<_>>::new();
+        for (entry, packed, contigs) in entries {
+            let Ok((_, sequence)) = self.packed_record(entry) else {
+                continue;
+            };
+            let offset = sequence.offset;
+            files.entry(sequence.file).or_default().extend(
+                packed
+                    .name_hints(contigs)
+                    .into_iter()
+                    .map(|(a, b)| (offset + a, offset + b)),
+            );
         }
         for (index, mut ranges) in files {
             if let Ok(file) = self.files.sequence(index) {

@@ -5,12 +5,11 @@
 
 use super::bound::CoverageBound;
 use super::control::SearchControl;
-use super::driver::ENTRIES_AHEAD;
 use super::error::SearchError;
 use super::events::DropReason;
 use super::located::{ContigWindows, LocatedEntry};
 use super::query::QueryKmers;
-use super::sketch_stage::{FoundSeeds, PossibleEntry};
+use super::sketch_stage::{FoundSeeds, PossibleEntry, SketchOutcome};
 use crate::FastMap;
 use crate::index::{PackedSequence, SeedFile, SeedLocation, Shard, StoredSeed};
 use crate::storage::ReadCost;
@@ -198,15 +197,20 @@ fn locate(
 /// Shard::hint_entries orders headers and base ranges together by file and offset.
 /// Refill half the window on request stores to merge across small batches while
 /// keeping the other half in flight. No hint goes past the original lookahead.
-pub(super) fn prefetch_batch(taken: usize, entries: usize, cost: ReadCost) -> Option<Range<usize>> {
+pub(super) fn prefetch_batch(
+    taken: usize,
+    entries: usize,
+    cost: ReadCost,
+    ahead: usize,
+) -> Option<Range<usize>> {
     if taken == 0 {
-        return Some(0..entries.min(ENTRIES_AHEAD));
+        return Some(0..entries.min(ahead));
     }
     let batch = match cost {
         ReadCost::Local | ReadCost::Network => 32,
-        ReadCost::Request => ENTRIES_AHEAD / 2,
+        ReadCost::Request => ahead / 2,
     };
-    let start = taken + ENTRIES_AHEAD - batch;
+    let start = taken + ahead - batch;
     (taken.is_multiple_of(batch) && start < entries).then(|| start..(start + batch).min(entries))
 }
 
@@ -278,6 +282,36 @@ fn locate_chunks<'a>(
         chunks.push(stored);
     }
     chunks
+}
+
+// Move cross-slice hits into the budgeted pass. Removing the expanded copies
+// keeps each (candidate, seed) pair in exactly one of the two locator reads.
+pub(super) fn share_locators(sketch: &mut SketchOutcome, size: usize, entries: u64) {
+    let slots = Slots::new(&sketch.candidates, entries, size);
+    let mut shared = Vec::new();
+    for &(seed, stored) in sketch.found.entries() {
+        if sketch.frequent_seeds.binary_search(&seed).is_ok() {
+            continue;
+        }
+        let Some(members) = sketch.found.color_sets.entries(stored.color_set) else {
+            continue;
+        };
+        let mut slices = members.iter().filter_map(|&entry| slots.get(entry));
+        if let Some(first) = slices.next()
+            && slices.any(|slice| slice != first)
+        {
+            shared.push(seed);
+        }
+    }
+    if !shared.is_empty() {
+        sketch.candidates.par_iter_mut().for_each(|candidate| {
+            candidate
+                .seed_hits
+                .retain(|seed| shared.binary_search(seed).is_err());
+        });
+        sketch.frequent_seeds.extend(shared);
+        sketch.frequent_seeds.sort_unstable();
+    }
 }
 
 /// Groups consecutive `slice_size` slices of `candidates` into super-slices whose total

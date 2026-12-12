@@ -12,8 +12,9 @@ use super::error::SearchError;
 use super::events::{Completion, DropReason, EntryEvent, LimitNote, SearchStage};
 use super::locate_stage::{
     DEFAULT_FREQUENT_PAIR_BUDGET, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace,
-    entry_ranges, frequent_slice_groups, hint_slice, locate_entry, merge_entry_locations,
-    prefetch_batch, read_entry_locations, read_frequent_locations_by_slice,
+    ahead_bytes, entry_ranges, frequent_slice_groups, hint_slice, locate_entry,
+    merge_entry_locations, prefetch_batch, read_entry_locations, read_frequent_locations_by_slice,
+    share_locators,
 };
 use super::located::LocatedEntry;
 use super::query::{
@@ -75,8 +76,7 @@ pub struct SearchConfig {
 /// to its whole sketch part, at about 0.3 ns per byte on CephFS, and the shared pass makes its
 /// lookups a second time, at about 70 ns each (measured on worm): 230 bytes, rounded up.
 const SKETCH_BYTES_PER_LOOKUP: u64 = 256;
-/// Candidate entries ahead of the workers whose reads are asked for, so on S3 as many requests
-/// are in flight as the store allows (512); their blocks take a share of the block cache.
+/// Maximum number of candidates whose reads are requested ahead of the workers.
 pub(super) const ENTRIES_AHEAD: usize = 512;
 
 /// Candidate entries whose seed locations stage 2 reads and holds at once.
@@ -510,7 +510,7 @@ pub struct Searcher<'a> {
     seeder: Seeder,
     /// The plans made so far, so the steps of one query make its plan once.
     plans: Mutex<Plans>,
-    /// Candidate entries of one slice of stage 2, `LOCATE_SLICE`.
+    /// Candidate entries of one slice of stage 2.
     locate_slice: usize,
     /// Maximum `(candidate, frequent_seed)` pairs buffered across a multi-slice frequent-seed pass.
     frequent_pair_budget: usize,
@@ -532,12 +532,17 @@ impl<'a> Searcher<'a> {
             MissModel::new(scheme, mismatches)
                 .map_err(|_| SearchError::InvalidConfig("the seed scheme of the shard is invalid"))
         };
+        let locate_slice = if shard.is_remote() {
+            32_768
+        } else {
+            LOCATE_SLICE
+        };
         Ok(Self {
             shard,
             models: [model(0)?, model(1)?, model(2)?],
             seeder,
             plans: Mutex::default(),
-            locate_slice: LOCATE_SLICE,
+            locate_slice,
             frequent_pair_budget: DEFAULT_FREQUENT_PAIR_BUDGET,
         })
     }
@@ -1005,7 +1010,7 @@ impl<'a> Searcher<'a> {
                 .is_remote()
                 .then(|| Mutex::new(NameQueue::default()));
             let request = Request {
-                names: names.as_ref(),
+                names: names.as_ref().map(|queue| (queue, self.shard())),
                 config,
                 prepared,
                 workspace: &workspace,
@@ -1034,10 +1039,8 @@ impl<'a> Searcher<'a> {
         pool.install(search)
     }
 
-    /// Stage 1 runs in parallel chunks; then each worker takes the next candidate entry, highest
-    /// coverage bound first, through stages 2 and 3, so the events of an entry come in order.
-    /// The stored seeds that the lookups found already, `known`, serve stage 1 alone and are
-    /// let go after it.
+    /// Stage 1 emits candidates in coverage order. Workers take each candidate
+    /// through both later stages, keeping the events of an entry in order.
     fn run(
         &self,
         (query_kmers, circular, plan, budget): (&QueryKmers, bool, &LookupPlan, MaxMiss),
@@ -1132,6 +1135,25 @@ impl<'a> Searcher<'a> {
         {
             lazy.prepare();
         }
+        if control.deadline.is_none() && request.stealer.is_none() && sketch.candidates.len() >= 2 {
+            sketch
+                .candidates
+                .par_sort_unstable_by_key(|candidate| self.shard.sequence_order(candidate.entry));
+        }
+        let remote = self.shard.is_remote();
+        let with_names = remote && config.last_stage == SearchStage::Align;
+        let entries_ahead = if self.shard.cache_ram().is_some_and(|ram| ram < 1 << 30) {
+            256
+        } else {
+            ENTRIES_AHEAD
+        };
+        if remote && sketch.candidates.len() > self.locate_slice {
+            share_locators(
+                &mut sketch,
+                self.locate_slice,
+                self.shard.seed_file().entry_count(),
+            );
+        }
         let locate = LocateRequest {
             query: query_kmers,
             bound: &bound,
@@ -1219,10 +1241,18 @@ impl<'a> Searcher<'a> {
                     merge_entry_locations(&mut locations, freq);
                 }
                 let next = cand_start + (local_slice_idx + 1) * self.locate_slice;
-                if next < sketch.candidates.len()
-                    && seed_file.locator_cost() == ReadCost::Request
-                    && control.check().is_ok()
-                {
+                let hint_at = if with_names {
+                    slice.len().saturating_sub(entries_ahead)
+                } else {
+                    0
+                };
+                let hint_next = || {
+                    if next >= sketch.candidates.len()
+                        || seed_file.locator_cost() != ReadCost::Request
+                        || control.check().is_err()
+                    {
+                        return;
+                    }
                     let end = (next + self.locate_slice).min(sketch.candidates.len());
                     let ahead = if next < cand_end {
                         slice_locate
@@ -1235,7 +1265,7 @@ impl<'a> Searcher<'a> {
                         &sketch.found,
                         &sketch.candidates[next..end],
                     );
-                }
+                };
                 let finish = |index: usize,
                               backlog: usize,
                               possible: &PossibleEntry,
@@ -1249,33 +1279,37 @@ impl<'a> Searcher<'a> {
                         worker,
                     )
                 };
-                // Reordering workers would change single-thread events, stop points and
-                // which entries are offered to the stealer. Order only the reads.
                 let cost = if config.last_stage != SearchStage::Align {
                     ReadCost::Local
-                } else if self.shard.is_remote() {
+                } else if remote {
                     ReadCost::Request
                 } else {
                     seed_file.locator_cost()
                 };
                 let prefetch = |taken| {
-                    let Some(indices) = prefetch_batch(taken, slice.len(), cost) else {
+                    if taken == hint_at {
+                        hint_next();
+                    }
+                    let Some(indices) = prefetch_batch(taken, slice.len(), cost, entries_ahead)
+                    else {
                         return;
                     };
-                    self.shard.hint_entries(indices.map(|index| {
-                        let ranges = if config.last_stage == SearchStage::Align {
-                            entry_ranges(&self.shard, &locations[index], reach)
-                        } else {
-                            Vec::new()
-                        };
-                        (slice[index].entry, ranges)
-                    }));
+                    self.shard.hint_entries(
+                        indices.map(|index| {
+                            let ranges = if config.last_stage == SearchStage::Align {
+                                entry_ranges(&self.shard, &locations[index], reach)
+                            } else {
+                                Vec::new()
+                            };
+                            (slice[index].entry, ranges)
+                        }),
+                        with_names,
+                    );
                 };
                 stolen_resource_incomplete |= queue.run(finish, prefetch, &mut summary);
-                if let Some(names) = request.names {
-                    let mut names = lock(names);
-                    names.flush(events);
-                    if let Some(error) = names.error.take()
+                if let Some((names, shard)) = request.names {
+                    NameQueue::flush(names, lock(names), shard, events);
+                    if let Some(error) = lock(names).error.take()
                         && matches!(summary.completion, Completion::Complete)
                     {
                         summary.completion = error.into();
@@ -1629,8 +1663,11 @@ impl<'a> Searcher<'a> {
         kept: Option<&mut KeptContigs>,
     ) -> Result<Result<(EntryEvent, Option<Limited>), AlignStageError>, SearchError> {
         if self.shard.is_remote() {
-            let windows = located.alignment_windows.iter();
-            packed.will_need(windows.flat_map(|w| w.ranges.iter().map(|r| (w.contig as usize, r))));
+            let windows = located
+                .alignment_windows
+                .iter()
+                .flat_map(|w| w.ranges.iter().map(|r| (w.contig as usize, r)));
+            packed.hint_windows(windows, ahead_bytes(self.shard.cache_ram()));
         }
         let aligned = align_packed_entry(
             &EntryRequest {
@@ -1878,7 +1915,7 @@ impl Searcher<'_> {
 /// What every entry of one search shares besides the stage 2 request.
 #[derive(Clone, Copy)]
 struct Request<'a> {
-    names: Option<&'a Mutex<NameQueue>>,
+    names: Option<(&'a Mutex<NameQueue>, &'a Shard)>,
     config: &'a SearchConfig,
     /// The query prepared lazily for stage 3, when the search goes that far.
     prepared: Option<LazyPrepared<'a>>,
@@ -2056,7 +2093,7 @@ impl Request<'_> {
                 error: SearchError::Stopped(Stopped::Asked),
             })
         };
-        if let Some(queue) = self.names {
+        if let Some((pending, shard)) = self.names {
             let names = match (&event, packed) {
                 (EntryEvent::Confirmed { aligned, .. }, Some(packed)) if packed.remote_names() => {
                     let mosaic = &aligned.decision.mosaic;
@@ -2065,21 +2102,23 @@ impl Request<'_> {
                         .chain(&mosaic.alternatives)
                         .map(|f| f.contig_index)
                         .collect();
-                    packed.will_need_names(&contigs);
                     Some((packed, contigs))
                 }
                 _ => None,
             };
-            let mut queue = lock(queue);
+            let mut queue = lock(pending);
             if !matches!(event, EntryEvent::Unfinished { .. })
                 && let Some(error) = queue.error.take()
             {
                 return Err(Halt { stage, error });
             }
-            if names.is_none() && queue.pending.is_empty() {
+            if names.is_none() && queue.pending.is_empty() && queue.emitted == queue.batches {
                 return send(event);
             }
-            queue.push(self.events, event, names);
+            queue.push(event, names);
+            if queue.full() {
+                NameQueue::flush(pending, queue, shard, self.events);
+            }
             return Ok(());
         }
         send(event)
@@ -2090,6 +2129,10 @@ impl Request<'_> {
 #[derive(Default)]
 struct NameQueue {
     pending: Vec<PendingEvent>,
+    confirmed: usize,
+    batches: usize,
+    emitted: usize,
+    ready: BTreeMap<usize, Vec<DecodedEvent>>,
     bytes: u64,
     error: Option<SearchError>,
 }
@@ -2099,46 +2142,97 @@ struct PendingEvent {
     names: Option<(PackedSequence, Vec<u32>)>,
 }
 
+type DecodedEvent = (EntryEvent, Option<SearchError>);
+
 impl NameQueue {
-    fn push(
-        &mut self,
-        events: &SyncSender<EntryEvent>,
-        event: EntryEvent,
-        names: Option<(PackedSequence, Vec<u32>)>,
-    ) {
+    fn push(&mut self, event: EntryEvent, names: Option<(PackedSequence, Vec<u32>)>) {
         self.bytes += event.held_bytes();
         if let Some((packed, indices)) = &names {
+            self.confirmed += 1;
             self.bytes += (packed.table_arc().memory_bytes() + indices.capacity() * 4) as u64;
         }
         self.pending.push(PendingEvent { event, names });
-        if self.pending.len() >= 256 || self.bytes >= 16 << 20 {
-            self.flush(events);
-        }
     }
 
-    fn flush(&mut self, events: &SyncSender<EntryEvent>) {
-        for PendingEvent { mut event, names } in self.pending.drain(..) {
-            if let (EntryEvent::Confirmed { contigs, .. }, Some((packed, indices))) =
-                (&mut event, names)
-            {
-                match packed.contigs(indices) {
-                    Ok(found) => *contigs = found,
-                    Err(error) => {
-                        self.error.get_or_insert_with(|| error.into());
-                        event = EntryEvent::Unfinished {
-                            entry: event.entry(),
-                            stage: SearchStage::Align,
-                        };
-                    }
+    fn full(&self) -> bool {
+        self.confirmed >= 512 || self.bytes >= 32 << 20
+    }
+
+    fn flush(
+        pending: &Mutex<Self>,
+        mut queue: std::sync::MutexGuard<'_, Self>,
+        shard: &Shard,
+        events: &SyncSender<EntryEvent>,
+    ) {
+        if queue.pending.is_empty() {
+            return;
+        }
+        let number = queue.batches;
+        queue.batches += 1;
+        let batch = std::mem::take(&mut queue.pending);
+        let count = std::mem::take(&mut queue.confirmed);
+        queue.bytes = 0;
+        drop(queue);
+        shard.hint_names(batch.iter().filter_map(|item| {
+            let (packed, indices) = item.names.as_ref()?;
+            Some((item.event.entry(), packed, indices.as_slice()))
+        }));
+        let decoded: Vec<_> = if count >= 4 {
+            batch.into_par_iter().map(PendingEvent::decode).collect()
+        } else {
+            batch.into_iter().map(PendingEvent::decode).collect()
+        };
+        Self::send_batch(pending, number, decoded, events);
+    }
+
+    fn send_batch(
+        pending: &Mutex<Self>,
+        number: usize,
+        decoded: Vec<DecodedEvent>,
+        events: &SyncSender<EntryEvent>,
+    ) {
+        let mut queue = lock(pending);
+        queue.ready.insert(number, decoded);
+        // Only the worker that removes the next batch sends it. Advance
+        // the cursor after sending so later completions cannot overtake it.
+        let mut next = queue.emitted;
+        while let Some(decoded) = queue.ready.remove(&next) {
+            drop(queue);
+            let mut failure = None;
+            for (event, error) in decoded {
+                failure = failure.or(error);
+                if events.send(event).is_err() {
+                    failure.get_or_insert(SearchError::Stopped(Stopped::Asked));
+                    break;
                 }
             }
-            if events.send(event).is_err() {
-                self.error
-                    .get_or_insert(SearchError::Stopped(Stopped::Asked));
-                break;
+            queue = lock(pending);
+            if queue.error.is_none() {
+                queue.error = failure;
+            }
+            next += 1;
+            queue.emitted = next;
+        }
+    }
+}
+
+impl PendingEvent {
+    fn decode(mut self) -> DecodedEvent {
+        if let (EntryEvent::Confirmed { contigs, .. }, Some((packed, indices))) =
+            (&mut self.event, self.names)
+        {
+            match packed.load_contigs(indices, false) {
+                Ok(found) => *contigs = found,
+                Err(error) => {
+                    let unfinished = EntryEvent::Unfinished {
+                        entry: self.event.entry(),
+                        stage: SearchStage::Align,
+                    };
+                    return (unfinished, Some(error.into()));
+                }
             }
         }
-        self.bytes = 0;
+        (self.event, None)
     }
 }
 
@@ -2148,6 +2242,26 @@ mod tests {
     use crate::index::ColorSetId;
     use crate::test_support::{random_bases, rng, test_shard};
     use rand::RngExt;
+
+    #[test]
+    fn names_stay_ordered() {
+        let queue = Mutex::new(NameQueue::default());
+        let (sender, receiver) = std::sync::mpsc::sync_channel(2);
+        let batch = |entry| {
+            vec![(
+                EntryEvent::Unfinished {
+                    entry,
+                    stage: SearchStage::Align,
+                },
+                None,
+            )]
+        };
+        NameQueue::send_batch(&queue, 1, batch(9), &sender);
+        assert!(receiver.try_recv().is_err());
+        NameQueue::send_batch(&queue, 0, batch(7), &sender);
+        assert_eq!(receiver.try_recv().unwrap().entry(), 7);
+        assert_eq!(receiver.try_recv().unwrap().entry(), 9);
+    }
 
     /// A kept plan is the plan of the rule and target asked for, also when they change.
     #[test]

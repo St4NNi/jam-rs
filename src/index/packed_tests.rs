@@ -462,7 +462,14 @@ fn rejects_overflow_header() {
     let dummy = vec![0u8; HEADER_PAGE as usize];
     assert!(stored_range(u64::MAX, u64::MAX, 0..16).is_none());
     let max = u64::MAX;
-    base_hints(Some(dummy.size()), max, max, max, std::iter::once(0..16));
+    base_hints(
+        Some(dummy.size()),
+        max,
+        max,
+        max,
+        std::iter::once(0..16),
+        true,
+    );
 }
 
 /// Unmapped `ReadAt` wrapper counting every `read_exact_at` and `will_need` span.
@@ -607,7 +614,24 @@ fn table_read_coalesced() {
     let spy = spy(&path);
     let table_bytes = expected.encoded_bytes();
     let size = Some(spy.size());
-    let mut stored = base_hints(size, 5, expected.bases(), table_bytes, std::iter::empty());
+    let mut stored = base_hints(
+        size,
+        5,
+        expected.bases(),
+        table_bytes,
+        std::iter::empty(),
+        false,
+    );
+    let named = base_hints(
+        size,
+        5,
+        expected.bases(),
+        table_bytes,
+        std::iter::empty(),
+        true,
+    );
+    let frames = PackedSequence::frame_range(5, expected.bases(), table_bytes);
+    assert_eq!(named, [(0, HEADER_PAGE), (frames.end, spy.size())]);
     will_need_ranges(&*spy, &mut stored);
     let hints = spy.hints.lock().unwrap().clone();
     assert_eq!(hints, vec![(0, HEADER_PAGE)]);

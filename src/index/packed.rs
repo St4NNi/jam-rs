@@ -369,7 +369,7 @@ impl PackedSequence {
     /// The name of a contig, read with the names of its name block.
     pub fn contig_name(&self, contig: usize) -> Result<Vec<u8>, IndexError> {
         let index = u32::try_from(contig).map_err(|_| no_contig(contig))?;
-        let mut names = self.read_names(vec![index])?;
+        let mut names = self.read_names(vec![index], true)?;
         names.remove(&index).ok_or_else(|| no_contig(contig))
     }
 
@@ -378,7 +378,15 @@ impl PackedSequence {
         &self,
         contigs: impl IntoIterator<Item = u32>,
     ) -> Result<BTreeMap<u32, Contig>, IndexError> {
-        let names = self.read_names(contigs.into_iter().collect())?;
+        self.load_contigs(contigs.into_iter().collect(), true)
+    }
+
+    pub(crate) fn load_contigs(
+        &self,
+        contigs: Vec<u32>,
+        hint: bool,
+    ) -> Result<BTreeMap<u32, Contig>, IndexError> {
+        let names = self.read_names(contigs, hint)?;
         (names.into_iter())
             .map(|(contig, name)| {
                 let range = self.contig_range(contig as usize)?;
@@ -395,8 +403,13 @@ impl PackedSequence {
 
     /// Hints only the compressed name blocks of the confirmed contigs.
     pub fn will_need_names(&self, contigs: &[u32]) {
+        let mut hints = self.name_hints(contigs);
+        will_need_ranges(self.source.as_ref(), &mut hints);
+    }
+
+    pub(super) fn name_hints(&self, contigs: &[u32]) -> Vec<(u64, u64)> {
         let Ok(ends) = self.check_header() else {
-            return;
+            return Vec::new();
         };
         let size = name_block(self.contig_count() as u64);
         let names = self.names_at();
@@ -408,13 +421,21 @@ impl PackedSequence {
                 hints.push((names + start, names + end));
             }
         }
-        will_need_ranges(self.source.as_ref(), &mut hints);
+        hints
     }
 
     /// Asks the source for the stored blocks that hold these ranges of contigs (contig
     /// coordinates) at once, joining close ones, so later reads find them. Names are not asked
     /// for: only a confirmed entry reads them.
     pub fn will_need<'a>(&self, ranges: impl IntoIterator<Item = (usize, &'a Range<u64>)>) {
+        self.hint_windows(ranges, 0);
+    }
+
+    pub(crate) fn hint_windows<'a>(
+        &self,
+        ranges: impl IntoIterator<Item = (usize, &'a Range<u64>)>,
+        ahead: u64,
+    ) {
         let mut stored: Vec<(u64, u64)> = Vec::new();
         for (contig, range) in ranges {
             let Ok(contig_range) = self.contig_range(contig) else {
@@ -423,7 +444,9 @@ impl PackedSequence {
             let bases = contig_range.start + range.start..contig_range.start + range.end;
             stored.extend(self.stored_range(bases).map(|r| (r.start, r.end)));
         }
-        will_need_ranges(self.source.as_ref(), &mut stored);
+        if stored.iter().map(|(start, end)| end - start).sum::<u64>() > ahead {
+            will_need_ranges(self.source.as_ref(), &mut stored);
+        }
     }
 
     pub(crate) fn batch<'a>(
@@ -687,7 +710,11 @@ impl PackedSequence {
 
     /// The names of the given contigs. Only the name blocks that hold them are read, at once;
     /// their bounds come from the header page.
-    fn read_names(&self, mut wanted: Vec<u32>) -> Result<BTreeMap<u32, Vec<u8>>, IndexError> {
+    fn read_names(
+        &self,
+        mut wanted: Vec<u32>,
+        hint: bool,
+    ) -> Result<BTreeMap<u32, Vec<u8>>, IndexError> {
         wanted.sort_unstable();
         wanted.dedup();
         if let Some(&last) = wanted.last() {
@@ -709,7 +736,7 @@ impl PackedSequence {
             let start = (block.checked_sub(1)).map_or(0, |before| ends[before as usize]);
             Some(names_at + start..names_at + ends[block as usize])
         });
-        let read = self.read_ranges(ranges, true)?;
+        let read = self.read_ranges(ranges, hint)?;
         let mut read = read.iter();
         let mut found = BTreeMap::new();
         for block in blocks {
@@ -736,7 +763,7 @@ impl PackedSequence {
         Ok(found)
     }
 
-    /// Base windows were hinted by the entry queue. Name blocks still need their own hints.
+    /// Hints can be shared across entries before this read.
     fn read_ranges(
         &self,
         ranges: impl Iterator<Item = Range<u64>>,
@@ -1299,11 +1326,19 @@ pub(crate) fn base_hints(
     bases: u64,
     table_bytes: u64,
     ranges: impl IntoIterator<Item = Range<u64>>,
+    with_names: bool,
 ) -> Vec<(u64, u64)> {
     let table_end = table_start(contigs).saturating_add(table_bytes);
     let mut stored = Vec::new();
     if let Some(bytes) = header {
         stored.push((0, table_end.max(HEADER_PAGE).min(bytes)));
+        if with_names
+            && let Some(start) = names_at_checked(bases, table_end)
+            && start < bytes
+            && bytes - start <= 64 << 10
+        {
+            stored.push((start, bytes));
+        }
     }
     for range in ranges {
         let range = range.start.min(bases)..range.end.min(bases);
