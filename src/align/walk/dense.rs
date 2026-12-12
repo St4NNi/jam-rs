@@ -6,12 +6,12 @@
 // extended with X-drop, so every copy of a repeat becomes one walk on its own diagonal.
 
 use crate::align::BandConfig;
-use crate::align::anchors::QueryTable;
+use crate::align::anchors::{EntropyLimit, QueryTable, clean_base_code};
 use crate::align::{
     AlignmentError, Budgeted, HIGH_BITS, Strand, bases_match, bases_match_mask_u64,
     first_high_bit_byte, trailing_clear_high_bit_bytes,
 };
-use crate::seeds::{base_code, kmers, reverse_complement};
+use crate::seeds::{base_code, find_non_acgt, kmers, reverse_complement};
 use rayon::prelude::*;
 use std::mem::size_of;
 use std::ops::Range;
@@ -264,12 +264,9 @@ fn match_starts(
 ) {
     let a = usize::from(table.anchors().a);
     let end = (positions.end + a - 1).min(window.len());
-    kmers(&window[positions.start..end], table.anchors().a, |kmer| {
-        let start = positions.start + kmer.position;
-        if !table.may_hold(kmer.forward) {
-            return;
-        }
-        if let Some(starts) = table.match_starts_above(kmer.forward, above, || {
+    let mut visit_pair = |position, forward, reverse| {
+        let start: usize = positions.start + position;
+        if let Some(starts) = table.match_starts_above(forward, above, || {
             start
                 .checked_sub(1)
                 .and_then(|at| base_code(window[at]))
@@ -279,7 +276,7 @@ fn match_starts(
                 visit(Strand::Forward, start as u32, query);
             }
         }
-        if let Some(starts) = table.match_starts_above(kmer.reverse, above, || {
+        if let Some(starts) = table.match_starts_above(reverse, above, || {
             // In the reverse complement this k-mer starts at `len - start - a`, after the
             // complement of the base that follows it here.
             window
@@ -292,7 +289,63 @@ fn match_starts(
                 visit(Strand::Reverse, contig, query);
             }
         }
-    });
+    };
+    let slice = &window[positions.start..end];
+    if let Some(limit) = &table.below {
+        low_kmers(slice, a, limit, visit_pair);
+    } else {
+        kmers(slice, table.anchors().a, |kmer| {
+            visit_pair(kmer.position, kmer.forward, kmer.reverse)
+        });
+    }
+}
+
+fn low_kmers(
+    slice: &[u8],
+    length: usize,
+    limit: &EntropyLimit,
+    mut visit: impl FnMut(usize, u64, u64),
+) {
+    let count = |base| 1u32 << (8 * clean_base_code(base));
+    let mask = (1u64 << (2 * length)) - 1;
+    let shift = 2 * (length - 1);
+    let mut start = 0;
+    while start < slice.len() {
+        let end = start + find_non_acgt(&slice[start..]);
+        let run = &slice[start..end];
+        if run.len() >= length {
+            let mut counts = run[..length - 1]
+                .iter()
+                .map(|&base| count(base))
+                .sum::<u32>();
+            let (mut forward, mut reverse) = (0u64, 0u64);
+            let mut previous = false;
+            for (offset, bases) in run.windows(length).enumerate() {
+                let last = bases[length - 1];
+                counts += count(last);
+                let below = limit.below_limit(counts);
+                if below {
+                    // Reuse both codes across consecutive low-complexity positions.
+                    if !previous {
+                        forward = 0;
+                        reverse = 0;
+                        for &base in &bases[..length - 1] {
+                            let code = clean_base_code(base);
+                            forward = (forward << 2) | code;
+                            reverse = (reverse >> 2) | ((3 - code) << shift);
+                        }
+                    }
+                    let code = clean_base_code(last);
+                    forward = ((forward << 2) | code) & mask;
+                    reverse = (reverse >> 2) | ((3 - code) << shift);
+                    visit(start + offset, forward, reverse);
+                }
+                previous = below;
+                counts -= count(bases[0]);
+            }
+        }
+        start = end + 1;
+    }
 }
 
 /// The forward and reverse match starts of each part of the window positions, counted on all
@@ -723,6 +776,45 @@ mod tests {
         pairs
             .into_iter()
             .all(|(contig, query)| extension.step(bases_match(contig, query)))
+    }
+
+    #[test]
+    fn sliding_entropy_exact() {
+        use crate::align::{AnchorConfig, ChainConfig};
+        let bases = [
+            random_bases(&mut rng(439), 1200),
+            vec![b'N'; 3],
+            b"aaac".repeat(75),
+            vec![b'G'; 40],
+        ]
+        .concat();
+        for a in [8, 15, 31] {
+            for min_entropy in [0.0, 0.9, 1.0, 1.7, 2.1] {
+                let config = AnchorConfig {
+                    a,
+                    min_entropy,
+                    ..AnchorConfig::default()
+                };
+                let (_, low) =
+                    QueryTable::split_serial(&bases, false, config, ChainConfig::default())
+                        .unwrap();
+                let limit = low.below.as_ref().unwrap();
+                let mut expected = Vec::new();
+                kmers(&bases, a, |kmer| {
+                    if !limit.holds(kmer.forward) {
+                        expected.push((kmer.position, kmer.forward, kmer.reverse));
+                    }
+                });
+                let mut found = Vec::new();
+                low_kmers(
+                    &bases,
+                    usize::from(a),
+                    limit,
+                    |position, forward, reverse| found.push((position, forward, reverse)),
+                );
+                assert!(found == expected, "length {a}, entropy {min_entropy}");
+            }
+        }
     }
 
     #[test]

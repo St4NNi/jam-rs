@@ -98,7 +98,7 @@ pub struct QueryTable {
     query: Vec<u8>,
     /// Set for the table of the k-mers below the entropy limit, which holds no k-mer that
     /// reaches it on either strand.
-    below: Option<EntropyLimit>,
+    pub(super) below: Option<EntropyLimit>,
 }
 
 impl QueryTable {
@@ -295,13 +295,6 @@ impl QueryTable {
             }
             slot = (slot + 1) & mask;
         }
-    }
-
-    /// Whether the table can hold the 2-bit k-mer `kmer` or its reverse complement: not when
-    /// the table holds only k-mers below the entropy limit and `kmer` reaches it, as the
-    /// reverse complement has the same base composition.
-    pub(super) fn may_hold(&self, kmer: u64) -> bool {
-        self.below.as_ref().is_none_or(|limit| !limit.holds(kmer))
     }
 
     /// The table without its entropy limit, so every window k-mer is looked up.
@@ -541,130 +534,155 @@ fn find_anchors_range(
     if anchors.capacity() < first + expected {
         anchors.reserve_exact(expected);
     }
-    let mut rev_anchors: Vec<Anchor> = Vec::new();
+    thread_local! {
+        static REVERSE_ANCHORS: std::cell::Cell<Vec<Anchor>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut reverse = REVERSE_ANCHORS.take();
     let filter_len = table.filter.len();
     let slots_len = table.slots.len();
-    let mut batch = [(0u32, 0u64, 0u64); PREFETCH_BATCH];
-    let mut batch_len = 0usize;
-
-    let flush = |batch: &[(u32, u64, u64)],
-                 anchors: &mut Vec<Anchor>,
-                 rev_anchors: &mut Vec<Anchor>|
-     -> bool {
-        let mut hits = [0u8; PREFETCH_BATCH];
-        let mut hit_count = 0usize;
-        for (idx, &(_, _, hash)) in batch.iter().enumerate() {
-            if table.filter_may_hold(hash) {
-                let slot = home_slot(hash, slots_len);
-                prefetch_read(&raw const table.slots[slot]);
-                hits[hit_count] = idx as u8;
-                hit_count += 1;
+    let append = |(start, forward, hash): (u32, u64, u64),
+                  anchors: &mut Vec<Anchor>,
+                  reverse: &mut Vec<Anchor>| {
+        let occurrences = table.slot_occurrences(forward, hash);
+        if occurrences.is_empty() || above.is_some_and(|threshold| occurrences.len() > threshold) {
+            return true;
+        }
+        if max_anchors != usize::MAX {
+            let used = (anchors.len() - first) + reverse.len();
+            if occurrences.len() > max_anchors.saturating_sub(used) {
+                return false;
             }
         }
-        for &hit_idx in &hits[..hit_count] {
-            let (start, forward, hash) = batch[hit_idx as usize];
-            let occurrences = table.slot_occurrences(forward, hash);
-            if occurrences.is_empty()
-                || above.is_some_and(|threshold| occurrences.len() > threshold)
-            {
-                continue;
+        if occurrences.len() == 1 {
+            let occurrence = occurrences[0];
+            if occurrence & REVERSE == 0 {
+                anchors.push(Anchor {
+                    strand: Strand::Forward,
+                    contig: start,
+                    query: occurrence,
+                });
+            } else {
+                reverse.push(Anchor {
+                    strand: Strand::Reverse,
+                    contig: length - a - start,
+                    query: occurrence & !REVERSE,
+                });
             }
-            if max_anchors != usize::MAX {
-                let used = (anchors.len() - first) + rev_anchors.len();
-                if occurrences.len() > max_anchors.saturating_sub(used) {
-                    return false;
-                }
+            return true;
+        }
+        // Forward occurrences precede reverse occurrences in `table.occurrences`.
+        let forward_start = anchors.len();
+        let mut reverse_start = occurrences.len();
+        for (index, &occurrence) in occurrences.iter().enumerate() {
+            if occurrence & REVERSE == 0 {
+                anchors.push(Anchor {
+                    strand: Strand::Forward,
+                    contig: start,
+                    query: occurrence,
+                });
+            } else {
+                reverse_start = index;
+                break;
             }
-            if occurrences.len() == 1 {
-                let occurrence = occurrences[0];
-                if occurrence & REVERSE == 0 {
-                    anchors.push(Anchor {
-                        strand: Strand::Forward,
-                        contig: start,
-                        query: occurrence,
-                    });
-                } else {
-                    rev_anchors.push(Anchor {
-                        strand: Strand::Reverse,
-                        contig: length - a - start,
-                        query: occurrence & !REVERSE,
-                    });
-                }
-                continue;
+        }
+        let forward_count = anchors.len() - forward_start;
+        if forward_count == 2 {
+            if anchors[forward_start].query > anchors[forward_start + 1].query {
+                anchors.swap(forward_start, forward_start + 1);
             }
-            // Forward occurrences precede reverse occurrences in `table.occurrences`.
-            let fwd_begin = anchors.len();
-            let mut rev_at = occurrences.len();
-            for (idx, &occurrence) in occurrences.iter().enumerate() {
-                if occurrence & REVERSE == 0 {
-                    anchors.push(Anchor {
-                        strand: Strand::Forward,
-                        contig: start,
-                        query: occurrence,
-                    });
-                } else {
-                    rev_at = idx;
-                    break;
-                }
-            }
-            let fwd_count = anchors.len() - fwd_begin;
-            if fwd_count == 2 {
-                if anchors[fwd_begin].query > anchors[fwd_begin + 1].query {
-                    anchors.swap(fwd_begin, fwd_begin + 1);
-                }
-            } else if fwd_count > 2 {
-                anchors[fwd_begin..].sort_unstable_by_key(|anchor| anchor.query);
-            }
-            if rev_at < occurrences.len() {
-                let rev_contig = length - a - start;
-                // Reverse occurrences share `left == 5` and ascend by `query`; pushing in reverse
-                // yields non-increasing `(contig, query)` so one final reverse sorts them.
-                for &occurrence in occurrences[rev_at..].iter().rev() {
-                    debug_assert!(occurrence & REVERSE != 0);
-                    rev_anchors.push(Anchor {
-                        strand: Strand::Reverse,
-                        contig: rev_contig,
-                        query: occurrence & !REVERSE,
-                    });
-                }
+        } else if forward_count > 2 {
+            anchors[forward_start..].sort_unstable_by_key(|anchor| anchor.query);
+        }
+        if reverse_start < occurrences.len() {
+            let reverse_contig = length - a - start;
+            // Reverse occurrences share `left == 5` and ascend by `query`; pushing in reverse
+            // yields non-increasing `(contig, query)` so one final reverse sorts them.
+            for &occurrence in occurrences[reverse_start..].iter().rev() {
+                debug_assert!(occurrence & REVERSE != 0);
+                reverse.push(Anchor {
+                    strand: Strand::Reverse,
+                    contig: reverse_contig,
+                    query: occurrence & !REVERSE,
+                });
             }
         }
         true
     };
-
     let mut within_cap = true;
-    scan_strided_offset(
-        slice,
-        base_offset,
-        table.anchors.a,
-        table.anchors.stride,
-        |start, forward| {
-            let hash = jamhash_u64(forward);
-            let bit = filter_bit(hash, filter_len);
-            prefetch_read(&raw const table.filter[bit / 64]);
-            batch[batch_len] = (start as u32, forward, hash);
-            batch_len += 1;
-            if batch_len == PREFETCH_BATCH {
-                let ok = flush(&batch[..PREFETCH_BATCH], anchors, &mut rev_anchors);
-                batch_len = 0;
-                if !ok {
-                    within_cap = false;
-                    return false;
+    if filter_len * size_of::<u64>() <= 16_384 {
+        scan_strided_offset(
+            slice,
+            base_offset,
+            table.anchors.a,
+            table.anchors.stride,
+            |start, forward| {
+                let hash = jamhash_u64(forward);
+                within_cap = !table.filter_may_hold(hash)
+                    || append((start as u32, forward, hash), anchors, &mut reverse);
+                within_cap
+            },
+        );
+    } else {
+        let mut batch = [(0u32, 0u64, 0u64); PREFETCH_BATCH];
+        let mut batch_len = 0usize;
+
+        let flush = |batch: &[(u32, u64, u64)],
+                     anchors: &mut Vec<Anchor>,
+                     reverse: &mut Vec<Anchor>|
+         -> bool {
+            let mut hits = [0u8; PREFETCH_BATCH];
+            let mut hit_count = 0usize;
+            for (index, &(_, _, hash)) in batch.iter().enumerate() {
+                if table.filter_may_hold(hash) {
+                    let slot = home_slot(hash, slots_len);
+                    prefetch_read(&raw const table.slots[slot]);
+                    hits[hit_count] = index as u8;
+                    hit_count += 1;
                 }
             }
-            true
-        },
-    );
-    if within_cap && batch_len > 0 {
-        within_cap = flush(&batch[..batch_len], anchors, &mut rev_anchors);
+            hits[..hit_count]
+                .iter()
+                .all(|&index| append(batch[index as usize], anchors, reverse))
+        };
+
+        scan_strided_offset(
+            slice,
+            base_offset,
+            table.anchors.a,
+            table.anchors.stride,
+            |start, forward| {
+                let hash = jamhash_u64(forward);
+                let bit = filter_bit(hash, filter_len);
+                prefetch_read(&raw const table.filter[bit / 64]);
+                batch[batch_len] = (start as u32, forward, hash);
+                batch_len += 1;
+                if batch_len == PREFETCH_BATCH {
+                    let ok = flush(&batch[..PREFETCH_BATCH], anchors, &mut reverse);
+                    batch_len = 0;
+                    if !ok {
+                        within_cap = false;
+                        return false;
+                    }
+                }
+                true
+            },
+        );
+        if within_cap && batch_len > 0 {
+            within_cap = flush(&batch[..batch_len], anchors, &mut reverse);
+        }
     }
-    if !within_cap {
+    if within_cap {
+        anchors.extend(reverse.drain(..).rev());
+    } else {
         anchors.truncate(first);
-        return false;
+        reverse.clear();
     }
-    anchors.extend(rev_anchors.into_iter().rev());
+    // Retain at most one small window per worker. Large repeats release their storage.
+    if reverse.capacity() <= 32_768 {
+        REVERSE_ANCHORS.set(reverse);
+    }
     debug_assert!(anchors[first..].is_sorted());
-    true
+    within_cap
 }
 
 /// The anchors that the looked-up positions of `window` give.
@@ -703,9 +721,16 @@ pub(super) fn occurrence_counts(
 
 /// Branchless 2-bit code (A 0, C 1, G 2, T 3) for a byte known to be in `ACGTacgt`.
 #[inline(always)]
-fn clean_base_code(byte: u8) -> u64 {
+pub(super) fn clean_base_code(byte: u8) -> u64 {
     let shifted = (byte >> 1) & 3;
     u64::from(shifted ^ (shifted >> 1))
+}
+
+#[inline(always)]
+fn pack_four(chunk: &[u8; 4]) -> u64 {
+    let shifted = (u32::from_le_bytes(*chunk) >> 1) & 0x0303_0303;
+    let codes = shifted ^ ((shifted >> 1) & 0x0101_0101);
+    u64::from(codes.wrapping_mul(0x4010_0401) >> 24)
 }
 
 /// First index in `bytes` that is not an ASCII DNA base (`ACGTacgt`), or `bytes.len()`.
@@ -836,12 +861,7 @@ fn scan_strided_offset(
                 match stride {
                     4 => {
                         for chunk in tail.as_chunks::<4>().0 {
-                            let c0 = clean_base_code(chunk[0]);
-                            let c1 = clean_base_code(chunk[1]);
-                            let c2 = clean_base_code(chunk[2]);
-                            let c3 = clean_base_code(chunk[3]);
-                            forward =
-                                ((forward << 8) | (c0 << 6) | (c1 << 4) | (c2 << 2) | c3) & mask;
+                            forward = ((forward << 8) | pack_four(chunk)) & mask;
                             pos += 4;
                             if !visit(pos, forward) {
                                 return;
@@ -1293,8 +1313,9 @@ impl TableShape {
 
 /// Which compositions of an anchor k-mer reach the entropy limit, by base counts, so a scan
 /// counts bases instead of taking logarithms.
-struct EntropyLimit {
+pub(super) struct EntropyLimit {
     a: usize,
+    bias: u32,
     passes: Vec<bool>,
 }
 
@@ -1303,20 +1324,37 @@ impl EntropyLimit {
         let a = usize::from(anchors.a);
         let side = a + 1;
         let mut passes = vec![false; side * side * side];
+        let mut safe_max = a;
         for count_a in 0..=a {
             for count_c in 0..=a - count_a {
                 for count_g in 0..=a - count_a - count_c {
                     let counts = [count_a, count_c, count_g, a - count_a - count_c - count_g];
-                    passes[(count_a * side + count_c) * side + count_g] =
-                        base_entropy(counts, a) >= anchors.min_entropy;
+                    let pass = base_entropy(counts, a) >= anchors.min_entropy;
+                    passes[(count_a * side + count_c) * side + count_g] = pass;
+                    if !pass {
+                        let largest = count_a.max(count_c).max(count_g).max(counts[3]);
+                        safe_max = safe_max.min(largest - 1);
+                    }
                 }
             }
         }
-        Self { a, passes }
+        let bias = (127 - safe_max as u32) * 0x0101_0101;
+        Self { a, passes, bias }
+    }
+
+    // Counts fit in five bits. Adding the bias sets a high bit exactly above the safe maximum.
+    #[inline(always)]
+    pub(super) fn below_limit(&self, counts: u32) -> bool {
+        if (counts + self.bias) & 0x8080_8080 == 0 {
+            return false;
+        }
+        let [adenine, cytosine, guanine, _] = counts.to_le_bytes().map(usize::from);
+        let side = self.a + 1;
+        !self.passes[(adenine * side + cytosine) * side + guanine]
     }
 
     /// Whether the 2-bit k-mer `kmer` reaches the limit.
-    fn holds(&self, kmer: u64) -> bool {
+    pub(super) fn holds(&self, kmer: u64) -> bool {
         let mask = (u64::MAX >> (64 - 2 * self.a)) & 0x5555_5555_5555_5555;
         let (high, low) = ((kmer >> 1) & mask, kmer & mask);
         let t = (high & low).count_ones() as usize;
@@ -1447,6 +1485,17 @@ mod tests {
             }
         });
         positions
+    }
+
+    #[test]
+    fn four_bases_exact() {
+        for value in 0..4096usize {
+            let chunk = std::array::from_fn(|index| b"ACGTacgt"[(value >> (index * 3)) & 7]);
+            let expected = chunk.iter().fold(0u64, |packed, &base| {
+                (packed << 2) | u64::from(base_code(base).unwrap())
+            });
+            assert_eq!(pack_four(&chunk), expected);
+        }
     }
 
     #[test]

@@ -93,6 +93,25 @@ impl QueryKmers {
         Self::planned(seeder, query, circular, &LookupPlan::full(0))
     }
 
+    /// Keep all positions of survey hits, counting every valid start for containment.
+    pub(crate) fn matched_kmers(
+        seeder: &Seeder,
+        query: &[u8],
+        hashes: &crate::FastSet<u64>,
+    ) -> Self {
+        let (bases, exact) = scanned(seeder, query, false);
+        let widths = seeder.widths();
+        let mut made = MadeLookups::default();
+        let mut kept = Vec::new();
+        seeder.query_kmers(&bases, |kmer| {
+            made.count(widths.is_overflow(kmer.hash));
+            if hashes.contains(&kmer.hash) {
+                kept.push((kmer.hash, kmer.position as u32));
+            }
+        });
+        Self::from_kept(seeder, query.len(), exact, made, kept)
+    }
+
     /// As `new`, adding every k-mer one substitution away from a query k-mer at its start, so
     /// seeds with one mismatch are found too.
     pub fn with_neighbours(seeder: &Seeder, query: &[u8], circular: bool) -> Self {
@@ -934,6 +953,39 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn matched_positions_exact() {
+        let bases = random_bases(&mut rng(383), 4100);
+        let query = [
+            bases.as_slice(),
+            b"NNNN",
+            &bases.to_ascii_lowercase(),
+            &[b'A'; 64],
+        ]
+        .concat();
+        for seeder in [
+            seeder(),
+            Seeder::new(SeedScheme::for_window(25, 10)).unwrap(),
+        ] {
+            let full = QueryKmers::new(&seeder, &query, false);
+            let selected = full
+                .distinct()
+                .iter()
+                .step_by(13)
+                .map(|key| key.hash)
+                .collect();
+            for hashes in [crate::FastSet::default(), selected] {
+                let found = QueryKmers::matched_kmers(&seeder, &query, &hashes);
+                assert_eq!(found.length(), full.length());
+                assert_eq!(found.kmers(), full.kmers());
+                assert_eq!(found.lookups, full.lookups);
+                let mut expected = pairs(&full);
+                expected.retain(|pair| hashes.contains(&pair.1));
+                assert_eq!(pairs(&found), expected);
             }
         }
     }

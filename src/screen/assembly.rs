@@ -734,7 +734,9 @@ impl<'a> Screener<'a> {
         parallel_query: bool,
         scratch: &mut BatchScratch,
     ) -> Result<BatchFirstPass, ScreenError> {
-        let kmers = QueryKmers::new(&self.seeder, &batch.bases, false);
+        let hashes = seeds.iter().map(|seed| seed.hash).collect();
+        let kmers = QueryKmers::matched_kmers(&self.seeder, &batch.bases, &hashes);
+        drop(hashes);
         let seed_hits = kept_seed_hits(&kmers, &seeds, &color_sets, kept);
         let query_seeds = query_seeds(&kmers, &seeds, color_sets);
         aligner.first_pass(
