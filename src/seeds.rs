@@ -198,7 +198,7 @@ pub struct Seeder {
 }
 
 /// Batch size emitted by [`Seeder::query_key_batches`].
-pub(crate) const HASH_BATCH: usize = 256;
+pub(crate) const HASH_BATCH: usize = 1024;
 
 impl Seeder {
     /// Prepares the entropy table, the rank gate and the seed density of a valid scheme.
