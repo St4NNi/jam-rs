@@ -639,27 +639,100 @@ impl StreamDirectPart {
     }
 }
 
+/// A tier ends on a page boundary. An omitted bucket still needs a start in its page.
+struct TierPair<S> {
+    sink: S,
+    part: StreamDirectPart,
+    main: Option<FinishedDirectPart>,
+    next: usize,
+    buckets: [usize; 2],
+    page_bits: u32,
+    locators: bool,
+}
+
+struct FinishedTiers {
+    main: FinishedDirectPart,
+    overflow: Option<FinishedDirectPart>,
+}
+
+impl<S: PartSink> TierPair<S> {
+    fn new(sink: S, start: u64, shape: SeedFileShape, locators: bool) -> Self {
+        let overflow = match shape.overflow_bucket_bits {
+            0 => 0,
+            bits => 1 << bits,
+        };
+        Self {
+            sink,
+            part: StreamDirectPart::new(start, shape.page_bits),
+            main: None,
+            next: 0,
+            buckets: [1 << shape.bucket_bits, overflow],
+            page_bits: shape.page_bits,
+            locators,
+        }
+    }
+
+    fn push(&mut self, overflow: bool, bucket: usize, bytes: &[u8]) -> Result<(), IndexError> {
+        let in_overflow = self.main.is_some();
+        if bucket >= self.buckets[usize::from(overflow)]
+            || (!overflow && in_overflow)
+            || (overflow == in_overflow && bucket < self.next)
+        {
+            return Err(IndexError::format(match (self.locators, overflow) {
+                (false, false) => "seeds buckets out of order",
+                (false, true) => "seeds overflow buckets out of order",
+                (true, false) => "seeds locator buckets out of order",
+                (true, true) => "seeds overflow locator buckets out of order",
+            }));
+        }
+        if overflow && !in_overflow {
+            self.main = Some(self.finish_part(self.buckets[0])?);
+        }
+        self.fill_to(bucket)?;
+        self.part.push(bytes, &mut self.sink)?;
+        self.next += 1;
+        Ok(())
+    }
+
+    fn fill_to(&mut self, end: usize) -> Result<(), IndexError> {
+        while self.next < end {
+            self.part.push(&[], &mut self.sink)?;
+            self.next += 1;
+        }
+        Ok(())
+    }
+
+    fn finish_part(&mut self, end: usize) -> Result<FinishedDirectPart, IndexError> {
+        self.fill_to(end)?;
+        let part = std::mem::replace(&mut self.part, StreamDirectPart::new(0, self.page_bits));
+        let finished = part.finish(&mut self.sink)?;
+        self.part.start = finished.start + finished.bytes;
+        self.next = 0;
+        Ok(finished)
+    }
+
+    fn finish(&mut self) -> Result<FinishedTiers, IndexError> {
+        let main = match self.main.take() {
+            Some(part) => part,
+            None => self.finish_part(self.buckets[0])?,
+        };
+        let overflow = (self.buckets[1] > 0)
+            .then(|| self.finish_part(self.buckets[1]))
+            .transpose()?;
+        Ok(FinishedTiers { main, overflow })
+    }
+}
+
 /// Two-stage zero-temp seeds writer that streams Sections 0..5 (Pass 2A) directly to `SeedSink`
 /// and then streams optional Sections 6..8 (Pass 2B) directly to `SeedSink` without any temporary
 /// locator file. Produces bytes bit-for-bit identical to [`SeedWriter`].
 pub(crate) struct StreamingSeedWriter {
     shape: SeedFileShape,
-    out: StreamOutput,
+    tiers: TierPair<StreamOutput>,
     sections: [(u64, u64); SECTIONS],
     crcs: [u32; SECTIONS],
-    main_sketch: Option<StreamDirectPart>,
-    finished_main_sketch: Option<FinishedDirectPart>,
-    overflow_sketch: Option<StreamDirectPart>,
-    main_sketch_pages: u32,
-    overflow_sketch_pages: u32,
+    pages: [u32; 4],
     sketch_finished: bool,
-    main_locators: Option<StreamDirectPart>,
-    finished_main_locators: Option<FinishedDirectPart>,
-    overflow_locators: Option<StreamDirectPart>,
-    next_sketch_bucket: usize,
-    next_overflow_sketch_bucket: usize,
-    next_locator_bucket: usize,
-    next_overflow_locator_bucket: usize,
     main_seeds: u64,
     overflow_seeds: u64,
     locations: u64,
@@ -693,22 +766,11 @@ impl StreamingSeedWriter {
         let main_start = out.written;
         Ok(Self {
             shape,
-            out,
+            tiers: TierPair::new(out, main_start, shape, false),
             sections: [(0, 0); SECTIONS],
             crcs: [0; SECTIONS],
-            main_sketch: Some(StreamDirectPart::new(main_start, shape.page_bits)),
-            finished_main_sketch: None,
-            overflow_sketch: None,
-            main_sketch_pages: 0,
-            overflow_sketch_pages: 0,
+            pages: [0; 4],
             sketch_finished: false,
-            main_locators: None,
-            finished_main_locators: None,
-            overflow_locators: None,
-            next_sketch_bucket: 0,
-            next_overflow_sketch_bucket: 0,
-            next_locator_bucket: 0,
-            next_overflow_locator_bucket: 0,
             main_seeds: 0,
             overflow_seeds: 0,
             locations: 0,
@@ -722,17 +784,12 @@ impl StreamingSeedWriter {
         bucket: usize,
         sketch: &[u8],
     ) -> Result<(), IndexError> {
-        if self.sketch_finished
-            || self.finished_main_sketch.is_some()
-            || bucket < self.next_sketch_bucket
-            || bucket >= 1 << self.shape.bucket_bits
-        {
+        if self.sketch_finished {
             return Err(IndexError::format("seeds buckets out of order"));
         }
-        while self.next_sketch_bucket < bucket {
-            self.push_one_sketch(&[])?;
-        }
-        self.push_one_sketch(sketch)
+        self.tiers.push(false, bucket, sketch)?;
+        self.main_seeds += u64::from(u32_at(sketch, 0).unwrap_or_default());
+        Ok(())
     }
 
     /// Streams overflow sketch bucket `bucket` directly to output; skipped buckets are empty.
@@ -741,56 +798,11 @@ impl StreamingSeedWriter {
         bucket: usize,
         sketch: &[u8],
     ) -> Result<(), IndexError> {
-        if self.sketch_finished
-            || self.shape.overflow_bucket_bits == 0
-            || bucket < self.next_overflow_sketch_bucket
-            || bucket >= 1 << self.shape.overflow_bucket_bits
-        {
+        if self.sketch_finished {
             return Err(IndexError::format("seeds overflow buckets out of order"));
         }
-        if self.finished_main_sketch.is_none() {
-            self.finish_main_sketch_tier()?;
-        }
-        while self.next_overflow_sketch_bucket < bucket {
-            self.push_one_overflow_sketch(&[])?;
-        }
-        self.push_one_overflow_sketch(sketch)
-    }
-
-    fn push_one_sketch(&mut self, sketch: &[u8]) -> Result<(), IndexError> {
-        self.main_seeds += u64::from(u32_at(sketch, 0).unwrap_or_default());
-        if let Some(part) = &mut self.main_sketch {
-            part.push(sketch, &mut self.out)?;
-        }
-        self.next_sketch_bucket += 1;
-        Ok(())
-    }
-
-    fn finish_main_sketch_tier(&mut self) -> Result<(), IndexError> {
-        if self.finished_main_sketch.is_some() {
-            return Ok(());
-        }
-        while self.next_sketch_bucket < 1 << self.shape.bucket_bits {
-            self.push_one_sketch(&[])?;
-        }
-        if let Some(main) = self.main_sketch.take() {
-            self.finished_main_sketch = Some(main.finish(&mut self.out)?);
-        }
-        if self.shape.overflow_bucket_bits > 0 {
-            let page = 1u64 << self.shape.page_bits;
-            let ov_start = self.out.written.next_multiple_of(page);
-            self.out.pad_to(ov_start)?;
-            self.overflow_sketch = Some(StreamDirectPart::new(ov_start, self.shape.page_bits));
-        }
-        Ok(())
-    }
-
-    fn push_one_overflow_sketch(&mut self, sketch: &[u8]) -> Result<(), IndexError> {
+        self.tiers.push(true, bucket, sketch)?;
         self.overflow_seeds += u64::from(u32_at(sketch, 0).unwrap_or_default());
-        if let Some(part) = &mut self.overflow_sketch {
-            part.push(sketch, &mut self.out)?;
-        }
-        self.next_overflow_sketch_bucket += 1;
         Ok(())
     }
 
@@ -805,41 +817,24 @@ impl StreamingSeedWriter {
         if self.sketch_finished {
             return Err(IndexError::format("sketch part already finished"));
         }
-        self.finish_main_sketch_tier()?;
-        if self.shape.overflow_bucket_bits > 0 {
-            while self.next_overflow_sketch_bucket < 1 << self.shape.overflow_bucket_bits {
-                self.push_one_overflow_sketch(&[])?;
-            }
-        }
-        let main_sketch = self
-            .finished_main_sketch
-            .take()
-            .ok_or_else(|| IndexError::format("missing main sketch"))?;
-        let overflow_sketch = (self.overflow_sketch.take())
-            .map(|part| part.finish(&mut self.out))
-            .transpose()?;
+        let sketches = self.tiers.finish()?;
+        self.record_tiers(&sketches, 0, 0);
         let page = 1u64 << self.shape.page_bits;
-        self.sections[0] = (main_sketch.start, main_sketch.bytes);
-        self.crcs[0] = main_sketch.crc;
-        self.sections[1] = match &overflow_sketch {
-            Some(part) => (part.start, part.bytes),
-            None => (self.out.written, 0),
-        };
-        self.crcs[1] = overflow_sketch.as_ref().map_or(0, |part| part.crc);
+        let out = &mut self.tiers.sink;
         // Section 2: overflow Bloom filter.
         let filter_len = overflow_filter.byte_len();
         if filter_len > 0 {
-            let at = self.out.written.next_multiple_of(8);
-            self.out.pad_to(at)?;
+            let at = out.written.next_multiple_of(8);
+            out.pad_to(at)?;
             let mut hasher = crc32fast::Hasher::new();
             overflow_filter.write_with(|bytes| {
                 hasher.update(bytes);
-                self.out.write_bytes(bytes)
+                out.write_bytes(bytes)
             })?;
             self.sections[2] = (at, filter_len);
             self.crcs[2] = hasher.finalize();
         } else {
-            self.sections[2] = (self.out.written, 0);
+            self.sections[2] = (out.written, 0);
         }
         // Section 3: Elias-Fano multi-entry color-set offsets.
         let multi_count = multi_color_sets.len() as u64;
@@ -847,53 +842,61 @@ impl StreamingSeedWriter {
         let ef_offsets = encode_color_offsets(multi_color_sets.clone().map(<[u8]>::len));
         let mut offsets_page_crcs = Vec::new();
         if !ef_offsets.is_empty() {
-            let at = self.out.written.next_multiple_of(page);
-            self.out.pad_to(at)?;
+            let at = out.written.next_multiple_of(page);
+            out.pad_to(at)?;
             let mut page_acc = PageCrcAccumulator::new(self.shape.page_bits);
             page_acc.update(&ef_offsets);
             offsets_page_crcs = page_acc.finish();
-            self.out.write_bytes(&ef_offsets)?;
+            out.write_bytes(&ef_offsets)?;
             self.sections[3] = (at, ef_offsets.len() as u64);
             self.crcs[3] = crc32fast::hash(&ef_offsets);
         } else {
-            self.sections[3] = (self.out.written, 0);
+            self.sections[3] = (out.written, 0);
         }
         // Section 4: multi-entry color sets.
         let mut color_sets_page_crcs = Vec::new();
         if multi_count > 0 {
-            let at = self.out.written.next_multiple_of(page);
-            self.out.pad_to(at)?;
+            let at = out.written.next_multiple_of(page);
+            out.pad_to(at)?;
             let mut hasher = crc32fast::Hasher::new();
             let mut page_acc = PageCrcAccumulator::new(self.shape.page_bits);
             let mut set_bytes = 0u64;
             for bytes in multi_color_sets {
                 hasher.update(bytes);
                 page_acc.update(bytes);
-                self.out.write_bytes(bytes)?;
+                out.write_bytes(bytes)?;
                 set_bytes += bytes.len() as u64;
             }
             color_sets_page_crcs = page_acc.finish();
             self.sections[4] = (at, set_bytes);
             self.crcs[4] = hasher.finalize();
         } else {
-            self.sections[4] = (self.out.written, 0);
+            self.sections[4] = (out.written, 0);
         }
-        (self.sections[5], self.crcs[5]) = self.out.write_directory(
-            &main_sketch,
-            overflow_sketch.as_ref(),
+        (self.sections[5], self.crcs[5]) = out.write_directory(
+            &sketches.main,
+            sketches.overflow.as_ref(),
             &[&offsets_page_crcs, &color_sets_page_crcs],
         )?;
-        self.main_sketch_pages = main_sketch.table.page_count() as u32;
-        self.overflow_sketch_pages = overflow_sketch
-            .as_ref()
-            .map_or(0, |part| part.table.page_count() as u32);
         self.sketch_finished = true;
         if self.shape.locators {
-            let loc_at = self.out.written.next_multiple_of(page);
-            self.out.pad_to(loc_at)?;
-            self.main_locators = Some(StreamDirectPart::new(loc_at, self.shape.page_bits));
+            out.pad_to(out.written.next_multiple_of(page))?;
+            self.tiers.part.start = out.written;
+            self.tiers.locators = true;
         }
         Ok(())
+    }
+
+    fn record_tiers(&mut self, tiers: &FinishedTiers, section: usize, page: usize) {
+        self.sections[section + 1] = (self.tiers.sink.written, 0);
+        for (index, part) in std::iter::once(&tiers.main)
+            .chain(&tiers.overflow)
+            .enumerate()
+        {
+            self.sections[section + index] = (part.start, part.bytes);
+            self.crcs[section + index] = part.crc;
+            self.pages[page + index] = part.table.page_count() as u32;
+        }
     }
 
     /// Streams main locator bucket `bucket` directly to output; skipped buckets are empty.
@@ -902,18 +905,12 @@ impl StreamingSeedWriter {
         bucket: usize,
         locators: &[u8],
     ) -> Result<(), IndexError> {
-        if !self.sketch_finished
-            || !self.shape.locators
-            || self.finished_main_locators.is_some()
-            || bucket < self.next_locator_bucket
-            || bucket >= 1 << self.shape.bucket_bits
-        {
+        if !self.sketch_finished || !self.shape.locators {
             return Err(IndexError::format("seeds locator buckets out of order"));
         }
-        while self.next_locator_bucket < bucket {
-            self.push_one_locator(&[])?;
-        }
-        self.push_one_locator(locators)
+        self.tiers.push(false, bucket, locators)?;
+        self.locations += u64::from(u32_at(locators, 4).unwrap_or_default());
+        Ok(())
     }
 
     /// Streams overflow locator bucket `bucket` directly to output; skipped buckets are empty.
@@ -922,59 +919,13 @@ impl StreamingSeedWriter {
         bucket: usize,
         locators: &[u8],
     ) -> Result<(), IndexError> {
-        if !self.sketch_finished
-            || !self.shape.locators
-            || self.shape.overflow_bucket_bits == 0
-            || bucket < self.next_overflow_locator_bucket
-            || bucket >= 1 << self.shape.overflow_bucket_bits
-        {
+        if !self.sketch_finished || !self.shape.locators {
             return Err(IndexError::format(
                 "seeds overflow locator buckets out of order",
             ));
         }
-        if self.finished_main_locators.is_none() {
-            self.finish_main_locator_tier()?;
-        }
-        while self.next_overflow_locator_bucket < bucket {
-            self.push_one_overflow_locator(&[])?;
-        }
-        self.push_one_overflow_locator(locators)
-    }
-
-    fn push_one_locator(&mut self, locators: &[u8]) -> Result<(), IndexError> {
+        self.tiers.push(true, bucket, locators)?;
         self.locations += u64::from(u32_at(locators, 4).unwrap_or_default());
-        if let Some(part) = &mut self.main_locators {
-            part.push(locators, &mut self.out)?;
-        }
-        self.next_locator_bucket += 1;
-        Ok(())
-    }
-
-    fn finish_main_locator_tier(&mut self) -> Result<(), IndexError> {
-        if self.finished_main_locators.is_some() {
-            return Ok(());
-        }
-        while self.next_locator_bucket < 1 << self.shape.bucket_bits {
-            self.push_one_locator(&[])?;
-        }
-        if let Some(main) = self.main_locators.take() {
-            self.finished_main_locators = Some(main.finish(&mut self.out)?);
-        }
-        if self.shape.overflow_bucket_bits > 0 {
-            let page = 1u64 << self.shape.page_bits;
-            let ov_at = self.out.written.next_multiple_of(page);
-            self.out.pad_to(ov_at)?;
-            self.overflow_locators = Some(StreamDirectPart::new(ov_at, self.shape.page_bits));
-        }
-        Ok(())
-    }
-
-    fn push_one_overflow_locator(&mut self, locators: &[u8]) -> Result<(), IndexError> {
-        self.locations += u64::from(u32_at(locators, 4).unwrap_or_default());
-        if let Some(part) = &mut self.overflow_locators {
-            part.push(locators, &mut self.out)?;
-        }
-        self.next_overflow_locator_bucket += 1;
         Ok(())
     }
 
@@ -990,63 +941,16 @@ impl StreamingSeedWriter {
                 "sketch part not finished before finish_all",
             ));
         }
-        let (loc_pages, ov_loc_pages) = if self.shape.locators {
-            self.finish_main_locator_tier()?;
-            if self.shape.overflow_bucket_bits > 0 {
-                while self.next_overflow_locator_bucket < 1 << self.shape.overflow_bucket_bits {
-                    self.push_one_overflow_locator(&[])?;
-                }
-            }
-            let loc = self
-                .finished_main_locators
-                .take()
-                .ok_or_else(|| IndexError::format("missing main locators"))?;
-            self.sections[6] = (loc.start, loc.bytes);
-            self.crcs[6] = loc.crc;
-            let ov_loc = (self.overflow_locators.take())
-                .map(|part| part.finish(&mut self.out))
-                .transpose()?;
-            if let Some(ov) = &ov_loc {
-                self.sections[7] = (ov.start, ov.bytes);
-                self.crcs[7] = ov.crc;
-            } else {
-                self.sections[7] = (self.out.written, 0);
-            }
-            (self.sections[8], self.crcs[8]) =
-                self.out.write_directory(&loc, ov_loc.as_ref(), &[])?;
-            (
-                loc.table.page_count() as u32,
-                ov_loc.as_ref().map_or(0, |ov| ov.table.page_count() as u32),
-            )
-        } else {
-            self.sections[6] = (self.out.written, 0);
-            self.sections[7] = (self.out.written, 0);
-            self.sections[8] = (self.out.written, 0);
-            (0, 0)
-        };
-        let pages = [
-            self.main_sketch_pages,
-            self.overflow_sketch_pages,
-            loc_pages,
-            ov_loc_pages,
-        ];
-        let header_fields = HeaderFields {
-            shape: self.shape,
-            main_seeds: self.main_seeds,
-            overflow_seeds: self.overflow_seeds,
-            locations: self.locations,
-            multi_color_sets: self.multi_color_sets,
-        };
-        let mut header = header_fields.encode(&self.sections, &self.crcs, pages);
-        let part = |at: usize| self.sections[at].0..self.sections[at].0 + self.sections[at].1;
-        let meta = WrittenMeta {
-            sha256: hex::encode(self.out.digest.clone().finalize()),
-            sketch_part: part(0).start..part(5).end,
-            locator_part: self.shape.locators.then(|| part(6).start..part(8).end),
-        };
+        let locators = self
+            .shape
+            .locators
+            .then(|| self.tiers.finish())
+            .transpose()?;
+        let (mut header, meta) = self.finish_sections(locators)?;
+        let mut out = self.tiers.sink;
         let manifest = build_manifest(meta)?;
-        let manifest_start = self.out.written;
-        self.out.write_raw(&manifest)?;
+        let manifest_start = out.written;
+        out.write_raw(&manifest)?;
         let fields = [manifest_start, manifest.len() as u64];
         for (index, value) in fields.into_iter().enumerate() {
             let at = MANIFEST_AT + 8 * index;
@@ -1056,7 +960,37 @@ impl StreamingSeedWriter {
         header[MANIFEST_AT + 16..MANIFEST_AT + 20].copy_from_slice(&crc);
         let header_crc = crc32fast::hash(&header[..HEADER_CRC_AT]);
         header[HEADER_CRC_AT..].copy_from_slice(&header_crc.to_le_bytes());
-        self.out.finish_with_header(&header)
+        out.finish_with_header(&header)
+    }
+
+    fn finish_sections(
+        &mut self,
+        locators: Option<FinishedTiers>,
+    ) -> Result<(Vec<u8>, WrittenMeta), IndexError> {
+        if let Some(tiers) = locators {
+            self.record_tiers(&tiers, 6, 2);
+            (self.sections[8], self.crcs[8]) =
+                self.tiers
+                    .sink
+                    .write_directory(&tiers.main, tiers.overflow.as_ref(), &[])?;
+        } else {
+            self.sections[6..].fill((self.tiers.sink.written, 0));
+        }
+        let header_fields = HeaderFields {
+            shape: self.shape,
+            main_seeds: self.main_seeds,
+            overflow_seeds: self.overflow_seeds,
+            locations: self.locations,
+            multi_color_sets: self.multi_color_sets,
+        };
+        let header = header_fields.encode(&self.sections, &self.crcs, self.pages);
+        let part = |at: usize| self.sections[at].0..self.sections[at].0 + self.sections[at].1;
+        let meta = WrittenMeta {
+            sha256: hex::encode(self.tiers.sink.digest.clone().finalize()),
+            sketch_part: part(0).start..part(5).end,
+            locator_part: self.shape.locators.then(|| part(6).start..part(8).end),
+        };
+        Ok((header, meta))
     }
 }
 
