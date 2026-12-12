@@ -13,11 +13,11 @@ use super::manifest::Parameters;
 use super::pages::{BucketSlot, PartTable};
 use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
 use crate::seeds::{KeyWidths, RANK_COUNT};
-use crate::storage::{ReadAt, hint_sorted, read_exact_ahead, will_need_ranges};
+use crate::storage::{ReadAt, ReadCost, hint_sorted, read_exact_ahead, will_need_ranges};
 use integer_encoding::VarInt;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// The seed key of the key `raw` within the overflow tier when `overflow`, else the main tier.
 #[inline]
@@ -81,6 +81,7 @@ const IO_BATCH_GROUPS: usize = 64;
 /// Maximum scratch buffer bytes read per `read_ranges_at` batch before processing and reusing the
 /// buffer (always allowing at least one group).
 const IO_BATCH_BYTES: usize = 16 << 20;
+const STREAM_BYTES: usize = 4 << 20;
 
 /// Issues a non-faulting L1/L2/L3 read prefetch hint for `ptr` on x86_64.
 #[inline(always)]
@@ -611,6 +612,8 @@ pub struct SeedFile {
     overflow_sketch_pages: VerifiedSection,
     offsets_pages: VerifiedSection,
     color_sets_pages: VerifiedSection,
+    pinned_colors: OnceLock<Option<PinnedColors>>,
+    color_reads: AtomicU64,
     locators: Option<PartTable>,
     overflow_locators: Option<PartTable>,
     locator_pages: VerifiedSection,
@@ -830,6 +833,8 @@ impl SeedFile {
             overflow_sketch_pages: VerifiedSection::new(overflow_sketch_page_crcs),
             offsets_pages: VerifiedSection::new(offsets_page_crcs),
             color_sets_pages: VerifiedSection::new(color_sets_page_crcs),
+            pinned_colors: OnceLock::new(),
+            color_reads: AtomicU64::new(0),
             locators,
             overflow_locators,
             locator_pages: VerifiedSection::new(locator_page_crcs),
@@ -1272,17 +1277,43 @@ impl SeedFile {
         let sec3_len = (sec3.end - sec3.start) as usize;
         let sec4_len = (sec4.end - sec4.start) as usize;
         let page_bytes = 1usize << self.page_bits;
-        // Read sections 3 and 4 together in one contiguous forward read when adjacent/contiguous.
-        let mut combined = vec![0u8; (sec4.end - sec3.start) as usize];
-        read_exact_ahead(self.source.as_ref(), sec3.start, &mut combined)?;
-        let sec3_bytes = &combined[..sec3_len];
-        let sec4_start = (sec4.start - sec3.start) as usize;
-        let sec4_slice = &combined[sec4_start..sec4_start + sec4_len];
+        let mut sec3_bytes = vec![0; sec3_len];
+        let mut data = vec![0; sec4_len];
+        let mut ranges = Vec::new();
+        for (section, bytes) in [(sec3, &mut sec3_bytes), (sec4, &mut data)] {
+            for (index, chunk) in bytes.chunks_mut(STREAM_BYTES).enumerate() {
+                ranges.push((section.start + (index * STREAM_BYTES) as u64, chunk));
+            }
+        }
+        if self.source.read_cost() == ReadCost::Request {
+            // Direct S3 sources read a range list serially. Keep the workers outside Rayon
+            // because its other threads may already be waiting for this pin.
+            std::thread::scope(|scope| {
+                let mut readers = Vec::new();
+                let batch_size = ranges.len().div_ceil(8).max(1);
+                for batch in ranges.chunks_mut(batch_size) {
+                    readers.push(
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, || self.source.read_ranges_at(batch))?,
+                    );
+                }
+                for reader in readers {
+                    reader
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                }
+                Ok::<_, std::io::Error>(())
+            })?;
+        } else {
+            for batch in ranges.chunks_mut(IO_BATCH_GROUPS) {
+                self.source.read_ranges_at(batch)?;
+            }
+        }
         for (page, chunk) in sec3_bytes.chunks(page_bytes).enumerate() {
             self.check_page_crc(&self.offsets_pages, page, chunk, "color set offsets")?;
             self.offsets_pages.verified.mark_verified(page);
         }
-        for (page, chunk) in sec4_slice.chunks(page_bytes).enumerate() {
+        for (page, chunk) in data.chunks(page_bytes).enumerate() {
             self.check_page_crc(&self.color_sets_pages, page, chunk, "color set")?;
             self.color_sets_pages.verified.mark_verified(page);
         }
@@ -1329,14 +1360,6 @@ impl SeedFile {
                 off64.extend_from_slice(&decoded_block[1..]);
             }
         }
-        // Keep only section 4 payload bytes; section 3 is dropped immediately.
-        let data = if sec4_start == 0 {
-            combined.truncate(sec4_len);
-            combined.shrink_to_fit();
-            combined
-        } else {
-            sec4_slice.to_vec()
-        };
         let offsets = if use_u32 {
             ColorOffsetTable::U32(off32)
         } else {
@@ -1352,6 +1375,35 @@ impl SeedFile {
     /// The byte range of one section (`0..9`) in the seeds file.
     pub(crate) fn section_range(&self, index: usize) -> Range<u64> {
         self.sections[index].clone()
+    }
+
+    fn hot_colors(&self, count: usize) -> Option<&PinnedColors> {
+        if let Some(colors) = self.pinned_colors.get() {
+            return colors.as_ref();
+        }
+        if self.source.read_cost() == ReadCost::Local {
+            return None;
+        }
+        let count = count as u64;
+        let previous = self.color_reads.fetch_add(count, Ordering::Relaxed);
+        if count < 16 && previous.saturating_add(count) < 64 {
+            return None;
+        }
+        self.pinned_colors
+            .get_or_init(|| {
+                let room = crate::cli::memory::free_room()? / 16;
+                let bytes = self.sections[3..5]
+                    .iter()
+                    .map(|s| s.end - s.start)
+                    .sum::<u64>();
+                let offsets = self.multi_color_sets.saturating_add(1).saturating_mul(4);
+                if bytes > 128 << 20 || bytes.saturating_add(offsets) > room {
+                    return None;
+                }
+                // An optional whole-section read can fail outside the requested sets.
+                self.extract_pinned_colors().ok()
+            })
+            .as_ref()
     }
 
     /// Reads the color sets with these ids. Singletons (`id < entries`) are answered directly in
@@ -1383,6 +1435,15 @@ impl SeedFile {
         }
         let multis = &ids[split..];
         if multis.is_empty() {
+            return Ok(read);
+        }
+        if let Some(pinned) = self.hot_colors(multis.len()) {
+            self.source.version()?;
+            for &id in multis {
+                pinned.decode_into(id, &mut read.entries)?;
+                read.ids.push(id);
+                read.starts.push(read.entries.len());
+            }
             return Ok(read);
         }
         let mut blocks: Vec<u64> = multis
@@ -2392,6 +2453,75 @@ fn decode_bitmap(bitmap: &[u8], entries: u64, out: &mut Vec<u32>) -> Option<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NetworkFile(Arc<dyn ReadAt>, ReadCost);
+
+    impl ReadAt for NetworkFile {
+        fn size(&self) -> u64 {
+            self.0.size()
+        }
+
+        fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+            self.0.read_exact_at(offset, buffer)
+        }
+
+        fn read_cost(&self) -> ReadCost {
+            self.1
+        }
+    }
+
+    #[test]
+    fn lazy_colors_match() {
+        use crate::test_support::{random_bases, rng, test_shard};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut random = rng(33);
+        let mut entries = vec![Vec::new(); 18];
+        for index in 1..entries.len() {
+            let shared = random_bases(&mut random, 600);
+            entries[0].push(shared.clone());
+            entries[index].push(shared);
+        }
+        let shard = test_shard(directory.path(), &entries);
+        let local = shard.seed_file();
+        let open = || {
+            SeedFile::open(Arc::new(NetworkFile(
+                local.source.clone(),
+                ReadCost::Network,
+            )))
+            .unwrap()
+        };
+        let ids = (18..34)
+            .map(ColorSetId)
+            .chain([ColorSetId(0), ColorSetId(18)]);
+        let expected = local.read_color_sets(ids.clone()).unwrap();
+        let file = open();
+        for _ in 0..63 {
+            let set = file.read_color_sets([ColorSetId(18)]).unwrap();
+            assert_eq!(
+                set.entries(ColorSetId(18)),
+                expected.entries(ColorSetId(18))
+            );
+        }
+        assert!(file.pinned_colors.get().is_none());
+        file.read_color_sets([ColorSetId(18)]).unwrap();
+        assert!(matches!(file.pinned_colors.get(), Some(Some(_))));
+        let remote = SeedFile::open(Arc::new(NetworkFile(
+            local.source.clone(),
+            ReadCost::Request,
+        )))
+        .unwrap();
+        remote.read_color_sets((18..33).map(ColorSetId)).unwrap();
+        assert!(remote.pinned_colors.get().is_none());
+        for source in [file, open(), remote] {
+            let read = source.read_color_sets(ids.clone()).unwrap();
+            assert!(matches!(source.pinned_colors.get(), Some(Some(_))));
+            assert_eq!(read.ids, expected.ids);
+            assert_eq!(read.starts, expected.starts);
+            assert_eq!(read.entries, expected.entries);
+        }
+        assert!(local.pinned_colors.get().is_none());
+    }
 
     #[test]
     fn overflow_probes_agree() {

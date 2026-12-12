@@ -5,7 +5,7 @@
 mod error;
 mod hit_table;
 mod index;
-mod memory;
+pub(crate) mod memory;
 mod rule;
 mod screen;
 mod search;

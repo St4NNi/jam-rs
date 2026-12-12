@@ -71,7 +71,7 @@ fn budget_of(available: Option<u64>, searches: usize) -> u64 {
 
 /// The RAM available to the process: the lowest limit of its cgroup and the cgroups above it,
 /// or the RAM the machine has available, whichever is less.
-pub(super) fn available() -> Option<u64> {
+pub(crate) fn available() -> Option<u64> {
     lowest_of(|text| cgroup_limit(text, Path::new(ROOT)))
 }
 
@@ -183,7 +183,7 @@ pub(super) fn dynamic_align_budget(taken: u64, searches: usize) -> u64 {
 
 /// The RAM free now for the process: the room of its cgroup, or the RAM the machine has
 /// available, whichever is less.
-pub(super) fn free_room() -> Option<u64> {
+pub(crate) fn free_room() -> Option<u64> {
     lowest_of(|text| cgroup_room(text, Path::new(ROOT)))
 }
 
