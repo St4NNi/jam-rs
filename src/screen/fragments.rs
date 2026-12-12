@@ -6,8 +6,8 @@
 use super::ScreenError;
 use super::batch::{Batch, Piece};
 use super::dedup::{
-    AnchorBudget, DedupPlan, KmerScratch, LocatedCandidate, MemoryAdmission, MemoryPermit,
-    WindowPlan, build_shared_plan, prepared_bytes_upper, verify_trimmed_projection,
+    AnchorBudget, DedupPlan, LocatedCandidate, MemoryAdmission, MemoryPermit, WindowPlan,
+    build_shared_plan, prepared_bytes_upper, verify_trimmed_projection,
 };
 use super::turn::{slice_alignment, swap_roles};
 use crate::FastMap;
@@ -161,7 +161,6 @@ pub(super) struct PendingBatchRetries {
 #[derive(Default)]
 pub(super) struct BatchScratch {
     pub table: TableScratch,
-    pub kmer: KmerScratch,
 }
 
 /// Result of running stage 2 and the first stage-3 pass for one batch inside the Rayon pool.
@@ -261,7 +260,6 @@ impl BatchAlignment<'_> {
             self.low_complexity_walks,
             self.dedup_windows,
             self.anchor_budget,
-            &mut scratch.kmer,
             self.control,
         )?;
         let mut jobs: Vec<Stage3Job> = Vec::with_capacity(located.len());
@@ -390,7 +388,7 @@ impl BatchAlignment<'_> {
         }
         drop(group_outcomes);
         drop(unique_outcomes);
-        plan.recycle(&mut scratch.kmer);
+        drop(plan);
 
         // Any candidate whose representative widened, hit a limit, or failed zero-loss safety
         // checks falls back to independent alignment in parallel for 100% zero loss.
@@ -658,10 +656,10 @@ impl BatchAlignment<'_> {
         let frag_bytes: usize = fragments.iter().map(fragment_bytes).sum();
         let window_len = (range.end - range.start) as usize;
         let no_walks = !plan.params.low_complexity_walks
-            && plan.params.allow_trim_and_empty
-            && plan.kmer_set.as_ref().is_some_and(|ks| {
+            && plan.params.allow_trimming
+            && plan.bounds.as_ref().is_some_and(|bounds| {
                 let bound = (window_len / plan.params.stride as usize + 1)
-                    .saturating_mul(ks.max_occurrences());
+                    .saturating_mul(bounds.max_occurrences);
                 anchor_bytes_for(bound, plan.params.min_anchors) <= CHAINING_BYTES
             });
         Ok(SingleWindowOutcome::Ok {

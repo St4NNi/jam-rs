@@ -161,13 +161,8 @@ fn max_budget_anchors(min_anchors: u32, max_examined: u64) -> usize {
     lo
 }
 
-/// Maximum batch query length for which `BatchKmerSet` is built (2 Mbp, keeping table memory
-/// bounded even when callers pass very large `batch_bases`). Larger batches still use exact
-/// all-window deduplication without flank trimming.
-const MAX_KMER_SET_QUERY_BASES: u64 = 2 << 20;
-
-/// Empty sentinel key in `BatchKmerSet` (valid because `a <= 31`, so 2-bit k-mers use <= 62 bits).
-const EMPTY_KEY: u64 = u64::MAX;
+/// Larger batches use exact whole-window deduplication without flank trimming.
+const MAX_TRIM_BASES: u64 = 2 << 20;
 
 /// Process-wide admission controller bounding concurrent stage-3 limit-raising retries across all
 /// assemblies and batches in a `Screener`.
@@ -284,25 +279,6 @@ pub(super) struct LocatedCandidate {
     pub packed: PackedSequence,
 }
 
-/// Largest slot-table capacity retained in `KmerScratch` (4 Mi slots).
-const MAX_RECYCLED_SLOTS: usize = 4 << 20;
-
-/// Reusable buffers for [`BatchKmerSet`] across batches, avoiding oversize `mmap`/`munmap` churn.
-#[derive(Default)]
-pub(super) struct KmerScratch {
-    keys: Vec<u64>,
-    meta: Vec<KmerMeta>,
-    filter: Vec<u64>,
-}
-
-/// Per-k-mer query span and occurrence count stored parallel to `BatchKmerSet::keys`.
-#[derive(Clone, Copy, Default)]
-struct KmerMeta {
-    min_q: u32,
-    max_q: u32,
-    count: u32,
-}
-
 /// Summary of matching `a`-mers inside a window's `[hit_lo..hit_hi]` slice.
 struct HitSliceStats {
     anchor_count: usize,
@@ -310,85 +286,32 @@ struct HitSliceStats {
     q_hit_hi: u64,
 }
 
-/// Fast L2-filtered open-addressing set of all canonical anchor `a`-mers of a batch query
-/// (including low-complexity `a`-mers when `low_complexity_walks` is enabled), storing per-k-mer
-/// occurrence multiplicity and query position span for zero-loss flank isolation.
-pub(super) struct BatchKmerSet {
-    a: u8,
-    stride: u8,
-    max_silent_acgt_run: u64,
-    max_silent_strided_run: u64,
-    max_occurrences: usize,
-    filter: Vec<u64>,
-    filter_shift: u32,
-    keys: Vec<u64>,
-    slot_shift: u32,
-    slot_mask: usize,
-    meta: Vec<KmerMeta>,
+/// Batch-wide limits for trimming and empty-window proofs. The query owns the k-mer tables.
+pub(super) struct BatchBounds {
+    max_silent_run: u64,
+    max_stride_run: u64,
+    pub max_occurrences: usize,
+    include_low: bool,
 }
 
-impl BatchKmerSet {
-    /// Builds the exact `a`-mer set for `query`, or returns `None` when flank trimming and empty
-    /// window skipping must be disabled (circular query, periodic query, or oversized batch).
-    #[cfg(test)]
-    pub fn build(
-        query: &PreparedQuery,
-        config: &AlignStageConfig,
-        low_complexity_walks: bool,
-    ) -> Option<Self> {
-        Self::build_into(
-            query,
-            config,
-            low_complexity_walks,
-            &mut KmerScratch::default(),
-        )
-    }
-
-    /// As `build`, reusing `scratch` table allocations across consecutive batches.
-    pub fn build_into(
-        query: &PreparedQuery,
-        config: &AlignStageConfig,
-        low_complexity_walks: bool,
-        scratch: &mut KmerScratch,
-    ) -> Option<Self> {
-        let query_len = query.length();
-        if query.circular() || query_len > MAX_KMER_SET_QUERY_BASES {
+impl BatchBounds {
+    pub fn build(query: &PreparedQuery, include_low: bool) -> Option<Self> {
+        let table = query.table();
+        if query.circular() || query.length() > MAX_TRIM_BASES || table.is_periodic() {
             return None;
         }
         let bases = query.bases();
-        let a = config.anchors.a;
+        let a = table.anchors().a;
         let a_usize = usize::from(a);
-        if query.table().is_periodic() {
-            return None;
-        }
-
-        let max_keys = bases.len().saturating_sub(a_usize.saturating_sub(1));
-        let slots = max_keys.saturating_mul(2).next_power_of_two().max(16);
-        let slot_mask = slots - 1;
-        let slot_shift = 64 - slots.trailing_zeros();
-        let filter_bits = slots.saturating_mul(4).max(1024);
-        let filter_words = filter_bits / 64;
-        let filter_shift = 64 - filter_bits.trailing_zeros();
-
-        let mut keys = std::mem::take(&mut scratch.keys);
-        keys.clear();
-        keys.resize(slots, EMPTY_KEY);
-        let mut meta = std::mem::take(&mut scratch.meta);
-        meta.clear();
-        meta.resize(slots, KmerMeta::default());
-        let mut filter = std::mem::take(&mut scratch.filter);
-        filter.clear();
-        filter.resize(filter_words, 0u64);
-        let stride = usize::from(config.anchors.stride);
-        let mut max_occurrences = 0usize;
-        let mut max_silent_acgt_run = 0u64;
-        let mut max_silent_strided_run = 0u64;
-        let mut silent_phase = vec![0usize; stride];
-
-        // Scan each clean ACGT run of `bases` to populate the exact k-mer table,
-        // `max_silent_acgt_run` (longest clean ACGT stretch containing no indexed a-mer), and
-        // `max_silent_strided_run` (longest clean ACGT stretch missing indexed a-mers on at least
-        // one stride phase).
+        let stride = usize::from(table.anchors().stride);
+        let max_occurrences = query.low_table().filter(|_| include_low).map_or_else(
+            || table.max_occurrences(),
+            |low| table.combined_maximum(low),
+        );
+        let mut max_silent_run = 0u64;
+        let mut max_stride_run = 0u64;
+        // A power-of-two u8 stride has at most 128 phases.
+        let silent_phase = &mut [0usize; 128][..stride];
         let mut start = 0;
         while start < bases.len() {
             let rel_end = find_non_acgt(&bases[start..]);
@@ -400,163 +323,73 @@ impl BatchKmerSet {
             let run = &bases[start..end];
             if run.len() < a_usize {
                 let run_len = run.len() as u64;
-                max_silent_acgt_run = max_silent_acgt_run.max(run_len);
-                max_silent_strided_run = max_silent_strided_run.max(run_len);
+                max_silent_run = max_silent_run.max(run_len);
+                max_stride_run = max_stride_run.max(run_len);
             } else {
                 let mut silent_start = 0usize;
                 silent_phase.fill(0);
                 kmers(run, a, |kmer| {
-                    if !low_complexity_walks && !query.table().has_forward(kmer.forward) {
+                    if !include_low && !table.has_forward(kmer.forward) {
                         return;
                     }
                     let silent_end = kmer.position + a_usize - 1;
-                    max_silent_acgt_run =
-                        max_silent_acgt_run.max((silent_end - silent_start) as u64);
+                    max_silent_run = max_silent_run.max((silent_end - silent_start) as u64);
                     silent_start = kmer.position + 1;
 
                     let phase = kmer.position & (stride - 1);
-                    max_silent_strided_run =
-                        max_silent_strided_run.max((silent_end - silent_phase[phase]) as u64);
+                    max_stride_run = max_stride_run.max((silent_end - silent_phase[phase]) as u64);
                     silent_phase[phase] = kmer.position + 1;
-
-                    let abs_q = (start + kmer.position) as u32;
-                    let canon = kmer.canonical();
-                    // A palindrome has forward == reverse and receives both a forward and a
-                    // reverse occurrence in `QueryTable`, matching `QueryTable::multiplicity`.
-                    let weight = if kmer.forward == kmer.reverse {
-                        2u32
-                    } else {
-                        1u32
-                    };
-                    let hash = jamhash::jamhash_u64(canon);
-                    let bit = (hash >> filter_shift) as usize;
-                    filter[bit >> 6] |= 1u64 << (bit & 63);
-                    let mut slot = (hash >> slot_shift) as usize;
-                    loop {
-                        let current = keys[slot];
-                        if current == EMPTY_KEY {
-                            keys[slot] = canon;
-                            meta[slot] = KmerMeta {
-                                min_q: abs_q,
-                                max_q: abs_q,
-                                count: weight,
-                            };
-                            max_occurrences = max_occurrences.max(weight as usize);
-                            break;
-                        }
-                        if current == canon {
-                            let entry = &mut meta[slot];
-                            entry.min_q = entry.min_q.min(abs_q);
-                            entry.max_q = entry.max_q.max(abs_q);
-                            entry.count = entry.count.saturating_add(weight);
-                            max_occurrences = max_occurrences.max(entry.count as usize);
-                            break;
-                        }
-                        slot = (slot + 1) & slot_mask;
-                    }
                 });
-                max_silent_acgt_run = max_silent_acgt_run.max((run.len() - silent_start) as u64);
-                for &phase_start in &silent_phase {
-                    max_silent_strided_run =
-                        max_silent_strided_run.max((run.len() - phase_start) as u64);
+                max_silent_run = max_silent_run.max((run.len() - silent_start) as u64);
+                for &phase_start in silent_phase.iter() {
+                    max_stride_run = max_stride_run.max((run.len() - phase_start) as u64);
                 }
             }
             start = end + 1;
         }
 
         Some(Self {
-            a,
-            stride: config.anchors.stride,
-            max_silent_acgt_run,
-            max_silent_strided_run,
+            max_silent_run,
+            max_stride_run,
             max_occurrences,
-            filter,
-            filter_shift,
-            keys,
-            slot_shift,
-            slot_mask,
-            meta,
+            include_low,
         })
     }
 
-    /// Returns table buffers to `scratch` for reuse by the next batch when within the cap.
-    pub(super) fn recycle(self, scratch: &mut KmerScratch) {
-        if self.keys.capacity() <= MAX_RECYCLED_SLOTS {
-            scratch.keys = self.keys;
-            scratch.meta = self.meta;
-            scratch.filter = self.filter;
-        }
-    }
-
-    #[inline(always)]
-    pub(super) fn max_occurrences(&self) -> usize {
-        self.max_occurrences
-    }
-
-    #[inline(always)]
-    fn contains(&self, canon: u64) -> bool {
-        let hash = jamhash::jamhash_u64(canon);
-        let bit = (hash >> self.filter_shift) as usize;
-        if (self.filter[bit >> 6] >> (bit & 63)) & 1 == 0 {
-            return false;
-        }
-        let mut slot = (hash >> self.slot_shift) as usize;
-        loop {
-            let key = self.keys[slot];
-            if key == canon {
-                return true;
-            }
-            if key == EMPTY_KEY {
-                return false;
-            }
-            slot = (slot + 1) & self.slot_mask;
-        }
-    }
-
-    #[inline(always)]
-    fn lookup(&self, canon: u64) -> Option<KmerMeta> {
-        let hash = jamhash::jamhash_u64(canon);
-        let bit = (hash >> self.filter_shift) as usize;
-        if (self.filter[bit >> 6] >> (bit & 63)) & 1 == 0 {
-            return None;
-        }
-        let mut slot = (hash >> self.slot_shift) as usize;
-        loop {
-            let key = self.keys[slot];
-            if key == canon {
-                return Some(self.meta[slot]);
-            }
-            if key == EMPTY_KEY {
-                return None;
-            }
-            slot = (slot + 1) & self.slot_mask;
-        }
+    fn low<'a>(&self, query: &'a PreparedQuery) -> Option<&'a QueryTable> {
+        query.low_table().filter(|_| self.include_low)
     }
 
     /// Finds the leftmost start `hit_lo` and rightmost exclusive end `hit_hi` of any `a`-mer in
     /// `window` present in this batch query set, scanning inward from both ends so interior bases
     /// are never probed. Returns `None` when `window` contains zero matching `a`-mers.
-    pub(super) fn find_hit_bounds(&self, window: &[u8]) -> Option<(usize, usize)> {
-        let a = usize::from(self.a);
+    pub(super) fn find_hit_bounds(
+        &self,
+        query: &PreparedQuery,
+        window: &[u8],
+    ) -> Option<(usize, usize)> {
+        let table = query.table();
+        let low = self.low(query);
+        let contains = |key| table.has_kmer(key) || low.is_some_and(|table| table.has_kmer(key));
+        let a = usize::from(table.anchors().a);
         if window.len() < a {
             return None;
         }
         let mask = (1u64 << (2 * a)) - 1;
-        let rev_shift = 2 * (a - 1);
+        let shift = 2 * (a - 1);
 
         // Forward scan: stop at the very first matching a-mer.
         let mut hit_lo: Option<usize> = None;
-        let (mut fwd, mut rev, mut bases) = (0u64, 0u64, 0usize);
+        let (mut forward, mut bases) = (0u64, 0usize);
         for (i, &byte) in window.iter().enumerate() {
             let Some(code) = base_code(byte) else {
                 bases = 0;
                 continue;
             };
             let code = u64::from(code);
-            fwd = ((fwd << 2) | code) & mask;
-            rev = (rev >> 2) | ((3 - code) << rev_shift);
+            forward = ((forward << 2) | code) & mask;
             bases += 1;
-            if bases >= a && self.contains(fwd.min(rev)) {
+            if bases >= a && contains(forward) {
                 hit_lo = Some(i + 1 - a);
                 break;
             }
@@ -565,19 +398,17 @@ impl BatchKmerSet {
 
         // Backward scan from `window.len() - 1` down to `hit_lo`: stop at the first matching
         // a-mer from the right (guaranteed to succeed at latest at `hit_lo`).
-        let (mut fwd, mut rev, mut bases) = (0u64, 0u64, 0usize);
+        let (mut forward, mut bases) = (0u64, 0usize);
         for i in (hit_lo..window.len()).rev() {
             let Some(code) = base_code(window[i]) else {
-                fwd = 0;
-                rev = 0;
+                forward = 0;
                 bases = 0;
                 continue;
             };
             let code = u64::from(code);
-            fwd = (fwd >> 2) | (code << rev_shift);
-            rev = ((rev << 2) | (3 - code)) & mask;
+            forward = (forward >> 2) | (code << shift);
             bases += 1;
-            if bases >= a && self.contains(fwd.min(rev)) {
+            if bases >= a && contains(forward) {
                 return Some((hit_lo, i + a));
             }
         }
@@ -587,20 +418,30 @@ impl BatchKmerSet {
 
     /// Scans `hit_slice` (window slice `hit_lo..hit_hi`) to compute the exact strided anchor count
     /// and `[q_hit_lo..q_hit_hi]` query span covered by matching `a`-mers.
-    fn hit_slice_stats(&self, hit_slice: &[u8], hit_lo: usize) -> HitSliceStats {
-        let stride = usize::from(self.stride);
-        let a = u64::from(self.a);
+    fn hit_slice_stats(
+        &self,
+        query: &PreparedQuery,
+        hit_slice: &[u8],
+        hit_lo: usize,
+    ) -> HitSliceStats {
+        let table = query.table();
+        let low = self.low(query);
+        let stride = usize::from(table.anchors().stride);
+        let a = u64::from(table.anchors().a);
         let mut anchor_count = 0usize;
         let mut q_hit_lo = u64::MAX;
         let mut q_hit_hi = 0u64;
 
-        kmers(hit_slice, self.a, |kmer| {
-            if let Some(m) = self.lookup(kmer.canonical()) {
-                q_hit_lo = q_hit_lo.min(u64::from(m.min_q));
-                q_hit_hi = q_hit_hi.max(u64::from(m.max_q) + a);
-                let start = hit_lo + kmer.position;
-                if start.is_multiple_of(stride) {
-                    anchor_count = anchor_count.saturating_add(m.count as usize);
+        kmers(hit_slice, table.anchors().a, |kmer| {
+            for (first, last, count) in table
+                .kmer_span(kmer.forward)
+                .into_iter()
+                .chain(low.and_then(|table| table.kmer_span(kmer.forward)))
+            {
+                q_hit_lo = q_hit_lo.min(u64::from(first));
+                q_hit_hi = q_hit_hi.max(u64::from(last) + a);
+                if (hit_lo + kmer.position).is_multiple_of(stride) {
+                    anchor_count = anchor_count.saturating_add(count);
                 }
             }
         });
@@ -954,14 +795,14 @@ pub(super) struct DedupParams {
     pub narrow_0: u64,
     pub m_static: u64,
     pub core_margin: u64,
-    pub max_silent_acgt_run: u64,
+    pub max_silent_run: u64,
     pub max_examined: u64,
     pub max_budget_anchors: usize,
     pub min_chain_identity: f64,
     pub low_complexity_walks: bool,
-    pub allow_trim_and_empty: bool,
-    pub allow_chain_isolated_trim: bool,
-    pub allow_chain_isolated_flanks: bool,
+    pub allow_trimming: bool,
+    pub allow_chain_trim: bool,
+    pub allow_isolated_flanks: bool,
 }
 
 impl DedupParams {
@@ -969,7 +810,7 @@ impl DedupParams {
         query: &PreparedQuery,
         config: &AlignStageConfig,
         low_complexity_walks: bool,
-        kmer_set: Option<&BatchKmerSet>,
+        bounds: Option<&BatchBounds>,
     ) -> Self {
         let a = u64::from(config.anchors.a);
         let stride = u64::from(config.anchors.stride);
@@ -992,10 +833,10 @@ impl DedupParams {
             .saturating_add(max_band)
             .saturating_add(a)
             .saturating_add(1);
-        let allow_trim_and_empty = kmer_set.is_some();
-        let max_silent_acgt_run = kmer_set.map_or(u64::MAX, |ks| ks.max_silent_acgt_run);
-        let max_silent_strided_run = kmer_set.map_or(u64::MAX, |ks| ks.max_silent_strided_run);
-        let core_margin = if !allow_trim_and_empty {
+        let allow_trimming = bounds.is_some();
+        let max_silent_run = bounds.map_or(u64::MAX, |bounds| bounds.max_silent_run);
+        let max_stride_run = bounds.map_or(u64::MAX, |bounds| bounds.max_stride_run);
+        let core_margin = if !allow_trimming {
             u64::MAX
         } else if low_complexity_walks {
             m_static
@@ -1007,17 +848,16 @@ impl DedupParams {
                 .saturating_add(drift_margin)
                 .saturating_add(a)
                 .saturating_add(1)
-                .max(max_silent_acgt_run.saturating_add(1));
+                .max(max_silent_run.saturating_add(1));
             m_static.min(post_margin)
         };
-        let allow_chain_isolated_trim = allow_trim_and_empty
+        let allow_chain_trim = allow_trimming
             && !low_complexity_walks
             && query.table().fewest_anchors() >= 2
             && chain_lowest_score(query.table()) > i64::from(config.anchors.a);
-        let allow_chain_isolated_flanks = allow_chain_isolated_trim
+        let allow_isolated_flanks = allow_chain_trim
             && (core_margin >= m_static
-                || (max_silent_strided_run < core_margin
-                    && max_silent_strided_run < u64::from(max_gap)));
+                || (max_stride_run < core_margin && max_stride_run < u64::from(max_gap)));
         Self {
             a,
             stride,
@@ -1032,14 +872,14 @@ impl DedupParams {
             narrow_0,
             m_static,
             core_margin,
-            max_silent_acgt_run,
+            max_silent_run,
             max_examined: config.max_examined,
             max_budget_anchors: max_budget_anchors(min_anchors, config.max_examined),
             min_chain_identity: config.min_chain_identity,
             low_complexity_walks,
-            allow_trim_and_empty,
-            allow_chain_isolated_trim,
-            allow_chain_isolated_flanks,
+            allow_trimming,
+            allow_chain_trim,
+            allow_isolated_flanks,
         }
     }
 }
@@ -1159,16 +999,7 @@ pub(super) struct DedupPlan {
     cached_bytes: usize,
     anchor_budget: Option<Arc<AnchorBudget>>,
     pub params: DedupParams,
-    pub kmer_set: Option<BatchKmerSet>,
-}
-
-impl DedupPlan {
-    /// Returns the batch k-mer set buffers to `scratch` before dropping the plan.
-    pub(super) fn recycle(mut self, scratch: &mut KmerScratch) {
-        if let Some(kmer_set) = self.kmer_set.take() {
-            kmer_set.recycle(scratch);
-        }
-    }
+    pub bounds: Option<BatchBounds>,
 }
 
 impl Drop for DedupPlan {
@@ -1336,7 +1167,7 @@ pub(super) fn verify_trimmed_projection(
     need_trimmed_check: bool,
 ) -> Result<(bool, bool), ScreenError> {
     let params = &plan.params;
-    let kmer_set = plan.kmer_set.as_ref();
+    let bounds = plan.bounds.as_ref();
     let (slice_lo, slice_hi) = if rep.chain_isolated {
         (rep.core_lo, rep.core_hi)
     } else {
@@ -1357,22 +1188,23 @@ pub(super) fn verify_trimmed_projection(
 
     // Determine whether dense walks are guaranteed absent (`query.low == None` and
     // `dense_above == None`).
-    let no_walks = if !params.allow_trim_and_empty || params.low_complexity_walks {
+    let no_walks = if !params.allow_trimming || params.low_complexity_walks {
         false
     } else if rep.chain_isolated {
         // `scan_window` scanned all strided anchors of `rep`'s full window and verified
         // `anchor_bytes_for(total_anchors, min_anchors) <= CHAINING_BYTES` with
         // `!low_complexity_walks`, so `dense_above == None` and `query.low == None`.
         true
-    } else if let Some(ks) = kmer_set {
+    } else if let Some(bounds) = bounds {
         let hit_span = rep.hit_hi.saturating_sub(rep.hit_lo);
-        let bound = (hit_span / params.stride as usize + 1).saturating_mul(ks.max_occurrences);
+        let bound = (hit_span / params.stride as usize + 1).saturating_mul(bounds.max_occurrences);
         if anchor_bytes_for(bound, params.min_anchors) <= CHAINING_BYTES {
             true
         } else {
             load_slice_buf(&mut cached_slice_buf)?;
             let slice_buf = cached_slice_buf.as_deref().unwrap_or(&[]);
-            let stats = cached_stats.get_or_insert_with(|| ks.hit_slice_stats(slice_buf, slice_lo));
+            let stats = cached_stats
+                .get_or_insert_with(|| bounds.hit_slice_stats(query, slice_buf, slice_lo));
             anchor_bytes_for(stats.anchor_count, params.min_anchors) <= CHAINING_BYTES
         }
     } else {
@@ -1382,7 +1214,7 @@ pub(super) fn verify_trimmed_projection(
     if !need_trimmed_check {
         return Ok((false, no_walks));
     }
-    if !params.allow_trim_and_empty || align_work.widenings > 0 || limited.is_some() {
+    if !params.allow_trimming || align_work.widenings > 0 || limited.is_some() {
         return Ok((false, no_walks));
     }
 
@@ -1399,15 +1231,15 @@ pub(super) fn verify_trimmed_projection(
     // Case 4A: Unconditional static proof (`core_margin >= query_len + max_band + a + 1`).
     if params.core_margin >= params.m_static {
         return Ok((
-            !rep.chain_isolated || (no_walks && params.allow_chain_isolated_trim),
+            !rep.chain_isolated || (no_walks && params.allow_chain_trim),
             no_walks,
         ));
     }
 
     // Case 4B: Post-alignment tight proof when `core_margin < m_static`.
     if !no_walks
-        || params.core_margin <= params.max_silent_acgt_run
-        || (rep.chain_isolated && !params.allow_chain_isolated_flanks)
+        || params.core_margin <= params.max_silent_run
+        || (rep.chain_isolated && !params.allow_isolated_flanks)
     {
         return Ok((false, no_walks));
     }
@@ -1426,7 +1258,7 @@ pub(super) fn verify_trimmed_projection(
     {
         return Ok((false, no_walks));
     }
-    let Some(ks) = kmer_set else {
+    let Some(bounds) = bounds else {
         return Ok((false, no_walks));
     };
     load_slice_buf(&mut cached_slice_buf)?;
@@ -1453,7 +1285,8 @@ pub(super) fn verify_trimmed_projection(
         return Ok((true, no_walks));
     }
 
-    let stats = cached_stats.get_or_insert_with(|| ks.hit_slice_stats(slice_buf, slice_lo));
+    let stats =
+        cached_stats.get_or_insert_with(|| bounds.hit_slice_stats(query, slice_buf, slice_lo));
     let HitSliceStats {
         q_hit_lo, q_hit_hi, ..
     } = *stats;
@@ -1530,12 +1363,11 @@ pub(super) fn build_dedup_plan(
         enabled,
         MAX_DEDUP_REP_BYTES,
         &budget,
-        &mut KmerScratch::default(),
         control,
     )
 }
 
-/// As `build_dedup_plan`, sharing one nonblocking `anchor_budget` and reusing `scratch` buffers.
+/// As `build_dedup_plan`, sharing one nonblocking `anchor_budget`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_shared_plan(
     located: &[LocatedCandidate],
@@ -1544,7 +1376,6 @@ pub(super) fn build_shared_plan(
     low_complexity_walks: bool,
     enabled: bool,
     anchor_budget: &Arc<AnchorBudget>,
-    scratch: &mut KmerScratch,
     control: SearchControl<'_>,
 ) -> Result<DedupPlan, ScreenError> {
     build_plan_inner(
@@ -1555,7 +1386,6 @@ pub(super) fn build_shared_plan(
         enabled,
         MAX_DEDUP_REP_BYTES,
         anchor_budget,
-        scratch,
         control,
     )
 }
@@ -1580,7 +1410,6 @@ pub(super) fn build_dedup_plan_with_cap(
         enabled,
         max_rep_bytes,
         &budget,
-        &mut KmerScratch::default(),
         control,
     )
 }
@@ -1594,7 +1423,6 @@ fn build_plan_inner(
     enabled: bool,
     max_rep_bytes: usize,
     anchor_budget: &Arc<AnchorBudget>,
-    scratch: &mut KmerScratch,
     control: SearchControl<'_>,
 ) -> Result<DedupPlan, ScreenError> {
     let direct_all = |params: DedupParams| DedupPlan {
@@ -1605,7 +1433,7 @@ fn build_plan_inner(
         cached_bytes: 0,
         anchor_budget: None,
         params,
-        kmer_set: None,
+        bounds: None,
     };
 
     if !enabled || located.is_empty() || max_rep_bytes == 0 || config.keep_within_limits {
@@ -1700,8 +1528,8 @@ fn build_plan_inner(
         return Ok(direct_all(params));
     }
 
-    let kmer_set = BatchKmerSet::build_into(query, config, low_complexity_walks, scratch);
-    let params = DedupParams::new(query, config, low_complexity_walks, kmer_set.as_ref());
+    let bounds = BatchBounds::build(query, low_complexity_walks);
+    let params = DedupParams::new(query, config, low_complexity_walks, bounds.as_ref());
 
     // Pass 1: read each eligible window once using reusable per-worker scratch buffers, detect
     // zero-hit or zero-linkable empty windows, trim isolated silent or noise-only flanks, and
@@ -1717,7 +1545,7 @@ fn build_plan_inner(
                     win_ref,
                     can_skip_empty,
                     query,
-                    kmer_set.as_ref(),
+                    bounds.as_ref(),
                     &params,
                     scratch,
                     &anchor_guard,
@@ -1957,7 +1785,7 @@ fn build_plan_inner(
         cached_bytes,
         anchor_budget: (cached_bytes > 0).then(|| Arc::clone(anchor_budget)),
         params,
-        kmer_set,
+        bounds,
     })
 }
 
@@ -2031,7 +1859,7 @@ fn scan_window(
     mut win_ref: WindowRef,
     can_skip_empty: bool,
     query: &PreparedQuery,
-    kmer_set: Option<&BatchKmerSet>,
+    bounds: Option<&BatchBounds>,
     params: &DedupParams,
     scratch: &mut ScanScratch,
     anchor_guard: &BudgetGuard<'_>,
@@ -2045,7 +1873,7 @@ fn scan_window(
     let len = scratch.bases.len();
     let mut have_full_anchors = false;
 
-    let (eff_cut_left, eff_cut_right, stride_phase) = if let Some(ks) = kmer_set {
+    let (eff_cut_left, eff_cut_right, stride_phase) = if let Some(bounds) = bounds {
         let core_margin = usize::try_from(params.core_margin).unwrap_or(usize::MAX);
         let edge_reach = usize::try_from(params.edge_reach).unwrap_or(usize::MAX);
         let cut_margin = if params.low_complexity_walks {
@@ -2058,7 +1886,7 @@ fn scan_window(
         let mut fast_handled = false;
         let mut skip_chain_isolated = false;
         let mut fast_result = (win_ref.cut_left, win_ref.cut_right, 0u8);
-        if params.allow_chain_isolated_trim && params.allow_chain_isolated_flanks {
+        if params.allow_chain_trim && params.allow_isolated_flanks {
             scratch.anchors.clear();
             if find_subslice_anchors(
                 query.table(),
@@ -2203,7 +2031,7 @@ fn scan_window(
         if fast_handled {
             fast_result
         } else {
-            match ks.find_hit_bounds(&scratch.bases) {
+            match bounds.find_hit_bounds(query, &scratch.bases) {
                 None if can_skip_empty => {
                     return Ok(WindowScan::Empty { win_ref });
                 }
@@ -2238,9 +2066,8 @@ fn scan_window(
                     let mut eff_cut_right = if trim_right { false } else { win_ref.cut_right };
 
                     let can_try_chain_isolated = !skip_chain_isolated
-                        && params.allow_chain_isolated_trim
-                        && (can_skip_empty
-                            || (params.allow_chain_isolated_flanks && len >= core_margin));
+                        && params.allow_chain_trim
+                        && (can_skip_empty || (params.allow_isolated_flanks && len >= core_margin));
                     if can_try_chain_isolated {
                         scratch.anchors.clear();
                         if find_subslice_anchors(
@@ -2293,7 +2120,7 @@ fn scan_window(
                                     if can_skip_empty {
                                         return Ok(WindowScan::Empty { win_ref });
                                     }
-                                } else if params.allow_chain_isolated_flanks {
+                                } else if params.allow_isolated_flanks {
                                     let link_right_flank = len - link_hi;
                                     let chain_trim_left = link_lo >= core_margin
                                         && (!win_ref.cut_left || link_lo >= cut_margin);
@@ -2404,7 +2231,7 @@ mod tests {
                     low_complexity_walks,
                 )
                 .unwrap();
-                let ks = BatchKmerSet::build(&query, &config, low_complexity_walks).unwrap();
+                let bounds = BatchBounds::build(&query, low_complexity_walks).unwrap();
 
                 // Build windows with zero hits, forward hits, reverse hits, low-complexity hits,
                 // hits at edges, and interior N runs.
@@ -2442,11 +2269,15 @@ mod tests {
                 ];
 
                 for window in &windows {
-                    let got = ks.find_hit_bounds(window);
+                    let got = bounds.find_hit_bounds(&query, window);
                     let mut exp_lo = usize::MAX;
                     let mut exp_hi = 0usize;
                     kmers(window, a, |kmer| {
-                        if ks.contains(kmer.canonical()) {
+                        if query.table().kmer_span(kmer.forward).is_some()
+                            || query
+                                .low_table()
+                                .is_some_and(|low| low.kmer_span(kmer.forward).is_some())
+                        {
                             exp_lo = exp_lo.min(kmer.position);
                             exp_hi = exp_hi.max(kmer.position + usize::from(a));
                         }
@@ -2459,15 +2290,28 @@ mod tests {
     }
 
     #[test]
+    fn palindrome_weight() {
+        let mut config = AlignStageConfig::default();
+        config.anchors.a = 8;
+        let bases = b"ACGTACGTNACGTACGT";
+        let query = PreparedQuery::new(bases, false, &config).unwrap();
+        let bounds = BatchBounds::build(&query, true).unwrap();
+        let stats = bounds.hit_slice_stats(&query, &bases[..8], 0);
+        assert_eq!(bounds.max_occurrences, 4);
+        assert_eq!(stats.anchor_count, 4);
+        assert_eq!((stats.q_hit_lo, stats.q_hit_hi), (0, 17));
+    }
+
+    #[test]
     fn skips_periodic_circular() {
         let config = AlignStageConfig::default();
         let periodic = b"ACGT".repeat(40);
         let pq_periodic = PreparedQuery::new_for_walks(&periodic, false, &config, false).unwrap();
-        assert!(BatchKmerSet::build(&pq_periodic, &config, false).is_none());
+        assert!(BatchBounds::build(&pq_periodic, false).is_none());
 
         let normal = random_bases(&mut rng(0xc1cc), 500);
         let pq_circular = PreparedQuery::new_for_walks(&normal, true, &config, false).unwrap();
-        assert!(BatchKmerSet::build(&pq_circular, &config, false).is_none());
+        assert!(BatchBounds::build(&pq_circular, false).is_none());
     }
 
     #[test]
@@ -2652,10 +2496,10 @@ mod tests {
         .concat();
         let config = AlignStageConfig::default();
         let pq = PreparedQuery::new_for_walks(&query_bases, false, &config, false).unwrap();
-        let ks = BatchKmerSet::build(&pq, &config, false).unwrap();
-        assert!(ks.max_silent_acgt_run >= 90);
-        assert!(ks.max_silent_strided_run >= ks.max_silent_acgt_run);
-        assert!(ks.max_silent_strided_run < 160);
+        let bounds = BatchBounds::build(&pq, false).unwrap();
+        assert!(bounds.max_silent_run >= 90);
+        assert!(bounds.max_stride_run >= bounds.max_silent_run);
+        assert!(bounds.max_stride_run < 160);
     }
 
     #[test]

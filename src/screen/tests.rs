@@ -1447,8 +1447,8 @@ fn dedup_stride_phase_low_complexity_circular_and_limits_parity() {
     let circ_plan =
         build_dedup_plan(&make_cands(), &circ_q, &align_cfg, false, true, no_stop()).unwrap();
     // Exact full-window match (t1, t2) still deduplicates on circular queries, while empty skip
-    // and flank trimming are disabled (`kmer_set == None`).
-    assert!(circ_plan.kmer_set.is_none());
+    // and flank trimming are disabled (`bounds == None`).
+    assert!(circ_plan.bounds.is_none());
     assert_eq!(circ_plan.groups.len(), 1);
     assert!(circ_plan.direct_candidates[2]);
 
@@ -3401,7 +3401,7 @@ fn acceptance_filter_exact_ratios_and_mosaic_rebuilding() {
 
 /// Realistic multi-Mbp bacterial assembly test (1.6 Mbp single batch) where random stray 15-mer
 /// matches hit every unique outer flank of a mosaic plasmid family (both forward and reverse
-/// strands), causing raw `BatchKmerSet::find_hit_bounds` to fail to trim flanks while
+/// strands), causing raw `BatchBounds::find_hit_bounds` to fail to trim flanks while
 /// chain-isolated flank dedup trims both flanks, verifies `(true, true)`, reuses followers, and
 /// produces 100% byte-identical output to `dedup_windows = false`.
 #[test]
@@ -3545,14 +3545,14 @@ fn dedup_chain_isolated_flanks_multi_mbp_bacterial_batch_reused_and_parity() {
         })
         .collect();
     let plan = build_dedup_plan(&cands, &pq, &align_cfg, false, true, no_stop()).unwrap();
-    let ks = plan.kmer_set.as_ref().expect("batch fits BatchKmerSet");
+    let bounds = plan.bounds.as_ref().expect("batch fits BatchBounds");
     let core_margin = plan.params.core_margin as usize;
     assert!(plan.params.core_margin < plan.params.m_static);
 
     // Confirm raw `find_hit_bounds` fails to trim flanks due to random background 15-mer noise.
     let mut raw_untrimmed_flanks = 0usize;
     for (_, seq) in &entries {
-        let (hit_lo, hit_hi) = ks.find_hit_bounds(seq).expect("window has hits");
+        let (hit_lo, hit_hi) = bounds.find_hit_bounds(&pq, seq).expect("window has hits");
         if hit_lo < core_margin || seq.len() - hit_hi < core_margin {
             raw_untrimmed_flanks += 1;
         }
@@ -3750,7 +3750,7 @@ fn dedup_chain_isolated_adversarial_linkable_outer_anchors_preserved() {
         })
         .collect();
     let plan = build_dedup_plan(&cands, &pq, &align_cfg, false, true, no_stop()).unwrap();
-    assert!(plan.params.allow_chain_isolated_flanks);
+    assert!(plan.params.allow_isolated_flanks);
     // `rep` (0) and `fol_clean` (2) share the trimmed core; `fol_pair` (1) MUST NOT trim past
     // its linkable pair at `[400..615]` and MUST remain outside their group.
     assert_eq!(plan.groups.len(), 1);
@@ -3812,7 +3812,7 @@ fn dedup_chain_isolated_adversarial_linkable_outer_anchors_preserved() {
 }
 
 /// Verifies that windows with only isolated non-linkable stray `a`-mers (so raw
-/// `BatchKmerSet::find_hit_bounds` returns `Some`) are classified as `WindowPlan::Empty` by
+/// `BatchBounds::find_hit_bounds` returns `Some`) are classified as `WindowPlan::Empty` by
 /// chain-isolated scanning and match `dedup_windows = false` bit-for-bit.
 #[test]
 fn dedup_chain_isolated_zero_linkable_window_skipped_with_exact_parity() {
@@ -3864,9 +3864,9 @@ fn dedup_chain_isolated_zero_linkable_window_skipped_with_exact_parity() {
         packed: shard.packed(0).unwrap(),
     }];
     let plan = build_dedup_plan(&cands, &pq, &align_cfg, false, true, no_stop()).unwrap();
-    let ks = plan.kmer_set.as_ref().unwrap();
+    let bounds = plan.bounds.as_ref().unwrap();
     assert!(
-        ks.find_hit_bounds(&noise_win).is_some(),
+        bounds.find_hit_bounds(&pq, &noise_win).is_some(),
         "raw find_hit_bounds must see the planted stray 15-mers"
     );
     assert!(!plan.direct_candidates[0]);
