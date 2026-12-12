@@ -170,30 +170,32 @@ impl AlignmentWorkspace {
         config: AlignmentConfig,
     ) -> Result<Alignment, AlignmentError> {
         config.validate()?;
-        match core.strand {
-            Strand::Forward => complete(
-                &mut self.endpoint,
-                core,
-                input,
-                input.contig,
-                max_extension,
-                config,
-            ),
-            Strand::Reverse => {
-                let mut reverse = std::mem::take(&mut self.reverse);
-                reverse_complement_into(input.contig, &mut reverse);
-                let result = complete(
-                    &mut self.endpoint,
-                    core,
-                    input,
-                    &reverse,
-                    max_extension,
-                    config,
-                );
-                self.reverse = reverse;
-                result
-            }
+        if core.strand == Strand::Reverse {
+            reverse_complement_into(input.contig, &mut self.reverse);
         }
+        self.complete_current(core, input, max_extension, config)
+    }
+
+    /// Chain alignment has just oriented this exact window. Cached walks use `complete_endpoints`.
+    pub(in crate::align) fn complete_current(
+        &mut self,
+        core: Alignment,
+        input: AlignmentInput<'_>,
+        max_extension: usize,
+        config: AlignmentConfig,
+    ) -> Result<Alignment, AlignmentError> {
+        let contig = match core.strand {
+            Strand::Forward => input.contig,
+            Strand::Reverse => &self.reverse,
+        };
+        complete(
+            &mut self.endpoint,
+            core,
+            input,
+            contig,
+            max_extension,
+            config,
+        )
     }
 }
 

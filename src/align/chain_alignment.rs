@@ -9,7 +9,7 @@
 use super::anchors::{Anchor, QueryTable};
 use super::chains::Chain;
 use super::cigar::{MAX_RUN_LENGTH, push_run_len};
-use super::kernel::AlignmentInput;
+use super::kernel::{AlignmentInput, WfaProbe};
 use super::{
     Alignment, AlignmentConfig, AlignmentError, AlignmentWorkspace, EditOperation, HIGH_BITS,
     Interval, bases_match, bases_match_mask_u64, rc_bases_match_u64,
@@ -104,6 +104,7 @@ fn align_chain_kernel_with_buf(
     let geometry = ChainGeometry::new(chain, window.len() as u64, table, config, reach);
     let a = u64::from(table.anchors().a);
     let length = u64::from(table.query_length());
+    let coverage = (chain.anchors.len() as u64).saturating_mul(u64::from(table.anchors().stride));
     let widest = geometry.stretch(geometry.extension);
     let widest_right = widest.query_span - widest.left - geometry.span.min(widest.query_span);
     // A window that reaches at most the margin beyond the chain always counts as run into: the
@@ -135,15 +136,39 @@ fn align_chain_kernel_with_buf(
                 + geometry.centre,
             ..config.alignment
         };
-        bases.clear();
-        table.copy_bases(query_start, query_span, bases)?;
+        let query = if table.circular() {
+            bases.clear();
+            table.copy_bases(query_start, query_span, bases)?;
+            bases.as_slice()
+        } else {
+            table
+                .query()
+                .get(query_start as usize..(query_start + query_span) as usize)
+                .ok_or(AlignmentError::EndpointOutsideWindow)?
+        };
         let input = AlignmentInput {
-            query: bases,
+            query,
             query_offset: query_start,
             contig: &window[forward_low as usize..forward_high as usize],
             contig_offset: offset + forward_low,
         };
-        let alignment = match workspace.align_fast(input, chain.strand, scores) {
+        let right = query_span - left - geometry.span.min(query_span);
+        let cap = if (chain.anchors.len() == 1 && query_span >= 128)
+            || geometry.margin.saturating_sub(u64::from(DRIFT_MARGIN)) > 160
+            || (query_span >= 256 && coverage.saturating_mul(2) < geometry.span)
+        {
+            0
+        } else if geometry.band <= 256 && coverage.saturating_mul(5) >= geometry.span * 4 {
+            512
+        } else {
+            160
+        };
+        let probe = WfaProbe {
+            cap,
+            left: left as usize,
+            right: right as usize,
+        };
+        let alignment = match workspace.align_probed(input, chain.strand, scores, probe) {
             Ok(alignment) => alignment,
             Err(AlignmentError::NoAlignment) => return Ok(None),
             Err(error) => return Err(error),
@@ -152,7 +177,6 @@ fn align_chain_kernel_with_buf(
             alignment.query_interval.start - query_start,
             alignment.query_interval.end - query_start,
         );
-        let right = query_span - left - geometry.span.min(query_span);
         let runs_into_edge = (left < widest.left && aligned_start <= geometry.margin)
             || (right < widest_right && query_span - aligned_end <= geometry.margin);
         if runs_into_edge && narrow < geometry.extension {
@@ -163,7 +187,7 @@ fn align_chain_kernel_with_buf(
         // completed through them.
         if query_span == length && aligned_start <= a && query_span - aligned_end <= a {
             return workspace
-                .complete_endpoints(alignment, input, a as usize, scores)
+                .complete_current(alignment, input, a as usize, scores)
                 .map(Some);
         }
         return Ok(Some(alignment));

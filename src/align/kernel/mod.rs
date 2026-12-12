@@ -26,7 +26,7 @@ use super::{Alignment, AlignmentError, EditOperation, EditRun, Interval, Strand}
 pub(super) use endpoints::{EndpointWorkspace, PathEnd, affine_path};
 use geometry::WaveCarry;
 use waves::WaveChunk;
-pub(super) use wfa::{WfaWorkspace, wfa_global};
+pub(super) use wfa::{WfaProbe, WfaWorkspace, wfa_global};
 
 /// The default limit of resident traceback cells of one pass.
 const DEFAULT_MAX_CELLS: usize = 4_000_000;
@@ -198,12 +198,31 @@ impl AlignmentWorkspace {
         strand: Strand,
         config: AlignmentConfig,
     ) -> Result<Alignment, AlignmentError> {
+        self.align_probed(
+            input,
+            strand,
+            config,
+            WfaProbe {
+                cap: 160,
+                left: 0,
+                right: 0,
+            },
+        )
+    }
+
+    pub(in crate::align) fn align_probed(
+        &mut self,
+        input: AlignmentInput<'_>,
+        strand: Strand,
+        config: AlignmentConfig,
+        probe: WfaProbe,
+    ) -> Result<Alignment, AlignmentError> {
         let raw = match strand {
-            Strand::Forward => self.align_raw_fast(input.query, input.contig, config)?,
+            Strand::Forward => self.align_raw_fast(input.query, input.contig, config, probe)?,
             Strand::Reverse => {
                 let mut reverse = std::mem::take(&mut self.reverse);
                 reverse_complement_into(input.contig, &mut reverse);
-                let result = self.align_raw_fast(input.query, &reverse, config);
+                let result = self.align_raw_fast(input.query, &reverse, config, probe);
                 self.reverse = reverse;
                 result?
             }
@@ -216,6 +235,7 @@ impl AlignmentWorkspace {
         query: &[u8],
         contig: &[u8],
         config: AlignmentConfig,
+        probe: WfaProbe,
     ) -> Result<RawAlignment, AlignmentError> {
         /// Minimum unknown-base run length to consider as an impassable score barrier.
         const MIN_DEAD_RUN: usize = 16;
@@ -293,9 +313,12 @@ impl AlignmentWorkspace {
                     diagonal_offset: sub_d0,
                     ..config
                 };
-                if let Ok(mut raw) =
-                    self.align_core_fast(&query[q0..q1], &contig[c_lo..c_hi], sub_cfg)
-                    && raw.score > prefix_best
+                if let Ok(mut raw) = self.align_core_fast(
+                    &query[q0..q1],
+                    &contig[c_lo..c_hi],
+                    sub_cfg,
+                    probe.trimmed(q0, query.len() - q1),
+                ) && raw.score > prefix_best
                     && raw.score > suffix_best
                 {
                     raw.query_interval = (raw.query_interval.0 + q0, raw.query_interval.1 + q0);
@@ -307,7 +330,7 @@ impl AlignmentWorkspace {
             }
         }
 
-        self.align_core_fast(query, contig, config)
+        self.align_core_fast(query, contig, config, probe)
     }
 
     fn align_core_fast(
@@ -315,28 +338,52 @@ impl AlignmentWorkspace {
         query: &[u8],
         contig: &[u8],
         config: AlignmentConfig,
+        probe: WfaProbe,
     ) -> Result<RawAlignment, AlignmentError> {
-        if query.len() >= 64 {
-            let sub = config
-                .match_score
-                .saturating_sub(config.mismatch_score)
-                .max(1);
-            let max_penalty =
-                ((query.len() as u64).saturating_mul(sub as u64) / 70).clamp(18, 160) as i32;
-            let band_diags = 2usize
-                .saturating_mul(config.band_width as usize)
-                .saturating_add(1);
-            let max_pool = (max_penalty as usize)
-                .saturating_mul(band_diags)
-                .saturating_mul(3)
-                .clamp(2_048, 196_608);
-            if let Some(raw) =
-                wfa::wfa_local_fast(&mut self.wfa, query, contig, config, max_penalty, max_pool)?
-            {
-                return Ok(raw);
-            }
+        let max_penalty = probe.penalty(query.len(), config);
+        if max_penalty == 0 {
+            return self.align_raw(query, contig, config);
         }
-        self.align_raw(query, contig, config)
+        let diagonals = (config.band_width as usize)
+            .saturating_mul(2)
+            .saturating_add(1);
+        let max_pool = (max_penalty as usize)
+            .saturating_mul(diagonals)
+            .saturating_mul(3)
+            .clamp(2_048, 196_608);
+        let mut folded = std::mem::take(&mut self.folded);
+        let clean = crate::align::known_bases(query) && crate::align::known_bases(contig);
+        let pair = if clean {
+            (query, contig)
+        } else {
+            wfa::fold_ordered::<false>(query, contig, &mut folded, self.backend.vector());
+            folded.split_at(query.len())
+        };
+        let result = match wfa::wfa_local_fast(
+            &mut self.wfa,
+            pair.0,
+            pair.1,
+            config,
+            max_penalty,
+            max_pool,
+            true,
+        ) {
+            Ok(Some(raw)) => Ok(raw),
+            Err(error) => Err(error),
+            Ok(None) => {
+                // Reuse the comparison bytes. Only the direction of the contig changes.
+                let (query, contig) = if clean {
+                    reverse_into::<false>(contig, &mut folded, self.backend.vector());
+                    (query, folded.as_slice())
+                } else {
+                    folded[query.len()..].reverse();
+                    folded.split_at(query.len())
+                };
+                self.align_prepared(query, contig, config)
+            }
+        };
+        self.folded = folded;
+        result
     }
 
     /// Upper bound (or exact banded DP maximum) on the score of any local alignment confined to

@@ -72,6 +72,20 @@ impl AlignmentWorkspace {
         contig: &[u8],
         config: AlignmentConfig,
     ) -> Result<RawAlignment, AlignmentError> {
+        let mut folded = std::mem::take(&mut self.folded);
+        let (query, contig) = fold_reversed(query, contig, &mut folded, self.backend.vector());
+        let result = self.align_prepared(query, contig, config);
+        self.folded = folded;
+        result
+    }
+
+    /// The inputs compare by byte equality and the contig is reversed.
+    pub(super) fn align_prepared(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+    ) -> Result<RawAlignment, AlignmentError> {
         #[cfg(target_arch = "x86_64")]
         if self.backend.vector() {
             // SAFETY: `vector` is true only on hosts with AVX2.
@@ -394,8 +408,6 @@ impl AlignmentWorkspace {
         contig: &[u8],
         config: AlignmentConfig,
     ) -> Result<RawAlignment, AlignmentError> {
-        let mut folded = std::mem::take(&mut self.folded);
-        let (query, contig) = fold_reversed(query, contig, &mut folded, VECTOR);
         let mut result = Err(PassStop::Rebase);
         let run_rebased = VECTOR && rebased_local_scores(config);
         #[cfg(test)]
@@ -412,7 +424,6 @@ impl AlignmentWorkspace {
             // SAFETY: forwarded from this function's contract.
             result = unsafe { self.run_pass::<VECTOR>(query, contig, config, ScoreWidth::I32) };
         }
-        self.folded = folded;
         match result {
             Ok(raw) => Ok(raw),
             Err(PassStop::Failed(error)) => Err(error),

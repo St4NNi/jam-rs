@@ -444,7 +444,7 @@ fn circular_exact_matches_kernel() {
 }
 
 #[test]
-fn chain_query_scratch_reused_and_exact_match_parity() {
+fn chain_query_storage() {
     let mut random = rng(0x5c7a_7c41);
     let query = random_bases(&mut random, 3_000);
     // Widening chain: mutations every 12bp outside the middle 600bp forces multiple iterations.
@@ -470,17 +470,27 @@ fn chain_query_scratch_reused_and_exact_match_parity() {
     )
     .unwrap()
     .chains;
-    let mut ws = AlignmentWorkspace::default();
-    let first = align_chain(&chains[0], &window, 0, &table, config, &mut ws, 3_000)
-        .unwrap()
-        .unwrap();
-    let cap_after_first = ws.chain_query.capacity();
-    assert!(cap_after_first >= 3_000);
-    let second = align_chain(&chains[0], &window, 0, &table, config, &mut ws, 3_000)
-        .unwrap()
-        .unwrap();
-    assert_eq!(first, second);
-    assert_eq!(ws.chain_query.capacity(), cap_after_first);
+    let mut workspace = AlignmentWorkspace::default();
+    let mut run = |table: &QueryTable| {
+        let alignment = align_chain(&chains[0], &window, 0, table, config, &mut workspace, 3_000)
+            .unwrap()
+            .unwrap();
+        (alignment, workspace.chain_query.capacity())
+    };
+    let linear = run(&table);
+    assert_eq!(linear.1, 0);
+    assert_eq!(linear, run(&table));
+
+    let circular = QueryTable::new(
+        &query,
+        true,
+        AnchorConfig::default(),
+        ChainConfig::default(),
+    )
+    .unwrap();
+    let wrapped = run(&circular);
+    assert!(wrapped.1 >= 3_000);
+    assert_eq!(wrapped, run(&circular));
 
     // Exhaustive exact_bases_match parity vs byte-by-byte reference on forward & reverse strands,
     // all lengths 0..64, circular wrap, mixed case, and N bases.

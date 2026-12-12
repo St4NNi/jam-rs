@@ -102,6 +102,50 @@ fn core(strand: Strand, contig_interval: Interval) -> Alignment {
 }
 
 #[test]
+fn long_probe_agreement() {
+    let query = random_bases(&mut rng(827), 5000);
+    let mut contig = query.clone();
+    for at in (100..4900).step_by(120) {
+        contig[at] = if query[at] == b'A' { b'C' } else { b'A' };
+    }
+    let config = AlignmentConfig::default();
+    let probe = WfaProbe {
+        cap: 512,
+        left: 200,
+        right: 200,
+    };
+    assert_eq!(probe.penalty(query.len(), config), 0);
+    let trimmed = probe.trimmed(200, 200);
+    let penalty = trimmed.penalty(query.len(), config);
+    assert_eq!(penalty, 357);
+    let mut workspace = AlignmentWorkspace::default();
+    let raw = wfa::wfa_local_fast(
+        &mut workspace.wfa,
+        &query,
+        &contig,
+        config,
+        penalty,
+        196_608,
+        true,
+    )
+    .unwrap()
+    .expect("long probe should finish");
+    let pair = input(&query, &contig, 0);
+    let expected = AlignmentWorkspace::scalar()
+        .align(pair, Strand::Forward, config)
+        .unwrap();
+    assert_eq!(finish(raw, pair, Strand::Forward).unwrap(), expected);
+    for choice in [probe, trimmed] {
+        assert_eq!(
+            workspace
+                .align_probed(pair, Strand::Forward, config, choice)
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
 fn completes_both_endpoints() {
     let mut workspace = AlignmentWorkspace::default();
     let completed = workspace

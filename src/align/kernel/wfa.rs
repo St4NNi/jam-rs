@@ -2144,6 +2144,46 @@ fn expand_local_scalar(
     )
 }
 
+/// A chain can restrict the probe without changing the exact fallback.
+#[derive(Clone, Copy)]
+pub(in crate::align) struct WfaProbe {
+    pub(in crate::align) cap: i32,
+    pub(in crate::align) left: usize,
+    pub(in crate::align) right: usize,
+}
+
+impl WfaProbe {
+    pub(super) fn trimmed(self, prefix: usize, suffix: usize) -> Self {
+        Self {
+            left: self.left.saturating_sub(prefix),
+            right: self.right.saturating_sub(suffix),
+            ..self
+        }
+    }
+
+    pub(super) fn penalty(self, length: usize, config: AlignmentConfig) -> i32 {
+        if self.cap == 0 || length < 64 {
+            return 0;
+        }
+        let Some(costs) = LocalPenalties::from_config(config) else {
+            return 0;
+        };
+        let flank = self.left.max(self.right);
+        let cap = if length >= 4096 && flank <= 64 {
+            self.cap
+        } else {
+            self.cap.min(160)
+        };
+        let substitution = config.match_score.saturating_sub(config.mismatch_score);
+        let penalty =
+            ((length as u64).saturating_mul(substitution as u64) / 70).clamp(18, cap as u64) as i32;
+        if flank > (penalty / costs.sm) as usize + 32 {
+            return 0;
+        }
+        penalty
+    }
+}
+
 /// Computes the exact banded local affine alignment matching the DP kernel, or returns `Ok(None)`
 /// when edits exceed `max_penalty`, wavefront storage exceeds `max_pool_cells`, or an ambiguous
 /// traceback tie asks the banded DP kernel to decide.
@@ -2156,7 +2196,14 @@ pub(in crate::align) fn wfa_local(
     max_penalty: i32,
     max_pool_cells: usize,
 ) -> Result<Option<RawAlignment>, AlignmentError> {
-    wfa_local_impl(
+    let mut folded = Vec::new();
+    let (query, contig) = if known_bases(query) && known_bases(contig) {
+        (query, contig)
+    } else {
+        fold_pair(query, contig, &mut folded, use_avx2_wfa());
+        folded.split_at(query.len())
+    };
+    wfa_local_fast(
         workspace,
         query,
         contig,
@@ -2167,28 +2214,8 @@ pub(in crate::align) fn wfa_local(
     )
 }
 
-/// As `wfa_local`, with a zero-loss early-abort pace check so divergent chains hand off to the
-/// banded DP kernel after only a few waves.
-pub(in crate::align) fn wfa_local_fast(
-    workspace: &mut WfaWorkspace,
-    query: &[u8],
-    contig: &[u8],
-    config: AlignmentConfig,
-    max_penalty: i32,
-    max_pool_cells: usize,
-) -> Result<Option<RawAlignment>, AlignmentError> {
-    wfa_local_impl(
-        workspace,
-        query,
-        contig,
-        config,
-        max_penalty,
-        max_pool_cells,
-        true,
-    )
-}
-
-fn wfa_local_impl(
+/// Both inputs already compare by byte equality. Ambiguous traces still fall back to DP.
+pub(super) fn wfa_local_fast(
     workspace: &mut WfaWorkspace,
     query: &[u8],
     contig: &[u8],
@@ -2231,18 +2258,14 @@ fn wfa_local_impl(
         return Ok(None);
     }
     let use_avx2 = use_avx2_wfa();
-    let (fq, fc): (&[u8], &[u8]) = if known_bases(query) && known_bases(contig) {
-        (query, contig)
-    } else {
-        fold_pair(query, contig, &mut workspace.folded, use_avx2);
-        workspace.folded.split_at(m)
-    };
+    let tables = &mut workspace.tables;
+    let (fq, fc) = (query, contig);
     #[cfg(target_arch = "x86_64")]
     let best = if use_avx2 {
         // SAFETY: `use_avx2` verified AVX2 support once at entry.
         unsafe {
             expand_local_avx2(
-                &mut workspace.tables,
+                tables,
                 (fq, fc),
                 p,
                 (k_lo, k_hi),
@@ -2253,7 +2276,7 @@ fn wfa_local_impl(
         }
     } else {
         expand_local_scalar(
-            &mut workspace.tables,
+            tables,
             (fq, fc),
             p,
             (k_lo, k_hi),
@@ -2264,7 +2287,7 @@ fn wfa_local_impl(
     };
     #[cfg(not(target_arch = "x86_64"))]
     let best = expand_local_scalar(
-        &mut workspace.tables,
+        tables,
         (fq, fc),
         p,
         (k_lo, k_hi),
@@ -2278,12 +2301,12 @@ fn wfa_local_impl(
     #[cfg(target_arch = "x86_64")]
     let traced = if use_avx2 {
         // SAFETY: `use_avx2` verified AVX2 support once at entry.
-        unsafe { traceback_local_avx2(&workspace.tables, (fq, fc), p, best) }
+        unsafe { traceback_local_avx2(tables, (fq, fc), p, best) }
     } else {
-        traceback_local_scalar(&workspace.tables, (fq, fc), p, best)
+        traceback_local_scalar(tables, (fq, fc), p, best)
     };
     #[cfg(not(target_arch = "x86_64"))]
-    let traced = traceback_local_scalar(&workspace.tables, (fq, fc), p, best);
+    let traced = traceback_local_scalar(tables, (fq, fc), p, best);
     let Some((start_i, start_j, runs)) = traced else {
         return Ok(None);
     };
