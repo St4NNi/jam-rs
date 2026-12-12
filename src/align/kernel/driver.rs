@@ -20,12 +20,30 @@ fn fold_reversed<'a>(
     contig: &[u8],
     output: &'a mut Vec<u8>,
     vector: bool,
+    query_clean: bool,
 ) -> (&'a [u8], &'a [u8]) {
-    if crate::align::known_bases(query) && crate::align::known_bases(contig) {
+    if (query_clean || crate::align::known_bases(query)) && crate::align::known_bases(contig) {
         super::reverse_into::<false>(contig, output, vector);
         (query, output)
     } else {
         super::wfa::fold_ordered::<false, true>(query, contig, output, vector);
+        output.split_at(query.len())
+    }
+}
+
+/// Complements `contig` in forward order, matching the reversed reverse-complement in one pass.
+fn fold_complement<'a>(
+    query: &'a [u8],
+    contig: &[u8],
+    output: &'a mut Vec<u8>,
+    vector: bool,
+    query_clean: bool,
+) -> (&'a [u8], &'a [u8]) {
+    if (query_clean || crate::align::known_bases(query)) && crate::align::known_bases(contig) {
+        super::complement_known_into(contig, output, vector);
+        (query, output)
+    } else {
+        super::wfa::fold_complement(query, contig, output, vector);
         output.split_at(query.len())
     }
 }
@@ -88,8 +106,46 @@ impl AlignmentWorkspace {
         contig: &[u8],
         config: AlignmentConfig,
     ) -> Result<RawAlignment, AlignmentError> {
+        self.align_raw_clean(query, contig, config, false)
+    }
+
+    /// As `align_raw`, skipping `known_bases(query)` when `query_clean` is already verified.
+    pub(super) fn align_raw_clean(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+        query_clean: bool,
+    ) -> Result<RawAlignment, AlignmentError> {
         let mut folded = std::mem::take(&mut self.folded);
-        let (query, contig) = fold_reversed(query, contig, &mut folded, self.backend.vector());
+        let (query, contig) = fold_reversed(
+            query,
+            contig,
+            &mut folded,
+            self.backend.vector(),
+            query_clean,
+        );
+        let result = self.align_prepared(query, contig, config);
+        self.folded = folded;
+        result
+    }
+
+    /// Reverse-strand DP without double-reversing `contig`: complements in forward order directly.
+    pub(super) fn align_raw_reverse(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+        query_clean: bool,
+    ) -> Result<RawAlignment, AlignmentError> {
+        let mut folded = std::mem::take(&mut self.folded);
+        let (query, contig) = fold_complement(
+            query,
+            contig,
+            &mut folded,
+            self.backend.vector(),
+            query_clean,
+        );
         let result = self.align_prepared(query, contig, config);
         self.folded = folded;
         result
@@ -231,7 +287,7 @@ impl AlignmentWorkspace {
         let (query, contig) = if reversed {
             fold_backwards(query, contig, &mut folded, VECTOR)
         } else {
-            fold_reversed(query, contig, &mut folded, VECTOR)
+            fold_reversed(query, contig, &mut folded, VECTOR, false)
         };
         let pass = Pass {
             query,
@@ -436,6 +492,10 @@ impl AlignmentWorkspace {
             // SAFETY: forwarded from this function's contract.
             result = unsafe { self.run_pass::<VECTOR>(query, contig, config, ScoreWidth::I32) };
         }
+        if self.compact_cells.capacity() > super::DEFAULT_MAX_CELLS {
+            self.compact_cells.clear();
+            self.compact_cells.shrink_to(super::DEFAULT_MAX_CELLS);
+        }
         match result {
             Ok(raw) => Ok(raw),
             Err(PassStop::Failed(error)) => Err(error),
@@ -475,13 +535,18 @@ impl AlignmentWorkspace {
         }
         // A pass above max_cells keeps at most max_cells traceback cells resident and recomputes
         // earlier waves from checkpoints; every wave must fit on its own.
-        let chunked = total_cells > config.max_cells;
-        if chunked && max_wave_width > config.max_cells {
+        if total_cells > config.max_cells && max_wave_width > config.max_cells {
             return Err(AlignmentError::MatrixTooLarge {
                 cells: max_wave_width,
                 max_cells: config.max_cells,
             });
         }
+        let resident_limit = if config.max_cells >= super::DEFAULT_MAX_CELLS {
+            config.max_cells.max(self.resident_budget)
+        } else {
+            config.max_cells
+        };
+        let chunked = total_cells > resident_limit;
         let score_first = VECTOR
             && chunked
             && config.max_cells > FINE_CHECKPOINT_CELLS

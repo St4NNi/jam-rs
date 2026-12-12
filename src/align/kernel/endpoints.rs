@@ -4,9 +4,10 @@
 // SPDX-License-Identifier: MIT
 
 use super::geometry::{DELETION, INSERTION, MATCH, START};
-use super::{AlignmentConfig, AlignmentInput, AlignmentWorkspace, reverse_complement_into};
+use super::{AlignmentConfig, AlignmentInput, AlignmentWorkspace};
 use crate::align::cigar::{append_runs, runs_of};
 use crate::align::{Alignment, AlignmentError, EditOperation, EditRun, Interval, Strand};
+use crate::seeds::complement;
 
 /// A score no path reaches; adding scoring terms to it cannot overflow.
 const NEGATIVE: i32 = i32::MIN / 4;
@@ -170,13 +171,10 @@ impl AlignmentWorkspace {
         config: AlignmentConfig,
     ) -> Result<Alignment, AlignmentError> {
         config.validate()?;
-        if core.strand == Strand::Reverse {
-            reverse_complement_into(input.contig, &mut self.reverse);
-        }
         self.complete_current(core, input, max_extension, config)
     }
 
-    /// Chain alignment has just oriented this exact window. Cached walks use `complete_endpoints`.
+    /// Complements only the endpoint slices on demand, avoiding a full-contig reverse complement.
     pub(in crate::align) fn complete_current(
         &mut self,
         core: Alignment,
@@ -184,37 +182,32 @@ impl AlignmentWorkspace {
         max_extension: usize,
         config: AlignmentConfig,
     ) -> Result<Alignment, AlignmentError> {
-        let contig = match core.strand {
-            Strand::Forward => input.contig,
-            Strand::Reverse => {
-                debug_assert_eq!(self.reverse.len(), input.contig.len());
-                &self.reverse
-            }
-        };
-        complete(
-            &mut self.endpoint,
-            core,
-            input,
-            contig,
-            max_extension,
-            config,
-        )
+        complete(&mut self.endpoint, core, input, max_extension, config)
     }
 }
 
-/// `complete_endpoints` with the contig window on the core's strand.
+/// `complete_endpoints` using `input.contig` on the forward strand, complementing endpoint slices
+/// on demand when `core.strand == Strand::Reverse`.
 fn complete(
     workspace: &mut EndpointWorkspace,
     core: Alignment,
     input: AlignmentInput<'_>,
-    contig: &[u8],
     max_extension: usize,
     config: AlignmentConfig,
 ) -> Result<Alignment, AlignmentError> {
     core.validate()?;
+    let contig = input.contig;
     let span = CoreSpan::of(&core, input, contig)?;
     let query = input.query;
-    let left = extend_left(workspace, query, contig, &span, max_extension, config)?;
+    let left = extend_left(
+        workspace,
+        query,
+        contig,
+        core.strand,
+        &span,
+        max_extension,
+        config,
+    )?;
     let query_limit = span
         .query_end
         .saturating_add(max_extension)
@@ -223,13 +216,34 @@ fn complete(
         .contig_end
         .saturating_add(max_extension)
         .min(contig.len());
-    let right = affine_path(
-        workspace,
-        &query[span.query_end..query_limit],
-        &contig[span.contig_end..contig_limit],
-        config,
-        PathEnd::Free,
-    )?;
+    let right = if core.strand.is_reverse() {
+        let mut right_contig = std::mem::take(&mut workspace.left_contig);
+        right_contig.clear();
+        let len = contig.len();
+        right_contig.extend(
+            contig[len - contig_limit..len - span.contig_end]
+                .iter()
+                .rev()
+                .map(|&base| complement(base)),
+        );
+        let path = affine_path(
+            workspace,
+            &query[span.query_end..query_limit],
+            &right_contig,
+            config,
+            PathEnd::Free,
+        );
+        workspace.left_contig = right_contig;
+        path?
+    } else {
+        affine_path(
+            workspace,
+            &query[span.query_end..query_limit],
+            &contig[span.contig_end..contig_limit],
+            config,
+            PathEnd::Free,
+        )?
+    };
     let ends = [left, right];
     place_completion(core, &ends, &span, input, contig.len(), config)
 }
@@ -279,6 +293,7 @@ fn extend_left(
     workspace: &mut EndpointWorkspace,
     query: &[u8],
     contig: &[u8],
+    strand: Strand,
     span: &CoreSpan,
     max_extension: usize,
     config: AlignmentConfig,
@@ -291,11 +306,20 @@ fn extend_left(
     left_query.clear();
     left_query.extend(query[query_start - query_bases..query_start].iter().rev());
     left_contig.clear();
-    left_contig.extend(
-        contig[contig_start - contig_bases..contig_start]
-            .iter()
-            .rev(),
-    );
+    if strand.is_reverse() {
+        let from = contig.len() - contig_start;
+        left_contig.extend(
+            contig[from..from + contig_bases]
+                .iter()
+                .map(|&base| complement(base)),
+        );
+    } else {
+        left_contig.extend(
+            contig[contig_start - contig_bases..contig_start]
+                .iter()
+                .rev(),
+        );
+    }
     let left = affine_path(workspace, &left_query, &left_contig, config, PathEnd::Free);
     (workspace.left_query, workspace.left_contig) = (left_query, left_contig);
     let mut left = left?;

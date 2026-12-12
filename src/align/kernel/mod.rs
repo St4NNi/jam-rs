@@ -30,6 +30,8 @@ pub(super) use wfa::{WfaProbe, WfaWorkspace, wfa_global};
 
 /// The default limit of resident traceback cells of one pass.
 const DEFAULT_MAX_CELLS: usize = 4_000_000;
+/// Upper bound on workspace-budgeted resident traceback cells for single-pass long alignments.
+pub(crate) const MAX_RESIDENT_CELLS: usize = 32_000_000;
 
 /// Scores and band of one alignment. The band holds the cells whose diagonal (contig position
 /// minus query position) lies within `band_width` of `diagonal_offset`.
@@ -126,6 +128,8 @@ impl Backend {
 #[derive(Debug, Default)]
 pub struct AlignmentWorkspace {
     backend: Backend,
+    /// Optional higher resident-traceback cell budget for default-configured long alignments.
+    resident_budget: usize,
     /// Traceback cells of the resident waves, one byte each.
     compact_cells: Vec<u8>,
     /// The score planes of three consecutive waves.
@@ -152,14 +156,30 @@ pub struct AlignmentWorkspace {
 }
 
 /// A local alignment in the positions of the oriented query and contig slices.
-struct RawAlignment {
+#[derive(Clone)]
+pub(in crate::align) struct RawAlignment {
     score: i32,
     query_interval: (usize, usize),
     contig_interval: (usize, usize),
     runs: Vec<EditRun>,
 }
 
+impl RawAlignment {
+    pub(in crate::align) fn runs_len(&self) -> usize {
+        self.runs.len()
+    }
+
+    pub(in crate::align) fn shrink_runs(&mut self) {
+        self.runs.shrink_to_fit();
+    }
+}
+
 impl AlignmentWorkspace {
+    /// Sets the single-pass resident traceback cell budget (capped at `MAX_RESIDENT_CELLS`).
+    pub(crate) fn set_resident_cells(&mut self, max_cells: usize) {
+        self.resident_budget = max_cells.min(MAX_RESIDENT_CELLS);
+    }
+
     /// A workspace that runs the scalar kernels even on hosts with AVX2.
     #[cfg(test)]
     pub(in crate::align) fn scalar() -> Self {
@@ -181,13 +201,7 @@ impl AlignmentWorkspace {
     ) -> Result<Alignment, AlignmentError> {
         let raw = match strand {
             Strand::Forward => self.align_raw(input.query, input.contig, config)?,
-            Strand::Reverse => {
-                let mut reverse = std::mem::take(&mut self.reverse);
-                reverse_complement_into(input.contig, &mut reverse);
-                let result = self.align_raw(input.query, &reverse, config);
-                self.reverse = reverse;
-                result?
-            }
+            Strand::Reverse => self.align_raw_reverse(input.query, input.contig, config, false)?,
         };
         finish(raw, input, strand)
     }
@@ -220,17 +234,37 @@ impl AlignmentWorkspace {
         config: AlignmentConfig,
         probe: WfaProbe,
     ) -> Result<Alignment, AlignmentError> {
-        let raw = match strand {
-            Strand::Forward => self.align_raw_fast(input.query, input.contig, config, probe)?,
+        let raw = self.align_raw_probed(input, strand, config, probe, false)?;
+        finish(raw, input, strand)
+    }
+
+    /// Runs probed alignment and returns the window-local `RawAlignment` before coordinate shifts.
+    pub(in crate::align) fn align_raw_probed(
+        &mut self,
+        input: AlignmentInput<'_>,
+        strand: Strand,
+        config: AlignmentConfig,
+        probe: WfaProbe<'_>,
+        query_clean: bool,
+    ) -> Result<RawAlignment, AlignmentError> {
+        match strand {
+            Strand::Forward => {
+                self.align_raw_fast(input.query, input.contig, config, probe, query_clean)
+            }
             Strand::Reverse => {
+                if probe.anchor.is_none()
+                    && probe.penalty(input.query.len(), config) == 0
+                    && (query_clean || input.query.len() < 64)
+                {
+                    return self.align_raw_reverse(input.query, input.contig, config, query_clean);
+                }
                 let mut reverse = std::mem::take(&mut self.reverse);
                 reverse_complement_into(input.contig, &mut reverse);
-                let result = self.align_raw_fast(input.query, &reverse, config, probe);
+                let result = self.align_raw_fast(input.query, &reverse, config, probe, query_clean);
                 self.reverse = reverse;
-                result?
+                result
             }
-        };
-        finish(raw, input, strand)
+        }
     }
 
     fn align_raw_fast(
@@ -239,6 +273,7 @@ impl AlignmentWorkspace {
         contig: &[u8],
         config: AlignmentConfig,
         probe: WfaProbe<'_>,
+        query_clean: bool,
     ) -> Result<RawAlignment, AlignmentError> {
         /// Minimum unknown-base run length to consider as an impassable score barrier.
         const MIN_DEAD_RUN: usize = 16;
@@ -249,7 +284,8 @@ impl AlignmentWorkspace {
 
         let min_step_loss =
             (-i64::from(config.mismatch_score)).min(-i64::from(config.gap_extend_score));
-        let can_trim = query.len() >= 64
+        let can_trim = !query_clean
+            && query.len() >= 64
             && !contig.is_empty()
             && min_step_loss > 0
             && config.validate().is_ok()
@@ -340,7 +376,7 @@ impl AlignmentWorkspace {
                     if let Some(raw) = self.split_alignment(sub_q, sub_c, sub_cfg, trimmed_probe) {
                         Ok(raw)
                     } else {
-                        self.align_core_fast(sub_q, sub_c, sub_cfg, trimmed_probe)
+                        self.align_core_fast(sub_q, sub_c, sub_cfg, trimmed_probe, false)
                     }
                 };
                 if let Ok(mut raw) = trimmed_raw
@@ -352,14 +388,14 @@ impl AlignmentWorkspace {
                         (raw.contig_interval.0 + c_lo, raw.contig_interval.1 + c_lo);
                     return Ok(raw);
                 }
-                return self.align_raw(query, contig, config);
+                return self.align_raw_clean(query, contig, config, query_clean);
             }
         }
 
         if let Some(raw) = self.split_alignment(query, contig, config, probe) {
             return Ok(raw);
         }
-        self.align_core_fast(query, contig, config, probe)
+        self.align_core_fast(query, contig, config, probe, query_clean)
     }
 
     fn align_core_fast(
@@ -368,10 +404,11 @@ impl AlignmentWorkspace {
         contig: &[u8],
         config: AlignmentConfig,
         probe: WfaProbe,
+        query_clean: bool,
     ) -> Result<RawAlignment, AlignmentError> {
         let max_penalty = probe.penalty(query.len(), config);
         if max_penalty == 0 {
-            return self.align_raw(query, contig, config);
+            return self.align_raw_clean(query, contig, config, query_clean);
         }
         let diagonals = (config.band_width as usize)
             .saturating_mul(2)
@@ -381,7 +418,8 @@ impl AlignmentWorkspace {
             .saturating_mul(3)
             .clamp(2_048, 196_608);
         let mut folded = std::mem::take(&mut self.folded);
-        let clean = crate::align::known_bases(query) && crate::align::known_bases(contig);
+        let clean =
+            (query_clean || crate::align::known_bases(query)) && crate::align::known_bases(contig);
         let pair = if clean {
             (query, contig)
         } else {
@@ -673,7 +711,7 @@ fn band_contig_span(
 }
 
 /// The alignment of `raw` in the positions of `input`: contig positions on the forward strand.
-fn finish(
+pub(in crate::align) fn finish(
     raw: RawAlignment,
     input: AlignmentInput<'_>,
     strand: Strand,
@@ -704,6 +742,46 @@ fn finish(
     };
     alignment.validate()?;
     Ok(alignment)
+}
+
+/// Complements clean upper-case `ACGT` bases in forward order into `output`.
+fn complement_known_into(sequence: &[u8], output: &mut Vec<u8>, vector: bool) {
+    output.clear();
+    output.reserve(sequence.len());
+    #[cfg(target_arch = "x86_64")]
+    if vector {
+        // SAFETY: AVX2 support verified by `vector` and `output` has room for `sequence.len()`.
+        unsafe { complement_known_avx2(sequence, output) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = vector;
+    output.extend(sequence[output.len()..].iter().map(|&base| match base {
+        b'A' => b'T',
+        b'C' => b'G',
+        b'G' => b'C',
+        _ => b'A',
+    }));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn complement_known_avx2(sequence: &[u8], output: &mut Vec<u8>) {
+    use std::arch::x86_64::*;
+    let table = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, b'T' as i8, 0, b'G' as i8, b'A' as i8, 0, 0, b'C' as i8, 0, 0, 0, 0, 0, 0, 0, 0,
+    ));
+    let dst = output.as_mut_ptr();
+    let mut offset = 0usize;
+    while offset + 32 <= sequence.len() {
+        // SAFETY: `offset + 32 <= sequence.len()` and `output` reserved `sequence.len()` bytes.
+        unsafe {
+            let block = _mm256_loadu_si256(sequence.as_ptr().add(offset).cast());
+            _mm256_storeu_si256(dst.add(offset).cast(), _mm256_shuffle_epi8(table, block));
+        }
+        offset += 32;
+    }
+    // SAFETY: `0..offset` was initialized above.
+    unsafe { output.set_len(offset) };
 }
 
 /// Writes the reverse complement of `sequence` into `output`, so the kernel can reuse it.

@@ -129,6 +129,16 @@ pub(crate) fn bases_match(query: u8, contig: u8) -> bool {
 /// Whether every byte is an upper-case A, C, G or T, so equal blocks of such bytes match base
 /// by base. Other blocks are compared base by base with `bases_match`.
 pub(crate) fn known_bases(bases: &[u8]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    if bases.len() >= 32 && is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 support verified at runtime above.
+        return unsafe { known_bases_avx2(bases) };
+    }
+    known_bases_swar(bases)
+}
+
+#[inline]
+fn known_bases_swar(bases: &[u8]) -> bool {
     let (chunks, tail) = bases.as_chunks::<8>();
     for &chunk in chunks {
         if known_upper_mask_u64(u64::from_ne_bytes(chunk)) != HIGH_BITS {
@@ -137,6 +147,44 @@ pub(crate) fn known_bases(bases: &[u8]) -> bool {
     }
     tail.iter()
         .all(|base| matches!(base, b'A' | b'C' | b'G' | b'T'))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn known_bases_avx2(bases: &[u8]) -> bool {
+    use std::arch::x86_64::*;
+    // Low nibbles of uppercase A(1), C(3), T(4), G(7) are distinct; other nibbles emit 0xFF
+    // and high-bit inputs emit 0x00, neither of which equals any non-ACGT byte.
+    let table = _mm256_setr_epi8(
+        -1, b'A' as i8, -1, b'C' as i8, b'T' as i8, -1, -1, b'G' as i8, -1, -1, -1, -1, -1, -1, -1,
+        -1, -1, b'A' as i8, -1, b'C' as i8, b'T' as i8, -1, -1, b'G' as i8, -1, -1, -1, -1, -1, -1,
+        -1, -1,
+    );
+    let (mut offset, len, ptr) = (0usize, bases.len(), bases.as_ptr());
+    while offset + 64 <= len {
+        // SAFETY: `offset + 64 <= len`.
+        let (first, second) = unsafe {
+            (
+                _mm256_loadu_si256(ptr.add(offset).cast()),
+                _mm256_loadu_si256(ptr.add(offset + 32).cast()),
+            )
+        };
+        let valid0 = _mm256_cmpeq_epi8(first, _mm256_shuffle_epi8(table, first));
+        let valid1 = _mm256_cmpeq_epi8(second, _mm256_shuffle_epi8(table, second));
+        if _mm256_movemask_epi8(_mm256_and_si256(valid0, valid1)) != -1 {
+            return false;
+        }
+        offset += 64;
+    }
+    while offset + 32 <= len {
+        // SAFETY: `offset + 32 <= len`.
+        let block = unsafe { _mm256_loadu_si256(ptr.add(offset).cast()) };
+        if _mm256_movemask_epi8(_mm256_cmpeq_epi8(block, _mm256_shuffle_epi8(table, block))) != -1 {
+            return false;
+        }
+        offset += 32;
+    }
+    known_bases_swar(&bases[offset..])
 }
 
 /// A half-open range of positions, `start..end`.
@@ -209,7 +257,7 @@ impl Interval {
 }
 
 /// The contig strand that the query aligns to.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Strand {
     Forward,
@@ -556,6 +604,32 @@ mod tests {
             let mask = u64::from_ne_bytes(bytes);
             assert_eq!(first_high_bit_byte(mask), first);
             assert_eq!(trailing_clear_high_bit_bytes(mask), 7 - first);
+        }
+    }
+
+    #[test]
+    fn known_bases_exhaustive() {
+        for len in [0usize, 1, 7, 8, 15, 31, 32, 33, 63, 64, 65, 96, 128, 135] {
+            let mut bases = vec![b'A'; len];
+            for (i, byte) in bases.iter_mut().enumerate() {
+                *byte = b"ACGT"[i & 3];
+            }
+            assert!(known_bases(&bases), "len={len}");
+            if len > 0 {
+                for pos in [0, len / 2, len - 1] {
+                    let saved = bases[pos];
+                    for byte in 0u8..=255 {
+                        bases[pos] = byte;
+                        let expected = matches!(byte, b'A' | b'C' | b'G' | b'T');
+                        assert_eq!(
+                            known_bases(&bases),
+                            expected,
+                            "len={len} pos={pos} b={byte}"
+                        );
+                    }
+                    bases[pos] = saved;
+                }
+            }
         }
     }
 }

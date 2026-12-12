@@ -232,12 +232,37 @@ fn gcd(mut a: i64, mut b: i64) -> i64 {
 }
 
 #[inline(always)]
-fn fold_base_scalar(b: u8, unknown: u8) -> u8 {
+fn fold_base_scalar<const COMPLEMENT: bool>(b: u8, unknown: u8) -> u8 {
     match b & !0x20 {
-        b'A' => 1,
-        b'C' => 2,
-        b'G' => 3,
-        b'T' => 4,
+        b'A' => {
+            if COMPLEMENT {
+                4
+            } else {
+                1
+            }
+        }
+        b'C' => {
+            if COMPLEMENT {
+                3
+            } else {
+                2
+            }
+        }
+        b'G' => {
+            if COMPLEMENT {
+                2
+            } else {
+                3
+            }
+        }
+        b'T' => {
+            if COMPLEMENT {
+                1
+            } else {
+                4
+            }
+        }
+        b'U' if COMPLEMENT => 1,
         _ => unknown,
     }
 }
@@ -259,7 +284,11 @@ pub(super) fn expected_bases() -> std::arch::x86_64::__m256i {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn fold_slice_avx2<const REVERSE: bool>(src: &[u8], dst: *mut u8, unknown: u8) {
+unsafe fn fold_slice_avx2<const REVERSE: bool, const COMPLEMENT: bool>(
+    src: &[u8],
+    dst: *mut u8,
+    unknown: u8,
+) {
     use std::arch::x86_64::*;
     let len = src.len();
     let sp = src.as_ptr();
@@ -267,11 +296,27 @@ unsafe fn fold_slice_avx2<const REVERSE: bool>(src: &[u8], dst: *mut u8, unknown
     if len >= 32 {
         let v_upper_mask = _mm256_set1_epi8(!0x20u8 as i8);
         let v_unknown = _mm256_set1_epi8(unknown as i8);
-        let v_expect_lut = expected_bases();
-        let v_code_lut = _mm256_setr_epi8(
-            0, 1, 0, 2, 4, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 4, 0, 0, 3, 0, 0, 0, 0, 0,
-            0, 0, 0,
-        );
+        let v_expect_lut = if COMPLEMENT {
+            const XX: i8 = -1;
+            _mm256_setr_epi8(
+                XX, b'A' as i8, XX, b'C' as i8, b'T' as i8, b'U' as i8, XX, b'G' as i8, XX, XX, XX,
+                XX, XX, XX, XX, XX, XX, b'A' as i8, XX, b'C' as i8, b'T' as i8, b'U' as i8, XX,
+                b'G' as i8, XX, XX, XX, XX, XX, XX, XX, XX,
+            )
+        } else {
+            expected_bases()
+        };
+        let v_code_lut = if COMPLEMENT {
+            _mm256_setr_epi8(
+                0, 4, 0, 3, 1, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 3, 1, 1, 0, 2, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            )
+        } else {
+            _mm256_setr_epi8(
+                0, 1, 0, 2, 4, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 4, 0, 0, 3, 0, 0, 0, 0,
+                0, 0, 0, 0,
+            )
+        };
         while i + 32 <= len {
             // SAFETY: `i + 32 <= len == src.len()` and caller guarantees `dst` has `len` writable bytes.
             let v = unsafe { _mm256_loadu_si256(sp.add(i).cast()) };
@@ -292,7 +337,7 @@ unsafe fn fold_slice_avx2<const REVERSE: bool>(src: &[u8], dst: *mut u8, unknown
     while i < len {
         let at = if REVERSE { len - i - 1 } else { i };
         // SAFETY: `i < len` and `dst` has `len` writable bytes.
-        unsafe { *dst.add(at) = fold_base_scalar(*sp.add(i), unknown) };
+        unsafe { *dst.add(at) = fold_base_scalar::<COMPLEMENT>(*sp.add(i), unknown) };
         i += 1;
     }
 }
@@ -310,10 +355,42 @@ unsafe fn fold_pair_avx2<const REV_QUERY: bool, const REV_CONTIG: bool>(
     let dst = output.as_mut_ptr();
     // SAFETY: `output` has capacity >= `qlen + contig.len()`; both ranges are disjoint and cover `0..total`.
     unsafe {
-        fold_slice_avx2::<REV_QUERY>(query, dst, QUERY_UNKNOWN);
-        fold_slice_avx2::<REV_CONTIG>(contig, dst.add(qlen), CONTIG_UNKNOWN);
+        fold_slice_avx2::<REV_QUERY, false>(query, dst, QUERY_UNKNOWN);
+        fold_slice_avx2::<REV_CONTIG, false>(contig, dst.add(qlen), CONTIG_UNKNOWN);
         output.set_len(total);
     }
+}
+
+/// Folds `query` forward and `contig` complemented in forward order (for reverse-strand DP).
+pub(super) fn fold_complement(query: &[u8], contig: &[u8], output: &mut Vec<u8>, use_avx2: bool) {
+    output.clear();
+    let total = query.len() + contig.len();
+    if total > output.capacity() {
+        output.reserve_exact(total);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if use_avx2 {
+        let dst = output.as_mut_ptr();
+        // SAFETY: `use_avx2` verified AVX2 and `output` has capacity >= `total`.
+        unsafe {
+            fold_slice_avx2::<false, false>(query, dst, QUERY_UNKNOWN);
+            fold_slice_avx2::<false, true>(contig, dst.add(query.len()), CONTIG_UNKNOWN);
+            output.set_len(total);
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = use_avx2;
+    output.extend(
+        query
+            .iter()
+            .map(|&b| fold_base_scalar::<false>(b, QUERY_UNKNOWN)),
+    );
+    output.extend(
+        contig
+            .iter()
+            .map(|&b| fold_base_scalar::<true>(b, CONTIG_UNKNOWN)),
+    );
 }
 
 fn fold_pair(query: &[u8], contig: &[u8], output: &mut Vec<u8>, use_avx2: bool) {
@@ -339,13 +416,17 @@ pub(super) fn fold_ordered<const REV_QUERY: bool, const REV_CONTIG: bool>(
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = use_avx2;
-    let q_bases = query.iter().map(|&b| fold_base_scalar(b, QUERY_UNKNOWN));
+    let q_bases = query
+        .iter()
+        .map(|&b| fold_base_scalar::<false>(b, QUERY_UNKNOWN));
     if REV_QUERY {
         output.extend(q_bases.rev());
     } else {
         output.extend(q_bases);
     }
-    let c_bases = contig.iter().map(|&b| fold_base_scalar(b, CONTIG_UNKNOWN));
+    let c_bases = contig
+        .iter()
+        .map(|&b| fold_base_scalar::<false>(b, CONTIG_UNKNOWN));
     if REV_CONTIG {
         output.extend(c_bases.rev());
     } else {
