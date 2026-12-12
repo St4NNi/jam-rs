@@ -393,9 +393,15 @@ fn compare_emission(seeder: &Seeder, query: &[u8]) {
     let total = expected.len() as u64;
     for main_only in [false, true] {
         let mut keys = Vec::new();
-        let made = seeder.emit_lookups(query, 2, true, main_only, |raw, overflow| {
-            keys.push(raw | if overflow { OVERFLOW_TAG } else { 0 });
-        });
+        let made = seeder.emit_lookups(
+            query,
+            2,
+            true,
+            |_| main_only,
+            |raw, overflow| {
+                keys.push(raw | if overflow { OVERFLOW_TAG } else { 0 });
+            },
+        );
         if main_only {
             expected.retain(|&key| !seeder.widths().is_overflow(key));
         }
@@ -476,6 +482,75 @@ fn covered_blockers_rechecked() {
         }
     }
     compare_emission(&seeder, &test_window(word));
+}
+
+#[test]
+fn intact_pairs_survive() {
+    let bases = random_bases(&mut rng(842), 26);
+    for source in [bases.clone(), reverse_complement(&bases)] {
+        let window = |length| QueryWindow::new(&source[..length], 25).unwrap();
+        let (short, exact, long) = (window(24), window(25), window(26));
+        for (window, indels, expected) in [
+            (&short, true, 18),
+            (&exact, false, 12),
+            (&exact, true, 30),
+            (&long, true, 42),
+        ] {
+            let mut probes = 0;
+            assert!(!window.matches_pairs(indels, |_| {
+                probes += 1;
+                false
+            }));
+            assert_eq!(probes, expected);
+        }
+        let check = |window: &QueryWindow, word, indels| {
+            for target in [word, reverse_code(word, 25)] {
+                let mut keys = [0; 6];
+                let mut next = 0;
+                target_pairs(target, |key| {
+                    keys[next] = key;
+                    next += 1;
+                    false
+                });
+                assert!(window.matches_pairs(indels, |key| keys.contains(&key)));
+            }
+        };
+        let substitutions = |window: &QueryWindow, target: &[u8]| {
+            let word = encode(target).0;
+            check(window, word, true);
+            for output in 0..25 {
+                for change in 1..4 {
+                    check(window, word ^ (change << (2 * (24 - output))), true);
+                }
+            }
+        };
+        for insertion in 1..24 {
+            for &added in b"ACGT" {
+                let mut target = source[..24].to_vec();
+                target.insert(insertion, added);
+                substitutions(&short, &target);
+            }
+        }
+        for deletion in 1..25 {
+            let mut target = source.clone();
+            target.remove(deletion);
+            substitutions(&long, &target);
+        }
+        let word = encode(&source[..25]).0;
+        for first in 0..25 {
+            for second in first + 1..25 {
+                for a in 1..4 {
+                    for b in 1..4 {
+                        check(
+                            &exact,
+                            word ^ (a << (2 * first)) ^ (b << (2 * second)),
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[test]

@@ -1013,6 +1013,44 @@ fn mosaic_pieces_kept() {
     }
 }
 
+#[test]
+fn overflow_pairs_match() {
+    let directory = tempfile::tempdir().unwrap();
+    let scheme = SeedScheme::default();
+    let mut random = rng(0x429);
+    let data = random_bases(&mut random, 10_000);
+    let high = data
+        .windows(25)
+        .find(|word| (scheme.gate_ranks..8192).contains(&crate::seeds::kmer_order(word)))
+        .unwrap();
+    let mut query = data[..320].to_vec();
+    query.push(b'N');
+    query.extend_from_slice(high);
+    query.push(b'N');
+    query.extend([b'A'; 150]);
+    query.push(b'N');
+    query.extend_from_slice(&data[320..640]);
+    let entries = [vec![query.clone(), data]];
+    let shard = shard_with_scheme(directory.path(), &entries, scheme);
+    let file = shard.seed_file();
+    assert!(file.main_seed_count() > 0 && file.overflow_seed_count() > 0);
+    assert_eq!(file.pair_bytes(), None);
+    let reference = Shard::open(&directory.path().join("shard.jam")).unwrap();
+    reference.seed_file().disable_pairs();
+    for identity in [0.80, 0.95] {
+        let mut config = config(SearchStage::Align);
+        config.rule.min_identity = identity;
+        for bases in [&query, &reverse_complement(&query)] {
+            let (expected, events) = search_events(&reference, bases, false, &config, false);
+            let (found, actual) = search_events(&shard, bases, false, &config, false);
+            assert!(file.pair_bytes().is_some());
+            assert!(found.align.confirmed_entries > 0);
+            assert_eq!(without_times(found), without_times(expected));
+            assert_eq!(actual, events);
+        }
+    }
+}
+
 /// Queries searched after one shared lookup pass give the same events and summaries, apart
 /// from the times, as searched alone. A query too short to search gets no prepared k-mers.
 #[test]

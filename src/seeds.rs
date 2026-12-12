@@ -659,7 +659,7 @@ impl Seeder {
         query: &[u8],
         level: usize,
         indels: bool,
-        main_only: bool,
+        reject_overflow: impl FnOnce(&QueryWindow) -> bool,
         emit: impl FnMut(u64, bool),
     ) -> u64 {
         let k = usize::from(self.scheme.k);
@@ -668,7 +668,7 @@ impl Seeder {
         };
         let mut sink = ChangeSink {
             seeder: self,
-            main_only: main_only && self.gate.is_some(),
+            main_only: self.gate.is_some() && reject_overflow(&window),
             emit,
             packed: [0; 4],
             pending: 0,
@@ -896,7 +896,7 @@ impl Seeder {
 }
 
 /// One start can have insertion neighbours even when its last base is missing or ambiguous.
-struct QueryWindow {
+pub(crate) struct QueryWindow {
     kept: u64,
     kept_reverse: u64,
     exact: Option<KmerCode>,
@@ -933,6 +933,34 @@ impl QueryWindow {
         })
     }
 
+    /// Two edits can spoil at most two of the four target blocks. Orient each source
+    /// before extracting blocks because the last block is longer.
+    pub(crate) fn matches_pairs(&self, indels: bool, mut test: impl FnMut(u64) -> bool) -> bool {
+        if let Some(code) = self.exact {
+            for word in [code.forward, code.reverse] {
+                if target_pairs(word, &mut test) {
+                    return true;
+                }
+            }
+        }
+        if !indels {
+            return false;
+        }
+        for word in [self.kept, self.kept_reverse] {
+            if shifted_pairs(word << 2, word, true, true, &mut test) {
+                return true;
+            }
+        }
+        if let (Some(code), Some(last)) = (self.exact, self.trailing) {
+            let longer = (code.forward << 2) | last;
+            let reverse = reverse_code(longer, 26);
+            // The unshifted forward prefix and reverse suffix were tested at length 25.
+            return shifted_pairs(longer >> 2, longer, false, true, &mut test)
+                || shifted_pairs(reverse >> 2, reverse, true, false, &mut test);
+        }
+        false
+    }
+
     #[inline(always)]
     fn indels(&self, k: usize, mut emit: impl FnMut(KmerCode)) {
         for at in 1..k - 1 {
@@ -964,6 +992,46 @@ impl QueryWindow {
             }
         }
     }
+}
+
+const BLOCK_PAIRS: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
+
+fn target_blocks(word: u64) -> [u64; 4] {
+    [
+        (word >> 38) & 0xfff,
+        (word >> 26) & 0xfff,
+        (word >> 14) & 0xfff,
+        word & 0x3fff,
+    ]
+}
+
+fn pair_key(pair: (usize, usize), before: &[u64; 4], after: &[u64; 4]) -> u64 {
+    let (left, right) = pair;
+    (((left * 4 + right) as u64) << 26) | (before[left] << 14) | after[right]
+}
+
+pub(crate) fn target_pairs(word: u64, mut test: impl FnMut(u64) -> bool) -> bool {
+    let blocks = target_blocks(word);
+    BLOCK_PAIRS
+        .into_iter()
+        .any(|pair| test(pair_key(pair, &blocks, &blocks)))
+}
+
+/// The indel falls in a block before, between or after the two intact blocks.
+fn shifted_pairs(
+    prefix: u64,
+    suffix: u64,
+    use_prefix: bool,
+    use_suffix: bool,
+    test: &mut impl FnMut(u64) -> bool,
+) -> bool {
+    let before = target_blocks(prefix);
+    let after = target_blocks(suffix);
+    BLOCK_PAIRS.into_iter().any(|pair @ (left, right)| {
+        (use_prefix && right < 3 && test(pair_key(pair, &before, &before)))
+            || (use_suffix && left > 0 && test(pair_key(pair, &after, &after)))
+            || (right > left + 1 && test(pair_key(pair, &before, &after)))
+    })
 }
 
 const COVER: [u32; 25] = {

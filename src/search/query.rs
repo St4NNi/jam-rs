@@ -11,7 +11,7 @@ use crate::index::{
 };
 #[cfg(test)]
 use crate::seeds::KeyWidths;
-use crate::seeds::{Seeder, find_non_acgt};
+use crate::seeds::{QueryWindow, Seeder, find_non_acgt};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::convert::Infallible;
@@ -72,6 +72,14 @@ pub(super) enum LookupFilter<'a> {
 impl LookupFilter<'_> {
     pub(super) fn keeps_all(self) -> bool {
         matches!(self, Self::None)
+    }
+
+    fn rejects_window(self, window: &QueryWindow, mode: usize) -> bool {
+        match self {
+            Self::None | Self::Held(_) => false,
+            Self::Overflow(file) => file.rejects_window(window, mode),
+            Self::AnyOverflow(files) => files.iter().all(|file| file.rejects_window(window, mode)),
+        }
     }
 }
 
@@ -594,7 +602,7 @@ impl Windows<'_> {
         let mode = self.offsets[index].1 as usize;
         let mut keys = Vec::with_capacity(lookups_per_position(k)[mode] as usize);
         let mut made = MadeLookups::default();
-        let empty = self.file.overflow_filter().blocks().is_empty();
+        let empty = |window: &QueryWindow| self.file.rejects_window(window, mode);
         made.all = self
             .seeder
             .emit_lookups(source, mode, mode == 3, empty, |raw, overflow| {
@@ -849,6 +857,7 @@ fn chunk_lookups<T: LookupItem>(
 ) -> LookupSink<T> {
     let chunk = LookupChunk {
         seeder,
+        filter,
         scanned,
         plan,
         positions,
@@ -915,6 +924,7 @@ const FILTER_AHEAD: usize = 16;
 
 struct LookupChunk<'a> {
     seeder: &'a Seeder,
+    filter: LookupFilter<'a>,
     scanned: &'a [u8],
     plan: &'a LookupPlan,
     positions: Range<usize>,
@@ -1091,11 +1101,16 @@ impl LookupChunk<'_> {
             .are_sampled(self.positions.start as u64..self.positions.end as u64);
         for (position, sampled) in self.positions.clone().zip(sampled) {
             let level = self.plan.full + usize::from(sampled);
+            let mode = if level >= 2 && self.plan.indels {
+                3
+            } else {
+                level
+            };
             count += self.seeder.emit_lookups(
                 &self.scanned[position..],
                 level,
                 self.plan.indels,
-                main_only,
+                |window| main_only || self.filter.rejects_window(window, mode),
                 #[inline(always)]
                 |raw, overflow| emit(raw, overflow, position as u32),
             );
@@ -1187,6 +1202,41 @@ mod tests {
     }
 
     #[test]
+    fn deletion_across_shards() {
+        let scheme = SeedScheme::default();
+        let seeder = Seeder::new(scheme).unwrap();
+        let data = random_bases(&mut rng(678), 10_000);
+        let target = data
+            .windows(25)
+            .find(|word| (scheme.gate_ranks..8192).contains(&crate::seeds::kmer_order(word)))
+            .unwrap();
+        let mut key = 0;
+        seeder.query_kmers(target, |kmer| key = kmer.hash);
+        let directories = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let first = shard_with_scheme(directories[0].path(), &[vec![vec![b'A'; 300]]], scheme);
+        let second = shard_with_scheme(directories[1].path(), &[vec![target.to_vec()]], scheme);
+        let files = [first.seed_file(), second.seed_file()];
+        assert!(files[0].find_key(key).unwrap().is_none());
+        assert!(files[1].find_key(key).unwrap().unwrap().overflow);
+        let mut query = target.to_vec();
+        query.insert(3, b'A');
+        query[9] = if query[9] == b'C' { b'T' } else { b'C' };
+        let plan = LookupPlan::full(3);
+        let emit = |length, filter| -> LookupSink {
+            chunk_lookups(&seeder, &query[..length], (&plan, filter), 0..1)
+        };
+        let all = emit(26, LookupFilter::None);
+        let group = emit(26, LookupFilter::AnyOverflow(&files));
+        let single = emit(26, LookupFilter::Overflow(files[1]));
+        assert_eq!(all.made, group.made);
+        assert_eq!(single.made, group.made);
+        assert!(files.iter().all(|file| file.pair_bytes().is_some()));
+        assert!(single.kept.contains(&(key, 0)));
+        assert!(group.kept.contains(&(key, 0)));
+        assert!(!emit(25, LookupFilter::None).kept.contains(&(key, 0)));
+    }
+
+    #[test]
     fn homologous_windows_match() {
         let directory = tempfile::tempdir().unwrap();
         let sequence = random_bases(&mut rng(431), 110);
@@ -1202,6 +1252,8 @@ mod tests {
             (&sequence, true),
             (&sequence, true),
             (&partial, false),
+            (&partial, true),
+            (&sequence[..25], false),
             (&reverse, false),
         ];
         let sampled = LookupPlan {
@@ -1209,8 +1261,8 @@ mod tests {
             starts: 110,
             ..LookupPlan::full(1)
         };
-        let plan = |_: &[u8], circular| {
-            Some(if circular {
+        let plan = |query: &[u8], circular| {
+            Some(if circular || query.len() == 25 {
                 LookupPlan::full(3)
             } else {
                 sampled
@@ -1595,6 +1647,7 @@ mod tests {
             };
             let chunk = LookupChunk {
                 seeder: &seeder,
+                filter: LookupFilter::None,
                 scanned: &entry,
                 plan: &plan,
                 positions: positions.clone(),

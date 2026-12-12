@@ -12,7 +12,9 @@ use super::color_offsets::{
 use super::manifest::Parameters;
 use super::pages::{BucketSlot, PartTable};
 use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
-use crate::seeds::{KeyWidths, RANK_COUNT, SeedScheme};
+use crate::seeds::{
+    KeyWidths, QueryWindow, RANK_COUNT, SeedScheme, strand_word, target_pairs, unmix_key,
+};
 use crate::storage::{ReadAt, ReadCost, hint_sorted, read_exact_ahead, will_need_ranges};
 use integer_encoding::VarInt;
 use rayon::prelude::*;
@@ -148,6 +150,8 @@ impl BloomBlock {
         self
     }
 }
+
+struct OverflowPairs(OverflowFilter);
 
 impl Default for OverflowFilter {
     fn default() -> Self {
@@ -631,6 +635,7 @@ pub struct SeedFile {
     sketch: PartTable,
     overflow_sketch: Option<PartTable>,
     pub(crate) overflow_filter: Arc<OverflowFilter>,
+    overflow_pairs: OnceLock<Option<OverflowPairs>>,
     pub(super) scheme: Option<SeedScheme>,
     #[cfg(target_arch = "x86_64")]
     use_popcnt: bool,
@@ -860,6 +865,7 @@ impl SeedFile {
             sketch,
             overflow_sketch,
             overflow_filter: Arc::new(overflow_filter),
+            overflow_pairs: OnceLock::new(),
             scheme: None,
             #[cfg(target_arch = "x86_64")]
             use_popcnt: std::arch::is_x86_feature_detected!("popcnt"),
@@ -983,6 +989,68 @@ impl SeedFile {
 
     pub(crate) fn overflow_filter(&self) -> &OverflowFilter {
         &self.overflow_filter
+    }
+
+    pub(crate) fn rejects_window(&self, window: &QueryWindow, mode: usize) -> bool {
+        if self.overflow_seed_count() == 0 {
+            return true;
+        }
+        if self.widths.overflow != 49 || mode == 0 {
+            return false;
+        }
+        let pairs = if mode >= 2 {
+            // A failed optional scan must leave ordinary checked lookups in charge.
+            self.overflow_pairs
+                .get_or_init(|| self.build_pairs().ok().flatten())
+        } else if let Some(pairs) = self.overflow_pairs.get() {
+            pairs
+        } else {
+            return false;
+        };
+        pairs
+            .as_ref()
+            .is_some_and(|pairs| !window.matches_pairs(mode == 3, |key| pairs.0.may_hold(key)))
+    }
+
+    fn build_pairs(&self) -> Result<Option<OverflowPairs>, IndexError> {
+        let section = &self.sections[1];
+        let bytes = section.end - section.start;
+        let limit = match self.source.read_cost_at(section.start, bytes) {
+            ReadCost::Request => 2 << 20,
+            ReadCost::Local | ReadCost::Network => 8 << 20,
+        };
+        if bytes > limit || bytes == 0 {
+            return Ok(None);
+        }
+        let scheme = self.scheme()?;
+        if scheme.k != 25 || scheme.gate_ranks == 0 {
+            return Ok(None);
+        }
+        let blocks = self
+            .overflow_seeds
+            .saturating_mul(6 * 24)
+            .div_ceil(256)
+            .min((4 << 20) / BLOOM_BLOCK_BYTES as u64);
+        let mut filter = OverflowFilter::from_blocks(vec![BloomBlock::default(); blocks as usize]);
+        let shift = self.widths.overflow - self.overflow_bucket_bits;
+        let buckets = 1u32 << self.overflow_bucket_bits;
+        let mut seen = 0u64;
+        for first in (0..buckets).step_by(4096) {
+            let range: Vec<_> = (first..buckets.min(first + 4096)).collect();
+            self.read_overflow_sketch_buckets(&range, |bucket, part| {
+                let prefix = u64::from(bucket) << shift;
+                part.for_each_check(|_, check| {
+                    let word = strand_word(unmix_key(prefix | check, self.widths.overflow), 25);
+                    target_pairs(word, |pair| {
+                        filter.insert(pair);
+                        false
+                    });
+                    seen += 1;
+                });
+                Ok(())
+            })?;
+        }
+        Ok((seen == self.overflow_seeds).then_some(OverflowPairs(filter)))
     }
 
     pub(crate) fn overflow_group<'a>(files: &[&'a Self]) -> AnyOverflow<'a> {
@@ -2437,6 +2505,17 @@ impl SeedFile {
 
 #[cfg(test)]
 impl SeedFile {
+    pub(crate) fn disable_pairs(&self) {
+        assert!(self.overflow_pairs.set(None).is_ok());
+    }
+
+    pub(crate) fn pair_bytes(&self) -> Option<u64> {
+        self.overflow_pairs
+            .get()?
+            .as_ref()
+            .map(|pairs| pairs.0.byte_len())
+    }
+
     /// The file with spans of at most `bytes` lent, so small files map many spans.
     pub(crate) fn with_map_bytes(mut self, bytes: u64) -> Self {
         self.map_bytes = bytes;
@@ -2858,6 +2937,60 @@ mod tests {
         fn read_cost(&self) -> ReadCost {
             self.1
         }
+    }
+
+    #[test]
+    fn pairs_require_checksums() {
+        use crate::seeds::Seeder;
+        use crate::test_support::{random_bases, rng, shard_with_scheme};
+
+        let directory = tempfile::tempdir().unwrap();
+        let scheme = SeedScheme::default();
+        let data = random_bases(&mut rng(142), 4096);
+        let shard = shard_with_scheme(
+            directory.path(),
+            &[vec![data.clone(), vec![b'A'; 300]]],
+            scheme,
+        );
+        let seeder = Seeder::new(scheme).unwrap();
+        let mut file = SeedFile::open(shard.seed_file().source.clone()).unwrap();
+        let probe = |file: &SeedFile, mode, start: usize| {
+            let mut rejected = false;
+            seeder.emit_lookups(
+                &data[start..],
+                mode,
+                false,
+                |window| {
+                    rejected = file.rejects_window(window, mode);
+                    rejected
+                },
+                |_, _| {},
+            );
+            rejected
+        };
+        assert!(!probe(&file, 1, 0));
+        assert!(file.overflow_pairs.get().is_none());
+        file.overflow_sketch_pages.crcs[0] ^= 1;
+        assert!(!probe(&file, 2, 0));
+        assert!(matches!(file.overflow_pairs.get(), Some(None)));
+        assert!(file.page_crc_checks() > 0);
+
+        let file = shard.seed_file();
+        for (cost, limit) in [
+            (ReadCost::Local, 8),
+            (ReadCost::Network, 8),
+            (ReadCost::Request, 2),
+        ] {
+            let mut large =
+                SeedFile::open(Arc::new(NetworkFile(file.source.clone(), cost))).unwrap();
+            large.sections[1].end = large.sections[1].start + (limit << 20) + 1;
+            assert!(!probe(&large, 2, 0));
+            assert!(matches!(large.overflow_pairs.get(), Some(None)));
+            assert_eq!(large.page_crc_checks(), 0);
+        }
+        assert!((0..32).any(|start| probe(file, 2, start)));
+        assert!(file.pair_bytes().is_some_and(|bytes| bytes <= 4 << 20));
+        assert!(file.page_crc_checks() > 0);
     }
 
     #[test]
