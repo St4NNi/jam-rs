@@ -5,7 +5,7 @@
 use crate::index::{AtPath, IndexError, OverflowFilter, SEED_HEADER_BYTES, SeedFile, bloom_place};
 #[cfg(target_arch = "x86_64")]
 use crate::index::{BLOOM_SALTS as SALTS, bloom_hash};
-use crate::seeds::{KeyWidths, SeedScheme};
+use crate::seeds::{HASH_BATCH, KeyWidths, SeedScheme, Seeder};
 use crate::storage::{LocalFile, MappedFile, ReadAt};
 use rayon::prelude::*;
 use std::os::unix::fs::FileExt;
@@ -55,6 +55,31 @@ pub struct KeyFilter {
     scheme: SeedScheme,
     overflow: Arc<OverflowFilter>,
     exceptions: Vec<u64>,
+    bits: Option<Box<ExceptionBits>>,
+}
+
+struct ExceptionBits([u64; 1024]);
+
+impl ExceptionBits {
+    fn new(scheme: SeedScheme, keys: impl ExactSizeIterator<Item = u64>) -> Option<Box<Self>> {
+        if keys.len() == 0 {
+            return None;
+        }
+        let mut bits = Box::new(Self([0; 1024]));
+        for key in keys {
+            let (left, right) = scheme.endpoint_orders(key);
+            let (word, bit) = Self::place(left, right);
+            bits.0[word] |= bit;
+        }
+        Some(bits)
+    }
+
+    // Reversing a strand reverses the ranks, preserving each class and swapping endpoints.
+    fn place(left: u16, right: u16) -> (usize, u64) {
+        let pair = (u32::from(left.min(right)) << 16) | u32::from(left.max(right));
+        let index = pair.wrapping_mul(0x9e37_79b9) >> 16;
+        ((index >> 6) as usize, 1 << (index & 63))
+    }
 }
 
 /// Detects whether this CPU supports AVX2 at runtime.
@@ -198,6 +223,7 @@ impl KeyFilter {
             blocks: Blocks::Built(blocks),
             scheme,
             overflow: Arc::clone(&seed_file.overflow_filter),
+            bits: ExceptionBits::new(scheme, exceptions.iter().copied()),
             exceptions,
             layout,
             use_avx2: has_avx2(),
@@ -358,7 +384,15 @@ impl KeyFilter {
         {
             return Err(failed("is damaged"));
         }
+        let bits = ExceptionBits::new(
+            scheme,
+            tail.as_chunks::<8>()
+                .0
+                .iter()
+                .map(|bytes| u64::from_le_bytes(*bytes)),
+        );
         Ok(Some(Self {
+            bits,
             blocks: Blocks::Mapped(map),
             scheme,
             overflow: Arc::clone(&seed_file.overflow_filter),
@@ -389,14 +423,47 @@ impl KeyFilter {
         if self.scheme.endpoint_wins(key) {
             return None;
         }
-        Some(match &self.blocks {
+        Some(self.has_exception(key))
+    }
+
+    fn has_exception(&self, key: u64) -> bool {
+        match &self.blocks {
             Blocks::Built(_) => self.exceptions.binary_search(&key).is_ok(),
             Blocks::Mapped(map) => map[self.layout.start(self.layout.filters) as usize..]
                 .as_chunks::<8>()
                 .0
                 .binary_search_by_key(&key, |bytes| u64::from_le_bytes(*bytes))
                 .is_ok(),
-        })
+        }
+    }
+
+    pub(super) fn screen_endpoints(&self, seeder: &Seeder, bases: &[u8], hits: &mut Vec<u64>) {
+        let scheme = seeder.scheme();
+        if usize::from(scheme.k) == scheme.anchor_bases() {
+            return seeder
+                .query_key_batches::<HASH_BATCH>(bases, |keys| self.probe_main(keys, hits));
+        }
+        let check = self.bits.as_ref().map(|bits| {
+            move |left, right| {
+                let (word, bit) = ExceptionBits::place(left, right);
+                bits.0[word] & bit != 0
+            }
+        });
+        let mut batch = [0; HASH_BATCH];
+        let mut count = 0;
+        seeder.endpoint_keys(bases, check, |key, main| {
+            if main {
+                batch[count] = key;
+                count += 1;
+                if count == HASH_BATCH {
+                    self.probe_main(&batch, hits);
+                    count = 0;
+                }
+            } else if self.has_exception(key) {
+                hits.push(key);
+            }
+        });
+        self.probe_main(&batch[..count], hits);
     }
 
     /// Scalar reference block test used on non-AVX2 hosts and in parity tests.
@@ -405,6 +472,10 @@ impl KeyFilter {
         if let Some(held) = self.alternate(key) {
             return held;
         }
+        self.scalar_main(key)
+    }
+
+    fn scalar_main(&self, key: u64) -> bool {
         let layout = &self.layout;
         let filter = layout.routing()(key) as u64;
         let (block, bits) = bloom_place(key, layout.blocks);
@@ -421,6 +492,49 @@ impl KeyFilter {
         }
     }
 
+    pub(super) fn probe_main(&self, hashes: &[u64], hits: &mut Vec<u64>) {
+        #[cfg(target_arch = "x86_64")]
+        if self.use_avx2 {
+            // SAFETY: Runtime detection selects the AVX2 kernel.
+            return unsafe { self.probe_main_avx2(hashes, hits) };
+        }
+        hits.extend(hashes.iter().copied().filter(|&key| self.scalar_main(key)));
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn probe_main_avx2(&self, hashes: &[u64], hits: &mut Vec<u64>) {
+        use std::arch::x86_64::*;
+
+        let probe = self.probe();
+        let prefetch = |key| {
+            let (block, low) = probe(key);
+            _mm_prefetch::<_MM_HINT_T0>(block.as_ptr().cast());
+            (block, low)
+        };
+        // SAFETY: SALTS contains eight words.
+        let salts = unsafe { _mm256_loadu_si256(SALTS.as_ptr().cast()) };
+        let ones = _mm256_set1_epi32(1);
+        let mut ring = [(&[0u8; BLOCK_BYTES], 0); 24];
+        for (slot, &key) in ring.iter_mut().zip(hashes) {
+            *slot = prefetch(key);
+        }
+        for (i, &key) in hashes.iter().enumerate() {
+            let (block, low) = ring[i % 24];
+            if let Some(&next) = hashes.get(i + 24) {
+                ring[i % 24] = prefetch(next);
+            }
+            // SAFETY: The unaligned load spans exactly one block.
+            let words = unsafe { _mm256_loadu_si256(block.as_ptr().cast()) };
+            let products = _mm256_mullo_epi32(_mm256_set1_epi32(low as i32), salts);
+            let mask = _mm256_sllv_epi32(ones, _mm256_srli_epi32::<27>(products));
+            if _mm256_testc_si256(words, mask) != 0 {
+                record_hit(hits, key);
+            }
+        }
+    }
+
+    #[cfg(test)]
     /// Appends every seed key of `hashes` that this filter may hold to `hits`, inside the
     /// prefetched probe loop without an intermediate staging copy.
     pub(crate) fn filter_hashes(&self, hashes: &[u64], hits: &mut Vec<u64>) {
@@ -471,12 +585,14 @@ impl KeyFilter {
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
+    #[cfg(test)]
     unsafe fn probe_avx2(&self, hashes: &[u64], hits: &mut Vec<u64>) {
         self.filter_ring(hashes, hits, |block, low| test_block_avx2(block, low));
     }
 
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
+    #[cfg(test)]
     fn filter_ring(
         &self,
         hashes: &[u64],
@@ -524,6 +640,7 @@ impl KeyFilter {
     }
 }
 
+#[cfg(any(test, target_arch = "x86_64"))]
 #[cold]
 #[inline(never)]
 fn record_hit(hits: &mut Vec<u64>, key: u64) {
@@ -532,6 +649,7 @@ fn record_hit(hits: &mut Vec<u64>, key: u64) {
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
+#[cfg(test)]
 fn test_scalar_block(block: &[u8; BLOCK_BYTES], low: u32) -> bool {
     let (words, _) = block.as_chunks::<4>();
     words.iter().zip(SALTS).all(|(word, salt)| {
@@ -878,6 +996,92 @@ mod tests {
                 *bytes.last_mut().unwrap() ^= 1;
                 std::fs::write(sidecar, bytes).unwrap();
                 assert!(KeyFilter::open(&index, file, u64::MAX, drop).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_keys_agree() {
+        use crate::screen::survey::screen_keys;
+        use crate::seeds::{Seeder, reverse_complement};
+
+        let mut random = rng(847);
+        let mut query = Vec::new();
+        for length in (0..100).chain(4094..4135).chain([8300]) {
+            query.extend(random_bases(&mut random, length));
+            query.push(b'N');
+        }
+        query.extend(b"at".repeat(80));
+        for (k, w) in [(21, 10), (22, 11), (21, 20), (25, 100)] {
+            let scheme = SeedScheme::for_window(k, w);
+            let seeder = Seeder::new(scheme).unwrap();
+            if k as usize > scheme.anchor_bases() {
+                let mut expected = Vec::new();
+                seeder.query_kmers(&query, |seed| {
+                    expected.push((seed.hash, scheme.endpoint_wins(seed.hash)));
+                });
+                let mut actual = Vec::new();
+                seeder.endpoint_keys(&query, Some(|_, _| true), |key, main| {
+                    actual.push((key, main));
+                });
+                actual.sort_unstable();
+                expected.sort_unstable();
+                assert!(expected == actual);
+            }
+            let short = |winner: bool, random: &mut _| {
+                (0..10000)
+                    .find_map(|_| {
+                        let mut word = random_bases(random, k as usize);
+                        if k == 22 {
+                            let reverse = reverse_complement(&word[..11]);
+                            word[11..].copy_from_slice(&reverse);
+                        }
+                        let mut selected = false;
+                        seeder.query_kmers(&word, |seed| {
+                            selected = if scheme.gate_ranks > 0 {
+                                winner != scheme.tier_widths().is_overflow(seed.hash)
+                            } else {
+                                winner == scheme.endpoint_wins(seed.hash)
+                            };
+                        });
+                        selected.then_some(word)
+                    })
+                    .unwrap()
+            };
+            for winner in [true, false] {
+                if !winner && w == 20 {
+                    continue;
+                }
+                let word = short(winner, &mut random);
+                let mut probe = query.clone();
+                probe.extend_from_slice(&word);
+                probe.push(b'N');
+                probe.extend(reverse_complement(&word));
+                let directory = tempfile::tempdir().unwrap();
+                let shard = shard_with_scheme(directory.path(), &[vec![word]], scheme);
+                let file = shard.seed_file();
+                let index = directory.path().join("shard.jam");
+                let built = KeyFilter::new(file).unwrap();
+                assert_eq!(built.bits.is_some(), !winner && scheme.gate_ranks == 0);
+                KeyFilter::write(&index, file, u64::MAX, drop).unwrap();
+                let mapped = KeyFilter::open(&index, file, u64::MAX, drop)
+                    .unwrap()
+                    .unwrap();
+                for filter in [&built, &mapped] {
+                    let mut want = Vec::new();
+                    seeder.query_key_batches::<64>(&probe, |keys| {
+                        #[cfg(target_arch = "x86_64")]
+                        filter.filter_ring(keys, &mut want, test_scalar_block);
+                        #[cfg(not(target_arch = "x86_64"))]
+                        filter.filter_hashes(keys, &mut want);
+                    });
+                    let mut got = Vec::new();
+                    screen_keys(file, filter, &seeder, &probe, &mut got);
+                    assert!(want.len() >= 2);
+                    got.sort_unstable();
+                    want.sort_unstable();
+                    assert!(want == got, "k={k}, w={w}, winner={winner}");
+                }
             }
         }
     }
@@ -1264,6 +1468,7 @@ mod tests {
             scheme: SeedScheme::default(),
             overflow: Arc::default(),
             exceptions: Vec::new(),
+            bits: None,
             blocks: Blocks::Built(full_blocks.clone()),
             layout,
             use_avx2: has_avx2(),
@@ -1277,6 +1482,7 @@ mod tests {
                 scheme: SeedScheme::default(),
                 overflow: Arc::default(),
                 exceptions: Vec::new(),
+                bits: None,
                 blocks: Blocks::Built(partial),
                 layout,
                 use_avx2: has_avx2(),

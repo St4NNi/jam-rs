@@ -75,24 +75,7 @@ pub(super) fn found_seeds(
             control.check()?;
             let mut keys = Vec::new();
             let bases = &batch.bases[piece.start as usize..piece.end() as usize];
-            seeder.query_key_batches::<HASH_BATCH>(bases, |chunk| {
-                let widths = seed_file.widths();
-                if widths.overflow == 0 {
-                    filter.filter_hashes(chunk, &mut keys);
-                    return;
-                }
-                let mut main = [0; HASH_BATCH];
-                let mut count = 0;
-                for &key in chunk {
-                    if !widths.is_overflow(key) {
-                        main[count] = key;
-                        count += 1;
-                    } else if seed_file.may_hold_key(key) {
-                        keys.push(key);
-                    }
-                }
-                filter.filter_hashes(&main[..count], &mut keys);
-            });
+            screen_keys(seed_file, filter, seeder, bases, &mut keys);
             keys.sort_unstable();
             keys.dedup();
             Ok(keys
@@ -103,7 +86,11 @@ pub(super) fn found_seeds(
         .collect::<Result<Vec<_>, ScreenError>>()?;
     control.check()?;
     let mut pieces: Vec<_> = pieces.into_iter().flatten().collect();
-    pieces.sort_unstable();
+    if pieces.len() > 4096 && rayon::current_thread_index().is_some() {
+        pieces.par_sort_unstable();
+    } else {
+        pieces.sort_unstable();
+    }
     let groups = || pieces.chunk_by(|a, b| a.0 == b.0);
     let keys: Vec<_> = groups().map(|same| same[0].0).collect();
     let stored = seed_file.find_seeds(&keys)?;
@@ -117,9 +104,65 @@ pub(super) fn found_seeds(
             }));
         }
     }
-    found.sort_unstable_by_key(|seed| (seed.piece, seed.stored.color_set.0, seed.hash));
+    let order = |seed: &PieceSeed| (seed.piece, seed.stored.color_set.0, seed.hash);
+    if found.len() > 4096 && rayon::current_thread_index().is_some() {
+        found.par_sort_unstable_by_key(order);
+    } else {
+        found.sort_unstable_by_key(order);
+    }
     let color_sets = seed_file.read_color_sets(found.iter().map(|seed| seed.stored.color_set))?;
     Ok((found, color_sets))
+}
+
+pub(super) fn screen_keys(
+    file: &SeedFile,
+    filter: &KeyFilter,
+    seeder: &Seeder,
+    bases: &[u8],
+    keys: &mut Vec<u64>,
+) {
+    let widths = file.widths();
+    if widths.overflow == 0 {
+        return filter.screen_endpoints(seeder, bases, keys);
+    }
+    let overflow = file.overflow_filter();
+    let mut main = [0; HASH_BATCH];
+    if overflow.blocks().is_empty() {
+        let mut count = 0;
+        seeder.gated_main(bases, |key| {
+            main[count] = key;
+            count += 1;
+            if count == HASH_BATCH {
+                filter.probe_main(&main, keys);
+                count = 0;
+            }
+        });
+        return filter.probe_main(&main[..count], keys);
+    }
+    seeder.query_key_batches::<HASH_BATCH>(bases, |chunk| {
+        let mut count = 0;
+        let mut ring = [(0, None); 24];
+        let mut slot = 0;
+        for &key in chunk {
+            if widths.is_overflow(key) {
+                let (old, probe) = ring[slot];
+                ring[slot] = (key, overflow.prefetch(widths.payload(key)));
+                slot = (slot + 1) % 24;
+                if overflow.allows(probe) {
+                    keys.push(old);
+                }
+            } else {
+                main[count] = key;
+                count += 1;
+            }
+        }
+        for (key, probe) in ring {
+            if overflow.allows(probe) {
+                keys.push(key);
+            }
+        }
+        filter.probe_main(&main[..count], keys);
+    });
 }
 
 /// The entries that each piece of the batch counts for. A piece counts for an entry only when it

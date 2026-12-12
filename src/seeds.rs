@@ -120,6 +120,16 @@ impl SeedScheme {
         (1..last).all(|at| endpoint <= order(at))
     }
 
+    pub(crate) fn endpoint_orders(self, key: u64) -> (u16, u16) {
+        let k = usize::from(self.k);
+        let anchor = self.anchor_bases();
+        let word = strand_word(unmix_key(key, self.tier_widths().main), k);
+        let mask = kmer_mask(anchor as u32);
+        let first = anchor_class(word & mask, anchor);
+        let last = anchor_class(word >> (2 * (k - anchor)), anchor);
+        (first, last)
+    }
+
     /// The expected share of k-mers that are seeds: the cached density on a fixed random sequence.
     pub fn expected_density(&self) -> f64 {
         cached_density(*self).unwrap_or(2.0 / (f64::from(self.w) + 1.0))
@@ -410,6 +420,78 @@ impl Seeder {
     /// Calls `emit` for every k-mer of a query, in order, with the key that a seed of it has.
     pub fn query_kmers(&self, query: &[u8], mut emit: impl FnMut(Kmer)) {
         kmers(query, self.scheme.k, |code| emit(self.query_kmer(code)));
+    }
+
+    /// Pack only endpoint winners and possible exceptions. The caller sorts the hits.
+    pub(crate) fn endpoint_keys(
+        &self,
+        query: &[u8],
+        exception: Option<impl Fn(u16, u16) -> bool>,
+        mut emit: impl FnMut(u64, bool),
+    ) {
+        let mut scan = BlockScan::new(self.scheme);
+        let k = scan.k;
+        let last = k - scan.anchor;
+        debug_assert!(last >= 3);
+        let vector = simd::has_avx2();
+        let mut start = 0;
+        while start < query.len() {
+            let end = start + simd::scan_bases(&query[start..], vector);
+            let run = &query[start..end];
+            start = end + 1;
+            let count = run.len().saturating_sub(k - 1);
+            for offset in (0..count).step_by(BLOCK_WINDOWS) {
+                let len = (count - offset).min(BLOCK_WINDOWS);
+                scan.fill(&run[offset..offset + len + k - 1], vector);
+                let orders = &scan.orders;
+                let interior = simd::sliding_least_from(
+                    &orders[1..orders.len() - 1],
+                    last - 1,
+                    &mut scan.sides,
+                    &mut scan.spare_ranks,
+                    vector,
+                );
+                let key = |at| {
+                    let (forward, reverse) = code_pair(&scan.codes[at..], k);
+                    self.ranked_key(forward, reverse, None)
+                };
+                for at in (0..len).step_by(16) {
+                    let lanes = (len - at).min(16);
+                    let mut wins = simd::endpoint_mask(
+                        &orders[at..],
+                        &orders[at + last..],
+                        &interior[at..],
+                        vector,
+                    );
+                    if let Some(check) = &exception {
+                        for i in at..at + lanes {
+                            if wins & (1 << (2 * (i - at))) == 0
+                                && check(orders[i], orders[i + last])
+                            {
+                                emit(key(i), false);
+                            }
+                        }
+                    }
+                    while wins != 0 {
+                        let lane = wins.trailing_zeros() as usize / 2;
+                        wins &= wins - 1;
+                        emit(key(at + lane), true);
+                    }
+                }
+            }
+        }
+    }
+
+    /// A gated shard without overflow keys needs only the open, passing k-mers.
+    pub(crate) fn gated_main(&self, query: &[u8], mut emit: impl FnMut(u64)) {
+        let gate = self.gate.as_ref().unwrap();
+        kmers(query, self.scheme.k, |code| {
+            if let Some(rank) = gate.open_rank(code.forward)
+                && self.passes_entropy(code.forward)
+            {
+                emit(self.ranked_key(code.forward, code.reverse, Some(rank)));
+            }
+        });
     }
 
     /// Streams the seed keys of every k-mer of `query` in order, invoking `emit` with non-empty

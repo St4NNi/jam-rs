@@ -514,6 +514,44 @@ unsafe fn anchor_orders_avx2(
     at
 }
 
+/// Even bits mark endpoint winners. An order fits in 15 bits, including the class.
+pub(super) fn endpoint_mask(
+    left: &[u16],
+    right: &[u16],
+    interior: &[u16],
+    vector: Avx2Flag,
+) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if vector.0
+        && let (Some(left), Some(right), Some(middle)) = (
+            left.first_chunk::<16>(),
+            right.first_chunk::<16>(),
+            interior.first_chunk::<16>(),
+        )
+    {
+        // SAFETY: Runtime detection selects AVX2 and each argument holds 16 orders.
+        return unsafe { winners_avx2(left, right, middle) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = vector;
+    let mut mask = 0;
+    for i in 0..interior.len().min(16) {
+        mask |= u32::from(left[i].min(right[i]) <= interior[i]) << (2 * i);
+    }
+    mask
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn winners_avx2(left: &[u16; 16], right: &[u16; 16], middle: &[u16; 16]) -> u32 {
+    use std::arch::x86_64::*;
+    // SAFETY: Each unaligned load reads exactly one 32-byte array.
+    let load = |v: &[u16; 16]| unsafe { _mm256_loadu_si256(v.as_ptr().cast()) };
+    let ends = _mm256_min_epu16(load(left), load(right));
+    let lost = _mm256_cmpgt_epi16(ends, load(middle));
+    !_mm256_movemask_epi8(lost) as u32 & 0x5555_5555
+}
+
 /// The keys of the window minima: each anchor's order above its index in `lefts`, and above
 /// the index counted from the end in `rights`, so the least key is the leftmost and the
 /// rightmost anchor of the least order.
