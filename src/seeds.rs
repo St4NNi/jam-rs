@@ -190,6 +190,9 @@ pub struct Seeder {
     gate: Option<Box<RankGate>>,
     /// Bits of the keys of each tier.
     widths: KeyWidths,
+    keys: KeySpec,
+    main_mix: MixSpec,
+    strand_mix: MixSpec,
     /// The expected share of k-mers that are seeds.
     density: f64,
 }
@@ -225,11 +228,15 @@ impl Seeder {
         }
         let gate = (scheme.gate_ranks != 0)
             .then(|| Box::new(RankGate::new(usize::from(scheme.k), scheme.gate_ranks)));
+        let widths = scheme.tier_widths();
         Ok(Self {
             scheme,
             passes,
             gate,
-            widths: scheme.tier_widths(),
+            widths,
+            keys: KeySpec::new(k),
+            main_mix: MixSpec::new(widths.main),
+            strand_mix: MixSpec::new(widths.bits(widths.overflow != 0)),
             density: 0.0,
         })
     }
@@ -271,7 +278,7 @@ impl Seeder {
     #[inline(always)]
     fn seed_key(&self, forward: u64, reverse: u64, passes: bool) -> u64 {
         let rank = match &self.gate {
-            Some(gate) if passes => gate.open_rank(forward.min(reverse)),
+            Some(gate) if passes => gate.open_rank(forward),
             _ => None,
         };
         self.ranked_key(forward, reverse, rank)
@@ -282,14 +289,32 @@ impl Seeder {
     /// overflow tier.
     #[inline(always)]
     fn ranked_key(&self, forward: u64, reverse: u64, rank: Option<u16>) -> u64 {
-        let (k, widths) = (usize::from(self.scheme.k), self.widths);
-        match (rank, &self.gate) {
-            (Some(rank), _) => mix_key(rank_key(forward, reverse, rank, k), widths.main),
-            (None, None) => mix_key(strand_key(forward, reverse, k), widths.main),
-            (None, Some(_)) => {
-                OVERFLOW_TAG | mix_key(strand_key(forward, reverse, k), widths.overflow)
-            }
+        if let Some(rank) = rank {
+            return self
+                .main_mix
+                .mix(self.keys.rank_code(forward, reverse, rank));
         }
+        let packed = if self.scheme.k.is_multiple_of(2) {
+            forward.min(reverse)
+        } else {
+            self.keys.strand_odd(forward, reverse)
+        };
+        self.mix_strand(packed)
+    }
+
+    #[inline(always)]
+    fn mix_strand(&self, packed: u64) -> u64 {
+        (u64::from(self.gate.is_some()) << 63) | self.strand_mix.mix(packed)
+    }
+
+    #[inline(always)]
+    fn query_hash(&self, forward: u64, reverse: u64) -> u64 {
+        let rank = self
+            .gate
+            .as_ref()
+            .and_then(|gate| gate.open_rank(forward))
+            .filter(|_| self.passes_entropy(forward));
+        self.ranked_key(forward, reverse, rank)
     }
 
     /// Whether a k-mer with counts `a`, `c`, `g` reaches the entropy limit.
@@ -689,9 +714,8 @@ impl Seeder {
 
     /// The seed key and strand of one query k-mer.
     fn query_kmer(&self, code: KmerCode) -> Kmer {
-        let passes = self.passes_entropy(code.canonical());
         Kmer {
-            hash: self.seed_key(code.forward, code.reverse, passes),
+            hash: self.query_hash(code.forward, code.reverse),
             position: code.position as u64,
             reverse: code.reverse < code.forward,
         }
@@ -782,9 +806,7 @@ impl Seeder {
         let (forward, reverse) = code_pair(&scan.codes[at..], scan.k);
         let order = scan.orders[at];
         let rank = (order < self.scheme.gate_ranks).then_some(order);
-        debug_assert!(
-            (self.gate.as_ref()).is_none_or(|gate| gate.open_rank(forward.min(reverse)) == rank)
-        );
+        debug_assert!((self.gate.as_ref()).is_none_or(|gate| gate.open_rank(forward) == rank));
         emit(Kmer {
             hash: self.ranked_key(forward, reverse, rank),
             position: (offset + at) as u64,
@@ -1206,18 +1228,124 @@ impl RankGate {
     /// first other 7-mer of no higher rank.
     #[inline]
     fn open_rank(&self, kmer: u64) -> Option<u16> {
-        let last = self.k - RANK_BASES;
-        let code_at = |at: usize| ((kmer >> (2 * (last - at))) & 0x3fff) as usize;
-        let middle = code_at(last / 2);
-        if (self.below[middle >> 6] >> (middle & 63)) & 1 == 0 {
+        // Each rank is strand symmetric and gated k is odd.
+        let middle = ((kmer >> (self.k - RANK_BASES)) & 0x3fff) as usize;
+        if !self.below_hit(middle) {
             return None;
         }
+        self.open_rank_rest(kmer, middle)
+    }
+
+    #[inline(always)]
+    fn below_hit(&self, middle: usize) -> bool {
+        (self.below[middle >> 6] >> (middle & 63)) & 1 != 0
+    }
+
+    #[inline]
+    fn open_rank_rest(&self, mut word: u64, middle: usize) -> Option<u16> {
         let rank = self.ranks[middle];
-        let others = (0..=last).filter(|&at| at != last / 2);
-        others
-            .map(code_at)
-            .all(|code| self.ranks[code] > rank)
-            .then_some(rank)
+        let half = (self.k - RANK_BASES) / 2;
+        for _ in 0..half {
+            if self.ranks[(word & 0x3fff) as usize] <= rank {
+                return None;
+            }
+            word >>= 2;
+        }
+        for _ in 0..half {
+            word >>= 2;
+            if self.ranks[(word & 0x3fff) as usize] <= rank {
+                return None;
+            }
+        }
+        Some(rank)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct KeySpec {
+    flank: usize,
+    middle_high: u64,
+    middle_low: u64,
+    left_mask: u64,
+    right_mask: u64,
+    rank_flank: usize,
+    rank_middle: u64,
+    rank_left: u64,
+    rank_right: u64,
+    rank_shift: usize,
+}
+
+impl KeySpec {
+    const fn new(k: usize) -> Self {
+        let flank = k - 1;
+        let rank_flank = k - RANK_BASES;
+        let right_mask = (1 << flank) - 1;
+        let rank_right = (1 << rank_flank) - 1;
+        Self {
+            flank,
+            middle_high: 2 << flank,
+            middle_low: 1 << flank,
+            left_mask: right_mask << flank,
+            right_mask,
+            rank_flank,
+            rank_middle: 0x3fff << rank_flank,
+            rank_left: rank_right << rank_flank,
+            rank_right,
+            rank_shift: 2 * rank_flank,
+        }
+    }
+
+    #[inline(always)]
+    fn strand_odd(self, forward: u64, reverse: u64) -> u64 {
+        let word = if forward & self.middle_high == 0 {
+            forward
+        } else {
+            reverse
+        };
+        self.strand_word(word)
+    }
+
+    #[inline(always)]
+    fn strand_word(self, word: u64) -> u64 {
+        ((word & self.middle_low) << self.flank)
+            | ((word >> 2) & self.left_mask)
+            | (word & self.right_mask)
+    }
+
+    #[inline(always)]
+    fn rank_code(self, forward: u64, reverse: u64, rank: u16) -> u64 {
+        let word = if forward & self.rank_middle < reverse & self.rank_middle {
+            forward
+        } else {
+            reverse
+        };
+        (u64::from(rank) << self.rank_shift)
+            | ((word >> 14) & self.rank_left)
+            | (word & self.rank_right)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct MixSpec {
+    mask: u64,
+    shift: u32,
+}
+
+impl MixSpec {
+    const fn new(width: u32) -> Self {
+        Self {
+            mask: u64::MAX >> (64 - width),
+            shift: width.div_ceil(2),
+        }
+    }
+
+    #[inline(always)]
+    fn mix(self, key: u64) -> u64 {
+        let Self { mask, shift } = self;
+        let mut mixed = key.wrapping_add(MIX_ADD) & mask;
+        mixed = (mixed ^ (mixed >> shift)).wrapping_mul(MIX_FIRST) & mask;
+        mixed = (mixed ^ (mixed >> shift)).wrapping_mul(MIX_SECOND) & mask;
+        mixed ^ (mixed >> shift)
     }
 }
 
@@ -1232,7 +1360,7 @@ fn reverse_code(forward: u64, k: usize) -> u64 {
 /// The main-tier key of a k-mer of odd `k` bases read as `forward` and `reverse` (in either order)
 /// whose middle 7-mer has rank `rank`: the rank, then both flanks of the strand whose middle 7-mer
 /// is the canonical one. No 7-mer is its own reverse complement, so that strand is unique.
-#[inline(always)]
+#[cfg(test)]
 pub(crate) fn rank_key(forward: u64, reverse: u64, rank: u16, k: usize) -> u64 {
     let flank = k - RANK_BASES;
     let middle = |word: u64| (word >> flank) & 0x3fff;
@@ -1259,7 +1387,7 @@ pub(crate) fn rank_word(key: u64, k: usize) -> u64 {
 /// The key of any other k-mer read as `forward` and `reverse` (in either order): with odd `k` the
 /// low bit of its middle base and both flanks of the strand whose middle base is A or C, as G and
 /// T complement them; with even `k` the canonical k-mer.
-#[inline(always)]
+#[cfg(test)]
 pub(crate) fn strand_key(forward: u64, reverse: u64, k: usize) -> u64 {
     if k.is_multiple_of(2) {
         return forward.min(reverse);
@@ -1296,13 +1424,9 @@ pub(crate) fn splitmix(value: u64) -> u64 {
 
 /// Spreads keys of `width` bits (1 to 64) evenly over all their values, so the top bits of a key
 /// pick even buckets: the steps of splitmix64 within `width` bits, each of them invertible.
-#[inline(always)]
+#[cfg(test)]
 pub(crate) fn mix_key(key: u64, width: u32) -> u64 {
-    let (mask, shift) = (u64::MAX >> (64 - width), width.div_ceil(2));
-    let mut mixed = key.wrapping_add(MIX_ADD) & mask;
-    mixed = (mixed ^ (mixed >> shift)).wrapping_mul(MIX_FIRST) & mask;
-    mixed = (mixed ^ (mixed >> shift)).wrapping_mul(MIX_SECOND) & mask;
-    mixed ^ (mixed >> shift)
+    MixSpec::new(width).mix(key)
 }
 
 /// The key of `width` bits that `mix_key` spreads to `mixed`. One xorshift undoes another, as the
