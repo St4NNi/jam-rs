@@ -45,6 +45,134 @@ fn split_matches_band() {
 }
 
 #[test]
+fn pinned_edits_agree() {
+    let mut random = rng(8631);
+    let config = AlignmentConfig::default();
+    let mut workspace = AlignmentWorkspace::default();
+    for flank in [128, 512] {
+        for change in [-4isize, -1, 1, 4] {
+            let mut query = random_bases(&mut random, 2048 + 2 * flank);
+            let middle = &mut query[flank..flank + 2048];
+            middle[240..280].fill(b'A');
+            middle[736..780].copy_from_slice(&b"AT".repeat(22));
+            let mut contig = query.clone();
+            let target = &mut contig[flank..flank + 2048];
+            for at in [1120, 1121, 1122, 1320, 1321, 1660, 1671] {
+                target[at] = if target[at] == b'A' { b'C' } else { b'A' };
+            }
+            let at = flank + 760;
+            contig.splice(at..at, *b"AT");
+            let at = flank + 260;
+            if change > 0 {
+                contig.splice(at..at, std::iter::repeat_n(b'A', change as usize));
+            } else {
+                contig.drain(at..at + change.unsigned_abs());
+            }
+            let points = [0, 512, 1024, 1536, 2032].map(|offset| {
+                let row = flank + offset;
+                let shift = match offset {
+                    0 => 0,
+                    512 => change,
+                    _ => change + 2,
+                };
+                (row, row.checked_add_signed(shift).unwrap())
+            });
+            let probe = WfaProbe {
+                left: flank,
+                right: flank,
+                cap: 0,
+                anchor: Some(&points),
+            };
+            let actual = workspace
+                .split_alignment(&query, &contig, config, probe)
+                .unwrap_or_else(|| panic!("fallback at {flank} with shift {change}"));
+            let expected = AlignmentWorkspace::scalar()
+                .align_raw(&query, &contig, config)
+                .unwrap();
+            assert_eq!(actual.query_interval, expected.query_interval);
+            assert_eq!(actual.contig_interval, expected.contig_interval);
+            assert_eq!((actual.score, actual.runs), (expected.score, expected.runs));
+        }
+    }
+}
+
+#[test]
+fn all_pair_edits() {
+    let query = random_bases(&mut rng(716), 512);
+    let mut workspace = AlignmentWorkspace::default();
+    let config = AlignmentConfig::default();
+    for &first in b"ACGT" {
+        for &second in b"ACGT" {
+            let mut contig = query.clone();
+            contig.splice(247..247, [first, second]);
+            for (query, target) in [(&query, &contig), (&contig, &query)] {
+                let points = [(0, 0), (query.len() - 15, target.len() - 15)];
+                let probe = WfaProbe {
+                    left: 0,
+                    right: 0,
+                    cap: 0,
+                    anchor: Some(&points),
+                };
+                let actual = workspace
+                    .split_alignment(query, target, config, probe)
+                    .unwrap();
+                let expected = workspace.align_raw(query, target, config).unwrap();
+                assert_eq!(actual.query_interval, expected.query_interval);
+                assert_eq!(actual.contig_interval, expected.contig_interval);
+                assert_eq!((actual.score, actual.runs), (expected.score, expected.runs));
+            }
+        }
+    }
+}
+
+#[test]
+fn split_rejects_uncertainty() {
+    let query = random_bases(&mut rng(182), 1024);
+    let mut contig = query.clone();
+    contig.splice(420..420, [b'A'; 6]);
+    contig.drain(680..686);
+    let mut workspace = AlignmentWorkspace::default();
+    let probe = WfaProbe {
+        left: 0,
+        right: 0,
+        cap: 0,
+        anchor: Some(&[(128, 128), (1000, 1000)]),
+    };
+    let config = AlignmentConfig::default();
+    assert!(
+        workspace
+            .split_alignment(&query, &contig, config, probe)
+            .is_some()
+    );
+    for config in [
+        AlignmentConfig {
+            band_width: 5,
+            ..config
+        },
+        AlignmentConfig {
+            max_cells: 128,
+            ..config
+        },
+        AlignmentConfig {
+            gap_extend_score: 0,
+            ..config
+        },
+    ] {
+        assert!(
+            workspace
+                .split_alignment(&query, &contig, config, probe)
+                .is_none()
+        );
+    }
+    contig[..12].copy_from_slice(&query[24..36].to_ascii_lowercase());
+    assert!(
+        workspace
+            .split_alignment(&query, &contig, config, probe)
+            .is_none()
+    );
+}
+
+#[test]
 fn dense_probe_finishes() {
     let config = AlignmentConfig::default();
     let query = random_bases(&mut rng(176), 1000);

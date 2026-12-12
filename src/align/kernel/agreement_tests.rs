@@ -8,7 +8,51 @@ use super::rebased::{
 };
 use super::tests::mutate;
 use super::*;
-use crate::test_support::{random_bases, rng};
+use crate::test_support::{diverged, random_bases, rng};
+
+#[test]
+fn embedded_identities_agree() {
+    let mut random = rng(9123);
+    let mut workspace = AlignmentWorkspace::default();
+    for flank in [128, 512] {
+        for identity in [0.91, 0.95, 0.97, 0.99, 0.998] {
+            for _ in 0..4 {
+                let query = random_bases(&mut random, 2000 + 2 * flank);
+                let mut contig = random_bases(&mut random, query.len());
+                let middle = flank..flank + 2000;
+                contig[middle.clone()].copy_from_slice(&diverged(
+                    &mut random,
+                    &query[middle],
+                    identity,
+                ));
+                let points: Vec<_> = (flank..flank + 1985)
+                    .step_by(512)
+                    .filter_map(|start| {
+                        let row = (start..start + 200)
+                            .find(|&at| query[at..at + 15] == contig[at..at + 15])?;
+                        Some((row, row))
+                    })
+                    .collect();
+                let probe = WfaProbe {
+                    left: flank,
+                    right: flank,
+                    cap: 0,
+                    anchor: Some(&points),
+                };
+                let input = AlignmentInput {
+                    query: &query,
+                    contig: &contig,
+                    query_offset: 7,
+                    contig_offset: 19,
+                };
+                let config = AlignmentConfig::default();
+                let actual = workspace.align_probed(input, Strand::Forward, config, probe);
+                let expected = workspace.align(input, Strand::Forward, config);
+                assert_eq!(actual, expected, "identity {identity}, flank {flank}");
+            }
+        }
+    }
+}
 
 #[test]
 fn anchored_trace_agreement() {

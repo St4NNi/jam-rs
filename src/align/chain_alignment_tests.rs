@@ -12,6 +12,64 @@ use crate::test_support::{random_bases, rng, with_substitutions};
 use rand::RngExt;
 
 #[test]
+fn sparse_drift_agrees() {
+    let mut random = rng(718);
+    let query = random_bases(&mut random, 4608);
+    let mut window = Vec::new();
+    let mut anchors = Vec::new();
+    for (index, chunk) in query.as_chunks::<256>().0.iter().enumerate() {
+        let start = index * 256;
+        for offset in (0..=228).step_by(12) {
+            anchors.push(Anchor {
+                query: (start + offset) as u32,
+                contig: (window.len() + offset) as u32,
+                strand: Strand::Forward,
+            });
+        }
+        window.extend_from_slice(chunk);
+        if start + 256 < query.len() {
+            window.extend(random_bases(&mut random, 10));
+        }
+    }
+    anchors.push(Anchor {
+        query: 4593,
+        contig: 4763,
+        strand: Strand::Forward,
+    });
+    let chain = Chain {
+        strand: Strand::Forward,
+        offsets: anchors.iter().map(|anchor| anchor.query).collect(),
+        anchors,
+        score: 100,
+    };
+    let table = QueryTable::new(
+        &query,
+        false,
+        AnchorConfig::default(),
+        ChainConfig::default(),
+    )
+    .unwrap();
+    let config = BandConfig::default();
+    let mut workspace = AlignmentWorkspace::default();
+    let actual = align_chain(&chain, &window, 7, &table, config, &mut workspace, 0).unwrap();
+    let input = AlignmentInput {
+        query: &query,
+        contig: &window,
+        query_offset: 0,
+        contig_offset: 7,
+    };
+    let scores = AlignmentConfig {
+        diagonal_offset: 85,
+        band_width: 149,
+        ..config.alignment
+    };
+    let expected = AlignmentWorkspace::scalar()
+        .align(input, Strand::Forward, scores)
+        .unwrap();
+    assert_eq!(actual, Some(expected));
+}
+
+#[test]
 fn embedded_chain_agreement() {
     let mut random = rng(553);
     let query = random_bases(&mut random, 2256);

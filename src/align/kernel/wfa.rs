@@ -2,7 +2,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::endpoints::AffinePath;
+use super::endpoints::{AffinePath, EndpointWorkspace, PathEnd, affine_path};
 use super::{AlignmentConfig, AlignmentWorkspace, RawAlignment, band_contig_span};
 use crate::align::cigar::{MAX_RUN_LENGTH, append_runs, push_run_len};
 use crate::align::{AlignmentError, EditOperation, EditRun, known_bases};
@@ -1245,6 +1245,19 @@ pub(in crate::align) fn wfa_global(
     max_penalty: i32,
     max_pool_cells: usize,
 ) -> Result<Option<AffinePath>, AlignmentError> {
+    let limits = (max_penalty, max_pool_cells);
+    global_path::<false>(workspace, query, contig, config, limits)
+}
+
+/// Only split probes may take an arbitrary optimal traceback. A separate certificate must
+/// bound all competitors and reconstruct the canonical traceback before accepting one.
+fn global_path<const PROPOSAL: bool>(
+    workspace: &mut WfaWorkspace,
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+    (max_penalty, max_pool_cells): (i32, usize),
+) -> Result<Option<AffinePath>, AlignmentError> {
     config.validate()?;
     let (m, n) = (query.len(), contig.len());
     if m == 0 && n == 0 {
@@ -1332,18 +1345,20 @@ pub(in crate::align) fn wfa_global(
         push_run_len(&mut runs, EditOperation::Match, n as u64);
         runs
     } else {
+        let tables = &workspace.tables;
+        let diagonal = n_i32 - m_i32;
         #[cfg(target_arch = "x86_64")]
         let traced = if use_avx2 {
             // SAFETY: `use_avx2` verified AVX2 support once at entry.
             unsafe {
-                traceback_global_avx2(&workspace.tables, (fq, fc), p, opt_s, n_i32 - m_i32, n_i32)
+                traceback_global_avx2::<PROPOSAL>(tables, (fq, fc), p, opt_s, diagonal, n_i32)
             }
         } else {
-            traceback_global_scalar(&workspace.tables, (fq, fc), p, opt_s, n_i32 - m_i32, n_i32)
+            traceback_global_scalar::<PROPOSAL>(tables, (fq, fc), p, opt_s, diagonal, n_i32)
         };
         #[cfg(not(target_arch = "x86_64"))]
         let traced =
-            traceback_global_scalar(&workspace.tables, (fq, fc), p, opt_s, n_i32 - m_i32, n_i32);
+            traceback_global_scalar::<PROPOSAL>(tables, (fq, fc), p, opt_s, diagonal, n_i32);
         let Some(runs) = traced else {
             return Ok(None);
         };
@@ -1394,7 +1409,8 @@ macro_rules! traceback_global_body {
                     && (i_j == j
                         || (i_j < j
                             && i_j + $lcp!(fq, fc, (i_j - k) as usize, i_j as usize) as i32 >= j));
-                if usize::from(sub_ok) + usize::from(d_ok) + usize::from(i_ok) != 1 {
+                let choices = usize::from(sub_ok) + usize::from(d_ok) + usize::from(i_ok);
+                if choices == 0 || (!PROPOSAL && choices > 1) {
                     return None;
                 }
                 let raw = if sub_ok {
@@ -1432,7 +1448,7 @@ macro_rules! traceback_global_body {
                             && next < j
                             && next + $lcp!(fq, fc, (next - k) as usize, next as usize) as i32 >= j)
                 };
-                if from_m == from_g || alt_reaches {
+                if (!from_m && !from_g) || (!PROPOSAL && (from_m == from_g || alt_reaches)) {
                     return None;
                 }
                 push_run_rev(&mut runs, op, 1);
@@ -1444,7 +1460,7 @@ macro_rules! traceback_global_body {
             }
         }
         runs.reverse();
-        global_runs_unambiguous(fq, fc, &runs).then_some(runs)
+        (PROPOSAL || global_runs_unambiguous(fq, fc, &runs)).then_some(runs)
     }};
 }
 
@@ -1464,7 +1480,7 @@ macro_rules! call_lcp_scalar {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn traceback_global_avx2(
+unsafe fn traceback_global_avx2<const PROPOSAL: bool>(
     t: &WfaTables,
     (fq, fc): (&[u8], &[u8]),
     p: GlobalPenalties,
@@ -1475,7 +1491,7 @@ unsafe fn traceback_global_avx2(
     traceback_global_body!(call_lcp_avx2, t, fq, fc, p, opt_s, tk, n)
 }
 
-fn traceback_global_scalar(
+fn traceback_global_scalar<const PROPOSAL: bool>(
     t: &WfaTables,
     (fq, fc): (&[u8], &[u8]),
     p: GlobalPenalties,
@@ -2254,12 +2270,20 @@ impl AlignmentWorkspace {
                 if part.len().max(bases.len()) > 1536 {
                     return None;
                 }
-                let path = wfa_global(&mut self.wfa, part, bases, config, 512, 196_608).ok()??;
+                let path = global_path::<true>(&mut self.wfa, part, bases, config, (512, 196_608))
+                    .ok()??;
                 append_runs(&mut runs, path.runs).ok()?;
                 previous = (at, offset);
             }
         }
-        let score = interior_score(query, contig, start, end, &runs, config)?;
+        let interior = Interior {
+            query,
+            contig,
+            config,
+            first,
+            last,
+        };
+        let (score, runs) = interior.certify(&mut self.endpoint, start, end, &runs)?;
         let mut left = self.flank_trace(query, contig, 0, start, config)?;
         let right = self.flank_trace(query, contig, end, query.len(), config)?;
         if (left.query_interval.1, left.contig_interval.1) != (start, first)
@@ -2285,7 +2309,7 @@ impl AlignmentWorkspace {
         left.contig_interval.1 = right.contig_interval.1;
         append_runs(&mut left.runs, runs).ok()?;
         append_runs(&mut left.runs, right.runs).ok()?;
-        Some(left)
+        joined_path(&left, config).then_some(left)
     }
 
     fn flank_trace(
@@ -2307,58 +2331,184 @@ impl AlignmentWorkspace {
     }
 }
 
-/// Each isolated substitution has a query word absent from every allowed diagonal. A path
-/// must lose at least five points per word. Only an ungapped path can attain that bound.
-fn interior_score(
-    query: &[u8],
-    contig: &[u8],
-    start: usize,
-    end: usize,
-    runs: &[EditRun],
+struct Interior<'a> {
+    query: &'a [u8],
+    contig: &'a [u8],
     config: AlignmentConfig,
-) -> Option<i32> {
-    let occurrences = |from, to| {
-        let (low, high, _) = band_contig_span(from, to, contig.len(), config)?;
-        let span = &contig[low..high];
-        let clean = known_bases(span);
-        Some(
-            span.windows(to - from)
-                .filter(|&word| {
-                    if clean {
-                        word == &query[from..to]
-                    } else {
-                        word.eq_ignore_ascii_case(&query[from..to])
-                    }
-                })
-                .take(2)
-                .count(),
-        )
-    };
-    // The first twelve bases are outside all charged words and pin the only tying diagonal.
-    if occurrences(start, start + 12)? != 1 {
-        return None;
-    }
-    let mut at = start;
-    let mut score = 2 * (end - start) as i32;
-    let mut earliest = start + 18;
-    for run in runs {
-        match run.operation() {
-            EditOperation::Match => {}
-            EditOperation::Substitution if run.length() == 1 => {
-                if at < earliest || at + 10 > end || occurrences(at - 6, at + 7)? != 0 {
+    first: usize,
+    last: usize,
+}
+
+impl Interior<'_> {
+    /// Each cluster owns a disjoint query interval including its two sets of pins. Deficits
+    /// outside those intervals are nonnegative, and can tie only on perfect matches.
+    fn certify(
+        &self,
+        workspace: &mut EndpointWorkspace,
+        start: usize,
+        end: usize,
+        mut runs: &[EditRun],
+    ) -> Option<(i32, Vec<EditRun>)> {
+        if self.occurrences(start)? != 1 {
+            return None;
+        }
+        let (mut row, mut column) = (start, self.first);
+        let mut copied = start;
+        let mut reserved = start;
+        let mut score = 2 * (end - start) as i32;
+        let mut output = Vec::new();
+        while let Some((&matched, rest)) = runs.split_first() {
+            let length = matched.length() as usize;
+            if matched.operation() != EditOperation::Match
+                || (column as i64 - row as i64).abs_diff(self.config.diagonal_offset)
+                    > u64::from(self.config.band_width)
+                || self.query.get(row..row + length)? != self.contig.get(column..column + length)?
+            {
+                return None;
+            }
+            row += length;
+            column += length;
+            if rest.is_empty() {
+                break;
+            }
+            let (left, first) = (row, column);
+            let stop = rest
+                .iter()
+                .position(|run| run.operation() == EditOperation::Match && run.length() >= 15)?;
+            let mut deficit = 0;
+            for run in &rest[..stop] {
+                let length = run.length() as usize;
+                if run.operation() != EditOperation::Deletion {
+                    row += length;
+                }
+                if run.operation() != EditOperation::Insertion {
+                    column += length;
+                }
+                deficit += match run.operation() {
+                    EditOperation::Match => 0,
+                    EditOperation::Substitution => 5 * length,
+                    EditOperation::Insertion => 5 + 3 * length,
+                    EditOperation::Deletion => 5 + length,
+                };
+                // Nine pins on each side alone exceed the 256-base corner matrix.
+                if deficit >= 40 {
                     return None;
                 }
-                // A deletion costs at least 6. An insertion touching t separated words costs
-                // at least 5 + 3(2t - 1) > 5t, even across a flank cut. Clipping into a word
-                // loses at least three query bases per word, including the end guards.
-                earliest = at + 14;
-                score -= 5;
             }
-            _ => return None,
+            runs = &rest[stop..];
+            score -= deficit as i32;
+            // An absent word costs five even without pins. Equality forces one substitution,
+            // so the diagonal fixed by the first word or the previous box cannot change.
+            if deficit == 5 {
+                if left < start + 18 || left < reserved + 8 || self.occurrences(left - 6)? != 0 {
+                    return None;
+                }
+                push_run_len(&mut output, EditOperation::Match, (left - copied) as u64);
+                push_run_len(&mut output, EditOperation::Substitution, 1);
+                reserved = left + 8;
+                copied = row;
+                continue;
+            }
+
+            let required = deficit / 5 + 1;
+            let before = self.pins(left, left.checked_sub(reserved)?, required, true)?;
+            let after = self.pins(row, runs[0].length() as usize, required, false)?;
+            let begin = left - before;
+            let finish = row + after;
+            let part = self.query.get(begin..finish)?;
+            let bases = self
+                .contig
+                .get(first.checked_sub(before)?..column + after)?;
+            if part.len().max(bases.len()) > 256 {
+                return None;
+            }
+            // A tying path must pass some pin on each side. Extend between those pins by
+            // perfect matches to the outer corners. Solving this whole box includes every
+            // possible tying pair and preserves the kernel's predecessor order.
+            let path = affine_path(workspace, part, bases, self.config, PathEnd::Corner).ok()?;
+            if 2 * part.len() as i32 - path.score != deficit as i32 {
+                return None;
+            }
+            push_run_len(&mut output, EditOperation::Match, (begin - copied) as u64);
+            append_runs(&mut output, path.runs).ok()?;
+            reserved = finish;
+            copied = finish;
         }
-        at += run.length() as usize;
+        if (row, column) != (end, self.last) {
+            return None;
+        }
+        push_run_len(&mut output, EditOperation::Match, (end - copied) as u64);
+        Some((score, output))
     }
-    (at == end).then_some(score)
+
+    /// Each 12-base word owns two more bases on either side. Clipping into it costs at
+    /// least six, a continuing insertion at least six, and a deletion between its bases
+    /// must open there. Thus missing all the pins costs at least five per word.
+    fn pins(&self, edge: usize, room: usize, mut required: usize, before: bool) -> Option<usize> {
+        let mut span = 0;
+        while required > 0 {
+            if span + 16 > room.min(256) {
+                return None;
+            }
+            let start = if before {
+                edge - span - 16
+            } else {
+                edge + span
+            };
+            if self.occurrences(start + 2)? == 1 {
+                required -= 1;
+                span += 16;
+            } else {
+                span += 4;
+            }
+        }
+        Some(span)
+    }
+
+    fn occurrences(&self, start: usize) -> Option<usize> {
+        let word = self.query.get(start..)?.first_chunk::<12>()?;
+        let (low, high, _) = band_contig_span(start, start + 12, self.contig.len(), self.config)?;
+        let span = &self.contig[low..high];
+        let clean = low >= self.first && high <= self.last || known_bases(span);
+        let windows = span.array_windows::<12>();
+        Some(if clean {
+            windows.filter(|&other| other == word).take(2).count()
+        } else {
+            windows
+                .filter(|other| other.eq_ignore_ascii_case(word))
+                .take(2)
+                .count()
+        })
+    }
+}
+
+/// Within a run, both the score and the diagonal are monotone. Strictly positive proper
+/// prefixes and suffixes exclude a tying local restart or an earlier endpoint.
+fn joined_path(raw: &RawAlignment, config: AlignmentConfig) -> bool {
+    let mut diagonal = raw.contig_interval.0 as i64 - raw.query_interval.0 as i64;
+    let mut score = 0;
+    for (index, run) in raw.runs.iter().enumerate() {
+        let length = i64::from(run.length());
+        score += match run.operation() {
+            EditOperation::Match => 2 * length,
+            EditOperation::Substitution => -3 * length,
+            EditOperation::Insertion => {
+                diagonal -= length;
+                -5 - length
+            }
+            EditOperation::Deletion => {
+                diagonal += length;
+                -5 - length
+            }
+        };
+        if diagonal.abs_diff(config.diagonal_offset) > u64::from(config.band_width)
+            || score <= 0
+            || (index + 1 < raw.runs.len() && score >= i64::from(raw.score))
+        {
+            return false;
+        }
+    }
+    score == i64::from(raw.score)
 }
 
 /// Computes the exact banded local affine alignment matching the DP kernel, or returns `Ok(None)`
