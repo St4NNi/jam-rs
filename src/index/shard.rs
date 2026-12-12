@@ -300,18 +300,7 @@ impl Shard {
         let (record, sequence) = self.packed_record(entry)?;
         let file = self.files.sequence(sequence.file)?;
         let source = SliceSource::new(file, sequence.range())?;
-        let sized = packed::read_table_sized(&source, record.contigs, sequence.table_bytes);
-        let table = sized.map(|(table, _)| table)?;
-        if table.contig_count() as u64 != record.contigs
-            || table.bases() != record.bases
-            || table.encoded_bytes() != sequence.table_bytes
-        {
-            return Err(IndexError::format(format!(
-                "the contig table of {} differs from the manifest",
-                record.name
-            )));
-        }
-        Ok(table)
+        checked_table(&source, record, sequence.table_bytes).map(|(table, _)| table)
     }
 
     /// Empties the contig tables that this shard keeps with others and keeps none until
@@ -345,17 +334,7 @@ impl Shard {
             // Re-validate the header on first read so stale S3 objects or corrupt headers surface.
             return Ok(PackedSequence::open(Arc::new(source), table));
         }
-        let (table, name_ends) =
-            packed::read_table_sized(&source, record.contigs, sequence.table_bytes)?;
-        if table.contig_count() as u64 != record.contigs
-            || table.bases() != record.bases
-            || table.encoded_bytes() != sequence.table_bytes
-        {
-            return Err(IndexError::format(format!(
-                "the contig table of {} differs from the manifest",
-                record.name
-            )));
-        }
+        let (table, name_ends) = checked_table(&source, record, sequence.table_bytes)?;
         let table = Arc::new(table);
         if let Some(tables) = &self.tables {
             tables.keep(self.number, entry, &table);
@@ -412,6 +391,24 @@ impl Shard {
         let sequence = record.sequence.as_ref().ok_or(IndexError::SketchOnly)?;
         Ok((record, sequence))
     }
+}
+
+fn checked_table(
+    source: &SliceSource,
+    record: &EntryRecord,
+    table_bytes: u64,
+) -> Result<packed::TableHeader, IndexError> {
+    let (table, ends) = packed::read_table_sized(source, record.contigs, table_bytes)?;
+    if table.contig_count() as u64 != record.contigs
+        || table.bases() != record.bases
+        || table.encoded_bytes() != table_bytes
+    {
+        return Err(IndexError::format(format!(
+            "the contig table of {} differs from the manifest",
+            record.name
+        )));
+    }
+    Ok((table, ends))
 }
 
 #[cfg(test)]

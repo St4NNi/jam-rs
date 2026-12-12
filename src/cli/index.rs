@@ -104,7 +104,7 @@ struct BuildArgs {
     gate_ranks: Option<u16>,
     /// Bases per seed bin as a power of two, 4 to 20; smaller bins such as 12 narrow the windows
     /// of fragmented assemblies [default: 14]
-    #[arg(long, value_name = "B", value_parser = clap::value_parser!(u8).range(4..=20))]
+    #[arg(long, value_name = "B", value_parser = clap::value_parser!(u8).range(Parameters::BIN_BITS_RANGE))]
     bin_bits: Option<u8>,
 }
 

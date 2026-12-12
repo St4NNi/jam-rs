@@ -378,13 +378,15 @@ fn assert_colors_agree(shard: &Shard) {
     let read = shard.seed_file().read_color_sets(ids.clone()).unwrap();
     let pinned = shard.seed_file().extract_pinned_colors().unwrap();
     let (mut members, mut bytes, mut dense) = (Vec::new(), Vec::new(), 0);
-    for &id in &ids {
+    for (rank, &id) in ids.iter().enumerate() {
         members.clear();
         pinned.decode_into(id, &mut members).unwrap();
         assert_eq!(read.entries(id), Some(&members[..]));
         bytes.clear();
         seed_file::encode_color_set(&members, entries, &mut bytes);
-        dense += usize::from(bytes[0] == 0);
+        let stored = pinned.shared_bytes(rank).unwrap();
+        assert_eq!(stored, bytes);
+        dense += usize::from(stored[0] == 0);
     }
     assert!(dense > 0 && dense < ids.len(), "{dense} of {}", ids.len());
 }

@@ -516,7 +516,7 @@ fn windows_same_hits() {
 /// Bins of 2,048, 4,096 and 16,384 bases give the alignments of bins of 256 bases: the query
 /// crosses the bin start 16,384 of entry 0, whose first bin of 16,384 bases spans both contigs.
 #[test]
-fn bins_preserve_hits() {
+fn bin_sizes_match() {
     let expected = planted_hits(parameters());
     for bin_bits in [11, 12, 14] {
         let hits = planted_hits(Parameters {

@@ -506,16 +506,18 @@ impl PinnedColors {
             out.push(id.0);
             return Ok(());
         }
-        let multi_idx = (raw - self.entries) as usize;
+        let bytes = self.shared_bytes((raw - self.entries) as usize)?;
+        decode_color_set(bytes, self.entries, out).ok_or_else(|| IndexError::format("color set"))
+    }
+
+    pub(super) fn shared_bytes(&self, rank: usize) -> Result<&[u8], IndexError> {
         let range = self
             .offsets
-            .range(multi_idx)
+            .range(rank)
             .ok_or_else(|| IndexError::format("color set id past the last set"))?;
-        let bytes = self
-            .data
+        self.data
             .get(range)
-            .ok_or_else(|| IndexError::format("color set offset past section end"))?;
-        decode_color_set(bytes, self.entries, out).ok_or_else(|| IndexError::format("color set"))
+            .ok_or_else(|| IndexError::format("color set offset past section end"))
     }
 }
 

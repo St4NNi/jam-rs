@@ -52,11 +52,17 @@ impl Default for Parameters {
 }
 
 impl Parameters {
+    pub(crate) const BIN_BITS_RANGE: std::ops::RangeInclusive<i64> = 4..=20;
+
     /// Checks that every value lies in its range.
     pub fn validate(&self) -> Result<(), IndexError> {
         self.scheme.validate()?;
-        if !(4..=20).contains(&self.bin_bits) {
-            return Err(IndexError::Input("bin bits must be 4 to 20".into()));
+        if !Self::BIN_BITS_RANGE.contains(&i64::from(self.bin_bits)) {
+            return Err(IndexError::Input(format!(
+                "bin bits must be {} to {}",
+                Self::BIN_BITS_RANGE.start(),
+                Self::BIN_BITS_RANGE.end()
+            )));
         }
         if !(MIN_BUCKET_BITS..=MAX_BUCKET_BITS).contains(&self.bucket_bits) {
             return Err(IndexError::Input(format!(
