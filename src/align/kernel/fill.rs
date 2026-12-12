@@ -64,8 +64,7 @@ impl AlignmentWorkspace {
         unsafe { self.fill_waves::<Offset16, true, TRACEBACK, BEST>(pass, waves, carry, best) }
     }
 
-    /// Fills waves with scores of `width`; BEST false lets the i16 kernel skip the best cell,
-    /// which the others always track. Callers must enable AVX2 when VECTOR is true, and pass
+    /// BEST is false on traceback refills. Callers must enable AVX2 when VECTOR is true, and pass
     /// `I16` only for a vector pass whose configuration `rebased_local_scores` accepts.
     #[inline(always)]
     pub(super) unsafe fn fill_waves_selected<

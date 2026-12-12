@@ -14,23 +14,20 @@ use super::waves::{WAVE_PAD, prepare_wave};
 use super::{AlignmentConfig, AlignmentWorkspace, RawAlignment};
 use crate::align::AlignmentError;
 
-/// The folded byte of an unknown query base and of an unknown contig base. They differ, so an
-/// unknown base never matches, not even the same code on the other side.
-const QUERY_UNKNOWN: u8 = 0;
-const CONTIG_UNKNOWN: u8 = 1;
-
-/// Writes the query then the contig into `output`: A, C, G and T in lowercase, every other byte
-/// as the unknown code of its side.
-fn fold_bases(query: &[u8], contig: &[u8], output: &mut Vec<u8>) {
-    let fold = |unknown: u8| {
-        move |&base: &u8| match base.to_ascii_lowercase() {
-            known @ (b'a' | b'c' | b'g' | b't') => known,
-            _ => unknown,
-        }
-    };
-    output.clear();
-    output.extend(query.iter().map(fold(QUERY_UNKNOWN)));
-    output.extend(contig.iter().map(fold(CONTIG_UNKNOWN)));
+/// Increasing rows of an anti-diagonal visit decreasing contig columns.
+fn fold_reversed<'a>(
+    query: &'a [u8],
+    contig: &[u8],
+    output: &'a mut Vec<u8>,
+    vector: bool,
+) -> (&'a [u8], &'a [u8]) {
+    if crate::align::known_bases(query) && crate::align::known_bases(contig) {
+        super::reverse_into::<false>(contig, output, vector);
+        (query, output)
+    } else {
+        super::wfa::fold_ordered::<true>(query, contig, output, vector);
+        output.split_at(query.len())
+    }
 }
 
 /// Vector passes above `max_cells` fill all waves once without traceback, then fill each chunk
@@ -210,11 +207,10 @@ impl AlignmentWorkspace {
             prepare_wave(wave, wave_scores);
         }
         let mut folded = std::mem::take(&mut self.folded);
-        fold_bases(query, contig, &mut folded);
-        let (fq, fc) = folded.split_at(query.len());
+        let (query, contig) = fold_reversed(query, contig, &mut folded, VECTOR);
         let pass = Pass {
-            query: fq,
-            contig: fc,
+            query,
+            contig,
             config,
             stride,
         };
@@ -398,10 +394,8 @@ impl AlignmentWorkspace {
         contig: &[u8],
         config: AlignmentConfig,
     ) -> Result<RawAlignment, AlignmentError> {
-        // Every pass compares bytes directly, so it reads folded copies of both.
         let mut folded = std::mem::take(&mut self.folded);
-        fold_bases(query, contig, &mut folded);
-        let (query, contig) = folded.split_at(query.len());
+        let (query, contig) = fold_reversed(query, contig, &mut folded, VECTOR);
         let mut result = Err(PassStop::Rebase);
         let run_rebased = VECTOR && rebased_local_scores(config);
         #[cfg(test)]

@@ -141,8 +141,7 @@ pub struct AlignmentWorkspace {
     operations: Vec<EditOperation>,
     /// The reverse complement of the contig window for the reverse strand.
     reverse: Vec<u8>,
-    /// The query then the contig as compared bytes: known bases in lowercase, unknown ones as a
-    /// code of their side.
+    /// Optional folded query followed by the reversed contig for anti-diagonal loads.
     folded: Vec<u8>,
     /// Reusable query copy buffer for chain alignments across widening iterations.
     pub(in crate::align) chain_query: Vec<u8>,
@@ -477,11 +476,64 @@ fn finish(
 
 /// Writes the reverse complement of `sequence` into `output`, so the kernel can reuse it.
 fn reverse_complement_into(sequence: &[u8], output: &mut Vec<u8>) {
+    reverse_into::<true>(sequence, output, Backend::Detected.vector());
+}
+
+fn reverse_into<const COMPLEMENT: bool>(sequence: &[u8], output: &mut Vec<u8>, vector: bool) {
     output.clear();
-    output.extend(
-        sequence
-            .iter()
-            .rev()
-            .map(|&base| crate::seeds::complement(base)),
-    );
+    output.reserve(sequence.len());
+    #[cfg(target_arch = "x86_64")]
+    if vector {
+        // SAFETY: the caller checked AVX2 support.
+        unsafe { reverse_blocks::<COMPLEMENT>(sequence, output) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = vector;
+    let tail = sequence[..sequence.len() - output.len()]
+        .iter()
+        .rev()
+        .copied();
+    if COMPLEMENT {
+        output.extend(tail.map(crate::seeds::complement));
+    } else {
+        output.extend(tail);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+fn reverse_block(block: std::arch::x86_64::__m256i) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    let order = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+    ));
+    _mm256_permute4x64_epi64::<0x4e>(_mm256_shuffle_epi8(block, order))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn reverse_blocks<const COMPLEMENT: bool>(sequence: &[u8], output: &mut Vec<u8>) {
+    use std::arch::x86_64::*;
+    let complements = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+        0, b'T' as i8, 0, b'G' as i8, b'A' as i8, 0, 0, b'C' as i8, 0, 0, 0, 0, 0, 0, 0, 0,
+    ));
+    for chunk in sequence.rchunks_exact(32) {
+        // SAFETY: the chunk contains 32 bytes and the output has room for the entire sequence.
+        let mut block = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast()) };
+        if COMPLEMENT {
+            let upper = _mm256_and_si256(block, _mm256_set1_epi8(!0x20));
+            let expected = _mm256_shuffle_epi8(wfa::expected_bases(), upper);
+            if _mm256_movemask_epi8(_mm256_cmpeq_epi8(upper, expected)) != -1 {
+                output.extend(chunk.iter().rev().copied().map(crate::seeds::complement));
+                continue;
+            }
+            block = _mm256_shuffle_epi8(complements, upper);
+        }
+        let start = output.len();
+        // SAFETY: each complete chunk appends 32 initialized bytes inside the reserved capacity.
+        unsafe {
+            _mm256_storeu_si256(output.as_mut_ptr().add(start).cast(), reverse_block(block));
+            output.set_len(start + 32);
+        }
+    }
 }

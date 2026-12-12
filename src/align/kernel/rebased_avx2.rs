@@ -82,7 +82,7 @@ unsafe fn choose_state<const SHIFT: i32>(m: __m256i, d: __m256i, i: __m256i) -> 
 
 /// Fills rows `start..=end` of a wave in blocks of sixteen i16 offsets, equal to the i32 kernel
 /// while `rebase.violation` is clear, and returns the first row it did not fill. Callers must
-/// enable AVX2, pass lowercase sequences, and prove the bounds the debug assertions check.
+/// enable AVX2, pass folded sequences, and prove the bounds the debug assertions check.
 #[inline(always)]
 pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool>(
     blocks: Span<'_>,
@@ -114,7 +114,7 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
         // Rows just outside the previous wave read its zeroed spare cells.
         debug_assert!(previous.range.start <= start && end <= previous.range.end + 1);
         debug_assert!(current.len() >= 3 * stride);
-        debug_assert!(wave - end >= 1 && wave - start <= contig.len() + 15);
+        debug_assert!(wave - end >= 1 && wave - start <= contig.len());
         let base = rebase.base;
         let planes = |scores: ScoreWave<'_, Offset16>, shift: usize| {
             let first = scores.scores.as_ptr().cast::<i16>();
@@ -128,7 +128,10 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
         // The rebased configuration bounds every scoring term to i16.
         let span = SpanPlanes {
             query: query.as_ptr().wrapping_sub(1),
-            contig: contig.as_ptr().wrapping_add(wave).wrapping_sub(16),
+            contig: contig
+                .as_ptr()
+                .wrapping_add(contig.len())
+                .wrapping_sub(wave),
             older: planes(older, 1),
             previous: planes(previous, 0),
             current: [0, 1, 2].map(|state| {
@@ -147,7 +150,6 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
             gap_extend: _mm256_set1_epi16(config.gap_extend_score as i16),
             match_score: _mm256_set1_epi16(config.match_score as i16),
             mismatch_score: _mm256_set1_epi16(config.mismatch_score as i16),
-            reverse: _mm_setr_epi8(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
         };
         let mut stats = SpanStats {
             wave_max: _mm256_set1_epi16(i16::MIN),
@@ -225,7 +227,6 @@ struct SpanPlanes {
     gap_extend: __m256i,
     match_score: __m256i,
     mismatch_score: __m256i,
-    reverse: __m128i,
 }
 
 /// What the blocks of a span collect for the base policy and the best cell: the largest
@@ -260,9 +261,7 @@ unsafe fn fill_block<
 ) {
     unsafe {
         let query_bytes = _mm_loadu_si128(span.query.wrapping_add(row).cast());
-        let contig_bytes = _mm_loadu_si128(span.contig.wrapping_sub(row).cast());
-        let contig_bytes = _mm_shuffle_epi8(contig_bytes, span.reverse);
-        // The caller folded both sequences to lowercase, so a plain compare ignores case.
+        let contig_bytes = _mm_loadu_si128(span.contig.wrapping_add(row).cast());
         let equal = _mm256_cvtepi8_epi16(_mm_cmpeq_epi8(query_bytes, contig_bytes));
         let substitution = _mm256_blendv_epi8(span.mismatch_score, span.match_score, equal);
         let load = |plane: *const i16| _mm256_loadu_si256(plane.wrapping_add(row).cast());

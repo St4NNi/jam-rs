@@ -126,6 +126,21 @@ fn unknown_bases_unmatched() {
 }
 
 #[test]
+fn reverse_blocks_exact() {
+    let mut sequence = b"AcgTGtCa".repeat(12);
+    sequence.extend(0..=u8::MAX);
+    let mut output = Vec::new();
+    for length in 0..=sequence.len() {
+        let input = &sequence[..length];
+        reverse_complement_into(input, &mut output);
+        assert!(
+            output == crate::seeds::reverse_complement(input),
+            "length {length}"
+        );
+    }
+}
+
+#[test]
 fn zero_cost_ties() {
     let query = b"ACGT".repeat(32);
     let mut contig = query.clone();

@@ -92,9 +92,7 @@ pub(super) unsafe fn fill_wave_avx2<const TRACEBACK: bool, const BEST: bool>(
         debug_assert!(first_contig >= 8 && first_contig <= contig.len());
 
         let query_bytes = _mm_loadl_epi64(query.as_ptr().add(row - 1).cast());
-        let contig_bytes = _mm_loadl_epi64(contig.as_ptr().add(first_contig - 8).cast());
-        let reverse = _mm_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, -1, -1, -1, -1, -1, -1, -1, -1);
-        let contig_bytes = _mm_shuffle_epi8(contig_bytes, reverse);
+        let contig_bytes = _mm_loadl_epi64(contig.as_ptr().add(contig.len() - first_contig).cast());
         let equal = _mm256_cvtepi8_epi32(_mm_cmpeq_epi8(query_bytes, contig_bytes));
         let substitution = _mm256_blendv_epi8(
             _mm256_set1_epi32(config.mismatch_score),

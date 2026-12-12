@@ -244,23 +244,30 @@ fn fold_base_scalar(b: u8, unknown: u8) -> u8 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn fold_slice_avx2(src: &[u8], dst: *mut u8, unknown: u8) {
+pub(super) fn expected_bases() -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    // Low nibbles of uppercase A(0x41), C(0x43), T(0x54), G(0x47) are distinct (1, 3, 4, 7).
+    // `upper = b & 0xDF` clears bit 5, so 0xFF can never match; high-bit bytes (bit 7 = 1)
+    // zero out under `pshufb`, which also never equals a high-bit `upper`.
+    const XX: i8 = -1;
+    _mm256_setr_epi8(
+        XX, b'A' as i8, XX, b'C' as i8, b'T' as i8, XX, XX, b'G' as i8, XX, XX, XX, XX, XX, XX, XX,
+        XX, XX, b'A' as i8, XX, b'C' as i8, b'T' as i8, XX, XX, b'G' as i8, XX, XX, XX, XX, XX, XX,
+        XX, XX,
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn fold_slice_avx2<const REVERSE: bool>(src: &[u8], dst: *mut u8, unknown: u8) {
     use std::arch::x86_64::*;
     let len = src.len();
     let sp = src.as_ptr();
     let mut i = 0usize;
     if len >= 32 {
-        // Low nibbles of uppercase A(0x41), C(0x43), T(0x54), G(0x47) are distinct (1, 3, 4, 7).
-        // `upper = b & 0xDF` clears bit 5, so 0xFF can never match; high-bit bytes (bit 7 = 1)
-        // zero out under `pshufb`, which also never equals a high-bit `upper`.
-        const XX: i8 = -1;
         let v_upper_mask = _mm256_set1_epi8(!0x20u8 as i8);
         let v_unknown = _mm256_set1_epi8(unknown as i8);
-        let v_expect_lut = _mm256_setr_epi8(
-            XX, b'A' as i8, XX, b'C' as i8, b'T' as i8, XX, XX, b'G' as i8, XX, XX, XX, XX, XX, XX,
-            XX, XX, XX, b'A' as i8, XX, b'C' as i8, b'T' as i8, XX, XX, b'G' as i8, XX, XX, XX, XX,
-            XX, XX, XX, XX,
-        );
+        let v_expect_lut = expected_bases();
         let v_code_lut = _mm256_setr_epi8(
             0, 1, 0, 2, 4, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 4, 0, 0, 3, 0, 0, 0, 0, 0,
             0, 0, 0,
@@ -273,33 +280,48 @@ unsafe fn fold_slice_avx2(src: &[u8], dst: *mut u8, unknown: u8) {
             let is_valid = _mm256_cmpeq_epi8(upper, expected);
             let code = _mm256_shuffle_epi8(v_code_lut, upper);
             let out = _mm256_blendv_epi8(v_unknown, code, is_valid);
-            unsafe { _mm256_storeu_si256(dst.add(i).cast(), out) };
+            let (at, out) = if REVERSE {
+                (len - i - 32, super::reverse_block(out))
+            } else {
+                (i, out)
+            };
+            unsafe { _mm256_storeu_si256(dst.add(at).cast(), out) };
             i += 32;
         }
     }
     while i < len {
         // SAFETY: `i < len` and `dst` has `len` writable bytes.
-        unsafe { *dst.add(i) = fold_base_scalar(*sp.add(i), unknown) };
+        let at = if REVERSE { len - i - 1 } else { i };
+        unsafe { *dst.add(at) = fold_base_scalar(*sp.add(i), unknown) };
         i += 1;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn fold_pair_avx2(query: &[u8], contig: &[u8], output: &mut Vec<u8>) {
+unsafe fn fold_pair_avx2<const REVERSE: bool>(query: &[u8], contig: &[u8], output: &mut Vec<u8>) {
     let qlen = query.len();
     let total = qlen + contig.len();
     debug_assert!(output.capacity() >= total);
     let dst = output.as_mut_ptr();
     // SAFETY: `output` has capacity >= `qlen + contig.len()`; both ranges are disjoint and cover `0..total`.
     unsafe {
-        fold_slice_avx2(query, dst, QUERY_UNKNOWN);
-        fold_slice_avx2(contig, dst.add(qlen), CONTIG_UNKNOWN);
+        fold_slice_avx2::<false>(query, dst, QUERY_UNKNOWN);
+        fold_slice_avx2::<REVERSE>(contig, dst.add(qlen), CONTIG_UNKNOWN);
         output.set_len(total);
     }
 }
 
 fn fold_pair(query: &[u8], contig: &[u8], output: &mut Vec<u8>, use_avx2: bool) {
+    fold_ordered::<false>(query, contig, output, use_avx2);
+}
+
+pub(super) fn fold_ordered<const REVERSE: bool>(
+    query: &[u8],
+    contig: &[u8],
+    output: &mut Vec<u8>,
+    use_avx2: bool,
+) {
     output.clear();
     let total = query.len() + contig.len();
     if total > output.capacity() {
@@ -308,13 +330,18 @@ fn fold_pair(query: &[u8], contig: &[u8], output: &mut Vec<u8>, use_avx2: bool) 
     #[cfg(target_arch = "x86_64")]
     if use_avx2 {
         // SAFETY: `use_avx2` verified AVX2 support at runtime.
-        unsafe { fold_pair_avx2(query, contig, output) };
+        unsafe { fold_pair_avx2::<REVERSE>(query, contig, output) };
         return;
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = use_avx2;
     output.extend(query.iter().map(|&b| fold_base_scalar(b, QUERY_UNKNOWN)));
-    output.extend(contig.iter().map(|&b| fold_base_scalar(b, CONTIG_UNKNOWN)));
+    let bases = contig.iter().map(|&b| fold_base_scalar(b, CONTIG_UNKNOWN));
+    if REVERSE {
+        output.extend(bases.rev());
+    } else {
+        output.extend(bases);
+    }
 }
 
 #[inline(always)]
