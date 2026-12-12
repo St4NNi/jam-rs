@@ -185,6 +185,14 @@ impl AlignmentWorkspace {
                         &mut rebase,
                     );
                 }
+                if BEST && !TRACEBACK && current_range.end == query_len {
+                    let current_scores: &[S] = bytemuck::cast_slice(&current_buffer[..]);
+                    let at = super::waves::WAVE_PAD + query_len - current_range.start;
+                    for state in 0..3 {
+                        let score = current_scores[state * stride + at].read(rebase.base);
+                        best.exit_scores[state] = best.exit_scores[state].max(score);
+                    }
+                }
                 if S::REBASED {
                     rebase.finish_wave(
                         bytemuck::cast_slice_mut(&mut current_buffer[..]),

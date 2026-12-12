@@ -238,18 +238,14 @@ impl AlignmentWorkspace {
         query: &[u8],
         contig: &[u8],
         config: AlignmentConfig,
-        probe: WfaProbe,
+        probe: WfaProbe<'_>,
     ) -> Result<RawAlignment, AlignmentError> {
         /// Minimum unknown-base run length to consider as an impassable score barrier.
         const MIN_DEAD_RUN: usize = 16;
-        /// Maximum flanking prefix/suffix bases checked outside a candidate unknown run.
-        const MAX_DEAD_FLANK: usize = 512;
+        /// Minimum flanking prefix/suffix bases checked outside a candidate unknown run.
+        const MIN_DEAD_FLANK: usize = 512;
         /// Maximum consecutive dead-zone trims attempted from each end.
-        const MAX_DEAD_STEPS: usize = 4;
-
-        if let Some(raw) = self.split_alignment(query, contig, config, probe) {
-            return Ok(raw);
-        }
+        const MAX_DEAD_STEPS: usize = 8;
 
         let min_step_loss =
             (-i64::from(config.mismatch_score)).min(-i64::from(config.gap_extend_score));
@@ -266,22 +262,23 @@ impl AlignmentWorkspace {
             let mut suffix_best: i32 = 0;
 
             for _ in 0..MAX_DEAD_STEPS {
+                let left_limit = MIN_DEAD_FLANK.max(probe.left.saturating_sub(q0));
                 let Some((rel_s, rel_e)) =
-                    left_unknown_run(&query[q0..q1], MAX_DEAD_FLANK, MIN_DEAD_RUN)
+                    left_unknown_run(&query[q0..q1], left_limit, MIN_DEAD_RUN)
                 else {
                     break;
                 };
-                let u_start = q0 + rel_s;
-                let u_end = q0 + rel_e;
-                let barrier = ((u_end - u_start) as i64).saturating_mul(min_step_loss);
-                let Some(score) = self.flank_max_score(query, contig, q0, u_start, config, barrier)
+                let (u_start, u_end) = (q0 + rel_s, q0 + rel_e);
+                let deltas = crossing_deltas(u_end - u_start, config);
+                let Some((flank_best, exit_score)) =
+                    self.flank_crossing(query, contig, q0, u_start, config, false, deltas)
                 else {
                     break;
                 };
-                if i64::from(score) >= barrier {
+                if exit_score >= 0 {
                     break;
                 }
-                prefix_best = prefix_best.max(score);
+                prefix_best = prefix_best.max(flank_best);
                 q0 = u_end;
                 if q0 >= q1 {
                     break;
@@ -292,22 +289,23 @@ impl AlignmentWorkspace {
                 if q0 >= q1 {
                     break;
                 }
+                let right_limit = MIN_DEAD_FLANK.max(probe.right.saturating_sub(query.len() - q1));
                 let Some((rel_s, rel_e)) =
-                    right_unknown_run(&query[q0..q1], MAX_DEAD_FLANK, MIN_DEAD_RUN)
+                    right_unknown_run(&query[q0..q1], right_limit, MIN_DEAD_RUN)
                 else {
                     break;
                 };
-                let v_start = q0 + rel_s;
-                let v_end = q0 + rel_e;
-                let barrier = ((v_end - v_start) as i64).saturating_mul(min_step_loss);
-                let Some(score) = self.flank_max_score(query, contig, v_end, q1, config, barrier)
+                let (v_start, v_end) = (q0 + rel_s, q0 + rel_e);
+                let deltas = crossing_deltas(v_end - v_start, config);
+                let Some((flank_best, exit_score)) =
+                    self.flank_crossing(query, contig, v_end, q1, config, true, deltas)
                 else {
                     break;
                 };
-                if i64::from(score) >= barrier {
+                if exit_score >= 0 {
                     break;
                 }
-                suffix_best = suffix_best.max(score);
+                suffix_best = suffix_best.max(flank_best);
                 q1 = v_start;
             }
 
@@ -316,16 +314,37 @@ impl AlignmentWorkspace {
                 && let Some((c_lo, c_hi, sub_d0)) = band_contig_span(q0, q1, contig.len(), config)
                 && c_lo < c_hi
             {
+                let sub_q = &query[q0..q1];
+                let sub_c = &contig[c_lo..c_hi];
                 let sub_cfg = AlignmentConfig {
                     diagonal_offset: sub_d0,
                     ..config
                 };
-                if let Ok(mut raw) = self.align_core_fast(
-                    &query[q0..q1],
-                    &contig[c_lo..c_hi],
-                    sub_cfg,
-                    probe.trimmed(q0, query.len() - q1),
-                ) && raw.score > prefix_best
+                let trimmed_raw = if let Some(exact) =
+                    exact_trimmed_match(sub_q, sub_c, sub_cfg, probe, q0, c_lo)
+                {
+                    Ok(exact)
+                } else {
+                    let mut shifted = Vec::new();
+                    if let Some(points) = probe.anchor {
+                        for &(row, col) in points {
+                            if row >= q0 && row + 8 <= q1 && col >= c_lo && col + 8 <= c_hi {
+                                shifted.push((row - q0, col - c_lo));
+                            }
+                        }
+                    }
+                    let trimmed_probe = WfaProbe {
+                        anchor: (!shifted.is_empty()).then_some(shifted.as_slice()),
+                        ..probe.trimmed(q0, query.len() - q1)
+                    };
+                    if let Some(raw) = self.split_alignment(sub_q, sub_c, sub_cfg, trimmed_probe) {
+                        Ok(raw)
+                    } else {
+                        self.align_core_fast(sub_q, sub_c, sub_cfg, trimmed_probe)
+                    }
+                };
+                if let Ok(mut raw) = trimmed_raw
+                    && raw.score > prefix_best
                     && raw.score > suffix_best
                 {
                     raw.query_interval = (raw.query_interval.0 + q0, raw.query_interval.1 + q0);
@@ -337,6 +356,9 @@ impl AlignmentWorkspace {
             }
         }
 
+        if let Some(raw) = self.split_alignment(query, contig, config, probe) {
+            return Ok(raw);
+        }
         self.align_core_fast(query, contig, config, probe)
     }
 
@@ -363,7 +385,7 @@ impl AlignmentWorkspace {
         let pair = if clean {
             (query, contig)
         } else {
-            wfa::fold_ordered::<false>(query, contig, &mut folded, self.backend.vector());
+            wfa::fold_ordered::<false, false>(query, contig, &mut folded, self.backend.vector());
             folded.split_at(query.len())
         };
         let result = match wfa::wfa_local_fast(
@@ -420,9 +442,143 @@ impl AlignmentWorkspace {
             diagonal_offset: sub_d0,
             ..config
         };
-        self.flank_upper_bound(&query[q_lo..q_hi], &contig[c_lo..c_hi], sub_cfg, barrier)
-            .ok()
+        self.flank_upper_bound(
+            &query[q_lo..q_hi],
+            &contig[c_lo..c_hi],
+            sub_cfg,
+            barrier,
+            false,
+        )
+        .ok()
+        .map(|(score, _)| score)
     }
+
+    /// Computes `(flank_best, exit_score)` for `query[q_lo..q_hi]` adjacent to an unknown run.
+    /// `exit_score < 0` certifies that no path can cross the unknown run with positive score.
+    #[allow(clippy::too_many_arguments)]
+    fn flank_crossing(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        q_lo: usize,
+        q_hi: usize,
+        config: AlignmentConfig,
+        reverse_flank: bool,
+        (delta_md, delta_i): (i64, i64),
+    ) -> Option<(i32, i64)> {
+        let len = q_hi - q_lo;
+        if len == 0 {
+            return Some((0, delta_i));
+        }
+        let barrier = delta_i.saturating_neg();
+        let max_possible = (len as i64).saturating_mul(i64::from(config.match_score));
+        if max_possible < barrier {
+            return i32::try_from(max_possible)
+                .ok()
+                .map(|best| (best, max_possible.saturating_add(delta_i)));
+        }
+        let (c_lo, c_hi, sub_d0) = band_contig_span(q_lo, q_hi, contig.len(), config)?;
+        if c_lo >= c_hi {
+            return Some((0, delta_i));
+        }
+        let (sub_q, sub_c) = (&query[q_lo..q_hi], &contig[c_lo..c_hi]);
+        let diagonal_offset = if reverse_flank {
+            i64::try_from(sub_c.len())
+                .ok()?
+                .checked_sub(i64::try_from(sub_q.len()).ok()?)?
+                .checked_sub(sub_d0)?
+        } else {
+            sub_d0
+        };
+        let sub_cfg = AlignmentConfig {
+            diagonal_offset,
+            ..config
+        };
+        let (flank_best, exit) = self
+            .flank_upper_bound(sub_q, sub_c, sub_cfg, barrier, reverse_flank)
+            .ok()?;
+        let exit_score = i64::from(exit[0].max(exit[1]))
+            .saturating_add(delta_md)
+            .max(i64::from(exit[2]).saturating_add(delta_i));
+        Some((flank_best, exit_score))
+    }
+}
+
+/// Exact maximum score deltas `(delta_md, delta_i)` across `u_len` unknown query bases.
+fn crossing_deltas(u_len: usize, config: AlignmentConfig) -> (i64, i64) {
+    let (u, x, o, e) = (
+        u_len as i64,
+        i64::from(config.mismatch_score),
+        i64::from(config.gap_open_score),
+        i64::from(config.gap_extend_score),
+    );
+    let delta_i = u.saturating_mul(x.max(e));
+    let delta_md = u
+        .saturating_mul(x)
+        .max(o.saturating_add(u.saturating_mul(e)));
+    (delta_md, delta_i)
+}
+
+/// Certifies an exact ungapped match of the full trimmed query at the earliest band diagonal.
+fn exact_trimmed_match(
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+    probe: WfaProbe<'_>,
+    q0: usize,
+    c_lo: usize,
+) -> Option<RawAlignment> {
+    let (m, n) = (query.len(), contig.len());
+    if m == 0 || m > n || config.mismatch_score >= 0 || config.gap_extend_score >= 0 {
+        return None;
+    }
+    let band = i64::from(config.band_width);
+    let d_min = config.diagonal_offset.saturating_sub(band).max(0);
+    let d_max = config
+        .diagonal_offset
+        .saturating_add(band)
+        .min((n - m) as i64);
+    if d_min > d_max {
+        return None;
+    }
+    let candidate = probe
+        .anchor
+        .and_then(|points| {
+            points.iter().find_map(|&(row, col)| {
+                (row >= q0 && row < q0 + m && col >= c_lo && col < c_lo + n)
+                    .then(|| (col - c_lo) as i64 - (row - q0) as i64)
+            })
+        })
+        .filter(|&d| (d_min..=d_max).contains(&d))
+        .unwrap_or_else(|| config.diagonal_offset.clamp(d_min, d_max));
+    let d = candidate as usize;
+    if contig.get(d..d + m) != Some(query) || !crate::align::known_bases(query) {
+        return None;
+    }
+    let min_d = d_min as usize;
+    if d > min_d {
+        let earlier = &contig[min_d..d + m.min(12) - 1];
+        if let Some(word) = query.first_chunk::<12>() {
+            let clean = crate::align::known_bases(earlier);
+            if wfa::count_word(earlier, word, clean) > 0 {
+                return None;
+            }
+        } else if earlier
+            .windows(m)
+            .any(|window| window.eq_ignore_ascii_case(query))
+        {
+            return None;
+        }
+    }
+    let score = i32::try_from(m).ok()?.checked_mul(config.match_score)?;
+    let mut runs = Vec::with_capacity(1);
+    crate::align::cigar::push_run_len(&mut runs, EditOperation::Match, m as u64);
+    Some(RawAlignment {
+        score,
+        query_interval: (0, m),
+        contig_interval: (d, d + m),
+        runs,
+    })
 }
 
 #[inline(always)]
@@ -431,23 +587,30 @@ fn is_known_base(byte: u8) -> bool {
 }
 
 /// First contiguous unknown-base run `[start..end]` in `slice` with `start <= max_start` and
-/// `end - start >= min_len`.
+/// `end - start >= min_len`. Strides by `min_len` to skip clean regions in `O(limit / min_len)`.
 fn left_unknown_run(slice: &[u8], max_start: usize, min_len: usize) -> Option<(usize, usize)> {
     let limit = max_start.min(slice.len());
-    let mut pos = 0usize;
-    while pos <= limit && pos < slice.len() {
+    let mut pos = min_len.checked_sub(1)?;
+    let stop = slice.len().min(limit.saturating_add(min_len));
+    while pos < stop {
         if is_known_base(slice[pos]) {
-            pos += 1;
+            pos += min_len;
             continue;
         }
-        let start = pos;
-        pos += 1;
-        while pos < slice.len() && !is_known_base(slice[pos]) {
-            pos += 1;
+        let (mut start, mut end) = (pos, pos + 1);
+        while start > 0 && !is_known_base(slice[start - 1]) {
+            start -= 1;
         }
-        if pos - start >= min_len {
-            return Some((start, pos));
+        if start > limit {
+            return None;
         }
+        while end < slice.len() && !is_known_base(slice[end]) {
+            end += 1;
+        }
+        if end - start >= min_len {
+            return Some((start, end));
+        }
+        pos = end + min_len - 1;
     }
     None
 }
@@ -456,23 +619,38 @@ fn left_unknown_run(slice: &[u8], max_start: usize, min_len: usize) -> Option<(u
 /// and `end - start >= min_len`.
 fn right_unknown_run(slice: &[u8], max_tail: usize, min_len: usize) -> Option<(usize, usize)> {
     let len = slice.len();
+    if len < min_len {
+        return None;
+    }
     let min_end = len.saturating_sub(max_tail);
-    let mut pos = len;
-    while pos >= min_end && pos > 0 {
-        if is_known_base(slice[pos - 1]) {
-            pos -= 1;
+    let floor = min_end.saturating_sub(min_len) + min_len;
+    let mut pos = len - min_len;
+    loop {
+        if is_known_base(slice[pos]) {
+            if pos < floor {
+                return None;
+            }
+            pos -= min_len;
             continue;
         }
-        let end = pos;
-        pos -= 1;
-        while pos > 0 && !is_known_base(slice[pos - 1]) {
-            pos -= 1;
+        let (mut start, mut end) = (pos, pos + 1);
+        while end < len && !is_known_base(slice[end]) {
+            end += 1;
         }
-        if end - pos >= min_len {
-            return Some((pos, end));
+        if end < min_end {
+            return None;
         }
+        while start > 0 && !is_known_base(slice[start - 1]) {
+            start -= 1;
+        }
+        if end - start >= min_len {
+            return Some((start, end));
+        }
+        if start < floor {
+            return None;
+        }
+        pos = start - min_len;
     }
-    None
 }
 
 /// Exact contig slice `[c_lo..c_hi]` and shifted diagonal offset covering every cell in

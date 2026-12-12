@@ -299,24 +299,28 @@ unsafe fn fold_slice_avx2<const REVERSE: bool>(src: &[u8], dst: *mut u8, unknown
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn fold_pair_avx2<const REVERSE: bool>(query: &[u8], contig: &[u8], output: &mut Vec<u8>) {
+unsafe fn fold_pair_avx2<const REV_QUERY: bool, const REV_CONTIG: bool>(
+    query: &[u8],
+    contig: &[u8],
+    output: &mut Vec<u8>,
+) {
     let qlen = query.len();
     let total = qlen + contig.len();
     debug_assert!(output.capacity() >= total);
     let dst = output.as_mut_ptr();
     // SAFETY: `output` has capacity >= `qlen + contig.len()`; both ranges are disjoint and cover `0..total`.
     unsafe {
-        fold_slice_avx2::<false>(query, dst, QUERY_UNKNOWN);
-        fold_slice_avx2::<REVERSE>(contig, dst.add(qlen), CONTIG_UNKNOWN);
+        fold_slice_avx2::<REV_QUERY>(query, dst, QUERY_UNKNOWN);
+        fold_slice_avx2::<REV_CONTIG>(contig, dst.add(qlen), CONTIG_UNKNOWN);
         output.set_len(total);
     }
 }
 
 fn fold_pair(query: &[u8], contig: &[u8], output: &mut Vec<u8>, use_avx2: bool) {
-    fold_ordered::<false>(query, contig, output, use_avx2);
+    fold_ordered::<false, false>(query, contig, output, use_avx2);
 }
 
-pub(super) fn fold_ordered<const REVERSE: bool>(
+pub(super) fn fold_ordered<const REV_QUERY: bool, const REV_CONTIG: bool>(
     query: &[u8],
     contig: &[u8],
     output: &mut Vec<u8>,
@@ -330,17 +334,22 @@ pub(super) fn fold_ordered<const REVERSE: bool>(
     #[cfg(target_arch = "x86_64")]
     if use_avx2 {
         // SAFETY: `use_avx2` verified AVX2 support at runtime.
-        unsafe { fold_pair_avx2::<REVERSE>(query, contig, output) };
+        unsafe { fold_pair_avx2::<REV_QUERY, REV_CONTIG>(query, contig, output) };
         return;
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = use_avx2;
-    output.extend(query.iter().map(|&b| fold_base_scalar(b, QUERY_UNKNOWN)));
-    let bases = contig.iter().map(|&b| fold_base_scalar(b, CONTIG_UNKNOWN));
-    if REVERSE {
-        output.extend(bases.rev());
+    let q_bases = query.iter().map(|&b| fold_base_scalar(b, QUERY_UNKNOWN));
+    if REV_QUERY {
+        output.extend(q_bases.rev());
     } else {
-        output.extend(bases);
+        output.extend(q_bases);
+    }
+    let c_bases = contig.iter().map(|&b| fold_base_scalar(b, CONTIG_UNKNOWN));
+    if REV_CONTIG {
+        output.extend(c_bases.rev());
+    } else {
+        output.extend(c_bases);
     }
 }
 
@@ -2574,13 +2583,17 @@ impl<'a> Interior<'a> {
         let (low, high, _) = band_contig_span(start, start + 12, self.contig.len(), self.config)?;
         let span = &self.contig[low..high];
         let clean = low >= self.first && high <= self.last || known_bases(span);
-        #[cfg(target_arch = "x86_64")]
-        if span.len() >= 44 && use_avx2_wfa() {
-            // SAFETY: `use_avx2_wfa` verified AVX2 support and `span.len() >= 44`.
-            return Some(unsafe { occurrences_avx2(span, word, clean) });
-        }
-        Some(occurrences_scalar(span, word, clean))
+        Some(count_word(span, word, clean))
     }
+}
+
+pub(super) fn count_word(span: &[u8], word: &[u8; 12], clean: bool) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if span.len() >= 44 && use_avx2_wfa() {
+        // SAFETY: `use_avx2_wfa` verified AVX2 support and `span.len() >= 44`.
+        return unsafe { occurrences_avx2(span, word, clean) };
+    }
+    occurrences_scalar(span, word, clean)
 }
 
 fn scan_isolated_mismatches(

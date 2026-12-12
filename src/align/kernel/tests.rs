@@ -674,3 +674,87 @@ fn extreme_penalties_match() {
         );
     }
 }
+
+#[test]
+fn spacer_crossing_exact() {
+    let mut r = rng(0x64a0_c055);
+    let (mut fast, mut scalar) = (AlignmentWorkspace::default(), AlignmentWorkspace::scalar());
+    let cfg = AlignmentConfig::default();
+    let mut check = |q: &[u8], c: &[u8], probe: WfaProbe<'_>, tag: &str| {
+        for strand in [Strand::Forward, Strand::Reverse] {
+            let rev = strand.is_reverse();
+            let owned;
+            let contig = if rev {
+                owned = crate::seeds::reverse_complement(c);
+                owned.as_slice()
+            } else {
+                c
+            };
+            let inp = AlignmentInput {
+                query: q,
+                query_offset: 11,
+                contig,
+                contig_offset: 23,
+            };
+            assert_eq!(
+                fast.align_probed(inp, strand, cfg, probe),
+                scalar.align(inp, strand, cfg),
+                "{tag} {strand:?}"
+            );
+        }
+    };
+
+    fn mk<'a>(cap: i32, side: usize, anchor: Option<&'a [(usize, usize)]>) -> WfaProbe<'a> {
+        WfaProbe {
+            cap,
+            left: side,
+            right: side,
+            anchor,
+        }
+    }
+
+    // High-scoring adjacent contigs beyond 512 bp (flank_best >> barrier, exit_score < 0).
+    let (adj, core) = (random_bases(&mut r, 320), random_bases(&mut r, 1024));
+    let (pad_q, pad_c) = (random_bases(&mut r, 700), random_bases(&mut r, 764));
+    let sp = &[b'N'; 64][..];
+    for mutated in [false, true] {
+        let body = if mutated {
+            mutate(&mut r, &core, 15, true)
+        } else {
+            core.clone()
+        };
+        let q = [&adj[..], &pad_q, sp, &core, sp, &pad_q, &adj].concat();
+        let c = [&adj[..], &pad_c, &body, &pad_c, &adj].concat();
+        let at = 320 + 700 + 64;
+        let pts = [(at + 16, at + 16), (at + 960, at + 960)];
+        check(&q, &c, mk(512, at, Some(&pts)), "adjacent contig");
+    }
+
+    // Crossing thresholds around 64-N (exit_score < 0, == 0, > 0) with indels near spacer.
+    let probe = mk(160, 100, None);
+    for len in [33usize, 34, 35, 36, 40] {
+        let (flank, body, gap) = (
+            random_bases(&mut r, len),
+            random_bases(&mut r, 300),
+            random_bases(&mut r, 4),
+        );
+        check(
+            &[&flank[..], &gap, sp, &body].concat(),
+            &[&flank[..], &body].concat(),
+            probe,
+            "left",
+        );
+        check(
+            &[&body[..], sp, &gap, &flank].concat(),
+            &[&body[..], &flank].concat(),
+            probe,
+            "right",
+        );
+    }
+
+    // Earlier-diagonal exact tie (including lowercase) must match scalar tie-breaking.
+    let unit = random_bases(&mut r, 120);
+    let q_tie = [sp, &unit, sp].concat();
+    let c_tie = [&unit.to_ascii_lowercase()[..], b"AAAA", &unit, &[b'T'; 60]].concat();
+    check(&q_tie, &c_tie, mk(512, 64, None), "tie");
+}

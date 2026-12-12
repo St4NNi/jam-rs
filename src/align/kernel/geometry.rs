@@ -115,6 +115,8 @@ pub(super) struct BestCell {
     pub(super) query_index: usize,
     pub(super) contig_index: usize,
     pub(super) state: u8,
+    /// Maximum `(M, D, I)` scores reached on the final query row during score-only passes.
+    pub(super) exit_scores: [i32; 3],
 }
 
 impl BestCell {
@@ -126,12 +128,10 @@ impl BestCell {
                 && score > 0
                 && (query_index, contig_index) < (self.query_index, self.contig_index))
         {
-            *self = Self {
-                score,
-                query_index,
-                contig_index,
-                state: MATCH,
-            };
+            self.score = score;
+            self.query_index = query_index;
+            self.contig_index = contig_index;
+            self.state = MATCH;
         }
     }
 }

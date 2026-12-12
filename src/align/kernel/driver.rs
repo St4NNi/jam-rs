@@ -25,7 +25,23 @@ fn fold_reversed<'a>(
         super::reverse_into::<false>(contig, output, vector);
         (query, output)
     } else {
-        super::wfa::fold_ordered::<true>(query, contig, output, vector);
+        super::wfa::fold_ordered::<false, true>(query, contig, output, vector);
+        output.split_at(query.len())
+    }
+}
+
+/// Reverses the query while leaving the contig in forward order, matching `(rev(q), rev(c))`.
+fn fold_backwards<'a>(
+    query: &[u8],
+    contig: &'a [u8],
+    output: &'a mut Vec<u8>,
+    vector: bool,
+) -> (&'a [u8], &'a [u8]) {
+    if crate::align::known_bases(query) && crate::align::known_bases(contig) {
+        super::reverse_into::<false>(query, output, vector);
+        (output, contig)
+    } else {
+        super::wfa::fold_ordered::<true, false>(query, contig, output, vector);
         output.split_at(query.len())
     }
 }
@@ -107,16 +123,16 @@ impl AlignmentWorkspace {
         unsafe { self.align_waves::<true>(query, contig, config) }
     }
 
-    /// Fast upper bound on local alignment score within `config`'s band: uses 32-lane AVX2 `u8`
-    /// striped SW when scores fit `u8` (`barrier <= 240`, `query.len() <= 512`), falling back to
-    /// exact banded `max_score_only` otherwise.
+    /// Fast upper bound (or exact banded max score + exit row) within `config`'s band.
+    /// Uses 32-lane AVX2 `u8` striped SW when strictly below `barrier`, else exact banded DP.
     pub(super) fn flank_upper_bound(
         &mut self,
         query: &[u8],
         contig: &[u8],
         config: AlignmentConfig,
         barrier: i64,
-    ) -> Result<i32, AlignmentError> {
+        reversed: bool,
+    ) -> Result<(i32, [i32; 3]), AlignmentError> {
         #[cfg(target_arch = "x86_64")]
         if self.backend.vector()
             && !query.is_empty()
@@ -149,29 +165,18 @@ impl AlignmentWorkspace {
                     )
                 };
                 if i64::from(unbanded) < barrier {
-                    return Ok(i32::from(unbanded));
+                    let bound = i32::from(unbanded);
+                    return Ok((bound, [bound; 3]));
                 }
             }
         }
-        self.max_score_only(query, contig, config)
-    }
-
-    /// Maximum local alignment score of `query` and `contig` within the band of `config`, without
-    /// storing traceback cells. Returns `0` when no positive alignment exists or the band holds
-    /// no cells.
-    pub(super) fn max_score_only(
-        &mut self,
-        query: &[u8],
-        contig: &[u8],
-        config: AlignmentConfig,
-    ) -> Result<i32, AlignmentError> {
         #[cfg(target_arch = "x86_64")]
         if self.backend.vector() {
             // SAFETY: `vector` is true only on hosts with AVX2.
-            return unsafe { self.score_only_avx2(query, contig, config) };
+            return unsafe { self.score_only_avx2(query, contig, config, reversed) };
         }
         // SAFETY: the scalar instantiation never calls AVX2 code.
-        unsafe { self.max_score_waves::<false>(query, contig, config) }
+        unsafe { self.max_score_waves::<false>(query, contig, config, reversed) }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -181,9 +186,10 @@ impl AlignmentWorkspace {
         query: &[u8],
         contig: &[u8],
         config: AlignmentConfig,
-    ) -> Result<i32, AlignmentError> {
+        reversed: bool,
+    ) -> Result<(i32, [i32; 3]), AlignmentError> {
         // SAFETY: this function enables AVX2 for the inlined wave driver.
-        unsafe { self.max_score_waves::<true>(query, contig, config) }
+        unsafe { self.max_score_waves::<true>(query, contig, config, reversed) }
     }
 
     #[inline(always)]
@@ -192,14 +198,15 @@ impl AlignmentWorkspace {
         query: &[u8],
         contig: &[u8],
         config: AlignmentConfig,
-    ) -> Result<i32, AlignmentError> {
+        reversed: bool,
+    ) -> Result<(i32, [i32; 3]), AlignmentError> {
         config.validate()?;
         if query.is_empty() || contig.is_empty() {
-            return Ok(0);
+            return Ok((0, [0; 3]));
         }
         let Some((active_first, active_last)) = wave_bounds(query.len(), contig.len(), config)
         else {
-            return Ok(0);
+            return Ok((0, [0; 3]));
         };
         let mut max_wave_width = 0usize;
         for wave in active_first..=active_last {
@@ -208,7 +215,7 @@ impl AlignmentWorkspace {
             }
         }
         if max_wave_width == 0 {
-            return Ok(0);
+            return Ok((0, [0; 3]));
         }
         let stride = max_wave_width
             .checked_add(2 * WAVE_PAD)
@@ -221,7 +228,11 @@ impl AlignmentWorkspace {
             prepare_wave(wave, wave_scores);
         }
         let mut folded = std::mem::take(&mut self.folded);
-        let (query, contig) = fold_reversed(query, contig, &mut folded, VECTOR);
+        let (query, contig) = if reversed {
+            fold_backwards(query, contig, &mut folded, VECTOR)
+        } else {
+            fold_reversed(query, contig, &mut folded, VECTOR)
+        };
         let pass = Pass {
             query,
             contig,
@@ -266,7 +277,7 @@ impl AlignmentWorkspace {
             };
         }
         self.folded = folded;
-        Ok(best.score.max(0))
+        Ok((best.score.max(0), best.exit_scores))
     }
 }
 
