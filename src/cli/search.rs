@@ -442,7 +442,12 @@ impl<'a> LocalRun<'a> {
         shared_bytes(bytes, self.plan.together)
     }
 
-    fn share(&self, sequence: &[u8], config: &SearchConfig) -> Vec<Option<SharedQuery>> {
+    fn share(
+        &self,
+        sequence: &[u8],
+        config: &SearchConfig,
+        kmers: &[Option<PreparedKmers>],
+    ) -> Vec<Option<SharedQuery>> {
         let most = self.shared_bytes_for(sequence, config);
         // The seed schemes after the first take its prepared query, so one table is made.
         let mut made: Vec<Option<SharedQuery>> = Vec::with_capacity(self.shards.len());
@@ -451,6 +456,11 @@ impl<'a> LocalRun<'a> {
             .zip(self.parts_of.iter())
             .enumerate()
         {
+            let cached = kmers.iter().enumerate().any(|(index, prepared)| {
+                self.first_of[index] == shard
+                    && prepared.as_ref().is_some_and(PreparedKmers::has_lookups)
+            });
+            let limit = if cached { 0 } else { limit };
             let parts = (limit, made.iter().flatten().next());
             let shared = share_part.then(|| {
                 // The seed files of every shard of this scheme, so only lookups one may hold are
@@ -494,7 +504,7 @@ impl<'a> LocalRun<'a> {
             },
             ..self.config
         };
-        let shared = self.share(sequence, &config);
+        let shared = self.share(sequence, &config, &kmers);
         let shared_of = |shard: usize| shared[self.first_of[shard]].as_ref();
         let batch_parts = BatchParts {
             seeds,
@@ -571,7 +581,7 @@ impl<'a> LocalRun<'a> {
         let pairs: Vec<(&[u8], bool)> = (batch.iter())
             .map(|(_, sequence)| (sequence.as_slice(), self.args.circular))
             .collect();
-        let mut remaining = batch_keys(self.plan.batch);
+        let mut remaining = self.plan.batch;
         let mut prepared = Vec::with_capacity(self.searchers.len());
         let parallel = self.pool.is_some() && self.shards.iter().any(|open| open.shard.is_remote());
         let width = if parallel { self.at_once.max(1) } else { 1 };
@@ -593,7 +603,7 @@ impl<'a> LocalRun<'a> {
             });
             for keys in results {
                 if let Some(shared) = keys.iter().flatten().next() {
-                    remaining = remaining.saturating_sub(shared.held_keys());
+                    remaining = remaining.saturating_sub(shared.held_bytes());
                 }
                 prepared.push(keys);
             }
@@ -692,9 +702,10 @@ impl<'a> LocalRun<'a> {
             let index = first + offset;
             let (name, sequence) = &batch[index];
             let query = Query { name, sequence };
-            let shared = self.share(sequence, together);
+            let prepared = kmers_of(index);
+            let shared = self.share(sequence, together, &prepared);
             let mut results = Vec::new();
-            for (shard, kmers) in kmers_of(index).into_iter().enumerate() {
+            for (shard, kmers) in prepared.into_iter().enumerate() {
                 let mut events = KeptEvents::new(kept_bytes);
                 let keep = |event| events.keep(event, event_room, full);
                 let config = SearchConfig {

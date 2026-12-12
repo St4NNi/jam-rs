@@ -640,6 +640,18 @@ impl Seeder {
         }
     }
 
+    /// Only substitutions are strand symmetric. For indels keep both end codes, with
+    /// OTHER marking each missing base independently, even when k + 1 exceeds 32.
+    pub(crate) fn window_key(&self, query: &[u8], mode: u8) -> Option<(u64, u8)> {
+        let window = QueryWindow::new(query, self.keys.flank + 1)?;
+        if mode != 3 {
+            return Some((window.exact?.canonical(), 0));
+        }
+        let last = window.exact.map_or(OTHER, |code| (code.forward & 3) as u8);
+        let trailing = window.trailing.map_or(OTHER, |base| base as u8);
+        Some((window.kept, last | (trailing << 3)))
+    }
+
     /// Emits all keys at the first start, retaining the multiplicity of indel variants.
     #[inline(always)]
     pub(crate) fn emit_lookups(

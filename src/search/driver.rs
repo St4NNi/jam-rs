@@ -17,12 +17,13 @@ use super::locate_stage::{
 };
 use super::located::LocatedEntry;
 use super::query::{
-    LookupFilter, MadeLookups, QueryKmers, held_slot, lookup_bound, lookup_waves, lookups_bytes,
+    LookupFilter, MadeLookups, QueryKmers, SharedBatch, batch_lookups, batch_metadata, held_slot,
+    lookup_bound, lookup_waves, lookups_bytes,
 };
 use super::seed_mismatches::{LookupPlan, lookup_plan, search_bound, target_length};
 use super::sketch_stage::{
-    CHUNK_SEEDS, PossibleEntry, SketchLimits, SketchWork, held_seed, held_seeds_filtered,
-    held_seeds_sorted, keep_found_filtered, sketch_stage_known,
+    CHUNK_SEEDS, PossibleEntry, SketchLimits, SketchWork, held_seed, held_seeds_sorted,
+    keep_found_filtered, sketch_stage_known,
 };
 use super::times::{PartStart, PartTime, SearchTimes};
 use crate::FastMap;
@@ -140,6 +141,7 @@ pub struct SearchSummary {
 #[derive(Clone, Debug)]
 pub struct PreparedKmers {
     seeds: Arc<BatchSeeds>,
+    index: usize,
     time: PartTime,
 }
 
@@ -153,6 +155,8 @@ type BatchSeeds = Mutex<Option<Arc<HeldSeeds>>>;
 struct HeldSeeds {
     held: Vec<(u64, StoredSeed)>,
     bits: HeldBits,
+    lookups: Vec<Mutex<Option<SharedBatch>>>,
+    bytes: u64,
 }
 
 impl PreparedKmers {
@@ -161,8 +165,13 @@ impl PreparedKmers {
         lock(&self.seeds).clone()
     }
 
-    pub(crate) fn held_keys(&self) -> u64 {
-        self.held().map_or(0, |seeds| seeds.held.len() as u64)
+    pub(crate) fn held_bytes(&self) -> u64 {
+        self.held().map_or(0, |seeds| seeds.bytes)
+    }
+
+    pub(crate) fn has_lookups(&self) -> bool {
+        self.held()
+            .is_some_and(|held| lock(&held.lookups[self.index]).is_some())
     }
 
     /// Whether the held seeds of the batch are still kept, in tests.
@@ -717,13 +726,8 @@ impl<'a> Searcher<'a> {
         }
     }
 
-    /// The seed keys that the sketch holds among the lookups of several queries, found in one
-    /// pass: the keys of all of them are checked together, so close keys of different queries
-    /// share bucket reads. The pass collects keys without positions and sorts them once. Each
-    /// search then makes its lookups again, by its own plan, and keeps those whose keys are held,
-    /// so it is the same as without the pass. Each query gets the share of the time of the pass
-    /// that its lookups make up. A query the search would reject gets `None`, and so do all when
-    /// the pass fails; their searches then look up their own keys.
+    /// Share the sketch pass across queries and retain each query's matching positions.
+    /// An invalid query or a failed pass falls back to the individual search.
     pub fn prepare_kmers(
         &self,
         queries: &[(&[u8], bool)],
@@ -740,38 +744,47 @@ impl<'a> Searcher<'a> {
     ) -> Vec<Option<PreparedKmers>> {
         let pass = || {
             let start = PartStart::now();
-            let (mut keys, mut counts) = (Vec::new(), Vec::with_capacity(queries.len()));
-            for &(query, circular) in queries {
-                if !self.searchable(query) {
-                    counts.push(None);
-                    continue;
-                }
-                let length = query.len() as u64;
-                let plan = self.plan(length, circular, config);
-                let index = Some(self.shard.seed_file());
-                let Some(count) = QueryKmers::append_keys(
-                    &self.seeder,
-                    query,
-                    circular,
-                    (&plan, index),
-                    &mut keys,
-                    limit,
-                ) else {
-                    return Ok(vec![None; queries.len()]);
-                };
-                counts.push(Some(count));
-            }
-            let held = held_seeds_filtered(self.shard.seed_file(), keys)?;
-            self.shard.seed_file().prepare_locators(&held);
+            let file = self.shard.seed_file();
+            let plan = |query: &[u8], circular| {
+                self.searchable(query)
+                    .then(|| self.plan(query.len() as u64, circular, config))
+            };
+            let Some(batch) = batch_lookups(&self.seeder, file, queries, plan, limit)? else {
+                return Ok(vec![None; queries.len()]);
+            };
+            let held = batch.held;
+            file.prepare_locators(&held);
             let bits = HeldBits::new(&held);
-            let seeds = Arc::new(Mutex::new(Some(Arc::new(HeldSeeds { held, bits }))));
+            let mut bytes =
+                held.capacity() * size_of::<(u64, StoredSeed)>() + bits.words.capacity() * 8;
+            bytes += batch_metadata(queries.len()) as usize;
+            let counts: Vec<_> = batch
+                .queries
+                .iter()
+                .map(|query| {
+                    query.as_ref().map(|query| {
+                        bytes += query.kept.capacity() * size_of::<(u64, u32)>();
+                        query.made.all
+                    })
+                })
+                .collect();
+            let lookups = batch.queries.into_iter().map(Mutex::new).collect();
+            let seeds = Arc::new(Mutex::new(Some(Arc::new(HeldSeeds {
+                held,
+                bits,
+                lookups,
+                bytes: bytes as u64,
+            }))));
             let time = start.finish();
             let total: u64 = counts.iter().flatten().sum();
             Ok::<_, SearchError>(
-                (counts.into_iter())
-                    .map(|count| {
+                counts
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, count)| {
                         count.map(|count| PreparedKmers {
                             seeds: Arc::clone(&seeds),
+                            index,
                             time: time.share(count as f64 / total.max(1) as f64),
                         })
                     })
@@ -779,9 +792,9 @@ impl<'a> Searcher<'a> {
             )
         };
         let prepared = match config.threads {
-            0 => pass(),
+            0 if rayon::current_thread_index().is_some() => pass(),
             threads => rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
+                .num_threads(threads.max(1))
                 .build()
                 .map_err(SearchError::from)
                 .and_then(|pool| pool.install(pass)),
@@ -883,6 +896,7 @@ impl<'a> Searcher<'a> {
             return Ok(summary);
         }
         // The query tables are built on the threads of the search too.
+        let index = prepared.as_ref().map_or(0, |prepared| prepared.index);
         let (held, batch, prepared_time) = match prepared {
             Some(prepared) => (prepared.held(), Some(prepared.seeds), prepared.time),
             None => (None, None, PartTime::default()),
@@ -903,9 +917,21 @@ impl<'a> Searcher<'a> {
                 // The stored seeds of the held keys, so stage 1 reads no bucket again.
                 let mut known = Vec::new();
                 let shared_lookups = shared.and_then(|shared| lock(&shared.lookups).clone());
-                let kmers = match shared_lookups.as_deref() {
+                let cached = held
+                    .as_ref()
+                    .and_then(|held| lock(&held.lookups[index]).take());
+                let kmers = match (cached, shared_lookups.as_deref()) {
+                    (Some(batch), _) => control.check().map_err(SearchError::from).map(|()| {
+                        QueryKmers::from_kept_sorted(
+                            &self.seeder,
+                            query.len(),
+                            batch.exact,
+                            batch.made,
+                            batch.kept,
+                        )
+                    }),
                     // The lookups made once for all shards, of which this one keeps its own.
-                    Some(all) => (|| {
+                    (None, Some(all)) => (|| {
                         control.check()?;
                         let kept = match &held {
                             Some(held) => held_lookups(&all.kept, &held.held),
@@ -922,7 +948,7 @@ impl<'a> Searcher<'a> {
                             seeder, length, all.exact, all.made, kept,
                         ))
                     })(),
-                    None => {
+                    (None, None) => {
                         let filter = match &held {
                             Some(held) => LookupFilter::Held(&held.bits),
                             None => LookupFilter::Overflow(seeds),

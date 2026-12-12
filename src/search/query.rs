@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: MIT
 
 use super::driver::HeldBits;
+use super::error::SearchError;
 use super::seed_mismatches::LookupPlan;
+use super::sketch_stage::{held_seeds_filtered, keep_found_filtered};
 use crate::index::{
-    BloomBlock, SeedFile, bloom_bits, bloom_block, bloom_mix, tagged_key, test_block,
+    BloomBlock, SeedFile, StoredSeed, bloom_bits, bloom_block, bloom_mix, tagged_key, test_block,
 };
 #[cfg(test)]
 use crate::seeds::KeyWidths;
@@ -456,12 +458,264 @@ fn scanned<'a>(seeder: &Seeder, query: &'a [u8], circular: bool) -> (Cow<'a, [u8
     (scanned, exact)
 }
 
+#[derive(Debug, Default)]
 pub(super) struct SharedBatch {
     pub kept: Vec<(u64, u32)>,
     pub exact: u64,
     pub made: MadeLookups,
     #[cfg(test)]
     peak: u64,
+}
+
+pub(super) struct BatchLookups {
+    pub held: Vec<(u64, StoredSeed)>,
+    pub queries: Vec<Option<SharedBatch>>,
+    #[cfg(test)]
+    retained: bool,
+    #[cfg(test)]
+    unique: u64,
+}
+
+type Occurrence = (u32, u32);
+type WindowEntry = ((u8, u64, u8), Occurrence);
+
+/// Fixed headers plus each query's result vectors, counts, mutex and prepared handles.
+pub(super) fn batch_metadata(queries: usize) -> u64 {
+    (queries as u64).saturating_mul(256).saturating_add(4096)
+}
+
+struct Windows<'a> {
+    queries: &'a [(&'a [u8], bool)],
+    seeder: &'a Seeder,
+    file: &'a SeedFile,
+    offsets: Vec<(u32, u8)>,
+    occurrences: Vec<Occurrence>,
+    wave: usize,
+}
+
+/// Sort occurrences once, after sampling. A window's first occurrence supplies the bases
+/// for both passes, including any circular suffix.
+pub(super) fn batch_lookups(
+    seeder: &Seeder,
+    file: &SeedFile,
+    queries: &[(&[u8], bool)],
+    plan: impl Fn(&[u8], bool) -> Option<LookupPlan>,
+    bytes: u64,
+) -> Result<Option<BatchLookups>, SearchError> {
+    let positions = queries
+        .iter()
+        .map(|(query, _)| query.len() as u64)
+        .sum::<u64>();
+    let metadata = batch_metadata(queries.len());
+    let index = size_of::<WindowEntry>() + size_of::<Occurrence>() + size_of::<(u32, u8)>();
+    let fixed = metadata.saturating_add(positions.saturating_mul(index as u64));
+    if queries.len() > u32::MAX as usize || positions > u64::from(u32::MAX) || fixed >= bytes {
+        return Ok(None);
+    }
+    let mut sorted = Vec::<WindowEntry>::with_capacity(positions as usize);
+    let mut results = Vec::with_capacity(queries.len());
+    for (id, &(query, circular)) in queries.iter().enumerate() {
+        let Some(plan) = plan(query, circular) else {
+            results.push(None);
+            continue;
+        };
+        let (bases, exact) = scanned(seeder, query, circular);
+        results.push(Some(SharedBatch {
+            exact,
+            ..SharedBatch::default()
+        }));
+        for (position, sampled) in plan.are_sampled(0..query.len() as u64).enumerate() {
+            let level = plan.full + usize::from(sampled);
+            let mode = if level >= 2 && plan.indels {
+                3
+            } else {
+                level.min(2) as u8
+            };
+            if let Some((word, ends)) = seeder.window_key(&bases[position..], mode) {
+                sorted.push(((mode, word, ends), (id as u32, position as u32)));
+            }
+        }
+    }
+    sorted.sort_unstable();
+    let mut windows = Windows {
+        queries,
+        seeder,
+        file,
+        offsets: Vec::with_capacity(sorted.len() + 1),
+        occurrences: Vec::with_capacity(sorted.len()),
+        wave: 1,
+    };
+    let bounds = lookups_per_position(seeder.scheme().k);
+    let (mut unique, mut fanout, mut largest) = (0, 0, 1);
+    for group in sorted.chunk_by(|a, b| a.0 == b.0) {
+        let ((mode, ..), _) = group[0];
+        windows
+            .offsets
+            .push((windows.occurrences.len() as u32, mode));
+        windows.occurrences.extend(group.iter().map(|&(_, at)| at));
+        let count = bounds[mode as usize];
+        largest = largest.max(count);
+        unique += count;
+        fanout += count * group.len() as u64;
+    }
+    drop(sorted);
+    windows.offsets.push((windows.occurrences.len() as u32, 0));
+    let workers = rayon::current_num_threads();
+    windows.wave = workers * (32768 / largest as usize).clamp(1, 512);
+    let wave = windows.wave.min(windows.offsets.len() - 1) as u64;
+    let scratch = wave * (largest * 8 + size_of::<(Vec<u64>, MadeLookups)>() as u64);
+    let room = bytes.saturating_sub(fixed).saturating_sub(scratch);
+    if room <= 8 {
+        return Ok(None);
+    }
+    windows.collect(results, unique, fanout, room)
+}
+
+impl Windows<'_> {
+    fn starts(&self, index: usize) -> &[Occurrence] {
+        let start = self.offsets[index].0 as usize;
+        &self.occurrences[start..self.offsets[index + 1].0 as usize]
+    }
+
+    fn emit(&self, index: usize, held: Option<&[(u64, StoredSeed)]>) -> (Vec<u64>, MadeLookups) {
+        let (id, position) = self.starts(index)[0];
+        let (bases, circular) = self.queries[id as usize];
+        let k = self.seeder.scheme().k;
+        let tail = &bases[position as usize..];
+        let mut wrapped = [0; 33];
+        let source = if circular && tail.len() <= k as usize {
+            let end = k as usize + 1;
+            wrapped[..tail.len()].copy_from_slice(tail);
+            wrapped[tail.len()..end].copy_from_slice(&bases[..end - tail.len()]);
+            &wrapped[..end]
+        } else {
+            tail
+        };
+        let mode = self.offsets[index].1 as usize;
+        let mut keys = Vec::with_capacity(lookups_per_position(k)[mode] as usize);
+        let mut made = MadeLookups::default();
+        let empty = self.file.overflow_filter().blocks().is_empty();
+        made.all = self
+            .seeder
+            .emit_lookups(source, mode, mode == 3, empty, |raw, overflow| {
+                made.main += u64::from(!overflow);
+                let key = tagged_key(overflow, raw);
+                if (!overflow || self.file.may_hold_key(key))
+                    && held
+                        .is_none_or(|held| held.binary_search_by_key(&key, |item| item.0).is_ok())
+                {
+                    keys.push(key);
+                }
+            });
+        (keys, made)
+    }
+
+    fn visit(
+        &self,
+        held: Option<&[(u64, StoredSeed)]>,
+        mut visit: impl FnMut(usize, Vec<u64>, MadeLookups) -> bool,
+    ) -> bool {
+        let count = self.offsets.len() - 1;
+        for start in (0..count).step_by(self.wave) {
+            let pieces: Vec<_> = (start..count.min(start + self.wave))
+                .into_par_iter()
+                .map(|index| self.emit(index, held))
+                .collect();
+            for (offset, (keys, made)) in pieces.into_iter().enumerate() {
+                if !visit(start + offset, keys, made) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn collect(
+        &self,
+        mut queries: Vec<Option<SharedBatch>>,
+        unique: u64,
+        fanout: u64,
+        room: u64,
+    ) -> Result<Option<BatchLookups>, SearchError> {
+        // A growing array can hold both allocations. Sorting needs a second buffer.
+        // Bucket lookups also hold distinct keys, results, chunk records and their join.
+        let pair = size_of::<(u64, u32)>() as u64;
+        let record = size_of::<(u64, StoredSeed)>() as u64;
+        let lookup = |count: u64| {
+            let records = count.min(self.file.seed_count());
+            count * (16 + size_of::<Option<StoredSeed>>() as u64) + records * (4 * record + 4) + 8
+        };
+        let retained = unique * 3 * pair + lookup(unique) + fanout * 3 * pair < room;
+        let (mut pairs, mut keys) = (Vec::new(), Vec::new());
+        if !self.visit(None, |index, piece, made| {
+            for &(id, _) in self.starts(index) {
+                if let Some(query) = &mut queries[id as usize] {
+                    query.made.add(made);
+                }
+            }
+            if retained {
+                pairs.extend(piece.into_iter().map(|key| (key, index as u32)));
+            } else {
+                let count = (keys.len() + piece.len()) as u64;
+                if count * 3 * 8 + lookup(count) >= room {
+                    return false;
+                }
+                keys.extend(piece);
+            }
+            true
+        }) {
+            return Ok(None);
+        }
+        let held = if retained {
+            keep_found_filtered(self.file, &mut pairs)?
+        } else {
+            held_seeds_filtered(self.file, keys)?
+        };
+        let mut remaining = room
+            .saturating_sub(held.len() as u64 * (record + 4) + 8 + pairs.capacity() as u64 * pair);
+        let mut scatter = |index: usize, key| {
+            for &(id, position) in self.starts(index) {
+                let Some(query) = &mut queries[id as usize] else {
+                    continue;
+                };
+                let kept = &mut query.kept;
+                if kept.len() == kept.capacity() {
+                    let extra = kept.len().max(1);
+                    if (kept.len() + extra) as u64 * pair >= remaining
+                        || kept.try_reserve_exact(extra).is_err()
+                    {
+                        return false;
+                    }
+                    remaining -= extra as u64 * pair;
+                }
+                kept.push((key, position));
+            }
+            true
+        };
+        let fits = if retained {
+            pairs
+                .into_iter()
+                .all(|(key, index)| scatter(index as usize, key))
+        } else {
+            self.visit(Some(&held), |index, piece, _| {
+                piece.into_iter().all(|key| scatter(index, key))
+            })
+        };
+        if !fits {
+            return Ok(None);
+        }
+        for query in queries.iter_mut().flatten() {
+            query.kept.sort_unstable();
+        }
+        Ok(Some(BatchLookups {
+            held,
+            queries,
+            #[cfg(test)]
+            retained,
+            #[cfg(test)]
+            unique,
+        }))
+    }
 }
 
 /// Keep one wave of chunks beside the result. If the estimate is too low, drop the entire
@@ -930,6 +1184,68 @@ mod tests {
             ..SeedScheme::for_window(9, 3)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn homologous_windows_match() {
+        let directory = tempfile::tempdir().unwrap();
+        let sequence = random_bases(&mut rng(431), 110);
+        let scheme = SeedScheme::for_window(25, 100);
+        let shard = shard_with_scheme(directory.path(), &[vec![sequence.clone()]], scheme);
+        let file = shard.seed_file();
+        let seeder = Seeder::new(scheme).unwrap();
+        let mut partial = sequence.clone();
+        partial[24] = b'N';
+        let reverse = crate::seeds::reverse_complement(&sequence);
+        let batch = [
+            (&sequence[..], false),
+            (&sequence, true),
+            (&sequence, true),
+            (&partial, false),
+            (&reverse, false),
+        ];
+        let sampled = LookupPlan {
+            sampled: 48,
+            starts: 110,
+            ..LookupPlan::full(1)
+        };
+        let plan = |_: &[u8], circular| {
+            Some(if circular {
+                LookupPlan::full(3)
+            } else {
+                sampled
+            })
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let run = |bytes| batch_lookups(&seeder, file, &batch, plan, bytes).unwrap();
+            assert!(run(4096).is_none());
+            let saved = run(u64::MAX).unwrap();
+            let replayed = run(32 << 20).unwrap();
+            assert!(saved.retained && !replayed.retained);
+            assert!(saved.unique < saved.queries.iter().flatten().map(|q| q.made.all).sum());
+            assert_eq!(saved.unique, replayed.unique);
+            assert_eq!(saved.held, replayed.held);
+            assert!(!saved.held.is_empty());
+            for (id, &(query, circular)) in batch.iter().enumerate() {
+                let plan = plan(query, circular).unwrap();
+                let (mut expected, exact, made, _) = QueryKmers::all_lookups_filtered(
+                    &seeder,
+                    query,
+                    circular,
+                    (&plan, LookupFilter::None),
+                );
+                super::super::sketch_stage::keep_found(file, &mut expected).unwrap();
+                for pass in [&saved, &replayed] {
+                    let result = pass.queries[id].as_ref().unwrap();
+                    assert_eq!((result.exact, result.made), (exact, made));
+                    assert!(result.kept == expected);
+                }
+            }
+        });
     }
 
     #[test]
