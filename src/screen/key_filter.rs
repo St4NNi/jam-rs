@@ -29,7 +29,7 @@ const CHUNK_BUCKETS: u32 = 4096;
 
 const EXTENSION: &str = "jamfilter";
 const MAGIC: [u8; 8] = *b"JAMFILT1";
-const VERSION: u32 = 4;
+const VERSION: u32 = 3;
 /// Bytes of the file header; a copy of the seeds file header of the index follows, then the table
 /// of filters (offset and CRC-32 of each, 16 bytes), then the filters, each on its own page, as
 /// blocks of eight little-endian words.

@@ -378,6 +378,106 @@ fn two_neighbours_cover() {
     }
 }
 
+fn compare_emission(seeder: &Seeder, query: &[u8]) {
+    let mut expected = Vec::new();
+    let mut add = |kmer: Kmer| {
+        if kmer.position == 0 {
+            expected.push(kmer.hash);
+        }
+    };
+    seeder.query_kmers(query, &mut add);
+    seeder.query_neighbours(query, &mut add);
+    seeder.query_neighbours_two(query, &mut add);
+    seeder.query_neighbours_indel_at(query, true, add);
+    expected.sort_unstable();
+    let total = expected.len() as u64;
+    for main_only in [false, true] {
+        let mut keys = Vec::new();
+        let made = seeder.emit_lookups(query, 2, true, main_only, |raw, overflow| {
+            keys.push(raw | if overflow { OVERFLOW_TAG } else { 0 });
+        });
+        if main_only {
+            expected.retain(|&key| !seeder.widths().is_overflow(key));
+        }
+        keys.sort_unstable();
+        assert_eq!(made, total);
+        assert!(keys == expected);
+    }
+}
+
+#[test]
+fn filtered_changes_match() {
+    let mut draws = rng(829);
+    for scheme in [
+        scheme(25, 100, 1.0),
+        scheme(25, 100, 1.5),
+        scheme(21, 100, 1.0),
+        scheme(25, 10, 1.0),
+    ] {
+        let seeder = Seeder::new(scheme).unwrap();
+        let repeats = [vec![b'A'; 26], b"ACAC".repeat(7)];
+        for query in repeats
+            .into_iter()
+            .chain((0..32).map(|_| random_bases(&mut draws, 26)))
+        {
+            for length in [24, 25, 26] {
+                compare_emission(&seeder, &query[..length]);
+                compare_emission(&seeder, &reverse_complement(&query[..length]));
+            }
+        }
+    }
+}
+
+fn test_window(word: u64) -> Vec<u8> {
+    (0..25)
+        .rev()
+        .map(|at| b"ACGT"[((word >> (2 * at)) & 3) as usize])
+        .collect()
+}
+
+#[test]
+fn deletion_needs_entropy() {
+    let seeder = Seeder::new(scheme(25, 100, 1.0)).unwrap();
+    let word = 0x1054100704655;
+    let mut query = test_window(word);
+    query.push(b'A');
+    let mut mutant = query.clone();
+    mutant.remove(20);
+    mutant[14] = b'A';
+    let (forward, reverse) = encode(&mutant);
+    assert_eq!(seeder.base_counts(word), [11, 12, 1, 1]);
+    assert_eq!(seeder.base_counts(forward), [13, 12, 0, 0]);
+    assert!(seeder.gate.as_ref().unwrap().open_rank(forward).is_some());
+    assert!(
+        seeder
+            .widths()
+            .is_overflow(seeder.query_hash(forward, reverse))
+    );
+    compare_emission(&seeder, &query);
+}
+
+#[test]
+fn covered_blockers_rechecked() {
+    let seeder = Seeder::new(scheme(25, 100, 1.0)).unwrap();
+    let word = 0x7335abb1e40fu64;
+    let rank = |start: usize| ranks()[((word >> (2 * (18 - start))) & 0x3fff) as usize];
+    assert_eq!(rank(9), 829);
+    let blockers: Vec<_> = (0..19).filter(|&j| j != 9 && rank(j) <= rank(9)).collect();
+    assert_eq!(blockers, [5, 16, 17]);
+    assert!(
+        blockers
+            .iter()
+            .all(|&j| (COVER[6] | COVER[17]) & (1 << j) != 0)
+    );
+    for left in 1..4 {
+        for right in 1..4 {
+            let mutant = word ^ (left << 36) ^ (right << 14);
+            assert!(seeder.gate.as_ref().unwrap().open_rank(mutant).is_none());
+        }
+    }
+    compare_emission(&seeder, &test_window(word));
+}
+
 #[test]
 fn entropy_counts_match() {
     let sequence = random_bases(&mut rng(13), 2000);

@@ -350,6 +350,11 @@ impl Seeder {
 
     /// Whether a 2-bit k-mer reaches the entropy limit.
     fn passes_entropy(&self, kmer: u64) -> bool {
+        let [a, c, g, _] = self.base_counts(kmer);
+        self.passes_counts(a as usize, c as usize, g as usize)
+    }
+
+    fn base_counts(&self, kmer: u64) -> [u32; 4] {
         let k = u32::from(self.scheme.k);
         let mask = kmer_mask(k) & 0x5555_5555_5555_5555;
         let (high, low) = ((kmer >> 1) & mask, kmer & mask);
@@ -357,7 +362,7 @@ impl Seeder {
         let g = (high & !low).count_ones();
         let c = (!high & low & mask).count_ones();
         let a = k - t - g - c;
-        self.passes_counts(a as usize, c as usize, g as usize)
+        [a, c, g, t]
     }
 
     /// Calls `emit` for every seed of a contig, run by run in ascending position: the open-closed
@@ -642,25 +647,39 @@ impl Seeder {
         query: &[u8],
         level: usize,
         indels: bool,
+        main_only: bool,
         emit: impl FnMut(u64, bool),
-    ) {
+    ) -> u64 {
         let k = usize::from(self.scheme.k);
         let Some(window) = QueryWindow::new(query, k) else {
-            return;
+            return 0;
         };
         let mut sink = ChangeSink {
             seeder: self,
+            main_only: main_only && self.gate.is_some(),
             emit,
             packed: [0; 4],
             pending: 0,
         };
+        // Two edits, including replacing an end base through an indel, leave at worst
+        // (13, 11, 1, 0). A maximum of 12 can instead reach (13, 12, 0, 0).
+        let safe = level >= 2
+            && k == 25
+            && self.scheme.min_entropy == 1.0
+            && window
+                .exact
+                .is_some_and(|code| self.base_counts(code.forward).iter().all(|&n| n <= 11));
+        let mut count = 0;
         if let Some(code) = window.exact {
-            sink.push(self.query_hash(code.forward, code.reverse));
+            sink.exact(code, safe);
+            count = 1;
             if level >= 1 {
-                let changes = Substitutions::new(self, code);
+                let changes = Substitutions::new(self, code, safe);
                 changes.emit_one_change(&mut sink);
+                count += 3 * k;
                 if level >= 2 {
                     changes.emit_two_changes(&mut sink);
+                    count += 9 * k * (k - 1) / 2;
                 }
             }
         }
@@ -669,12 +688,14 @@ impl Seeder {
                 k,
                 #[inline(always)]
                 |code| {
-                    sink.push(self.query_hash(code.forward, code.reverse));
-                    Substitutions::single(self, code).emit_indel_one(&mut sink);
+                    sink.exact(code, safe);
+                    Substitutions::single(self, code, safe).emit_indel_one(&mut sink);
+                    count += 1 + 3 * k;
                 },
             );
         }
         sink.finish();
+        count as u64
     }
 
     /// The seed key and strand of one query k-mer.
@@ -933,9 +954,20 @@ impl QueryWindow {
     }
 }
 
+const COVER: [u32; 25] = {
+    let mut masks = [0; 25];
+    let mut position = 0;
+    while position < 25 {
+        masks[position] = ((0x7fu32 << position) >> 6) & 0x7ffff;
+        position += 1;
+    }
+    masks
+};
+
 struct Substitutions<'a> {
     seeder: &'a Seeder,
     code: KmerCode,
+    safe: bool,
     base_hit: bool,
     middle_hits: u32,
     middle: Range<usize>,
@@ -945,8 +977,8 @@ struct Substitutions<'a> {
 
 impl<'a> Substitutions<'a> {
     #[inline]
-    fn new(seeder: &'a Seeder, code: KmerCode) -> Self {
-        let mut changes = Self::single(seeder, code);
+    fn new(seeder: &'a Seeder, code: KmerCode, safe: bool) -> Self {
+        let mut changes = Self::single(seeder, code, safe);
         if let Some(gate) = &seeder.gate {
             let word = ((code.forward >> seeder.keys.rank_flank) & 0x3fff) as usize;
             for base in 0..RANK_BASES {
@@ -961,7 +993,7 @@ impl<'a> Substitutions<'a> {
     }
 
     #[inline(always)]
-    fn single(seeder: &'a Seeder, code: KmerCode) -> Self {
+    fn single(seeder: &'a Seeder, code: KmerCode, safe: bool) -> Self {
         let keys = seeder.keys;
         let center = keys.flank / 2;
         let mut middle = center..center + 1;
@@ -976,6 +1008,7 @@ impl<'a> Substitutions<'a> {
         Self {
             seeder,
             code,
+            safe,
             base_hit,
             middle_hits: 0,
             middle,
@@ -1001,15 +1034,18 @@ impl<'a> Substitutions<'a> {
     }
 
     #[inline(always)]
-    fn hash(&self, code: KmerCode, hit: bool) -> u64 {
+    fn candidate(
+        &self,
+        code: KmerCode,
+        hit: bool,
+        sink: &mut ChangeSink<'_, impl FnMut(u64, bool)>,
+    ) {
         let mut rank = None;
         if hit && let Some(gate) = &self.seeder.gate {
             let middle = ((code.forward >> self.seeder.keys.rank_flank) & 0x3fff) as usize;
-            rank = gate
-                .open_rank_rest(code.forward, middle)
-                .filter(|_| self.seeder.passes_entropy(code.forward));
+            rank = gate.open_rank_rest(code.forward, middle);
         }
-        self.seeder.ranked_key(code.forward, code.reverse, rank)
+        sink.ranked(code, rank, self.safe);
     }
 
     #[inline(always)]
@@ -1041,15 +1077,88 @@ impl<'a> Substitutions<'a> {
         below: impl Fn(usize, u64) -> bool,
     ) {
         let flank = self.seeder.keys.flank;
-        for base in 0..=flank {
+        let bases = if sink.main_only && !self.base_hit {
+            self.middle.clone()
+        } else {
+            0..flank + 1
+        };
+        for base in bases {
             let fixed = flank.is_multiple_of(2) && base != flank / 2;
             let shift = self.packed_shift(base);
             for change in 1..4 {
                 let hit = below(base, change);
-                if fixed && !hit {
+                if sink.main_only && !hit {
+                    continue;
+                } else if fixed && !hit {
                     sink.push_strand(self.packed ^ (change << shift));
                 } else {
-                    sink.push(self.hash(self.code.changed(flank, base, change), hit));
+                    self.candidate(self.code.changed(flank, base, change), hit, sink);
+                }
+            }
+        }
+    }
+
+    fn emit_flanks(&self, sink: &mut ChangeSink<'_, impl FnMut(u64, bool)>) {
+        let word = self.code.forward;
+        let ranks = ranks();
+        let rank = ranks[((word >> 18) & 0x3fff) as usize];
+        let blockers = |word: u64, mut starts: u32| {
+            let mut blocked = 0;
+            while starts != 0 {
+                let start = starts.trailing_zeros();
+                starts &= starts - 1;
+                let part = (word >> (2 * (18 - start))) & 0x3fff;
+                blocked |= u32::from(ranks[part as usize] <= rank) << start;
+            }
+            blocked
+        };
+        let open_blockers = blockers(word, 0x7ffff ^ (1 << 9));
+        let mut valid = [0u8; 25];
+        for side in [0..9, 16..25] {
+            let mask = if side.start == 0 { 0x1ff } else { 0x1ff << 10 };
+            for first in side.clone() {
+                if open_blockers & mask & !COVER[first] == 0 {
+                    for change in 1..4 {
+                        let changed = self.code.changed(24, first, change);
+                        if blockers(changed.forward, COVER[first]) == 0 {
+                            valid[first] |= 1 << change;
+                        }
+                    }
+                }
+                for (second, &cover) in COVER[..side.end].iter().enumerate().skip(first + 1) {
+                    let affected = COVER[first] | cover;
+                    let covered = open_blockers & !affected == 0;
+                    if sink.main_only && !covered {
+                        continue;
+                    }
+                    for a in 1..4 {
+                        let changed = self.code.changed(24, first, a);
+                        for b in 1..4 {
+                            let code = changed.changed(24, second, b);
+                            let open = covered && blockers(code.forward, affected) == 0;
+                            sink.ranked(code, open.then_some(rank), self.safe);
+                        }
+                    }
+                }
+            }
+        }
+        // The middle stays fixed. No other 7-mer touches both flanks.
+        for (first, &left) in valid[..9].iter().enumerate() {
+            for a in 1..4 {
+                let allowed = left & (1 << a) != 0;
+                if sink.main_only && !allowed {
+                    continue;
+                }
+                let changed = self.code.changed(24, first, a);
+                for (second, &right) in valid.iter().enumerate().skip(16) {
+                    let mut choices = if sink.main_only { right } else { 0b1110 };
+                    while choices != 0 {
+                        let b = choices.trailing_zeros();
+                        choices &= choices - 1;
+                        let code = changed.changed(24, second, u64::from(b));
+                        let open = allowed && right & (1 << b) != 0;
+                        sink.ranked(code, open.then_some(rank), self.safe);
+                    }
                 }
             }
         }
@@ -1059,12 +1168,39 @@ impl<'a> Substitutions<'a> {
     fn emit_two_changes(&self, sink: &mut ChangeSink<'_, impl FnMut(u64, bool)>) {
         let flank = self.seeder.keys.flank;
         let center = flank / 2;
-        for first in 0..flank {
+        let factored = self.base_hit && flank == 24 && self.seeder.scheme.w == 100;
+        if factored {
+            self.emit_flanks(sink);
+        }
+        if sink.main_only {
+            let mut hits = self.middle_hits;
+            while hits != 0 {
+                let bit = hits.trailing_zeros() as usize;
+                hits &= hits - 1;
+                let first = self.middle.start + bit / 3;
+                let changed = self.code.changed(flank, first, (bit % 3 + 1) as u64);
+                for second in (0..self.middle.start).chain(self.middle.end..=flank) {
+                    for change in 1..4 {
+                        self.candidate(changed.changed(flank, second, change), true, sink);
+                    }
+                }
+            }
+        }
+        let middle_only = sink.main_only && (factored || !self.base_hit);
+        let bases = if middle_only {
+            self.middle.clone()
+        } else {
+            0..flank + 1
+        };
+        for first in bases.clone() {
             let inside = self.middle.contains(&first);
             let first_hits = self.hits(first);
             let left = self.packed_shift(first);
-            for second in first + 1..=flank {
+            for second in first + 1..bases.end {
                 let other = self.middle.contains(&second);
+                if (factored && !inside && !other) || (sink.main_only && inside != other) {
+                    continue;
+                }
                 let fixed = flank.is_multiple_of(2) && first != center && second != center;
                 let right = self.packed_shift(second);
                 if fixed && !inside && !other && !self.base_hit {
@@ -1093,10 +1229,12 @@ impl<'a> Substitutions<'a> {
                         } else {
                             first_hits & (1 << (a - 1)) != 0
                         };
-                        if fixed && !hit {
+                        if sink.main_only && !hit {
+                            continue;
+                        } else if fixed && !hit {
                             sink.push_strand(self.packed ^ (a << left) ^ (b << right));
                         } else {
-                            sink.push(self.hash(changed.changed(flank, second, b), hit));
+                            self.candidate(changed.changed(flank, second, b), hit, sink);
                         }
                     }
                 }
@@ -1108,12 +1246,31 @@ impl<'a> Substitutions<'a> {
 /// Packed strand keys at one query position can be mixed together before filtering.
 struct ChangeSink<'a, F> {
     seeder: &'a Seeder,
+    main_only: bool,
     emit: F,
     packed: [u64; 4],
     pending: usize,
 }
 
 impl<F: FnMut(u64, bool)> ChangeSink<'_, F> {
+    #[inline(always)]
+    fn exact(&mut self, code: KmerCode, safe: bool) {
+        let rank = self
+            .seeder
+            .gate
+            .as_ref()
+            .and_then(|gate| gate.open_rank(code.forward));
+        self.ranked(code, rank, safe);
+    }
+
+    #[inline(always)]
+    fn ranked(&mut self, code: KmerCode, rank: Option<u16>, safe: bool) {
+        let rank = rank.filter(|_| safe || self.seeder.passes_entropy(code.forward));
+        if rank.is_some() || !self.main_only {
+            self.push(self.seeder.ranked_key(code.forward, code.reverse, rank));
+        }
+    }
+
     #[inline(always)]
     fn push(&mut self, key: u64) {
         let widths = self.seeder.widths;

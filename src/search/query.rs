@@ -42,7 +42,7 @@ impl MadeLookups {
         made
     }
 
-    #[inline]
+    #[cfg(test)]
     fn count(&mut self, overflow: bool) {
         self.all += 1;
         self.main += u64::from(!overflow);
@@ -668,10 +668,11 @@ struct LookupChunk<'a> {
 
 impl LookupChunk<'_> {
     fn direct(&self, sink: &mut LookupSink<impl LookupItem>, keep_overflow: bool) {
-        self.emit(
+        sink.made.all += self.emit(
+            !keep_overflow,
             #[inline(always)]
             |raw, overflow, position| {
-                sink.made.count(overflow);
+                sink.made.main += u64::from(!overflow);
                 if keep_overflow || !overflow {
                     sink.keep((tagged_key(overflow, raw), position));
                 }
@@ -794,10 +795,11 @@ impl LookupChunk<'_> {
         let mut probes = [initial; FILTER_AHEAD];
         let mut lows = [0; FILTER_AHEAD];
         let mut count = 0usize;
-        self.emit(
+        sink.made.all += self.emit(
+            false,
             #[inline(always)]
             |raw, overflow, position| {
-                sink.made.count(overflow);
+                sink.made.main += u64::from(!overflow);
                 if OVERFLOW && !overflow {
                     sink.keep((raw, position));
                     return;
@@ -828,20 +830,23 @@ impl LookupChunk<'_> {
     }
 
     #[inline(always)]
-    fn emit(&self, mut emit: impl FnMut(u64, bool, u32)) {
+    fn emit(&self, main_only: bool, mut emit: impl FnMut(u64, bool, u32)) -> u64 {
+        let mut count = 0;
         let sampled = self
             .plan
             .are_sampled(self.positions.start as u64..self.positions.end as u64);
         for (position, sampled) in self.positions.clone().zip(sampled) {
             let level = self.plan.full + usize::from(sampled);
-            self.seeder.emit_lookups(
+            count += self.seeder.emit_lookups(
                 &self.scanned[position..],
                 level,
                 self.plan.indels,
+                main_only,
                 #[inline(always)]
                 |raw, overflow| emit(raw, overflow, position as u32),
             );
         }
+        count
     }
 }
 
