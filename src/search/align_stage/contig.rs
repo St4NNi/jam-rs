@@ -492,6 +492,9 @@ impl<'a> ContigJob<'a> {
         pool: &AlignStageWorkspace,
     ) -> Result<WindowOutput, AlignStageError> {
         self.control.check()?;
+        let resident_cells =
+            super::resident_cell_budget(self.config.memory_budget, rayon::current_num_threads());
+        workspace.alignment.set_resident_cells(resident_cells);
         chains::align_chains(self, window, &mut output, &mut workspace.alignment, pool)?;
         walks::align_walks(self, window, &mut output, workspace, pool)?;
         Ok(output)

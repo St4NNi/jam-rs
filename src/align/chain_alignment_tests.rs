@@ -754,3 +754,76 @@ fn chain_query_storage() {
         }
     }
 }
+
+#[test]
+fn chain_cache_exact() {
+    let mut random = rng(0xcac4_e001);
+    let query = random_bases(&mut random, 400);
+    let mut copy = query.clone();
+    // Mutate near ends so endpoint completion triggers on both strands without exact-match bypass.
+    copy[4] = if copy[4] == b'A' { b'C' } else { b'A' };
+    copy[200] = if copy[200] == b'G' { b'T' } else { b'G' };
+    copy[395] = if copy[395] == b'T' { b'A' } else { b'T' };
+    let rev_copy = reverse_complement(&copy);
+    let table = QueryTable::new(
+        &query,
+        false,
+        AnchorConfig::default(),
+        ChainConfig::default(),
+    )
+    .unwrap();
+    let config = BandConfig::default();
+    let cache = ChainAlignCache::default();
+    let mut workspace = AlignmentWorkspace::default();
+    workspace.set_resident_cells(32_000_000);
+    for window in [copy, rev_copy] {
+        let chains = window_chains(
+            &table,
+            &window,
+            &mut Vec::new(),
+            CHAINING_BYTES,
+            MAX_EXAMINED,
+            &|| false,
+        )
+        .unwrap()
+        .chains;
+        assert!(!chains.is_empty());
+        for offset in [0u64, 17, 1_000] {
+            let expected = align_chain(
+                &chains[0],
+                &window,
+                offset,
+                &table,
+                config,
+                &mut workspace,
+                400,
+            )
+            .unwrap();
+            let first = align_chain_cached(
+                &chains[0],
+                &window,
+                offset,
+                &table,
+                config,
+                &mut workspace,
+                Some(&cache),
+                400,
+            )
+            .unwrap();
+            let second = align_chain_cached(
+                &chains[0],
+                &window,
+                offset,
+                &table,
+                config,
+                &mut workspace,
+                Some(&cache),
+                400,
+            )
+            .unwrap();
+            assert_eq!(first, expected);
+            assert_eq!(second, expected);
+        }
+    }
+    cache.clear();
+}

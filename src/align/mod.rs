@@ -17,7 +17,9 @@ pub(crate) use anchors::{TableScratch, find_subslice_anchors};
 #[allow(unused_imports)]
 pub(crate) use anchors::{find_packed_anchors, scan_packed_strided};
 pub use chain_alignment::{BandConfig, align_chain};
-pub(crate) use chain_alignment::{DRIFT_MARGIN, FIRST_EXTENSION};
+pub(crate) use chain_alignment::{
+    ChainAlignCache, DRIFT_MARGIN, FIRST_EXTENSION, align_chain_cached,
+};
 pub use chains::{
     CHAINING_BYTES, Chain, ChainConfig, MAX_EXAMINED, WindowChains, forward_extent, split_by_drift,
     window_chains,

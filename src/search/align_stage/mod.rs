@@ -28,7 +28,9 @@ pub(crate) use place::fragment_bytes;
 pub use query::PreparedQuery;
 
 use super::{LocatedEntry, SearchControl, Stopped};
-use crate::align::{AlignmentError, AlignmentWorkspace, Anchor, Budgeted, Interval, JoinScratch};
+use crate::align::{
+    AlignmentError, AlignmentWorkspace, Anchor, Budgeted, ChainAlignCache, Interval, JoinScratch,
+};
 use crate::decide::{DecideError, Decision, DecisionRule, Fragment};
 use crate::index::{IndexError, PackedSequence};
 use crate::storage::lock;
@@ -85,15 +87,35 @@ impl AlignStageError {
     }
 }
 
+/// Single-pass resident traceback cell budget derived from `memory_budget` and `threads`.
+pub(super) fn resident_cell_budget(memory_budget: u64, threads: usize) -> usize {
+    let divisor = 4u64.saturating_mul(threads.max(1) as u64);
+    usize::try_from(memory_budget / divisor)
+        .unwrap_or(usize::MAX)
+        .min(32_000_000)
+}
+
 /// Reusable buffers of stage 3, kept across entries. The windows of a contig are aligned on
 /// several threads, so the buffers are lent to one thread per window; all workers of a search
 /// can share one workspace.
 #[derive(Default)]
 pub struct AlignStageWorkspace {
     idle: OnceLock<Vec<Mutex<Vec<WindowWorkspace>>>>,
+    cache: ChainAlignCache,
 }
 
 impl AlignStageWorkspace {
+    /// Returns the shared bounded chain-alignment cache of this stage-3 workspace.
+    pub(crate) fn chain_cache(&self) -> &ChainAlignCache {
+        &self.cache
+    }
+
+    /// Drops cached chain alignments when reusing this workspace across unrelated searches.
+    #[allow(dead_code)]
+    pub(crate) fn clear_cache(&self) {
+        self.cache.clear();
+    }
+
     /// Runs `work` with buffers that no other thread uses meanwhile.
     fn lend<T>(&self, work: impl FnOnce(&mut WindowWorkspace) -> T) -> T {
         let worker = rayon::current_thread_index();

@@ -9,12 +9,118 @@
 use super::anchors::{Anchor, QueryTable};
 use super::chains::Chain;
 use super::cigar::{MAX_RUN_LENGTH, push_run_len};
-use super::kernel::{AlignmentInput, WfaProbe};
+use super::kernel::{AlignmentInput, RawAlignment, WfaProbe, finish};
 use super::{
-    Alignment, AlignmentConfig, AlignmentError, AlignmentWorkspace, EditOperation, HIGH_BITS,
-    Interval, bases_match, bases_match_mask_u64, rc_bases_match_u64,
+    Alignment, AlignmentConfig, AlignmentError, AlignmentWorkspace, EditOperation, EditRun,
+    HIGH_BITS, Interval, Strand, bases_match, bases_match_mask_u64, rc_bases_match_u64,
 };
 use crate::seeds::complement;
+use std::hash::Hasher;
+use std::mem::size_of;
+use std::sync::RwLock;
+
+/// Shards of `ChainAlignCache` to minimize contention across parallel alignment threads.
+const CACHE_SHARDS: usize = 32;
+/// Memory cap per cache shard (32 * 768 KiB = 24 MiB total).
+const SHARD_BUDGET: usize = 768 << 10;
+/// Largest contig slice cached in `ChainAlignCache`.
+const MAX_CACHED_CONTIG: usize = 8_192;
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct CacheKey {
+    table_id: u64,
+    strand: Strand,
+    scores: AlignmentConfig,
+    query_start: u64,
+    query_span: u64,
+    contig_hash: u64,
+    contig_len: usize,
+}
+
+struct CacheEntry {
+    contig: Box<[u8]>,
+    result: Option<RawAlignment>,
+}
+
+#[derive(Default)]
+struct CacheShard {
+    entries: crate::FastMap<CacheKey, CacheEntry>,
+    bytes: usize,
+}
+
+/// Bounded lock-striped cache deduplicating identical chain alignments across entries and windows.
+pub(crate) struct ChainAlignCache {
+    shards: [RwLock<CacheShard>; CACHE_SHARDS],
+}
+
+impl Default for ChainAlignCache {
+    fn default() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::default()),
+        }
+    }
+}
+
+impl ChainAlignCache {
+    fn hash_contig(contig: &[u8]) -> u64 {
+        let mut hasher = crate::fast_hasher();
+        hasher.write(contig);
+        hasher.finish()
+    }
+
+    fn shard_index(key: CacheKey) -> usize {
+        let mixed = key.contig_hash ^ key.query_start.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (mixed as usize) & (CACHE_SHARDS - 1)
+    }
+
+    fn get(&self, key: CacheKey, contig: &[u8]) -> Option<Option<RawAlignment>> {
+        let shard = self.shards[Self::shard_index(key)]
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = shard.entries.get(&key)?;
+        (entry.contig.as_ref() == contig).then(|| entry.result.clone())
+    }
+
+    fn insert(&self, key: CacheKey, contig: &[u8], result: Option<RawAlignment>) {
+        let runs_bytes = result
+            .as_ref()
+            .map_or(0, |raw| raw.runs_len() * size_of::<EditRun>());
+        let entry_bytes =
+            size_of::<CacheKey>() + size_of::<CacheEntry>() + contig.len() + runs_bytes + 64;
+        if entry_bytes > SHARD_BUDGET {
+            return;
+        }
+        let mut shard = self.shards[Self::shard_index(key)]
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if shard.entries.contains_key(&key) {
+            return;
+        }
+        if shard.bytes + entry_bytes > SHARD_BUDGET {
+            shard.entries.clear();
+            shard.bytes = 0;
+        }
+        shard.entries.insert(
+            key,
+            CacheEntry {
+                contig: Box::from(contig),
+                result,
+            },
+        );
+        shard.bytes += entry_bytes;
+    }
+
+    /// Drops all cached chain alignments.
+    pub(crate) fn clear(&self) {
+        for shard in &self.shards {
+            let mut guard = shard
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.entries.clear();
+            guard.bytes = 0;
+        }
+    }
+}
 
 /// The band that aligns chains and walks: scores, width and the drift of anchors it follows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,13 +172,31 @@ pub fn align_chain(
     workspace: &mut AlignmentWorkspace,
     reach: u64,
 ) -> Result<Option<Alignment>, AlignmentError> {
+    align_chain_cached(chain, window, offset, table, config, workspace, None, reach)
+}
+
+/// As [`align_chain`], deduplicating repeated kernel alignments through `cache` when provided.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn align_chain_cached(
+    chain: &Chain,
+    window: &[u8],
+    offset: u64,
+    table: &QueryTable,
+    config: BandConfig,
+    workspace: &mut AlignmentWorkspace,
+    cache: Option<&ChainAlignCache>,
+    reach: u64,
+) -> Result<Option<Alignment>, AlignmentError> {
     if let Some(exact) = exact_alignment(chain, window, offset, table, config, reach)? {
         return Ok(Some(exact));
     }
-    align_chain_kernel(chain, window, offset, table, config, workspace, reach)
+    align_kernel_cached(
+        chain, window, offset, table, config, workspace, cache, reach,
+    )
 }
 
 /// Aligns one chain through the banded DP kernel, widening while the alignment runs into an edge.
+#[cfg(test)]
 fn align_chain_kernel(
     chain: &Chain,
     window: &[u8],
@@ -80,6 +204,20 @@ fn align_chain_kernel(
     table: &QueryTable,
     config: BandConfig,
     workspace: &mut AlignmentWorkspace,
+    reach: u64,
+) -> Result<Option<Alignment>, AlignmentError> {
+    align_kernel_cached(chain, window, offset, table, config, workspace, None, reach)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn align_kernel_cached(
+    chain: &Chain,
+    window: &[u8],
+    offset: u64,
+    table: &QueryTable,
+    config: BandConfig,
+    workspace: &mut AlignmentWorkspace,
+    cache: Option<&ChainAlignCache>,
     reach: u64,
 ) -> Result<Option<Alignment>, AlignmentError> {
     let mut bases = std::mem::take(&mut workspace.chain_query);
@@ -91,6 +229,7 @@ fn align_chain_kernel(
         table,
         config,
         workspace,
+        cache,
         (&mut bases, &mut points),
         reach,
     );
@@ -107,6 +246,7 @@ fn align_chain_kernel_with_buf(
     table: &QueryTable,
     config: BandConfig,
     workspace: &mut AlignmentWorkspace,
+    cache: Option<&ChainAlignCache>,
     (bases, points): (&mut Vec<u8>, &mut Vec<(usize, usize)>),
     reach: u64,
 ) -> Result<Option<Alignment>, AlignmentError> {
@@ -209,11 +349,49 @@ fn align_chain_kernel_with_buf(
             right: right as usize,
             anchor: (!points.is_empty()).then_some(points.as_slice()),
         };
-        let alignment = match workspace.align_probed(input, chain.strand, scores, probe) {
-            Ok(alignment) => alignment,
-            Err(AlignmentError::NoAlignment) => return Ok(None),
-            Err(error) => return Err(error),
+        let cache_key = cache
+            .filter(|_| input.contig.len() <= MAX_CACHED_CONTIG)
+            .map(|_| CacheKey {
+                table_id: table.table_id(),
+                strand: chain.strand,
+                scores,
+                query_start,
+                query_span,
+                contig_hash: ChainAlignCache::hash_contig(input.contig),
+                contig_len: input.contig.len(),
+            });
+        let raw = if let (Some(cache), Some(key)) = (cache, cache_key)
+            && let Some(cached) = cache.get(key, input.contig)
+        {
+            match cached {
+                Some(raw) => raw,
+                None => return Ok(None),
+            }
+        } else {
+            match workspace.align_raw_probed(
+                input,
+                chain.strand,
+                scores,
+                probe,
+                table.query_clean(),
+            ) {
+                Ok(mut raw) => {
+                    if let (Some(cache), Some(key)) = (cache, cache_key) {
+                        raw.shrink_runs();
+                        cache.insert(key, input.contig, Some(raw.clone()));
+                    }
+                    raw
+                }
+                Err(AlignmentError::NoAlignment) => {
+                    if let (Some(cache), Some(key)) = (cache, cache_key) {
+                        cache.insert(key, input.contig, None);
+                    }
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            }
         };
+        let alignment = finish(raw, input, chain.strand)?;
         let (aligned_start, aligned_end) = (
             alignment.query_interval.start - query_start,
             alignment.query_interval.end - query_start,

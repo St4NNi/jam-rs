@@ -7,8 +7,8 @@ use super::contig::{ContigJob, WindowOutput};
 use super::paths::AlignedPath;
 use super::place::query_room;
 use super::window::PreparedWindow;
-use super::{AlignStageConfig, AlignStageError, AlignStageWorkspace};
-use crate::align::{Alignment, AlignmentWorkspace, Chain, align_chain, split_by_drift};
+use super::{AlignStageConfig, AlignStageError, AlignStageWorkspace, resident_cell_budget};
+use crate::align::{Alignment, AlignmentWorkspace, Chain, align_chain_cached, split_by_drift};
 use rayon::prelude::*;
 
 /// Query bases that the alignment of leftover anchors may reach beyond them on each side. Blocks
@@ -41,9 +41,10 @@ pub(super) fn align_chains(
         .flat_map(|chain| split_by_drift(chain, config.band.max_drift, fewest))
         .collect();
     let threads = rayon::current_num_threads();
+    let resident_cells = resident_cell_budget(config.memory_budget, threads);
     if parts.len() < PARALLEL_CHAINS_FROM || threads <= 1 {
         for part in parts {
-            align_with_leftovers(job, window, output, workspace, part, length)?;
+            align_with_leftovers(job, window, output, workspace, pool, part, length)?;
         }
         return Ok(());
     }
@@ -61,13 +62,15 @@ pub(super) fn align_chains(
                     return None;
                 }
                 Some(pool.lend(|buffers| {
-                    align_chain(
+                    buffers.alignment.set_resident_cells(resident_cells);
+                    align_chain_cached(
                         part,
                         &window.bases,
                         window.start,
                         &job.query.table,
                         config.band,
                         &mut buffers.alignment,
+                        Some(pool.chain_cache()),
                         length,
                     )
                 }))
@@ -84,18 +87,19 @@ pub(super) fn align_chains(
             }
             let aligned = match precomputed {
                 Some(result) => result?,
-                None => align_chain(
+                None => align_chain_cached(
                     part,
                     &window.bases,
                     window.start,
                     &job.query.table,
                     config.band,
                     workspace,
+                    Some(pool.chain_cache()),
                     length,
                 )?,
             };
             if let Some(rest) = record_alignment(job, window, output, part, aligned)? {
-                align_with_leftovers(job, window, output, workspace, rest, LEFTOVER_REACH)?;
+                align_with_leftovers(job, window, output, workspace, pool, rest, LEFTOVER_REACH)?;
             }
         }
     }
@@ -108,6 +112,7 @@ fn align_with_leftovers(
     window: &PreparedWindow,
     output: &mut WindowOutput,
     workspace: &mut AlignmentWorkspace,
+    pool: &AlignStageWorkspace,
     first: Chain,
     first_reach: u64,
 ) -> Result<(), AlignStageError> {
@@ -123,13 +128,14 @@ fn align_with_leftovers(
         if chain_too_sparse(config, &part) {
             continue;
         }
-        let aligned = align_chain(
+        let aligned = align_chain_cached(
             &part,
             &window.bases,
             window.start,
             &job.query.table,
             config.band,
             workspace,
+            Some(pool.chain_cache()),
             reach,
         )?;
         if let Some(rest) = record_alignment(job, window, output, &part, aligned)? {
