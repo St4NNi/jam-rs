@@ -2116,15 +2116,18 @@ fn decode_color_set(bytes: &[u8], entries: u64, out: &mut Vec<u32>) -> Option<()
         return decode_bitmap(bitmap, entries, out);
     }
     let (count, mut at) = u64::decode_var(bytes)?;
+    if count < 2 || count > entries {
+        return None;
+    }
     let mut next = 0u64;
     for _ in 0..count {
         let (gap, used) = u64::decode_var(bytes.get(at..)?)?;
         at += used;
         let entry = next.checked_add(gap).filter(|entry| *entry < entries)?;
-        out.push(entry as u32);
+        out.push(u32::try_from(entry).ok()?);
         next = entry + 1;
     }
-    (at == bytes.len() && count > 0).then_some(())
+    (at == bytes.len()).then_some(())
 }
 
 /// Appends the members of a dense color set, one bit per entry of `entries`, to `out`: at least
@@ -2182,7 +2185,7 @@ mod tests {
     /// partial last byte and word (130 entries) or a full last byte in a partial word (1,000).
     #[test]
     fn dense_sets_ascending() {
-        for entries in [130, 1_000] {
+        for entries in [64, 130, 1_000] {
             let members: Vec<u32> = (0..entries).filter(|member| member % 3 != 1).collect();
             assert_eq!(members.last(), Some(&(entries - 1)));
             assert_eq!(encoded(&members, entries)[0], 0);
@@ -2193,6 +2196,8 @@ mod tests {
     /// are rejected.
     #[test]
     fn dense_damage_rejected() {
+        assert!(decode_color_set(&[0], 0, &mut Vec::new()).is_none());
+        assert!(decode_color_set(&[1, 0], 100, &mut Vec::new()).is_none());
         let bitmap = encoded(&(0..60).collect::<Vec<_>>(), 100);
         assert_eq!(bitmap[0], 0);
         let rejected = |bytes: &[u8]| decode_color_set(bytes, 100, &mut Vec::new()).is_none();

@@ -270,13 +270,11 @@ fn part_of(local: &[Shard], key: &str, start: u64, end: u64) -> &'static str {
     };
     let sequence = entry.sequence.as_ref().unwrap();
     let offset = sequence.offset;
-    // The table follows the ends of the name blocks of 256 contigs; frames start on 4 KiB.
-    let table_end = 72 + 8 * entry.contigs.div_ceil(256) + sequence.table_bytes;
-    let bases_at = offset + table_end.next_multiple_of(4096);
-    let data = entry.bases.div_ceil(4);
-    let names_at = bases_at + data + 4 * data.div_ceil(4092);
-    let header = start < offset + 4096;
-    let bases = start < names_at && end > offset + 4096;
+    let frames =
+        crate::index::PackedSequence::frame_range(entry.contigs, entry.bases, sequence.table_bytes);
+    let names_at = offset + frames.end;
+    let header = start < offset + frames.start;
+    let bases = start < names_at && end > offset + frames.start;
     match (header, bases, end > names_at) {
         (true, false, false) => "packed header",
         (false, true, false) => "packed bases",

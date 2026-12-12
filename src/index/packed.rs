@@ -440,6 +440,13 @@ impl PackedSequence {
         self.table_end().next_multiple_of(BLOCK_BYTES)
     }
 
+    /// The frame range for classifying test store requests using the writer's layout.
+    #[cfg(test)]
+    pub(crate) fn frame_range(contigs: u64, bases: u64, table_bytes: u64) -> Range<u64> {
+        let end = table_start(contigs) + table_bytes;
+        end.next_multiple_of(BLOCK_BYTES)..names_at(bases, end)
+    }
+
     /// Where the contig table ends: after the name-block ends of the header page and the table.
     fn table_end(&self) -> u64 {
         table_start(self.contig_count() as u64) + self.table.encoded_bytes()
@@ -603,14 +610,16 @@ fn parse_header_bytes(head: &[u8], file_size: u64) -> Result<PackedHeader, Index
         .step_by(8)
         .map(|at| u64_at(header, at).unwrap_or(0))
         .collect();
-    let total_size = (table_at.checked_add(table_bytes))
-        .and_then(|table_end| names_at_checked(bases, table_end))
-        .and_then(|at| at.checked_add(names));
+    let table_end = table_at
+        .checked_add(table_bytes)
+        .ok_or_else(|| IndexError::format("packed sequence layout"))?;
+    let total_size = names_at_checked(bases, table_end).and_then(|at| at.checked_add(names));
     if u32_at(header, 20).map(u64::from) != Some(table_at)
         || runs_offset > table_bytes
         || total_size != Some(file_size)
         || !name_ends.is_sorted()
-        || name_ends.last().is_some_and(|&end| end != names)
+        || name_ends.last().copied().unwrap_or(0) != names
+        || (table_end < BASES_AT && header[table_end as usize..].iter().any(|&byte| byte != 0))
     {
         return Err(IndexError::format("packed sequence layout"));
     }
@@ -638,6 +647,8 @@ pub(crate) fn read_table_header(source: &dyn ReadAt) -> Result<TableHeader, Inde
     let header = parse_header_bytes(&head, source.size())?;
     if header.table_end() > BASES_AT {
         let end = usize::try_from(header.table_end())
+            .map_err(|_| IndexError::format("packed sequence contig table"))?;
+        head.try_reserve_exact(end - head.len())
             .map_err(|_| IndexError::format("packed sequence contig table"))?;
         head.resize(end, 0);
         copy_at(source, BASES_AT, &mut head[BASES_AT as usize..])?;

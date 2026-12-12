@@ -143,6 +143,14 @@ fn empty_bad_names() {
     let packed = open(&path, &table);
     assert_eq!((packed.contig_count(), packed.bases()), (0, 0));
     assert!(packed.contigs([]).unwrap().is_empty());
+    let mut bytes = std::fs::read(&path).unwrap();
+    assert_eq!(read_contig_table(&bytes).unwrap(), table);
+    assert_eq!(bytes.len(), BASES_AT as usize);
+    bytes[40..48].copy_from_slice(&1u64.to_le_bytes());
+    let crc = page_crc(&bytes);
+    bytes[48..52].copy_from_slice(&crc.to_le_bytes());
+    bytes.push(0);
+    assert!(read_contig_table(&bytes).is_err());
     let mut writer = PackedWriter::new();
     assert!(writer.add_contig(b"", b"ACGT").is_err());
     assert!(writer.add_contig(b"two words", b"ACGT").is_err());
@@ -533,6 +541,11 @@ fn inline_table_frames() {
     packed.read(0, 32_700..40_000, &mut out).unwrap();
     assert_eq!(out, sequence[32_700..]);
     assert_eq!(packed.contig_name(0).unwrap(), b"one");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[packed.table_end() as usize] = 1;
+    let crc = page_crc(&bytes[..BASES_AT as usize]);
+    bytes[48..52].copy_from_slice(&crc.to_le_bytes());
+    assert!(read_contig_table(&bytes).is_err());
 }
 
 /// Tables that end exactly at the page end, pages after it, or with runs across the page end:
