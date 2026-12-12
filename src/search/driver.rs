@@ -12,8 +12,8 @@ use super::error::SearchError;
 use super::events::{Completion, DropReason, EntryEvent, LimitNote, SearchStage};
 use super::locate_stage::{
     DEFAULT_FREQUENT_PAIR_BUDGET, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace,
-    entry_ranges, frequent_slice_groups, locate_entry, merge_entry_locations, read_entry_locations,
-    read_frequent_locations_by_slice,
+    entry_ranges, frequent_slice_groups, hint_slice, locate_entry, merge_entry_locations,
+    read_entry_locations, read_frequent_locations_by_slice,
 };
 use super::located::LocatedEntry;
 use super::query::{
@@ -947,7 +947,12 @@ impl<'a> Searcher<'a> {
             };
             let workspace = AlignStageWorkspace::default();
             let passed = Mutex::new(Vec::new());
+            let names = self
+                .shard
+                .is_remote()
+                .then(|| Mutex::new(NameQueue::default()));
             let request = Request {
+                names: names.as_ref(),
                 config,
                 prepared,
                 workspace: &workspace,
@@ -1093,7 +1098,7 @@ impl<'a> Searcher<'a> {
             let group_candidates = &sketch.candidates[cand_start..cand_end];
             if !matches!(summary.completion, Completion::Complete) {
                 for slice in group_candidates.chunks(self.locate_slice) {
-                    EntryQueue::new(slice, control, events).give_up(SearchStage::Locate);
+                    EntryQueue::new(slice, request).give_up(SearchStage::Locate);
                 }
                 continue;
             }
@@ -1110,7 +1115,7 @@ impl<'a> Searcher<'a> {
                     Ok(locs) => Some(locs),
                     Err(error) => {
                         for slice in group_candidates.chunks(self.locate_slice) {
-                            EntryQueue::new(slice, control, events).give_up(SearchStage::Locate);
+                            EntryQueue::new(slice, request).give_up(SearchStage::Locate);
                         }
                         summary.completion = error.into();
                         continue;
@@ -1120,7 +1125,7 @@ impl<'a> Searcher<'a> {
                 None
             };
             for (local_slice_idx, slice) in group_candidates.chunks(self.locate_slice).enumerate() {
-                let queue = EntryQueue::new(slice, control, events);
+                let queue = EntryQueue::new(slice, request);
                 if !matches!(summary.completion, Completion::Complete) {
                     queue.give_up(SearchStage::Locate);
                     continue;
@@ -1149,6 +1154,24 @@ impl<'a> Searcher<'a> {
                     let freq = std::mem::take(&mut freq_slices[local_slice_idx]);
                     merge_entry_locations(&mut locations, freq);
                 }
+                let next = cand_start + (local_slice_idx + 1) * self.locate_slice;
+                if next < sketch.candidates.len()
+                    && seed_file.remote_locators()
+                    && control.check().is_ok()
+                {
+                    let end = (next + self.locate_slice).min(sketch.candidates.len());
+                    let ahead = if next < cand_end {
+                        slice_locate
+                    } else {
+                        &locate
+                    };
+                    hint_slice(
+                        seed_file,
+                        ahead,
+                        &sketch.found,
+                        &sketch.candidates[next..end],
+                    );
+                }
                 let finish = |index: usize,
                               backlog: usize,
                               possible: &PossibleEntry,
@@ -1173,10 +1196,27 @@ impl<'a> Searcher<'a> {
                     }));
                 };
                 stolen_resource_incomplete |= queue.run(finish, prefetch, &mut summary);
+                if let Some(names) = request.names {
+                    let mut names = lock(names);
+                    names.flush(events);
+                    if let Some(error) = names.error.take()
+                        && matches!(summary.completion, Completion::Complete)
+                    {
+                        summary.completion = error.into();
+                    }
+                }
             }
         }
         let passed = std::mem::take(&mut *lock(request.passed));
-        self.align_again(passed, request, &mut summary);
+        // Retries release shared allocations and run one entry at a time.
+        self.align_again(
+            passed,
+            &Request {
+                names: None,
+                ..*request
+            },
+            &mut summary,
+        );
         if stolen_resource_incomplete && matches!(summary.completion, Completion::Complete) {
             summary.completion = Completion::ResourceIncomplete;
         }
@@ -1422,7 +1462,6 @@ impl<'a> Searcher<'a> {
         worker: &mut Worker,
     ) -> Result<(), Halt> {
         let entry = possible.entry;
-        let events = request.events;
         let outcome = locate_entry(
             &self.shard,
             locate,
@@ -1443,7 +1482,7 @@ impl<'a> Searcher<'a> {
                     stage: SearchStage::Locate,
                     reason,
                 };
-                return emit(events, dropped, SearchStage::Locate);
+                return request.emit(dropped, SearchStage::Locate, None);
             }
         };
         // Opened by stage 2 with the contig table, which is read and decoded once per entry.
@@ -1461,10 +1500,10 @@ impl<'a> Searcher<'a> {
                 error: error.into(),
             })?;
             let event = EntryEvent::Located(located, contigs);
-            return emit(events, event, SearchStage::Locate);
+            return request.emit(event, SearchStage::Locate, None);
         };
         let event = EntryEvent::Located(located.clone(), BTreeMap::new());
-        emit(events, event, SearchStage::Locate)?;
+        request.emit(event, SearchStage::Locate, None)?;
         if let Some(stealer) = request.stealer
             && let Some((stolen_work, resource_incomplete, raised, limited)) =
                 stealer(&located, backlog)
@@ -1492,7 +1531,7 @@ impl<'a> Searcher<'a> {
             error,
         })?;
         match last {
-            Ok((last, _)) => emit(events, last, SearchStage::Align),
+            Ok((last, _)) => request.emit(last, SearchStage::Align, Some(packed)),
             // Aligned again alone, once the other entries are done.
             Err(passed) => {
                 lock(request.passed).push((located, passed));
@@ -1548,7 +1587,11 @@ impl<'a> Searcher<'a> {
         let mosaic = &aligned.decision.mosaic;
         let primary = mosaic.primary.iter().map(|selected| &selected.fragment);
         let fragments = primary.chain(&mosaic.alternatives);
-        let contigs = packed.contigs(fragments.map(|fragment| fragment.contig_index))?;
+        let contigs = if request.names.is_some() && packed.remote_names() {
+            BTreeMap::new()
+        } else {
+            packed.contigs(fragments.map(|fragment| fragment.contig_index))?
+        };
         let confirmed = EntryEvent::Confirmed {
             aligned: Box::new(aligned),
             contigs,
@@ -1759,6 +1802,7 @@ impl Searcher<'_> {
 /// What every entry of one search shares besides the stage 2 request.
 #[derive(Clone, Copy)]
 struct Request<'a> {
+    names: Option<&'a Mutex<NameQueue>>,
     config: &'a SearchConfig,
     /// The query prepared lazily for stage 3, when the search goes that far.
     prepared: Option<LazyPrepared<'a>>,
@@ -1814,22 +1858,18 @@ struct WorkerEnd {
 struct EntryQueue<'a> {
     candidates: &'a [PossibleEntry],
     control: SearchControl<'a>,
-    events: &'a SyncSender<EntryEvent>,
+    request: &'a Request<'a>,
     next: AtomicUsize,
     /// Set by the first worker that stops or fails, so the others take no more entries.
     halted: AtomicBool,
 }
 
 impl<'a> EntryQueue<'a> {
-    fn new(
-        candidates: &'a [PossibleEntry],
-        control: SearchControl<'a>,
-        events: &'a SyncSender<EntryEvent>,
-    ) -> Self {
+    fn new(candidates: &'a [PossibleEntry], request: &'a Request<'a>) -> Self {
         Self {
             candidates,
-            control,
-            events,
+            control: request.control,
+            request,
             next: AtomicUsize::new(0),
             halted: AtomicBool::new(false),
         }
@@ -1928,20 +1968,109 @@ impl<'a> EntryQueue<'a> {
 
     fn unfinished(&self, entry: u32, stage: SearchStage) {
         // A dropped receiver means nobody listens any more.
-        let _ = self.events.send(EntryEvent::Unfinished { entry, stage });
+        let _ = self
+            .request
+            .emit(EntryEvent::Unfinished { entry, stage }, stage, None);
     }
 }
 
-/// Sends one event; a dropped receiver stops the search as if asked.
-fn emit(
-    events: &SyncSender<EntryEvent>,
+impl Request<'_> {
+    fn emit(
+        &self,
+        event: EntryEvent,
+        stage: SearchStage,
+        packed: Option<PackedSequence>,
+    ) -> Result<(), Halt> {
+        let send = |event| {
+            self.events.send(event).map_err(|_| Halt {
+                stage,
+                error: SearchError::Stopped(Stopped::Asked),
+            })
+        };
+        if let Some(queue) = self.names {
+            let names = match (&event, packed) {
+                (EntryEvent::Confirmed { aligned, .. }, Some(packed)) if packed.remote_names() => {
+                    let mosaic = &aligned.decision.mosaic;
+                    let primary = mosaic.primary.iter().map(|selected| &selected.fragment);
+                    let contigs: Vec<_> = primary
+                        .chain(&mosaic.alternatives)
+                        .map(|f| f.contig_index)
+                        .collect();
+                    packed.will_need_names(&contigs);
+                    Some((packed, contigs))
+                }
+                _ => None,
+            };
+            let mut queue = lock(queue);
+            if !matches!(event, EntryEvent::Unfinished { .. })
+                && let Some(error) = queue.error.take()
+            {
+                return Err(Halt { stage, error });
+            }
+            if names.is_none() && queue.pending.is_empty() {
+                return send(event);
+            }
+            queue.push(self.events, event, names);
+            return Ok(());
+        }
+        send(event)
+    }
+}
+
+/// Keep subsequent events behind a pending confirmation, including drops and new locations.
+#[derive(Default)]
+struct NameQueue {
+    pending: Vec<PendingEvent>,
+    bytes: u64,
+    error: Option<SearchError>,
+}
+
+struct PendingEvent {
     event: EntryEvent,
-    stage: SearchStage,
-) -> Result<(), Halt> {
-    events.send(event).map_err(|_| Halt {
-        stage,
-        error: SearchError::Stopped(Stopped::Asked),
-    })
+    names: Option<(PackedSequence, Vec<u32>)>,
+}
+
+impl NameQueue {
+    fn push(
+        &mut self,
+        events: &SyncSender<EntryEvent>,
+        event: EntryEvent,
+        names: Option<(PackedSequence, Vec<u32>)>,
+    ) {
+        self.bytes += event.held_bytes();
+        if let Some((packed, indices)) = &names {
+            self.bytes += (packed.table_arc().memory_bytes() + indices.capacity() * 4) as u64;
+        }
+        self.pending.push(PendingEvent { event, names });
+        if self.pending.len() >= 256 || self.bytes >= 16 << 20 {
+            self.flush(events);
+        }
+    }
+
+    fn flush(&mut self, events: &SyncSender<EntryEvent>) {
+        for PendingEvent { mut event, names } in self.pending.drain(..) {
+            if let (EntryEvent::Confirmed { contigs, .. }, Some((packed, indices))) =
+                (&mut event, names)
+            {
+                match packed.contigs(indices) {
+                    Ok(found) => *contigs = found,
+                    Err(error) => {
+                        self.error.get_or_insert_with(|| error.into());
+                        event = EntryEvent::Unfinished {
+                            entry: event.entry(),
+                            stage: SearchStage::Align,
+                        };
+                    }
+                }
+            }
+            if events.send(event).is_err() {
+                self.error
+                    .get_or_insert(SearchError::Stopped(Stopped::Asked));
+                break;
+            }
+        }
+        self.bytes = 0;
+    }
 }
 
 #[cfg(test)]

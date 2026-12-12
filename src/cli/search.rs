@@ -22,6 +22,7 @@ use crate::service::{SearchRequest, SearchSettings, ServiceError, bind, parse_ad
 use crate::storage::lock;
 use clap::{Args, ValueEnum};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
+use rayon::prelude::*;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -571,20 +572,32 @@ impl<'a> LocalRun<'a> {
             .map(|(_, sequence)| (sequence.as_slice(), self.args.circular))
             .collect();
         let mut remaining = batch_keys(self.plan.batch);
-        let mut prepared: Vec<Vec<Option<PreparedKmers>>> = (self.searchers.iter())
-            .map(|searcher| match (shares, batch.len()) {
-                (true, 2..) => {
-                    let prepared = install(self.pool, || {
-                        searcher.prepare_batch(&pairs, &self.config, remaining)
-                    });
-                    if let Some(shared) = prepared.iter().flatten().next() {
-                        remaining = remaining.saturating_sub(shared.held_keys());
-                    }
-                    prepared
+        let mut prepared = Vec::with_capacity(self.searchers.len());
+        let parallel = self.pool.is_some() && self.shards.iter().any(|open| open.shard.is_remote());
+        let width = if parallel { self.at_once.max(1) } else { 1 };
+        for group in self.searchers.chunks(width) {
+            let limit = remaining / group.len() as u64;
+            let make = |searcher: &Searcher<'_>| {
+                if shares && batch.len() > 1 && limit > 0 {
+                    searcher.prepare_batch(&pairs, &self.config, limit)
+                } else {
+                    vec![None; batch.len()]
                 }
-                _ => batch.iter().map(|_| None).collect(),
-            })
-            .collect();
+            };
+            let results: Vec<_> = install(self.pool, || {
+                if group.len() > 1 {
+                    group.par_iter().map(make).collect()
+                } else {
+                    group.iter().map(make).collect()
+                }
+            });
+            for keys in results {
+                if let Some(shared) = keys.iter().flatten().next() {
+                    remaining = remaining.saturating_sub(shared.held_keys());
+                }
+                prepared.push(keys);
+            }
+        }
         let seeds: Vec<Option<PreparedKmers>> = (prepared.iter())
             .map(|kmers| kmers.iter().flatten().next().cloned())
             .collect();

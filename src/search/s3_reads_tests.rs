@@ -381,6 +381,45 @@ fn locate_skips_bases() {
     );
 }
 
+#[test]
+fn queued_names_match() {
+    let directory = tempfile::tempdir().unwrap();
+    let query = build_shards(directory.path(), QUERY_LENGTH, 1);
+    let local = Shard::open(&directory.path().join("shard0.jam")).unwrap();
+    let (server, _) = serve_slow(directory.path());
+    let config = S3Config::new(
+        "local",
+        Some(&server.address),
+        true,
+        S3Limits::default(),
+        runtime(),
+    )
+    .unwrap()
+    .unsigned();
+    let remote = open_s3(&config, None, 1);
+    let events =
+        |shard: &Shard| {
+            let searcher = super::Searcher::new(shard).unwrap().with_locate_slice(5);
+            let (sender, receiver) = std::sync::mpsc::sync_channel(4 * ENTRIES);
+            let summary = searcher
+                .search(
+                    &query,
+                    false,
+                    &self::config(1),
+                    crate::test_support::no_stop(),
+                    &sender,
+                )
+                .unwrap();
+            drop(sender);
+            let events: Vec<_> = receiver.into_iter().collect();
+            assert!(events.iter().any(
+                |e| matches!(e, EntryEvent::Confirmed { contigs, .. } if !contigs.is_empty())
+            ));
+            (without_times(summary), events)
+        };
+    assert!(events(&local) == events(&remote[0]));
+}
+
 /// A search of two shards on the store gives the results of a local search, from an empty block
 /// cache and with pinned parts. Prints the requests by part for each way.
 #[test]

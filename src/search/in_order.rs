@@ -2,8 +2,11 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use std::collections::VecDeque;
-use std::thread::{self, ScopedJoinHandle};
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
 
 /// Runs `run(index)` for each index of `0..count` on a thread of its own, at most `at_once` at
 /// the same time, and calls `write(index, result)` in index order. A run that panicked gives
@@ -15,18 +18,34 @@ pub fn in_order<T: Send, E>(
     mut write: impl FnMut(usize, thread::Result<T>) -> Result<(), E>,
 ) -> Result<(), E> {
     let run = &run;
+    let cursor = AtomicUsize::new(0);
     thread::scope(|scope| {
-        let mut running: VecDeque<(usize, ScopedJoinHandle<'_, T>)> = VecDeque::new();
-        for index in 0..count {
-            if running.len() >= at_once.max(1)
-                && let Some((first, handle)) = running.pop_front()
-            {
-                write(first, handle.join())?;
-            }
-            running.push_back((index, scope.spawn(move || run(index))));
+        let (done, results) = mpsc::channel();
+        for _ in 0..at_once.max(1).min(count) {
+            let done = done.clone();
+            let cursor = &cursor;
+            scope.spawn(move || {
+                loop {
+                    let index = cursor.fetch_add(1, Ordering::Relaxed);
+                    if index >= count {
+                        break;
+                    }
+                    let result = catch_unwind(AssertUnwindSafe(|| run(index)));
+                    if done.send((index, result)).is_err() {
+                        break;
+                    }
+                }
+            });
         }
-        for (index, handle) in running {
-            write(index, handle.join())?;
+        drop(done);
+        let mut ready = BTreeMap::new();
+        let mut next = 0;
+        for (index, result) in results {
+            ready.insert(index, result);
+            while let Some(result) = ready.remove(&next) {
+                write(next, result)?;
+                next += 1;
+            }
         }
         Ok(())
     })
@@ -43,8 +62,33 @@ pub fn install<T: Send>(pool: Option<&rayon::ThreadPool>, work: impl FnOnce() ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn completion_starts_next() {
+        let together = std::sync::Barrier::new(2);
+        let mut written = Vec::new();
+        in_order(
+            4,
+            2,
+            |index| {
+                if index == 0 || index == 2 {
+                    together.wait();
+                }
+                if index == 3 {
+                    panic!("shard failed");
+                }
+                index
+            },
+            |index, result| {
+                assert_eq!(written.len(), index);
+                written.push(result.ok());
+                Ok::<_, ()>(())
+            },
+        )
+        .unwrap();
+        assert_eq!(written, [Some(0), Some(1), Some(2), None]);
+    }
 
     /// Later runs end first, yet the results come in order, and at most `at_once` run at once.
     #[test]

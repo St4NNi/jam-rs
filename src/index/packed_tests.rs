@@ -165,7 +165,15 @@ fn names_in_blocks() {
         .map(|index| (format!("c{index}").into_bytes(), vec![b'A'; index % 7 + 1]))
         .collect();
     let table = write(&path, &contigs);
-    let packed = open(&path, &table);
+    let source = Arc::new(Hinted {
+        inner: MappedFile::open(&path, false).unwrap(),
+        hints: Default::default(),
+    });
+    let packed = PackedSequence::open(source.clone(), table);
+    source.hints.lock().unwrap().clear();
+    packed.will_need_names(&[300, 3, 300]);
+    let end = packed.check_header().unwrap()[1];
+    assert_eq!(*source.hints.lock().unwrap(), [(packed.names_at(), end)]);
     for index in [0, 255, 256, 511, 599] {
         assert_eq!(packed.contig_name(index).unwrap(), contigs[index].0);
     }

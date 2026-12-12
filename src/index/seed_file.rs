@@ -1201,6 +1201,12 @@ impl SeedFile {
         )
     }
 
+    pub(crate) fn remote_locators(&self) -> bool {
+        self.locator_part().is_some_and(|part| {
+            self.source.read_cost_at(part.start, part.end - part.start) == ReadCost::Request
+        })
+    }
+
     pub(crate) fn batches_locators(&self) -> bool {
         self.locator_part().is_some_and(|part| {
             let length = part.end - part.start;

@@ -483,23 +483,29 @@ pub(super) fn merge_entry_locations(target: &mut [EntryLocations], extra: Vec<En
     }
 }
 
-/// Reads the seed locations of the seed hits of all candidate entries, and of the frequent seeds
-/// in every candidate entry, at once: each locator bucket is read once. Returns them by candidate.
-pub fn read_entry_locations(
+struct SliceSeeds {
+    stored: Vec<(StoredSeed, u32)>,
+    slots: Vec<u32>,
+    by_entry: Vec<(u32, u32)>,
+}
+
+pub(super) fn hint_slice(
     seed_file: &SeedFile,
     request: &LocateRequest<'_>,
     found: &FoundSeeds,
     candidates: &[PossibleEntry],
-    control: SearchControl<'_>,
-    work: &mut LocateWork,
-) -> Result<Vec<EntryLocations>, SearchError> {
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
-    if found.is_empty() {
-        return Ok(vec![EntryLocations::new(); candidates.len()]);
-    }
-    let started = Instant::now();
+) {
+    let mut stored = slice_seeds(seed_file, request, found, candidates).stored;
+    stored.sort_unstable_by_key(|(seed, _)| (seed.overflow, seed.bucket));
+    prefetch_locator_buckets(seed_file, &stored);
+}
+
+fn slice_seeds(
+    seed_file: &SeedFile,
+    request: &LocateRequest<'_>,
+    found: &FoundSeeds,
+    candidates: &[PossibleEntry],
+) -> SliceSeeds {
     let mut slots = vec![u32::MAX; seed_file.entry_count() as usize];
     for (slot, possible) in candidates.iter().enumerate() {
         if let Some(entry_slot) = slots.get_mut(possible.entry as usize) {
@@ -508,7 +514,7 @@ pub fn read_entry_locations(
     }
     let candidates_by_entry = build_candidates_by_entry(candidates, &slots);
     let max_found_seed = found.entries().last().map_or(0, |&(seed, _)| seed as usize);
-    let mut stored: Vec<(StoredSeed, u32)> = if max_found_seed <= SEED_BITSET_MAX_INDEX {
+    let stored: Vec<(StoredSeed, u32)> = if max_found_seed <= SEED_BITSET_MAX_INDEX {
         let mut seen = vec![0u64; (max_found_seed + 1).div_ceil(64)];
         let mut unique_seeds = Vec::new();
         for possible in candidates {
@@ -582,6 +588,35 @@ pub fn read_entry_locations(
             .filter_map(|seed| Some((found.stored(seed)?, seed)))
             .collect()
     };
+    SliceSeeds {
+        stored,
+        slots,
+        by_entry: candidates_by_entry,
+    }
+}
+
+/// Reads the seed locations of the seed hits of all candidate entries, and of the frequent seeds
+/// in every candidate entry, at once: each locator bucket is read once. Returns them by candidate.
+pub fn read_entry_locations(
+    seed_file: &SeedFile,
+    request: &LocateRequest<'_>,
+    found: &FoundSeeds,
+    candidates: &[PossibleEntry],
+    control: SearchControl<'_>,
+    work: &mut LocateWork,
+) -> Result<Vec<EntryLocations>, SearchError> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    if found.is_empty() {
+        return Ok(vec![EntryLocations::new(); candidates.len()]);
+    }
+    let started = Instant::now();
+    let SliceSeeds {
+        mut stored,
+        slots,
+        by_entry: candidates_by_entry,
+    } = slice_seeds(seed_file, request, found, candidates);
     if stored.is_empty() {
         work.seconds += started.elapsed().as_secs_f64();
         return Ok(vec![EntryLocations::new(); candidates.len()]);

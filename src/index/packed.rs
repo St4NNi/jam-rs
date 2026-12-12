@@ -7,7 +7,7 @@ use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use super::contig_table::{ContigTable, Run};
 use crate::seeds::base_code;
-use crate::storage::{ReadAt, will_need_ranges};
+use crate::storage::{ReadAt, ReadCost, will_need_ranges};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -353,7 +353,6 @@ impl PackedSequence {
         self.table.starts()
     }
 
-    #[cfg(test)]
     pub(crate) fn table_arc(&self) -> &Arc<ContigTable> {
         &self.table
     }
@@ -379,6 +378,28 @@ impl PackedSequence {
                 Ok((contig, Contig { name, length }))
             })
             .collect()
+    }
+
+    pub(crate) fn remote_names(&self) -> bool {
+        self.source.read_cost() == ReadCost::Request
+    }
+
+    /// Hints only the compressed name blocks of the confirmed contigs.
+    pub fn will_need_names(&self, contigs: &[u32]) {
+        let Ok(ends) = self.check_header() else {
+            return;
+        };
+        let size = name_block(self.contig_count() as u64);
+        let names = self.names_at();
+        let mut hints = Vec::with_capacity(contigs.len());
+        for &contig in contigs {
+            let block = (u64::from(contig) / size) as usize;
+            if let Some(&end) = ends.get(block) {
+                let start = block.checked_sub(1).map_or(0, |i| ends[i]);
+                hints.push((names + start, names + end));
+            }
+        }
+        will_need_ranges(self.source.as_ref(), &mut hints);
     }
 
     /// Asks the source for the stored blocks that hold these ranges of contigs (contig
