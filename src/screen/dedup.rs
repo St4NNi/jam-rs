@@ -1380,6 +1380,11 @@ fn packed_matches(
     control: SearchControl<'_>,
 ) -> Result<Vec<Option<usize>>, ScreenError> {
     let packed = |window: WindowRef| &located[window.cand_index].packed;
+    PackedSequence::warm_windows(
+        tasks
+            .iter()
+            .map(|(window, _)| (packed(*window), window.contig as usize, window.range())),
+    )?;
     let hash = |&(window, skip): &(WindowRef, bool)| {
         packed(window).with_packed(window.contig as usize, window.range(), |offset, bytes| {
             let mut hasher = fast_hasher();
@@ -1405,9 +1410,13 @@ fn packed_matches(
         control.check()?;
         let Some(key) = key else { continue };
         let earlier = *first.entry(key).or_insert(index);
-        if earlier == index {
-            continue;
-        }
+        matches[index] = (earlier != index).then_some(earlier);
+    }
+    let verify = |(index, root): (usize, &mut Option<usize>)| {
+        let Some(earlier) = *root else {
+            return Ok::<_, ScreenError>(());
+        };
+        control.check()?;
         let (window, other) = (tasks[index].0, tasks[earlier].0);
         let equal =
             packed(window).with_packed(window.contig as usize, window.range(), |_, bytes| {
@@ -1415,9 +1424,15 @@ fn packed_matches(
                     bytes == previous
                 })
             });
-        if equal == Some(Some(true)) {
-            matches[index] = Some(earlier);
+        if equal != Some(Some(true)) {
+            *root = None;
         }
+        Ok(())
+    };
+    if rayon::current_thread_index().is_some() {
+        matches.par_iter_mut().enumerate().try_for_each(verify)?;
+    } else {
+        matches.iter_mut().enumerate().try_for_each(verify)?;
     }
     Ok(matches)
 }
@@ -1720,6 +1735,7 @@ fn build_plan_inner(
 
     struct PendingGroup {
         members: Vec<WindowRef>,
+        roots: Vec<usize>,
     }
     let mut buckets: FastMap<CoreBucketKey, usize> = FastMap::default();
     let mut pending_groups: Vec<PendingGroup> = Vec::new();
@@ -1727,7 +1743,8 @@ fn build_plan_inner(
     let mut raw_cached: Vec<((usize, usize, usize), Vec<Anchor>)> =
         Vec::with_capacity(cached_count);
 
-    for item in parsed {
+    for (index, item) in parsed.into_iter().enumerate() {
+        let root = matches[index].unwrap_or(index);
         match item {
             WindowScan::Empty { win_ref } => {
                 candidate_windows[win_ref.cand_index][win_ref.contig_slot][win_ref.range_slot] =
@@ -1761,12 +1778,14 @@ fn build_plan_inner(
                 }
                 if let Some(&gid) = buckets.get(&bucket_key) {
                     pending_groups[gid].members.push(win_ref);
+                    pending_groups[gid].roots.push(root);
                 } else if retained_rep_bytes.saturating_add(core_len) <= max_rep_bytes {
                     let gid = pending_groups.len();
                     retained_rep_bytes += core_len;
                     buckets.insert(bucket_key, gid);
                     pending_groups.push(PendingGroup {
                         members: vec![win_ref],
+                        roots: vec![root],
                     });
                 }
             }
@@ -1785,15 +1804,31 @@ fn build_plan_inner(
             Ok::<_, ScreenError>(())
         };
         let first = group.members[0];
-        let mut bases = Vec::with_capacity(first.core_hi - first.core_lo);
-        read(first, &mut bases)?;
+        let mut bases = Vec::new();
         let mut buffer = Vec::new();
         let mut kept = 1;
+        // The root scan already checked every byte and cut flag. Only distinct roots
+        // need a core comparison, including when a core hash collides.
+        let mut verified = FastMap::default();
         for index in 1..group.members.len() {
             let window = group.members[index];
-            read(window, &mut buffer)?;
-            if bases == buffer {
+            let root = group.roots[index];
+            let equal = if root == group.roots[0] {
+                true
+            } else if let Some(&equal) = verified.get(&root) {
+                equal
+            } else {
+                if bases.is_empty() {
+                    read(first, &mut bases)?;
+                }
+                read(window, &mut buffer)?;
+                let equal = bases == buffer;
+                verified.insert(root, equal);
+                equal
+            };
+            if equal {
                 group.members[kept] = window;
+                group.roots[kept] = root;
                 kept += 1;
             }
         }
@@ -1815,6 +1850,7 @@ fn build_plan_inner(
         windows.len() == 1 && windows[0].ranges.len() == 1
     };
 
+    let mut transfers = FastMap::default();
     let mut groups: Vec<WindowDedupGroup> = Vec::new();
     for mut pending in pending_groups {
         if pending.members.len() < 2 {
@@ -1833,7 +1869,12 @@ fn build_plan_inner(
                 (len_key, !is_single_window(w.cand_index), pos)
             })
             .map_or(0, |(pos, _)| pos);
+        let root = eligible_tasks[pending.roots[best_pos]].0;
         let rep = pending.members.swap_remove(best_pos);
+        let key = |w: WindowRef| (w.cand_index, w.contig_slot, w.range_slot);
+        if key(root) != key(rep) {
+            transfers.insert(key(root), key(rep));
+        }
         // Preserve original member order after removing `rep`.
         pending
             .members
@@ -1870,6 +1911,15 @@ fn build_plan_inner(
     // Filter `raw_cached` in place so only Stage 3 Round-1 windows stay, shrinking the container
     // before returning dropped follower bytes to the shared budget.
     if !raw_cached.is_empty() {
+        if !transfers.is_empty() {
+            // Anchors are relative to the full window, identical for exact packed matches.
+            for (key, _) in &mut raw_cached {
+                if let Some(&rep) = transfers.get(key) {
+                    *key = rep;
+                }
+            }
+            raw_cached.sort_unstable_by_key(|&(key, _)| key);
+        }
         let mut dropped_bytes = 0usize;
         raw_cached.retain(|((ci, cs, rs), anchors)| {
             let needed = direct_candidates[*ci]
@@ -2340,6 +2390,69 @@ mod tests {
     use super::*;
     use crate::seeds::reverse_complement;
     use crate::test_support::{random_bases, rng};
+
+    #[test]
+    fn identical_windows_share() {
+        use crate::search::ContigWindows;
+        use crate::storage::ReadAt;
+        use crate::test_support::{no_stop, test_shard};
+
+        struct Reads(Vec<u8>, AtomicUsize);
+        impl ReadAt for Reads {
+            fn size(&self) -> u64 {
+                self.0.size()
+            }
+            fn read_exact_at(&self, at: u64, out: &mut [u8]) -> std::io::Result<()> {
+                self.0.read_exact_at(at, out)
+            }
+            fn with_mapped(&self, at: u64, len: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+                if at >= 4096 {
+                    self.1.fetch_add(1, Ordering::Relaxed);
+                }
+                self.0.with_mapped(at, len, visit)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let bases = random_bases(&mut rng(513), 2000);
+        let shard = test_shard(directory.path(), &[vec![bases.clone()]]);
+        let manifest = shard.manifest();
+        let record = manifest.entries[0].sequence.as_ref().unwrap();
+        let path = directory
+            .path()
+            .join(&manifest.sequence_files[record.file].path);
+        let file = std::fs::read(path).unwrap();
+        let data = &file[record.offset as usize..record.range().end as usize];
+        let table = shard.contig_table(0).unwrap();
+        let reads = Arc::new(Reads(data.to_vec(), AtomicUsize::new(0)));
+        let candidates: Vec<_> = (0..2)
+            .map(|entry| LocatedCandidate {
+                located: LocatedEntry {
+                    entry,
+                    coverage_bound: 2000,
+                    containment_estimate: 1.0,
+                    alignment_windows: vec![ContigWindows {
+                        contig: 0,
+                        ranges: std::iter::once(0..2000).collect(),
+                    }],
+                },
+                packed: PackedSequence::open(reads.clone(), table.clone()),
+            })
+            .collect();
+        let config = AlignStageConfig::default();
+        let query = PreparedQuery::new_for_walks(&bases, false, &config, false).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let plan = pool
+            .install(|| build_dedup_plan(&candidates, &query, &config, false, true, no_stop()))
+            .unwrap();
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!(plan.groups[0].followers.len(), 1);
+        // Two hashes, two comparisons and one unpack. No second-pass reads.
+        assert_eq!(reads.1.load(Ordering::Relaxed), 5);
+    }
 
     #[test]
     fn hit_bounds_exact() {

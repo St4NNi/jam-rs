@@ -11,6 +11,7 @@ use crate::storage::{ReadAt, ReadCost, will_need_ranges};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const MAGIC: [u8; 16] = *b"jam-rs 2bit seq\0";
@@ -278,6 +279,8 @@ pub struct PackedSequence {
     pub(super) name_ends: OnceLock<Arc<[u64]>>,
     pub(super) cache: Option<(std::sync::Weak<Blocks>, u64, u32)>,
     windows: BTreeMap<u64, Arc<[u8]>>,
+    pub(super) network: Option<(Arc<dyn ReadAt>, u64)>,
+    pub(super) verified: Option<(Arc<[AtomicU16]>, u64)>,
 }
 
 impl PackedSequence {
@@ -298,6 +301,8 @@ impl PackedSequence {
             name_ends: OnceLock::new(),
             cache: None,
             windows: BTreeMap::new(),
+            network: None,
+            verified: None,
         }
     }
 
@@ -316,6 +321,8 @@ impl PackedSequence {
             name_ends: checked,
             cache: None,
             windows: BTreeMap::new(),
+            network: None,
+            verified: None,
         }
     }
 
@@ -433,6 +440,8 @@ impl PackedSequence {
             name_ends: self.name_ends.clone(),
             cache: self.cache.clone(),
             windows: self.read_blocks(ranges)?,
+            network: self.network.clone(),
+            verified: self.verified.clone(),
         })
     }
 
@@ -466,8 +475,8 @@ impl PackedSequence {
         let buffers = self.read_ranges(missing.iter().cloned(), false)?;
         for (range, bytes) in missing.into_iter().zip(buffers) {
             for (index, block) in bytes.chunks(BLOCK_BYTES as usize).enumerate() {
-                verify_blocks(block)?;
                 let at = range.start + index as u64 * BLOCK_BYTES;
+                self.verify_stored(at, block)?;
                 let data = Arc::<[u8]>::from(block);
                 if let Some((cache, key)) = self.cached(at) {
                     cache.bases.insert(key, data.clone());
@@ -478,9 +487,66 @@ impl PackedSequence {
         Ok(blocks)
     }
 
+    fn verify_stored(&self, start: u64, bytes: &[u8]) -> Result<(), IndexError> {
+        if let Some((checks, offset)) = &self.verified {
+            let first = ((offset + start) / BLOCK_BYTES) as usize;
+            for (index, block) in bytes.chunks(BLOCK_BYTES as usize).enumerate() {
+                let check = &checks[first + index];
+                // The backing copy cannot change. A short final block has its own CRC position.
+                if check.load(Ordering::Relaxed) != block.len() as u16 {
+                    verify_blocks(block)?;
+                    check.store(block.len() as u16, Ordering::Relaxed);
+                }
+            }
+        } else {
+            verify_blocks(bytes)?;
+        }
+        Ok(())
+    }
+
     fn cached(&self, block: u64) -> Option<(Arc<Blocks>, BlockKey)> {
         let (blocks, shard, entry) = self.cache.as_ref()?;
         Some((blocks.upgrade()?, (*shard, *entry, block)))
+    }
+
+    /// Batch missing blocks by backing file. Cache eviction simply falls back to a normal read.
+    pub(crate) fn warm_windows<'a>(
+        windows: impl Iterator<Item = (&'a Self, usize, Range<u64>)>,
+    ) -> Result<(), IndexError> {
+        let mut pending = Vec::new();
+        for (packed, contig, range) in windows {
+            let Some((file, offset)) = &packed.network else {
+                continue;
+            };
+            let start = packed.contig_range(contig)?.start;
+            let absolute = start + range.start..start + range.end;
+            if packed.table.runs_in(absolute.clone()).next().is_some() {
+                continue;
+            }
+            let Some(stored) = packed.stored_range(absolute) else {
+                continue;
+            };
+            packed.check_header()?;
+            for at in (stored.start..stored.end).step_by(BLOCK_BYTES as usize) {
+                let Some((cache, key)) = packed.cached(at) else {
+                    break;
+                };
+                if !cache.bases.contains(&key) {
+                    pending.push(ColdBlock {
+                        file,
+                        at: offset + at,
+                        len: BLOCK_BYTES.min(stored.end - at),
+                        packed,
+                        key,
+                    });
+                    if pending.len() == 256 {
+                        read_cold(&mut pending)?;
+                        pending.clear();
+                    }
+                }
+            }
+        }
+        read_cold(&mut pending)
     }
 
     /// Borrow complete mapped blocks, including checksums, and the window's offset in them.
@@ -489,22 +555,31 @@ impl PackedSequence {
         &self,
         contig: usize,
         range: Range<u64>,
-        mut visit: impl FnMut(u64, &[u8]) -> T,
+        mut visit: impl FnMut(u64, PackedSpan<'_>) -> T,
     ) -> Option<T> {
         let start = self.contig_range(contig).ok()?.start;
         let absolute = start + range.start..start + range.end;
-        if self.cache.is_some()
-            || !self.windows.is_empty()
-            || self.table.runs_in(absolute.clone()).next().is_some()
-        {
+        if self.table.runs_in(absolute.clone()).next().is_some() {
             return None;
         }
         let stored = self.stored_range(absolute.clone())?;
         self.check_header().ok()?;
+        let offset = absolute.start % (4 * BLOCK_DATA);
+        if self.cache.is_some() || !self.windows.is_empty() {
+            let mut blocks = Vec::new();
+            for at in (stored.start..stored.end).step_by(BLOCK_BYTES as usize) {
+                let block = self.windows.get(&at).cloned().or_else(|| {
+                    let (cache, key) = self.cached(at)?;
+                    cache.bases.get(&key).map(|data| data.value().clone())
+                })?;
+                blocks.push(block);
+            }
+            return Some(visit(offset, PackedSpan::Cached(blocks)));
+        }
         let mut result = None;
         self.source
             .with_mapped(stored.start, stored.end - stored.start, &mut |bytes| {
-                result = Some(visit(absolute.start % (4 * BLOCK_DATA), bytes));
+                result = Some(visit(offset, PackedSpan::Mapped(bytes)));
             });
         result
     }
@@ -542,8 +617,7 @@ impl PackedSequence {
         };
         self.check_header()?;
         if self.windows.is_empty() && self.cache.is_none() {
-            let source = self.source.as_ref();
-            unpack_stored(source, stored, self.bases_at(), range.clone(), out)?;
+            unpack_stored(self, stored, self.bases_at(), range.clone(), out)?;
         } else {
             let loaded = self
                 .windows
@@ -743,6 +817,61 @@ fn name_weight(names: &[Vec<u8>]) -> usize {
     64 + std::mem::size_of_val(names) + names.iter().map(Vec::capacity).sum::<usize>()
 }
 
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum PackedSpan<'a> {
+    Mapped(&'a [u8]),
+    Cached(Vec<Arc<[u8]>>),
+}
+
+struct ColdBlock<'a> {
+    file: &'a Arc<dyn ReadAt>,
+    at: u64,
+    len: u64,
+    packed: &'a PackedSequence,
+    key: BlockKey,
+}
+
+fn read_cold(blocks: &mut [ColdBlock<'_>]) -> Result<(), IndexError> {
+    let identity = |block: &ColdBlock<'_>| Arc::as_ptr(block.file).cast::<()>();
+    blocks.sort_unstable_by_key(|block| (identity(block), block.at));
+    for group in blocks.chunk_by(|a, b| identity(a) == identity(b)) {
+        let mut spans: Vec<Range<u64>> = Vec::new();
+        for block in group {
+            let end = block.at + block.len;
+            if let Some(last) = spans.last_mut()
+                && block.at <= last.end
+            {
+                last.end = last.end.max(end);
+            } else {
+                spans.push(block.at..end);
+            }
+        }
+        let mut buffers: Vec<_> = spans
+            .iter()
+            .map(|r| vec![0; (r.end - r.start) as usize])
+            .collect();
+        let mut reads: Vec<_> = spans
+            .iter()
+            .zip(&mut buffers)
+            .map(|(r, bytes)| (r.start, bytes.as_mut_slice()))
+            .collect();
+        group[0].file.read_ranges_at(&mut reads)?;
+        let mut slot = 0;
+        for block in group {
+            while block.at >= spans[slot].end {
+                slot += 1;
+            }
+            let start = (block.at - spans[slot].start) as usize;
+            let data = &buffers[slot][start..start + block.len as usize];
+            verify_blocks(data)?;
+            if let Some((cache, key)) = block.packed.cached(block.key.2) {
+                cache.bases.insert(key, Arc::from(data));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Parsed fields of a checked packed-sequence header page.
 struct PackedHeader {
     contigs: u64,
@@ -917,14 +1046,14 @@ pub(crate) fn read_contig_table(source: &dyn ReadAt) -> Result<ContigTable, Inde
 /// Reads and unpacks stored 2-bit base blocks `stored` (where packed bases start at `bases_at`)
 /// for entry coordinates `range` into `out`.
 fn unpack_stored(
-    source: &dyn ReadAt,
+    packed: &PackedSequence,
     stored: Range<u64>,
     bases_at: u64,
     range: Range<u64>,
     out: &mut Vec<u8>,
 ) -> Result<(), IndexError> {
-    with_bytes(source, stored.clone(), &[], |bytes| {
-        verify_blocks(bytes)?;
+    with_bytes(packed.source.as_ref(), stored.clone(), &[], |bytes| {
+        packed.verify_stored(stored.start, bytes)?;
         out.reserve((range.end - range.start) as usize);
         unpack_stored_bytes(bytes, stored.start, bases_at, &range, out);
         Ok(())

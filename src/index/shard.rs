@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 #[cfg(test)]
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -223,6 +223,7 @@ impl Drop for TablesPause<'_> {
 /// A shard opened from a local directory or an S3 prefix.
 pub struct Shard {
     files: ShardFiles,
+    verified: Vec<Option<Arc<[AtomicU16]>>>,
     head: IndexHead,
     seeds: SeedFile,
     /// Wall seconds that opening took.
@@ -302,7 +303,16 @@ impl Shard {
             ));
         }
         files.preload_sequences()?;
+        // Only whole-file anonymous copies are immutable. Neither tmpfs nor a file mmap qualifies.
+        let mut verified = vec![None; manifest.sequence_files.len()];
+        for &index in &files.load_plan().sequences {
+            let count = manifest.sequence_files[index]
+                .bytes
+                .div_ceil(packed::BLOCK_BYTES);
+            verified[index] = Some((0..count).map(|_| AtomicU16::new(0)).collect());
+        }
         Ok(Self {
+            verified,
             files,
             head,
             seeds,
@@ -382,16 +392,19 @@ impl Shard {
     pub fn packed(&self, entry: u32) -> Result<PackedSequence, IndexError> {
         let (record, sequence) = self.packed_record(entry)?;
         let file = self.files.sequence(sequence.file)?;
-        let source = SliceSource::new(file, sequence.range())?;
+        let source = SliceSource::new(file.clone(), sequence.range())?;
         let tables = self.tables.as_deref();
         let network = !self.is_remote() && source.read_cost() == ReadCost::Network;
-        let blocks = tables
-            .filter(|_| network)
-            .and_then(|tables| tables.blocks(self.number, entry));
+        let checked = self.verified[sequence.file]
+            .as_ref()
+            .filter(|_| sequence.offset.is_multiple_of(packed::BLOCK_BYTES))
+            .map(|bits| (bits.clone(), sequence.offset));
         let kept = tables.and_then(|tables| tables.get(self.number, entry));
         let (table, ends) = match kept {
             Some((table, _)) if !network => {
-                return Ok(PackedSequence::open(Arc::new(source), table));
+                let mut packed = PackedSequence::open(Arc::new(source), table);
+                packed.verified = checked;
+                return Ok(packed);
             }
             Some(kept) => kept,
             None => {
@@ -404,7 +417,12 @@ impl Shard {
             }
         };
         let mut packed = PackedSequence::open_checked(Arc::new(source), table, ends);
-        packed.cache = blocks.map(|blocks| (blocks, self.number, entry));
+        packed.verified = checked;
+        if network && let Some(blocks) = tables.and_then(|tables| tables.blocks(self.number, entry))
+        {
+            packed.cache = Some((blocks, self.number, entry));
+            packed.network = Some((file, sequence.offset));
+        }
         Ok(packed)
     }
 

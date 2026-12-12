@@ -504,6 +504,71 @@ fn spy(path: &Path) -> Arc<UnmappedSpy> {
 }
 
 #[test]
+fn immutable_checks() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("entry.packed");
+    let table = write(&path, &contigs(742));
+    let disk = open(&path, &table);
+    assert!(disk.verified.is_none());
+    let first = disk.bases_at() as usize;
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[first + BLOCK_BYTES as usize + 11] ^= 1;
+    let source = MappedFile::read_from(&bytes).unwrap();
+    let mut packed = PackedSequence::open(Arc::new(source), table);
+    let count = bytes.len().div_ceil(BLOCK_BYTES as usize);
+    let checks: Arc<[_]> = (0..count).map(|_| AtomicU16::new(0)).collect();
+    packed.verified = Some((checks.clone(), 0));
+    let mut out = Vec::new();
+    for _ in 0..2 {
+        packed.read_bases(0..32, &mut out).unwrap();
+        assert_eq!(checks[first / 4096].load(Ordering::Relaxed), 4096);
+        assert!(matches!(
+            packed.read_bases(0..20_000, &mut out),
+            Err(IndexError::Checksum(_))
+        ));
+        assert_eq!(checks[first / 4096 + 1].load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn batched_packed_windows() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("entry.packed");
+    let table = write(
+        &path,
+        &[(b"entry".to_vec(), random_bases(&mut rng(303), 80_000))],
+    );
+    let source = spy(&path);
+    let mut packed = PackedSequence::open(source.clone(), table.clone());
+    let plain = open(&path, &table);
+    let cache = Arc::new(Blocks::new(1 << 20));
+    packed.cache = Some((Arc::downgrade(&cache), 1, 2));
+    packed.network = Some((source.clone(), 0));
+    let spans = [0..18_000, 15_000..19_000, 60_000..71_000];
+    assert!(packed.with_packed(0, spans[0].clone(), |_, _| ()).is_none());
+    for _ in 0..2 {
+        PackedSequence::warm_windows(spans.iter().map(|r| (&packed, 0, r.clone()))).unwrap();
+        for range in &spans {
+            let same = packed.with_packed(0, range.clone(), |offset, blocks| {
+                let PackedSpan::Cached(blocks) = blocks else {
+                    panic!()
+                };
+                plain.with_packed(0, range.clone(), |other, mapped| {
+                    let PackedSpan::Mapped(bytes) = mapped else {
+                        panic!()
+                    };
+                    offset == other && blocks.iter().flat_map(|b| b.iter()).eq(bytes)
+                })
+            });
+            assert_eq!(same, Some(Some(true)));
+        }
+        assert_eq!(*source.batches.lock().unwrap(), [2]);
+    }
+    drop(cache);
+    assert!(packed.with_packed(0, spans[0].clone(), |_, _| ()).is_none());
+}
+
+#[test]
 fn cached_windows_match() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("entry.packed");
