@@ -12,11 +12,12 @@ use rand::RngExt;
 #[test]
 fn split_matches_band() {
     let config = AlignmentConfig::default();
+    let points: Vec<_> = (128..10_128).step_by(1000).map(|row| (row, row)).collect();
     let probe = WfaProbe {
         left: 128,
         right: 128,
         cap: 512,
-        anchor: Some((5128, 5128)),
+        anchor: Some(&points),
     };
     let mut query = vec![b'N'; 10_256];
     query[128..10_128].copy_from_slice(&random_bases(&mut rng(564), 10_000));

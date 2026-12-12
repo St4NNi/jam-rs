@@ -46,7 +46,7 @@ fn anchored_trace_agreement() {
             left: 128,
             right: 128,
             cap: 512,
-            anchor: Some((628, 628)),
+            anchor: Some(&[(628, 628)]),
         };
         for strand in [Strand::Forward, Strand::Reverse] {
             let actual = workspace.align_probed(pair, strand, config, probe);

@@ -2146,14 +2146,14 @@ fn expand_local_scalar(
 
 /// A chain can restrict the probe without changing the exact fallback.
 #[derive(Clone, Copy)]
-pub(in crate::align) struct WfaProbe {
+pub(in crate::align) struct WfaProbe<'a> {
     pub(in crate::align) cap: i32,
     pub(in crate::align) left: usize,
     pub(in crate::align) right: usize,
-    pub(in crate::align) anchor: Option<(usize, usize)>,
+    pub(in crate::align) anchor: Option<&'a [(usize, usize)]>,
 }
 
-impl WfaProbe {
+impl WfaProbe<'_> {
     pub(super) fn trimmed(self, prefix: usize, suffix: usize) -> Self {
         Self {
             left: self.left.saturating_sub(prefix),
@@ -2179,7 +2179,7 @@ impl WfaProbe {
 }
 
 impl AlignmentWorkspace {
-    /// Split on a confirmed chain diagonal. The three disjoint query pieces each supply an
+    /// Split at confirmed chain anchors. The three disjoint query pieces each supply an
     /// upper bound, so the two joins must attain all three bounds without a gap.
     pub(super) fn split_alignment(
         &mut self,
@@ -2188,8 +2188,7 @@ impl AlignmentWorkspace {
         config: AlignmentConfig,
         probe: WfaProbe,
     ) -> Option<RawAlignment> {
-        let (row, column) = probe.anchor?;
-        let diagonal = column as i64 - row as i64;
+        let points = probe.anchor?;
         if (
             config.match_score,
             config.mismatch_score,
@@ -2197,54 +2196,68 @@ impl AlignmentWorkspace {
             config.gap_extend_score,
         ) != (2, -3, -5, -1)
             || config.max_cells <= config.band_width as usize
-            || diagonal.abs_diff(config.diagonal_offset) > u64::from(config.band_width)
             || query.len().max(contig.len()) > MAX_WFA_LEN
             || probe.left.max(probe.right) > 512
-            || query.get(row..row + 8)? != contig.get(column..column + 8)?
         {
             return None;
         }
+        for &(row, column) in points {
+            let diagonal = column as i64 - row as i64;
+            if diagonal.abs_diff(config.diagonal_offset) > u64::from(config.band_width)
+                || query.get(row..row + 8)? != contig.get(column..column + 8)?
+            {
+                return None;
+            }
+        }
+        let &(row, column) = points.first()?;
+        let before = column as isize - row as isize;
+        let &(row, column) = points.last()?;
+        let after = column as isize - row as isize;
         // Put both cuts in matching runs. A substitution beside a fixed cut can make the
         // flank end early even when joining across it is optimal.
-        let matches = |at: usize, length: usize| {
+        let matches = |at: usize, length: usize, diagonal: isize| {
             let Some(word) = query.get(at..at + length) else {
                 return false;
             };
-            let Some(offset) = at.checked_add_signed(diagonal as isize) else {
+            let Some(offset) = at.checked_add_signed(diagonal) else {
                 return false;
             };
             contig.get(offset..offset + length) == Some(word)
         };
-        let start = (probe.left + 24..probe.left + 80).find(|&at| matches(at - 8, 26))?;
+        let start = (probe.left + 24..probe.left + 80).find(|&at| matches(at - 8, 26, before))?;
         let limit = query.len().checked_sub(probe.right + 24)?;
         let end = (limit.saturating_sub(56).max(10)..=limit)
             .rev()
-            .find(|&at| matches(at - 10, 18))?;
-        if row < start + 16 || row + 16 > end {
+            .find(|&at| matches(at - 10, 18, after))?;
+        if start + 32 > end {
             return None;
         }
-        let first = column.checked_sub(row - start)?;
-        let last = column + (end - row);
+        let first = start.checked_add_signed(before)?;
+        let last = end.checked_add_signed(after)?;
         let middle = &query[start..end];
         let target = contig.get(first..last)?;
         if !known_bases(middle) || !known_bases(target) {
             return None;
         }
         let mut runs = Vec::new();
-        if middle == target {
+        if before == after && middle == target {
             push_run_len(&mut runs, EditOperation::Match, middle.len() as u64);
         } else {
-            let cap = probe.penalty(query.len(), config);
-            self.folded.clear();
-            self.folded.extend(query[start..row].iter().rev());
-            self.folded.extend(contig[first..column].iter().rev());
-            let (left, reversed) = self.folded.split_at(row - start);
-            let before = self.wfa.outward(left, reversed, config, cap)?;
-            let after = self
-                .wfa
-                .outward(&query[row..end], &contig[column..last], config, cap)?;
-            append_runs(&mut runs, before.into_iter().rev()).ok()?;
-            append_runs(&mut runs, after).ok()?;
+            let mut previous = (start, first);
+            let interior = points
+                .iter()
+                .copied()
+                .filter(|&(at, _)| start < at && at < end);
+            for (at, offset) in interior.chain([(end, last)]) {
+                let part = query.get(previous.0..at)?;
+                let bases = contig.get(previous.1..offset)?;
+                if part.len().max(bases.len()) > 1536 {
+                    return None;
+                }
+                let path = wfa_global(&mut self.wfa, part, bases, config, 512, 196_608).ok()??;
+                append_runs(&mut runs, path.runs).ok()?;
+                previous = (at, offset);
+            }
         }
         let score = interior_score(query, contig, start, end, &runs, config)?;
         let mut left = self.flank_trace(query, contig, 0, start, config)?;
@@ -2294,25 +2307,6 @@ impl AlignmentWorkspace {
     }
 }
 
-impl WfaWorkspace {
-    /// Restart at zero deficit on each fixed piece. The independent score proof below covers
-    /// paths that cross the cuts elsewhere, including paths outside the reached wavefronts.
-    fn outward(
-        &mut self,
-        query: &[u8],
-        contig: &[u8],
-        config: AlignmentConfig,
-        cap: i32,
-    ) -> Option<Vec<EditRun>> {
-        let mut runs = Vec::new();
-        for (part, target) in query.chunks(1536).zip(contig.chunks(1536)) {
-            let path = wfa_global(self, part, target, config, cap, 196_608).ok()??;
-            append_runs(&mut runs, path.runs).ok()?;
-        }
-        Some(runs)
-    }
-}
-
 /// Each isolated substitution has a query word absent from every allowed diagonal. A path
 /// must lose at least five points per word. Only an ungapped path can attain that bound.
 fn interior_score(
@@ -2325,10 +2319,17 @@ fn interior_score(
 ) -> Option<i32> {
     let occurrences = |from, to| {
         let (low, high, _) = band_contig_span(from, to, contig.len(), config)?;
+        let span = &contig[low..high];
+        let clean = known_bases(span);
         Some(
-            contig[low..high]
-                .windows(to - from)
-                .filter(|word| word.eq_ignore_ascii_case(&query[from..to]))
+            span.windows(to - from)
+                .filter(|&word| {
+                    if clean {
+                        word == &query[from..to]
+                    } else {
+                        word.eq_ignore_ascii_case(&query[from..to])
+                    }
+                })
                 .take(2)
                 .count(),
         )

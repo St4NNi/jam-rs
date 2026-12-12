@@ -175,18 +175,28 @@ fn align_chain_kernel_with_buf(
         } else {
             160
         };
-        let middle = chain.anchors.len() / 2;
-        let anchor = (cap > 0 && geometry.span >= 256).then(|| {
-            (
-                left as usize + chain.offsets[middle] as usize,
-                (u64::from(chain.anchors[middle].contig) - contig_low) as usize,
-            )
-        });
+        let mut points = Vec::new();
+        if chain.anchors.len() > 1
+            && geometry.span >= 256
+            && coverage.saturating_mul(4) >= geometry.span
+            && left.max(right) <= 512
+        {
+            let mut next = 0;
+            for (anchor, &offset) in chain.anchors.iter().zip(&chain.offsets) {
+                if offset >= next || u64::from(anchor.contig) == geometry.last_contig {
+                    points.push((
+                        left as usize + offset as usize,
+                        (u64::from(anchor.contig) - contig_low) as usize,
+                    ));
+                    next = offset.saturating_add(512);
+                }
+            }
+        }
         let probe = WfaProbe {
             cap,
             left: left as usize,
             right: right as usize,
-            anchor,
+            anchor: (!points.is_empty()).then_some(&points),
         };
         let alignment = match workspace.align_probed(input, chain.strand, scores, probe) {
             Ok(alignment) => alignment,
