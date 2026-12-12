@@ -49,7 +49,7 @@ impl ScreenAdmission {
         Self {
             retained: AtomicUsize::new(0),
             cap: (budget / 8).min(384 << 20) as usize,
-            alignments: MemoryAdmission::new(if threads >= 4 { 4 } else { 2 }),
+            alignments: MemoryAdmission::new((threads / 8).clamp(1, 2) as u64),
             scratches: threads.clamp(1, 16),
         }
     }
@@ -94,7 +94,7 @@ impl Drop for RetainGuard<'_> {
 }
 
 /// Atomically reserves `add` bytes out of `max` from a shared `AtomicUsize` retention budget.
-fn try_reserve_bytes(used: &AtomicUsize, add: usize, max: usize) -> bool {
+pub(super) fn try_reserve_bytes(used: &AtomicUsize, add: usize, max: usize) -> bool {
     used.try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
         let next = current.checked_add(add)?;
         (next <= max).then_some(next)
@@ -665,7 +665,7 @@ impl<'a> Screener<'a> {
         let threads = pool.map_or_else(rayon::current_num_threads, |pool| {
             pool.current_num_threads()
         });
-        let active_limit = threads.clamp(1, MAX_CONCURRENT_BATCHES);
+        let active_limit = (threads / 4).clamp(1, 2);
         let mut done: Vec<(usize, Vec<ScreenFragment>, FragmentWork)> = Vec::new();
         if !ready.is_empty() {
             let workers = active_limit.min(ready.len());

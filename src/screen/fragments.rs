@@ -442,7 +442,6 @@ impl BatchAlignment<'_> {
         }
         drop(group_outcomes);
         drop(unique_outcomes);
-        drop(plan);
 
         // Any candidate whose representative widened, hit a limit, or failed zero-loss safety
         // checks falls back to independent alignment in parallel for 100% zero loss.
@@ -462,7 +461,7 @@ impl BatchAlignment<'_> {
                         &query,
                         &located[index],
                         index,
-                        None,
+                        Some(&plan),
                         workspace,
                     )?;
                     Ok((index, outcome))
@@ -473,6 +472,7 @@ impl BatchAlignment<'_> {
                 outcomes[index] = Some(outcome);
             }
         }
+        drop(plan);
 
         let mut turned = Vec::new();
         let mut slots: Vec<Option<LocatedCandidate>> = located.into_iter().map(Some).collect();
@@ -1006,8 +1006,7 @@ impl BatchAlignment<'_> {
                 let cw = &windows[0];
                 let range = &cw.ranges[0];
                 let precomputed =
-                    plan.cached_anchors
-                        .get(&(index, 0, 0))
+                    plan.window_anchors((index, 0, 0))
                         .map(|anchors| EntryAnchors::Single {
                             contig: cw.contig,
                             start: range.start,
@@ -1019,7 +1018,7 @@ impl BatchAlignment<'_> {
                 let mut map: FastMap<(u32, u64, u64), &[crate::align::Anchor]> = FastMap::default();
                 for (cs, cw) in windows.iter().enumerate() {
                     for (rs, range) in cw.ranges.iter().enumerate() {
-                        if let Some(anchors) = plan.cached_anchors.get(&(index, cs, rs)) {
+                        if let Some(anchors) = plan.window_anchors((index, cs, rs)) {
                             map.insert((cw.contig, range.start, range.end), anchors);
                         }
                     }

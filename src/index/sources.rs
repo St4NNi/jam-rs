@@ -658,6 +658,124 @@ impl ShardFiles {
     }
 }
 
+use super::packed::{PackedSequence, PackedSpan};
+
+/// Phase-normalized stream of 32-base 2-bit words over packed blocks, skipping 4-byte CRCs.
+struct PackedWords<'a>(&'a PackedSpan<'a>, usize, &'a [u8], u32, usize);
+
+impl<'a> PackedWords<'a> {
+    fn block(span: &'a PackedSpan<'a>, index: usize) -> &'a [u8] {
+        let raw = match span {
+            PackedSpan::Mapped(bytes) => {
+                let start = index * BLOCK_BYTES as usize;
+                &bytes[start..(start + BLOCK_BYTES as usize).min(bytes.len())]
+            }
+            PackedSpan::Cached(blocks) => &blocks[index],
+        };
+        &raw[..raw.len().saturating_sub(4)]
+    }
+
+    fn new(span: &'a PackedSpan<'a>, offset: u64, bases: usize) -> Self {
+        let data = if bases == 0 {
+            &[][..]
+        } else {
+            &Self::block(span, 0)[(offset / 4) as usize..]
+        };
+        Self(span, 0, data, ((offset & 3) * 2) as u32, bases)
+    }
+
+    fn take(&mut self, advance: bool) -> u8 {
+        if self.2.is_empty() {
+            self.1 += 1;
+            self.2 = Self::block(self.0, self.1);
+        }
+        let byte = self.2[0];
+        if advance {
+            self.2 = &self.2[1..];
+        }
+        byte
+    }
+}
+
+impl Iterator for PackedWords<'_> {
+    type Item = u64;
+
+    fn next(&mut self) -> Option<u64> {
+        let count = self.4.min(32);
+        if count == 0 {
+            return None;
+        }
+        self.4 -= count;
+        let need = (self.3 as usize + 2 * count).div_ceil(8);
+        let (low, extra) = if self.2.len() >= need.max(8) {
+            let low = u64::from_le_bytes(self.2[..8].try_into().unwrap());
+            let extra = if need == 9 { self.2[8] } else { 0 };
+            self.2 = &self.2[8..];
+            (low, extra)
+        } else {
+            let mut bytes = [0u8; 9];
+            for slot in &mut bytes[..need.min(8)] {
+                *slot = self.take(true);
+            }
+            if need == 9 {
+                bytes[8] = self.take(count < 32);
+            }
+            (u64::from_le_bytes(bytes[..8].try_into().unwrap()), bytes[8])
+        };
+        let raw = ((u128::from(low) | (u128::from(extra) << 64)) >> self.3) as u64;
+        Some(if count == 32 {
+            raw
+        } else {
+            raw & ((1u64 << (2 * count)) - 1)
+        })
+    }
+}
+
+impl PackedSequence {
+    /// Phase-normalized 2-bit hash of a clean packed window, independent of `.jamseq` alignment.
+    pub(crate) fn packed_window_hash(&self, contig: usize, range: Range<u64>) -> Option<u64> {
+        use std::hash::Hasher;
+        let len = (range.end - range.start) as usize;
+        self.with_packed(contig, range, |offset, span| {
+            let mut hasher = crate::fast_hasher();
+            PackedWords::new(&span, offset, len).for_each(|word| hasher.write_u64(word));
+            hasher.finish()
+        })
+    }
+
+    /// Phase-normalized 2-bit equality of two clean packed windows, checking mapped CRCs if needed.
+    pub(crate) fn packed_windows_equal(
+        &self,
+        left: (usize, Range<u64>),
+        other: &Self,
+        right: (usize, Range<u64>),
+    ) -> Option<bool> {
+        let len = (left.1.end - left.1.start) as usize;
+        if len != (right.1.end - right.1.start) as usize {
+            return Some(false);
+        }
+        self.with_packed(left.0, left.1, |offset_a, span_a| {
+            other.with_packed(right.0, right.1.clone(), |offset_b, span_b| {
+                (offset_a == offset_b && span_a == span_b)
+                    || (PackedWords::new(&span_a, offset_a, len)
+                        .eq(PackedWords::new(&span_b, offset_b, len))
+                        && match &span_a {
+                            PackedSpan::Mapped(bytes) => {
+                                bytes.chunks(BLOCK_BYTES as usize).all(|chunk| {
+                                    let split = chunk.len().saturating_sub(4);
+                                    chunk.len() >= 4
+                                        && crc32fast::hash(&chunk[..split]).to_le_bytes()
+                                            == chunk[split..]
+                                })
+                            }
+                            PackedSpan::Cached(_) => true,
+                        })
+            })
+        })
+        .flatten()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,5 +936,50 @@ mod tests {
                 .unwrap();
             assert_eq!(bases, entries[0][0][100..2_000]);
         }
+    }
+
+    #[test]
+    fn packed_phase_matches() {
+        let (dir, mut prng) = (tempfile::tempdir().unwrap(), rng(9001));
+        let core = random_bases(&mut prng, 17_000);
+        let pads = [0u64, 1, 2, 3, 16_366];
+        let mut entries: Vec<_> = pads
+            .iter()
+            .map(|&pad| {
+                vec![
+                    [
+                        random_bases(&mut prng, pad as usize),
+                        core.clone(),
+                        vec![b'A'; 37],
+                    ]
+                    .concat(),
+                ]
+            })
+            .collect();
+        let mut mutant = core;
+        mutant[16_367] = if mutant[16_367] == b'A' { b'C' } else { b'A' };
+        entries.push(vec![mutant]);
+        let shard = test_shard(dir.path(), &entries);
+        let base = shard.packed(0).unwrap();
+        let hash = base.packed_window_hash(0, 0..17_000).unwrap();
+        let equal =
+            |seq: &PackedSequence, span| seq.packed_windows_equal((0, span), &base, (0, 0..17_000));
+        for (entry, &pad) in pads.iter().enumerate().skip(1) {
+            let (other, range) = (shard.packed(entry as u32).unwrap(), pad..pad + 17_000);
+            assert_eq!(other.packed_window_hash(0, range.clone()), Some(hash));
+            assert_eq!(equal(&other, range), Some(true));
+        }
+        assert_eq!(equal(&shard.packed(5).unwrap(), 0..17_000), Some(false));
+        let record = shard.manifest().entries[1].sequence.as_ref().unwrap();
+        let path = dir
+            .path()
+            .join(&shard.manifest().sequence_files[record.file].path);
+        let mut slice = std::fs::read(path).unwrap()
+            [record.offset as usize..record.range().end as usize]
+            .to_vec();
+        slice[PackedSequence::frame_range(1, 17_038, record.table_bytes).start as usize + 4095] ^=
+            0xff;
+        let bad = PackedSequence::open(Arc::new(slice), shard.contig_table(1).unwrap());
+        assert_eq!(equal(&bad, 1..17_001), Some(false));
     }
 }

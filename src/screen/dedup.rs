@@ -4,9 +4,10 @@
 // SPDX-License-Identifier: MIT
 
 use super::ScreenError;
+use super::assembly::try_reserve_bytes;
 use crate::align::{
-    Anchor, CHAINING_BYTES, Chain, DRIFT_MARGIN, FIRST_EXTENSION, QueryTable, Strand,
-    anchor_bytes_for, chain_anchor_slice, find_subslice_anchors, split_by_drift,
+    Anchor, CHAINING_BYTES, Chain, DRIFT_MARGIN, EditOperation, FIRST_EXTENSION, QueryTable,
+    Strand, anchor_bytes_for, chain_anchor_slice, find_subslice_anchors, split_by_drift,
 };
 use crate::decide::Fragment;
 use crate::index::PackedSequence;
@@ -1013,6 +1014,34 @@ pub(super) struct DedupPlan {
     pub bounds: Option<BatchBounds>,
 }
 
+impl DedupPlan {
+    /// Cached full-window anchors, reusing a group rep's anchors for untrimmed followers.
+    pub(super) fn window_anchors(&self, key: (usize, usize, usize)) -> Option<&[Anchor]> {
+        if let Some(anchors) = self.cached_anchors.get(&key) {
+            return Some(anchors);
+        }
+        let plan = self.candidate_windows.get(key.0)?.get(key.1)?.get(key.2)?;
+        let &WindowPlan::Group {
+            group_id,
+            member_slot: Some(slot),
+        } = plan
+        else {
+            return None;
+        };
+        let (rep, follower) = (
+            &self.groups[group_id].rep,
+            &self.groups[group_id].followers[slot],
+        );
+        let same = !rep.is_trimmed_or_masked()
+            && !follower.is_trimmed_or_masked()
+            && follower.window_len() == rep.window_len();
+        same.then(|| {
+            self.cached_anchors
+                .get(&(rep.cand_index, rep.contig_slot, rep.range_slot))
+        })?
+    }
+}
+
 impl Drop for DedupPlan {
     fn drop(&mut self) {
         // Free retained anchor buffers and container storage before returning budget.
@@ -1123,14 +1152,15 @@ fn slice_anchors(
     )
 }
 
-/// Without walks or redundant chains, matching the anchor and fragment counts pairs
-/// every drift-split part with the fragment it produced.
+/// Exact per-chain-part margin bound, replaying `PathIndex::redundant` when `redundant_chains > 0`.
 fn exact_margin(
     query: &PreparedQuery,
     params: &DedupParams,
+    rep: &WindowRef,
     (forward, reverse): (&[Anchor], &[Anchor]),
     expected_anchors: u64,
     fragments: &[Fragment],
+    redundant_chains: u64,
 ) -> Option<u64> {
     let table = query.table();
     if (forward.len() + reverse.len()) as u64 != expected_anchors {
@@ -1149,17 +1179,73 @@ fn exact_margin(
         .iter()
         .flat_map(|chain| split_by_drift(chain, max_drift, fewest))
         .collect();
-    if parts.is_empty() || parts.len() != fragments.len() {
+    if parts.is_empty()
+        || parts.len() as u64 != (fragments.len() as u64).saturating_add(redundant_chains)
+    {
         return None;
     }
     if parts.len() > 1 && params.min_chain_identity > 0.0 {
         return None;
     }
-    let mut needed = 0u64;
-    for (part, frag) in parts.iter().zip(fragments) {
-        needed = needed.max(chain_part_needed_margin(params, part, frag)?);
+    if redundant_chains == 0 {
+        return parts
+            .iter()
+            .zip(fragments)
+            .try_fold(0u64, |best, (part, frag)| {
+                Some(best.max(chain_part_needed_margin(params, part, frag)?))
+            });
     }
-    Some(needed)
+    if parts.len() >= PARALLEL_CHAINS_FROM {
+        return None;
+    }
+    let mut diagonals: BTreeMap<(bool, i64), Vec<(u64, u64)>> = BTreeMap::new();
+    let (window_len, offset) = (rep.window_len() as u64, rep.range_start);
+    let (mut aligned, mut skipped, mut needed) = (0usize, 0u64, 0u64);
+    for part in &parts {
+        let reverse = part.strand == Strand::Reverse;
+        let covered = part
+            .anchors
+            .iter()
+            .filter(|anchor| {
+                let (window, start) = (u64::from(anchor.contig), u64::from(anchor.query));
+                [start, start + params.query_len].iter().any(|&pos| {
+                    diagonals
+                        .get(&(reverse, window as i64 - pos as i64))
+                        .is_some_and(|list| list.iter().any(|&(a, b)| pos >= a && pos < a + b))
+                })
+            })
+            .count();
+        if covered * 10 >= part.anchors.len() * 9 {
+            skipped += 1;
+            continue;
+        }
+        let frag = fragments.get(aligned)?;
+        needed = needed.max(chain_part_needed_margin(params, part, frag)?);
+        let interval = frag.alignment.contig_interval;
+        let mut window = if reverse {
+            window_len - (interval.end - offset)
+        } else {
+            interval.start - offset
+        };
+        let mut start = frag.alignment.query_interval.start;
+        for run in &frag.alignment.runs {
+            let length = u64::from(run.length());
+            match run.operation() {
+                EditOperation::Deletion => window += length,
+                EditOperation::Insertion => start += length,
+                EditOperation::Match | EditOperation::Substitution => {
+                    diagonals
+                        .entry((reverse, window as i64 - start as i64))
+                        .or_default()
+                        .push((start, length));
+                    start += length;
+                    window += length;
+                }
+            }
+        }
+        aligned += 1;
+    }
+    (aligned == fragments.len() && skipped == redundant_chains).then_some(needed)
 }
 
 /// Verifies after aligning a group representative `rep` whether:
@@ -1285,9 +1371,41 @@ pub(super) fn verify_trimmed_projection(
     let Some(bounds) = bounds else {
         return Ok((false, no_walks));
     };
-    if align_work.redundant_chains == 0
-        && let Some(expected) = align_work.anchors.checked_sub(rep.outer_noise_anchors)
-    {
+    let expected = align_work.anchors.checked_sub(rep.outer_noise_anchors);
+    let cached_exact =
+        cached.filter(|&(fwd, rev)| expected == Some((fwd.len() + rev.len()) as u64));
+    // Fast O(anchors) query-span proof on cached strided anchors before re-chaining.
+    if let Some((forward, reverse)) = cached_exact {
+        let (mut q_lo, mut q_hi) = (u64::MAX, 0u64);
+        for anchor in forward.iter().chain(reverse.iter()) {
+            let start = u64::from(anchor.query);
+            q_lo = q_lo.min(start);
+            q_hi = q_hi.max(start + params.a);
+        }
+        if q_lo < q_hi {
+            let max_dist = fragments.iter().fold(0u64, |best, frag| {
+                let interval = frag.alignment.query_interval;
+                best.max(q_hi.saturating_sub(interval.start))
+                    .max(interval.end.saturating_sub(q_lo))
+            });
+            let worst = params
+                .max_band
+                .max(params.max_drift.div_ceil(2) + params.band_width);
+            let mut narrow = params.narrow_0;
+            while narrow <= max_dist.saturating_add(worst) && narrow < params.query_len {
+                narrow = narrow.saturating_mul(4).min(params.query_len);
+            }
+            let needed = if narrow >= params.query_len {
+                params.m_static
+            } else {
+                narrow + params.drift_margin + params.a + 1
+            };
+            if params.core_margin >= needed {
+                return Ok((true, no_walks));
+            }
+        }
+    }
+    if let Some(expected) = expected {
         let mut scanned = Vec::new();
         let strands = if cached.is_some() {
             cached
@@ -1306,11 +1424,22 @@ pub(super) fn verify_trimmed_projection(
             })
         };
         if let Some(strands) = strands
-            && let Some(needed) = exact_margin(query, params, strands, expected, fragments)
+            && let Some(needed) = exact_margin(
+                query,
+                params,
+                rep,
+                strands,
+                expected,
+                fragments,
+                align_work.redundant_chains,
+            )
             && params.core_margin >= needed
         {
             return Ok((true, no_walks));
         }
+    }
+    if cached_exact.is_some() {
+        return Ok((false, no_walks));
     }
 
     load_slice_buf(&mut cached_slice_buf)?;
@@ -1367,12 +1496,13 @@ enum WindowScan {
         stride_phase: u8,
         core_hash: u64,
         cached_anchors: Option<Vec<Anchor>>,
+        core_bases: Option<Vec<u8>>,
     },
 }
 
 type CoreBucketKey = (usize, bool, bool, u8, u64);
 
-/// A hash only nominates an earlier scan. Identical checked blocks, offset, length and
+/// A hash only nominates an earlier scan. Identical phase-normalized 2-bit bases, length and
 /// cut flags imply the same clean bases, anchor phases and trimming decisions.
 fn packed_matches(
     located: &[LocatedCandidate],
@@ -1386,18 +1516,14 @@ fn packed_matches(
             .map(|(window, _)| (packed(*window), window.contig as usize, window.range())),
     )?;
     let hash = |&(window, skip): &(WindowRef, bool)| {
-        packed(window).with_packed(window.contig as usize, window.range(), |offset, bytes| {
-            let mut hasher = fast_hasher();
-            bytes.hash(&mut hasher);
-            (
-                window.window_len(),
-                window.cut_left,
-                window.cut_right,
-                skip,
-                offset,
-                hasher.finish(),
-            )
-        })
+        let digest = packed(window).packed_window_hash(window.contig as usize, window.range())?;
+        Some((
+            window.window_len(),
+            window.cut_left,
+            window.cut_right,
+            skip,
+            digest,
+        ))
     };
     let hashes: Vec<_> = if rayon::current_thread_index().is_some() {
         tasks.par_iter().map(hash).collect()
@@ -1418,13 +1544,12 @@ fn packed_matches(
         };
         control.check()?;
         let (window, other) = (tasks[index].0, tasks[earlier].0);
-        let equal =
-            packed(window).with_packed(window.contig as usize, window.range(), |_, bytes| {
-                packed(other).with_packed(other.contig as usize, other.range(), |_, previous| {
-                    bytes == previous
-                })
-            });
-        if equal != Some(Some(true)) {
+        let equal = packed(window).packed_windows_equal(
+            (window.contig as usize, window.range()),
+            packed(other),
+            (other.contig as usize, other.range()),
+        );
+        if equal != Some(true) {
             *root = None;
         }
         Ok(())
@@ -1463,6 +1588,7 @@ impl WindowScan {
                 stride_phase: *stride_phase,
                 core_hash: *core_hash,
                 cached_anchors: None,
+                core_bases: None,
             },
         }
     }
@@ -1661,6 +1787,7 @@ fn build_plan_inner(
     // zero-hit or zero-linkable empty windows, trim isolated silent or noise-only flanks, and
     // hash canonical cores.
     let mut anchor_guard = BudgetGuard::new(anchor_budget);
+    let core_budget = AtomicUsize::new(0);
     let matches = packed_matches(located, &eligible_tasks, control)?;
     let scanned: Vec<_> = eligible_tasks
         .par_iter()
@@ -1678,6 +1805,7 @@ fn build_plan_inner(
                         &params,
                         scratch,
                         &anchor_guard,
+                        (&core_budget, max_rep_bytes),
                         control,
                     )
                 })
@@ -1700,6 +1828,7 @@ fn build_plan_inner(
             stride_phase,
             core_hash,
             cached_anchors,
+            ..
         } = &item
         {
             if cached_anchors.is_some() {
@@ -1742,6 +1871,7 @@ fn build_plan_inner(
     let mut retained_rep_bytes = 0usize;
     let mut raw_cached: Vec<((usize, usize, usize), Vec<Anchor>)> =
         Vec::with_capacity(cached_count);
+    let mut root_cores: FastMap<usize, Vec<u8>> = FastMap::default();
 
     for (index, item) in parsed.into_iter().enumerate() {
         let root = matches[index].unwrap_or(index);
@@ -1758,6 +1888,7 @@ fn build_plan_inner(
                 stride_phase,
                 core_hash,
                 cached_anchors,
+                core_bases,
             } => {
                 if let Some(anchors) = cached_anchors {
                     raw_cached.push((
@@ -1775,6 +1906,9 @@ fn build_plan_inner(
                 );
                 if freq.get(&bucket_key).copied().unwrap_or(0) <= 1 || core_len > max_rep_bytes {
                     continue;
+                }
+                if let Some(bases) = core_bases {
+                    root_cores.entry(root).or_insert(bases);
                 }
                 if let Some(&gid) = buckets.get(&bucket_key) {
                     pending_groups[gid].members.push(win_ref);
@@ -1804,6 +1938,7 @@ fn build_plan_inner(
             Ok::<_, ScreenError>(())
         };
         let first = group.members[0];
+        let first_cached = root_cores.get(&group.roots[0]).map(Vec::as_slice);
         let mut bases = Vec::new();
         let mut buffer = Vec::new();
         let mut kept = 1;
@@ -1818,11 +1953,17 @@ fn build_plan_inner(
             } else if let Some(&equal) = verified.get(&root) {
                 equal
             } else {
-                if bases.is_empty() {
+                if first_cached.is_none() && bases.is_empty() {
                     read(first, &mut bases)?;
                 }
-                read(window, &mut buffer)?;
-                let equal = bases == buffer;
+                let first_slice = first_cached.unwrap_or(&bases);
+                let equal = match root_cores.get(&root) {
+                    Some(other) => first_slice == other.as_slice(),
+                    None => {
+                        read(window, &mut buffer)?;
+                        first_slice == buffer.as_slice()
+                    }
+                };
                 verified.insert(root, equal);
                 equal
             };
@@ -2044,6 +2185,7 @@ fn scan_window(
     params: &DedupParams,
     scratch: &mut ScanScratch,
     anchor_guard: &BudgetGuard<'_>,
+    (core_budget, core_limit): (&AtomicUsize, usize),
     control: SearchControl<'_>,
 ) -> Result<WindowScan, ScreenError> {
     control.check()?;
@@ -2375,6 +2517,8 @@ fn scan_window(
     eff_cut_right.hash(&mut hasher);
     stride_phase.hash(&mut hasher);
 
+    let core_bases = try_reserve_bytes(core_budget, core.len(), core_limit).then(|| core.to_vec());
+
     Ok(WindowScan::HasHits {
         win_ref,
         eff_cut_left,
@@ -2382,6 +2526,7 @@ fn scan_window(
         stride_phase,
         core_hash: hasher.finish(),
         cached_anchors,
+        core_bases,
     })
 }
 
@@ -2856,5 +3001,111 @@ mod tests {
         }
         // Dropping the guard returns every byte.
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn redundant_trimmed_projection() {
+        use crate::decide::DecisionRule;
+        use crate::search::{
+            AlignStageWorkspace, ContigWindows, EntryRequest, fragments_with_anchors,
+        };
+        use crate::test_support::{no_stop, test_shard};
+
+        let (dir, mut random) = (tempfile::tempdir().unwrap(), rng(0x7edd));
+        let query_part = random_bases(&mut random, 2_250);
+        let mut contig_part = query_part.clone();
+        for pos in (1_000..1_250).step_by(10) {
+            contig_part[pos] = if contig_part[pos] == b'A' { b'C' } else { b'A' };
+        }
+        let query_bases = [
+            random_bases(&mut random, 8_000),
+            query_part,
+            random_bases(&mut random, 8_000),
+        ]
+        .concat();
+        let shared = [
+            random_bases(&mut random, 3_500),
+            contig_part,
+            random_bases(&mut random, 3_500),
+        ]
+        .concat();
+        let seqs = [
+            [
+                random_bases(&mut random, 512),
+                shared.clone(),
+                random_bases(&mut random, 512),
+            ]
+            .concat(),
+            [
+                random_bases(&mut random, 1_536),
+                shared,
+                random_bases(&mut random, 1_536),
+            ]
+            .concat(),
+        ];
+        let shard = test_shard(dir.path(), &[vec![seqs[0].clone()], vec![seqs[1].clone()]]);
+        let mut config = AlignStageConfig::default();
+        config.chains.max_gap = 200;
+        let query = PreparedQuery::new_for_walks(&query_bases, false, &config, false).unwrap();
+        let make = |entry: u32| {
+            let len = seqs[entry as usize].len() as u64;
+            let alignment_windows = vec![ContigWindows {
+                contig: 0,
+                ranges: std::iter::once(0..len).collect(),
+            }];
+            LocatedCandidate {
+                located: LocatedEntry {
+                    entry,
+                    coverage_bound: len,
+                    containment_estimate: 1.0,
+                    alignment_windows,
+                },
+                packed: shard.packed(entry).unwrap(),
+            }
+        };
+        let candidates = [make(0), make(1)];
+        let plan = build_dedup_plan(&candidates, &query, &config, false, true, no_stop()).unwrap();
+        let rep = &plan.groups[0].rep;
+        let (workspace, rule) = (AlignStageWorkspace::default(), DecisionRule::default());
+        let candidate = &candidates[rep.cand_index];
+        let request = EntryRequest {
+            packed: &candidate.packed,
+            query: &query,
+            located: &candidate.located,
+            config: &config,
+            rule: &rule,
+            workspace: &workspace,
+            control: no_stop(),
+        };
+        let (fragments, work, limited) = fragments_with_anchors(&request, None).unwrap();
+        assert!(work.redundant_chains > 0);
+        let checked = verify_trimmed_projection(
+            &plan,
+            &query,
+            rep,
+            request.packed,
+            &fragments,
+            &work,
+            limited.as_ref(),
+            true,
+        );
+        assert_eq!(checked.unwrap(), (true, true));
+        let anchors = plan.window_anchors((rep.cand_index, 0, 0)).unwrap();
+        let strands = slice_anchors(
+            anchors,
+            rep.core_lo..rep.core_hi,
+            rep.window_len(),
+            plan.params.a as usize,
+        );
+        let needed = exact_margin(
+            &query,
+            &plan.params,
+            rep,
+            strands,
+            work.anchors - rep.outer_noise_anchors,
+            &fragments,
+            work.redundant_chains,
+        );
+        assert!(needed.is_some_and(|margin| plan.params.core_margin >= margin));
     }
 }
