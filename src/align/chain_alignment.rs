@@ -83,10 +83,19 @@ fn align_chain_kernel(
     reach: u64,
 ) -> Result<Option<Alignment>, AlignmentError> {
     let mut bases = std::mem::take(&mut workspace.chain_query);
+    let mut points = std::mem::take(&mut workspace.chain_points);
     let result = align_chain_kernel_with_buf(
-        chain, window, offset, table, config, workspace, &mut bases, reach,
+        chain,
+        window,
+        offset,
+        table,
+        config,
+        workspace,
+        (&mut bases, &mut points),
+        reach,
     );
     workspace.chain_query = bases;
+    workspace.chain_points = points;
     result
 }
 
@@ -98,7 +107,7 @@ fn align_chain_kernel_with_buf(
     table: &QueryTable,
     config: BandConfig,
     workspace: &mut AlignmentWorkspace,
-    bases: &mut Vec<u8>,
+    (bases, points): (&mut Vec<u8>, &mut Vec<(usize, usize)>),
     reach: u64,
 ) -> Result<Option<Alignment>, AlignmentError> {
     let geometry = ChainGeometry::new(chain, window.len() as u64, table, config, reach);
@@ -175,10 +184,12 @@ fn align_chain_kernel_with_buf(
         } else {
             160
         };
-        let mut points = Vec::new();
-        if chain.anchors.len() > 1
+        points.clear();
+        if cap > 0
+            && chain.anchors.len() > 1
+            && geometry.band <= 256
             && geometry.span >= 256
-            && coverage.saturating_mul(4) >= geometry.span
+            && coverage.saturating_mul(3) >= geometry.span.saturating_mul(2)
             && left.max(right) <= 512
         {
             let mut next = 0;
@@ -196,7 +207,7 @@ fn align_chain_kernel_with_buf(
             cap,
             left: left as usize,
             right: right as usize,
-            anchor: (!points.is_empty()).then_some(&points),
+            anchor: (!points.is_empty()).then_some(points.as_slice()),
         };
         let alignment = match workspace.align_probed(input, chain.strand, scores, probe) {
             Ok(alignment) => alignment,
@@ -207,8 +218,16 @@ fn align_chain_kernel_with_buf(
             alignment.query_interval.start - query_start,
             alignment.query_interval.end - query_start,
         );
-        let runs_into_edge = (left < widest.left && aligned_start <= geometry.margin)
-            || (right < widest_right && query_span - aligned_end <= geometry.margin);
+        let (left_done, right_done) = geometry.exhausted_sides(&stretch, &widest);
+        // Keep widening when the full query would trigger endpoint completion.
+        let needs_complete = !table.circular()
+            && query_span < length
+            && widest.query_span == length
+            && alignment.query_interval.start <= a
+            && length.saturating_sub(alignment.query_interval.end) <= a;
+        let runs_into_edge = (!left_done && left < widest.left && aligned_start <= geometry.margin)
+            || (!right_done && right < widest_right && query_span - aligned_end <= geometry.margin)
+            || needs_complete;
         if runs_into_edge && narrow < geometry.extension {
             narrow = next;
             intermediate = !intermediate;
@@ -464,12 +483,9 @@ impl ChainGeometry {
         }
     }
 
-    fn covers_band(&self, inner: &Stretch, outer: &Stretch) -> bool {
-        if self.circular
-            || inner.contig_low != outer.contig_low
-            || inner.contig_high != outer.contig_high
-        {
-            return false;
+    fn exhausted_sides(&self, inner: &Stretch, outer: &Stretch) -> (bool, bool) {
+        if self.circular {
+            return (false, false);
         }
         // In inner coordinates the band is row + diagonal +/- width. At row zero only
         // column zero may remain on a clipped left edge. Beyond the right edge no cell fits.
@@ -477,9 +493,17 @@ impl ChainGeometry {
             (self.first_contig - inner.contig_low) as i64 - inner.left as i64 + self.centre;
         let width = i64::from(self.band);
         let columns = (inner.contig_high - inner.contig_low) as i64;
-        (inner.left == outer.left || diagonal + width <= 0)
+        let left = inner.contig_low == outer.contig_low
+            && (inner.left == outer.left || diagonal + width <= 0);
+        let right = inner.contig_high == outer.contig_high
             && (inner.query_span - inner.left == outer.query_span - outer.left
-                || inner.query_span as i64 + diagonal - width >= columns)
+                || inner.query_span as i64 + diagonal - width >= columns);
+        (left, right)
+    }
+
+    fn covers_band(&self, inner: &Stretch, outer: &Stretch) -> bool {
+        let (left, right) = self.exhausted_sides(inner, outer);
+        left && right
     }
 
     /// The stretch of an alignment that may extend by `extension` query bases beyond the chain.

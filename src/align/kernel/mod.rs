@@ -145,6 +145,8 @@ pub struct AlignmentWorkspace {
     folded: Vec<u8>,
     /// Reusable query copy buffer for chain alignments across widening iterations.
     pub(in crate::align) chain_query: Vec<u8>,
+    /// Reusable anchor points for split-alignment probes across chain alignments.
+    pub(in crate::align) chain_points: Vec<(usize, usize)>,
     endpoint: endpoints::EndpointWorkspace,
     wfa: WfaWorkspace,
 }

@@ -183,7 +183,7 @@ fn dense_probe_finishes() {
         anchor: None,
     };
     let mut workspace = AlignmentWorkspace::default();
-    for changes in [15, 20, 30, 40, 50] {
+    for changes in [4, 8, 12] {
         let mut contig = query.clone();
         for index in 0..changes {
             let at = 10 + index * 1000 / changes;

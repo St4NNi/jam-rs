@@ -2,7 +2,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::endpoints::{AffinePath, EndpointWorkspace, PathEnd, affine_path};
+use super::endpoints::{AffinePath, EndpointWorkspace, PathEnd, affine_path, narrow_path};
 use super::{AlignmentConfig, AlignmentWorkspace, RawAlignment, band_contig_span};
 use crate::align::cigar::{MAX_RUN_LENGTH, append_runs, push_run_len};
 use crate::align::{AlignmentError, EditOperation, EditRun, known_bases};
@@ -1246,12 +1246,12 @@ pub(in crate::align) fn wfa_global(
     max_pool_cells: usize,
 ) -> Result<Option<AffinePath>, AlignmentError> {
     let limits = (max_penalty, max_pool_cells);
-    global_path::<false>(workspace, query, contig, config, limits)
+    global_path::<false, false>(workspace, query, contig, config, limits)
 }
 
 /// Only split probes may take an arbitrary optimal traceback. A separate certificate must
 /// bound all competitors and reconstruct the canonical traceback before accepting one.
-fn global_path<const PROPOSAL: bool>(
+fn global_path<const PROPOSAL: bool, const CLEAN: bool>(
     workspace: &mut WfaWorkspace,
     query: &[u8],
     contig: &[u8],
@@ -1297,7 +1297,7 @@ fn global_path<const PROPOSAL: bool>(
         return Ok(None);
     }
     let use_avx2 = use_avx2_wfa();
-    let (fq, fc): (&[u8], &[u8]) = if known_bases(query) && known_bases(contig) {
+    let (fq, fc): (&[u8], &[u8]) = if CLEAN || (known_bases(query) && known_bases(contig)) {
         (query, contig)
     } else {
         fold_pair(query, contig, &mut workspace.folded, use_avx2);
@@ -2186,7 +2186,7 @@ impl WfaProbe<'_> {
         let Some(costs) = LocalPenalties::from_config(config) else {
             return 0;
         };
-        let divisor = if self.cap > 160 { 20 } else { 70 };
+        let divisor = if self.cap > 160 { 80 } else { 70 };
         (length as u64)
             .saturating_mul(costs.sub as u64)
             .div_ceil(divisor)
@@ -2255,35 +2255,50 @@ impl AlignmentWorkspace {
         if !known_bases(middle) || !known_bases(target) {
             return None;
         }
-        let mut runs = Vec::new();
+        let mut interior = Interior::new(query, contig, config, (start, end), (first, last))?;
         if before == after && middle == target {
-            push_run_len(&mut runs, EditOperation::Match, middle.len() as u64);
+            let mut single = Vec::with_capacity(1);
+            push_run_len(&mut single, EditOperation::Match, middle.len() as u64);
+            interior.push_segment(&mut self.endpoint, single, true)?;
         } else {
             let mut previous = (start, first);
-            let interior = points
+            let mut segment = Vec::new();
+            let points = points
                 .iter()
                 .copied()
                 .filter(|&(at, _)| start < at && at < end);
-            for (at, offset) in interior.chain([(end, last)]) {
+            for (at, offset) in points.chain([(end, last)]) {
                 let part = query.get(previous.0..at)?;
                 let bases = contig.get(previous.1..offset)?;
                 if part.len().max(bases.len()) > 1536 {
                     return None;
                 }
-                let path = global_path::<true>(&mut self.wfa, part, bases, config, (512, 196_608))
+                segment.clear();
+                let scanned = part.len() == bases.len()
+                    && scan_isolated_mismatches(
+                        part,
+                        bases,
+                        interior.leading_matches(),
+                        &mut segment,
+                    );
+                if scanned {
+                    interior.push_segment(&mut self.endpoint, segment.drain(..), false)?;
+                } else {
+                    let limit = ((part.len() / 25) * 5).clamp(20, 80) as i32;
+                    let path = global_path::<true, true>(
+                        &mut self.wfa,
+                        part,
+                        bases,
+                        config,
+                        (limit, 196_608),
+                    )
                     .ok()??;
-                append_runs(&mut runs, path.runs).ok()?;
+                    interior.push_segment(&mut self.endpoint, path.runs, false)?;
+                }
                 previous = (at, offset);
             }
         }
-        let interior = Interior {
-            query,
-            contig,
-            config,
-            first,
-            last,
-        };
-        let (score, runs) = interior.certify(&mut self.endpoint, start, end, &runs)?;
+        let (score, runs) = interior.finish(&mut self.endpoint)?;
         let mut left = self.flank_trace(query, contig, 0, start, config)?;
         let right = self.flank_trace(query, contig, end, query.len(), config)?;
         if (left.query_interval.1, left.contig_interval.1) != (start, first)
@@ -2337,52 +2352,102 @@ struct Interior<'a> {
     config: AlignmentConfig,
     first: usize,
     last: usize,
+    start: usize,
+    end: usize,
+    cursor: (usize, usize),
+    marks: (usize, usize),
+    score: i32,
+    output: Vec<EditRun>,
+    pending: Vec<EditRun>,
+    seen_edit: bool,
 }
 
-impl Interior<'_> {
+impl<'a> Interior<'a> {
+    fn new(
+        query: &'a [u8],
+        contig: &'a [u8],
+        config: AlignmentConfig,
+        (start, end): (usize, usize),
+        (first, last): (usize, usize),
+    ) -> Option<Self> {
+        let interior = Self {
+            query,
+            contig,
+            config,
+            first,
+            last,
+            start,
+            end,
+            cursor: (start, first),
+            marks: (start, start),
+            score: 2 * (end - start) as i32,
+            output: Vec::new(),
+            pending: Vec::new(),
+            seen_edit: false,
+        };
+        (interior.occurrences(start)? == 1).then_some(interior)
+    }
+
+    fn leading_matches(&self) -> usize {
+        if !self.seen_edit {
+            return usize::MAX;
+        }
+        self.pending
+            .last()
+            .filter(|run| run.operation() == EditOperation::Match)
+            .map_or(0, |run| run.length() as usize)
+    }
+
     /// Each cluster owns a disjoint query interval including its two sets of pins. Deficits
     /// outside those intervals are nonnegative, and can tie only on perfect matches.
-    fn certify(
-        &self,
+    fn push_segment(
+        &mut self,
         workspace: &mut EndpointWorkspace,
-        start: usize,
-        end: usize,
-        mut runs: &[EditRun],
-    ) -> Option<(i32, Vec<EditRun>)> {
-        if self.occurrences(start)? != 1 {
-            return None;
-        }
-        let (mut row, mut column) = (start, self.first);
-        let mut copied = start;
-        let mut reserved = start;
-        let mut score = 2 * (end - start) as i32;
-        let mut output = Vec::new();
-        while let Some((&matched, rest)) = runs.split_first() {
+        runs: impl IntoIterator<Item = EditRun>,
+        is_final: bool,
+    ) -> Option<()> {
+        append_runs(&mut self.pending, runs).ok()?;
+        self.seen_edit |= self
+            .pending
+            .iter()
+            .any(|run| run.operation() != EditOperation::Match);
+        let mut head = 0usize;
+        while let Some((&matched, rest)) = self.pending[head..].split_first() {
             let length = matched.length() as usize;
-            if matched.operation() != EditOperation::Match
-                || (column as i64 - row as i64).abs_diff(self.config.diagonal_offset)
-                    > u64::from(self.config.band_width)
-                || self.query.get(row..row + length)? != self.contig.get(column..column + length)?
-            {
+            if matched.operation() != EditOperation::Match {
                 return None;
             }
-            row += length;
-            column += length;
             if rest.is_empty() {
+                if is_final {
+                    let (row, column) = self.cursor;
+                    if (column as i64 - row as i64).abs_diff(self.config.diagonal_offset)
+                        > u64::from(self.config.band_width)
+                        || self.query.get(row..row + length)?
+                            != self.contig.get(column..column + length)?
+                    {
+                        return None;
+                    }
+                    self.cursor = (row + length, column + length);
+                    head += 1;
+                }
                 break;
             }
-            let (left, first) = (row, column);
             let stop = rest
                 .iter()
-                .position(|run| run.operation() == EditOperation::Match && run.length() >= 15)?;
-            let mut deficit = 0;
-            for run in &rest[..stop] {
+                .position(|run| run.operation() == EditOperation::Match && run.length() >= 15);
+            let cluster = match stop {
+                Some(stop) => &rest[..stop],
+                None if is_final => return None,
+                None => rest,
+            };
+            let (mut deficit, mut query_span, mut contig_span) = (0, 0, 0);
+            for run in cluster {
                 let length = run.length() as usize;
                 if run.operation() != EditOperation::Deletion {
-                    row += length;
+                    query_span += length;
                 }
                 if run.operation() != EditOperation::Insertion {
-                    column += length;
+                    contig_span += length;
                 }
                 deficit += match run.operation() {
                     EditOperation::Match => 0,
@@ -2395,50 +2460,88 @@ impl Interior<'_> {
                     return None;
                 }
             }
-            runs = &rest[stop..];
-            score -= deficit as i32;
+            let Some(stop) = stop else {
+                break;
+            };
+            let after_len = rest[stop].length() as usize;
+            // Wait until the trailing match cannot grow or already reaches the 256-base pin cap.
+            if !(is_final || stop + 1 < rest.len() || deficit == 5 || after_len >= 256) {
+                break;
+            }
+            let (mut row, mut column) = self.cursor;
+            if (column as i64 - row as i64).abs_diff(self.config.diagonal_offset)
+                > u64::from(self.config.band_width)
+                || self.query.get(row..row + length)? != self.contig.get(column..column + length)?
+            {
+                return None;
+            }
+            (row, column) = (row + length, column + length);
+            let (left, first) = (row, column);
+            (row, column) = (row + query_span, column + contig_span);
+            self.cursor = (row, column);
+            self.score -= deficit as i32;
+            let (copied, reserved) = self.marks;
             // An absent word costs five even without pins. Equality forces one substitution,
             // so the diagonal fixed by the first word or the previous box cannot change.
             if deficit == 5 {
-                if left < start + 18 || left < reserved + 8 || self.occurrences(left - 6)? != 0 {
+                if left < self.start + 18 || left < reserved + 8 || self.occurrences(left - 6)? != 0
+                {
                     return None;
                 }
-                push_run_len(&mut output, EditOperation::Match, (left - copied) as u64);
-                push_run_len(&mut output, EditOperation::Substitution, 1);
-                reserved = left + 8;
-                copied = row;
-                continue;
+                push_run_len(
+                    &mut self.output,
+                    EditOperation::Match,
+                    (left - copied) as u64,
+                );
+                push_run_len(&mut self.output, EditOperation::Substitution, 1);
+                self.marks = (row, left + 8);
+            } else {
+                let required = deficit / 5 + 1;
+                let before = self.pins(left, left.checked_sub(reserved)?, required, true)?;
+                let after = self.pins(row, after_len, required, false)?;
+                let (begin, finish) = (left - before, row + after);
+                let part = self.query.get(begin..finish)?;
+                let bases = self
+                    .contig
+                    .get(first.checked_sub(before)?..column + after)?;
+                if part.len().max(bases.len()) > 256 {
+                    return None;
+                }
+                // Solve the pinned box in exact kernel order, preferring the narrow 16-lane pass.
+                let path = narrow_path(workspace, part, bases, self.config).map_or_else(
+                    || affine_path(workspace, part, bases, self.config, PathEnd::Corner).ok(),
+                    Some,
+                )?;
+                if 2 * part.len() as i32 - path.score != deficit as i32 {
+                    return None;
+                }
+                push_run_len(
+                    &mut self.output,
+                    EditOperation::Match,
+                    (begin - copied) as u64,
+                );
+                append_runs(&mut self.output, path.runs).ok()?;
+                self.marks = (finish, finish);
             }
-
-            let required = deficit / 5 + 1;
-            let before = self.pins(left, left.checked_sub(reserved)?, required, true)?;
-            let after = self.pins(row, runs[0].length() as usize, required, false)?;
-            let begin = left - before;
-            let finish = row + after;
-            let part = self.query.get(begin..finish)?;
-            let bases = self
-                .contig
-                .get(first.checked_sub(before)?..column + after)?;
-            if part.len().max(bases.len()) > 256 {
-                return None;
-            }
-            // A tying path must pass some pin on each side. Extend between those pins by
-            // perfect matches to the outer corners. Solving this whole box includes every
-            // possible tying pair and preserves the kernel's predecessor order.
-            let path = affine_path(workspace, part, bases, self.config, PathEnd::Corner).ok()?;
-            if 2 * part.len() as i32 - path.score != deficit as i32 {
-                return None;
-            }
-            push_run_len(&mut output, EditOperation::Match, (begin - copied) as u64);
-            append_runs(&mut output, path.runs).ok()?;
-            reserved = finish;
-            copied = finish;
+            head += 1 + stop;
         }
-        if (row, column) != (end, self.last) {
+        if head > 0 {
+            self.pending.drain(..head);
+        }
+        Some(())
+    }
+
+    fn finish(mut self, workspace: &mut EndpointWorkspace) -> Option<(i32, Vec<EditRun>)> {
+        self.push_segment(workspace, [], true)?;
+        if self.cursor != (self.end, self.last) {
             return None;
         }
-        push_run_len(&mut output, EditOperation::Match, (end - copied) as u64);
-        Some((score, output))
+        push_run_len(
+            &mut self.output,
+            EditOperation::Match,
+            (self.end - self.marks.0) as u64,
+        );
+        Some((self.score, self.output))
     }
 
     /// Each 12-base word owns two more bases on either side. Clipping into it costs at
@@ -2467,19 +2570,156 @@ impl Interior<'_> {
 
     fn occurrences(&self, start: usize) -> Option<usize> {
         let word = self.query.get(start..)?.first_chunk::<12>()?;
+        debug_assert!(known_bases(word));
         let (low, high, _) = band_contig_span(start, start + 12, self.contig.len(), self.config)?;
         let span = &self.contig[low..high];
         let clean = low >= self.first && high <= self.last || known_bases(span);
-        let windows = span.array_windows::<12>();
-        Some(if clean {
-            windows.filter(|&other| other == word).take(2).count()
-        } else {
-            windows
-                .filter(|other| other.eq_ignore_ascii_case(word))
-                .take(2)
-                .count()
-        })
+        #[cfg(target_arch = "x86_64")]
+        if span.len() >= 44 && use_avx2_wfa() {
+            // SAFETY: `use_avx2_wfa` verified AVX2 support and `span.len() >= 44`.
+            return Some(unsafe { occurrences_avx2(span, word, clean) });
+        }
+        Some(occurrences_scalar(span, word, clean))
     }
+}
+
+fn scan_isolated_mismatches(
+    part: &[u8],
+    bases: &[u8],
+    leading_matches: usize,
+    output: &mut Vec<EditRun>,
+) -> bool {
+    let mut min_next = 15usize.saturating_sub(leading_matches);
+    let mut last_end = 0usize;
+    let mut offset = 0usize;
+    #[cfg(target_arch = "x86_64")]
+    if part.len() >= 32 && use_avx2_wfa() {
+        // SAFETY: `use_avx2_wfa` verified AVX2 support and slices have equal length.
+        let Some(done) =
+            (unsafe { scan_isolated_avx2(part, bases, &mut last_end, &mut min_next, output) })
+        else {
+            return false;
+        };
+        offset = done;
+    }
+    for at in offset..part.len() {
+        if part[at] != bases[at] {
+            if at < min_next {
+                return false;
+            }
+            if at > last_end {
+                push_run_len(output, EditOperation::Match, (at - last_end) as u64);
+            }
+            push_run_len(output, EditOperation::Substitution, 1);
+            (last_end, min_next) = (at + 1, at + 16);
+        }
+    }
+    if part.len() > last_end {
+        push_run_len(output, EditOperation::Match, (part.len() - last_end) as u64);
+    }
+    true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_isolated_avx2(
+    part: &[u8],
+    bases: &[u8],
+    last_end: &mut usize,
+    min_next: &mut usize,
+    output: &mut Vec<EditRun>,
+) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let (len, qp, cp) = (part.len(), part.as_ptr(), bases.as_ptr());
+    let mut offset = 0usize;
+    while offset + 32 <= len {
+        // SAFETY: `offset + 32 <= len == part.len() == bases.len()`.
+        let (qv, cv) = unsafe {
+            (
+                _mm256_loadu_si256(qp.add(offset).cast()),
+                _mm256_loadu_si256(cp.add(offset).cast()),
+            )
+        };
+        let mut diff = !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(qv, cv)) as u32);
+        while diff != 0 {
+            let at = offset + diff.trailing_zeros() as usize;
+            diff &= diff - 1;
+            if at < *min_next {
+                return None;
+            }
+            if at > *last_end {
+                push_run_len(output, EditOperation::Match, (at - *last_end) as u64);
+            }
+            push_run_len(output, EditOperation::Substitution, 1);
+            (*last_end, *min_next) = (at + 1, at + 16);
+        }
+        offset += 32;
+    }
+    Some(offset)
+}
+
+fn occurrences_scalar(span: &[u8], word: &[u8; 12], clean: bool) -> usize {
+    let windows = span.array_windows::<12>();
+    if clean {
+        windows.filter(|&other| other == word).take(2).count()
+    } else {
+        windows
+            .filter(|other| other.eq_ignore_ascii_case(word))
+            .take(2)
+            .count()
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn occurrences_avx2(span: &[u8], word: &[u8; 12], clean: bool) -> usize {
+    use std::arch::x86_64::*;
+    let limit = span.len() - 12;
+    let first = _mm256_set1_epi8(word[0] as i8);
+    let last = _mm256_set1_epi8(word[11] as i8);
+    let upper_mask = _mm256_set1_epi8(!0x20u8 as i8);
+    let ptr = span.as_ptr();
+    let mut count = 0usize;
+    let mut offset = 0usize;
+    while offset + 32 <= limit + 1 {
+        // SAFETY: `offset + 31 + 11 <= span.len() - 1` keeps both 32-byte loads in bounds.
+        let (mut head, mut tail) = unsafe {
+            (
+                _mm256_loadu_si256(ptr.add(offset).cast()),
+                _mm256_loadu_si256(ptr.add(offset + 11).cast()),
+            )
+        };
+        if !clean {
+            head = _mm256_and_si256(head, upper_mask);
+            tail = _mm256_and_si256(tail, upper_mask);
+        }
+        let both = _mm256_and_si256(
+            _mm256_cmpeq_epi8(head, first),
+            _mm256_cmpeq_epi8(tail, last),
+        );
+        let mut mask = _mm256_movemask_epi8(both) as u32;
+        while mask != 0 {
+            let at = offset + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let slice = &span[at..at + 12];
+            let matched = if clean {
+                slice == word
+            } else {
+                slice.eq_ignore_ascii_case(word)
+            };
+            if matched {
+                count += 1;
+                if count == 2 {
+                    return 2;
+                }
+            }
+        }
+        offset += 32;
+    }
+    if offset <= limit {
+        count += occurrences_scalar(&span[offset..], word, clean);
+    }
+    count.min(2)
 }
 
 /// Within a run, both the score and the diagonal are monotone. Strictly positive proper
