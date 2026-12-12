@@ -735,7 +735,7 @@ impl PackedSequence {
     /// Phase-normalized 2-bit hash of a clean packed window, independent of `.jamseq` alignment.
     pub(crate) fn packed_window_hash(&self, contig: usize, range: Range<u64>) -> Option<u64> {
         use std::hash::Hasher;
-        let len = (range.end - range.start) as usize;
+        let len = usize::try_from(range.end.checked_sub(range.start)?).ok()?;
         self.with_packed(contig, range, |offset, span| {
             let mut hasher = crate::fast_hasher();
             PackedWords::new(&span, offset, len).for_each(|word| hasher.write_u64(word));
@@ -750,26 +750,20 @@ impl PackedSequence {
         other: &Self,
         right: (usize, Range<u64>),
     ) -> Option<bool> {
-        let len = (left.1.end - left.1.start) as usize;
-        if len != (right.1.end - right.1.start) as usize {
+        let len = left.1.end.checked_sub(left.1.start)?;
+        if len != right.1.end.checked_sub(right.1.start)? {
             return Some(false);
         }
+        let len = usize::try_from(len).ok()?;
         self.with_packed(left.0, left.1, |offset_a, span_a| {
             other.with_packed(right.0, right.1.clone(), |offset_b, span_b| {
-                (offset_a == offset_b && span_a == span_b)
-                    || (PackedWords::new(&span_a, offset_a, len)
-                        .eq(PackedWords::new(&span_b, offset_b, len))
-                        && match &span_a {
-                            PackedSpan::Mapped(bytes) => {
-                                bytes.chunks(BLOCK_BYTES as usize).all(|chunk| {
-                                    let split = chunk.len().saturating_sub(4);
-                                    chunk.len() >= 4
-                                        && crc32fast::hash(&chunk[..split]).to_le_bytes()
-                                            == chunk[split..]
-                                })
-                            }
-                            PackedSpan::Cached(_) => true,
-                        })
+                if offset_a == offset_b && span_a == span_b {
+                    return span_a.verified();
+                }
+                PackedWords::new(&span_a, offset_a, len)
+                    .eq(PackedWords::new(&span_b, offset_b, len))
+                    && span_a.verified()
+                    && span_b.verified()
             })
         })
         .flatten()
@@ -981,5 +975,16 @@ mod tests {
             0xff;
         let bad = PackedSequence::open(Arc::new(slice), shard.contig_table(1).unwrap());
         assert_eq!(equal(&bad, 1..17_001), Some(false));
+        let damaged = (0, 1..17_001);
+        assert_eq!(
+            base.packed_windows_equal((0, 0..17_000), &bad, damaged.clone()),
+            Some(false)
+        );
+        assert_eq!(
+            bad.packed_windows_equal(damaged.clone(), &bad, damaged),
+            Some(false)
+        );
+        assert_eq!(base.packed_window_hash(0, 0..17_038), None);
+        assert_eq!(base.packed_window_hash(0, 17_037..u64::MAX), None);
     }
 }

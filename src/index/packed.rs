@@ -573,15 +573,18 @@ impl PackedSequence {
     }
 
     /// Borrow complete mapped blocks, including checksums, and the window's offset in them.
-    /// Only clean windows with identical packed bytes and offsets can share a verified read.
+    /// Mapped blocks still need verification before their bases can be trusted.
     pub(crate) fn with_packed<T>(
         &self,
         contig: usize,
         range: Range<u64>,
         mut visit: impl FnMut(u64, PackedSpan<'_>) -> T,
     ) -> Option<T> {
-        let start = self.contig_range(contig).ok()?.start;
-        let absolute = start + range.start..start + range.end;
+        let bounds = self.contig_range(contig).ok()?;
+        if range.is_empty() || range.end > bounds.end - bounds.start {
+            return None;
+        }
+        let absolute = bounds.start + range.start..bounds.start + range.end;
         if self.table.runs_in(absolute.clone()).next().is_some() {
             return None;
         }
@@ -848,6 +851,15 @@ fn name_weight(names: &[Vec<u8>]) -> usize {
 pub(crate) enum PackedSpan<'a> {
     Mapped(&'a [u8]),
     Cached(Vec<Arc<[u8]>>),
+}
+
+impl PackedSpan<'_> {
+    pub(super) fn verified(&self) -> bool {
+        match self {
+            Self::Mapped(bytes) => verify_blocks(bytes).is_ok(),
+            Self::Cached(_) => true,
+        }
+    }
 }
 
 struct ColdBlock<'a> {
