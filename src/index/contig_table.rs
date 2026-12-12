@@ -1,6 +1,6 @@
 //! The block-indexed contig table of one entry: where each contig starts (in 256-contig varint
 //! blocks with fixed checkpoints) and the runs of bytes other than A, C, G and T. It lives in the
-//! entry's packed sequence immediately after the header page.
+//! entry's packed sequence after the name-block ends of the header page.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 

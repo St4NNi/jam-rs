@@ -321,7 +321,8 @@ impl Shard {
         let (record, sequence) = self.packed_record(entry)?;
         let file = self.files.sequence(sequence.file)?;
         let source = SliceSource::new(file, sequence.range())?;
-        let table = packed::read_table_sized(&source, sequence.table_bytes).map(|(t, _)| t)?;
+        let sized = packed::read_table_sized(&source, record.contigs, sequence.table_bytes);
+        let table = sized.map(|(table, _)| table)?;
         if table.contig_count() as u64 != record.contigs
             || table.bases() != record.bases
             || table.encoded_bytes() != sequence.table_bytes
@@ -365,7 +366,8 @@ impl Shard {
             // Re-validate the header on first read so stale S3 objects or corrupt headers surface.
             return Ok(PackedSequence::open(Arc::new(source), table));
         }
-        let (table, name_ends) = packed::read_table_sized(&source, sequence.table_bytes)?;
+        let (table, name_ends) =
+            packed::read_table_sized(&source, record.contigs, sequence.table_bytes)?;
         if table.contig_count() as u64 != record.contigs
             || table.bases() != record.bases
             || table.encoded_bytes() != sequence.table_bytes
@@ -396,7 +398,8 @@ impl Shard {
             return;
         };
         if let Ok(source) = SliceSource::new(file, sequence.range()) {
-            packed::will_need_bases(&source, record.bases, sequence.table_bytes, ranges);
+            let (contigs, bases) = (record.contigs, record.bases);
+            packed::will_need_bases(&source, contigs, bases, sequence.table_bytes, ranges);
         }
     }
 

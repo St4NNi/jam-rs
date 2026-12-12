@@ -116,7 +116,7 @@ pub struct SequenceRecord {
     pub offset: u64,
     /// Bytes of the packed sequence.
     pub bytes: u64,
-    /// Bytes of the block-indexed contig table stored after the header page.
+    /// Bytes of the block-indexed contig table stored after the name-block ends.
     pub table_bytes: u64,
     /// SHA-256 digest of those bytes, lower case hex.
     pub sha256: String,
