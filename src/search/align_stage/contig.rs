@@ -10,7 +10,7 @@ use super::{
     AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, EntryAnchors, Limit,
     PreparedQuery, SearchControl, WindowWorkspace, chains, walks,
 };
-use crate::align::{Alignment, Interval};
+use crate::align::{Alignment, ChainAlignCache, Interval};
 use crate::decide::DecisionRule;
 use crate::decide::Fragment;
 use crate::index::PackedSequence;
@@ -49,6 +49,7 @@ pub(super) struct ContigJob<'a> {
     pub config: &'a AlignStageConfig,
     pub rule: &'a DecisionRule,
     pub precomputed: Option<EntryAnchors<'a>>,
+    pub cache: Option<&'a ChainAlignCache>,
     pub control: SearchControl<'a>,
 }
 
@@ -83,6 +84,7 @@ impl<'a> ContigJob<'a> {
             config,
             rule,
             precomputed,
+            cache: None,
             control,
         })
     }

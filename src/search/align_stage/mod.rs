@@ -101,19 +101,21 @@ pub(super) fn resident_cell_budget(memory_budget: u64, threads: usize) -> usize 
 #[derive(Default)]
 pub struct AlignStageWorkspace {
     idle: OnceLock<Vec<Mutex<Vec<WindowWorkspace>>>>,
-    cache: ChainAlignCache,
+    cache: OnceLock<ChainAlignCache>,
 }
 
 impl AlignStageWorkspace {
-    /// Returns the shared bounded chain-alignment cache of this stage-3 workspace.
-    pub(crate) fn chain_cache(&self) -> &ChainAlignCache {
-        &self.cache
+    /// Small searches rarely reuse enough chains to pay for hashing each contig.
+    pub(super) fn chain_cache(&self, candidates: usize) -> Option<&ChainAlignCache> {
+        (candidates >= 512).then(|| self.cache.get_or_init(ChainAlignCache::default))
     }
 
     /// Drops cached chain alignments when reusing this workspace across unrelated searches.
     #[allow(dead_code)]
     pub(crate) fn clear_cache(&self) {
-        self.cache.clear();
+        if let Some(cache) = self.cache.get() {
+            cache.clear();
+        }
     }
 
     /// Runs `work` with buffers that no other thread uses meanwhile.
@@ -235,6 +237,7 @@ pub fn align_entry(
             control,
         },
         None,
+        None,
     )
 }
 
@@ -243,9 +246,10 @@ pub fn align_entry(
 /// dense walks are aligned per window; a window grows while an alignment reaches its edge.
 /// With `kept`, the contigs it holds from the try before are not aligned again, and when the
 /// entry passes a limit it gets the fragments of the contigs that did not.
-pub fn align_packed_entry(
+pub(super) fn align_packed_entry(
     request: &EntryRequest<'_>,
     kept: Option<&mut KeptContigs>,
+    cache: Option<&ChainAlignCache>,
 ) -> Result<AlignedEntry, AlignStageError> {
     let EntryRequest {
         packed,
@@ -257,7 +261,7 @@ pub fn align_packed_entry(
     } = *request;
     let required = rule.min_query_coverage.required_bases(query.length());
     // An entry whose fragments cannot reach the coverage is decided without them.
-    let (fragments, work, limited) = request.fragments(Some(required), kept, None)?;
+    let (fragments, work, limited) = request.fragments(Some(required), kept, None, cache)?;
     let fragments = fragments.unwrap_or_default();
     control.check()?;
     let contig_length = |contig: u32| {
@@ -327,7 +331,8 @@ pub(crate) fn fragments_with_anchors(
     request: &EntryRequest<'_>,
     precomputed: Option<EntryAnchors<'_>>,
 ) -> Result<(Vec<Fragment>, AlignWork, Option<Limited>), AlignStageError> {
-    let (fragments, work, limited) = request.fragments(None, None, precomputed)?;
+    // Screens already deduplicate windows before requesting fragments.
+    let (fragments, work, limited) = request.fragments(None, None, precomputed, None)?;
     Ok((fragments.unwrap_or_default(), work, limited))
 }
 
@@ -388,6 +393,7 @@ impl EntryRequest<'_> {
         required: Option<u64>,
         mut kept: Option<&mut KeptContigs>,
         precomputed: Option<EntryAnchors<'_>>,
+        cache: Option<&ChainAlignCache>,
     ) -> Result<EntryFragments, AlignStageError> {
         let config = self.config;
         config.validate()?;
@@ -411,6 +417,7 @@ impl EntryRequest<'_> {
             &mut work,
             required,
             precomputed,
+            cache,
         );
         if !reached {
             return Ok((None, work, None));
@@ -513,6 +520,7 @@ impl EntryRequest<'_> {
     /// Aligns the prepared `rounds` in batches, contigs that may still grow first, then those
     /// that reach the most query bases, and puts the result of each and the bytes it needed in
     /// place. False when the entry stops, as the contigs fall short of `required` query bases.
+    #[allow(clippy::too_many_arguments)]
     fn align_batches(
         &self,
         rounds: &mut [Option<PreparedContig>],
@@ -521,6 +529,7 @@ impl EntryRequest<'_> {
         work: &mut AlignWork,
         required: Option<u64>,
         precomputed: Option<EntryAnchors<'_>>,
+        cache: Option<&ChainAlignCache>,
     ) -> bool {
         let (config, workspace, control) = (self.config, self.workspace, self.control);
         let windows = &self.located.alignment_windows;
@@ -547,7 +556,8 @@ impl EntryRequest<'_> {
                     .check()
                     .map_err(AlignStageError::from)
                     .and_then(|()| self.job(windows[at].contig, precomputed))
-                    .and_then(|job| {
+                    .and_then(|mut job| {
+                        job.cache = cache;
                         job.finish(contig_round, workspace, &mut fragments, &mut contig_work)
                     });
                 let bytes = fragments.needed();

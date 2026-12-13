@@ -141,6 +141,7 @@ fn short_entries_stop() {
                     control: no_stop(),
                 },
                 None,
+                None,
             )
             .unwrap();
             let (fragments, all_work, _) = entry_fragments(&EntryRequest {

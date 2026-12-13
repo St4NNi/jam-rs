@@ -5,9 +5,9 @@
 use super::{AlignStageConfig, AlignStageError, AlignWork, PreparedQuery, SearchControl};
 use crate::align::{
     AlignmentError, Anchor, Chain, DenseWalks, Walk, chains_with_anchors, dense_walks,
-    find_packed_anchors, forward_extent,
+    forward_extent,
 };
-use crate::index::{BLOCK_BYTES, PackedSequence, PackedSpan};
+use crate::index::PackedSequence;
 use std::mem::size_of;
 use std::ops::Range;
 
@@ -110,41 +110,11 @@ pub(super) fn prepare_window(
     let stopped = || control.check().is_err();
     let (dense_bytes, examined) = (config.max_dense_bytes, config.max_examined);
     let anchors = &mut buffers.anchors;
-    let scan_packed = |anchors: &mut Vec<Anchor>, above, expected| {
-        if precomputed_anchors.is_some() || query.table.circular() || query.table.is_periodic() {
-            return false;
-        }
-        // The window read checked each block. Exclude its trailing CRC from the scanner.
-        packed
-            .with_packed(contig as usize, range.clone(), |offset, span| {
-                let chunks: Vec<_> = match &span {
-                    PackedSpan::Mapped(bytes) => bytes
-                        .chunks(BLOCK_BYTES as usize)
-                        .map(|block| &block[..block.len() - 4])
-                        .collect(),
-                    PackedSpan::Cached(blocks) => blocks
-                        .iter()
-                        .map(|block| &block[..block.len() - 4])
-                        .collect(),
-                };
-                find_packed_anchors(
-                    &query.table,
-                    &chunks,
-                    offset as usize,
-                    bases.len(),
-                    anchors,
-                    above,
-                    expected,
-                );
-            })
-            .is_some()
-    };
     let (found, anchor_count) = match chains_with_anchors(
         &query.table,
         &bases,
         anchors,
         precomputed_anchors,
-        scan_packed,
         dense_bytes,
         examined,
         &stopped,
@@ -312,6 +282,8 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(window.chains, expected.chains);
+                assert_eq!(window.range(), range);
+                assert_eq!(work.bases_read, range.end - range.start);
                 assert_eq!(buffers.anchors, anchors);
                 assert_eq!(work.anchors, anchors.len() as u64);
             }

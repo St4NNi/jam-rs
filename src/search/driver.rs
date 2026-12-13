@@ -28,7 +28,7 @@ use super::sketch_stage::{
 };
 use super::times::{PartStart, PartTime, SearchTimes};
 use crate::FastMap;
-use crate::align::Interval;
+use crate::align::{ChainAlignCache, Interval};
 use crate::decide::DecisionRule;
 use crate::index::{PackedSequence, SeedFile, SeedLocation, Shard, StoredSeed};
 use crate::loss::{MaxMiss, MissModel};
@@ -1014,7 +1014,7 @@ impl<'a> Searcher<'a> {
                 names: names.as_ref().map(|queue| (queue, self.shard())),
                 config,
                 prepared,
-                workspace: &self.workspace,
+                cache: None,
                 control,
                 events,
                 low_complexity,
@@ -1126,6 +1126,14 @@ impl<'a> Searcher<'a> {
         if config.last_stage == SearchStage::Sketch {
             return summary;
         }
+        let request = &Request {
+            cache: if config.last_stage == SearchStage::Align {
+                self.workspace.chain_cache(sketch.candidates.len())
+            } else {
+                None
+            },
+            ..*request
+        };
         if !sketch.candidates.is_empty()
             && request
                 .shared
@@ -1677,10 +1685,11 @@ impl<'a> Searcher<'a> {
                 located,
                 config: &request.config.align,
                 rule: &request.config.rule,
-                workspace: request.workspace,
+                workspace: &self.workspace,
                 control: request.control,
             },
             kept,
+            request.cache,
         );
         let dropped = |reason| EntryEvent::Dropped {
             entry: located.entry,
@@ -1792,6 +1801,7 @@ impl Searcher<'_> {
                     control,
                 },
                 kept,
+                None,
             );
             let aligned = match aligned {
                 Ok(aligned) => aligned,
@@ -1922,8 +1932,8 @@ struct Request<'a> {
     config: &'a SearchConfig,
     /// The query prepared lazily for stage 3, when the search goes that far.
     prepared: Option<LazyPrepared<'a>>,
-    /// The buffers of stage 3, lent to the threads that align windows.
-    workspace: &'a AlignStageWorkspace,
+    /// Reused across entries and limit raises of a large search.
+    cache: Option<&'a ChainAlignCache>,
     control: SearchControl<'a>,
     events: &'a SyncSender<EntryEvent>,
     /// Query bases in low-complexity stretches.

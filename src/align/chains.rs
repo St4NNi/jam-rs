@@ -86,7 +86,6 @@ pub fn window_chains(
         window,
         scratch,
         None,
-        |_, _, _| false,
         periodic_bytes,
         max_examined,
         stopped,
@@ -96,13 +95,11 @@ pub fn window_chains(
 
 /// As `window_chains`, reusing valid full-window `precomputed` anchors to avoid rescanning, and
 /// returning both `WindowChains` and the anchor count of the window.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn chains_with_anchors(
     table: &QueryTable,
     window: &[u8],
     scratch: &mut Vec<Anchor>,
     precomputed: Option<&[Anchor]>,
-    scan_packed: impl FnOnce(&mut Vec<Anchor>, Option<usize>, usize) -> bool,
     periodic_bytes: usize,
     max_examined: u64,
     stopped: &dyn Fn() -> bool,
@@ -152,9 +149,7 @@ pub(crate) fn chains_with_anchors(
     // shrunk, so it neither changes the cut nor holds memory beyond the budget.
     let budget = anchor_budget(table, window);
     scratch.shrink_to(budget.expected);
-    if !scan_packed(scratch, budget.above, budget.expected) {
-        find_anchors(table, window, scratch, budget.above, budget.expected);
-    }
+    find_anchors(table, window, scratch, budget.above, budget.expected);
     let mut chains = Vec::new();
     let split = scratch.partition_point(|anchor| anchor.strand == Strand::Forward);
     let mut examined = Examined::new(max_examined, stopped);

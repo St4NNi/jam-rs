@@ -723,6 +723,9 @@ mod ceph {
 
     impl LocalFile {
         pub(super) fn read_ceph_ranges(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
+            if inline_ranges(ranges) {
+                return self.read_ranges_fallback(ranges);
+            }
             static START: Once = Once::new();
             static POOL: CephPool = CephPool {
                 queue: Mutex::new(Queue {
@@ -760,6 +763,11 @@ mod ceph {
             drop(wait);
             lock(&job.error).take().map_or(Ok(()), Err)
         }
+    }
+
+    // Waking pool workers costs more than reading a few small cached ranges inline.
+    fn inline_ranges(ranges: &[(u64, &mut [u8])]) -> bool {
+        ranges.len() < 4 && ranges.iter().map(|(_, buf)| buf.len()).sum::<usize>() < 128 << 10
     }
 
     impl CephPool {
@@ -836,6 +844,17 @@ mod ceph {
                     .unwrap_or_else(PoisonError::into_inner);
             }
         }
+    }
+
+    #[test]
+    fn inline_limits() {
+        let mut bytes = vec![0; 128 << 10];
+        let (first, last) = bytes.split_at_mut(64 << 10);
+        assert!(inline_ranges(&[(0, first), (1, &mut last[1..])]));
+        assert!(!inline_ranges(&[(0, first), (1, last)]));
+        let ranges: Vec<_> = bytes.chunks_mut(1024).take(4).map(|buf| (0, buf)).collect();
+        assert!(inline_ranges(&ranges[..3]));
+        assert!(!inline_ranges(&ranges));
     }
 }
 

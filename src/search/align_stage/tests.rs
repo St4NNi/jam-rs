@@ -641,6 +641,15 @@ fn insertion_deletion_sides() {
     }
 }
 
+#[test]
+fn cache_candidate_limit() {
+    let workspace = AlignStageWorkspace::default();
+    assert!(workspace.chain_cache(511).is_none());
+    assert!(workspace.cache.get().is_none());
+    assert!(workspace.chain_cache(512).is_some());
+    assert!(workspace.chain_cache(100).is_none());
+}
+
 /// A packed sequence source that sets the stop flag when it is first read after `armed`.
 struct StopOnRead {
     file: SliceSource,
@@ -706,6 +715,7 @@ fn stop_between_windows() {
                 workspace: &AlignStageWorkspace::default(),
                 control,
             },
+            None,
             None,
         )
     });
@@ -880,6 +890,7 @@ fn kept_lists_charged_same() {
                 control: no_stop(),
             },
             Some(kept),
+            None,
         );
         let passed = tried.err().and_then(|error| error.passed_limit());
         assert!(matches!(passed, Some((Limit::WindowBases, _))));
@@ -914,6 +925,7 @@ fn kept_lists_charged_same() {
                 control: no_stop(),
             },
             Some(&mut kept),
+            None,
         );
         let fresh = fresh(&located, &config);
         assert_eq!(again.is_ok(), fresh.is_ok(), "{limit} of {total}");

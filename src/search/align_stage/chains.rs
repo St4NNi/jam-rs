@@ -44,7 +44,7 @@ pub(super) fn align_chains(
     let resident_cells = resident_cell_budget(config.memory_budget, threads);
     if parts.len() < PARALLEL_CHAINS_FROM || threads <= 1 {
         for part in parts {
-            align_with_leftovers(job, window, output, workspace, pool, part, length)?;
+            align_with_leftovers(job, window, output, workspace, part, length)?;
         }
         return Ok(());
     }
@@ -70,7 +70,7 @@ pub(super) fn align_chains(
                         &job.query.table,
                         config.band,
                         &mut buffers.alignment,
-                        Some(pool.chain_cache()),
+                        job.cache,
                         length,
                     )
                 }))
@@ -94,12 +94,12 @@ pub(super) fn align_chains(
                     &job.query.table,
                     config.band,
                     workspace,
-                    Some(pool.chain_cache()),
+                    job.cache,
                     length,
                 )?,
             };
             if let Some(rest) = record_alignment(job, window, output, part, aligned)? {
-                align_with_leftovers(job, window, output, workspace, pool, rest, LEFTOVER_REACH)?;
+                align_with_leftovers(job, window, output, workspace, rest, LEFTOVER_REACH)?;
             }
         }
     }
@@ -112,7 +112,6 @@ fn align_with_leftovers(
     window: &PreparedWindow,
     output: &mut WindowOutput,
     workspace: &mut AlignmentWorkspace,
-    pool: &AlignStageWorkspace,
     first: Chain,
     first_reach: u64,
 ) -> Result<(), AlignStageError> {
@@ -135,7 +134,7 @@ fn align_with_leftovers(
             &job.query.table,
             config.band,
             workspace,
-            Some(pool.chain_cache()),
+            job.cache,
             reach,
         )?;
         if let Some(rest) = record_alignment(job, window, output, &part, aligned)? {
@@ -267,13 +266,15 @@ mod tests {
         let shard = crate::test_support::test_shard(directory.path(), &[vec![bases]]);
         let packed = shard.packed(0).unwrap();
         let rule = DecisionRule::default();
-        let job = ContigJob::new(&packed, 0, &prepared, &config, &rule, None, no_stop()).unwrap();
-        let run = |threads: usize| {
+        let run = |threads: usize, candidates| {
             let pool = rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
                 .unwrap();
             let shared = AlignStageWorkspace::default();
+            let mut job =
+                ContigJob::new(&packed, 0, &prepared, &config, &rule, None, no_stop()).unwrap();
+            job.cache = shared.chain_cache(candidates);
             let mut ws = AlignmentWorkspace::default();
             let mut output = WindowOutput {
                 span: window.range(),
@@ -287,9 +288,9 @@ mod tests {
                 .unwrap();
             (output.fragments, output.work, output.span, output.grown)
         };
-        let seq = run(1);
-        let par = run(4);
-        assert_eq!(par, seq);
+        let seq = run(1, 511);
+        assert_eq!(run(4, 511), seq);
+        assert_eq!(run(4, 512), seq);
         assert!(seq.0.len() >= 24, "{}", seq.0.len());
     }
 }
