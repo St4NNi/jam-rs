@@ -506,7 +506,7 @@ impl<'a> LocalRun<'a> {
     ) -> Result<usize, CliError> {
         let (name, sequence) = &batch[index];
         sink.totals = QueryTotals::new(name);
-        let query = Query { name, sequence };
+        let query = Query::new(name, sequence, self.args.deadline);
         let (start, beside) = (
             self.config.align.memory_budget,
             self.active.load(Ordering::Relaxed),
@@ -698,7 +698,7 @@ impl<'a> LocalRun<'a> {
             self.active.fetch_add(1, Ordering::Relaxed);
             let index = first + offset;
             let (name, sequence) = &batch[index];
-            let query = Query { name, sequence };
+            let query = Query::new(name, sequence, self.args.deadline);
             let prepared = kmers_of(index);
             let shared = self.share(sequence, together, &prepared);
             let mut results = Vec::new();
@@ -963,6 +963,17 @@ fn note_limits(query: &str, shard: &str, summary: &SearchSummary) -> usize {
 struct Query<'a> {
     name: &'a str,
     sequence: &'a [u8],
+    deadline: Option<Instant>,
+}
+
+impl<'a> Query<'a> {
+    fn new(name: &'a str, sequence: &'a [u8], seconds: Option<f64>) -> Self {
+        Self {
+            name,
+            sequence,
+            deadline: seconds.map(|seconds| Instant::now() + Duration::from_secs_f64(seconds)),
+        }
+    }
 }
 
 /// Searches `query` in one shard, with the held seed keys of a shared pass and the parts that the
@@ -978,9 +989,7 @@ fn search_one(
 ) -> Result<SearchSummary, CliError> {
     let stop = AtomicBool::new(false);
     let control = SearchControl {
-        deadline: args
-            .deadline
-            .map(|seconds| Instant::now() + Duration::from_secs_f64(seconds)),
+        deadline: query.deadline,
         stop: &stop,
     };
     let (sender, receiver) = sync_channel(EVENT_QUEUE);
@@ -1682,6 +1691,32 @@ mod tests {
             .collect();
         lines.sort_unstable();
         lines
+    }
+
+    #[test]
+    fn shared_query_deadline() {
+        use super::{Query, Searcher, Shard, search_one};
+        use crate::search::{Completion, Stopped};
+        let directory = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let (paths, queries) = queries_and_shards(directory.path(), &[second.path()], false);
+        let mut args = search_args(&paths, &queries, "1", &directory.path().join("out"));
+        args.deadline = Some(3600.0);
+        let sequence = random_bases(&mut rng(19), 2000);
+        let mut query = Query::new("one", &sequence, args.deadline);
+        query.deadline = Some(std::time::Instant::now());
+        for path in paths {
+            let shard = Shard::open(&path).unwrap();
+            let searcher = Searcher::new(&shard).unwrap();
+            let parts = (None, None, BatchParts::default());
+            let config = SearchConfig::default();
+            let fail = |_| panic!("expired query ran");
+            let summary = search_one(&args, None, &searcher, &config, &query, parts, fail).unwrap();
+            assert!(matches!(
+                summary.completion,
+                Completion::Stopped(Stopped::Deadline)
+            ));
+        }
     }
 
     #[test]

@@ -83,8 +83,7 @@ struct ServerState {
     peer_pool: Arc<PeerPool>,
     /// The settings a client cannot choose, such as threads, and the defaults of the others.
     config: SearchConfig,
-    /// Dynamic stage-3 memory budget provider; when set, overrides `config.align.memory_budget`
-    /// per request using live cgroup/host room.
+    /// Live cgroup/host room can reduce the retry allowance of each running slot.
     budget: Option<MemoryBudgetFn>,
     /// Permits usable by any search (size `searches - fast_permits`).
     general: Arc<Semaphore>,
@@ -232,6 +231,16 @@ impl Server {
         self
     }
 
+    // Each running lane permit reserves one fixed share until compute stops.
+    // Live pressure can shrink a share, but idle lanes cannot lend theirs.
+    pub(super) fn retry_budget(&self, active: usize) -> u64 {
+        let share = self.state.config.align.memory_budget;
+        self.state
+            .budget
+            .as_ref()
+            .map_or(share, |budget| share.min(budget(active)))
+    }
+
     /// Starts answering on the endpoint. `Router::shutdown` stops it.
     pub fn spawn(self) -> Router {
         let endpoint = self.state.endpoint.clone();
@@ -242,7 +251,7 @@ impl Server {
 
     /// Acquires a running permit, allowing small queries to use either the general lane or the
     /// reserved fast lane while large queries use only the general lane.
-    async fn acquire_lane(
+    pub(super) async fn acquire_lane(
         &self,
         is_fast: bool,
     ) -> Result<(OwnedSemaphorePermit, bool), ServiceError> {
@@ -391,9 +400,7 @@ impl Server {
             .deadline_ms
             .map(|ms| Instant::now() + Duration::from_millis(ms));
         let (active, active_guard) = ActiveGuard::enter(&self.state.active);
-        if let Some(budget) = &self.state.budget {
-            config.align.memory_budget = budget(active);
-        }
+        config.align.memory_budget = self.retry_budget(active);
         config.pause_tables_on_raise = active <= 1;
         // Run inside the dedicated `steal_pool` (which already honors `config.threads`).
         config.threads = 0;
@@ -484,9 +491,7 @@ impl Server {
             None => waiting.await?,
         };
         let (active, active_guard) = ActiveGuard::enter(&self.state.active);
-        if let Some(budget) = &self.state.budget {
-            config.align.memory_budget = budget(active);
-        }
+        config.align.memory_budget = self.retry_budget(active);
         // Avoid flushing the shared contig-table cache while other searches run concurrently.
         config.pause_tables_on_raise = active <= 1;
         let pool = if self.state.fast_pool.is_some() && (used_fast_lane || (is_fast && active > 1))

@@ -10,12 +10,13 @@ use super::events::DropReason;
 use super::located::{ContigWindows, LocatedEntry};
 use super::query::QueryKmers;
 use super::sketch_stage::{FoundSeeds, PossibleEntry, SketchOutcome};
-use crate::FastMap;
 use crate::index::{PackedSequence, SeedFile, SeedLocation, Shard, StoredSeed};
 use crate::storage::ReadCost;
+use crate::{FastMap, FastSet};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// Seeds whose seed locations one parallel step reads.
@@ -127,8 +128,31 @@ pub fn locate_entry(
     workspace: &mut LocateWorkspace,
     work: &mut LocateWork,
 ) -> Result<LocateOutcome, SearchError> {
+    locate_hits(
+        shard,
+        request,
+        possible,
+        Hits::Ready(locations),
+        workspace,
+        work,
+    )
+}
+
+pub(super) enum Hits<'a> {
+    Ready(&'a [(u32, SeedLocation)]),
+    Stream(&'a FoundSeeds, SearchControl<'a>, &'a [(u32, SeedLocation)]),
+}
+
+pub(super) fn locate_hits(
+    shard: &Shard,
+    request: &LocateRequest<'_>,
+    possible: &PossibleEntry,
+    hits: Hits<'_>,
+    workspace: &mut LocateWorkspace,
+    work: &mut LocateWork,
+) -> Result<LocateOutcome, SearchError> {
     let started = Instant::now();
-    let outcome = locate(shard, request, possible, locations, workspace);
+    let outcome = locate(shard, request, possible, hits, workspace, work);
     work.entries += 1;
     work.seconds += started.elapsed().as_secs_f64();
     match &outcome {
@@ -150,17 +174,48 @@ fn locate(
     shard: &Shard,
     request: &LocateRequest<'_>,
     possible: &PossibleEntry,
-    locations: &[(u32, SeedLocation)],
+    hits: Hits<'_>,
     workspace: &mut LocateWorkspace,
+    work: &mut LocateWork,
 ) -> Result<LocateOutcome, SearchError> {
     workspace.packed = None;
     let LocateWorkspace {
         positions, bins, ..
     } = workspace;
+    positions.clear();
+    bins.clear();
+    let locations = match hits {
+        Hits::Ready(locations) => locations,
+        Hits::Stream(found, control, extra) => {
+            // Coverage needs each matching seed once and windows need only distinct bins.
+            let file = shard.seed_file();
+            let mut input = slice_seeds(file, request, found, std::slice::from_ref(possible));
+            input
+                .stored
+                .sort_unstable_by_key(|(s, _)| (s.overflow, s.bucket, s.place));
+            let mut seen = FastSet::default();
+            for chunk in locate_chunks(file, &input.stored, 1) {
+                control.check()?;
+                work.lookups += visit_chunk(
+                    file,
+                    found,
+                    chunk,
+                    &input.slots,
+                    &input.by_entry,
+                    |_, seed, part, range| {
+                        positions.extend_from_slice(request.query.positions(seed));
+                        work.seed_locations += range.end - range.start;
+                        seen.extend(range.map(|index| part.location_at(index)));
+                    },
+                )?;
+            }
+            bins.extend(seen);
+            extra
+        }
+    };
     let (coverage_bound, containment_estimate) = if workspace.screen {
         (0, 0.0)
     } else {
-        positions.clear();
         for same in locations.chunk_by(|a, b| a.0 == b.0) {
             positions.extend_from_slice(request.query.positions(same[0].0));
         }
@@ -175,10 +230,9 @@ fn locate(
             request.query.containment_estimate(positions.len() as u64),
         )
     };
-    if locations.is_empty() {
+    if locations.is_empty() && bins.is_empty() {
         return Ok(LocateOutcome::Dropped(DropReason::NoSeedHits));
     }
-    bins.clear();
     bins.extend(locations.iter().map(|(_, location)| location.bin));
     bins.sort_unstable();
     bins.dedup();
@@ -246,9 +300,8 @@ pub(crate) fn ahead_bytes(cache_ram: Option<u64>) -> u64 {
     cache_ram.map_or(u64::MAX, |ram| (ram / AHEAD_SHARE).max(MIN_AHEAD))
 }
 
-/// Default budget of `(candidate, frequent_seed)` pairs held across a multi-slice frequent-seed
-/// locator pass before splitting into smaller super-slices (~96 MiB worst case at 12 B/location).
-pub(super) const DEFAULT_FREQUENT_PAIR_BUDGET: usize = 8_000_000;
+/// Maximum decoded locations across a group and its current slice.
+pub(super) const LOCATION_LIMIT: usize = 8_000_000;
 
 /// Prefetches all main and overflow locator buckets referenced by `stored` (which must be sorted
 /// by `(overflow, bucket, place)`) in one coalesced batch before parallel chunk reads begin.
@@ -491,15 +544,15 @@ fn collect_by_candidate(
 
 /// Reads the seed locations of `frequent_seeds` once for all `candidates` in a super-slice and
 /// returns them partitioned into one `Vec<EntryLocations>` per `slice_size` slice.
-pub(super) fn read_frequent_locations_by_slice(
+pub(super) fn frequent_locations(
     seed_file: &SeedFile,
     frequent_seeds: &[u32],
     found: &FoundSeeds,
     candidates: &[PossibleEntry],
-    slice_size: usize,
+    (slice_size, limit): (usize, usize),
     control: SearchControl<'_>,
     work: &mut LocateWork,
-) -> Result<Vec<Vec<EntryLocations>>, SearchError> {
+) -> Result<Option<Vec<Vec<EntryLocations>>>, SearchError> {
     let slice_size = slice_size.max(1);
     let num_slices = candidates.len().div_ceil(slice_size);
     let empty_slices = || {
@@ -511,7 +564,7 @@ pub(super) fn read_frequent_locations_by_slice(
             .collect()
     };
     if frequent_seeds.is_empty() || candidates.is_empty() || found.is_empty() {
-        return Ok(empty_slices());
+        return Ok(Some(empty_slices()));
     }
     let started = Instant::now();
     let slots = Slots::new(candidates, seed_file.entry_count(), 1);
@@ -531,25 +584,29 @@ pub(super) fn read_frequent_locations_by_slice(
     };
     if stored.is_empty() {
         work.seconds += started.elapsed().as_secs_f64();
-        return Ok(empty_slices());
+        return Ok(Some(empty_slices()));
     }
     stored.par_sort_unstable_by_key(|(seed, _)| (seed.overflow, seed.bucket, seed.place));
     prefetch_locator_buckets(seed_file, &stored);
-    let chunks = locate_chunks(seed_file, &stored, rayon::current_num_threads())
-        .into_par_iter()
-        .map(|chunk| {
-            control.check()?;
-            read_chunk(seed_file, found, chunk, &slots, &candidates_by_entry)
-        })
-        .collect::<Result<Vec<_>, SearchError>>()?;
-    let flat = collect_by_candidate(chunks, candidates.len(), work);
+    let Some(flat) = read_limited(
+        seed_file,
+        found,
+        &stored,
+        (&slots, &candidates_by_entry, candidates.len()),
+        control,
+        limit,
+        work,
+    )?
+    else {
+        return Ok(None);
+    };
     let mut by_slice = Vec::with_capacity(num_slices);
     let mut iter = flat.into_iter();
     for _ in 0..num_slices {
         by_slice.push(iter.by_ref().take(slice_size).collect());
     }
     work.seconds += started.elapsed().as_secs_f64();
-    Ok(by_slice)
+    Ok(Some(by_slice))
 }
 
 /// Merges pre-read frequent-seed locations into each candidate's rare-seed locations, preserving
@@ -711,11 +768,29 @@ pub fn read_entry_locations(
     control: SearchControl<'_>,
     work: &mut LocateWork,
 ) -> Result<Vec<EntryLocations>, SearchError> {
-    if candidates.is_empty() {
-        return Ok(Vec::new());
-    }
-    if found.is_empty() {
-        return Ok(vec![EntryLocations::new(); candidates.len()]);
+    read_slice(
+        seed_file,
+        request,
+        found,
+        candidates,
+        control,
+        usize::MAX,
+        work,
+    )?
+    .ok_or(SearchError::InvalidConfig("too many seed locations"))
+}
+
+pub(super) fn read_slice(
+    seed_file: &SeedFile,
+    request: &LocateRequest<'_>,
+    found: &FoundSeeds,
+    candidates: &[PossibleEntry],
+    control: SearchControl<'_>,
+    limit: usize,
+    work: &mut LocateWork,
+) -> Result<Option<Vec<EntryLocations>>, SearchError> {
+    if candidates.is_empty() || found.is_empty() {
+        return Ok(Some(vec![EntryLocations::new(); candidates.len()]));
     }
     let started = Instant::now();
     let SliceSeeds {
@@ -723,37 +798,84 @@ pub fn read_entry_locations(
         slots,
         by_entry: candidates_by_entry,
     } = slice_seeds(seed_file, request, found, candidates);
-    if stored.is_empty() {
-        work.seconds += started.elapsed().as_secs_f64();
-        return Ok(vec![EntryLocations::new(); candidates.len()]);
-    }
     stored.par_sort_unstable_by_key(|(seed, _)| (seed.overflow, seed.bucket, seed.place));
     prefetch_locator_buckets(seed_file, &stored);
-    let chunks = locate_chunks(seed_file, &stored, rayon::current_num_threads())
+    let result = read_limited(
+        seed_file,
+        found,
+        &stored,
+        (&slots, &candidates_by_entry, candidates.len()),
+        control,
+        limit,
+        work,
+    )?;
+    work.seconds += started.elapsed().as_secs_f64();
+    Ok(result)
+}
+
+fn read_limited(
+    file: &SeedFile,
+    found: &FoundSeeds,
+    stored: &[(StoredSeed, u32)],
+    (slots, entries, count): (&Slots, &[(u32, u32)], usize),
+    control: SearchControl<'_>,
+    limit: usize,
+    work: &mut LocateWork,
+) -> Result<Option<Vec<EntryLocations>>, SearchError> {
+    // Scattering and merging can briefly keep both the original and its copy.
+    let left = AtomicUsize::new(limit / 2);
+    let chunks = locate_chunks(file, stored, rayon::current_num_threads())
         .into_par_iter()
         .map(|chunk| {
             control.check()?;
-            read_chunk(seed_file, found, chunk, &slots, &candidates_by_entry)
+            let mut read = Vec::new();
+            let mut full = false;
+            let lookups = visit_chunk(
+                file,
+                found,
+                chunk,
+                slots,
+                entries,
+                |slot, seed, part, range| {
+                    let count = (range.end - range.start) as usize;
+                    if full
+                        || limit != usize::MAX
+                            && left
+                                .try_update(Ordering::Relaxed, Ordering::Relaxed, |room| {
+                                    room.checked_sub(count)
+                                })
+                                .is_err()
+                    {
+                        full = true;
+                        return;
+                    }
+                    read.extend(range.map(|index| {
+                        (
+                            slot,
+                            seed,
+                            SeedLocation::from_value(part.location_at(index)),
+                        )
+                    }));
+                },
+            )?;
+            Ok((!full).then_some((lookups, read)))
         })
         .collect::<Result<Vec<_>, SearchError>>()?;
-    let by_candidate = collect_by_candidate(chunks, candidates.len(), work);
-    work.seconds += started.elapsed().as_secs_f64();
-    Ok(by_candidate)
+    let Some(chunks) = chunks.into_iter().collect::<Option<Vec<_>>>() else {
+        return Ok(None);
+    };
+    Ok(Some(collect_by_candidate(chunks, count, work)))
 }
 
-/// Reads the seed locations of a chunk of stored seeds (sorted by bucket) in the candidate
-/// entries, which `slots` maps to their place among the candidates. Returns the pairs of seed
-/// and entry looked up, and (candidate, seed, seed location) triples.
-fn read_chunk(
+fn visit_chunk(
     seed_file: &SeedFile,
     found: &FoundSeeds,
     chunk: &[(StoredSeed, u32)],
     slots: &Slots,
     candidates_by_entry: &[(u32, u32)],
-) -> Result<(u64, CandidateLocations), SearchError> {
+    mut collect: impl FnMut(u32, u32, &crate::index::LocatorBucket<'_>, Range<u64>),
+) -> Result<u64, SearchError> {
     let split = chunk.partition_point(|(seed, _)| !seed.overflow);
-    let mut read = Vec::new();
-    let mut values = Vec::new();
     let mut ranks_buf = Vec::new();
     let mut lookups = 0u64;
     for (overflow, part_chunk) in [(false, &chunk[..split]), (true, &chunk[split..])] {
@@ -773,6 +895,11 @@ fn read_chunk(
                     .entries(stored.color_set)
                     .unwrap_or_default();
                 let slot_of = |entry: u32| slots.get(entry);
+                let mut take = |rank: u32, range| {
+                    let slot = *slot_of(entries[rank as usize]).unwrap_or(&u32::MAX);
+                    lookups += 1;
+                    collect(slot, seed, &part, range);
+                };
                 if entries.len() > candidates_by_entry.len().saturating_mul(16) {
                     ranks_buf.clear();
                     let mut lo = 0usize;
@@ -792,18 +919,7 @@ fn read_chunk(
                     if ranks_buf.is_empty() {
                         continue;
                     }
-                    part.seed_locations(
-                        stored.place,
-                        ranks_buf.iter().copied(),
-                        &mut values,
-                        |rank, values| {
-                            let slot = *slot_of(entries[rank as usize]).unwrap_or(&u32::MAX);
-                            lookups += 1;
-                            let locations =
-                                values.iter().map(|&value| SeedLocation::from_value(value));
-                            read.extend(locations.map(|location| (slot, seed, location)));
-                        },
-                    )?;
+                    part.location_ranges(stored.place, ranks_buf.iter().copied(), &mut take)?;
                 } else {
                     let mut ranks = (entries.iter().enumerate())
                         .filter(|&(_, &entry)| slot_of(entry).is_some())
@@ -812,12 +928,7 @@ fn read_chunk(
                     if ranks.peek().is_none() {
                         continue;
                     }
-                    part.seed_locations(stored.place, ranks, &mut values, |rank, values| {
-                        let slot = *slot_of(entries[rank as usize]).unwrap_or(&u32::MAX);
-                        lookups += 1;
-                        let locations = values.iter().map(|&value| SeedLocation::from_value(value));
-                        read.extend(locations.map(|location| (slot, seed, location)));
-                    })?;
+                    part.location_ranges(stored.place, ranks, take)?;
                 }
             }
             Ok(())
@@ -828,7 +939,7 @@ fn read_chunk(
             seed_file.read_locator_buckets_prehinted(&buckets, &mut visit)?;
         }
     }
-    Ok((lookups, read))
+    Ok(lookups)
 }
 
 /// The alignment windows of an entry: each candidate bin widened by `flank` on both sides, cut

@@ -520,7 +520,7 @@ impl<'a> LocatorBucket<'a> {
     }
 
     #[inline]
-    fn location_at(&self, index: u64) -> u32 {
+    pub(crate) fn location_at(&self, index: u64) -> u32 {
         let bit = self.pairs + self.locations + index * u64::from(self.width);
         let value = read_bits(self.bits, bit, self.width);
         decoded_value(
@@ -574,6 +574,19 @@ impl<'a> LocatorBucket<'a> {
         values: &mut Vec<u32>,
         mut visit: impl FnMut(u32, &[u32]),
     ) -> Result<(), IndexError> {
+        self.location_ranges(place, ranks, |rank, range| {
+            values.clear();
+            values.extend(range.map(|index| self.location_at(index)));
+            visit(rank, values);
+        })
+    }
+
+    pub(crate) fn location_ranges(
+        &self,
+        place: u32,
+        ranks: impl IntoIterator<Item = u32>,
+        mut visit: impl FnMut(u32, std::ops::Range<u64>),
+    ) -> Result<(), IndexError> {
         let missing = || IndexError::format("seeds locator bucket misses a seed location");
         let first_pair = match place.checked_sub(1) {
             None => 0,
@@ -607,11 +620,7 @@ impl<'a> LocatorBucket<'a> {
                 first = end_after(first, wanted - pair - 1).ok_or_else(missing)? + 1;
             }
             let last = end_after(first, 0).ok_or_else(missing)?;
-            values.clear();
-            for index in first..=last {
-                values.push(self.location_at(index));
-            }
-            visit(rank, values);
+            visit(rank, first..last + 1);
             (pair, first) = (wanted + 1, last + 1);
         }
         Ok(())

@@ -11,10 +11,9 @@ use super::control::{SearchControl, Stopped};
 use super::error::SearchError;
 use super::events::{Completion, DropReason, EntryEvent, LimitNote, SearchStage};
 use super::locate_stage::{
-    DEFAULT_FREQUENT_PAIR_BUDGET, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace,
-    ahead_bytes, entry_ranges, frequent_slice_groups, hint_slice, locate_entry,
-    merge_entry_locations, prefetch_batch, read_entry_locations, read_frequent_locations_by_slice,
-    share_locators,
+    Hits, LOCATION_LIMIT, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace, ahead_bytes,
+    entry_ranges, frequent_locations, frequent_slice_groups, hint_slice, locate_hits,
+    merge_entry_locations, prefetch_batch, read_slice, share_locators,
 };
 use super::located::{ContigWindows, LocatedEntry};
 use super::query::{
@@ -30,7 +29,7 @@ use super::times::{PartStart, PartTime, SearchTimes};
 use crate::FastMap;
 use crate::align::{ChainAlignCache, Interval};
 use crate::decide::DecisionRule;
-use crate::index::{PackedSequence, SeedFile, SeedLocation, Shard, StoredSeed};
+use crate::index::{PackedSequence, SeedFile, Shard, StoredSeed};
 use crate::loss::{MaxMiss, MissModel};
 use crate::seeds::{SeedScheme, Seeder, low_complexity_mask};
 use crate::storage::{ReadCost, lock};
@@ -518,8 +517,8 @@ pub struct Searcher<'a> {
     plans: Mutex<Plans>,
     /// Candidate entries of one slice of stage 2.
     locate_slice: usize,
-    /// Maximum `(candidate, frequent_seed)` pairs buffered across a multi-slice frequent-seed pass.
-    frequent_pair_budget: usize,
+    /// Maximum materialized locations across the group and current slice.
+    location_limit: usize,
 }
 
 /// Lookup plans by query length and form, with the rule and target each is for.
@@ -551,7 +550,7 @@ impl<'a> Searcher<'a> {
             seeder,
             plans: Mutex::default(),
             locate_slice,
-            frequent_pair_budget: DEFAULT_FREQUENT_PAIR_BUDGET,
+            location_limit: LOCATION_LIMIT,
         })
     }
 
@@ -1196,7 +1195,7 @@ impl<'a> Searcher<'a> {
             &sketch.frequent_seeds,
             &sketch.found,
             seed_file.entry_count(),
-            self.frequent_pair_budget,
+            self.location_limit,
         );
         let rare_locate = LocateRequest {
             frequent_seeds: &[],
@@ -1216,16 +1215,16 @@ impl<'a> Searcher<'a> {
                 continue;
             }
             let mut frequent_by_slice = if slice_range.len() > 1 {
-                match read_frequent_locations_by_slice(
+                match frequent_locations(
                     seed_file,
                     &sketch.frequent_seeds,
                     &sketch.found,
                     group_candidates,
-                    self.locate_slice,
+                    (self.locate_slice, self.location_limit / 2),
                     control,
                     &mut summary.locate,
                 ) {
-                    Ok(locs) => Some(locs),
+                    Ok(locs) => locs,
                     Err(error) => {
                         for slice in group_candidates.chunks(self.locate_slice) {
                             EntryQueue::new(slice, request).give_up(SearchStage::Locate);
@@ -1248,12 +1247,18 @@ impl<'a> Searcher<'a> {
                 } else {
                     &locate
                 };
-                let mut locations = match read_entry_locations(
+                let limit = if frequent_by_slice.is_some() {
+                    self.location_limit / 2
+                } else {
+                    self.location_limit
+                };
+                let mut locations = match read_slice(
                     seed_file,
                     slice_locate,
                     &sketch.found,
                     slice,
                     control,
+                    limit,
                     &mut summary.locate,
                 ) {
                     Ok(locations) => locations,
@@ -1263,9 +1268,13 @@ impl<'a> Searcher<'a> {
                         continue;
                     }
                 };
-                if let Some(freq_slices) = &mut frequent_by_slice {
-                    let freq = std::mem::take(&mut freq_slices[local_slice_idx]);
-                    merge_entry_locations(&mut locations, freq);
+                let mut extra = frequent_by_slice
+                    .as_mut()
+                    .map(|slices| std::mem::take(&mut slices[local_slice_idx]));
+                if let Some(locations) = &mut locations
+                    && let Some(freq) = extra.take()
+                {
+                    merge_entry_locations(locations, freq);
                 }
                 let next = cand_start + (local_slice_idx + 1) * self.locate_slice;
                 let hint_at = if with_names {
@@ -1297,14 +1306,17 @@ impl<'a> Searcher<'a> {
                               backlog: usize,
                               possible: &PossibleEntry,
                               worker: &mut Worker| {
-                    self.finish_entry(
-                        possible,
-                        &locations[index],
-                        backlog,
-                        &locate,
-                        request,
-                        worker,
-                    )
+                    let hits = match &locations {
+                        Some(entries) => Hits::Ready(&entries[index]),
+                        None => Hits::Stream(
+                            &sketch.found,
+                            control,
+                            extra
+                                .as_ref()
+                                .map_or(&[], |entries| entries[index].as_slice()),
+                        ),
+                    };
+                    self.finish_entry(possible, hits, backlog, slice_locate, request, worker)
                 };
                 let cost = if config.last_stage != SearchStage::Align {
                     ReadCost::Local
@@ -1323,8 +1335,10 @@ impl<'a> Searcher<'a> {
                     };
                     self.shard.hint_entries(
                         indices.map(|index| {
-                            let ranges = if config.last_stage == SearchStage::Align {
-                                entry_ranges(&self.shard, &locations[index], reach)
+                            let ranges = if config.last_stage == SearchStage::Align
+                                && let Some(entries) = &locations
+                            {
+                                entry_ranges(&self.shard, &entries[index], reach)
                             } else {
                                 Vec::new()
                             };
@@ -1601,14 +1615,14 @@ impl<'a> Searcher<'a> {
     fn finish_entry(
         &self,
         possible: &PossibleEntry,
-        locations: &[(u32, SeedLocation)],
+        locations: Hits<'_>,
         backlog: usize,
         locate: &LocateRequest<'_>,
         request: &Request<'_>,
         worker: &mut Worker,
     ) -> Result<(), Halt> {
         let entry = possible.entry;
-        let outcome = locate_entry(
+        let outcome = locate_hits(
             &self.shard,
             locate,
             possible,
@@ -1947,9 +1961,9 @@ impl Searcher<'_> {
         self
     }
 
-    /// The searcher with a smaller frequent-seed pair budget so tests exercise multi-group splits.
-    pub(crate) fn with_frequent_pair_budget(mut self, budget: usize) -> Self {
-        self.frequent_pair_budget = budget;
+    /// The searcher with a smaller limit on materialized locations.
+    pub(crate) fn with_location_limit(mut self, budget: usize) -> Self {
+        self.location_limit = budget;
         self
     }
 }

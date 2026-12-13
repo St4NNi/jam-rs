@@ -660,6 +660,30 @@ async fn peer_pool_reuses_and_reconnects() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_slot_reservations() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut config = search_config(4);
+    config.align.memory_budget = 100;
+    let server = Server::new(
+        endpoint().await,
+        build(directory.path(), "alpha", 11),
+        Vec::new(),
+        config,
+        ServerLimits {
+            searches: 2,
+            queue: 0,
+        },
+    )
+    .with_memory_budget(std::sync::Arc::new(|active| 200 / active as u64));
+    let (_general, _) = server.acquire_lane(false).await.unwrap();
+    let first = server.retry_budget(1);
+    let (_fast, fast) = server.acquire_lane(true).await.unwrap();
+    assert!(fast);
+    let second = server.retry_budget(2);
+    assert_eq!((first, second, first + second), (100, 100, 200));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fast_lane_and_dynamic_memory_budget() {
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;

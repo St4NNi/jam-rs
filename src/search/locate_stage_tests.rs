@@ -130,6 +130,62 @@ fn windows(outcome: &LocateOutcome) -> Vec<(u32, Vec<Range<u64>>)> {
 }
 
 #[test]
+fn repeated_bins_overflow() {
+    let directory = tempfile::tempdir().unwrap();
+    use crate::search::{SearchStage, Searcher};
+    use crate::test_support::{search_config, search_with, without_times};
+    let bases = random_bases(&mut rng(33), 2000);
+    let entry = vec![bases.repeat(48)];
+    let shard = test_shard(directory.path(), &[entry.clone(), entry]);
+    let query = kmers(&bases);
+    let file = shard.seed_file();
+    let sketch = sketch_stage(
+        file,
+        &query,
+        &bound(2000, 0),
+        SketchLimits {
+            frequent_seed_entries: 1,
+            max_seed_hits: 0,
+        },
+        no_stop(),
+    )
+    .unwrap();
+    let pairs = sketch.frequent_seeds.len() * 2;
+    assert!(pairs > 0);
+    let read = |limit, work: &mut LocateWork| {
+        super::locate_stage::frequent_locations(
+            file,
+            &sketch.frequent_seeds,
+            &sketch.found,
+            &sketch.candidates,
+            (1, limit),
+            no_stop(),
+            work,
+        )
+        .unwrap()
+    };
+    let mut work = LocateWork::default();
+    assert!(read(2 * pairs, &mut work).is_none());
+    assert_eq!((work.lookups, work.seed_locations), (0, 0));
+    assert!(read(usize::MAX, &mut work).is_some());
+    assert_eq!(work.lookups, pairs as u64);
+    assert!(work.seed_locations > work.lookups);
+    let mut config = search_config(3);
+    config.last_stage = SearchStage::Locate;
+    config.frequent_seed_entries = Some(1);
+    let search = |limit| {
+        let searcher = Searcher::new(&shard)
+            .unwrap()
+            .with_locate_slice(1)
+            .with_location_limit(limit);
+        let (summary, events) = search_with(&searcher, &bases, false, &config, false);
+        assert_eq!(summary.locate.entries, 2);
+        (without_times(summary), events)
+    };
+    assert_eq!(search(1), search(usize::MAX));
+}
+
+#[test]
 fn false_hits_dropped() {
     let directory = tempfile::tempdir().unwrap();
     let mut random = rng(0xfa15e5);

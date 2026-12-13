@@ -1446,7 +1446,7 @@ fn frequent_seeds_deduplicated_across_slices() {
     let bounded = Searcher::new(&shard)
         .unwrap()
         .with_locate_slice(6)
-        .with_frequent_pair_budget(64);
+        .with_location_limit(64);
     shard.seed_file().reset_locator_bucket_reads();
     let (bounded_summary, bounded_events) = search_with(&bounded, &query, false, &cfg, false);
     let bounded_locator_reads = shard.seed_file().locator_bucket_reads();

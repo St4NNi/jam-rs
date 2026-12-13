@@ -97,9 +97,10 @@ pub fn run(args: &ServeArgs) -> Result<(), CliError> {
         ..SearchConfig::default()
     };
     config.align.memory_budget = align_budget(ram_budget, args.searches);
-    let dynamic_budget = Arc::new(move |active_searches: usize| {
+    let slots = args.searches;
+    let dynamic_budget = Arc::new(move |_: usize| {
         let taken = budget.load(Ordering::Relaxed);
-        dynamic_align_budget(taken, active_searches.max(1))
+        dynamic_align_budget(taken, slots)
     });
     let limits = ServerLimits {
         searches: args.searches,
