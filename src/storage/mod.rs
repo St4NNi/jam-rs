@@ -68,6 +68,11 @@ pub trait ReadAt: Send + Sync {
         Ok(0)
     }
 
+    /// Returns the version without I/O, or None to defer the lookup to a hint worker.
+    fn ready_version(&self) -> io::Result<Option<u64>> {
+        Ok(None)
+    }
+
     /// What each read costs beyond its bytes, which decides how close ranges are read together.
     fn read_cost(&self) -> ReadCost {
         ReadCost::Local
@@ -172,6 +177,10 @@ impl<T: ReadAt + ?Sized> ReadAt for Box<T> {
         (**self).version()
     }
 
+    fn ready_version(&self) -> io::Result<Option<u64>> {
+        (**self).ready_version()
+    }
+
     fn read_cost(&self) -> ReadCost {
         (**self).read_cost()
     }
@@ -219,6 +228,10 @@ impl<T: ReadAt + ?Sized> ReadAt for std::sync::Arc<T> {
 
     fn version(&self) -> io::Result<u64> {
         (**self).version()
+    }
+
+    fn ready_version(&self) -> io::Result<Option<u64>> {
+        (**self).ready_version()
     }
 
     fn read_cost(&self) -> ReadCost {

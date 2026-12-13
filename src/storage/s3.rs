@@ -1402,10 +1402,14 @@ impl ReadAt for S3Object {
             return Ok(0);
         }
         // The first byte teaches the ETag if no read has yet.
-        if let Some(tag) = self.tag()? {
-            return Ok(tag.version);
+        if let Some(version) = self.ready_version()? {
+            return Ok(version);
         }
         self.checked_tag().map(|tag| tag.version)
+    }
+
+    fn ready_version(&self) -> io::Result<Option<u64>> {
+        Ok(self.tag()?.map(|tag| tag.version))
     }
 }
 

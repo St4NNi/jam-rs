@@ -263,18 +263,9 @@ fn sparse_hints_coalesce() {
         10 * 4096..11 * 4096,
         20 * 4096..21 * 4096,
     ];
-    let drain = || {
-        let all = (config.read_ahead * HINTS_PER_PLACE) as u32;
-        drop(
-            cache
-                .runtime
-                .block_on(cache.hints.acquire_many(all))
-                .unwrap(),
-        );
-    };
     for _ in 0..2 {
         cached.will_need_kept(0, cached.size(), &keep);
-        drain();
+        cache.wait_workers();
         assert_eq!(source.reads.load(Ordering::SeqCst), 2);
         assert_eq!(source.largest.load(Ordering::SeqCst), 16 * 4096);
         for number in 0..24 {
@@ -295,7 +286,7 @@ fn sparse_hints_coalesce() {
     assert!(!cache.blocks.memory().contains(&cached.file.block(2)));
 
     crate::storage::will_need_ranges(&cached, &mut [(0, 8), (23 * 4096, cached.size())]);
-    drain();
+    cache.wait_workers();
     assert_eq!(source.reads.load(Ordering::SeqCst), 5);
     assert_eq!(source.largest.load(Ordering::SeqCst), 20 * 4096);
     for number in 0..24 {
@@ -380,33 +371,188 @@ fn parts_by_cost() {
     }
 }
 
-#[test]
-fn saturated_hints_skip() {
-    let span = ReadCost::Local.part_bytes();
-    let source = Watched::new(vec![0; 2 * span as usize]);
-    let reads = Arc::clone(&source.reads);
+struct Stalled {
+    started: Semaphore,
+    release: Semaphore,
+    reads: AtomicUsize,
+}
+
+impl ReadAt for Stalled {
+    fn size(&self) -> u64 {
+        1 << 30
+    }
+
+    fn read_exact_at(&self, _: u64, _: &mut [u8]) -> io::Result<()> {
+        unreachable!()
+    }
+
+    fn read_bytes(
+        &self,
+        range: Range<u64>,
+    ) -> futures_util::future::BoxFuture<'_, io::Result<tokio_util::bytes::Bytes>> {
+        Box::pin(async move {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            self.started.add_permits(1);
+            let _ = self.release.acquire().await;
+            Ok(vec![0; (range.end - range.start) as usize].into())
+        })
+    }
+}
+
+fn stalled_cache(places: usize) -> (CachedSource, Arc<Stalled>) {
     let config = CacheConfig {
-        read_ahead: 1,
-        ..CacheConfig::new(8 << 20, 4096)
+        read_ahead: places,
+        ..CacheConfig::new(16 << 20, 256)
     };
     let cache = BlockCache::open(&config, runtime()).unwrap();
-    let cached = cache.wrap(Arc::new(source), DIGEST, None).unwrap();
-    let worker = cache.read_ahead.as_ref().unwrap().try_acquire().unwrap();
-    let held = cache
-        .hints
-        .try_acquire_many(HINTS_PER_PLACE as u32 - 1)
-        .unwrap();
-    // Only the first batch fits. The second must return while the worker is still held.
-    cached.will_need_kept(0, 2 * span, &[0..4096, span..span + 4096]);
-    assert_eq!(cache.hints.available_permits(), 0);
-    cached.will_need(span, 4096);
-    assert_eq!(lock(&cache.scheduled).len(), 1);
-    assert_eq!(reads.load(Ordering::SeqCst), 0);
-    cached.read_exact_at(span, &mut [0; 1]).unwrap();
-    assert_eq!(reads.load(Ordering::SeqCst), 1);
-    drop((held, worker));
-    cache.close().unwrap();
-    assert_eq!(cache.hints.available_permits(), HINTS_PER_PLACE);
+    let source = Arc::new(Stalled {
+        started: Semaphore::new(0),
+        release: Semaphore::new(0),
+        reads: AtomicUsize::new(0),
+    });
+    let cached = cache.wrap(source.clone(), DIGEST, None).unwrap();
+    for block in 0..places {
+        cached.will_need(block as u64 * 256, 1);
+    }
+    runtime()
+        .block_on(source.started.acquire_many(places as u32))
+        .unwrap()
+        .forget();
+    (cached, source)
+}
+
+#[test]
+fn cold_hint_returns() {
+    use crate::storage::{S3Config, S3Limits, S3Object};
+    use crate::test_support::{Reply, serve};
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let server = serve({
+        let gate = Arc::clone(&gate);
+        move |index, request| {
+            if index == 0 {
+                gate.wait();
+            }
+            Reply::object(&[7; 512], request)
+        }
+    });
+    let config = S3Config::new(
+        "test",
+        Some(&server.address),
+        true,
+        S3Limits::default(),
+        runtime(),
+    )
+    .unwrap()
+    .unsigned();
+    let object = S3Object::open(&config, "s3://bucket/key", 512).unwrap();
+    let cache = BlockCache::open(
+        &CacheConfig {
+            read_ahead: 2,
+            ..CacheConfig::new(1 << 20, 256)
+        },
+        runtime(),
+    )
+    .unwrap();
+    let cached = cache.wrap(Arc::new(object), DIGEST, None).unwrap();
+    cached.will_need(256, 1);
+    gate.wait();
+    cache.wait_workers();
+    assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+    let mut out = [0];
+    cached.read_exact_at(256, &mut out).unwrap();
+    assert_eq!(out, [7]);
+    assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn foreground_overtakes_hint() {
+    let (cached, stalled) = stalled_cache(1);
+    let cache = &cached.cache;
+    let source = Arc::new(Watched::new(vec![9; 256]));
+    let other = cache.wrap(source.clone(), OTHER, None).unwrap();
+    other.will_need(0, 1);
+    other.read_exact_at(0, &mut [0]).unwrap();
+    stalled.release.close();
+    cache.wait_workers();
+    assert_eq!(source.reads.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn burst_completes() {
+    let (cached, source) = stalled_cache(8);
+    let cache = &cached.cache;
+    for block in 0..4096 {
+        cached.will_need(block * 256, 1);
+        cached.will_need(block * 256, 1);
+    }
+    assert_eq!(source.reads.load(Ordering::SeqCst), 8);
+    assert_eq!(lock(&cache.hints).pending.len(), 4096 - 8);
+    source.release.close();
+    cache.wait_workers();
+    assert_eq!(source.reads.load(Ordering::SeqCst), 4096);
+    for block in 0..4096 {
+        assert!(cache.blocks.memory().contains(&cached.file.block(block)));
+    }
+    assert!(lock(&cache.hints).scheduled.is_empty());
+}
+
+#[test]
+fn saturated_hints_skip() {
+    let (cached, source) = stalled_cache(1);
+    let cache = &cached.cache;
+    let limit = cache.hint_limit();
+    for block in 1..=limit + 1 {
+        cached.will_need(block as u64 * 256, 1);
+    }
+    assert_eq!(lock(&cache.hints).scheduled.len(), limit);
+    assert_eq!(lock(&cache.hints).pending.len(), limit - 1);
+    source.release.close();
+    cache.wait_workers();
+    assert_eq!(source.reads.load(Ordering::SeqCst), limit);
+    assert!(
+        !cache
+            .blocks
+            .memory()
+            .contains(&cached.file.block(limit as u64))
+    );
+}
+
+#[test]
+fn drain_cancels_reservation() {
+    use futures_util::FutureExt;
+    let cache = cache(1 << 20, 256);
+    let source = Arc::new(Watched::new(vec![0; 256]));
+    let cached = cache.wrap(source.clone(), DIGEST, None).unwrap();
+    let (room, all) = &cache.fetch_room;
+    let _held = room.try_acquire_many(*all).unwrap();
+    let keys = [cached.file.block(0)];
+    let mut fetch = std::pin::pin!(cache.fetch_run(&*source, cached.file, &keys, None));
+    assert!(fetch.as_mut().now_or_never().is_none());
+    cache.drain_hints();
+    fetch.now_or_never().unwrap().unwrap();
+    assert_eq!(source.reads.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn drain_discards_pending() {
+    let (cached, source) = stalled_cache(2);
+    let cache = &cached.cache;
+    cached.will_need(512, 1);
+    assert_eq!(lock(&cache.hints).pending.len(), 1);
+    std::thread::scope(|scope| {
+        let drain = scope.spawn(|| cache.drain_hints());
+        let (room, all) = &cache.hint_room;
+        assert!(runtime().block_on(room.acquire_many(*all as u32)).is_err());
+        assert!(lock(&cache.hints).scheduled.is_empty());
+        assert!(lock(&cache.hints).pending.is_empty());
+        assert!(!drain.is_finished());
+        cached.will_need(768, 1);
+        source.release.close();
+        drain.join().unwrap();
+    });
+    assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(cache.workers.available_permits(), 2);
+    assert!(lock(&cache.in_flight).is_empty());
 }
 
 #[test]

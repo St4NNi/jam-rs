@@ -15,6 +15,7 @@ use futures_util::{
     stream,
 };
 use hashbrown::hash_map::Entry;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::ops::{Range, RangeInclusive};
@@ -22,6 +23,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::runtime::Handle;
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 /// The largest block size, so that a fetched run of blocks stays small.
 const MAX_BLOCK_BYTES: u64 = 1 << 20;
@@ -42,8 +44,9 @@ const DISK_WRITERS: u64 = 4;
 const DISK_BUFFER: u64 = 128 << 20;
 /// The smallest write buffers, the default of foyer.
 const DISK_MIN_BUFFER: u64 = 16 << 20;
-/// Maximum queued or running ranges per place. Excess hints are skipped.
-const HINTS_PER_PLACE: usize = 4;
+/// One run per 4 KiB of cache, up to 2048 per worker. With 256 workers and 2 GiB
+/// this fits eight 50,000-range bursts. Allocate only as hints arrive.
+const HINT_RUNS: RangeInclusive<usize> = 4096..=524_288;
 /// The file in the disk level directory that one process locks while it uses the directory.
 const LOCK_FILE: &str = "lock";
 
@@ -93,11 +96,9 @@ pub struct BlockCache {
     /// The lock of the disk level directory, held while the cache is open; `None` without a
     /// disk level.
     disk_lock: Option<File>,
-    scheduled: Mutex<FastSet<Hint>>,
-    /// Places for hinted ranges fetched ahead, if hints fetch at all.
-    read_ahead: Option<Arc<Semaphore>>,
-    /// Hinted ranges fetched or waiting for a place; each holds one until it ends.
-    hints: Arc<Semaphore>,
+    hints: Mutex<HintQueue>,
+    workers: Arc<Semaphore>,
+    stopping: CancellationToken,
     /// Places for hinted ranges fetched ahead.
     places: usize,
     /// Room for the bytes of fetches in flight, and all of it.
@@ -153,10 +154,9 @@ impl BlockCache {
             block_bytes,
             ram_bytes: config.ram_bytes,
             disk_lock: lock,
-            scheduled: Mutex::default(),
-            read_ahead: (config.read_ahead > 0)
-                .then(|| Arc::new(Semaphore::new(config.read_ahead))),
-            hints: Arc::new(Semaphore::new(config.read_ahead * HINTS_PER_PLACE)),
+            hints: Mutex::default(),
+            workers: Arc::new(Semaphore::new(config.read_ahead)),
+            stopping: CancellationToken::new(),
             places: config.read_ahead,
             fetch_room: {
                 let room = reserved as u32;
@@ -185,6 +185,7 @@ impl BlockCache {
         let part_bytes = inner.read_cost().part_bytes();
         Ok(CachedSource {
             inner,
+            version_lock: Arc::default(),
             file: FileKey {
                 digest: file,
                 version: 0,
@@ -230,14 +231,123 @@ impl BlockCache {
     /// Hinted ranges not yet fetched are dropped, and the running fetches end first, so none
     /// runs while the runtime stops.
     pub fn close(&self) -> Result<(), StorageError> {
-        if let Some(places) = &self.read_ahead {
-            places.close();
-            self.hints.close();
-            while self.hints.available_permits() < self.places * HINTS_PER_PLACE {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-        }
+        self.drain_hints();
         Ok(self.runtime.block_on(self.blocks.close())?)
+    }
+
+    fn drain_hints(&self) {
+        let discarded = {
+            let mut queue = lock(&self.hints);
+            self.hint_room.0.close();
+            std::mem::take(&mut *queue)
+        };
+        self.stopping.cancel();
+        drop(discarded);
+        self.wait_workers();
+    }
+
+    fn wait_workers(&self) {
+        let _all = self
+            .runtime
+            .block_on(self.workers.acquire_many(self.places as u32));
+    }
+
+    fn hint_limit(&self) -> usize {
+        self.places
+            .saturating_mul(2048)
+            .min(self.ram_bytes as usize / 4096)
+            .clamp(*HINT_RUNS.start(), *HINT_RUNS.end())
+    }
+
+    fn enqueue(self: &Arc<Self>, source: &CachedSource, hint: Hint) -> bool {
+        let mut queue = lock(&self.hints);
+        if self.hint_room.0.is_closed() || queue.runs + hint.ranges.len() > self.hint_limit() {
+            return false;
+        }
+        let hint = Arc::new(hint);
+        if !queue.scheduled.insert(Arc::clone(&hint)) {
+            return true;
+        }
+        queue.runs += hint.ranges.len();
+        queue.pending.push_back(QueuedHint {
+            inner: Arc::clone(&source.inner),
+            version_lock: Arc::clone(&source.version_lock),
+            hint,
+        });
+        if let Ok(worker) = Arc::clone(&self.workers).try_acquire_owned() {
+            let cache = Arc::clone(self);
+            self.runtime.spawn(async move {
+                loop {
+                    let next = {
+                        let mut queue = lock(&cache.hints);
+                        let Some(next) = queue.pending.pop_front() else {
+                            // Return the slot before an enqueue can observe an empty queue.
+                            drop(worker);
+                            return;
+                        };
+                        next
+                    };
+                    let _ = cache.prefetch(&next).await;
+                    let mut queue = lock(&cache.hints);
+                    if queue.scheduled.remove(&next.hint) {
+                        queue.runs -= next.hint.ranges.len();
+                    }
+                }
+            });
+        }
+        true
+    }
+
+    async fn prefetch(&self, next: &QueuedHint) -> io::Result<()> {
+        let QueuedHint {
+            inner,
+            version_lock,
+            hint,
+        } = next;
+        let version = match inner.ready_version()? {
+            Some(version) => version,
+            None if inner.read_cost() != ReadCost::Request => inner.version()?,
+            None => {
+                // Only one blocking thread per cold object learns the ETag.
+                let Some(_guard) = self.stopping.run_until_cancelled(version_lock.lock()).await
+                else {
+                    return Ok(());
+                };
+                if let Some(version) = inner.ready_version()? {
+                    version
+                } else {
+                    let source = Arc::clone(inner);
+                    let stopping = self.stopping.clone();
+                    self.runtime
+                        .spawn_blocking(move || {
+                            if stopping.is_cancelled() {
+                                return Err(io::ErrorKind::Interrupted.into());
+                            }
+                            source.version()
+                        })
+                        .await??
+                }
+            }
+        };
+        let file = FileKey {
+            version,
+            ..hint.file
+        };
+        let keys: Vec<_> = self.missing(hint, file).collect();
+        if !keys.is_empty() && !self.hint_room.0.is_closed() {
+            self.fill_async(inner.as_ref(), file, keys, false).await?;
+        }
+        Ok(())
+    }
+
+    fn missing(&self, hint: &Hint, file: FileKey) -> impl Iterator<Item = BlockKey> {
+        let fetching = lock(&self.in_flight);
+        hint.ranges
+            .iter()
+            .cloned()
+            .flatten()
+            .map(move |block| file.block(block))
+            .filter(move |key| !fetching.contains_key(key) && !self.blocks.memory().contains(key))
     }
 
     /// Calls `consume(first, batch)` for the `blocks` of a source, at most one part at a time,
@@ -274,7 +384,14 @@ impl BlockCache {
         keys: Vec<BlockKey>,
         wait: bool,
     ) -> io::Result<Vec<Block>> {
-        let mut found = join_all(keys.iter().map(|key| self.find(*key))).await;
+        let lookup = join_all(keys.iter().map(|key| self.find(*key)));
+        let mut found = if wait {
+            lookup.await
+        } else if let Some(found) = self.stopping.run_until_cancelled(lookup).await {
+            found
+        } else {
+            return Ok(Vec::new());
+        };
         if wait {
             let hits = found.iter().flatten().count() as u64;
             count_blocks(hits, keys.len() as u64 - hits);
@@ -380,11 +497,25 @@ impl BlockCache {
             if stop - start > *limit {
                 return Ok(());
             }
-            Some(hints.acquire_many(wanted).await)
+            let Ok(room) = hints.acquire_many(wanted).await else {
+                return Ok(());
+            };
+            Some(room)
         } else {
             None
         };
-        let _room = room.acquire_many(wanted).await;
+        let reserve = room.acquire_many(wanted);
+        let _room = if run.is_some() {
+            reserve.await
+        } else {
+            let Some(room) = self.stopping.run_until_cancelled(reserve).await else {
+                return Ok(());
+            };
+            if self.hint_room.0.is_closed() {
+                return Ok(());
+            }
+            room
+        };
         let bytes = inner.read_bytes(start..stop).await?;
         if bytes.len() as u64 != stop - start {
             return Err(super::past_the_end());
@@ -447,6 +578,7 @@ fn decode_digest(digest: &str) -> Option<[u8; 32]> {
 /// A source read through a [`BlockCache`].
 pub struct CachedSource {
     inner: Arc<dyn ReadAt>,
+    version_lock: Arc<tokio::sync::Mutex<()>>,
     file: FileKey,
     cache: Arc<BlockCache>,
 }
@@ -460,7 +592,7 @@ impl ReadAt for CachedSource {
         let file = self.versioned()?;
         let part = self.cache.batch(file) * file.block_bytes;
         let second = (offset / file.block_bytes * file.block_bytes).saturating_add(part);
-        if self.cache.read_ahead.is_some() && second < end {
+        if self.cache.places > 0 && second < end {
             self.will_need(second, (end - second).min(PARTS_AHEAD * part));
         }
         self.cache.runtime.block_on(self.read(file, offset, buffer))
@@ -570,18 +702,16 @@ impl ReadAt for CachedSource {
         self.inner.will_need_kept(offset, length, keep);
         let cache = &self.cache;
         let end = offset.saturating_add(length).min(self.inner.size());
-        let Some(places) = &cache.read_ahead else {
-            return;
-        };
-        if cache.hints.available_permits() == 0 {
+        if cache.places == 0 || offset >= end || cache.hint_room.0.is_closed() {
             return;
         }
-        let Ok(file) = self.versioned() else {
+        let Ok(version) = self.inner.ready_version() else {
             return;
         };
-        if offset >= end {
-            return;
-        }
+        let file = FileKey {
+            version: version.unwrap_or_default(),
+            ..self.file
+        };
         let block_bytes = file.block_bytes;
         let batch = cache.batch(file).min(cache.hint_room.1 / block_bytes);
         if batch == 0 {
@@ -591,48 +721,39 @@ impl ReadAt for CachedSource {
         // Each batch of blocks is fetched on its own, so long ranges use many requests at once.
         for start in (offset / block_bytes..=last).step_by(batch as usize) {
             let stop = last.min(start + batch - 1);
-            let mut blocks = Vec::new();
+            let mut ranges = Vec::new();
             for range in keep {
                 let begin = range.start.max(offset);
                 let end = range.end.min(end);
                 if begin < end {
-                    blocks
-                        .extend(start.max(begin / block_bytes)..=stop.min((end - 1) / block_bytes));
+                    let blocks =
+                        start.max(begin / block_bytes)..(stop + 1).min(end.div_ceil(block_bytes));
+                    if !blocks.is_empty() {
+                        ranges.push(blocks);
+                    }
                 }
             }
-            blocks.sort_unstable();
-            blocks.dedup();
-            if blocks.is_empty() {
+            if ranges.is_empty() {
                 continue;
             }
-            let covered = {
-                let fetching = lock(&cache.in_flight);
-                blocks.iter().all(|&block| {
-                    let key = file.block(block);
-                    fetching.contains_key(&key) || cache.blocks.memory().contains(&key)
-                })
-            };
-            if covered {
-                continue;
-            }
-            let (inner, cache) = (Arc::clone(&self.inner), Arc::clone(cache));
-            let places = Arc::clone(places);
-            let hints = Arc::clone(&cache.hints);
-            let Ok(hint) = hints.try_acquire_owned() else {
-                return;
-            };
-            let id = (file.block(blocks[0]), Arc::<[u64]>::from(blocks));
-            if !lock(&cache.scheduled).insert(id.clone()) {
-                continue;
-            }
-            cache.runtime.clone().spawn(async move {
-                let _hint = hint;
-                if let Ok(_place) = places.acquire_owned().await {
-                    let keys = id.1.iter().map(|&block| file.block(block)).collect();
-                    let _ = cache.fill_async(inner.as_ref(), file, keys, false).await;
+            ranges.sort_unstable_by_key(|range| range.start);
+            ranges.dedup_by(|next, previous| {
+                if next.start > previous.end {
+                    return false;
                 }
-                lock(&cache.scheduled).remove(&id);
+                previous.end = previous.end.max(next.end);
+                true
             });
+            let hint = Hint {
+                file,
+                ranges: ranges.into_boxed_slice(),
+            };
+            if version.is_some() && cache.missing(&hint, file).next().is_none() {
+                continue;
+            }
+            if !cache.enqueue(self, hint) {
+                return;
+            }
         }
     }
 }
@@ -670,7 +791,24 @@ impl CachedSource {
     }
 }
 
-type Hint = (BlockKey, Arc<[u64]>);
+#[derive(Default)]
+struct HintQueue {
+    pending: VecDeque<QueuedHint>,
+    scheduled: FastSet<Arc<Hint>>,
+    runs: usize,
+}
+
+struct QueuedHint {
+    inner: Arc<dyn ReadAt>,
+    version_lock: Arc<tokio::sync::Mutex<()>>,
+    hint: Arc<Hint>,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct Hint {
+    file: FileKey,
+    ranges: Box<[Range<u64>]>,
+}
 
 struct BlockPart<'a> {
     number: u64,
@@ -719,7 +857,7 @@ fn lock_directory(disk: &DiskConfig) -> Result<File, StorageError> {
 
 /// A file read through the cache: its SHA-256 digest, the version of its bytes (a number for
 /// their ETag), the size of its blocks, and the most bytes fetched with one request.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct FileKey {
     digest: [u8; 32],
     version: u64,
