@@ -19,7 +19,7 @@ use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
 
 /// The ALPN of the protocol. Its last part is the version, so a client and a server of other
 /// versions do not connect.
-pub const ALPN: &[u8] = b"jam/3";
+pub const ALPN: &[u8] = b"jam/4";
 
 /// The largest message, so a damaged length cannot claim unbounded memory. It also bounds the
 /// query length.
@@ -261,6 +261,8 @@ pub struct AlignTask {
     pub containment_estimate: f64,
     /// Path or `s3://bucket/key` of the sequence file holding this entry's packed sequence.
     pub sequence_location: String,
+    /// ETag checked by the owner of the sequence file.
+    pub etag: String,
     /// Total byte length of the sequence file (for `S3Object::open`).
     pub sequence_file_bytes: u64,
     /// Byte offset of the entry's packed sequence within the sequence file.
@@ -304,6 +306,8 @@ pub struct StealOffer {
     pub containment_estimate: f64,
     /// Path or `s3://bucket/key` of the sequence file holding this entry's packed sequence.
     pub sequence_location: String,
+    /// ETag checked by the owner of the sequence file.
+    pub etag: String,
     /// Total byte length of the sequence file (for `S3Object::open`).
     pub sequence_file_bytes: u64,
     /// Byte offset of the entry's packed sequence within the sequence file.

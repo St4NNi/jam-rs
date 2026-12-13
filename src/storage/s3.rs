@@ -1192,6 +1192,24 @@ impl S3Object {
         Ok(bytes)
     }
 
+    /// Checks even a persisted ETag once before sharing it with another process.
+    pub(crate) fn checked_etag(&self) -> io::Result<String> {
+        self.checked_tag().map(|tag| tag.text.clone())
+    }
+
+    fn checked_tag(&self) -> io::Result<Arc<Tag>> {
+        match self.begin_check() {
+            Start::Passed => {}
+            Start::Wait(latch) => latch.wait()?,
+            Start::Run(latch) => {
+                let result = self.get(0..1).map(drop);
+                self.etags.end_check(&self.location, &latch, &result);
+                result?;
+            }
+        }
+        self.tag()?.ok_or_else(changed_error)
+    }
+
     /// Takes `etag`, the ETag that a local copy of the object was read under, as the known one
     /// if none is known. Whether it is the known one.
     pub fn adopt(&self, etag: &str) -> bool {
@@ -1329,16 +1347,7 @@ impl ReadAt for S3Object {
         if let Some(tag) = self.tag()? {
             return Ok(tag.version);
         }
-        match self.begin_check() {
-            Start::Passed => {}
-            Start::Wait(latch) => latch.wait()?,
-            Start::Run(latch) => {
-                let result = self.get(0..1).map(drop);
-                self.etags.end_check(&self.location, &latch, &result);
-                result?;
-            }
-        }
-        self.tag()?.map(|tag| tag.version).ok_or_else(changed_error)
+        self.checked_tag().map(|tag| tag.version)
     }
 }
 

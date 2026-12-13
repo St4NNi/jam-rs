@@ -23,7 +23,9 @@ use crate::storage::lock;
 use clap::{Args, ValueEnum};
 use iroh::{Endpoint, EndpointAddr, SecretKey};
 use rayon::prelude::*;
-use std::io::Write;
+use std::collections::VecDeque;
+use std::io::{BufReader, Read, Seek, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -550,32 +552,26 @@ impl<'a> LocalRun<'a> {
         } else {
             let kmers: Vec<Mutex<Option<PreparedKmers>>> =
                 kmers.into_iter().map(Mutex::new).collect();
-            let run = |shard: usize| {
-                let (mut events, kmers) = (Vec::new(), lock(&kmers[shard]).take());
-                let keep = |event| {
-                    events.push(event);
-                    Ok(())
-                };
+            let run = |shard: usize, write: &mut EventWriter<'_>| {
+                let kmers = lock(&kmers[shard]).take();
                 let config = SearchConfig {
                     skip_entry: self.skipped(shard, name),
                     ..config
                 };
                 let parts = (kmers, shared_of(shard), batch_parts);
                 let searcher = &self.searchers[shard];
-                let summary =
-                    search_one(self.args, self.pool, searcher, &config, &query, parts, keep);
-                (events, summary)
+                search_one(
+                    self.args, self.pool, searcher, &config, &query, parts, write,
+                )
             };
-            in_order(self.shards.len(), self.at_once, run, |shard, result| {
-                let (events, summary) = result.map_err(|_| CliError::Panic)?;
-                let open = &self.shards[shard];
-                for event in &events {
-                    sink.event(open, name, event)?;
-                }
-                let summary = summary?;
-                *limited += note_limits(name, &open.name, &summary);
-                sink.record(&open.name, Record::summary(name, &summary))
-            })?;
+            sink.stream_shards(
+                self.shards,
+                self.at_once,
+                self.plan.events,
+                name,
+                limited,
+                run,
+            )?;
         }
         sink.finish_query()
     }
@@ -999,7 +995,16 @@ fn search_one(
             summary
         });
         for event in receiver {
-            write(event)?;
+            if args.verbose >= 2
+                || match &event {
+                    EntryEvent::Confirmed { .. } => true,
+                    EntryEvent::Possible { .. } => args.level == SearchStage::Sketch,
+                    EntryEvent::Located(..) => args.level == SearchStage::Locate,
+                    EntryEvent::Dropped { .. } | EntryEvent::Unfinished { .. } => false,
+                }
+            {
+                write(event)?;
+            }
         }
         search
             .join()
@@ -1108,6 +1113,53 @@ fn first_word(id: &[u8]) -> String {
     id.split_whitespace().next().unwrap_or_default().to_string()
 }
 
+type EventWriter<'a> = dyn FnMut(EntryEvent) -> Result<(), CliError> + 'a;
+
+enum ShardMessage {
+    Event(EntryEvent),
+    Done(Box<Result<SearchSummary, CliError>>),
+}
+
+// Blocking later shards on a full queue can strand every shared Rayon worker.
+// Spill only their rendered lines and keep the first shard streaming.
+struct PendingShard {
+    lines: tempfile::SpooledTempFile,
+    summary: Option<Box<Result<SearchSummary, CliError>>>,
+}
+
+impl PendingShard {
+    fn new(room: u64, width: usize) -> Self {
+        // Leave room for geometric growth of the in-memory byte vector.
+        let share = room / width as u64 / 2;
+        let limit = if share < 8 { 0 } else { share as usize };
+        Self {
+            lines: tempfile::spooled_tempfile(limit),
+            summary: None,
+        }
+    }
+
+    fn keep(&mut self, debug: bool, line: &str) -> std::io::Result<()> {
+        let header = (line.len() as u64) << 1 | u64::from(debug);
+        self.lines.write_all(&header.to_le_bytes())?;
+        self.lines.write_all(line.as_bytes())
+    }
+
+    fn drain(&mut self, sink: &mut Sink) -> std::io::Result<()> {
+        let mut left = self.lines.stream_position()?;
+        self.lines.rewind()?;
+        let mut reader = BufReader::new(&mut self.lines);
+        while left > 0 {
+            let mut header = [0; 8];
+            reader.read_exact(&mut header)?;
+            let header = u64::from_le_bytes(header);
+            let length = header >> 1;
+            sink.line(header & 1 != 0, reader.by_ref().take(length))?;
+            left -= 8 + length;
+        }
+        Ok(())
+    }
+}
+
 /// The output of a search: results on the writer, progress and debug lines on the standard
 /// error.
 struct Sink {
@@ -1206,16 +1258,81 @@ impl Sink {
         Ok(())
     }
 
+    fn stream_shards(
+        &mut self,
+        shards: &[NamedShard],
+        width: usize,
+        room: u64,
+        name: &str,
+        limited: &mut usize,
+        run: impl Fn(usize, &mut EventWriter<'_>) -> Result<SearchSummary, CliError> + Sync,
+    ) -> Result<(), CliError> {
+        std::thread::scope(|scope| {
+            let (sender, receiver) = sync_channel(0);
+            let start = |index| {
+                let (sender, run) = (sender.clone(), &run);
+                scope.spawn(move || {
+                    let mut write = |event| {
+                        sender
+                            .send((index, ShardMessage::Event(event)))
+                            .map_err(|_| CliError::EventShareFull)
+                    };
+                    let result = catch_unwind(AssertUnwindSafe(|| run(index, &mut write)))
+                        .unwrap_or(Err(CliError::Panic));
+                    let _ = sender.send((index, ShardMessage::Done(Box::new(result))));
+                });
+                PendingShard::new(room, width)
+            };
+            let mut pending: VecDeque<_> = (0..shards.len().min(width)).map(start).collect();
+            let mut next = 0;
+            while !pending.is_empty() {
+                let (index, message) = receiver.recv().map_err(|_| CliError::Panic)?;
+                let slot = &mut pending[index - next];
+                let open = &shards[index];
+                match message {
+                    ShardMessage::Event(event) => {
+                        let record = Self::entry_record(open, name, &event)?;
+                        self.emit(&open.name, record, (index != next).then_some(slot))?;
+                    }
+                    ShardMessage::Done(result) => slot.summary = Some(result),
+                }
+                while let Some(result) = pending.front_mut().and_then(|slot| slot.summary.take()) {
+                    pending.pop_front();
+                    let summary = (*result)?;
+                    let shard = &shards[next].name;
+                    *limited += note_limits(name, shard, &summary);
+                    self.record(shard, Record::summary(name, &summary))?;
+                    next += 1;
+                    if next + pending.len() < shards.len() {
+                        pending.push_back(start(next + pending.len()));
+                    }
+                    if let Some(slot) = pending.front_mut() {
+                        slot.drain(self)?;
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn event(
         &mut self,
         open: &NamedShard,
         query: &str,
         event: &EntryEvent,
     ) -> Result<(), CliError> {
+        self.record(&open.name, Self::entry_record(open, query, event)?)
+    }
+
+    fn entry_record(
+        open: &NamedShard,
+        query: &str,
+        event: &EntryEvent,
+    ) -> Result<Record, ReportError> {
         let index = event.entry();
         let entry = (open.shard.manifest().entries.get(index as usize))
             .ok_or(ReportError::UnknownEntry(index))?;
-        self.record(&open.name, Record::from_event(query, &entry.name, event)?)
+        Record::from_event(query, &entry.name, event)
     }
 
     /// Writes the result lines of a record of `shard` and its debug line with -vv, and adds a
@@ -1224,16 +1341,42 @@ impl Sink {
         if let Record::Summary(summary) = &record {
             self.totals.add(summary);
         }
+        self.emit(shard, record, None)
+    }
+
+    fn emit(
+        &mut self,
+        shard: &str,
+        record: Record,
+        mut pending: Option<&mut PendingShard>,
+    ) -> Result<(), CliError> {
         let lines = self.result_lines(&record)?;
-        if self.verbose >= 2 && !matches!(record, Record::Confirmed(_)) {
+        let verbose = self.verbose;
+        let mut write = |debug, line: &str| match &mut pending {
+            Some(slot) => slot.keep(debug, line),
+            None => self.line(debug, line.as_bytes()),
+        };
+        if verbose >= 2 && !matches!(record, Record::Confirmed(_)) {
             let shard = shard.to_string();
             let debug = serde_json::to_string(&ShardRecord { shard, record })?;
-            writeln!(std::io::stderr(), "{debug}")?;
+            write(true, &debug)?;
         }
         for line in lines {
-            writeln!(self.writer, "{line}")?;
+            write(false, &line)?;
         }
         Ok(())
+    }
+
+    fn line(&mut self, debug: bool, mut line: impl Read) -> std::io::Result<()> {
+        let mut stderr;
+        let output: &mut dyn Write = if debug {
+            stderr = std::io::stderr().lock();
+            &mut stderr
+        } else {
+            &mut self.writer
+        };
+        std::io::copy(&mut line, output)?;
+        output.write_all(b"\n")
     }
 
     /// The output lines of one record: its compact JSON line, or the PAF lines of a confirmed
@@ -1541,6 +1684,69 @@ mod tests {
         lines
     }
 
+    #[test]
+    fn delayed_shard_output() {
+        use super::{EntryEvent, NamedShard, PendingShard, SearchStage, SearchSummary, Sink};
+        let directory = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let (paths, queries) = queries_and_shards(directory.path(), &[second.path()], false);
+        let out = directory.path().join("ordered");
+        let mut args = search_args(&paths, &queries, "1", &out);
+        args.level = SearchStage::Sketch;
+        let mut sink = Sink::new(&args).unwrap();
+        let shards: Vec<_> = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| NamedShard {
+                name: index.to_string(),
+                shard: super::Shard::open(path).unwrap(),
+            })
+            .collect();
+        let ready = std::sync::Barrier::new(2);
+        let room = 256;
+        let mut slot = PendingShard::new(room, 2);
+        slot.keep(false, &"x".repeat(128)).unwrap();
+        assert!(slot.lines.is_rolled());
+        for budget in [room, 0] {
+            sink.stream_shards(&shards, 2, budget, "query", &mut 0, |index, write| {
+                let mut send = || {
+                    write(EntryEvent::Possible {
+                        entry: index as u32,
+                        coverage_bound: 100,
+                        containment_estimate: index as f64,
+                    })
+                };
+                if index == 1 {
+                    for _ in 0..4096 {
+                        send()?;
+                    }
+                }
+                ready.wait();
+                send()?;
+                Ok(SearchSummary {
+                    query_length: 100,
+                    seed_mismatches: 0,
+                    completion: crate::search::Completion::Complete,
+                    sketch: Default::default(),
+                    locate: Default::default(),
+                    align: Default::default(),
+                    times: Default::default(),
+                    raised: Vec::new(),
+                    limited: Vec::new(),
+                })
+            })
+            .unwrap();
+        }
+        sink.writer.flush().unwrap();
+        let text = std::fs::read_to_string(out).unwrap();
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 2 * 4098);
+        for group in lines.chunks_exact(4098) {
+            assert_ne!(group[0], group[1]);
+            assert!(group[1..].iter().all(|line| *line == group[1]));
+        }
+    }
+
     /// Queries searched at the same time in two shards whose entries pass a limit are searched
     /// again alone, once the other queries of their group have ended, and the group starts again
     /// after each; they give the records of one thread and of the default limits.
@@ -1749,7 +1955,10 @@ mod tests {
                 shared_pass: true,
             };
             let name = format!("small{threads}");
-            run_with(&search_args(&shard, &queries, threads, &out(&name)), &small).unwrap();
+            let mut args = search_args(&shard, &queries, threads, &out(&name));
+            // Debug output keeps the first Possible event even when alignment passes a limit.
+            args.verbose = 2;
+            run_with(&args, &small).unwrap();
             assert_eq!(sorted(&out(&name)), sorted(&out("one")), "{threads}");
             assert_eq!(names(&name), names("one"), "{threads}");
             assert_eq!(kept.load(Ordering::Relaxed), 0, "{threads}");

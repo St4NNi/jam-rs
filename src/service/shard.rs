@@ -44,6 +44,7 @@ pub(super) type Stage3Stealer<'a> = dyn Fn(
 pub(super) struct SequenceTarget {
     pub entry_name: String,
     pub location: String,
+    pub etag: String,
     pub file_bytes: u64,
     pub offset: u64,
     pub bytes: u64,
@@ -124,7 +125,7 @@ impl ServedShard {
     /// Resolves the S3 sequence object location, byte range, and encoded contig table of `entry`
     /// from the active `shard` snapshot for dispatching an `AlignTask` to an idle peer.
     pub(super) fn sequence_target(&self, shard: &Shard, entry: u32) -> Option<SequenceTarget> {
-        let Some(Location::S3 { location, .. }) = self.location.as_ref() else {
+        let Some(Location::S3 { location, config }) = self.location.as_ref() else {
             return None;
         };
         let manifest = shard.manifest();
@@ -132,7 +133,15 @@ impl ServedShard {
         let seq = record.sequence.as_ref()?;
         let file = manifest.sequence_files.get(seq.file)?;
         let seq_location = resolve_s3_relative(location, &file.path);
+        let object = S3Object::open(config, &seq_location, file.bytes)
+            .ok()?
+            .bind_changes(config.changes());
+        let etag = object.checked_etag().ok()?;
+        if shard.is_stale() {
+            return None;
+        }
         Some(SequenceTarget {
+            etag,
             entry_name: record.name.clone(),
             location: seq_location,
             file_bytes: file.bytes,
@@ -189,6 +198,11 @@ impl ServedShard {
         if control.check().is_err() {
             return Ok(AlignReply::Refused {
                 reason: "search stopped".into(),
+            });
+        }
+        if !object.checked_etag().is_ok_and(|etag| etag == task.etag) {
+            return Ok(AlignReply::Refused {
+                reason: "sequence version differs from task".into(),
             });
         }
         let searcher = self.current();

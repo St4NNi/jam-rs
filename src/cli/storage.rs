@@ -222,6 +222,10 @@ impl ShardStorage {
         args: &CacheArgs,
         warm_unplanned: bool,
     ) -> Result<Vec<Shard>, CliError> {
+        // Server slots serve independent requests against one shard.
+        if !warm_unplanned {
+            self.searches = self.searches.min(paths.len().max(1));
+        }
         let mut plans = Vec::new();
         let mut opened = Vec::new();
         if self.s3.get().is_none() {
@@ -293,7 +297,7 @@ impl ShardStorage {
                     })
                 })
             {
-                self.searches = count;
+                self.searches = count.min(paths.len().max(1));
             }
             let budget = self.cache_budget(&plans, args)?;
             self.cache = Some(self.block_cache(budget, args)?);
@@ -669,7 +673,8 @@ mod tests {
             storage.searches()
         };
         // A search reads through the block cache alone; a server warms the default plan.
-        assert_eq!(open(false), 4);
+        let cold = open(false);
+        assert_eq!(cold, 1);
         assert_eq!(Plan::read(&cache, local.digest()).unwrap(), None);
         assert_eq!(open(true), 1);
         let plan = Plan::read(&cache, local.digest()).unwrap().unwrap();
@@ -682,7 +687,18 @@ mod tests {
             ("locators", Place::Ram),
         ];
         assert_eq!(parts, all);
-        assert_eq!(open(false), 8);
+        let pinned = open(false);
+        assert_eq!(pinned, 1);
+        let budget = |count| {
+            let free = Some(8 << 30);
+            let cache = 1 << 30;
+            (
+                crate::cli::memory::align_budget_from(free, cache, count),
+                MemoryPlan::of(free, cache, count),
+            )
+        };
+        assert_eq!(budget(pinned), budget(cold));
+        assert!(budget(pinned).0 > 0);
         // The next start finds the plan and reads the seeds from the pins alone: the seeds file
         // only gets the reads of its header and manifest, which also check it.
         let before = asked.lock().unwrap().len();

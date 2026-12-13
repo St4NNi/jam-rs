@@ -565,6 +565,7 @@ fn raw_reply_classification_matches_postcard() {
         coverage_bound: 100,
         containment_estimate: 0.9,
         sequence_location: "s3://bucket/alpha.jamseq".into(),
+        etag: "test".into(),
         sequence_file_bytes: 1_000,
         sequence_offset: 0,
         sequence_bytes: 100,
@@ -745,6 +746,7 @@ fn remote_alignment_cached() {
         coverage_bound: QUERY_LENGTH as u64,
         containment_estimate: 1.0,
         sequence_location: target.location,
+        etag: target.etag,
         sequence_file_bytes: target.file_bytes,
         sequence_offset: target.offset,
         sequence_bytes: target.bytes,
@@ -772,6 +774,47 @@ fn remote_alignment_cached() {
         let before = asked.lock().unwrap().len();
         assert!(first == align());
         assert_eq!(asked.lock().unwrap().len(), before);
+
+        let replacement = tempfile::tempdir().unwrap();
+        build(replacement.path(), "alpha", 12);
+        for file in ["alpha.jam", "alpha.jamseq"] {
+            std::fs::copy(replacement.path().join(file), directory.path().join(file)).unwrap();
+        }
+        let fresh = S3Config::new(
+            "local",
+            Some(&store.address),
+            true,
+            S3Limits::default(),
+            runtime(),
+        )
+        .unwrap()
+        .unsigned();
+        let location = Location::s3("s3://bucket/alpha.jam", &fresh).unwrap();
+        let separate = BlockCache::open(&CacheConfig::new(8 << 20, 4096), runtime()).unwrap();
+        let owner = Shard::open_with(
+            &location,
+            &ShardOptions {
+                cache: Some(separate.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let owner = ServedShard::new("alpha".into(), owner)
+            .unwrap()
+            .with_location(location);
+        let target = owner.sequence_target(owner.current().shard(), 0).unwrap();
+        assert_eq!(target.file_bytes, task.sequence_file_bytes);
+        assert_eq!(target.table_bytes, task.sequence_table_bytes);
+        assert_ne!(target.etag, task.etag);
+        let changed = AlignTask {
+            etag: target.etag,
+            ..task.clone()
+        };
+        let reply = served
+            .align_remote(&changed, &query, &config, no_stop(), &runtime())
+            .unwrap();
+        assert!(matches!(reply, AlignReply::Refused { .. }));
+        separate.close().unwrap();
     });
     cache.close().unwrap();
 }
@@ -931,7 +974,7 @@ async fn align_remote_security_and_fast_lane_isolation() {
     use super::server::BUSY;
     use crate::index::Location;
 
-    assert_eq!(ALPN, b"jam/3");
+    assert_eq!(ALPN, b"jam/4");
 
     let directory = tempfile::tempdir().unwrap();
     let local_shard = build(directory.path(), "alpha", 11)
@@ -969,6 +1012,7 @@ async fn align_remote_security_and_fast_lane_isolation() {
         coverage_bound: 1_000,
         containment_estimate: 1.0,
         sequence_location: loc.into(),
+        etag: "test".into(),
         sequence_file_bytes: 1_000,
         sequence_offset: offset,
         sequence_bytes: bytes,
@@ -1769,6 +1813,7 @@ async fn oversize_align_task_and_corrupt_steal_offer_rejected_cleanly() {
         coverage_bound: 1_000,
         containment_estimate: 1.0,
         sequence_location: "s3://bucket/alpha.jamseq".into(),
+        etag: "test".into(),
         sequence_file_bytes: 1_000,
         sequence_offset: 0,
         sequence_bytes: 100,
@@ -1846,6 +1891,7 @@ async fn oversize_align_task_and_corrupt_steal_offer_rejected_cleanly() {
         coverage_bound: 100,
         containment_estimate: 1.0,
         sequence_location: "s3://bucket/rogue.jamseq".into(),
+        etag: "test".into(),
         sequence_file_bytes: 1_000,
         sequence_offset: 0,
         sequence_bytes: 100,

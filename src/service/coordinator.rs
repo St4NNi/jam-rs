@@ -73,7 +73,8 @@ fn max_encoded_offer_bytes(offer: &StealOffer) -> Option<usize> {
     let fixed = 128usize
         .checked_add(offer.shard.len())?
         .checked_add(offer.entry_name.len())?
-        .checked_add(offer.sequence_location.len())?;
+        .checked_add(offer.sequence_location.len())?
+        .checked_add(offer.etag.len())?;
     offer
         .alignment_windows
         .iter()
@@ -447,6 +448,7 @@ fn offer_to_coordinator(
         coverage_bound: located.coverage_bound,
         containment_estimate: located.containment_estimate,
         sequence_location: target.location,
+        etag: target.etag,
         sequence_file_bytes: target.file_bytes,
         sequence_offset: target.offset,
         sequence_bytes: target.bytes,
@@ -523,6 +525,7 @@ fn steal_own_entry(
         coverage_bound: located.coverage_bound,
         containment_estimate: located.containment_estimate,
         sequence_location: target.location,
+        etag: target.etag,
         sequence_file_bytes: target.file_bytes,
         sequence_offset: target.offset,
         sequence_bytes: target.bytes,
@@ -598,6 +601,7 @@ async fn execute_steal_offer(
             coverage_bound: offer.coverage_bound,
             containment_estimate: offer.containment_estimate,
             sequence_location: offer.sequence_location.clone(),
+            etag: offer.etag.clone(),
             sequence_file_bytes: offer.sequence_file_bytes,
             sequence_offset: offer.sequence_offset,
             sequence_bytes: offer.sequence_bytes,
@@ -1141,6 +1145,7 @@ mod tests {
             coverage_bound: 100,
             containment_estimate: 1.0,
             sequence_location: "s3://b/k".into(),
+            etag: "test".into(),
             sequence_file_bytes: 1_000,
             sequence_offset: 0,
             sequence_bytes: 100,
@@ -1171,6 +1176,7 @@ mod tests {
             coverage_bound: 100,
             containment_estimate: 1.0,
             sequence_location: "s3://b/k".into(),
+            etag: "test".into(),
             sequence_file_bytes: 1_000,
             sequence_offset: 0,
             sequence_bytes: 100,
