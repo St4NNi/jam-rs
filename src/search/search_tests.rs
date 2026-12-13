@@ -641,7 +641,24 @@ fn oversized_entry_aligned_again() {
     assert_eq!(events, expected_events);
 }
 
-/// A search that raises a limit lets go of the held seeds of its batch and of the lookups made
+#[test]
+fn retry_preserves_seeds() {
+    let directory = tempfile::tempdir().unwrap();
+    let (shard, query) = planted_shard(directory.path());
+    let mut config = config(SearchStage::Align);
+    config.align.max_fragment_bytes = 1;
+    let searcher = Searcher::new(&shard).unwrap();
+    let mut batch = searcher.prepare_kmers(&[(&query[..], false); 2], &config);
+    let (sender, _receiver) = sync_channel(64);
+    let parts = (batch[0].take(), None, BatchParts::default());
+    let summary = searcher
+        .search_prepared(&query, false, &config, no_stop(), &sender, parts)
+        .unwrap();
+    assert_eq!(summary.raised.len(), 2);
+    assert!(batch[1].as_ref().unwrap().has_lookups());
+}
+
+/// A search that needs the space lets go of the held seeds of its batch and of the lookups made
 /// once for its shards before the raise, also those of the other shards and seed schemes in
 /// its batch parts, and a later query of the batch then looks up its own keys and gets the
 /// events it gets alone.
@@ -658,6 +675,7 @@ fn raise_lets_go() {
     let shard = test_shard(directory.path(), &[contigs]);
     let mut limited = config(SearchStage::Align);
     limited.align.max_window_bases = 1;
+    limited.align.memory_budget = limited.align.footprint(3) + (512 << 10);
     let searcher = Searcher::new(&shard).unwrap();
     let later_query = query[10_000..20_000].to_vec();
     let pairs = [(&query[..], false), (&later_query[..], false)];

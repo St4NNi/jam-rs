@@ -462,20 +462,63 @@ fn screen_keys<T: Copy>(file: &SeedFile, items: &mut Vec<T>, key: impl Fn(&T) ->
     items.truncate(kept);
 }
 
-/// The seed keys among `keys`, already screened by `seed_file`'s overflow filter, that the sketch
-/// part holds, with their stored seeds, ascending and distinct. The buckets are read in
-/// ascending order, so close keys share reads.
+type SeedHits = Vec<(u64, StoredSeed)>;
+
+#[cfg(test)]
 pub(crate) fn held_seeds_filtered(
     seed_file: &SeedFile,
     mut keys: Vec<u64>,
-) -> Result<Vec<(u64, StoredSeed)>, SearchError> {
+) -> Result<SeedHits, SearchError> {
     crate::radix::sort_u64(&mut keys);
     keys.dedup();
-    let held = sketch_chunks(seed_file, &keys, rayon::current_num_threads(), |&key| key)
+    held_within(seed_file, &keys, |&key| key, u64::MAX).map(Option::unwrap)
+}
+
+/// Sorted, screened keys. Charge each hit for vector growth, concatenation and the bit filter.
+pub(super) fn held_within<T: Sync>(
+    file: &SeedFile,
+    items: &[T],
+    key: impl Fn(&T) -> u64 + Sync,
+    room: u64,
+) -> Result<Option<SeedHits>, SearchError> {
+    let limit = room.saturating_sub(8) / (4 * size_of::<(u64, StoredSeed)>() as u64 + 4);
+    let used = AtomicU64::new(0);
+    let chunks = sketch_chunks(file, items, rayon::current_num_threads(), &key)
         .into_par_iter()
-        .map(|chunk| read_held(seed_file, chunk, chunk.iter().copied()))
-        .collect::<Result<Vec<_>, SearchError>>()?;
-    Ok(held.concat())
+        .map(|chunk| {
+            let mut found = Vec::new();
+            let mut previous = None;
+            let mut keys = Vec::with_capacity(CHUNK_SEEDS);
+            for piece in chunk.chunks(CHUNK_SEEDS) {
+                if used.load(Ordering::Relaxed) > limit {
+                    return Ok(None);
+                }
+                keys.clear();
+                for value in piece.iter().map(&key) {
+                    if previous != Some(value) {
+                        keys.push(value);
+                        previous = Some(value);
+                    }
+                }
+                let stored = file.find_seeds(&keys)?;
+                let count = stored.iter().flatten().count() as u64;
+                if used.fetch_add(count, Ordering::Relaxed) + count > limit {
+                    return Ok(None);
+                }
+                if found.is_empty() {
+                    found.reserve_exact(count as usize);
+                }
+                found.extend(
+                    keys.iter()
+                        .copied()
+                        .zip(stored)
+                        .filter_map(|(k, s)| Some((k, s?))),
+                );
+            }
+            Ok(Some(found))
+        })
+        .collect::<Result<Option<Vec<_>>, SearchError>>()?;
+    Ok(chunks.map(|chunks| chunks.concat()))
 }
 
 fn sketch_chunks<'a, T>(
@@ -833,6 +876,21 @@ mod tests {
             keys.filter(|&key| file.may_hold_key(key)).collect()
         };
         let held = held_seeds_filtered(file, screened(&all)).unwrap();
+        let hits: Vec<_> = held.iter().map(|item| item.0).collect();
+        let cost = 4 * size_of::<(u64, StoredSeed)>() as u64 + 4;
+        let limit = hits.len() as u64 * cost + 8;
+        assert!(hits.len() > 1);
+        assert!(
+            held_within(file, &hits, |&key| key, limit - 1)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            held_within(file, &hits, |&key| key, limit)
+                .unwrap()
+                .unwrap(),
+            held
+        );
         let split = all.partition_point(|&(key, _)| !file.widths().is_overflow(key));
         assert!(split > CHUNK_SEEDS);
         assert_eq!(

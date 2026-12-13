@@ -145,9 +145,7 @@ pub struct PreparedKmers {
     time: PartTime,
 }
 
-/// The held seeds of a batch of queries, kept for its searches until one of them raises a limit
-/// of stage 3: then they are let go, so the raise has their memory, and the later queries of the
-/// batch look up their own keys.
+/// A batch can release its seeds when a stage 3 retry needs their memory.
 type BatchSeeds = Mutex<Option<Arc<HeldSeeds>>>;
 
 /// The stored seeds of the held seed keys of a batch, ascending by key, and their bit filter.
@@ -161,6 +159,15 @@ struct HeldSeeds {
 }
 
 impl PreparedKmers {
+    /// Each successful part of a split batch occupies a contiguous run of queries.
+    pub(crate) fn batches(items: &[Option<Self>]) -> impl Iterator<Item = &Self> {
+        let mut previous = None;
+        items.iter().flatten().filter(move |item| {
+            let current = Arc::as_ptr(&item.seeds);
+            previous.replace(current) != Some(current)
+        })
+    }
+
     /// The held seeds, once a search of the batch let them go `None`.
     fn held(&self) -> Option<Arc<HeldSeeds>> {
         lock(&self.seeds).clone()
@@ -189,8 +196,7 @@ impl PreparedKmers {
 }
 
 /// What a batch of queries keeps for its later searches in all shards: the held seeds of each
-/// shard and the lookups made once for each seed scheme of the query. A search lets go of all of
-/// it before it raises a limit of stage 3 with its memory budget.
+/// shard and the lookups made once for each seed scheme of the query.
 #[derive(Clone, Copy, Default)]
 pub struct BatchParts<'a> {
     pub seeds: &'a [Option<PreparedKmers>],
@@ -392,8 +398,7 @@ impl SharedQuery {
         lock(&self.lookups).is_some()
     }
 
-    /// The bytes that the kept lookups take, in tests.
-    #[cfg(test)]
+    /// The bytes that the kept lookups take.
     pub(super) fn kept_bytes(&self) -> Option<u64> {
         let lookups = lock(&self.lookups).clone()?;
         Some((lookups.kept.capacity() * size_of::<(u64, u32)>()) as u64)
@@ -758,7 +763,21 @@ impl<'a> Searcher<'a> {
                     .then(|| self.plan(query.len() as u64, circular, config))
             };
             let Some(batch) = batch_lookups(&self.seeder, file, queries, plan, limit)? else {
-                return Ok(vec![None; queries.len()]);
+                if queries.len() <= 2 || limit <= batch_metadata(queries.len()) {
+                    return Ok(vec![None; queries.len()]);
+                }
+                let config = &SearchConfig {
+                    threads: 0,
+                    ..*config
+                };
+                let (left, right) = queries.split_at(queries.len() / 2);
+                let mut prepared = self.prepare_batch(left, config, limit / 2);
+                let used: u64 = PreparedKmers::batches(&prepared)
+                    .map(PreparedKmers::held_bytes)
+                    .sum();
+                let remaining = limit.saturating_sub(if used == 0 { limit / 2 } else { used });
+                prepared.extend(self.prepare_batch(right, config, remaining));
+                return Ok(prepared);
             };
             let held = batch.held;
             file.prepare_locators(&held);
@@ -1327,7 +1346,7 @@ impl<'a> Searcher<'a> {
             }
         }
         let passed = std::mem::take(&mut *lock(request.passed));
-        // Retries release shared allocations and run one entry at a time.
+        // Retries run one entry at a time.
         self.align_again(
             passed,
             &Request {
@@ -1382,9 +1401,16 @@ impl<'a> Searcher<'a> {
             && request.config.align.memory_budget > 0
             && request.config.pause_tables_on_raise)
             .then(|| self.shard.paused_tables());
-        // A raise has the memory of the held seeds of the batch and of the lookups made once for
-        // the shards: the later searches look up their own keys.
-        if !passed.is_empty() && request.config.align.memory_budget > 0 {
+        let mut released = false;
+        let mut make_room = |align: &AlignStageConfig| {
+            if released || align.memory_budget == 0 {
+                return;
+            }
+            let held = request.held_bytes();
+            if held > 0 && held <= align.memory_budget.saturating_sub(align.footprint(threads)) {
+                return;
+            }
+            released = true;
             if let Some(batch) = request.batch {
                 drop(lock(batch).take());
             }
@@ -1396,7 +1422,7 @@ impl<'a> Searcher<'a> {
             if let Some(raising) = request.parts.raising {
                 raising(&request.parts);
             }
-        }
+        };
         for (located, first) in passed {
             let entry = located.entry;
             if !matches!(summary.completion, Completion::Complete) {
@@ -1438,6 +1464,7 @@ impl<'a> Searcher<'a> {
                 _ => None,
             };
             let again = |align: &AlignStageConfig, limit| {
+                make_room(align);
                 if limit == Limit::Cells {
                     kept.clear();
                 }
@@ -1468,6 +1495,7 @@ impl<'a> Searcher<'a> {
                 // The last resort: the entry is decided within the limits it has, with all its
                 // contigs aligned again, so the fragments kept for a raise are let go first.
                 Ok(Err(_)) if !config.align.keep_within_limits => {
+                    make_room(&config.align);
                     config.align.keep_within_limits = true;
                     kept = Vec::new();
                     let within = Request {
@@ -2094,6 +2122,25 @@ impl<'a> EntryQueue<'a> {
 }
 
 impl Request<'_> {
+    fn held_bytes(&self) -> u64 {
+        let batches = self.parts.seeds.iter().flatten().map(|item| &*item.seeds);
+        let seeds = batches
+            .filter(|item| self.batch.is_none_or(|own| !std::ptr::eq(*item, own)))
+            .chain(self.batch)
+            .map(|batch| lock(batch).as_ref().map_or(0, |held| held.bytes))
+            .sum::<u64>();
+        let shared = self
+            .parts
+            .shared
+            .iter()
+            .flatten()
+            .filter(|item| self.shared.is_none_or(|own| !std::ptr::eq(*item, own)))
+            .chain(self.shared)
+            .filter_map(SharedQuery::kept_bytes)
+            .sum::<u64>();
+        seeds.saturating_add(shared)
+    }
+
     fn emit(
         &self,
         event: EntryEvent,
@@ -2325,6 +2372,26 @@ mod tests {
                 .iter()
                 .all(Option::is_none)
         );
+    }
+
+    #[test]
+    fn splits_large_batch() {
+        let directory = tempfile::tempdir().unwrap();
+        let bases = random_bases(&mut rng(823), 500);
+        let large = vec![b'N'; 200_000];
+        let shard = test_shard(directory.path(), &[vec![bases.clone()]]);
+        let searcher = Searcher::new(&shard).unwrap();
+        let mut config = crate::test_support::search_config(1);
+        config.rule.min_identity = 1.0;
+        let mut queries = [(&bases[..], false); 8];
+        queries[0].0 = &large;
+        let limit = 4 << 20;
+        let prepared = searcher.prepare_batch(&queries, &config, limit);
+        assert!(prepared[..2].iter().all(Option::is_none));
+        assert!(prepared[2..].iter().all(Option::is_some));
+        let batches: Vec<_> = PreparedKmers::batches(&prepared).collect();
+        assert_eq!(batches.len(), 2);
+        assert!(batches.iter().map(|batch| batch.held_bytes()).sum::<u64>() <= limit);
     }
 
     #[test]

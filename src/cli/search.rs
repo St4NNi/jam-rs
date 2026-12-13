@@ -167,7 +167,7 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
 struct RunHooks<'a> {
     adjust: Option<&'a dyn Fn(&mut SearchConfig)>,
     free: Option<&'a dyn Fn() -> Option<u64>>,
-    room: Option<&'a dyn Fn(u64, usize) -> u64>,
+    room: Option<&'a dyn Fn(u64, usize, usize) -> u64>,
     events: Option<(u64, &'a AtomicU64)>,
     overflows: Option<&'a AtomicUsize>,
     shared_pass: bool,
@@ -509,7 +509,9 @@ impl<'a> LocalRun<'a> {
             self.config.align.memory_budget,
             self.active.load(Ordering::Relaxed),
         );
-        let budget = hooks.room.map_or(start, |room| room(start, beside));
+        let budget = hooks.room.map_or(start, |room| {
+            room(start, beside, kmers.iter().flatten().count())
+        });
         let config = SearchConfig {
             align: AlignStageConfig {
                 memory_budget: budget,
@@ -596,6 +598,7 @@ impl<'a> LocalRun<'a> {
             .collect();
         let mut remaining = self.plan.batch;
         let mut prepared = Vec::with_capacity(self.searchers.len());
+        let mut seeds = Vec::new();
         let parallel = self.pool.is_some() && self.shards.iter().any(|open| open.shard.is_remote());
         let width = if parallel { self.at_once.max(1) } else { 1 };
         for group in self.searchers.chunks(width) {
@@ -615,30 +618,15 @@ impl<'a> LocalRun<'a> {
                 }
             });
             for keys in results {
-                if let Some(shared) = keys.iter().flatten().next() {
+                for shared in PreparedKmers::batches(&keys) {
                     remaining = remaining.saturating_sub(shared.held_bytes());
+                    seeds.push(Some(shared.clone()));
                 }
                 prepared.push(keys);
             }
         }
-        let seeds: Vec<Option<PreparedKmers>> = (prepared.iter())
-            .map(|kmers| kmers.iter().flatten().next().cloned())
-            .collect();
-        let held: Vec<Mutex<Vec<Option<PreparedKmers>>>> = (0..batch.len())
-            .map(|index| {
-                Mutex::new(
-                    prepared
-                        .iter_mut()
-                        .map(|kmers| kmers[index].take())
-                        .collect(),
-                )
-            })
-            .collect();
-        let kmers_of = |index: usize| {
-            let mut kmers = std::mem::take(&mut *lock(&held[index]));
-            kmers.resize_with(self.shards.len(), || None);
-            kmers
-        };
+        // A group can abandon any suffix. Its solo retries still need the same seed handles.
+        let kmers_of = |index: usize| prepared.iter().map(|kmers| kmers[index].clone()).collect();
         let together_ok = batch.len() > 1 && self.at_once == 1 && self.workers > 1;
         let mut incomplete = 0;
         let mut first = 0;
@@ -895,8 +883,7 @@ fn each_query(
     }
 }
 
-/// Each filtered key can leave one stored seed and a membership bitset in its shard.
-/// The budget counts these together across all shards.
+/// Allow 24 bytes for growing and sorting a filtered key and 8 for scratch and sparse hits.
 fn batch_keys(bytes: u64) -> u64 {
     bytes / 32
 }
@@ -1566,11 +1553,11 @@ mod tests {
         let (beside, reads) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let (free, budget) = start_free();
         let (one_free, four_free) = (start_free().0, start_free().0);
-        let room = |start: u64, running: usize| {
+        let room = |start: u64, running: usize, _: usize| {
             assert_eq!(start, budget);
             beside.fetch_max(running, Ordering::Relaxed);
             reads.fetch_add(1, Ordering::Relaxed);
-            start
+            retry_budget(4)
         };
         let default = RunHooks {
             free: Some(&free),
@@ -1624,6 +1611,14 @@ mod tests {
         assert_eq!(names("four"), names("default"));
     }
 
+    fn retry_budget(threads: usize) -> u64 {
+        let align = super::AlignStageConfig {
+            max_fragment_bytes: 1,
+            ..Default::default()
+        };
+        align.footprint(threads) + 4096
+    }
+
     /// A look at the batch parts when a search starts to raise a limit: no held seeds of any
     /// shard and no lookups made once are left. Counts the raises and the handles let go.
     fn released<'a>(
@@ -1668,7 +1663,7 @@ mod tests {
         let (free, budget) = start_free();
         let (one_free, four_free) = (start_free().0, start_free().0);
         let reads = AtomicUsize::new(0);
-        let room = |start: u64, _: usize| {
+        let room = |start: u64, _: usize, _: usize| {
             assert_eq!(start, budget);
             reads.fetch_add(1, Ordering::Relaxed);
             start
@@ -1737,10 +1732,12 @@ mod tests {
             let (raises, parts) = (AtomicUsize::new(0), AtomicUsize::new(0));
             let overflows = AtomicUsize::new(0);
             let raising = released(&raises, &parts);
-            let room = |start: u64, _: usize| {
+            let room = |start: u64, _: usize, handles: usize| {
                 assert_eq!(start, budget);
-                reads.fetch_add(1, Ordering::Relaxed);
-                start
+                if reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                    assert_eq!(handles, shard.len(), "solo rerun lost its prepared seeds");
+                }
+                retry_budget(threads.parse().unwrap())
             };
             let small = RunHooks {
                 adjust: Some(&tiny),

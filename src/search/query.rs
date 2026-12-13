@@ -5,7 +5,7 @@
 use super::driver::HeldBits;
 use super::error::SearchError;
 use super::seed_mismatches::LookupPlan;
-use super::sketch_stage::{held_seeds_filtered, keep_found_filtered};
+use super::sketch_stage::{CHUNK_SEEDS, held_seed, held_within};
 use crate::index::{
     BloomBlock, SeedFile, StoredSeed, bloom_bits, bloom_block, bloom_mix, tagged_key, test_block,
 };
@@ -666,15 +666,16 @@ impl Windows<'_> {
         fanout: u64,
         room: u64,
     ) -> Result<Option<BatchLookups>, SearchError> {
-        // A growing array can hold both allocations. Sorting needs a second buffer.
-        // Bucket lookups also hold distinct keys, results, chunk records and their join.
+        // Growth and radix sorting can together require three slots per input.
         let pair = size_of::<(u64, u32)>() as u64;
         let record = size_of::<(u64, StoredSeed)>() as u64;
-        let lookup = |count: u64| {
-            let records = count.min(self.file.seed_count());
-            count * (16 + size_of::<Option<StoredSeed>>() as u64) + records * (4 * record + 4) + 8
-        };
-        let retained = unique * 3 * pair + lookup(unique) + fanout * 3 * pair < room;
+        let scratch = (rayon::current_num_threads() * CHUNK_SEEDS) as u64
+            * (16 + size_of::<Option<StoredSeed>>() as u64 + record);
+        let available = room.saturating_sub(scratch);
+        if available <= 8 {
+            return Ok(None);
+        }
+        let retained = (unique + fanout) * 3 * pair < available;
         let (mut pairs, mut keys) = (Vec::new(), Vec::new());
         if !self.visit(None, |index, piece, made| {
             for &(id, _) in self.starts(index) {
@@ -685,9 +686,13 @@ impl Windows<'_> {
             if retained {
                 pairs.extend(piece.into_iter().map(|key| (key, index as u32)));
             } else {
-                let count = (keys.len() + piece.len()) as u64;
-                if count * 3 * 8 + lookup(count) >= room {
-                    return false;
+                let fits = |count: usize| (count + piece.len()) as u64 * 24 < available;
+                if !fits(keys.len()) {
+                    crate::radix::sort_u64(&mut keys);
+                    keys.dedup();
+                    if !fits(keys.len()) {
+                        return false;
+                    }
                 }
                 keys.extend(piece);
             }
@@ -695,10 +700,18 @@ impl Windows<'_> {
         }) {
             return Ok(None);
         }
-        let held = if retained {
-            keep_found_filtered(self.file, &mut pairs)?
+        let budget = available - pairs.capacity() as u64 * pair - keys.capacity() as u64 * 8;
+        let found = if retained {
+            crate::radix::sort_pairs(&mut pairs);
+            held_within(self.file, &pairs, |item| item.0, budget)?
         } else {
-            held_seeds_filtered(self.file, keys)?
+            crate::radix::sort_u64(&mut keys);
+            keys.dedup();
+            held_within(self.file, &keys, |&key| key, budget)?
+        };
+        drop(keys);
+        let Some(held) = found else {
+            return Ok(None);
         };
         let mut remaining = room
             .saturating_sub(held.len() as u64 * (record + 4) + 8 + pairs.capacity() as u64 * pair);
@@ -722,9 +735,10 @@ impl Windows<'_> {
             true
         };
         let fits = if retained {
-            pairs
-                .into_iter()
-                .all(|(key, index)| scatter(index as usize, key))
+            let mut remaining = held.as_slice();
+            pairs.into_iter().all(|(key, index)| {
+                held_seed(&mut remaining, key).is_none() || scatter(index as usize, key)
+            })
         } else {
             self.visit(Some(&held), |index, piece, _| {
                 piece.into_iter().all(|key| scatter(index, key))
@@ -1257,6 +1271,45 @@ mod tests {
         assert!(single.kept.contains(&(key, 0)));
         assert!(group.kept.contains(&(key, 0)));
         assert!(!emit(25, LookupFilter::None).kept.contains(&(key, 0)));
+    }
+
+    #[test]
+    fn sparse_batch_fits() {
+        let directory = tempfile::tempdir().unwrap();
+        let scheme = SeedScheme::for_window(21, 20);
+        let mut random = rng(731);
+        let first = random_bases(&mut random, 3000);
+        let second = random_bases(&mut random, 3000);
+        let shard = shard_with_scheme(directory.path(), &[vec![first.clone()]], scheme);
+        let seeder = Seeder::new(scheme).unwrap();
+        let queries = [(&first[..], false), (&second[..], false)];
+        let plan = LookupPlan::full(1);
+        let bytes = 2 * lookup_bound(&plan, 3000, scheme.k) * 32;
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap()
+            .install(|| {
+                let run = |limit| {
+                    batch_lookups(
+                        &seeder,
+                        shard.seed_file(),
+                        &queries,
+                        |_, _| Some(plan),
+                        limit,
+                    )
+                    .unwrap()
+                    .unwrap()
+                };
+                let sparse = run(bytes);
+                assert!(!sparse.retained && sparse.unique * 56 > bytes);
+                assert!(!sparse.held.is_empty());
+                let full = run(u64::MAX);
+                assert_eq!(sparse.held, full.held);
+                for (a, b) in sparse.queries.iter().zip(full.queries.iter()) {
+                    assert_eq!(a.as_ref().unwrap().kept, b.as_ref().unwrap().kept);
+                }
+            });
     }
 
     #[test]
