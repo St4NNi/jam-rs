@@ -94,7 +94,7 @@ struct BuildArgs {
     /// 7 + (k - 7) mod w [default: 25; 21 for --singleton builds]
     #[arg(short, long)]
     k: Option<u8>,
-    /// K-mers per window, at least 3 and with a valid anchor (see -k) [default: 100; 10 for
+    /// K-mers per window, at least 3 and with a valid anchor (see -k) [default: 90; 8 for
     /// --singleton builds]
     #[arg(short, long)]
     window: Option<u16>,
@@ -442,13 +442,12 @@ fn raise_open_files() -> Result<(), CliError> {
 
 /// The k-mer length and window of `--singleton` builds without `-k` and `-w`.
 const SINGLETON_K: u8 = 21;
-const SINGLETON_W: u16 = 10;
+const SINGLETON_W: u16 = 8;
 
 fn build_options(args: &BuildArgs, threads: usize, temp_dir: PathBuf) -> BuildOptions {
     let mut parameters = Parameters::default();
     let (mut k, mut w) = (parameters.scheme.k, parameters.scheme.w);
-    // A singleton index of small sequences is screened against assemblies, which finds more with
-    // the denser seeds of k 21 and w 10.
+    // Screening short singleton entries uses denser seeds.
     if args.singleton {
         (k, w) = (SINGLETON_K, SINGLETON_W);
     }
@@ -514,20 +513,19 @@ mod tests {
             let scheme = build_options(&build, 1, PathBuf::new()).parameters.scheme;
             (scheme.k, scheme.w, scheme.gate_ranks)
         };
-        let default = Parameters::default().scheme;
-        assert_eq!(scheme(&[]), (default.k, default.w, DEFAULT_GATE));
-        assert_eq!(scheme(&["--singleton"]), (21, 10, 0));
-        assert_eq!(scheme(&["--singleton", "-k", "25"]), (25, 10, 0));
+        assert_eq!(scheme(&[]), (25, 90, DEFAULT_GATE));
+        assert_eq!(scheme(&["--singleton"]), (21, 8, 0));
+        assert_eq!(scheme(&["--singleton", "-k", "25"]), (25, 8, 0));
         assert_eq!(
             scheme(&["--singleton", "-w", "100"]),
             (21, 100, DEFAULT_GATE)
         );
-        assert_eq!(scheme(&["-k", "21"]), (21, default.w, DEFAULT_GATE));
-        assert_eq!(scheme(&["--gate-ranks", "512"]), (25, 100, 512));
+        assert_eq!(scheme(&["-k", "21"]), (21, 90, DEFAULT_GATE));
+        assert_eq!(scheme(&["--gate-ranks", "512"]), (25, 90, 512));
         // A gate with k > w parses, and the build rejects the scheme.
         assert_eq!(
             scheme(&["--singleton", "--gate-ranks", "512"]),
-            (21, 10, 512)
+            (21, 8, 512)
         );
         for bad in ["0", "8193"] {
             let words = [

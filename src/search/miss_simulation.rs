@@ -180,13 +180,13 @@ struct Losses {
 }
 
 fn measure(
+    scheme: SeedScheme,
     change: Change,
     length: usize,
     identity: f64,
     one_mismatch: bool,
     trials: u64,
 ) -> Losses {
-    let scheme = SeedScheme::default();
     let seeder = Seeder::new(scheme).unwrap();
     let model = MissModel::new(scheme, usize::from(one_mismatch)).unwrap();
     let required = length as u64 / 2;
@@ -226,6 +226,7 @@ fn measure(
 fn adversarial_losses() {
     let trials = std::env::var("TRIALS").map_or(2_000, |value| value.parse().unwrap());
     println!("change\tidentity\tlength\tone_mismatch\ttrials\tunseeded\tdropped\tmiss_bound");
+    let scheme = SeedScheme::default();
     let changes = [
         Change::Substitutions,
         Change::WholeQuery,
@@ -241,7 +242,7 @@ fn adversarial_losses() {
         for length in [1_000, 2_000, 5_000, 10_000] {
             for change in changes {
                 for one_mismatch in [false, true] {
-                    measure(change, length, identity, one_mismatch, trials);
+                    measure(scheme, change, length, identity, one_mismatch, trials);
                 }
             }
         }
@@ -250,6 +251,7 @@ fn adversarial_losses() {
 
 #[test]
 fn repeat_worker_stack() {
+    let scheme = SeedScheme::for_window(25, 100);
     // Less headroom exposes a histogram per split without depending on which jobs get stolen.
     for (stack, trials, unseeded) in [(2 * 1024 * 1024, 500, 119), (192 * 1024, 50, 12)] {
         let pool = rayon::ThreadPoolBuilder::new()
@@ -257,7 +259,8 @@ fn repeat_worker_stack() {
             .stack_size(stack)
             .build()
             .unwrap();
-        let losses = pool.install(|| measure(Change::Repeat(100), 1_000, 0.95, true, trials));
+        let losses =
+            pool.install(|| measure(scheme, Change::Repeat(100), 1_000, 0.95, true, trials));
         assert_eq!((losses.unseeded, losses.dropped), (unseeded, 0));
     }
 }
@@ -269,7 +272,7 @@ fn repeated_motif_unseeded() {
     let motif = b"GGAGGGCGAGATCGACCCGCTCCTCAGGGTGCTTAACAGTCGCGTGCGGGCTCCTAACCATTACATACCCACTACTAGGATAGTTAGCCGCTGTACAATT";
     let reference = motif.repeat(20);
     let query = [&b"AT"[..], &motif[2..]].concat().repeat(20);
-    let seeder = Seeder::new(SeedScheme::default()).unwrap();
+    let seeder = Seeder::new(SeedScheme::for_window(25, 100)).unwrap();
     for one_mismatch in [false, true] {
         assert!(hit_starts(&seeder, &query, &reference, one_mismatch).is_empty());
     }

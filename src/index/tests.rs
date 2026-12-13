@@ -810,7 +810,7 @@ fn reshard_merges_widths() {
     let inputs = write_entries(directory.path(), &entries);
     let schemes = [
         (crate::seeds::SeedScheme::default(), (46, 49)),
-        (crate::seeds::SeedScheme::for_window(21, 10), (41, 0)),
+        (crate::seeds::SeedScheme::for_window(21, 8), (41, 0)),
         (crate::seeds::SeedScheme::for_window(32, 7), (64, 0)),
     ];
     for (case, (scheme, (main, overflow))) in schemes.into_iter().enumerate() {
@@ -854,7 +854,7 @@ fn stored_keys_decode() {
     let inputs = write_entries(directory.path(), &entries);
     let schemes = [
         SeedScheme::default(),
-        SeedScheme::for_window(21, 10),
+        SeedScheme::for_window(21, 8),
         SeedScheme::for_window(32, 7),
     ];
     for (case, scheme) in schemes.into_iter().enumerate() {
@@ -1018,7 +1018,7 @@ fn width_schemes() -> [(SeedScheme, (u32, u32)); 4] {
     [
         (gated(768), (46, 49)),
         (gated(512), (45, 49)),
-        (SeedScheme::for_window(21, 10), (41, 0)),
+        (SeedScheme::for_window(21, 8), (41, 0)),
         (SeedScheme::for_window(32, 7), (64, 0)),
     ]
 }

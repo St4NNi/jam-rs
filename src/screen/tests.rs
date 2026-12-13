@@ -219,7 +219,7 @@ fn planted_plasmid_found() {
     );
 }
 
-/// Indexes of k 21 with w 10 and 20 (k > w, no gate) and with w 30 (gated main tier) report the
+/// Indexes of k 21 with w 8, 10 and 20 (k > w, no gate) and with w 30 (gated main tier) report the
 /// planted plasmid with the same placement.
 #[test]
 fn windows_same_report() {
@@ -238,7 +238,8 @@ fn windows_same_report() {
         assert_eq!(names(&reported), ["plasmid"], "w {w}");
         placed(&reported[0])
     };
-    let expected = report(10);
+    let expected = report(8);
+    assert_eq!(report(10), expected);
     assert_eq!(report(20), expected);
     assert_eq!(report(30), expected);
 }

@@ -268,7 +268,7 @@ impl MaxMiss {
 mod tests {
     use super::*;
 
-    /// The proven bound: q^floor(L / 124), q the chance that one seed has more mismatches than
+    /// The proven bound: q^floor(L / 114), q the chance that one seed has more mismatches than
     /// the lookups allow.
     #[test]
     fn block_upper_bound() {
@@ -277,13 +277,13 @@ mod tests {
         let (exact, one) = (exact.unwrap(), one.unwrap());
         let q0 = 1.0 - 0.95f64.powi(25);
         let q1 = q0 - 25.0 * 0.05 * 0.95f64.powi(24);
-        assert_eq!(exact.miss_upper_bound(123, 0.95), 1.0);
+        assert_eq!(exact.miss_upper_bound(113, 0.95), 1.0);
         assert!((exact.miss_upper_bound(750, 0.95) - q0.powi(6)).abs() < 1e-12);
         assert!((one.miss_upper_bound(750, 0.95) - q1.powi(6)).abs() < 1e-12);
         // The values of the review at L = 750.
         assert!((exact.miss_upper_bound(750, 0.95) - 0.142_372_25).abs() < 1e-8);
         assert!((one.miss_upper_bound(750, 0.95) - 0.002_092_00).abs() < 1e-8);
-        assert_eq!(exact.miss_upper_bound(124, 1.0), 0.0);
+        assert_eq!(exact.miss_upper_bound(114, 1.0), 0.0);
         assert_eq!(exact.miss_upper_bound(1000, f64::NAN), 1.0);
     }
 
@@ -303,8 +303,8 @@ mod tests {
                 "{p}"
             );
         }
-        assert_eq!(two.miss_upper_bound(123, 0.8), 1.0);
-        assert_eq!(two.miss_upper_bound(124, 1.0), 0.0);
+        assert_eq!(two.miss_upper_bound(113, 0.8), 1.0);
+        assert_eq!(two.miss_upper_bound(114, 1.0), 0.0);
         let one = MissModel::new(SeedScheme::default(), 1).unwrap();
         assert!(two.miss_upper_bound(750, 0.8) < one.miss_upper_bound(750, 0.8));
     }
@@ -331,7 +331,7 @@ mod tests {
     /// bases, largest at 740 bases with 37 substitutions.
     #[test]
     fn hit_miss_design_values() {
-        let model = |r| MissModel::new(SeedScheme::default(), r).unwrap();
+        let model = |r| MissModel::new(SeedScheme::for_window(25, 100), r).unwrap();
         let lower = model(0).qualifying_identity(0.95, 650);
         let close = |got: f64, want: f64| (got / want - 1.0).abs() < 1e-5;
         assert!(close(model(1).miss_upper_bound(650, lower), 0.007_437_94));
@@ -367,7 +367,7 @@ mod tests {
         let mut every = 0.0f64;
         for length in 300..=599u64 {
             let changes = (0.1 * length as f64 + 1e-9).floor() as u64;
-            let blocks = length / 124;
+            let blocks = length / 114;
             let exact = two.exact_hit_miss(length, changes, blocks, 2, &factorials);
             assert!(exact <= two.union_hit_miss(length, changes, blocks, 2) + 1e-12);
             every = every.max(exact);
@@ -381,7 +381,7 @@ mod tests {
         assert!(two.hit_miss_bound(0.9, 650, 1_299, 2) > two.hit_miss_bound(0.95, 650, 1_299, 2));
         assert_eq!(two.hit_miss_bound(0.95, 650, 1_299, 0), 0.0);
         assert_eq!(two.hit_miss_bound(0.95, 200, 300, 2), 1.0);
-        assert_eq!(two.hit_miss_bound(1.0, 248, 300, 2), 0.0);
+        assert_eq!(two.hit_miss_bound(1.0, 228, 300, 2), 0.0);
         // A long query takes the union bound above 16 blocks, far below any target.
         let long = two.hit_miss_bound(0.95, 5_000, 10_000, 2);
         assert!(long > 0.0 && long < 1e-20, "{long}");

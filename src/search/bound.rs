@@ -265,10 +265,10 @@ mod tests {
         );
     }
 
-    /// The model of the default k 25 and w 100.
-    fn default_model() -> &'static MissModel {
+    /// The design study used k 25 and w 100.
+    fn study_model() -> &'static MissModel {
         static MODEL: std::sync::OnceLock<MissModel> = std::sync::OnceLock::new();
-        MODEL.get_or_init(|| MissModel::new(SeedScheme::default(), 0).unwrap())
+        MODEL.get_or_init(|| MissModel::new(SeedScheme::for_window(25, 100), 0).unwrap())
     }
 
     /// Hit starts 1 to 3,075 leave stretches of 1 and 6,900 bases; a hit at 0 removes the first.
@@ -277,7 +277,7 @@ mod tests {
     #[test]
     fn extra_hit_kept() {
         let budget = MaxMiss::new(0.00005).unwrap();
-        let bound = CoverageBound::new(default_model(), budget, 0.95, 10_000, false, 5_000);
+        let bound = CoverageBound::new(study_model(), budget, 0.95, 10_000, false, 5_000);
         let without: Vec<u32> = (1..=3_075).collect();
         let with: Vec<u32> = (0..=3_075).collect();
         assert!(bound.bound(&with) >= bound.bound(&without));
@@ -307,7 +307,7 @@ mod tests {
     fn exact_match_kept() {
         let unit = b"AAGCCCAATAAACCACTCTGACTGGCCGAATAGGGATATAGGCAACGACATGTGCGGCGACCCTTGCGACAGTGACGCTTTCGCCGTTGCCTAAACCTATTTGAAGGAGTCTAGCAGCCGCAGT";
         let sequence = unit.repeat(9);
-        let seeder = Seeder::new(SeedScheme::default()).unwrap();
+        let seeder = Seeder::new(SeedScheme::for_window(25, 100)).unwrap();
         let mut seeds = Vec::new();
         seeder.seeds(&sequence, |kmer| seeds.push(kmer.hash));
         let query = QueryKmers::new(&seeder, &sequence, false);
@@ -319,12 +319,12 @@ mod tests {
         let positions = query.sorted_positions(&hit);
         let length = sequence.len() as u64;
         let budget = MaxMiss::default();
-        let bound = CoverageBound::new(default_model(), budget, 1.0, length, false, length);
+        let bound = CoverageBound::new(study_model(), budget, 1.0, length, false, length);
         assert_eq!(bound.bound(&positions), length);
     }
 
     /// The bound of a query that must be covered whole, at identity 0.95 and --max-miss
-    /// 0.00005, with the default k and w.
+    /// 0.00005, with the design study parameters.
     fn proven(model: &'static MissModel, length: u64, circular: bool) -> CoverageBound<'static> {
         let max_miss = MaxMiss::new(0.00005).unwrap();
         CoverageBound::new(model, max_miss, 0.95, length, circular, length)
@@ -336,13 +336,13 @@ mod tests {
     fn seed_miss_unpruned() {
         let max_miss = MaxMiss::default();
         // Half of 1,000 bases holds 4 blocks of 124 bases: U = (1 - 0.95^25)^4, about 0.27.
-        let off = CoverageBound::new(default_model(), max_miss, 0.95, 1_000, false, 500);
+        let off = CoverageBound::new(study_model(), max_miss, 0.95, 1_000, false, 500);
         assert!(!off.prunes());
         assert_eq!(off.bound(&[]), 1_000);
         assert!(off.seed_miss_bound() > 0.2);
         assert_eq!(off.total_miss(), off.seed_miss_bound());
         // A whole 10 kb query leaves room: the pruning is on and the total stays within.
-        let on = CoverageBound::new(default_model(), max_miss, 0.95, 10_000, false, 10_000);
+        let on = CoverageBound::new(study_model(), max_miss, 0.95, 10_000, false, 10_000);
         assert!(on.prunes());
         assert!(on.total_miss() <= max_miss.chance());
         assert!(on.total_miss() > on.seed_miss_bound());
@@ -354,7 +354,7 @@ mod tests {
     /// bases, for a total of 0.000865524.
     #[test]
     fn two_hit_totals() {
-        let two = MissModel::new(SeedScheme::default(), 2).unwrap();
+        let two = MissModel::new(SeedScheme::for_window(25, 100), 2).unwrap();
         let two: &'static MissModel = Box::leak(Box::new(two));
         let seed = two.hit_miss_bound(0.95, 650, 1_299, 2);
         let at = |max_miss| CoverageBound::new(two, max_miss, 0.95, 1_299, false, 650);
@@ -379,8 +379,8 @@ mod tests {
 
     #[test]
     fn proven_allowances() {
-        let exact = default_model();
-        let one = MissModel::new(SeedScheme::default(), 1).unwrap();
+        let exact = study_model();
+        let one = MissModel::new(SeedScheme::for_window(25, 100), 1).unwrap();
         let one: &'static MissModel = Box::leak(Box::new(one));
         // A linear query of L bases holds L - a starts of a + 1 bases, a circular one L.
         assert_eq!(proven(exact, 5_000, false).allowance, 4_982);
@@ -409,7 +409,7 @@ mod tests {
     #[test]
     fn circular_copy_kept() {
         let unit = b"AAGCCCAATAAACCACTCTGACTGGCCGAATAGGGATATAGGCAACGACATGTGCGGCGACCCTTGCGACAGTGACGCTTTCGCCGTTGCCTAAACCTATTTGAAGGAGTCTAGCAGCCGCAGT";
-        let seeder = Seeder::new(SeedScheme::default()).unwrap();
+        let seeder = Seeder::new(SeedScheme::for_window(25, 100)).unwrap();
         let mut seeds = Vec::new();
         seeder.seeds(unit, |kmer| seeds.push(kmer.hash));
         let query = QueryKmers::new(&seeder, unit, true);
@@ -420,7 +420,7 @@ mod tests {
             .collect();
         let positions = query.sorted_positions(&hit);
         let budget = MaxMiss::default();
-        let bound = CoverageBound::new(default_model(), budget, 1.0, 124, true, 124);
+        let bound = CoverageBound::new(study_model(), budget, 1.0, 124, true, 124);
         assert_eq!(bound.bound(&positions), 124);
     }
 }

@@ -141,7 +141,7 @@ fn at_most(k: usize, mismatches: usize, identity: f64) -> f64 {
 }
 
 /// The most query k-mers on which full level 2 counts as cheap: where 80% identity at 0.5
-/// coverage needs level 2 on every k-mer (about 8,898 at k 25 and open-closed w 100). Above those
+/// coverage needs level 2 on every k-mer (8,064 at k 25 and open-closed w 90). Above those
 /// limits, the plan by hits never holds more level-2 k-mers.
 pub fn full_two_limit(k: usize, density: f64) -> u64 {
     let per_kmer = density * at_most(k, 2, LIMIT_IDENTITY);
@@ -402,8 +402,7 @@ mod tests {
     }
 
     /// Full level, sampled share in percent (rounded), indels and proof, by identity and length,
-    /// at the default target 0.001. Level 2 would prove 1,000 bases at 95% and 3,000 bases at
-    /// 90% only with one hit start, so they stay by hits.
+    /// at the default target 0.001.
     #[test]
     fn plan_follows_length() {
         for (identity, length, full, share, indels, proven) in [
@@ -412,15 +411,15 @@ mod tests {
             (0.95, 1_300, 2, 0, false, true),
             (0.95, 3_000, 1, 0, false, true),
             (0.95, 10_000, 0, 0, false, true),
-            (0.9, 1_000, 1, 62, true, false),
+            (0.9, 1_000, 1, 47, true, false),
             (0.9, 2_000, 1, 0, false, false),
-            (0.9, 3_000, 1, 0, false, false),
+            (0.9, 3_000, 2, 0, false, true),
             (0.9, 5_000, 2, 0, false, true),
             (0.9, 50_000, 0, 0, false, true),
             (0.85, 10_000, 1, 0, false, false),
             (0.85, 30_000, 1, 0, false, true),
             (0.8, 5_000, 2, 0, false, false),
-            (0.8, 10_000, 1, 85, false, false),
+            (0.8, 10_000, 1, 73, false, false),
             (0.8, 50_000, 1, 0, false, false),
             (0.8, 100_000, 1, 0, false, true),
             (0.8, 1_000_000, 0, 0, false, true),
@@ -447,7 +446,7 @@ mod tests {
     #[test]
     fn plan_boundaries() {
         let limit = full_two_limit(25, models()[0].density());
-        assert_eq!(limit, 8_898);
+        assert_eq!(limit, 8_064);
         let at = |identity, kmers: u64| plan(identity, kmers + 24);
         let one_hit = |kmers: u64| {
             let budget = MaxMiss::default();
@@ -455,10 +454,12 @@ mod tests {
         };
         assert!(one_hit(limit).proven && one_hit(limit).full == 2);
         assert!(!one_hit(limit + 1).proven);
+        assert!(!plan(0.85, 7_522).proven && plan(0.85, 7_523).proven);
+        assert!(at(0.85, limit).proven && !at(0.85, limit + 1).proven);
         assert!(at(0.8, 1_100).indels && !at(0.8, 1_101).indels);
-        // At 100% identity a copy of 124 bases misses no seed: level 0 from 247 bases.
-        assert!(plan(1.0, 247).proven && plan(1.0, 247).full == 0);
-        assert!(!plan(1.0, 246).proven);
+        // At 100% identity a copy of 114 bases misses no seed: level 0 from 227 bases.
+        assert!(plan(1.0, 227).proven && plan(1.0, 227).full == 0);
+        assert!(!plan(1.0, 226).proven);
         assert!(plan(0.99, 1_000).proven);
     }
 
@@ -499,7 +500,8 @@ mod tests {
     /// keeps one hit start and turns off pruning, even though the total meets the target.
     #[test]
     fn hit_threshold_chosen() {
-        let models = models();
+        let scheme = SeedScheme::for_window(25, 100);
+        let models = [0, 1, 2].map(|r| MissModel::new(scheme, r).unwrap());
         let at = |identity: f64, max_miss: f64, length: u64| {
             let (rule, budget) = (rule(identity), MaxMiss::new(max_miss).unwrap());
             let plan = lookup_plan(&models, &rule, budget, length, false);
@@ -584,14 +586,14 @@ mod tests {
             250,
             1_124,
             1_125,
-            1_239,
+            1_139,
             1_299,
             3_000,
-            3_223,
+            2_963,
             limit + 24,
             limit + 25,
-            23_559,
-            82_583,
+            21_887,
+            75_923,
             100_000,
         ];
         fn levels(plan: &LookupPlan) -> impl Iterator<Item = usize> + '_ {
@@ -630,12 +632,10 @@ mod tests {
     fn target_length_found() {
         let models = models();
         let from = |identity: f64| target_length(&models, &rule(identity), MaxMiss::default());
-        // At the default 0.001 these are the starts of the release at 0.0001, as a plan with
-        // one hit start keeps that target.
-        assert_eq!(from(0.95), Some(1_239));
-        assert_eq!(from(0.9), Some(3_223));
-        assert_eq!(from(0.85), Some(23_559));
-        assert_eq!(from(0.8), Some(82_583));
+        assert_eq!(from(0.95), Some(1_139));
+        assert_eq!(from(0.9), Some(2_963));
+        assert_eq!(from(0.85), Some(21_887));
+        assert_eq!(from(0.8), Some(75_923));
     }
 
     fn sampled(plan: &LookupPlan, positions: u64) -> Vec<u64> {

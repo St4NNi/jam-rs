@@ -113,9 +113,9 @@ Query FASTA --> [ 1. Sketch ] --> [ 2. Locate ] --> [ 3. Align & Decide ] --> Ma
 
 Use `--level sketch` (fast containment estimates, similar to `sourmash search --containment`), `--level locate` (candidate contig windows), or `--level align` (default: full alignments and coverage/identity decisions).
 
-**Seeds and `--max-miss`.** Every seed-based search and alignment tool (`BLAST`, `minimap2`, `LexicMap`, `MMseqs2`, and others) has a non-zero chance of missing a true match when mutations knock out seeds or break heuristic chains. Most tools hide that trade-off inside fixed parameters. In practice, jam-rs is not less sensitive than those tools (see [BENCHMARKS.md](BENCHMARKS.md)). Instead, jam-rs models the miss chance openly through `--max-miss` (default `0.001`), adapts how deeply it looks up mismatch/indel neighbor k-mers to each query, and lets you lower `--max-miss` whenever tighter sensitivity is needed.
+**Seeds and `--max-miss`.** Mutations can disrupt seeds and cause a search to miss a true match. jam-rs uses `--max-miss` (default `0.001`) to choose which query k-mers and mismatch or indel neighbors to look up. It also uses the target to limit pruning.
 
-The worst-case bound assumes one continuous matching piece without indels and independent substitutions at rate `1 - identity`. Repeats, indels and clustered changes can increase the miss rate. Under default settings (`--max-miss 0.001`, `-c 0.5`, `k = 25, w = 100`), the worst-case bound is proven from `1.24 kb` at 95% identity, `3.22 kb` at 90%, `23.6 kb` at 85%, and `82.6 kb` at 80%. Shorter queries still search normally via expected-hit planning.
+The model assumes one continuous match without indels and independent substitutions at rate `1 - identity`. Repeats, indels and clustered changes can increase the miss rate. With `--max-miss 0.001`, `-c 0.5` and the default assembly index (`k = 25, w = 90`), the planner meets the bound from 1,139 bases at 95% identity, 2,963 at 90%, 21,887 at 85% and 75,923 at 80%. When it cannot prove the bound, it plans lookups by the expected number of seed hits.
 
 For the full technical story (why seeds split into main and overflow tiers, alignment and DUST masking internals, `.jam`/`.jamseq`/`.jamfilter` file formats, S3 caching, streaming resharding, and literature credits), see [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -193,11 +193,11 @@ Builds `NAME.jam` and `NAME.jamseq` (neither file may already exist).
 
 - `-o, --output NAME`: base path of the index to create.
 - `-l, --list FILE`: text file with one FASTA path per line (in addition to positional paths).
-- `--singleton`: index each FASTA record as its own entry instead of each file (defaults to `-k 21 -w 10`).
+- `--singleton`: index each FASTA record as its own entry instead of each file (defaults to `-k 21 -w 8`).
 - `--filter` (requires `--singleton`): also write `NAME.jamfilter` for `jam screen` (warns above `8 GiB`).
 - `-t, --threads N`: worker threads (default: all cores).
 - `-k, --k K`: k-mer length, 9 to 32 (default: `25`, or `21` with `--singleton`).
-- `-w, --window W`: k-mers per window (default: `100`, or `10` with `--singleton`). Seeds are open-closed mod-minimizers by 7-mer ranks; the anchor of `k` bases (`k <= w`) or `7 + (k - 7) mod w` bases (`k > w`) must be odd and at least 9.
+- `-w, --window W`: k-mers per window (default: `90`, or `8` with `--singleton`). Seeds are open-closed mod-minimizers by 7-mer ranks; the anchor of `k` bases (`k <= w`) or `7 + (k - 7) mod w` bases (`k > w`) must be odd and at least 9.
 - `--gate-ranks N` sets the number of ranks in the main tier from 1 to 8192. The default is `1024` when `k <= w`. With `k > w`, the gate is disabled and this option is unavailable.
 - `--bin-bits B`: bases per seed bin as a power of two, 4 to 20 (default: `14`, bins of 16 kb). Smaller bins such as `12` store more seed locations but narrow the windows that stage 3 aligns, which helps fragmented metagenome assemblies.
 - `--sketch-only`: write only the sketch part and no `.jamseq` (supports `--level sketch` only; ignores `--chunks`).

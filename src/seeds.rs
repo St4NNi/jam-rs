@@ -46,7 +46,7 @@ pub const DEFAULT_GATE: u16 = 1024;
 
 impl Default for SeedScheme {
     fn default() -> Self {
-        Self::for_window(25, 100)
+        Self::for_window(25, 90)
     }
 }
 

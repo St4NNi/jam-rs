@@ -39,7 +39,7 @@ On 8 physical cores and 16 GiB RAM with cold network storage, jam-rs builds inde
 jam-rs avoids that overhead through five design choices:
 
 1. **Query filtering in RAM**. The rank gate (`--gate-ranks`, default `1024` of 8,192 ranks) sends most selected seeds to the Main tier. Most query k-mers instead go through the in-memory Bloom filter for Overflow, which can reject them before any disk or S3 read.
-2. **Compact single-pass indexes**: Open-closed mod-minimizers (`k = 25, w = 100`), compressed sorted seed buckets on pages that end with a table of their bucket starts, escape-patched color IDs, and implicit singletons build compact single-pass indexes with no multi-mask suffix sorting (earlier 0.11 minimizer RC runs in [BENCHMARKS.md](BENCHMARKS.md) indexed GTDB to 472 GB in 31 min at `42.1 GiB` peak RSS; numbers will be refreshed on rebuilt shards).
+2. **Compact single-pass indexes**: Open-closed mod-minimizers (`k = 25, w = 90`), compressed sorted seed buckets on pages that end with a table of their bucket starts, escape-patched color IDs, and implicit singletons build compact single-pass indexes with no multi-mask suffix sorting (earlier 0.11 minimizer RC runs in [BENCHMARKS.md](BENCHMARKS.md) indexed GTDB to 472 GB in 31 min at `42.1 GiB` peak RSS; numbers will be refreshed on rebuilt shards).
 3. **Megabytes read instead of gigabytes**: The three-stage funnel drops >99% of entries in Stage 1 (Sketch), narrows the rest to located seed bins in Stage 2 (Locate), and reads only touched 4 KiB `.jamseq` frames in Stage 3 (a small contig table shares the header page, a larger one joins it in one read). In the earlier 0.11 minimizer RC run on GTDB, searching `SecY` across 401,883 genomes read only `~0.45 GB` from a `472 GB` index (< 0.1%).
 4. **Adaptive lookup depth (`--max-miss`)**: High-identity or long queries run cheap exact lookups (Level 0) and only pay for mismatch or indel neighbors when a short or divergent query mathematically needs them.
 5. **Dual SIMD alignment kernels and inverted screening**: Rebased 16-lane AVX2 Gotoh DP (`Offset16`), 8-lane AVX2 WFA (`O(n * s)` on near-identical gaps), and X-drop repeat walks keep Stage-3 CPU low even on 80,000+ hits (`16S`), while `jam screen` flips the index completely for metagenome-vs-catalog screening.
@@ -58,9 +58,9 @@ Input contigs are scanned in 32-byte AVX2 chunks to isolate clean `A/C/G/T` runs
 
 A window is ordered by its **anchors**: the whole k-mer when `k <= w`, else its `7 + (k - 7) mod w` bases at a multiple of `w` from the k-mer start, so the anchor that wins a window lies inside the k-mer it selects. An anchor is *open* when its least 7-mer rank lies alone at its middle, *closed* when it lies at either end, and otherwise neither; it orders by that class, then by its least rank, its `jamhash` and its canonical code. The scanner works on blocks of 4,096 windows: it ranks the 7-mers through a lookup table, finds the least rank around each anchor and the least anchor of each window with doubling sliding minima (the van Herk/Gil-Werman idea, as in `simd-minimizers`, Groot Koerkamp & Martayan, 2025), and classifies 16 anchors per AVX2 step. Exact ties fall back to a short queue by `jamhash` and position. K-mers below the entropy limit yield to the others in a window (see below).
 
-Assembly indexes default to `k = 25, w = 100`. That cuts seed count by ~55x while guaranteeing at least one seed inside every continuous `w + k - 1 = 124` bp match.
+Assembly indexes default to `k = 25, w = 90`. On the fixed random sequence used for planning, this selects about one seed per 50 bases, close to the density of standard minimizers with a window of 100. Every run of `w + k - 1 = 114` unambiguous bases contains at least one seed.
 
-Singleton indexes for `jam screen` default to denser seeds (`k = 21, w = 10`). Because a plasmid or AMR catalog is small compared to 400,000 genomes, denser seeds stay compact and raise sensitivity on short genes.
+Singleton indexes for `jam screen` default to `k = 21, w = 8`. This gives short targets a denser set of seeds, with at least one in every 28 unambiguous bases.
 
 ### Low-complexity DNA and the entropy limit
 
@@ -74,7 +74,7 @@ K-mers below `1.0` bit yield to the others: a window that holds any k-mer above 
 
 ### Why the two-tier Main and Bloom-guarded Overflow architecture exists
 
-Searching a minimizer index on cold disk, Ceph, or S3 creates a mismatch between what is stored and what must be looked up. To keep the index compact, the reference stores only sparse minimizers (~1 per 55 bases at `w = 100`). At query time, however, `jam search` cannot just take query minimizers: even a single substitution inside a 100-k-mer window can change which k-mer has the smallest hash, breaking seed matches and invalidating any miss-probability bound.
+The reference stores sparse minimizers to keep the index compact. A single substitution in a window of 90 k-mers can change which k-mer wins. Looking up only query minimizers could therefore miss an unchanged reference seed.
 
 Instead, `jam search` probes **every** valid 25-mer start along the query. When a gene is short or diverged from the reference, exact 25-mers can all contain mutations, so `jam search` also probes **mismatch neighbors** of each query 25-mer:
 
@@ -92,9 +92,9 @@ jam-rs avoids both costs with a **rank gate** of `T` ranks (`--gate-ranks`, defa
 
 A query probes every k-mer and any requested neighbors. A probe reaches the Main tier only if its middle 7-mer ranks below the gate and the k-mer meets the anchor and entropy conditions.
 
-The default `T = 1024` is the largest gate that fits a 10-bit rank. Raising the gate from 768 to 1024 moves more seeds into Main and reduces the size of the Overflow Bloom filter. The selected positions and strands stay the same. A larger gate also sends more queries to Main. Set `--gate-ranks` from 1 to 8,192 at build time. With `k > w` (the `w = 10` singleton default) there is no gate and every key lies in Main.
+The default `T = 1024` is the largest gate that fits a 10-bit rank. Raising the gate from 768 to 1024 moves more seeds into Main and reduces the size of the Overflow Bloom filter. The selected positions and strands stay the same. A larger gate also sends more queries to Main. Set `--gate-ranks` from 1 to 8,192 at build time. With `k > w` (the `w = 8` singleton default) there is no gate and every key lies in Main.
 
-Why not discard the Overflow seeds, as threshold sketches like FracMinHash (`sourmash`, Irber et al., 2022) or bottom-k MinHash (`Mash`, Ondov et al., 2016) do? Dropping them would break the worst-case `w + k - 1` window guarantee behind `--max-miss`. They appear in three real places: short clean DNA runs bounded by `N` bases in draft assemblies (where fewer than `w` k-mers compete), the small tail of full `w = 100` windows without an open anchor below the gate (still millions of real loci across 400,000+ genomes), and low-complexity seeds below the entropy limit.
+Why not discard the Overflow seeds, as threshold sketches like FracMinHash (`sourmash`, Irber et al., 2022) or bottom-k MinHash (`Mash`, Ondov et al., 2016) do? Dropping them would break the worst-case `w + k - 1` window guarantee behind `--max-miss`. They appear in three real places: short clean DNA runs bounded by `N` bases in draft assemblies (where fewer than `w` k-mers compete), the small tail of full `w = 90` windows without an open anchor below the gate (still millions of real loci across 400,000+ genomes), and low-complexity seeds below the entropy limit.
 
 Keeping that tail in a separate **Bloom-guarded Overflow tier** preserves the window bound while keeping RAM low. Because Overflow holds a small share of the seeds, a resident 14-bit/seed (`1.75` bytes/seed) split-block Bloom filter fits in a small fraction of the RAM a filter over the whole index would need and rejects ~99.9% of the probes outside the Main tier in one CPU cache line with zero storage I/O:
 
@@ -266,7 +266,7 @@ Sizing every worker thread for worst-case repetitive genomes would waste RAM on 
 
 ## Flipping the index for `jam screen`
 
-When screening thousands of metagenomes against a catalog of small targets (plasmids, AMR genes), running `jam search` per target would decompress and scan the same assemblies over and over. `jam screen` inverts the workflow: the small target catalog is indexed once with `--singleton` (`k = 21, w = 10`), and assemblies stream past it once.
+When screening thousands of metagenomes against a catalog of small targets (plasmids, AMR genes), running `jam search` per target would decompress and scan the same assemblies over and over. `jam screen` inverts the workflow: the small target catalog is indexed once with `--singleton` (`k = 21, w = 8`), and assemblies stream past it once.
 
 Each assembly runs in two passes:
 
@@ -284,9 +284,9 @@ Related plasmids often share conserved backbones or mobile elements, letting one
 
 ## Sensitivity and `--max-miss`
 
-Every seed-based aligner (`BLAST`, `minimap2`, `LexicMap`, `MMseqs2`) has a non-zero chance of missing a true match when mutations disrupt seeds or break chains. Most tools hide that trade-off inside fixed heuristics, which behave very differently on a 1 kb gene than on a 100 kb plasmid.
+Mutations can disrupt seeds or break chains. The chance of missing a match depends on the query length and identity.
 
-jam-rs is not less sensitive than those tools in practice (see [BENCHMARKS.md](BENCHMARKS.md)), but it models the miss probability explicitly through `--max-miss` (default `0.001`). Modeling it lets jam-rs do minimal exact lookups on easy or long queries and automatically expand to mismatch or indel neighbors only when a short or divergent query needs them.
+jam-rs uses `--max-miss` (default `0.001`) to plan lookups and pruning. A long query may need only exact lookups. A short or divergent query can also need mismatch or indel neighbors.
 
 ### Seed loss and pruning loss
 
@@ -304,23 +304,23 @@ For each query, jam-rs picks the cheapest lookup level that satisfies the miss b
 
 - **Level 0**: exact query k-mers only.
 - **Level 1**: exact k-mers plus all 1-mismatch neighbors (`3k` extra keys per k-mer).
-- **Level 2**: level 1 plus 2-mismatch neighbors. Queries up to 8,226 k-mers expand every k-mer; longer queries sample across 32-base strata by deterministic position hash so results stay reproducible without periodic aliasing against coding frames or repeats.
+- **Level 2** adds 2-mismatch neighbors. With the default assembly index, the planner considers full level 2 for the proof up to 8,064 query k-mers. When planning by expected hits, it can sample positions across 32-base strata by deterministic position hash.
 - **Level 3**: level 2 plus 1-indel neighbors on queries of at most 1,100 k-mers.
 
 A 1-hit-start plan must stay within one-tenth of `--max-miss`. A 2-hit-start plan may use the full budget and applies to every shard.
 
 When no cheap level proves the worst-case bound, such as short queries at low identity, jam-rs falls back to expected-hit planning. It picks the cheapest plan expected to yield `4` seed hits at 90%+ identity, or `8` hits below 90%.
 
-With default `--max-miss 0.001` and `-c 0.5` (`k = 25, w = 100`), the worst-case bound is proven from:
+With `--max-miss 0.001`, `-c 0.5` and the default assembly index (`k = 25, w = 90`), the planner reports these thresholds for linear queries.
 
 | `--identity` | Proven from query length |
 | --- | --- |
-| 95% | 1.24 kb |
-| 90% | 3.22 kb |
-| 85% | 23.6 kb (and 8.18 to 8.25 kb) |
-| 80% | 82.6 kb |
+| 95% | 1,139 bases |
+| 90% | 2,963 bases |
+| 85% | 21,887 bases (also 7,523 to 8,088 bases) |
+| 80% | 75,923 bases |
 
-Below these lengths jam-rs still searches via expected-hit planning and recovers most true matches (`-v` reports the bound per query, and stderr notes when any query exceeds `--max-miss`). Clustered mutations, indels, or repeats can raise real miss rates above the uniform-substitution model.
+At 85% identity, full level 2 meets the bound over the shorter interval. Above 8,088 bases the query has more than 8,064 k-mers, so the proof must use level 1 or 0. When the planner cannot prove the bound, it uses expected hits. `-v` reports the bound per query. Clustered mutations, indels or repeats can raise the actual miss rate.
 
 ---
 

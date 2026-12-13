@@ -195,7 +195,7 @@ fn scheme_ranges_checked() {
     assert_eq!(scheme(25, 100, 1.0).gate_ranks, 1024);
     assert_eq!(SeedScheme::default().tier_widths().main, 46);
     assert_eq!(scheme(21, 10, 1.0).gate_ranks, 0);
-    assert_eq!(SeedScheme::default(), SeedScheme::for_window(25, 100));
+    assert_eq!(SeedScheme::default(), SeedScheme::for_window(25, 90));
 }
 
 #[test]
@@ -754,6 +754,8 @@ fn base_codes_match() {
 /// indexes and singletons, the smallest k, and anchors shorter than k.
 fn schemes() -> Vec<SeedScheme> {
     [
+        (25, 90),
+        (21, 8),
         (25, 100),
         (21, 10),
         (21, 20),
@@ -849,16 +851,15 @@ fn palindrome_tie_leftmost() {
 /// w + k - 1 bases, also the suffix that drops the first T, shares a key with the stored seeds.
 #[test]
 fn low_prefix_shared() {
-    let seeder = Seeder::new(scheme(25, 100, 1.0)).unwrap();
+    let seeder = Seeder::new(SeedScheme::default()).unwrap();
     let sequence = [vec![b'T'; 25], b"ACGT".repeat(25)].concat();
     let mut stored = std::collections::HashSet::new();
     seeder.seeds(&sequence, |seed| {
         stored.insert(seed.hash);
     });
     assert!(!seeder.passes_entropy(encode(&sequence[1..26]).0));
-    for start in 0..=sequence.len() - 124 {
+    for (start, window) in sequence.windows(114).enumerate() {
         let mut shared = false;
-        let window = &sequence[start..start + 124];
         seeder.query_kmers(window, |kmer| shared |= stored.contains(&kmer.hash));
         assert!(shared, "window at {start}");
     }
@@ -957,7 +958,7 @@ fn seeds_meet_queries() {
         if u16::from(scheme.k) <= scheme.w {
             let (stored, looked) = (main(&seed_hashes), main(&batched));
             let least = match scheme.w {
-                100.. => 0.9,
+                90.. => 0.9,
                 20.. => 0.6,
                 _ => 0.25,
             };

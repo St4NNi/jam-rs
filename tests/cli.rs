@@ -308,6 +308,8 @@ fn stats_and_errors() {
         "--json".as_ref(),
     ]);
     let stats: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stats["parameters"]["scheme"]["k"], 25);
+    assert_eq!(stats["parameters"]["scheme"]["w"], 90);
     assert_eq!(stats["entries"], 3);
     assert_eq!(stats["bases"], 60_000);
     let missing = fixture.directory.path().join("missing");
@@ -318,6 +320,30 @@ fn stats_and_errors() {
     assert!(message.starts_with("jam: "));
     let output = jam(&["screen".as_ref()]);
     assert!(!output.status.success());
+}
+
+#[test]
+fn singleton_defaults() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("entry.fa");
+    write_fasta(&input, "entry", &random_bases(44, 3_000));
+    let shard = directory.path().join("singleton.jam");
+    let output = jam(&[
+        "index".as_ref(),
+        "build".as_ref(),
+        "--singleton".as_ref(),
+        "-o".as_ref(),
+        shard.as_os_str(),
+        "-t".as_ref(),
+        "2".as_ref(),
+        input.as_os_str(),
+    ]);
+    assert!(output.status.success());
+    let output = jam(&["stats".as_ref(), shard.as_os_str(), "--json".as_ref()]);
+    let stats: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stats["parameters"]["scheme"]["k"], 21);
+    assert_eq!(stats["parameters"]["scheme"]["w"], 8);
+    assert_eq!(stats["parameters"]["scheme"]["gate_ranks"], 0);
 }
 
 #[test]
