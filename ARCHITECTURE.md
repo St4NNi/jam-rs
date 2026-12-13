@@ -139,7 +139,7 @@ Skipping high-frequency terms early is standard in web search engines (`Lucene`,
 
 Each candidate gets a containment estimate and a `CoverageBound`: the most query bases it could still cover if every unseeded gap held matching sequence up to the modeled gap allowance. Entries that cannot reach `-c` are dropped before reading locators.
 
-When the lookup plan proves a 2-hit-start bound and more than 16 candidates survive, single-hit entries are dropped too. With 16 or fewer candidates, all are kept because checking them directly is cheap.
+Every shard applies the lookup plan's minimum number of hit starts. When the plan requires two, the sketch stage drops each entry with fewer than two hit starts, regardless of the candidate count.
 
 ### Stage 2: Locator windowing
 
@@ -307,7 +307,7 @@ For each query, jam-rs picks the cheapest lookup level that satisfies the miss b
 - **Level 2**: level 1 plus 2-mismatch neighbors. Queries up to 8,226 k-mers expand every k-mer; longer queries sample across 32-base strata by deterministic position hash so results stay reproducible without periodic aliasing against coding frames or repeats.
 - **Level 3**: level 2 plus 1-indel neighbors on queries of at most 1,100 k-mers.
 
-A 1-hit-start plan must stay within one-tenth of `--max-miss`, while a 2-hit-start plan may use the full budget (activating the 2-hit filter only when a shard has more than 16 candidates).
+A 1-hit-start plan must stay within one-tenth of `--max-miss`. A 2-hit-start plan may use the full budget and applies to every shard.
 
 When no cheap level proves the worst-case bound, such as short queries at low identity, jam-rs falls back to expected-hit planning. It picks the cheapest plan expected to yield `4` seed hits at 90%+ identity, or `8` hits below 90%.
 
@@ -393,7 +393,7 @@ Any shard path may be an `s3://bucket/prefix/NAME.jam` URL. Local files and S3 o
 
 - **No `HEAD` requests**: Institutional S3 gateways frequently reject `HEAD` with `403`. jam-rs never sends `HEAD`; all object sizes come directly from the `.jam` header and manifest.
 - **ETag optimistic locking**: Indexes on S3 may be overwritten during a search. Using standard HTTP conditional-read concurrency control, jam-rs records each object's ETag on its first ranged `GET` and sends `If-Match` on every later read. Shard handles bind to the store's change count, so any replacement fails all in-flight and cached reads immediately (`the index changed in S3 while it was read; retry`) without mixing versions or poisoning the cache.
-- **Pooled HTTP/1.1 transport**: Range reads run over pooled HTTP/1.1 connections (up to `--s3-requests`, default `512`) rather than HTTP/2, avoiding single-connection head-of-line blocking under throttling or packet loss. Connections use `30 s` connect timeout, `30 s` TCP keepalive, `30 s` idle timeout, and `7` jittered exponential retries with full nested transport error chains.
+- Range reads use pooled HTTP/1.1 connections. `--s3-requests` defaults to `256`. The client uses a `30 s` connect timeout, `30 s` TCP keepalive and `90 s` idle timeout. A GET can make up to seven attempts with jittered exponential backoff.
 - **Latency-aware range coalescing**: Following the remote-read coalescing pattern used in `DuckDB`, `ClickHouse`, and `Apache Parquet` S3 readers, nearby byte ranges merge up to `8 KiB` apart on local disk, `64 KiB` on network filesystems, and `256 KiB` on S3 (with prefetch hints up to `2 MiB` locally or `8 MiB` on S3) to trade a few extra bytes for far fewer round trips.
 - **Hybrid `foyer` block cache**: Unpinned ranges pass through a `foyer` hybrid cache (`64 KiB` blocks for `.jam` and `4 KiB` blocks for `.jamseq`, keyed by file SHA-256 and ETag version), inspired by hybrid RAM/NVMe engines like Meta's `CacheLib`, persisting across runs on local disk.
 - **Selective warming (`jam index warm`)**: Pins immutable byte ranges into `--cache DIR` so they are never evicted. The default order maximizes requests saved per byte: `headers` first (~`1.1 GB` per 270k entries, saving a random fetch per candidate), then `sketch`, then `locators`.
@@ -427,7 +427,8 @@ Running `jam search` from the CLI works well for batch jobs, but each invocation
 - **Sharding across machines**: Split large collections with `jam index reshard --shards N`, start one `jam serve` process per shard, and pass `--peer NODE_ID@ADDRESS` to one coordinator. Clients talk only to the coordinator and get the exact same output formats as local search.
 - **Bounded streaming fan-out and fault isolation**: The coordinator searches its own shard and all peers concurrently, forwarding hits through a bounded `256`-reply queue so a slow client applies backpressure instead of filling server RAM. If one peer times out or fails, only its shard reports an error while healthy shards complete normally.
 - **Cluster-wide Stage-3 work stealing**: Biological queries often cluster in one taxonomic shard (for example, all genomes of one species landing on one peer), creating straggler skew much like skewed partitions in distributed SQL engines (`Trino`, `Spark`). Extending work stealing (Blumofe & Leiserson, 1999) across network peers, busy shards offer Stage-3 alignment tasks through the coordinator to idle nodes, which run them on a dedicated `steal_pool` with cached `PreparedQuery` tables.
-- **Fast-lane isolation for interactive queries**: With `--searches >= 2`, queries up to `250 kb` get a reserved fast lane and dedicated Rayon pool so a long megabase search cannot stall short gene or plasmid lookups. Stage-3 memory budgets scale dynamically with active search count and live cgroup headroom.
+- The owner includes the sequence object's ETag in each offer. A peer with a different version declines the task so the owner can align it locally. Clients and servers must all use the `jam/4` protocol.
+- With `--searches >= 2`, the server reserves one slot for queries up to `250 kb`. **Fast-lane isolation** also requires at least four worker threads so the server can give these queries a dedicated thread pool. Each running slot reserves a share of the Stage 3 retry budget. Available memory can reduce that share.
 - **Live S3 refresh**: When a served S3 shard is replaced in place (ETag mismatch), `jam serve` reopens the new version automatically without restarting the process.
 
 ---

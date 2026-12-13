@@ -96,7 +96,7 @@ jam search --cache /data/cache \
   plasmid.fa > hits.jsonl
 ```
 
-When many shards share the same filename (such as `s00/shard-0000.jam` and `s01/shard-0000.jam`), `jam search` automatically includes the shortest parent path needed to keep record names distinct (`s00/shard-0000`, `s01/shard-0000`). If you run many concurrent `jam search` jobs against a shared S3 gateway, lower `--s3-requests` (default `512`) so pods do not saturate the proxy.
+When many shards share the same filename (such as `s00/shard-0000.jam` and `s01/shard-0000.jam`), `jam search` automatically includes the shortest parent path needed to keep record names distinct (`s00/shard-0000`, `s01/shard-0000`). If you run many concurrent `jam search` jobs against a shared S3 gateway, lower `--s3-requests` (default `256`) so pods do not saturate the proxy.
 
 ## Overview
 
@@ -113,7 +113,9 @@ Query FASTA --> [ 1. Sketch ] --> [ 2. Locate ] --> [ 3. Align & Decide ] --> Ma
 
 Use `--level sketch` (fast containment estimates, similar to `sourmash search --containment`), `--level locate` (candidate contig windows), or `--level align` (default: full alignments and coverage/identity decisions).
 
-**Seeds and `--max-miss`.** Every seed-based search and alignment tool (`BLAST`, `minimap2`, `LexicMap`, `MMseqs2`, and others) has a non-zero chance of missing a true match when mutations knock out seeds or break heuristic chains; most tools hide that trade-off inside fixed parameters. In practice, jam-rs is not less sensitive than those tools (see [BENCHMARKS.md](BENCHMARKS.md)). Instead, jam-rs models the miss chance openly through `--max-miss` (default `0.001`), adapts how deeply it looks up mismatch/indel neighbor k-mers to each query, and lets you lower `--max-miss` whenever tighter sensitivity is needed. Under default settings (`--max-miss 0.001`, `-c 0.5`, `k = 25, w = 100`), the worst-case bound is proven from `1.24 kb` at 95% identity, `3.22 kb` at 90%, `23.6 kb` at 85%, and `82.6 kb` at 80%; shorter queries still search normally via expected-hit planning.
+**Seeds and `--max-miss`.** Every seed-based search and alignment tool (`BLAST`, `minimap2`, `LexicMap`, `MMseqs2`, and others) has a non-zero chance of missing a true match when mutations knock out seeds or break heuristic chains. Most tools hide that trade-off inside fixed parameters. In practice, jam-rs is not less sensitive than those tools (see [BENCHMARKS.md](BENCHMARKS.md)). Instead, jam-rs models the miss chance openly through `--max-miss` (default `0.001`), adapts how deeply it looks up mismatch/indel neighbor k-mers to each query, and lets you lower `--max-miss` whenever tighter sensitivity is needed.
+
+The worst-case bound assumes one continuous matching piece without indels and independent substitutions at rate `1 - identity`. Repeats, indels and clustered changes can increase the miss rate. Under default settings (`--max-miss 0.001`, `-c 0.5`, `k = 25, w = 100`), the worst-case bound is proven from `1.24 kb` at 95% identity, `3.22 kb` at 90%, `23.6 kb` at 85%, and `82.6 kb` at 80%. Shorter queries still search normally via expected-hit planning.
 
 For the full technical story (why seeds split into main and overflow tiers, alignment and DUST masking internals, `.jam`/`.jamseq`/`.jamfilter` file formats, S3 caching, streaming resharding, and literature credits), see [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -145,7 +147,7 @@ Under the hood, a coordinator does more than simple fan-out:
 
 - **Streaming merge and fault isolation**: Searches run concurrently on the coordinator's shard and all peers, streaming matches back as they arrive with backpressure. If a peer fails or times out, only its shard reports an error.
 - **Cluster-wide Stage-3 work stealing**: If a query has heavy alignment work in one shard while other peers finish early, idle peers automatically steal Stage-3 alignment tasks from the busy shard through the coordinator.
-- **Fast-lane isolation for interactive queries**: With `--searches >= 2`, queries up to `250 kb` get a reserved fast lane and dedicated thread pool so a large megabase query cannot stall short plasmid or gene lookups.
+- With `--searches >= 2`, the server reserves one slot for queries up to `250 kb`. **Fast-lane isolation** also requires at least four worker threads so the server can give these queries a dedicated thread pool.
 - **Automatic S3 refresh**: Serving directly from `s3://` automatically reopens a shard when its object is updated on S3 (ETag change).
 
 See [ARCHITECTURE.md](ARCHITECTURE.md#distributed-search-servers-jam-serve) for protocol details.
@@ -288,11 +290,11 @@ Decision, sensitivity, and runtime options:
 - `--contig-identity I`: minimum identity on a contig for that contig to count (default: `0`, off).
 - `--level sketch|locate|align`: stop after the chosen stage (default: `align`).
 - `--max-miss P`: target upper bound on combined seed and pruning miss probability (default: `0.001`).
-- `--deadline SECONDS`: stop each query after `SECONDS` (printed as `stopped (deadline)` on stderr, non-zero exit).
+- `--deadline SECONDS` sets one deadline per query across all shards. A query that runs out of time reports `stopped (deadline)` on stderr and causes a non-zero exit.
 - `--server NODE_ID@ADDRESS`: run the search against a `jam serve` server instead of local shards.
 - `--cache DIR`, `--memory SIZE`, `--disk SIZE`: local cache directory and RAM/disk budgets for S3 shards (default to warmed plan budgets when present).
-- `--s3-requests N`: max concurrent S3 requests in flight, up to `4096` (default: `512`, capped by open-file limits).
-- `--shards-at-once N`: shards searched concurrently while keeping output in shard order (default: `4` if any shard is on S3, else `1`).
+- `--s3-requests N` limits concurrent S3 requests to `N` (default `256`, maximum `4096`, capped by the open-file limit).
+- `--shards-at-once N` searches up to `N` shards concurrently and writes output in shard order. The default is `4` for cold S3, `8` with cached S3 header, sketch or locator pins, and `1` for local files. Concurrency never exceeds the shard count. If later shards exceed their output memory budget, jam-rs temporarily stores their lines in anonymous files.
 
 ### jam serve
 
@@ -368,7 +370,9 @@ Choose the format that fits your downstream step:
   - Stage 3 (`--level align`): `{"q":"plasmid1","a":"SAMN0001","s":3,"cov":0.982,"id":0.9953,"bases":8243,"f":[["contig_7",0,8243,123456,131710,"+","4000=1X4242="]]}` (`f` = primary fragments ordered best-first, optional `alt` = redundant copies, optional `limited` if memory-capped).
 - **TSV (`--format tsv`)**: compact spreadsheet summary (`query\tassembly\tcoverage\tidentity\tbases\tfragments`), one row per confirmed assembly (`fragments` counts primary `f` only).
 - **PAF (`--format paf`)**: `minimap2`-compatible alignment table with one line per fragment (columns 1..12 with MAPQ `255`), plus `tp:A:P` (`tp:A:S` for alternatives), `NM:i:<edits>`, and `cg:Z:<cigar>`.
-- **Diagnostics on stderr**: incomplete queries always print `<query>: <status> (<reason>)` (`incomplete`/`resource_limit`, `stopped`/`deadline`, `stopped`/`asked`, `failed`/`error`) and exit non-zero after flushing remaining output. `-v` prints one summary line per query (candidate counts, `miss`, stage timings, and `pruning off` when active); `-vv` adds per-entry JSON events (`possible`, `located`, `dropped`, `unfinished`, `summary`). Settings below `0.8` identity print a one-time unvalidated-regime note on stderr.
+- **Diagnostics on stderr** include a problem line for each incomplete query. The command prints `<query>: <status> (<reason>)` (`incomplete`/`resource_limit`, `stopped`/`deadline`, `stopped`/`asked`, `failed`/`error`) and exits with a non-zero status after flushing remaining output. `-v` prints one summary line per query (candidate counts, `miss`, stage timings, and `pruning off` when active). `-vv` adds per-entry JSON events (`possible`, `located`, `dropped`, `unfinished`, `summary`). Settings below `0.8` identity print a one-time unvalidated-regime note on stderr.
+
+For local searches, both `-v` and `-vv` end with a `jam: storage` line on stderr. It covers the whole process, including shard opening and background reads. `s3_requests` counts all GET attempts, including retries. `s3_succeeded` and `s3_retried` count successful GETs and retry attempts. `s3_bytes` counts bytes from successful GETs. `max_in_flight` measures peak active GETs. The line also reports `cache_hits`, `cache_misses` and `pinned_reads`.
 
 ### `jam screen` output
 
