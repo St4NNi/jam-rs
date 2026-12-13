@@ -1488,6 +1488,7 @@ async fn stolen_entry_preserves_limit_notes_and_summary_error() {
         let packed = shard.packed(located.entry).unwrap();
 
         let mut raise_cfg = search_config(1);
+        raise_cfg.align.memory_budget = raise_cfg.align.footprint(rayon::current_num_threads());
         raise_cfg.align.max_fragment_bytes = 1;
         let prepared = Searcher::prepare_remote_query(&q, false, &raise_cfg.align).unwrap();
         let (_, _, incomplete_raise, raised, limited_raise) = searcher
