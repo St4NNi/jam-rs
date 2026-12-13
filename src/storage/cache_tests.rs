@@ -381,23 +381,30 @@ fn parts_by_cost() {
 }
 
 #[test]
-fn hints_stay_bounded() {
-    let data = random_bytes(&mut rng(11), 5 << 20);
+fn saturated_hints_skip() {
+    let span = ReadCost::Local.part_bytes();
+    let source = Watched::new(vec![0; 2 * span as usize]);
+    let reads = Arc::clone(&source.reads);
     let config = CacheConfig {
         read_ahead: 1,
         ..CacheConfig::new(8 << 20, 4096)
     };
-    let mut source = Watched::new(data.clone());
-    source.delay = Duration::from_millis(20);
-    let reads = Arc::clone(&source.reads);
     let cache = BlockCache::open(&config, runtime()).unwrap();
     let cached = cache.wrap(Arc::new(source), DIGEST, None).unwrap();
-    // Each hint is one batch; the fifth waits until the first has been fetched.
-    for batch in 0..5u64 {
-        cached.will_need(batch * ReadCost::Local.part_bytes(), 4096);
-    }
-    assert!(reads.load(Ordering::SeqCst) >= 1);
-    wait_until(&reads, 5);
+    let worker = cache.read_ahead.as_ref().unwrap().try_acquire().unwrap();
+    let held = cache
+        .hints
+        .try_acquire_many(HINTS_PER_PLACE as u32 - 1)
+        .unwrap();
+    // Only the first batch fits. The second must return while the worker is still held.
+    cached.will_need_kept(0, 2 * span, &[0..4096, span..span + 4096]);
+    assert_eq!(cache.hints.available_permits(), 0);
+    cached.will_need(span, 4096);
+    assert_eq!(lock(&cache.scheduled).len(), 1);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    cached.read_exact_at(span, &mut [0; 1]).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    drop((held, worker));
     cache.close().unwrap();
     assert_eq!(cache.hints.available_permits(), HINTS_PER_PLACE);
 }

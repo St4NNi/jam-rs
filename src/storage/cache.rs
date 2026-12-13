@@ -42,8 +42,7 @@ const DISK_WRITERS: u64 = 4;
 const DISK_BUFFER: u64 = 128 << 20;
 /// The smallest write buffers, the default of foyer.
 const DISK_MIN_BUFFER: u64 = 16 << 20;
-/// Hinted ranges per place that may be fetched or wait for a place; a further hint waits until
-/// one of them ends, so hints never pile up without bound.
+/// Maximum queued or running ranges per place. Excess hints are skipped.
 const HINTS_PER_PLACE: usize = 4;
 /// The file in the disk level directory that one process locks while it uses the directory.
 const LOCK_FILE: &str = "lock";
@@ -67,8 +66,8 @@ pub struct CacheConfig {
     pub block_bytes: u64,
     /// The optional disk level.
     pub disk: Option<DiskConfig>,
-    /// Hinted ranges fetched ahead at once; further hints wait for a place (0: hints only go
-    /// to the source).
+    /// Hinted ranges fetched ahead at once. A full queue skips further hints.
+    /// With zero places hints only go to the source.
     pub read_ahead: usize,
 }
 
@@ -574,6 +573,9 @@ impl ReadAt for CachedSource {
         let Some(places) = &cache.read_ahead else {
             return;
         };
+        if cache.hints.available_permits() == 0 {
+            return;
+        }
         let Ok(file) = self.versioned() else {
             return;
         };
@@ -616,7 +618,7 @@ impl ReadAt for CachedSource {
             let (inner, cache) = (Arc::clone(&self.inner), Arc::clone(cache));
             let places = Arc::clone(places);
             let hints = Arc::clone(&cache.hints);
-            let Ok(hint) = cache.runtime.block_on(hints.acquire_owned()) else {
+            let Ok(hint) = hints.try_acquire_owned() else {
                 return;
             };
             let id = (file.block(blocks[0]), Arc::<[u64]>::from(blocks));

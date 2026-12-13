@@ -366,6 +366,7 @@ pub(crate) struct ShardFiles {
     location: Location,
     /// The sequence files.
     files: Vec<FileRecord>,
+    names: Arc<[String]>,
     pub(super) cache: Option<Arc<BlockCache>>,
     /// The pins of the plan with their local files, by file name relative to the shard.
     pins: RandomMap<String, Vec<(Pin, PathBuf)>>,
@@ -426,6 +427,10 @@ impl ShardFiles {
         Ok(Self {
             header_pages,
             location: location.clone(),
+            names: std::iter::once(&head.file)
+                .chain(files.iter().map(|file| &file.path))
+                .cloned()
+                .collect(),
             opened: files.iter().map(|_| OnceLock::new()).collect(),
             files,
             cache: options.cache.clone(),
@@ -583,8 +588,7 @@ impl ShardFiles {
             .map(|(_, path)| path.clone())
             .collect();
         let location = self.location.clone();
-        let mut names = vec![self.seeds.path.clone()];
-        names.extend(self.files.iter().map(|file| file.path.clone()));
+        let names = Arc::clone(&self.names);
         Arc::new(move |version| {
             location.forget_etags(&names);
             for path in &pins {

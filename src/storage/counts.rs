@@ -5,16 +5,22 @@
 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 
-static S3_REQUESTS: AtomicU64 = AtomicU64::new(0);
-static S3_BYTES: AtomicU64 = AtomicU64::new(0);
+pub(super) static GETS: LazyLock<Arc<GetCounts>> = LazyLock::new(Arc::default);
 static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 static PINNED_READS: AtomicU64 = AtomicU64::new(0);
-/// Successful GETs below 64 KiB, below 1 MiB, and from 1 MiB.
-static S3_BY_SIZE: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
-static S3_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
-static S3_MOST_IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+pub(super) struct GetCounts {
+    attempts: AtomicU64,
+    retries: AtomicU64,
+    bytes: AtomicU64,
+    sizes: [AtomicU64; 3],
+    active: AtomicU64,
+    peak: AtomicU64,
+}
 
 /// Storage work of the process: all threads, hinted fetches included.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -42,17 +48,41 @@ pub struct StorageCounts {
 impl StorageCounts {
     /// The counts so far.
     pub fn now() -> Self {
+        Self::snapshot(&GETS)
+    }
+
+    pub(crate) fn process_line() -> String {
+        Self::now().line(GETS.retries())
+    }
+
+    fn line(&self, retries: u64) -> String {
+        let succeeded = self.s3_requests_below_64_kib
+            + self.s3_requests_below_1_mib
+            + self.s3_requests_from_1_mib;
+        format!(
+            "jam: storage s3_requests={} s3_succeeded={succeeded} s3_retried={retries} \
+             s3_bytes={} max_in_flight={} cache_hits={} cache_misses={} pinned_reads={}",
+            self.s3_requests,
+            self.s3_bytes,
+            self.s3_most_in_flight,
+            self.cache_hits,
+            self.cache_misses,
+            self.pinned_reads,
+        )
+    }
+
+    pub(super) fn snapshot(gets: &GetCounts) -> Self {
         let load = |count: &AtomicU64| count.load(Ordering::Relaxed);
         Self {
-            s3_requests: load(&S3_REQUESTS),
-            s3_bytes: load(&S3_BYTES),
+            s3_requests: load(&gets.attempts),
+            s3_bytes: load(&gets.bytes),
             cache_hits: load(&CACHE_HITS),
             cache_misses: load(&CACHE_MISSES),
             pinned_reads: load(&PINNED_READS),
-            s3_requests_below_64_kib: load(&S3_BY_SIZE[0]),
-            s3_requests_below_1_mib: load(&S3_BY_SIZE[1]),
-            s3_requests_from_1_mib: load(&S3_BY_SIZE[2]),
-            s3_most_in_flight: load(&S3_MOST_IN_FLIGHT),
+            s3_requests_below_64_kib: load(&gets.sizes[0]),
+            s3_requests_below_1_mib: load(&gets.sizes[1]),
+            s3_requests_from_1_mib: load(&gets.sizes[2]),
+            s3_most_in_flight: load(&gets.peak),
         }
     }
 
@@ -107,38 +137,40 @@ impl StorageCounts {
     }
 }
 
-/// Counts one successful GET of `bytes` bytes.
-pub(crate) fn count_s3(bytes: u64) {
-    S3_REQUESTS.fetch_add(1, Ordering::Relaxed);
-    S3_BYTES.fetch_add(bytes, Ordering::Relaxed);
-    let size = match bytes {
-        0..65_536 => 0,
-        65_536..1_048_576 => 1,
-        _ => 2,
-    };
-    S3_BY_SIZE[size].fetch_add(1, Ordering::Relaxed);
-}
+impl GetCounts {
+    pub(super) fn start(self: &Arc<Self>, retry: bool) -> InFlight {
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+        if retry {
+            self.retries.fetch_add(1, Ordering::Relaxed);
+        }
+        let now = self.active.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak.fetch_max(now, Ordering::Relaxed);
+        InFlight(Arc::clone(self))
+    }
 
-/// Counts a GET from its start until dropped. At most `limit` are sent at once, so the most in
-/// flight counts no more.
-pub(crate) fn count_in_flight(limit: usize) -> InFlight {
-    let now = S3_IN_FLIGHT.fetch_add(1, Ordering::Relaxed) + 1;
-    S3_MOST_IN_FLIGHT.fetch_max(now.min(limit as u64), Ordering::Relaxed);
-    InFlight
-}
-
-/// One GET in flight, counted down when dropped.
-pub(crate) struct InFlight;
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        S3_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+    pub(super) fn retries(&self) -> u64 {
+        self.retries.load(Ordering::Relaxed)
     }
 }
 
-/// Counts one failed GET attempt, retried or not.
-pub(crate) fn count_failed() {
-    S3_REQUESTS.fetch_add(1, Ordering::Relaxed);
+pub(super) struct InFlight(Arc<GetCounts>);
+
+impl InFlight {
+    pub(super) fn complete(self, bytes: u64) {
+        self.0.bytes.fetch_add(bytes, Ordering::Relaxed);
+        let size = match bytes {
+            0..65_536 => 0,
+            65_536..1_048_576 => 1,
+            _ => 2,
+        };
+        self.0.sizes[size].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Counts the blocks of one read: found in the cache, and not found.
@@ -157,10 +189,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn process_totals() {
+        let counts = StorageCounts {
+            s3_requests: 7,
+            s3_requests_below_64_kib: 1,
+            s3_requests_below_1_mib: 2,
+            s3_requests_from_1_mib: 1,
+            s3_bytes: 1234567,
+            s3_most_in_flight: 2,
+            cache_hits: 8,
+            cache_misses: 3,
+            pinned_reads: 6,
+        };
+        assert_eq!(
+            counts.line(2),
+            "jam: storage s3_requests=7 s3_succeeded=4 s3_retried=2 s3_bytes=1234567 \
+             max_in_flight=2 cache_hits=8 cache_misses=3 pinned_reads=6"
+        );
+    }
+
+    #[test]
     fn counts_grow_since() {
         let before = StorageCounts::now();
-        count_s3(100);
-        let flight = count_in_flight(8);
+        GETS.start(false).complete(100);
+        let flight = GETS.start(false);
         count_blocks(2, 1);
         count_pinned();
         let after = StorageCounts::now().since(&before);

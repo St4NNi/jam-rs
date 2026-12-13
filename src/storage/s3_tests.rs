@@ -55,8 +55,14 @@ fn exact_ranges_read() {
     object.read_exact_at(0, &mut []).unwrap();
     // Opening sends nothing; each read is one request.
     assert_eq!(server.requests.load(Ordering::SeqCst), 3);
-    let whole = S3Object::read_whole(&config(&server, quick()), location).unwrap();
+    let mut config = config(&server, quick());
+    config.gets = Arc::default();
+    let whole = S3Object::read_whole(&config, location).unwrap();
     assert_eq!(whole, data);
+    let counted = StorageCounts::snapshot(&config.gets);
+    assert_eq!(counted.s3_requests, 1);
+    assert_eq!(counted.s3_bytes, 50_000);
+    assert_eq!(counted.s3_most_in_flight, 1);
 }
 
 #[test]
@@ -304,17 +310,18 @@ fn retries_counted() {
         tries: 3,
         ..quick()
     };
-    let object = S3Object::open(&config(&server, limits), "s3://bucket/key", 1000).unwrap();
-    let before = StorageCounts::now();
+    let mut config = config(&server, limits);
+    config.gets = Arc::default();
+    let object = S3Object::open(&config, "s3://bucket/key", 1000).unwrap();
     object.read_exact_at(0, &mut [0; 10]).unwrap();
     assert!(object.read_exact_at(0, &mut [0; 10]).is_err());
     assert_eq!(server.requests.load(Ordering::SeqCst), 6);
-    // Other tests of this process may count at the same time.
-    let counted = StorageCounts::now().since(&before);
-    assert!(
-        counted.s3_requests >= 6 && counted.s3_bytes >= 10,
-        "{counted:?}"
-    );
+    let counted = StorageCounts::snapshot(&config.gets);
+    assert_eq!(counted.s3_requests, 6);
+    assert_eq!(config.gets.retries(), 4);
+    assert_eq!(counted.s3_requests_below_64_kib, 1);
+    assert_eq!(counted.s3_bytes, 10);
+    assert_eq!(counted.s3_most_in_flight, 1);
 }
 
 #[test]
@@ -332,9 +339,15 @@ fn short_body_fails() {
         tries: 1,
         ..quick()
     };
-    let object = S3Object::open(&config(&server, limits), "s3://bucket/key", 1000).unwrap();
+    let mut config = config(&server, limits);
+    config.gets = Arc::default();
+    let object = S3Object::open(&config, "s3://bucket/key", 1000).unwrap();
     object.read_exact_at(0, &mut [0; 10]).unwrap();
     assert!(object.read_exact_at(0, &mut [0; 10]).is_err());
+    let counted = StorageCounts::snapshot(&config.gets);
+    assert_eq!(counted.s3_requests, 2);
+    assert_eq!(counted.s3_requests_below_64_kib, 1);
+    assert_eq!(counted.s3_bytes, 10);
 }
 
 #[test]
@@ -358,7 +371,9 @@ fn in_flight_limited() {
         ..quick()
     };
     let location = "s3://bucket/entry.packed";
-    let object = S3Object::open(&config(&server, limits), location, 100_000).unwrap();
+    let mut config = config(&server, limits);
+    config.gets = Arc::default();
+    let object = S3Object::open(&config, location, 100_000).unwrap();
     std::thread::scope(|scope| {
         for thread in 0..12usize {
             let (object, data) = (&object, &data);
@@ -371,6 +386,11 @@ fn in_flight_limited() {
         }
     });
     assert_eq!(peak.load(Ordering::SeqCst), 3);
+    let counted = StorageCounts::snapshot(&config.gets);
+    assert_eq!(counted.s3_most_in_flight, 3);
+    assert_eq!(counted.s3_requests, 12);
+    assert_eq!(counted.s3_bytes, 1200);
+    assert_eq!(config.gets.retries(), 0);
 }
 
 #[test]

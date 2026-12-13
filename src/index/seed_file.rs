@@ -3331,6 +3331,28 @@ mod tests {
     }
 
     #[test]
+    fn sketch_skips_warming() {
+        use crate::search::{SearchStage, Searcher};
+        use crate::test_support::{random_bases, rng, search_config, test_shard};
+
+        let directory = tempfile::tempdir().unwrap();
+        let data = random_bases(&mut rng(41), 20_000);
+        let mut shard = test_shard(directory.path(), &[vec![data.clone()]]);
+        shard.network_seeds();
+        let file = shard.seed_file();
+        file.warm_limit.set(file.source.size()).unwrap();
+        let searcher = Searcher::new(&shard).unwrap();
+        let queries = [(data.as_slice(), false); 2];
+        let mut config = search_config(1);
+        for stage in [SearchStage::Sketch, SearchStage::Locate] {
+            config.last_stage = stage;
+            let batch = searcher.prepare_batch(&queries, &config, 64 << 20);
+            assert!(batch.iter().all(Option::is_some));
+            assert_eq!(file.warmed[0].get().is_some(), stage == SearchStage::Locate);
+        }
+    }
+
+    #[test]
     fn locator_warming_limits() {
         use crate::test_support::{random_bases, rng, test_shard};
 

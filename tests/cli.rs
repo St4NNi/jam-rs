@@ -179,7 +179,7 @@ fn max_miss_unpruned() {
     assert!(!stdout.contains("jam:"), "{stdout}");
     let (_, stderr) = search_output(&fixture, &["--max-miss", "0.05", "-v"]);
     assert!(
-        !stderr.contains("pruning off") && !stderr.contains("jam:"),
+        !stderr.contains("pruning off") && !stderr.contains("above the miss target"),
         "{stderr}"
     );
     assert!(stderr.contains("; miss "), "{stderr}");
@@ -271,9 +271,12 @@ fn verbose_on_stderr() {
     let (quiet, nothing) = search_output(&fixture, &["--max-miss", "0.05"]);
     assert!(nothing.is_empty(), "{nothing}");
     let (stdout, stderr) = search_output(&fixture, &["--max-miss", "0.05", "-v"]);
-    assert_eq!(stdout.lines().count(), quiet.lines().count());
+    assert_eq!(stdout, quiet);
+    let totals = "jam: storage s3_requests=0 s3_succeeded=0 s3_retried=0 s3_bytes=0 \
+                  max_in_flight=0 cache_hits=0 cache_misses=0 pinned_reads=0";
     let progress: Vec<&str> = stderr.lines().collect();
-    assert_eq!(progress.len(), 1, "{stderr}");
+    assert_eq!(progress.len(), 2, "{stderr}");
+    assert_eq!(progress[1], totals);
     assert!(progress[0].starts_with("planted: complete; "), "{stderr}");
     assert!(progress[0].contains(" 1 confirmed; miss "), "{stderr}");
     assert!(progress[0].contains("; sketch "), "{stderr}");
@@ -283,7 +286,9 @@ fn verbose_on_stderr() {
         stderr.lines().partition(|line| line.starts_with('{'));
     // With -vv the memory plan of the run comes first.
     assert!(progress[0].starts_with("jam: memory plan of "), "{stderr}");
-    assert_eq!(progress.len(), 2, "{stderr}");
+    assert_eq!(progress.len(), 3, "{stderr}");
+    assert_eq!(progress[2], totals);
+    assert_eq!(stdout, quiet);
     let kinds: Vec<String> = debug
         .iter()
         .map(|line| json(line)["kind"].to_string())
@@ -378,7 +383,7 @@ fn shards_at_once_same_output() {
         assert!(output.status.success());
         output.stdout
     };
-    for format in ["json", "paf"] {
+    for format in ["json", "paf", "tsv"] {
         let one = run("1", format);
         assert!(!one.is_empty());
         assert_eq!(one, run("3", format), "{format}");

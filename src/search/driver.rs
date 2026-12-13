@@ -780,7 +780,9 @@ impl<'a> Searcher<'a> {
                 return Ok(prepared);
             };
             let held = batch.held;
-            file.prepare_locators(&held);
+            if config.last_stage != SearchStage::Sketch {
+                file.prepare_locators(&held);
+            }
             let bits = HeldBits::new(&held);
             let mut bytes =
                 held.capacity() * size_of::<(u64, StoredSeed)>() + bits.words.capacity() * 8;
@@ -1314,6 +1316,7 @@ impl<'a> Searcher<'a> {
                             extra
                                 .as_ref()
                                 .map_or(&[], |entries| entries[index].as_slice()),
+                            self.location_limit,
                         ),
                     };
                     self.finish_entry(possible, hits, backlog, slice_locate, request, worker)

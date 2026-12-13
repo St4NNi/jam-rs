@@ -140,7 +140,12 @@ pub fn locate_entry(
 
 pub(super) enum Hits<'a> {
     Ready(&'a [(u32, SeedLocation)]),
-    Stream(&'a FoundSeeds, SearchControl<'a>, &'a [(u32, SeedLocation)]),
+    Stream(
+        &'a FoundSeeds,
+        SearchControl<'a>,
+        &'a [(u32, SeedLocation)],
+        usize,
+    ),
 }
 
 pub(super) fn locate_hits(
@@ -157,7 +162,6 @@ pub(super) fn locate_hits(
     work.seconds += started.elapsed().as_secs_f64();
     match &outcome {
         Ok(LocateOutcome::Located(located)) => {
-            work.candidate_bins += workspace.bins.len() as u64;
             work.alignment_windows += located
                 .alignment_windows
                 .iter()
@@ -184,32 +188,62 @@ fn locate(
     } = workspace;
     positions.clear();
     bins.clear();
+    let mut later = None;
     let locations = match hits {
         Hits::Ready(locations) => locations,
-        Hits::Stream(found, control, extra) => {
+        Hits::Stream(found, control, extra, limit) => {
             // Coverage needs each matching seed once and windows need only distinct bins.
             let file = shard.seed_file();
             let mut input = slice_seeds(file, request, found, std::slice::from_ref(possible));
             input
                 .stored
                 .sort_unstable_by_key(|(s, _)| (s.overflow, s.bucket, s.place));
-            let mut seen = FastSet::default();
-            for chunk in locate_chunks(file, &input.stored, 1) {
-                control.check()?;
-                work.lookups += visit_chunk(
-                    file,
-                    found,
-                    chunk,
-                    &input.slots,
-                    &input.by_entry,
-                    |_, seed, part, range| {
-                        positions.extend_from_slice(request.query.positions(seed));
-                        work.seed_locations += range.end - range.start;
-                        seen.extend(range.map(|index| part.location_at(index)));
-                    },
-                )?;
-            }
-            bins.extend(seen);
+            // Work in ascending bin ranges. A single pair can span more bins than fit.
+            let span = (limit / rayon::current_num_threads() / 4).max(1) as u64;
+            let scan = move |base: u64,
+                             bins: &mut Vec<u32>,
+                             positions: &mut Vec<u32>,
+                             work: &mut LocateWork|
+                  -> Result<Option<u64>, SearchError> {
+                let mut next = None;
+                let mut seen = FastSet::default();
+                let mut keep = |bin: u32| {
+                    let value = u64::from(bin);
+                    if value >= base + span {
+                        next = Some(next.unwrap_or(u64::MAX).min(value));
+                    } else if value >= base {
+                        seen.insert(bin);
+                    }
+                };
+                for chunk in locate_chunks(file, &input.stored, 1) {
+                    control.check()?;
+                    let lookups = visit_chunk(
+                        file,
+                        found,
+                        chunk,
+                        &input.slots,
+                        &input.by_entry,
+                        |_, seed, part, range| {
+                            if base == 0 {
+                                positions.extend_from_slice(request.query.positions(seed));
+                                work.seed_locations += range.end - range.start;
+                            }
+                            for index in range {
+                                keep(part.location_at(index));
+                            }
+                        },
+                    )?;
+                    if base == 0 {
+                        work.lookups += lookups;
+                    }
+                }
+                for (_, location) in extra {
+                    keep(location.bin);
+                }
+                bins.extend(seen);
+                Ok(next)
+            };
+            later = Some((scan(0, bins, positions, work)?, scan));
             extra
         }
     };
@@ -230,21 +264,35 @@ fn locate(
             request.query.containment_estimate(positions.len() as u64),
         )
     };
-    if locations.is_empty() && bins.is_empty() {
+    if later.is_none() {
+        bins.extend(locations.iter().map(|(_, location)| location.bin));
+    }
+    if bins.is_empty() && !matches!(later, Some((Some(_), _))) {
         return Ok(LocateOutcome::Dropped(DropReason::NoSeedHits));
     }
-    bins.extend(locations.iter().map(|(_, location)| location.bin));
-    bins.sort_unstable();
-    bins.dedup();
     let bin_bits = u32::from(shard.manifest().parameters.bin_bits);
     let packed = shard.packed(possible.entry)?;
-    let alignment_windows = alignment_windows(&packed, &workspace.bins, bin_bits, request.flank)?;
+    let mut windows = Vec::new();
+    let mut count = 0;
+    loop {
+        bins.sort_unstable();
+        bins.dedup();
+        count += bins.len() as u64;
+        append_windows(&packed, bins, bin_bits, request.flank, &mut windows)?;
+        let Some((next, scan)) = &mut later else {
+            break;
+        };
+        let Some(base) = *next else { break };
+        bins.clear();
+        *next = scan(base, bins, positions, work)?;
+    }
+    work.candidate_bins += count;
     workspace.packed = Some(packed);
     Ok(LocateOutcome::Located(LocatedEntry {
         entry: possible.entry,
         coverage_bound,
         containment_estimate,
-        alignment_windows,
+        alignment_windows: windows,
     }))
 }
 
@@ -944,13 +992,13 @@ fn visit_chunk(
 
 /// The alignment windows of an entry: each candidate bin widened by `flank` on both sides, cut
 /// at the ends of the contigs it touches, and merged per contig. `bins` must be ascending.
-fn alignment_windows(
+fn append_windows(
     packed: &PackedSequence,
     bins: &[u32],
     bin_bits: u32,
     flank: u64,
-) -> Result<Vec<ContigWindows>, SearchError> {
-    let mut windows: Vec<ContigWindows> = Vec::new();
+    windows: &mut Vec<ContigWindows>,
+) -> Result<(), SearchError> {
     for &bin in bins {
         let start = u64::from(bin) << bin_bits;
         let end = start + (1u64 << bin_bits);
@@ -958,11 +1006,11 @@ fn alignment_windows(
             let window = start.saturating_sub(flank).max(range.start)..(end + flank).min(range.end);
             if !window.is_empty() {
                 let local = window.start - range.start..window.end - range.start;
-                push_window(&mut windows, contig, local);
+                push_window(windows, contig, local);
             }
         })?;
     }
-    Ok(windows)
+    Ok(())
 }
 
 /// Appends a window, merging it with the last window of the same contig when they touch.

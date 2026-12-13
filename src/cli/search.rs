@@ -332,6 +332,8 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
             )
         },
     )?;
+    // Closing the cache drains in-flight hints before taking the process totals.
+    drop(storage);
     finish_local_run(&local, &sink, limited, incomplete)
 }
 
@@ -785,6 +787,9 @@ fn finish_local_run(
              could not raise a limit they passed; the lines above name them, and the JSON lines \
              of those confirmed have a \"limited\" field"
         );
+    }
+    if local.args.verbose >= 1 {
+        eprintln!("{}", crate::storage::StorageCounts::process_line());
     }
     match incomplete {
         0 => Ok(()),
@@ -1776,7 +1781,7 @@ mod tests {
         let text = std::fs::read_to_string(out).unwrap();
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines.len(), 2 * 4098);
-        for group in lines.chunks_exact(4098) {
+        for group in lines.as_chunks::<4098>().0 {
             assert_ne!(group[0], group[1]);
             assert!(group[1..].iter().all(|line| *line == group[1]));
         }

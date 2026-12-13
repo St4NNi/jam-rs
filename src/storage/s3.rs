@@ -3,27 +3,28 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::counts::{count_failed, count_in_flight, count_s3};
+use super::counts::{GETS, GetCounts};
 use super::etags::{EtagBook, Latch, Start, Tag, changed_error, version_of};
 use super::{ReadAt, ReadCost, StorageError, checked_end, lock};
 use crate::RandomMap;
 use base64::Engine as _;
 use futures_util::{StreamExt, TryStreamExt, future::BoxFuture, stream};
 use md5::{Digest as _, Md5};
-use opendal::HttpTransporter;
-use opendal::Operator;
 use opendal::layers::{ConcurrentLimitLayer, RetryEvent, RetryLayer, TimeoutLayer};
 use opendal::services::S3;
+use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter, Operator};
 use opendal_http_transport_reqwest::ReqwestTransport;
 use rayon::prelude::*;
 use reqsign_aws_v4::{DefaultCredentialProvider, RequestSigner as AwsV4Signer};
 use reqsign_core::{Context as SignContext, OsEnv, ProvideCredentialChain, Signer};
 use reqsign_file_read_tokio::TokioFileRead;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::Poll;
 use std::time::Duration;
 use tokio::runtime::Handle;
 use tokio::task::JoinSet;
@@ -64,6 +65,7 @@ pub struct S3Config {
     path_style: bool,
     limits: S3Limits,
     in_flight: ConcurrentLimitLayer,
+    gets: Arc<GetCounts>,
     runtime: Handle,
     /// Shared HTTP/1.1 client used by OpenDAL operators so range reads use multiple pooled
     /// connections instead of multiplexing over one HTTP/2 socket.
@@ -150,6 +152,7 @@ impl S3Config {
             path_style,
             limits,
             in_flight: ConcurrentLimitLayer::new(limits.max_in_flight.max(1)),
+            gets: Arc::clone(&GETS),
             runtime,
             http,
             upload_http,
@@ -397,12 +400,16 @@ impl S3Config {
             .with_factor(3.0)
             .with_max_delay(Duration::from_secs(60))
             .with_jitter()
-            // Each retry follows one failed attempt; the last attempt is counted by the reader.
-            .with_notify(|_: RetryEvent<'_>| count_failed());
+            .with_notify(|_: RetryEvent<'_>| {
+                let _ = RETRY.try_with(|retry| retry.set(true));
+            });
         let timeout = TimeoutLayer::new()
             .with_timeout(limits.request_timeout)
             .with_io_timeout(limits.request_timeout);
-        let transport = HttpTransporter::new(ReqwestTransport::new(self.http.clone()));
+        let transport = HttpTransporter::new(CountedTransport {
+            inner: ReqwestTransport::new(self.http.clone()),
+            gets: Arc::clone(&self.gets),
+        });
         let base =
             Operator::new(service).map_err(|error| StorageError::Config(error.to_string()))?;
         let ctx = base.base_context().with_http_transport(transport);
@@ -923,9 +930,7 @@ async fn send_s3_request_with_retries(
             send_req = send_req.body(body.clone());
         }
         let started = std::time::Instant::now();
-        let flight = count_in_flight(limits.max_in_flight);
         let result = tokio::time::timeout(request_timeout, send_req.send()).await;
-        drop(flight);
         let outcome: Result<S3HttpResponse, (bool, String, io::Error)> = match result {
             Err(_) => Err((
                 true,
@@ -982,7 +987,6 @@ async fn send_s3_request_with_retries(
                     )),
                     Ok(Ok(resp_bytes)) => {
                         if status.is_success() {
-                            count_s3(body_len as u64);
                             Ok(S3HttpResponse {
                                 etag,
                                 body: resp_bytes.to_vec(),
@@ -1012,7 +1016,6 @@ async fn send_s3_request_with_retries(
         match outcome {
             Ok(ok) => return Ok(ok),
             Err((retryable, reason, err)) => {
-                count_failed();
                 if !retryable || attempt + 1 == tries {
                     return Err(StorageError::Upload {
                         location: location.to_string(),
@@ -1057,6 +1060,69 @@ fn percent_encode_query(value: &str) -> String {
         }
     }
     out
+}
+
+tokio::task_local! {
+    // OpenDAL notifies before backoff. Only a retry that reaches the transport counts.
+    static RETRY: Cell<bool>;
+}
+
+struct CountedTransport {
+    inner: ReqwestTransport,
+    gets: Arc<GetCounts>,
+}
+
+impl HttpTransport for CountedTransport {
+    async fn fetch(
+        &self,
+        request: http::Request<Buffer>,
+    ) -> opendal::Result<http::Response<HttpBody>> {
+        if request.method() != http::Method::GET {
+            return self.inner.fetch(request).await;
+        }
+        let requested = request
+            .headers()
+            .get(http::header::RANGE)
+            .and_then(|range| {
+                range
+                    .to_str()
+                    .ok()?
+                    .parse::<opendal::BytesRange>()
+                    .ok()?
+                    .size()
+            });
+        let retry = RETRY.try_with(|flag| flag.replace(false)).unwrap_or(false);
+        let mut flight = Some(self.gets.start(retry));
+        let response = self.inner.fetch(request).await?;
+        let success = response.status().is_success();
+        let length = response
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()?.parse::<u64>().ok());
+        let mut bytes = 0;
+        Ok(response.map(|body| {
+            body.map_inner(|mut body| {
+                Box::new(stream::poll_fn(move |context| {
+                    let next = body.poll_next_unpin(context);
+                    match &next {
+                        Poll::Ready(Some(Ok(chunk))) => bytes += chunk.len() as u64,
+                        Poll::Ready(None) => {
+                            if let Some(get) = flight.take()
+                                && success
+                                && length.is_none_or(|length| bytes == length)
+                                && requested.is_none_or(|size| bytes == size)
+                            {
+                                get.complete(bytes);
+                            }
+                        }
+                        Poll::Ready(Some(Err(_))) => drop(flight.take()),
+                        Poll::Pending => {}
+                    }
+                    next
+                }))
+            })
+        }))
+    }
 }
 
 /// An object `s3://bucket/key` of a known size. Every read is one ranged GET; the first learns
@@ -1160,17 +1226,11 @@ impl S3Object {
             let etag = (reader.metadata()).and_then(|meta| meta.etag().map(str::to_string));
             Ok::<_, opendal::Error>((bytes, etag))
         };
-        let flight = count_in_flight(self.limit);
-        let read = read.await;
-        drop(flight);
-        let (bytes, seen) = read.map_err(|error| {
-            count_failed();
-            match error.kind() {
-                opendal::ErrorKind::ConditionNotMatch => self.changed(known),
-                _ => opendal_io_error(error),
-            }
+        let read = RETRY.scope(Cell::new(false), read).await;
+        let (bytes, seen) = read.map_err(|error| match error.kind() {
+            opendal::ErrorKind::ConditionNotMatch => self.changed(known),
+            _ => opendal_io_error(error),
         })?;
-        count_s3(bytes.len() as u64);
         if bytes.len() as u64 != length {
             return Err(invalid(&format!(
                 "S3 returned {} bytes for a range of {length}",
@@ -1285,15 +1345,13 @@ impl S3Object {
     pub fn read_whole(config: &S3Config, location: &str) -> Result<Vec<u8>, StorageError> {
         let (bucket, key) = split_location(location)?;
         let operator = config.operator(bucket)?;
-        let read = config.runtime.block_on(operator.read(key));
-        let bytes = read.map_err(|error| {
-            count_failed();
-            StorageError::Object {
-                location: location.to_string(),
-                source: opendal_io_error(error),
-            }
+        let read = config
+            .runtime
+            .block_on(RETRY.scope(Cell::new(false), operator.read(key)));
+        let bytes = read.map_err(|error| StorageError::Object {
+            location: location.to_string(),
+            source: opendal_io_error(error),
         })?;
-        count_s3(bytes.len() as u64);
         Ok(bytes.to_vec())
     }
 }
