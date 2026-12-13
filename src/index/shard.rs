@@ -519,18 +519,8 @@ impl Shard {
                     .map(|(a, b)| (offset + a, offset + b)),
             );
         }
-        for (file, mut ranges) in files.into_values() {
-            if with_names && file.read_cost() == ReadCost::Request {
-                ranges.sort_unstable();
-                crate::storage::hint_joined_kept(
-                    file.as_ref(),
-                    ranges.into_iter().map(|(a, b)| a..b),
-                    512 << 10,
-                    ReadCost::Request.join_limit(),
-                );
-            } else {
-                will_need_ranges(file.as_ref(), &mut ranges);
-            }
+        for (file, ranges) in files.into_values() {
+            hint_sequences(file.as_ref(), ranges, with_names);
         }
     }
 
@@ -551,9 +541,9 @@ impl Shard {
                     .map(|(a, b)| (offset + a, offset + b)),
             );
         }
-        for (index, mut ranges) in files {
+        for (index, ranges) in files {
             if let Ok(file) = self.files.sequence(index) {
-                will_need_ranges(file.as_ref(), &mut ranges);
+                hint_sequences(file.as_ref(), ranges, true);
             }
         }
     }
@@ -587,6 +577,20 @@ impl Shard {
             (self.manifest().entries.get(entry as usize)).ok_or(IndexError::NoEntry(entry))?;
         let sequence = record.sequence.as_ref().ok_or(IndexError::SketchOnly)?;
         Ok((record, sequence))
+    }
+}
+
+fn hint_sequences(file: &dyn ReadAt, mut ranges: Vec<(u64, u64)>, with_names: bool) {
+    if with_names && file.read_cost() == ReadCost::Request {
+        ranges.sort_unstable();
+        crate::storage::hint_joined_kept(
+            file,
+            ranges.into_iter().map(|(start, end)| start..end),
+            128 << 10,
+            1 << 20,
+        );
+    } else {
+        will_need_ranges(file, &mut ranges);
     }
 }
 
@@ -680,6 +684,20 @@ fn part_bytes(part: Option<&std::ops::Range<u64>>) -> u64 {
 mod tests {
     use super::*;
     use crate::test_support::{random_bases, rng, test_shard};
+
+    #[test]
+    fn sparse_sequence_hints() {
+        let file = crate::storage::Hinted(Default::default(), ReadCost::Request);
+        let gap = 128 << 10;
+        let end = 1 << 20;
+        let last = end + gap + 2;
+        let ranges = vec![(2 * gap, end), (0, gap), (end, end + 1), (last, last + 8)];
+        hint_sequences(&file, ranges.clone(), true);
+        assert_eq!(*file.0.lock().unwrap(), [(0, end), (end, 1), (last, 8)]);
+        file.0.lock().unwrap().clear();
+        hint_sequences(&file, ranges, false);
+        assert_eq!(*file.0.lock().unwrap(), [(0, last + 8)]);
+    }
 
     /// Shards opened with one set of tables find their own table of an entry again, never the
     /// table of the same entry in another shard, and keep none while paused.

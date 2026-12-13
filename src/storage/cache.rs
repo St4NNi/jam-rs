@@ -103,7 +103,8 @@ pub struct BlockCache {
     places: usize,
     /// Room for the bytes of fetches in flight, and all of it.
     fetch_room: (Arc<Semaphore>, u32),
-    hint_room: Semaphore,
+    /// Leave one eighth of the fetch budget available to foreground reads.
+    hint_room: (Semaphore, u64),
     /// Blocks being fetched now, so another read waits for them instead of asking again.
     in_flight: Mutex<FastMap<BlockKey, Arc<Semaphore>>>,
     runtime: Handle,
@@ -162,7 +163,10 @@ impl BlockCache {
                 let room = reserved as u32;
                 (Arc::new(Semaphore::new(room as usize)), room)
             },
-            hint_room: Semaphore::new((reserved * 3 / 4) as usize),
+            hint_room: {
+                let room = reserved * 7 / 8;
+                (Semaphore::new(room as usize), room)
+            },
             in_flight: Mutex::default(),
             runtime,
         }))
@@ -373,7 +377,11 @@ impl BlockCache {
         let (room, most) = &self.fetch_room;
         let wanted = u32::try_from(stop - start).unwrap_or(u32::MAX).min(*most);
         let _hint = if run.is_none() {
-            Some(self.hint_room.acquire_many(wanted).await)
+            let (hints, limit) = &self.hint_room;
+            if stop - start > *limit {
+                return Ok(());
+            }
+            Some(hints.acquire_many(wanted).await)
         } else {
             None
         };
@@ -573,9 +581,7 @@ impl ReadAt for CachedSource {
             return;
         }
         let block_bytes = file.block_bytes;
-        let batch = cache
-            .batch(file)
-            .min(u64::from(cache.fetch_room.1) * 3 / 4 / block_bytes);
+        let batch = cache.batch(file).min(cache.hint_room.1 / block_bytes);
         if batch == 0 {
             return;
         }

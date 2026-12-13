@@ -1414,8 +1414,8 @@ impl SeedFile {
         if self.locators.is_none() || !self.can_warm(6) {
             return;
         }
-        if self.locator_calls.fetch_add(1, Ordering::Relaxed) >= 1
-            && self.cold_locators.load(Ordering::Relaxed) >= 512
+        if self.locator_calls.fetch_add(1, Ordering::Relaxed) >= 4
+            && self.cold_locators.load(Ordering::Relaxed) >= 2048
         {
             self.warm_locator(6);
         }
@@ -3387,10 +3387,16 @@ mod tests {
         file.read_locator_buckets(&[0], |_, _| Ok(())).unwrap();
         assert_eq!(file.page_crc_checks(), pages as u64);
         let file = open(bytes);
-        let threshold = 512;
+        let threshold = 2048;
         file.cold_locators.store(threshold, Ordering::Relaxed);
+        for overflow in [false, true, false, true] {
+            file.finish_locators(overflow);
+            assert!(file.warmed.iter().all(|tier| tier.get().is_none()));
+        }
         file.finish_locators(false);
-        assert!(file.warmed[0].get().is_none());
+        assert!(file.warmed[0].get().is_some());
+        let file = open(bytes);
+        file.locator_calls.store(4, Ordering::Relaxed);
         file.cold_locators.store(threshold - 1, Ordering::Relaxed);
         file.finish_locators(false);
         assert!(file.warmed[0].get().is_none());

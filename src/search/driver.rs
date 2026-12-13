@@ -16,7 +16,7 @@ use super::locate_stage::{
     merge_entry_locations, prefetch_batch, read_entry_locations, read_frequent_locations_by_slice,
     share_locators,
 };
-use super::located::LocatedEntry;
+use super::located::{ContigWindows, LocatedEntry};
 use super::query::{
     LookupFilter, MadeLookups, QueryKmers, SharedBatch, batch_lookups, batch_metadata, held_slot,
     lookup_bound, lookup_waves, lookups_bytes,
@@ -1171,12 +1171,7 @@ impl<'a> Searcher<'a> {
         }
         let remote = self.shard.is_remote();
         let with_names = remote && config.last_stage == SearchStage::Align;
-        let small_cache = if remote { 4 << 30 } else { 1 << 30 };
-        let entries_ahead = if self.shard.cache_ram().is_some_and(|ram| ram < small_cache) {
-            256
-        } else {
-            ENTRIES_AHEAD
-        };
+        let entries_ahead = entries_ahead(self.shard.cache_ram());
         if sketch.candidates.len() > self.locate_slice
             && (remote || self.shard.seed_file().locator_cost() == ReadCost::Network)
         {
@@ -1704,16 +1699,7 @@ impl<'a> Searcher<'a> {
         kept: Option<&mut KeptContigs>,
     ) -> Result<Result<(EntryEvent, Option<Limited>), AlignStageError>, SearchError> {
         if self.shard.is_remote() {
-            let windows = located
-                .alignment_windows
-                .iter()
-                .flat_map(|w| w.ranges.iter().map(|r| (w.contig as usize, r)));
-            let ahead = if windows.clone().nth(1).is_some() {
-                0
-            } else {
-                ahead_bytes(self.shard.cache_ram())
-            };
-            packed.hint_windows(windows, ahead);
+            hint_alignment(packed, &located.alignment_windows, self.shard.cache_ram());
         }
         let aligned = align_packed_entry(
             &EntryRequest {
@@ -2315,12 +2301,50 @@ impl PendingEvent {
     }
 }
 
+fn entries_ahead(cache_ram: Option<u64>) -> usize {
+    match cache_ram {
+        Some(ram) if ram < 512 << 20 => 256,
+        _ => ENTRIES_AHEAD,
+    }
+}
+
+fn hint_alignment(packed: &PackedSequence, windows: &[ContigWindows], cache_ram: Option<u64>) {
+    let windows = windows.iter().flat_map(|window| {
+        let contig = window.contig as usize;
+        window.ranges.iter().map(move |range| (contig, range))
+    });
+    packed.hint_windows(windows, ahead_bytes(cache_ram));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::index::ColorSetId;
     use crate::test_support::{random_bases, rng, test_shard};
     use rand::RngExt;
+
+    #[test]
+    fn prefetch_depth() {
+        assert_eq!(entries_ahead(Some((512 << 20) - 1)), 256);
+        assert_eq!(entries_ahead(Some(512 << 20)), 512);
+        assert_eq!(entries_ahead(None), 512);
+    }
+
+    #[test]
+    fn windows_share_budget() {
+        let source = Arc::new(crate::storage::Hinted(Mutex::default(), ReadCost::Request));
+        let table = crate::index::ContigTable::new([2 << 20], Vec::new());
+        let packed = PackedSequence::open_checked(source.clone(), Arc::new(table), Arc::from([]));
+        let mut windows = [ContigWindows {
+            contig: 0,
+            ranges: vec![0..1024, 1 << 20..(1 << 20) + 1024],
+        }];
+        hint_alignment(&packed, &windows, Some(512 << 20));
+        assert!(lock(&source.0).is_empty());
+        windows[0].ranges[1].end = 2 << 20;
+        hint_alignment(&packed, &windows, Some(512 << 20));
+        assert!(!lock(&source.0).is_empty());
+    }
 
     #[test]
     fn remote_name_decoding() {

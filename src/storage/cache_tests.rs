@@ -194,7 +194,7 @@ fn reads_match_source() {
 
 #[test]
 fn joined_request_ranges() {
-    let data = random_bytes(&mut rng(234), 5 << 20);
+    let data = random_bytes(&mut rng(234), 1 << 20);
     let mut source = Watched::new(data.clone());
     source.cost = ReadCost::Request;
     let reads = source.reads.clone();
@@ -204,16 +204,16 @@ fn joined_request_ranges() {
     };
     let cache = BlockCache::open(&config, runtime()).unwrap();
     let cached = cache.wrap(Arc::new(source), DIGEST, None).unwrap();
-    let mut large = vec![0; 3 << 20];
+    let mut large = vec![0; 512 << 10];
     let mut overlap = [0; 10];
     let mut last = [0; 17];
-    let at = (3 << 20) + (256 << 10);
+    let at = large.len() as u64 + (256 << 10);
     for _ in 0..2 {
         cached
             .read_ranges_at(&mut [(at, &mut last), (8, &mut overlap), (0, &mut large)])
             .unwrap();
         assert_eq!(reads.load(Ordering::SeqCst), 1);
-        assert!(large == data[..3 << 20]);
+        assert!(large == data[..large.len()]);
         assert_eq!(overlap, data[8..18]);
         assert_eq!(last, data[at as usize..at as usize + 17]);
     }
@@ -250,7 +250,8 @@ fn sparse_hints_coalesce() {
         read_ahead: 2,
         ..CacheConfig::new(8 << 20, 4096)
     };
-    let cache = BlockCache::open(&config, runtime()).unwrap();
+    let cache = BlockCache::open_reserved(&config, runtime(), 24 * 4096).unwrap();
+    assert_eq!(cache.hint_room.0.available_permits(), 21 * 4096);
     let source = Arc::new(Watched {
         cost: ReadCost::Request,
         ..Watched::new(random_bytes(&mut rng(49), 24 * 4096))
@@ -292,6 +293,14 @@ fn sparse_hints_coalesce() {
     assert_eq!(&first, &source.data[4096..4104]);
     assert_eq!(&last, &source.data[12288..12296]);
     assert!(!cache.blocks.memory().contains(&cached.file.block(2)));
+
+    crate::storage::will_need_ranges(&cached, &mut [(0, 8), (23 * 4096, cached.size())]);
+    drain();
+    assert_eq!(source.reads.load(Ordering::SeqCst), 5);
+    assert_eq!(source.largest.load(Ordering::SeqCst), 20 * 4096);
+    for number in 0..24 {
+        assert!(cache.blocks.memory().contains(&cached.file.block(number)));
+    }
 }
 
 #[test]
@@ -341,15 +350,14 @@ fn long_read_ahead() {
     }
 }
 
-/// Without read-ahead, the cache fetches a source of requests in parts of 4 MiB and a local one
-/// in parts of 1 MiB. Read-ahead also keeps full parts for long spans.
+/// Read-ahead keeps full 1 MiB parts for long spans.
 #[test]
 fn parts_by_cost() {
     let data = random_bytes(&mut rng(12), 8 << 20);
     for (cost, read_ahead, reads) in [
-        (ReadCost::Request, 0, 2),
+        (ReadCost::Request, 0, 8),
         (ReadCost::Local, 0, 8),
-        (ReadCost::Request, 64, 2),
+        (ReadCost::Request, 64, 8),
     ] {
         let mut source = Watched::new(data.clone());
         (source.cost, source.delay) = (cost, Duration::from_millis(5));

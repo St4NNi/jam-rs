@@ -138,18 +138,14 @@ impl ReadCost {
     pub fn join_limit(self) -> u64 {
         match self {
             Self::Local => 1 << 20,
-            Self::Network => 4 << 20,
-            Self::Request => 8 << 20,
+            Self::Network | Self::Request => 4 << 20,
         }
     }
 
     /// Most bytes that the block cache fetches with one request. A larger read is fetched in
     /// parts, several at once.
     pub fn part_bytes(self) -> u64 {
-        match self {
-            Self::Local | Self::Network => 1 << 20,
-            Self::Request => 4 << 20,
-        }
+        1 << 20
     }
 }
 
@@ -297,7 +293,29 @@ pub(crate) fn hint_sorted(
         cost.join_gap().max(HINT_GAP),
         cost.join_limit().max(HINT_LIMIT),
     );
-    hint_joined_kept(source, ranges, gap, limit);
+    hint_joined(source, ranges, gap, limit);
+}
+
+fn hint_joined(
+    source: &dyn ReadAt,
+    ranges: impl Iterator<Item = Range<u64>>,
+    gap: u64,
+    limit: u64,
+) {
+    let mut ranges = ranges.filter(|range| !range.is_empty());
+    let Some(mut span) = ranges.next() else {
+        return;
+    };
+    for range in ranges {
+        let end = span.end.max(range.end);
+        if range.start > span.end.saturating_add(gap) || end - span.start > limit {
+            source.will_need(span.start, span.end - span.start);
+            span = range;
+        } else {
+            span.end = end;
+        }
+    }
+    source.will_need(span.start, span.end - span.start);
 }
 
 pub(crate) fn hint_joined_kept(
@@ -401,11 +419,14 @@ pub(crate) fn checked_end(offset: u64, length: usize, size: u64) -> io::Result<u
 }
 
 #[cfg(test)]
+pub(crate) use tests::Hinted;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     /// Records the hints it gets; its reads cost `.1`.
-    struct Hinted(Mutex<Vec<(u64, u64)>>, ReadCost);
+    pub(crate) struct Hinted(pub(crate) Mutex<Vec<(u64, u64)>>, pub(crate) ReadCost);
 
     impl Default for Hinted {
         fn default() -> Self {
@@ -496,7 +517,9 @@ mod tests {
         will_need_ranges(&source, &mut ranges);
         let hints = lock(&source.0).clone();
         let limit = ReadCost::Request.join_limit();
-        assert!(hints.len() > 1 && hints.len() < 5, "{hints:?}");
+        assert_eq!(ReadCost::Request.join_gap(), 256 << 10);
+        assert_eq!(limit, 4 << 20);
+        assert_eq!(hints.len(), 3, "{hints:?}");
         assert!(hints.iter().all(|(_, length)| *length <= limit));
         let local = Hinted::default();
         will_need_ranges(&local, &mut ranges);
