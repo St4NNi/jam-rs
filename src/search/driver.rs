@@ -538,11 +538,12 @@ impl<'a> Searcher<'a> {
             MissModel::new(scheme, mismatches)
                 .map_err(|_| SearchError::InvalidConfig("the seed scheme of the shard is invalid"))
         };
-        let locate_slice = if shard.is_remote() {
-            32_768
-        } else {
-            LOCATE_SLICE
-        };
+        let locate_slice =
+            if shard.is_remote() || shard.seed_file().locator_cost() == ReadCost::Network {
+                32_768
+            } else {
+                LOCATE_SLICE
+            };
         Ok(Self {
             shard,
             workspace: AlignStageWorkspace::default(),
@@ -1175,7 +1176,9 @@ impl<'a> Searcher<'a> {
         } else {
             ENTRIES_AHEAD
         };
-        if remote && sketch.candidates.len() > self.locate_slice {
+        if sketch.candidates.len() > self.locate_slice
+            && (remote || self.shard.seed_file().locator_cost() == ReadCost::Network)
+        {
             share_locators(
                 &mut sketch,
                 self.locate_slice,
@@ -2372,6 +2375,33 @@ mod tests {
                 .iter()
                 .all(Option::is_none)
         );
+    }
+
+    #[test]
+    fn network_shares_locators() {
+        use crate::test_support::{search_config, search_with};
+
+        let directory = tempfile::tempdir().unwrap();
+        let query = random_bases(&mut rng(716), 800);
+        let mut shard = test_shard(directory.path(), &vec![vec![query.clone()]; 6]);
+        shard.network_seeds();
+        let config = SearchConfig {
+            last_stage: SearchStage::Locate,
+            frequent_seed_entries: Some(12),
+            ..search_config(2)
+        };
+        let searcher = Searcher::new(&shard).unwrap();
+        assert_eq!(searcher.locate_slice, 32768);
+        let (summary, expected) = search_with(&searcher, &query, false, &config, false);
+        assert_eq!(summary.sketch.frequent_seeds, 0);
+        assert_eq!(summary.locate.entries, 6);
+        let reads = shard.seed_file().locator_bucket_reads();
+        assert!(reads > 0);
+        shard.seed_file().reset_locator_bucket_reads();
+        let split = searcher.with_locate_slice(2);
+        let (_, events) = search_with(&split, &query, false, &config, false);
+        assert_eq!(events, expected);
+        assert_eq!(shard.seed_file().locator_bucket_reads(), reads);
     }
 
     #[test]

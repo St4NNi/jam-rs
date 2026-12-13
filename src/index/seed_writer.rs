@@ -1729,7 +1729,7 @@ mod tests {
         network.reset_counts();
         assert_eq!(file.find_seeds(&sparse_keys).unwrap(), sparse_expected);
         assert!(network.batched_calls.load(Ordering::Relaxed) > 0);
-        assert!(network.hints.lock().unwrap().is_empty());
+        assert!(!network.hints.lock().unwrap().is_empty());
         network.reset_counts();
         file.will_need_locator_buckets(&main_buckets, &[]);
         assert!(!network.hints.lock().unwrap().is_empty());

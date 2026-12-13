@@ -87,6 +87,7 @@ const IO_BATCH_GROUPS: usize = 64;
 const IO_BATCH_BYTES: usize = 16 << 20;
 const RETAINED_BYTES: usize = 2 << 20;
 const STREAM_BYTES: usize = 4 << 20;
+const NETWORK_HINT_AHEAD: u64 = 32 << 20;
 // Amortize the overflow sketch scan across level-two and indel windows.
 const PAIR_WINDOWS: u64 = 4096;
 const REMOTE_WINDOWS: u64 = 65_536;
@@ -651,7 +652,6 @@ pub struct SeedFile {
     mapped_offsets: Option<ColorOffsetTable>,
     pinned_colors: OnceLock<Option<PinnedColors>>,
     color_reads: AtomicU64,
-    color_calls: AtomicU64,
     locators: Option<PartTable>,
     overflow_locators: Option<PartTable>,
     locator_pages: VerifiedSection,
@@ -885,7 +885,6 @@ impl SeedFile {
             mapped_offsets: None,
             pinned_colors: OnceLock::new(),
             color_reads: AtomicU64::new(0),
-            color_calls: AtomicU64::new(0),
             locators,
             overflow_locators,
             locator_pages: VerifiedSection::new(locator_page_crcs),
@@ -1030,8 +1029,8 @@ impl SeedFile {
             .source
             .read_cost_at(section.start, section.end - section.start);
         let threshold = match cost {
-            ReadCost::Local => PAIR_WINDOWS,
-            ReadCost::Network | ReadCost::Request => REMOTE_WINDOWS,
+            ReadCost::Local | ReadCost::Network => PAIR_WINDOWS,
+            ReadCost::Request => REMOTE_WINDOWS,
         };
         if previous.saturating_add(windows) >= threshold {
             // A failed optional scan must leave ordinary checked lookups in charge.
@@ -1340,7 +1339,7 @@ impl SeedFile {
         let Some(table) = self.locators.as_ref() else {
             return;
         };
-        if !self.can_warm(6) || self.locator_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+        if !self.can_warm(6) {
             return;
         }
         let split = held.partition_point(|(_, seed)| !seed.overflow);
@@ -1359,7 +1358,7 @@ impl SeedFile {
                 };
                 covered += slot.pages.end.saturating_sub(slot.pages.start.max(end));
                 end = slot.pages.end;
-                if (covered >> self.page_bits) * 2 >= table.page_count() as u64 {
+                if (covered >> self.page_bits) * 5 >= table.page_count() as u64 {
                     self.warm_locator(6);
                     break;
                 }
@@ -1412,12 +1411,11 @@ impl SeedFile {
     }
 
     fn finish_locators(&self, overflow: bool) {
-        let Some(table) = self.locators.as_ref() else {
+        if self.locators.is_none() || !self.can_warm(6) {
             return;
-        };
-        if self.locator_calls.load(Ordering::Relaxed) >= 4
-            && self.cold_locators.load(Ordering::Relaxed)
-                >= (table.page_count() as u64 / 2).max(512)
+        }
+        if self.locator_calls.fetch_add(1, Ordering::Relaxed) >= 1
+            && self.cold_locators.load(Ordering::Relaxed) >= 512
         {
             self.warm_locator(6);
         }
@@ -1670,6 +1668,10 @@ impl SeedFile {
                 }
                 Ok::<_, std::io::Error>(())
             })?;
+        } else if self.color_cost() == ReadCost::Network {
+            drop(ranges);
+            read_exact_ahead(self.source.as_ref(), sec3.start, &mut sec3_bytes)?;
+            read_exact_ahead(self.source.as_ref(), sec4.start, &mut data)?;
         } else {
             for batch in ranges.chunks_mut(IO_BATCH_GROUPS) {
                 self.source.read_ranges_at(batch)?;
@@ -1787,7 +1789,7 @@ impl SeedFile {
         }
         let count = count as u64;
         let previous = self.color_reads.fetch_add(count, Ordering::Relaxed);
-        if self.color_calls.fetch_add(1, Ordering::Relaxed) < 3 || previous < 2048 {
+        if count < 16 && previous.saturating_add(count) < 64 {
             return None;
         }
         self.pinned_colors
@@ -2150,23 +2152,29 @@ impl SeedFile {
                 Ok(())
             };
 
-        if hint && cold_spans != 0 && !use_batched_cold {
+        if hint && cold_spans != 0 && !use_batched_cold && cost != ReadCost::Network {
             let cold = spans
                 .iter()
                 .filter(|span| span.has_unverified)
                 .map(|span| span.range.clone());
-            if cost == ReadCost::Network {
-                self.hint_cold(section, check, cold);
-            } else {
-                hint_sorted(self.source.as_ref(), cold);
-            }
+            hint_sorted(self.source.as_ref(), cold);
         }
+        let mut hinted = 0;
+        let mut hint_window =
+            |end: u64, count: usize, range: &dyn Fn(usize) -> Option<Range<u64>>| {
+                let first = hinted;
+                let until = end.saturating_add(NETWORK_HINT_AHEAD);
+                while hinted < count && range(hinted).is_none_or(|span| span.end <= until) {
+                    hinted += 1;
+                }
+                hint_sorted(self.source.as_ref(), (first..hinted).filter_map(range));
+            };
         if use_batched_cold {
             let mut cold = spans.iter().filter(|span| span.has_unverified);
-            // Only small sections read whole 4 MiB blocks, and only when 3/4 of a block is wanted.
+            // Only mappable files read whole blocks, and only when 3/4 of a block is wanted.
             let dense = if cost == ReadCost::Network
                 && cold_spans > 1
-                && section.end - section.start <= crate::storage::warm_map_cap()
+                && self.source.size() <= *self.warm_limit.get_or_init(crate::storage::warm_map_cap)
             {
                 let first = cold.next().unwrap();
                 let mut bytes = first.range.end - first.range.start;
@@ -2274,6 +2282,12 @@ impl SeedFile {
                     window_end += 1;
                 }
                 if total_cold_bytes > 0 {
+                    if cost == ReadCost::Network && hint {
+                        hint_window(spans[window_end - 1].range.end, spans.len(), &|index| {
+                            let span = &spans[index];
+                            (span.has_unverified || !warm_mapped).then(|| span.range.clone())
+                        });
+                    }
                     if buffer.len() < total_cold_bytes {
                         buffer.resize(total_cold_bytes, 0);
                     }
@@ -2585,6 +2599,11 @@ impl SeedFile {
                     group_idx += 1;
                 }
                 let batch = &groups[batch_start..group_idx];
+                if cost == ReadCost::Network && (hint || cold_spans == 0) {
+                    hint_window(groups[group_idx - 1].0.end, groups.len(), &|index| {
+                        Some(groups[index].0.clone())
+                    });
+                }
                 if buffer.len() < batch_bytes {
                     buffer.resize(batch_bytes, 0);
                 }
@@ -3129,7 +3148,7 @@ mod tests {
             let mut large =
                 SeedFile::open(Arc::new(NetworkFile(file.source.clone(), cost))).unwrap();
             large.sections[1].end = large.sections[1].start + (limit << 20) + 1;
-            if cost != ReadCost::Local {
+            if cost == ReadCost::Request {
                 large.prepare_pairs(REMOTE_WINDOWS - 1);
                 assert!(large.overflow_pairs.get().is_none());
                 large.prepare_pairs(1);
@@ -3158,11 +3177,12 @@ mod tests {
     struct Reads {
         batches: std::sync::Mutex<Vec<Range<u64>>>,
         hints: std::sync::Mutex<Vec<Range<u64>>>,
+        hinted: std::sync::Mutex<Vec<usize>>,
     }
 
     impl ReadAt for Reads {
         fn size(&self) -> u64 {
-            10 << 20
+            160 << 20
         }
         fn read_cost(&self) -> ReadCost {
             ReadCost::Network
@@ -3177,6 +3197,10 @@ mod tests {
             panic!("expected batched reads")
         }
         fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
+            self.hinted
+                .lock()
+                .unwrap()
+                .push(self.hints.lock().unwrap().len());
             for (offset, bytes) in ranges {
                 self.batches
                     .lock()
@@ -3223,6 +3247,32 @@ mod tests {
     }
 
     #[test]
+    fn network_hints_roll() {
+        let (file, reads) = network_reads();
+        let page = 1 << file.page_bits;
+        let section = 0..reads.size();
+        let mut crcs = vec![0; (reads.size() / page) as usize];
+        let ranges: Vec<_> = (0..160u64)
+            .map(|i| {
+                let start = i << 20;
+                let index = (start / page) as usize;
+                crcs[index] = crc32fast::hash(&vec![index as u8; page as usize]);
+                start..start + page
+            })
+            .collect();
+        let check = VerifiedSection::new(crcs);
+        for _ in 0..2 {
+            file.read_checked_ranges(&section, &check, &ranges, &[], "test", true, |_, _| Ok(()))
+                .unwrap();
+            assert_eq!(std::mem::take(&mut *reads.hints.lock().unwrap()), ranges);
+            assert_eq!(
+                std::mem::take(&mut *reads.hinted.lock().unwrap()),
+                [96, 160, 160]
+            );
+        }
+    }
+
+    #[test]
     fn network_batches_align() {
         let (file, reads) = network_reads();
         let part = (1 << 16)..(9 << 20);
@@ -3245,16 +3295,16 @@ mod tests {
             *reads.batches.lock().unwrap(),
             [part.start..4 << 20, 4 << 20..8 << 20, 8 << 20..part.end]
         );
-        assert!(reads.hints.lock().unwrap().is_empty());
+        assert!(!std::mem::take(&mut *reads.hints.lock().unwrap()).is_empty());
         file.reset_page_crc_checks();
         run(&check, &ranges).unwrap();
         assert_eq!(file.page_crc_checks(), 0);
-        assert!(reads.hints.lock().unwrap().is_empty());
+        assert!(!std::mem::take(&mut *reads.hints.lock().unwrap()).is_empty());
         let mixed = VerifiedSection::new(check.crcs.clone());
         mixed.verified.mark_verified(1);
         let span = part.start..4 << 16;
         run(&mixed, std::slice::from_ref(&span)).unwrap();
-        assert!(reads.hints.lock().unwrap().is_empty());
+        assert_eq!(*reads.hints.lock().unwrap(), std::slice::from_ref(&span));
         check.crcs[1] ^= 1;
         let cold = (2 << 16)..(3 << 16);
         let cold = std::slice::from_ref(&cold);
@@ -3263,17 +3313,17 @@ mod tests {
         check.crcs[1] ^= 1;
         run(&check, cold).unwrap();
         assert!(check.verified.is_verified(1));
-        // Under 3/4 of the pages, or a section over the warm map cap, keeps the plain join gap.
+        // Sparse spans and files over the map cap keep the plain join gap.
         let (file, reads) = network_reads();
         let sparse: Vec<_> = ranges
             .iter()
             .filter(|r| r.start >> 16 & 1 == 1)
             .cloned()
             .collect();
-        let huge = part.start..part.start + (64 << 30);
-        for (section, ranges) in [(&part, &sparse[..]), (&huge, &ranges[..])] {
+        file.warm_limit.set(part.end).unwrap();
+        for ranges in [&sparse[..], &ranges[..]] {
             let check = VerifiedSection::new(check.crcs.clone());
-            file.read_checked_ranges(section, &check, ranges, &[], "test", false, |_, _| Ok(()))
+            file.read_checked_ranges(&part, &check, ranges, &[], "test", false, |_, _| Ok(()))
                 .unwrap();
             let batches = std::mem::take(&mut *reads.batches.lock().unwrap());
             assert_eq!(batches, [part.start..64 << 16, 89 << 16..part.end]);
@@ -3316,9 +3366,20 @@ mod tests {
         small.prepare_locators(&held);
         assert!(small.warmed[0].get().is_none());
         let file = open(bytes);
-        file.prepare_locators(&held);
-        assert!(file.warmed[0].get().is_none());
-        file.prepare_locators(&held);
+        let table = file.locators.as_ref().unwrap();
+        let threshold = held
+            .iter()
+            .position(|(_, seed)| {
+                table.locate(seed.bucket as usize).is_some_and(|slot| {
+                    (slot.pages.end >> file.page_bits) * 5 >= table.page_count() as u64
+                })
+            })
+            .unwrap();
+        let below = open(bytes);
+        below.prepare_locators(&held[..threshold]);
+        assert!(below.warmed[0].get().is_none());
+        file.prepare_locators(&held[..=threshold]);
+        assert!(file.warmed[0].get().is_some());
         let pages = file.locator_pages.crcs.len();
         assert!(pages > 0);
         assert_eq!(file.page_crc_checks(), pages as u64);
@@ -3326,14 +3387,10 @@ mod tests {
         file.read_locator_buckets(&[0], |_, _| Ok(())).unwrap();
         assert_eq!(file.page_crc_checks(), pages as u64);
         let file = open(bytes);
-        for _ in 0..3 {
-            file.prepare_locators(&[]);
-        }
-        let threshold = (pages as u64 / 2).max(512);
+        let threshold = 512;
         file.cold_locators.store(threshold, Ordering::Relaxed);
         file.finish_locators(false);
         assert!(file.warmed[0].get().is_none());
-        file.prepare_locators(&[]);
         file.cold_locators.store(threshold - 1, Ordering::Relaxed);
         file.finish_locators(false);
         assert!(file.warmed[0].get().is_none());
@@ -3383,12 +3440,8 @@ mod tests {
         }
         assert!(mapped.pinned_colors.get().is_none());
         let file = open();
-        for _ in 0..128 {
-            let set = file.read_color_sets(ids.clone()).unwrap();
-            assert_eq!(
-                set.entries(ColorSetId(18)),
-                expected.entries(ColorSetId(18))
-            );
+        for _ in 0..63 {
+            assert!(file.hot_colors(1).is_none());
         }
         assert!(file.pinned_colors.get().is_none());
         file.read_color_sets([ColorSetId(18)]).unwrap();
@@ -3399,11 +3452,8 @@ mod tests {
         )))
         .unwrap();
         let cold = open();
-        for source in [&cold, &remote] {
-            for _ in 0..3 {
-                assert!(source.hot_colors(2048).is_none());
-            }
-        }
+        assert!(cold.hot_colors(16).is_some());
+        assert!(remote.hot_colors(2048).is_none());
         for source in [&file, &cold, &remote] {
             let read = source.read_color_sets(ids.clone()).unwrap();
             if source.color_cost() == ReadCost::Network {

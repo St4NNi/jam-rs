@@ -1282,8 +1282,13 @@ fn prefetch_stays_bounded() {
                 if let Some(batch) = prefetch_batch(taken, entries, cost, ahead) {
                     assert_eq!(batch.start, next);
                     assert!(batch.end <= entries.min(taken + ahead));
-                    if taken != 0 && cost != ReadCost::Request {
-                        assert!(batch.len() <= 32);
+                    if taken != 0 {
+                        let width = if cost == ReadCost::Local {
+                            32
+                        } else {
+                            ahead / 2
+                        };
+                        assert_eq!(batch.len(), width.min(entries - next));
                     }
                     next = batch.end;
                 }

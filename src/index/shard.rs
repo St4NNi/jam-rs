@@ -94,13 +94,10 @@ impl ContigTables {
             .map(|kept| kept.value().clone())
     }
 
-    fn blocks(&self, shard: u64, entry: u32) -> Option<std::sync::Weak<packed::Blocks>> {
+    fn blocks(&self) -> Option<std::sync::Weak<packed::Blocks>> {
         let tables = read(&self.tables);
         if let Some(blocks) = &tables.blocks {
             return Some(Arc::downgrade(blocks));
-        }
-        if !tables.entries.contains(&(shard, entry)) {
-            return None;
         }
         drop(tables);
         let mut tables = write(&self.tables);
@@ -415,9 +412,7 @@ impl Shard {
             .filter(|_| sequence.offset.is_multiple_of(packed::BLOCK_BYTES))
             .map(|bits| (bits.clone(), sequence.offset));
         let kept = tables.and_then(|tables| tables.get(self.number, entry));
-        let blocks = tables
-            .filter(|_| network)
-            .and_then(|tables| tables.blocks(self.number, entry));
+        let blocks = tables.filter(|_| network).and_then(ContigTables::blocks);
         let (table, ends) = match kept {
             Some((table, _)) if !network && checked.is_none() => {
                 return Ok(PackedSequence::open(Arc::new(source), table));
@@ -618,6 +613,24 @@ fn checked_table(
 
 #[cfg(test)]
 impl Shard {
+    pub(crate) fn network_seeds(&mut self) {
+        struct Network(Arc<dyn ReadAt>);
+        impl ReadAt for Network {
+            fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+                self.0.read_exact_at(offset, buffer)
+            }
+            fn size(&self) -> u64 {
+                self.0.size()
+            }
+            fn read_cost(&self) -> ReadCost {
+                ReadCost::Network
+            }
+        }
+        let source = Network(self.files.open_seeds_uncached().unwrap());
+        self.seeds = SeedFile::open(Arc::new(source)).unwrap();
+        self.seeds.scheme = Some(self.manifest().parameters.scheme);
+    }
+
     /// Opens the local index file at `path`, with its sequence file next to it.
     pub fn open(path: &Path) -> Result<Self, IndexError> {
         let location = Location::File(path.to_path_buf());
@@ -705,10 +718,10 @@ mod tests {
         let [one, two] =
             [&shards[0], &shards[1]].map(|shard| tables.get(shard.number, 0).unwrap().0);
         assert_eq!((one.contig_count(), two.contig_count()), (1, 2));
-        let blocks = tables.blocks(shards[0].number, 0).unwrap();
+        let blocks = tables.blocks().unwrap();
         shards[0].pause_tables();
         assert!(blocks.upgrade().is_none());
-        assert!(tables.blocks(shards[0].number, 0).is_none());
+        assert!(tables.blocks().is_none());
         assert_eq!(tables.usage(), 0);
         shards[1].packed(0).unwrap();
         assert_eq!(tables.usage(), 0);
@@ -793,8 +806,12 @@ mod tests {
                 shard.verified[0] = Some((0..count).map(|_| AtomicU16::new(0)).collect());
             }
             let first = shard.packed(0).unwrap();
-            assert!(first.cache.is_none());
-            assert!(read(&tables.tables).blocks.is_none());
+            assert_eq!(first.cache.is_some(), cost == ReadCost::Network);
+            assert_eq!(first.network.is_some(), cost == ReadCost::Network);
+            assert_eq!(
+                read(&tables.tables).blocks.is_some(),
+                cost == ReadCost::Network
+            );
             let next = shard.packed(0).unwrap();
             assert_eq!(next.cache.is_some(), cost == ReadCost::Network);
             assert_eq!(next.verified.is_some(), cost == ReadCost::Local);
@@ -806,15 +823,12 @@ mod tests {
     }
 
     #[test]
-    fn blocks_require_reuse() {
+    fn blocks_share_budget() {
         let tables = ContigTables::new(256 << 20);
         let table = Arc::new(ContigTable::new([1_000u64], Vec::new()));
-        assert!(tables.blocks(0, 0).is_none());
+        let blocks = tables.blocks().unwrap();
         tables.keep(0, 0, &(table, Arc::from([])));
-        assert!(tables.blocks(0, 1).is_none());
-        assert!(tables.blocks(1, 0).is_none());
-        assert!(read(&tables.tables).blocks.is_none());
-        assert!(tables.blocks(0, 0).is_some());
+        assert!(blocks.ptr_eq(&tables.blocks().unwrap()));
         assert!(tables.get(0, 0).is_some());
         assert_eq!(tables.bytes() - read(&tables.tables).budget, 40 << 20);
     }

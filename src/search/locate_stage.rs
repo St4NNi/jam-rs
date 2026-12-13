@@ -207,8 +207,8 @@ pub(super) fn prefetch_batch(
         return Some(0..entries.min(ahead));
     }
     let batch = match cost {
-        ReadCost::Local | ReadCost::Network => 32,
-        ReadCost::Request => ahead / 2,
+        ReadCost::Local => 32,
+        ReadCost::Network | ReadCost::Request => ahead / 2,
     };
     let start = taken + ahead - batch;
     (taken.is_multiple_of(batch) && start < entries).then(|| start..(start + batch).min(entries))
@@ -253,7 +253,7 @@ pub(super) const DEFAULT_FREQUENT_PAIR_BUDGET: usize = 8_000_000;
 /// Prefetches all main and overflow locator buckets referenced by `stored` (which must be sorted
 /// by `(overflow, bucket, place)`) in one coalesced batch before parallel chunk reads begin.
 fn prefetch_locator_buckets(seed_file: &SeedFile, stored: &[(StoredSeed, u32)]) {
-    if stored.is_empty() || seed_file.locator_cost() != ReadCost::Request {
+    if stored.is_empty() || seed_file.locator_cost() == ReadCost::Local {
         return;
     }
     let split = stored.partition_point(|(seed, _)| !seed.overflow);
@@ -269,7 +269,7 @@ fn locate_chunks<'a>(
     mut stored: &'a [(StoredSeed, u32)],
     threads: usize,
 ) -> Vec<&'a [(StoredSeed, u32)]> {
-    let target = (stored.len() / (threads * 4)).clamp(128, CHUNK_SEEDS);
+    let target = (stored.len() / threads.max(1)).clamp(1024, CHUNK_SEEDS);
     let mut chunks = Vec::new();
     while stored.len() > target {
         let page = file.locator_page(stored[target - 1].0);
