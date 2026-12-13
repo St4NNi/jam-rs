@@ -1346,7 +1346,7 @@ impl<'a> Substitutions<'a> {
     fn emit_two_changes(&self, sink: &mut ChangeSink<'_, impl FnMut(u64, bool)>) {
         let flank = self.seeder.keys.flank;
         let center = flank / 2;
-        let factored = self.base_hit && flank == 24 && self.seeder.scheme.w == 100;
+        let factored = self.base_hit && flank == 24 && self.seeder.gate.is_some();
         if factored {
             self.emit_flanks(sink);
         }

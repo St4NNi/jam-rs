@@ -378,7 +378,7 @@ fn two_neighbours_cover() {
     }
 }
 
-fn compare_emission(seeder: &Seeder, query: &[u8]) {
+fn compare_emission(seeder: &Seeder, query: &[u8], indels: bool) {
     let mut expected = Vec::new();
     let mut add = |kmer: Kmer| {
         if kmer.position == 0 {
@@ -388,7 +388,9 @@ fn compare_emission(seeder: &Seeder, query: &[u8]) {
     seeder.query_kmers(query, &mut add);
     seeder.query_neighbours(query, &mut add);
     seeder.query_neighbours_two(query, &mut add);
-    seeder.query_neighbours_indel_at(query, true, add);
+    if indels {
+        seeder.query_neighbours_indel_at(query, true, add);
+    }
     expected.sort_unstable();
     let total = expected.len() as u64;
     for main_only in [false, true] {
@@ -396,7 +398,7 @@ fn compare_emission(seeder: &Seeder, query: &[u8]) {
         let made = seeder.emit_lookups(
             query,
             2,
-            true,
+            indels,
             |_| main_only,
             |raw, overflow| {
                 keys.push(raw | if overflow { OVERFLOW_TAG } else { 0 });
@@ -408,6 +410,22 @@ fn compare_emission(seeder: &Seeder, query: &[u8]) {
         keys.sort_unstable();
         assert_eq!(made, total);
         assert!(keys == expected);
+    }
+}
+
+#[test]
+fn gated_flanks_match() {
+    for w in [90, 85, 100] {
+        let seeder = Seeder::build(SeedScheme::for_window(25, w)).unwrap();
+        let gate = seeder.gate.as_ref().unwrap();
+        for (flank, passes) in [(0, false), (encode(b"CGTACGTAC").0, true)] {
+            for (middle, hit) in [(0, true), (1, false)] {
+                let word = (flank << 32) | (middle << 18) | flank;
+                assert_eq!(gate.below_hit(middle as usize), hit);
+                assert_eq!(seeder.passes_entropy(word), passes);
+                compare_emission(&seeder, &test_window(word), false);
+            }
+        }
     }
 }
 
@@ -427,8 +445,8 @@ fn filtered_changes_match() {
             .chain((0..32).map(|_| random_bases(&mut draws, 26)))
         {
             for length in [24, 25, 26] {
-                compare_emission(&seeder, &query[..length]);
-                compare_emission(&seeder, &reverse_complement(&query[..length]));
+                compare_emission(&seeder, &query[..length], true);
+                compare_emission(&seeder, &reverse_complement(&query[..length]), true);
             }
         }
     }
@@ -459,7 +477,7 @@ fn deletion_needs_entropy() {
             .widths()
             .is_overflow(seeder.query_hash(forward, reverse))
     );
-    compare_emission(&seeder, &query);
+    compare_emission(&seeder, &query, true);
 }
 
 #[test]
@@ -481,7 +499,7 @@ fn covered_blockers_rechecked() {
             assert!(seeder.gate.as_ref().unwrap().open_rank(mutant).is_none());
         }
     }
-    compare_emission(&seeder, &test_window(word));
+    compare_emission(&seeder, &test_window(word), true);
 }
 
 #[test]
