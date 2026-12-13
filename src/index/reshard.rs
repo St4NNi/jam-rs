@@ -516,6 +516,10 @@ impl ReadAt for SharedPrefetch {
         self.0.inner.version()
     }
 
+    fn will_need_kept(&self, offset: u64, length: u64, keep: &[Range<u64>]) {
+        self.0.inner.will_need_kept(offset, length, keep);
+    }
+
     fn read_cost(&self) -> ReadCost {
         self.0.inner.read_cost()
     }

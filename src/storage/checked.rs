@@ -5,6 +5,7 @@
 use super::etags::{Start, changed_error};
 use super::{ReadAt, ReadCost, S3Object};
 use std::io;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -75,6 +76,10 @@ impl ReadAt for Checked {
 
     fn will_need(&self, offset: u64, length: u64) {
         self.inner.will_need(offset, length);
+    }
+
+    fn will_need_kept(&self, offset: u64, length: u64, keep: &[Range<u64>]) {
+        self.inner.will_need_kept(offset, length, keep);
     }
 
     fn read_cost(&self) -> ReadCost {

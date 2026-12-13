@@ -55,6 +55,18 @@ impl ReadAt for SliceSource {
         }
     }
 
+    fn will_need_kept(&self, offset: u64, length: u64, keep: &[Range<u64>]) {
+        let end = offset.saturating_add(length).min(self.size());
+        if offset < end {
+            super::hint_segment(
+                self.inner.as_ref(),
+                offset..end,
+                self.range.start + offset,
+                keep,
+            );
+        }
+    }
+
     fn read_cost(&self) -> ReadCost {
         self.inner.read_cost()
     }

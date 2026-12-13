@@ -103,6 +103,17 @@ impl ReadAt for PinnedSource {
         }
     }
 
+    fn will_need_kept(&self, offset: u64, length: u64, keep: &[Range<u64>]) {
+        let end = offset.saturating_add(length).min(self.size());
+        let inside = self.inside(offset, end);
+        if !inside.is_empty() {
+            let at = inside.start - self.range.start;
+            super::hint_segment(self.pinned.as_ref(), inside.clone(), at, keep);
+        }
+        super::hint_segment(self.rest.as_ref(), offset..inside.start, offset, keep);
+        super::hint_segment(self.rest.as_ref(), inside.end..end, inside.end, keep);
+    }
+
     /// A part is pinned so that its reads are local, so they cost what the local copy's cost.
     fn read_cost(&self) -> ReadCost {
         self.pinned.read_cost()
@@ -280,6 +291,17 @@ impl ReadAt for PinnedPages {
                 Some(place) => self.pinned.will_need(place, stop - at),
                 None => self.rest.will_need(at, stop - at),
             }
+            at = stop;
+        }
+    }
+
+    fn will_need_kept(&self, offset: u64, length: u64, keep: &[Range<u64>]) {
+        let end = offset.saturating_add(length).min(self.size());
+        let mut at = offset;
+        while at < end {
+            let (stop, place) = self.piece(at, end);
+            let (source, start) = place.map_or((&self.rest, at), |p| (&self.pinned, p));
+            super::hint_segment(source.as_ref(), at..stop, start, keep);
             at = stop;
         }
     }

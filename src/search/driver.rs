@@ -1171,7 +1171,8 @@ impl<'a> Searcher<'a> {
         }
         let remote = self.shard.is_remote();
         let with_names = remote && config.last_stage == SearchStage::Align;
-        let entries_ahead = if self.shard.cache_ram().is_some_and(|ram| ram < 1 << 30) {
+        let small_cache = if remote { 4 << 30 } else { 1 << 30 };
+        let entries_ahead = if self.shard.cache_ram().is_some_and(|ram| ram < small_cache) {
             256
         } else {
             ENTRIES_AHEAD
@@ -1707,7 +1708,12 @@ impl<'a> Searcher<'a> {
                 .alignment_windows
                 .iter()
                 .flat_map(|w| w.ranges.iter().map(|r| (w.contig as usize, r)));
-            packed.hint_windows(windows, ahead_bytes(self.shard.cache_ram()));
+            let ahead = if windows.clone().nth(1).is_some() {
+                0
+            } else {
+                ahead_bytes(self.shard.cache_ram())
+            };
+            packed.hint_windows(windows, ahead);
         }
         let aligned = align_packed_entry(
             &EntryRequest {
@@ -1740,11 +1746,17 @@ impl<'a> Searcher<'a> {
         worker.align.confirmed_entries += 1;
         let mosaic = &aligned.decision.mosaic;
         let primary = mosaic.primary.iter().map(|selected| &selected.fragment);
-        let fragments = primary.chain(&mosaic.alternatives);
+        let indices = primary
+            .chain(&mosaic.alternatives)
+            .map(|fragment| fragment.contig_index);
         let contigs = if request.names.is_some() && packed.remote_names() {
-            BTreeMap::new()
+            if packed.names_prefetched() {
+                packed.load_contigs(indices.collect(), false)?
+            } else {
+                BTreeMap::new()
+            }
         } else {
-            packed.contigs(fragments.map(|fragment| fragment.contig_index))?
+            packed.contigs(indices)?
         };
         let confirmed = EntryEvent::Confirmed {
             aligned: Box::new(aligned),
@@ -2158,7 +2170,11 @@ impl Request<'_> {
         };
         if let Some((pending, shard)) = self.names {
             let names = match (&event, packed) {
-                (EntryEvent::Confirmed { aligned, .. }, Some(packed)) if packed.remote_names() => {
+                (EntryEvent::Confirmed { aligned, contigs }, Some(packed))
+                    if contigs.is_empty()
+                        && packed.remote_names()
+                        && !packed.names_prefetched() =>
+                {
                     let mosaic = &aligned.decision.mosaic;
                     let primary = mosaic.primary.iter().map(|selected| &selected.fragment);
                     let contigs: Vec<_> = primary
@@ -2218,7 +2234,7 @@ impl NameQueue {
     }
 
     fn full(&self) -> bool {
-        self.confirmed >= 512 || self.bytes >= 32 << 20
+        self.confirmed >= 128 || self.bytes >= 32 << 20
     }
 
     fn flush(
@@ -2305,6 +2321,74 @@ mod tests {
     use crate::index::ColorSetId;
     use crate::test_support::{random_bases, rng, test_shard};
     use rand::RngExt;
+
+    #[test]
+    fn remote_name_decoding() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut random = rng(241);
+        let query = random_bases(&mut random, 1500);
+        let shard = test_shard(directory.path(), &[vec![query.clone()]]);
+        let searcher = Searcher::new(&shard).unwrap();
+        let config = crate::test_support::search_config(1);
+        let prepared = PreparedQuery::new(&query, false, &config.align).unwrap();
+        let located = LocatedEntry {
+            entry: 0,
+            coverage_bound: query.len() as u64,
+            containment_estimate: 1.0,
+            alignment_windows: vec![crate::search::ContigWindows {
+                contig: 0,
+                ranges: std::iter::once(0..query.len() as u64).collect(),
+            }],
+        };
+        let large: Vec<_> = (0..128 << 10)
+            .map(|_| random.random_range(b'!'..=b'~'))
+            .collect();
+        for (name, deferred) in [(b"small".as_slice(), false), (&large, true)] {
+            let packed = PackedSequence::remote_entry(&query, name);
+            let queue = Mutex::new(NameQueue::default());
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let request = Request {
+                names: Some((&queue, &shard)),
+                config: &config,
+                prepared: None,
+                cache: None,
+                control: crate::test_support::no_stop(),
+                events: &sender,
+                low_complexity: 0,
+                batch: None,
+                shared: None,
+                parts: BatchParts::default(),
+                passed: &Mutex::new(Vec::new()),
+                stealer: None,
+            };
+            let (event, _) = searcher
+                .align(
+                    &prepared,
+                    &packed,
+                    &located,
+                    &request,
+                    &mut Worker::default(),
+                    None,
+                )
+                .unwrap()
+                .unwrap();
+            let EntryEvent::Confirmed { contigs, .. } = &event else {
+                panic!()
+            };
+            assert_eq!(contigs.is_empty(), deferred);
+            assert!(
+                request
+                    .emit(event, SearchStage::Align, Some(packed))
+                    .is_ok()
+            );
+            assert_eq!(lock(&queue).confirmed, usize::from(deferred));
+            NameQueue::flush(&queue, lock(&queue), &shard, &sender);
+            let EntryEvent::Confirmed { contigs, .. } = receiver.try_recv().unwrap() else {
+                panic!()
+            };
+            assert!(contigs[&0].name.as_bytes() == name);
+        }
+    }
 
     #[test]
     fn names_stay_ordered() {

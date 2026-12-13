@@ -46,6 +46,28 @@ fn open(path: &Path, table: &ContigTable) -> PackedSequence {
     )
 }
 
+impl PackedSequence {
+    pub(crate) fn remote_entry(query: &[u8], name: &[u8]) -> Self {
+        struct Remote(Vec<u8>);
+        impl ReadAt for Remote {
+            fn size(&self) -> u64 {
+                self.0.size()
+            }
+            fn read_cost(&self) -> ReadCost {
+                ReadCost::Request
+            }
+            fn read_exact_at(&self, at: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+                self.0.read_exact_at(at, buffer)
+            }
+        }
+        let mut writer = PackedWriter::new();
+        writer.add_contig(name, query).unwrap();
+        let source = Arc::new(Remote(writer.finish().unwrap().parts().concat()));
+        let (table, ends) = read_table_header(source.as_ref()).unwrap();
+        Self::open_checked(source, Arc::new(table), ends)
+    }
+}
+
 #[test]
 fn packed_round_trip() {
     let directory = tempfile::tempdir().unwrap();
@@ -639,6 +661,11 @@ fn table_read_coalesced() {
     let (table, ends) = read_table_sized(&*spy, 5, table_bytes).unwrap();
     assert_eq!(table, expected);
     assert!(!ends.is_empty());
+    for bytes in [MAX_HINT_NAMES, MAX_HINT_NAMES + 1] {
+        let packed =
+            PackedSequence::open_checked(spy.clone(), Arc::new(table.clone()), Arc::from([bytes]));
+        assert_eq!(packed.names_prefetched(), bytes == MAX_HINT_NAMES);
+    }
     let reads = spy.reads.lock().unwrap().clone();
     assert_eq!(reads, vec![(0, HEADER_PAGE as usize)]);
 

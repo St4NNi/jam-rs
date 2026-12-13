@@ -520,20 +520,17 @@ impl Shard {
             );
         }
         for (file, mut ranges) in files.into_values() {
-            if with_names && ranges.len() >= 16 && file.read_cost() == ReadCost::Request {
+            if with_names && file.read_cost() == ReadCost::Request {
                 ranges.sort_unstable();
-                let span = ranges[ranges.len() - 1].1 - ranges[0].0;
-                if span <= (ranges.len() as u64) * (512 << 10) {
-                    crate::storage::hint_joined(
-                        file.as_ref(),
-                        ranges.into_iter().map(|(a, b)| a..b),
-                        512 << 10,
-                        ReadCost::Request.join_limit(),
-                    );
-                    continue;
-                }
+                crate::storage::hint_joined_kept(
+                    file.as_ref(),
+                    ranges.into_iter().map(|(a, b)| a..b),
+                    512 << 10,
+                    ReadCost::Request.join_limit(),
+                );
+            } else {
+                will_need_ranges(file.as_ref(), &mut ranges);
             }
-            will_need_ranges(file.as_ref(), &mut ranges);
         }
     }
 

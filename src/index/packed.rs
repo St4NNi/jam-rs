@@ -26,6 +26,7 @@ pub(crate) const BLOCK_BYTES: u64 = 4096;
 const BLOCK_DATA: u64 = BLOCK_BYTES - 4;
 /// Fewest contigs whose names form one name block.
 const NAME_BLOCK: u64 = 256;
+const MAX_HINT_NAMES: u64 = 64 << 10;
 /// Name blocks whose ends fit the header page after the header fields.
 const INDEX_SLOTS: u64 = (HEADER_PAGE - HEADER_BYTES) / 8;
 /// The zstd level of name blocks: level 3 compresses fast with near-optimal ratio on contig names.
@@ -399,6 +400,12 @@ impl PackedSequence {
 
     pub(crate) fn remote_names(&self) -> bool {
         self.source.read_cost() == ReadCost::Request
+    }
+
+    pub(crate) fn names_prefetched(&self) -> bool {
+        self.name_ends
+            .get()
+            .is_some_and(|ends| ends.last().copied().unwrap_or(0) <= MAX_HINT_NAMES)
     }
 
     /// Hints only the compressed name blocks of the confirmed contigs.
@@ -1347,7 +1354,7 @@ pub(crate) fn base_hints(
         if with_names
             && let Some(start) = names_at_checked(bases, table_end)
             && start < bytes
-            && bytes - start <= 64 << 10
+            && bytes - start <= MAX_HINT_NAMES
         {
             stored.push((start, bytes));
         }

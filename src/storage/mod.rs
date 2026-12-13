@@ -57,6 +57,11 @@ pub trait ReadAt: Send + Sync {
     /// Tells the source that a range will be read soon. It never changes what is read.
     fn will_need(&self, _offset: u64, _length: u64) {}
 
+    /// Fetch a joined span. Only the absolute byte ranges in `keep` need caching.
+    fn will_need_kept(&self, offset: u64, length: u64, _keep: &[Range<u64>]) {
+        self.will_need(offset, length);
+    }
+
     /// A number that names the version of the bytes; it differs when the object was replaced.
     /// A source that never changes gives 0.
     fn version(&self) -> io::Result<u64> {
@@ -164,6 +169,9 @@ impl<T: ReadAt + ?Sized> ReadAt for Box<T> {
     fn will_need(&self, offset: u64, length: u64) {
         (**self).will_need(offset, length)
     }
+    fn will_need_kept(&self, offset: u64, length: u64, keep: &[Range<u64>]) {
+        (**self).will_need_kept(offset, length, keep)
+    }
     fn version(&self) -> io::Result<u64> {
         (**self).version()
     }
@@ -208,6 +216,9 @@ impl<T: ReadAt + ?Sized> ReadAt for std::sync::Arc<T> {
 
     fn will_need(&self, offset: u64, length: u64) {
         (**self).will_need(offset, length)
+    }
+    fn will_need_kept(&self, offset: u64, length: u64, keep: &[Range<u64>]) {
+        (**self).will_need_kept(offset, length, keep)
     }
 
     fn version(&self) -> io::Result<u64> {
@@ -286,32 +297,50 @@ pub(crate) fn hint_sorted(
         cost.join_gap().max(HINT_GAP),
         cost.join_limit().max(HINT_LIMIT),
     );
-    hint_joined(source, ranges, gap, limit);
+    hint_joined_kept(source, ranges, gap, limit);
 }
 
-pub(crate) fn hint_joined(
+pub(crate) fn hint_joined_kept(
     source: &dyn ReadAt,
     ranges: impl Iterator<Item = Range<u64>>,
     gap: u64,
     limit: u64,
 ) {
-    let mut joined: Option<(u64, u64)> = None;
+    let mut keep = Vec::<Range<u64>>::new();
     for Range { start, end } in ranges {
-        match &mut joined {
-            Some(last)
-                if start <= last.1.saturating_add(gap) && end.max(last.1) - last.0 <= limit =>
-            {
-                last.1 = last.1.max(end)
-            }
-            _ => {
-                if let Some((first, last)) = joined.replace((start, end)) {
-                    source.will_need(first, last - first);
-                }
+        if start >= end {
+            continue;
+        }
+        if let Some(first) = keep.first().map(|range| range.start)
+            && let Some(last) = keep.last_mut()
+        {
+            if start > last.end.saturating_add(gap) || end.max(last.end) - first > limit {
+                source.will_need_kept(first, last.end - first, &keep);
+                keep.clear();
+            } else if start <= last.end {
+                last.end = last.end.max(end);
+                continue;
             }
         }
+        keep.push(start..end);
     }
-    if let Some((first, last)) = joined {
-        source.will_need(first, last - first);
+    if let Some(last) = keep.last() {
+        source.will_need_kept(keep[0].start, last.end - keep[0].start, &keep);
+    }
+}
+
+/// Clip wanted ranges to a source segment and translate to its backing file.
+fn hint_segment(source: &dyn ReadAt, range: Range<u64>, at: u64, keep: &[Range<u64>]) {
+    let wanted: Vec<_> = keep
+        .iter()
+        .filter_map(|item| {
+            let start = item.start.max(range.start);
+            let end = item.end.min(range.end);
+            (start < end).then(|| at + (start - range.start)..at + (end - range.start))
+        })
+        .collect();
+    if !wanted.is_empty() {
+        source.will_need_kept(at, range.end - range.start, &wanted);
     }
 }
 
@@ -400,6 +429,52 @@ mod tests {
         fn read_cost(&self) -> ReadCost {
             self.1
         }
+    }
+
+    #[test]
+    fn kept_ranges_forwarded() {
+        use std::sync::Arc;
+        #[derive(Default)]
+        struct Wanted(Mutex<Vec<Range<u64>>>);
+        impl ReadAt for Wanted {
+            fn read_exact_at(&self, _: u64, _: &mut [u8]) -> io::Result<()> {
+                panic!("unexpected read")
+            }
+            fn size(&self) -> u64 {
+                100
+            }
+            fn will_need_kept(&self, offset: u64, length: u64, keep: &[Range<u64>]) {
+                assert!(
+                    keep.iter()
+                        .all(|r| r.start >= offset && r.end <= offset + length)
+                );
+                lock(&self.0).extend_from_slice(keep);
+            }
+        }
+        let config = S3Config::new(
+            "test",
+            None,
+            true,
+            S3Limits::default(),
+            crate::test_support::runtime(),
+        )
+        .unwrap()
+        .unsigned();
+        let object = Arc::new(S3Object::open(&config, "s3://bucket/key", 100).unwrap());
+        let rest = Arc::new(Wanted::default());
+        let pinned = Arc::new(Wanted::default());
+        let checked = Arc::new(Checked::new(rest.clone(), object));
+        let source = PinnedSource::new(pinned.clone(), 20..40, checked);
+        let slice = Box::new(SliceSource::new(Arc::new(source), 10..70).unwrap());
+        hint_joined_kept(&slice, [1..14, 8..16, 25..35, 50..90].into_iter(), 20, 100);
+        assert_eq!(*lock(&pinned.0), [0..6, 15..20]);
+        assert_eq!(*lock(&rest.0), [11..20, 40..45, 60..70]);
+        lock(&rest.0).clear();
+        lock(&pinned.0).clear();
+        let pages = PinnedPages::new(pinned.clone(), vec![20, 60], 10, rest.clone());
+        pages.will_need_kept(0, 100, &[15..27, 45..48, 69..71]);
+        assert_eq!(*lock(&pinned.0), [0..7, 19..20]);
+        assert_eq!(*lock(&rest.0), [15..20, 45..48, 70..71]);
     }
 
     #[test]

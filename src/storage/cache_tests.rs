@@ -245,6 +245,56 @@ fn wait_until(count: &AtomicUsize, wanted: usize) {
 }
 
 #[test]
+fn sparse_hints_coalesce() {
+    let config = CacheConfig {
+        read_ahead: 2,
+        ..CacheConfig::new(8 << 20, 4096)
+    };
+    let cache = BlockCache::open(&config, runtime()).unwrap();
+    let source = Arc::new(Watched {
+        cost: ReadCost::Request,
+        ..Watched::new(random_bytes(&mut rng(49), 24 * 4096))
+    });
+    let cached = cache.wrap(source.clone(), DIGEST, None).unwrap();
+    cached.read_exact_at(10 * 4096, &mut [0]).unwrap();
+    let keep = [
+        5 * 4096..5 * 4096 + 8,
+        10 * 4096..11 * 4096,
+        20 * 4096..21 * 4096,
+    ];
+    let drain = || {
+        let all = (config.read_ahead * HINTS_PER_PLACE) as u32;
+        drop(
+            cache
+                .runtime
+                .block_on(cache.hints.acquire_many(all))
+                .unwrap(),
+        );
+    };
+    for _ in 0..2 {
+        cached.will_need_kept(0, cached.size(), &keep);
+        drain();
+        assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+        assert_eq!(source.largest.load(Ordering::SeqCst), 16 * 4096);
+        for number in 0..24 {
+            let key = cached.file.block(number);
+            assert_eq!(
+                cache.blocks.memory().contains(&key),
+                [5, 10, 20].contains(&number)
+            );
+        }
+    }
+    let (mut first, mut last) = ([0; 8], [0; 8]);
+    cached
+        .read_ranges_at(&mut [(4096, &mut first), (3 * 4096, &mut last)])
+        .unwrap();
+    assert_eq!(source.reads.load(Ordering::SeqCst), 3);
+    assert_eq!(&first, &source.data[4096..4104]);
+    assert_eq!(&last, &source.data[12288..12296]);
+    assert!(!cache.blocks.memory().contains(&cached.file.block(2)));
+}
+
+#[test]
 fn read_ahead_fills() {
     let data = random_bytes(&mut rng(9), 1 << 20);
     let config = CacheConfig {
