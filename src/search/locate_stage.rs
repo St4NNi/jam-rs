@@ -659,8 +659,9 @@ pub(super) fn frequent_locations(
 
 /// Merges pre-read frequent-seed locations into each candidate's rare-seed locations, preserving
 /// strict ascending `(seed, SeedLocation)` order.
-pub(super) fn merge_entry_locations(target: &mut [EntryLocations], extra: Vec<EntryLocations>) {
-    let merge_one = |(dst, mut src): (&mut EntryLocations, EntryLocations)| {
+pub(super) fn merge_entry_locations(target: &mut [EntryLocations], extra: &mut [EntryLocations]) {
+    let merge_one = |(dst, src): (&mut EntryLocations, &mut EntryLocations)| {
+        let mut src = std::mem::take(src);
         if src.is_empty() {
             return;
         }
@@ -826,6 +827,19 @@ pub fn read_entry_locations(
         work,
     )?
     .ok_or(SearchError::InvalidConfig("too many seed locations"))
+}
+
+/// Leave a quarter of the scatter budget for seeds that occur in multiple bins.
+/// Always try the first candidate, even if its estimate exceeds the budget.
+pub(super) fn batch_size(candidates: &[PossibleEntry], limit: usize) -> usize {
+    let mut room = limit / 2 - limit / 8;
+    for (index, candidate) in candidates.iter().enumerate() {
+        let Some(left) = room.checked_sub(candidate.seed_hits.len().max(1)) else {
+            return index.max(1);
+        };
+        room = left;
+    }
+    candidates.len()
 }
 
 pub(super) fn read_slice(
@@ -1078,13 +1092,13 @@ mod unit_tests {
         };
         for count in [1usize, 16, 300] {
             let mut a = make(&mut random, count);
-            let b = make(&mut random, count);
+            let mut b = make(&mut random, count);
             let mut expected = a.clone();
             for (dst, mut src) in expected.iter_mut().zip(b.clone()) {
                 dst.append(&mut src);
                 dst.sort_unstable();
             }
-            merge_entry_locations(&mut a, b);
+            merge_entry_locations(&mut a, &mut b);
             assert_eq!(a, expected);
         }
     }

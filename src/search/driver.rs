@@ -12,7 +12,7 @@ use super::error::SearchError;
 use super::events::{Completion, DropReason, EntryEvent, LimitNote, SearchStage};
 use super::locate_stage::{
     Hits, LOCATION_LIMIT, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace, ahead_bytes,
-    entry_ranges, frequent_locations, frequent_slice_groups, hint_slice, locate_hits,
+    batch_size, entry_ranges, frequent_locations, frequent_slice_groups, hint_slice, locate_hits,
     merge_entry_locations, prefetch_batch, read_slice, share_locators,
 };
 use super::located::{ContigWindows, LocatedEntry};
@@ -1238,49 +1238,17 @@ impl<'a> Searcher<'a> {
             } else {
                 None
             };
-            for (local_slice_idx, slice) in group_candidates.chunks(self.locate_slice).enumerate() {
-                let queue = EntryQueue::new(slice, request);
-                if !matches!(summary.completion, Completion::Complete) {
-                    queue.give_up(SearchStage::Locate);
-                    continue;
-                }
-                let slice_locate = if frequent_by_slice.is_some() {
-                    &rare_locate
-                } else {
-                    &locate
-                };
-                let limit = if frequent_by_slice.is_some() {
-                    self.location_limit / 2
-                } else {
-                    self.location_limit
-                };
-                let mut locations = match read_slice(
-                    seed_file,
-                    slice_locate,
-                    &sketch.found,
-                    slice,
-                    control,
-                    limit,
-                    &mut summary.locate,
-                ) {
-                    Ok(locations) => locations,
-                    Err(error) => {
-                        queue.give_up(SearchStage::Locate);
-                        summary.completion = error.into();
-                        continue;
-                    }
-                };
-                let mut extra = frequent_by_slice
-                    .as_mut()
-                    .map(|slices| std::mem::take(&mut slices[local_slice_idx]));
-                if let Some(locations) = &mut locations
-                    && let Some(freq) = extra.take()
-                {
-                    merge_entry_locations(locations, freq);
-                }
+            let (slice_locate, limit) = if frequent_by_slice.is_some() {
+                (&rare_locate, self.location_limit / 2)
+            } else {
+                (&locate, self.location_limit)
+            };
+            for (local_slice_idx, candidates) in
+                group_candidates.chunks(self.locate_slice).enumerate()
+            {
                 let next = cand_start + (local_slice_idx + 1) * self.locate_slice;
                 let hint_at = if with_names {
-                    slice.len().saturating_sub(entries_ahead)
+                    candidates.len().saturating_sub(entries_ahead)
                 } else {
                     0
                 };
@@ -1304,23 +1272,6 @@ impl<'a> Searcher<'a> {
                         &sketch.candidates[next..end],
                     );
                 };
-                let finish = |index: usize,
-                              backlog: usize,
-                              possible: &PossibleEntry,
-                              worker: &mut Worker| {
-                    let hits = match &locations {
-                        Some(entries) => Hits::Ready(&entries[index]),
-                        None => Hits::Stream(
-                            &sketch.found,
-                            control,
-                            extra
-                                .as_ref()
-                                .map_or(&[], |entries| entries[index].as_slice()),
-                            self.location_limit,
-                        ),
-                    };
-                    self.finish_entry(possible, hits, backlog, slice_locate, request, worker)
-                };
                 let cost = if config.last_stage != SearchStage::Align {
                     ReadCost::Local
                 } else if remote {
@@ -1328,29 +1279,91 @@ impl<'a> Searcher<'a> {
                 } else {
                     seed_file.locator_cost()
                 };
-                let prefetch = |taken| {
-                    if taken == hint_at {
-                        hint_next();
+                let mut offset = 0;
+                // Retry the left half first. Only the ends of pending halves need storage.
+                let mut pending = Vec::new();
+                while offset < candidates.len() {
+                    if !matches!(summary.completion, Completion::Complete) {
+                        EntryQueue::new(&candidates[offset..], request)
+                            .give_up(SearchStage::Locate);
+                        break;
                     }
-                    let Some(indices) = prefetch_batch(taken, slice.len(), cost, entries_ahead)
-                    else {
-                        return;
+                    let end = pending
+                        .pop()
+                        .unwrap_or_else(|| offset + batch_size(&candidates[offset..], limit));
+                    let slice = &candidates[offset..end];
+                    let mut locations = match read_slice(
+                        seed_file,
+                        slice_locate,
+                        &sketch.found,
+                        slice,
+                        control,
+                        limit,
+                        &mut summary.locate,
+                    ) {
+                        Ok(None) if slice.len() > 1 => {
+                            pending.push(end);
+                            pending.push(offset + slice.len() / 2);
+                            continue;
+                        }
+                        Ok(locations) => locations,
+                        Err(error) => {
+                            summary.completion = error.into();
+                            continue;
+                        }
                     };
-                    self.shard.hint_entries(
-                        indices.map(|index| {
-                            let ranges = if config.last_stage == SearchStage::Align
-                                && let Some(entries) = &locations
-                            {
-                                entry_ranges(&self.shard, &entries[index], reach)
-                            } else {
-                                Vec::new()
-                            };
-                            (slice[index].entry, ranges)
-                        }),
-                        with_names,
-                    );
-                };
-                stolen_resource_incomplete |= queue.run(finish, prefetch, &mut summary);
+                    let mut extra = frequent_by_slice
+                        .as_mut()
+                        .map(|slices| &mut slices[local_slice_idx][offset..end]);
+                    if let Some(locations) = &mut locations
+                        && let Some(freq) = extra.take()
+                    {
+                        merge_entry_locations(locations, freq);
+                    }
+                    let finish = |index: usize,
+                                  backlog: usize,
+                                  possible: &PossibleEntry,
+                                  worker: &mut Worker| {
+                        let hits = match &locations {
+                            Some(entries) => Hits::Ready(&entries[index]),
+                            None => Hits::Stream(
+                                &sketch.found,
+                                control,
+                                extra
+                                    .as_ref()
+                                    .map_or(&[], |entries| entries[index].as_slice()),
+                                self.location_limit,
+                            ),
+                        };
+                        let backlog = backlog + (candidates.len() - end);
+                        self.finish_entry(possible, hits, backlog, slice_locate, request, worker)
+                    };
+                    let prefetch = |taken| {
+                        if offset + taken == hint_at && (offset == 0 || taken > 0) {
+                            hint_next();
+                        }
+                        let Some(indices) = prefetch_batch(taken, slice.len(), cost, entries_ahead)
+                        else {
+                            return;
+                        };
+                        self.shard.hint_entries(
+                            indices.map(|index| {
+                                let ranges = if config.last_stage == SearchStage::Align
+                                    && let Some(entries) = &locations
+                                {
+                                    entry_ranges(&self.shard, &entries[index], reach)
+                                } else {
+                                    Vec::new()
+                                };
+                                (slice[index].entry, ranges)
+                            }),
+                            with_names,
+                        );
+                    };
+                    let queue = EntryQueue::new(slice, request);
+                    stolen_resource_incomplete |= queue.run(finish, prefetch, &mut summary);
+                    offset = end;
+                }
                 if let Some((names, shard)) = request.names {
                     NameQueue::flush(names, lock(names), shard, events);
                     if let Some(error) = lock(names).error.take()

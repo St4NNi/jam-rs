@@ -1392,6 +1392,72 @@ fn prepared_query_built_lazily() {
     assert!(present.is_prepared());
 }
 
+/// Every entry uses the same buckets. A repeated copy adds bins without adding seed hits.
+fn locator_passes(count: usize, repeated: Option<usize>, frequent: bool) -> u64 {
+    let directory = tempfile::tempdir().unwrap();
+    let query = random_bases(&mut rng(716), 800);
+    let mut entries = vec![vec![query.clone()]; count];
+    if let Some(index) = repeated {
+        entries[index] = vec![query.repeat(16)];
+    }
+    let mut shard = test_shard(directory.path(), &entries);
+    shard.network_seeds();
+    let config = SearchConfig {
+        threads: 1,
+        frequent_seed_entries: Some(if frequent { 1 } else { u64::MAX }),
+        ..config(SearchStage::Align)
+    };
+    let run = |limit| {
+        let searcher = Searcher::new(&shard).unwrap().with_location_limit(limit);
+        shard.seed_file().reset_locator_bucket_reads();
+        let (summary, events) = search_with(&searcher, &query, false, &config, false);
+        assert!(matches!(summary.completion, Completion::Complete));
+        assert_eq!(summary.align.confirmed_entries, count as u64);
+        let mut bytes = Vec::new();
+        for event in events.values().flatten() {
+            let name = event.entry().to_string();
+            let record = crate::report::Record::from_event("query", &name, event).unwrap();
+            serde_json::to_writer(&mut bytes, &record).unwrap();
+            bytes.push(b'\n');
+        }
+        (summary, bytes, shard.seed_file().locator_bucket_reads())
+    };
+    let (expected, output, buckets) = run(usize::MAX);
+    assert!(buckets > 0);
+    assert_eq!(expected.sketch.frequent_seeds > 0, frequent);
+    let hits = expected.locate.lookups as usize / count;
+    let limit = 12 * hits;
+    assert!(expected.locate.seed_locations > limit as u64);
+    let (actual, bytes, reads) = run(limit);
+    assert_eq!(without_times(actual), without_times(expected));
+    assert!(bytes == output);
+    assert_eq!(reads % buckets, 0);
+    reads / buckets
+}
+
+#[test]
+fn batches_rare_hits() {
+    // Four groups of four fit on their first read.
+    assert_eq!(locator_passes(16, None, false), 4);
+}
+
+#[test]
+fn halves_frequent_hits() {
+    // Without rare hits to estimate, split twice to reach four successful reads.
+    assert_eq!(locator_passes(16, None, true), 7);
+}
+
+#[test]
+fn streams_oversized_entry() {
+    assert_eq!(locator_passes(1, Some(0), false), 2);
+}
+
+#[test]
+fn isolates_oversized_entry() {
+    // Only the affected group needs two splits and a streaming read.
+    assert_eq!(locator_passes(16, Some(6), false), 4 + 4 + 1);
+}
+
 /// Frequent-seed locator buckets are read once across multi-slice Stage 2 searches (and bounded
 /// cleanly by super-slice pair budgets), giving exact bit-for-bit results matching single-slice.
 #[test]
