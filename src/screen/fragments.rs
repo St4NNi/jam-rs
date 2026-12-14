@@ -9,7 +9,6 @@ use super::dedup::{
     AnchorBudget, DedupPlan, LocatedCandidate, MemoryAdmission, MemoryPermit, WindowPlan,
     build_shared_plan, prepared_bytes_upper, verify_trimmed_projection,
 };
-use super::ref_index::RefIndex;
 use super::turn::{slice_alignment, swap_roles};
 use crate::FastMap;
 use crate::align::{
@@ -45,7 +44,6 @@ pub(super) struct ScreenFragment {
 /// What the alignment of a batch needs besides the batch.
 pub(super) struct BatchAlignment<'a> {
     pub shard: &'a Shard,
-    pub reference: Option<&'a RefIndex>,
     pub model: &'a MissModel,
     pub rule: &'a DecisionRule,
     pub align: &'a AlignStageConfig,
@@ -269,14 +267,6 @@ impl BatchAlignment<'_> {
         let seed_file = self.shard.seed_file();
         let mut work = FragmentWork::default();
         let prepare = || {
-            if self.reference.is_some() {
-                return PreparedQuery::bases_only(
-                    &batch.bases,
-                    self.align,
-                    parallel_query,
-                    &mut scratch.table,
-                );
-            }
             PreparedQuery::build_into(
                 &batch.bases,
                 false,
@@ -312,7 +302,7 @@ impl BatchAlignment<'_> {
             let (mut prepare, mut locate) = (prepare, locate);
             (prepare(), locate())
         };
-        let mut query = query?;
+        let query = query?;
         let located_results = locations?;
         let mut located = Vec::with_capacity(located_results.len());
         for result in located_results {
@@ -331,16 +321,6 @@ impl BatchAlignment<'_> {
             });
         }
 
-        let indexed = match (self.reference, query.batch()) {
-            (Some(reference), Some(kmers)) => reference.find_batch_anchors(
-                kmers,
-                &located,
-                self.align,
-                self.anchor_budget,
-                self.control,
-            )?,
-            _ => None,
-        };
         // Zero-loss per-window exact and flank-isolated shared-segment deduplication across all
         // candidates (including multi-window and multi-contig candidates).
         let plan = build_shared_plan(
@@ -350,7 +330,6 @@ impl BatchAlignment<'_> {
             self.low_complexity_walks,
             self.dedup_windows,
             self.anchor_budget,
-            indexed,
             self.control,
         )?;
         let mut jobs: Vec<Stage3Job> = Vec::with_capacity(located.len());

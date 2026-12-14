@@ -11,7 +11,6 @@ use super::fragments::{
 };
 use super::key_filter::KeyFilter;
 use super::records::{AssemblySummary, ScreenEntry};
-use super::ref_index::RefIndex;
 use super::survey::{
     PieceSeed, SEEDS_PART, SurveyLimits, Surveyed, expected_seeds, found_seeds, kept_seed_hits,
     query_seeds, survey,
@@ -119,7 +118,6 @@ pub struct Screener<'a> {
     model: MissModel,
     /// The stored seed keys of the shard, so that most k-mers skip the sketch buckets.
     filter: KeyFilter,
-    reference: Option<RefIndex>,
     /// Process-wide memory admission bounding concurrent limit-raising retries across assemblies.
     admission: MemoryAdmission,
     screen: ScreenAdmission,
@@ -312,11 +310,8 @@ impl<'a> Screener<'a> {
         };
         let admission = MemoryAdmission::new(config.align.memory_budget);
         let anchor_budget = AnchorBudget::default_shared();
-        let reference =
-            crate::cli::memory::free_room().and_then(|free| RefIndex::build(shard, &config, free));
         Ok(Self {
             shard,
-            reference,
             screen: ScreenAdmission::new(
                 rayon::current_thread_index().map_or(usize::MAX, |_| rayon::current_num_threads()),
                 config.align.memory_budget,
@@ -651,7 +646,6 @@ impl<'a> Screener<'a> {
         }
         let aligner = BatchAlignment {
             shard: self.shard,
-            reference: self.reference.as_ref(),
             model: &self.model,
             rule: &self.config.rule,
             align: &self.config.align,
@@ -1094,95 +1088,6 @@ mod tests {
                 Err::<(), _>(ScreenError::Input("survey".into()))
             });
             assert!(matches!(failed, Err(ScreenError::Input(_))));
-        }
-    }
-
-    #[test]
-    fn indexed_screen_parity() {
-        use super::super::tests::write_assembly;
-        use crate::seeds::reverse_complement;
-        use crate::test_support::diverged;
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut random = rng(3012);
-        let first = random_bases(&mut random, 3000);
-        let second = random_bases(&mut random, 3100);
-        let tandem = [first.clone(), first.clone()].concat();
-        let embedded = [
-            random_bases(&mut random, 9000),
-            second.clone(),
-            random_bases(&mut random, 9000),
-        ]
-        .concat();
-        let shard = test_shard(
-            dir.path(),
-            &[
-                vec![first.clone(), second.clone()],
-                vec![tandem],
-                vec![embedded],
-                vec![diverged(&mut random, &first, 0.994)],
-            ],
-        );
-        let mut copy = reverse_complement(&second);
-        copy.insert(1500, b'A');
-        let file = write_assembly(dir.path(), &[("forward", first), ("reverse", copy)]);
-        for (flank, margin, limit) in [
-            (8192, None, false),
-            (64, Some(0.001), false),
-            (64, None, true),
-        ] {
-            let mut config = ScreenConfig {
-                flank,
-                closest_margin: margin,
-                ..ScreenConfig::default()
-            };
-            config.rule.min_query_coverage = "0.05".parse().unwrap();
-            if limit {
-                config.align.max_fragment_bytes = 1;
-                config.align.memory_budget = 32 << 20;
-            }
-            let mut screen = Screener::new(&shard, config).unwrap();
-            // Exercise both paths even on hosts without a readable memory limit.
-            if screen.reference.is_none() {
-                screen.reference = RefIndex::build(&shard, &screen.config, 8 << 30);
-            }
-            assert!(screen.reference.is_some());
-            let run = |screen: &Screener<'_>| {
-                let mut entries = Vec::new();
-                let summary = screen
-                    .screen_assembly(&file, "assembly", no_stop(), &mut |entry| {
-                        entries.push(entry);
-                        Ok(())
-                    })
-                    .unwrap();
-                assert_eq!(screen.anchor_budget.used(), 0);
-                let mut cigars = Vec::new();
-                for entry in &entries {
-                    for part in &entry.primary {
-                        let alignment = &part.fragment.alignment;
-                        cigars.push((
-                            alignment.strand,
-                            crate::align::format_cigar(&alignment.runs),
-                        ));
-                    }
-                }
-                if limit {
-                    assert!(summary.limited_entries > 0);
-                } else {
-                    assert!(cigars.iter().any(|(strand, _)| strand.is_reverse()));
-                    assert!(summary.fragments > 0);
-                }
-                (
-                    serde_json::to_vec(&entries).unwrap(),
-                    cigars,
-                    summary.fragments,
-                    summary.alignments,
-                    summary.limited_entries,
-                )
-            };
-            let actual = run(&screen);
-            screen.reference = None;
-            assert_eq!(actual, run(&screen));
         }
     }
 

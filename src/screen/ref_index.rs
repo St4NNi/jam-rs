@@ -43,12 +43,7 @@ impl RefIndex {
         let directory = if dense { 192 << 20 } else { positions * 32 };
         let peak = (positions as u128 * 16 + directory as u128).max(bases as u128 * 3)
             + (u128::from(contigs) + entries.len() as u128) * 128;
-        // A retry can claim the complete alignment allowance while the index stays live.
-        let allowance = config.align.memory_budget;
-        let budget = (allowance / 4)
-            .min(free / 4)
-            .min(free.saturating_sub(allowance))
-            .min(2 << 30);
+        let budget = (config.align.memory_budget / 4).min(free / 4).min(2 << 30);
         if peak > u128::from(budget) || positions == 0 {
             return None;
         }
@@ -303,99 +298,6 @@ mod tests {
     }
 
     #[test]
-    fn lazy_widening() {
-        use super::super::dedup::build_shared_plan;
-        use crate::search::{
-            AlignStageWorkspace, EntryAnchors, EntryRequest, fragments_with_anchors,
-        };
-        let dir = tempfile::tempdir().unwrap();
-        let mut bases = random_bases(&mut rng(217), 6000);
-        bases[800..843].fill(b'N');
-        let shard = test_shard(dir.path(), &[vec![bases.clone()]]);
-        let config = ScreenConfig::default();
-        let index = RefIndex::build(&shard, &config, 8 << 30).unwrap();
-        let budget = AnchorBudget::default_shared();
-        let mut scratch = TableScratch::default();
-        for (end, minimum) in [(6000, 3), (3000, 3), (6000, 1)] {
-            let mut config = config.clone();
-            config.align.chains.min_anchors = minimum;
-            let standard = PreparedQuery::build_into(
-                &bases,
-                false,
-                &config.align,
-                false,
-                false,
-                &mut TableScratch::default(),
-            )
-            .unwrap();
-            let candidates = [LocatedCandidate {
-                packed: shard.packed(0).unwrap(),
-                located: LocatedEntry {
-                    entry: 0,
-                    coverage_bound: 0,
-                    containment_estimate: 1.0,
-                    alignment_windows: vec![ContigWindows {
-                        contig: 0,
-                        ranges: std::iter::once(0..end).collect(),
-                    }],
-                },
-            }];
-            let mut query =
-                PreparedQuery::bases_only(&bases, &config.align, false, &mut scratch).unwrap();
-            assert_eq!(query.table().silent_runs, standard.table().silent_runs);
-            assert_eq!(
-                query.table().max_occurrences(),
-                standard.table().max_occurrences()
-            );
-            let batch = query.batch().unwrap();
-            let hits = index
-                .find_batch_anchors(batch, &candidates, &config.align, &budget, no_stop())
-                .unwrap();
-            let plan = build_shared_plan(
-                &candidates,
-                &query,
-                &config.align,
-                false,
-                true,
-                &budget,
-                hits,
-                no_stop(),
-            )
-            .unwrap();
-            assert!(query.batch().is_some());
-            let anchors = plan.window_anchors((0, 0, 0)).unwrap();
-            assert!(!anchors.is_empty());
-            let run = |query, hits| {
-                let request = EntryRequest {
-                    packed: &candidates[0].packed,
-                    located: &candidates[0].located,
-                    query,
-                    config: &config.align,
-                    rule: &config.rule,
-                    workspace: &AlignStageWorkspace::default(),
-                    control: no_stop(),
-                };
-                fragments_with_anchors(&request, hits, None).unwrap()
-            };
-            let found = run(
-                &query,
-                Some(EntryAnchors::Single {
-                    contig: 0,
-                    start: 0,
-                    end,
-                    anchors,
-                }),
-            );
-            assert_eq!(found, run(&standard, None));
-            assert_eq!(found.1.widenings > 0, end < 6000);
-            assert_eq!(query.batch().is_some(), end == 6000);
-            query.recycle(&mut scratch);
-            drop(plan);
-            assert_eq!(budget.used(), 0);
-        }
-    }
-
-    #[test]
     fn indexed_anchors_exact() {
         let dir = tempfile::tempdir().unwrap();
         let unit = random_bases(&mut rng(41), 180);
@@ -414,8 +316,8 @@ mod tests {
         ];
         let shard = test_shard(dir.path(), &entries);
         let mut config = ScreenConfig::default();
-        assert!(RefIndex::build(&shard, &config, config.align.memory_budget).is_none());
-        let index = RefIndex::build(&shard, &config, 8 << 30).unwrap();
+        assert!(RefIndex::build(&shard, &config, 0).is_none());
+        let index = RefIndex::build(&shard, &config, 1 << 30).unwrap();
         let candidates: Vec<_> = entries
             .iter()
             .enumerate()
@@ -449,14 +351,6 @@ mod tests {
             .unwrap();
             let prepared =
                 PreparedQuery::new_for_walks(&query, false, &config.align, false).unwrap();
-            let tight = AnchorBudget::new(512);
-            assert!(
-                index
-                    .find_batch_anchors(&batch, &candidates, &config.align, &tight, no_stop())
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(tight.used(), 0);
             let found = index
                 .find_batch_anchors(&batch, &candidates, &config.align, &budget, no_stop())
                 .unwrap()

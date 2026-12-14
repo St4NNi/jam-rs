@@ -4,7 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::{AlignStageConfig, AlignStageError};
-use crate::align::{BatchKmers, Interval, QueryTable, TableScratch};
+use crate::align::{Interval, QueryTable, TableScratch};
 
 /// The query bases in upper case and the tables of its k-mers. Built once per query; all
 /// workers share it.
@@ -104,28 +104,6 @@ impl PreparedQuery {
             low: low.filter(|low| low.max_occurrences() > 0),
             low_complexity: Vec::new(),
         })
-    }
-
-    pub(crate) fn bases_only(
-        query: &[u8],
-        config: &AlignStageConfig,
-        parallel: bool,
-        scratch: &mut TableScratch,
-    ) -> Result<Self, AlignStageError> {
-        config.validate()?;
-        if query.is_empty() {
-            return Err(AlignStageError::EmptyQuery);
-        }
-        let batch = BatchKmers::scan(query, config.anchors, config.chains, parallel, scratch)?;
-        Ok(Self {
-            table: batch.into_table(scratch),
-            low: None,
-            low_complexity: Vec::new(),
-        })
-    }
-
-    pub(crate) fn batch(&mut self) -> Option<&BatchKmers> {
-        self.table.batch()
     }
 
     /// Returns the main query-table allocations to `scratch` for reuse by the next batch.

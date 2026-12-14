@@ -11,7 +11,6 @@ use crate::seeds::{base_code, complement, kmers};
 use jamhash::jamhash_u64;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 /// Monotonic identifier distinguishing every `QueryTable` instance for chain-alignment caching.
 static NEXT_TABLE_ID: AtomicU64 = AtomicU64::new(1);
@@ -100,7 +99,6 @@ impl BatchKmers {
         parallel: bool,
         scratch: &mut TableScratch,
     ) -> Result<Self, AlignmentError> {
-        let parallel = parallel && rayon::current_thread_index().is_some();
         let shape = scan_into_kept(query, false, anchors, chains, parallel, scratch)?;
         Ok(Self {
             shape,
@@ -124,65 +122,12 @@ impl BatchKmers {
             (key as u32, strand, pos & !REVERSE)
         })
     }
-
-    pub(crate) fn into_table(mut self, scratch: &mut TableScratch) -> QueryTable {
-        let shape = self.shape;
-        if !self.eligible() {
-            *scratch = self.scratch;
-            return shape.table_from_scratch(scratch, false);
-        }
-        // Keep the exact multiplicity bound without building slots or reordering
-        // the retained occurrences needed by the first fallback window.
-        let keys = &mut self.scratch.occurrences;
-        keys.clear();
-        keys.extend(self.scratch.kept.iter().map(|pair| pair.0 as u32));
-        if !keys.is_empty() {
-            crate::radix::sort_keys(keys, &mut Vec::new(), |&key| u64::from(key));
-        }
-        let max_occurrences = keys
-            .chunk_by(|a, b| a == b)
-            .map(<[_]>::len)
-            .max()
-            .unwrap_or(0);
-        let keys = std::mem::take(keys);
-        let silent_runs = Some(shape.silent_runs(&self.scratch));
-        let query = std::mem::take(&mut self.scratch.scanned);
-        QueryTable {
-            silent_runs,
-            table_id: next_table_id(),
-            query_clean: super::known_bases(&query),
-            anchors: shape.anchors,
-            chains: shape.chains,
-            query_length: shape.query_length,
-            circular: false,
-            period: None,
-            slots: Vec::new(),
-            filter: Vec::new(),
-            max_occurrences,
-            occurrences: Vec::new(),
-            left: Vec::new(),
-            query,
-            below: None,
-            deferred: Some(Box::new(Deferred {
-                keys,
-                batch: Mutex::new(self),
-                table: OnceLock::new(),
-            })),
-        }
-    }
-}
-
-struct Deferred {
-    keys: Vec<u32>,
-    batch: Mutex<BatchKmers>,
-    table: OnceLock<QueryTable>,
 }
 
 /// Every k-mer of the query on both strands, keyed by its 2-bit code. The forward occurrences of
 /// a k-mer come first, ordered by the code of the query base before them (4 for none or another
 /// byte), then its reverse occurrences.
 pub struct QueryTable {
-    deferred: Option<Box<Deferred>>,
     pub(crate) silent_runs: Option<(u64, u64)>,
     table_id: u64,
     query_clean: bool,
@@ -305,23 +250,7 @@ impl QueryTable {
     }
 
     /// Returns this table's heap buffers to `scratch` for reuse by the next batch.
-    pub(crate) fn recycle(mut self, scratch: &mut TableScratch) {
-        if let Some(mut pending) = self.deferred.take() {
-            *scratch = std::mem::take(&mut crate::storage::lock(&pending.batch).scratch);
-            if let Some(table) = pending.table.take() {
-                table.recycle(scratch);
-            } else {
-                scratch.scanned = self.query;
-                scratch.occurrences = pending.keys;
-                scratch.kept.clear();
-                if scratch.kept.capacity() > MAX_RECYCLED_SLOTS {
-                    scratch.kept = Vec::new();
-                    scratch.occurrences = Vec::new();
-                    scratch.scanned = Vec::new();
-                }
-            }
-            return;
-        }
+    pub(crate) fn recycle(self, scratch: &mut TableScratch) {
         if self.slots.capacity() <= MAX_RECYCLED_SLOTS {
             scratch.slots = self.slots;
             scratch.filter = self.filter;
@@ -331,62 +260,31 @@ impl QueryTable {
         }
     }
 
-    pub(crate) fn batch(&mut self) -> Option<&BatchKmers> {
-        let pending = self.deferred.as_mut()?;
-        if pending.table.get().is_some() {
-            return None;
-        }
-        Some(pending.batch.get_mut().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    fn indexed(&self) -> &Self {
-        let Some(pending) = &self.deferred else {
-            return self;
-        };
-        pending.table.get_or_init(|| {
-            // A Rayon worker may be waiting for this same table. Build serially
-            // while initializing the OnceLock so no stolen work can re-enter it.
-            let mut batch = crate::storage::lock(&pending.batch);
-            batch.scratch.scanned.extend_from_slice(self.query());
-            let mut table = batch
-                .shape
-                .build(&mut batch.scratch, false, None, self.silent_runs);
-            table.table_id = self.table_id;
-            table
-        })
-    }
-
     /// The occurrences of `key`: query positions, with `REVERSE` set for the reverse strand.
     #[cfg(test)]
     fn get(&self, key: u64) -> &[u32] {
-        let table = self.indexed();
-        &table.occurrences[table.occurrence_range(key)]
+        &self.occurrences[self.occurrence_range(key)]
     }
 
     pub(crate) fn has_kmer(&self, key: u64) -> bool {
-        if let Some(pending) = &self.deferred {
-            return u32::try_from(key).is_ok_and(|word| pending.keys.binary_search(&word).is_ok());
-        }
         !self.occurrence_range(key).is_empty()
     }
 
     /// The first occurrence is forward if this orientation passed the entropy test.
     pub(crate) fn has_forward(&self, key: u64) -> bool {
-        let table = self.indexed();
-        table.occurrences[table.occurrence_range(key)]
+        self.occurrences[self.occurrence_range(key)]
             .first()
             .is_some_and(|position| position & REVERSE == 0)
     }
 
     /// Both strands contribute positions. A palindrome occurs twice at the same position.
     pub(crate) fn kmer_span(&self, key: u64) -> Option<(u32, u32, usize)> {
-        let table = self.indexed();
-        let range = table.occurrence_range(key);
+        let range = self.occurrence_range(key);
         if range.is_empty() {
             return None;
         }
-        let positions = &table.occurrences[range.clone()];
-        let codes = &table.left[range];
+        let positions = &self.occurrences[range.clone()];
+        let codes = &self.left[range];
         let (mut first, mut last) = (u32::MAX, 0);
         // Each preceding-base group is sorted. Long repeats need only its two endpoints.
         let mut start = 0;
@@ -465,7 +363,7 @@ impl QueryTable {
 
     /// Occurrences of `key` on both strands.
     pub(super) fn multiplicity(&self, key: u64) -> usize {
-        self.indexed().occurrence_range(key).len()
+        self.occurrence_range(key).len()
     }
 
     /// Forward query positions of `key` that do not follow a base of code `left`, when `key` has
@@ -477,13 +375,12 @@ impl QueryTable {
         above: usize,
         left: impl FnOnce() -> u8,
     ) -> Option<impl Iterator<Item = u32> + '_> {
-        let table = self.indexed();
-        let range = table.occurrence_range(key);
+        let range = self.occurrence_range(key);
         if range.len() <= above {
             return None;
         }
         let left = left();
-        let codes = &table.left[range.clone()];
+        let codes = &self.left[range.clone()];
         let forward = codes.partition_point(|code| *code < 5);
         let (low, high) = if left < 4 {
             (
@@ -493,7 +390,7 @@ impl QueryTable {
         } else {
             (forward, forward)
         };
-        let occurrences = &table.occurrences[range];
+        let occurrences = &self.occurrences[range];
         Some(
             occurrences[..low]
                 .iter()
@@ -751,7 +648,6 @@ fn collect_anchors(
     expected: usize,
     max_anchors: usize,
 ) -> bool {
-    let table = table.indexed();
     let a = u32::from(table.anchors.a);
     let length = window_len as u32;
     let first = anchors.len();
@@ -1549,7 +1445,6 @@ impl TableShape {
         }
         let query_clean = super::known_bases(&scanned[..self.query_length as usize]);
         QueryTable {
-            deferred: None,
             silent_runs,
             table_id: next_table_id(),
             query_clean,

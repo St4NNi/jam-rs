@@ -5,7 +5,6 @@
 
 use super::ScreenError;
 use super::assembly::try_reserve_bytes;
-use super::ref_index::BatchAnchors;
 use crate::align::{
     Anchor, CHAINING_BYTES, Chain, DRIFT_MARGIN, EditOperation, FIRST_EXTENSION, QueryTable,
     Strand, anchor_bytes_for, chain_anchor_slice, find_subslice_anchors, split_by_drift,
@@ -1629,7 +1628,6 @@ pub(super) fn build_dedup_plan(
         enabled,
         MAX_DEDUP_REP_BYTES,
         &budget,
-        None,
         control,
     )
 }
@@ -1643,10 +1641,9 @@ pub(super) fn build_shared_plan(
     low_complexity_walks: bool,
     enabled: bool,
     anchor_budget: &Arc<AnchorBudget>,
-    indexed: Option<BatchAnchors<'_>>,
     control: SearchControl<'_>,
 ) -> Result<DedupPlan, ScreenError> {
-    let mut plan = build_plan_inner(
+    build_plan_inner(
         located,
         query,
         config,
@@ -1654,22 +1651,8 @@ pub(super) fn build_shared_plan(
         enabled,
         MAX_DEDUP_REP_BYTES,
         anchor_budget,
-        indexed.as_ref().map(|batch| &batch.cache),
         control,
-    )?;
-    if let Some(mut batch) = indexed {
-        let cache = &mut plan.cached_anchors.entries;
-        if cache.is_empty() {
-            *cache = batch.cache.entries;
-        } else {
-            cache.extend(batch.cache.entries);
-            cache.sort_unstable_by_key(|&(key, _)| key);
-            cache.dedup_by_key(|(key, _)| *key);
-        }
-        plan.anchor_budget = Some(Arc::clone(anchor_budget));
-        plan.cached_bytes += batch.guard.take_held();
-    }
-    Ok(plan)
+    )
 }
 
 /// As `build_dedup_plan`, capping retained representative core bases at `max_rep_bytes`.
@@ -1692,7 +1675,6 @@ pub(super) fn build_dedup_plan_with_cap(
         enabled,
         max_rep_bytes,
         &budget,
-        None,
         control,
     )
 }
@@ -1706,7 +1688,6 @@ fn build_plan_inner(
     enabled: bool,
     max_rep_bytes: usize,
     anchor_budget: &Arc<AnchorBudget>,
-    indexed: Option<&AnchorCache>,
     control: SearchControl<'_>,
 ) -> Result<DedupPlan, ScreenError> {
     let direct_all = |params: DedupParams| DedupPlan {
@@ -1837,13 +1818,6 @@ fn build_plan_inner(
                         &params,
                         scratch,
                         &anchor_guard,
-                        indexed.and_then(|cache| {
-                            cache.get(&(
-                                win_ref.cand_index,
-                                win_ref.contig_slot,
-                                win_ref.range_slot,
-                            ))
-                        }),
                         (&core_budget, max_rep_bytes),
                         control,
                     )
@@ -2224,15 +2198,10 @@ fn scan_window(
     params: &DedupParams,
     scratch: &mut ScanScratch,
     anchor_guard: &BudgetGuard<'_>,
-    precomputed: Option<&[Anchor]>,
     (core_budget, core_limit): (&AtomicUsize, usize),
     control: SearchControl<'_>,
 ) -> Result<WindowScan, ScreenError> {
     control.check()?;
-    let fast = params.allow_chain_trim && params.allow_isolated_flanks;
-    if fast && can_skip_empty && precomputed.is_some_and(<[_]>::is_empty) {
-        return Ok(WindowScan::Empty { win_ref });
-    }
     scratch.bases.clear();
     candidate
         .packed
@@ -2253,19 +2222,17 @@ fn scan_window(
         let mut fast_handled = false;
         let mut skip_chain_isolated = false;
         let mut fast_result = (win_ref.cut_left, win_ref.cut_right, 0u8);
-        if fast {
+        if params.allow_chain_trim && params.allow_isolated_flanks {
             scratch.anchors.clear();
-            if precomputed.is_some()
-                || find_subslice_anchors(
-                    query.table(),
-                    &scratch.bases,
-                    0,
-                    len,
-                    params.max_budget_anchors,
-                    &mut scratch.anchors,
-                )
-            {
-                have_full_anchors = precomputed.is_none();
+            if find_subslice_anchors(
+                query.table(),
+                &scratch.bases,
+                0,
+                len,
+                params.max_budget_anchors,
+                &mut scratch.anchors,
+            ) {
+                have_full_anchors = true;
                 if !can_skip_empty && len < core_margin {
                     win_ref.hit_lo = 0;
                     win_ref.hit_hi = len;
@@ -2280,9 +2247,10 @@ fn scan_window(
                 } else {
                     let a_usize = params.a as usize;
                     let max_gap = params.max_gap as u32;
-                    let anchors = precomputed.unwrap_or(&scratch.anchors);
-                    let split = anchors.partition_point(|anchor| anchor.strand == Strand::Forward);
-                    let (fwd, rev) = anchors.split_at(split);
+                    let split = scratch
+                        .anchors
+                        .partition_point(|anchor| anchor.strand == Strand::Forward);
+                    let (fwd, rev) = scratch.anchors.split_at(split);
                     let fwd_bounds = linkable_contig_bounds(
                         fwd,
                         max_gap,
@@ -2438,23 +2406,20 @@ fn scan_window(
                         && (can_skip_empty || (params.allow_isolated_flanks && len >= core_margin));
                     if can_try_chain_isolated {
                         scratch.anchors.clear();
-                        // The outermost hits at any stride enclose every cached anchor.
-                        if precomputed.is_some()
-                            || find_subslice_anchors(
-                                query.table(),
-                                &scratch.bases[hit_lo..hit_hi],
-                                hit_lo,
-                                len,
-                                params.max_budget_anchors,
-                                &mut scratch.anchors,
-                            )
-                        {
+                        if find_subslice_anchors(
+                            query.table(),
+                            &scratch.bases[hit_lo..hit_hi],
+                            hit_lo,
+                            len,
+                            params.max_budget_anchors,
+                            &mut scratch.anchors,
+                        ) {
                             let a_usize = params.a as usize;
                             let max_gap = params.max_gap as u32;
-                            let anchors = precomputed.unwrap_or(&scratch.anchors);
-                            let split =
-                                anchors.partition_point(|anchor| anchor.strand == Strand::Forward);
-                            let (fwd, rev) = anchors.split_at(split);
+                            let split = scratch
+                                .anchors
+                                .partition_point(|anchor| anchor.strand == Strand::Forward);
+                            let (fwd, rev) = scratch.anchors.split_at(split);
                             let fwd_bounds = linkable_contig_bounds(
                                 fwd,
                                 max_gap,
