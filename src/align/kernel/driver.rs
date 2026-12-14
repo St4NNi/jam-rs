@@ -92,6 +92,7 @@ impl From<RebaseViolation> for PassStop {
 /// first without traceback.
 struct PassLayout {
     stride: usize,
+    cells: usize,
     checkpointed: bool,
     score_first: bool,
     checkpoint_limit: usize,
@@ -546,6 +547,7 @@ impl AlignmentWorkspace {
         }
         Ok(PassLayout {
             stride,
+            cells: total_cells,
             checkpointed: chunked || score_first,
             score_first,
             checkpoint_limit: if score_first {
@@ -580,6 +582,19 @@ impl AlignmentWorkspace {
         if layout.checkpointed {
             // SAFETY: forwarded from this function's contract.
             unsafe { self.fill_checkpointed::<VECTOR>(pass, width, &layout, &mut best)? };
+        } else if VECTOR
+            && width == ScoreWidth::I16
+            && layout.cells >= 8192
+            && config.gap_open() <= config.gap_extend_score
+            && config.gap_extend_score < 0
+            && query
+                .len()
+                .min(contig.len())
+                .saturating_mul(config.match_score as usize)
+                < i32::MAX as usize
+        {
+            // SAFETY: this is a resident AVX2 pass with representable score spread.
+            return unsafe { self.score_box(pass) };
         } else {
             self.layout_chunk(query.len(), contig.len(), config, 0, last_wave)?;
             // SAFETY: forwarded from this function's contract.
@@ -606,6 +621,142 @@ impl AlignmentWorkspace {
             score: best.score,
             query_interval: (query_start, best.query_index),
             contig_interval: (contig_start, best.contig_index),
+            runs: crate::align::cigar::runs_of(&self.operations)?,
+        })
+    }
+
+    /// Callers must enable AVX2 and prove that the local i16 and Gotoh bounds hold.
+    unsafe fn score_box(&mut self, pass: Pass<'_>) -> Result<RawAlignment, PassStop> {
+        let Pass {
+            query,
+            contig,
+            config,
+            ..
+        } = pass;
+        let mut best = BestCell::default();
+        // SAFETY: forwarded from this function's contract.
+        unsafe {
+            self.fill_waves_selected::<true, false, true>(
+                pass,
+                ScoreWidth::I16,
+                (0, query.len() + contig.len()),
+                &mut WaveCarry::default(),
+                &mut best,
+            )?;
+        }
+        if best.score <= 0 {
+            return Err(AlignmentError::NoAlignment.into());
+        }
+        let (end_q, end_c) = (best.query_index, best.contig_index);
+        let paired = end_q.min(end_c);
+        if paired as i64 * i64::from(config.match_score) == i64::from(best.score) {
+            let mut runs = Vec::new();
+            crate::align::cigar::push_run_len(
+                &mut runs,
+                crate::align::EditOperation::Match,
+                paired as u64,
+            );
+            return Ok(RawAlignment {
+                score: best.score,
+                query_interval: (end_q - paired, end_q),
+                contig_interval: (end_c - paired, end_c),
+                runs,
+            });
+        }
+        let reverse = reverse_band(config, best, end_q, end_c);
+        let radius = i64::from(reverse.band_width);
+        let rows = end_q.min(end_c.saturating_add((radius - reverse.diagonal_offset) as usize));
+        let columns = end_c.min(end_q.saturating_add((radius + reverse.diagonal_offset) as usize));
+        let mut buffer = std::mem::take(&mut self.backwards);
+        super::reverse_into::<false>(&query[end_q - rows..end_q], &mut buffer, true);
+        let left = contig.len() - end_c;
+        buffer.extend(contig[left..left + columns].iter().rev());
+        let (back_q, back_c) = buffer.split_at(rows);
+        let back = Pass {
+            query: back_q,
+            contig: back_c,
+            config: reverse,
+            ..pass
+        };
+        // Every proper suffix scores positively or the forward optimum would end earlier.
+        // A reverse restart reaching that score would also give an earlier forward end.
+        // Thus local reverse DP finds all starts of this endpoint, even across tied waves.
+        let mut target = BestCell {
+            score: best.score,
+            query_index: usize::MAX,
+            starts: Some(Default::default()),
+            ..BestCell::default()
+        };
+        // SAFETY: reversing and restricting the original band cannot widen a wave.
+        let result = unsafe {
+            self.fill_waves_selected::<true, false, true>(
+                back,
+                ScoreWidth::I16,
+                (0, rows + columns),
+                &mut WaveCarry::default(),
+                &mut target,
+            )
+        };
+        self.backwards = buffer;
+        result?;
+        let bounds = target.starts.unwrap_or_default();
+        let (m, n) = (bounds.rows, bounds.columns);
+        if m == 0 || n == 0 || target.score != best.score {
+            return Err(PassStop::Rebase);
+        }
+        let (q0, c0) = (end_q - m, end_c - n);
+        let local = &query[q0..end_q];
+        let reverse = reverse_band(config, best, m, n);
+        let tight = AlignmentConfig {
+            diagonal_offset: n as i64 - m as i64 - reverse.diagonal_offset,
+            ..reverse
+        };
+        if !bounds.tied
+            && let Some(runs) = super::wfa::box_runs(
+                &mut self.wfa,
+                local,
+                &self.backwards[rows + columns - n..],
+                tight,
+                best.score,
+            )
+        {
+            return Ok(RawAlignment {
+                score: best.score,
+                query_interval: (q0, end_q),
+                contig_interval: (c0, end_c),
+                runs,
+            });
+        }
+        // All optimal predecessors lie inside these bounds. Keep the original state
+        // priorities and trace the known corner without another endpoint reduction.
+        let span = &contig[left..left + n];
+        let boxed = Pass {
+            query: local,
+            contig: span,
+            config: tight,
+            ..pass
+        };
+        self.layout_chunk(m, n, tight, 0, m + n)?;
+        // SAFETY: the box is a subset of the original band.
+        unsafe {
+            self.fill_waves_selected::<true, true, false>(
+                boxed,
+                ScoreWidth::I16,
+                (0, m + n),
+                &mut WaveCarry::default(),
+                &mut BestCell::default(),
+            )?;
+        }
+        let corner = BestCell {
+            query_index: m,
+            contig_index: n,
+            ..best
+        };
+        let (i, j) = self.traceback_compact(local, span, tight, corner)?;
+        Ok(RawAlignment {
+            score: best.score,
+            query_interval: (q0 + i, end_q),
+            contig_interval: (c0 + j, end_c),
             runs: crate::align::cigar::runs_of(&self.operations)?,
         })
     }
@@ -676,5 +827,35 @@ impl AlignmentWorkspace {
             first = last + 1;
         }
         Ok(())
+    }
+}
+
+/// Intersect the reflected band with the largest possible gap excursions from the end.
+fn reverse_band(
+    config: AlignmentConfig,
+    end: BestCell,
+    rows: usize,
+    columns: usize,
+) -> AlignmentConfig {
+    let reward = i64::from(config.match_score);
+    let loss = -i64::from(config.gap_extend_score);
+    let deficit = |len: usize| {
+        (reward.saturating_mul(len as i64) - i64::from(end.score)
+            + i64::from(config.gap_open_score))
+        .max(0)
+    };
+    // An insertion loses a query match and an extension. Against the contig
+    // bound it loses at least the extension. A deletion is symmetric.
+    let insert = (deficit(rows) / (reward + loss)).min(deficit(columns) / loss);
+    let delete = (deficit(columns) / (reward + loss)).min(deficit(rows) / loss);
+    let center = end.contig_index as i64 - end.query_index as i64 - config.diagonal_offset;
+    let band = i64::from(config.band_width);
+    let low = (center - band).max(-insert);
+    let high = (center + band).min(delete);
+    let radius = (high - low + 1) / 2;
+    AlignmentConfig {
+        diagonal_offset: (low + radius).min(center + band - radius),
+        band_width: radius as u32,
+        ..config
     }
 }

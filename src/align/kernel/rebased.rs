@@ -272,6 +272,9 @@ impl RebaseState {
 
     /// Records a scalar cell, whose scores are `cell.scores` in the score domain.
     pub(super) fn scalar_cell(&mut self, cell: &Cell) {
+        if self.safe_waves == usize::MAX {
+            return;
+        }
         let best = cell.scores.into_iter().max().unwrap_or(0);
         if best > 0 {
             self.scalar_max = self.scalar_max.max(best - self.base);

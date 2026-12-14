@@ -209,6 +209,115 @@ fn assert_paths_agree(
 }
 
 #[test]
+fn boxed_trace_agreement() {
+    if !avx2() {
+        return;
+    }
+    let mut random = rng(0x74ac_ee01);
+    let mut vector = AlignmentWorkspace::default();
+    let mut scalar = AlignmentWorkspace::scalar();
+    for case in 0..3072usize {
+        let length = 114 + case % 73;
+        let mut query = match case % 11 {
+            0 => vec![b'A'; length],
+            1 => b"AC".repeat(length / 2),
+            2 => b"CGTTC".repeat(length / 5),
+            _ => random_bases(&mut random, length),
+        };
+        let mut contig = mutate(
+            &mut random,
+            &query,
+            10 + (case % 25) as u64 * 10,
+            case % 3 != 0,
+        );
+        match case % 7 {
+            0 => contig
+                .splice(40..40, random_bases(&mut random, 7))
+                .for_each(drop),
+            1 => query[60..87].fill(b'N'),
+            2 => contig.extend_from_within(..22),
+            3 => contig = random_bases(&mut random, length + 8),
+            4 => contig.make_ascii_lowercase(),
+            _ => {}
+        }
+        let strand = if case.is_multiple_of(2) {
+            Strand::Forward
+        } else {
+            contig = crate::seeds::reverse_complement(&contig);
+            Strand::Reverse
+        };
+        let input = AlignmentInput {
+            query: &query,
+            contig: &contig,
+            query_offset: 7,
+            contig_offset: 17,
+        };
+        let (reward, mismatch, open, extend) = match case % 8 {
+            0 => (1, 0, 0, -1),
+            1 => (3, -1, -2, -2),
+            2 => (4, -4, 0, -1),
+            3 => (1, -3, -1, -1),
+            _ => (2, -3, -5, -1),
+        };
+        let config = AlignmentConfig {
+            match_score: reward,
+            mismatch_score: mismatch,
+            gap_open_score: open,
+            gap_extend_score: extend,
+            band_width: [7, 36, 64, 128, 256, 91][case % 6],
+            diagonal_offset: (case % 41) as i64 - 20,
+            ..AlignmentConfig::default()
+        };
+        let expected = scalar.align(input, strand, config);
+        let actual = vector.align(input, strand, config);
+        assert_eq!(actual, expected, "case {case}, {config:?}");
+        if let (Ok(actual), Ok(expected)) = (actual, expected) {
+            assert_eq!(
+                actual.runs.capacity(),
+                expected.runs.capacity(),
+                "case {case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn resident_trace_elided() {
+    if !avx2() {
+        return;
+    }
+    let mut vector = AlignmentWorkspace::default();
+    let mut scalar = AlignmentWorkspace::scalar();
+    let query = random_bases(&mut rng(829), 192);
+    let mut contig = query.clone();
+    let config = AlignmentConfig::default();
+    let probe = WfaProbe {
+        cap: 0,
+        left: 0,
+        right: 0,
+        anchor: None,
+    };
+    for edits in 0..=1 {
+        if edits == 1 {
+            contig[80] = if query[80] == b'A' { b'T' } else { b'A' };
+        }
+        let input = AlignmentInput {
+            query: &query,
+            contig: &contig,
+            query_offset: 0,
+            contig_offset: 0,
+        };
+        let expected = scalar.align(input, Strand::Forward, config).unwrap();
+        let actual = vector
+            .align_probed(input, Strand::Forward, config, probe)
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.runs.capacity(), expected.runs.capacity());
+        assert!(vector.compact_cells.is_empty());
+    }
+}
+
+#[test]
 fn avx2_matches_scalar() {
     if !avx2() {
         return;

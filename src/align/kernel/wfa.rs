@@ -1339,6 +1339,46 @@ pub(in crate::align) fn wfa_global(
     global_path::<false, false>(workspace, query, contig, config, limits)
 }
 
+/// Both inputs already compare by byte equality. The caller proved both endpoints unique.
+pub(super) fn box_runs(
+    workspace: &mut WfaWorkspace,
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+    score: i32,
+) -> Option<Vec<EditRun>> {
+    let costs = GlobalPenalties::from_config(config)?;
+    let loss = costs
+        .match_score
+        .checked_mul((query.len() + contig.len()) as i64)?
+        - 2 * i64::from(score);
+    let penalty = i32::try_from(loss / costs.scale).ok()?;
+    if penalty > 160 {
+        return None;
+    }
+    let path =
+        global_path::<false, true>(workspace, query, contig, config, (penalty, 196_608)).ok()??;
+    if path.score != score {
+        return None;
+    }
+    let mut diagonal = 0i64;
+    for run in &path.runs {
+        match run.operation() {
+            EditOperation::Deletion => diagonal += i64::from(run.length()),
+            EditOperation::Insertion => diagonal -= i64::from(run.length()),
+            _ => continue,
+        }
+        if diagonal.abs_diff(config.diagonal_offset) > u64::from(config.band_width) {
+            return None;
+        }
+    }
+    let normalized = normalize_local_runs(query, contig, 0, 0, &path.runs, config)?;
+    // Match the capacity charged for runs_of, including the first short allocation.
+    let mut runs = Vec::new();
+    append_runs(&mut runs, normalized).ok()?;
+    Some(runs)
+}
+
 /// Only split probes may take an arbitrary optimal traceback. A separate certificate must
 /// bound all competitors and reconstruct the canonical traceback before accepting one.
 fn global_path<const PROPOSAL: bool, const CLEAN: bool>(

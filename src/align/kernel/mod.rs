@@ -147,6 +147,8 @@ pub struct AlignmentWorkspace {
     reverse: Vec<u8>,
     /// Optional folded query followed by the reversed contig for anti-diagonal loads.
     folded: Vec<u8>,
+    /// Reversed query prefix and forward contig prefix for score-only start recovery.
+    backwards: Vec<u8>,
     /// Reusable query copy buffer for chain alignments across widening iterations.
     pub(in crate::align) chain_query: Vec<u8>,
     /// Reusable anchor points for split-alignment probes across chain alignments.
@@ -266,6 +268,7 @@ impl AlignmentWorkspace {
             Strand::Reverse => {
                 if probe.anchor.is_none()
                     && probe.penalty(input.query.len(), config) == 0
+                    && input.query.len() > input.contig.len()
                     && (query_clean || input.query.len() < 64)
                 {
                     return self.align_raw_reverse(input.query, input.contig, config, query_clean);
@@ -317,7 +320,7 @@ impl AlignmentWorkspace {
                     ..config
                 };
                 let trimmed_raw = if let Some(exact) =
-                    exact_trimmed_match(sub_q, sub_c, sub_cfg, probe, q0, c_lo)
+                    exact_trimmed_match(sub_q, sub_c, sub_cfg, probe, Some((q0, c_lo)))
                 {
                     Ok(exact)
                 } else {
@@ -367,7 +370,19 @@ impl AlignmentWorkspace {
         query_clean: bool,
     ) -> Result<RawAlignment, AlignmentError> {
         let max_penalty = probe.penalty(query.len(), config);
+        // DP grows runs from an empty vector. The trimmed and local WFA paths
+        // instead return an exactly sized vector, charged differently by fragment limits.
+        let exact = || {
+            if query.len() > contig.len() || config.max_cells <= config.band_width as usize {
+                return None;
+            }
+            config.validate().ok()?;
+            exact_trimmed_match(query, contig, config, probe, None)
+        };
         if max_penalty == 0 {
+            if let Some(raw) = exact() {
+                return Ok(raw);
+            }
             return self.align_raw_clean(query, contig, config, query_clean);
         }
         let diagonals = (config.band_width as usize)
@@ -398,6 +413,10 @@ impl AlignmentWorkspace {
             Ok(Some(raw)) => Ok(raw),
             Err(error) => Err(error),
             Ok(None) => {
+                if let Some(raw) = exact() {
+                    self.folded = folded;
+                    return Ok(raw);
+                }
                 // Reuse the comparison bytes. Only the direction of the contig changes.
                 let (query, contig) = if clean {
                     reverse_into::<false>(contig, &mut folded, self.backend.vector());
@@ -542,15 +561,15 @@ fn crossing_deltas(u_len: usize, config: AlignmentConfig) -> (i64, i64) {
     (delta_md, delta_i)
 }
 
-/// Certifies an exact ungapped match of the full trimmed query at the earliest band diagonal.
+/// Certifies an exact ungapped match of the full slice at the earliest band diagonal.
 fn exact_trimmed_match(
     query: &[u8],
     contig: &[u8],
     config: AlignmentConfig,
     probe: WfaProbe<'_>,
-    q0: usize,
-    c_lo: usize,
+    trimmed: Option<(usize, usize)>,
 ) -> Option<RawAlignment> {
+    let (q0, c_lo) = trimmed.unwrap_or_default();
     let (m, n) = (query.len(), contig.len());
     if m == 0 || m > n || config.mismatch_score >= 0 || config.gap_extend_score >= 0 {
         return None;
@@ -594,7 +613,7 @@ fn exact_trimmed_match(
         }
     }
     let score = i32::try_from(m).ok()?.checked_mul(config.match_score)?;
-    let mut runs = Vec::with_capacity(1);
+    let mut runs = Vec::with_capacity(usize::from(trimmed.is_some()));
     crate::align::cigar::push_run_len(&mut runs, EditOperation::Match, m as u64);
     Some(RawAlignment {
         score,
