@@ -220,7 +220,7 @@ fn assert_same_shard(one: &Path, other: &Path) {
             .iter_mut()
             .filter_map(|e| e.sequence.as_mut())
         {
-            (sequence.file, sequence.offset) = (0, 0);
+            (sequence.file, sequence.meta_offset, sequence.offset) = (0, 0, 0);
         }
         manifest
     };
@@ -551,7 +551,12 @@ fn pins_read_locally() {
         let path = plan.pin_path(&cache, pin);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let bytes = std::fs::read(directory.path().join(&pin.file)).unwrap();
-        std::fs::write(&path, &bytes[pin.start as usize..pin.end as usize]).unwrap();
+        let meta = pin.meta.clone().unwrap_or_default();
+        let data = [
+            &bytes[meta.start as usize..meta.end as usize],
+            &bytes[pin.start as usize..pin.end as usize],
+        ];
+        std::fs::write(&path, data.concat()).unwrap();
         let etag = crate::test_support::etag_of(&bytes);
         std::fs::write(super::plan::etag_file(&path), etag).unwrap();
     }
@@ -715,8 +720,10 @@ fn hit_checks_header() {
     raw[24] ^= 0xff;
     std::fs::write(&seq_path, &raw).unwrap();
 
-    let reopened = cached.packed(0).unwrap();
-    let err = reopened.read(0, 0..16, &mut buf).unwrap_err();
+    let err = cached
+        .packed(0)
+        .and_then(|packed| packed.read(0, 0..16, &mut buf))
+        .unwrap_err();
     assert!(matches!(err, IndexError::Checksum(_)), "got {err:?}");
 }
 
@@ -1105,17 +1112,23 @@ fn formats_agree() {
                 serde_json::to_string(&reported).unwrap()
             };
             assert_eq!(screened(&merged), screened(&whole), "{case}");
+            options.parameters.page_bits = 16;
+            options.parameters.locator_page_bits = 16;
+            let uniform = path("uniform");
+            build_shard(&inputs, &uniform, &options).unwrap();
+            let uniform = Shard::open(&uniform.with_extension("jam")).unwrap();
+            assert_eq!(screened(&uniform), screened(&whole), "{case}");
+            assert_eq!(searched(&uniform), searched(&whole), "{case}");
         }
     }
 }
 
-/// Damage to the manifest, a packed header page, a contig table past its header page or the
-/// color sets of a shard with bins of 4,096 bases is found when they are read.
+/// Damage in the manifest, packed metadata or color sets is detected on read.
 #[test]
 fn shard_damage_found() {
     let directory = tempfile::tempdir().unwrap();
     let mut entries = generated_entries(12);
-    // Isolated bases N make runs, whose contig table ends past the header page.
+    // The runs push the contig table past 4 KiB.
     entries[0][0].extend(b"AN".repeat(2_000));
     let inputs = write_entries(directory.path(), &entries);
     let mut options = options(directory.path(), 2);
@@ -1129,7 +1142,7 @@ fn shard_damage_found() {
         .sequence
         .as_ref()
         .unwrap()
-        .offset;
+        .meta_offset;
     let manifest = shard.seed_file().manifest_range();
     let colors = shard.seed_file().color_set_bytes().unwrap();
     let ids: Vec<ColorSetId> = (12..shard.manifest().color_sets as u32)

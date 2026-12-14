@@ -12,7 +12,8 @@ use super::manifest::{
 use super::seed_file::{ColorSetId, OverflowFilter, PinnedColors, SeedFile, check_parameters};
 use super::seed_writer::{SeedFileShape, StreamingSeedWriter};
 use super::sequence_file::{
-    INDEX_EXTENSION, Piece, Place, place_entries, sequence_file_names, write_sequence_files,
+    INDEX_EXTENSION, Piece, Place, place_entries, regions, sequence_file_names,
+    write_sequence_files,
 };
 use super::sources::Location;
 use super::{AtPath, IndexError};
@@ -1186,19 +1187,13 @@ enum PieceOrigin {
     S3 { shard: usize, file_idx: usize },
 }
 
-struct ReshardPiece {
-    origin: PieceOrigin,
-    offset: u64,
-    bytes: u64,
-}
-
 /// Streams packed sequence pieces from local files and/or S3 sequence objects into a single output
 /// `.jamseq` chunk, matching `write_sequence_files` byte for byte.
 fn write_sequence_file_from_sources(
     path: &Path,
     name: &str,
     shards: &[InputShard],
-    pieces: &[ReshardPiece],
+    pieces: &[Piece<PieceOrigin>],
     places: &[Place],
     gate: &Arc<PrefetchGate>,
 ) -> Result<Vec<FileRecord>, IndexError> {
@@ -1210,14 +1205,18 @@ fn write_sequence_file_from_sources(
     let mut active_s3_shard: Option<usize> = None;
     let mut s3_sources: FastMap<(usize, usize), Arc<dyn ReadAt>> = FastMap::default();
     let mut local_sources: FastMap<PathBuf, Arc<dyn ReadAt>> = FastMap::default();
-    for (piece, place) in pieces.iter().zip(places) {
-        let pad_len = (place.offset - written) as usize;
+    let mut prefix = None;
+    for (piece, range, offset, bases) in regions(pieces.iter().zip(places)) {
+        let pad_len = (offset - written) as usize;
         if pad_len > 0 {
             let padding = vec![0u8; pad_len];
             digest.update(&padding);
             out.write_all(&padding).at(path)?;
         }
-        let source: Arc<dyn ReadAt> = match &piece.origin {
+        if bases && prefix.is_none() {
+            prefix = Some((offset, hex::encode(digest.clone().finalize())));
+        }
+        let source: Arc<dyn ReadAt> = match &piece.path {
             PieceOrigin::Local(src_path) => {
                 if let Some(opened) = local_sources.get(src_path) {
                     Arc::clone(opened)
@@ -1253,8 +1252,8 @@ fn write_sequence_file_from_sources(
                 }
             }
         };
-        let mut left = piece.bytes;
-        let mut at = piece.offset;
+        let mut left = range.end - range.start;
+        let mut at = range.start;
         while left > 0 {
             let length = left.min(buffer.len() as u64) as usize;
             source.read_exact_at(at, &mut buffer[..length])?;
@@ -1263,15 +1262,18 @@ fn write_sequence_file_from_sources(
             at += length as u64;
             left -= length as u64;
         }
-        written = place.offset + piece.bytes;
+        written = offset + (range.end - range.start);
     }
     let file = out
         .into_inner()
         .map_err(|error| error.into_error())
         .at(path)?;
     file.sync_all().at(path)?;
+    let (meta_bytes, meta_sha256) = prefix.unwrap_or_default();
     Ok(vec![FileRecord {
         path: name.to_string(),
+        meta_bytes,
+        meta_sha256,
         bytes: written,
         sha256: hex::encode(digest.finalize()),
     }])
@@ -1316,10 +1318,10 @@ fn write_shard(
                     };
                     let source = normalized(&input_path.with_file_name("").join(&file.path));
                     let path = relative_path(target, &source)?;
-                    pieces.push(ReshardPiece {
-                        origin: PieceOrigin::Local(source),
-                        offset: sequence.offset,
-                        bytes: sequence.bytes,
+                    pieces.push(Piece {
+                        path: PieceOrigin::Local(source),
+                        meta: sequence.meta_range(),
+                        bases: sequence.range(),
                     });
                     sequence.file = match files.iter().position(|known| known.path == path) {
                         Some(known) => known,
@@ -1334,10 +1336,10 @@ fn write_shard(
                 }
                 InputOrigin::S3 { url, .. } => {
                     any_s3_piece = true;
-                    pieces.push(ReshardPiece {
-                        origin: PieceOrigin::S3 { shard, file_idx },
-                        offset: sequence.offset,
-                        bytes: sequence.bytes,
+                    pieces.push(Piece {
+                        path: PieceOrigin::S3 { shard, file_idx },
+                        meta: sequence.meta_range(),
+                        bases: sequence.range(),
                     });
                     if !options.copy_sequences {
                         let base = sequence_base.ok_or_else(|| {
@@ -1371,7 +1373,7 @@ fn write_shard(
                 "--copy-sequences requires a local output directory".into(),
             ));
         };
-        let sizes: Vec<u64> = pieces.iter().map(|piece| piece.bytes).collect();
+        let sizes: Vec<_> = pieces.iter().map(Piece::sizes).collect();
         let places = place_entries(&sizes, 1)?.0;
         let names = sequence_file_names(name, 1);
         let paths = [directory.join(&names[0])];
@@ -1380,11 +1382,11 @@ fn write_shard(
         } else {
             let local_pieces: Vec<Piece> = pieces
                 .into_iter()
-                .map(|piece| match piece.origin {
+                .map(|piece| match piece.path {
                     PieceOrigin::Local(path) => Piece {
                         path,
-                        offset: piece.offset,
-                        bytes: piece.bytes,
+                        meta: piece.meta,
+                        bases: piece.bases,
                     },
                     PieceOrigin::S3 { .. } => unreachable!(),
                 })
@@ -1395,6 +1397,7 @@ fn write_shard(
             .iter_mut()
             .filter_map(|entry| entry.sequence.as_mut());
         for (sequence, place) in sequences.zip(&places) {
+            sequence.meta_offset = place.meta_offset;
             (sequence.file, sequence.offset) = (0, place.offset);
         }
     }

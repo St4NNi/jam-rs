@@ -188,22 +188,25 @@ fn place_sequences(
     chunks: usize,
 ) -> Result<(Vec<Piece>, Vec<Place>), IndexError> {
     let pieces: Vec<Piece> = (entries.iter().enumerate())
-        .filter_map(|(entry, record)| Some((entry, record.sequence.as_ref()?.bytes)))
-        .map(|(entry, bytes)| Piece {
-            path: pieces.join(entry.to_string()),
-            offset: 0,
-            bytes,
+        .filter_map(|(entry, record)| {
+            let sequence = record.sequence.as_ref()?;
+            Some(Piece {
+                path: pieces.join(entry.to_string()),
+                meta: sequence.meta_range(),
+                bases: sequence.range(),
+            })
         })
         .collect();
     if chunks == 0 {
         return Ok((pieces, Vec::new()));
     }
-    let sizes: Vec<u64> = pieces.iter().map(|piece| piece.bytes).collect();
+    let sizes: Vec<_> = pieces.iter().map(Piece::sizes).collect();
     let places = place_entries(&sizes, chunks)?.0;
     let sequences = entries
         .iter_mut()
         .filter_map(|entry| entry.sequence.as_mut());
     for (sequence, place) in sequences.zip(&places) {
+        sequence.meta_offset = place.meta_offset;
         (sequence.file, sequence.offset) = (place.chunk, place.offset);
     }
     Ok((pieces, places))
@@ -688,6 +691,7 @@ fn seed_contig(context: &Context, start: u64, sequence: &[u8], records: &mut Vec
 fn write_packed(writer: PackedWriter, path: &Path) -> Result<SequenceRecord, IndexError> {
     let packed = writer.finish()?;
     let table_bytes = packed.table_bytes();
+    let meta_bytes = packed.meta.len() as u64;
     let file = std::fs::File::create_new(path).at(path)?;
     let mut digest = Sha256::new();
     let mut bytes = 0;
@@ -700,8 +704,10 @@ fn write_packed(writer: PackedWriter, path: &Path) -> Result<SequenceRecord, Ind
     out.flush().at(path)?;
     Ok(SequenceRecord {
         file: 0,
-        offset: 0,
-        bytes,
+        meta_offset: 0,
+        meta_bytes,
+        offset: meta_bytes,
+        bytes: bytes - meta_bytes,
         table_bytes,
         sha256: hex::encode(digest.finalize()),
     })

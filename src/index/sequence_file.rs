@@ -1,5 +1,4 @@
-//! Sequence files: the packed sequences of the entries of an index one after another, each on a
-//! 4 KiB boundary, split into chunks of about equal size; each entry lies in one chunk.
+//! Pack each chunk with a contiguous metadata prefix and aligned base slices.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -10,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,6 +37,7 @@ pub(crate) fn sequence_file_names(name: &str, chunks: usize) -> Vec<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Place {
     pub(crate) chunk: usize,
+    pub(crate) meta_offset: u64,
     pub(crate) offset: u64,
 }
 
@@ -44,7 +45,7 @@ pub(crate) struct Place {
 /// the chunk with the fewest bytes so far (the first on ties); in a chunk they keep their order,
 /// each on a 4 KiB boundary. Also gives the size of each chunk.
 pub(crate) fn place_entries(
-    sizes: &[u64],
+    sizes: &[(u64, u64)],
     chunks: usize,
 ) -> Result<(Vec<Place>, Vec<u64>), IndexError> {
     if chunks == 0 || chunks > sizes.len().max(1) {
@@ -54,23 +55,32 @@ pub(crate) fn place_entries(
         )));
     }
     let mut order: Vec<usize> = (0..sizes.len()).collect();
-    order.sort_by_key(|&entry| (Reverse(sizes[entry]), entry));
+    let weight = |entry: usize| sizes[entry].0 + aligned(sizes[entry].1);
+    order.sort_by_key(|&entry| (Reverse(weight(entry)), entry));
     let mut smallest: BinaryHeap<Reverse<(u64, usize)>> =
         (0..chunks).map(|chunk| Reverse((0, chunk))).collect();
     let mut chunk_of = vec![0; sizes.len()];
+    let mut ends = vec![0u64; chunks];
     for entry in order {
         let Some(Reverse((bytes, chunk))) = smallest.pop() else {
             break;
         };
         chunk_of[entry] = chunk;
-        smallest.push(Reverse((bytes + aligned(sizes[entry]), chunk)));
+        ends[chunk] += sizes[entry].0;
+        smallest.push(Reverse((bytes + weight(entry), chunk)));
     }
-    let mut ends = vec![0u64; chunks];
+    let mut meta = vec![0u64; chunks];
     let places = (sizes.iter().zip(&chunk_of))
-        .map(|(&size, &chunk)| {
+        .map(|(&(header, size), &chunk)| {
+            let meta_offset = meta[chunk];
+            meta[chunk] += header;
             let offset = aligned(ends[chunk]);
             ends[chunk] = offset + size;
-            Place { chunk, offset }
+            Place {
+                chunk,
+                meta_offset,
+                offset,
+            }
         })
         .collect();
     Ok((places, ends))
@@ -81,12 +91,30 @@ fn aligned(bytes: u64) -> u64 {
     bytes.next_multiple_of(BLOCK_BYTES)
 }
 
-/// The packed sequence of one entry: `bytes` bytes of the file `path` from `offset`.
+/// The two source ranges of one entry, either in a temporary piece or in an input chunk.
 #[derive(Clone, Debug)]
-pub(crate) struct Piece {
-    pub(crate) path: PathBuf,
-    pub(crate) offset: u64,
-    pub(crate) bytes: u64,
+pub(crate) struct Piece<T = PathBuf> {
+    pub(crate) path: T,
+    pub(crate) meta: Range<u64>,
+    pub(crate) bases: Range<u64>,
+}
+
+impl<T> Piece<T> {
+    pub(crate) fn sizes(&self) -> (u64, u64) {
+        (
+            self.meta.end - self.meta.start,
+            self.bases.end - self.bases.start,
+        )
+    }
+}
+
+pub(crate) fn regions<'a, T: 'a>(
+    members: impl Iterator<Item = (&'a Piece<T>, &'a Place)> + Clone,
+) -> impl Iterator<Item = (&'a Piece<T>, Range<u64>, u64, bool)> {
+    let meta = members
+        .clone()
+        .map(|(p, at)| (p, p.meta.clone(), at.meta_offset, false));
+    meta.chain(members.map(|(p, at)| (p, p.bases.clone(), at.offset, true)))
 }
 
 /// Writes the chunk files `paths` from `pieces` placed by `places`, and returns the record of
@@ -108,13 +136,7 @@ pub(crate) fn write_sequence_files(
                 return Ok(());
             };
             let members = (pieces.iter().zip(places)).filter(|(_, place)| place.chunk == chunk);
-            let (bytes, sha256) = write_chunk(path, members, remove)?;
-            let path = names[chunk].clone();
-            let record = FileRecord {
-                path,
-                bytes,
-                sha256,
-            };
+            let record = write_chunk(path, names[chunk].clone(), members, remove)?;
             crate::storage::lock(&records)[chunk] = Some(record);
         }
     };
@@ -138,21 +160,26 @@ pub(crate) fn write_sequence_files(
 /// and SHA-256 digest.
 fn write_chunk<'a>(
     path: &Path,
-    members: impl Iterator<Item = (&'a Piece, &'a Place)>,
+    name: String,
+    members: impl Iterator<Item = (&'a Piece, &'a Place)> + Clone,
     remove: bool,
-) -> Result<(u64, String), IndexError> {
+) -> Result<FileRecord, IndexError> {
     let file = std::fs::File::create_new(path).at(path)?;
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
     let mut written = 0u64;
-    for (piece, place) in members {
-        let padding = &ZERO_BLOCK[..(place.offset - written) as usize];
+    let mut prefix = None;
+    for (piece, range, offset, bases) in regions(members) {
+        let padding = &ZERO_BLOCK[..(offset - written) as usize];
         digest.update(padding);
         out.write_all(padding).at(path)?;
+        if bases && prefix.is_none() {
+            prefix = Some((offset, hex::encode(digest.clone().finalize())));
+        }
         let mut source = std::fs::File::open(&piece.path).at(&piece.path)?;
-        source.seek(SeekFrom::Start(piece.offset)).at(&piece.path)?;
-        let mut left = piece.bytes;
+        source.seek(SeekFrom::Start(range.start)).at(&piece.path)?;
+        let mut left = range.end - range.start;
         while left > 0 {
             let length = left.min(buffer.len() as u64) as usize;
             source.read_exact(&mut buffer[..length]).at(&piece.path)?;
@@ -160,8 +187,8 @@ fn write_chunk<'a>(
             out.write_all(&buffer[..length]).at(path)?;
             left -= length as u64;
         }
-        written = place.offset + piece.bytes;
-        if remove {
+        written = offset + (range.end - range.start);
+        if remove && bases {
             std::fs::remove_file(&piece.path).at(&piece.path)?;
         }
     }
@@ -169,7 +196,14 @@ fn write_chunk<'a>(
         .map_err(|error| error.into_error())
         .at(path)?;
     file.sync_all().at(path)?;
-    Ok((written, hex::encode(digest.finalize())))
+    let (meta_bytes, meta_sha256) = prefix.unwrap_or_default();
+    Ok(FileRecord {
+        path: name,
+        meta_bytes,
+        meta_sha256,
+        bytes: written,
+        sha256: hex::encode(digest.finalize()),
+    })
 }
 
 #[cfg(test)]
@@ -193,43 +227,48 @@ mod tests {
     fn chunks_balanced() {
         let mut rng = crate::test_support::rng(5);
         for chunks in [1, 2, 3, 7] {
-            let sizes: Vec<u64> = (0..40)
-                .map(|_| rand::RngExt::random_range(&mut rng, 1..2_000_000))
+            let sizes: Vec<_> = (0..40)
+                .map(|_| (100, rand::RngExt::random_range(&mut rng, 1..2_000_000)))
                 .collect();
             let (places, ends) = place_entries(&sizes, chunks).unwrap();
-            let largest = *sizes.iter().max().unwrap() + BLOCK_BYTES;
+            let largest = sizes.iter().map(|s| s.0 + s.1).max().unwrap() + BLOCK_BYTES;
             let (low, high) = (ends.iter().min().unwrap(), ends.iter().max().unwrap());
             assert!(high - low <= largest, "{chunks}: {ends:?}");
             for (chunk, &chunk_end) in ends.iter().enumerate() {
+                let mut meta = 0;
                 let mut end = 0;
-                for (place, size) in places.iter().zip(&sizes) {
+                for (place, &(header, size)) in places.iter().zip(&sizes) {
                     if place.chunk == chunk {
+                        assert_eq!(place.meta_offset, meta);
+                        meta += header;
                         assert!(place.offset >= end && place.offset % BLOCK_BYTES == 0);
                         end = place.offset + size;
                     }
                 }
+                assert!(meta <= BLOCK_BYTES);
                 assert_eq!(end, chunk_end);
             }
         }
-        let (places, _) = place_entries(&[10_000, 30_000, 20_000, 5_000], 2).unwrap();
+        let (places, _) =
+            place_entries(&[10_000, 30_000, 20_000, 5_000].map(|n| (100, n)), 2).unwrap();
         let chunks: Vec<usize> = places.iter().map(|place| place.chunk).collect();
         assert_eq!(chunks, [1, 0, 1, 0]);
-        assert!(place_entries(&[1, 2], 3).is_err());
-        assert!(place_entries(&[1, 2], 0).is_err());
+        assert!(place_entries(&[(1, 2); 2], 3).is_err());
+        assert!(place_entries(&[(1, 2); 2], 0).is_err());
     }
 
     #[test]
     fn chunks_written() {
         let directory = tempfile::tempdir().unwrap();
-        let sizes = [5_000u64, 100, 9_000];
+        let sizes = [5_000u64, 100, 9_000].map(|n| (20, n));
         let pieces: Vec<Piece> = (sizes.iter().enumerate())
-            .map(|(entry, &bytes)| {
+            .map(|(entry, &(meta, bytes))| {
                 let path = directory.path().join(format!("piece{entry}"));
-                std::fs::write(&path, vec![entry as u8 + 1; bytes as usize]).unwrap();
+                std::fs::write(&path, vec![entry as u8 + 1; (meta + bytes) as usize]).unwrap();
                 Piece {
                     path,
-                    offset: 0,
-                    bytes,
+                    meta: 0..meta,
+                    bases: meta..meta + bytes,
                 }
             })
             .collect();
@@ -242,10 +281,18 @@ mod tests {
             let digest = sha256_range(&file, 0..ends[chunk]).unwrap();
             assert_eq!((record.bytes, &record.sha256), (ends[chunk], &digest));
             assert_eq!(record.path, names[chunk]);
+            assert_eq!(record.meta_bytes, BLOCK_BYTES);
+            assert_eq!(
+                record.meta_sha256,
+                sha256_range(&file, 0..BLOCK_BYTES).unwrap()
+            );
         }
         let first = std::fs::read(&paths[places[1].chunk]).unwrap();
         let at = places[1].offset as usize;
         assert_eq!(first[at..at + 100], [2; 100]);
+        assert_eq!(first[..20], [1; 20]);
+        assert_eq!(first[20..40], [2; 20]);
+        assert!(first[40..BLOCK_BYTES as usize].iter().all(|&b| b == 0));
         assert!(pieces.iter().all(|piece| !piece.path.exists()));
     }
 }

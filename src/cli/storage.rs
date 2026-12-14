@@ -721,7 +721,7 @@ mod tests {
             end: bytes,
             sha256: String::new(),
             place,
-            pages: None,
+            meta: None,
         };
         let plan = |pins| Plan {
             shard: String::new(),
@@ -753,10 +753,14 @@ mod tests {
             assert_eq!(exact.cache_ram, 64 * mib);
             assert!(CacheBudget::admit(memory - 1, disk, &pins).is_err());
         }
-        for (start, end, pages) in [(2, 1, None), (2, 1, Some(1)), (0, u64::MAX, Some(u64::MAX))] {
+        for (start, end, meta) in [
+            (2, 1, None),
+            (2, 1, Some(0..1)),
+            (0, u64::MAX, Some(0..u64::MAX)),
+        ] {
             let malformed = Pin {
                 start,
-                pages,
+                meta,
                 ..pin(end, Place::Ssd)
             };
             assert!(CacheBudget::admit(u64::MAX, u64::MAX, &[plan(vec![malformed])]).is_err());

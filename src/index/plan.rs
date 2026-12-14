@@ -3,8 +3,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::manifest::Manifest;
-use super::packed::{BLOCK_BYTES, HEADER_PAGE};
+use super::packed::BLOCK_BYTES;
 use super::sources::IndexHead;
 use super::{AtPath, IndexError};
 use crate::storage::BlockCache;
@@ -23,7 +22,7 @@ pub enum Part {
     Locators,
     /// Packed sequences of stage 3: all entries, or the named ones.
     Packed(Option<Vec<String>>),
-    /// The header page of the packed sequence of every entry, without its bases.
+    /// The contiguous metadata prefix of every sequence file.
     Headers,
 }
 
@@ -59,15 +58,13 @@ pub struct Pin {
     pub start: u64,
     /// The end of the range (exclusive).
     pub end: u64,
-    /// The SHA-256 digest of the whole file, checked when the range covers it; for the seeds
-    /// file the digest of its manifest.
+    /// Digest of the sequence file, metadata prefix or seed manifest.
     pub sha256: String,
     /// Where the range is read from.
     pub place: Place,
-    /// For the headers part: the pin file holds only the header pages of the packed sequences
-    /// in the range, this many, one after the other.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pages: Option<u64>,
+    /// A partial packed pin prepends its entries' metadata to the base range.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub meta: Option<std::ops::Range<u64>>,
 }
 
 impl Pin {
@@ -78,10 +75,11 @@ impl Pin {
 
     fn checked_bytes(&self) -> Option<u64> {
         let span = self.end.checked_sub(self.start)?;
-        match self.pages {
-            Some(pages) => pages
-                .checked_mul(HEADER_PAGE)
-                .filter(|&bytes| bytes <= span),
+        match &self.meta {
+            Some(meta) if meta.end <= self.start => {
+                span.checked_add(meta.end.checked_sub(meta.start)?)
+            }
+            Some(_) => None,
             None => Some(span),
         }
     }
@@ -91,20 +89,6 @@ impl Pin {
         pins.try_fold(0u64, |sum, pin| sum.checked_add(pin.checked_bytes()?))
             .ok_or_else(|| IndexError::format("invalid pin range or total size"))
     }
-}
-
-/// Where the packed sequences of the manifest's entries start in sequence file `file`, in
-/// order: the header pages that a pin of the headers part holds.
-pub(crate) fn header_starts(manifest: &Manifest, file: usize) -> Vec<u64> {
-    let sequences = manifest
-        .entries
-        .iter()
-        .filter_map(|entry| entry.sequence.as_ref());
-    let mut starts: Vec<u64> = (sequences.filter(|sequence| sequence.file == file))
-        .map(|sequence| sequence.offset)
-        .collect();
-    starts.sort_unstable();
-    starts
 }
 
 /// The plan of one shard in a cache directory. It lies in the directory named by the shard's
@@ -225,7 +209,13 @@ impl Plan {
     /// The local file of a pin in `cache`, by part and range, as one file may hold several.
     pub fn pin_path(&self, cache: &Path, pin: &Pin) -> PathBuf {
         let file = pin.file.replace('%', "%25").replace('/', "%2F");
-        let name = format!("{file}.{}-{}", pin.start, pin.end);
+        let name = match &pin.meta {
+            Some(meta) => format!(
+                "{file}.{}-{}.{}-{}",
+                pin.start, pin.end, meta.start, meta.end
+            ),
+            None => format!("{file}.{}-{}", pin.start, pin.end),
+        };
         cache.join(&self.shard).join(&pin.part).join(name)
     }
 
@@ -252,7 +242,7 @@ pub fn part_pins(head: &IndexHead, part: &Part, place: Place) -> Result<Vec<Pin>
         end: range.end,
         sha256: head.digest.clone(),
         place,
-        pages: None,
+        meta: None,
     };
     // The packed sequences of the entries in each sequence file, joined where they follow each
     // other; a shard built with the sketch part only has none.
@@ -267,16 +257,32 @@ pub fn part_pins(head: &IndexHead, part: &Part, place: Place) -> Result<Vec<Pin>
             match pins.last_mut() {
                 Some(last)
                     if last.file == file.path
+                        && last
+                            .meta
+                            .as_ref()
+                            .is_some_and(|m| m.end == sequence.meta_offset)
                         && last.end.checked_next_multiple_of(BLOCK_BYTES)
                             == Some(sequence.offset) =>
                 {
                     last.end = sequence.range().end;
+                    if let Some(meta) = &mut last.meta {
+                        meta.end = sequence.meta_range().end;
+                    }
                 }
                 _ => pins.push(Pin {
                     file: file.path.clone(),
                     sha256: file.sha256.clone(),
+                    meta: Some(sequence.meta_range()),
                     ..seeds(&sequence.range())
                 }),
+            }
+            if let Some(pin) = pins.last_mut()
+                && pin.start == file.meta_bytes
+                && pin.end == file.bytes
+                && pin.meta.as_ref().is_some_and(|meta| meta.start == 0)
+            {
+                pin.start = 0;
+                pin.meta = None;
             }
         }
         pins
@@ -295,15 +301,14 @@ pub fn part_pins(head: &IndexHead, part: &Part, place: Place) -> Result<Vec<Pin>
             }
             pins
         }
-        // One pin per sequence file, of its whole range; its file holds only the pages.
-        Part::Headers => (manifest.sequence_files.iter().enumerate())
-            .map(|(place_of, file)| (file, header_starts(manifest, place_of).len() as u64))
-            .filter(|(_, pages)| *pages > 0)
-            .map(|(file, pages)| Pin {
+        Part::Headers => manifest
+            .sequence_files
+            .iter()
+            .filter(|file| file.meta_bytes > 0)
+            .map(|file| Pin {
                 file: file.path.clone(),
-                sha256: file.sha256.clone(),
-                pages: Some(pages),
-                ..seeds(&(0..file.bytes))
+                sha256: file.meta_sha256.clone(),
+                ..seeds(&(0..file.meta_bytes))
             })
             .collect(),
     })
@@ -413,15 +418,14 @@ mod tests {
         assert_eq!(ranges(&named), [(file, sequence.range())]);
         let missing = Part::Packed(Some(vec!["other".into()]));
         assert!(part_pins(head, &missing, Place::Ssd).is_err());
-        // The headers part holds one page per entry of each file.
-        let headers = part_pins(head, &Part::Headers, Place::Ssd).unwrap();
-        let pages: Vec<_> = headers.iter().map(|pin| (pin.end, pin.pages)).collect();
-        let starts = |file| header_starts(manifest, file).len() as u64;
-        let expected: Vec<_> = (files.iter().enumerate())
-            .map(|(place, file)| (file.bytes, Some(starts(place))))
+        let expected: Vec<_> = files
+            .iter()
+            .map(|f| (f.path.clone(), 0..f.meta_bytes))
             .collect();
-        assert_eq!(pages, expected);
-        assert_eq!(headers.iter().map(Pin::bytes).sum::<u64>(), 3 * HEADER_PAGE);
+        assert_eq!(ranges(&Part::Headers), expected);
+        let pin = &part_pins(head, &named, Place::Ssd).unwrap()[0];
+        assert_eq!(pin.meta, Some(sequence.meta_range()));
+        assert_eq!(pin.bytes(), sequence.meta_bytes + sequence.bytes);
     }
 
     #[test]
@@ -460,7 +464,11 @@ mod tests {
         );
         let pin = &plan.pins[2];
         let path = plan.pin_path(&cache, pin);
-        let name = format!("packed/shard.jamseq.{}-{}", pin.start, pin.end);
+        let meta = pin.meta.as_ref().unwrap();
+        let name = format!(
+            "packed/shard.jamseq.{}-{}.{}-{}",
+            pin.start, pin.end, meta.start, meta.end
+        );
         assert!(path.ends_with(name));
         let other = "0".repeat(64);
         std::fs::rename(cache.join(shard.digest()), cache.join(&other)).unwrap();

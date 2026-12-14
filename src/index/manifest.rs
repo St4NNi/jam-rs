@@ -96,6 +96,9 @@ impl Parameters {
 pub struct FileRecord {
     /// Path relative to the shard directory.
     pub path: String,
+    /// Aligned size and digest of the metadata prefix.
+    pub meta_bytes: u64,
+    pub meta_sha256: String,
     /// Size in bytes.
     pub bytes: u64,
     /// SHA-256 digest, lower case hex.
@@ -124,18 +127,25 @@ pub struct EntryRecord {
 pub struct SequenceRecord {
     /// The sequence file, by its place in the list of sequence files.
     pub file: usize,
-    /// The first byte, on a 4 KiB boundary.
+    /// Exact metadata record in the file prefix.
+    pub meta_offset: u64,
+    pub meta_bytes: u64,
+    /// First base frame, on a 4 KiB boundary.
     pub offset: u64,
-    /// Bytes of the packed sequence.
+    /// Bytes of the base frames and any trailing names.
     pub bytes: u64,
     /// Bytes of the block-indexed contig table stored after the name-block ends.
     pub table_bytes: u64,
-    /// SHA-256 digest of those bytes, lower case hex.
+    /// SHA-256 of the metadata followed by the base slice, lower case hex.
     pub sha256: String,
 }
 
 impl SequenceRecord {
-    /// The bytes of the packed sequence in its file.
+    pub fn meta_range(&self) -> Range<u64> {
+        self.meta_offset..self.meta_offset + self.meta_bytes
+    }
+
+    /// The base frames and any trailing names in the sequence file.
     pub fn range(&self) -> Range<u64> {
         self.offset..self.offset + self.bytes
     }
@@ -183,11 +193,22 @@ impl Manifest {
         let placed = |sequence: &SequenceRecord| {
             (files.get(sequence.file)).is_some_and(|file| {
                 sequence.offset.is_multiple_of(BLOCK_BYTES)
+                    && sequence.offset >= file.meta_bytes
+                    && sequence.meta_bytes >= super::packed::HEADER_BYTES
+                    && sequence
+                        .meta_offset
+                        .checked_add(sequence.meta_bytes)
+                        .is_some_and(|end| end <= file.meta_bytes)
                     && (sequence.offset.checked_add(sequence.bytes))
                         .is_some_and(|e| e <= file.bytes)
             })
         };
-        let plain = |file: &FileRecord| !file.path.is_empty() && !file.path.starts_with('/');
+        let plain = |file: &FileRecord| {
+            !file.path.is_empty()
+                && !file.path.starts_with('/')
+                && file.meta_bytes.is_multiple_of(BLOCK_BYTES)
+                && file.meta_bytes <= file.bytes
+        };
         let entries = manifest.entries.iter();
         if !files.iter().all(plain) || !entries.filter_map(|e| e.sequence.as_ref()).all(placed) {
             return Err(IndexError::format("manifest sequence files"));
@@ -295,14 +316,23 @@ pub(crate) fn verify_source(source: &dyn ReadAt, record: &FileRecord) -> Result<
 
 /// The SHA-256 digest of the bytes `range` of `source`, lower case hex.
 pub(crate) fn sha256_range(source: &dyn ReadAt, range: Range<u64>) -> Result<String, IndexError> {
+    sha256_ranges(source, [range])
+}
+
+pub(super) fn sha256_ranges(
+    source: &dyn ReadAt,
+    ranges: impl IntoIterator<Item = Range<u64>>,
+) -> Result<String, IndexError> {
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 1 << 20];
-    let mut offset = range.start;
-    while offset < range.end {
-        let length = (range.end - offset).min(buffer.len() as u64) as usize;
-        source.read_exact_at(offset, &mut buffer[..length])?;
-        digest.update(&buffer[..length]);
-        offset += length as u64;
+    for range in ranges {
+        let mut offset = range.start;
+        while offset < range.end {
+            let length = (range.end - offset).min(buffer.len() as u64) as usize;
+            source.read_exact_at(offset, &mut buffer[..length])?;
+            digest.update(&buffer[..length]);
+            offset += length as u64;
+        }
     }
     Ok(hex::encode(digest.finalize()))
 }
@@ -319,6 +349,8 @@ mod tests {
     fn file(path: &str) -> FileRecord {
         FileRecord {
             path: path.into(),
+            meta_bytes: 0,
+            meta_sha256: String::new(),
             bytes: 3,
             sha256: sha256_hex(&[b"abc"]),
         }
@@ -328,6 +360,8 @@ mod tests {
     fn manifest_round_trip() {
         let sequence = SequenceRecord {
             file: 0,
+            meta_offset: 0,
+            meta_bytes: 100,
             offset: 4096,
             bytes: 3,
             table_bytes: 0,
@@ -352,6 +386,7 @@ mod tests {
                 sequence: Some(sequence),
             }],
             sequence_files: vec![FileRecord {
+                meta_bytes: 4096,
                 bytes: 4099,
                 ..file("x.jamseq")
             }],
@@ -379,8 +414,13 @@ mod tests {
         manifest.sequence_files[0].bytes = 8192;
         manifest.entries[0].sequence.as_mut().unwrap().offset = 100;
         assert!(Manifest::parse(&manifest.to_bytes().unwrap()).is_err());
-        // Unknown key and filter encodings are refused.
         manifest.entries[0].sequence.as_mut().unwrap().offset = 4096;
+        for offset in [4090, u64::MAX] {
+            manifest.entries[0].sequence.as_mut().unwrap().meta_offset = offset;
+            assert!(Manifest::parse(&manifest.to_bytes().unwrap()).is_err());
+        }
+        manifest.entries[0].sequence.as_mut().unwrap().meta_offset = 0;
+        // Unknown key and filter encodings are refused.
         assert!(Manifest::parse(&manifest.to_bytes().unwrap()).is_ok());
         let parameters = manifest.parameters;
         for (key_kind, filter_kind, filter_bits) in [(1, 1, 14), (2, 0, 14), (2, 1, 13)] {

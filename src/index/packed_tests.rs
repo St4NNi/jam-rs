@@ -643,40 +643,27 @@ fn table_read_coalesced() {
     }
 }
 
-/// A singleton's table shares the header page: its frames start at byte 4096, the table needs no
-/// read past the page, and the final frame holds only the last bases.
+/// A standalone piece has no padding between its metadata and base frames.
 #[test]
 fn inline_table_frames() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("one.packed");
     let sequence = random_bases(&mut rng(21), 40_000);
     let table = write(&path, &[(b"one".to_vec(), sequence.clone())]);
-    let spy = spy(&path);
-    assert_eq!(
-        read_table_sized(&*spy, 1, table.encoded_bytes()).unwrap().0,
-        table
-    );
-    assert_eq!(read_contig_table(&*spy).unwrap(), table);
-    assert_eq!(*spy.reads.lock().unwrap(), [(0, 4_096), (0, 4_096)]);
     let packed = open(&path, &table);
-    assert_eq!(packed.table_end(), table_start(1) + table.encoded_bytes());
-    assert_eq!(packed.bases_at(), 4_096);
-    // 10,000 packed bytes fill two frames of 4,092 and 1,816 of the last, then its CRC-32.
-    assert_eq!(packed.names_at(), 4_096 + 2 * BLOCK_BYTES + 1_820);
+    let meta = packed.check_header().unwrap().frames_at;
+    assert!(meta < BLOCK_BYTES);
+    assert_eq!(packed.names_at(), meta + 3 * BLOCK_BYTES);
     let mut out = Vec::new();
     packed.read(0, 32_700..40_000, &mut out).unwrap();
     assert_eq!(out, sequence[32_700..]);
     assert_eq!(packed.contig_name(0).unwrap(), b"one");
     let mut bytes = std::fs::read(&path).unwrap();
-    bytes[packed.table_end() as usize] = 1;
-    let crc = page_crc(&bytes[..HEADER_PAGE as usize]);
-    bytes[48..52].copy_from_slice(&crc.to_le_bytes());
+    bytes[meta as usize - 1] ^= 1;
     assert!(read_contig_table(&bytes).is_err());
 }
 
-/// Tables that end exactly at the page end, pages after it, or with runs across the page end:
-/// frames start on the next block boundary, the unsized read fetches only the bytes past the
-/// page, and bases, runs and names read back.
+/// Tables and runs can cross block boundaries without adding padding.
 #[test]
 fn table_boundaries() {
     let directory = tempfile::tempdir().unwrap();
@@ -691,26 +678,25 @@ fn table_boundaries() {
         let path = directory.path().join(format!("{table_end}.packed"));
         let table = write(&path, &contigs);
         let packed = open(&path, &table);
-        assert_eq!(packed.table_end(), table_end);
-        assert_eq!(packed.bases_at(), table_end.next_multiple_of(BLOCK_BYTES));
+        let total = packed.check_header().unwrap().frames_at;
+        assert_eq!(
+            table_start(contigs.len() as u64) + table.encoded_bytes(),
+            table_end
+        );
         let spy = spy(&path);
         assert_eq!(read_contig_table(&*spy).unwrap(), table);
-        let mut expected = vec![(0, 4_096)];
-        if table_end > HEADER_PAGE {
-            expected.push((HEADER_PAGE, (table_end - HEADER_PAGE) as usize));
-        }
-        assert_eq!(*spy.reads.lock().unwrap(), expected);
+        assert_eq!(
+            *spy.reads.lock().unwrap(),
+            [
+                (0, HEADER_BYTES as usize),
+                (HEADER_BYTES, (total - HEADER_BYTES) as usize)
+            ]
+        );
         spy.reads.lock().unwrap().clear();
-        let count = contigs.len() as u64;
-        let sized = read_table_sized(&*spy, count, table.encoded_bytes()).unwrap();
+        let meta = SliceSource::new(spy.clone(), 0..total).unwrap();
+        let sized = read_table_sized(&meta, spy.size() - total, table.encoded_bytes()).unwrap();
         assert_eq!(sized.0, table);
-        let whole = table_end.max(HEADER_PAGE) as usize;
-        assert_eq!(*spy.reads.lock().unwrap(), [(0, whole)]);
-        // The runs of the third entry start in the header page and end past it.
-        let header = parse_header(&*spy).unwrap();
-        if header.runs_offset < header.table_bytes {
-            assert!(header.table_at + header.runs_offset < HEADER_PAGE);
-        }
+        assert_eq!(*spy.reads.lock().unwrap(), [(0, total as usize)]);
         let bases: Vec<u8> = contigs
             .iter()
             .flat_map(|(_, bases)| bases.clone())
@@ -720,8 +706,8 @@ fn table_boundaries() {
         assert_eq!(out, bases);
         let last = contigs.len() - 1;
         assert_eq!(packed.contig_name(last).unwrap(), contigs[last].0);
-        // Damage to the table past the header page fails the CRC-32 of the table.
-        if table_end > HEADER_PAGE {
+        // The metadata CRC covers the entire table.
+        if table_end > BLOCK_BYTES {
             let mut bytes = std::fs::read(&path).unwrap();
             bytes[table_end as usize - 10] ^= 1;
             let err = read_contig_table(&bytes).unwrap_err();
@@ -730,18 +716,16 @@ fn table_boundaries() {
     }
 }
 
-/// A header page without the table start, as the layout before aligned frames wrote it, fails
-/// as a layout error even with an intact CRC.
 #[test]
-fn old_header_rejected() {
+fn rejects_table_start() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("entry.packed");
     let table = write(&path, &contigs(6));
     let mut bytes = std::fs::read(&path).unwrap();
+    let meta = bytes.len() - frame_bytes(table.bases()) as usize;
     bytes[20..24].fill(0);
-    let crc = page_crc(&bytes[..HEADER_PAGE as usize]);
+    let crc = meta_crc(&bytes[..meta]);
     bytes[48..52].copy_from_slice(&crc.to_le_bytes());
-    assert!(header_page_intact(&bytes[..HEADER_PAGE as usize]));
     let err = read_contig_table(&bytes).unwrap_err();
     assert!(matches!(err, IndexError::Format(_)), "got {err:?}");
     let mut out = Vec::new();
@@ -749,26 +733,35 @@ fn old_header_rejected() {
     assert!(packed.read_bases(0..10, &mut out).is_err());
 }
 
-/// Through a block cache of 4 KiB blocks, a pinned header page serves a singleton's table with
-/// no read, and a cold read of bases in one frame fetches exactly that frame's block.
+/// A pinned metadata prefix serves both table and names. One frame costs one block.
 #[test]
 fn frame_one_block() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("cached.packed");
     let sequence = random_bases(&mut rng(23), 50_000);
     let table = write(&path, &[(b"cached".to_vec(), sequence.clone())]);
-    let page = std::fs::read(&path).unwrap()[..HEADER_PAGE as usize].to_vec();
+    let mut file = std::fs::read(&path).unwrap();
+    let size = frame_bytes(table.bases());
+    let end = file.len() - size as usize;
+    let bases = file.split_off(end);
+    file.resize(BLOCK_BYTES as usize, 0);
+    file.extend(bases);
+    std::fs::write(&path, &file).unwrap();
     let spy = spy(&path);
     let cache = BlockCache::open(&CacheConfig::new(1 << 20, BLOCK_BYTES), runtime()).unwrap();
     let digest = "1".repeat(64);
     let cached = Arc::new(cache.wrap(spy.clone(), &digest, None).unwrap());
-    let pinned = PinnedPages::new(Arc::new(page), vec![0], HEADER_PAGE, cached);
-    let (read, ends) = read_table_sized(&pinned, 1, table.encoded_bytes()).unwrap();
+    file.truncate(BLOCK_BYTES as usize);
+    let pinned = Arc::new(PinnedSource::new(Arc::new(file), 0..BLOCK_BYTES, cached));
+    let meta = SliceSource::new(pinned.clone(), 0..end as u64).unwrap();
+    let (read, names) = read_table_sized(&meta, size, table.encoded_bytes()).unwrap();
+    let bases = SliceSource::new(pinned, BLOCK_BYTES..BLOCK_BYTES + size).unwrap();
+    let packed = PackedSequence::open_checked(Arc::new(bases), Arc::new(read), names);
+    assert_eq!(packed.contig_name(0).unwrap(), b"cached");
     assert!(spy.reads.lock().unwrap().is_empty());
-    let packed = PackedSequence::open_checked(Arc::new(pinned), Arc::new(read), ends);
     let mut out = Vec::new();
     packed.read_bases(20_000..20_100, &mut out).unwrap();
     assert_eq!(out, sequence[20_000..20_100]);
-    let frame = packed.bases_at() + BLOCK_BYTES;
+    let frame = 2 * BLOCK_BYTES;
     assert_eq!(*spy.reads.lock().unwrap(), [(frame, 4_096)]);
 }
