@@ -513,13 +513,14 @@ impl Seeder {
     /// Streams the seed keys of every k-mer of `query` in order, invoking `emit` with non-empty
     /// slices of up to `BATCH` keys so callers can probe filters in prefetched batches without
     /// per-k-mer position/strand packing or closure branches.
+    #[inline(never)]
     pub(crate) fn query_key_batches<const BATCH: usize>(
         &self,
         query: &[u8],
         mut emit: impl FnMut(&[u64]),
     ) {
         const { assert!(BATCH >= 8) };
-        let mut batch = [0u64; BATCH];
+        let mut batch = vec![0u64; BATCH];
         match &self.gate {
             None => {
                 let mut count = 0;

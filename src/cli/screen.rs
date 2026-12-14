@@ -146,9 +146,11 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
     let assemblies = read_list(&args.assemblies)?;
     check_names(&assemblies, args.contig_dir.is_some())?;
     let threads = super::thread_count(args.threads)?;
-    let pool_of = |size: usize| {
+    let pool_of = |size: usize, first: usize| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(size)
+            .stack_size(32 << 20)
+            .thread_name(move |i| format!("jam-screen-p{}", first + i))
             .build()
             .map_err(crate::search::SearchError::from)
     };
@@ -156,7 +158,7 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
     let base = threads / pool_count;
     let extra = threads % pool_count;
     let pools: Vec<rayon::ThreadPool> = (0..pool_count)
-        .map(|i| pool_of(base + usize::from(i < extra)))
+        .map(|i| pool_of(base + usize::from(i < extra), i * base + i.min(extra)))
         .collect::<Result<Vec<_>, _>>()?;
     // Choose the best RAM-backed loading strategy that fits within live cgroup/host headroom.
     let ram_budget = screen_budget(free_room(), pool_count);
@@ -193,7 +195,7 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
     let screener = match &pools[..] {
         [pool] => pool.install(|| Screener::new_with(&shard, config, filter))?,
         _ if filter.is_some() => Screener::new_with(&shard, config, filter)?,
-        _ => pool_of(threads)?.install(|| Screener::new_with(&shard, config, filter))?,
+        _ => pool_of(threads, threads)?.install(|| Screener::new_with(&shard, config, filter))?,
     };
     let screener = screener.with_feeders(threads);
     if let Some(directory) = &args.contig_dir {

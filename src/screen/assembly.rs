@@ -33,8 +33,7 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-/// Maximum retained or streamed batches aligned concurrently per assembly, saturating up to
-/// 16-thread pools without wave stalls while keeping peak `PreparedQuery` memory bounded.
+/// Bound the reader's lookahead independently of the size of the worker pool.
 const MAX_CONCURRENT_BATCHES: usize = 16;
 
 struct ScreenAdmission {
@@ -45,12 +44,18 @@ struct ScreenAdmission {
 }
 
 impl ScreenAdmission {
-    fn new(threads: usize, budget: u64) -> Self {
+    fn new(threads: usize, budget: u64, batch_bases: usize) -> Self {
+        // Allow for two occurrences per base, their scan buffers, up to eight 16-byte slots
+        // per base, and the per-batch cache. A single batch must always be able to run.
+        let batch_bytes = (batch_bases as u64)
+            .saturating_mul(224)
+            .saturating_add(8 << 20);
+        let batches = (budget / batch_bytes).clamp(1, threads.max(1) as u64);
         Self {
             retained: AtomicUsize::new(0),
             cap: (budget / 8).min(384 << 20) as usize,
-            alignments: MemoryAdmission::new((threads / 2).clamp(2, 4) as u64),
-            scratches: threads.clamp(1, 16),
+            alignments: MemoryAdmission::new(batches),
+            scratches: (batches as usize).min(MAX_CONCURRENT_BATCHES),
         }
     }
 
@@ -308,8 +313,9 @@ impl<'a> Screener<'a> {
         Ok(Self {
             shard,
             screen: ScreenAdmission::new(
-                rayon::current_thread_index().map_or(1, |_| rayon::current_num_threads()),
+                rayon::current_thread_index().map_or(usize::MAX, |_| rayon::current_num_threads()),
                 config.align.memory_budget,
+                config.batch_bases,
             ),
             config,
             seeder,
@@ -324,7 +330,11 @@ impl<'a> Screener<'a> {
     }
 
     pub(crate) fn with_feeders(mut self, threads: usize) -> Self {
-        self.screen = ScreenAdmission::new(threads, self.config.align.memory_budget);
+        self.screen = ScreenAdmission::new(
+            threads,
+            self.config.align.memory_budget,
+            self.config.batch_bases,
+        );
         self
     }
 
@@ -332,7 +342,7 @@ impl<'a> Screener<'a> {
     /// batches instead of taking up the work of other assemblies while it waits.
     pub fn with_pool(mut self, pool: &'a rayon::ThreadPool) -> Self {
         self.pool = Some(pool);
-        self
+        self.with_feeders(pool.current_num_threads())
     }
 
     /// Reads the assembly at `path` (plain or gzip FASTA), screens it and passes every entry
@@ -665,7 +675,7 @@ impl<'a> Screener<'a> {
         let threads = pool.map_or_else(rayon::current_num_threads, |pool| {
             pool.current_num_threads()
         });
-        let active_limit = (threads / 2).clamp(2, 8);
+        let active_limit = threads.min(self.screen.alignments.budget() as usize);
         let mut done: Vec<(usize, Vec<ScreenFragment>, FragmentWork)> = Vec::new();
         if !ready.is_empty() {
             let workers = active_limit.min(ready.len());
@@ -683,7 +693,9 @@ impl<'a> Screener<'a> {
         }
         if !missing.is_empty() {
             let (sender, receiver) =
-                sync_channel::<(usize, Batch, FastMap<u32, Vec<u32>>, BatchSeeds)>(active_limit);
+                sync_channel::<(usize, Batch, FastMap<u32, Vec<u32>>, BatchSeeds)>(
+                    active_limit.min(MAX_CONCURRENT_BATCHES),
+                );
             let missing_ref = &missing;
             let pieces_ref = &pieces;
             let mut seeds_slot = seeds;
@@ -780,7 +792,15 @@ impl<'a> Screener<'a> {
                 install(pool, || {
                     (0..workers.max(1))
                         .into_par_iter()
-                        .map(|_| {
+                        .map(|worker| {
+                            // The feeder holds one permit. Extra workers must never wait in Rayon.
+                            let _permit = if worker == 0 {
+                                None
+                            } else if let Some(permit) = self.screen.alignments.try_one() {
+                                Some(permit)
+                            } else {
+                                return Ok(Vec::new());
+                            };
                             let mut scratch = self.take_scratch();
                             let mut local = Vec::new();
                             let mut failure = None;
@@ -893,9 +913,8 @@ impl<'a> Screener<'a> {
         let threads = pool.map_or_else(rayon::current_num_threads, |pool| {
             pool.current_num_threads()
         });
-        let (sender, receiver) = sync_channel::<(usize, (Batch, BatchContigs<'r>))>(
-            threads.clamp(2, MAX_CONCURRENT_BATCHES),
-        );
+        let workers = threads.min(MAX_CONCURRENT_BATCHES);
+        let (sender, receiver) = sync_channel::<(usize, (Batch, BatchContigs<'r>))>(workers);
         let batch_bases = self.config.batch_bases as u64;
         std::thread::scope(|scope| {
             let reader = scope.spawn(move || {
@@ -950,11 +969,33 @@ impl<'a> Screener<'a> {
                     sink,
                 )
             });
-            // A failed item drops the receiver, which stops the reader.
+            // One receive loop per thread even when nested parallel work steals a sibling.
+            // Drop the receiver before joining the reader, including on failure.
             let run = move || {
-                (receiver.into_iter().par_bridge())
-                    .map(|(at, item)| work(item).map(|done| (at, done)))
-                    .collect::<Result<Vec<_>, ScreenError>>()
+                let incoming = Mutex::new(receiver);
+                let started: Vec<_> = (0..threads).map(|_| AtomicBool::new(false)).collect();
+                let halted = AtomicBool::new(false);
+                (0..workers)
+                    .into_par_iter()
+                    .map(|_| {
+                        let mut local = Vec::new();
+                        let worker = rayon::current_thread_index().unwrap_or(0);
+                        if started[worker].swap(true, Ordering::Relaxed) {
+                            return Ok(local);
+                        }
+                        while !halted.load(Ordering::Relaxed) {
+                            let next = lock(&incoming).recv();
+                            let Ok((at, item)) = next else { break };
+                            let result = work(item)
+                                .inspect_err(|_| halted.store(true, Ordering::Relaxed))?;
+                            local.push((at, result));
+                        }
+                        Ok::<_, ScreenError>(local)
+                    })
+                    .try_reduce(Vec::new, |mut left, right| {
+                        left.extend(right);
+                        Ok(left)
+                    })
             };
             let done = install(pool, run);
             let read = reader
@@ -994,18 +1035,78 @@ impl<'a> Screener<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{gated_shard, no_stop, random_bases, rng, test_shard};
 
     #[test]
-    fn alignment_admission() {
-        for (threads, permits) in [(1, 2), (6, 3), (8, 4), (16, 4)] {
-            let screen = ScreenAdmission::new(threads, 800);
-            assert_eq!(screen.alignments.budget(), permits);
+    fn survey_worker_stack() {
+        let sequence = random_bases(&mut rng(37), 128);
+        let contigs = vec![("piece", sequence.clone()); 48 * 64];
+        let pool = |threads| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .stack_size(2 << 20)
+                .build()
+                .unwrap()
+        };
+        let (serial, parallel) = (pool(1), pool(16));
+        for build in [test_shard, gated_shard] {
+            let directory = tempfile::tempdir().unwrap();
+            let shard = build(directory.path(), &[vec![sequence.clone()]]);
+            let path = super::super::tests::write_assembly(directory.path(), &contigs);
+            let config = ScreenConfig {
+                batch_bases: 64 * (128 + super::super::batch::SPACER),
+                ..ScreenConfig::default()
+            };
+            let screen = Screener::new(&shard, config).unwrap();
+            let run = |pool| {
+                screen
+                    .streamed_batches(&path, Some(pool), no_stop(), None, |(batch, _)| {
+                        let (found, colors) = found_seeds(
+                            shard.seed_file(),
+                            &screen.filter,
+                            &screen.seeder,
+                            &batch,
+                            no_stop(),
+                        )?;
+                        let hits: Vec<_> = found
+                            .iter()
+                            .map(|seed| {
+                                assert_eq!(colors.entries(seed.stored.color_set), Some(&[0][..]));
+                                (seed.hash, seed.piece, seed.stored)
+                            })
+                            .collect();
+                        Ok((batch.pieces[0].contig, hits))
+                    })
+                    .unwrap()
+                    .1
+            };
+            let expected = run(&serial);
+            assert_eq!(expected.len(), 48);
+            assert!(!expected[0].1.is_empty());
+            assert_eq!(run(&parallel), expected);
+            let failed = screen.streamed_batches(&path, Some(&parallel), no_stop(), None, |_| {
+                Err::<(), _>(ScreenError::Input("survey".into()))
+            });
+            assert!(matches!(failed, Err(ScreenError::Input(_))));
         }
     }
 
     #[test]
+    fn alignment_admission() {
+        for threads in [1, 6, 8, 16, 64] {
+            let screen = ScreenAdmission::new(threads, 8 << 30, 500_000);
+            assert_eq!(screen.alignments.budget(), threads as u64);
+        }
+        let screen = ScreenAdmission::new(16, 0, 500_000);
+        let permit = screen.alignments.try_one().unwrap();
+        assert!(screen.alignments.try_one().is_none());
+        drop(permit);
+        assert!(screen.alignments.try_one().is_some());
+    }
+
+    #[test]
     fn retention_is_shared() {
-        let screen = ScreenAdmission::new(8, 800);
+        let screen = ScreenAdmission::new(8, 800, 500_000);
         let first = screen.retain(90);
         {
             let second = screen.retain(100);
@@ -1019,6 +1120,6 @@ mod tests {
         assert!(!first.reserve(1));
         drop(first);
         assert!(screen.retain(100).reserve(100));
-        assert_eq!(ScreenAdmission::new(2, u64::MAX).cap, 384 << 20);
+        assert_eq!(ScreenAdmission::new(2, u64::MAX, 500_000).cap, 384 << 20);
     }
 }

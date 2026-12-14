@@ -67,10 +67,12 @@ pub(super) fn found_seeds(
     batch: &Batch,
     control: SearchControl<'_>,
 ) -> Result<(Vec<PieceSeed>, ColorSets), ScreenError> {
+    let min_len = (batch.pieces.len() / (4 * rayon::current_num_threads())).max(4);
     let chunks = batch
         .pieces
         .par_iter()
         .enumerate()
+        .with_min_len(min_len)
         .try_fold(
             || (BlockScan::new(seeder.scheme()), Vec::new(), Vec::new()),
             |(mut scan, mut keys, mut pairs), (index, piece)| {
@@ -124,6 +126,8 @@ pub(super) fn found_seeds(
     Ok((found, color_sets))
 }
 
+// Keep probe scratch out of Rayon's recursive producer frames.
+#[inline(never)]
 pub(super) fn screen_keys(
     file: &SeedFile,
     filter: &KeyFilter,
@@ -137,7 +141,7 @@ pub(super) fn screen_keys(
         return filter.screen_endpoints(seeder, bases, scan, keys);
     }
     let overflow = file.overflow_filter();
-    let mut main = [0; HASH_BATCH];
+    let mut main = vec![0; HASH_BATCH];
     if overflow.blocks().is_empty() {
         let mut count = 0;
         seeder.gated_main(bases, |key| {

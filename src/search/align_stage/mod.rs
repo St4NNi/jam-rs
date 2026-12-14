@@ -100,7 +100,7 @@ pub(super) fn resident_cell_budget(memory_budget: u64, threads: usize) -> usize 
 /// can share one workspace.
 #[derive(Default)]
 pub struct AlignStageWorkspace {
-    idle: OnceLock<Vec<Mutex<Vec<WindowWorkspace>>>>,
+    idle: OnceLock<Vec<IdleWindows>>,
     cache: OnceLock<ChainAlignCache>,
 }
 
@@ -126,7 +126,7 @@ impl AlignStageWorkspace {
             (0..count).map(|_| Mutex::default()).collect()
         });
         let idle = || lock(&slots[worker.unwrap_or(0) % slots.len()]);
-        let mut buffers = idle().pop().unwrap_or_default();
+        let mut buffers = idle().pop().unwrap_or_else(new_window);
         let result = work(&mut buffers);
         let mut idle = idle();
         if idle.len() < 2 {
@@ -134,6 +134,14 @@ impl AlignStageWorkspace {
         }
         result
     }
+}
+
+#[allow(clippy::vec_box, reason = "Keep join scratch off worker stacks")]
+type IdleWindows = Mutex<Vec<Box<WindowWorkspace>>>;
+
+#[inline(never)]
+fn new_window() -> Box<WindowWorkspace> {
+    Box::default()
 }
 
 /// The buffers that aligning one window uses.

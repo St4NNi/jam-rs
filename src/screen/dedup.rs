@@ -187,6 +187,19 @@ impl MemoryAdmission {
         self.budget
     }
 
+    /// Tries to admit one additional batch without blocking a Rayon worker.
+    pub fn try_one(&self) -> Option<MemoryPermit<'_>> {
+        let mut used = lock(&self.used);
+        if *used >= self.budget {
+            return None;
+        }
+        *used += 1;
+        Some(MemoryPermit {
+            admission: self,
+            bytes: 1,
+        })
+    }
+
     /// Reserves up to `bytes` (clamped to the total budget) for one limit-raising retry. Waits
     /// until enough budget is free while observing `control` cancellation and deadlines. Must only
     /// be called outside the Rayon worker pool so workers never deadlock waiting on sibling tasks.
