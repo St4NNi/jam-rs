@@ -630,6 +630,17 @@ struct Near<'a> {
     count: usize,
 }
 
+impl<'a> Near<'a> {
+    /// The indices of its one group (empty without groups), or `None` when it merges several.
+    fn single(&self) -> Option<&'a [u32]> {
+        match self.count {
+            0 => Some(&[]),
+            1 => Some(self.heads[0]),
+            _ => None,
+        }
+    }
+}
+
 impl Iterator for Near<'_> {
     type Item = usize;
 
@@ -765,7 +776,7 @@ fn chain_links(
         }
         let contig = i64::from(anchor.contig);
         let query = i64::from(anchor.query);
-        let consider = |earlier: usize| {
+        let mut consider = |earlier: usize| {
             scanned += 1;
             let prior = &links[earlier];
             let contig_step = contig - i64::from(prior.contig);
@@ -801,9 +812,17 @@ fn chain_links(
         };
         // Choose the iterator once per anchor. Both include the first step past the gap.
         match &mut index {
-            Some(index) => index
-                .near(table, anchors, anchor, end, band, max_gap)
-                .all(consider),
+            Some(index) => {
+                let mut near = index.near(table, anchors, anchor, end, band, max_gap);
+                // One group yields its indices from the last, as a reversed slice does.
+                match near.single() {
+                    Some(group) => group
+                        .iter()
+                        .rev()
+                        .all(|&earlier| consider(earlier as usize)),
+                    None => near.all(consider),
+                }
+            }
             None => (0..end).rev().all(consider),
         };
         total += scanned;
