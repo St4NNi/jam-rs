@@ -364,6 +364,7 @@ pub struct ShardOptions {
 /// The file sources of one open shard.
 pub(crate) struct ShardFiles {
     location: Location,
+    pub(super) on_ceph: bool,
     /// The sequence files.
     files: Vec<FileRecord>,
     names: Arc<[String]>,
@@ -426,6 +427,7 @@ impl ShardFiles {
             .collect();
         Ok(Self {
             header_pages,
+            on_ceph,
             location: location.clone(),
             names: std::iter::once(&head.file)
                 .chain(files.iter().map(|file| &file.path))

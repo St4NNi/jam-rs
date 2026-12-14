@@ -102,8 +102,8 @@ impl ContigTables {
         drop(tables);
         let mut tables = write(&self.tables);
         let total = self.bytes();
-        // Blocks assigns one fifth to names, leaving at most 32 MiB for bases.
-        let budget = (total / 4).min(40 << 20);
+        // Keep the network window inside the shared, reclaimable table allowance.
+        let budget = (total / 4).min(160 << 20);
         if budget < 5 * packed::BLOCK_BYTES as usize || self.raising.load(Ordering::SeqCst) != 0 {
             return None;
         }
@@ -464,6 +464,10 @@ impl Shard {
         self.files.is_remote()
     }
 
+    pub(crate) fn is_network(&self) -> bool {
+        self.files.on_ceph
+    }
+
     pub(crate) fn sequence_order(&self, entry: u32) -> (usize, u64, u32) {
         self.packed_record(entry)
             .map_or((usize::MAX, u64::MAX, entry), |(_, sequence)| {
@@ -521,6 +525,181 @@ impl Shard {
         }
         for (file, ranges) in files.into_values() {
             hint_sequences(file.as_ref(), ranges, with_names);
+        }
+    }
+
+    pub(crate) fn prefetch_network_entries<I: IntoIterator<Item = Range<u64>>>(
+        &self,
+        entries: impl Iterator<Item = (u32, I)>,
+    ) {
+        let Some(tables) = self.tables.as_ref() else {
+            return;
+        };
+        let Some(blocks) = tables.blocks().and_then(|b| b.upgrade()) else {
+            return;
+        };
+        let mut left = (tables.bytes() as u64 / 16).min(8 << 20);
+        let mut parts = Vec::new();
+        for (entry, ranges) in entries {
+            let Ok((record, sequence)) = self.packed_record(entry) else {
+                continue;
+            };
+            let header = tables
+                .get(self.number, entry)
+                .is_none()
+                .then_some(sequence.bytes);
+            let stored = packed::base_hints(
+                header,
+                record.contigs,
+                record.bases,
+                sequence.table_bytes,
+                ranges,
+                false,
+            );
+            for (start, end) in stored {
+                if start == 0 {
+                    if end <= left && end <= 2 << 20 {
+                        parts.push((entry, 0..end));
+                        left -= end;
+                    }
+                    continue;
+                }
+                for at in (start..end).step_by(packed::BLOCK_BYTES as usize) {
+                    if left < packed::BLOCK_BYTES || parts.len() >= 2048 {
+                        break;
+                    }
+                    if !blocks.contains((self.number, entry, at)) {
+                        parts.push((entry, at..end.min(at + packed::BLOCK_BYTES)));
+                        left -= packed::BLOCK_BYTES;
+                    }
+                }
+            }
+            if left < packed::BLOCK_BYTES {
+                break;
+            }
+        }
+        let cache = Arc::downgrade(&blocks);
+        drop(blocks);
+        self.read_parts(parts, 2 << 20, |entry, at, data| {
+            if at != 0 {
+                if let Some(blocks) = cache.upgrade() {
+                    blocks.keep((self.number, entry, at), data);
+                }
+            } else if let Ok((record, sequence)) = self.packed_record(entry)
+                && let Ok((table, ends)) = packed::table_from_bytes(
+                    data,
+                    sequence.bytes,
+                    Some(record.contigs),
+                    sequence.table_bytes,
+                )
+                && table.bases() == record.bases
+                && table.encoded_bytes() == sequence.table_bytes
+            {
+                tables.keep(self.number, entry, &(Arc::new(table), ends));
+            }
+        });
+    }
+
+    pub(crate) fn read_names_batch<'a>(
+        &self,
+        entries: impl Iterator<Item = (u32, &'a PackedSequence, &'a [u32])>,
+    ) -> BTreeMap<u32, BTreeMap<u64, Vec<u8>>> {
+        let mut parts = Vec::new();
+        let mut left = 8 << 20;
+        for (entry, packed, contigs) in entries {
+            let mut hints = packed.name_hints(contigs);
+            hints.sort_unstable();
+            hints.dedup();
+            for (start, end) in hints {
+                if end - start <= left && end - start <= 4 << 20 && parts.len() < 4096 {
+                    parts.push((entry, start..end));
+                    left -= end - start;
+                }
+            }
+        }
+        let mut names = BTreeMap::<u32, BTreeMap<_, _>>::new();
+        self.read_parts(parts, 4 << 20, |entry, at, data| {
+            names.entry(entry).or_default().insert(at, data.to_vec());
+        });
+        names
+    }
+
+    // Failed speculative reads leave the original, entry-specific error path in charge.
+    fn read_parts(
+        &self,
+        parts: Vec<(u32, Range<u64>)>,
+        limit: u64,
+        mut visit: impl FnMut(u32, u64, &[u8]),
+    ) {
+        let mut files = BTreeMap::<usize, Vec<_>>::new();
+        for (entry, range) in parts {
+            let Ok((_, sequence)) = self.packed_record(entry) else {
+                continue;
+            };
+            if !range.is_empty() && range.end <= sequence.bytes && range.end - range.start <= limit
+            {
+                files.entry(sequence.file).or_default().push((
+                    sequence.offset + range.start,
+                    sequence.offset + range.end,
+                    entry,
+                    range.start,
+                ));
+            }
+        }
+        for (index, mut parts) in files {
+            let Ok(file) = self.files.sequence(index) else {
+                continue;
+            };
+            if file.read_cost() != ReadCost::Network {
+                continue;
+            }
+            parts.sort_unstable();
+            parts.dedup();
+            let mut pending = parts.as_slice();
+            while !pending.is_empty() {
+                let mut groups: Vec<(Range<u64>, usize)> = Vec::new();
+                let mut left = 8 << 20;
+                for (i, &(start, end, _, _)) in pending.iter().enumerate() {
+                    if let Some((span, count)) = groups.last_mut()
+                        && start <= span.end.saturating_add(ReadCost::Network.join_gap())
+                        && end - span.start <= limit
+                        && end.saturating_sub(span.end) <= left
+                    {
+                        left -= end.saturating_sub(span.end);
+                        span.end = span.end.max(end);
+                        *count = i + 1;
+                    } else if end - start <= left {
+                        left -= end - start;
+                        groups.push((start..end, i + 1));
+                    } else {
+                        break;
+                    }
+                }
+                let mut buffers: Vec<_> = groups
+                    .iter()
+                    .map(|(r, _)| vec![0; (r.end - r.start) as usize])
+                    .collect();
+                let mut reads: Vec<_> = groups
+                    .iter()
+                    .zip(&mut buffers)
+                    .map(|((r, _), buf)| (r.start, buf.as_mut_slice()))
+                    .collect();
+                let ok = file.read_ranges_at(&mut reads).is_ok();
+                let mut first = 0;
+                for ((span, end), bytes) in groups.into_iter().zip(buffers) {
+                    if ok {
+                        for &(start, stop, entry, at) in &pending[first..end] {
+                            visit(
+                                entry,
+                                at,
+                                &bytes[(start - span.start) as usize..(stop - span.start) as usize],
+                            );
+                        }
+                    }
+                    first = end;
+                }
+                pending = &pending[first..];
+            }
         }
     }
 
@@ -838,6 +1017,89 @@ mod tests {
     }
 
     #[test]
+    fn network_batches_match() {
+        use crate::search::{EntryEvent, Searcher};
+        use crate::storage::LocalFile;
+        use crate::test_support::{no_stop, search_config};
+
+        struct Source(LocalFile, AtomicUsize, AtomicUsize);
+        impl ReadAt for Source {
+            fn read_cost(&self) -> ReadCost {
+                self.0.read_cost()
+            }
+            fn size(&self) -> u64 {
+                self.0.size()
+            }
+            fn read_exact_at(&self, at: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.read_exact_at(at, buf)
+            }
+            fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
+                self.2.fetch_add(1, Ordering::Relaxed);
+                self.0.read_ranges_at(ranges)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let query = random_bases(&mut rng(532), 3000);
+        let local = test_shard(directory.path(), &vec![vec![query.clone()]; 4]);
+        let tables = Arc::new(ContigTables::new(16 << 20));
+        let mut shard = Shard::open_with(
+            &Location::File(directory.path().join("shard.jam")),
+            &ShardOptions {
+                tables: Some(tables.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut file = LocalFile::open(local.sequence_path(0).unwrap()).unwrap();
+        file.simulate_ceph();
+        let source = Arc::new(Source(file, AtomicUsize::new(0), AtomicUsize::new(0)));
+        shard.files.on_ceph = true;
+        shard.files.set_sequence(0, source.clone());
+        shard.prefetch_network_entries((0..4).map(|id| (id, std::iter::once(0..3000))));
+        let entries: Vec<_> = (0..4).map(|id| shard.packed(id).unwrap()).collect();
+        let names = shard.read_names_batch(
+            (0..4)
+                .rev()
+                .map(|id| (id, &entries[id as usize], [0, 0].as_slice())),
+        );
+        assert_eq!(names.len(), 4);
+        let mut out = Vec::new();
+        for (index, packed) in entries.iter().enumerate() {
+            let id = index as u32;
+            packed.read_bases(0..3000, &mut out).unwrap();
+            assert!(out == query);
+            let actual = packed.load_contigs(vec![0], false, names.get(&id)).unwrap();
+            assert_eq!(actual, local.packed(id).unwrap().contigs([0]).unwrap());
+        }
+        assert_eq!(source.1.load(Ordering::Relaxed), 0);
+        assert_eq!(source.2.load(Ordering::Relaxed), 2);
+        tables.resize(0);
+        entries[0].read_bases(0..3000, &mut out).unwrap();
+        assert!(out == query);
+        assert_eq!(source.2.load(Ordering::Relaxed), 3);
+        tables.resize(16 << 20);
+        let events = |shard| {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(64);
+            Searcher::new(shard)
+                .unwrap()
+                .search(&query, false, &search_config(1), no_stop(), &sender)
+                .unwrap();
+            receiver.try_iter().collect::<Vec<_>>()
+        };
+        let expected = events(&local);
+        assert!(
+            expected
+                .iter()
+                .any(|e| matches!(e, EntryEvent::Confirmed { .. }))
+        );
+        assert!(events(&shard) == expected);
+        assert_eq!(source.1.load(Ordering::Relaxed), 0);
+        assert_eq!(source.2.load(Ordering::Relaxed), 5);
+    }
+
+    #[test]
     fn blocks_share_budget() {
         let tables = ContigTables::new(256 << 20);
         let table = Arc::new(ContigTable::new([1_000u64], Vec::new()));
@@ -845,7 +1107,7 @@ mod tests {
         tables.keep(0, 0, &(table, Arc::from([])));
         assert!(blocks.ptr_eq(&tables.blocks().unwrap()));
         assert!(tables.get(0, 0).is_some());
-        assert_eq!(tables.bytes() - read(&tables.tables).budget, 40 << 20);
+        assert_eq!(tables.bytes() - read(&tables.tables).budget, 64 << 20);
     }
 
     #[test]

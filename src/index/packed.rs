@@ -370,7 +370,7 @@ impl PackedSequence {
     /// The name of a contig, read with the names of its name block.
     pub fn contig_name(&self, contig: usize) -> Result<Vec<u8>, IndexError> {
         let index = u32::try_from(contig).map_err(|_| no_contig(contig))?;
-        let mut names = self.read_names(vec![index], true)?;
+        let mut names = self.read_names(vec![index], true, None)?;
         names.remove(&index).ok_or_else(|| no_contig(contig))
     }
 
@@ -379,15 +379,16 @@ impl PackedSequence {
         &self,
         contigs: impl IntoIterator<Item = u32>,
     ) -> Result<BTreeMap<u32, Contig>, IndexError> {
-        self.load_contigs(contigs.into_iter().collect(), true)
+        self.load_contigs(contigs.into_iter().collect(), true, None)
     }
 
     pub(crate) fn load_contigs(
         &self,
         contigs: Vec<u32>,
         hint: bool,
+        fetched: Option<&BTreeMap<u64, Vec<u8>>>,
     ) -> Result<BTreeMap<u32, Contig>, IndexError> {
-        let names = self.read_names(contigs, hint)?;
+        let names = self.read_names(contigs, hint, fetched)?;
         (names.into_iter())
             .map(|(contig, name)| {
                 let range = self.contig_range(contig as usize)?;
@@ -398,14 +399,19 @@ impl PackedSequence {
             .collect()
     }
 
-    pub(crate) fn remote_names(&self) -> bool {
-        self.source.read_cost() == ReadCost::Request
+    pub(crate) fn batched_names(&self) -> bool {
+        matches!(
+            self.source.read_cost(),
+            ReadCost::Request | ReadCost::Network
+        )
     }
 
     pub(crate) fn names_prefetched(&self) -> bool {
-        self.name_ends
-            .get()
-            .is_some_and(|ends| ends.last().copied().unwrap_or(0) <= MAX_HINT_NAMES)
+        self.source.read_cost() != ReadCost::Network
+            && self
+                .name_ends
+                .get()
+                .is_some_and(|ends| ends.last().copied().unwrap_or(0) <= MAX_HINT_NAMES)
     }
 
     /// Hints only the compressed name blocks of the confirmed contigs.
@@ -423,6 +429,11 @@ impl PackedSequence {
         let mut hints = Vec::with_capacity(contigs.len());
         for &contig in contigs {
             let block = (u64::from(contig) / size) as usize;
+            if let Some((cache, key)) = self.cached(block as u64)
+                && cache.names.contains(&key)
+            {
+                continue;
+            }
             if let Some(&end) = ends.get(block) {
                 let start = block.checked_sub(1).map_or(0, |i| ends[i]);
                 hints.push((names + start, names + end));
@@ -443,6 +454,9 @@ impl PackedSequence {
         ranges: impl IntoIterator<Item = (usize, &'a Range<u64>)>,
         ahead: u64,
     ) {
+        if self.source.read_cost() == ReadCost::Network {
+            return;
+        }
         let mut stored: Vec<(u64, u64)> = Vec::new();
         for (contig, range) in ranges {
             let Ok(contig_range) = self.contig_range(contig) else {
@@ -724,6 +738,7 @@ impl PackedSequence {
         &self,
         mut wanted: Vec<u32>,
         hint: bool,
+        fetched: Option<&BTreeMap<u64, Vec<u8>>>,
     ) -> Result<BTreeMap<u32, Vec<u8>>, IndexError> {
         wanted.sort_unstable();
         wanted.dedup();
@@ -746,15 +761,18 @@ impl PackedSequence {
             let start = (block.checked_sub(1)).map_or(0, |before| ends[before as usize]);
             Some(names_at + start..names_at + ends[block as usize])
         });
-        let read = self.read_ranges(ranges, hint)?;
+        let supplied = |at| fetched.and_then(|parts| parts.get(&at)).map(Vec::as_slice);
+        let read =
+            self.read_ranges(ranges.filter(|range| supplied(range.start).is_none()), hint)?;
         let mut read = read.iter();
         let mut found = BTreeMap::new();
         for block in blocks {
             let names = if let Some(names) = decoded.remove(&block) {
                 names
             } else {
-                let bytes = read
-                    .next()
+                let at = names_at + block.checked_sub(1).map_or(0, |i| ends[i as usize]);
+                let bytes = supplied(at)
+                    .or_else(|| read.next().map(Vec::as_slice))
                     .ok_or_else(|| IndexError::format("packed names"))?;
                 let names: Arc<[Vec<u8>]> = self.block_names(block, size, bytes)?.into();
                 if let Some((cache, key)) = self.cached(block)
@@ -830,6 +848,16 @@ pub(super) struct Blocks {
 }
 
 impl Blocks {
+    pub(super) fn contains(&self, key: (u64, u32, u64)) -> bool {
+        self.bases.contains(&key)
+    }
+
+    pub(super) fn keep(&self, key: (u64, u32, u64), data: &[u8]) {
+        if verify_blocks(data).is_ok() {
+            self.bases.insert(key, Arc::from(data));
+        }
+    }
+
     pub(super) fn new(bytes: usize) -> Self {
         let names = bytes / 5;
         Self {
@@ -1075,13 +1103,21 @@ pub(crate) fn read_table_sized(
         return read_table_header(source);
     };
     with_bytes(source, 0..total, &[], |bytes| {
-        let header = parse_header_bytes(bytes, size)?;
-        if contigs.is_some_and(|count| header.contigs != count) || header.table_bytes != table_bytes
-        {
-            return Err(IndexError::format("packed sequence contig table"));
-        }
-        decode_table(bytes, &header)
+        table_from_bytes(bytes, size, contigs, table_bytes)
     })
+}
+
+pub(super) fn table_from_bytes(
+    bytes: &[u8],
+    size: u64,
+    contigs: Option<u64>,
+    table_bytes: u64,
+) -> Result<TableHeader, IndexError> {
+    let header = parse_header_bytes(bytes, size)?;
+    if contigs.is_some_and(|count| header.contigs != count) || header.table_bytes != table_bytes {
+        return Err(IndexError::format("packed sequence contig table"));
+    }
+    decode_table(bytes, &header)
 }
 
 /// Reads and checks the block-indexed contig table of a packed sequence from `source`.

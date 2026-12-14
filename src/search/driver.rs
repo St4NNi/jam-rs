@@ -1027,9 +1027,7 @@ impl<'a> Searcher<'a> {
                 seeds.prepare_locators(&own_known);
             }
             let passed = Mutex::new(Vec::new());
-            let names = self
-                .shard
-                .is_remote()
+            let names = (self.shard.is_remote() || self.shard.is_network())
                 .then(|| Mutex::new(NameQueue::default()));
             let request = Request {
                 names: names.as_ref().map(|queue| (queue, self.shard())),
@@ -1172,7 +1170,12 @@ impl<'a> Searcher<'a> {
         }
         let remote = self.shard.is_remote();
         let with_names = remote && config.last_stage == SearchStage::Align;
-        let entries_ahead = entries_ahead(self.shard.cache_ram());
+        let network = self.shard.is_network() && !remote;
+        let entries_ahead = if network {
+            128
+        } else {
+            entries_ahead(self.shard.cache_ram())
+        };
         if sketch.candidates.len() > self.locate_slice
             && (remote || self.shard.seed_file().locator_cost() == ReadCost::Network)
         {
@@ -1276,6 +1279,8 @@ impl<'a> Searcher<'a> {
                     ReadCost::Local
                 } else if remote {
                     ReadCost::Request
+                } else if network {
+                    ReadCost::Network
                 } else {
                     seed_file.locator_cost()
                 };
@@ -1346,19 +1351,21 @@ impl<'a> Searcher<'a> {
                         else {
                             return;
                         };
-                        self.shard.hint_entries(
-                            indices.map(|index| {
-                                let ranges = if config.last_stage == SearchStage::Align
-                                    && let Some(entries) = &locations
-                                {
-                                    entry_ranges(&self.shard, &entries[index], reach)
-                                } else {
-                                    Vec::new()
-                                };
-                                (slice[index].entry, ranges)
-                            }),
-                            with_names,
-                        );
+                        let entries = indices.map(|index| {
+                            let ranges = if config.last_stage == SearchStage::Align
+                                && let Some(entries) = &locations
+                            {
+                                entry_ranges(&self.shard, &entries[index], reach)
+                            } else {
+                                Vec::new()
+                            };
+                            (slice[index].entry, ranges)
+                        });
+                        if network {
+                            self.shard.prefetch_network_entries(entries);
+                        } else {
+                            self.shard.hint_entries(entries, with_names);
+                        }
                     };
                     let queue = EntryQueue::new(slice, request);
                     stolen_resource_incomplete |= queue.run(finish, prefetch, &mut summary);
@@ -1765,9 +1772,9 @@ impl<'a> Searcher<'a> {
         let indices = primary
             .chain(&mosaic.alternatives)
             .map(|fragment| fragment.contig_index);
-        let contigs = if request.names.is_some() && packed.remote_names() {
+        let contigs = if request.names.is_some() && packed.batched_names() {
             if packed.names_prefetched() {
-                packed.load_contigs(indices.collect(), false)?
+                packed.load_contigs(indices.collect(), false, None)?
             } else {
                 BTreeMap::new()
             }
@@ -2188,7 +2195,7 @@ impl Request<'_> {
             let names = match (&event, packed) {
                 (EntryEvent::Confirmed { aligned, contigs }, Some(packed))
                     if contigs.is_empty()
-                        && packed.remote_names()
+                        && packed.batched_names()
                         && !packed.names_prefetched() =>
                 {
                     let mosaic = &aligned.decision.mosaic;
@@ -2211,7 +2218,7 @@ impl Request<'_> {
                 return send(event);
             }
             queue.push(event, names);
-            if queue.full() {
+            if queue.full(shard.is_network()) {
                 NameQueue::flush(pending, queue, shard, self.events);
             }
             return Ok(());
@@ -2249,8 +2256,9 @@ impl NameQueue {
         self.pending.push(PendingEvent { event, names });
     }
 
-    fn full(&self) -> bool {
-        self.confirmed >= 128 || self.bytes >= 32 << 20
+    fn full(&self, network: bool) -> bool {
+        let limit = if network { 256 } else { 128 };
+        self.confirmed >= limit || self.bytes >= 32 << 20
     }
 
     fn flush(
@@ -2268,14 +2276,24 @@ impl NameQueue {
         let count = std::mem::take(&mut queue.confirmed);
         queue.bytes = 0;
         drop(queue);
-        shard.hint_names(batch.iter().filter_map(|item| {
+        let wanted = batch.iter().filter_map(|item| {
             let (packed, indices) = item.names.as_ref()?;
             Some((item.event.entry(), packed, indices.as_slice()))
-        }));
-        let decoded: Vec<_> = if count >= 4 {
-            batch.into_par_iter().map(PendingEvent::decode).collect()
+        });
+        let fetched = if shard.is_network() {
+            shard.read_names_batch(wanted)
         } else {
-            batch.into_iter().map(PendingEvent::decode).collect()
+            shard.hint_names(wanted);
+            BTreeMap::new()
+        };
+        let decode = |item: PendingEvent| {
+            let names = fetched.get(&item.event.entry());
+            item.decode(names)
+        };
+        let decoded: Vec<_> = if count >= 4 {
+            batch.into_par_iter().map(decode).collect()
+        } else {
+            batch.into_iter().map(decode).collect()
         };
         Self::send_batch(pending, number, decoded, events);
     }
@@ -2312,11 +2330,11 @@ impl NameQueue {
 }
 
 impl PendingEvent {
-    fn decode(mut self) -> DecodedEvent {
+    fn decode(mut self, names: Option<&BTreeMap<u64, Vec<u8>>>) -> DecodedEvent {
         if let (EntryEvent::Confirmed { contigs, .. }, Some((packed, indices))) =
             (&mut self.event, self.names)
         {
-            match packed.load_contigs(indices, false) {
+            match packed.load_contigs(indices, false, names) {
                 Ok(found) => *contigs = found,
                 Err(error) => {
                     let unfinished = EntryEvent::Unfinished {

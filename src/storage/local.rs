@@ -372,6 +372,12 @@ impl LocalFile {
         self.on_ceph
     }
 
+    #[cfg(test)]
+    pub(crate) fn simulate_ceph(&mut self) {
+        self.on_ceph = true;
+        self.on_tmpfs = false;
+    }
+
     /// Lazily maps the entire immutable file once for zero-syscall `with_mapped` reads.
     fn mapped(&self) -> Option<&memmap2::Mmap> {
         if self.on_ceph || self.size == 0 {
