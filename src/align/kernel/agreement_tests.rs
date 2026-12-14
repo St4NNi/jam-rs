@@ -614,3 +614,46 @@ fn rebased_spread_bound() {
         ..default
     }));
 }
+
+#[test]
+fn score_only_agreement() {
+    if !avx2() {
+        return;
+    }
+    // Vector score-only passes may keep `H = max(M, D, I)` in plane 0, so their first exit
+    // score is the scalar one or the largest of the three.
+    let mut random = rng(0x5c0e_0a17);
+    let (mut vector, mut scalar) = (AlignmentWorkspace::default(), AlignmentWorkspace::scalar());
+    for case in 0..2_000usize {
+        let query = random_bases(&mut random, 17 + case % 211);
+        let contig = mutate(
+            &mut random,
+            &query,
+            20 + case as u64 % 9 * 50,
+            case % 2 == 0,
+        );
+        let config = AlignmentConfig {
+            match_score: [2, 1, 4][case % 3],
+            gap_open_score: [-5, 0][case / 3 % 2],
+            gap_extend_score: [-1, -2, 0][case / 6 % 3],
+            band_width: [3, 15, 16, 17, 31, 47, 64, 128][case % 8],
+            diagonal_offset: (case % 29) as i64 - 14,
+            ..AlignmentConfig::default()
+        };
+        for reversed in [false, true] {
+            let expected = scalar.flank_upper_bound(&query, &contig, config, i64::MAX, reversed);
+            let actual = vector.flank_upper_bound(&query, &contig, config, i64::MAX, reversed);
+            let (Ok((score, exits)), Ok((expected_score, expected_exits))) = (actual, expected)
+            else {
+                panic!("case {case} {reversed} {config:?}");
+            };
+            let first = [expected_exits[0], expected_exits.into_iter().max().unwrap()];
+            assert_eq!(score, expected_score, "case {case} {reversed} {config:?}");
+            assert_eq!(exits[1..], expected_exits[1..], "case {case} {reversed}");
+            assert!(
+                first.contains(&exits[0]),
+                "case {case} {reversed} {config:?}"
+            );
+        }
+    }
+}
