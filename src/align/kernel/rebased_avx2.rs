@@ -184,12 +184,11 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
                 best.consider_match(row, wave - row, base + i32::from(stats.threshold));
             }
         } else if BEST {
-            let best_offset = horizontal_max(stats.wave_best);
-            if best_offset > i32::from(i16::MIN) {
-                let wave_score = best_offset + base;
-                if wave_score > 0 && wave_score >= best.score {
-                    scan_wave_best(span.current[0], start, end, wave, base, best_offset, best);
-                }
+            // A lane above the threshold reaches a positive score of at least `best.score`.
+            let reached = _mm256_cmpgt_epi16(stats.wave_best, _mm256_set1_epi16(stats.threshold));
+            if _mm256_movemask_epi8(reached) != 0 {
+                let best_offset = horizontal_max(stats.wave_best);
+                scan_wave_best(span.current[0], start, end, wave, base, best_offset, best);
             }
         }
         end + 1
@@ -229,8 +228,8 @@ unsafe fn dispatch_blocks<
     }
 }
 
-/// Fills all 16-lane blocks of `start..=end`, synthesizing `above` by shifting `previous_left`
-/// across consecutive blocks to eliminate one third of vector loads.
+/// Fills all 16-lane blocks of `start..=end` in one loop, the last block overlapping finished
+/// cells, synthesizing `above` by shifting the `left` cells of the block before.
 #[inline(always)]
 unsafe fn fill_span_blocks<
     const TRACEBACK: bool,
@@ -247,19 +246,18 @@ unsafe fn fill_span_blocks<
 ) {
     unsafe {
         let last_block = end + 1 - 16;
-        let load =
-            |plane: *const i16, row: usize| _mm256_loadu_si256(plane.wrapping_add(row).cast());
-        let left0 = span.previous.map(|plane| load(plane, start));
-        let above0 = span
-            .previous
-            .map(|plane| load(plane.wrapping_sub(1), start));
-        fill_block::<TRACEBACK, BEST, READ_H, STORE_H, CHECK_LOW, TRACK_MAX>(
-            span, start, left0, above0, stats,
-        );
-        let mut previous_left = left0;
-        let mut row = start + 16;
-        while row <= last_block {
-            let left = span.previous.map(|plane| load(plane, row));
+        // Lane 15 of the block before a row is the cell above it. Before `start` that block
+        // lies in the padding of the plane, whose last element is the spare cell.
+        let before = |row: usize| {
+            span.previous
+                .map(|plane| _mm256_loadu_si256(plane.wrapping_add(row).wrapping_sub(16).cast()))
+        };
+        let mut previous_left = before(start);
+        let mut row = start;
+        loop {
+            let left = span
+                .previous
+                .map(|plane| _mm256_loadu_si256(plane.wrapping_add(row).cast()));
             let above = [
                 shift_above(previous_left[0], left[0]),
                 if READ_H {
@@ -272,17 +270,16 @@ unsafe fn fill_span_blocks<
             fill_block::<TRACEBACK, BEST, READ_H, STORE_H, CHECK_LOW, TRACK_MAX>(
                 span, row, left, above, stats,
             );
-            previous_left = left;
+            if row == last_block {
+                break;
+            }
             row += 16;
-        }
-        if row <= end {
-            let left = span.previous.map(|plane| load(plane, last_block));
-            let above = span
-                .previous
-                .map(|plane| load(plane.wrapping_sub(1), last_block));
-            fill_block::<TRACEBACK, BEST, READ_H, STORE_H, CHECK_LOW, TRACK_MAX>(
-                span, last_block, left, above, stats,
-            );
+            if row > last_block {
+                row = last_block;
+                previous_left = before(row);
+            } else {
+                previous_left = left;
+            }
         }
     }
 }
