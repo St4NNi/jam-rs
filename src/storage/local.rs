@@ -8,9 +8,9 @@ use std::cell::RefCell;
 use std::fs::File;
 use std::io;
 use std::path::Path;
-use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 /// Smallest tmpfs mapping size that asks Linux for transparent huge pages.
 #[cfg(target_os = "linux")]
@@ -279,13 +279,9 @@ fn disable_uring() {
     URING_DISABLED.store(true, Ordering::Relaxed);
 }
 
-/// A local file with the size it had when it was opened. Reads are positional, so threads never
-/// share a file position. The file is advised for random access, so reads are exact and
-/// read-ahead hints do not wait for the data (measured on CephFS). A lazy persistent read-only
-/// mapping backs `with_mapped` on non-CephFS files so concurrent lookups slice directly into RAM
-/// or page cache without per-span `mmap`/`munmap` TLB shootdowns.
+/// Positional reads share an immutable file. Cold CephFS pages are never mapped.
 pub struct LocalFile {
-    file: File,
+    file: Arc<File>,
     size: u64,
     /// Whether the file lies on CephFS, where each read costs much system time.
     on_ceph: bool,
@@ -357,7 +353,7 @@ impl LocalFile {
         #[cfg(not(target_os = "linux"))]
         let (on_ceph, on_tmpfs) = (false, false);
         Ok(Self {
-            file,
+            file: Arc::new(file),
             size,
             on_ceph,
             on_tmpfs,
@@ -388,7 +384,7 @@ impl LocalFile {
                 options.len(len);
                 // SAFETY: index, sequence, and pin files opened via `LocalFile` are written once
                 // under a staging path, synced, and renamed into place without in-place mutation.
-                let map = unsafe { options.map(&self.file) }.ok()?;
+                let map = unsafe { options.map(&*self.file) }.ok()?;
                 // Advice only: without it page faults read around as well.
                 let _ = map.advise(memmap2::Advice::Random);
                 #[cfg(target_os = "linux")]
@@ -580,7 +576,7 @@ impl LocalFile {
 impl ReadAt for LocalFile {
     fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
         checked_end(offset, buffer.len(), self.size)?;
-        std::os::unix::fs::FileExt::read_exact_at(&self.file, buffer, offset)
+        std::os::unix::fs::FileExt::read_exact_at(&*self.file, buffer, offset)
     }
 
     fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> io::Result<()> {
@@ -598,11 +594,18 @@ impl ReadAt for LocalFile {
                 self.read_exact_at(*offset, buffer)
             };
         }
-        #[cfg(target_os = "linux")]
-        {
-            if !self.on_ceph && !uring_disabled() {
-                return self.read_ranges_uring(ranges);
+        if self.on_ceph {
+            if let Some(pool) = CephPool::shared() {
+                let file = self.file.clone();
+                return pool.read(ranges, move |offset, bytes| {
+                    std::os::unix::fs::FileExt::read_exact_at(&*file, bytes, offset)
+                });
             }
+            return self.read_ranges_fallback(ranges);
+        }
+        #[cfg(target_os = "linux")]
+        if !uring_disabled() {
+            return self.read_ranges_uring(ranges);
         }
         self.read_ranges_fallback(ranges)
     }
@@ -612,7 +615,7 @@ impl ReadAt for LocalFile {
     }
 
     fn will_need(&self, offset: u64, length: u64) {
-        if !self.on_tmpfs {
+        if !self.on_tmpfs && !self.on_ceph {
             readahead::will_need(&self.file, offset, length);
         }
     }
@@ -651,7 +654,7 @@ impl ReadAt for LocalFile {
                 return None;
             }
             // SAFETY: the same immutable file contract as for the local mapping applies.
-            unsafe { memmap2::Mmap::map(&self.file) }.ok()
+            unsafe { memmap2::Mmap::map(&*self.file) }.ok()
         });
         let Some(bytes) = map.as_ref().and_then(|map| slice_at(map, offset, length)) else {
             return false;
@@ -677,9 +680,120 @@ impl ReadAt for LocalFile {
     }
 }
 
+type ReadJob = Box<dyn FnOnce() + Send>;
+
+struct CephPool(mpsc::SyncSender<ReadJob>);
+
+impl CephPool {
+    fn shared() -> Option<&'static Self> {
+        static POOL: OnceLock<Option<CephPool>> = OnceLock::new();
+        POOL.get_or_init(|| Self::start(32).ok()).as_ref()
+    }
+
+    fn start(workers: usize) -> io::Result<Self> {
+        let (send, receive) = mpsc::sync_channel::<ReadJob>(workers * 2);
+        let receive = Arc::new(Mutex::new(receive));
+        for _ in 0..workers {
+            let queue = receive.clone();
+            std::thread::Builder::new()
+                .name("ceph-read".into())
+                .stack_size(512 << 10)
+                .spawn(move || {
+                    loop {
+                        let Ok(job) = super::lock(&queue).recv() else {
+                            break;
+                        };
+                        job();
+                    }
+                })?;
+        }
+        Ok(Self(send))
+    }
+
+    fn read(
+        &self,
+        mut ranges: &mut [(u64, &mut [u8])],
+        read: impl Fn(u64, &mut [u8]) -> io::Result<()> + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        let read = Arc::new(read);
+        while !ranges.is_empty() {
+            // Bound owned replies per caller. Workers never wait for the caller to drain them.
+            let mut left = 8 << 20;
+            let count = ranges
+                .iter()
+                .take(64)
+                .map(|r| r.1.len())
+                .map_while(|len| {
+                    left = usize::checked_sub(left, len)?;
+                    Some(())
+                })
+                .count();
+            if count < 2 {
+                let (offset, buffer) = &mut ranges[0];
+                read(*offset, buffer)?;
+                ranges = &mut ranges[1..];
+                continue;
+            }
+            let (batch, rest) = ranges.split_at_mut(count);
+            ranges = rest;
+            let (done, results) = mpsc::channel();
+            for (index, &(offset, ref buffer)) in batch.iter().enumerate() {
+                let len = buffer.len();
+                let read = read.clone();
+                let reply = done.clone();
+                self.0
+                    .send(Box::new(move || {
+                        let mut bytes = vec![0; len];
+                        let result = read(offset, &mut bytes);
+                        let _ = reply.send((index, bytes, result));
+                    }))
+                    .map_err(|_| io::Error::other("CephFS reader stopped"))?;
+            }
+            drop(done);
+            let mut first = None;
+            let mut received = 0;
+            for (index, bytes, result) in results {
+                received += 1;
+                match result {
+                    Ok(()) => batch[index].1.copy_from_slice(&bytes),
+                    Err(error) if first.as_ref().is_none_or(|&(at, _)| index < at) => {
+                        first = Some((index, error));
+                    }
+                    Err(_) => {}
+                }
+            }
+            if let Some((_, error)) = first {
+                return Err(error);
+            }
+            if received != count {
+                return Err(io::Error::other("CephFS reader stopped"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_range_error() {
+        let pool = CephPool::start(2).unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let mut bytes = [0; 2];
+        let (first, last) = bytes.split_at_mut(1);
+        let result = pool.read(&mut [(0, first), (1, last)], move |offset, buffer| {
+            barrier.wait();
+            if offset == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            buffer.fill(42);
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(bytes, [0, 42]);
+    }
 
     #[test]
     fn reads_stop_end() {
@@ -786,8 +900,10 @@ mod tests {
             .enumerate()
             .map(|(index, byte)| (index as u64, byte))
             .collect();
+        ranges.swap(65, 127);
         let error = file.read_ranges_at(&mut ranges).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+        assert!(bytes[..127].iter().all(|&byte| byte == 1));
     }
 
     #[test]

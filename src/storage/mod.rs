@@ -383,6 +383,18 @@ const AHEAD_PIECES: u64 = 4;
 /// long read of a slow source has many requests in flight but only a few pieces ahead.
 pub fn read_exact_ahead(source: &dyn ReadAt, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
     let end = checked_end(offset, buffer.len(), source.size())?;
+    if source.read_cost_at(offset, buffer.len() as u64) == ReadCost::Network {
+        for (index, window) in buffer.chunks_mut(AHEAD_PIECE).enumerate() {
+            let at = offset + (index * AHEAD_PIECE) as u64;
+            let mut ranges: Vec<_> = window
+                .chunks_mut(1 << 20)
+                .enumerate()
+                .map(|(i, part)| (at + (i << 20) as u64, part))
+                .collect();
+            source.read_ranges_at(&mut ranges)?;
+        }
+        return Ok(());
+    }
     let mut hinted = offset;
     for (index, piece) in buffer.chunks_mut(AHEAD_PIECE).enumerate() {
         let start = offset + (index * AHEAD_PIECE) as u64;

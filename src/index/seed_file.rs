@@ -87,7 +87,6 @@ const IO_BATCH_GROUPS: usize = 64;
 const IO_BATCH_BYTES: usize = 16 << 20;
 const RETAINED_BYTES: usize = 2 << 20;
 const STREAM_BYTES: usize = 4 << 20;
-const NETWORK_HINT_AHEAD: u64 = 32 << 20;
 // Amortize the overflow sketch scan across level-two and indel windows.
 const PAIR_WINDOWS: u64 = 4096;
 const REMOTE_WINDOWS: u64 = 65_536;
@@ -1438,14 +1437,13 @@ impl SeedFile {
         ] {
             let Some(table) = table else { continue };
             let section = &self.sections[index];
-            if self
+            match self
                 .source
                 .read_cost_at(section.start, section.end - section.start)
-                == ReadCost::Request
             {
-                self.collect_bucket_hints(table, section, buckets, &mut hints);
-            } else {
-                self.hint_buckets(table, index, check, buckets);
+                ReadCost::Request => self.collect_bucket_hints(table, section, buckets, &mut hints),
+                ReadCost::Local => self.hint_buckets(table, index, check, buckets),
+                ReadCost::Network => {}
             }
         }
         if !hints.is_empty() {
@@ -2159,16 +2157,6 @@ impl SeedFile {
                 .map(|span| span.range.clone());
             hint_sorted(self.source.as_ref(), cold);
         }
-        let mut hinted = 0;
-        let mut hint_window =
-            |end: u64, count: usize, range: &dyn Fn(usize) -> Option<Range<u64>>| {
-                let first = hinted;
-                let until = end.saturating_add(NETWORK_HINT_AHEAD);
-                while hinted < count && range(hinted).is_none_or(|span| span.end <= until) {
-                    hinted += 1;
-                }
-                hint_sorted(self.source.as_ref(), (first..hinted).filter_map(range));
-            };
         if use_batched_cold {
             let mut cold = spans.iter().filter(|span| span.has_unverified);
             // Only mappable files read whole blocks, and only when 3/4 of a block is wanted.
@@ -2282,12 +2270,6 @@ impl SeedFile {
                     window_end += 1;
                 }
                 if total_cold_bytes > 0 {
-                    if cost == ReadCost::Network && hint {
-                        hint_window(spans[window_end - 1].range.end, spans.len(), &|index| {
-                            let span = &spans[index];
-                            (span.has_unverified || !warm_mapped).then(|| span.range.clone())
-                        });
-                    }
                     if buffer.len() < total_cold_bytes {
                         buffer.resize(total_cold_bytes, 0);
                     }
@@ -2599,11 +2581,6 @@ impl SeedFile {
                     group_idx += 1;
                 }
                 let batch = &groups[batch_start..group_idx];
-                if cost == ReadCost::Network && (hint || cold_spans == 0) {
-                    hint_window(groups[group_idx - 1].0.end, groups.len(), &|index| {
-                        Some(groups[index].0.clone())
-                    });
-                }
                 if buffer.len() < batch_bytes {
                     buffer.resize(batch_bytes, 0);
                 }
@@ -3247,7 +3224,7 @@ mod tests {
     }
 
     #[test]
-    fn network_hints_roll() {
+    fn network_skips_hints() {
         let (file, reads) = network_reads();
         let page = 1 << file.page_bits;
         let section = 0..reads.size();
@@ -3264,10 +3241,10 @@ mod tests {
         for _ in 0..2 {
             file.read_checked_ranges(&section, &check, &ranges, &[], "test", true, |_, _| Ok(()))
                 .unwrap();
-            assert_eq!(std::mem::take(&mut *reads.hints.lock().unwrap()), ranges);
+            assert!(reads.hints.lock().unwrap().is_empty());
             assert_eq!(
                 std::mem::take(&mut *reads.hinted.lock().unwrap()),
-                [96, 160, 160]
+                [0, 0, 0]
             );
         }
     }
@@ -3295,16 +3272,16 @@ mod tests {
             *reads.batches.lock().unwrap(),
             [part.start..4 << 20, 4 << 20..8 << 20, 8 << 20..part.end]
         );
-        assert!(!std::mem::take(&mut *reads.hints.lock().unwrap()).is_empty());
+        assert!(reads.hints.lock().unwrap().is_empty());
         file.reset_page_crc_checks();
         run(&check, &ranges).unwrap();
         assert_eq!(file.page_crc_checks(), 0);
-        assert!(!std::mem::take(&mut *reads.hints.lock().unwrap()).is_empty());
+        assert!(reads.hints.lock().unwrap().is_empty());
         let mixed = VerifiedSection::new(check.crcs.clone());
         mixed.verified.mark_verified(1);
         let span = part.start..4 << 16;
         run(&mixed, std::slice::from_ref(&span)).unwrap();
-        assert_eq!(*reads.hints.lock().unwrap(), std::slice::from_ref(&span));
+        assert!(reads.hints.lock().unwrap().is_empty());
         check.crcs[1] ^= 1;
         let cold = (2 << 16)..(3 << 16);
         let cold = std::slice::from_ref(&cold);
