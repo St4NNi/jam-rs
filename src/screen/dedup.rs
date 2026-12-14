@@ -38,7 +38,7 @@ const MAX_DEDUP_REP_BYTES: usize = 32 << 20;
 const ANCHOR_CACHE_CAP: usize = 64 << 20;
 
 /// Maximum anchors of a single window cached for Stage-3 reuse.
-const WINDOW_ANCHOR_CAP: usize = 32_768;
+pub(super) const WINDOW_ANCHOR_CAP: usize = 32_768;
 
 /// Per-entry container charge covering the sorted `AnchorCache` slot and transient shrink room.
 const ANCHOR_ENTRY_BYTES: usize = 2 * size_of::<((usize, usize, usize), Vec<Anchor>)>();
@@ -89,20 +89,20 @@ impl AnchorBudget {
 }
 
 /// Stack guard releasing reserved `AnchorBudget` bytes on early return, error, or unwind.
-struct BudgetGuard<'a> {
+pub(super) struct BudgetGuard<'a> {
     budget: &'a AnchorBudget,
     held: AtomicUsize,
 }
 
 impl<'a> BudgetGuard<'a> {
-    fn new(budget: &'a AnchorBudget) -> Self {
+    pub(super) fn new(budget: &'a AnchorBudget) -> Self {
         Self {
             budget,
             held: AtomicUsize::new(0),
         }
     }
 
-    fn try_reserve(&self, bytes: usize) -> bool {
+    pub(super) fn try_reserve(&self, bytes: usize) -> bool {
         if self.budget.try_reserve(bytes) {
             self.held.fetch_add(bytes, Ordering::Relaxed);
             true
@@ -139,7 +139,7 @@ fn anchor_entry_bytes(len: usize) -> usize {
 
 /// Largest anchor count `n` with `anchor_bytes_for(n, min_anchors) <= CHAINING_BYTES` and
 /// `n * n < max_examined`.
-fn max_budget_anchors(min_anchors: u32, max_examined: u64) -> usize {
+pub(super) fn max_budget_anchors(min_anchors: u32, max_examined: u64) -> usize {
     if max_examined <= 1 {
         return 0;
     }
@@ -994,7 +994,7 @@ pub(super) struct WindowDedupGroup {
 /// Sorted exact-capacity store of Pass-1 full-window anchors keyed by `(cand, contig, range)`.
 #[derive(Default)]
 pub(super) struct AnchorCache {
-    entries: Vec<((usize, usize, usize), Vec<Anchor>)>,
+    pub(super) entries: Vec<((usize, usize, usize), Vec<Anchor>)>,
 }
 
 impl AnchorCache {
