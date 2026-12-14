@@ -1172,13 +1172,15 @@ impl<'a> Searcher<'a> {
         if config.last_stage == SearchStage::Sketch {
             return summary;
         }
+        let base = *request;
+        let mut cache = if config.last_stage == SearchStage::Align {
+            AlignStageWorkspace::chain_cache(sketch.candidates.len(), config.align.memory_budget)
+        } else {
+            None
+        };
         let request = &Request {
-            cache: if config.last_stage == SearchStage::Align {
-                self.workspace.chain_cache(sketch.candidates.len())
-            } else {
-                None
-            },
-            ..*request
+            cache: cache.as_ref(),
+            ..base
         };
         if !sketch.candidates.is_empty()
             && request
@@ -1409,12 +1411,19 @@ impl<'a> Searcher<'a> {
             }
         }
         let passed = std::mem::take(&mut *lock(request.passed));
+        if !passed.is_empty()
+            && config.align.memory_budget > 0
+            && let Some(cache) = &mut cache
+        {
+            cache.release();
+        }
         // Retries run one entry at a time.
         self.align_again(
             passed,
             &Request {
                 names: None,
-                ..*request
+                cache: cache.as_ref(),
+                ..base
             },
             &mut summary,
         );
@@ -2601,12 +2610,15 @@ mod tests {
         let files: Vec<_> = shards.iter().map(Shard::seed_file).collect();
         let queries: Vec<_> = bases.iter().map(|q| (q.as_slice(), false)).collect();
         let mut config = search_config(1);
-        config.rule.min_identity = 0.8;
         let first = Searcher::new(&shards[0]).unwrap();
         let limit = 32 << 20;
-        let repeated = first.prepare_batch(&vec![queries[0]; 1033], &config, limit);
-        assert!(repeated.iter().all(Option::is_some));
-        assert_eq!(PreparedKmers::batches(&repeated).count(), 1);
+        for identity in [0.95, 0.8] {
+            config.rule.min_identity = identity;
+            let repeated = first.prepare_batch(&vec![queries[0]; 1033], &config, limit);
+            assert!(repeated.iter().all(Option::is_some));
+            assert_eq!(PreparedKmers::batches(&repeated).count(), 1);
+            assert!(repeated[0].as_ref().unwrap().held_bytes() <= limit);
+        }
         for width in [1, 2, 4] {
             let group = first.prepare_group(&files[..width], &queries, &config, limit);
             assert_eq!(group.len(), width);

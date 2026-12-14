@@ -1098,6 +1098,16 @@ fn ranks_pair_strands() {
     }
     for gate_ranks in [1, 511, 512, 513, 640, 768, 1024, 8192] {
         let gate = RankGate::new(25, gate_ranks);
+        for word in 0..1 << 14 {
+            let mask = gate.changes(word);
+            for base in 0..RANK_BASES {
+                for change in 1..4 {
+                    let bit = 1 << (base * 3 + change - 1);
+                    let altered = word ^ (change << (2 * (RANK_BASES - 1 - base)));
+                    assert_eq!(mask & bit != 0, ranks[altered] < gate_ranks);
+                }
+            }
+        }
         for &kmer in &kmers {
             let reverse = reverse_code(kmer, 25);
             let opens = anchor_class(kmer, 25) < gate_ranks;

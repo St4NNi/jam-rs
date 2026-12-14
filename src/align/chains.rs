@@ -440,13 +440,13 @@ fn chain_general(
     order.sort_unstable_by_key(|&index| (std::cmp::Reverse(links[index].score), index));
     let mut used = vec![false; anchors.len()];
     for end in order {
-        if used[end] || links[end].score < lowest {
+        if used[end] || i64::from(links[end].score) < lowest {
             continue;
         }
         let (mut path, mut base, mut at) = (Vec::new(), 0, end);
         loop {
             if used[at] {
-                base = links[at].score;
+                base = i64::from(links[at].score);
                 break;
             }
             used[at] = true;
@@ -456,7 +456,7 @@ fn chain_general(
             }
             at = links[at].previous;
         }
-        if path.len() < fewest || links[end].score - base < lowest {
+        if path.len() < fewest || i64::from(links[end].score) - base < lowest {
             continue;
         }
         path.reverse();
@@ -466,9 +466,9 @@ fn chain_general(
             anchors: path.iter().map(|&index| anchors[index]).collect(),
             offsets: path
                 .iter()
-                .map(|&index| (links[index].span - origin) as u32)
+                .map(|&index| links[index].span - origin)
                 .collect(),
-            score: links[end].score - base,
+            score: i64::from(links[end].score) - base,
         });
     }
     Ok(())
@@ -614,24 +614,6 @@ impl DiagonalIndex {
     }
 }
 
-/// The predecessors of an anchor to examine, from the last to the first.
-enum Predecessors<'a> {
-    All(std::iter::Rev<std::ops::Range<usize>>),
-    Near(Near<'a>),
-}
-
-impl Iterator for Predecessors<'_> {
-    type Item = usize;
-
-    #[inline(always)]
-    fn next(&mut self) -> Option<usize> {
-        match self {
-            Self::All(all) => all.next(),
-            Self::Near(near) => near.next(),
-        }
-    }
-}
-
 /// Whether a strand of `anchors` anchors that examined `total` predecessors so far looks up
 /// the next ones by diagonal.
 fn index_from(total: u64, anchors: usize) -> bool {
@@ -741,9 +723,12 @@ const DRIFT_COST: i64 = 10;
 /// and the query span from the chain start.
 #[derive(Clone, Copy)]
 struct Link {
-    score: i64,
     previous: usize,
-    span: i64,
+    contig: u32,
+    query: u32,
+    // Each gain is at most the query step. Both span and score fit the query length.
+    score: u32,
+    span: u32,
 }
 
 /// The best link of every anchor.
@@ -757,6 +742,8 @@ fn chain_links(
     let length = i64::from(table.query_length());
     // A link drifts at most this far from the diagonal, as its query step is at most the gap.
     let band = DRIFT_BASES + max_gap / DRIFT_SHARE;
+    let circular = table.circular();
+    let max_span = length - a;
     let (mut index, mut tried, mut total) = (None, false, 0u64);
     let mut links: Vec<Link> = Vec::with_capacity(anchors.len());
     let mut end = 0usize;
@@ -776,53 +763,57 @@ fn chain_links(
             tried = true;
             index = DiagonalIndex::new(table, anchors, examined.window_anchors, band);
         }
-        let predecessors = match &mut index {
-            Some(index) => {
-                Predecessors::Near(index.near(table, anchors, anchor, end, band, max_gap))
-            }
-            None => Predecessors::All((0..end).rev()),
-        };
-        for earlier in predecessors {
+        let contig = i64::from(anchor.contig);
+        let query = i64::from(anchor.query);
+        let consider = |earlier: usize| {
             scanned += 1;
-            let contig_step = i64::from(anchor.contig) - i64::from(anchors[earlier].contig);
+            let prior = &links[earlier];
+            let contig_step = contig - i64::from(prior.contig);
             if contig_step > max_gap {
-                break;
+                return false;
             }
-            let mut query_step = i64::from(anchor.query) - i64::from(anchors[earlier].query);
-            if table.circular() && query_step <= 0 {
+            let mut query_step = query - i64::from(prior.query);
+            if circular && query_step <= 0 {
                 query_step += length;
             }
-            if contig_step <= 0
-                || query_step <= 0
-                || query_step > max_gap
-                || links[earlier].span + query_step + a > length
-            {
-                continue;
+            let span = i64::from(prior.span) + query_step;
+            if !(1..=max_gap).contains(&query_step) || span > max_span {
+                return true;
             }
+            let step = contig_step.min(query_step);
             let drift = (contig_step - query_step).abs();
-            if drift > DRIFT_BASES + contig_step.min(query_step) / DRIFT_SHARE {
-                continue;
+            if drift * DRIFT_SHARE > DRIFT_BASES * DRIFT_SHARE + step {
+                return true;
             }
             eligible += 1;
-            let gap_cost = if drift == 0 {
-                0
-            } else {
-                drift / DRIFT_COST + 1 + i64::from(64 - (drift as u64).leading_zeros()) / 2
-            };
-            let gained = links[earlier].score + contig_step.min(query_step).min(a) - gap_cost;
-            if gained > best {
-                (best, from, best_span) = (gained, earlier, links[earlier].span + query_step);
+            let gain = i64::from(prior.score) + step.min(a);
+            if gain > best {
+                let cost = if drift == 0 {
+                    0
+                } else {
+                    drift / DRIFT_COST + 1 + i64::from(64 - (drift as u64).leading_zeros()) / 2
+                };
+                if gain - cost > best {
+                    (best, from, best_span) = (gain - cost, earlier, span);
+                }
             }
-            if eligible == LOOKBACK {
-                break;
-            }
-        }
+            eligible < LOOKBACK
+        };
+        // Choose the iterator once per anchor. Both include the first step past the gap.
+        match &mut index {
+            Some(index) => index
+                .near(table, anchors, anchor, end, band, max_gap)
+                .all(consider),
+            None => (0..end).rev().all(consider),
+        };
         total += scanned;
         examined.add(scanned)?;
         links.push(Link {
-            score: best,
             previous: from,
-            span: best_span,
+            contig: anchor.contig,
+            query: anchor.query,
+            score: best as u32,
+            span: best_span as u32,
         });
     }
     Ok(links)

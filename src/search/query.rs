@@ -516,6 +516,9 @@ struct Windows<'a> {
     queries: &'a [(&'a [u8], bool)],
     seeder: &'a Seeder,
     files: &'a [&'a SeedFile],
+    blocks: &'a [&'a [BloomBlock]],
+    #[cfg(target_arch = "x86_64")]
+    use_avx2: bool,
     offsets: Vec<(u32, u8)>,
     occurrences: Vec<Occurrence>,
     wave: usize,
@@ -565,10 +568,14 @@ pub(super) fn batch_lookups(
         }
     }
     sorted.sort_unstable();
+    let filters = SeedFile::overflow_group(files);
     let mut windows = Windows {
         queries,
         seeder,
         files,
+        blocks: filters.blocks(),
+        #[cfg(target_arch = "x86_64")]
+        use_avx2: filters.uses_avx2(),
         offsets: Vec::with_capacity(sorted.len() + 1),
         occurrences: Vec::with_capacity(sorted.len()),
         wave: 1,
@@ -624,22 +631,32 @@ impl Windows<'_> {
             tail
         };
         let mode = self.offsets[index].1 as usize;
-        let mut keys = Vec::with_capacity(lookups_per_position(k)[mode] as usize);
-        let mut made = MadeLookups::default();
-        let filter = LookupFilter::AnyOverflow(self.files);
-        let empty = |window: &QueryWindow| filter.rejects_window(window, mode);
-        made.all = self
-            .seeder
-            .emit_lookups(source, mode, mode == 3, empty, |raw, overflow| {
-                made.main += u64::from(!overflow);
-                let key = tagged_key(overflow, raw);
-                if (!overflow || self.files.iter().any(|file| file.may_hold_key(key)))
-                    && held.is_none_or(|held| held.iter().any(|batch| batch.contains(key)))
-                {
-                    keys.push(key);
-                }
-            });
-        (keys, made)
+        let chunk = LookupChunk {
+            seeder: self.seeder,
+            scanned: source,
+            positions: 0..1,
+            plan: &LookupPlan::full(mode),
+            filter: LookupFilter::AnyOverflow(self.files),
+        };
+        let mut sink = LookupSink::<u64> {
+            kept: Vec::with_capacity(lookups_per_position(k)[mode] as usize),
+            ..Default::default()
+        };
+        if self.blocks.is_empty() {
+            chunk.direct(&mut sink, false);
+        } else {
+            chunk.overflow(
+                &mut sink,
+                self.blocks,
+                #[cfg(target_arch = "x86_64")]
+                self.use_avx2,
+            );
+        }
+        if let Some(held) = held {
+            sink.kept
+                .retain(|&key| held.iter().any(|batch| batch.contains(key)));
+        }
+        (sink.kept, sink.made)
     }
 
     fn visit(
@@ -1015,7 +1032,7 @@ fn chunk_lookups<T: LookupItem>(
 }
 
 /// Lookups whose filter block is prefetched before they are tested.
-const FILTER_AHEAD: usize = 16;
+const FILTER_AHEAD: usize = 32;
 
 struct LookupChunk<'a> {
     seeder: &'a Seeder,
@@ -1159,19 +1176,18 @@ impl LookupChunk<'_> {
             #[inline(always)]
             |raw, overflow, position| {
                 sink.made.main += u64::from(!overflow);
-                if OVERFLOW && !overflow {
-                    sink.keep((raw, position));
-                    return;
-                }
-                let key = if OVERFLOW {
-                    raw
+                // Queue main keys too so a pending overflow probe cannot change key order.
+                let key = tagged_key(overflow, raw);
+                let (probe, low) = if OVERFLOW && !overflow {
+                    (initial, 0)
                 } else {
-                    tagged_key(overflow, raw)
+                    prefetch(if OVERFLOW { raw } else { key })
                 };
-                let (probe, low) = prefetch(key);
                 let slot = count % FILTER_AHEAD;
-                if count >= FILTER_AHEAD && allows(probes[slot], lows[slot]) {
-                    sink.keep((tagged_key(OVERFLOW, keys[slot]), positions[slot]));
+                if count >= FILTER_AHEAD
+                    && (OVERFLOW && keys[slot] >> 63 == 0 || allows(probes[slot], lows[slot]))
+                {
+                    sink.keep((keys[slot], positions[slot]));
                 }
                 keys[slot] = key;
                 positions[slot] = position;
@@ -1182,8 +1198,8 @@ impl LookupChunk<'_> {
         );
         for index in count.saturating_sub(FILTER_AHEAD)..count {
             let slot = index % FILTER_AHEAD;
-            if allows(probes[slot], lows[slot]) {
-                sink.keep((tagged_key(OVERFLOW, keys[slot]), positions[slot]));
+            if OVERFLOW && keys[slot] >> 63 == 0 || allows(probes[slot], lows[slot]) {
+                sink.keep((keys[slot], positions[slot]));
             }
         }
     }
@@ -1780,7 +1796,7 @@ mod tests {
         assert!(empty_file.overflow_filter().blocks().is_empty());
         let seeder = Seeder::new(scheme).unwrap();
         let plan = LookupPlan::full(1);
-        for length in [1, 15, 16, 17, 256] {
+        for length in [1, 31, 32, 33, 256] {
             let positions = 0..length;
             let make = |filter| -> LookupSink {
                 chunk_lookups(&seeder, &entry, (&plan, filter), positions.clone())
@@ -1796,7 +1812,7 @@ mod tests {
                 let group = &files[12 - count..];
                 let mut scalar: LookupSink = LookupSink::default();
                 chunk.probe(&mut scalar, &tables[12 - count..], bloom_bits, test_block);
-                let mut actual = make(LookupFilter::AnyOverflow(group));
+                let actual = make(LookupFilter::AnyOverflow(group));
                 if count == 1 {
                     let single = make(LookupFilter::Overflow(file));
                     assert_eq!(single.made, actual.made);
@@ -1808,8 +1824,6 @@ mod tests {
                 expected
                     .kept
                     .retain(|&(key, _)| group.iter().any(|file| file.may_hold_key(key)));
-                expected.kept.sort_unstable();
-                actual.kept.sort_unstable();
                 assert!(actual.kept == expected.kept);
             }
             let empty = make(LookupFilter::AnyOverflow(&[]));
@@ -1845,19 +1859,16 @@ mod tests {
         let plan = (&LookupPlan::full(1), LookupFilter::None);
         let (all, exact, made, _) = QueryKmers::all_lookups_filtered(&seeder, &query, false, plan);
         let plan = (plan.0, LookupFilter::AnyOverflow(&files));
-        let (mut kept, kept_exact, kept_made, _) =
+        let (kept, kept_exact, kept_made, _) =
             QueryKmers::all_lookups_filtered(&seeder, &query, false, plan);
-        // Main-tier lookups pass the waiting overflow ones, so the order differs.
-        kept.sort_unstable();
         assert_eq!((kept_exact, kept_made), (exact, made));
         let widths = seeder.widths();
         let counted = MadeLookups::of(all.iter().map(|lookup| lookup.0), widths);
         assert_eq!(made, counted);
         let allowed = |key| files.iter().any(|file| file.may_hold_key(key));
-        let mut expected: Vec<(u64, u32)> = (all.iter().copied())
+        let expected: Vec<(u64, u32)> = (all.iter().copied())
             .filter(|&(key, _)| allowed(key))
             .collect();
-        expected.sort_unstable();
         assert_eq!(kept, expected);
         assert!(kept.len() < all.len());
         let main = |lookups: &[(u64, u32)]| {

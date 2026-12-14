@@ -619,7 +619,7 @@ fn runs_link_as_one_by_one() {
         let links = chain_links(&table, &anchors, &mut examined).unwrap();
         let found: Vec<(i64, usize, i64)> = links
             .iter()
-            .map(|link| (link.score, link.previous, link.span))
+            .map(|link| (i64::from(link.score), link.previous, i64::from(link.span)))
             .collect();
         assert_eq!(found, links_one_by_one(&table, &anchors));
         assert!(found.iter().filter(|link| link.1 != usize::MAX).count() > anchors.len() / 4);
@@ -662,7 +662,7 @@ fn dense_runs_timed() {
         let searched = clock.elapsed();
         let found: Vec<(i64, usize, i64)> = links
             .iter()
-            .map(|link| (link.score, link.previous, link.span))
+            .map(|link| (i64::from(link.score), link.previous, i64::from(link.span)))
             .collect();
         assert_eq!(found, expected);
         println!(
@@ -728,7 +728,7 @@ fn tight_band_and_stale_groups_link_as_one_by_one() {
         let links = chain_links(&table, &anchors, &mut examined).unwrap();
         let found: Vec<(i64, usize, i64)> = links
             .iter()
-            .map(|link| (link.score, link.previous, link.span))
+            .map(|link| (i64::from(link.score), link.previous, i64::from(link.span)))
             .collect();
         assert_eq!(found, links_one_by_one(&table, &anchors));
         assert!(found.iter().filter(|link| link.1 != usize::MAX).count() > anchors.len() / 5);
@@ -768,7 +768,7 @@ fn wide_gaps_link_as_one_by_one() {
         let links = chain_links(&table, &anchors, &mut examined).unwrap();
         let found: Vec<(i64, usize, i64)> = links
             .iter()
-            .map(|link| (link.score, link.previous, link.span))
+            .map(|link| (i64::from(link.score), link.previous, i64::from(link.span)))
             .collect();
         assert_eq!(found, links_one_by_one(&table, &anchors));
     }

@@ -23,8 +23,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Shards of `ChainAlignCache` to minimize contention across parallel alignment threads.
 const CACHE_SHARDS: usize = 32;
-/// Largest contig slice cached in `ChainAlignCache`.
-const MAX_CACHED_CONTIG: usize = 8_192;
+/// Longer slices retain the original run capacity used for fragment accounting.
+const COMPACT_CONTIG: usize = 8_192;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct CacheKey {
@@ -62,14 +62,32 @@ pub(crate) struct ChainAlignCache {
 
 impl Default for ChainAlignCache {
     fn default() -> Self {
-        Self {
-            compact_runs: true,
-            ..Self::with_budget(24 << 20)
-        }
+        Self::for_search(0)
     }
 }
 
 impl ChainAlignCache {
+    pub(crate) fn for_search(memory: u64) -> Self {
+        Self {
+            compact_runs: true,
+            ..Self::with_budget((memory / 16).clamp(24 << 20, 192 << 20) as usize)
+        }
+    }
+
+    fn max_contig(&self) -> usize {
+        if self.compact_runs && self.shard_budget >= (64 << 20) / CACHE_SHARDS {
+            16_384
+        } else {
+            COMPACT_CONTIG
+        }
+    }
+
+    // Keep the run compaction policy during retries without retaining any entries.
+    pub(crate) fn release(&mut self) {
+        self.shard_budget = 0;
+        self.shards.fill_with(RwLock::default);
+    }
+
     pub(crate) fn with_budget(total_bytes: usize) -> Self {
         Self {
             shards: (0..CACHE_SHARDS).map(|_| RwLock::default()).collect(),
@@ -409,7 +427,7 @@ fn align_chain_kernel_with_buf(
             anchor: (!points.is_empty()).then_some(points.as_slice()),
         };
         let cache_key = cache
-            .filter(|_| input.contig.len() <= MAX_CACHED_CONTIG)
+            .filter(|cache| input.contig.len() <= cache.max_contig())
             .map(|_| CacheKey {
                 table_id: table.table_id(),
                 strand: chain.strand,
@@ -436,7 +454,7 @@ fn align_chain_kernel_with_buf(
             ) {
                 Ok(mut raw) => {
                     if let (Some(cache), Some(key)) = (cache, cache_key) {
-                        if cache.compact_runs {
+                        if cache.compact_runs && input.contig.len() <= COMPACT_CONTIG {
                             raw.shrink_runs();
                         }
                         cache.insert(key, input.contig, probe, Some(&raw));

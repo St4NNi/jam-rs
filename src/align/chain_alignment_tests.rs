@@ -807,8 +807,23 @@ fn screen_cache_exact() {
 }
 
 #[test]
+fn search_cache_scales() {
+    for (memory, budget, longest) in [
+        (0, 24, 8192),
+        (512, 32, 8192),
+        (1024, 64, 16384),
+        (4096, 192, 16384),
+    ] {
+        let cache = ChainAlignCache::for_search(memory << 20);
+        assert!(cache.compact_runs);
+        assert_eq!(cache.shard_budget * CACHE_SHARDS, budget << 20);
+        assert_eq!(cache.max_contig(), longest);
+    }
+}
+
+#[test]
 fn cache_checks_inputs() {
-    let cache = ChainAlignCache::with_budget(4096 * CACHE_SHARDS);
+    let mut cache = ChainAlignCache::with_budget(4096 * CACHE_SHARDS);
     let mut key = CacheKey {
         table_id: 0,
         strand: Strand::Forward,
@@ -842,6 +857,16 @@ fn cache_checks_inputs() {
     }
     cache.clear();
     assert!(cache.get(key, b"ACGT", probe).is_none());
+    cache.insert(key, b"ACGT", probe, None);
+    cache.release();
+    cache.insert(key, b"ACGT", probe, None);
+    assert!(cache.get(key, b"ACGT", probe).is_none());
+    assert!(
+        cache
+            .shards
+            .iter()
+            .all(|s| s.read().unwrap().entries.allocation_size() == 0)
+    );
     let tiny = ChainAlignCache::with_budget(1);
     tiny.insert(key, b"ACGT", probe, None);
     assert!(tiny.get(key, b"ACGT", probe).is_none());

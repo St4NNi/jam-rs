@@ -800,7 +800,7 @@ impl Seeder {
                 #[inline(always)]
                 |code| {
                     sink.exact(code, safe);
-                    Substitutions::single(self, code, safe).emit_indel_one(&mut sink);
+                    Substitutions::new(self, code, safe).emit_one_change(&mut sink);
                     count += 1 + 3 * k;
                 },
             );
@@ -1155,32 +1155,18 @@ struct Substitutions<'a> {
 }
 
 impl<'a> Substitutions<'a> {
-    #[inline]
-    fn new(seeder: &'a Seeder, code: KmerCode, safe: bool) -> Self {
-        let mut changes = Self::single(seeder, code, safe);
-        if let Some(gate) = &seeder.gate {
-            let word = ((code.forward >> seeder.keys.rank_flank) & 0x3fff) as usize;
-            for base in 0..RANK_BASES {
-                for change in 1..4 {
-                    let mutated = word ^ (change << (2 * (RANK_BASES - 1 - base)));
-                    changes.middle_hits |=
-                        u32::from(gate.below_hit(mutated)) << (base * 3 + change - 1);
-                }
-            }
-        }
-        changes
-    }
-
     #[inline(always)]
-    fn single(seeder: &'a Seeder, code: KmerCode, safe: bool) -> Self {
+    fn new(seeder: &'a Seeder, code: KmerCode, safe: bool) -> Self {
         let keys = seeder.keys;
         let center = keys.flank / 2;
         let mut middle = center..center + 1;
         let mut base_hit = false;
+        let mut middle_hits = 0;
         if let Some(gate) = &seeder.gate {
             middle = center - 3..center + 4;
             let word = ((code.forward >> keys.rank_flank) & 0x3fff) as usize;
             base_hit = gate.below_hit(word);
+            middle_hits = gate.changes(word);
         }
         let reversed = code.forward & keys.middle_high != 0;
         let packed = keys.pack_strand(if reversed { code.reverse } else { code.forward });
@@ -1189,7 +1175,7 @@ impl<'a> Substitutions<'a> {
             code,
             safe,
             base_hit,
-            middle_hits: 0,
+            middle_hits,
             middle,
             packed,
             reversed,
@@ -1228,33 +1214,7 @@ impl<'a> Substitutions<'a> {
     }
 
     #[inline(always)]
-    fn emit_indel_one(&self, sink: &mut ChangeSink<'_, impl FnMut(u64, bool)>) {
-        self.emit_single(sink, |base, change| {
-            if self.middle.contains(&base)
-                && let Some(gate) = &self.seeder.gate
-            {
-                let shift = 2 * (self.seeder.keys.flank - base);
-                let altered = self.code.forward ^ (change << shift);
-                return gate
-                    .below_hit(((altered >> self.seeder.keys.rank_flank) & 0x3fff) as usize);
-            }
-            self.base_hit
-        });
-    }
-
-    #[inline(always)]
     fn emit_one_change(&self, sink: &mut ChangeSink<'_, impl FnMut(u64, bool)>) {
-        self.emit_single(sink, |base, change| {
-            self.hits(base) & (1 << (change - 1)) != 0
-        });
-    }
-
-    #[inline(always)]
-    fn emit_single(
-        &self,
-        sink: &mut ChangeSink<'_, impl FnMut(u64, bool)>,
-        below: impl Fn(usize, u64) -> bool,
-    ) {
         let flank = self.seeder.keys.flank;
         let bases = if sink.main_only && !self.base_hit {
             self.middle.clone()
@@ -1264,8 +1224,9 @@ impl<'a> Substitutions<'a> {
         for base in bases {
             let fixed = flank.is_multiple_of(2) && base != flank / 2;
             let shift = self.packed_shift(base);
+            let hits = self.hits(base);
             for change in 1..4 {
-                let hit = below(base, change);
+                let hit = hits & (1 << (change - 1)) != 0;
                 if sink.main_only && !hit {
                     continue;
                 } else if fixed && !hit {
@@ -1844,6 +1805,7 @@ struct RankGate {
     ranks: &'static [u16; 1 << 14],
     /// One bit per 7-mer code whose rank lies below the gate (2 KiB).
     below: [u64; 256],
+    changes: OnceLock<Box<[u32]>>,
     k: usize,
 }
 
@@ -1856,7 +1818,29 @@ impl RankGate {
                 below[code >> 6] |= 1 << (code & 63);
             }
         }
-        Self { ranks, below, k }
+        Self {
+            ranks,
+            below,
+            k,
+            changes: OnceLock::new(),
+        }
+    }
+
+    // One bit per substitution of the middle seven bases, shared by every indel variant.
+    fn changes(&self, word: usize) -> u32 {
+        self.changes.get_or_init(|| {
+            let mut masks = vec![0; 1 << 14];
+            for (middle, mask) in masks.iter_mut().enumerate() {
+                for base in 0..RANK_BASES {
+                    for change in 1..4 {
+                        let shift = 2 * (RANK_BASES - 1 - base);
+                        let hit = self.below_hit(middle ^ (change << shift));
+                        *mask |= u32::from(hit) << (base * 3 + change - 1);
+                    }
+                }
+            }
+            masks.into_boxed_slice()
+        })[word]
     }
 
     /// The rank of the middle 7-mer of the k-mer `kmer` (either strand) when the k-mer is open with

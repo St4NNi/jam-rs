@@ -617,6 +617,15 @@ impl VerifiedSection {
     }
 }
 
+pub(super) type PageCache = Arc<std::sync::Mutex<foyer::Cache<u64, Arc<[u8]>>>>;
+
+pub(super) fn page_cache(bytes: usize) -> foyer::Cache<u64, Arc<[u8]>> {
+    foyer::CacheBuilder::new(bytes)
+        .with_shards(16)
+        .with_weighter(|_: &u64, page: &Arc<[u8]>| page.len() + 128)
+        .build()
+}
+
 /// An open seeds file, read by offset from a local file or S3.
 pub struct SeedFile {
     source: Arc<dyn ReadAt>,
@@ -653,7 +662,8 @@ pub struct SeedFile {
     color_reads: AtomicU64,
     locators: Option<PartTable>,
     overflow_locators: Option<PartTable>,
-    pages: Option<foyer::Cache<u64, Arc<[u8]>>>,
+    pub(super) pages: Option<PageCache>,
+    pub(super) page_pause: Option<Arc<std::sync::atomic::AtomicUsize>>,
     locator_pages: VerifiedSection,
     overflow_locator_pages: VerifiedSection,
     cold_locators: AtomicU64,
@@ -888,6 +898,7 @@ impl SeedFile {
             locators,
             overflow_locators,
             pages: None,
+            page_pause: None,
             locator_pages: VerifiedSection::new(locator_page_crcs),
             overflow_locator_pages: VerifiedSection::new(overflow_locator_page_crcs),
             cold_locators: AtomicU64::new(0),
@@ -1324,16 +1335,12 @@ impl SeedFile {
 
     pub(super) fn cache_pages(&mut self, room: u64) {
         let bytes = room.min(64 << 20) as usize;
+        self.pages = None;
         if bytes >= 16 * ((1 << self.page_bits) + 128)
             && self.source.read_cost() != ReadCost::Request
             && !self.source.with_mapped(0, 1, &mut |_| {})
         {
-            self.pages = Some(
-                foyer::CacheBuilder::new(bytes)
-                    .with_shards(16)
-                    .with_weighter(|_: &u64, page: &Arc<[u8]>| page.len() + 128)
-                    .build(),
-            );
+            self.pages = Some(Arc::new(std::sync::Mutex::new(page_cache(bytes))));
         }
     }
 
@@ -2144,19 +2151,28 @@ impl SeedFile {
                 .source
                 .prefers_batched_reads(section.start, section.end - section.start);
 
-        let pages = self.pages.as_ref().filter(|_| {
-            cost != ReadCost::Request
-                && !std::ptr::eq(check, &self.sketch_pages)
-                && !std::ptr::eq(check, &self.overflow_sketch_pages)
-        });
+        let pages = self
+            .pages
+            .as_ref()
+            .filter(|_| {
+                cost != ReadCost::Request
+                    && !std::ptr::eq(check, &self.sketch_pages)
+                    && !std::ptr::eq(check, &self.overflow_sketch_pages)
+            })
+            .map(|pages| crate::storage::lock(pages).clone());
         let store = |page: usize, data: &[u8]| {
-            if let Some(cache) = pages {
+            if let Some(cache) = &pages
+                && self
+                    .page_pause
+                    .as_ref()
+                    .is_none_or(|pause| pause.load(Ordering::SeqCst) == 0)
+            {
                 let at = section.start + ((page as u64) << self.page_bits);
                 cache.insert(at, Arc::from(data));
             }
         };
         let read_batch = |ranges: &mut [(u64, &mut [u8])]| {
-            let Some(cache) = pages else {
+            let Some(cache) = &pages else {
                 return self.source.read_ranges_at(ranges);
             };
             let mut missing = Vec::new();
@@ -3335,7 +3351,7 @@ mod tests {
         assert!(!run(&ranges[..2]).is_empty());
         assert_eq!(run(&ranges), ranges[2..]);
         assert!(run(&ranges).is_empty());
-        let pages = file.pages.as_ref().unwrap();
+        let pages = crate::storage::lock(file.pages.as_ref().unwrap()).clone();
         pages.remove(&page);
         assert_eq!(run(&ranges), ranges[1..2]);
         assert!(run(&ranges).is_empty());

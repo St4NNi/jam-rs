@@ -101,21 +101,12 @@ pub(super) fn resident_cell_budget(memory_budget: u64, threads: usize) -> usize 
 #[derive(Default)]
 pub struct AlignStageWorkspace {
     idle: OnceLock<Vec<IdleWindows>>,
-    cache: OnceLock<ChainAlignCache>,
 }
 
 impl AlignStageWorkspace {
-    /// Small searches rarely reuse enough chains to pay for hashing each contig.
-    pub(super) fn chain_cache(&self, candidates: usize) -> Option<&ChainAlignCache> {
-        (candidates >= 512).then(|| self.cache.get_or_init(ChainAlignCache::default))
-    }
-
-    /// Drops cached chain alignments when reusing this workspace across unrelated searches.
-    #[allow(dead_code)]
-    pub(crate) fn clear_cache(&self) {
-        if let Some(cache) = self.cache.get() {
-            cache.clear();
-        }
+    // Cache keys include the query table ID. A finished search can release the whole cache.
+    pub(super) fn chain_cache(candidates: usize, memory: u64) -> Option<ChainAlignCache> {
+        (candidates >= 512).then(|| ChainAlignCache::for_search(memory))
     }
 
     /// Runs `work` with buffers that no other thread uses meanwhile.

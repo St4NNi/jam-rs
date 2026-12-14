@@ -643,11 +643,10 @@ fn insertion_deletion_sides() {
 
 #[test]
 fn cache_candidate_limit() {
-    let workspace = AlignStageWorkspace::default();
-    assert!(workspace.chain_cache(511).is_none());
-    assert!(workspace.cache.get().is_none());
-    assert!(workspace.chain_cache(512).is_some());
-    assert!(workspace.chain_cache(100).is_none());
+    for budget in [0, 4 << 30] {
+        assert!(AlignStageWorkspace::chain_cache(511, budget).is_none());
+        assert!(AlignStageWorkspace::chain_cache(512, budget).is_some());
+    }
 }
 
 /// A packed sequence source that sets the stop flag when it is first read after `armed`.

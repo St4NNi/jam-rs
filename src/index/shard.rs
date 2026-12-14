@@ -33,7 +33,8 @@ pub struct ContigTables {
     tables: RwLock<TableCache>,
     bytes: AtomicUsize,
     /// Raises in progress.
-    raising: AtomicUsize,
+    raising: Arc<AtomicUsize>,
+    pages: std::sync::Mutex<Vec<super::seed_file::PageCache>>,
     /// Shards opened with the tables so far, which number them.
     shards: AtomicU64,
 }
@@ -44,7 +45,8 @@ impl ContigTables {
         Self {
             tables: RwLock::new(table_cache(bytes)),
             bytes: AtomicUsize::new(bytes),
-            raising: AtomicUsize::new(0),
+            raising: Arc::default(),
+            pages: std::sync::Mutex::default(),
             shards: AtomicU64::new(0),
         }
     }
@@ -57,6 +59,11 @@ impl ContigTables {
     /// Empties the tables, so their memory is free, and keeps none until `resume`.
     fn pause(&self) {
         self.raising.fetch_add(1, Ordering::SeqCst);
+        for cache in crate::storage::lock(&self.pages).iter() {
+            // Foyer clear leaves the old byte usage in its shards.
+            let mut active = crate::storage::lock(cache);
+            *active = super::seed_file::page_cache(active.capacity());
+        }
         let empty = table_cache(self.bytes());
         drop(std::mem::replace(&mut *write(&self.tables), empty));
     }
@@ -370,6 +377,25 @@ impl Shard {
     /// The seeds file (stages 1 and 2).
     pub fn seed_file(&self) -> &SeedFile {
         &self.seeds
+    }
+
+    /// Charge the CLI page caches to the table allowance and release both on a retry.
+    pub(crate) fn reserve_pages(&mut self, room: u64) -> u64 {
+        let Some(tables) = self.tables.as_ref().filter(|_| self.is_network()) else {
+            return 0;
+        };
+        if self.seeds.page_pause.is_none() {
+            self.seeds
+                .cache_pages(room.saturating_sub(self.ram_bytes()));
+            if let Some(cache) = &self.seeds.pages {
+                self.seeds.page_pause = Some(tables.raising.clone());
+                crate::storage::lock(&tables.pages).push(cache.clone());
+            }
+        }
+        self.seeds
+            .pages
+            .as_ref()
+            .map_or(0, |cache| crate::storage::lock(cache).capacity() as u64)
     }
 
     /// The block-indexed contig table of an entry from its packed sequence file, checked against
@@ -1057,7 +1083,10 @@ mod tests {
         let mut file = LocalFile::open(local.sequence_path(0).unwrap()).unwrap();
         file.simulate_ceph();
         let source = Arc::new(Source(file, AtomicUsize::new(0), AtomicUsize::new(0)));
+        assert_eq!(shard.reserve_pages(4 << 20), 0);
         shard.files.on_ceph = true;
+        shard.network_seeds();
+        assert_eq!(shard.reserve_pages(4 << 20), 4 << 20);
         shard.files.set_sequence(0, source.clone());
         shard.prefetch_network_entries((0..4).map(|id| (id, std::iter::once(0..3000))));
         let entries: Vec<_> = (0..4).map(|id| shard.packed(id).unwrap()).collect();
@@ -1099,6 +1128,10 @@ mod tests {
         assert!(events(&shard) == expected);
         assert_eq!(source.1.load(Ordering::Relaxed), 0);
         assert_eq!(source.2.load(Ordering::Relaxed), 5);
+        let pages = shard.seeds.pages.as_ref().unwrap();
+        assert!(crate::storage::lock(pages).usage() > 0);
+        let _pause = shard.paused_tables();
+        assert_eq!(crate::storage::lock(pages).usage(), 0);
     }
 
     #[test]

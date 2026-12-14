@@ -264,7 +264,7 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     {
         storage.set_ram_load(preload, true);
     }
-    let shards = {
+    let mut shards = {
         let extra = args
             .cache
             .open_pool(if on_s3 { inputs.shards.len() } else { 0 }, pool.as_ref())?;
@@ -284,12 +284,15 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     if args.verbose > 1 {
         eprintln!("{}", plan.line());
     }
+    // A single query also reuses locator and color pages, without preloading whole files.
+    let room = preload.min(plan.tables) / shards.len().max(1) as u64;
+    let pages: u64 = shards.iter_mut().map(|s| s.shard.reserve_pages(room)).sum();
     let searchers = shards
         .iter()
         .map(|open| Searcher::new(&open.shard))
         .collect::<Result<Vec<_>, _>>()?;
     let mut sink = Sink::new(args)?;
-    storage.set_tables_bytes(plan.tables);
+    storage.set_tables_bytes(plan.tables.saturating_sub(pages));
     let local = LocalRun::new(
         args,
         hooks.shared_pass,

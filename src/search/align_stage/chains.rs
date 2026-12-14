@@ -274,7 +274,8 @@ mod tests {
             let shared = AlignStageWorkspace::default();
             let mut job =
                 ContigJob::new(&packed, 0, &prepared, &config, &rule, None, no_stop()).unwrap();
-            job.cache = shared.chain_cache(candidates);
+            let cache = AlignStageWorkspace::chain_cache(candidates, config.memory_budget);
+            job.cache = cache.as_ref();
             let mut ws = AlignmentWorkspace::default();
             let mut output = WindowOutput {
                 span: window.range(),
