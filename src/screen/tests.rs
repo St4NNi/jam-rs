@@ -824,6 +824,28 @@ fn single_pass_retention_matches_streaming_fallback() {
     assert_eq!(sum_retained.reported_contigs, sum_fallback.reported_contigs);
     assert_eq!(sum_retained.alignments, sum_fallback.alignments);
     assert_eq!(sum_retained.fragments, sum_fallback.fragments);
+    // One pool thread takes the batches read again one group of one batch at a time.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let single_cfg = ScreenConfig {
+        contig_dir: None,
+        ..fallback_cfg.clone()
+    };
+    let single = Screener::new(&shard, single_cfg).unwrap().with_pool(&pool);
+    let mut rep_single = Vec::new();
+    let sum_single = single
+        .screen_assembly(&gz_path, "assembly", no_stop(), &mut |report| {
+            rep_single.push(report);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::to_string(&rep_single).unwrap(),
+        serde_json::to_string(&rep_fallback).unwrap()
+    );
+    assert_eq!(sum_single.fragments, sum_fallback.fragments);
 
     let read_gz = |path: &Path| {
         use std::io::Read;

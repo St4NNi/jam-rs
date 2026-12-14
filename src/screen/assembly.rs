@@ -29,7 +29,6 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -53,7 +52,7 @@ impl ScreenAdmission {
         let batches = (budget / batch_bytes).clamp(1, threads.max(1) as u64);
         Self {
             retained: AtomicUsize::new(0),
-            cap: (budget / 8).min(384 << 20) as usize,
+            cap: (budget / 4).min(2 << 30) as usize,
             alignments: MemoryAdmission::new(batches),
             scratches: (batches as usize).min(MAX_CONCURRENT_BATCHES),
         }
@@ -692,61 +691,49 @@ impl<'a> Screener<'a> {
             )?;
         }
         if !missing.is_empty() {
-            let (sender, receiver) =
-                sync_channel::<(usize, Batch, FastMap<u32, Vec<u32>>, BatchSeeds)>(
-                    active_limit.min(MAX_CONCURRENT_BATCHES),
-                );
-            let missing_ref = &missing;
-            let pieces_ref = &pieces;
-            let mut seeds_slot = seeds;
+            // The feeder reads the batches again and hands them on in groups, so that no worker
+            // of the pool waits for the reader.
             let workers = active_limit.min(missing.len());
             let parallel_query = workers < threads;
-            std::thread::scope(|scope| {
-                let reader = scope.spawn(move || {
-                    read_batches(
-                        path,
-                        self.config.batch_bases,
-                        self.config.overlap(),
-                        self.config.rule.min_fragment_columns as usize,
-                        control,
-                        &mut |index, batch| {
-                            if !missing_ref.contains(&index) {
-                                return Ok(());
-                            }
-                            let Some(kept_map) =
-                                pieces_ref.get(index).filter(|kept| !kept.is_empty())
-                            else {
-                                return Ok(());
-                            };
-                            let batch_seeds = std::mem::take(&mut seeds_slot[index]);
-                            let (subset, kept_sub, sub_seeds) =
-                                kept_subset(batch, kept_map, batch_seeds);
-                            sender
-                                .send((index, subset, kept_sub, sub_seeds))
-                                .map_err(|_| Stopped::Asked.into())
-                        },
-                        None,
-                    )
-                });
-                let stream_result = {
-                    let mut incoming = receiver.into_iter();
-                    self.drain_batches(
-                        &aligner,
-                        pool,
-                        threads,
-                        workers,
-                        parallel_query,
-                        &mut incoming,
-                        &mut done,
-                    )
-                };
-                let read_result = reader
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                stream_result?;
-                read_result?;
-                Ok::<_, ScreenError>(())
-            })?;
+            let group_size = active_limit.clamp(1, MAX_CONCURRENT_BATCHES);
+            let mut group = Vec::with_capacity(group_size);
+            let drain = |group: &mut Vec<_>, done: &mut Vec<_>| {
+                let mut batches = group.drain(..);
+                self.drain_batches(
+                    &aligner,
+                    pool,
+                    threads,
+                    workers,
+                    parallel_query,
+                    &mut batches,
+                    done,
+                )
+            };
+            read_batches(
+                path,
+                self.config.batch_bases,
+                self.config.overlap(),
+                self.config.rule.min_fragment_columns as usize,
+                control,
+                &mut |index, batch| {
+                    let Some(kept_map) = (pieces.get(index))
+                        .filter(|kept| !kept.is_empty() && missing.contains(&index))
+                    else {
+                        return Ok(());
+                    };
+                    let batch_seeds = std::mem::take(&mut seeds[index]);
+                    let (batch, kept_map, batch_seeds) = kept_subset(batch, kept_map, batch_seeds);
+                    group.push((index, batch, kept_map, batch_seeds));
+                    if group.len() < group_size {
+                        return Ok(());
+                    }
+                    drain(&mut group, &mut done)
+                },
+                None,
+            )?;
+            if !group.is_empty() {
+                drain(&mut group, &mut done)?;
+            }
         }
         done.sort_unstable_by_key(|&(index, _, _)| index);
         let mut work = FragmentWork::default();
@@ -1196,7 +1183,7 @@ mod tests {
 
     #[test]
     fn retention_is_shared() {
-        let screen = ScreenAdmission::new(8, 800, 500_000);
+        let screen = ScreenAdmission::new(8, 400, 500_000);
         let first = screen.retain(90);
         {
             let second = screen.retain(100);
@@ -1210,6 +1197,6 @@ mod tests {
         assert!(!first.reserve(1));
         drop(first);
         assert!(screen.retain(100).reserve(100));
-        assert_eq!(ScreenAdmission::new(2, u64::MAX, 500_000).cap, 384 << 20);
+        assert_eq!(ScreenAdmission::new(2, u64::MAX, 500_000).cap, 2 << 30);
     }
 }
