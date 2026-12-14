@@ -116,7 +116,14 @@ impl AlignmentWorkspace {
         carry: &mut WaveCarry,
         best: &mut BestCell,
     ) -> Result<(), RebaseViolation> {
+        // A traceback fill lays out the traceback offsets of its waves as `layout_chunk` does.
+        if TRACEBACK {
+            self.wave_offsets.clear();
+        }
         if first_wave > last_wave {
+            if TRACEBACK {
+                self.wave_offsets.push(0);
+            }
             return Ok(());
         }
         let (query_len, contig_len, stride) = (pass.query.len(), pass.contig.len(), pass.stride);
@@ -126,9 +133,17 @@ impl AlignmentWorkspace {
             (first <= last).then_some((first, last))
         });
         let Some((active_first, active_last)) = active else {
+            if TRACEBACK {
+                self.wave_offsets.resize(last_wave - first_wave + 2, 0);
+            }
             self.skip_empty_waves(last_wave - first_wave + 1, carry);
             return Ok(());
         };
+        if TRACEBACK {
+            self.wave_offsets.resize(active_first - first_wave, 0);
+            self.wave_offsets.reserve(last_wave - active_first + 2);
+        }
+        let mut traced = 0usize;
         self.skip_empty_waves(active_first - first_wave, carry);
         let mut rebase = RebaseState::new(carry.base, pass.config, query_len);
         let gap_open_score = pass.config.gap_open();
@@ -146,6 +161,9 @@ impl AlignmentWorkspace {
         let (mut older_h, mut prev_h) = (false, false);
         for wave in active_first..=active_last {
             let current_range = wave_range(query_len, contig_len, pass.config, wave);
+            if TRACEBACK {
+                self.wave_offsets.push(traced);
+            }
             let mut current_h = false;
             if let Some(current_range) = current_range {
                 let store_h = gotoh && (!pass.plain_end || wave + 2 <= last_wave);
@@ -161,11 +179,10 @@ impl AlignmentWorkspace {
                         stride,
                     );
                 }
-                let wave_base = if TRACEBACK {
-                    self.wave_offsets[wave - first_wave]
-                } else {
-                    0
-                };
+                let wave_base = traced;
+                if TRACEBACK {
+                    traced += current_range.width();
+                }
                 // An i16 view of an i32 wave buffer holds the same three planes of stride cells.
                 let older_scores: &[S] = bytemuck::cast_slice(&older_buffer[..]);
                 let previous_scores: &[S] = bytemuck::cast_slice(&previous_buffer[..]);
@@ -232,6 +249,9 @@ impl AlignmentWorkspace {
             older_range = previous_range;
             previous_range = current_range;
             (older_h, prev_h) = (prev_h, current_h);
+        }
+        if TRACEBACK {
+            self.wave_offsets.resize(last_wave - first_wave + 2, traced);
         }
         carry.older = older_range;
         carry.previous = previous_range;

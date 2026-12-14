@@ -92,6 +92,8 @@ impl From<RebaseViolation> for PassStop {
 /// first without traceback.
 struct PassLayout {
     stride: usize,
+    /// The cells of the band, which a resident pass keeps one traceback cell each of.
+    cells: usize,
     checkpointed: bool,
     score_first: bool,
     checkpoint_limit: usize,
@@ -546,6 +548,7 @@ impl AlignmentWorkspace {
         }
         Ok(PassLayout {
             stride,
+            cells: total_cells,
             checkpointed: chunked || score_first,
             score_first,
             checkpoint_limit: if score_first {
@@ -581,7 +584,10 @@ impl AlignmentWorkspace {
             // SAFETY: forwarded from this function's contract.
             unsafe { self.fill_checkpointed::<VECTOR>(pass, width, &layout, &mut best)? };
         } else {
-            self.layout_chunk(query.len(), contig.len(), config, 0, last_wave)?;
+            // The fill lays out the traceback offsets of the waves.
+            if self.compact_cells.len() < layout.cells {
+                self.compact_cells.resize(layout.cells, 0);
+            }
             // SAFETY: forwarded from this function's contract.
             unsafe {
                 self.fill_waves_selected::<VECTOR, true, true>(

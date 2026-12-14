@@ -304,6 +304,35 @@ fn wave_geometry_exhaustive() {
 }
 
 #[test]
+fn fill_lays_out_offsets() {
+    let mut random = rng(0x0ff5_e7a1);
+    let mut checked = 0;
+    for case in 0..600usize {
+        let query = random_bases(&mut random, 1 + case % 131);
+        let contig = mutate(&mut random, &query, 40 + case as u64 % 7 * 60, case % 2 == 0);
+        let config = AlignmentConfig {
+            band_width: [0, 1, 3, 16, 40, 128][case % 6],
+            diagonal_offset: (case % 23) as i64 - 11,
+            ..AlignmentConfig::default()
+        };
+        for mut workspace in [AlignmentWorkspace::default(), AlignmentWorkspace::scalar()] {
+            let result = workspace.align_raw(&query, &contig, config);
+            if !matches!(result, Ok(_) | Err(AlignmentError::NoAlignment)) {
+                continue;
+            }
+            let laid = workspace.wave_offsets.clone();
+            let last = query.len() + contig.len();
+            workspace
+                .layout_chunk(query.len(), contig.len(), config, 0, last)
+                .unwrap();
+            assert_eq!(laid, workspace.wave_offsets, "case {case} {config:?}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 900, "{checked}");
+}
+
+#[test]
 fn skip_preserves_carries() {
     let range = Some(WaveRange { start: 2, end: 7 });
     let ranges = |carry: WaveCarry| {
