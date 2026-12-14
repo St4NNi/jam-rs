@@ -408,9 +408,16 @@ impl RebaseState {
     #[inline(always)]
     pub(super) fn write_pads(&self, wave: &mut [Offset16], range: WaveRange, stride: usize) {
         let zero = Offset16(zero_offset(self.base));
+        // Both pads of each plane lie inside the plane, and the three planes inside the wave.
+        assert!(WAVE_PAD + range.width() < stride && stride <= wave.len() / 3);
+        let first = wave.as_mut_ptr();
         for state in 0..3 {
-            wave[state * stride + WAVE_PAD - 1] = zero;
-            wave[state * stride + WAVE_PAD + range.width()] = zero;
+            let plane = first.wrapping_add(state * stride + WAVE_PAD);
+            // SAFETY: the assertion keeps both pads of this plane inside `wave`.
+            unsafe {
+                *plane.sub(1) = zero;
+                *plane.add(range.width()) = zero;
+            }
         }
     }
 
