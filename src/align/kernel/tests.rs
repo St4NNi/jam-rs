@@ -309,7 +309,12 @@ fn fill_lays_out_offsets() {
     let mut checked = 0;
     for case in 0..600usize {
         let query = random_bases(&mut random, 1 + case % 131);
-        let contig = mutate(&mut random, &query, 40 + case as u64 % 7 * 60, case % 2 == 0);
+        let contig = mutate(
+            &mut random,
+            &query,
+            40 + case as u64 % 7 * 60,
+            case % 2 == 0,
+        );
         let config = AlignmentConfig {
             band_width: [0, 1, 3, 16, 40, 128][case % 6],
             diagonal_offset: (case % 23) as i64 - 11,
