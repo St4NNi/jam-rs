@@ -755,30 +755,63 @@ impl<'a> Searcher<'a> {
         config: &SearchConfig,
         limit: u64,
     ) -> Vec<Option<PreparedKmers>> {
+        self.prepare_group(&[self.shard.seed_file()], queries, config, limit)
+            .remove(0)
+    }
+
+    pub(crate) fn prepare_group(
+        &self,
+        files: &[&SeedFile],
+        queries: &[(&[u8], bool)],
+        config: &SearchConfig,
+        limit: u64,
+    ) -> Vec<Vec<Option<PreparedKmers>>> {
+        let empty = || vec![vec![None; queries.len()]; files.len()];
         let pass = || {
             let start = PartStart::now();
-            let file = self.shard.seed_file();
             let plan = |query: &[u8], circular| {
                 self.searchable(query)
                     .then(|| self.plan(query.len() as u64, circular, config))
             };
-            let Some(batch) = batch_lookups(&self.seeder, file, queries, plan, limit)? else {
+            let Some(batches) = batch_lookups(&self.seeder, files, queries, plan, limit)? else {
                 if queries.len() <= 2 || limit <= batch_metadata(queries.len()) {
-                    return Ok(vec![None; queries.len()]);
+                    return Ok(empty());
                 }
                 let config = &SearchConfig {
                     threads: 0,
                     ..*config
                 };
                 let (left, right) = queries.split_at(queries.len() / 2);
-                let mut prepared = self.prepare_batch(left, config, limit / 2);
-                let used: u64 = PreparedKmers::batches(&prepared)
+                let mut prepared = self.prepare_group(files, left, config, limit / 2);
+                let used: u64 = prepared
+                    .iter()
+                    .flat_map(|part| PreparedKmers::batches(part))
                     .map(PreparedKmers::held_bytes)
                     .sum();
                 let remaining = limit.saturating_sub(if used == 0 { limit / 2 } else { used });
-                prepared.extend(self.prepare_batch(right, config, remaining));
+                for (part, more) in prepared
+                    .iter_mut()
+                    .zip(self.prepare_group(files, right, config, remaining))
+                {
+                    part.extend(more);
+                }
                 return Ok(prepared);
             };
+            let time = start.finish().share(1.0 / files.len() as f64);
+            Ok::<_, SearchError>(
+                files
+                    .iter()
+                    .zip(batches)
+                    .map(|(file, batch)| finish(file, batch, config, time))
+                    .collect(),
+            )
+        };
+        fn finish(
+            file: &SeedFile,
+            batch: super::query::BatchLookups,
+            config: &SearchConfig,
+            time: PartTime,
+        ) -> Vec<Option<PreparedKmers>> {
             let held = batch.held;
             if config.last_stage != SearchStage::Sketch {
                 file.prepare_locators(&held);
@@ -786,7 +819,7 @@ impl<'a> Searcher<'a> {
             let bits = HeldBits::new(&held);
             let mut bytes =
                 held.capacity() * size_of::<(u64, StoredSeed)>() + bits.words.capacity() * 8;
-            bytes += batch_metadata(queries.len()) as usize;
+            bytes += batch_metadata(batch.queries.len()) as usize;
             let counts: Vec<_> = batch
                 .queries
                 .iter()
@@ -802,10 +835,7 @@ impl<'a> Searcher<'a> {
                 .iter()
                 .filter(|(_, seed)| u64::from(seed.color_set.0) >= file.entry_count())
                 .count();
-            let color_bytes = limit
-                .saturating_sub(bytes as u64)
-                .min(4 << 20)
-                .min(multis as u64 * 128);
+            let color_bytes = batch.color_room.min(4 << 20).min(multis as u64 * 128);
             let seeds = Arc::new(Mutex::new(Some(Arc::new(HeldSeeds {
                 held,
                 bits,
@@ -813,22 +843,19 @@ impl<'a> Searcher<'a> {
                 colors: ColorCache::new(color_bytes),
                 bytes: bytes as u64 + color_bytes,
             }))));
-            let time = start.finish();
             let total: u64 = counts.iter().flatten().sum();
-            Ok::<_, SearchError>(
-                counts
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, count)| {
-                        count.map(|count| PreparedKmers {
-                            seeds: Arc::clone(&seeds),
-                            index,
-                            time: time.share(count as f64 / total.max(1) as f64),
-                        })
+            counts
+                .into_iter()
+                .enumerate()
+                .map(|(index, count)| {
+                    count.map(|count| PreparedKmers {
+                        seeds: Arc::clone(&seeds),
+                        index,
+                        time: time.share(count as f64 / total.max(1) as f64),
                     })
-                    .collect(),
-            )
-        };
+                })
+                .collect()
+        }
         let prepared = match config.threads {
             0 if rayon::current_thread_index().is_some() => pass(),
             threads => rayon::ThreadPoolBuilder::new()
@@ -837,7 +864,7 @@ impl<'a> Searcher<'a> {
                 .map_err(SearchError::from)
                 .and_then(|pool| pool.install(pass)),
         };
-        prepared.unwrap_or_else(|_| queries.iter().map(|_| None).collect())
+        prepared.unwrap_or_else(|_| empty())
     }
 
     /// Searches `query` and sends an event into `events` each time an entry changes its state;
@@ -2558,6 +2585,47 @@ mod tests {
         let (_, events) = search_with(&split, &query, false, &config, false);
         assert_eq!(events, expected);
         assert_eq!(shard.seed_file().locator_bucket_reads(), reads);
+    }
+
+    #[test]
+    fn shared_batch_events() {
+        use crate::test_support::{gated_shard, no_stop, search_config};
+        let mut random = rng(301);
+        let bases: Vec<_> = (0..4).map(|_| random_bases(&mut random, 180)).collect();
+        let dirs: Vec<_> = (0..4).map(|_| tempfile::tempdir().unwrap()).collect();
+        let shards: Vec<_> = dirs
+            .iter()
+            .zip(&bases)
+            .map(|(dir, query)| gated_shard(dir.path(), &[vec![query.clone()]]))
+            .collect();
+        let files: Vec<_> = shards.iter().map(Shard::seed_file).collect();
+        let queries: Vec<_> = bases.iter().map(|q| (q.as_slice(), false)).collect();
+        let mut config = search_config(1);
+        config.rule.min_identity = 0.8;
+        let first = Searcher::new(&shards[0]).unwrap();
+        let limit = 32 << 20;
+        let repeated = first.prepare_batch(&vec![queries[0]; 1033], &config, limit);
+        assert!(repeated.iter().all(Option::is_some));
+        assert_eq!(PreparedKmers::batches(&repeated).count(), 1);
+        for width in [1, 2, 4] {
+            let group = first.prepare_group(&files[..width], &queries, &config, limit);
+            assert_eq!(group.len(), width);
+            for (shard, batch) in shards.iter().zip(group) {
+                let searcher = Searcher::new(shard).unwrap();
+                for (&(query, circular), item) in queries.iter().zip(batch) {
+                    assert!(item.is_some());
+                    let run = |prepared| {
+                        let (tx, rx) = std::sync::mpsc::sync_channel(16);
+                        let parts = (prepared, None, BatchParts::default());
+                        searcher
+                            .search_prepared(query, circular, &config, no_stop(), &tx, parts)
+                            .unwrap();
+                        rx.try_iter().collect::<Vec<_>>()
+                    };
+                    assert!(run(item) == run(None));
+                }
+            }
+        }
     }
 
     #[test]

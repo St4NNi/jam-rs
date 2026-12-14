@@ -319,7 +319,7 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     let incomplete = each_batch(
         inputs.query,
         budget,
-        |seq| local.shared_pass_lookups(seq),
+        |seq| local.batch_cost(seq),
         |batch, shares| {
             local.search_batch(
                 batch,
@@ -418,21 +418,15 @@ impl<'a> LocalRun<'a> {
         self.names.get(shard)?.get(name).copied()
     }
 
-    fn shared_pass_lookups(&self, sequence: &[u8]) -> Option<u64> {
+    fn batch_cost(&self, sequence: &[u8]) -> Option<u64> {
         let length = sequence.len() as u64;
         let benefits = |searcher: &Searcher<'_>| {
             searcher.shares_lookups(length, self.args.circular, &self.config)
         };
-        // One shard can trigger the pass, but all shards prepare keys and keep their results.
-        (self.shared_pass || self.searchers.iter().any(benefits)).then(|| {
-            self.searchers.iter().fold(0u64, |total, searcher| {
-                total.saturating_add(searcher.filtered_bound(
-                    length,
-                    self.args.circular,
-                    &self.config,
-                ))
-            })
-        })
+        // Queue the window index and per-shard metadata in 32-byte units. The pass
+        // charges actual filtered keys and splits only when they exceed the remaining room.
+        (self.shared_pass || self.searchers.iter().any(benefits))
+            .then_some(2 * length + 8 * self.searchers.len() as u64)
     }
 
     fn max_lookups(&self, sequence: &[u8]) -> u64 {
@@ -595,32 +589,41 @@ impl<'a> LocalRun<'a> {
             .map(|(_, sequence)| (sequence.as_slice(), self.args.circular))
             .collect();
         let mut remaining = self.plan.batch;
-        let mut prepared = Vec::with_capacity(self.searchers.len());
+        let mut prepared = vec![Vec::new(); self.searchers.len()];
         let mut seeds = Vec::new();
+        let mut groups = vec![Vec::new(); self.searchers.len()];
+        for (index, &first) in self.first_of.iter().enumerate() {
+            groups[first].push(index);
+        }
+        groups.retain(|group| !group.is_empty());
         let parallel = self.pool.is_some() && self.shards.iter().any(|open| open.shard.is_remote());
         let width = if parallel { self.at_once.max(1) } else { 1 };
-        for group in self.searchers.chunks(width) {
-            let limit = remaining / group.len() as u64;
-            let make = |searcher: &Searcher<'_>| {
+        for wave in groups.chunks(width) {
+            let limit = remaining / wave.len() as u64;
+            let make = |group: &Vec<usize>| {
                 if shares && batch.len() > 1 && limit > 0 {
-                    searcher.prepare_batch(&pairs, &self.config, limit)
+                    let files: Vec<_> = group
+                        .iter()
+                        .map(|&i| self.searchers[i].shard().seed_file())
+                        .collect();
+                    self.searchers[group[0]].prepare_group(&files, &pairs, &self.config, limit)
                 } else {
-                    vec![None; batch.len()]
+                    vec![vec![None; batch.len()]; group.len()]
                 }
             };
             let results: Vec<_> = install(self.pool, || {
-                if group.len() > 1 {
-                    group.par_iter().map(make).collect()
+                if wave.len() > 1 {
+                    wave.par_iter().map(make).collect()
                 } else {
-                    group.iter().map(make).collect()
+                    wave.iter().map(make).collect()
                 }
             });
-            for keys in results {
+            for (&index, keys) in wave.iter().flatten().zip(results.into_iter().flatten()) {
                 for shared in PreparedKmers::batches(&keys) {
                     remaining = remaining.saturating_sub(shared.held_bytes());
                     seeds.push(Some(shared.clone()));
                 }
-                prepared.push(keys);
+                prepared[index] = keys;
             }
         }
         // A group can abandon any suffix. Its solo retries still need the same seed handles.
@@ -884,7 +887,7 @@ fn each_query(
     }
 }
 
-/// Allow 24 bytes for growing and sorting a filtered key and 8 for scratch and sparse hits.
+/// Queue admission uses 32-byte units for the window index and query metadata.
 fn batch_keys(bytes: u64) -> u64 {
     bytes / 32
 }
@@ -902,10 +905,7 @@ fn multiple_queries(path: &Path) -> bool {
 
 /// Calls `search` with batches of query records (name, the first word of the id, and bases), in
 /// file order, and whether they share a lookup pass, and sums the incomplete queries it returns.
-/// A batch holds queries whose estimated filtered lookups sum to at most the keys
-/// of `budget`, or queries without a pass (`lookups` gives `None`), and in both cases of at most
-/// its bases together, or one query; with no keys every query is alone. Fails on a file without
-/// records.
+/// Bound queued bases and metadata separately from the filtered keys in the shared pass.
 fn each_batch(
     path: &Path,
     (budget, bases): (u64, u64),
@@ -1591,8 +1591,7 @@ mod tests {
         }
     }
 
-    /// A batch holds the distinct keys that its share of the plan holds at 32 bytes each, more
-    /// with more RAM, and no more than fit in that share.
+    /// Admission units grow with the batch share of the memory plan.
     #[test]
     fn batch_keys_by_ram() {
         let gib = 1u64 << 30;
@@ -1631,8 +1630,7 @@ mod tests {
         let length = query.len() as u64;
         assert!(!searchers[0].shares_lookups(length, false, &config));
         assert!(searchers[1].shares_lookups(length, false, &config));
-        let bound = searchers[0].filtered_bound(length, false, &config);
-        assert_eq!(run.shared_pass_lookups(&query), Some(2 * bound));
+        assert_eq!(run.batch_cost(&query), Some(2 * length + 16));
     }
 
     /// The arguments of `jam search` on `shard` and `queries` with `threads`, written to `out`.

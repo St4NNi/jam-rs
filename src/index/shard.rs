@@ -314,6 +314,8 @@ impl Shard {
             SeedLoad::Stream => false,
         } {
             seeds.index_colors(options.ram_budget.saturating_sub(load.ram_bytes));
+        } else if !files.is_remote() && (!options.network_only || files.on_ceph) {
+            seeds.cache_pages(options.ram_budget.saturating_sub(load.ram_bytes));
         }
         // Only whole-file anonymous copies are immutable. Neither tmpfs nor a file mmap qualifies.
         let mut verified = vec![None; manifest.sequence_files.len()];

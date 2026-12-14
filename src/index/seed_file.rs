@@ -653,6 +653,7 @@ pub struct SeedFile {
     color_reads: AtomicU64,
     locators: Option<PartTable>,
     overflow_locators: Option<PartTable>,
+    pages: Option<foyer::Cache<u64, Arc<[u8]>>>,
     locator_pages: VerifiedSection,
     overflow_locator_pages: VerifiedSection,
     cold_locators: AtomicU64,
@@ -886,6 +887,7 @@ impl SeedFile {
             color_reads: AtomicU64::new(0),
             locators,
             overflow_locators,
+            pages: None,
             locator_pages: VerifiedSection::new(locator_page_crcs),
             overflow_locator_pages: VerifiedSection::new(overflow_locator_page_crcs),
             cold_locators: AtomicU64::new(0),
@@ -1318,6 +1320,21 @@ impl SeedFile {
             hint,
             |index, bytes| visit(buckets[index], SketchBucket::decode(bytes, check_bits)?),
         )
+    }
+
+    pub(super) fn cache_pages(&mut self, room: u64) {
+        let bytes = room.min(64 << 20) as usize;
+        if bytes >= 16 * ((1 << self.page_bits) + 128)
+            && self.source.read_cost() != ReadCost::Request
+            && !self.source.with_mapped(0, 1, &mut |_| {})
+        {
+            self.pages = Some(
+                foyer::CacheBuilder::new(bytes)
+                    .with_shards(16)
+                    .with_weighter(|_: &u64, page: &Arc<[u8]>| page.len() + 128)
+                    .build(),
+            );
+        }
     }
 
     pub(crate) fn locator_cost(&self) -> ReadCost {
@@ -2127,7 +2144,72 @@ impl SeedFile {
                 .source
                 .prefers_batched_reads(section.start, section.end - section.start);
 
-        let mark = |page| {
+        let pages = self.pages.as_ref().filter(|_| {
+            cost != ReadCost::Request
+                && !std::ptr::eq(check, &self.sketch_pages)
+                && !std::ptr::eq(check, &self.overflow_sketch_pages)
+        });
+        let store = |page: usize, data: &[u8]| {
+            if let Some(cache) = pages {
+                let at = section.start + ((page as u64) << self.page_bits);
+                cache.insert(at, Arc::from(data));
+            }
+        };
+        let read_batch = |ranges: &mut [(u64, &mut [u8])]| {
+            let Some(cache) = pages else {
+                return self.source.read_ranges_at(ranges);
+            };
+            let mut missing = Vec::new();
+            for (start, bytes) in ranges {
+                let mut tail = &mut bytes[..];
+                let mut from = *start;
+                let end = from + tail.len() as u64;
+                let mut at = from;
+                while at < end {
+                    let page = (at - section.start) >> self.page_bits;
+                    let base = section.start + (page << self.page_bits);
+                    let stop = (base + page_bytes).min(end);
+                    if let Some(hit) = cache.get(&base) {
+                        let (before, rest) = tail.split_at_mut((at - from) as usize);
+                        if !before.is_empty() {
+                            missing.push((from, before));
+                        }
+                        let (target, rest) = rest.split_at_mut((stop - at) as usize);
+                        target.copy_from_slice(
+                            &hit.value()[(at - base) as usize..(stop - base) as usize],
+                        );
+                        tail = rest;
+                        from = stop;
+                    }
+                    at = stop;
+                }
+                if !tail.is_empty() {
+                    missing.push((from, tail));
+                }
+            }
+            if !missing.is_empty() {
+                self.source.read_ranges_at(&mut missing)?;
+                // Refill evicted pages from the immutable file. Cold pages enter after CRC.
+                for (at, data) in missing {
+                    if !(at - section.start).is_multiple_of(page_bytes) {
+                        continue;
+                    }
+                    let first = ((at - section.start) >> self.page_bits) as usize;
+                    for (i, part) in data.chunks(page_bytes as usize).enumerate() {
+                        let start = at + i as u64 * page_bytes;
+                        if check.verified.is_verified(first + i)
+                            && part.len() as u64 == page_bytes.min(section.end - start)
+                        {
+                            store(first + i, part);
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let mark = |page, data: &[u8]| {
+            store(page, data);
             if check.verified.mark_verified(page)
                 && cost == ReadCost::Network
                 && (std::ptr::eq(check, &self.locator_pages)
@@ -2144,7 +2226,7 @@ impl SeedFile {
                         return Err(IndexError::format("seeds bucket start table"));
                     }
                     if cost != ReadCost::Request {
-                        mark(page);
+                        mark(page, bytes);
                     }
                 }
                 Ok(())
@@ -2290,7 +2372,7 @@ impl SeedFile {
                             at = end;
                         }
                     }
-                    self.source.read_ranges_at(&mut io_ranges)?;
+                    read_batch(&mut io_ranges)?;
                 }
                 for (offset_in_window, s_idx) in (window_start..window_end).enumerate() {
                     let span = &spans[s_idx];
@@ -2316,7 +2398,7 @@ impl SeedFile {
                                     {
                                         return Err(IndexError::format("seeds bucket start table"));
                                     }
-                                    mark(page);
+                                    mark(page, page_slice);
                                 }
                             }
                             while next_index < range_index {
@@ -2506,7 +2588,7 @@ impl SeedFile {
                                     {
                                         return Err(IndexError::format("seeds bucket start table"));
                                     }
-                                    mark(page);
+                                    mark(page, page_slice);
                                 }
                             }
                         }
@@ -2584,7 +2666,7 @@ impl SeedFile {
                 if buffer.len() < batch_bytes {
                     buffer.resize(batch_bytes, 0);
                 }
-                if batch.len() == 1 && cost != ReadCost::Network {
+                if batch.len() == 1 && cost != ReadCost::Network && pages.is_none() {
                     self.source
                         .read_exact_at(batch[0].0.start, &mut buffer[..batch_bytes])?;
                 } else {
@@ -2596,7 +2678,7 @@ impl SeedFile {
                         rem = tail;
                         io_ranges.push((joined.start, head));
                     }
-                    self.source.read_ranges_at(&mut io_ranges)?;
+                    read_batch(&mut io_ranges)?;
                 }
                 let mut offset_in_buf = 0usize;
                 for (joined, members) in batch {
@@ -3221,6 +3303,43 @@ mod tests {
         check.verified.mark_verified(3);
         file.hint_cold(&section, &check, std::iter::once(section.clone()));
         assert!(reads.hints.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn verified_pages_reused() {
+        let (mut file, reads) = network_reads();
+        let page = 1u64 << file.page_bits;
+        file.cache_pages(16 << 20);
+        file.locator_pages = VerifiedSection::new(
+            (0..3)
+                .map(|id| crc32fast::hash(&vec![id; page as usize]))
+                .collect(),
+        );
+        let run = |ranges: &[Range<u64>]| {
+            file.read_checked_ranges(
+                &(0..3 * page),
+                &file.locator_pages,
+                ranges,
+                &[],
+                "locator",
+                false,
+                |i, bytes| {
+                    assert_eq!(bytes[0], (ranges[i].start / page) as u8);
+                    Ok(())
+                },
+            )
+            .unwrap();
+            std::mem::take(&mut *reads.batches.lock().unwrap())
+        };
+        let ranges = [0..page, page..2 * page, 2 * page..3 * page];
+        assert!(!run(&ranges[..2]).is_empty());
+        assert_eq!(run(&ranges), ranges[2..]);
+        assert!(run(&ranges).is_empty());
+        let pages = file.pages.as_ref().unwrap();
+        pages.remove(&page);
+        assert_eq!(run(&ranges), ranges[1..2]);
+        assert!(run(&ranges).is_empty());
+        assert!(pages.usage() <= pages.capacity());
     }
 
     #[test]

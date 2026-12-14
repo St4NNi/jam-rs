@@ -485,7 +485,7 @@ fn scanned<'a>(seeder: &Seeder, query: &'a [u8], circular: bool) -> (Cow<'a, [u8
     (scanned, exact)
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct SharedBatch {
     pub kept: Vec<(u64, u32)>,
     pub exact: u64,
@@ -495,6 +495,7 @@ pub(super) struct SharedBatch {
 }
 
 pub(super) struct BatchLookups {
+    pub color_room: u64,
     pub held: Vec<(u64, StoredSeed)>,
     pub queries: Vec<Option<SharedBatch>>,
     #[cfg(test)]
@@ -514,7 +515,7 @@ pub(super) fn batch_metadata(queries: usize) -> u64 {
 struct Windows<'a> {
     queries: &'a [(&'a [u8], bool)],
     seeder: &'a Seeder,
-    file: &'a SeedFile,
+    files: &'a [&'a SeedFile],
     offsets: Vec<(u32, u8)>,
     occurrences: Vec<Occurrence>,
     wave: usize,
@@ -524,16 +525,16 @@ struct Windows<'a> {
 /// for both passes, including any circular suffix.
 pub(super) fn batch_lookups(
     seeder: &Seeder,
-    file: &SeedFile,
+    files: &[&SeedFile],
     queries: &[(&[u8], bool)],
     plan: impl Fn(&[u8], bool) -> Option<LookupPlan>,
     bytes: u64,
-) -> Result<Option<BatchLookups>, SearchError> {
+) -> Result<Option<Vec<BatchLookups>>, SearchError> {
     let positions = queries
         .iter()
         .map(|(query, _)| query.len() as u64)
         .sum::<u64>();
-    let metadata = batch_metadata(queries.len());
+    let metadata = batch_metadata(queries.len()).saturating_mul(files.len() as u64);
     let index = size_of::<WindowEntry>() + size_of::<Occurrence>() + size_of::<(u32, u8)>();
     let fixed = metadata.saturating_add(positions.saturating_mul(index as u64));
     if queries.len() > u32::MAX as usize || positions > u64::from(u32::MAX) || fixed >= bytes {
@@ -567,7 +568,7 @@ pub(super) fn batch_lookups(
     let mut windows = Windows {
         queries,
         seeder,
-        file,
+        files,
         offsets: Vec::with_capacity(sorted.len() + 1),
         occurrences: Vec::with_capacity(sorted.len()),
         wave: 1,
@@ -596,7 +597,9 @@ pub(super) fn batch_lookups(
     if room <= 8 {
         return Ok(None);
     }
-    file.prepare_pairs(pair_windows as u64);
+    for file in files {
+        file.prepare_pairs(pair_windows as u64);
+    }
     windows.collect(results, unique, fanout, room)
 }
 
@@ -606,7 +609,7 @@ impl Windows<'_> {
         &self.occurrences[start..self.offsets[index + 1].0 as usize]
     }
 
-    fn emit(&self, index: usize, held: Option<&[(u64, StoredSeed)]>) -> (Vec<u64>, MadeLookups) {
+    fn emit(&self, index: usize, held: Option<&[BatchLookups]>) -> (Vec<u64>, MadeLookups) {
         let (id, position) = self.starts(index)[0];
         let (bases, circular) = self.queries[id as usize];
         let k = self.seeder.scheme().k;
@@ -623,15 +626,15 @@ impl Windows<'_> {
         let mode = self.offsets[index].1 as usize;
         let mut keys = Vec::with_capacity(lookups_per_position(k)[mode] as usize);
         let mut made = MadeLookups::default();
-        let empty = |window: &QueryWindow| self.file.rejects_window(window, mode);
+        let filter = LookupFilter::AnyOverflow(self.files);
+        let empty = |window: &QueryWindow| filter.rejects_window(window, mode);
         made.all = self
             .seeder
             .emit_lookups(source, mode, mode == 3, empty, |raw, overflow| {
                 made.main += u64::from(!overflow);
                 let key = tagged_key(overflow, raw);
-                if (!overflow || self.file.may_hold_key(key))
-                    && held
-                        .is_none_or(|held| held.binary_search_by_key(&key, |item| item.0).is_ok())
+                if (!overflow || self.files.iter().any(|file| file.may_hold_key(key)))
+                    && held.is_none_or(|held| held.iter().any(|batch| batch.contains(key)))
                 {
                     keys.push(key);
                 }
@@ -641,7 +644,7 @@ impl Windows<'_> {
 
     fn visit(
         &self,
-        held: Option<&[(u64, StoredSeed)]>,
+        held: Option<&[BatchLookups]>,
         mut visit: impl FnMut(usize, Vec<u64>, MadeLookups) -> bool,
     ) -> bool {
         let count = self.offsets.len() - 1;
@@ -665,7 +668,7 @@ impl Windows<'_> {
         unique: u64,
         fanout: u64,
         room: u64,
-    ) -> Result<Option<BatchLookups>, SearchError> {
+    ) -> Result<Option<Vec<BatchLookups>>, SearchError> {
         // Growth and radix sorting can together require three slots per input.
         let pair = size_of::<(u64, u32)>() as u64;
         let record = size_of::<(u64, StoredSeed)>() as u64;
@@ -676,7 +679,26 @@ impl Windows<'_> {
             return Ok(None);
         }
         let retained = (unique + fanout) * 3 * pair < available;
-        let (mut pairs, mut keys) = (Vec::new(), Vec::new());
+        let mut pairs = Vec::new();
+        // Sparse passes only need keys. Reserve once and sort in place when radix scratch
+        // would exceed the limit. Leave at least a ninth of the space for matching records.
+        let capacity = if retained {
+            0
+        } else {
+            unique.min(available / 9)
+        };
+        let mut keys = Vec::new();
+        if keys.try_reserve_exact(capacity as usize).is_err() {
+            return Ok(None);
+        }
+        let compact = |keys: &mut Vec<u64>| {
+            if (keys.capacity() + keys.len()) as u64 * 8 > available {
+                keys.par_sort_unstable();
+            } else {
+                crate::radix::sort_u64(keys);
+            }
+            keys.dedup();
+        };
         if !self.visit(None, |index, piece, made| {
             for &(id, _) in self.starts(index) {
                 if let Some(query) = &mut queries[id as usize] {
@@ -686,10 +708,9 @@ impl Windows<'_> {
             if retained {
                 pairs.extend(piece.into_iter().map(|key| (key, index as u32)));
             } else {
-                let fits = |count: usize| (count + piece.len()) as u64 * 24 < available;
+                let fits = |count: usize| count + piece.len() <= capacity as usize;
                 if !fits(keys.len()) {
-                    crate::radix::sort_u64(&mut keys);
-                    keys.dedup();
+                    compact(&mut keys);
                     if !fits(keys.len()) {
                         return false;
                     }
@@ -700,22 +721,39 @@ impl Windows<'_> {
         }) {
             return Ok(None);
         }
-        let budget = available - pairs.capacity() as u64 * pair - keys.capacity() as u64 * 8;
-        let found = if retained {
+        if retained {
             crate::radix::sort_pairs(&mut pairs);
-            held_within(self.file, &pairs, |item| item.0, budget)?
         } else {
-            crate::radix::sort_u64(&mut keys);
-            keys.dedup();
-            held_within(self.file, &keys, |&key| key, budget)?
-        };
-        drop(keys);
-        let Some(held) = found else {
-            return Ok(None);
-        };
-        let mut remaining = room
-            .saturating_sub(held.len() as u64 * (record + 4) + 8 + pairs.capacity() as u64 * pair);
-        let mut scatter = |index: usize, key| {
+            compact(&mut keys);
+            if keys.len() <= keys.capacity() / 8 {
+                keys.shrink_to_fit();
+            }
+        }
+        let mut budget = available - pairs.capacity() as u64 * pair - keys.capacity() as u64 * 8;
+        let mut batches = Vec::with_capacity(self.files.len());
+        let mut remaining = room.saturating_sub(pairs.capacity() as u64 * pair);
+        for &file in self.files {
+            let found = if retained {
+                held_within(file, &pairs, |item| item.0, budget)?
+            } else {
+                held_within(file, &keys, |&key| key, budget)?
+            };
+            let Some(held) = found else { return Ok(None) };
+            let used = held.capacity() as u64 * record;
+            budget = budget.saturating_sub(used);
+            remaining = remaining.saturating_sub(used + held.len() as u64 * 4 + 8);
+            batches.push(BatchLookups {
+                color_room: 0,
+                held,
+                queries: queries.clone(),
+                #[cfg(test)]
+                retained,
+                #[cfg(test)]
+                unique,
+            });
+        }
+        drop((queries, keys));
+        let mut scatter = |queries: &mut [Option<SharedBatch>], index: usize, key| {
             for &(id, position) in self.starts(index) {
                 let Some(query) = &mut queries[id as usize] else {
                     continue;
@@ -734,30 +772,51 @@ impl Windows<'_> {
             }
             true
         };
-        let fits = if retained {
-            let mut remaining = held.as_slice();
-            pairs.into_iter().all(|(key, index)| {
-                held_seed(&mut remaining, key).is_none() || scatter(index as usize, key)
-            })
+        if retained {
+            for batch in &mut batches {
+                let mut held = batch.held.as_slice();
+                for &(key, index) in &pairs {
+                    if held_seed(&mut held, key).is_some()
+                        && !scatter(&mut batch.queries, index as usize, key)
+                    {
+                        return Ok(None);
+                    }
+                }
+            }
         } else {
-            self.visit(Some(&held), |index, piece, _| {
-                piece.into_iter().all(|key| scatter(index, key))
-            })
-        };
-        if !fits {
-            return Ok(None);
+            let mut outputs: Vec<_> = batches
+                .iter_mut()
+                .map(|b| std::mem::take(&mut b.queries))
+                .collect();
+            if !self.visit(Some(&batches), |index, piece, _| {
+                piece.into_iter().all(|key| {
+                    batches.iter().zip(&mut outputs).all(|(batch, output)| {
+                        batches.len() > 1 && !batch.contains(key) || scatter(output, index, key)
+                    })
+                })
+            }) {
+                return Ok(None);
+            }
+            for (batch, output) in batches.iter_mut().zip(outputs) {
+                batch.queries = output;
+            }
         }
-        for query in queries.iter_mut().flatten() {
+        for query in batches
+            .iter_mut()
+            .flat_map(|b| b.queries.iter_mut().flatten())
+        {
             query.kept.sort_unstable();
         }
-        Ok(Some(BatchLookups {
-            held,
-            queries,
-            #[cfg(test)]
-            retained,
-            #[cfg(test)]
-            unique,
-        }))
+        for batch in &mut batches {
+            batch.color_room = remaining / self.files.len() as u64;
+        }
+        Ok(Some(batches))
+    }
+}
+
+impl BatchLookups {
+    fn contains(&self, key: u64) -> bool {
+        self.held.binary_search_by_key(&key, |item| item.0).is_ok()
     }
 }
 
@@ -1293,13 +1352,14 @@ mod tests {
                 let run = |limit| {
                     batch_lookups(
                         &seeder,
-                        shard.seed_file(),
+                        &[shard.seed_file()],
                         &queries,
                         |_, _| Some(plan),
                         limit,
                     )
                     .unwrap()
                     .unwrap()
+                    .remove(0)
                 };
                 let sparse = run(bytes);
                 assert!(!sparse.retained && sparse.unique * 56 > bytes);
@@ -1349,7 +1409,11 @@ mod tests {
             .build()
             .unwrap();
         pool.install(|| {
-            let run = |bytes| batch_lookups(&seeder, file, &batch, plan, bytes).unwrap();
+            let run = |bytes| {
+                batch_lookups(&seeder, &[file], &batch, plan, bytes)
+                    .unwrap()
+                    .map(|mut all| all.remove(0))
+            };
             assert!(run(4096).is_none());
             let saved = run(u64::MAX).unwrap();
             let replayed = run(32 << 20).unwrap();
