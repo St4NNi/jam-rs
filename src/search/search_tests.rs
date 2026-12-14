@@ -1034,6 +1034,35 @@ fn mosaic_pieces_kept() {
 }
 
 #[test]
+fn page_sizes_match() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let query = random_bases(&mut rng(48), QUERY_LENGTH);
+    let inputs = write_entries(root, &[vec![query.clone()], vec![query.clone()]]);
+    let search = |page_bits, locator_page_bits| {
+        let output = root.join(format!("index-{page_bits}.jam"));
+        let mut options = build_options(root, 2);
+        options.parameters.scheme = SeedScheme::default();
+        options.parameters.page_bits = page_bits;
+        options.parameters.locator_page_bits = locator_page_bits;
+        build_shard(&inputs, &output, &options).unwrap();
+        let shard = Shard::open(&output).unwrap();
+        let params = shard.manifest().parameters;
+        assert_eq!(
+            (params.page_bits, params.locator_page_bits),
+            (page_bits, locator_page_bits)
+        );
+        let (summary, events) =
+            search_events(&shard, &query, false, &config(SearchStage::Align), false);
+        assert_eq!(summary.align.confirmed_entries, 2);
+        (without_times(summary), events)
+    };
+    let expected = search(16, 16);
+    assert_eq!(search(12, 14), expected);
+    assert_eq!(search(10, 8), expected);
+}
+
+#[test]
 fn overflow_pairs_match() {
     let directory = tempfile::tempdir().unwrap();
     let scheme = SeedScheme::default();

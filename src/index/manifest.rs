@@ -28,8 +28,10 @@ pub struct Parameters {
     pub bin_bits: u8,
     /// Sketch buckets, as a power of two; the build chooses them from the shard size.
     pub bucket_bits: u8,
-    /// Bytes of a page of the seeds file, as a power of two; no bucket crosses a page.
+    /// Bytes per sketch or color page, as a power of two.
     pub page_bits: u8,
+    /// Bytes per locator page, as a power of two.
+    pub locator_page_bits: u8,
     /// How seed keys are built from k-mers (`EXACT_REVERSIBLE`).
     pub key_kind: u8,
     /// The kind of the overflow filter (`SPLIT_BLOOM`).
@@ -44,7 +46,8 @@ impl Default for Parameters {
             scheme: SeedScheme::default(),
             bin_bits: 14,
             bucket_bits: 24,
-            page_bits: 16,
+            page_bits: 12,
+            locator_page_bits: 14,
             key_kind: EXACT_REVERSIBLE,
             filter_kind: SPLIT_BLOOM,
             filter_bits: FILTER_BITS,
@@ -70,7 +73,9 @@ impl Parameters {
                 "bucket bits must be {MIN_BUCKET_BITS} to {MAX_BUCKET_BITS}"
             )));
         }
-        if !PAGE_BITS.contains(&u32::from(self.page_bits)) {
+        if !PAGE_BITS.contains(&u32::from(self.page_bits))
+            || !PAGE_BITS.contains(&u32::from(self.locator_page_bits))
+        {
             return Err(IndexError::Input("pages must be 64 bytes to 64 KiB".into()));
         }
         let encoding = (self.key_kind, self.filter_kind, self.filter_bits);
@@ -507,6 +512,10 @@ mod tests {
             },
             Parameters {
                 bucket_bits: 29,
+                ..parameters
+            },
+            Parameters {
+                locator_page_bits: 5,
                 ..parameters
             },
             Parameters {

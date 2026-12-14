@@ -106,6 +106,12 @@ struct BuildArgs {
     /// of fragmented assemblies [default: 14]
     #[arg(long, value_name = "B", value_parser = clap::value_parser!(u8).range(Parameters::BIN_BITS_RANGE))]
     bin_bits: Option<u8>,
+    /// Bytes per sketch and color page as a power of two, 6 to 16
+    #[arg(long, default_value_t = Parameters::default().page_bits, value_parser = clap::value_parser!(u8).range(6..=16))]
+    page_bits: u8,
+    /// Bytes per locator page as a power of two, 6 to 16
+    #[arg(long, default_value_t = Parameters::default().locator_page_bits, value_parser = clap::value_parser!(u8).range(6..=16))]
+    locator_page_bits: u8,
 }
 
 /// The options of `jam index reshard`.
@@ -456,6 +462,8 @@ fn build_options(args: &BuildArgs, threads: usize, temp_dir: PathBuf) -> BuildOp
         parameters.scheme.gate_ranks = gate_ranks;
     }
     parameters.bin_bits = args.bin_bits.unwrap_or(parameters.bin_bits);
+    parameters.page_bits = args.page_bits;
+    parameters.locator_page_bits = args.locator_page_bits;
     BuildOptions {
         parameters,
         bucket_bits: None,
@@ -564,6 +572,32 @@ mod tests {
         assert_eq!(parse(Some("12")).unwrap(), 12);
         for bad in ["3", "21"] {
             assert!(parse(Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn page_bits_parsed() {
+        let parse = |extra: &[&str]| {
+            let words = ["jam", "index", "build", "-o", "x.jam", "a.fa"];
+            let Command::Index(args) = Cli::try_parse_from(words.iter().chain(extra))?.command
+            else {
+                panic!();
+            };
+            let IndexCommand::Build(build) = args.command else {
+                panic!();
+            };
+            let params = build_options(&build, 1, PathBuf::new()).parameters;
+            Ok::<_, clap::Error>((params.page_bits, params.locator_page_bits))
+        };
+        assert_eq!(parse(&[]).unwrap(), (12, 14));
+        assert_eq!(
+            parse(&["--page-bits", "16", "--locator-page-bits", "6"]).unwrap(),
+            (16, 6)
+        );
+        for flag in ["--page-bits", "--locator-page-bits"] {
+            for bad in ["5", "17"] {
+                assert!(parse(&[flag, bad]).is_err());
+            }
         }
     }
 

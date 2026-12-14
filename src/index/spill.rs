@@ -261,6 +261,7 @@ impl SeedSpill {
             overflow_bucket_bits,
             widths,
             page_bits: u32::from(parameters.page_bits),
+            locator_page_bits: u32::from(parameters.locator_page_bits),
             gate_ranks: parameters.scheme.gate_ranks,
             entries,
             locators,

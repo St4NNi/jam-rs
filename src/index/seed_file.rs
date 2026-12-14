@@ -60,6 +60,7 @@ pub(crate) const KEY_KIND_AT: usize = GATE_RANKS_AT + 2;
 pub(crate) const FILTER_KIND_AT: usize = GATE_RANKS_AT + 3;
 pub(crate) const FILTER_BITS_AT: usize = GATE_RANKS_AT + 4;
 pub(crate) const OVERFLOW_KEY_AT: usize = GATE_RANKS_AT + 5;
+pub(crate) const LOCATOR_BITS_AT: usize = OVERFLOW_KEY_AT + 1;
 /// The bits that the keys of a tier may have.
 pub(crate) const KEY_WIDTHS: std::ops::RangeInclusive<u32> = 8..=64;
 /// Seed keys are exact, reversible codes of canonical k-mers, as `Seeder` builds them.
@@ -606,14 +607,19 @@ impl VerifiedPages {
 
 /// Page CRC-32 directory and lock-free verified-page cache for one page-checked section.
 struct VerifiedSection {
+    page_bits: u32,
     crcs: Vec<u32>,
     verified: VerifiedPages,
 }
 
 impl VerifiedSection {
-    fn new(crcs: Vec<u32>) -> Self {
+    fn new(page_bits: u32, crcs: Vec<u32>) -> Self {
         let verified = VerifiedPages::new(crcs.len());
-        Self { crcs, verified }
+        Self {
+            page_bits,
+            crcs,
+            verified,
+        }
     }
 }
 
@@ -635,7 +641,6 @@ pub struct SeedFile {
     overflow_bucket_bits: u32,
     /// Bits of the keys of each tier.
     widths: KeyWidths,
-    page_bits: u32,
     entries: u64,
     main_seeds: u64,
     overflow_seeds: u64,
@@ -702,6 +707,7 @@ impl SeedFile {
         let overflow_bucket_bits = u32::from(header[OVERFLOW_BUCKETS_AT]);
         let widths = header_widths(&header);
         let page_bits = u32::from(header[PAGE_BITS_AT]);
+        let locator_bits = u32::from(header[LOCATOR_BITS_AT]);
         let bucket_range = u32::from(MIN_BUCKET_BITS)..=u32::from(MAX_BUCKET_BITS);
         let overflow_seeds = field(OVERFLOW_SEEDS_AT);
         let overflow_valid = if overflow_seeds == 0 {
@@ -709,14 +715,16 @@ impl SeedFile {
         } else {
             bucket_range.contains(&overflow_bucket_bits) && overflow_bucket_bits <= widths.overflow
         };
-        if !bucket_range.contains(&bucket_bits)
-            || bucket_bits > widths.main
-            || !overflow_valid
-            || !PAGE_BITS.contains(&page_bits)
-        {
+        if !bucket_range.contains(&bucket_bits) || bucket_bits > widths.main || !overflow_valid {
             return Err(IndexError::format("seeds file parameters"));
         }
-        check_sections(&sections, page_bits, &manifest.0, source.size())?;
+        check_sections(
+            &sections,
+            page_bits,
+            locator_bits,
+            &manifest.0,
+            source.size(),
+        )?;
         let buckets = 1usize << bucket_bits;
         let overflow_buckets = if overflow_bucket_bits == 0 {
             0
@@ -725,9 +733,10 @@ impl SeedFile {
         };
         let (sketch_pages, overflow_sketch_pages, locator_pages, overflow_locator_pages) =
             (page_count(0), page_count(1), page_count(2), page_count(3));
-        let page_bytes = 1u64 << page_bits;
-        let section_pages =
-            |idx: usize| (sections[idx].end - sections[idx].start).div_ceil(page_bytes) as usize;
+        let section_pages = |idx: usize| {
+            let bits = if idx < 6 { page_bits } else { locator_bits };
+            (sections[idx].end - sections[idx].start).div_ceil(1 << bits) as usize
+        };
         let mut fetched = match fetched {
             None if source.read_cost() == ReadCost::Request => {
                 Some(Metadata::load(source.as_ref(), &header, &mut [])?)
@@ -815,7 +824,7 @@ impl SeedFile {
                 let loc = PartTable::read_from(
                     tables,
                     at,
-                    page_bits,
+                    locator_bits,
                     buckets,
                     locator_pages,
                     sections[6].end - sections[6].start,
@@ -826,7 +835,7 @@ impl SeedFile {
                     let part = PartTable::read_from(
                         tables,
                         at,
-                        page_bits,
+                        locator_bits,
                         overflow_buckets,
                         overflow_locator_pages,
                         sections[7].end - sections[7].start,
@@ -871,7 +880,6 @@ impl SeedFile {
             bucket_bits,
             overflow_bucket_bits,
             widths,
-            page_bits,
             entries: field(ENTRIES_AT),
             main_seeds: field(MAIN_SEEDS_AT),
             overflow_seeds,
@@ -888,10 +896,10 @@ impl SeedFile {
             scheme: None,
             #[cfg(target_arch = "x86_64")]
             use_popcnt: std::arch::is_x86_feature_detected!("popcnt"),
-            sketch_pages: VerifiedSection::new(sketch_page_crcs),
-            overflow_sketch_pages: VerifiedSection::new(overflow_sketch_page_crcs),
-            offsets_pages: VerifiedSection::new(offsets_page_crcs),
-            color_sets_pages: VerifiedSection::new(color_sets_page_crcs),
+            sketch_pages: VerifiedSection::new(page_bits, sketch_page_crcs),
+            overflow_sketch_pages: VerifiedSection::new(page_bits, overflow_sketch_page_crcs),
+            offsets_pages: VerifiedSection::new(page_bits, offsets_page_crcs),
+            color_sets_pages: VerifiedSection::new(page_bits, color_sets_page_crcs),
             mapped_offsets: None,
             pinned_colors: OnceLock::new(),
             color_reads: AtomicU64::new(0),
@@ -899,8 +907,8 @@ impl SeedFile {
             overflow_locators,
             pages: None,
             page_pause: None,
-            locator_pages: VerifiedSection::new(locator_page_crcs),
-            overflow_locator_pages: VerifiedSection::new(overflow_locator_page_crcs),
+            locator_pages: VerifiedSection::new(locator_bits, locator_page_crcs),
+            overflow_locator_pages: VerifiedSection::new(locator_bits, overflow_locator_page_crcs),
             cold_locators: AtomicU64::new(0),
             locator_calls: AtomicU64::new(0),
             warm_limit: OnceLock::new(),
@@ -1336,7 +1344,11 @@ impl SeedFile {
     pub(super) fn cache_pages(&mut self, room: u64) {
         let bytes = room.min(64 << 20) as usize;
         self.pages = None;
-        if bytes >= 16 * ((1 << self.page_bits) + 128)
+        let bits = self
+            .sketch_pages
+            .page_bits
+            .max(self.locator_pages.page_bits);
+        if bytes >= 16 * ((1 << bits) + 128)
             && self.source.read_cost() != ReadCost::Request
             && !self.source.with_mapped(0, 1, &mut |_| {})
         {
@@ -1381,7 +1393,7 @@ impl SeedFile {
                 };
                 covered += slot.pages.end.saturating_sub(slot.pages.start.max(end));
                 end = slot.pages.end;
-                if (covered >> self.page_bits) * 5 >= table.page_count() as u64 {
+                if (covered >> self.locator_pages.page_bits) * 5 >= table.page_count() as u64 {
                     self.warm_locator(6);
                     break;
                 }
@@ -1409,13 +1421,13 @@ impl SeedFile {
         let section = &self.sections[index];
         let block = STREAM_BYTES as u64;
         let objects = section.start / block..section.end.div_ceil(block);
-        let page_bytes = 1usize << self.page_bits;
+        let page_bytes = 1usize << check.page_bits;
         objects
             .into_par_iter()
             .for_each_init(Vec::new, |buffer, object| {
                 let start = (object * block).max(section.start);
                 let end = ((object + 1) * block).min(section.end);
-                let first = ((start - section.start) >> self.page_bits) as usize;
+                let first = ((start - section.start) >> check.page_bits) as usize;
                 buffer.resize((end - start) as usize, 0);
                 if self.source.read_exact_at(start, buffer).is_err() {
                     return;
@@ -1504,8 +1516,8 @@ impl SeedFile {
         ranges: impl DoubleEndedIterator<Item = Range<u64>> + Clone,
     ) {
         let pages = ranges.flat_map(|range| {
-            let first = (range.start - section.start) >> self.page_bits;
-            let last = (range.end - 1 - section.start) >> self.page_bits;
+            let first = (range.start - section.start) >> check.page_bits;
+            let last = (range.end - 1 - section.start) >> check.page_bits;
             first..=last
         });
         let mut previous = None;
@@ -1513,8 +1525,8 @@ impl SeedFile {
             if previous.replace(page) == Some(page) || check.verified.is_verified(page as usize) {
                 return None;
             }
-            let start = section.start + (page << self.page_bits);
-            Some(start..(start + (1 << self.page_bits)).min(section.end))
+            let start = section.start + (page << check.page_bits);
+            Some(start..(start + (1 << check.page_bits)).min(section.end))
         });
         hint_sorted(self.source.as_ref(), cold_pages);
     }
@@ -1662,7 +1674,7 @@ impl SeedFile {
         let sec4 = &self.sections[4];
         let sec3_len = (sec3.end - sec3.start) as usize;
         let sec4_len = (sec4.end - sec4.start) as usize;
-        let page_bytes = 1usize << self.page_bits;
+        let page_bytes = 1usize << self.color_sets_pages.page_bits;
         let mut sec3_bytes = vec![0; sec3_len];
         let mut data = vec![0; sec4_len];
         let mut ranges = Vec::new();
@@ -1736,7 +1748,10 @@ impl SeedFile {
         sec3_bytes: &[u8],
         sec4_len: usize,
     ) -> Result<ColorOffsetTable, IndexError> {
-        for (page, chunk) in sec3_bytes.chunks(1 << self.page_bits).enumerate() {
+        for (page, chunk) in sec3_bytes
+            .chunks(1 << self.offsets_pages.page_bits)
+            .enumerate()
+        {
             self.check_page_crc(&self.offsets_pages, page, chunk, "color set offsets")?;
             self.offsets_pages.verified.mark_verified(page);
         }
@@ -2084,7 +2099,8 @@ impl SeedFile {
             members: Range<usize>,
             has_unverified: bool,
         }
-        let page_bytes = 1u64 << self.page_bits;
+        let page_bits = check.page_bits;
+        let page_bytes = 1u64 << page_bits;
         let mut spans: Vec<CheckedSpan> = Vec::with_capacity(ranges.len());
         let mut non_empty: Vec<usize> = Vec::with_capacity(ranges.len());
         for (index, range) in ranges.iter().enumerate() {
@@ -2093,8 +2109,8 @@ impl SeedFile {
             }
             let rel_start = range.start - section.start;
             let rel_end = range.end - section.start;
-            let first_page = (rel_start >> self.page_bits) as usize;
-            let last_page = ((rel_end - 1) >> self.page_bits) as usize;
+            let first_page = (rel_start >> page_bits) as usize;
+            let last_page = ((rel_end - 1) >> page_bits) as usize;
             let first_verified = check.verified.is_verified(first_page);
             let last_verified = if last_page == first_page {
                 first_verified
@@ -2109,12 +2125,12 @@ impl SeedFile {
             let span_start = if first_verified {
                 range.start
             } else {
-                section.start + ((first_page as u64) << self.page_bits)
+                section.start + ((first_page as u64) << page_bits)
             };
             let span_end = if last_verified {
                 range.end
             } else {
-                (section.start + (((last_page as u64) + 1) << self.page_bits)).min(section.end)
+                (section.start + (((last_page as u64) + 1) << page_bits)).min(section.end)
             };
             let item = non_empty.len();
             non_empty.push(index);
@@ -2167,7 +2183,7 @@ impl SeedFile {
                     .as_ref()
                     .is_none_or(|pause| pause.load(Ordering::SeqCst) == 0)
             {
-                let at = section.start + ((page as u64) << self.page_bits);
+                let at = section.start + ((page as u64) << page_bits);
                 cache.insert(at, Arc::from(data));
             }
         };
@@ -2182,8 +2198,8 @@ impl SeedFile {
                 let end = from + tail.len() as u64;
                 let mut at = from;
                 while at < end {
-                    let page = (at - section.start) >> self.page_bits;
-                    let base = section.start + (page << self.page_bits);
+                    let page = (at - section.start) >> page_bits;
+                    let base = section.start + (page << page_bits);
                     let stop = (base + page_bytes).min(end);
                     if let Some(hit) = cache.get(&base) {
                         let (before, rest) = tail.split_at_mut((at - from) as usize);
@@ -2210,7 +2226,7 @@ impl SeedFile {
                     if !(at - section.start).is_multiple_of(page_bytes) {
                         continue;
                     }
-                    let first = ((at - section.start) >> self.page_bits) as usize;
+                    let first = ((at - section.start) >> page_bits) as usize;
                     for (i, part) in data.chunks(page_bytes as usize).enumerate() {
                         let start = at + i as u64 * page_bytes;
                         if check.verified.is_verified(first + i)
@@ -2396,13 +2412,11 @@ impl SeedFile {
                         let span_bytes = &buffer[buf_off..buf_off + span_len];
                         for &range_index in &non_empty[span.members.clone()] {
                             let range = &ranges[range_index];
-                            let first_page =
-                                ((range.start - section.start) >> self.page_bits) as usize;
-                            let last_page =
-                                ((range.end - 1 - section.start) >> self.page_bits) as usize;
+                            let first_page = ((range.start - section.start) >> page_bits) as usize;
+                            let last_page = ((range.end - 1 - section.start) >> page_bits) as usize;
                             for page in first_page..=last_page {
                                 if !check.verified.is_verified(page) {
-                                    let p_start = section.start + ((page as u64) << self.page_bits);
+                                    let p_start = section.start + ((page as u64) << page_bits);
                                     let p_end = (p_start + page_bytes).min(section.end);
                                     let at = (p_start - span.range.start) as usize;
                                     let len = (p_end - p_start) as usize;
@@ -2482,11 +2496,11 @@ impl SeedFile {
                     .map(|&idx| ranges[idx].end)
                     .max()
                     .unwrap_or(first_r.end);
-                let first_page = ((first_r.start - section.start) >> self.page_bits) as usize;
-                let last_page = ((max_end - 1 - section.start) >> self.page_bits) as usize;
-                let full_start = section.start + ((first_page as u64) << self.page_bits);
+                let first_page = ((first_r.start - section.start) >> page_bits) as usize;
+                let last_page = ((max_end - 1 - section.start) >> page_bits) as usize;
+                let full_start = section.start + ((first_page as u64) << page_bits);
                 let full_end =
-                    (section.start + (((last_page as u64) + 1) << self.page_bits)).min(section.end);
+                    (section.start + (((last_page as u64) + 1) << page_bits)).min(section.end);
                 let length = (full_end - full_start) as usize;
                 if buffer.len() < length {
                     buffer.resize(length, 0);
@@ -2586,13 +2600,11 @@ impl SeedFile {
                         let range_index = non_empty[item_pos];
                         let range = &ranges[range_index];
                         if span.has_unverified {
-                            let first_page =
-                                ((range.start - section.start) >> self.page_bits) as usize;
-                            let last_page =
-                                ((range.end - 1 - section.start) >> self.page_bits) as usize;
+                            let first_page = ((range.start - section.start) >> page_bits) as usize;
+                            let last_page = ((range.end - 1 - section.start) >> page_bits) as usize;
                             for page in first_page..=last_page {
                                 if !check.verified.is_verified(page) {
-                                    let p_start = section.start + ((page as u64) << self.page_bits);
+                                    let p_start = section.start + ((page as u64) << page_bits);
                                     let p_end = (p_start + page_bytes).min(section.end);
                                     let at = (p_start - span.range.start) as usize;
                                     let len = (p_end - p_start) as usize;
@@ -2636,11 +2648,10 @@ impl SeedFile {
             let start_item = spans[span_idx].members.start;
             for item in start_item..non_empty.len() {
                 let range = &ranges[non_empty[item]];
-                let first_page = (range.start - section.start) >> self.page_bits;
-                let last_page = (range.end - 1 - section.start) >> self.page_bits;
-                let full_start = section.start + (first_page << self.page_bits);
-                let full_end =
-                    (section.start + ((last_page + 1) << self.page_bits)).min(section.end);
+                let first_page = (range.start - section.start) >> page_bits;
+                let last_page = (range.end - 1 - section.start) >> page_bits;
+                let full_start = section.start + (first_page << page_bits);
+                let full_end = (section.start + ((last_page + 1) << page_bits)).min(section.end);
                 match full_spans.last_mut() {
                     Some((prev, members)) if full_start < prev.end => {
                         prev.end = prev.end.max(full_end);
@@ -2706,8 +2717,7 @@ impl SeedFile {
                         let fs_at = (full_span.start - joined.start) as usize;
                         let fs_len = (full_span.end - full_span.start) as usize;
                         let span_bytes = &read[fs_at..fs_at + fs_len];
-                        let first_page =
-                            ((full_span.start - section.start) >> self.page_bits) as usize;
+                        let first_page = ((full_span.start - section.start) >> page_bits) as usize;
                         for (offset, page_slice) in
                             span_bytes.chunks(page_bytes as usize).enumerate()
                         {
@@ -2864,17 +2874,15 @@ impl Metadata {
         let (sections, _) = header_sections(header)?;
         let (range, _) = header_manifest(header);
         let bits = u32::from(header[PAGE_BITS_AT]);
-        if !PAGE_BITS.contains(&bits) {
-            return Err(IndexError::format("seeds file parameters"));
-        }
-        check_sections(&sections, bits, &range, range.end)?;
+        let locator_bits = u32::from(header[LOCATOR_BITS_AT]);
+        check_sections(&sections, bits, locator_bits, &range, range.end)?;
         let length = |n: usize| sections[n].end - sections[n].start;
         let blocks = OverflowFilter::block_count(u64_at(header, OVERFLOW_SEEDS_AT).unwrap_or(0));
         if length(2) != (blocks * BLOOM_BLOCK_BYTES) as u64 {
             return Err(IndexError::format("seeds overflow filter"));
         }
         let pages = |i| u32_at(header, PAGES_AT + 4 * i).unwrap_or(0) as usize;
-        let directory = |n: usize, first: usize, parts: &[usize]| {
+        let directory = |n: usize, first: usize, parts: &[usize], bits: u32| {
             let rows = pages(first) + pages(first + 1);
             let checks: u64 = parts.iter().map(|&i| length(i).div_ceil(1 << bits)).sum();
             let bytes = PartTable::encoded_bytes(rows) as u64 + 4 * checks;
@@ -2883,7 +2891,10 @@ impl Metadata {
             }
             Ok((sections[n].start, vec![0; bytes as usize]))
         };
-        let mut directories = [directory(5, 0, &[0, 1, 3, 4])?, directory(8, 2, &[6, 7])?];
+        let mut directories = [
+            directory(5, 0, &[0, 1, 3, 4], bits)?,
+            directory(8, 2, &[6, 7], locator_bits)?,
+        ];
         let mut filter = vec![BloomBlock::default(); blocks];
         let mut reads = Vec::new();
         add_chunks(&mut reads, range.start, manifest);
@@ -3007,6 +3018,7 @@ pub(crate) fn check_parameters(
         && header[FILTER_KIND_AT] == parameters.filter_kind
         && header[FILTER_BITS_AT] == parameters.filter_bits
         && header[PAGE_BITS_AT] == parameters.page_bits
+        && header[LOCATOR_BITS_AT] == parameters.locator_page_bits
         && header[BUCKET_BITS_AT] == parameters.bucket_bits
         && header_widths(header) == parameters.key_widths();
     match same {
@@ -3058,10 +3070,15 @@ fn crc_of(source: &dyn ReadAt, range: Range<u64>) -> Result<u32, IndexError> {
 fn check_sections(
     sections: &[Range<u64>; SECTIONS],
     page_bits: u32,
+    locator_bits: u32,
     manifest: &Range<u64>,
     size: u64,
 ) -> Result<(), IndexError> {
+    if !PAGE_BITS.contains(&page_bits) || !PAGE_BITS.contains(&locator_bits) {
+        return Err(IndexError::format("seeds file parameters"));
+    }
     let page = 1u64 << page_bits;
+    let on_locator = |offset: u64| offset.is_multiple_of(1 << locator_bits);
     let on_page = |offset: u64| offset.is_multiple_of(page);
     let mut end = HEADER_BYTES;
     for section in sections {
@@ -3074,8 +3091,8 @@ fn check_sections(
         && (sections[1].is_empty() || on_page(sections[1].start))
         && (sections[3].is_empty() || on_page(sections[3].start))
         && (sections[4].is_empty() || on_page(sections[4].start))
-        && (sections[6].is_empty() || on_page(sections[6].start))
-        && (sections[7].is_empty() || on_page(sections[7].start))
+        && (sections[6].is_empty() || on_locator(sections[6].start))
+        && (sections[7].is_empty() || on_locator(sections[7].start))
         && manifest.start == end
         && manifest.end > manifest.start
         && manifest.end == size;
@@ -3298,16 +3315,15 @@ mod tests {
         let mut file = SeedFile::open(shard.seed_file().source.clone()).unwrap();
         let reads = Arc::new(Reads::default());
         file.source = reads.clone();
-        file.page_bits = 16;
         (file, reads)
     }
 
     #[test]
     fn cold_hints_coalesce() {
         let (file, reads) = network_reads();
-        let page = 1 << file.page_bits;
+        let page = 1 << 16;
         let section = page..6 * page;
-        let check = VerifiedSection::new(vec![0; 5]);
+        let check = VerifiedSection::new(16, vec![0; 5]);
         for index in [0, 2, 4] {
             check.verified.mark_verified(index);
         }
@@ -3324,9 +3340,10 @@ mod tests {
     #[test]
     fn verified_pages_reused() {
         let (mut file, reads) = network_reads();
-        let page = 1u64 << file.page_bits;
+        let page = 1u64 << 16;
         file.cache_pages(16 << 20);
         file.locator_pages = VerifiedSection::new(
+            16,
             (0..3)
                 .map(|id| crc32fast::hash(&vec![id; page as usize]))
                 .collect(),
@@ -3361,7 +3378,7 @@ mod tests {
     #[test]
     fn network_skips_hints() {
         let (file, reads) = network_reads();
-        let page = 1 << file.page_bits;
+        let page = 1 << 16;
         let section = 0..reads.size();
         let mut crcs = vec![0; (reads.size() / page) as usize];
         let ranges: Vec<_> = (0..160u64)
@@ -3372,7 +3389,7 @@ mod tests {
                 start..start + page
             })
             .collect();
-        let check = VerifiedSection::new(crcs);
+        let check = VerifiedSection::new(16, crcs);
         for _ in 0..2 {
             file.read_checked_ranges(&section, &check, &ranges, &[], "test", true, |_, _| Ok(()))
                 .unwrap();
@@ -3391,7 +3408,7 @@ mod tests {
         let crcs = (1..144)
             .map(|id| crc32fast::hash(&vec![id; 1 << 16]))
             .collect();
-        let mut check = VerifiedSection::new(crcs);
+        let mut check = VerifiedSection::new(16, crcs);
         let ranges: Vec<_> = (1..144u64)
             .filter(|id| *id != 2 && !(64..89).contains(id))
             .map(|i| (i << 16)..((i + 1) << 16))
@@ -3412,7 +3429,7 @@ mod tests {
         run(&check, &ranges).unwrap();
         assert_eq!(file.page_crc_checks(), 0);
         assert!(reads.hints.lock().unwrap().is_empty());
-        let mixed = VerifiedSection::new(check.crcs.clone());
+        let mixed = VerifiedSection::new(16, check.crcs.clone());
         mixed.verified.mark_verified(1);
         let span = part.start..4 << 16;
         run(&mixed, std::slice::from_ref(&span)).unwrap();
@@ -3434,7 +3451,7 @@ mod tests {
             .collect();
         file.warm_limit.set(part.end).unwrap();
         for ranges in [&sparse[..], &ranges[..]] {
-            let check = VerifiedSection::new(check.crcs.clone());
+            let check = VerifiedSection::new(16, check.crcs.clone());
             file.read_checked_ranges(&part, &check, ranges, &[], "test", false, |_, _| Ok(()))
                 .unwrap();
             let batches = std::mem::take(&mut *reads.batches.lock().unwrap());
@@ -3505,7 +3522,8 @@ mod tests {
             .iter()
             .position(|(_, seed)| {
                 table.locate(seed.bucket as usize).is_some_and(|slot| {
-                    (slot.pages.end >> file.page_bits) * 5 >= table.page_count() as u64
+                    (slot.pages.end >> file.locator_pages.page_bits) * 5
+                        >= table.page_count() as u64
                 })
             })
             .unwrap();

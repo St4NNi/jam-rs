@@ -8,9 +8,10 @@ use super::color_offsets::encode_color_offsets;
 use super::pages::{PartLayout, PartTable};
 use super::seed_file::{
     BUCKET_BITS_AT, CRCS_AT, ENTRIES_AT, EXACT_REVERSIBLE, FILTER_BITS, FILTER_BITS_AT,
-    FILTER_KIND_AT, GATE_RANKS_AT, HEADER_BYTES, HEADER_CRC_AT, KEY_BITS_AT, KEY_KIND_AT, MAGIC,
-    MANIFEST_AT, OVERFLOW_BUCKETS_AT, OVERFLOW_KEY_AT, OverflowFilter, PAGE_BITS, PAGE_BITS_AT,
-    PAGES_AT, SECTIONS, SECTIONS_AT, SEED_HEADER_BYTES, SPLIT_BLOOM, VERSION, VERSION_AT,
+    FILTER_KIND_AT, GATE_RANKS_AT, HEADER_BYTES, HEADER_CRC_AT, KEY_BITS_AT, KEY_KIND_AT,
+    LOCATOR_BITS_AT, MAGIC, MANIFEST_AT, OVERFLOW_BUCKETS_AT, OVERFLOW_KEY_AT, OverflowFilter,
+    PAGE_BITS, PAGE_BITS_AT, PAGES_AT, SECTIONS, SECTIONS_AT, SEED_HEADER_BYTES, SPLIT_BLOOM,
+    VERSION, VERSION_AT,
 };
 use super::{AtPath, IndexError};
 use crate::seeds::KeyWidths;
@@ -35,6 +36,7 @@ pub(crate) struct SeedFileShape {
     pub(crate) widths: KeyWidths,
     /// Bytes per page, as a power of two.
     pub(crate) page_bits: u32,
+    pub(crate) locator_page_bits: u32,
     /// The gate ranks of the seed scheme (0 when k > w).
     pub(crate) gate_ranks: u16,
     pub(crate) entries: u64,
@@ -132,7 +134,7 @@ impl SeedWriter {
         temporary_directory: &Path,
         shape: SeedFileShape,
     ) -> Result<Self, IndexError> {
-        if !PAGE_BITS.contains(&shape.page_bits) {
+        if !PAGE_BITS.contains(&shape.page_bits) || !PAGE_BITS.contains(&shape.locator_page_bits) {
             return Err(IndexError::Input("pages must be 64 bytes to 64 KiB".into()));
         }
         let temporary = shape
@@ -474,13 +476,18 @@ impl<S: PartSink> TierPair<S> {
             0 => 0,
             bits => 1 << bits,
         };
+        let page_bits = if locators {
+            shape.locator_page_bits
+        } else {
+            shape.page_bits
+        };
         Self {
             sink,
-            part: StreamDirectPart::new(start, shape.page_bits),
+            part: StreamDirectPart::new(start, page_bits),
             main: None,
             next: 0,
             buckets: [1 << shape.bucket_bits, overflow],
-            page_bits: shape.page_bits,
+            page_bits,
             locators,
         }
     }
@@ -571,7 +578,7 @@ impl StreamingSeedWriter {
     }
 
     fn create(sink: SeedSink, shape: SeedFileShape) -> Result<Self, IndexError> {
-        if !PAGE_BITS.contains(&shape.page_bits) {
+        if !PAGE_BITS.contains(&shape.page_bits) || !PAGE_BITS.contains(&shape.locator_page_bits) {
             return Err(IndexError::Input("pages must be 64 bytes to 64 KiB".into()));
         }
         let out = StreamOutput::new(sink, shape.page_bits)?;
@@ -692,8 +699,10 @@ impl StreamingSeedWriter {
         )?;
         self.sketch_finished = true;
         if self.shape.locators {
-            out.pad_to(out.written.next_multiple_of(page))?;
-            self.tiers.part.start = out.written;
+            let bits = self.shape.locator_page_bits;
+            out.pad_to(out.written.next_multiple_of(1 << bits))?;
+            self.tiers.part = StreamDirectPart::new(out.written, bits);
+            self.tiers.page_bits = bits;
             self.tiers.locators = true;
         }
         Ok(())
@@ -861,6 +870,7 @@ impl HeaderFields {
         header[OVERFLOW_BUCKETS_AT] = self.shape.overflow_bucket_bits as u8;
         header[KEY_BITS_AT] = self.shape.widths.main as u8;
         header[PAGE_BITS_AT] = self.shape.page_bits as u8;
+        header[LOCATOR_BITS_AT] = self.shape.locator_page_bits as u8;
         let gate = self.shape.gate_ranks;
         header[GATE_RANKS_AT..GATE_RANKS_AT + 2].copy_from_slice(&gate.to_le_bytes());
         header[KEY_KIND_AT] = EXACT_REVERSIBLE;
@@ -1059,6 +1069,7 @@ mod tests {
                 overflow_bucket_bits: if overflow == 0 { 0 } else { 8 },
                 widths,
                 page_bits,
+                locator_page_bits: 14,
                 gate_ranks,
                 entries: u64::from(TEST_ENTRIES),
                 locators,
@@ -1159,6 +1170,7 @@ mod tests {
             overflow_bucket_bits: 8,
             widths: WIDTHS,
             page_bits: 12,
+            locator_page_bits: 14,
             gate_ranks: DEFAULT_GATE,
             entries: 2,
             locators: true,
@@ -1194,6 +1206,7 @@ mod tests {
             overflow_bucket_bits: 8,
             widths: WIDTHS,
             page_bits: 12,
+            locator_page_bits: 14,
             gate_ranks: DEFAULT_GATE,
             entries: u64::from(TEST_ENTRIES),
             locators: true,
@@ -1254,6 +1267,7 @@ mod tests {
             overflow_bucket_bits: 0,
             widths: WIDTHS,
             page_bits: 12,
+            locator_page_bits: 14,
             gate_ranks: DEFAULT_GATE,
             entries: 2,
             locators: true,
@@ -1290,6 +1304,7 @@ mod tests {
             overflow_bucket_bits: 0,
             widths: WIDTHS,
             page_bits: 10,
+            locator_page_bits: 14,
             gate_ranks: DEFAULT_GATE,
             entries: 2,
             locators: true,
@@ -1322,6 +1337,7 @@ mod tests {
             overflow_bucket_bits: 8,
             widths: WIDTHS,
             page_bits: 10,
+            locator_page_bits: 14,
             gate_ranks: DEFAULT_GATE,
             entries: u64::from(TEST_ENTRIES),
             locators: true,
@@ -1345,6 +1361,7 @@ mod tests {
         // out of range or below the bucket bits are refused.
         let gate = |ranks: u16| ranks.to_le_bytes().to_vec();
         for (at, value) in [
+            (LOCATOR_BITS_AT, vec![17]),
             (KEY_BITS_AT, vec![65]),
             (KEY_BITS_AT, vec![8]),
             (OVERFLOW_KEY_AT, vec![7]),
@@ -1376,6 +1393,7 @@ mod tests {
             overflow_bucket_bits: 8,
             widths: WIDTHS,
             page_bits: 12,
+            locator_page_bits: 14,
             gate_ranks: DEFAULT_GATE,
             entries: u64::from(TEST_ENTRIES),
             locators: true,
@@ -1495,6 +1513,14 @@ mod tests {
         ));
         assert!(matches!(
             corrupted.find_seeds(&keys),
+            Err(IndexError::Checksum(_))
+        ));
+
+        let mut damaged = bytes.clone();
+        damaged[mapped.locator_part().unwrap().start as usize] ^= 1;
+        let corrupted = SeedFile::open(Arc::new(damaged)).unwrap();
+        assert!(matches!(
+            corrupted.read_locator_buckets(&main_buckets, |_, _| Ok(())),
             Err(IndexError::Checksum(_))
         ));
 
@@ -1624,6 +1650,7 @@ mod tests {
             overflow_bucket_bits: 8,
             widths: WIDTHS,
             page_bits: 10,
+            locator_page_bits: 14,
             gate_ranks: DEFAULT_GATE,
             entries: u64::from(TEST_ENTRIES),
             locators: true,
@@ -1802,6 +1829,7 @@ mod tests {
                 overflow_bucket_bits: overflow_bits,
                 widths,
                 page_bits: 8,
+                locator_page_bits: 14,
                 gate_ranks,
                 entries: u64::from(TEST_ENTRIES),
                 locators,
