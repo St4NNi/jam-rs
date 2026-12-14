@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use crate::storage::{BlockCache, CacheConfig, MappedFile, PinnedPages};
+use crate::storage::{BlockCache, CacheConfig, MappedFile, PinnedSource, SliceSource};
 use crate::test_support::{random_bases, rng, runtime};
 use rand::RngExt;
 use std::path::Path;
@@ -148,7 +148,7 @@ fn hints_skip_names() {
     let packed = PackedSequence::open(source.clone(), table);
     packed.will_need([(2, &(60_000..70_000)), (4, &(0..100))]);
     let hints = source.hints.lock().unwrap().clone();
-    assert_eq!(hints[0], (0, HEADER_PAGE));
+    assert_eq!(hints[0], (0, HEADER_BYTES));
     assert!(hints.len() > 1);
     assert!(
         hints
@@ -167,9 +167,9 @@ fn empty_bad_names() {
     assert!(packed.contigs([]).unwrap().is_empty());
     let mut bytes = std::fs::read(&path).unwrap();
     assert_eq!(read_contig_table(&bytes).unwrap(), table);
-    assert_eq!(bytes.len(), HEADER_PAGE as usize);
+    assert_eq!(bytes.len() as u64, HEADER_BYTES + table.encoded_bytes());
     bytes[40..48].copy_from_slice(&1u64.to_le_bytes());
-    let crc = page_crc(&bytes);
+    let crc = meta_crc(&bytes);
     bytes[48..52].copy_from_slice(&crc.to_le_bytes());
     bytes.push(0);
     assert!(read_contig_table(&bytes).is_err());
@@ -194,8 +194,8 @@ fn names_in_blocks() {
     let packed = PackedSequence::open(source.clone(), table);
     source.hints.lock().unwrap().clear();
     packed.will_need_names(&[300, 3, 300]);
-    let end = packed.check_header().unwrap()[1];
-    assert_eq!(*source.hints.lock().unwrap(), [(packed.names_at(), end)]);
+    assert!(packed.names_prefetched());
+    assert!(source.hints.lock().unwrap().is_empty());
     for index in [0, 255, 256, 511, 599] {
         assert_eq!(packed.contig_name(index).unwrap(), contigs[index].0);
     }
@@ -205,7 +205,7 @@ fn names_in_blocks() {
     assert!(packed.contig_name(600).is_err());
 }
 
-/// An entry with more contigs than the header page indexes in blocks of 256 uses larger blocks.
+/// An entry with more contigs than the directory indexes in blocks of 256 uses larger blocks.
 #[test]
 fn larger_name_blocks() {
     let directory = tempfile::tempdir().unwrap();
@@ -216,6 +216,8 @@ fn larger_name_blocks() {
     let table = write(&path, &contigs);
     assert_eq!(name_block(200_000), 512);
     let packed = open(&path, &table);
+    assert!(packed.check_header().unwrap().inline_names.is_none());
+    assert!(!packed.name_hints(&[199_999]).is_empty());
     for index in [0, 511, 512, 199_999] {
         assert_eq!(packed.contig_name(index).unwrap(), contigs[index].0);
     }
@@ -237,23 +239,22 @@ fn damage_is_detected() {
         assert!(packed.read_bases(0..10, &mut out).is_err(), "byte {at}");
         assert!(packed.contigs([0]).is_err(), "byte {at}");
     }
-    // Damage in the names is found when their block is read.
+    // Inline names and the table share the metadata CRC.
     let mut bytes = original.clone();
-    let last = bytes.len() - 6;
+    let meta = open(&path, &table).check_header().unwrap().frames_at as usize;
+    let last = meta - 6;
     bytes[last] ^= 1;
     std::fs::write(&damaged, &bytes).unwrap();
     let packed = open(&damaged, &table);
     assert!(packed.contig_name(0).is_err());
-    assert!(packed.read_bases(0..10, &mut out).is_ok());
-    // Damage to the table in the header page fails the page CRC, also of a pinned page.
+    assert!(packed.read_bases(0..10, &mut out).is_err());
     let mut bytes = original.clone();
     bytes[table_start(5) as usize + 2] ^= 1;
-    assert!(!header_page_intact(&bytes[..HEADER_PAGE as usize]));
     let err = read_contig_table(&bytes).unwrap_err();
     assert!(matches!(err, IndexError::Checksum(_)), "got {err:?}");
     // Damage in a block of bases is found when that block is read.
     let mut bytes = original.clone();
-    bytes[open(&path, &table).bases_at() as usize + BLOCK_BYTES as usize + 10] ^= 1;
+    bytes[meta + BLOCK_BYTES as usize + 10] ^= 1;
     std::fs::write(&damaged, &bytes).unwrap();
     let packed = open(&damaged, &table);
     assert!(packed.read_bases(0..10, &mut out).is_ok());
@@ -466,7 +467,7 @@ fn rejects_overflow_header() {
         (16, u64::MAX, 0),
         (16, 64, u64::MAX),
     ] {
-        let mut page = [0u8; HEADER_PAGE as usize];
+        let mut page = [0u8; BLOCK_BYTES as usize];
         page[..16].copy_from_slice(&MAGIC);
         page[16..20].copy_from_slice(&VERSION.to_le_bytes());
         page[20..24].copy_from_slice(&(table_start(1) as u32).to_le_bytes());
@@ -474,24 +475,15 @@ fn rejects_overflow_header() {
         page[32..40].copy_from_slice(&bases.to_le_bytes());
         page[40..48].copy_from_slice(&names.to_le_bytes());
         page[56..64].copy_from_slice(&table_bytes.to_le_bytes());
-        let crc = page_crc(&page);
+        let crc = meta_crc(&page);
         page[48..52].copy_from_slice(&crc.to_le_bytes());
         let bytes = page.to_vec();
         let err = read_table_header(&bytes).unwrap_err();
         assert!(matches!(err, IndexError::Format(_)), "got {err:?}");
     }
     // Prefetch hints with overflowing manifest values must never panic.
-    let dummy = vec![0u8; HEADER_PAGE as usize];
     assert!(stored_range(u64::MAX, u64::MAX, 0..16).is_none());
-    let max = u64::MAX;
-    base_hints(
-        Some(dummy.size()),
-        max,
-        max,
-        max,
-        std::iter::once(0..16),
-        true,
-    );
+    assert_eq!(base_hints(u64::MAX, [0..16, u64::MAX..u64::MAX]).count(), 1);
 }
 
 /// Unmapped `ReadAt` wrapper counting every `read_exact_at` and `will_need` span.
@@ -539,7 +531,7 @@ fn immutable_checks() {
     let table = write(&path, &contigs(742));
     let disk = open(&path, &table);
     assert!(disk.verified.is_none());
-    let first = disk.bases_at() as usize;
+    let first = disk.check_header().unwrap().frames_at as usize;
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[first + BLOCK_BYTES as usize + 11] ^= 1;
     let source = MappedFile::read_from(&bytes).unwrap();
@@ -622,12 +614,11 @@ fn cached_windows_match() {
             plain.contigs(0..5).unwrap()
         );
     }
-    assert_eq!(*source.batches.lock().unwrap(), [2, 1]);
+    assert_eq!(*source.batches.lock().unwrap(), [2]);
     assert!(cache.usage() <= 1 << 20);
 }
 
-/// On unmapped/remote sources, `will_need_bases` hints header + contig table and
-/// `read_table_sized` reads both in one `read_exact_at` call.
+/// All entry metadata is fetched once. Names use only the verified bytes.
 #[test]
 fn table_read_coalesced() {
     let directory = tempfile::tempdir().unwrap();
@@ -635,43 +626,19 @@ fn table_read_coalesced() {
     let expected = write(&path, &contigs(11));
     let spy = spy(&path);
     let table_bytes = expected.encoded_bytes();
-    let size = Some(spy.size());
-    let mut stored = base_hints(
-        size,
-        5,
-        expected.bases(),
-        table_bytes,
-        std::iter::empty(),
-        false,
-    );
-    let named = base_hints(
-        size,
-        5,
-        expected.bases(),
-        table_bytes,
-        std::iter::empty(),
-        true,
-    );
-    let frames = PackedSequence::frame_range(5, expected.bases(), table_bytes);
-    assert_eq!(named, [(0, HEADER_PAGE), (frames.end, spy.size())]);
-    will_need_ranges(&*spy, &mut stored);
-    let hints = spy.hints.lock().unwrap().clone();
-    assert_eq!(hints, vec![(0, HEADER_PAGE)]);
-
-    let (table, ends) = read_table_sized(&*spy, 5, table_bytes).unwrap();
+    let size = frame_bytes(expected.bases());
+    let end = spy.size() - size;
+    let meta = SliceSource::new(spy.clone(), 0..end).unwrap();
+    let (table, names) = read_table_sized(&meta, size, table_bytes).unwrap();
     assert_eq!(table, expected);
-    assert!(!ends.is_empty());
-    for bytes in [MAX_HINT_NAMES, MAX_HINT_NAMES + 1] {
-        let packed =
-            PackedSequence::open_checked(spy.clone(), Arc::new(table.clone()), Arc::from([bytes]));
-        assert_eq!(packed.names_prefetched(), bytes == MAX_HINT_NAMES);
-    }
-    let reads = spy.reads.lock().unwrap().clone();
-    assert_eq!(reads, vec![(0, HEADER_PAGE as usize)]);
-
-    // A manifest table size or contig count of another entry is rejected cleanly.
-    for (contigs, bytes) in [(5, table_bytes + 1), (4, table_bytes)] {
-        let err = read_table_sized(&*spy, contigs, bytes).unwrap_err();
+    let bases = SliceSource::new(spy.clone(), end..spy.size()).unwrap();
+    let packed = PackedSequence::open_checked(Arc::new(bases), Arc::new(table), names);
+    assert!(packed.names_prefetched());
+    assert_eq!(packed.contig_name(3).unwrap(), b"contig_3");
+    assert_eq!(*spy.reads.lock().unwrap(), [(0, end as usize)]);
+    assert!(spy.hints.lock().unwrap().is_empty());
+    for (length, bytes) in [(size, table_bytes + 1), (size + 1, table_bytes)] {
+        let err = read_table_sized(&meta, length, bytes).unwrap_err();
         assert!(matches!(err, IndexError::Format(_)), "got {err:?}");
     }
 }
