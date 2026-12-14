@@ -12,7 +12,6 @@ mod forward_tests;
 mod fragments;
 mod key_filter;
 mod records;
-mod ref_index;
 mod survey;
 #[cfg(test)]
 mod tests;

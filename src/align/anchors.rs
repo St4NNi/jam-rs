@@ -85,45 +85,6 @@ pub struct TableScratch {
 /// Largest slot-table capacity retained in `TableScratch` (4 Mi slots = 64 MiB).
 const MAX_RECYCLED_SLOTS: usize = 4 << 20;
 
-/// Retained linear query occurrences before building the lookup table.
-pub(crate) struct BatchKmers {
-    shape: TableShape,
-    scratch: TableScratch,
-}
-
-impl BatchKmers {
-    pub(crate) fn scan(
-        query: &[u8],
-        anchors: AnchorConfig,
-        chains: ChainConfig,
-        parallel: bool,
-        scratch: &mut TableScratch,
-    ) -> Result<Self, AlignmentError> {
-        let shape = scan_into_kept(query, false, anchors, chains, parallel, scratch)?;
-        Ok(Self {
-            shape,
-            scratch: std::mem::take(scratch),
-        })
-    }
-
-    pub(crate) fn eligible(&self) -> bool {
-        self.shape.period.is_none() && self.shape.anchors.a == 15 && self.shape.anchors.stride == 4
-    }
-
-    pub(crate) fn positions(&self) -> impl Iterator<Item = (u32, Strand, u32)> + '_ {
-        // Only dense walks suppress starts on the preceding base. Anchor lists
-        // contain every retained occurrence on both strands.
-        self.scratch.kept.iter().map(|&(key, _, pos)| {
-            let strand = if pos & REVERSE == 0 {
-                Strand::Forward
-            } else {
-                Strand::Reverse
-            };
-            (key as u32, strand, pos & !REVERSE)
-        })
-    }
-}
-
 /// Every k-mer of the query on both strands, keyed by its 2-bit code. The forward occurrences of
 /// a k-mer come first, ordered by the code of the query base before them (4 for none or another
 /// byte), then its reverse occurrences.
@@ -1038,7 +999,7 @@ fn scan_packed_strided(
 
 /// Forward-only strided k-mer scanner over `window`: visits valid `a`-mers (`8..=31`) at
 /// multiples of power-of-two `stride`.
-pub(crate) fn strided_kmers(window: &[u8], a: u8, stride: u8, mut visit: impl FnMut(usize, u64)) {
+fn strided_kmers(window: &[u8], a: u8, stride: u8, mut visit: impl FnMut(usize, u64)) {
     scan_strided_offset(window, 0, a, stride, |pos, code| {
         visit(pos, code);
         true
