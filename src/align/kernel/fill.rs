@@ -199,27 +199,7 @@ impl AlignmentWorkspace {
                         (read_h, store_h),
                     );
                 }
-                if BEST
-                    && !TRACEBACK
-                    && let Some(bounds) = &mut best.starts
-                {
-                    if best.query_index != usize::MAX {
-                        // H reaches the target only at a match because every gap loses score.
-                        // The vector reduction found the first such row. Keep the last too.
-                        let scores: &[S] = bytemuck::cast_slice(&current_buffer[..]);
-                        let last = (best.query_index + 1..=current_range.end)
-                            .rev()
-                            .find(|&row| {
-                                let at = super::waves::WAVE_PAD + row - current_range.start;
-                                scores[at].read(rebase.base) == best.score
-                            })
-                            .unwrap_or(best.query_index);
-                        bounds.tied |= bounds.rows != 0 || last != best.query_index;
-                        bounds.rows = bounds.rows.max(last);
-                        bounds.columns = bounds.columns.max(best.contig_index);
-                        best.query_index = usize::MAX;
-                    }
-                } else if BEST && !TRACEBACK && current_range.end == query_len {
+                if BEST && !TRACEBACK && current_range.end == query_len {
                     let current_scores: &[S] = bytemuck::cast_slice(&current_buffer[..]);
                     let at = super::waves::WAVE_PAD + query_len - current_range.start;
                     for state in 0..3 {

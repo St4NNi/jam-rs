@@ -143,15 +143,6 @@ pub(super) struct BestCell {
     pub(super) state: u8,
     /// Maximum `(M, D, I)` scores reached on the final query row during score-only passes.
     pub(super) exit_scores: [i32; 3],
-    pub(super) starts: Option<StartBounds>,
-}
-
-/// Largest reverse coordinates of tied starts, which may come from different cells.
-#[derive(Clone, Copy, Debug, Default)]
-pub(super) struct StartBounds {
-    pub(super) rows: usize,
-    pub(super) columns: usize,
-    pub(super) tied: bool,
 }
 
 impl BestCell {

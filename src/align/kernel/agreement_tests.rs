@@ -209,7 +209,7 @@ fn assert_paths_agree(
 }
 
 #[test]
-fn boxed_trace_agreement() {
+fn resident_trace_agreement() {
     if !avx2() {
         return;
     }
@@ -282,7 +282,7 @@ fn boxed_trace_agreement() {
 }
 
 #[test]
-fn resident_trace_elided() {
+fn exact_path_capacity() {
     if !avx2() {
         return;
     }
@@ -313,7 +313,6 @@ fn resident_trace_elided() {
             .unwrap();
         assert_eq!(actual, expected);
         assert_eq!(actual.runs.capacity(), expected.runs.capacity());
-        assert!(vector.compact_cells.is_empty());
     }
 }
 

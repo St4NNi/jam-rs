@@ -147,8 +147,6 @@ pub struct AlignmentWorkspace {
     reverse: Vec<u8>,
     /// Optional folded query followed by the reversed contig for anti-diagonal loads.
     folded: Vec<u8>,
-    /// Reversed query prefix and forward contig prefix for score-only start recovery.
-    backwards: Vec<u8>,
     /// Reusable query copy buffer for chain alignments across widening iterations.
     pub(in crate::align) chain_query: Vec<u8>,
     /// Reusable anchor points for split-alignment probes across chain alignments.
