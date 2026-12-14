@@ -4,15 +4,15 @@
 // SPDX-License-Identifier: MIT
 
 use super::manifest::{FileRecord, Manifest};
-use super::packed::{BLOCK_BYTES, HEADER_PAGE};
-use super::plan::{Pin, Place, Plan, etag_file, header_starts};
+use super::packed::BLOCK_BYTES;
+use super::plan::{Pin, Place, Plan, etag_file};
 use super::seed_file::{Metadata, SEED_HEADER_BYTES};
 use super::shard::ContigTables;
 use super::{AtPath, IndexError};
 use crate::RandomMap;
 use crate::storage::{
-    BlockCache, ChangeHook, Checked, LocalFile, MappedFile, PinnedPages, PinnedSource, ReadAt,
-    S3Config, S3Object, SliceSource,
+    BlockCache, ChangeHook, Checked, LocalFile, MappedFile, PinnedSource, ReadAt, S3Config,
+    S3Object, SliceSource,
 };
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -371,9 +371,6 @@ pub(crate) struct ShardFiles {
     pub(super) cache: Option<Arc<BlockCache>>,
     /// The pins of the plan with their local files, by file name relative to the shard.
     pins: RandomMap<String, Vec<(Pin, PathBuf)>>,
-    /// Where the header pages of the manifest's entries start, by sequence file name, for the
-    /// files whose headers are pinned.
-    header_pages: RandomMap<String, Vec<u64>>,
     /// The seeds file as a record: its size, and the manifest digest as its key.
     seeds: FileRecord,
     /// The sequence files, each opened at its first use.
@@ -418,15 +415,7 @@ impl ShardFiles {
             LoadPlan::stream()
         };
         let files = head.manifest.sequence_files.clone();
-        let header_pages = (files.iter().enumerate())
-            .filter(|(_, file)| {
-                let pins = pins.get(&file.path).into_iter().flatten();
-                pins.clone().any(|(pin, _)| pin.pages.is_some())
-            })
-            .map(|(place, file)| (file.path.clone(), header_starts(&head.manifest, place)))
-            .collect();
         Ok(Self {
-            header_pages,
             on_ceph,
             location: location.clone(),
             names: std::iter::once(&head.file)
@@ -440,6 +429,8 @@ impl ShardFiles {
             seeds: FileRecord {
                 path: head.file.clone(),
                 bytes: head.bytes,
+                meta_bytes: 0,
+                meta_sha256: String::new(),
                 sha256: head.digest.clone(),
             },
             changes: location.changes(),
@@ -534,9 +525,7 @@ impl ShardFiles {
                 continue;
             }
             let file = LocalFile::open(path)?;
-            let pages = self.header_pages.get(name).filter(|_| pin.pages.is_some());
-            let wrong_pages = pages.map(|pages| pages.len() as u64) != pin.pages;
-            if file.size() != pin.bytes() || pin.end > record.bytes || wrong_pages {
+            if file.size() != pin.bytes() || pin.end > record.bytes {
                 return Err(IndexError::format(format!(
                     "the pinned file {} differs from its plan",
                     path.display()
@@ -552,12 +541,15 @@ impl ShardFiles {
                 Place::Ssd if file.is_tmpfs() => Arc::new(MappedFile::open(path, false)?),
                 Place::Ssd => Arc::new(file),
             };
-            source = match pages {
-                Some(pages) => {
-                    Arc::new(PinnedPages::new(local, pages.clone(), HEADER_PAGE, source))
-                }
-                None => Arc::new(PinnedSource::new(local, pin.start..pin.end, source)),
+            let data = if let Some(meta) = &pin.meta {
+                let split = meta.end - meta.start;
+                let prefix = SliceSource::new(local.clone(), 0..split)?;
+                source = Arc::new(PinnedSource::new(Arc::new(prefix), meta.clone(), source));
+                Arc::new(SliceSource::new(local, split..pin.bytes())?) as Arc<dyn ReadAt>
+            } else {
+                local
             };
+            source = Arc::new(PinnedSource::new(data, pin.start..pin.end, source));
         }
         Ok(match object {
             Some(object) => Arc::new(Checked::new(source, object)),
@@ -977,9 +969,8 @@ mod tests {
         let mut slice = std::fs::read(path).unwrap()
             [record.offset as usize..record.range().end as usize]
             .to_vec();
-        slice[PackedSequence::frame_range(1, 17_038, record.table_bytes).start as usize + 4095] ^=
-            0xff;
-        let bad = PackedSequence::open(Arc::new(slice), shard.contig_table(1).unwrap());
+        slice[4095] ^= 0xff;
+        let bad = shard.packed(1).unwrap().with_source(Arc::new(slice));
         assert_eq!(equal(&bad, 1..17_001), Some(false));
         let damaged = (0, 1..17_001);
         assert_eq!(

@@ -47,6 +47,15 @@ fn open(path: &Path, table: &ContigTable) -> PackedSequence {
 }
 
 impl PackedSequence {
+    pub(crate) fn frame_bytes(bases: u64) -> u64 {
+        frame_bytes(bases)
+    }
+
+    pub(crate) fn with_source(mut self, source: Arc<dyn ReadAt>) -> Self {
+        self.source = source;
+        self
+    }
+
     pub(crate) fn remote_entry(query: &[u8], name: &[u8]) -> Self {
         struct Remote(Vec<u8>);
         impl ReadAt for Remote {

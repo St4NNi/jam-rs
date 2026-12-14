@@ -265,7 +265,9 @@ pub struct AlignTask {
     pub etag: String,
     /// Total byte length of the sequence file (for `S3Object::open`).
     pub sequence_file_bytes: u64,
-    /// Byte offset of the entry's packed sequence within the sequence file.
+    /// Metadata record in the file prefix.
+    pub sequence_meta: std::ops::Range<u64>,
+    /// Byte offset of the base frames within the sequence file.
     pub sequence_offset: u64,
     /// Byte length of the entry's packed sequence.
     pub sequence_bytes: u64,
@@ -310,7 +312,9 @@ pub struct StealOffer {
     pub etag: String,
     /// Total byte length of the sequence file (for `S3Object::open`).
     pub sequence_file_bytes: u64,
-    /// Byte offset of the entry's packed sequence within the sequence file.
+    /// Metadata record in the file prefix.
+    pub sequence_meta: std::ops::Range<u64>,
+    /// Byte offset of the base frames within the sequence file.
     pub sequence_offset: u64,
     /// Byte length of the entry's packed sequence.
     pub sequence_bytes: u64,

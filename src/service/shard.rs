@@ -46,6 +46,7 @@ pub(super) struct SequenceTarget {
     pub location: String,
     pub etag: String,
     pub file_bytes: u64,
+    pub meta: std::ops::Range<u64>,
     pub offset: u64,
     pub bytes: u64,
     pub table_bytes: u64,
@@ -145,6 +146,7 @@ impl ServedShard {
             entry_name: record.name.clone(),
             location: seq_location,
             file_bytes: file.bytes,
+            meta: seq.meta_range(),
             offset: seq.offset,
             bytes: seq.bytes,
             table_bytes: seq.table_bytes,
@@ -186,6 +188,11 @@ impl ServedShard {
                 reason: "sequence range exceeds file length".into(),
             });
         }
+        if task.sequence_meta.is_empty() || task.sequence_meta.end > task.sequence_offset {
+            return Ok(AlignReply::Refused {
+                reason: "invalid sequence metadata range".into(),
+            });
+        }
         if control.check().is_err() {
             return Ok(AlignReply::Refused {
                 reason: "search stopped".into(),
@@ -209,6 +216,7 @@ impl ServedShard {
         let packed = searcher.shard().peer_sequence(
             object,
             &task.sequence_location,
+            task.sequence_meta.clone(),
             task.sequence_offset..end,
             task.sequence_table_bytes,
         )?;

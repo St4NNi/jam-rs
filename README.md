@@ -67,7 +67,7 @@ jam screen plasmids.jam --assemblies assemblies.txt -c 0.8 -o screen.jsonl
 
 ## Working with S3
 
-Any shard path in `jam search`, `jam serve`, `jam stats`, `jam index reshard`, `jam index warm`, or `jam index copy` can be an `s3://bucket/prefix/NAME.jam` URL. jam-rs never sends `HEAD` requests (which some institutional S3 gateways reject with `403`) and locks every object to its ETag via `If-Match`. Because bucket starts live inside each 64 KiB page rather than in RAM, opening an S3 shard keeps only small directory metadata (manifest, 8-byte page rows, page CRCs, and the overflow Bloom filter) in memory while `.jamseq` sequences and uncached index pages stay on S3.
+Any shard path in `jam search`, `jam serve`, `jam stats`, `jam index reshard`, `jam index warm`, or `jam index copy` can be an `s3://bucket/prefix/NAME.jam` URL. jam-rs never sends `HEAD` requests (which some institutional S3 gateways reject with `403`) and locks every object to its ETag via `If-Match`. Bucket starts live inside pages. By default, sketch and color pages are 4 KiB and locator pages are 16 KiB. Opening an S3 shard loads the manifest, 8-byte bucket page rows, page CRCs and the overflow Bloom filter into memory.
 
 Configure credentials and custom endpoints through standard environment variables:
 
@@ -200,6 +200,8 @@ Builds `NAME.jam` and `NAME.jamseq` (neither file may already exist).
 - `-w, --window W`: k-mers per window (default: `90`, or `8` with `--singleton`). Seeds are open-closed mod-minimizers by 7-mer ranks; the anchor of `k` bases (`k <= w`) or `7 + (k - 7) mod w` bases (`k > w`) must be odd and at least 9.
 - `--gate-ranks N` sets the number of ranks in the main tier from 1 to 8192. The default is `1024` when `k <= w`. With `k > w`, the gate is disabled and this option is unavailable.
 - `--bin-bits B`: bases per seed bin as a power of two, 4 to 20 (default: `14`, bins of 16 kb). Smaller bins such as `12` store more seed locations but narrow the windows that stage 3 aligns, which helps fragmented metagenome assemblies.
+- `--page-bits B` sets the sketch and color page size to 2^B bytes. The range is 6 to 16 and the default is 12.
+- `--locator-page-bits B` sets the locator page size to 2^B bytes. The range is 6 to 16 and the default is 14. Resharding preserves both page sizes and requires matching values across inputs.
 - `--sketch-only`: write only the sketch part and no `.jamseq` (supports `--level sketch` only; ignores `--chunks`).
 - `--chunks N`: split packed sequences into `NAME.1.jamseq`..`NAME.N.jamseq` (default: `1`; entries stay whole).
 - `--temp-dir DIR`: directory for temporary spill files (default: output directory).
@@ -226,7 +228,7 @@ Merges and splits `.jam` files, earlier reshard directories, or `s3://` prefixes
 jam index warm INDEX --cache DIR --disk SIZE [--memory SIZE] [--pin PARTS]
 ```
 
-Downloads and pins selected byte ranges of an S3 shard into `--cache DIR`.
+Downloads and pins selected byte ranges of an S3 shard into `--cache DIR`. The `headers` pin covers one contiguous prefix per `.jamseq` file. It includes the contig tables and each entry's compressed names when its name blocks total at most 64 KiB.
 
 - `--cache DIR`: local cache directory shared with `jam search` and `jam serve`.
 - `--disk SIZE`: local disk budget for pins and persistent block cache.

@@ -163,7 +163,7 @@ struct WarmArgs {
     #[arg(long)]
     disk: ByteSize,
     /// Parts to pin instead of the default plan, as a comma list of sketch, locators, headers
-    /// (the header page of each packed sequence), packed, or packed=NAME,NAME for some entries:
+    /// (metadata and inline names), packed, or packed=NAME,NAME for some entries:
     /// every item after packed= is an entry name, so it comes last. The flag may repeat
     #[arg(long, value_parser = parse_parts)]
     pin: Vec<Parts>,

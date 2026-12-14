@@ -2418,7 +2418,8 @@ mod tests {
     fn windows_share_budget() {
         let source = Arc::new(crate::storage::Hinted(Mutex::default(), ReadCost::Request));
         let table = crate::index::ContigTable::new([2 << 20], Vec::new());
-        let packed = PackedSequence::open_checked(source.clone(), Arc::new(table), Arc::from([]));
+        let packed =
+            PackedSequence::open_checked(source.clone(), Arc::new(table), Default::default());
         let mut windows = [ContigWindows {
             contig: 0,
             ranges: vec![0..1024, 1 << 20..(1 << 20) + 1024],

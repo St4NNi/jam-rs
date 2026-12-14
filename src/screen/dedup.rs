@@ -2599,9 +2599,7 @@ mod tests {
                 self.0.read_exact_at(at, out)
             }
             fn with_mapped(&self, at: u64, len: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
-                if at >= 4096 {
-                    self.1.fetch_add(1, Ordering::Relaxed);
-                }
+                self.1.fetch_add(1, Ordering::Relaxed);
                 self.0.with_mapped(at, len, visit)
             }
         }
@@ -2616,7 +2614,6 @@ mod tests {
             .join(&manifest.sequence_files[record.file].path);
         let file = std::fs::read(path).unwrap();
         let data = &file[record.offset as usize..record.range().end as usize];
-        let table = shard.contig_table(0).unwrap();
         let reads = Arc::new(Reads(data.to_vec(), AtomicUsize::new(0)));
         let candidates: Vec<_> = (0..2)
             .map(|entry| LocatedCandidate {
@@ -2629,7 +2626,7 @@ mod tests {
                         ranges: std::iter::once(0..2000).collect(),
                     }],
                 },
-                packed: PackedSequence::open(reads.clone(), table.clone()),
+                packed: shard.packed(0).unwrap().with_source(reads.clone()),
             })
             .collect();
         let config = AlignStageConfig::default();

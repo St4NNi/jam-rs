@@ -260,6 +260,19 @@ fn part_of(local: &[Shard], key: &str, start: u64, end: u64) -> &'static str {
             _ => "manifest",
         };
     }
+    let prefix = manifest
+        .sequence_files
+        .iter()
+        .find(|f| f.path == key)
+        .unwrap()
+        .meta_bytes;
+    if start < prefix {
+        return if end <= prefix {
+            "packed header"
+        } else {
+            "packed header and bases"
+        };
+    }
     let sequence = (manifest.entries.iter()).find(|entry| {
         entry
             .sequence
@@ -271,18 +284,11 @@ fn part_of(local: &[Shard], key: &str, start: u64, end: u64) -> &'static str {
     };
     let sequence = entry.sequence.as_ref().unwrap();
     let offset = sequence.offset;
-    let frames =
-        crate::index::PackedSequence::frame_range(entry.contigs, entry.bases, sequence.table_bytes);
-    let names_at = offset + frames.end;
-    let header = start < offset + frames.start;
-    let bases = start < names_at && end > offset + frames.start;
-    match (header, bases, end > names_at) {
-        (true, false, false) => "packed header",
-        (false, true, false) => "packed bases",
-        (false, false, true) => "packed names",
-        (false, true, true) => "packed bases and names",
-        (true, true, _) => "packed header and bases",
-        _ => "packed header and more",
+    let names_at = offset + crate::index::PackedSequence::frame_bytes(entry.bases);
+    match (start < names_at, end > names_at) {
+        (true, false) => "packed bases",
+        (false, _) => "packed names",
+        (true, true) => "packed bases and names",
     }
 }
 
@@ -455,7 +461,7 @@ fn refill_preserves_limits() {
     }
 }
 
-/// Whole frames keep name reads on their own cache page. A base hint would fetch another page.
+/// Locate reads the metadata prefix, including the names, without fetching base frames.
 #[test]
 fn locate_skips_bases() {
     let directory = tempfile::tempdir().unwrap();
@@ -499,15 +505,24 @@ fn locate_skips_bases() {
         ),
         (0, 0)
     );
-    let (requests, _) = counts(&[shard], &store);
+    let (requests, _) = counts(std::slice::from_ref(&shard), &store);
     assert!(requests.contains_key("packed header"));
-    assert!(requests.contains_key("packed names"));
+    assert!(!requests.contains_key("packed names"));
     assert!(
         requests
             .keys()
             .all(|part| !part.contains("bases") && !part.contains("more")),
         "{requests:?}"
     );
+    let pins = root.join("pins");
+    for memory in [0, 1 << 30] {
+        warm_all(&s3, &pins, &[Part::Headers], memory, 1);
+        let pinned = open_s3(&s3, Some(&pins), 1);
+        store.reset();
+        let packed = pinned[0].packed(0).unwrap();
+        assert_eq!(packed.contig_name(0).unwrap(), b"entry0_contig0");
+        assert!(store.log.lock().unwrap().iter().all(|(_, a, b)| b - a == 1));
+    }
 }
 
 #[test]

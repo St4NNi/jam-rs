@@ -3,9 +3,9 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::manifest::{EntryRecord, FileRecord, sha256_range};
-use super::packed::{HEADER_PAGE, header_page_intact};
-use super::plan::{PLAN_FILE, Pin, Plan, etag_file, header_starts};
+use super::manifest::{EntryRecord, FileRecord, sha256_range, sha256_ranges};
+use super::packed::BLOCK_BYTES;
+use super::plan::{PLAN_FILE, Pin, Plan, etag_file};
 use super::seed_file::{HEADER_BYTES, header_sections, verify_part};
 use super::sources::{IndexHead, Location};
 use super::{AtPath, IndexError};
@@ -36,10 +36,12 @@ pub fn warm(
     location.keep_etags(cache)?;
     remove_obsolete(plan, cache)?;
     let memory = plan.cache_budget().0;
-    let room = BlockCache::fetch_room(memory).min(memory).max(HEADER_PAGE);
+    let room = BlockCache::fetch_room(memory).min(memory).max(BLOCK_BYTES);
     let seeds = FileRecord {
         path: head.file.clone(),
         bytes: head.bytes,
+        meta_bytes: 0,
+        meta_sha256: String::new(),
         sha256: head.digest.clone(),
     };
     let files = &head.manifest.sequence_files;
@@ -51,13 +53,10 @@ pub fn warm(
             None if pin.file == head.file => &seeds,
             None => return Err(IndexError::Input(format!("no file {}", pin.file))),
         };
-        let pages =
-            (file.zip(pin.pages)).map(|((_, place), _)| header_starts(&head.manifest, place));
         let pinned = Pinned {
             pin,
             record,
             file,
-            pages,
             header: &head.header,
         };
         let path = plan.pin_path(cache, pin);
@@ -70,13 +69,22 @@ pub fn warm(
 }
 
 /// A pin with the record of its file; for a sequence file also the entries and the place of the
-/// file in the manifest, and for a pin of headers where its pages start.
+/// file in the manifest.
 struct Pinned<'a> {
     pin: &'a Pin,
     record: &'a FileRecord,
     file: Option<(&'a [EntryRecord], usize)>,
-    pages: Option<Vec<u64>>,
     header: &'a [u8; HEADER_BYTES as usize],
+}
+
+impl Pinned<'_> {
+    fn digest(&self) -> &str {
+        if self.pin.end == self.record.bytes {
+            &self.record.sha256
+        } else {
+            &self.record.meta_sha256
+        }
+    }
 }
 
 /// Whether the pin file at `path` is there and intact, as `verify_pin` checks it, and its
@@ -92,7 +100,7 @@ fn is_complete(location: &Location, path: &Path, pinned: &Pinned<'_>) -> bool {
 /// packed sequence the range holds; for the seeds file the CRC-32 of every section that the
 /// range holds, with the header from the pin when it starts the file, else from `location`.
 fn verify_pin(file: &LocalFile, pinned: &Pinned<'_>) -> Result<(), IndexError> {
-    let Pinned { pin, record, .. } = *pinned;
+    let pin = pinned.pin;
     if file.size() != pin.bytes() {
         return Err(IndexError::format(format!(
             "the pin of {} is cut",
@@ -100,26 +108,28 @@ fn verify_pin(file: &LocalFile, pinned: &Pinned<'_>) -> Result<(), IndexError> {
         )));
     }
     let damaged = || IndexError::Checksum(format!("the pin of {} is damaged", pin.file));
-    if let Some(starts) = &pinned.pages {
-        let mut page = vec![0u8; HEADER_PAGE as usize];
-        for index in 0..starts.len() as u64 {
-            file.read_exact_at(index * HEADER_PAGE, &mut page)?;
-            if !header_page_intact(&page) {
-                return Err(damaged());
-            }
-        }
-        return Ok(());
-    }
     if let Some((entries, place)) = pinned.file {
-        if pin.bytes() == record.bytes {
-            let whole = sha256_range(file, 0..pin.bytes())? == record.sha256;
-            return whole.then_some(()).ok_or_else(damaged);
-        }
-        let inside = (entries.iter().filter_map(|entry| entry.sequence.as_ref()))
-            .filter(|s| s.file == place && pin.start <= s.offset && s.range().end <= pin.end);
+        let Some(meta) = &pin.meta else {
+            return (sha256_range(file, 0..pin.bytes())? == pinned.digest())
+                .then_some(())
+                .ok_or_else(damaged);
+        };
+        let inside = (entries.iter().filter_map(|entry| entry.sequence.as_ref())).filter(|s| {
+            s.file == place
+                && pin.start <= s.offset
+                && s.range().end <= pin.end
+                && meta.start <= s.meta_offset
+                && s.meta_range().end <= meta.end
+        });
+        let prefix = meta.end - meta.start;
         for sequence in inside {
-            let range = sequence.offset - pin.start..sequence.range().end - pin.start;
-            if sha256_range(file, range)? != sequence.sha256 {
+            let start = sequence.meta_offset - meta.start;
+            let base = prefix + (sequence.offset - pin.start);
+            let ranges = [
+                start..start + sequence.meta_bytes,
+                base..base + sequence.bytes,
+            ];
+            if sha256_ranges(file, ranges)? != sequence.sha256 {
                 return Err(damaged());
             }
         }
@@ -160,23 +170,22 @@ fn download(
     let file = std::fs::File::create_new(&partial).at(&partial)?;
     file.set_len(pin.bytes()).at(&partial)?;
     let damaged = || IndexError::Checksum(format!("the pin of {} is damaged", pin.file));
-    let bytes = pin.bytes();
-    let chunk = if let Some(starts) = &pinned.pages {
-        if starts.len() as u64 * HEADER_PAGE != bytes {
-            return Err(damaged());
-        }
-        HEADER_PAGE
-    } else {
-        (DOWNLOAD_CHUNK as u64).min((room / 2).max(HEADER_PAGE))
-    };
-    let count = bytes.div_ceil(chunk);
+    let chunk = (DOWNLOAD_CHUNK as u64).min((room / 2).max(BLOCK_BYTES));
+    let meta = pin.meta.clone().unwrap_or_default();
+    let prefix = meta.end - meta.start;
+    let first = prefix.div_ceil(chunk);
+    let count = first + (pin.end - pin.start).div_ceil(chunk);
     let range = |index: u64| {
-        let offset = index * chunk;
-        let start = pinned
-            .pages
-            .as_ref()
-            .map_or_else(|| pin.start + offset, |pages| pages[index as usize]);
-        start..start + chunk.min(bytes - offset)
+        let (part, at, offset) = if index < first {
+            (&meta, index * chunk, 0)
+        } else {
+            (&(pin.start..pin.end), (index - first) * chunk, prefix)
+        };
+        let start = part.start + at;
+        (
+            offset + at,
+            start..start.saturating_add(chunk).min(part.end),
+        )
     };
     let mut sections = Vec::new();
     if pinned.file.is_none() {
@@ -187,64 +196,19 @@ fn download(
             }
         }
     }
-    let mut digests = Vec::new();
-    let mut overlapping = false;
-    if let Some((entries, place)) = pinned.file
-        && pinned.pages.is_none()
-    {
-        if bytes == record.bytes {
-            digests.push((0..bytes, &record.sha256));
-        } else {
-            for sequence in entries.iter().filter_map(|entry| entry.sequence.as_ref()) {
-                if sequence.file == place
-                    && pin.start <= sequence.offset
-                    && sequence.range().end <= pin.end
-                {
-                    digests.push((sequence.range(), &sequence.sha256));
-                }
-            }
-            digests.sort_unstable_by_key(|(range, _)| range.start);
-            overlapping = digests
-                .windows(2)
-                .any(|pair| pair[0].0.end > pair[1].0.start);
-            if overlapping {
-                digests.clear();
-            }
-        }
-    }
-    let mut digests = digests.into_iter().peekable();
     let mut digest = Sha256::new();
     let mut write = |index: u64, data: &[u8]| {
-        let offset = index * chunk;
-        let start = pin.start + offset;
-        let end = start + data.len() as u64;
-        if pinned.pages.is_some() {
-            if !header_page_intact(data) {
-                return Err(damaged());
-            }
-        } else if pinned.file.is_none() {
+        let (offset, span) = range(index);
+        let start = span.start;
+        if pinned.file.is_none() {
             if start == 0 && !data.starts_with(pinned.header) {
                 return Err(damaged());
             }
             for (section, _, total) in &mut sections {
                 combine(total, section, start, data);
             }
-        } else {
-            while let Some((sequence, expected)) = digests.peek() {
-                if sequence.start >= end {
-                    break;
-                }
-                let from = sequence.start.saturating_sub(start) as usize;
-                let to = (sequence.end.min(end) - start) as usize;
-                digest.update(&data[from..to]);
-                if sequence.end > end {
-                    break;
-                }
-                if hex::encode(digest.finalize_reset()) != **expected {
-                    return Err(damaged());
-                }
-                digests.next();
-            }
+        } else if pin.meta.is_none() {
+            digest.update(data);
         }
         file.write_all_at(data, offset).at(&partial)
     };
@@ -254,15 +218,10 @@ fn download(
             .min(DOWNLOAD_LIMIT)
             .min((room / (2 * chunk)).max(1) as usize);
         let reads = stream::iter(0..count).map(|index| {
-            let read = source.read_bytes(range(index));
+            let read = source.read_bytes(range(index).1);
             async move { Ok::<_, IndexError>((index, read.await?)) }
         });
-        // Header pages are independent. Digests of contiguous ranges need file order.
-        let mut reads = if pinned.pages.is_some() {
-            reads.buffer_unordered(limit).boxed()
-        } else {
-            reads.buffered(limit).boxed()
-        };
+        let mut reads = reads.buffered(limit);
         config.runtime().block_on(async {
             while let Some((index, data)) = reads.try_next().await? {
                 write(index, &data)?;
@@ -272,24 +231,25 @@ fn download(
     } else {
         let mut buffer = vec![0; chunk as usize];
         for index in 0..count {
-            let range = range(index);
+            let (_, range) = range(index);
             let data = &mut buffer[..(range.end - range.start) as usize];
             source.read_exact_at(range.start, data)?;
             write(index, data)?;
         }
     }
     file.sync_all().at(&partial)?;
-    if digests.next().is_some()
-        || sections
-            .into_iter()
-            .any(|(_, crc, total)| total.finalize() != crc)
+    drop(file);
+    if pin.meta.is_some() {
+        verify_pin(&LocalFile::open(&partial)?, pinned)?;
+    } else if pinned.file.is_some() {
+        if hex::encode(digest.finalize()) != pinned.digest() {
+            return Err(damaged());
+        }
+    } else if sections
+        .into_iter()
+        .any(|(_, crc, total)| total.finalize() != crc)
     {
         return Err(damaged());
-    }
-    drop(file);
-    // Overlapping sequence records cannot share one streaming SHA-256 state.
-    if overlapping {
-        verify_pin(&LocalFile::open(&partial)?, pinned)?;
     }
     std::fs::rename(&partial, path).at(path)?;
     match etag {
