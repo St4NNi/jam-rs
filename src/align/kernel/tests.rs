@@ -55,6 +55,45 @@ pub(super) fn mutate(rng: &mut StdRng, source: &[u8], per_thousand: u64, indels:
 }
 
 #[test]
+fn traceback_storage_reused() {
+    let mut workspace = AlignmentWorkspace::default();
+    workspace.set_resident_cells(2 * DEFAULT_MAX_CELLS);
+    workspace.compact_cells.resize(DEFAULT_MAX_CELLS + 1, 0);
+    forward(&mut workspace, b"ACGT", b"ACGT", config()).unwrap();
+    assert_eq!(workspace.compact_cells.len(), DEFAULT_MAX_CELLS + 1);
+    workspace.set_resident_cells(0);
+    forward(&mut workspace, b"ACGT", b"ACGT", config()).unwrap();
+    assert_eq!(workspace.compact_cells.capacity(), DEFAULT_MAX_CELLS);
+}
+
+#[test]
+fn band_shape_exact() {
+    let mut random = rng(0xc0de_1451);
+    for trial in 0..10_000 {
+        let m = random.random_range(0..=180);
+        let n = random.random_range(0..=180);
+        let config = AlignmentConfig {
+            band_width: if trial % 4 == 0 {
+                0
+            } else {
+                random.random_range(0..=220)
+            },
+            diagonal_offset: random.random_range(-300..=300),
+            ..config()
+        };
+        let widths = (0..=m + n)
+            .filter_map(|wave| wave_range(m, n, config, wave))
+            .map(WaveRange::width);
+        let expected = (widths.clone().sum(), widths.max().unwrap_or(0));
+        assert_eq!(
+            geometry::band_shape(m, n, config),
+            Some(expected),
+            "{m} {n} {config:?}"
+        );
+    }
+}
+
+#[test]
 fn contig_base_deleted() {
     let mut workspace = AlignmentWorkspace::default();
     let alignment = forward(&mut workspace, b"ACGTACGT", b"ACGTGACGT", config()).unwrap();

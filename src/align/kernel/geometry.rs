@@ -68,6 +68,33 @@ pub(super) fn wave_bounds(
     (first <= last).then_some((usize::try_from(first).ok()?, usize::try_from(last).ok()?))
 }
 
+const SMALL: u64 = 1 << 60;
+
+/// Cell count and widest anti-diagonal, including the zero row and column.
+pub(super) fn band_shape(
+    query_len: usize,
+    contig_len: usize,
+    config: AlignmentConfig,
+) -> Option<(usize, usize)> {
+    let m = query_len as i128;
+    let n = contig_len as i128;
+    let d = i128::from(config.diagonal_offset);
+    let b = i128::from(config.band_width);
+    let low = (d - b).max(-m);
+    let high = (d + b).min(n);
+    if low > high || m.max(n).max(d.abs()) >= i128::from(SMALL) {
+        return Some((0, 0));
+    }
+    // Reflect the row so j-i <= k becomes x+y <= m+k. Subtract the triangles
+    // beyond either edge. The two excluded corners cannot overlap for k <= n.
+    let triangle = |t: i128| t.max(0) * (t + 1).max(0) / 2;
+    let through = |k| triangle(m + k + 1) - triangle(k) - triangle(m + k - n);
+    let total = through(high) - through(low - 1);
+    // Each step along a wave consumes one row, one column and two diagonals.
+    let width = 1 + m.min(n).min((high - low) / 2);
+    Some((usize::try_from(total).ok()?, width as usize))
+}
+
 /// The rows of `wave` inside the band, if any.
 #[inline]
 pub(super) fn wave_range(
@@ -78,7 +105,6 @@ pub(super) fn wave_range(
 ) -> Option<WaveRange> {
     // Below this every intermediate value fits i64. No slice in memory comes near it, and a
     // diagonal this far off holds no cell of a slice that does fit.
-    const SMALL: u64 = 1 << 60;
     let diagonal = config.diagonal_offset;
     if (query_len as u64) >= SMALL
         || (contig_len as u64) >= SMALL

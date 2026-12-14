@@ -609,8 +609,6 @@ fn collect_anchors(
     expected: usize,
     max_anchors: usize,
 ) -> bool {
-    const PREFETCH_BATCH: usize = 32;
-
     let a = u32::from(table.anchors.a);
     let length = window_len as u32;
     let first = anchors.len();
@@ -707,28 +705,22 @@ fn collect_anchors(
             },
         );
     } else {
-        let mut batch = [(0u32, 0u64, 0u64); PREFETCH_BATCH];
-        let mut batch_len = 0usize;
-
-        let flush = |batch: &[(u32, u64, u64)],
-                     anchors: &mut Vec<Anchor>,
-                     reverse: &mut Vec<Anchor>|
-         -> bool {
-            let mut hits = [0u8; PREFETCH_BATCH];
-            let mut hit_count = 0usize;
-            for (index, &(_, _, hash)) in batch.iter().enumerate() {
-                if table.filter_may_hold(hash) {
-                    let slot = home_slot(hash, slots_len);
-                    prefetch_read(&raw const table.slots[slot]);
-                    hits[hit_count] = index as u8;
-                    hit_count += 1;
-                }
+        // A filter miss still advances the pipeline. Both probes get a full turn of
+        // latency, even when only a few keys reach the slot table.
+        const DISTANCE: usize = 16;
+        let mut filters = [None; DISTANCE];
+        let mut slots = [None; DISTANCE];
+        let mut cursor = 0;
+        let mut step = |next: Option<(u32, u64, u64)>| {
+            let ready = std::mem::replace(&mut filters[cursor], next);
+            let hit = ready.filter(|&(_, _, hash)| table.filter_may_hold(hash));
+            if let Some((_, _, hash)) = hit {
+                prefetch_read(&raw const table.slots[home_slot(hash, slots_len)]);
             }
-            hits[..hit_count]
-                .iter()
-                .all(|&index| append(batch[index as usize], anchors, reverse))
+            let probe = std::mem::replace(&mut slots[cursor], hit);
+            cursor = (cursor + 1) & (DISTANCE - 1);
+            probe.is_none_or(|key| append(key, anchors, &mut reverse))
         };
-
         scan_anchor_source(
             source,
             window_len,
@@ -738,22 +730,11 @@ fn collect_anchors(
                 let hash = jamhash_u64(forward);
                 let bit = filter_bit(hash, filter_len);
                 prefetch_read(&raw const table.filter[bit / 64]);
-                batch[batch_len] = (start as u32, forward, hash);
-                batch_len += 1;
-                if batch_len == PREFETCH_BATCH {
-                    let ok = flush(&batch[..PREFETCH_BATCH], anchors, &mut reverse);
-                    batch_len = 0;
-                    if !ok {
-                        within_cap = false;
-                        return false;
-                    }
-                }
-                true
+                within_cap = step(Some((start as u32, forward, hash)));
+                within_cap
             },
         );
-        if within_cap && batch_len > 0 {
-            within_cap = flush(&batch[..batch_len], anchors, &mut reverse);
-        }
+        within_cap = within_cap && (0..2 * DISTANCE).all(|_| step(None));
     }
     if within_cap {
         anchors.extend(reverse.drain(..).rev());
@@ -1062,7 +1043,24 @@ fn scan_strided_offset(
                 let mut pos = base_offset + first_start;
                 match stride {
                     4 => {
-                        for chunk in tail.as_chunks::<4>().0 {
+                        let (pairs, rest) = tail.as_chunks::<8>();
+                        for &pair in pairs {
+                            // One multiply packs each group of four into its high byte.
+                            // The overlapping partial products sum to at most 255.
+                            let shifted = (u64::from_le_bytes(pair) >> 1) & 0x0303_0303_0303_0303;
+                            let codes = shifted ^ ((shifted >> 1) & 0x0101_0101_0101_0101);
+                            let packed = codes.wrapping_mul(0x4010_0401);
+                            forward = ((forward << 8) | ((packed >> 24) & 255)) & mask;
+                            if !visit(pos + 4, forward) {
+                                return;
+                            }
+                            forward = ((forward << 8) | (packed >> 56)) & mask;
+                            pos += 8;
+                            if !visit(pos, forward) {
+                                return;
+                            }
+                        }
+                        if let Some(chunk) = rest.first_chunk::<4>() {
                             forward = ((forward << 8) | pack_four(chunk)) & mask;
                             pos += 4;
                             if !visit(pos, forward) {
@@ -1764,6 +1762,51 @@ mod tests {
                 (packed << 2) | u64::from(base_code(base).unwrap())
             });
             assert_eq!(pack_four(&chunk), expected);
+        }
+    }
+
+    #[test]
+    fn prefetch_order_exact() {
+        let mut random = rng(0x5ca1_ab1e);
+        let mut query = random_bases(&mut random, 28_000);
+        query.extend_from_within(..500);
+        let table = QueryTable::new(
+            &query,
+            false,
+            AnchorConfig::default(),
+            ChainConfig::default(),
+        )
+        .unwrap();
+        assert!(table.filter.len() * size_of::<u64>() > 16_384);
+        let mut window = reverse_complement(&query[..500]);
+        window.extend_from_slice(b"NnR");
+        window.extend(&query[200..900]);
+        window.extend(random_bases(&mut random, 800));
+        for len in (15..=155).chain(1800..=window.len()) {
+            let slice = &window[..len];
+            let mut expected = Vec::new();
+            reference_find_anchors(&table, slice, &mut expected, None);
+            let mut got = Vec::new();
+            assert!(find_subslice_anchors(
+                &table,
+                slice,
+                0,
+                len,
+                expected.len(),
+                &mut got
+            ));
+            assert_eq!(got, expected);
+            if !expected.is_empty() {
+                assert!(!find_subslice_anchors(
+                    &table,
+                    slice,
+                    0,
+                    len,
+                    expected.len() - 1,
+                    &mut got
+                ));
+                assert_eq!(got, expected);
+            }
         }
     }
 

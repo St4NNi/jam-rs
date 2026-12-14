@@ -6,7 +6,7 @@
 // filled again from checkpoints.
 
 use super::fill::{Pass, RebaseViolation, ScoreWidth};
-use super::geometry::{BestCell, WaveCarry, WaveRange, wave_bounds, wave_range};
+use super::geometry::{BestCell, WaveCarry, WaveRange, band_shape, wave_bounds, wave_range};
 use super::rebased::rebased_local_scores;
 #[cfg(test)]
 use super::rebased::{TEST_HOOKS, update_hooks};
@@ -260,16 +260,8 @@ impl AlignmentWorkspace {
         if query.is_empty() || contig.is_empty() {
             return Ok((0, [0; 3]));
         }
-        let Some((active_first, active_last)) = wave_bounds(query.len(), contig.len(), config)
-        else {
-            return Ok((0, [0; 3]));
-        };
-        let mut max_wave_width = 0usize;
-        for wave in active_first..=active_last {
-            if let Some(range) = wave_range(query.len(), contig.len(), config, wave) {
-                max_wave_width = max_wave_width.max(range.width());
-            }
-        }
+        let (_, max_wave_width) =
+            band_shape(query.len(), contig.len(), config).ok_or(AlignmentError::LengthOverflow)?;
         if max_wave_width == 0 {
             return Ok((0, [0; 3]));
         }
@@ -492,9 +484,10 @@ impl AlignmentWorkspace {
             // SAFETY: forwarded from this function's contract.
             result = unsafe { self.run_pass::<VECTOR>(query, contig, config, ScoreWidth::I32) };
         }
-        if self.compact_cells.capacity() > super::DEFAULT_MAX_CELLS {
-            self.compact_cells.clear();
-            self.compact_cells.shrink_to(super::DEFAULT_MAX_CELLS);
+        let keep = self.resident_budget.max(super::DEFAULT_MAX_CELLS);
+        if self.compact_cells.capacity() > keep {
+            self.compact_cells.truncate(keep);
+            self.compact_cells.shrink_to(keep);
         }
         match result {
             Ok(raw) => Ok(raw),
@@ -518,18 +511,8 @@ impl AlignmentWorkspace {
         if contig.is_empty() {
             return Err(AlignmentError::EmptyContig);
         }
-        let (active_first, active_last) = wave_bounds(query.len(), contig.len(), config)
-            .ok_or(AlignmentError::BandExcludesInput)?;
-        let mut max_wave_width = 0usize;
-        let mut total_cells = 0usize;
-        for wave in active_first..=active_last {
-            if let Some(range) = wave_range(query.len(), contig.len(), config, wave) {
-                max_wave_width = max_wave_width.max(range.width());
-                total_cells = total_cells
-                    .checked_add(range.width())
-                    .ok_or(AlignmentError::LengthOverflow)?;
-            }
-        }
+        let (total_cells, max_wave_width) =
+            band_shape(query.len(), contig.len(), config).ok_or(AlignmentError::LengthOverflow)?;
         if total_cells == 0 {
             return Err(AlignmentError::BandExcludesInput);
         }
