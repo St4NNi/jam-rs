@@ -195,12 +195,17 @@ pub(super) fn fill_wave_scalar<S: WaveScore, const TRACEBACK: bool, const BEST: 
     let contig_index = wave - row;
     let wave_offset = WAVE_PAD + row - current_range.start;
     let trace_index = wave_base + row - current_range.start;
-    if row == 0 && contig_index == 0 {
-        current[wave_offset] = S::write(0, base);
-        current[stride + wave_offset] = S::write(0, base);
-        current[2 * stride + wave_offset] = S::write(0, base);
+    // A cell of the first row or column has no positive predecessor, so all its states are zero.
+    if row == 0 || contig_index == 0 {
+        let zero = S::write(0, base);
+        current[wave_offset] = zero;
+        current[stride + wave_offset] = zero;
+        current[2 * stride + wave_offset] = zero;
         if TRACEBACK {
             traceback[trace_index] = 0;
+        }
+        if S::REBASED && wave > 0 {
+            rebase.scalar_cell(&Cell::default());
         }
         return;
     }
