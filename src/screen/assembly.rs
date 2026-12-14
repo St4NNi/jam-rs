@@ -30,7 +30,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::sync_channel;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Instant;
 
 /// Bound the reader's lookahead independently of the size of the worker pool.
@@ -898,10 +898,9 @@ impl<'a> Screener<'a> {
         )
     }
 
-    /// Reads the batches of the assembly on another thread, which turns each into an item with
-    /// `item`, and hands each item to `work` on the threads as soon as one is free, a bounded number
-    /// ahead of the work. Returns the contigs (`None` for an empty file) and the results in batch
-    /// order.
+    /// Reads the batches of the assembly on the calling thread and spawns `work` for each into
+    /// the threads, a bounded number ahead, so no worker waits for the reader. Returns the
+    /// contigs (`None` for an empty file) and the results in batch order.
     fn streamed_batches<'r, R: Send>(
         &self,
         path: &Path,
@@ -913,98 +912,96 @@ impl<'a> Screener<'a> {
         let threads = pool.map_or_else(rayon::current_num_threads, |pool| {
             pool.current_num_threads()
         });
-        let workers = threads.min(MAX_CONCURRENT_BATCHES);
-        let (sender, receiver) = sync_channel::<(usize, (Batch, BatchContigs<'r>))>(workers);
+        // As many batches as the threads take at once, and as many again ready behind them.
+        let ahead = Lookahead::new(2 * threads.min(MAX_CONCURRENT_BATCHES));
+        // A worker of the pool that reads must not wait for permits that its own jobs hold.
+        let in_pool = match pool {
+            Some(pool) => pool.current_thread_index().is_some(),
+            None => rayon::current_thread_index().is_some(),
+        };
         let batch_bases = self.config.batch_bases as u64;
-        std::thread::scope(|scope| {
-            let reader = scope.spawn(move || {
-                let mut sent = 0;
-                let pending: RefCell<VecDeque<(u32, u64, BatchContig<'r>)>> = RefCell::default();
-                let mut contig_sink = |id: u32, header: &[u8], sequence: &[u8]| {
-                    let len = sequence.len() as u64;
-                    let item = if len <= batch_bases {
-                        BatchContig::Single(header.to_vec())
-                    } else {
-                        let contig = RetainedContig {
-                            id,
-                            header: header.to_vec(),
-                            sequence: sequence.to_vec(),
-                        };
-                        BatchContig::Multi(ContigHold::reserve(contig, retention.unwrap()))
+        let done = Mutex::new(Vec::new());
+        let failure = Mutex::new(None);
+        let read = in_place_scope(pool, |scope| {
+            let mut sent = 0;
+            let pending: RefCell<VecDeque<(u32, u64, BatchContig<'r>)>> = RefCell::default();
+            let mut contig_sink = |id: u32, header: &[u8], sequence: &[u8]| {
+                let len = sequence.len() as u64;
+                let item = if len <= batch_bases {
+                    BatchContig::Single(header.to_vec())
+                } else {
+                    let contig = RetainedContig {
+                        id,
+                        header: header.to_vec(),
+                        sequence: sequence.to_vec(),
                     };
-                    pending.borrow_mut().push_back((id, len, item));
-                    Ok(())
+                    BatchContig::Multi(ContigHold::reserve(contig, retention.unwrap()))
                 };
-                let sink = retention.map(|_| &mut contig_sink as &mut ContigSink<'_>);
-                read_batches(
-                    path,
-                    self.config.batch_bases,
-                    self.config.overlap(),
-                    self.config.rule.min_fragment_columns as usize,
-                    control,
-                    &mut |_, batch| {
-                        let mut contigs = Vec::new();
-                        if retention.is_some() {
-                            let mut queue = pending.borrow_mut();
-                            for piece in &batch.pieces {
-                                while queue.front().is_some_and(|&(id, _, _)| id < piece.contig) {
-                                    queue.pop_front();
-                                }
-                                let item = if piece.offset + piece.length == queue[0].1 {
-                                    let (id, _, item) = queue.pop_front().unwrap();
-                                    (id, item)
-                                } else if let (id, _, BatchContig::Multi(hold)) = &queue[0] {
-                                    (*id, BatchContig::Multi(hold.clone()))
-                                } else {
-                                    continue;
-                                };
-                                contigs.push(item);
-                            }
-                        }
-                        sent += 1;
-                        sender
-                            .send((sent, (batch, contigs)))
-                            .map_err(|_| Stopped::Asked.into())
-                    },
-                    sink,
-                )
-            });
-            // One receive loop per thread even when nested parallel work steals a sibling.
-            // Drop the receiver before joining the reader, including on failure.
-            let run = move || {
-                let incoming = Mutex::new(receiver);
-                let started: Vec<_> = (0..threads).map(|_| AtomicBool::new(false)).collect();
-                let halted = AtomicBool::new(false);
-                (0..workers)
-                    .into_par_iter()
-                    .map(|_| {
-                        let mut local = Vec::new();
-                        let worker = rayon::current_thread_index().unwrap_or(0);
-                        if started[worker].swap(true, Ordering::Relaxed) {
-                            return Ok(local);
-                        }
-                        while !halted.load(Ordering::Relaxed) {
-                            let next = lock(&incoming).recv();
-                            let Ok((at, item)) = next else { break };
-                            let result = work(item)
-                                .inspect_err(|_| halted.store(true, Ordering::Relaxed))?;
-                            local.push((at, result));
-                        }
-                        Ok::<_, ScreenError>(local)
-                    })
-                    .try_reduce(Vec::new, |mut left, right| {
-                        left.extend(right);
-                        Ok(left)
-                    })
+                pending.borrow_mut().push_back((id, len, item));
+                Ok(())
             };
-            let done = install(pool, run);
-            let read = reader
-                .join()
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            let mut done = done?;
-            done.sort_unstable_by_key(|&(at, _)| at);
-            Ok((read?, done.into_iter().map(|(_, done)| done).collect()))
-        })
+            let sink = retention.map(|_| &mut contig_sink as &mut ContigSink<'_>);
+            let (ahead, done, failure, work) = (&ahead, &done, &failure, &work);
+            let run = move |at: usize, item| {
+                if lock(failure).is_some() {
+                    return;
+                }
+                match work(item) {
+                    Ok(result) => lock(done).push((at, result)),
+                    Err(error) => {
+                        lock(failure).get_or_insert(error);
+                    }
+                }
+            };
+            read_batches(
+                path,
+                self.config.batch_bases,
+                self.config.overlap(),
+                self.config.rule.min_fragment_columns as usize,
+                control,
+                &mut |_, batch| {
+                    if lock(failure).is_some() {
+                        return Err(Stopped::Asked.into());
+                    }
+                    let mut contigs = Vec::new();
+                    if retention.is_some() {
+                        let mut queue = pending.borrow_mut();
+                        for piece in &batch.pieces {
+                            while queue.front().is_some_and(|&(id, _, _)| id < piece.contig) {
+                                queue.pop_front();
+                            }
+                            let item = if piece.offset + piece.length == queue[0].1 {
+                                let (id, _, item) = queue.pop_front().unwrap();
+                                (id, item)
+                            } else if let (id, _, BatchContig::Multi(hold)) = &queue[0] {
+                                (*id, BatchContig::Multi(hold.clone()))
+                            } else {
+                                continue;
+                            };
+                            contigs.push(item);
+                        }
+                    }
+                    sent += 1;
+                    let at = sent;
+                    if ahead.take(!in_pool) {
+                        scope.spawn(move |_| {
+                            run(at, (batch, contigs));
+                            ahead.give();
+                        });
+                    } else {
+                        run(at, (batch, contigs));
+                    }
+                    Ok(())
+                },
+                sink,
+            )
+        });
+        if let Some(error) = failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            return Err(error);
+        }
+        let mut done = done.into_inner().unwrap_or_else(PoisonError::into_inner);
+        done.sort_unstable_by_key(|&(at, _)| at);
+        Ok((read?, done.into_iter().map(|(_, done)| done).collect()))
     }
 
     /// The length the survey compares an entry with: its bases, or for an entry with more than
@@ -1029,6 +1026,53 @@ impl<'a> Screener<'a> {
         let contig_name = packed.contig_name(contig as usize)?;
         let contig_name = String::from_utf8_lossy(&contig_name);
         Ok((format!("{}/{contig_name}", record.name), length))
+    }
+}
+
+/// Batches that a reader may have handed out and not yet seen finished.
+struct Lookahead {
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Lookahead {
+    fn new(count: usize) -> Self {
+        Self {
+            free: Mutex::new(count.max(1)),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Takes one batch; when none is free, waits for one with `wait`, or else gives up.
+    fn take(&self, wait: bool) -> bool {
+        let mut free = lock(&self.free);
+        while *free == 0 {
+            if !wait {
+                return false;
+            }
+            free = self
+                .freed
+                .wait(free)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *free -= 1;
+        true
+    }
+
+    fn give(&self) {
+        *lock(&self.free) += 1;
+        self.freed.notify_one();
+    }
+}
+
+/// Runs `body` on this thread with a scope that spawns into `pool`, or into the current pool.
+fn in_place_scope<'scope, T>(
+    pool: Option<&rayon::ThreadPool>,
+    body: impl FnOnce(&rayon::Scope<'scope>) -> T,
+) -> T {
+    match pool {
+        Some(pool) => pool.in_place_scope(body),
+        None => rayon::in_place_scope(body),
     }
 }
 
@@ -1060,7 +1104,7 @@ mod tests {
             let screen = Screener::new(&shard, config).unwrap();
             let run = |pool| {
                 screen
-                    .streamed_batches(&path, Some(pool), no_stop(), None, |(batch, _)| {
+                    .streamed_batches(&path, pool, no_stop(), None, |(batch, _)| {
                         let (found, colors) = found_seeds(
                             shard.seed_file(),
                             &screen.filter,
@@ -1080,10 +1124,13 @@ mod tests {
                     .unwrap()
                     .1
             };
-            let expected = run(&serial);
+            let expected = run(Some(&serial));
             assert_eq!(expected.len(), 48);
             assert!(!expected[0].1.is_empty());
-            assert_eq!(run(&parallel), expected);
+            assert_eq!(run(Some(&parallel)), expected);
+            // A reading worker runs batches itself once its lookahead is taken.
+            assert_eq!(serial.install(|| run(None)), expected);
+            assert_eq!(parallel.install(|| run(None)), expected);
             let failed = screen.streamed_batches(&path, Some(&parallel), no_stop(), None, |_| {
                 Err::<(), _>(ScreenError::Input("survey".into()))
             });
