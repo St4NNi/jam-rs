@@ -18,11 +18,11 @@ use crate::seeds::complement;
 use std::hash::Hasher;
 use std::mem::size_of;
 use std::sync::RwLock;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Shards of `ChainAlignCache` to minimize contention across parallel alignment threads.
 const CACHE_SHARDS: usize = 32;
-/// Memory cap per cache shard (32 * 768 KiB = 24 MiB total).
-const SHARD_BUDGET: usize = 768 << 10;
 /// Largest contig slice cached in `ChainAlignCache`.
 const MAX_CACHED_CONTIG: usize = 8_192;
 
@@ -39,6 +39,8 @@ struct CacheKey {
 
 struct CacheEntry {
     contig: Box<[u8]>,
+    probe: (i32, usize, usize),
+    points: Box<[(usize, usize)]>,
     result: Option<RawAlignment>,
 }
 
@@ -50,18 +52,34 @@ struct CacheShard {
 
 /// Bounded lock-striped cache deduplicating identical chain alignments across entries and windows.
 pub(crate) struct ChainAlignCache {
-    shards: [RwLock<CacheShard>; CACHE_SHARDS],
+    shards: Box<[RwLock<CacheShard>]>,
+    shard_budget: usize,
+    // Search already charges compacted runs. Screen must match its uncached fragment sizes.
+    compact_runs: bool,
+    #[cfg(test)]
+    hits: AtomicUsize,
 }
 
 impl Default for ChainAlignCache {
     fn default() -> Self {
         Self {
-            shards: std::array::from_fn(|_| RwLock::default()),
+            compact_runs: true,
+            ..Self::with_budget(24 << 20)
         }
     }
 }
 
 impl ChainAlignCache {
+    pub(crate) fn with_budget(total_bytes: usize) -> Self {
+        Self {
+            shards: (0..CACHE_SHARDS).map(|_| RwLock::default()).collect(),
+            shard_budget: total_bytes / CACHE_SHARDS,
+            compact_runs: false,
+            #[cfg(test)]
+            hits: AtomicUsize::new(0),
+        }
+    }
+
     fn hash_contig(contig: &[u8]) -> u64 {
         let mut hasher = crate::fast_hasher();
         hasher.write(contig);
@@ -73,21 +91,38 @@ impl ChainAlignCache {
         (mixed as usize) & (CACHE_SHARDS - 1)
     }
 
-    fn get(&self, key: CacheKey, contig: &[u8]) -> Option<Option<RawAlignment>> {
+    fn get(
+        &self,
+        key: CacheKey,
+        contig: &[u8],
+        probe: WfaProbe<'_>,
+    ) -> Option<Option<RawAlignment>> {
         let shard = self.shards[Self::shard_index(key)]
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = shard.entries.get(&key)?;
-        (entry.contig.as_ref() == contig).then(|| entry.result.clone())
+        // Different probes may select different exact kernels with different run capacities.
+        (entry.contig.as_ref() == contig
+            && entry.probe == (probe.cap, probe.left, probe.right)
+            && entry.points.as_ref() == probe.anchor.unwrap_or_default())
+        .then(|| {
+            #[cfg(test)]
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            entry.result.as_ref().map(RawAlignment::copy_reserved)
+        })
     }
 
-    fn insert(&self, key: CacheKey, contig: &[u8], result: Option<RawAlignment>) {
-        let runs_bytes = result
-            .as_ref()
-            .map_or(0, |raw| raw.runs_len() * size_of::<EditRun>());
-        let entry_bytes =
-            size_of::<CacheKey>() + size_of::<CacheEntry>() + contig.len() + runs_bytes + 64;
-        if entry_bytes > SHARD_BUDGET {
+    fn insert(
+        &self,
+        key: CacheKey,
+        contig: &[u8],
+        probe: WfaProbe<'_>,
+        result: Option<&RawAlignment>,
+    ) {
+        let points = probe.anchor.unwrap_or_default();
+        let runs_bytes = result.map_or(0, |raw| raw.runs_capacity() * size_of::<EditRun>());
+        let entry_bytes = contig.len() + size_of_val(points) + runs_bytes + 64;
+        if entry_bytes > self.shard_budget {
             return;
         }
         let mut shard = self.shards[Self::shard_index(key)]
@@ -96,15 +131,33 @@ impl ChainAlignCache {
         if shard.entries.contains_key(&key) {
             return;
         }
-        if shard.bytes + entry_bytes > SHARD_BUDGET {
+        // Avoid growing a full map when the next doubling would evict its entries.
+        if shard.entries.len() == shard.entries.capacity()
+            && 2 * shard.entries.allocation_size() + shard.bytes + entry_bytes > self.shard_budget
+        {
             shard.entries.clear();
             shard.bytes = 0;
+        }
+        shard.entries.reserve(1);
+        if shard.entries.allocation_size() + shard.bytes + entry_bytes > self.shard_budget {
+            shard.entries.clear();
+            shard.bytes = 0;
+        }
+        if shard.entries.allocation_size() + entry_bytes > self.shard_budget {
+            shard.entries.shrink_to_fit();
+            shard.entries.reserve(1);
+            if shard.entries.allocation_size() + entry_bytes > self.shard_budget {
+                *shard = CacheShard::default();
+                return;
+            }
         }
         shard.entries.insert(
             key,
             CacheEntry {
                 contig: Box::from(contig),
-                result,
+                probe: (probe.cap, probe.left, probe.right),
+                points: Box::from(points),
+                result: result.map(RawAlignment::copy_reserved),
             },
         );
         shard.bytes += entry_bytes;
@@ -119,6 +172,12 @@ impl ChainAlignCache {
             guard.entries.clear();
             guard.bytes = 0;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn usage(&self) -> (usize, usize) {
+        let bytes = self.shards.iter().map(|s| s.read().unwrap().bytes).sum();
+        (self.hits.load(Ordering::Relaxed), bytes)
     }
 }
 
@@ -361,7 +420,7 @@ fn align_chain_kernel_with_buf(
                 contig_len: input.contig.len(),
             });
         let raw = if let (Some(cache), Some(key)) = (cache, cache_key)
-            && let Some(cached) = cache.get(key, input.contig)
+            && let Some(cached) = cache.get(key, input.contig, probe)
         {
             match cached {
                 Some(raw) => raw,
@@ -377,14 +436,16 @@ fn align_chain_kernel_with_buf(
             ) {
                 Ok(mut raw) => {
                     if let (Some(cache), Some(key)) = (cache, cache_key) {
-                        raw.shrink_runs();
-                        cache.insert(key, input.contig, Some(raw.clone()));
+                        if cache.compact_runs {
+                            raw.shrink_runs();
+                        }
+                        cache.insert(key, input.contig, probe, Some(&raw));
                     }
                     raw
                 }
                 Err(AlignmentError::NoAlignment) => {
                     if let (Some(cache), Some(key)) = (cache, cache_key) {
-                        cache.insert(key, input.contig, None);
+                        cache.insert(key, input.contig, probe, None);
                     }
                     return Ok(None);
                 }

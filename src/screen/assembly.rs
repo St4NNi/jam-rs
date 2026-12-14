@@ -1092,6 +1092,49 @@ mod tests {
     }
 
     #[test]
+    fn batch_cache_lifetime() {
+        use super::super::tests::{plasmids, write_assembly};
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let entry = random_bases(&mut rng(809), 2_000);
+        let mut copy = entry.clone();
+        copy[800] = if copy[800] == b'A' { b'C' } else { b'A' };
+        let entries = [("one", &entry[..]), ("two", &entry[..])];
+        let run = |count: usize| {
+            let directory = tempfile::tempdir().unwrap();
+            let shard = plasmids(directory.path(), &entries[..count]);
+            let path = write_assembly(directory.path(), &[("copy", copy.clone())]);
+            let config = ScreenConfig {
+                dedup_windows: false,
+                ..ScreenConfig::default()
+            };
+            let screen = Screener::new(&shard, config).unwrap().with_pool(&pool);
+            let mut reported = Vec::new();
+            let summary = screen
+                .screen_assembly(&path, "assembly", no_stop(), &mut |record| {
+                    reported.push(record.primary);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(summary.limited_entries, 0);
+            assert_eq!(reported.len(), count);
+            let usage = lock(&screen.scratches)[0].cache_usage();
+            (reported, usage)
+        };
+        let (single, usage) = run(1);
+        assert_eq!(usage, None);
+        let (double, usage) = run(2);
+        assert_eq!(double[0], single[0]);
+        assert_eq!(double[1], single[0]);
+        let (hits, bytes) = usage.unwrap();
+        assert!(hits > 0);
+        assert_eq!(bytes, 0);
+    }
+
+    #[test]
     fn alignment_admission() {
         for threads in [1, 6, 8, 16, 64] {
             let screen = ScreenAdmission::new(threads, 8 << 30, 500_000);

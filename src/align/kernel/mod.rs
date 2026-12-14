@@ -165,8 +165,20 @@ pub(in crate::align) struct RawAlignment {
 }
 
 impl RawAlignment {
-    pub(in crate::align) fn runs_len(&self) -> usize {
-        self.runs.len()
+    pub(in crate::align) fn runs_capacity(&self) -> usize {
+        self.runs.capacity()
+    }
+
+    // Fragment limits charge the original run capacity. Vec::clone drops spare capacity.
+    pub(in crate::align) fn copy_reserved(&self) -> Self {
+        let mut runs = Vec::with_capacity(self.runs.capacity());
+        runs.extend_from_slice(&self.runs);
+        Self {
+            score: self.score,
+            query_interval: self.query_interval,
+            contig_interval: self.contig_interval,
+            runs,
+        }
     }
 
     pub(in crate::align) fn shrink_runs(&mut self) {

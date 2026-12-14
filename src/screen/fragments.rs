@@ -12,8 +12,8 @@ use super::dedup::{
 use super::turn::{slice_alignment, swap_roles};
 use crate::FastMap;
 use crate::align::{
-    Alignment, AlignmentConfig, AlignmentError, CHAINING_BYTES, Interval, TableScratch,
-    anchor_bytes_for,
+    Alignment, AlignmentConfig, AlignmentError, CHAINING_BYTES, ChainAlignCache, Interval,
+    TableScratch, anchor_bytes_for,
 };
 use crate::decide::{DecisionRule, Fragment};
 use crate::index::{SeedLocation, Shard};
@@ -191,10 +191,26 @@ pub(super) struct PendingBatchRetries {
     retries: Vec<PendingRetry>,
 }
 
-/// Reusable per-worker table allocations for consecutive screen batches.
+/// Reusable per-worker query table and chain cache for consecutive screen batches.
 #[derive(Default)]
 pub(super) struct BatchScratch {
     pub table: TableScratch,
+    chain_cache: Option<ChainAlignCache>,
+}
+
+#[cfg(test)]
+impl BatchScratch {
+    pub(super) fn cache_usage(&self) -> Option<(usize, usize)> {
+        self.chain_cache.as_ref().map(ChainAlignCache::usage)
+    }
+}
+
+struct BatchCache<'a>(&'a ChainAlignCache);
+
+impl Drop for BatchCache<'_> {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
 }
 
 /// Result of running stage 2 and the first stage-3 pass for one batch inside the Rayon pool.
@@ -338,24 +354,31 @@ impl BatchAlignment<'_> {
             jobs.push(Stage3Job::GroupRep(group_id));
         }
 
-        let workspace = self.align_pool;
+        let active = (located.len() >= 2).then(|| {
+            BatchCache(
+                scratch
+                    .chain_cache
+                    .get_or_insert_with(|| ChainAlignCache::with_budget(8 << 20)),
+            )
+        });
+        let cache = active.as_ref().map(|guard| guard.0);
         let job_results: Vec<Result<Stage3JobOut, ScreenError>> = jobs
             .par_iter()
             .map(|job| match *job {
                 Stage3Job::DirectCandidate(index) => {
-                    let outcome = self.align_single_first_pass(
+                    let outcome = self.align_candidate(
                         &batch,
                         &query,
                         &located[index],
                         index,
                         Some(&plan),
-                        workspace,
+                        cache,
                     )?;
                     Ok(Stage3JobOut::Direct(index, outcome))
                 }
                 Stage3Job::GroupRep(group_id) => {
                     let outcome =
-                        self.align_group_rep(&batch, &query, &located, &plan, group_id, workspace)?;
+                        self.align_group_rep(&batch, &query, &located, &plan, group_id, cache)?;
                     Ok(Stage3JobOut::Group(group_id, outcome))
                 }
                 Stage3Job::UniqueWindow {
@@ -370,7 +393,7 @@ impl BatchAlignment<'_> {
                         cand_index,
                         contig_slot,
                         range_slot,
-                        workspace,
+                        cache,
                     )?;
                     Ok(Stage3JobOut::Unique(
                         (cand_index, contig_slot, range_slot),
@@ -456,13 +479,13 @@ impl BatchAlignment<'_> {
             let fallback_results: Vec<Result<(usize, FirstPass), ScreenError>> = fallbacks
                 .par_iter()
                 .map(|&index| {
-                    let outcome = self.align_single_first_pass(
+                    let outcome = self.align_candidate(
                         &batch,
                         &query,
                         &located[index],
                         index,
                         Some(&plan),
-                        workspace,
+                        cache,
                     )?;
                     Ok((index, outcome))
                 })
@@ -472,6 +495,7 @@ impl BatchAlignment<'_> {
                 outcomes[index] = Some(outcome);
             }
         }
+        drop(active);
         drop(plan);
 
         let mut turned = Vec::new();
@@ -596,7 +620,7 @@ impl BatchAlignment<'_> {
         located: &[LocatedCandidate],
         plan: &DedupPlan,
         group_id: usize,
-        workspace: &AlignStageWorkspace,
+        cache: Option<&ChainAlignCache>,
     ) -> Result<GroupOutcome, ScreenError> {
         let group = &plan.groups[group_id];
         let rep = &group.rep;
@@ -626,10 +650,11 @@ impl BatchAlignment<'_> {
                 located: &single_located,
                 config: self.align,
                 rule: self.rule,
-                workspace,
+                workspace: self.align_pool,
                 control: self.control,
             },
             precomputed,
+            cache,
         );
         let (fragments, align_work, limited) = match result {
             Ok(done) => done,
@@ -677,7 +702,7 @@ impl BatchAlignment<'_> {
         cand_index: usize,
         contig_slot: usize,
         range_slot: usize,
-        workspace: &AlignStageWorkspace,
+        cache: Option<&ChainAlignCache>,
     ) -> Result<SingleWindowOutcome, ScreenError> {
         let cw = &candidate.located.alignment_windows[contig_slot];
         let range = &cw.ranges[range_slot];
@@ -706,10 +731,11 @@ impl BatchAlignment<'_> {
                 located: &single_located,
                 config: self.align,
                 rule: self.rule,
-                workspace,
+                workspace: self.align_pool,
                 control: self.control,
             },
             precomputed,
+            cache,
         );
         let (fragments, align_work, limited) = match result {
             Ok(done) => done,
@@ -980,14 +1006,14 @@ impl BatchAlignment<'_> {
         })
     }
 
-    fn align_single_first_pass(
+    fn align_candidate(
         &self,
         batch: &Batch,
         query: &PreparedQuery,
         candidate: &LocatedCandidate,
         index: usize,
         plan: Option<&DedupPlan>,
-        workspace: &AlignStageWorkspace,
+        cache: Option<&ChainAlignCache>,
     ) -> Result<FirstPass, ScreenError> {
         let req = EntryRequest {
             packed: &candidate.packed,
@@ -995,7 +1021,7 @@ impl BatchAlignment<'_> {
             located: &candidate.located,
             config: self.align,
             rule: self.rule,
-            workspace,
+            workspace: self.align_pool,
             control: self.control,
         };
         let windows = &candidate.located.alignment_windows;
@@ -1013,7 +1039,7 @@ impl BatchAlignment<'_> {
                             end: range.end,
                             anchors,
                         });
-                fragments_with_anchors(&req, precomputed)
+                fragments_with_anchors(&req, precomputed, cache)
             } else {
                 let mut map: FastMap<(u32, u64, u64), &[crate::align::Anchor]> = FastMap::default();
                 for (cs, cw) in windows.iter().enumerate() {
@@ -1024,10 +1050,10 @@ impl BatchAlignment<'_> {
                     }
                 }
                 let precomputed = (!map.is_empty()).then_some(EntryAnchors::Many(&map));
-                fragments_with_anchors(&req, precomputed)
+                fragments_with_anchors(&req, precomputed, cache)
             }
         } else {
-            entry_fragments(&req)
+            fragments_with_anchors(&req, None, cache)
         };
         match result {
             Ok((fragments, align, limited)) => {

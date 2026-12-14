@@ -378,6 +378,99 @@ fn retained_capacity_ignored() {
 }
 
 #[test]
+fn diagonal_matches_dp() {
+    let mut random = rng(0x515e);
+    for (length, step, gap) in [(900, 2, 2), (25_000, 6, 5_000), (25_000, 64, 64)] {
+        let query = random_bases(&mut random, length);
+        for circular in [false, true] {
+            let table = QueryTable::new(
+                &query,
+                circular,
+                AnchorConfig::default(),
+                ChainConfig {
+                    max_gap: gap,
+                    min_anchors: 4,
+                    min_score: 80,
+                },
+            )
+            .unwrap();
+            for strand in [Strand::Forward, Strand::Reverse] {
+                let mut offset = 0;
+                let line: Vec<_> = (0..340)
+                    .map(|_| {
+                        offset += random.random_range(1..=step);
+                        Anchor {
+                            strand,
+                            contig: 203 + offset,
+                            query: 18 + offset,
+                        }
+                    })
+                    .collect();
+                for n in [0, 1, 2, 4, 17, 64, 65, 340] {
+                    assert_eq!(diagonal_score(&table, &line[..n]).is_some(), n > 0);
+                    compare_chains(&table, &line[..n]);
+                }
+                for mode in 0..4 {
+                    let mut changed = line.clone();
+                    let at = random.random_range(1..changed.len() - 1);
+                    match mode {
+                        0 => changed[at] = changed[at - 1],
+                        1 => changed[at].query += 1,
+                        2 => {
+                            for anchor in &mut changed[at..] {
+                                anchor.contig += gap;
+                                anchor.query += gap;
+                            }
+                        }
+                        _ => {
+                            let origin = changed[at].query;
+                            for anchor in &mut changed {
+                                anchor.query =
+                                    (anchor.query + length as u32 - origin) % length as u32;
+                            }
+                        }
+                    }
+                    assert!(diagonal_score(&table, &changed).is_none());
+                    compare_chains(&table, &changed);
+                }
+            }
+        }
+    }
+}
+
+fn compare_chains(table: &QueryTable, anchors: &[Anchor]) {
+    let run = |fast, limit, initial, stop| {
+        let stopped = || stop;
+        let mut examined = Examined::new(limit, &stopped);
+        examined.count = initial;
+        examined.window_anchors = anchors.len() + 40;
+        let mut chains = Vec::new();
+        let result = if fast {
+            chain_anchors(table, anchors, &mut chains, &mut examined)
+        } else {
+            chain_general(table, anchors, &mut chains, &mut examined)
+        };
+        let sizes: Vec<_> = chains
+            .iter()
+            .map(|c| (c.anchors.capacity(), c.offsets.capacity()))
+            .collect();
+        (result, chains, sizes, examined.count)
+    };
+    let work = run(false, MAX_EXAMINED, 0, false).3;
+    for (limit, initial, stop) in [
+        (work, 0, false),
+        (work.saturating_sub(1), 0, false),
+        (MAX_EXAMINED, STOP_CHECK - 10, true),
+        (STOP_CHECK - 1, STOP_CHECK - 10, true),
+    ] {
+        assert_eq!(
+            run(true, limit, initial, stop),
+            run(false, limit, initial, stop)
+        );
+    }
+}
+
+#[test]
 fn chaining_work_bounded() {
     // One 15-mer at 40 query positions 6,000 apart and 50 window positions 20 apart: no
     // predecessor is valid, as the query steps are 0 or above the largest gap, yet each anchor

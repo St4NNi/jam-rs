@@ -756,6 +756,98 @@ fn chain_query_storage() {
 }
 
 #[test]
+fn screen_cache_exact() {
+    let query = random_bases(&mut rng(0xcace), 1_800);
+    let table = QueryTable::new(
+        &query,
+        false,
+        AnchorConfig::default(),
+        ChainConfig::default(),
+    )
+    .unwrap();
+    let mut copy = query[400..1_400].to_vec();
+    copy[500] = if copy[500] == b'C' { b'A' } else { b'C' };
+    let cache = ChainAlignCache::with_budget(8 << 20);
+    assert_eq!(cache.shard_budget, 256 << 10);
+    assert_eq!(ChainAlignCache::default().shard_budget, 768 << 10);
+    for window in [&copy, &reverse_complement(&copy)] {
+        let chains = window_chains(
+            &table,
+            window,
+            &mut Vec::new(),
+            CHAINING_BYTES,
+            MAX_EXAMINED,
+            &|| false,
+        )
+        .unwrap();
+        let run = |offset, cache| {
+            align_chain_cached(
+                &chains.chains[0],
+                window,
+                offset,
+                &table,
+                BandConfig::default(),
+                &mut AlignmentWorkspace::default(),
+                cache,
+                64,
+            )
+            .unwrap()
+            .unwrap()
+        };
+        for offset in [0, 459] {
+            let expected = run(offset, None);
+            let actual = run(offset, Some(&cache));
+            assert_eq!(actual, expected);
+            assert_eq!(actual.runs.capacity(), expected.runs.capacity());
+        }
+        assert!(cache.usage().0 > 0 && cache.usage().1 > 0);
+        cache.clear();
+        assert_eq!(cache.usage().1, 0);
+    }
+}
+
+#[test]
+fn cache_checks_inputs() {
+    let cache = ChainAlignCache::with_budget(4096 * CACHE_SHARDS);
+    let mut key = CacheKey {
+        table_id: 0,
+        strand: Strand::Forward,
+        scores: AlignmentConfig::default(),
+        query_start: 4,
+        query_span: 4,
+        contig_hash: ChainAlignCache::hash_contig(b"ACGT"),
+        contig_len: 4,
+    };
+    let probe = WfaProbe {
+        cap: 160,
+        left: 0,
+        right: 0,
+        anchor: Some(&[(0, 0)]),
+    };
+    for id in 1..128 {
+        key.table_id = id;
+        assert!(cache.get(key, b"ACGT", probe).is_none());
+        cache.insert(key, b"ACGT", probe, None);
+        assert!(matches!(cache.get(key, b"ACGT", probe), Some(None)));
+        assert!(cache.get(key, b"ACGA", probe).is_none());
+        let shifted = WfaProbe {
+            anchor: Some(&[(1, 1)]),
+            ..probe
+        };
+        assert!(cache.get(key, b"ACGT", shifted).is_none());
+        let shard = cache.shards[ChainAlignCache::shard_index(key)]
+            .read()
+            .unwrap();
+        assert!(shard.entries.allocation_size() + shard.bytes <= cache.shard_budget);
+    }
+    cache.clear();
+    assert!(cache.get(key, b"ACGT", probe).is_none());
+    let tiny = ChainAlignCache::with_budget(1);
+    tiny.insert(key, b"ACGT", probe, None);
+    assert!(tiny.get(key, b"ACGT", probe).is_none());
+}
+
+#[test]
 fn chain_cache_exact() {
     let mut random = rng(0xcac4_e001);
     let query = random_bases(&mut random, 400);

@@ -365,6 +365,57 @@ pub(super) fn chain_anchors(
     out: &mut Vec<Chain>,
     examined: &mut Examined<'_>,
 ) -> Result<(), AlignmentError> {
+    let Some(score) = diagonal_score(table, anchors) else {
+        return chain_general(table, anchors, out, examined);
+    };
+    // The DP counts the first predecessor beyond the gap too, unless LOOKBACK stops it.
+    // All predecessors share one index bucket and the nearest is always within the gap.
+    let mut first = 0;
+    for (i, anchor) in anchors.iter().enumerate() {
+        while anchor.contig - anchors[first].contig > table.chains().max_gap {
+            first += 1;
+        }
+        let scanned = (i - first.saturating_sub(1)).min(LOOKBACK);
+        examined.add(scanned as u64)?;
+    }
+    let (fewest, lowest) = chain_limits(table);
+    if anchors.len() >= fewest && score >= lowest {
+        let origin = anchors[0].query;
+        out.push(Chain {
+            strand: anchors[0].strand,
+            anchors: anchors.to_vec(),
+            offsets: anchors.iter().map(|anchor| anchor.query - origin).collect(),
+            score,
+        });
+    }
+    Ok(())
+}
+
+fn diagonal_score(table: &QueryTable, anchors: &[Anchor]) -> Option<i64> {
+    let start = anchors.first()?;
+    let a = u32::from(table.anchors().a);
+    let span = anchors.last()?.query.checked_sub(start.query)?;
+    if span.checked_add(a)? > table.query_length() {
+        return None;
+    }
+    // On a strict diagonal, adding each capped step scores at least as much as skipping
+    // steps. The nearest predecessor wins ties because the DP visits it first.
+    let mut score = i64::from(a);
+    for [prev, next] in anchors.array_windows() {
+        let step = next.contig.checked_sub(prev.contig)?;
+        if step == 0
+            || step > table.chains().max_gap
+            || next.query.checked_sub(prev.query) != Some(step)
+            || next.strand != start.strand
+        {
+            return None;
+        }
+        score += i64::from(step.min(a));
+    }
+    Some(score)
+}
+
+fn chain_limits(table: &QueryTable) -> (usize, i64) {
     let config = table.chains();
     // Lookups every `stride` positions can miss up to stride - 1 bases at each end of an exact
     // stretch, so a stretch of `min_score` bases may score 2 (stride - 1) less.
@@ -374,6 +425,16 @@ pub(super) fn chain_anchors(
     if fewest < config.min_anchors {
         lowest = lowest.min(i64::from(table.anchors().a));
     }
+    (fewest as usize, lowest)
+}
+
+fn chain_general(
+    table: &QueryTable,
+    anchors: &[Anchor],
+    out: &mut Vec<Chain>,
+    examined: &mut Examined<'_>,
+) -> Result<(), AlignmentError> {
+    let (fewest, lowest) = chain_limits(table);
     let links = chain_links(table, anchors, examined)?;
     let mut order: Vec<usize> = (0..anchors.len()).collect();
     order.sort_unstable_by_key(|&index| (std::cmp::Reverse(links[index].score), index));
@@ -395,7 +456,7 @@ pub(super) fn chain_anchors(
             }
             at = links[at].previous;
         }
-        if path.len() < fewest as usize || links[end].score - base < lowest {
+        if path.len() < fewest || links[end].score - base < lowest {
             continue;
         }
         path.reverse();

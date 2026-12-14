@@ -3090,7 +3090,7 @@ mod tests {
             workspace: &workspace,
             control: no_stop(),
         };
-        let (fragments, work, limited) = fragments_with_anchors(&request, None).unwrap();
+        let (fragments, work, limited) = fragments_with_anchors(&request, None, None).unwrap();
         assert!(work.redundant_chains > 0);
         let checked = verify_trimmed_projection(
             &plan,

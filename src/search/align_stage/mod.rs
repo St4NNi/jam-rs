@@ -331,16 +331,16 @@ impl<'a> EntryAnchors<'a> {
 pub fn entry_fragments(
     request: &EntryRequest<'_>,
 ) -> Result<(Vec<Fragment>, AlignWork, Option<Limited>), AlignStageError> {
-    fragments_with_anchors(request, None)
+    fragments_with_anchors(request, None, None)
 }
 
 /// As `entry_fragments`, reusing precomputed full-window Round-1 anchors when supplied.
 pub(crate) fn fragments_with_anchors(
     request: &EntryRequest<'_>,
     precomputed: Option<EntryAnchors<'_>>,
+    cache: Option<&ChainAlignCache>,
 ) -> Result<(Vec<Fragment>, AlignWork, Option<Limited>), AlignStageError> {
-    // Screens already deduplicate windows before requesting fragments.
-    let (fragments, work, limited) = request.fragments(None, None, precomputed, None)?;
+    let (fragments, work, limited) = request.fragments(None, None, precomputed, cache)?;
     Ok((fragments.unwrap_or_default(), work, limited))
 }
 
