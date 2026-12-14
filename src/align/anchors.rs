@@ -1156,41 +1156,11 @@ pub(super) struct Phase {
     pub(super) diagonal: i64,
 }
 
-/// One query k-mer on one strand: the hash and 2-bit code of the k-mer, the left code, and the
-/// occurrence. Sorting puts the k-mers in the order of their slots, then the forward occurrences
-/// of a k-mer first, by left code, and its reverse ones (code 5) last.
-type KmerPair = (u64, u64, u8, u32);
+/// A k-mer code, preceding-base code and oriented occurrence, in query order.
+type KmerPair = (u64, u8, u32);
 
 /// Query positions that one thread scans for k-mers at a time.
 const SCAN_PIECE: usize = 1 << 16;
-
-/// Eight in-place splits partition by the high byte without a second pair buffer. Sorting
-/// each leaf by the full tuple preserves both probing order and the preceding-base groups.
-fn sort_pairs(pairs: &mut [KmerPair], parallel: bool) {
-    fn partition(pairs: &mut [KmerPair], bit: u64) {
-        if bit < 1 << 56 || pairs.len() < 2 {
-            pairs.sort_unstable();
-            return;
-        }
-        let (mut low, mut high) = (0, pairs.len());
-        while low < high {
-            if pairs[low].0 & bit == 0 {
-                low += 1;
-            } else {
-                high -= 1;
-                pairs.swap(low, high);
-            }
-        }
-        let (left, right) = pairs.split_at_mut(low);
-        rayon::join(|| partition(left, bit >> 1), || partition(right, bit >> 1));
-    }
-
-    if parallel && pairs.len() >= SCAN_PIECE {
-        partition(pairs, 1 << 63);
-    } else {
-        pairs.sort_unstable();
-    }
-}
 
 /// Scans `query` on all threads into k-mer pairs passing the entropy limit and, when `build_low`
 /// is true, pairs below it.
@@ -1242,8 +1212,8 @@ fn scan_pairs(
                 return;
             };
             let left = base_code(before(start)).unwrap_or(4);
-            pairs.push((jamhash_u64(forward), forward, left, start as u32));
-            pairs.push((jamhash_u64(reverse), reverse, 5, start as u32 | REVERSE));
+            pairs.push((forward, left, start as u32));
+            pairs.push((reverse, 5, start as u32 | REVERSE));
         });
         (kept, low)
     };
@@ -1264,7 +1234,7 @@ fn scan_pairs(
         }
         return Ok((shape, passes, scanned, kept, low));
     }
-    // The query is scanned in pieces on all threads; the tables sort the pairs anyway.
+    // Indexed collection keeps the pieces in query order for both strands.
     let pieces: Vec<(Vec<KmerPair>, Vec<KmerPair>)> = (0..query.len())
         .into_par_iter()
         .step_by(SCAN_PIECE)
@@ -1326,15 +1296,8 @@ fn scan_into_kept(
                     return;
                 }
                 let left = base_code(before(start)).unwrap_or(4);
-                scratch
-                    .kept
-                    .push((jamhash_u64(kmer.forward), kmer.forward, left, start as u32));
-                scratch.kept.push((
-                    jamhash_u64(kmer.reverse),
-                    kmer.reverse,
-                    5,
-                    start as u32 | REVERSE,
-                ));
+                scratch.kept.push((kmer.forward, left, start as u32));
+                scratch.kept.push((kmer.reverse, 5, start as u32 | REVERSE));
             });
         }
     } else {
@@ -1351,13 +1314,8 @@ fn scan_into_kept(
                         return;
                     }
                     let left = base_code(before(start)).unwrap_or(4);
-                    kept.push((jamhash_u64(kmer.forward), kmer.forward, left, start as u32));
-                    kept.push((
-                        jamhash_u64(kmer.reverse),
-                        kmer.reverse,
-                        5,
-                        start as u32 | REVERSE,
-                    ));
+                    kept.push((kmer.forward, left, start as u32));
+                    kept.push((kmer.reverse, 5, start as u32 | REVERSE));
                 });
                 kept
             })
@@ -1391,131 +1349,58 @@ impl TableShape {
     /// The table of the k-mer `pairs` of the query `scanned`.
     fn table(
         self,
-        mut pairs: Vec<KmerPair>,
+        pairs: Vec<KmerPair>,
         scanned: Vec<u8>,
         below: Option<EntropyLimit>,
         parallel: bool,
     ) -> QueryTable {
-        sort_pairs(&mut pairs, parallel);
-        let same_kmer = |a: &KmerPair, b: &KmerPair| a.1 == b.1;
-        let (distinct, max_occurrences) = pairs
-            .chunk_by(same_kmer)
-            .fold((0usize, 0usize), |(count, maximum), group| {
-                (count + 1, maximum.max(group.len()))
-            });
-        let slots = (distinct * 2).next_power_of_two().max(16);
-        let empty = Slot {
-            key: EMPTY,
-            start: 0,
-            count: 0,
+        let mut scratch = TableScratch {
+            kept: pairs,
+            scanned,
+            ..TableScratch::default()
         };
-        let mut table = Vec::new();
-        if parallel {
-            (0..slots)
-                .into_par_iter()
-                .map(|_| empty)
-                .collect_into_vec(&mut table);
-        } else {
-            table.resize(slots, empty);
-        }
-        let mut filter = vec![0u64; ((distinct * 8).next_power_of_two().max(1024)) / 64];
-        // In slot order the inserts walk through the table instead of jumping around in it.
-        let mut start = 0u32;
-        for group in pairs.chunk_by(same_kmer) {
-            let hash = group[0].0;
-            let mut slot = home_slot(hash, slots);
-            while table[slot].key != EMPTY {
-                slot = (slot + 1) & (slots - 1);
-            }
-            table[slot] = Slot {
-                key: group[0].1,
-                start,
-                count: group.len() as u32,
-            };
-            let bit = filter_bit(hash, filter.len());
-            filter[bit / 64] |= 1 << (bit % 64);
-            start += group.len() as u32;
-        }
-        let (occurrences, left) = if parallel {
-            (
-                pairs.par_iter().map(|pair| pair.3).collect(),
-                pairs.par_iter().map(|pair| pair.2).collect(),
-            )
-        } else {
-            (
-                pairs.iter().map(|pair| pair.3).collect(),
-                pairs.iter().map(|pair| pair.2).collect(),
-            )
-        };
-        let query_clean = super::known_bases(&scanned[..self.query_length as usize]);
-        QueryTable {
-            silent_runs: None,
-            table_id: next_table_id(),
-            query_clean,
-            anchors: self.anchors,
-            chains: self.chains,
-            query_length: self.query_length,
-            circular: self.circular,
-            period: self.period,
-            slots: table,
-            filter,
-            max_occurrences,
-            occurrences,
-            left,
-            query: scanned,
-            below,
-        }
+        self.build(&mut scratch, parallel, below, None)
     }
 
-    /// Builds a `QueryTable` from `scratch.kept` while reusing all scratch vec capacities.
     fn table_from_scratch(self, scratch: &mut TableScratch, parallel: bool) -> QueryTable {
         let silent_runs = (!self.circular).then(|| self.silent_runs(scratch));
-        sort_pairs(&mut scratch.kept, parallel);
-        let pairs = &scratch.kept;
-        let same_kmer = |a: &KmerPair, b: &KmerPair| a.1 == b.1;
-        let (distinct, max_occurrences) = pairs
-            .chunk_by(same_kmer)
-            .fold((0usize, 0usize), |(count, maximum), group| {
-                (count + 1, maximum.max(group.len()))
-            });
-        let slots = (distinct * 2).next_power_of_two().max(16);
-        let empty = Slot {
-            key: EMPTY,
-            start: 0,
-            count: 0,
-        };
-        let mut table = std::mem::take(&mut scratch.slots);
-        table.clear();
-        table.resize(slots, empty);
-        let filter_words = ((distinct * 8).next_power_of_two().max(1024)) / 64;
+        self.build(scratch, parallel, None, silent_runs)
+    }
+
+    fn build(
+        self,
+        scratch: &mut TableScratch,
+        parallel: bool,
+        below: Option<EntropyLimit>,
+        silent_runs: Option<(u64, u64)>,
+    ) -> QueryTable {
+        let pairs = &mut scratch.kept;
         let mut filter = std::mem::take(&mut scratch.filter);
-        filter.clear();
-        filter.resize(filter_words, 0u64);
-        // In slot order the inserts walk through the table instead of jumping around in it.
-        let mut start = 0u32;
-        for group in pairs.chunk_by(same_kmer) {
-            let hash = group[0].0;
-            let mut slot = home_slot(hash, slots);
-            while table[slot].key != EMPTY {
-                slot = (slot + 1) & (slots - 1);
-            }
-            table[slot] = Slot {
-                key: group[0].1,
-                start,
-                count: group.len() as u32,
-            };
-            let bit = filter_bit(hash, filter.len());
-            filter[bit / 64] |= 1 << (bit % 64);
-            start += group.len() as u32;
-        }
+        let mut table = std::mem::take(&mut scratch.slots);
+        let max_occurrences = index_pairs(pairs, &mut table, &mut filter);
         let mut occurrences = std::mem::take(&mut scratch.occurrences);
-        occurrences.clear();
-        occurrences.reserve(pairs.len());
-        occurrences.extend(pairs.iter().map(|pair| pair.3));
         let mut left = std::mem::take(&mut scratch.left);
-        left.clear();
-        left.reserve(pairs.len());
-        left.extend(pairs.iter().map(|pair| pair.2));
+        occurrences.resize(pairs.len(), 0);
+        left.resize(pairs.len(), 0);
+        if parallel && pairs.len() > SCAN_PIECE {
+            let mut chunks = Vec::new();
+            let (mut positions, mut codes) = (&mut occurrences[..], &mut left[..]);
+            for slots in table.chunks_mut(SCAN_PIECE) {
+                let count = slots.iter().map(|s| s.count as usize).sum();
+                let start = pairs.len() - positions.len();
+                let (out, rest) = positions.split_at_mut(count);
+                let (group, tail) = codes.split_at_mut(count);
+                chunks.push((slots, start, out, group));
+                (positions, codes) = (rest, tail);
+            }
+            chunks
+                .into_par_iter()
+                .for_each(|(slots, start, out, group)| {
+                    write_occurrences(pairs, slots, start, out, group);
+                });
+        } else {
+            write_occurrences(pairs, &mut table, 0, &mut occurrences, &mut left);
+        }
         let scanned = std::mem::take(&mut scratch.scanned);
         scratch.kept.clear();
         if scratch.kept.capacity() > MAX_RECYCLED_SLOTS {
@@ -1537,11 +1422,11 @@ impl TableShape {
             occurrences,
             left,
             query: scanned,
-            below: None,
+            below,
         }
     }
 
-    /// Before partitioning, pairs are in query order with the forward occurrence first.
+    /// The forward occurrence precedes the reverse one at each retained query position.
     fn silent_runs(self, scratch: &TableScratch) -> (u64, u64) {
         let stride = usize::from(self.anchors.stride);
         let mut positions = scratch
@@ -1549,7 +1434,7 @@ impl TableShape {
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|pair| pair[0].3 as usize)
+            .map(|pair| pair[0].2 as usize)
             .peekable();
         let (mut silent, mut strided, mut start) = (0, 0, 0);
         let phases = &mut [0usize; 128][..stride];
@@ -1572,6 +1457,127 @@ impl TableShape {
             start = end + 1;
         }
         (silent as u64, strided as u64)
+    }
+}
+
+/// Index each key once. Reuse its pair's key field to link earlier occurrences in scan order.
+fn index_pairs(pairs: &mut [KmerPair], slots: &mut Vec<Slot>, filter: &mut Vec<u64>) -> usize {
+    const FREE: Slot = Slot {
+        key: EMPTY,
+        start: 0,
+        count: 0,
+    };
+    let words = |n: usize| (n * 8).next_power_of_two().max(1024) / 64;
+    let mark = |bits: &mut [u64], key| {
+        let bit = filter_bit(jamhash_u64(key), bits.len());
+        bits[bit / 64] |= 1 << (bit % 64);
+    };
+    // Set bits give a lower bound on distinct keys, so repeats need no oversized slot array.
+    filter.clear();
+    filter.resize(words(pairs.len()), 0);
+    for pair in &*pairs {
+        mark(filter, pair.0);
+    }
+    let estimate: usize = filter.iter().map(|word| word.count_ones() as usize).sum();
+    slots.clear();
+    slots.resize((estimate * 2).next_power_of_two().max(16), FREE);
+    let (mut distinct, mut maximum, mut next) = (0, 0, 0);
+    while next < pairs.len() {
+        let mut hashes = [0; 32];
+        let count = hashes.len().min(pairs.len() - next);
+        for (hash, pair) in hashes.iter_mut().zip(&pairs[next..]) {
+            *hash = jamhash_u64(pair.0);
+            prefetch_read(&raw const slots[home_slot(*hash, slots.len())]);
+        }
+        for &hash in &hashes[..count] {
+            let pair = &mut pairs[next];
+            let slot = key_slot(slots, pair.0, hash);
+            if slot.key == EMPTY {
+                slot.key = pair.0;
+                distinct += 1;
+            }
+            pair.0 = u64::from(slot.start);
+            slot.start = next as u32;
+            slot.count += 1;
+            maximum = maximum.max(slot.count);
+            next += 1;
+            if distinct * 2 > slots.len() {
+                // Filter collisions hid a size boundary. Restore the keys and reuse the
+                // allocation instead of holding two slot tables during the rebuild.
+                for used in slots.iter().filter(|s| s.key != EMPTY) {
+                    let mut at = used.start as usize;
+                    for _ in 0..used.count {
+                        let previous = pairs[at].0;
+                        pairs[at].0 = used.key;
+                        at = previous as usize;
+                    }
+                }
+                let size = slots.len() * 2;
+                slots.clear();
+                slots.resize(size, FREE);
+                (distinct, next) = (0, 0);
+                break;
+            }
+        }
+    }
+    if filter.len() != words(distinct) {
+        *filter = vec![0; words(distinct)];
+        for slot in slots.iter().filter(|s| s.key != EMPTY) {
+            mark(filter, slot.key);
+        }
+    }
+    maximum as usize
+}
+
+#[inline]
+fn key_slot(slots: &mut [Slot], key: u64, hash: u64) -> &mut Slot {
+    let mut at = home_slot(hash, slots.len());
+    while slots[at].key != EMPTY && slots[at].key != key {
+        at = (at + 1) & (slots.len() - 1);
+    }
+    &mut slots[at]
+}
+
+fn write_occurrences(
+    pairs: &[KmerPair],
+    slots: &mut [Slot],
+    start: usize,
+    out: &mut [u32],
+    left: &mut [u8],
+) {
+    let mut cursor = 0;
+    for slot in slots.iter_mut().filter(|s| s.key != EMPTY) {
+        let head = slot.start as usize;
+        slot.start = (start + cursor) as u32;
+        if slot.count == 1 {
+            let (_, code, position) = pairs[head];
+            out[cursor] = position;
+            left[cursor] = code;
+            cursor += 1;
+            continue;
+        }
+        // Each list runs backwards in query order. Filling its six left-code groups from
+        // their ends sorts (left, occurrence), including reverse hits and palindromes.
+        let mut ends = [0usize; 6];
+        let mut index = head;
+        for _ in 0..slot.count {
+            let (previous, code, _) = pairs[index];
+            ends[code as usize] += 1;
+            index = previous as usize;
+        }
+        for end in &mut ends {
+            cursor += *end;
+            *end = cursor;
+        }
+        index = head;
+        for _ in 0..slot.count {
+            let (previous, code, position) = pairs[index];
+            let end = &mut ends[code as usize];
+            *end -= 1;
+            out[*end] = position;
+            left[*end] = code;
+            index = previous as usize;
+        }
     }
 }
 
@@ -1642,8 +1648,7 @@ const EMPTY: u64 = u64::MAX;
 /// The bit of an occurrence that marks the reverse strand; a query stays shorter than it.
 const REVERSE: u32 = 1 << 31;
 
-/// The first slot to try for a key with hash `hash` in a table of `slots` slots (a power of
-/// two): the high bits, so keys sorted by hash fill the slots in order.
+/// The first slot to probe, using the high bits of the hash.
 #[inline(always)]
 fn home_slot(hash: u64, slots: usize) -> usize {
     (hash >> (64 - slots.trailing_zeros())) as usize
@@ -1854,6 +1859,142 @@ mod tests {
             }
         }
         assert!(total_anchors > 10_000, "{total_anchors}");
+    }
+
+    // The former global sort and linear-probe insertion are the reference for each key.
+    fn sorted_table(shape: TableShape, scanned: Vec<u8>, pairs: &[KmerPair]) -> QueryTable {
+        let mut sorted: Vec<_> = pairs
+            .iter()
+            .map(|&(key, left, pos)| (jamhash_u64(key), key, left, pos))
+            .collect();
+        sorted.sort_unstable();
+        let groups = || sorted.chunk_by(|a, b| a.1 == b.1);
+        let distinct = groups().count();
+        let mut table = shape.table(Vec::new(), scanned, None, false);
+        let slots = (distinct * 2).next_power_of_two().max(16);
+        table.slots.resize(
+            slots,
+            Slot {
+                key: EMPTY,
+                start: 0,
+                count: 0,
+            },
+        );
+        table
+            .filter
+            .resize((distinct * 8).next_power_of_two().max(1024) / 64, 0);
+        for group in groups() {
+            let (hash, key, _, _) = group[0];
+            let mut slot = home_slot(hash, slots);
+            while table.slots[slot].key != EMPTY {
+                slot = (slot + 1) & (slots - 1);
+            }
+            table.slots[slot] = Slot {
+                key,
+                start: table.left.len() as u32,
+                count: group.len() as u32,
+            };
+            let bit = filter_bit(hash, table.filter.len());
+            table.filter[bit / 64] |= 1 << (bit % 64);
+            table.max_occurrences = table.max_occurrences.max(group.len());
+            table.occurrences.extend(group.iter().map(|p| p.3));
+            table.left.extend(group.iter().map(|p| p.2));
+        }
+        table
+    }
+
+    fn check_table(table: &QueryTable, sorted: &QueryTable) {
+        assert_ne!(table.table_id(), sorted.table_id());
+        assert_eq!(table.query_clean(), sorted.query_clean());
+        assert_eq!(table.period, sorted.period);
+        assert_eq!(table.max_occurrences(), sorted.max_occurrences());
+        assert_eq!(table.slots.len(), sorted.slots.len());
+        assert_eq!(table.filter, sorted.filter);
+        assert_eq!(table.occurrences.len(), sorted.occurrences.len());
+        for slot in sorted.slots.iter().filter(|s| s.key != EMPTY) {
+            assert_eq!(table.get(slot.key), sorted.get(slot.key));
+            let codes = |t: &QueryTable| t.occurrence_range(slot.key);
+            assert_eq!(table.left[codes(table)], sorted.left[codes(sorted)]);
+        }
+        let query = sorted.query();
+        let window = &query[..query.len().min(64)];
+        for above in [None, Some(1)] {
+            let (mut got, mut want) = (Vec::new(), Vec::new());
+            find_anchors(table, window, &mut got, above, 0);
+            reference_find_anchors(sorted, window, &mut want, above);
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn direct_table_exact() {
+        assert_eq!(size_of::<KmerPair>(), 16);
+        let mut random = rng(0x2917);
+        let mut mixed = random_bases(&mut random, SCAN_PIECE + 300);
+        mixed.copy_within(0..300, 10_000);
+        mixed[20_000..20_100].fill(b'N');
+        mixed[24_000..24_500].fill(b'A');
+        let queries = [
+            Vec::new(),
+            b"ACGT".to_vec(),
+            b"ACGT".repeat(900),
+            vec![b'A'; 500],
+            b"ACGTTGCAACGTTGCANCCGTTGCAACGTTGCA".repeat(42),
+            random_bases(&mut random, 2_085),
+            mixed,
+        ];
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(3)
+            .build()
+            .unwrap();
+        let mut scratch = TableScratch::default();
+        for (i, query) in queries.iter().enumerate() {
+            let config = AnchorConfig {
+                a: if i == 4 { 8 } else { 15 },
+                ..AnchorConfig::default()
+            };
+            let chains = ChainConfig::default();
+            for circular in [false, true] {
+                let (shape, _, scanned, kept, low) =
+                    scan_pairs(query, circular, config, chains, true, false).unwrap();
+                let main = sorted_table(shape, scanned.clone(), &kept);
+                let below = sorted_table(shape, scanned.clone(), &low);
+                let silent = (!circular).then(|| {
+                    shape.silent_runs(&TableScratch {
+                        kept,
+                        scanned,
+                        ..TableScratch::default()
+                    })
+                });
+                for parallel in [false, true] {
+                    let (high, low) = if parallel {
+                        pool.install(|| QueryTable::split(query, circular, config, chains))
+                    } else {
+                        QueryTable::split_serial(query, circular, config, chains)
+                    }
+                    .unwrap();
+                    check_table(&high, &main);
+                    check_table(&low, &below);
+                    assert!(high.silent_runs.is_none() && low.silent_runs.is_none());
+                    let (built, _) = pool
+                        .install(|| {
+                            QueryTable::build_into(
+                                query,
+                                circular,
+                                config,
+                                chains,
+                                false,
+                                parallel,
+                                &mut scratch,
+                            )
+                        })
+                        .unwrap();
+                    check_table(&built, &main);
+                    assert_eq!(built.silent_runs, silent);
+                    built.recycle(&mut scratch);
+                }
+            }
+        }
     }
 
     #[test]
