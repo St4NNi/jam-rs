@@ -653,9 +653,24 @@ impl<'a> Searcher<'a> {
     /// Whether a query of `length` bases gains from a shared lookup pass: when its own pass could
     /// read more sketch bytes than making its lookups again costs, at `SKETCH_BYTES_PER_LOOKUP`.
     pub fn shares_lookups(&self, length: u64, circular: bool, config: &SearchConfig) -> bool {
+        self.shares_sketch(self.sketch_bytes(), length, circular, config)
+    }
+
+    /// The bytes of the sketch section of this shard.
+    pub(crate) fn sketch_bytes(&self) -> u64 {
         let sketch = self.shard.seed_file().sketch_part();
-        let keys = self.filtered_bound(length, circular, config);
-        Self::share_sketch(sketch.end - sketch.start, keys)
+        sketch.end - sketch.start
+    }
+
+    /// As `shares_lookups` for a pass that may read `bytes` of sketches.
+    pub(crate) fn shares_sketch(
+        &self,
+        bytes: u64,
+        length: u64,
+        circular: bool,
+        config: &SearchConfig,
+    ) -> bool {
+        Self::share_sketch(bytes, self.filtered_bound(length, circular, config))
     }
 
     fn share_sketch(bytes: u64, keys: u64) -> bool {

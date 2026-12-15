@@ -423,12 +423,18 @@ impl<'a> LocalRun<'a> {
 
     fn batch_cost(&self, sequence: &[u8]) -> Option<u64> {
         let length = sequence.len() as u64;
-        let benefits = |searcher: &Searcher<'_>| {
-            searcher.shares_lookups(length, self.args.circular, &self.config)
+        // One pass serves every shard of a seed scheme, so its first shard counts all sketches.
+        let benefits = |(shard, searcher): (usize, &Searcher<'_>)| {
+            let sketch = (self.first_of.iter().zip(self.searchers))
+                .filter(|&(&first, _)| first == shard)
+                .map(|(_, other)| other.sketch_bytes())
+                .fold(0, u64::saturating_add);
+            let bytes = sketch.max(searcher.sketch_bytes());
+            searcher.shares_sketch(bytes, length, self.args.circular, &self.config)
         };
         // Queue the window index and per-shard metadata in 32-byte units. The pass
         // charges actual filtered keys and splits only when they exceed the remaining room.
-        (self.shared_pass || self.searchers.iter().any(benefits))
+        (self.shared_pass || self.searchers.iter().enumerate().any(benefits))
             .then_some(2 * length + 8 * self.searchers.len() as u64)
     }
 
@@ -1435,7 +1441,7 @@ mod tests {
         shared_bytes, shared_parts,
     };
     use crate::cli::Cli;
-    use crate::test_support::{random_bases, rng, test_shard};
+    use crate::test_support::{gated_shard, random_bases, rng, test_shard};
     use clap::Parser;
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
@@ -1634,6 +1640,54 @@ mod tests {
         assert!(!searchers[0].shares_lookups(length, false, &config));
         assert!(searchers[1].shares_lookups(length, false, &config));
         assert_eq!(run.batch_cost(&query), Some(2 * length + 16));
+    }
+
+    /// The sketches of one seed scheme count together; those of two schemes never do.
+    #[test]
+    fn sum_scheme_sketches() {
+        let dirs = [(); 3].map(|_| tempfile::tempdir().unwrap());
+        let mut random = rng(95);
+        let shards: [crate::index::Shard; 3] = std::array::from_fn(|at| {
+            let entries = [vec![random_bases(&mut random, 400_000)]];
+            if at < 2 {
+                test_shard(dirs[at].path(), &entries)
+            } else {
+                gated_shard(dirs[at].path(), &entries)
+            }
+        });
+        let searchers = shards
+            .each_ref()
+            .map(|shard| super::Searcher::new(shard).unwrap());
+        let mut config = SearchConfig::default();
+        config.rule.min_identity = 1.0;
+        let alone = |at: usize, length| !searchers[at].shares_lookups(length, false, &config);
+        // A length that neither shard shares alone, but its scheme shares for both.
+        let length_of = |first: usize, other: usize| {
+            let bytes = searchers[first].sketch_bytes() + searchers[other].sketch_bytes();
+            (64..65_536).step_by(64).find(|&length| {
+                alone(first, length)
+                    && alone(other, length)
+                    && searchers[first].shares_sketch(bytes, length, false, &config)
+            })
+        };
+        let cost = |ids: [usize; 2], length: u64| {
+            let named = ids.map(|at| super::NamedShard {
+                name: at.to_string(),
+                shard: crate::index::Shard::open(&dirs[at].path().join("shard.jam")).unwrap(),
+            });
+            let searchers =
+                (named.each_ref()).map(|open| super::Searcher::new(&open.shard).unwrap());
+            let paths = ids.map(|at| dirs[at].path().join("shard.jam"));
+            let args = search_args(&paths, Path::new("queries.fa"), "1", Path::new("out"));
+            let plan = MemoryPlan::of(None, 0, 1);
+            let run = super::LocalRun::new(&args, false, config, None, &named, &searchers, plan, 1);
+            run.batch_cost(&vec![b'A'; length as usize])
+        };
+        let same = length_of(0, 1).unwrap();
+        assert_eq!(cost([0, 1], same), Some(2 * same + 16));
+        // Summed under the keys of the gated scheme, both would share.
+        let mixed = length_of(2, 0).unwrap();
+        assert_eq!(cost([0, 2], mixed), None);
     }
 
     /// The arguments of `jam search` on `shard` and `queries` with `threads`, written to `out`.
