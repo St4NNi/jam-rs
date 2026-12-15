@@ -383,9 +383,13 @@ impl Shard {
 
     /// Charge the CLI page caches to the table allowance and release both on a retry.
     pub(crate) fn reserve_pages(&mut self, room: u64) -> u64 {
+        let remote = self.is_remote();
         let Some(tables) = self.tables.as_ref().filter(|_| self.is_network()) else {
             return 0;
         };
+        // Cold main sketch reads hint ahead, with half of the room for the pages in flight.
+        let ahead = super::seed_file::NETWORK_AHEAD.min(room / 2);
+        self.seeds.hint_ahead = if remote || ahead < 4 << 20 { 0 } else { ahead };
         if self.seeds.page_pause.is_none() {
             self.seeds
                 .cache_pages(room.saturating_sub(self.ram_bytes()));

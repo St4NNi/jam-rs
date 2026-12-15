@@ -626,6 +626,15 @@ impl ReadAt for LocalFile {
         }
     }
 
+    fn hint_window(&self, offset: u64, length: u64) {
+        let inside = offset
+            .checked_add(length)
+            .is_some_and(|end| end <= self.size);
+        if self.on_ceph && !self.on_tmpfs && length > 0 && inside {
+            readahead::will_need(&self.file, offset, length);
+        }
+    }
+
     fn read_cost(&self) -> ReadCost {
         if self.on_ceph {
             ReadCost::Network

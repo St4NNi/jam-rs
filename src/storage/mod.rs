@@ -57,6 +57,9 @@ pub trait ReadAt: Send + Sync {
     /// Tells the source that a range will be read soon. It never changes what is read.
     fn will_need(&self, _offset: u64, _length: u64) {}
 
+    /// Starts reading a range of a network file ahead of demand. It never changes what is read.
+    fn hint_window(&self, _offset: u64, _length: u64) {}
+
     /// Fetch a joined span. Only the absolute byte ranges in `keep` need caching.
     fn will_need_kept(&self, offset: u64, length: u64, _keep: &[Range<u64>]) {
         self.will_need(offset, length);
@@ -170,6 +173,9 @@ impl<T: ReadAt + ?Sized> ReadAt for Box<T> {
     fn will_need(&self, offset: u64, length: u64) {
         (**self).will_need(offset, length)
     }
+    fn hint_window(&self, offset: u64, length: u64) {
+        (**self).hint_window(offset, length)
+    }
     fn will_need_kept(&self, offset: u64, length: u64, keep: &[Range<u64>]) {
         (**self).will_need_kept(offset, length, keep)
     }
@@ -221,6 +227,9 @@ impl<T: ReadAt + ?Sized> ReadAt for std::sync::Arc<T> {
 
     fn will_need(&self, offset: u64, length: u64) {
         (**self).will_need(offset, length)
+    }
+    fn hint_window(&self, offset: u64, length: u64) {
+        (**self).hint_window(offset, length)
     }
     fn will_need_kept(&self, offset: u64, length: u64, keep: &[Range<u64>]) {
         (**self).will_need_kept(offset, length, keep)
@@ -306,14 +315,17 @@ pub(crate) fn hint_sorted(
         cost.join_gap().max(HINT_GAP),
         cost.join_limit().max(HINT_LIMIT),
     );
-    hint_joined(source, ranges, gap, limit);
+    hint_joined(ranges, gap, limit, |offset, length| {
+        source.will_need(offset, length)
+    });
 }
 
-fn hint_joined(
-    source: &dyn ReadAt,
+/// Joins ascending `ranges` across gaps up to `gap` into spans up to `limit` and emits each.
+pub(crate) fn hint_joined(
     ranges: impl Iterator<Item = Range<u64>>,
     gap: u64,
     limit: u64,
+    mut emit: impl FnMut(u64, u64),
 ) {
     let mut ranges = ranges.filter(|range| !range.is_empty());
     let Some(mut span) = ranges.next() else {
@@ -322,13 +334,13 @@ fn hint_joined(
     for range in ranges {
         let end = span.end.max(range.end);
         if range.start > span.end.saturating_add(gap) || end - span.start > limit {
-            source.will_need(span.start, span.end - span.start);
+            emit(span.start, span.end - span.start);
             span = range;
         } else {
             span.end = end;
         }
     }
-    source.will_need(span.start, span.end - span.start);
+    emit(span.start, span.end - span.start);
 }
 
 pub(crate) fn hint_joined_kept(
