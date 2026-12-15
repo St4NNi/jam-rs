@@ -250,6 +250,7 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
         (None, false) => 1,
     };
     let mut storage = ShardStorage::new()?;
+    storage.search = true;
     storage.set_searches(at_once);
     if on_s3 && args.shards_at_once.is_none() {
         storage.pinned_searches = Some(PINNED_SHARDS);

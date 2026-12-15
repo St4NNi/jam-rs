@@ -57,8 +57,11 @@ pub trait ReadAt: Send + Sync {
     /// Tells the source that a range will be read soon. It never changes what is read.
     fn will_need(&self, _offset: u64, _length: u64) {}
 
-    /// Starts reading a range of a network file ahead of demand. It never changes what is read.
-    fn hint_window(&self, _offset: u64, _length: u64) {}
+    /// Whether `will_need` on this slow source only advises the kernel, so that bulk reads may
+    /// advise ahead of demand without starting fetches of their own.
+    fn kernel_advice(&self) -> bool {
+        false
+    }
 
     /// Fetch a joined span. Only the absolute byte ranges in `keep` need caching.
     fn will_need_kept(&self, offset: u64, length: u64, _keep: &[Range<u64>]) {
@@ -173,8 +176,8 @@ impl<T: ReadAt + ?Sized> ReadAt for Box<T> {
     fn will_need(&self, offset: u64, length: u64) {
         (**self).will_need(offset, length)
     }
-    fn hint_window(&self, offset: u64, length: u64) {
-        (**self).hint_window(offset, length)
+    fn kernel_advice(&self) -> bool {
+        (**self).kernel_advice()
     }
     fn will_need_kept(&self, offset: u64, length: u64, keep: &[Range<u64>]) {
         (**self).will_need_kept(offset, length, keep)
@@ -228,8 +231,8 @@ impl<T: ReadAt + ?Sized> ReadAt for std::sync::Arc<T> {
     fn will_need(&self, offset: u64, length: u64) {
         (**self).will_need(offset, length)
     }
-    fn hint_window(&self, offset: u64, length: u64) {
-        (**self).hint_window(offset, length)
+    fn kernel_advice(&self) -> bool {
+        (**self).kernel_advice()
     }
     fn will_need_kept(&self, offset: u64, length: u64, keep: &[Range<u64>]) {
         (**self).will_need_kept(offset, length, keep)
@@ -395,27 +398,24 @@ const AHEAD_PIECES: u64 = 4;
 /// long read of a slow source has many requests in flight but only a few pieces ahead.
 pub fn read_exact_ahead(source: &dyn ReadAt, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
     let end = checked_end(offset, buffer.len(), source.size())?;
-    if source.read_cost_at(offset, buffer.len() as u64) == ReadCost::Network {
-        for (index, window) in buffer.chunks_mut(AHEAD_PIECE).enumerate() {
-            let at = offset + (index * AHEAD_PIECE) as u64;
-            let mut ranges: Vec<_> = window
-                .chunks_mut(1 << 20)
-                .enumerate()
-                .map(|(i, part)| (at + (i << 20) as u64, part))
-                .collect();
-            source.read_ranges_at(&mut ranges)?;
-        }
-        return Ok(());
-    }
+    let network = source.read_cost_at(offset, buffer.len() as u64) == ReadCost::Network;
+    let advise = !network || source.kernel_advice();
     let mut hinted = offset;
     for (index, piece) in buffer.chunks_mut(AHEAD_PIECE).enumerate() {
         let start = offset + (index * AHEAD_PIECE) as u64;
         let until = end.min(start + AHEAD_PIECES * AHEAD_PIECE as u64);
-        if hinted < until {
+        if advise && hinted < until {
             source.will_need(hinted, until - hinted);
             hinted = until;
         }
-        source.read_exact_at(start, piece)?;
+        if network {
+            let mut ranges: Vec<_> = (piece.chunks_mut(1 << 20).enumerate())
+                .map(|(i, part)| (start + (i << 20) as u64, part))
+                .collect();
+            source.read_ranges_at(&mut ranges)?;
+        } else {
+            source.read_exact_at(start, piece)?;
+        }
     }
     Ok(())
 }
@@ -543,6 +543,42 @@ mod tests {
         assert_eq!(*lock(&source.0), vec![(0, 4_000), (HINT_GAP * 10, 8)]);
         will_need_ranges(&source, &mut []);
         assert_eq!(lock(&source.0).len(), 2);
+    }
+
+    /// Long reads advise ahead on fast sources, and on slow ones only where advice reaches the
+    /// kernel.
+    #[test]
+    fn bulk_advice_gated() {
+        struct Advised(Hinted, bool);
+        impl ReadAt for Advised {
+            fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
+                self.0.read_exact_at(offset, buffer)
+            }
+            fn size(&self) -> u64 {
+                self.0.size()
+            }
+            fn will_need(&self, offset: u64, length: u64) {
+                self.0.will_need(offset, length)
+            }
+            fn kernel_advice(&self) -> bool {
+                self.1
+            }
+            fn read_cost(&self) -> ReadCost {
+                self.0.read_cost()
+            }
+        }
+        let piece = AHEAD_PIECE as u64;
+        let mut buffer = vec![0; 4 * AHEAD_PIECE + 1];
+        for (cost, kernel, advised) in [
+            (ReadCost::Local, false, true),
+            (ReadCost::Network, false, false),
+            (ReadCost::Network, true, true),
+        ] {
+            let source = Advised(Hinted(Mutex::default(), cost), kernel);
+            read_exact_ahead(&source, 3, &mut buffer).unwrap();
+            let rolling = [(3, 4 * piece), (3 + 4 * piece, 1)];
+            assert_eq!(*lock(&source.0.0), &rolling[..2 * advised as usize]);
+        }
     }
 
     /// A source of requests joins ranges 200 KiB apart, up to the join limit.

@@ -88,6 +88,10 @@ impl ReadAt for PinnedSource {
         self.rest.version()
     }
 
+    fn kernel_advice(&self) -> bool {
+        self.rest.kernel_advice()
+    }
+
     fn will_need(&self, offset: u64, length: u64) {
         let end = offset.saturating_add(length);
         let inside = self.inside(offset, end);
@@ -280,6 +284,10 @@ impl ReadAt for PinnedPages {
 
     fn version(&self) -> io::Result<u64> {
         self.rest.version()
+    }
+
+    fn kernel_advice(&self) -> bool {
+        self.rest.kernel_advice()
     }
 
     fn will_need(&self, offset: u64, length: u64) {

@@ -89,6 +89,12 @@ const IO_BATCH_BYTES: usize = 16 << 20;
 /// The largest gap that CLI search reads and hints of a main sketch on CephFS span. Its 4 KiB
 /// pages leave gaps that the network gap of 64 KiB does not bridge.
 const SKETCH_GAP: u64 = 256 << 10;
+/// The largest gap that CLI search reads of other seed sections on CephFS span.
+const SECTION_GAP: u64 = 128 << 10;
+/// The largest gap that CLI search hints of locators on CephFS span, 192 KiB from start to start.
+const LOCATOR_GAP: u64 = 176 << 10;
+/// The largest gap that CLI search hints of overflow sketches and colors on CephFS span.
+const COLOR_GAP: u64 = 188 << 10;
 /// The most bytes of one read-ahead hint.
 const AHEAD_PIECE: u64 = 4 << 20;
 /// The most file offsets that cold main sketch reads hint ahead on CephFS.
@@ -676,8 +682,8 @@ pub struct SeedFile {
     overflow_locators: Option<PartTable>,
     pub(super) pages: Option<PageCache>,
     pub(super) page_pause: Option<Arc<std::sync::atomic::AtomicUsize>>,
-    /// File offsets past the current window that cold main sketch reads hint, zero for none.
-    pub(super) hint_ahead: u64,
+    /// File offsets past the current window that CLI search on CephFS hints; none elsewhere.
+    pub(super) hint_ahead: Option<u64>,
     locator_pages: VerifiedSection,
     overflow_locator_pages: VerifiedSection,
     cold_locators: AtomicU64,
@@ -916,7 +922,7 @@ impl SeedFile {
             overflow_locators,
             pages: None,
             page_pause: None,
-            hint_ahead: 0,
+            hint_ahead: None,
             locator_pages: VerifiedSection::new(locator_bits, locator_page_crcs),
             overflow_locator_pages: VerifiedSection::new(locator_bits, overflow_locator_page_crcs),
             cold_locators: AtomicU64::new(0),
@@ -1489,6 +1495,9 @@ impl SeedFile {
             {
                 ReadCost::Request => self.collect_bucket_hints(table, section, buckets, &mut hints),
                 ReadCost::Local => self.hint_buckets(table, index, check, buckets),
+                ReadCost::Network if self.hint_ahead.is_some() && self.unpaused() => {
+                    self.hint_buckets(table, index, check, buckets)
+                }
                 ReadCost::Network => {}
             }
         }
@@ -1519,6 +1528,37 @@ impl SeedFile {
         self.hint_cold(section, check, ranges);
     }
 
+    /// Whether no raise of a stage 3 limit has paused the page caches.
+    fn unpaused(&self) -> bool {
+        (self.page_pause.as_ref()).is_none_or(|pause| pause.load(Ordering::SeqCst) == 0)
+    }
+
+    /// Advises ascending `ranges`, joined across `gap` into pieces of at most 4 MiB.
+    fn advise(&self, ranges: impl Iterator<Item = Range<u64>>, gap: u64) {
+        crate::storage::hint_joined(ranges, gap, AHEAD_PIECE, |offset, length| {
+            let end = offset + length;
+            let mut at = offset;
+            while at < end {
+                let piece = (end - at).min(AHEAD_PIECE);
+                self.source.will_need(at, piece);
+                at += piece;
+            }
+        });
+    }
+
+    /// The gap that the advice of CLI search on CephFS spans in the section of `check`.
+    fn advice_gap(&self, check: &VerifiedSection) -> u64 {
+        if std::ptr::eq(check, &self.sketch_pages) {
+            SKETCH_GAP
+        } else if std::ptr::eq(check, &self.locator_pages)
+            || std::ptr::eq(check, &self.overflow_locator_pages)
+        {
+            LOCATOR_GAP
+        } else {
+            COLOR_GAP
+        }
+    }
+
     fn hint_cold(
         &self,
         section: &Range<u64>,
@@ -1538,7 +1578,12 @@ impl SeedFile {
             let start = section.start + (page << check.page_bits);
             Some(start..(start + (1 << check.page_bits)).min(section.end))
         });
-        hint_sorted(self.source.as_ref(), cold_pages);
+        let cost = (self.source).read_cost_at(section.start, section.end - section.start);
+        if cost == ReadCost::Network {
+            self.advise(cold_pages, LOCATOR_GAP);
+        } else {
+            hint_sorted(self.source.as_ref(), cold_pages);
+        }
     }
 
     fn collect_bucket_hints(
@@ -2167,10 +2212,15 @@ impl SeedFile {
         let cost = self
             .source
             .read_cost_at(section.start, section.end - section.start);
-        let wide = self.hint_ahead > 0
-            && cost == ReadCost::Network
-            && std::ptr::eq(check, &self.sketch_pages);
-        let join_gap = if wide { SKETCH_GAP } else { cost.join_gap() };
+        // CLI search on CephFS advises its reads and joins them across section-sized gaps.
+        let advised = self.hint_ahead.filter(|_| cost == ReadCost::Network);
+        let join_gap = match advised {
+            Some(_) if std::ptr::eq(check, &self.sketch_pages) => SKETCH_GAP,
+            Some(_) => SECTION_GAP,
+            None => cost.join_gap(),
+        };
+        let running =
+            || (self.page_pause.as_ref()).is_none_or(|pause| pause.load(Ordering::SeqCst) == 0);
         let mut scratch = ReadScratch(READ_BUFFER.take());
         let buffer = &mut scratch.0;
         let cold_spans = spans.iter().filter(|span| span.has_unverified).count();
@@ -2325,15 +2375,14 @@ impl SeedFile {
                         &mut |_| {},
                     )
                 });
-            // A large main sketch on CephFS asks the kernel for the cold spans of the next file
-            // offsets while this window waits on its reads. Hints never change what is read.
-            let ahead = if wide
-                && hint
-                && self.source.size() > *self.warm_limit.get_or_init(crate::storage::warm_map_cap)
-            {
-                self.hint_ahead
-            } else {
-                0
+            // The kernel reads the next spans while this window waits on its reads: cold spans
+            // when asked, verified spans that no mapping lends. Advice never changes what is read.
+            let wanted = |span: &CheckedSpan| {
+                if span.has_unverified {
+                    hint
+                } else {
+                    !warm_mapped
+                }
             };
             let mut hinted = 0usize;
             let mut cold_groups: Vec<Range<u64>> = Vec::new();
@@ -2408,10 +2457,9 @@ impl SeedFile {
                     cold_map.push(Some((offset, span_len)));
                     window_end += 1;
                 }
-                let running = || {
-                    (self.page_pause.as_ref()).is_none_or(|pause| pause.load(Ordering::SeqCst) == 0)
-                };
-                if ahead > 0 && running() {
+                if let Some(ahead) = advised
+                    && running()
+                {
                     let edge = (spans[window_end - 1].range.end)
                         .saturating_add(ahead)
                         .min(section.end);
@@ -2420,18 +2468,10 @@ impl SeedFile {
                     while hinted < spans.len() && spans[hinted].range.end <= edge {
                         hinted += 1;
                     }
-                    let cold = (spans[first..hinted].iter())
-                        .filter(|span| span.has_unverified)
+                    let spans = (spans[first..hinted].iter())
+                        .filter(|span| wanted(span))
                         .map(|span| span.range.clone());
-                    crate::storage::hint_joined(cold, SKETCH_GAP, AHEAD_PIECE, |offset, length| {
-                        let end = offset + length;
-                        let mut at = offset;
-                        while at < end {
-                            let piece = (end - at).min(AHEAD_PIECE);
-                            self.source.hint_window(at, piece);
-                            at += piece;
-                        }
-                    });
+                    self.advise(spans, self.advice_gap(check));
                 }
                 if total_cold_bytes > 0 {
                     if buffer.len() < total_cold_bytes {
@@ -2725,6 +2765,7 @@ impl SeedFile {
                 }
             }
             let mut group_idx = 0usize;
+            let mut hinted = 0usize;
             while group_idx < groups.len() {
                 let batch_start = group_idx;
                 let mut batch_bytes = 0usize;
@@ -2740,6 +2781,26 @@ impl SeedFile {
                     group_idx += 1;
                 }
                 let batch = &groups[batch_start..group_idx];
+                // Verified pages that no mapping lends are read here; advise those not cached.
+                if let Some(ahead) = advised
+                    && running()
+                {
+                    let edge = (batch[batch.len() - 1].0.end)
+                        .saturating_add(ahead)
+                        .min(section.end);
+                    let first = hinted.max(batch_start);
+                    hinted = first;
+                    while hinted < groups.len() && groups[hinted].0.end <= edge {
+                        hinted += 1;
+                    }
+                    let missing = (groups[first..hinted].iter())
+                        .flat_map(|(joined, _)| {
+                            (joined.start..joined.end).step_by(page_bytes as usize)
+                        })
+                        .filter(|&at| pages.as_ref().is_none_or(|cache| cache.get(&at).is_none()))
+                        .map(|at| at..(at + page_bytes).min(section.end));
+                    self.advise(missing, self.advice_gap(check));
+                }
                 if buffer.len() < batch_bytes {
                     buffer.resize(batch_bytes, 0);
                 }
@@ -3335,9 +3396,6 @@ mod tests {
         fn will_need(&self, start: u64, length: u64) {
             self.hints.lock().unwrap().push(start..start + length);
         }
-        fn hint_window(&self, start: u64, length: u64) {
-            self.hints.lock().unwrap().push(start..start + length);
-        }
         fn read_exact_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
             panic!("expected batched reads")
         }
@@ -3454,13 +3512,14 @@ mod tests {
         }
     }
 
-    /// A cold main sketch read hints each later cold span once, in order, at most 32 MiB of file
-    /// offsets past its window and at most 4 MiB at a time. The reads stay the same.
+    /// CLI search on CephFS advises each later span once, in order, at most the allowance of file
+    /// offsets past its window, at most 4 MiB at a time, cold reads and unmapped repeats alike.
     #[test]
     fn sketch_hints_ahead() {
         let page = 1u64 << 16;
         let spaced: Vec<_> = (0..160u64).map(|i| (i << 20)..(i << 20) + page).collect();
-        let run = |ranges: &[Range<u64>], ahead: u64, paused: bool, main: bool| {
+        // Two reads of `ranges`: advice, advice counts before each batch, and the demand.
+        let run = |ranges: &[Range<u64>], ahead: Option<u64>, paused: bool, main: bool| {
             let (mut file, reads) = network_reads();
             let mut crcs = vec![0; (reads.size() / page) as usize];
             for range in ranges {
@@ -3474,7 +3533,6 @@ mod tests {
             file.sketch_pages = VerifiedSection::new(16, crcs.clone());
             file.locator_pages = VerifiedSection::new(16, crcs);
             file.hint_ahead = ahead;
-            file.warm_limit.set(1 << 20).unwrap();
             if paused {
                 file.page_pause = Some(Arc::new(std::sync::atomic::AtomicUsize::new(1)));
             }
@@ -3483,40 +3541,61 @@ mod tests {
             } else {
                 &file.locator_pages
             };
-            let mut seen = Vec::new();
             let section = 0..reads.size();
-            file.read_checked_ranges(&section, check, ranges, &[], "test", true, |i, bytes| {
-                seen.push((i, bytes[0]));
-                Ok(())
-            })
-            .unwrap();
-            let hints = std::mem::take(&mut *reads.hints.lock().unwrap());
-            let counts = std::mem::take(&mut *reads.hinted.lock().unwrap());
-            let batches = std::mem::take(&mut *reads.batches.lock().unwrap());
-            (hints, counts, (batches, seen))
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                let mut seen = Vec::new();
+                file.read_checked_ranges(&section, check, ranges, &[], "test", true, |i, bytes| {
+                    seen.push((i, bytes[0]));
+                    Ok(())
+                })
+                .unwrap();
+                let hints = std::mem::take(&mut *reads.hints.lock().unwrap());
+                let counts = std::mem::take(&mut *reads.hinted.lock().unwrap());
+                let batches = std::mem::take(&mut *reads.batches.lock().unwrap());
+                out.push((hints, counts, (batches, seen)));
+            }
+            out
         };
-        let (hints, counts, demand) = run(&spaced, NETWORK_AHEAD, false, true);
-        assert_eq!(counts, [96, 160, 160]);
-        assert_eq!(hints, spaced);
-        let (hints, counts, plain) = run(&spaced, 0, false, true);
-        assert!(hints.is_empty() && counts == [0, 0, 0]);
-        assert_eq!(demand, plain);
-        for (paused, main) in [(true, true), (false, false)] {
-            assert!(run(&spaced, NETWORK_AHEAD, paused, main).0.is_empty());
+        let ahead = Some(NETWORK_AHEAD);
+        let plain = run(&spaced, None, false, true);
+        for main in [true, false] {
+            let advised = run(&spaced, ahead, false, main);
+            for ((hints, counts, demand), (_, _, plain)) in advised.into_iter().zip(&plain) {
+                assert_eq!(counts, [96, 160, 160]);
+                assert_eq!(hints, spaced);
+                assert_eq!(&demand, plain);
+            }
         }
+        assert!(
+            plain
+                .iter()
+                .all(|(hints, counts, _)| hints.is_empty() && counts == &[0, 0, 0])
+        );
+        assert_eq!(run(&spaced, Some(0), false, true)[0].1, [64, 128, 160]);
+        assert!(
+            run(&spaced, ahead, true, true)
+                .iter()
+                .all(|run| run.0.is_empty())
+        );
         let long = 0..10 << 20;
         let pieces = [0..4 << 20, 4 << 20..8 << 20, 8 << 20..10 << 20];
         let long = std::slice::from_ref(&long);
-        assert_eq!(run(long, NETWORK_AHEAD, false, true).0, pieces);
-        // Spans 128 KiB apart join across the main sketch gap, for reads and hints alike.
+        assert_eq!(run(long, ahead, false, true)[0].0, pieces);
+        // Spans 128 KiB apart join across the section gaps, for reads and advice alike.
         let close: Vec<_> = (0..16u64)
             .map(|i| i * 3 * page..(i * 3 + 1) * page)
             .collect();
-        let (hints, _, (batches, seen)) = run(&close, NETWORK_AHEAD, false, true);
         let joined = 0..46 * page;
-        assert_eq!((hints, batches), (vec![joined.clone()], vec![joined]));
-        let (_, _, (batches, plain)) = run(&close, 0, false, true);
-        assert_eq!((batches, seen), (close.clone(), plain));
+        let plain = run(&close, None, false, true);
+        for main in [true, false] {
+            let (hints, _, (batches, seen)) = &run(&close, ahead, false, main)[0];
+            assert_eq!(
+                (hints, batches),
+                (&vec![joined.clone()], &vec![joined.clone()])
+            );
+            assert_eq!((&plain[0].2.0, seen), (&close, &plain[0].2.1));
+        }
     }
 
     #[test]

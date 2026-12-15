@@ -279,6 +279,8 @@ pub struct PackedSequence {
     windows: BTreeMap<u64, Arc<[u8]>>,
     pub(super) network: Option<(Arc<dyn ReadAt>, u64)>,
     pub(super) verified: Option<(Arc<[AtomicU16]>, u64)>,
+    /// CLI search on CephFS: window hints reach the kernel as read-ahead advice.
+    pub(super) advised: bool,
 }
 
 impl PackedSequence {
@@ -301,6 +303,7 @@ impl PackedSequence {
             windows: BTreeMap::new(),
             network: None,
             verified: None,
+            advised: false,
         }
     }
 
@@ -318,6 +321,7 @@ impl PackedSequence {
             windows: BTreeMap::new(),
             network: None,
             verified: None,
+            advised: false,
         }
     }
 
@@ -450,7 +454,7 @@ impl PackedSequence {
         ranges: impl IntoIterator<Item = (usize, &'a Range<u64>)>,
         ahead: u64,
     ) {
-        if self.source.read_cost() == ReadCost::Network {
+        if self.source.read_cost() == ReadCost::Network && !self.advised {
             return;
         }
         if self.check_header().is_err() {
@@ -485,6 +489,7 @@ impl PackedSequence {
             windows: self.read_blocks(ranges)?,
             network: self.network.clone(),
             verified: self.verified.clone(),
+            advised: self.advised,
         })
     }
 

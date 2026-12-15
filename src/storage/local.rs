@@ -287,6 +287,8 @@ pub struct LocalFile {
     on_ceph: bool,
     /// Whether the file lies on tmpfs, where its bytes already reside in RAM.
     on_tmpfs: bool,
+    /// CLI search on CephFS: advice reaches the kernel and range lists read directly.
+    direct: bool,
     /// Lazy persistent whole-file read-only mapping for `with_mapped`.
     map: OnceLock<Option<memmap2::Mmap>>,
     warm_map: OnceLock<Option<memmap2::Mmap>>,
@@ -357,9 +359,16 @@ impl LocalFile {
             size,
             on_ceph,
             on_tmpfs,
+            direct: false,
             map: OnceLock::new(),
             warm_map: OnceLock::new(),
         })
+    }
+
+    /// The file as CLI search reads it: on CephFS, with read-ahead advice and direct range reads.
+    pub(crate) fn for_search(mut self) -> Self {
+        self.direct = self.on_ceph;
+        self
     }
 
     /// Whether the file lies on tmpfs, where its pages already live in RAM.
@@ -600,6 +609,9 @@ impl ReadAt for LocalFile {
                 self.read_exact_at(*offset, buffer)
             };
         }
+        if self.direct {
+            return self.read_ranges_fallback(ranges);
+        }
         if self.on_ceph {
             if let Some(pool) = CephPool::shared() {
                 let file = self.file.clone();
@@ -621,18 +633,17 @@ impl ReadAt for LocalFile {
     }
 
     fn will_need(&self, offset: u64, length: u64) {
-        if !self.on_tmpfs && !self.on_ceph {
+        let inside = offset
+            .checked_add(length)
+            .is_some_and(|end| end <= self.size);
+        let ceph = self.direct && length > 0 && inside;
+        if !self.on_tmpfs && (!self.on_ceph || ceph) {
             readahead::will_need(&self.file, offset, length);
         }
     }
 
-    fn hint_window(&self, offset: u64, length: u64) {
-        let inside = offset
-            .checked_add(length)
-            .is_some_and(|end| end <= self.size);
-        if self.on_ceph && !self.on_tmpfs && length > 0 && inside {
-            readahead::will_need(&self.file, offset, length);
-        }
+    fn kernel_advice(&self) -> bool {
+        self.direct
     }
 
     fn read_cost(&self) -> ReadCost {
@@ -870,6 +881,31 @@ mod tests {
         file.on_ceph = false;
         read(&file);
         assert!(uring_disabled() || THREAD_RING.with_borrow(Option::is_some));
+    }
+
+    /// Search opts in only on CephFS, where range lists read directly and advice reaches the
+    /// kernel.
+    #[test]
+    fn ceph_search_direct() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ranges");
+        std::fs::write(&path, b"abcdef").unwrap();
+        let mut file = LocalFile::open(&path).unwrap().for_search();
+        file.on_tmpfs = false;
+        assert!(!file.direct && !file.kernel_advice());
+        file.on_ceph = true;
+        assert!(!file.kernel_advice());
+        let file = file.for_search();
+        assert!(file.kernel_advice());
+        let (mut first, mut last) = ([0; 2], [0; 2]);
+        file.read_ranges_at(&mut [(4, &mut last), (0, &mut first)])
+            .unwrap();
+        assert_eq!((&first, &last), (b"ab", b"ef"));
+        file.will_need(0, 6);
+        file.will_need(4, 8);
+        let mut bytes = [0; 6];
+        crate::storage::read_exact_ahead(&file, 0, &mut bytes).unwrap();
+        assert_eq!(&bytes, b"abcdef");
     }
 
     #[cfg(target_os = "linux")]

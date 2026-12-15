@@ -1215,7 +1215,9 @@ impl<'a> Searcher<'a> {
         let remote = self.shard.is_remote();
         let with_names = remote && config.last_stage == SearchStage::Align;
         let network = self.shard.is_network() && !remote;
-        let entries_ahead = if network {
+        // CLI search on CephFS advises the reads of the next entries; others read them ahead.
+        let speculate = network && !self.shard.search_ceph();
+        let entries_ahead = if speculate {
             128
         } else {
             entries_ahead(self.shard.cache_ram())
@@ -1405,7 +1407,7 @@ impl<'a> Searcher<'a> {
                             };
                             (slice[index].entry, ranges)
                         });
-                        if network {
+                        if speculate {
                             self.shard.prefetch_network_entries(entries);
                         } else {
                             self.shard.hint_entries(entries, with_names);
@@ -2331,7 +2333,7 @@ impl NameQueue {
             let (packed, indices) = item.names.as_ref()?;
             Some((item.event.entry(), packed, indices.as_slice()))
         });
-        let fetched = if shard.is_network() {
+        let fetched = if shard.is_network() && !shard.search_ceph() {
             shard.read_names_batch(wanted)
         } else {
             shard.hint_names(wanted);

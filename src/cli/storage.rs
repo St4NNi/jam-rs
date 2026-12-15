@@ -97,6 +97,8 @@ pub(super) struct ShardStorage {
     ram_load: u64,
     /// When true, auto-preload into RAM only for files on network filesystems such as CephFS.
     network_only: bool,
+    /// Local CephFS shards open for CLI search, with read-ahead advice and direct reads.
+    pub(super) search: bool,
     /// The cache keeps its original allocation across shard replacements.
     budget: Option<CacheBudget>,
     /// Old pin files survive a manifest change and may still be open in active searches.
@@ -124,6 +126,7 @@ impl ShardStorage {
             pinned_searches: None,
             ram_load: 0,
             network_only: false,
+            search: false,
             budget: None,
             reserved: RandomMap::new(),
             // The share of the RAM free now; a search sets it again by its plan once its shards
@@ -341,9 +344,11 @@ impl ShardStorage {
         let local = self.local_options(per_shard);
         let open = |(path, location, head): (&PathBuf, Location, Option<(_, Option<Plan>, _)>)| {
             let shard = match head {
+                None if self.search => (location.shard_head(local.pins.is_none()))
+                    .and_then(|head| Shard::open_with_plan(&location, &local, head, None, true)),
                 None => Shard::open_with(&location, &local),
                 Some((head, plan, _)) => {
-                    Shard::open_with_plan(&location, &options, head, plan.as_ref())
+                    Shard::open_with_plan(&location, &options, head, plan.as_ref(), false)
                 }
             };
             shard.map_err(|source| CliError::Shard {

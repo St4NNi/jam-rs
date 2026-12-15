@@ -271,7 +271,7 @@ impl Shard {
             Some(cache) => Plan::read(cache, &head.digest)?,
             None => None,
         };
-        Self::open_with_plan(location, options, head, plan.as_ref())
+        Self::open_with_plan(location, options, head, plan.as_ref(), false)
     }
 
     /// As `open_with_head`, with the pins of `plan`, which the caller read and admitted.
@@ -280,9 +280,10 @@ impl Shard {
         options: &ShardOptions,
         mut head: IndexHead,
         plan: Option<&Plan>,
+        search: bool,
     ) -> Result<Self, IndexError> {
         let started = Instant::now();
-        let files = ShardFiles::new(location, options, &head, plan)?;
+        let files = ShardFiles::new(location, options, &head, plan, search)?;
         let manifest = &head.manifest;
         let parameters = manifest.parameters;
         let entries = manifest.entries.len() as u64;
@@ -383,20 +384,21 @@ impl Shard {
 
     /// Charge the CLI page caches to the table allowance and release both on a retry.
     pub(crate) fn reserve_pages(&mut self, room: u64) -> u64 {
-        let remote = self.is_remote();
         let Some(tables) = self.tables.as_ref().filter(|_| self.is_network()) else {
             return 0;
         };
-        // Cold main sketch reads hint ahead, with half of the room for the pages in flight.
+        // Cold seed reads hint ahead, with half of the room for the pages in flight, or at least
+        // the window they read.
         let ahead = super::seed_file::NETWORK_AHEAD.min(room / 2);
-        self.seeds.hint_ahead = if remote || ahead < 4 << 20 { 0 } else { ahead };
+        let ahead = if ahead < 4 << 20 { 0 } else { ahead };
+        self.seeds.hint_ahead = self.files.search.then_some(ahead);
         if self.seeds.page_pause.is_none() {
             self.seeds
                 .cache_pages(room.saturating_sub(self.ram_bytes()));
             if let Some(cache) = &self.seeds.pages {
-                self.seeds.page_pause = Some(tables.raising.clone());
                 crate::storage::lock(&tables.pages).push(cache.clone());
             }
+            self.seeds.page_pause = Some(tables.raising.clone());
         }
         self.seeds
             .pages
@@ -466,6 +468,7 @@ impl Shard {
         };
         let mut packed = PackedSequence::open_checked(Arc::new(source), table, names);
         packed.verified = checked;
+        packed.advised = self.search_ceph();
         if let Some(blocks) = blocks {
             packed.cache = Some((blocks, self.number, entry));
             packed.network = Some((file, sequence.offset));
@@ -505,6 +508,11 @@ impl Shard {
 
     pub(crate) fn is_network(&self) -> bool {
         self.files.on_ceph
+    }
+
+    /// Whether CLI search opened this CephFS shard: reads ahead by advice, never by speculation.
+    pub(crate) fn search_ceph(&self) -> bool {
+        self.files.search
     }
 
     pub(crate) fn sequence_order(&self, entry: u32) -> (usize, u64, u32) {

@@ -365,6 +365,8 @@ pub struct ShardOptions {
 pub(crate) struct ShardFiles {
     location: Location,
     pub(super) on_ceph: bool,
+    /// CLI search on CephFS: the files take read-ahead advice and read range lists directly.
+    pub(super) search: bool,
     /// The sequence files.
     files: Vec<FileRecord>,
     names: Arc<[String]>,
@@ -389,6 +391,7 @@ impl ShardFiles {
         options: &ShardOptions,
         head: &IndexHead,
         plan: Option<&Plan>,
+        search: bool,
     ) -> Result<Self, IndexError> {
         let mut pins: RandomMap<String, Vec<(Pin, PathBuf)>> = RandomMap::new();
         if let Some(cache) = &options.pins
@@ -417,6 +420,7 @@ impl ShardFiles {
         let files = head.manifest.sequence_files.clone();
         Ok(Self {
             on_ceph,
+            search: search && on_ceph,
             location: location.clone(),
             names: std::iter::once(&head.file)
                 .chain(files.iter().map(|file| &file.path))
@@ -503,6 +507,10 @@ impl ShardFiles {
             object.map(|object| Arc::new(object.on_change(hook).bind_changes(self.changes)));
         let raw: Arc<dyn ReadAt> = match &object {
             Some(object) => object.clone(),
+            None if self.search => {
+                let path = location.local_path(&record.path).unwrap_or_default();
+                Arc::new(LocalFile::open(path)?.for_search())
+            }
             None => location.open(&record.path, record.bytes)?,
         };
         if ram_whole {
@@ -790,7 +798,7 @@ mod tests {
         };
         for place in [Place::Ram, Place::Ssd] {
             plan.pins[0].place = place;
-            let files = ShardFiles::new(&location, &options, head, Some(&plan)).unwrap();
+            let files = ShardFiles::new(&location, &options, head, Some(&plan), false).unwrap();
             files.preload_sequences().unwrap();
             assert_eq!(files.opened[0].get().is_some(), place == Place::Ram);
         }
