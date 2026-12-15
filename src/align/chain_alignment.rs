@@ -553,8 +553,8 @@ fn must_widen(
     widen
 }
 
-/// The best local score of matches and mismatches along one diagonal of the oriented stretch,
-/// once it exceeds `ceiling`.
+/// A local score above `ceiling` of matches and mismatches along one diagonal of the oriented
+/// stretch, or zero once the remaining bases cannot reach above it.
 fn diagonal_score(
     input: AlignmentInput<'_>,
     strand: Strand,
@@ -564,10 +564,8 @@ fn diagonal_score(
 ) -> i64 {
     let (query, contig) = (input.query, input.contig);
     let rows = (-diagonal).max(0)..(query.len() as i64).min(contig.len() as i64 - diagonal);
-    if (rows.end - rows.start).saturating_mul(i64::from(scores.match_score)) <= ceiling {
-        return 0;
-    }
-    let (mut score, mut best) = (0i64, 0i64);
+    let (reward, end) = (i64::from(scores.match_score), rows.end);
+    let mut score = 0i64;
     for row in rows {
         let column = (row + diagonal) as usize;
         let base = if strand.is_reverse() {
@@ -581,9 +579,14 @@ fn diagonal_score(
             scores.mismatch_score
         };
         score = (score + i64::from(step)).max(0);
-        best = best.max(score);
+        if score > ceiling {
+            return score;
+        }
+        if score.saturating_add(reward.saturating_mul(end - row - 1)) <= ceiling {
+            break;
+        }
     }
-    best
+    0
 }
 
 #[cfg(test)]
