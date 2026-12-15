@@ -5,7 +5,7 @@
 
 use super::batch::{AssemblyContigs, Batch, ContigSink, read_batches};
 use super::decision::decide_entries;
-use super::dedup::{AnchorBudget, MemoryAdmission, MemoryPermit as AlignPermit};
+use super::dedup::{AnchorBudget, MemoryAdmission};
 use super::fragments::{
     BatchAlignment, BatchFirstPass, BatchScratch, EntryContig, FragmentWork, ScreenFragment,
 };
@@ -24,7 +24,6 @@ use crate::search::{SearchControl, Stopped, install};
 use crate::seeds::Seeder;
 use crate::storage::lock;
 use crate::{FastMap, FastSet};
-use rayon::prelude::*;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -124,6 +123,9 @@ pub struct Screener<'a> {
     anchor_budget: Arc<AnchorBudget>,
     /// Reusable per-worker batch scratches avoiding repeated oversize `mmap`/`munmap` churn.
     scratches: Mutex<Vec<BatchScratch>>,
+    /// Batch slots of each pool by address and size, so that the feeders of one pool leave the
+    /// permits that its threads cannot take to the feeders of other pools.
+    slots: Mutex<Vec<PoolSlots>>,
     align_pool: AlignStageWorkspace,
     /// The threads that survey and align the batches, when the caller is not one of them.
     pool: Option<&'a rayon::ThreadPool>,
@@ -214,6 +216,18 @@ struct SurveyedAssembly {
 
 /// Found seeds of the pieces of a batch, sorted by piece, and their color sets.
 type BatchSeeds = (Vec<PieceSeed>, ColorSets);
+
+/// A batch to align: its index, the batch, the kept pieces of each entry, and its seeds.
+type AlignItem = (usize, Batch, FastMap<u32, Vec<u32>>, BatchSeeds);
+
+/// The fragments of an aligned batch and their work, by batch index.
+type AlignedBatch = (usize, Vec<ScreenFragment>, FragmentWork);
+
+/// Hands one batch on to be aligned.
+type BatchSend<'a> = dyn FnMut(AlignItem) -> Result<(), ScreenError> + 'a;
+
+/// The batch slots of one pool, by its address and size.
+type PoolSlots = ((usize, usize), Arc<Lookahead>);
 
 /// The kept pieces of a batch joined into a smaller batch, as preparing the query of stage 3
 /// costs time in proportion to its length, with the kept pieces of each entry and the found seeds
@@ -323,6 +337,7 @@ impl<'a> Screener<'a> {
             admission,
             anchor_budget,
             scratches: Mutex::default(),
+            slots: Mutex::default(),
             align_pool: AlignStageWorkspace::default(),
             pool: None,
         })
@@ -411,12 +426,6 @@ impl<'a> Screener<'a> {
             return Ok(summary);
         }
         let started = Instant::now();
-        // Only feeders can wait. A Rayon worker may be needed by another permit holder.
-        let permit: Option<AlignPermit<'_>> = if rayon::current_thread_index().is_none() {
-            self.screen.alignments.acquire(1, control)?
-        } else {
-            None
-        };
         let found = self.align_assembly(
             path,
             pool,
@@ -427,7 +436,6 @@ impl<'a> Screener<'a> {
             control,
             &mut summary,
         )?;
-        drop(permit);
         let entry_contig = |key: EntryContig| self.entry_contig(key);
         let reported = install(pool, || {
             decide_entries(
@@ -671,44 +679,13 @@ impl<'a> Screener<'a> {
                 missing.insert(index);
             }
         }
-        let threads = pool.map_or_else(rayon::current_num_threads, |pool| {
-            pool.current_num_threads()
-        });
-        let active_limit = threads.min(self.screen.alignments.budget() as usize);
-        let mut done: Vec<(usize, Vec<ScreenFragment>, FragmentWork)> = Vec::new();
-        if !ready.is_empty() {
-            let workers = active_limit.min(ready.len());
-            let parallel_query = workers < threads;
-            let mut ready_iter = ready.into_iter();
-            self.drain_batches(
-                &aligner,
-                pool,
-                threads,
-                workers,
-                parallel_query,
-                &mut ready_iter,
-                &mut done,
-            )?;
-        }
-        if !missing.is_empty() {
-            // The feeder reads the batches again and hands them on in groups, so that no worker
-            // of the pool waits for the reader.
-            let workers = active_limit.min(missing.len());
-            let parallel_query = workers < threads;
-            let group_size = active_limit.clamp(1, MAX_CONCURRENT_BATCHES);
-            let mut group = Vec::with_capacity(group_size);
-            let drain = |group: &mut Vec<_>, done: &mut Vec<_>| {
-                let mut batches = group.drain(..);
-                self.drain_batches(
-                    &aligner,
-                    pool,
-                    threads,
-                    workers,
-                    parallel_query,
-                    &mut batches,
-                    done,
-                )
-            };
+        let total = ready.len() + missing.len();
+        let mut done = self.aligned_batches(&aligner, pool, total, |send| {
+            ready.into_iter().try_for_each(&mut *send)?;
+            if missing.is_empty() {
+                return Ok(());
+            }
+            // The batches that did not fit the retention are read again on this thread.
             read_batches(
                 path,
                 self.config.batch_bases,
@@ -723,18 +700,12 @@ impl<'a> Screener<'a> {
                     };
                     let batch_seeds = std::mem::take(&mut seeds[index]);
                     let (batch, kept_map, batch_seeds) = kept_subset(batch, kept_map, batch_seeds);
-                    group.push((index, batch, kept_map, batch_seeds));
-                    if group.len() < group_size {
-                        return Ok(());
-                    }
-                    drain(&mut group, &mut done)
+                    send((index, batch, kept_map, batch_seeds))
                 },
                 None,
-            )?;
-            if !group.is_empty() {
-                drain(&mut group, &mut done)?;
-            }
-        }
+            )
+            .map(drop)
+        })?;
         done.sort_unstable_by_key(|&(index, _, _)| index);
         let mut work = FragmentWork::default();
         // In batch order, so that the fragments of an entry contig keep their order.
@@ -754,100 +725,123 @@ impl<'a> Screener<'a> {
         Ok(found)
     }
 
-    /// Streams batches across up to `workers` concurrent Rayon tasks without wave barriers,
-    /// exiting the pool only when a batch defers retries so `MemoryAdmission` runs off-pool.
-    #[allow(clippy::too_many_arguments)]
-    fn drain_batches<I>(
+    /// Aligns the batches that `feed` sends. A feeder outside the pool takes a pool slot and a
+    /// permit for each batch and spawns it, so both pass between assemblies batch by batch. A
+    /// worker of a pool never waits: without a free slot and permit it aligns the batch itself.
+    fn aligned_batches(
         &self,
         aligner: &BatchAlignment<'_>,
         pool: Option<&rayon::ThreadPool>,
-        threads: usize,
-        workers: usize,
-        parallel_query: bool,
-        source: &mut I,
-        done: &mut Vec<(usize, Vec<ScreenFragment>, FragmentWork)>,
-    ) -> Result<(), ScreenError>
-    where
-        I: Iterator<Item = (usize, Batch, FastMap<u32, Vec<u32>>, BatchSeeds)> + Send,
-    {
-        let shared = Mutex::new(source);
-        loop {
-            let has_pending = AtomicBool::new(false);
-            let halted = AtomicBool::new(false);
-            let exhausted = AtomicBool::new(false);
-            let worker_results: Vec<Result<Vec<(usize, BatchFirstPass)>, ScreenError>> =
-                install(pool, || {
-                    (0..workers.max(1))
-                        .into_par_iter()
-                        .map(|worker| {
-                            // The feeder holds one permit. Extra workers must never wait in Rayon.
-                            let _permit = if worker == 0 {
-                                None
-                            } else if let Some(permit) = self.screen.alignments.try_one() {
-                                Some(permit)
-                            } else {
-                                return Ok(Vec::new());
-                            };
-                            let mut scratch = self.take_scratch();
-                            let mut local = Vec::new();
-                            let mut failure = None;
-                            loop {
-                                if halted.load(Ordering::Relaxed)
-                                    || has_pending.load(Ordering::Relaxed)
-                                {
-                                    break;
-                                }
-                                let next = lock(&shared).next();
-                                let Some((index, batch, kept_map, batch_seeds)) = next else {
-                                    exhausted.store(true, Ordering::Relaxed);
-                                    break;
-                                };
-                                match self.align_batch(
-                                    aligner,
-                                    batch,
-                                    &kept_map,
-                                    batch_seeds,
-                                    parallel_query,
-                                    &mut scratch,
-                                ) {
-                                    Ok(first) => {
-                                        if first.pending.is_some() {
-                                            has_pending.store(true, Ordering::Relaxed);
-                                        }
-                                        local.push((index, first));
-                                    }
-                                    Err(error) => {
-                                        halted.store(true, Ordering::Relaxed);
-                                        failure = Some(error);
-                                        break;
-                                    }
-                                }
-                            }
-                            self.return_scratch(scratch);
-                            match failure {
-                                Some(error) => Err(error),
-                                None => Ok(local),
-                            }
-                        })
-                        .collect()
-                });
-            let mut batch_results = Vec::new();
-            for result in worker_results {
-                batch_results.extend(result?);
-            }
-            for (index, mut first) in batch_results {
-                if let Some(pending) = first.pending {
-                    let (retry_frags, retry_work) =
-                        aligner.retry_pending(pending, threads, pool)?;
-                    first.fragments.extend(retry_frags);
-                    first.work.add(&retry_work);
+        total: usize,
+        feed: impl FnOnce(&mut BatchSend<'_>) -> Result<(), ScreenError>,
+    ) -> Result<Vec<AlignedBatch>, ScreenError> {
+        let threads = pool.map_or_else(rayon::current_num_threads, |pool| {
+            pool.current_num_threads()
+        });
+        let in_pool = rayon::current_thread_index().is_some();
+        let admission = &self.screen.alignments;
+        let scarce = (admission.budget() as usize) < threads;
+        let slots = self.pool_slots(pool, threads);
+        let running = Running::default();
+        let failure = Mutex::new(None);
+        let firsts = Mutex::new(Vec::new());
+        let deferred = AtomicBool::new(false);
+        let mut done = Vec::with_capacity(total);
+        // Runs the deferred retries of the finished batches on this thread.
+        let collect = |done: &mut Vec<AlignedBatch>| {
+            deferred.store(false, Ordering::Relaxed);
+            let finished: Vec<(usize, BatchFirstPass)> = std::mem::take(&mut *lock(&firsts));
+            for (index, mut first) in finished {
+                if let Some(pending) = first.pending.take() {
+                    let (fragments, work) = aligner.retry_pending(pending, threads, pool)?;
+                    first.fragments.extend(fragments);
+                    first.work.add(&work);
                 }
                 done.push((index, first.fragments, first.work));
             }
-            if exhausted.load(Ordering::Relaxed) {
-                return Ok(());
-            }
+            Ok::<_, ScreenError>(())
+        };
+        let fed = in_place_scope(pool, |scope| {
+            let (failure, firsts, deferred) = (&failure, &firsts, &deferred);
+            let run = move |(index, batch, kept, seeds): AlignItem, parallel| {
+                if lock(failure).is_some() {
+                    return;
+                }
+                let mut scratch = self.take_scratch();
+                let first = self.align_batch(aligner, batch, &kept, seeds, parallel, &mut scratch);
+                self.return_scratch(scratch);
+                match first {
+                    Ok(first) => {
+                        let retry = first.pending.is_some();
+                        lock(firsts).push((index, first));
+                        deferred.fetch_or(retry, Ordering::Release);
+                    }
+                    Err(error) => {
+                        lock(failure).get_or_insert(error);
+                    }
+                }
+            };
+            let mut sent = 0;
+            let mut send = |item: AlignItem| {
+                if deferred.load(Ordering::Acquire) {
+                    // Off the pool, retries wait until the batches of this assembly are done.
+                    if !in_pool {
+                        running.settle();
+                    }
+                    collect(&mut done)?;
+                }
+                sent += 1;
+                // Tables are built on all threads when there are fewer permits than threads, and
+                // for the last batches, as the other threads fall idle.
+                let parallel = scarce || total.saturating_sub(sent) < threads;
+                let held = if in_pool {
+                    (slots.slot(false)).and_then(|slot| Some((slot, admission.try_one()?)))
+                } else {
+                    (slots.slot(true)).zip(admission.acquire(1, aligner.control)?)
+                };
+                match held {
+                    Some(held) => {
+                        let held = (held, running.start());
+                        scope.spawn(move |_| {
+                            let _held = held;
+                            run(item, parallel);
+                        });
+                    }
+                    None => install(pool, || run(item, parallel)),
+                }
+                Ok(())
+            };
+            feed(&mut |item| {
+                if lock(failure).is_some() {
+                    return Err(Stopped::Asked.into());
+                }
+                send(item).map_err(|error| {
+                    lock(failure).get_or_insert(error);
+                    Stopped::Asked.into()
+                })
+            })
+        });
+        if let Some(error) = failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            return Err(error);
         }
+        fed?;
+        collect(&mut done)?;
+        Ok(done)
+    }
+
+    /// The batch slots of `pool`, one for each of its threads.
+    fn pool_slots(&self, pool: Option<&rayon::ThreadPool>, threads: usize) -> Arc<Lookahead> {
+        let key = (
+            pool.map_or(0, |pool| std::ptr::from_ref(pool).addr()),
+            threads,
+        );
+        let mut slots = lock(&self.slots);
+        if let Some((_, found)) = slots.iter().find(|(at, _)| *at == key) {
+            return Arc::clone(found);
+        }
+        let made = Arc::new(Lookahead::new(threads));
+        slots.push((key, Arc::clone(&made)));
+        made
     }
 
     fn take_scratch(&self) -> BatchScratch {
@@ -1016,7 +1010,7 @@ impl<'a> Screener<'a> {
     }
 }
 
-/// Batches that a reader may have handed out and not yet seen finished.
+/// Batches handed out and not yet finished, up to a count.
 struct Lookahead {
     free: Mutex<usize>,
     freed: Condvar,
@@ -1049,6 +1043,57 @@ impl Lookahead {
     fn give(&self) {
         *lock(&self.free) += 1;
         self.freed.notify_one();
+    }
+
+    /// As `take`, with the batch given back when the slot is dropped.
+    fn slot(&self, wait: bool) -> Option<Slot<'_>> {
+        self.take(wait).then(|| Slot(self))
+    }
+}
+
+struct Slot<'a>(&'a Lookahead);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.give();
+    }
+}
+
+/// The spawned batches of an assembly that have not ended yet.
+#[derive(Default)]
+struct Running {
+    count: Mutex<usize>,
+    ended: Condvar,
+}
+
+impl Running {
+    fn start(&self) -> RunTicket<'_> {
+        *lock(&self.count) += 1;
+        RunTicket(self)
+    }
+
+    /// Waits until every started batch has ended.
+    fn settle(&self) {
+        let mut count = lock(&self.count);
+        while *count > 0 {
+            count = self
+                .ended
+                .wait(count)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// Ends its batch when dropped, also when the batch panics.
+struct RunTicket<'a>(&'a Running);
+
+impl Drop for RunTicket<'_> {
+    fn drop(&mut self) {
+        let mut count = lock(&self.0.count);
+        *count -= 1;
+        if *count == 0 {
+            self.0.ended.notify_all();
+        }
     }
 }
 
@@ -1166,6 +1211,86 @@ mod tests {
         let (hits, bytes) = usage.unwrap();
         assert!(hits > 0);
         assert_eq!(bytes, 0);
+    }
+
+    /// A feeder waits for the permits that another holder hands on, a worker of the pool aligns
+    /// batches itself while none is free, and every batch returns its permit, also with retries
+    /// and with batches read again.
+    #[test]
+    fn permits_follow_batches() {
+        use super::super::tests::{plasmids, write_assembly};
+
+        let plasmid = random_bases(&mut rng(71), 6_000);
+        let directory = tempfile::tempdir().unwrap();
+        let shard = plasmids(directory.path(), &[("plasmid", &plasmid)]);
+        let mut random = rng(72);
+        let contigs: Vec<_> = (0..8)
+            .map(|_| {
+                let flank = random_bases(&mut random, 4_000);
+                (
+                    "copy",
+                    [&flank[..2_000], &plasmid, &flank[2_000..]].concat(),
+                )
+            })
+            .collect();
+        let path = write_assembly(directory.path(), &contigs);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let run = |config: &ScreenConfig, permits: usize, inside: bool| {
+            let mut screen = Screener::new(&shard, config.clone())
+                .unwrap()
+                .with_pool(&pool);
+            screen.screen = ScreenAdmission::new(permits, 1 << 40, 1);
+            let alignments = &screen.screen.alignments;
+            let held: Vec<_> = std::iter::from_fn(|| alignments.try_one()).collect();
+            assert_eq!(held.len(), permits);
+            let mut reported = Vec::new();
+            let mut emit = |entry: ScreenEntry| {
+                reported.push(entry);
+                Ok(())
+            };
+            let summary = if inside {
+                let summary =
+                    pool.install(|| screen.screen_assembly(&path, "a", no_stop(), &mut emit));
+                drop(held);
+                summary
+            } else {
+                std::thread::scope(|scope| {
+                    let feeder =
+                        scope.spawn(|| screen.screen_assembly(&path, "a", no_stop(), &mut emit));
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    drop(held);
+                    feeder.join().unwrap()
+                })
+            }
+            .unwrap();
+            assert_eq!(alignments.in_use(), 0);
+            assert!(summary.batches >= 4, "{}", summary.batches);
+            assert_eq!(summary.limited_entries, 0);
+            (serde_json::to_string(&reported).unwrap(), summary.fragments)
+        };
+        let config = ScreenConfig {
+            batch_bases: 12_000,
+            ..ScreenConfig::default()
+        };
+        let expected = run(&config, 4, false);
+        assert_eq!(expected.1, 8);
+        let mut retry = config.clone();
+        retry.align.max_fragment_bytes = 1;
+        retry.align.memory_budget = 1 << 40;
+        for config in [config, retry] {
+            let reread = ScreenConfig {
+                retained_bytes: 0,
+                ..config.clone()
+            };
+            for config in [&config, &reread] {
+                assert_eq!(run(config, 4, false), expected);
+                assert_eq!(run(config, 1, false), expected);
+                assert_eq!(run(config, 4, true), expected);
+            }
+        }
     }
 
     #[test]
