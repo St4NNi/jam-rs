@@ -164,6 +164,61 @@ fn alignments(query: &[u8], window: &[u8], circular: bool) -> Vec<Alignment> {
     found
 }
 
+/// Skipping passes that the widening proof shows would widen leaves every alignment unchanged.
+#[test]
+fn widen_proof_exact() {
+    let mut random = rng(5150);
+    let mut fired = 0;
+    // Substitutions every `period` bases outside a conserved middle leave anchors only there,
+    // while the alignment reaches on into the flanks.
+    for (period, length, flank) in [
+        (0, 2500, 400),
+        (8, 3000, 0),
+        (12, 3000, 300),
+        (20, 4000, 90),
+        (40, 1500, 0),
+    ] {
+        let query = [
+            random_bases(&mut random, flank),
+            random_bases(&mut random, length),
+        ]
+        .concat();
+        let mut copy = query[flank..].to_vec();
+        let conserved = length / 3..2 * length / 3;
+        for (at, base) in copy.iter_mut().enumerate() {
+            let periodic = period > 0 && at % period == period / 2 && !conserved.contains(&at);
+            if periodic || random.random_range(0..1000) < 5 {
+                *base = match *base {
+                    b'A' => b'C',
+                    b'C' => b'G',
+                    b'G' => b'T',
+                    _ => b'A',
+                };
+            }
+        }
+        for reverse in [false, true] {
+            let piece = if reverse {
+                reverse_complement(&copy)
+            } else {
+                copy.clone()
+            };
+            let window = [
+                random_bases(&mut random, 250),
+                piece,
+                random_bases(&mut random, 50),
+            ]
+            .concat();
+            WIDEN_PROOF.set((false, 0));
+            let expected = alignments(&query, &window, false);
+            WIDEN_PROOF.set((true, 0));
+            let actual = alignments(&query, &window, false);
+            fired += WIDEN_PROOF.get().1;
+            assert_eq!(actual, expected, "{period} {length} {reverse}");
+        }
+    }
+    assert!(fired > 0);
+}
+
 #[test]
 fn widens_without_anchors() {
     // The copy differs from the query at every 12th base outside the middle 600 bases, so only

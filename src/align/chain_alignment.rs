@@ -391,6 +391,16 @@ fn align_chain_kernel_with_buf(
             contig_offset: offset + forward_low,
         };
         let right = query_span - left - geometry.span.min(query_span);
+        // A path that outscores every alignment clear of the live edges proves that this stretch
+        // would widen. The proof only skips a pass; it never accepts an alignment.
+        if narrow < geometry.extension
+            && !table.circular()
+            && must_widen(chain, &geometry, (&stretch, &widest), input, scores)
+        {
+            narrow = next;
+            intermediate = !intermediate;
+            continue;
+        }
         let cap = if (chain.anchors.len() == 1 && query_span >= 128)
             || geometry.margin.saturating_sub(u64::from(DRIFT_MARGIN)) > 160
             || (query_span >= 256 && coverage.saturating_mul(2) < geometry.span)
@@ -499,6 +509,88 @@ fn align_chain_kernel_with_buf(
         }
         return Ok(Some(alignment));
     }
+}
+
+/// Whether the first or last anchor diagonal holds a local path that scores above any alignment
+/// keeping clear of the live edges of `stretch`, so that every optimum runs into one of them.
+fn must_widen(
+    chain: &Chain,
+    geometry: &ChainGeometry,
+    (stretch, widest): (&Stretch, &Stretch),
+    input: AlignmentInput<'_>,
+    scores: AlignmentConfig,
+) -> bool {
+    #[cfg(test)]
+    if !WIDEN_PROOF.get().0 {
+        return false;
+    }
+    let (left_done, right_done) = geometry.exhausted_sides(stretch, widest);
+    let right = stretch.query_span - stretch.left - geometry.span.min(stretch.query_span);
+    let widest_right = widest.query_span - widest.left - geometry.span.min(widest.query_span);
+    let live = [
+        !left_done && stretch.left < widest.left,
+        !right_done && right < widest_right,
+    ];
+    let edges = live.iter().filter(|&&side| side).count() as u64;
+    if edges == 0 || scores.validate().is_err() {
+        return false;
+    }
+    let room = (stretch.query_span)
+        .saturating_sub(edges * (geometry.margin + 1))
+        .min(input.contig.len() as u64);
+    let ceiling = i64::from(scores.match_score).saturating_mul(room as i64);
+    let last = chain.anchors.len() - 1;
+    let widen = [chain.anchors[0], chain.anchors[last]]
+        .iter()
+        .any(|anchor| {
+            let diagonal = (i64::from(anchor.contig) - stretch.contig_low as i64)
+                - (i64::from(anchor.query) - stretch.query_start as i64);
+            diagonal.abs_diff(scores.diagonal_offset) <= u64::from(scores.band_width)
+                && diagonal_score(input, chain.strand, diagonal, scores, ceiling) > ceiling
+        });
+    #[cfg(test)]
+    WIDEN_PROOF.set((true, WIDEN_PROOF.get().1 + usize::from(widen)));
+    widen
+}
+
+/// The best local score of matches and mismatches along one diagonal of the oriented stretch,
+/// once it exceeds `ceiling`.
+fn diagonal_score(
+    input: AlignmentInput<'_>,
+    strand: Strand,
+    diagonal: i64,
+    scores: AlignmentConfig,
+    ceiling: i64,
+) -> i64 {
+    let (query, contig) = (input.query, input.contig);
+    let rows = (-diagonal).max(0)..(query.len() as i64).min(contig.len() as i64 - diagonal);
+    if (rows.end - rows.start).saturating_mul(i64::from(scores.match_score)) <= ceiling {
+        return 0;
+    }
+    let (mut score, mut best) = (0i64, 0i64);
+    for row in rows {
+        let column = (row + diagonal) as usize;
+        let base = if strand.is_reverse() {
+            complement(contig[contig.len() - 1 - column])
+        } else {
+            contig[column]
+        };
+        let step = if bases_match(query[row as usize], base) {
+            scores.match_score
+        } else {
+            scores.mismatch_score
+        };
+        score = (score + i64::from(step)).max(0);
+        best = best.max(score);
+    }
+    best
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether the widening proof runs and how often it skipped a pass, for tests.
+    pub(super) static WIDEN_PROOF: std::cell::Cell<(bool, usize)> =
+        const { std::cell::Cell::new((true, 0)) };
 }
 
 /// The alignment of a chain whose anchors all lie on one diagonal along which the query and the
