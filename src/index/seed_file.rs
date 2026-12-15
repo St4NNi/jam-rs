@@ -2376,13 +2376,21 @@ impl SeedFile {
                     )
                 });
             // The kernel reads the next spans while this window waits on its reads: cold spans
-            // when asked, verified spans that no mapping lends. Advice never changes what is read.
+            // when asked, verified spans that no mapping lends, only pages the cache misses.
             let wanted = |span: &CheckedSpan| {
                 if span.has_unverified {
                     hint
                 } else {
                     !warm_mapped
                 }
+            };
+            let missed = |span: &CheckedSpan| {
+                let range = span.range.clone();
+                let pages_of = |at: u64| (at - section.start).div_ceil(page_bytes);
+                ((range.start - section.start) >> page_bits..pages_of(range.end))
+                    .map(move |page| section.start + (page << page_bits))
+                    .filter(|at| (pages.as_ref()).is_none_or(|cache| cache.get(at).is_none()))
+                    .map(move |at| at.max(range.start)..(at + page_bytes).min(range.end))
             };
             let mut hinted = 0usize;
             let mut cold_groups: Vec<Range<u64>> = Vec::new();
@@ -2470,7 +2478,7 @@ impl SeedFile {
                     }
                     let spans = (spans[first..hinted].iter())
                         .filter(|span| wanted(span))
-                        .map(|span| span.range.clone());
+                        .flat_map(missed);
                     self.advise(spans, self.advice_gap(check));
                 }
                 if total_cold_bytes > 0 {
@@ -3484,6 +3492,50 @@ mod tests {
         assert_eq!(run(&ranges), ranges[1..2]);
         assert!(run(&ranges).is_empty());
         assert!(pages.usage() <= pages.capacity());
+    }
+
+    /// Mixed batches advise cold and evicted pages, never a page the cache serves, and read in
+    /// order. Locators already prehinted advise only the evicted page.
+    #[test]
+    fn cached_pages_unadvised() {
+        let (mut file, reads) = network_reads();
+        let page = 1u64 << 16;
+        file.cache_pages(16 << 20);
+        file.hint_ahead = Some(NETWORK_AHEAD);
+        file.locator_pages = VerifiedSection::new(
+            16,
+            (0..16)
+                .map(|id| crc32fast::hash(&vec![id; page as usize]))
+                .collect(),
+        );
+        let at = |ids: &[u64]| ids.iter().map(|&id| id * page..(id + 1) * page).collect();
+        let run = |ids: &[u64], hint: bool| {
+            let (ranges, mut seen): (Vec<_>, _) = (at(ids), Vec::new());
+            file.read_checked_ranges(
+                &(0..16 * page),
+                &file.locator_pages,
+                &ranges,
+                &[],
+                "locator",
+                hint,
+                |i, bytes| {
+                    seen.push((i, u64::from(bytes[0])));
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let hints = std::mem::take(&mut *reads.hints.lock().unwrap());
+            let batches = std::mem::take(&mut *reads.batches.lock().unwrap());
+            (hints, batches, seen)
+        };
+        run(&[0, 4], true);
+        let pages = crate::storage::lock(file.pages.as_ref().unwrap()).clone();
+        for (cold, hint, advised) in [(8, true, &[4, 8][..]), (12, false, &[4])] {
+            pages.remove(&(4 * page));
+            let (hints, batches, seen) = run(&[0, 4, cold], hint);
+            assert_eq!((hints, batches), (at(advised), at(&[4, cold])));
+            assert_eq!(seen, [(0, 0), (1, 4), (2, cold)]);
+        }
     }
 
     #[test]

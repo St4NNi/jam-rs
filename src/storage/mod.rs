@@ -403,7 +403,7 @@ pub fn read_exact_ahead(source: &dyn ReadAt, offset: u64, buffer: &mut [u8]) -> 
     let mut hinted = offset;
     for (index, piece) in buffer.chunks_mut(AHEAD_PIECE).enumerate() {
         let start = offset + (index * AHEAD_PIECE) as u64;
-        let until = end.min(start + AHEAD_PIECES * AHEAD_PIECE as u64);
+        let until = end.min(start.saturating_add(AHEAD_PIECES * AHEAD_PIECE as u64));
         if advise && hinted < until {
             source.will_need(hinted, until - hinted);
             hinted = until;

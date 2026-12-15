@@ -890,8 +890,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("ranges");
         std::fs::write(&path, b"abcdef").unwrap();
-        let mut file = LocalFile::open(&path).unwrap().for_search();
-        file.on_tmpfs = false;
+        let mut file = LocalFile::open(&path).unwrap();
+        (file.on_tmpfs, file.on_ceph) = (false, false);
+        let mut file = file.for_search();
         assert!(!file.direct && !file.kernel_advice());
         file.on_ceph = true;
         assert!(!file.kernel_advice());
