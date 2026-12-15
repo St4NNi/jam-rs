@@ -2875,7 +2875,6 @@ pub(in crate::align) fn wfa_local(
     )
 }
 
-/// Both inputs already compare by byte equality. Ambiguous traces still fall back to DP.
 /// The lowest score, in alignment units, at which `wfa_local_fast` accepts a hit on query and
 /// contig slices of `m` and `n` bases: a complete hit, or one no longer diagonal could beat.
 pub(super) fn local_floor(
@@ -2893,6 +2892,7 @@ pub(super) fn local_floor(
     Some(i64::from(p.scale) * (i64::from(p.sm) * reach - i64::from(max_penalty)))
 }
 
+/// Both inputs already compare by byte equality. Ambiguous traces still fall back to DP.
 pub(super) fn wfa_local_fast(
     workspace: &mut WfaWorkspace,
     query: &[u8],
