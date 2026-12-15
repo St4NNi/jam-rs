@@ -390,6 +390,18 @@ impl AlignmentWorkspace {
             .saturating_mul(diagonals)
             .saturating_mul(3)
             .clamp(2_048, 196_608);
+        // Without chain points the local probe rarely succeeds. Every alignment it accepts scores
+        // at least its floor and at most the DP optimum, so a lower DP result is final.
+        let mut first = None;
+        if probe.anchor.is_none()
+            && let Some(floor) = wfa::local_floor(query.len(), contig.len(), config, max_penalty)
+        {
+            let raw = self.align_raw_clean(query, contig, config, query_clean);
+            if raw.as_ref().is_ok_and(|raw| i64::from(raw.score) < floor) {
+                return raw;
+            }
+            first = Some(raw);
+        }
         let mut folded = std::mem::take(&mut self.folded);
         let clean =
             (query_clean || crate::align::known_bases(query)) && crate::align::known_bases(contig);
@@ -414,6 +426,10 @@ impl AlignmentWorkspace {
                 if let Some(raw) = exact() {
                     self.folded = folded;
                     return Ok(raw);
+                }
+                if let Some(raw) = first {
+                    self.folded = folded;
+                    return raw;
                 }
                 // Reuse the comparison bytes. Only the direction of the contig changes.
                 let (query, contig) = if clean {

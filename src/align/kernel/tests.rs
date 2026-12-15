@@ -186,6 +186,74 @@ fn long_probe_agreement() {
     }
 }
 
+/// Probes without chain points take the exact pass first; results equal the probe-first order,
+/// run capacity included.
+#[test]
+fn probe_floor_exact() {
+    let config = AlignmentConfig::default();
+    let mut random = rng(4211);
+    let (mut gated, mut reference) = (AlignmentWorkspace::default(), AlignmentWorkspace::default());
+    let mut found = [0usize; 2];
+    for per_thousand in [0, 2, 10, 40, 120, 220] {
+        for (length, flank) in [(200, 0), (700, 90), (1500, 0), (1500, 90)] {
+            let middle = random_bases(&mut random, length);
+            let query = [
+                random_bases(&mut random, flank),
+                middle.clone(),
+                random_bases(&mut random, flank),
+            ]
+            .concat();
+            let copy = mutate(&mut random, &middle, per_thousand, per_thousand > 0);
+            let contig = [
+                random_bases(&mut random, 100),
+                copy,
+                random_bases(&mut random, 120),
+            ]
+            .concat();
+            for cap in [160, 512] {
+                let probe = WfaProbe {
+                    cap,
+                    left: flank,
+                    right: flank,
+                    anchor: None,
+                };
+                let actual = gated.align_core_fast(&query, &contig, config, probe, false);
+                let penalty = probe.penalty(query.len(), config);
+                let pool = (penalty as usize * 257 * 3).clamp(2_048, 196_608);
+                let first = wfa::wfa_local_fast(
+                    &mut reference.wfa,
+                    &query,
+                    &contig,
+                    config,
+                    penalty,
+                    pool,
+                    true,
+                );
+                found[usize::from(matches!(first, Ok(Some(_))))] += 1;
+                let expected = match first {
+                    Ok(Some(raw)) => Ok(raw),
+                    _ => reference.align_raw_clean(&query, &contig, config, false),
+                };
+                let key = |raw: &RawAlignment| {
+                    (
+                        raw.score,
+                        raw.query_interval,
+                        raw.contig_interval,
+                        raw.runs.clone(),
+                        raw.runs.capacity(),
+                    )
+                };
+                assert_eq!(
+                    actual.map(|raw| key(&raw)),
+                    expected.map(|raw| key(&raw)),
+                    "{per_thousand} {length}"
+                );
+            }
+        }
+    }
+    assert!(found[0] > 0 && found[1] > 0, "{found:?}");
+}
+
 #[test]
 fn completes_both_endpoints() {
     let mut workspace = AlignmentWorkspace::default();
