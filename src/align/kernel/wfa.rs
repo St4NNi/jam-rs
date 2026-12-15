@@ -2888,8 +2888,12 @@ pub(super) fn local_floor(
     let k_lo = (config.diagonal_offset)
         .saturating_sub(i64::from(config.band_width))
         .max(-m);
-    let reach = m.min(n.saturating_sub(k_lo));
-    Some(i64::from(p.scale) * (i64::from(p.sm) * reach - i64::from(max_penalty)))
+    if k_lo > n {
+        return None;
+    }
+    let score =
+        (i64::from(p.sm).checked_mul(m.min(n - k_lo))?).checked_sub(i64::from(max_penalty))?;
+    i64::from(p.scale).checked_mul(score)
 }
 
 /// Both inputs already compare by byte equality. Ambiguous traces still fall back to DP.

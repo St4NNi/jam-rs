@@ -86,8 +86,9 @@ const IO_BATCH_GROUPS: usize = 64;
 /// Maximum scratch buffer bytes read per `read_ranges_at` batch before processing and reusing the
 /// buffer (always allowing at least one group).
 const IO_BATCH_BYTES: usize = 16 << 20;
-/// The largest gap that one read-ahead hint of a cold main sketch spans.
-const AHEAD_GAP: u64 = 64 << 10;
+/// The largest gap that CLI search reads and hints of a main sketch on CephFS span. Its 4 KiB
+/// pages leave gaps that the network gap of 64 KiB does not bridge.
+const SKETCH_GAP: u64 = 256 << 10;
 /// The most bytes of one read-ahead hint.
 const AHEAD_PIECE: u64 = 4 << 20;
 /// The most file offsets that cold main sketch reads hint ahead on CephFS.
@@ -2166,6 +2167,10 @@ impl SeedFile {
         let cost = self
             .source
             .read_cost_at(section.start, section.end - section.start);
+        let wide = self.hint_ahead > 0
+            && cost == ReadCost::Network
+            && std::ptr::eq(check, &self.sketch_pages);
+        let join_gap = if wide { SKETCH_GAP } else { cost.join_gap() };
         let mut scratch = ReadScratch(READ_BUFFER.take());
         let buffer = &mut scratch.0;
         let cold_spans = spans.iter().filter(|span| span.has_unverified).count();
@@ -2298,7 +2303,7 @@ impl SeedFile {
             } else {
                 false
             };
-            let gap = if dense { 1 << 20 } else { cost.join_gap() };
+            let gap = if dense { 1 << 20 } else { join_gap };
             let limit = cost.join_limit();
             // The outside groups stop at this partition's pages, so adjacent sketch
             // workers never fetch each other's boundary pages.
@@ -2322,9 +2327,8 @@ impl SeedFile {
                 });
             // A large main sketch on CephFS asks the kernel for the cold spans of the next file
             // offsets while this window waits on its reads. Hints never change what is read.
-            let ahead = if hint
-                && cost == ReadCost::Network
-                && std::ptr::eq(check, &self.sketch_pages)
+            let ahead = if wide
+                && hint
                 && self.source.size() > *self.warm_limit.get_or_init(crate::storage::warm_map_cap)
             {
                 self.hint_ahead
@@ -2404,9 +2408,10 @@ impl SeedFile {
                     cold_map.push(Some((offset, span_len)));
                     window_end += 1;
                 }
-                let paused = (self.page_pause.as_ref())
-                    .is_some_and(|pause| pause.load(Ordering::SeqCst) != 0);
-                if ahead > 0 && !paused {
+                let running = || {
+                    (self.page_pause.as_ref()).is_none_or(|pause| pause.load(Ordering::SeqCst) == 0)
+                };
+                if ahead > 0 && running() {
                     let edge = (spans[window_end - 1].range.end)
                         .saturating_add(ahead)
                         .min(section.end);
@@ -2418,7 +2423,7 @@ impl SeedFile {
                     let cold = (spans[first..hinted].iter())
                         .filter(|span| span.has_unverified)
                         .map(|span| span.range.clone());
-                    crate::storage::hint_joined(cold, AHEAD_GAP, AHEAD_PIECE, |offset, length| {
+                    crate::storage::hint_joined(cold, SKETCH_GAP, AHEAD_PIECE, |offset, length| {
                         let end = offset + length;
                         let mut at = offset;
                         while at < end {
@@ -2705,7 +2710,7 @@ impl SeedFile {
                     _ => full_spans.push((full_start..full_end, item..item + 1)),
                 }
             }
-            let (gap, limit) = (cost.join_gap(), cost.join_limit());
+            let (gap, limit) = (join_gap, cost.join_limit());
             let mut groups: Vec<(Range<u64>, Range<usize>)> = Vec::new();
             for (index, (span, _)) in full_spans.iter().enumerate() {
                 match groups.last_mut() {
@@ -3503,6 +3508,15 @@ mod tests {
         let pieces = [0..4 << 20, 4 << 20..8 << 20, 8 << 20..10 << 20];
         let long = std::slice::from_ref(&long);
         assert_eq!(run(long, NETWORK_AHEAD, false, true).0, pieces);
+        // Spans 128 KiB apart join across the main sketch gap, for reads and hints alike.
+        let close: Vec<_> = (0..16u64)
+            .map(|i| i * 3 * page..(i * 3 + 1) * page)
+            .collect();
+        let (hints, _, (batches, seen)) = run(&close, NETWORK_AHEAD, false, true);
+        let joined = 0..46 * page;
+        assert_eq!((hints, batches), (vec![joined.clone()], vec![joined]));
+        let (_, _, (batches, plain)) = run(&close, 0, false, true);
+        assert_eq!((batches, seen), (close.clone(), plain));
     }
 
     #[test]
