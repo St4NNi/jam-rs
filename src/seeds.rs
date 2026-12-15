@@ -1980,7 +1980,7 @@ impl KeyMixer {
 }
 
 /// The reverse complement of a 2-bit k-mer of `k` bases.
-fn reverse_code(forward: u64, k: usize) -> u64 {
+pub(crate) fn reverse_code(forward: u64, k: usize) -> u64 {
     let mut word = !forward;
     word = ((word >> 2) & 0x3333_3333_3333_3333) | ((word & 0x3333_3333_3333_3333) << 2);
     word = ((word >> 4) & 0x0f0f_0f0f_0f0f_0f0f) | ((word & 0x0f0f_0f0f_0f0f_0f0f) << 4);

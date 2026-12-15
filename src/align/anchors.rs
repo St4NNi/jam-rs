@@ -7,7 +7,7 @@
 
 use super::chains::ChainConfig;
 use super::{AlignmentError, Strand};
-use crate::seeds::{base_code, complement, kmers};
+use crate::seeds::{base_code, complement, kmers, reverse_code};
 use jamhash::jamhash_u64;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -85,9 +85,9 @@ pub struct TableScratch {
 /// Largest slot-table capacity retained in `TableScratch` (4 Mi slots = 64 MiB).
 const MAX_RECYCLED_SLOTS: usize = 4 << 20;
 
-/// Every k-mer of the query on both strands, keyed by its 2-bit code. The forward occurrences of
-/// a k-mer come first, ordered by the code of the query base before them (4 for none or another
-/// byte), then its reverse occurrences.
+/// Every k-mer of the query on both strands, stored once under the smaller of its 2-bit code and
+/// that of its reverse complement. The forward occurrences of a k-mer come first, ordered by the
+/// code of the query base before them (4 for none or another byte), then its reverse occurrences.
 pub struct QueryTable {
     pub(crate) silent_runs: Option<(u64, u64)>,
     table_id: u64,
@@ -225,25 +225,35 @@ impl QueryTable {
 
     /// The occurrences of `key`: query positions, with `REVERSE` set for the reverse strand.
     #[cfg(test)]
-    fn get(&self, key: u64) -> &[u32] {
-        self.entries(key).0
+    fn get(&self, key: u64) -> Vec<u32> {
+        self.entries(key)
+            .pairs()
+            .map(|(position, _)| position)
+            .collect()
     }
 
     pub(crate) fn has_kmer(&self, key: u64) -> bool {
-        !self.entries(key).0.is_empty()
+        self.entries(key).len() > 0
     }
 
     /// The first occurrence is forward if this orientation passed the entropy test.
     pub(crate) fn has_forward(&self, key: u64) -> bool {
-        self.entries(key)
-            .0
-            .first()
-            .is_some_and(|position| position & REVERSE == 0)
+        let first = match self.entries(key) {
+            Entries::One(position, _) => Some(position),
+            Entries::Run(positions, _) => positions.first().copied(),
+        };
+        first.is_some_and(|position| position & REVERSE == 0)
     }
 
     /// Both strands contribute positions. A palindrome occurs twice at the same position.
     pub(crate) fn kmer_span(&self, key: u64) -> Option<(u32, u32, usize)> {
-        let (positions, codes) = self.entries(key);
+        let (positions, codes) = match self.entries(key) {
+            Entries::One(position, _) => {
+                let position = position & !REVERSE;
+                return Some((position, position, 1));
+            }
+            Entries::Run(positions, codes) => (positions, codes),
+        };
         if positions.is_empty() {
             return None;
         }
@@ -277,41 +287,55 @@ impl QueryTable {
         self.filter[bit / 64] & (1 << (bit % 64)) != 0
     }
 
-    /// The occurrences of `key` with precomputed `hash`, probing `self.slots` directly.
+    /// The slot key of `key`, the smaller of it and its reverse complement, and whether `key`
+    /// reads that slot key on the other strand.
     #[inline(always)]
-    fn slot_occurrences(&self, key: u64, hash: u64) -> &[u32] {
-        self.slot_entries(key, hash).0
+    fn slot_key(&self, key: u64) -> (u64, bool) {
+        let reverse = reverse_code(key, usize::from(self.anchors.a));
+        if reverse < key {
+            (reverse, true)
+        } else {
+            (key, false)
+        }
     }
 
-    /// The occurrences of `key` and their left codes, probing `self.slots` with `hash`.
+    /// The occurrences of the slot key `key`, read on the other strand when `flip`, probing
+    /// `self.slots` with `hash`.
     #[inline(always)]
-    fn slot_entries(&self, key: u64, hash: u64) -> (&[u32], &[u8]) {
+    fn slot_entries(&self, key: u64, flip: bool, hash: u64) -> Entries<'_> {
         let mask = self.slots.len() - 1;
         let mut slot = home_slot(hash, self.slots.len());
         loop {
             let found = &self.slots[slot];
             if found.key == key {
                 if found.count >= INLINE {
-                    let code = (found.count - INLINE) as usize;
-                    return (std::slice::from_ref(&found.start), &LEFT_CODES[code..=code]);
+                    let position = found.start & !REVERSE;
+                    return if (found.start & REVERSE != 0) == flip {
+                        Entries::One(position, (found.count - INLINE) as u8)
+                    } else {
+                        Entries::One(position | REVERSE, 5)
+                    };
                 }
-                let range = found.start as usize..(found.start + found.count) as usize;
-                return (&self.occurrences[range.clone()], &self.left[range]);
+                let count = found.count as usize;
+                let start = found.start as usize + if flip { count } else { 0 };
+                let range = start..start + count;
+                return Entries::Run(&self.occurrences[range.clone()], &self.left[range]);
             }
             if found.key == EMPTY {
-                return (&[], &[]);
+                return Entries::NONE;
             }
             slot = (slot + 1) & mask;
         }
     }
 
     /// The occurrences of `key` and their left codes, empty when the query lacks it.
-    fn entries(&self, key: u64) -> (&[u32], &[u8]) {
+    fn entries(&self, key: u64) -> Entries<'_> {
+        let (key, flip) = self.slot_key(key);
         let hash = jamhash_u64(key);
         if !self.filter_may_hold(hash) {
-            return (&[], &[]);
+            return Entries::NONE;
         }
-        self.slot_entries(key, hash)
+        self.slot_entries(key, flip, hash)
     }
 
     /// The table without its entropy limit, so every window k-mer is looked up.
@@ -323,7 +347,7 @@ impl QueryTable {
 
     /// Occurrences of `key` on both strands.
     pub(super) fn multiplicity(&self, key: u64) -> usize {
-        self.entries(key).0.len()
+        self.entries(key).len()
     }
 
     /// Forward query positions of `key` that do not follow a base of code `left`, when `key` has
@@ -335,11 +359,18 @@ impl QueryTable {
         above: usize,
         left: impl FnOnce() -> u8,
     ) -> Option<impl Iterator<Item = u32> + '_> {
-        let (occurrences, codes) = self.entries(key);
-        if occurrences.len() <= above {
+        let entries = self.entries(key);
+        if entries.len() <= above {
             return None;
         }
         let left = left();
+        let (occurrences, codes, one) = match entries {
+            Entries::One(position, code) => {
+                let starts = position & REVERSE == 0 && (left >= 4 || code != left);
+                (&[][..], &[][..], starts.then_some(position))
+            }
+            Entries::Run(occurrences, codes) => (occurrences, codes, None),
+        };
         let forward = codes.partition_point(|code| *code < 5);
         let (low, high) = if left < 4 {
             (
@@ -353,7 +384,8 @@ impl QueryTable {
             occurrences[..low]
                 .iter()
                 .chain(&occurrences[high..forward])
-                .copied(),
+                .copied()
+                .chain(one),
         )
     }
 
@@ -619,36 +651,39 @@ fn collect_anchors(
     let mut reverse = REVERSE_ANCHORS.take();
     let filter_len = table.filter.len();
     let slots_len = table.slots.len();
-    let append = |(start, forward, hash): (u32, u64, u64),
+    let append = |(start, key, flip, hash): (u32, u64, bool, u64),
                   anchors: &mut Vec<Anchor>,
                   reverse: &mut Vec<Anchor>| {
-        let occurrences = table.slot_occurrences(forward, hash);
-        if occurrences.is_empty() || above.is_some_and(|threshold| occurrences.len() > threshold) {
+        let entries = table.slot_entries(key, flip, hash);
+        let count = entries.len();
+        if count == 0 || above.is_some_and(|threshold| count > threshold) {
             return true;
         }
         if max_anchors != usize::MAX {
             let used = (anchors.len() - first) + reverse.len();
-            if occurrences.len() > max_anchors.saturating_sub(used) {
+            if count > max_anchors.saturating_sub(used) {
                 return false;
             }
         }
-        if occurrences.len() == 1 {
-            let occurrence = occurrences[0];
-            if occurrence & REVERSE == 0 {
-                anchors.push(Anchor {
-                    strand: Strand::Forward,
-                    contig: start,
-                    query: occurrence,
-                });
-            } else {
-                reverse.push(Anchor {
-                    strand: Strand::Reverse,
-                    contig: length - a - start,
-                    query: occurrence & !REVERSE,
-                });
+        let occurrences = match entries {
+            Entries::One(occurrence, _) => {
+                if occurrence & REVERSE == 0 {
+                    anchors.push(Anchor {
+                        strand: Strand::Forward,
+                        contig: start,
+                        query: occurrence,
+                    });
+                } else {
+                    reverse.push(Anchor {
+                        strand: Strand::Reverse,
+                        contig: length - a - start,
+                        query: occurrence & !REVERSE,
+                    });
+                }
+                return true;
             }
-            return true;
-        }
+            Entries::Run(occurrences, _) => occurrences,
+        };
         // Forward occurrences precede reverse occurrences in `table.occurrences`.
         let forward_start = anchors.len();
         let mut reverse_start = occurrences.len();
@@ -695,9 +730,10 @@ fn collect_anchors(
             table.anchors.a,
             table.anchors.stride,
             |start, forward| {
-                let hash = jamhash_u64(forward);
+                let (key, flip) = table.slot_key(forward);
+                let hash = jamhash_u64(key);
                 within_cap = !table.filter_may_hold(hash)
-                    || append((start as u32, forward, hash), anchors, &mut reverse);
+                    || append((start as u32, key, flip, hash), anchors, &mut reverse);
                 within_cap
             },
         );
@@ -708,10 +744,10 @@ fn collect_anchors(
         let mut filters = [None; DISTANCE];
         let mut slots = [None; DISTANCE];
         let mut cursor = 0;
-        let mut step = |next: Option<(u32, u64, u64)>| {
+        let mut step = |next: Option<(u32, u64, bool, u64)>| {
             let ready = std::mem::replace(&mut filters[cursor], next);
-            let hit = ready.filter(|&(_, _, hash)| table.filter_may_hold(hash));
-            if let Some((_, _, hash)) = hit {
+            let hit = ready.filter(|&(_, _, _, hash)| table.filter_may_hold(hash));
+            if let Some((_, _, _, hash)) = hit {
                 prefetch_read(&raw const table.slots[home_slot(hash, slots_len)]);
             }
             let probe = std::mem::replace(&mut slots[cursor], hit);
@@ -724,10 +760,11 @@ fn collect_anchors(
             table.anchors.a,
             table.anchors.stride,
             |start, forward| {
-                let hash = jamhash_u64(forward);
+                let (key, flip) = table.slot_key(forward);
+                let hash = jamhash_u64(key);
                 let bit = filter_bit(hash, filter_len);
                 prefetch_read(&raw const table.filter[bit / 64]);
-                within_cap = step(Some((start as u32, forward, hash)));
+                within_cap = step(Some((start as u32, key, flip, hash)));
                 within_cap
             },
         );
@@ -1151,8 +1188,19 @@ pub(super) struct Phase {
     pub(super) diagonal: i64,
 }
 
-/// A k-mer code, preceding-base code and oriented occurrence, in query order.
+/// The slot key of a query k-mer, its left code and its position, with `REVERSE` set when the
+/// slot key is the reverse complement of the k-mer.
 type KmerPair = (u64, u8, u32);
+
+/// The pair of the k-mer at `start` read as `forward` and `reverse`.
+#[inline(always)]
+fn slot_pair(forward: u64, reverse: u64, left: u8, start: usize) -> KmerPair {
+    if reverse < forward {
+        (reverse, left, start as u32 | REVERSE)
+    } else {
+        (forward, left, start as u32)
+    }
+}
 
 /// Query positions that one thread scans for k-mers at a time.
 const SCAN_PIECE: usize = 1 << 16;
@@ -1207,8 +1255,7 @@ fn scan_pairs(
                 return;
             };
             let left = base_code(before(start)).unwrap_or(4);
-            pairs.push((forward, left, start as u32));
-            pairs.push((reverse, 5, start as u32 | REVERSE));
+            pairs.push(slot_pair(forward, reverse, left, start));
         });
         (kept, low)
     };
@@ -1291,8 +1338,9 @@ fn scan_into_kept(
                     return;
                 }
                 let left = base_code(before(start)).unwrap_or(4);
-                scratch.kept.push((kmer.forward, left, start as u32));
-                scratch.kept.push((kmer.reverse, 5, start as u32 | REVERSE));
+                scratch
+                    .kept
+                    .push(slot_pair(kmer.forward, kmer.reverse, left, start));
             });
         }
     } else {
@@ -1309,8 +1357,7 @@ fn scan_into_kept(
                         return;
                     }
                     let left = base_code(before(start)).unwrap_or(4);
-                    kept.push((kmer.forward, left, start as u32));
-                    kept.push((kmer.reverse, 5, start as u32 | REVERSE));
+                    kept.push(slot_pair(kmer.forward, kmer.reverse, left, start));
                 });
                 kept
             })
@@ -1376,6 +1423,7 @@ impl TableShape {
             &mut table,
             &mut filter,
             (&mut occurrences, &mut left),
+            self.anchors.a,
         );
         let scanned = std::mem::take(&mut scratch.scanned);
         scratch.kept.clear();
@@ -1402,15 +1450,11 @@ impl TableShape {
         }
     }
 
-    /// The forward occurrence precedes the reverse one at each retained query position.
+    /// One pair per retained query position, in query order.
     fn silent_runs(self, scratch: &TableScratch) -> (u64, u64) {
         let stride = usize::from(self.anchors.stride);
-        let mut positions = scratch
-            .kept
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| pair[0].2 as usize)
+        let mut positions = (scratch.kept.iter())
+            .map(|pair| (pair.2 & !REVERSE) as usize)
             .peekable();
         let (mut silent, mut strided, mut start) = (0, 0, 0);
         let phases = &mut [0usize; 128][..stride];
@@ -1436,13 +1480,15 @@ impl TableShape {
     }
 }
 
-/// Index each key once in scan order. A key seen once keeps its occurrence and left code inline
-/// in its slot; repeated keys gather theirs per left code, so each group stays in scan order.
+/// Index each slot key once in scan order. A key seen once keeps its occurrence and left code
+/// inline. A repeated key gets one run per strand it is read on, each its forward occurrences
+/// grouped by left code, then its reverse occurrences, every group in scan order.
 fn index_pairs(
     pairs: &[KmerPair],
     slots: &mut Vec<Slot>,
     filter: &mut Vec<u64>,
     (occurrences, left): (&mut Vec<u32>, &mut Vec<u8>),
+    a: u8,
 ) -> usize {
     const FREE: Slot = Slot {
         key: EMPTY,
@@ -1455,8 +1501,13 @@ fn index_pairs(
     filter.resize(words, 0);
     slots.clear();
     slots.resize((pairs.len() * 2).next_power_of_two().max(16), FREE);
-    // Per repeated key: its slot and occurrences per left code; per occurrence: key, code, position.
-    let mut repeated: Vec<(usize, [u32; 6])> = Vec::new();
+    // Only a k-mer of even length can be its own reverse complement, read on both strands at once.
+    let palindrome = |key: u64| a.is_multiple_of(2) && reverse_code(key, usize::from(a)) == key;
+    let group =
+        |position: u32, code: u8| usize::from(code) + if position & REVERSE == 0 { 0 } else { 6 };
+    // Per repeated key: its slot, whether it is a palindrome and its occurrences per strand and
+    // left code; per occurrence: key, code, position.
+    let mut repeated: Vec<(usize, bool, [u32; 12])> = Vec::new();
     let mut links: Vec<(u32, u8, u32)> = Vec::new();
     let mut maximum = 0;
     for chunk in pairs.chunks(32) {
@@ -1469,40 +1520,57 @@ fn index_pairs(
             let at = key_slot(slots, key, hash);
             let slot = &mut slots[at];
             if slot.key == EMPTY {
-                *slot = Slot {
-                    key,
-                    start: position,
-                    count: INLINE + u32::from(code),
-                };
                 let bit = filter_bit(hash, words);
                 filter[bit / 64] |= 1 << (bit % 64);
-                maximum = maximum.max(1);
-                continue;
-            }
-            if slot.count >= INLINE {
+                if !palindrome(key) {
+                    *slot = Slot {
+                        key,
+                        start: position,
+                        count: INLINE + u32::from(code),
+                    };
+                    maximum = maximum.max(1);
+                    continue;
+                }
+                *slot = Slot {
+                    key,
+                    start: repeated.len() as u32,
+                    count: 0,
+                };
+                repeated.push((at, true, [0; 12]));
+            } else if slot.count >= INLINE {
                 let first = (slot.count - INLINE) as u8;
-                let mut counts = [0; 6];
-                counts[usize::from(first)] = 1;
+                let mut counts = [0; 12];
+                counts[group(slot.start, first)] = 1;
                 links.push((repeated.len() as u32, first, slot.start));
                 *slot = Slot {
                     key,
                     start: repeated.len() as u32,
                     count: 1,
                 };
-                repeated.push((at, counts));
+                repeated.push((at, false, counts));
             }
-            slot.count += 1;
-            repeated[slot.start as usize].1[usize::from(code)] += 1;
+            let entry = &mut repeated[slot.start as usize];
+            entry.2[group(position, code)] += 1;
+            slot.count += if entry.1 { 2 } else { 1 };
             links.push((slot.start, code, position));
             maximum = maximum.max(slot.count);
         }
     }
-    // Each repeated key gets one run: its six left-code groups in order, filled in scan order.
+    // The run of the key itself, then the run of its reverse complement. Each counts the
+    // occurrences of one strand per left code (slots 0 to 4 and 6 to 10) and the other strand.
     let mut total = 0;
-    for (at, counts) in &mut repeated {
+    for (at, palindrome, counts) in &mut repeated {
         slots[*at].start = total;
-        for count in counts.iter_mut() {
+        let (forward, reverse) = (counts[..5].iter().sum::<u32>(), counts[6..11].iter().sum());
+        for count in &mut counts[..5] {
             (*count, total) = (total, total + *count);
+        }
+        (counts[5], total) = (total, total + if *palindrome { forward } else { reverse });
+        if !*palindrome {
+            for count in &mut counts[6..11] {
+                (*count, total) = (total, total + *count);
+            }
+            (counts[11], total) = (total, total + forward);
         }
     }
     occurrences.clear();
@@ -1510,10 +1578,22 @@ fn index_pairs(
     left.clear();
     left.resize(total as usize, 0);
     for (key, code, position) in links {
-        let next = &mut repeated[key as usize].1[usize::from(code)];
-        occurrences[*next as usize] = position;
-        left[*next as usize] = code;
-        *next += 1;
+        let (_, palindrome, cursors) = &mut repeated[key as usize];
+        let other = if *palindrome || position & REVERSE != 0 {
+            5
+        } else {
+            11
+        };
+        let plain = position & !REVERSE;
+        for (cursor, position, code) in [
+            (group(position, code), plain, code),
+            (other, plain | REVERSE, 5),
+        ] {
+            let next = &mut cursors[cursor];
+            occurrences[*next as usize] = position;
+            left[*next as usize] = code;
+            *next += 1;
+        }
     }
     maximum as usize
 }
@@ -1582,8 +1662,9 @@ impl EntropyLimit {
     }
 }
 
-/// One slot of the open-addressing table: a k-mer and where its occurrences lie. A key seen
-/// once stores its occurrence in `start` and `INLINE` plus its left code in `count`.
+/// One slot of the open-addressing table: a k-mer or reverse complement, whichever is smaller,
+/// and where its occurrences lie. A key seen once stores its occurrence in `start`, `REVERSE` set
+/// when the query reads it on the reverse strand, and `INLINE` plus its left code in `count`.
 #[derive(Clone, Copy)]
 struct Slot {
     key: u64,
@@ -1602,11 +1683,39 @@ impl Slot {
     }
 }
 
+/// The occurrences of one k-mer: query positions, with `REVERSE` set on the reverse strand, and
+/// their left codes. A slot key seen once holds its occurrence inline.
+#[derive(Clone, Copy, Debug)]
+enum Entries<'a> {
+    One(u32, u8),
+    Run(&'a [u32], &'a [u8]),
+}
+
+impl Entries<'_> {
+    const NONE: Self = Self::Run(&[], &[]);
+
+    fn len(self) -> usize {
+        match self {
+            Self::One(..) => 1,
+            Self::Run(positions, _) => positions.len(),
+        }
+    }
+
+    /// Each occurrence with its left code, in table order.
+    #[cfg(test)]
+    fn pairs(self) -> impl Iterator<Item = (u32, u8)> {
+        let (one, positions, codes) = match self {
+            Self::One(position, code) => (Some((position, code)), &[][..], &[][..]),
+            Self::Run(positions, codes) => (None, positions, codes),
+        };
+        one.into_iter()
+            .chain(positions.iter().copied().zip(codes.iter().copied()))
+    }
+}
+
 /// The smallest `count` of a slot that stores its only occurrence inline. A key occurs at most
 /// once per position and strand and never on both at adjacent positions, so counts stay below.
 const INLINE: u32 = u32::MAX - 7;
-/// Every left code, so an inline occurrence can lend its code as a one-element slice.
-static LEFT_CODES: [u8; 6] = [0, 1, 2, 3, 4, 5];
 
 /// The key of an empty slot; no k-mer of at most 31 bases has it.
 const EMPTY: u64 = u64::MAX;
@@ -1658,6 +1767,7 @@ mod tests {
     use crate::seeds::reverse_complement;
     use crate::test_support::{random_bases, rng};
     use rand::RngExt;
+    use std::collections::HashMap;
 
     fn reference_find_anchors(
         table: &QueryTable,
@@ -1678,7 +1788,7 @@ mod tests {
             if above.is_some_and(|threshold| occurrences.len() > threshold) {
                 return;
             }
-            for &occurrence in occurrences {
+            for occurrence in occurrences {
                 let (strand, contig) = match occurrence & REVERSE {
                     0 => (Strand::Forward, start),
                     _ => (Strand::Reverse, length - a - start),
@@ -1871,72 +1981,64 @@ mod tests {
         assert!(total_anchors > 10_000, "{total_anchors}");
     }
 
-    // The former global sort and linear-probe insertion are the reference for each key.
-    fn sorted_table(shape: TableShape, scanned: Vec<u8>, pairs: &[KmerPair]) -> QueryTable {
-        let mut sorted: Vec<_> = pairs
-            .iter()
-            .map(|&(key, left, pos)| (jamhash_u64(key), key, left, pos))
-            .collect();
-        sorted.sort_unstable();
-        let mut table = shape.table(Vec::new(), scanned, None);
-        let slots = (pairs.len() * 2).next_power_of_two().max(16);
-        table.slots.resize(
-            slots,
-            Slot {
-                key: EMPTY,
-                start: 0,
-                count: 0,
-            },
-        );
-        table
-            .filter
-            .resize((pairs.len() * 8).next_power_of_two().max(1024) / 64, 0);
-        for group in sorted.chunk_by(|a, b| a.1 == b.1) {
-            let (hash, key, code, position) = group[0];
-            let mut slot = home_slot(hash, slots);
-            while table.slots[slot].key != EMPTY {
-                slot = (slot + 1) & (slots - 1);
-            }
-            table.slots[slot] = match group.len() {
-                1 => Slot {
-                    key,
-                    start: position,
-                    count: INLINE + u32::from(code),
-                },
-                count => Slot {
-                    key,
-                    start: table.left.len() as u32,
-                    count: count as u32,
-                },
+    /// The occurrences of every k-mer as the former table kept them: both strands of each
+    /// query position, each key's forward occurrences grouped by left code, then its reverse ones.
+    fn strand_entries(a: u8, pairs: &[KmerPair]) -> HashMap<u64, Vec<(u32, u8)>> {
+        let mut entries: HashMap<u64, Vec<(u32, u8)>> = HashMap::new();
+        for &(key, code, position) in pairs {
+            let other = reverse_code(key, usize::from(a));
+            let (forward, reverse) = if position & REVERSE == 0 {
+                (key, other)
+            } else {
+                (other, key)
             };
-            let bit = filter_bit(hash, table.filter.len());
-            table.filter[bit / 64] |= 1 << (bit % 64);
-            table.max_occurrences = table.max_occurrences.max(group.len());
-            if group.len() > 1 {
-                table.occurrences.extend(group.iter().map(|p| p.3));
-                table.left.extend(group.iter().map(|p| p.2));
-            }
+            let plain = position & !REVERSE;
+            entries.entry(forward).or_default().push((plain, code));
+            entries
+                .entry(reverse)
+                .or_default()
+                .push((plain | REVERSE, 5));
         }
-        table
+        for list in entries.values_mut() {
+            list.sort_by_key(|&(_, code)| code);
+        }
+        entries
     }
 
-    fn check_table(table: &QueryTable, sorted: &QueryTable) {
-        assert_ne!(table.table_id(), sorted.table_id());
-        assert_eq!(table.query_clean(), sorted.query_clean());
-        assert_eq!(table.period, sorted.period);
-        assert_eq!(table.max_occurrences(), sorted.max_occurrences());
-        assert_eq!(table.slots.len(), sorted.slots.len());
-        assert_eq!(table.filter, sorted.filter);
-        assert_eq!(table.occurrences.len(), sorted.occurrences.len());
-        for slot in sorted.slots.iter().filter(|s| s.key != EMPTY) {
-            assert_eq!(table.entries(slot.key), sorted.entries(slot.key));
+    fn check_table(table: &QueryTable, entries: &HashMap<u64, Vec<(u32, u8)>>) {
+        let most = entries.values().map(Vec::len).max().unwrap_or(0);
+        assert_eq!(table.max_occurrences(), most);
+        let repeated = entries.values().map(Vec::len).filter(|&count| count > 1);
+        assert_eq!(table.occurrences.len(), repeated.sum::<usize>());
+        let a = usize::from(table.anchors.a);
+        for (&key, list) in entries {
+            assert!(table.entries(key).pairs().eq(list.iter().copied()), "{key}");
+            for &(position, _) in list {
+                let start = (position & !REVERSE) as usize;
+                kmers(
+                    &table.scanned()[start..start + a],
+                    table.anchors.a,
+                    |kmer| {
+                        let read = if position & REVERSE == 0 {
+                            kmer.forward
+                        } else {
+                            kmer.reverse
+                        };
+                        assert_eq!(read, key, "{position}");
+                    },
+                );
+            }
+            let absent = key ^ 1;
+            if !entries.contains_key(&absent) {
+                assert_eq!(table.multiplicity(absent), 0);
+            }
         }
-        let query = sorted.query();
+        let query = table.query();
         let window = &query[..query.len().min(64)];
         for above in [None, Some(1)] {
             let (mut got, mut want) = (Vec::new(), Vec::new());
             find_anchors(table, window, &mut got, above, 0);
-            reference_find_anchors(sorted, window, &mut want, above);
+            reference_find_anchors(table, window, &mut want, above);
             assert_eq!(got, want);
         }
     }
@@ -1972,8 +2074,8 @@ mod tests {
             for circular in [false, true] {
                 let (shape, _, scanned, kept, low) =
                     scan_pairs(query, circular, config, chains, true, false).unwrap();
-                let main = sorted_table(shape, scanned.clone(), &kept);
-                let below = sorted_table(shape, scanned.clone(), &low);
+                let main = strand_entries(config.a, &kept);
+                let below = strand_entries(config.a, &low);
                 let silent = (!circular).then(|| {
                     shape.silent_runs(&TableScratch {
                         kept,
