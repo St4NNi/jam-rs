@@ -98,8 +98,8 @@ pub struct QueryTable {
     circular: bool,
     period: Option<usize>,
     slots: Vec<Slot>,
-    /// One bit for each key, so that most window k-mers that the query lacks are rejected without
-    /// a probe into `slots`, which is many times larger. It never rejects a key of the table.
+    /// One bit for each key read on either strand, so that most window k-mers that the query lacks
+    /// are rejected without a slot key or a probe into `slots`. It never rejects a key of the table.
     filter: Vec<u64>,
     /// The most occurrences of any one k-mer.
     max_occurrences: usize,
@@ -330,12 +330,19 @@ impl QueryTable {
 
     /// The occurrences of `key` and their left codes, empty when the query lacks it.
     fn entries(&self, key: u64) -> Entries<'_> {
-        let (key, flip) = self.slot_key(key);
         let hash = jamhash_u64(key);
         if !self.filter_may_hold(hash) {
             return Entries::NONE;
         }
+        let (key, flip, hash) = self.slot_hash(key, hash);
         self.slot_entries(key, flip, hash)
+    }
+
+    /// The slot key of `key` with its hash, given the hash of `key` itself.
+    #[inline(always)]
+    fn slot_hash(&self, key: u64, hash: u64) -> (u64, bool, u64) {
+        let (slot, flip) = self.slot_key(key);
+        (slot, flip, if flip { jamhash_u64(slot) } else { hash })
     }
 
     /// The table without its entropy limit, so every window k-mer is looked up.
@@ -730,10 +737,11 @@ fn collect_anchors(
             table.anchors.a,
             table.anchors.stride,
             |start, forward| {
-                let (key, flip) = table.slot_key(forward);
-                let hash = jamhash_u64(key);
-                within_cap = !table.filter_may_hold(hash)
-                    || append((start as u32, key, flip, hash), anchors, &mut reverse);
+                let hash = jamhash_u64(forward);
+                within_cap = !table.filter_may_hold(hash) || {
+                    let (key, flip, hash) = table.slot_hash(forward, hash);
+                    append((start as u32, key, flip, hash), anchors, &mut reverse)
+                };
                 within_cap
             },
         );
@@ -744,9 +752,14 @@ fn collect_anchors(
         let mut filters = [None; DISTANCE];
         let mut slots = [None; DISTANCE];
         let mut cursor = 0;
-        let mut step = |next: Option<(u32, u64, bool, u64)>| {
+        let mut step = |next: Option<(u32, u64, u64)>| {
             let ready = std::mem::replace(&mut filters[cursor], next);
-            let hit = ready.filter(|&(_, _, _, hash)| table.filter_may_hold(hash));
+            let hit = (ready.filter(|&(_, _, hash)| table.filter_may_hold(hash))).map(
+                |(start, forward, hash)| {
+                    let (key, flip, hash) = table.slot_hash(forward, hash);
+                    (start, key, flip, hash)
+                },
+            );
             if let Some((_, _, _, hash)) = hit {
                 prefetch_read(&raw const table.slots[home_slot(hash, slots_len)]);
             }
@@ -760,11 +773,10 @@ fn collect_anchors(
             table.anchors.a,
             table.anchors.stride,
             |start, forward| {
-                let (key, flip) = table.slot_key(forward);
-                let hash = jamhash_u64(key);
+                let hash = jamhash_u64(forward);
                 let bit = filter_bit(hash, filter_len);
                 prefetch_read(&raw const table.filter[bit / 64]);
-                within_cap = step(Some((start as u32, key, flip, hash)));
+                within_cap = step(Some((start as u32, forward, hash)));
                 within_cap
             },
         );
@@ -1495,8 +1507,9 @@ fn index_pairs(
         start: 0,
         count: 0,
     };
-    // At most one key per pair keeps the load at one half without counting keys first.
-    let words = (pairs.len() * 8).next_power_of_two().max(1024) / 64;
+    // At most one key per pair keeps the load at one half without counting keys first. The filter
+    // holds both strand words of a key.
+    let words = (pairs.len() * 16).next_power_of_two().max(1024) / 64;
     filter.clear();
     filter.resize(words, 0);
     slots.clear();
@@ -1520,8 +1533,10 @@ fn index_pairs(
             let at = key_slot(slots, key, hash);
             let slot = &mut slots[at];
             if slot.key == EMPTY {
-                let bit = filter_bit(hash, words);
-                filter[bit / 64] |= 1 << (bit % 64);
+                for hash in [hash, jamhash_u64(reverse_code(key, usize::from(a)))] {
+                    let bit = filter_bit(hash, words);
+                    filter[bit / 64] |= 1 << (bit % 64);
+                }
                 if !palindrome(key) {
                     *slot = Slot {
                         key,
