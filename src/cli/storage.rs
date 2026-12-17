@@ -615,9 +615,17 @@ pub(super) fn shard_names(paths: &[PathBuf]) -> Result<Vec<String>, CliError> {
 
 impl Drop for ShardStorage {
     fn drop(&mut self) {
-        // The disk level is best effort: blocks that fail to reach it are fetched again later.
-        if let Some(cache) = &self.cache {
-            let _ = cache.close();
+        // The disk level is best effort: blocks that fail to reach it are fetched again later,
+        // so a failed close or dropped blocks are reported, not raised.
+        match self.cache.as_ref().map(|cache| cache.close()) {
+            Some(Ok(counts)) if counts.dropped > 0 => eprintln!(
+                "jam: warning: the disk cache dropped {} of {} evicted blocks, as its write \
+                 queue was full",
+                counts.dropped,
+                counts.dropped + counts.packed
+            ),
+            Some(Err(error)) => eprintln!("jam: warning: the disk cache did not close: {error}"),
+            _ => {}
         }
     }
 }

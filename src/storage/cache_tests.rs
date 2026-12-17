@@ -748,6 +748,47 @@ fn burst_reaches_disk() {
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 }
 
+/// An 85 MiB tail of 4 KiB blocks held in RAM, far more than the write buffers of 16 MiB,
+/// reaches the disk level whole at close, in packs within 1.05 times its bytes, and the next
+/// open reads every block from there.
+#[test]
+fn tail_survives_close() {
+    let data = random_bytes(&mut rng(8), 85 << 20);
+    let directory = tempfile::tempdir().unwrap();
+    let config = CacheConfig {
+        disk: Some(DiskConfig {
+            directory: directory.path().into(),
+            bytes: 256 << 20,
+        }),
+        ..CacheConfig::new(128 << 20, 4096)
+    };
+    assert_eq!(BlockCache::write_buffers(256 << 20), 16 << 20);
+    let cache = BlockCache::open(&config, runtime()).unwrap();
+    let cached = cache.wrap(Arc::new(data.clone()), DIGEST, None).unwrap();
+    let mut out = vec![0; data.len()];
+    cached.read_exact_at(0, &mut out).unwrap();
+    let counts = cache.close().unwrap();
+    let blocks = (data.len() / 4096) as u64;
+    assert_eq!(
+        (counts.packed, counts.dropped, counts.missing),
+        (blocks, 0, 0)
+    );
+    let written = cache.blocks.storage().statistics().disk_write_bytes() as f64;
+    assert!(
+        written / data.len() as f64 <= 1.05,
+        "{written} bytes written"
+    );
+    drop((cached, cache));
+    let cache = BlockCache::open(&config, runtime()).unwrap();
+    let source = Watched::new(data.clone());
+    let reads = Arc::clone(&source.reads);
+    let cached = cache.wrap(Arc::new(source), DIGEST, None).unwrap();
+    out.fill(0);
+    cached.read_exact_at(0, &mut out).unwrap();
+    assert!(out == data);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn parallel_readers_agree() {
     let data = random_bytes(&mut rng(5), 1 << 20);

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::counts::count_blocks;
+use super::packs::{DiskCounts, Packs, in_memory};
 use super::{ReadAt, ReadCost, StorageError, checked_end, lock};
 use crate::{FastMap, FastSet};
 use foyer::{
@@ -96,6 +97,8 @@ pub struct BlockCache {
     /// The lock of the disk level directory, held while the cache is open; `None` without a
     /// disk level.
     disk_lock: Option<File>,
+    /// The packs that blocks leave RAM in for the disk level; `None` without one.
+    packs: Option<Arc<Packs>>,
     hints: Mutex<HintQueue>,
     workers: Arc<Semaphore>,
     stopping: CancellationToken,
@@ -123,16 +126,22 @@ impl BlockCache {
         reserved: u64,
     ) -> Result<Arc<Self>, StorageError> {
         let block_bytes = checked_block_bytes(config.block_bytes)?;
-        let mut storage = HybridCacheBuilder::new()
+        let lock = config.disk.as_ref().map(lock_directory).transpose()?;
+        let packs = (config.disk.as_ref())
+            .map(|disk| Packs::open(&disk.directory, disk.bytes, Self::write_buffers(disk.bytes)));
+        // Blocks reach the disk level only in packs, written by the packs' own task.
+        let mut builder = HybridCacheBuilder::new()
             .with_policy(HybridCachePolicy::WriteOnEviction)
-            .with_flush_on_close(true)
+            .with_flush_on_close(false);
+        if let Some(packs) = &packs {
+            builder = builder.with_event_listener(packs.listener());
+        }
+        let mut storage = builder
             .memory(config.ram_bytes as usize)
             .with_weighter(|_: &BlockKey, block: &Vec<u8>| block.len().max(MIN_CHARGE))
             .storage()
             .with_spawner(Spawner::from(runtime.clone()));
-        let mut lock = None;
         if let Some(disk) = &config.disk {
-            lock = Some(lock_directory(disk)?);
             let device = FsDeviceBuilder::new(&disk.directory)
                 .with_capacity(disk.bytes as usize)
                 .build()?;
@@ -149,11 +158,15 @@ impl BlockCache {
                 .with_recover_mode(RecoverMode::Quiet);
         }
         let blocks = runtime.block_on(storage.build())?;
+        if let Some(packs) = &packs {
+            runtime.spawn(Arc::clone(packs).run(blocks.clone()));
+        }
         Ok(Arc::new(Self {
             blocks,
             block_bytes,
             ram_bytes: config.ram_bytes,
             disk_lock: lock,
+            packs,
             hints: Mutex::default(),
             workers: Arc::new(Semaphore::new(config.read_ahead)),
             stopping: CancellationToken::new(),
@@ -227,12 +240,33 @@ impl BlockCache {
         blocks + Self::fetch_room(blocks) + Self::write_buffers(disk)
     }
 
-    /// Writes the blocks still on their way to the disk level, so the next run finds them.
-    /// Hinted ranges not yet fetched are dropped, and the running fetches end first, so none
-    /// runs while the runtime stops.
-    pub fn close(&self) -> Result<(), StorageError> {
+    /// Writes the blocks in RAM and those on their way to the disk level, and the index of their
+    /// packs, so the next run finds them; returns what was written. Hinted ranges not yet
+    /// fetched are dropped, and the running fetches end first, so none runs while the runtime
+    /// stops. The cache serves no reads afterwards.
+    pub fn close(&self) -> Result<DiskCounts, StorageError> {
         self.drain_hints();
-        Ok(self.runtime.block_on(self.blocks.close())?)
+        let Some(packs) = &self.packs else {
+            self.runtime.block_on(self.blocks.close())?;
+            return Ok(DiskCounts::default());
+        };
+        packs.begin_close();
+        // RAM shrinks in steps, so the evicted blocks waiting for their packs stay bounded.
+        let memory = self.blocks.memory();
+        let mut capacity = memory.usage();
+        while capacity > packs.step() {
+            capacity -= packs.step();
+            memory.resize(capacity)?;
+            self.runtime.block_on(packs.drained());
+        }
+        memory.evict_all();
+        packs.seal();
+        self.runtime.block_on(packs.drained());
+        packs.stop();
+        self.runtime.block_on(self.blocks.storage().wait());
+        let counts = packs.finish(&self.blocks)?;
+        self.runtime.block_on(self.blocks.close())?;
+        Ok(counts)
     }
 
     fn drain_hints(&self) {
@@ -369,8 +403,8 @@ impl BlockCache {
             let end = last.min(start + batch - 1);
             let keys = (start..=end).map(|block| file.block(block)).collect();
             consume(start, &self.fill_async(inner, file, keys, true).await?);
-            if oversized && end < last {
-                self.blocks.storage().wait().await;
+            if let Some(packs) = self.packs.as_ref().filter(|_| oversized && end < last) {
+                packs.drained().await;
             }
         }
         Ok(())
@@ -463,18 +497,13 @@ impl BlockCache {
         Ok(found.into_iter().flatten().collect())
     }
 
-    /// A block held in RAM, or else on the disk level. A failed disk read counts as a miss: the
-    /// disk level is best effort. RAM is looked at alone first, as a lookup of the disk level
-    /// can join an older one that misses a block inserted since.
+    /// A block held in RAM, or else waiting for or in a pack of the disk level. A failed disk
+    /// read counts as a miss: the disk level is best effort.
     async fn find(&self, key: BlockKey) -> Option<Block> {
         if let Some(block) = self.blocks.memory().get(&key) {
             return Some(block);
         }
-        self.disk_lock.as_ref()?;
-        match self.blocks.get(&key).try_unwrap() {
-            Ok(block) => Some(block),
-            Err(pending) => pending.into_future().await.ok().flatten(),
-        }
+        self.packs.as_ref()?.load(&self.blocks, key).await
     }
 
     /// Fetch between the first and last missing blocks, discarding the gaps.
@@ -522,7 +551,7 @@ impl BlockCache {
         }
         // A slice would keep the entire part alive after all its other blocks left RAM.
         if keys.len() == 1 {
-            let block = self.blocks.insert(keys[0], bytes.into());
+            let block = (self.blocks).insert_with_properties(keys[0], bytes.into(), in_memory());
             if let Some(run) = run {
                 run[0] = Some(block);
             }
@@ -530,7 +559,11 @@ impl BlockCache {
             for (at, &key) in keys.iter().enumerate() {
                 let offset = (key.block * file.block_bytes - start) as usize;
                 let end = bytes.len().min(offset + file.block_bytes as usize);
-                let block = self.blocks.insert(key, bytes[offset..end].to_vec());
+                let block = (self.blocks).insert_with_properties(
+                    key,
+                    bytes[offset..end].to_vec(),
+                    in_memory(),
+                );
                 if let Some(run) = &mut run {
                     run[at] = Some(block);
                 }
@@ -553,7 +586,20 @@ impl BlockCache {
             part_bytes: ReadCost::Local.part_bytes(),
         };
         for block in 0..size.div_ceil(block_bytes) {
-            self.blocks.remove(&file.block(block));
+            let key = file.block(block);
+            self.blocks.remove(&key);
+            if let Some(packs) = &self.packs {
+                packs.forget(&key);
+            }
+        }
+    }
+}
+
+impl Drop for BlockCache {
+    /// Ends the packs' writer task once it wrote what is ready, also without a close.
+    fn drop(&mut self) {
+        if let Some(packs) = &self.packs {
+            packs.stop();
         }
     }
 }
@@ -883,53 +929,70 @@ impl FileKey {
 }
 
 /// A block of a file, known by the file's SHA-256 digest, its version, the block size and its
-/// number. Blocks of an older version are never found for a newer one.
+/// number. Blocks of an older version are never found for a newer one. A key of block size 0
+/// names a pack of the disk level instead.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-struct BlockKey {
-    file: [u8; 32],
-    version: u64,
-    block_bytes: u64,
-    block: u64,
+pub(super) struct BlockKey {
+    pub(super) file: [u8; 32],
+    pub(super) version: u64,
+    pub(super) block_bytes: u64,
+    pub(super) block: u64,
+}
+
+impl BlockKey {
+    /// Bytes of a stored key.
+    pub(super) const BYTES: usize = 56;
+
+    pub(super) fn is_pack(&self) -> bool {
+        self.block_bytes == 0
+    }
+
+    pub(super) fn to_bytes(self) -> [u8; Self::BYTES] {
+        let mut bytes = [0u8; Self::BYTES];
+        bytes[..32].copy_from_slice(&self.file);
+        for (at, number) in [self.version, self.block_bytes, self.block]
+            .iter()
+            .enumerate()
+        {
+            bytes[32 + 8 * at..40 + 8 * at].copy_from_slice(&number.to_le_bytes());
+        }
+        bytes
+    }
+
+    pub(super) fn from_bytes(bytes: &[u8; Self::BYTES]) -> Self {
+        let number = |at: usize| {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&bytes[32 + 8 * at..40 + 8 * at]);
+            u64::from_le_bytes(word)
+        };
+        let mut file = [0u8; 32];
+        file.copy_from_slice(&bytes[..32]);
+        Self {
+            file,
+            version: number(0),
+            block_bytes: number(1),
+            block: number(2),
+        }
+    }
 }
 
 impl Code for BlockKey {
     fn encode(&self, writer: &mut impl Write) -> foyer::Result<()> {
         writer
-            .write_all(&self.file)
-            .map_err(foyer::Error::io_error)?;
-        writer
-            .write_all(&self.version.to_le_bytes())
-            .map_err(foyer::Error::io_error)?;
-        writer
-            .write_all(&self.block_bytes.to_le_bytes())
-            .map_err(foyer::Error::io_error)?;
-        writer
-            .write_all(&self.block.to_le_bytes())
+            .write_all(&self.to_bytes())
             .map_err(foyer::Error::io_error)
     }
 
     fn decode(reader: &mut impl Read) -> foyer::Result<Self> {
-        let mut file = [0u8; 32];
+        let mut bytes = [0u8; Self::BYTES];
         reader
-            .read_exact(&mut file)
+            .read_exact(&mut bytes)
             .map_err(foyer::Error::io_error)?;
-        let mut number = || -> foyer::Result<u64> {
-            let mut bytes = [0u8; 8];
-            reader
-                .read_exact(&mut bytes)
-                .map_err(foyer::Error::io_error)?;
-            Ok(u64::from_le_bytes(bytes))
-        };
-        Ok(Self {
-            file,
-            version: number()?,
-            block_bytes: number()?,
-            block: number()?,
-        })
+        Ok(Self::from_bytes(&bytes))
     }
 
     fn estimated_size(&self) -> usize {
-        56
+        Self::BYTES
     }
 }
 
