@@ -27,7 +27,7 @@ fn config(flank: u64) -> SearchConfig {
 /// fragments, CIGARs, coordinates, scores, alternatives, work) and the summary are equal, and
 /// returns the reuse counts.
 fn parity(shard: &Shard, query: &[u8], config: &SearchConfig) -> (ReuseCounts, Events) {
-    let reused = Searcher::new(shard).unwrap();
+    let reused = Searcher::new(shard).unwrap().with_reuse(true);
     let (summary, events) = search_with(&reused, query, false, config, false);
     let plain = Searcher::new(shard).unwrap().with_reuse(false);
     let (plain_summary, plain_events) = search_with(&plain, query, false, config, false);
@@ -205,7 +205,7 @@ fn operon_drafts(count: usize, length: usize) -> (Vec<Vec<Vec<u8>>>, Vec<u8>) {
 /// and the reuse counts.
 fn named_search(shard: &Shard, query: &[u8]) -> (BTreeMap<String, String>, f64, ReuseCounts) {
     use crate::report::DecisionRecord;
-    let searcher = Searcher::new(shard).unwrap();
+    let searcher = Searcher::new(shard).unwrap().with_reuse(true);
     let started = std::time::Instant::now();
     let (_, events) = search_with(&searcher, query, false, &search_config(4), false);
     let seconds = started.elapsed().as_secs_f64();
