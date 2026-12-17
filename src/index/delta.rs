@@ -673,3 +673,485 @@ struct Piece {
     script: u32,
 }
 
+/// A piece while a cluster is encoded: its record with the representative start in entry
+/// coordinates, its script, and whether it was moved to the literal tiles.
+struct Drafted {
+    record: Piece,
+    script: Vec<Edit>,
+    literal: bool,
+}
+
+impl Drafted {
+    fn entry_span(&self, table: &ContigTable) -> Range<u64> {
+        let start = table
+            .contig_range(self.record.contig as usize)
+            .map_or(0, |r| r.start);
+        let start = start + self.record.offset;
+        start..start + u64::from(self.record.length)
+    }
+
+    /// Bytes the script adds to its slice, roughly, to choose which pieces turn literal.
+    fn weight(&self) -> usize {
+        16 + (self.script.iter())
+            .map(|edit| match edit {
+                Edit::Ins { packed, .. } => 8 + packed.len(),
+                _ => 6,
+            })
+            .sum::<usize>()
+    }
+}
+
+/// The representative prepared for mapping: its codes on both strands, its packed bases and the
+/// single position and strand of each of its seeds that occurs once.
+struct Reference {
+    forward: Vec<u8>,
+    reverse: Vec<u8>,
+    seeds: FastMap<u64, (u32, bool)>,
+    k: u64,
+    meta: EntryMeta,
+    packed: Vec<u8>,
+}
+
+/// Position marking a seed that occurs more than once in the representative.
+const REPEATED: u32 = u32::MAX;
+
+impl Reference {
+    fn new(rep: EntryContigs<'_>, seeder: &Seeder) -> Result<Self, IndexError> {
+        let mut writer = PackedWriter::new();
+        for &(name, bases) in rep {
+            writer.add_contig(name, bases)?;
+        }
+        if writer.bases() >= u64::from(REPEATED) {
+            return Err(IndexError::Input(
+                "a cluster representative needs fewer than 4 Gbp".into(),
+            ));
+        }
+        let meta = entry_meta(&writer)?;
+        let forward = codes_of(rep);
+        let reverse = forward.iter().rev().map(|&code| 3 - code).collect();
+        let mut seeds: FastMap<u64, (u32, bool)> = FastMap::default();
+        let mut start = 0u32;
+        for &(_, bases) in rep {
+            seeder.seeds(bases, |kmer| {
+                let position = start + kmer.position as u32;
+                seeds
+                    .entry(kmer.hash)
+                    .and_modify(|seen| seen.0 = REPEATED)
+                    .or_insert((position, kmer.reverse));
+            });
+            start += bases.len() as u32;
+        }
+        let mut packed = writer.packed_bytes().to_vec();
+        packed.resize(writer.bases().div_ceil(4) as usize, 0);
+        Ok(Self {
+            forward,
+            reverse,
+            seeds,
+            k: u64::from(seeder.scheme().k),
+            meta,
+            packed,
+        })
+    }
+
+    fn length(&self) -> u64 {
+        self.forward.len() as u64
+    }
+
+    fn strand(&self, reverse: bool) -> &[u8] {
+        if reverse {
+            &self.reverse
+        } else {
+            &self.forward
+        }
+    }
+}
+
+/// A verified seed match: member contig position, oriented representative position, strand.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Anchor {
+    member: u64,
+    reverse: bool,
+    rep: u64,
+}
+
+/// One difference at oriented representative position `at` while a segment is built.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Change {
+    at: u64,
+    kind: ChangeKind,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum ChangeKind {
+    Snp(u8),
+    Del(u64),
+    Ins(Vec<u8>),
+}
+
+/// Member contig bases `member` that copy oriented representative bases `rep` with `changes`.
+struct Segment {
+    member: Range<u64>,
+    rep: Range<u64>,
+    reverse: bool,
+    changes: Vec<Change>,
+}
+
+/// Maps member contigs onto one representative with the seeder that indexed it.
+struct Mapper<'a> {
+    reference: &'a Reference,
+    seeder: &'a Seeder,
+    tile: u64,
+}
+
+impl Mapper<'_> {
+    /// The pieces of one member: every mapped segment of every contig, cut at representative
+    /// tile boundaries. A piece that does not rebuild its member bases exactly is literal.
+    fn pieces(&self, contigs: EntryContigs<'_>, codes: &[u8], member: u32) -> Vec<Drafted> {
+        let mut pieces = Vec::new();
+        let mut start = 0usize;
+        for (contig, &(_, bases)) in contigs.iter().enumerate() {
+            let contig_codes = &codes[start..start + bases.len()];
+            start += bases.len();
+            let anchors = self.anchors(bases, contig_codes);
+            let length = bases.len() as u64;
+            for segment in build_segments(self.reference, contig_codes, &anchors) {
+                for mut piece in cut_segment(self.reference, segment, self.tile, contig_codes) {
+                    let record = &mut piece.record;
+                    (record.member, record.contig) = (member, contig as u32);
+                    let end = record.offset + u64::from(record.length);
+                    record.flags |= if record.offset == 0 { LEFT_EDGE } else { 0 };
+                    record.flags |= if end == length { RIGHT_EDGE } else { 0 };
+                    pieces.push(piece);
+                }
+            }
+        }
+        pieces
+    }
+
+    /// The seeds of a member contig that occur once in the representative, checked base by
+    /// base, in member order.
+    fn anchors(&self, bases: &[u8], codes: &[u8]) -> Vec<Anchor> {
+        let reference = self.reference;
+        let (k, length) = (reference.k, reference.length());
+        let mut anchors = Vec::new();
+        self.seeder.seeds(bases, |kmer| {
+            let Some(&(position, flipped)) = reference.seeds.get(&kmer.hash) else {
+                return;
+            };
+            if position == REPEATED {
+                return;
+            }
+            let reverse = kmer.reverse != flipped;
+            let rep = match reverse {
+                true => length - u64::from(position) - k,
+                false => u64::from(position),
+            };
+            let (member, oriented) = (kmer.position as usize, reference.strand(reverse));
+            let seed = codes.get(member..member + k as usize);
+            if seed.is_some() && seed == oriented.get(rep as usize..(rep + k) as usize) {
+                anchors.push(Anchor {
+                    member: kmer.position,
+                    reverse,
+                    rep,
+                });
+            }
+        });
+        anchors.sort_unstable();
+        anchors.dedup();
+        anchors
+    }
+}
+
+/// Mapped segments of a member contig, greedily in member order: each starts at the first anchor
+/// past the last one, extends both ways without gaps and bridges to near anchors past gaps.
+fn build_segments(reference: &Reference, codes: &[u8], anchors: &[Anchor]) -> Vec<Segment> {
+    let mut segments = Vec::new();
+    let mut covered = 0u64;
+    let mut next = 0usize;
+    while next < anchors.len() {
+        if anchors[next].member < covered {
+            next += 1;
+            continue;
+        }
+        let segment = extend_anchor(reference, codes, anchors, next, covered);
+        if segment.member.end - segment.member.start < MIN_PIECE {
+            next += 1;
+            continue;
+        }
+        covered = segment.member.end;
+        segments.push(segment);
+        next = anchors.partition_point(|anchor| anchor.member < covered);
+    }
+    segments
+}
+
+/// The segment grown from anchor `first`: left of it down to `floor`, right of it through every
+/// anchor it can bridge.
+fn extend_anchor(
+    reference: &Reference,
+    codes: &[u8],
+    anchors: &[Anchor],
+    first: usize,
+    floor: u64,
+) -> Segment {
+    let anchor = anchors[first];
+    let oriented = reference.strand(anchor.reverse);
+    let (left, mut changes) = extend_left(oriented, codes, anchor.member, anchor.rep, floor);
+    let (mut member, mut rep, mut index) = (anchor.member, anchor.rep, first);
+    loop {
+        let (end_member, end_rep) = extend_right(oriented, codes, member, rep, &mut changes);
+        match bridge(anchors, index, end_member, end_rep, anchor.reverse) {
+            Some(next) => {
+                let target = anchors[next];
+                bridge_gap(
+                    oriented,
+                    codes,
+                    (end_member, end_rep),
+                    (target.member, target.rep),
+                    &mut changes,
+                );
+                (member, rep, index) = (target.member, target.rep, next);
+            }
+            None => {
+                let start = anchor.member - left;
+                return Segment {
+                    member: start..end_member,
+                    rep: anchor.rep - left..end_rep,
+                    reverse: anchor.reverse,
+                    changes,
+                };
+            }
+        }
+    }
+}
+
+/// Extends left of member `member` and oriented representative `rep` without gaps, not below
+/// member `floor`. Returns the bases taken and their substitutions, ascending.
+fn extend_left(
+    oriented: &[u8],
+    codes: &[u8],
+    member: u64,
+    rep: u64,
+    floor: u64,
+) -> (u64, Vec<Change>) {
+    let reach = (member - floor).min(rep);
+    let (mut score, mut best, mut taken) = (0i64, 0i64, 0u64);
+    let mut seen = Vec::new();
+    for step in 1..=reach {
+        let (m, r) = ((member - step) as usize, (rep - step) as usize);
+        if codes[m] == oriented[r] {
+            score += 1;
+        } else {
+            score -= MISMATCH;
+            seen.push(Change {
+                at: r as u64,
+                kind: ChangeKind::Snp(codes[m]),
+            });
+        }
+        if score > best {
+            (best, taken) = (score, step);
+        } else if score < best - X_DROP {
+            break;
+        }
+    }
+    seen.retain(|change| change.at >= rep - taken);
+    seen.reverse();
+    (taken, seen)
+}
+
+/// Extends right of a matched start without gaps and adds the substitutions of the kept part.
+/// Returns the member and representative ends.
+fn extend_right(
+    oriented: &[u8],
+    codes: &[u8],
+    member: u64,
+    rep: u64,
+    changes: &mut Vec<Change>,
+) -> (u64, u64) {
+    let reach = (codes.len() as u64 - member).min(oriented.len() as u64 - rep);
+    let (mut score, mut best, mut taken) = (0i64, 0i64, 0u64);
+    let mark = changes.len();
+    for step in 0..reach {
+        let (m, r) = ((member + step) as usize, (rep + step) as usize);
+        if codes[m] == oriented[r] {
+            score += 1;
+        } else {
+            score -= MISMATCH;
+            changes.push(Change {
+                at: r as u64,
+                kind: ChangeKind::Snp(codes[m]),
+            });
+        }
+        if score > best {
+            (best, taken) = (score, step + 1);
+        } else if score < best - X_DROP {
+            break;
+        }
+    }
+    let end = rep + taken;
+    let kept = changes[mark..].iter().take_while(|c| c.at < end).count();
+    changes.truncate(mark + kept);
+    (member + taken, end)
+}
+
+/// The first anchor after `index` on the same strand that one gap and at most one indel away
+/// from the ends reaches.
+fn bridge(anchors: &[Anchor], index: usize, member: u64, rep: u64, reverse: bool) -> Option<usize> {
+    let from = anchors.partition_point(|anchor| anchor.member < member);
+    (from.max(index + 1)..anchors.len())
+        .take_while(|&at| anchors[at].member - member <= MAX_GAP)
+        .find(|&at| {
+            let anchor = anchors[at];
+            let shift = (anchor.rep as i64 - rep as i64) - (anchor.member as i64 - member as i64);
+            anchor.reverse == reverse
+                && anchor.rep >= rep
+                && anchor.rep - rep <= MAX_GAP
+                && shift.unsigned_abs() <= MAX_SHIFT
+        })
+}
+
+/// Adds the changes that turn representative bases `from.1..to.1` into member bases
+/// `from.0..to.0`: matches kept on both diagonals, substitutions, then one indel.
+fn bridge_gap(
+    oriented: &[u8],
+    codes: &[u8],
+    from: (u64, u64),
+    to: (u64, u64),
+    changes: &mut Vec<Change>,
+) {
+    let (member, rep) = ((to.0 - from.0) as usize, (to.1 - from.1) as usize);
+    let (m, r) = (from.0 as usize, from.1 as usize);
+    let common = member.min(rep);
+    let prefix = (0..common)
+        .take_while(|&at| codes[m + at] == oriented[r + at])
+        .count();
+    let suffix = (0..common - prefix)
+        .take_while(|&at| codes[m + member - 1 - at] == oriented[r + rep - 1 - at])
+        .count();
+    let (inner_member, inner_rep) = (member - prefix - suffix, rep - prefix - suffix);
+    let paired = inner_member.min(inner_rep);
+    for at in prefix..prefix + paired {
+        if codes[m + at] != oriented[r + at] {
+            changes.push(Change {
+                at: (r + at) as u64,
+                kind: ChangeKind::Snp(codes[m + at]),
+            });
+        }
+    }
+    let at = (r + prefix + paired) as u64;
+    if inner_rep > paired {
+        changes.push(Change {
+            at,
+            kind: ChangeKind::Del((inner_rep - paired) as u64),
+        });
+    } else if inner_member > paired {
+        let inserted = codes[m + prefix + paired..m + prefix + inner_member].to_vec();
+        changes.push(Change {
+            at,
+            kind: ChangeKind::Ins(inserted),
+        });
+    }
+}
+
+/// Cuts a segment at the oriented representative tile boundaries into pieces with block-local
+/// scripts. Each piece is rebuilt and compared; one that differs or costs too much is literal.
+fn cut_segment(reference: &Reference, segment: Segment, tile: u64, codes: &[u8]) -> Vec<Drafted> {
+    let Segment {
+        member,
+        rep,
+        reverse,
+        mut changes,
+    } = segment;
+    let length = reference.length();
+    let oriented = reference.strand(reverse);
+    let mut pieces = Vec::new();
+    let (mut cursor, mut next) = (member.start, 0usize);
+    let mut start = rep.start;
+    let mut rebuilt = Vec::new();
+    while start < rep.end {
+        let cut = if reverse {
+            // Oriented position o is representative position length - 1 - o.
+            let rest = (length - start) % tile;
+            start + if rest == 0 { tile } else { rest }
+        } else {
+            (start / tile + 1) * tile
+        };
+        let end = cut.min(rep.end);
+        let (piece_start, mut last) = (cursor, start);
+        let mut script = Vec::new();
+        while let Some(change) = changes.get(next).cloned() {
+            let inside = change.at < end
+                || (change.at == end
+                    && end == rep.end
+                    && matches!(change.kind, ChangeKind::Ins(_)));
+            if !inside {
+                break;
+            }
+            let skip = (change.at - last) as u32;
+            cursor += change.at - last;
+            match &change.kind {
+                ChangeKind::Snp(code) => {
+                    script.push(Edit::Snp { skip, code: *code });
+                    (last, cursor) = (change.at + 1, cursor + 1);
+                }
+                ChangeKind::Del(deleted) => {
+                    let here = (*deleted).min(end - change.at);
+                    script.push(Edit::Del {
+                        skip,
+                        length: here as u32,
+                    });
+                    last = change.at + here;
+                    if here < *deleted {
+                        changes[next] = Change {
+                            at: end,
+                            kind: ChangeKind::Del(deleted - here),
+                        };
+                        break;
+                    }
+                }
+                ChangeKind::Ins(bases) => {
+                    script.push(Edit::Ins {
+                        skip,
+                        length: bases.len() as u32,
+                        packed: pack_codes(bases),
+                    });
+                    (last, cursor) = (change.at, cursor + bases.len() as u64);
+                }
+            }
+            next += 1;
+        }
+        cursor += end - last;
+        let member_bases = cursor - piece_start;
+        let rep_start = if reverse { length - end } else { start };
+        let mut drafted = Drafted {
+            record: Piece {
+                member: 0,
+                contig: 0,
+                offset: piece_start,
+                length: member_bases as u32,
+                rep_start: rep_start as u32,
+                rep_length: (end - start) as u32,
+                flags: if reverse { REVERSE } else { 0 },
+                script: 0,
+            },
+            script,
+            literal: false,
+        };
+        let expected = &codes[piece_start as usize..cursor as usize];
+        let exact = rebuild(
+            &oriented[start as usize..end as usize],
+            &drafted.script,
+            &mut rebuilt,
+        )
+        .is_ok_and(|()| rebuilt == expected);
+        debug_assert!(exact, "a delta piece must rebuild its member bases");
+        let costly = drafted.weight() as u64 * 8 > member_bases;
+        drafted.literal = !exact || costly || member_bases < MIN_PIECE;
+        if member_bases > 0 {
+            pieces.push(drafted);
+        }
+        start = end;
+    }
+    pieces
+}
+
