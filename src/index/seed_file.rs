@@ -680,6 +680,12 @@ impl<V: FnMut(&[u8]) -> Result<(), IndexError>> SetWalk<'_, V> {
         let visit = &mut self.visit;
         let end = start + data.len() as u64;
         while let Some(range) = self.ranges.get(self.next).filter(|r| r.start < end) {
+            // An empty set needs no block; only damaged offsets give one.
+            if range.is_empty() {
+                visit(&[])?;
+                self.next += 1;
+                continue;
+            }
             let piece = &data[(range.start.max(start) - start) as usize..];
             let piece = &piece[..piece
                 .len()
@@ -3947,6 +3953,40 @@ mod tests {
         assert_eq!(READ_BUFFER.take().capacity(), RETAINED_BYTES);
         drop(ReadScratch(Vec::with_capacity(RETAINED_BYTES + 1)));
         assert_eq!(READ_BUFFER.take().capacity(), 0);
+    }
+
+    #[test]
+    fn set_walk_joins() {
+        // Blocks of 10 bytes; sets within one block, across three, empty, and at the end.
+        let stream: Vec<u8> = (0..100u8).collect();
+        let ranges = [0..3, 3..3, 3..25, 25..26, 40..40, 60..100u64];
+        let mut seen = Vec::new();
+        let mut walk = SetWalk {
+            ranges: &ranges,
+            next: 0,
+            window: Vec::new(),
+            visit: |bytes: &[u8]| {
+                seen.push(bytes.to_vec());
+                Ok(())
+            },
+        };
+        for block in [0, 1, 2, 6, 7, 8, 9u64] {
+            let at = block as usize * 10;
+            walk.block(block * 10, &stream[at..at + 10]).unwrap();
+        }
+        walk.finish().unwrap();
+        let wanted: Vec<Vec<u8>> = (ranges.iter())
+            .map(|range| stream[range.start as usize..range.end as usize].to_vec())
+            .collect();
+        assert_eq!(seen, wanted);
+        let mut cut = SetWalk {
+            ranges: &ranges[5..],
+            next: 0,
+            window: Vec::new(),
+            visit: |_: &[u8]| Ok(()),
+        };
+        cut.block(60, &stream[60..70]).unwrap();
+        assert!(cut.finish().is_err());
     }
 
     /// Serves one part and records the bytes of the ranges of every read.
