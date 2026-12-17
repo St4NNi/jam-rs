@@ -5,7 +5,7 @@
 
 use super::batch::{AssemblyContigs, Batch, ContigSink, read_batches};
 use super::decision::decide_entries;
-use super::dedup::{AnchorBudget, MemoryAdmission};
+use super::dedup::{AnchorBudget, MemoryAdmission, ReuseCaps};
 use super::fragments::{
     BatchAlignment, BatchFirstPass, BatchScratch, EntryContig, FragmentWork, ScreenFragment,
 };
@@ -39,6 +39,8 @@ struct ScreenAdmission {
     cap: usize,
     alignments: MemoryAdmission,
     scratches: usize,
+    /// The caps of the exact reuse in the batches, from what the budget leaves each batch.
+    reuse: ReuseCaps,
 }
 
 impl ScreenAdmission {
@@ -54,6 +56,7 @@ impl ScreenAdmission {
             cap: (budget / 4).min(2 << 30) as usize,
             alignments: MemoryAdmission::new(batches),
             scratches: (batches as usize).min(MAX_CONCURRENT_BATCHES),
+            reuse: ReuseCaps::new(budget, batches, batch_bytes),
         }
     }
 
@@ -322,14 +325,15 @@ impl<'a> Screener<'a> {
             None => KeyFilter::new(shard.seed_file())?,
         };
         let admission = MemoryAdmission::new(config.align.memory_budget);
-        let anchor_budget = AnchorBudget::default_shared();
+        let screen = ScreenAdmission::new(
+            rayon::current_thread_index().map_or(usize::MAX, |_| rayon::current_num_threads()),
+            config.align.memory_budget,
+            config.batch_bases,
+        );
+        let anchor_budget = AnchorBudget::shared(screen.reuse);
         Ok(Self {
             shard,
-            screen: ScreenAdmission::new(
-                rayon::current_thread_index().map_or(usize::MAX, |_| rayon::current_num_threads()),
-                config.align.memory_budget,
-                config.batch_bases,
-            ),
+            screen,
             config,
             seeder,
             model,
@@ -349,6 +353,16 @@ impl<'a> Screener<'a> {
             self.config.align.memory_budget,
             self.config.batch_bases,
         );
+        // Nothing has been screened yet, so no batch holds cached anchors.
+        self.anchor_budget = AnchorBudget::shared(self.screen.reuse);
+        self
+    }
+
+    /// Replaces the reuse caps, such as with the caps of 0.11 or with none at all.
+    #[cfg(test)]
+    pub(super) fn with_reuse(mut self, reuse: ReuseCaps) -> Self {
+        self.screen.reuse = reuse;
+        self.anchor_budget = AnchorBudget::shared(reuse);
         self
     }
 
@@ -659,6 +673,7 @@ impl<'a> Screener<'a> {
             flank: self.config.flank,
             low_complexity_walks: self.config.low_complexity_walks,
             dedup_windows: self.config.dedup_windows,
+            reuse: self.screen.reuse,
             admission: &self.admission,
             anchor_budget: &self.anchor_budget,
             align_pool: &self.align_pool,
@@ -1291,6 +1306,52 @@ mod tests {
                 assert_eq!(run(config, 4, true), expected);
             }
         }
+    }
+
+    /// The caps of the exact reuse stay at those of 0.11 while the budget only just covers the
+    /// batches, and grow, up to their ceilings, with the room the budget leaves each batch.
+    #[test]
+    fn caps_follow_budget() {
+        let old = ReuseCaps::default();
+        let batch_bytes = 500_000 * 224 + (8 << 20);
+        assert_eq!(ReuseCaps::new(0, 1, batch_bytes), old);
+        assert_eq!(ReuseCaps::new(34 * batch_bytes, 34, batch_bytes), old);
+        let grown = ReuseCaps::new(8 << 30, 8, batch_bytes);
+        let spare = ((8u64 << 30) / 8 - batch_bytes) as usize;
+        assert_eq!(grown.rep_cores, old.rep_cores + spare / 32);
+        assert_eq!(grown.chains, old.chains + spare / 32);
+        assert_eq!(grown.anchors, old.anchors + spare / 16 * 8);
+        let most = ReuseCaps::new(u64::MAX, 1, 0);
+        assert_eq!(
+            (most.rep_cores, most.anchors, most.chains),
+            (256 << 20, 2 << 30, 64 << 20)
+        );
+        let mut last = old;
+        for shift in 30..44 {
+            let caps = ReuseCaps::new(1 << shift, 8, batch_bytes);
+            assert!(caps.rep_cores >= last.rep_cores && caps.anchors >= last.anchors);
+            assert!(caps.chains >= last.chains);
+            last = caps;
+        }
+        // The feeders of the command line recompute both caps from their thread count.
+        let directory = tempfile::tempdir().unwrap();
+        let shard = test_shard(directory.path(), &[vec![random_bases(&mut rng(5), 2_000)]]);
+        let mut config = ScreenConfig::default();
+        config.align.memory_budget = 64 << 30;
+        let screen = Screener::new(&shard, config).unwrap().with_feeders(8);
+        assert_eq!(
+            screen.screen.reuse,
+            ReuseCaps::new(64 << 30, 8, batch_bytes)
+        );
+        assert_eq!(screen.anchor_budget.cap(), 2 << 30);
+        let small = ScreenConfig::default();
+        let batches = small.align.memory_budget / batch_bytes;
+        let default = Screener::new(&shard, small).unwrap();
+        assert_eq!(
+            default.screen.reuse,
+            ReuseCaps::new(4 << 30, batches, batch_bytes)
+        );
+        assert_eq!(default.anchor_budget.cap(), default.screen.reuse.anchors);
     }
 
     #[test]

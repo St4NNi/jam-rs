@@ -6,8 +6,8 @@
 use super::ScreenError;
 use super::batch::{Batch, Piece};
 use super::dedup::{
-    AnchorBudget, DedupPlan, LocatedCandidate, MemoryAdmission, MemoryPermit, WindowPlan,
-    build_shared_plan, prepared_bytes_upper, verify_trimmed_projection,
+    AnchorBudget, DedupPlan, LocatedCandidate, MemoryAdmission, MemoryPermit, ReuseCaps,
+    WindowPlan, build_shared_plan, prepared_bytes_upper, verify_trimmed_projection,
 };
 use super::turn::{slice_alignment, swap_roles};
 use crate::FastMap;
@@ -50,6 +50,7 @@ pub(super) struct BatchAlignment<'a> {
     pub flank: u64,
     pub low_complexity_walks: bool,
     pub dedup_windows: bool,
+    pub reuse: ReuseCaps,
     pub admission: &'a MemoryAdmission,
     pub anchor_budget: &'a Arc<AnchorBudget>,
     pub align_pool: &'a AlignStageWorkspace,
@@ -329,6 +330,7 @@ impl BatchAlignment<'_> {
             self.align,
             self.low_complexity_walks,
             self.dedup_windows,
+            self.reuse.rep_cores,
             self.anchor_budget,
             self.control,
         )?;
@@ -358,7 +360,7 @@ impl BatchAlignment<'_> {
             BatchCache(
                 scratch
                     .chain_cache
-                    .get_or_insert_with(|| ChainAlignCache::with_budget(8 << 20)),
+                    .get_or_insert_with(|| ChainAlignCache::with_budget(self.reuse.chains)),
             )
         });
         let cache = active.as_ref().map(|guard| guard.0);

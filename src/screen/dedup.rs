@@ -30,12 +30,63 @@ use std::time::{Duration, Instant};
 /// Poll interval while waiting on `MemoryAdmission` so cancellation flags wake waiters promptly.
 const ADMISSION_POLL: Duration = Duration::from_millis(20);
 
-/// Maximum bytes of unique representative core bases retained while grouping duplicates.
-/// Once reached, additional non-matching windows fall back to unique (unshared) execution.
-const MAX_DEDUP_REP_BYTES: usize = 32 << 20;
+/// Representative core bases one batch plan retains at the least, the fixed cap of 0.11. Past
+/// its cap, further non-matching windows run unshared, which costs time but never changes output.
+const MIN_REP_BYTES: usize = 32 << 20;
+const MAX_REP_BYTES: usize = 256 << 20;
 
-/// Shared nonblocking byte cap for Pass-1 cached anchors across concurrent screen batches.
-const ANCHOR_CACHE_CAP: usize = 64 << 20;
+/// Pass-1 window anchors cached across concurrent batches at the least, the fixed cap of 0.11.
+/// A window without cached anchors is scanned again in stage 3.
+const MIN_ANCHOR_BYTES: usize = 64 << 20;
+const MAX_ANCHOR_BYTES: usize = 2 << 30;
+
+/// Chain alignments cached by one batch at the least, the fixed cap of 0.11.
+const MIN_CHAIN_BYTES: usize = 8 << 20;
+const MAX_CHAIN_BYTES: usize = 64 << 20;
+
+/// Byte caps of the exact reuse within batches, taken from the stage-3 memory budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct ReuseCaps {
+    /// Representative core bases retained by one batch plan.
+    pub rep_cores: usize,
+    /// Pass-1 window anchors cached across all concurrent batches.
+    pub anchors: usize,
+    /// The chain alignment cache of one batch.
+    pub chains: usize,
+}
+
+impl Default for ReuseCaps {
+    fn default() -> Self {
+        Self {
+            rep_cores: MIN_REP_BYTES,
+            anchors: MIN_ANCHOR_BYTES,
+            chains: MIN_CHAIN_BYTES,
+        }
+    }
+}
+
+impl ReuseCaps {
+    /// The caps for `batches` concurrent batches of `batch_bytes` each within `budget`. They take
+    /// at most an eighth of the share each batch has left beyond its tables, and never go below
+    /// the caps of 0.11. Every cap only decides what is shared, so output does not depend on it.
+    pub fn new(budget: u64, batches: u64, batch_bytes: u64) -> Self {
+        let batches = batches.max(1);
+        let spare = (budget / batches).saturating_sub(batch_bytes);
+        let grow = |floor: usize, extra: u64, ceiling: usize| {
+            let extra = usize::try_from(extra).unwrap_or(usize::MAX);
+            floor.saturating_add(extra).min(ceiling)
+        };
+        Self {
+            rep_cores: grow(MIN_REP_BYTES, spare / 32, MAX_REP_BYTES),
+            anchors: grow(
+                MIN_ANCHOR_BYTES,
+                (spare / 16).saturating_mul(batches),
+                MAX_ANCHOR_BYTES,
+            ),
+            chains: grow(MIN_CHAIN_BYTES, spare / 32, MAX_CHAIN_BYTES),
+        }
+    }
+}
 
 /// Maximum anchors of a single window cached for Stage-3 reuse.
 const WINDOW_ANCHOR_CAP: usize = 32_768;
@@ -63,8 +114,13 @@ impl AnchorBudget {
         }
     }
 
-    pub fn default_shared() -> Arc<Self> {
-        Arc::new(Self::new(ANCHOR_CACHE_CAP))
+    pub fn shared(caps: ReuseCaps) -> Arc<Self> {
+        Arc::new(Self::new(caps.anchors))
+    }
+
+    #[cfg(test)]
+    pub fn cap(&self) -> usize {
+        self.cap
     }
 
     #[cfg(test)]
@@ -1619,20 +1675,21 @@ pub(super) fn build_dedup_plan(
     enabled: bool,
     control: SearchControl<'_>,
 ) -> Result<DedupPlan, ScreenError> {
-    let budget = AnchorBudget::default_shared();
+    let budget = AnchorBudget::shared(ReuseCaps::default());
     build_plan_inner(
         located,
         query,
         config,
         low_complexity_walks,
         enabled,
-        MAX_DEDUP_REP_BYTES,
+        MIN_REP_BYTES,
         &budget,
         control,
     )
 }
 
-/// As `build_dedup_plan`, sharing one nonblocking `anchor_budget`.
+/// As `build_dedup_plan`, sharing one nonblocking `anchor_budget` and retaining at most
+/// `rep_cores` representative core bases.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_shared_plan(
     located: &[LocatedCandidate],
@@ -1640,6 +1697,7 @@ pub(super) fn build_shared_plan(
     config: &AlignStageConfig,
     low_complexity_walks: bool,
     enabled: bool,
+    rep_cores: usize,
     anchor_budget: &Arc<AnchorBudget>,
     control: SearchControl<'_>,
 ) -> Result<DedupPlan, ScreenError> {
@@ -1649,7 +1707,7 @@ pub(super) fn build_shared_plan(
         config,
         low_complexity_walks,
         enabled,
-        MAX_DEDUP_REP_BYTES,
+        rep_cores,
         anchor_budget,
         control,
     )
@@ -1666,7 +1724,7 @@ pub(super) fn build_dedup_plan_with_cap(
     max_rep_bytes: usize,
     control: SearchControl<'_>,
 ) -> Result<DedupPlan, ScreenError> {
-    let budget = AnchorBudget::default_shared();
+    let budget = AnchorBudget::shared(ReuseCaps::default());
     build_plan_inner(
         located,
         query,

@@ -3935,3 +3935,157 @@ fn dedup_chain_isolated_zero_linkable_window_skipped_with_exact_parity() {
         serde_json::to_string(&res_r).unwrap()
     );
 }
+
+/// Reuse caps decide only what is shared: none, halfway, those of 0.11, from the budget and huge
+/// caps report the same over both strands, a multi-contig entry, twins, a cassette whose windows
+/// grow, a plasmid over a batch cut, a closest margin and retries.
+#[test]
+fn caps_same_report() {
+    use super::dedup::ReuseCaps;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut r = rng(0x0c12);
+    let first = random_bases(&mut r, 3_000);
+    let twin = random_bases(&mut r, 4_000);
+    let cassette = random_bases(&mut r, 3_000);
+    let carrier_a = [
+        &random_bases(&mut r, 5_000)[..],
+        &cassette,
+        &random_bases(&mut r, 5_000),
+    ]
+    .concat();
+    let carrier_b = [
+        &random_bases(&mut r, 8_000)[..],
+        &cassette,
+        &random_bases(&mut r, 4_000),
+    ]
+    .concat();
+    let (pair_first, pair_second) = (random_bases(&mut r, 3_000), random_bases(&mut r, 2_000));
+    let plasmid = random_bases(&mut r, 6_000);
+    let cousin = with_substitutions(&mut r, &plasmid, 0.996);
+    let border = random_bases(&mut r, 4_000);
+    let shard = index_of(
+        directory.path(),
+        &[
+            ("first", &[&first]),
+            ("twin_a", &[&twin]),
+            ("twin_b", &[&twin]),
+            ("carrier_a", &[&carrier_a]),
+            ("carrier_b", &[&carrier_b]),
+            ("pair", &[&pair_first, &pair_second]),
+            ("plasmid", &[&plasmid]),
+            ("cousin", &[&cousin]),
+            ("border", &[&border]),
+        ],
+    );
+    let long = [
+        &random_bases(&mut r, 3_000)[..],
+        &border,
+        &random_bases(&mut r, 5_000),
+    ]
+    .concat();
+    let contigs = [
+        ("forward", first[200..1_800].to_vec()),
+        ("reverse", reverse_complement(&first[1_900..2_900])),
+        ("twin", twin.clone()),
+        ("rev_cassette", reverse_complement(&cassette)),
+        ("pair_copy", pair_second.clone()),
+        ("plasmid", plasmid.clone()),
+        ("long", long),
+    ];
+    let path = write_assembly(directory.path(), &contigs);
+    let base = ScreenConfig {
+        flank: 600,
+        batch_bases: 5_000,
+        rule: DecisionRule {
+            min_query_coverage: "0.2".parse().unwrap(),
+            ..DecisionRule::default()
+        },
+        ..ScreenConfig::default()
+    };
+    let closest = ScreenConfig {
+        closest_margin: Some(0.001),
+        ..base.clone()
+    };
+    let mut retry = base.clone();
+    retry.align.max_fragment_bytes = 1;
+    retry.align.memory_budget = 1 << 40;
+    let caps = [
+        Some(ReuseCaps {
+            rep_cores: 0,
+            anchors: 0,
+            chains: 0,
+        }),
+        Some(ReuseCaps {
+            rep_cores: 2_000,
+            anchors: 4_096,
+            chains: 4_096,
+        }),
+        Some(ReuseCaps::default()),
+        None,
+        Some(ReuseCaps {
+            rep_cores: 1 << 30,
+            anchors: 1 << 32,
+            chains: 1 << 28,
+        }),
+    ];
+    let run = |config: &ScreenConfig, caps: Option<ReuseCaps>| {
+        let mut screener = Screener::new(&shard, config.clone()).unwrap();
+        if let Some(caps) = caps {
+            screener = screener.with_reuse(caps);
+        }
+        let mut reported = Vec::new();
+        let summary = screener
+            .screen_assembly(&path, "assembly", no_stop(), &mut |report| {
+                reported.push(report);
+                Ok(())
+            })
+            .unwrap();
+        (reported, summary)
+    };
+    for (label, config) in [("base", &base), ("closest", &closest), ("retry", &retry)] {
+        let (expected, summary) = run(config, caps[0]);
+        assert!(summary.batches >= 3, "{label}: {summary:?}");
+        assert_eq!(summary.limited_entries, 0, "{label}");
+        let reported = names(&expected);
+        for name in ["first", "twin_a", "twin_b", "pair/c1", "plasmid", "border"] {
+            assert!(
+                reported.iter().any(|found| found == name),
+                "{label}: {reported:?}"
+            );
+        }
+        assert!(
+            reported.iter().any(|found| found.starts_with("carrier")),
+            "{label}"
+        );
+        let first = &expected[reported.iter().position(|found| found == "first").unwrap()];
+        assert!(placed(first).iter().any(|place| place.5 == Strand::Reverse));
+        let json = serde_json::to_string(&expected).unwrap();
+        let mut alignments = Vec::new();
+        for caps in &caps[1..] {
+            let (found, other) = run(config, *caps);
+            assert_eq!(
+                serde_json::to_string(&found).unwrap(),
+                json,
+                "{label} {caps:?}"
+            );
+            assert_eq!(other.fragments, summary.fragments, "{label} {caps:?}");
+            assert_eq!(other.aligned_entries, summary.aligned_entries, "{label}");
+            alignments.push(other.alignments);
+        }
+        // Shared windows are aligned once, so the reuse did take place. Retries align every
+        // entry that passed a limit on its own.
+        assert!(
+            label == "retry" || alignments[1] < summary.alignments,
+            "{label}: {} {alignments:?}",
+            summary.alignments
+        );
+    }
+    let cousin = names(&run(&base, None).0);
+    assert!(cousin.iter().any(|found| found == "cousin"), "{cousin:?}");
+    let closest = names(&run(&closest, None).0);
+    assert!(
+        !closest.iter().any(|found| found == "cousin"),
+        "{closest:?}"
+    );
+}
