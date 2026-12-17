@@ -1,13 +1,15 @@
 //! Builds an index file and its sequence files from FASTA files, one entry per file or per
-//! record, with entries indexed in parallel.
+//! record, with entries indexed in parallel and ordered by similarity or input.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-//! The output never depends on the thread count, and entries keep the input order.
+//! The output never depends on the thread count. Entries take their physical order from an
+//! order plan once all are spilled, which the manifest keeps with their input order.
 
 use super::manifest::{
     EntryRecord, FORMAT_VERSION, FileRecord, Manifest, Parameters, SequenceRecord, check_names,
 };
+use super::order::{EntryOrder, OrderPlan, Profile, contig_n50, plan_order};
 use super::packed::PackedWriter;
 use super::seed_file::SeedLocation;
 use super::seed_writer::WrittenSeeds;
@@ -137,24 +139,29 @@ pub fn build_shard(
         .collect();
     outputs.push(index.clone());
     in_partial_files(&outputs, |partial| {
-        let context = Context {
+        let similar = options.parameters.order == EntryOrder::Similarity;
+        let mut context = Context {
             seeder: Seeder::new(options.parameters.scheme)?,
             parameters: options.parameters,
             packed: pieces.as_ref().map(|pieces| pieces.path().to_path_buf()),
-            spill: SeedSpill::create(temporary, options.parameters.key_widths())?,
+            spill: SeedSpill::create(temporary, options.parameters.key_widths(), similar)?,
             waiting: AtomicU64::new(0),
         };
         pool.install(|| {
-            let mut entries = if options.singleton {
+            let built = if options.singleton {
                 index_records(inputs, &context)?
             } else {
                 index_files(inputs, &context)?
             };
             rayon::broadcast(|_| SCANNER.with_borrow_mut(|slot| *slot = None));
-            check_names(entries.iter().map(|entry| entry.name.as_str()))?;
+            check_names(built.iter().map(|entry| entry.record.name.as_str()))?;
+            let plan =
+                similar.then(|| order_plan(&built, context.spill.take_sketches(built.len())));
+            let mut entries = physical_entries(built, plan.as_ref());
             let (index, chunk_paths) = partial.split_last().unwrap_or((&partial[0], &[]));
             let pieces = context.packed.as_deref().unwrap_or(Path::new(""));
-            let (pieces, places) = place_sequences(&mut entries, pieces, chunks)?;
+            let to_logical = plan.as_ref().map(|plan| plan.to_logical.as_slice());
+            let (pieces, places) = place_sequences(&mut entries, pieces, chunks, to_logical)?;
             let locators = !options.sketch_only;
             let names = &names[..chunk_paths.len()];
             // The chunks are written while the seeds are, as both take long.
@@ -163,35 +170,64 @@ pub fn build_shard(
                     .spawn(|| write_sequence_files(chunk_paths, names, &pieces, &places, true));
                 let parameters = options.parameters;
                 let bucket_bits = options.bucket_bits;
+                let remap = (plan.as_ref())
+                    .filter(|plan| !plan.is_identity())
+                    .map(|plan| plan.to_physical.as_slice());
                 let seeds = write_seeds(
                     index,
                     parameters,
                     &entries,
                     context.spill,
                     bucket_bits,
-                    locators,
+                    (locators, remap),
                 );
                 let files = files
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-                finish_index(seeds?, entries, files)
+                finish_index(seeds?, entries, files, plan)
             })
         })
     })
 }
 
+/// The order plan of the built entries from their sketches.
+fn order_plan(built: &[BuiltEntry], sketches: Vec<Vec<u64>>) -> OrderPlan {
+    let profiles: Vec<Profile> = (built.iter().zip(sketches))
+        .map(|(entry, sketch)| Profile {
+            sketch,
+            n50: entry.n50,
+            bases: entry.record.bases,
+        })
+        .collect();
+    plan_order(&profiles)
+}
+
+/// The records of the built entries in their physical order.
+fn physical_entries(built: Vec<BuiltEntry>, plan: Option<&OrderPlan>) -> Vec<EntryRecord> {
+    let mut records: Vec<Option<EntryRecord>> =
+        built.into_iter().map(|entry| Some(entry.record)).collect();
+    match plan {
+        Some(plan) => (plan.to_logical.iter())
+            .filter_map(|&logical| records[logical as usize].take())
+            .collect(),
+        None => records.into_iter().flatten().collect(),
+    }
+}
+
 /// Gives each entry its place in `chunks` chunks, and returns the packed sequence of each entry,
-/// in the file named by its entry id in `pieces`, with the places.
+/// in the file named by its input entry id in `pieces`, with the places.
 fn place_sequences(
     entries: &mut [EntryRecord],
     pieces: &Path,
     chunks: usize,
+    to_logical: Option<&[u32]>,
 ) -> Result<(Vec<Piece>, Vec<Place>), IndexError> {
     let pieces: Vec<Piece> = (entries.iter().enumerate())
         .filter_map(|(entry, record)| {
             let sequence = record.sequence.as_ref()?;
+            let input = to_logical.map_or(entry, |order| order[entry] as usize);
             Some(Piece {
-                path: pieces.join(entry.to_string()),
+                path: pieces.join(input.to_string()),
                 meta: sequence.meta_range(),
                 bases: sequence.range(),
             })
@@ -259,15 +295,15 @@ struct Seeds {
     parameters: Parameters,
 }
 
-/// Writes the seeds of the index file `path` from the seed records in `spill`, up to the manifest
-/// that `finish_index` adds.
+/// Writes the seeds of the index file `path` from the seed records in `spill`, with locators when
+/// asked and entry ids taken through `remap`, up to the manifest that `finish_index` adds.
 fn write_seeds(
     path: &Path,
     parameters: Parameters,
     entries: &[EntryRecord],
     spill: SeedSpill,
     bucket_bits: Option<u8>,
-    locators: bool,
+    (locators, remap): (bool, Option<&[u32]>),
 ) -> Result<Seeds, IndexError> {
     if u32::try_from(entries.len()).is_err() {
         return Err(IndexError::Input(
@@ -293,6 +329,7 @@ fn write_seeds(
         &parameters,
         entries.len() as u64,
         locators,
+        remap,
     )?;
     let parameters = Parameters {
         bucket_bits: totals.bucket_bits,
@@ -305,11 +342,13 @@ fn write_seeds(
     })
 }
 
-/// Appends the manifest of these entries and sequence files to the seeds of an index file.
+/// Appends the manifest of these entries, their order and the sequence files to the seeds of an
+/// index file.
 fn finish_index(
     seeds: Seeds,
     mut entries: Vec<EntryRecord>,
     sequence_files: Vec<FileRecord>,
+    order: Option<OrderPlan>,
 ) -> Result<Manifest, IndexError> {
     let written = seeds.written;
     let mut seed_locations = 0u64;
@@ -328,6 +367,7 @@ fn finish_index(
         stored_seeds: seeds.totals.seeds,
         color_sets: seeds.totals.color_sets,
         seed_locations,
+        order,
     };
     written.append_manifest(&manifest.to_bytes()?)?;
     Ok(manifest)
@@ -345,8 +385,11 @@ struct Context {
     waiting: AtomicU64,
 }
 
-/// An entry's manifest record.
-type BuiltEntry = EntryRecord;
+/// An entry's manifest record and what its order needs besides its seeds.
+struct BuiltEntry {
+    record: EntryRecord,
+    n50: u64,
+}
 
 /// One entry per file: files run in parallel, in the order of `spread_by_size`. Threads read files
 /// ahead of the ones that index them, so these find small files in the page cache.
@@ -543,6 +586,8 @@ struct EntryBuilder<'a> {
     packed: PackedWriter,
     records: Vec<(u64, u32)>,
     batch: Batch,
+    /// Lengths of the contigs, for the N50 that ranks cluster leaders.
+    lengths: Vec<u64>,
 }
 
 impl<'a> EntryBuilder<'a> {
@@ -553,6 +598,7 @@ impl<'a> EntryBuilder<'a> {
             packed: PackedWriter::new(),
             records: Vec::new(),
             batch: Batch::default(),
+            lengths: Vec::new(),
         }
     }
 
@@ -561,6 +607,7 @@ impl<'a> EntryBuilder<'a> {
     fn add_contig(&mut self, name: &[u8], sequence: &[u8]) -> Result<Option<Batch>, IndexError> {
         let start = self.packed.bases();
         self.packed.add_contig(name, sequence)?;
+        self.lengths.push(sequence.len() as u64);
         let bin_bits = self.context.parameters.bin_bits;
         if u32::try_from(self.packed.bases() >> bin_bits).is_err() {
             return Err(IndexError::Input(
@@ -644,14 +691,16 @@ impl<'a> EntryBuilder<'a> {
             }
             None => None,
         };
-        Ok(EntryRecord {
+        let record = EntryRecord {
             name,
             contigs,
             bases,
             shortest_contig,
             sequence,
             seed_locations: 0,
-        })
+        };
+        let n50 = contig_n50(&mut self.lengths);
+        Ok(BuiltEntry { record, n50 })
     }
 }
 

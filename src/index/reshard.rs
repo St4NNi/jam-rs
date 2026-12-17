@@ -9,6 +9,7 @@ use super::index_file::{INDEX_FILE, INDEX_FORMAT_VERSION, IndexFile, ShardRecord
 use super::manifest::{
     FORMAT_VERSION, FileRecord, Manifest, Parameters, check_names, choose_bucket_bits, sha256_hex,
 };
+use super::order::OrderPlan;
 use super::seed_file::{ColorSetId, OverflowFilter, PinnedColors, SeedFile, check_parameters};
 use super::seed_writer::{SeedFileShape, StreamingSeedWriter};
 use super::sequence_file::{
@@ -1494,6 +1495,7 @@ fn write_shard(
         }
     }
     let seed_locations = entries.iter().map(|entry| entry.seed_locations).sum();
+    let order = composed_order(shards, part);
     let mut built_manifest: Option<Manifest> = None;
     let _etag = writer.finish_all(|meta| {
         let manifest = Manifest {
@@ -1510,12 +1512,25 @@ fn write_shard(
             stored_seeds: written_main + written_overflow,
             color_sets: color_sets_total,
             seed_locations,
+            order,
         };
         let bytes = manifest.to_bytes()?;
         built_manifest = Some(manifest);
         Ok(bytes)
     })?;
     Ok(built_manifest.expect("manifest built by finish_all"))
+}
+
+/// The order of an output shard: its entries keep their input order and the kept members of each
+/// input cluster; none when no input has an order.
+fn composed_order(shards: &[InputShard], part: &[EntrySource]) -> Option<OrderPlan> {
+    let plans: Vec<Option<&OrderPlan>> = (shards.iter())
+        .map(|shard| shard.manifest.order.as_ref())
+        .collect();
+    let sources: Vec<(usize, u32)> = (part.iter())
+        .map(|source| (source.shard, source.entry))
+        .collect();
+    (plans.iter().any(Option::is_some)).then(|| OrderPlan::compose(&plans, &sources))
 }
 
 fn build_active_inputs<'a>(shards: &'a [InputShard], part: &[EntrySource]) -> Vec<ActiveInput<'a>> {

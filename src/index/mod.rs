@@ -12,6 +12,7 @@ mod contig_table;
 mod copy;
 mod index_file;
 mod manifest;
+pub mod order;
 mod packed;
 mod pages;
 mod plan;

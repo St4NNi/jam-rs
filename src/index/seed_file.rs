@@ -30,7 +30,7 @@ pub fn tagged_key(overflow: bool, raw: u64) -> u64 {
 }
 
 pub(crate) const MAGIC: [u8; 16] = *b"jam open-closed\0";
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 /// Bytes of the seeds file header.
 pub const SEED_HEADER_BYTES: usize = 384;
 pub(crate) const HEADER_BYTES: u64 = SEED_HEADER_BYTES as u64;
@@ -3221,51 +3221,334 @@ fn check_sections(
     Ok(())
 }
 
-/// Appends a multi-entry color set (members ascending, distinct and below `entries`) in its file
-/// encoding: the count, then the gap before each member, all varints; or, only when that is
-/// shorter, a zero byte and a bitmap of one bit per entry of the shard, the lowest bit first.
+/// Leading value of a dense color set: a bitmap of one bit per entry follows.
+const BITMAP_TAG: u64 = 0;
+/// Leading value of a color set of runs of consecutive entries.
+const RUNS_TAG: u64 = 1;
+/// Leading value of a color set of spans, each whole, sparse, a complement or a local bitmap.
+const SPANS_TAG: u64 = 2;
+/// A gap list of `n` members leads with `n + GAPS_BASE`, which is above every other tag.
+const GAPS_BASE: u64 = 1;
+/// Member gaps up to which the spans encoding keeps a span open, tried in turn; on similarity
+/// ordered entries the larger one spans a cluster of up to 256 entries.
+const SPAN_GAPS: [u64; 2] = [8, 256];
+/// Span modes, in the low two bits of a span's length word.
+const SPAN_ALL: u64 = 0;
+const SPAN_SPARSE: u64 = 1;
+const SPAN_ABSENT: u64 = 2;
+const SPAN_BITMAP: u64 = 3;
+
+/// Appends a multi-entry color set (members ascending, distinct and below `entries`) in the
+/// shortest of its file encodings, ties to the first: a gap list, a bitmap of all entries, runs,
+/// or spans. Each starts with a varint that tells them apart; the encoding is exact.
 pub(crate) fn encode_color_set(members: &[u32], entries: u32, out: &mut Vec<u8>) {
-    let start = out.len();
-    let mut buffer = [0u8; 10];
-    let mut put = |value: u64| {
-        let used = value.encode_var(&mut buffer);
-        out.extend_from_slice(&buffer[..used]);
-    };
-    put(members.len() as u64);
-    let mut next = 0u64;
-    for &member in members {
-        put(u64::from(member) - next);
-        next = u64::from(member) + 1;
-    }
-    let dense = 1 + entries.div_ceil(8) as usize;
-    if dense < out.len() - start {
-        out.truncate(start);
-        out.resize(start + dense, 0);
+    let gaps = gap_list(members, &mut Sink::Measure(0));
+    let bitmap = 1 + entries.div_ceil(8) as usize;
+    let runs = run_list(members, &mut Sink::Measure(0));
+    let (spans, limit) = (SPAN_GAPS.iter())
+        .map(|&limit| (span_list(members, limit, &mut Sink::Measure(0)), limit))
+        .min_by_key(|&(length, _)| length)
+        .unwrap_or((usize::MAX, 0));
+    let shortest = gaps.min(bitmap).min(runs).min(spans);
+    let mut sink = Sink::Write(out);
+    if gaps == shortest {
+        gap_list(members, &mut sink);
+    } else if bitmap == shortest {
+        let start = out.len();
+        out.resize(start + bitmap, 0);
         for &member in members {
             out[start + 1 + member as usize / 8] |= 1 << (member % 8);
+        }
+    } else if runs == shortest {
+        run_list(members, &mut sink);
+    } else {
+        span_list(members, limit, &mut sink);
+    }
+}
+
+/// Where an encoding goes: only its length is counted, or its bytes are written.
+enum Sink<'a> {
+    Measure(usize),
+    Write(&'a mut Vec<u8>),
+}
+
+impl Sink<'_> {
+    #[inline]
+    fn put(&mut self, value: u64) {
+        match self {
+            Self::Measure(length) => *length += varint_len(value),
+            Self::Write(out) => {
+                let mut buffer = [0u8; 10];
+                let used = value.encode_var(&mut buffer);
+                out.extend_from_slice(&buffer[..used]);
+            }
+        }
+    }
+
+    /// Adds `bits` as `length` little-endian bytes.
+    fn bits(&mut self, length: usize, set: impl Iterator<Item = u64>) {
+        match self {
+            Self::Measure(total) => *total += length,
+            Self::Write(out) => {
+                let start = out.len();
+                out.resize(start + length, 0);
+                for bit in set {
+                    out[start + bit as usize / 8] |= 1 << (bit % 8);
+                }
+            }
+        }
+    }
+
+    fn length(&self) -> usize {
+        match self {
+            Self::Measure(length) => *length,
+            Self::Write(_) => 0,
         }
     }
 }
 
-/// Appends the members of a color set of a shard of `entries` entries to `out`, ascending; `None`
-/// when `bytes` are no valid encoding.
-fn decode_color_set(bytes: &[u8], entries: u64, out: &mut Vec<u32>) -> Option<()> {
-    if let Some((0, bitmap)) = bytes.split_first() {
-        return decode_bitmap(bitmap, entries, out);
-    }
-    let (count, mut at) = u64::decode_var(bytes)?;
-    if count < 2 || count > entries {
-        return None;
-    }
+/// Bytes of the varint of `value`.
+#[inline]
+fn varint_len(value: u64) -> usize {
+    (64 - (value | 1).leading_zeros()).div_ceil(7) as usize
+}
+
+/// The count plus `GAPS_BASE`, then the gap before each member.
+fn gap_list(members: &[u32], sink: &mut Sink<'_>) -> usize {
+    sink.put(members.len() as u64 + GAPS_BASE);
     let mut next = 0u64;
-    for _ in 0..count {
-        let (gap, used) = u64::decode_var(bytes.get(at..)?)?;
-        at += used;
-        let entry = next.checked_add(gap).filter(|entry| *entry < entries)?;
-        out.push(u32::try_from(entry).ok()?);
-        next = entry + 1;
+    for &member in members {
+        sink.put(u64::from(member) - next);
+        next = u64::from(member) + 1;
     }
-    (at == bytes.len()).then_some(())
+    sink.length()
+}
+
+/// The maximal runs of consecutive members: their count, then per run the gap after the last
+/// run, less one after the first, and the run length less one.
+fn run_list(members: &[u32], sink: &mut Sink<'_>) -> usize {
+    sink.put(RUNS_TAG);
+    let runs = members.chunk_by(|a, b| a + 1 == *b);
+    sink.put(runs.clone().count() as u64);
+    let mut next = 0u64;
+    for run in runs {
+        let start = u64::from(run[0]);
+        sink.put(start - next - u64::from(next > 0));
+        sink.put(run.len() as u64 - 1);
+        next = start + run.len() as u64;
+    }
+    sink.length()
+}
+
+/// Spans of members at most `limit` apart: their count, then per span the gap after the last span
+/// (less one after the first), its length less one over its mode, and its interior: none when
+/// whole, else the present or the absent entries, or one bit per interior entry.
+fn span_list(members: &[u32], limit: u64, sink: &mut Sink<'_>) -> usize {
+    sink.put(SPANS_TAG);
+    let spans = members.chunk_by(|a, b| u64::from(*b) - u64::from(*a) <= limit);
+    sink.put(spans.clone().count() as u64);
+    let mut next = 0u64;
+    for span in spans {
+        let first = u64::from(span[0]);
+        let length = u64::from(span[span.len() - 1]) - first + 1;
+        let interior = match span {
+            [_, interior @ .., _] => interior,
+            _ => &[],
+        };
+        let offsets = interior.iter().map(|&member| u64::from(member) - first);
+        let absent = length - span.len() as u64;
+        let mode = if absent == 0 {
+            SPAN_ALL
+        } else {
+            let count = interior.len() as u64;
+            let sparse = offset_list(offsets.clone(), count, &mut Sink::Measure(0));
+            let complement = absent_offsets(span, first);
+            let absent_bytes = offset_list(complement, absent - 1, &mut Sink::Measure(0));
+            let bitmap = (length - 2).div_ceil(8) as usize;
+            if sparse <= absent_bytes.min(bitmap) {
+                SPAN_SPARSE
+            } else if absent_bytes <= bitmap {
+                SPAN_ABSENT
+            } else {
+                SPAN_BITMAP
+            }
+        };
+        sink.put(first - next - u64::from(next > 0));
+        sink.put(((length - 1) << 2) | mode);
+        match mode {
+            SPAN_SPARSE => {
+                offset_list(offsets, interior.len() as u64, sink);
+            }
+            SPAN_ABSENT => {
+                offset_list(absent_offsets(span, first), absent - 1, sink);
+            }
+            SPAN_BITMAP => sink.bits((length - 2).div_ceil(8) as usize, offsets.map(|o| o - 1)),
+            _ => {}
+        }
+        next = first + length;
+    }
+    sink.length()
+}
+
+/// A count word, then the gap before each interior offset (from 1), as varints.
+fn offset_list(offsets: impl Iterator<Item = u64>, count: u64, sink: &mut Sink<'_>) -> usize {
+    sink.put(count);
+    let mut next = 1u64;
+    for offset in offsets {
+        sink.put(offset - next);
+        next = offset + 1;
+    }
+    sink.length()
+}
+
+/// The offsets from `first` of the entries of a span that are not members, ascending.
+fn absent_offsets(span: &[u32], first: u64) -> impl Iterator<Item = u64> + Clone + '_ {
+    span.windows(2).flat_map(move |pair| {
+        (u64::from(pair[0]) + 1..u64::from(pair[1])).map(move |entry| entry - first)
+    })
+}
+
+/// Appends the members of a color set of a shard of `entries` entries to `out`, ascending; `None`
+/// when `bytes` are no valid encoding of at least two members.
+fn decode_color_set(bytes: &[u8], entries: u64, out: &mut Vec<u32>) -> Option<()> {
+    let (tag, used) = u64::decode_var(bytes)?;
+    let mut reader = VarReader {
+        bytes,
+        at: used,
+        entries,
+    };
+    let first = out.len();
+    match tag {
+        BITMAP_TAG => return decode_bitmap(&bytes[used..], entries, out),
+        RUNS_TAG => reader.runs(out)?,
+        SPANS_TAG => reader.spans(out)?,
+        _ => reader.gaps(tag - GAPS_BASE, out)?,
+    }
+    (reader.at == bytes.len() && out.len() - first >= 2).then_some(())
+}
+
+/// Reads the varints of one color set and checks that its members ascend below `entries`.
+struct VarReader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    entries: u64,
+}
+
+impl VarReader<'_> {
+    #[inline]
+    fn next(&mut self) -> Option<u64> {
+        let (value, used) = u64::decode_var(self.bytes.get(self.at..)?)?;
+        self.at += used;
+        Some(value)
+    }
+
+    /// A count of at most `most`.
+    fn count(&mut self, most: u64) -> Option<u64> {
+        self.next().filter(|&count| count <= most)
+    }
+
+    fn gaps(&mut self, count: u64, out: &mut Vec<u32>) -> Option<()> {
+        if !(2..=self.entries).contains(&count) {
+            return None;
+        }
+        let mut next = 0u64;
+        for _ in 0..count {
+            let entry = next
+                .checked_add(self.next()?)
+                .filter(|&e| e < self.entries)?;
+            out.push(entry as u32);
+            next = entry + 1;
+        }
+        Some(())
+    }
+
+    fn runs(&mut self, out: &mut Vec<u32>) -> Option<()> {
+        let runs = self.count(self.entries)?;
+        let mut next = 0u64;
+        for _ in 0..runs {
+            let start = next.checked_add(self.next()?)? + u64::from(next > 0);
+            let end = start.checked_add(self.next()?)?.checked_add(1)?;
+            if end > self.entries {
+                return None;
+            }
+            out.extend(start as u32..end as u32);
+            next = end;
+        }
+        Some(())
+    }
+
+    fn spans(&mut self, out: &mut Vec<u32>) -> Option<()> {
+        let spans = self.count(self.entries)?;
+        let mut next = 0u64;
+        for _ in 0..spans {
+            let first = next.checked_add(self.next()?)? + u64::from(next > 0);
+            let word = self.next()?;
+            let length = (word >> 2).checked_add(1)?;
+            let end = first
+                .checked_add(length)
+                .filter(|&end| end <= self.entries)?;
+            let mode = word & 3;
+            if mode != SPAN_ALL && length < 3 {
+                return None;
+            }
+            match mode {
+                SPAN_ALL => out.extend(first as u32..end as u32),
+                SPAN_SPARSE => {
+                    out.push(first as u32);
+                    self.offsets(length, |offset| out.push((first + offset) as u32))?;
+                    out.push((end - 1) as u32);
+                }
+                SPAN_ABSENT => {
+                    let mut present = first;
+                    let count = self.count(length - 3)? + 1;
+                    let mut absent_at = 1u64;
+                    for _ in 0..count {
+                        let offset = absent_at.checked_add(self.next()?)?;
+                        if offset >= length - 1 {
+                            return None;
+                        }
+                        out.extend(present as u32..(first + offset) as u32);
+                        present = first + offset + 1;
+                        absent_at = offset + 1;
+                    }
+                    out.extend(present as u32..end as u32);
+                }
+                _ => {
+                    let bits = length - 2;
+                    let size = bits.div_ceil(8) as usize;
+                    let map = self.bytes.get(self.at..self.at + size)?;
+                    self.at += size;
+                    if bits % 8 != 0 && map[size - 1] >> (bits % 8) != 0 {
+                        return None;
+                    }
+                    out.push(first as u32);
+                    for (index, &byte) in map.iter().enumerate() {
+                        let mut byte = byte;
+                        while byte != 0 {
+                            let offset = (index * 8) as u64 + u64::from(byte.trailing_zeros()) + 1;
+                            out.push((first + offset) as u32);
+                            byte &= byte - 1;
+                        }
+                    }
+                    out.push((end - 1) as u32);
+                }
+            }
+            next = end;
+        }
+        Some(())
+    }
+
+    /// Reads a count and that many interior offsets of a span of `length` entries, ascending.
+    fn offsets(&mut self, length: u64, mut visit: impl FnMut(u64)) -> Option<()> {
+        let count = self.count(length - 2)?;
+        let mut next = 1u64;
+        for _ in 0..count {
+            let offset = next.checked_add(self.next()?).filter(|&o| o < length - 1)?;
+            visit(offset);
+            next = offset + 1;
+        }
+        Some(())
+    }
 }
 
 /// Appends the members of a dense color set, one bit per entry of `entries`, to `out`: at least
@@ -3921,17 +4204,32 @@ mod tests {
         bytes.split_off(1)
     }
 
-    /// The bitmap replaces the gaps only when it is strictly shorter, so a tie keeps the gaps.
-    #[test]
-    fn dense_only_shorter() {
-        for (entries, tie) in [(1_000, 125), (100, 13)] {
-            // Members 0, 1, 2 and on take a count byte and a zero gap byte each.
-            let gaps = encoded(&(0..tie).collect::<Vec<_>>(), entries);
-            let bitmap = encoded(&(0..=tie).collect::<Vec<_>>(), entries);
-            let length = 1 + entries.div_ceil(8) as usize;
-            assert_eq!((gaps[0], gaps.len()), (tie as u8, length));
-            assert_eq!((bitmap[0], bitmap.len()), (0, length));
+    /// The 0.11 encoding length: the count and gaps, or a bitmap when strictly shorter.
+    fn plain_length(members: &[u32], entries: u32) -> usize {
+        let mut gaps = varint_len(members.len() as u64);
+        let mut next = 0;
+        for &member in members {
+            gaps += varint_len(u64::from(member - next));
+            next = member + 1;
         }
+        gaps.min(1 + entries.div_ceil(8) as usize)
+    }
+
+    /// A later encoding replaces an earlier one only when it is strictly shorter, so a tie
+    /// between gaps and bitmap keeps the gaps.
+    #[test]
+    fn ties_keep_first() {
+        let gaps = encoded(&[0, 2], 16);
+        assert_eq!((gaps[0], gaps.len()), (3, 3));
+        let bitmap = encoded(&[0, 2, 4], 16);
+        assert_eq!((bitmap[0], bitmap.len()), (0, 3));
+        let run = encoded(&(10..300).collect::<Vec<_>>(), 1_000);
+        assert_eq!(run, [1, 1, 10, 0xa1, 0x02]);
+        // One cluster without six of its members takes a span and its absent offsets.
+        let mut cluster: Vec<u32> = (512..768).collect();
+        cluster.retain(|member| ![530, 531, 600, 650, 700, 720].contains(member));
+        let span = encoded(&cluster, 100_000);
+        assert_eq!((span[0], span.len()), (2, 13), "{span:?}");
     }
 
     /// Dense sets read back ascending across byte and word ends, up to the last entry in a
@@ -3951,8 +4249,9 @@ mod tests {
     fn dense_damage_rejected() {
         assert!(decode_color_set(&[0], 0, &mut Vec::new()).is_none());
         assert!(decode_color_set(&[1, 0], 100, &mut Vec::new()).is_none());
-        let bitmap = encoded(&(0..60).collect::<Vec<_>>(), 100);
-        assert_eq!(bitmap[0], 0);
+        let members: Vec<u32> = (0..100).filter(|member| member % 3 != 1).collect();
+        let bitmap = encoded(&members, 100);
+        assert_eq!((bitmap[0], bitmap.len()), (0, 14));
         let rejected = |bytes: &[u8]| decode_color_set(bytes, 100, &mut Vec::new()).is_none();
         assert!(rejected(&bitmap[..13]));
         assert!(rejected(&[&bitmap[..], &[0]].concat()));
@@ -3968,5 +4267,117 @@ mod tests {
         let mut two = Vec::new();
         decode_color_set(&few, 100, &mut two).unwrap();
         assert_eq!(two, [16, 34]);
+    }
+
+    /// Runs and spans past the last entry, spans too short for their mode, offsets outside their
+    /// span, stray bits, cut or longer bytes, and sets of one member are rejected.
+    #[test]
+    fn runs_spans_damage() {
+        let rejected = |bytes: &[u8]| decode_color_set(bytes, 100, &mut Vec::new()).is_none();
+        let accepted = |bytes: &[u8]| {
+            let mut out = Vec::new();
+            decode_color_set(bytes, 100, &mut out).map(|()| out)
+        };
+        assert_eq!(accepted(&[1, 1, 98, 1]), Some(vec![98, 99]));
+        assert!(rejected(&[1, 1, 99, 1]));
+        assert!(rejected(&[1, 1, 5, 0]));
+        assert!(rejected(&[1, 2, 5, 0, 0]));
+        assert!(rejected(&[1, 1, 5]));
+        // Spans: whole, sparse, complement and bitmap, each from entry 10 over 6 entries.
+        let span = |mode: u8, payload: &[u8]| [&[2, 1, 10, (5 << 2) | mode][..], payload].concat();
+        assert_eq!(accepted(&span(0, &[])), Some((10..16).collect()));
+        assert_eq!(accepted(&span(1, &[1, 2])), Some(vec![10, 13, 15]));
+        assert_eq!(accepted(&span(2, &[1, 0, 2])), Some(vec![10, 12, 13, 15]));
+        assert_eq!(accepted(&span(3, &[0b1001])), Some(vec![10, 11, 14, 15]));
+        assert!(rejected(&span(1, &[1, 4])));
+        assert!(rejected(&span(1, &[5, 0, 0, 0, 0, 0])));
+        assert!(rejected(&span(2, &[4, 0, 0, 0, 0, 0])));
+        assert!(rejected(&span(2, &[0, 4])));
+        assert!(rejected(&span(3, &[0b1_0000])));
+        assert!(rejected(&span(3, &[])));
+        assert!(rejected(&[&span(0, &[])[..], &[0]].concat()));
+        assert!(rejected(&[2, 1, 10, 1 << 2 | 1, 0]));
+        assert!(rejected(&[2, 1, 95, 5 << 2]));
+        assert!(rejected(&[2, 1, 10, 0]));
+        assert!(rejected(&[3, 5]));
+    }
+
+    /// Every encoding decodes back exactly, for sparse, dense, clustered and random sets, also
+    /// at the first and last entries.
+    #[test]
+    fn color_sets_exact() {
+        use rand::RngExt;
+        let mut random = crate::test_support::rng(0xc0105);
+        for entries in [2u32, 3, 9, 100, 1_000, 70_000] {
+            let mut sets: Vec<Vec<u32>> = vec![
+                vec![0, entries - 1],
+                (0..entries).collect(),
+                (0..entries).step_by(2).chain([entries - 1]).collect(),
+            ];
+            for _ in 0..300 {
+                let density = [0.001, 0.01, 0.2, 0.6, 0.97][random.random_range(0..5)];
+                let start = random.random_range(0..entries);
+                let end = random.random_range(start..=entries);
+                let mut set: Vec<u32> = (start..end)
+                    .filter(|_| random.random_bool(density))
+                    .collect();
+                if random.random_bool(0.3) {
+                    set.extend((0..entries).filter(|_| random.random_bool(0.001)));
+                }
+                set.sort_unstable();
+                set.dedup();
+                sets.push(set);
+            }
+            for set in sets.iter_mut() {
+                set.sort_unstable();
+                set.dedup();
+                if set.len() >= 2 {
+                    encoded(set, entries);
+                }
+            }
+        }
+    }
+
+    /// On similarity ordered clusters the encodings take a small part of the 0.11 bytes, and on
+    /// diverse sets they never take more.
+    #[test]
+    fn clonal_sets_shrink() {
+        use rand::RngExt;
+        let mut random = crate::test_support::rng(0xc0106);
+        let (clusters, size) = (16u32, 256u32);
+        let entries = clusters * size;
+        let (mut plain, mut adaptive) = (0usize, 0usize);
+        for _ in 0..4_000 {
+            let first = random.random_range(0..clusters);
+            let (span, present) = match random.random_range(0..10) {
+                0..6 => (1, 0.97),
+                6..8 => (random.random_range(2..4).min(clusters - first), 0.95),
+                _ => (1, 0.5),
+            };
+            let set: Vec<u32> = (first * size..(first + span) * size)
+                .filter(|_| random.random_bool(present))
+                .collect();
+            if set.len() >= 2 {
+                plain += plain_length(&set, entries);
+                adaptive += encoded(&set, entries).len();
+            }
+        }
+        let ratio = plain as f64 / adaptive as f64;
+        eprintln!("clonal color sets: {plain} -> {adaptive} bytes, {ratio:.2}x");
+        assert!(ratio >= 4.0, "{ratio:.2}x");
+        let (mut plain, mut adaptive) = (0usize, 0usize);
+        for _ in 0..4_000 {
+            let mut set: Vec<u32> = (0..random.random_range(2..40))
+                .map(|_| random.random_range(0..100_000))
+                .collect();
+            set.sort_unstable();
+            set.dedup();
+            if set.len() >= 2 {
+                plain += plain_length(&set, 100_000);
+                adaptive += encoded(&set, 100_000).len();
+            }
+        }
+        eprintln!("diverse color sets: {plain} -> {adaptive} bytes");
+        assert!(adaptive <= plain, "{plain} -> {adaptive}");
     }
 }
