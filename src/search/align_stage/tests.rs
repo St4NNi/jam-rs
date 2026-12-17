@@ -718,7 +718,6 @@ fn stop_between_windows() {
             },
             None,
             None,
-            false,
         )
     });
     assert!(matches!(
@@ -893,7 +892,6 @@ fn kept_lists_charged_same() {
             },
             Some(kept),
             None,
-            false,
         );
         let passed = tried.err().and_then(|error| error.passed_limit());
         assert!(matches!(passed, Some((Limit::WindowBases, _))));
@@ -929,7 +927,6 @@ fn kept_lists_charged_same() {
             },
             Some(&mut kept),
             None,
-            false,
         );
         let fresh = fresh(&located, &config);
         assert_eq!(again.is_ok(), fresh.is_ok(), "{limit} of {total}");

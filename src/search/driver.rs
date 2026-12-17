@@ -1930,15 +1930,8 @@ impl<'a> Searcher<'a> {
             },
             kept,
             request.cache,
-            self.clustered(located.entry),
         );
         self.conclude(aligned, packed, located, request, worker)
-    }
-
-    /// Whether a cluster stores `entry`, in the contig order of the cluster.
-    fn clustered(&self, entry: u32) -> bool {
-        let entries = &self.shard.manifest().entries;
-        (entries.get(entry as usize)).is_some_and(|record| record.cluster.is_some())
     }
 
     /// As `align`, where contigs of equal complete input to contigs aligned before in the search
@@ -1963,8 +1956,7 @@ impl<'a> Searcher<'a> {
             workspace: &self.workspace,
             control: request.control,
         };
-        let clustered = self.clustered(located.entry);
-        match align_shared_entry(&entry, request.cache, reuse, defer, clustered) {
+        match align_shared_entry(&entry, request.cache, reuse, defer) {
             Ok(None) => Ok(None),
             Ok(Some(aligned)) => {
                 (self.conclude(Ok(aligned), packed, located, request, worker)).map(Some)
@@ -2101,7 +2093,6 @@ impl Searcher<'_> {
                 },
                 kept,
                 None,
-                self.clustered(located.entry),
             );
             let aligned = match aligned {
                 Ok(aligned) => aligned,

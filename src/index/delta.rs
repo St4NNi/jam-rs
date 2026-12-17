@@ -20,11 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const MAGIC: [u8; 16] = *b"jam-rs delta seq";
-/// Version 2 tiles may hold one code per base, and the tile index lists `INDEX_BASES` member
-/// bases each; version 1 files, indexed per tile, read alike.
-const VERSION: u32 = 2;
-/// Member bases that one list of the tile index of a version 2 file covers: a short window reads
-/// the reference tiles of the pieces near it, not of all pieces in its tile.
+const VERSION: u32 = 1;
+/// Member bases that one list of the tile index covers: a short window reads the reference tiles
+/// of the pieces near it, not of all pieces in its tile.
 const INDEX_BASES: u64 = 4_096;
 /// Magic, version, the stored bytes of the directory block and four reserved bytes.
 const HEADER_BYTES: u64 = 32;
@@ -118,6 +116,14 @@ pub(crate) trait Members: Sync {
         index: usize,
         visit: impl FnOnce(EntryContigs<'_>) -> Result<T, IndexError>,
     ) -> Result<T, IndexError>;
+    /// Input contig index of each stored contig of the representative, when reordered.
+    fn rep_order(&self) -> &[u32] {
+        &[]
+    }
+    /// Input contig index of each stored contig of member `index`, when reordered.
+    fn member_order(&self, _index: usize) -> &[u32] {
+        &[]
+    }
 }
 
 impl Members for [EntryContigs<'_>] {
@@ -173,7 +179,8 @@ pub(crate) fn encode_cluster<M: Members + ?Sized>(
     options: &DeltaOptions,
 ) -> Result<EncodedCluster, IndexError> {
     options.validate()?;
-    let rep_meta = pack_meta(rep)?;
+    let mut rep_meta = pack_meta(rep)?;
+    rep_meta.input_order = members.rep_order().to_vec();
     let tile = options.tile_for(decode_table(&rep_meta)?.bases() + members.bases());
     let mut reference = Reference::new(rep, seeder)?;
     let rep_bases = reference.length();
@@ -243,12 +250,13 @@ pub(crate) fn encode_cluster<M: Members + ?Sized>(
         }
     }
     let mut entries = vec![rep_meta];
-    for (draft, (literal, member_stats)) in drafts.into_iter().zip(finished) {
+    for (at, (mut draft, (literal, member_stats))) in drafts.into_iter().zip(finished).enumerate() {
         body.extend_from_slice(&literal);
         stats.literal_bytes += literal.len() as u64;
         stats.pieces += member_stats.pieces;
         stats.exact_pieces += member_stats.exact_pieces;
         stats.literal_bases += member_stats.literal_bases;
+        draft.meta.input_order = members.member_order(at).to_vec();
         entries.push(draft.meta);
     }
     let directory = Directory {
@@ -277,8 +285,6 @@ pub(crate) fn encode_cluster<M: Members + ?Sized>(
 pub(crate) struct ClusterSequence {
     source: Arc<dyn ReadAt>,
     tile: u64,
-    /// Member bases per list of the tile index.
-    index: u64,
     group: usize,
     groups: usize,
     /// Bases of the shared reference.
@@ -340,8 +346,7 @@ impl ClusterSequence {
         let mut header = [0u8; HEADER_BYTES as usize];
         source.read_exact_at(0, &mut header)?;
         let wrong = || IndexError::format("cluster sequence layout");
-        let version = u32::from_le_bytes(header[16..20].try_into().map_err(|_| wrong())?);
-        if header[..16] != MAGIC || !(1..=VERSION).contains(&version) {
+        if header[..16] != MAGIC || header[16..20] != VERSION.to_le_bytes() {
             return Err(IndexError::format("not a cluster sequence of this version"));
         }
         let stored = u64::from_le_bytes(header[20..28].try_into().map_err(|_| wrong())?);
@@ -353,14 +358,14 @@ impl ClusterSequence {
         source.read_exact_at(HEADER_BYTES, &mut block)?;
         let encoded = decode_block(&block, BLOCK_LIMIT)?;
         let directory: Directory = postcard::from_bytes(&encoded).map_err(layout_error)?;
-        Self::layout(source, directory, (body_at, version))
+        Self::layout(source, directory, body_at)
     }
 
     /// Checks the directory against the tables and places every stored block after `body_at`.
     fn layout(
         source: Arc<dyn ReadAt>,
         directory: Directory,
-        (body_at, version): (u64, u32),
+        body_at: u64,
     ) -> Result<Self, IndexError> {
         let wrong = || IndexError::format("cluster sequence layout");
         let options = DeltaOptions {
@@ -371,7 +376,6 @@ impl ClusterSequence {
         };
         options.validate()?;
         let tile = u64::from(directory.tile_bases);
-        let index = if version >= 2 { INDEX_BASES } else { tile };
         let tables = (directory.entries.iter())
             .map(|entry| decode_table(entry).map(Arc::new))
             .collect::<Result<Vec<_>, _>>()?;
@@ -413,10 +417,14 @@ impl ClusterSequence {
                 end = start + length;
             }
             starts.push(total);
-            let member_tiles = table.bases().div_ceil(index) as usize;
+            let member_tiles = table.bases().div_ceil(INDEX_BASES) as usize;
             let tiles_ok = (entry.tiles.iter().flatten()).all(|&t| (t as usize) < tiles);
+            let order_ok = entry.input_order.is_empty()
+                || (entry.input_order.len() == table.contig_count()
+                    && (entry.input_order.iter()).all(|&at| (at as usize) < table.contig_count()));
             if entry.literal_tiles.len() as u64 != total.div_ceil(tile)
                 || !tiles_ok
+                || !order_ok
                 || (entry.tiles.len() != member_tiles && !entry.tiles.is_empty())
             {
                 return Err(wrong());
@@ -431,7 +439,6 @@ impl ClusterSequence {
         Ok(Self {
             source,
             tile,
-            index,
             group,
             groups,
             reference: directory.reference,
@@ -453,6 +460,11 @@ impl ClusterSequence {
     /// The contig table of an entry.
     pub(crate) fn table(&self, entry: usize) -> Result<&Arc<ContigTable>, IndexError> {
         (self.tables.get(entry)).ok_or_else(|| IndexError::NoEntry(entry as u32))
+    }
+
+    /// Input contig index of each stored contig of `entry` when reordered; empty otherwise.
+    pub(crate) fn contig_order(&self, entry: usize) -> &[u32] {
+        (self.entries.get(entry)).map_or(&[], |meta| meta.input_order.as_slice())
     }
 
     /// The source of the cluster file, which its stored ranges are offsets into.
@@ -668,9 +680,9 @@ impl ClusterSequence {
             return blocks;
         }
         let group = (entry - 1) / self.group;
-        let (tiles, index) = (&self.entries[entry].tiles, self.index);
-        for k in range.start / index..=(range.end - 1) / index {
-            let part = range.start.max(k * index)..range.end.min((k + 1) * index);
+        let tiles = &self.entries[entry].tiles;
+        for k in range.start / INDEX_BASES..=(range.end - 1) / INDEX_BASES {
+            let part = range.start.max(k * INDEX_BASES)..range.end.min((k + 1) * INDEX_BASES);
             if self.literal_holds(entry, &part) {
                 continue;
             }
@@ -950,12 +962,13 @@ struct EntryMeta {
     table: Vec<u8>,
     runs_offset: u64,
     names: Vec<u8>,
-    /// Per `INDEX_BASES` member bases (per tile in version 1), the reference tiles their pieces
-    /// use, ascending.
+    /// Per `INDEX_BASES` member bases, the reference tiles their pieces use, ascending.
     tiles: Vec<Vec<u32>>,
     /// Literal spans in entry coordinates, ascending and disjoint: start and length.
     literals: Vec<(u64, u64)>,
     literal_tiles: Vec<u32>,
+    /// Input contig index of each stored contig when reordered; empty in input order.
+    input_order: Vec<u32>,
 }
 
 /// The directory block: layout settings, stored bytes of every block, and the entries.

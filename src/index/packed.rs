@@ -482,6 +482,14 @@ impl PackedSequence {
         self.table.bases()
     }
 
+    /// Input contig index of each stored contig when reordered; empty in input order.
+    pub(crate) fn contig_order(&self) -> &[u32] {
+        match &self.cluster {
+            Some(member) => member.cluster.contig_order(member.local),
+            None => &[],
+        }
+    }
+
     /// Contigs of the entry.
     pub fn contig_count(&self) -> usize {
         self.table.contig_count()

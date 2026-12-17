@@ -440,6 +440,7 @@ fn encode_members<'a>(
     let rep_bases = rep.bases.len() as u64;
     let others = PieceMembers {
         paths: &paths[1..],
+        rep_order: orders[0],
         orders: &orders[1..],
         bases: bases - rep_bases,
     };
@@ -466,6 +467,7 @@ fn ordered<'a>(
 /// Pass 1 when the encode asks for them, with their stored contig orders and their bases.
 struct PieceMembers<'a> {
     paths: &'a [PathBuf],
+    rep_order: Option<&'a [u32]>,
     orders: &'a [Option<&'a [u32]>],
     bases: u64,
 }
@@ -486,6 +488,14 @@ impl Members for PieceMembers<'_> {
     ) -> Result<T, IndexError> {
         let piece = PieceContigs::read(&self.paths[index])?;
         visit(&ordered(piece.contigs(), self.orders[index]))
+    }
+
+    fn rep_order(&self) -> &[u32] {
+        self.rep_order.unwrap_or_default()
+    }
+
+    fn member_order(&self, index: usize) -> &[u32] {
+        self.orders[index].unwrap_or_default()
     }
 }
 
