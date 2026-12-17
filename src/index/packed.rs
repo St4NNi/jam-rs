@@ -1441,7 +1441,12 @@ fn unpack_2bit_slice_scalar(packed: &[u8], first_byte: u64, range: Range<u64>, o
 
 /// Unpacks 2-bit bases for `range` from `packed` (which starts at packed byte `first_byte`) into
 /// `out`, dispatching the byte-aligned middle to AVX2 on x86_64 when available.
-fn unpack_2bit_slice(packed: &[u8], first_byte: u64, range: Range<u64>, out: &mut Vec<u8>) {
+pub(super) fn unpack_2bit_slice(
+    packed: &[u8],
+    first_byte: u64,
+    range: Range<u64>,
+    out: &mut Vec<u8>,
+) {
     if range.is_empty() {
         return;
     }

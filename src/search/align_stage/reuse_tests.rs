@@ -252,9 +252,15 @@ fn drafts_compare(count: usize, length: usize) {
     let input_shard = Shard::open(&input).unwrap();
     let similar_shard = Shard::open(&similar).unwrap();
     assert!(!similar_shard.manifest().clusters.is_empty());
+    let repeats: usize = std::env::var("JAM_TIMING_REPEATS").map_or(1, |n| n.parse().unwrap());
     for query in [operon.clone(), reverse_complement(&operon)] {
-        let (expected, plain, plain_counts) = named_search(&input_shard, &query);
-        let (events, clustered, counts) = named_search(&Shard::open(&similar).unwrap(), &query);
+        let (expected, mut plain, plain_counts) = named_search(&input_shard, &query);
+        let (events, mut clustered, counts) = named_search(&Shard::open(&similar).unwrap(), &query);
+        // Repeats take the fastest of each, a fresh open of the clustered shard every time.
+        for _ in 1..repeats {
+            plain = plain.min(named_search(&input_shard, &query).1);
+            clustered = clustered.min(named_search(&Shard::open(&similar).unwrap(), &query).1);
+        }
         let found = (events.values())
             .filter(|list| (list.iter()).any(|text| text.starts_with("Confirmed")))
             .count();
