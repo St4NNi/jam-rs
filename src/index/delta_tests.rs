@@ -199,10 +199,22 @@ fn repeats_literals_exact() {
         one_contig("duplicated", duplicated),
         one_contig("unrelated", unrelated),
     ];
-    let stats = round_trip(&rep, &members, &DeltaOptions::default());
+    let literal = DeltaOptions {
+        min_novel: u32::MAX,
+        ..DeltaOptions::default()
+    };
+    let stats = round_trip(&rep, &members, &literal);
     // The novel and unrelated bases are literal, but for bases an extension matches by chance.
     assert!(stats.literal_bases >= 34_900, "{stats:?}");
     assert!(stats.literal_bases <= 40_000, "{stats:?}");
+    assert_eq!(stats.novel_bases, 0);
+    // By default they join the shared reference instead.
+    let shared = round_trip(&rep, &members, &DeltaOptions::default());
+    assert!(shared.literal_bases < 1_000, "{shared:?}");
+    assert!(
+        (34_000..=40_000).contains(&shared.novel_bases),
+        "{shared:?}"
+    );
 }
 
 #[test]
@@ -367,4 +379,206 @@ fn edits_rebuild_exactly() {
         unpack_codes(&pack_codes(&[3, 1, 0, 2, 1]), 5),
         [3, 1, 0, 2, 1]
     );
+}
+
+/// Hints pad windows past the entry end: planning cuts them there instead of asking for a tile
+/// past the last one, for the representative and for members.
+#[test]
+fn plan_past_end() {
+    let rep_bases = representative(19, 60_000);
+    let rep = one_contig("rep", rep_bases.clone());
+    let mut member = rep_bases.clone();
+    substitute(&mut member, 0.001, &mut rng(20));
+    let members = [one_contig("member", member)];
+    let rep_view = borrowed(&rep);
+    let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
+    let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
+    let options = DeltaOptions::default();
+    let encoded = encode_cluster(&rep_view, &member_views, &seeder(), &options).unwrap();
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    for entry in 0..2 {
+        let whole = cluster.plan_reads(&[(entry, 0..60_000)]);
+        assert!(!cluster.plan_reads(&[(entry, 50_000..120_000)]).is_empty());
+        assert_eq!(cluster.plan_reads(&[(entry, 0..u64::MAX)]), whole);
+        assert!(cluster.plan_reads(&[(entry, 60_000..90_000)]).is_empty());
+        assert!(cluster.plan_reads(&[(entry, 70_000..80_000)]).is_empty());
+    }
+    assert!(cluster.plan_reads(&[(2, 0..10)]).is_empty());
+}
+
+/// Literal streams of exact tile multiples, single bases at every tile edge, empty ranges and the
+/// last base of the entry read back exactly.
+#[test]
+fn tile_multiple_literals() {
+    for min_novel in [u32::MAX, 256] {
+        multiple_literals(min_novel);
+    }
+}
+
+fn multiple_literals(min_novel: u32) {
+    let tile = 1_024u64;
+    let options = DeltaOptions {
+        tile_bases: tile as u32,
+        min_novel,
+        ..DeltaOptions::default()
+    };
+    let mut random = rng(21);
+    let rep_bases = random_bases(&mut random, 3 * tile as usize);
+    let rep = one_contig("rep", rep_bases.clone());
+    let unrelated = random_bases(&mut random, 2 * tile as usize);
+    let draft = vec![
+        (b"a".to_vec(), random_bases(&mut random, tile as usize)),
+        (b"b".to_vec(), rep_bases[..2 * tile as usize].to_vec()),
+        (b"c".to_vec(), random_bases(&mut random, tile as usize - 1)),
+        (b"d".to_vec(), Vec::new()),
+    ];
+    let members = vec![one_contig("unrelated", unrelated.clone()), draft.clone()];
+    let stats = round_trip(&rep, &members, &options);
+    let stored = stats.literal_bases + stats.novel_bases;
+    assert!(stored >= 4 * tile - 1, "{stats:?}");
+    let rep_view = borrowed(&rep);
+    let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
+    let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
+    let encoded = encode_cluster(&rep_view, &member_views, &seeder(), &options).unwrap();
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    let mut out = Vec::new();
+    let joined: Vec<u8> = draft.iter().flat_map(|(_, bases)| bases.clone()).collect();
+    let expected = [rep_bases.clone(), unrelated, joined];
+    for (entry, bases) in expected.iter().enumerate() {
+        let length = bases.len() as u64;
+        let edges = (0..=length / tile).map(|k| k * tile);
+        for at in edges.flat_map(|edge| [edge.saturating_sub(1), edge]) {
+            let range = at.min(length)..(at + 1).min(length);
+            cluster.read_bases(entry, range.clone(), &mut out).unwrap();
+            assert!(out[..] == bases[range.start as usize..range.end as usize]);
+        }
+        cluster.read_bases(entry, length..length, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert!(cluster.read_bases(entry, 0..length + 1, &mut out).is_err());
+    }
+}
+
+/// Accessory contigs that the representative lacks and many members share, in one batch and
+/// across batches, join the shared reference once: later members copy them.
+#[test]
+fn shared_accessory_once() {
+    let mut random = rng(22);
+    let core = random_bases(&mut random, 30_000);
+    let rep = one_contig("rep", core.clone());
+    let plasmid = random_bases(&mut random, 12_000);
+    let members: Vec<Entry> = (0..40)
+        .map(|index| {
+            let mut bases = core.clone();
+            substitute(&mut bases, 0.0005, &mut random);
+            let mut carried = plasmid.clone();
+            substitute(&mut carried, 0.0005, &mut random);
+            if index % 2 == 1 {
+                carried = reverse_complement(&carried);
+            }
+            vec![
+                (format!("m{index}").into_bytes(), bases),
+                (format!("p{index}").into_bytes(), carried),
+            ]
+        })
+        .collect();
+    let shared = round_trip(&rep, &members, &DeltaOptions::default());
+    let literal = DeltaOptions {
+        min_novel: u32::MAX,
+        ..DeltaOptions::default()
+    };
+    let separate = round_trip(&rep, &members, &literal);
+    let total =
+        |s: &ClusterStats| s.directory_bytes + s.rep_bytes + s.slice_bytes + s.literal_bytes;
+    eprintln!("accessory: shared {shared:?}, literal {separate:?}");
+    assert!(shared.novel_bases <= 13_000, "{shared:?}");
+    assert!(shared.literal_bases < 2_000, "{shared:?}");
+    assert!(
+        total(&shared) * 5 < total(&separate),
+        "{shared:?} {separate:?}"
+    );
+}
+
+/// Circular plasmids cut at other places map both parts onto the representative.
+#[test]
+fn rotated_plasmids_exact() {
+    let mut random = rng(23);
+    let ring = random_bases(&mut random, 9_700);
+    let rep = one_contig("rep", ring.clone());
+    let members: Vec<Entry> = (0..12)
+        .map(|index| {
+            let cut = random.random_range(100..9_600);
+            let mut rotated = [&ring[cut..], &ring[..cut]].concat();
+            substitute(&mut rotated, 0.001, &mut random);
+            if index % 3 == 0 {
+                rotated = reverse_complement(&rotated);
+            }
+            one_contig(&format!("rotated_{index}"), rotated)
+        })
+        .collect();
+    let stats = round_trip(&rep, &members, &DeltaOptions::default());
+    assert!(
+        stats.literal_bases + stats.novel_bases < 12 * 200,
+        "{stats:?}"
+    );
+    let raw = 13 * 9_700 / 4;
+    let stored = stats.rep_bytes + stats.slice_bytes + stats.literal_bytes;
+    assert!(stored * 6 < raw, "{stats:?}");
+}
+
+/// Windows of exact clones, forward and reverse complemented and across a tile edge, copy the
+/// reference and equal keys read equal bases; windows with a change or an N run copy nothing.
+#[test]
+fn exact_spans_copy() {
+    let tile = 4_096u64;
+    let options = DeltaOptions {
+        tile_bases: tile as u32,
+        ..DeltaOptions::default()
+    };
+    let mut random = rng(24);
+    let rep_bases = random_bases(&mut random, 20_000);
+    let rep = one_contig("rep", rep_bases.clone());
+    let mut changed = rep_bases.clone();
+    changed[9_000] = if changed[9_000] == b'A' { b'C' } else { b'A' };
+    let mut gapped = rep_bases.clone();
+    gapped[2_000..2_010].fill(b'N');
+    let members = [
+        one_contig("clone", rep_bases.clone()),
+        one_contig("flipped", reverse_complement(&rep_bases)),
+        one_contig("changed", changed),
+        one_contig("gapped", gapped),
+    ];
+    let rep_view = borrowed(&rep);
+    let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
+    let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
+    let encoded = encode_cluster(&rep_view, &member_views, &seeder(), &options).unwrap();
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    let span = |entry: usize, range: Range<u64>| cluster.exact_span(entry, range).unwrap();
+    let forward = |start, end| {
+        let reverse = false;
+        Some(ExactSpan {
+            reverse,
+            start,
+            end,
+        })
+    };
+    for window in [1_000..3_000, 3_000..9_500, 0..20_000, 19_999..20_000] {
+        let expected = forward(window.start, window.end);
+        assert_eq!(span(0, window.clone()), expected);
+        assert_eq!(span(1, window.clone()), expected, "{window:?}");
+        let flipped = 20_000 - window.end..20_000 - window.start;
+        let reverse = span(2, flipped.clone()).unwrap();
+        assert!(reverse.reverse && reverse.start == window.start && reverse.end == window.end);
+        let mut bases = Vec::new();
+        cluster.read_bases(2, flipped, &mut bases).unwrap();
+        assert!(
+            bases == reverse_complement(&rep_bases[window.start as usize..window.end as usize])
+        );
+    }
+    assert_eq!(span(3, 8_000..10_000), None);
+    assert_eq!(span(3, 1_000..3_000), forward(1_000, 3_000));
+    assert_eq!(span(4, 1_000..3_000), None);
+    // The N run changes the first tile's piece, so only windows past that tile copy.
+    assert_eq!(span(4, 3_000..5_000), None);
+    assert_eq!(span(4, 5_000..7_000), forward(5_000, 7_000));
+    assert_eq!(span(1, 5..5), None);
 }

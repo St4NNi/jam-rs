@@ -6,7 +6,7 @@
 use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use super::contig_table::{ContigTable, Run};
-use super::delta::ClusterSequence;
+use super::delta::{ClusterSequence, ExactKey};
 use crate::seeds::base_code;
 use crate::storage::{ReadAt, ReadCost, will_need_ranges};
 use rayon::prelude::*;
@@ -141,11 +141,6 @@ impl PackedWriter {
     /// Bases of the shortest contig added so far (0 when no contig has been added).
     pub fn shortest_contig(&self) -> u64 {
         self.shortest
-    }
-
-    /// The packed bases so far, four per byte with the first base lowest; other bytes are A.
-    pub(crate) fn packed_bytes(&self) -> &[u8] {
-        &self.packed
     }
 
     /// Every contig name so far, each followed by a line feed.
@@ -297,9 +292,13 @@ pub(crate) fn decode_block(
     }
     match body.split_last() {
         Some((&BLOCK_RAW, bytes)) if bytes.len() <= limit => Ok(bytes.into()),
-        Some((&BLOCK_ZSTD, bytes)) => zstd::bulk::decompress(bytes, limit)
-            .map(Into::into)
-            .map_err(|_| IndexError::format("stored block")),
+        Some((&BLOCK_ZSTD, bytes)) => {
+            // The frame records its size; a buffer of `limit` would reserve up to 1 GiB per block.
+            let size = zstd::bulk::Decompressor::upper_bound(bytes).map_or(limit, |s| s.min(limit));
+            zstd::bulk::decompress(bytes, size)
+                .map(Into::into)
+                .map_err(|_| IndexError::format("stored block"))
+        }
         _ => Err(IndexError::format("stored block")),
     }
 }
@@ -790,6 +789,26 @@ impl PackedSequence {
         result
     }
 
+    /// Where windows `spans` (contig coordinates) of a contig copy the shared reference of its
+    /// cluster without a change, found without reading bases: equal keys hold equal bases.
+    /// `None` for a packed entry and when any window differs.
+    pub(crate) fn exact_key(&self, contig: usize, spans: &[Range<u64>]) -> Option<ExactKey> {
+        let member = self.cluster.as_ref()?;
+        let start = self.contig_range(contig).ok()?.start;
+        let copies = (spans.iter())
+            .map(|span| {
+                let range = start + span.start..start + span.end;
+                member
+                    .cluster
+                    .exact_span(member.local, range)
+                    .ok()
+                    .flatten()
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let cluster = member.cluster.id();
+        Some(ExactKey { cluster, copies })
+    }
+
     /// Replaces `out` with bases `range` of a contig (contig coordinates) as upper case ASCII.
     pub fn read(
         &self,
@@ -1102,10 +1121,23 @@ fn read_cold(blocks: &mut [ColdBlock<'_>]) -> Result<(), IndexError> {
 /// Bases packed four per byte (other bytes as A) into blocks of a packed sequence, each with its
 /// CRC-32, so a cluster entry lends its windows to the same 2-bit comparisons.
 fn packed_blocks(bases: &[u8]) -> Vec<Arc<[u8]>> {
+    let mut packed = Vec::with_capacity(bases.len().div_ceil(4));
+    let mut at = 0;
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        while at + 32 <= bases.len() {
+            // SAFETY: `has_avx2()` was verified above, and `at` is a multiple of four bases.
+            let consumed = unsafe { pack_clean_avx2(&bases[at..], &mut packed) };
+            if consumed == 0 {
+                break;
+            }
+            at += consumed;
+        }
+    }
     let code = |byte: u8| base_code(byte).unwrap_or(0);
-    let packed: Vec<u8> = (bases.chunks(4))
-        .map(|quad| (quad.iter().enumerate()).fold(0, |byte, (at, &b)| byte | code(b) << (2 * at)))
-        .collect();
+    packed.extend((bases[at..].chunks(4)).map(|quad| {
+        (quad.iter().enumerate()).fold(0, |byte, (at, &b)| byte | code(b) << (2 * at))
+    }));
     (packed.chunks(BLOCK_DATA as usize))
         .map(|data| [data, &crc32fast::hash(data).to_le_bytes()].concat().into())
         .collect()
@@ -1437,7 +1469,12 @@ fn unpack_2bit_slice_scalar(packed: &[u8], first_byte: u64, range: Range<u64>, o
 
 /// Unpacks 2-bit bases for `range` from `packed` (which starts at packed byte `first_byte`) into
 /// `out`, dispatching the byte-aligned middle to AVX2 on x86_64 when available.
-fn unpack_2bit_slice(packed: &[u8], first_byte: u64, range: Range<u64>, out: &mut Vec<u8>) {
+pub(super) fn unpack_2bit_slice(
+    packed: &[u8],
+    first_byte: u64,
+    range: Range<u64>,
+    out: &mut Vec<u8>,
+) {
     if range.is_empty() {
         return;
     }

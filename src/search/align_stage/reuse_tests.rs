@@ -3,12 +3,15 @@
 // SPDX-License-Identifier: MIT
 
 use super::ReuseCounts;
-use crate::index::Shard;
+use crate::index::order::EntryOrder;
+use crate::index::{Shard, build_shard};
 use crate::search::{DropReason, EntryEvent, SearchConfig, SearchStage, Searcher};
 use crate::seeds::reverse_complement;
 use crate::test_support::{
-    diverged, random_bases, rng, search_config, search_with, test_shard, without_times,
+    build_options, diverged, random_bases, rng, search_config, search_with, test_shard,
+    with_substitutions, without_times, write_entries,
 };
+use rand::RngExt;
 use std::collections::BTreeMap;
 
 /// Stage 3 on four threads with `flank` bases around each candidate bin.
@@ -145,4 +148,178 @@ fn growing_windows_parity() {
     let (counts, events) = parity(&shard, &query, &config(500));
     assert_eq!(confirmed(&events), 6);
     assert_eq!(counts.hits, 0, "{counts:?}");
+}
+
+/// Clonal draft genomes with seven copies of a 16S-like operon, some of six shared accessory
+/// contigs and a few unique ones, cut at their own places and partly reverse complemented.
+fn operon_drafts(count: usize, length: usize) -> (Vec<Vec<Vec<u8>>>, Vec<u8>) {
+    let mut random = rng(74);
+    let operon = random_bases(&mut random, 1_500);
+    let mut ancestor = random_bases(&mut random, length);
+    for copy in 1..=7 {
+        let at = copy * length / 8;
+        ancestor[at..at + operon.len()].copy_from_slice(&operon);
+    }
+    let accessory: Vec<Vec<u8>> = (0..6)
+        .map(|_| {
+            let length = random.random_range(4_000..12_000);
+            random_bases(&mut random, length)
+        })
+        .collect();
+    let mut entries = Vec::with_capacity(count);
+    for member in 0..count {
+        let mut genome = match member % 4 {
+            0 => ancestor.clone(),
+            _ => with_substitutions(&mut random, &ancestor, 0.999),
+        };
+        for copy in 1..=7 {
+            let at = copy * length / 8;
+            genome[at..at + operon.len()].copy_from_slice(&operon);
+        }
+        let mut cuts: Vec<usize> = (0..random.random_range(2..8))
+            .map(|_| random.random_range(1..length))
+            .collect();
+        cuts.extend([0, length]);
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut contigs: Vec<Vec<u8>> = (cuts.windows(2))
+            .map(|pair| match random.random_bool(0.3) {
+                true => reverse_complement(&genome[pair[0]..pair[1]]),
+                false => genome[pair[0]..pair[1]].to_vec(),
+            })
+            .collect();
+        for element in &accessory {
+            if random.random_bool(0.4) {
+                contigs.push(element.clone());
+            }
+        }
+        if member % 5 == 0 {
+            contigs.push(random_bases(&mut random, 1_000));
+        }
+        entries.push(contigs);
+    }
+    (entries, operon)
+}
+
+/// The events of a search by entry name with entry ids cleared, the seconds it took and the
+/// reuse counts.
+fn named_search(shard: &Shard, query: &[u8]) -> (BTreeMap<String, Vec<String>>, f64, ReuseCounts) {
+    let searcher = Searcher::new(shard).unwrap();
+    let started = std::time::Instant::now();
+    let (_, events) = search_with(&searcher, query, false, &search_config(4), false);
+    let seconds = started.elapsed().as_secs_f64();
+    let mut named = BTreeMap::new();
+    for (entry, list) in events {
+        let texts = (list.into_iter())
+            .map(|mut event| {
+                match &mut event {
+                    EntryEvent::Possible { entry, .. }
+                    | EntryEvent::Dropped { entry, .. }
+                    | EntryEvent::Unfinished { entry, .. } => *entry = 0,
+                    EntryEvent::Located(located, _) => located.entry = 0,
+                    EntryEvent::Confirmed { aligned, .. } => aligned.entry = 0,
+                }
+                format!("{event:?}")
+            })
+            .collect::<Vec<String>>();
+        let name = shard.manifest().entries[entry as usize].name.clone();
+        named.insert(name, texts);
+    }
+    (named, seconds, searcher.reuse_counts())
+}
+
+/// Builds the operon drafts in input and in similarity order: searches of the operon agree by
+/// entry name, and the times, reuse counts and sequence bytes of both are printed.
+fn drafts_compare(count: usize, length: usize) {
+    let directory = tempfile::tempdir().unwrap();
+    let (entries, operon) = operon_drafts(count, length);
+    let inputs = write_entries(directory.path(), &entries);
+    let built = |name: &str, order: EntryOrder| {
+        let mut options = build_options(directory.path(), 4);
+        options.parameters.order = order;
+        let output = directory.path().join(format!("{name}.jam"));
+        let started = std::time::Instant::now();
+        build_shard(&inputs, &output, &options).unwrap();
+        let seconds = started.elapsed().as_secs_f64();
+        let shard = Shard::open(&output).unwrap();
+        let files = shard.manifest().sequence_files.iter();
+        let sequences: u64 = files.map(|file| file.bytes).sum();
+        eprintln!("{name}: build {seconds:.2} s, {sequences} sequence bytes");
+        output
+    };
+    let input = built("input", EntryOrder::Input);
+    let similar = built("similar", EntryOrder::Similarity);
+    let input_shard = Shard::open(&input).unwrap();
+    let similar_shard = Shard::open(&similar).unwrap();
+    assert!(!similar_shard.manifest().clusters.is_empty());
+    let repeats: usize = std::env::var("JAM_TIMING_REPEATS").map_or(1, |n| n.parse().unwrap());
+    for query in [operon.clone(), reverse_complement(&operon)] {
+        let (expected, mut plain, plain_counts) = named_search(&input_shard, &query);
+        let (events, mut clustered, counts) = named_search(&Shard::open(&similar).unwrap(), &query);
+        // Repeats take the fastest of each, a fresh open of the clustered shard every time.
+        for _ in 1..repeats {
+            plain = plain.min(named_search(&input_shard, &query).1);
+            clustered = clustered.min(named_search(&Shard::open(&similar).unwrap(), &query).1);
+        }
+        let found = (events.values())
+            .filter(|list| (list.iter()).any(|text| text.starts_with("Confirmed")))
+            .count();
+        eprintln!(
+            "operon search: input order {plain:.3} s {plain_counts:?}, clustered {clustered:.3} \
+             s {counts:?}, {found} confirmed"
+        );
+        assert_eq!(found, count);
+        assert!(events == expected);
+    }
+}
+
+#[test]
+fn clustered_drafts_parity() {
+    drafts_compare(24, 40_000);
+}
+
+/// The 256-entry timing run: `cargo test --release -- --ignored clustered_drafts_timing`.
+#[test]
+#[ignore = "timing run of 256 draft genomes"]
+fn clustered_drafts_timing() {
+    drafts_compare(256, 200_000);
+}
+
+/// Clones in a shard built in similarity order are stored as clusters: windows that copy the
+/// cluster reference claim by key, and every result equals the search without reuse.
+#[test]
+fn clustered_clones_parity() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(75);
+    let genome = random_bases(&mut random, 40_000);
+    let mut entries: Vec<Vec<Vec<u8>>> = (0..12).map(|_| vec![genome.clone()]).collect();
+    let mut inside = genome.clone();
+    inside[19_500] = if inside[19_500] == b'A' { b'C' } else { b'A' };
+    entries.push(vec![inside]);
+    for _ in 0..3 {
+        entries.push(vec![reverse_complement(&genome)]);
+    }
+    let inputs = write_entries(directory.path(), &entries);
+    let mut options = build_options(directory.path(), 2);
+    options.parameters.order = EntryOrder::Similarity;
+    let output = directory.path().join("clustered.jam");
+    build_shard(&inputs, &output, &options).unwrap();
+    let shard = Shard::open(&output).unwrap();
+    assert!(!shard.manifest().clusters.is_empty());
+    let keyed = (0..entries.len() as u32)
+        .filter(|&entry| {
+            let packed = shard.packed(entry).unwrap();
+            let window = 18_000..21_000;
+            packed.exact_key(0, std::slice::from_ref(&window)).is_some()
+        })
+        .count();
+    assert_eq!(
+        keyed, 15,
+        "every clone but the changed one copies the reference"
+    );
+    let query = diverged(&mut random, &genome[18_000..21_000], 0.99);
+    let (counts, events) = parity(&shard, &query, &config(8_192));
+    assert_eq!(confirmed(&events), 16, "{counts:?}");
+    assert!(counts.hits + counts.busy >= 13, "{counts:?}");
+    assert!(counts.leads <= 3, "{counts:?}");
 }
