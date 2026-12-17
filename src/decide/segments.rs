@@ -29,14 +29,25 @@ struct Totals {
 }
 
 /// The run totals of a fragment, one entry before each run and one after the last.
+#[derive(Default)]
 pub(super) struct RunOffsets(Vec<Totals>);
 
 impl RunOffsets {
     /// Sums the runs once, with a match scoring 1 - `limit` per column and any other column
     /// -`limit`, as whole numbers.
+    #[cfg(test)]
     pub(super) fn new(runs: &[EditRun], limit: f64) -> Self {
+        let mut offsets = Self::default();
+        offsets.fill(runs, limit);
+        offsets
+    }
+
+    /// As `new`, reusing the buffer of earlier fragments.
+    pub(super) fn fill(&mut self, runs: &[EditRun], limit: f64) {
         let step = limit_steps(limit);
-        let mut totals = Vec::with_capacity(runs.len() + 1);
+        let totals = &mut self.0;
+        totals.clear();
+        totals.reserve(runs.len() + 1);
         let mut total = Totals::default();
         totals.push(total);
         for run in runs {
@@ -62,7 +73,31 @@ impl RunOffsets {
             }
             totals.push(total);
         }
-        Self(totals)
+    }
+
+    /// The alignment columns of runs `first..last`.
+    pub(super) fn columns(&self, first: usize, last: usize) -> u64 {
+        self.0[last].counts.columns() - self.0[first].counts.columns()
+    }
+}
+
+/// The buffers of the segment scan, kept across the fragments of one decision.
+#[derive(Default)]
+pub(super) struct SegmentScratch {
+    pub(super) offsets: RunOffsets,
+    candidates: Vec<Candidate>,
+}
+
+impl SegmentScratch {
+    /// Fills `offsets` and the maximal segments of `runs` at `limit`.
+    pub(super) fn scan(&mut self, runs: &[EditRun], limit: f64) {
+        self.offsets.fill(runs, limit);
+        scan_segments(runs, &self.offsets, &mut self.candidates);
+    }
+
+    /// The maximal segments of the last scan, in order, as ranges of runs.
+    pub(super) fn segments(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.candidates.iter().map(|item| (item.first, item.last))
     }
 }
 
@@ -77,12 +112,20 @@ struct Candidate {
     left: Option<usize>,
 }
 
-/// The maximal segments of `runs` with identity at least the limit of `offsets`, as ranges of
-/// runs (Ruzzo and Tompa 1999; ties in score are joined). The jumps along `left` make the scan
-/// linear in the number of runs.
+/// The maximal segments of `runs`, as `scan_segments` finds them.
+#[cfg(test)]
 pub(super) fn maximal_segments(runs: &[EditRun], offsets: &RunOffsets) -> Vec<(usize, usize)> {
+    let mut list = Vec::new();
+    scan_segments(runs, offsets, &mut list);
+    list.iter().map(|item| (item.first, item.last)).collect()
+}
+
+/// The maximal segments of `runs` with identity at least the limit of `offsets`, left in `list`
+/// as ranges of runs (Ruzzo and Tompa 1999; ties in score are joined). The jumps along `left`
+/// make the scan linear in the number of runs.
+fn scan_segments(runs: &[EditRun], offsets: &RunOffsets, list: &mut Vec<Candidate>) {
     let totals = &offsets.0;
-    let mut list: Vec<Candidate> = Vec::new();
+    list.clear();
     for (index, run) in runs.iter().enumerate() {
         if run.operation() != EditOperation::Match {
             continue;
@@ -113,7 +156,6 @@ pub(super) fn maximal_segments(runs: &[EditRun], offsets: &RunOffsets) -> Vec<(u
         item.left = at;
         list.push(item);
     }
-    list.iter().map(|item| (item.first, item.last)).collect()
 }
 
 /// The part of `fragment` made of runs `first..last`, with intervals and score cut to it.
