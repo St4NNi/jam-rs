@@ -10,7 +10,7 @@ use super::packed::{
     unpack_2bit_slice, unpack_blocks,
 };
 use crate::FastMap;
-use crate::seeds::{Seeder, base_code};
+use crate::seeds::{Kmer, Seeder, base_code};
 use crate::storage::ReadAt;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -20,8 +20,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const MAGIC: [u8; 16] = *b"jam-rs delta seq";
-/// Version 2 tiles may hold one code per base; version 1 files read alike.
+/// Version 2 tiles may hold one code per base, and the tile index lists `INDEX_BASES` member
+/// bases each; version 1 files, indexed per tile, read alike.
 const VERSION: u32 = 2;
+/// Member bases that one list of the tile index of a version 2 file covers: a short window reads
+/// the reference tiles of the pieces near it, not of all pieces in its tile.
+const INDEX_BASES: u64 = 4_096;
 /// Magic, version, the stored bytes of the directory block and four reserved bytes.
 const HEADER_BYTES: u64 = 32;
 /// The zstd level of contig names, as in packed sequences.
@@ -152,8 +156,8 @@ pub(crate) fn encode_cluster(
             .map(|(at, &member)| mapper.member(member, first + at as u32))
             .collect::<Result<Vec<_>, _>>()?;
         let mut fresh = Reference::after(&reference);
-        for (mut draft, &member) in mapped.into_iter().zip(batch) {
-            draft.add_novel(member, &mut fresh, seeder, tile, options.min_novel.into())?;
+        for mut draft in mapped {
+            draft.add_novel(&mut fresh, seeder, tile, options.min_novel.into())?;
             drafts.push(draft);
         }
         reference.absorb(fresh)?;
@@ -239,6 +243,8 @@ pub(crate) fn encode_cluster(
 pub(crate) struct ClusterSequence {
     source: Arc<dyn ReadAt>,
     tile: u64,
+    /// Member bases per list of the tile index.
+    index: u64,
     group: usize,
     groups: usize,
     /// Bases of the shared reference.
@@ -313,14 +319,14 @@ impl ClusterSequence {
         source.read_exact_at(HEADER_BYTES, &mut block)?;
         let encoded = decode_block(&block, BLOCK_LIMIT)?;
         let directory: Directory = postcard::from_bytes(&encoded).map_err(layout_error)?;
-        Self::layout(source, directory, body_at)
+        Self::layout(source, directory, (body_at, version))
     }
 
     /// Checks the directory against the tables and places every stored block after `body_at`.
     fn layout(
         source: Arc<dyn ReadAt>,
         directory: Directory,
-        body_at: u64,
+        (body_at, version): (u64, u32),
     ) -> Result<Self, IndexError> {
         let wrong = || IndexError::format("cluster sequence layout");
         let options = DeltaOptions {
@@ -331,6 +337,7 @@ impl ClusterSequence {
         };
         options.validate()?;
         let tile = u64::from(directory.tile_bases);
+        let index = if version >= 2 { INDEX_BASES } else { tile };
         let tables = (directory.entries.iter())
             .map(|entry| decode_table(entry).map(Arc::new))
             .collect::<Result<Vec<_>, _>>()?;
@@ -372,7 +379,7 @@ impl ClusterSequence {
                 end = start + length;
             }
             starts.push(total);
-            let member_tiles = table.bases().div_ceil(tile) as usize;
+            let member_tiles = table.bases().div_ceil(index) as usize;
             let tiles_ok = (entry.tiles.iter().flatten()).all(|&t| (t as usize) < tiles);
             if entry.literal_tiles.len() as u64 != total.div_ceil(tile)
                 || !tiles_ok
@@ -390,6 +397,7 @@ impl ClusterSequence {
         Ok(Self {
             source,
             tile,
+            index,
             group,
             groups,
             reference: directory.reference,
@@ -616,17 +624,22 @@ impl ClusterSequence {
         join_ranges(stored.collect())
     }
 
-    /// The blocks of one entry range, sorted, found in the resident directory alone.
+    /// The blocks of one entry range, sorted, found in the resident directory alone. Parts of
+    /// the range that literal spans hold read no reference tile or slice.
     fn blocks(&self, entry: usize, range: &Range<u64>) -> Vec<Block> {
         let mut blocks = Vec::new();
-        let (first, last) = (range.start / self.tile, (range.end - 1) / self.tile);
         if entry == 0 {
+            let (first, last) = (range.start / self.tile, (range.end - 1) / self.tile);
             blocks.extend((first..=last).map(|t| Block::Rep(t as usize)));
             return blocks;
         }
         let group = (entry - 1) / self.group;
-        let tiles = &self.entries[entry].tiles;
-        for k in first..=last {
+        let (tiles, index) = (&self.entries[entry].tiles, self.index);
+        for k in range.start / index..=(range.end - 1) / index {
+            let part = range.start.max(k * index)..range.end.min((k + 1) * index);
+            if self.literal_holds(entry, &part) {
+                continue;
+            }
             for &t in tiles.get(k as usize).into_iter().flatten() {
                 blocks.push(Block::Rep(t as usize));
                 blocks.push(Block::Slice(t as usize * self.groups + group));
@@ -637,6 +650,14 @@ impl ClusterSequence {
         blocks.sort_unstable();
         blocks.dedup();
         blocks
+    }
+
+    /// Whether one literal span of an entry holds all of `range`.
+    fn literal_holds(&self, entry: usize, range: &Range<u64>) -> bool {
+        let spans = &self.entries[entry].literals;
+        let at = spans.partition_point(|&(start, length)| start + length <= range.start);
+        (spans.get(at))
+            .is_some_and(|&(start, length)| start <= range.start && range.end <= start + length)
     }
 
     /// Literal tiles of the literal spans of an entry that overlap `range`.
@@ -888,14 +909,15 @@ fn exact_chain(chain: &[(Placed, u64)], range: &Range<u64>) -> Option<ExactSpan>
     })
 }
 
-/// What a reader keeps of one entry: its contig table, its zstd names, the reference tiles each
-/// of its member tiles needs, its literal spans and the stored bytes of its literal tiles.
+/// What a reader keeps of one entry: its contig table, its zstd names, the reference tiles that
+/// each `INDEX_BASES` of it need, its literal spans and the stored bytes of its literal tiles.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct EntryMeta {
     table: Vec<u8>,
     runs_offset: u64,
     names: Vec<u8>,
-    /// Per member tile, the reference tiles its pieces use, ascending.
+    /// Per `INDEX_BASES` member bases (per tile in version 1), the reference tiles their pieces
+    /// use, ascending.
     tiles: Vec<Vec<u32>>,
     /// Literal spans in entry coordinates, ascending and disjoint: start and length.
     literals: Vec<(u64, u64)>,
@@ -1221,13 +1243,14 @@ impl Drafted {
     }
 }
 
-/// A member while its cluster is encoded: its metadata and table, its codes until its new bases
-/// are placed, and its pieces.
+/// A member while its cluster is encoded: its metadata and table, its codes and the seeds of
+/// each contig by position until its new bases are placed, and its pieces.
 struct Draft {
     member: u32,
     meta: EntryMeta,
     table: ContigTable,
     codes: Vec<u8>,
+    seeds: Vec<Vec<Kmer>>,
     pieces: Vec<Drafted>,
 }
 
@@ -1244,7 +1267,6 @@ impl Draft {
     /// adds the stretches still unmapped to them as exact pieces, so later members copy them.
     fn add_novel(
         &mut self,
-        contigs: EntryContigs<'_>,
         fresh: &mut Reference,
         seeder: &Seeder,
         tile: u64,
@@ -1252,8 +1274,8 @@ impl Draft {
     ) -> Result<(), IndexError> {
         let mut novel = Vec::new();
         for (contig, gap) in self.gaps(least) {
-            let start = self.table.contig_range(contig)?.start;
-            let (bases, length) = (contigs[contig].1, contigs[contig].1.len() as u64);
+            let range = self.table.contig_range(contig)?;
+            let (start, length) = (range.start, range.end - range.start);
             let codes = &self.codes[(start + gap.start) as usize..(start + gap.end) as usize];
             let mapper = Mapper {
                 reference: &*fresh,
@@ -1262,7 +1284,7 @@ impl Draft {
             };
             let found = match fresh.length() {
                 0 => Vec::new(),
-                _ => mapper.span(&bases[gap.start as usize..gap.end as usize], codes),
+                _ => mapper.span(&seeds_within(&self.seeds[contig], &gap, fresh.k), codes),
             };
             let mut covered = gap.start;
             for mut piece in found.into_iter().filter(|piece| !piece.literal) {
@@ -1282,19 +1304,19 @@ impl Draft {
             if stretch.end - stretch.start < least {
                 continue;
             }
-            let start = self.table.contig_range(contig)?.start;
-            let bases = &contigs[contig].1[stretch.start as usize..stretch.end as usize];
+            let range = self.table.contig_range(contig)?;
+            let (start, length) = (range.start, range.end - range.start);
             let codes =
                 &self.codes[(start + stretch.start) as usize..(start + stretch.end) as usize];
-            let at = fresh.append(bases, codes, seeder)?;
-            let length = contigs[contig].1.len() as u64;
+            let seeds = seeds_within(&self.seeds[contig], &stretch, fresh.k);
+            let at = fresh.append(codes, &seeds)?;
             for mut piece in exact_pieces(at, stretch, tile) {
                 piece.place(self.member, contig, 0, length);
                 self.pieces.push(piece);
             }
         }
         fresh.orient();
-        self.codes = Vec::new();
+        (self.codes, self.seeds) = (Vec::new(), Vec::new());
         Ok(())
     }
 
@@ -1363,6 +1385,18 @@ impl Draft {
     }
 }
 
+/// The seeds of a contig (by position) whose k-mers lie in `range`, by position from its start.
+fn seeds_within(seeds: &[Kmer], range: &Range<u64>, k: u64) -> Vec<Kmer> {
+    let first = seeds.partition_point(|kmer| kmer.position < range.start);
+    (seeds[first..].iter())
+        .take_while(|kmer| kmer.position + k <= range.end)
+        .map(|kmer| Kmer {
+            position: kmer.position - range.start,
+            ..*kmer
+        })
+        .collect()
+}
+
 /// Exact pieces of member stretch `stretch` (contig coordinates) that was added to the reference
 /// at `at`, cut at reference tile boundaries.
 fn exact_pieces(at: u64, stretch: Range<u64>, tile: u64) -> Vec<Drafted> {
@@ -1397,7 +1431,10 @@ fn exact_pieces(at: u64, stretch: Range<u64>, tile: u64) -> Vec<Drafted> {
 /// its seeds, so copies of an insertion element in later members map to its first copy.
 struct Reference {
     forward: Vec<u8>,
+    /// The reverse strand ends this buffer from `reverse_at` on: added bases prepend their
+    /// reverse complement into the room before it, so a member adds only its own bases.
     reverse: Vec<u8>,
+    reverse_at: usize,
     seeds: FastMap<u64, (u32, bool)>,
     k: u64,
     offset: u64,
@@ -1411,13 +1448,16 @@ impl Reference {
         let mut reference = Self {
             forward: Vec::new(),
             reverse: Vec::new(),
+            reverse_at: 0,
             seeds: FastMap::default(),
             k: u64::from(seeder.scheme().k),
             offset: 0,
         };
         for &(_, bases) in rep {
             let codes: Vec<u8> = bases.iter().map(|&b| base_code(b).unwrap_or(0)).collect();
-            reference.append(bases, &codes, seeder)?;
+            let mut seeds = Vec::new();
+            seeder.seeds(bases, |kmer| seeds.push(kmer));
+            reference.append(&codes, &seeds)?;
         }
         reference.orient();
         Ok(reference)
@@ -1428,6 +1468,7 @@ impl Reference {
         Self {
             forward: Vec::new(),
             reverse: Vec::new(),
+            reverse_at: 0,
             seeds: FastMap::default(),
             k: before.k,
             offset: before.offset + before.length(),
@@ -1438,9 +1479,9 @@ impl Reference {
         self.forward.len() as u64
     }
 
-    /// Adds member bases `bases` with codes `codes` and their seeds after the last base; the
-    /// reverse strand follows at `orient`. Gives the reference position of the first one.
-    fn append(&mut self, bases: &[u8], codes: &[u8], seeder: &Seeder) -> Result<u64, IndexError> {
+    /// Adds bases with codes `codes` and their seeds `seeds` (by position in them) after the last
+    /// base; the reverse strand follows at `orient`. Gives the reference position of the first.
+    fn append(&mut self, codes: &[u8], seeds: &[Kmer]) -> Result<u64, IndexError> {
         let start = self.length();
         if self.offset + start + codes.len() as u64 >= u64::from(REFERENCE_LIMIT) {
             return Err(IndexError::Input(
@@ -1448,17 +1489,29 @@ impl Reference {
             ));
         }
         self.forward.extend_from_slice(codes);
-        seeder.seeds(bases, |kmer| {
+        for kmer in seeds {
             let position = (start + kmer.position) as u32;
             (self.seeds.entry(kmer.hash)).or_insert((position, kmer.reverse));
-        });
+        }
         Ok(self.offset + start)
     }
 
-    /// Rebuilds the reverse strand after bases were added.
+    /// Extends the reverse strand by the bases added since the last call.
     fn orient(&mut self) {
-        self.reverse.clear();
-        (self.reverse).extend(self.forward.iter().rev().map(|&code| 3 - code));
+        let oriented = self.reverse.len() - self.reverse_at;
+        let added = &self.forward[oriented..];
+        if added.len() > self.reverse_at {
+            let room = added.len().max(oriented);
+            let mut buffer = vec![0; room + oriented];
+            buffer[room..].copy_from_slice(&self.reverse[self.reverse_at..]);
+            (self.reverse, self.reverse_at) = (buffer, room);
+        }
+        let start = self.reverse_at - added.len();
+        let front = &mut self.reverse[start..self.reverse_at];
+        for (slot, &code) in front.iter_mut().zip(added.iter().rev()) {
+            *slot = 3 - code;
+        }
+        self.reverse_at = start;
     }
 
     /// Appends the stretch that started at this one's end, with its seeds.
@@ -1477,7 +1530,7 @@ impl Reference {
 
     fn strand(&self, reverse: bool) -> &[u8] {
         if reverse {
-            &self.reverse
+            &self.reverse[self.reverse_at..]
         } else {
             &self.forward
         }
@@ -1528,28 +1581,33 @@ impl Mapper<'_> {
         let meta = pack_meta(contigs)?;
         let table = decode_table(&meta)?;
         let codes = codes_of(contigs);
-        let mut pieces = Vec::new();
+        let (mut pieces, mut seeds) = (Vec::new(), Vec::with_capacity(contigs.len()));
         let mut start = 0usize;
         for (contig, &(_, bases)) in contigs.iter().enumerate() {
             let contig_codes = &codes[start..start + bases.len()];
             start += bases.len();
-            for mut piece in self.span(bases, contig_codes) {
+            let mut found = Vec::new();
+            self.seeder.seeds(bases, |kmer| found.push(kmer));
+            found.sort_unstable_by_key(|kmer| kmer.position);
+            for mut piece in self.span(&found, contig_codes) {
                 piece.place(member, contig, 0, bases.len() as u64);
                 pieces.push(piece);
             }
+            seeds.push(found);
         }
         Ok(Draft {
             member,
             meta,
             table,
             codes,
+            seeds,
             pieces,
         })
     }
 
-    /// The pieces of member bases `bases` with codes `codes`, at offsets within them.
-    fn span(&self, bases: &[u8], codes: &[u8]) -> Vec<Drafted> {
-        let anchors = self.anchors(bases, codes);
+    /// The pieces of member bases with codes `codes` and seeds `seeds`, at offsets within them.
+    fn span(&self, seeds: &[Kmer], codes: &[u8]) -> Vec<Drafted> {
+        let anchors = self.anchors(seeds, codes);
         let mut pieces = Vec::new();
         for segment in build_segments(self.reference, codes, &anchors) {
             pieces.extend(cut_segment(self.reference, segment, self.tile, codes));
@@ -1557,15 +1615,15 @@ impl Mapper<'_> {
         pieces
     }
 
-    /// The seeds of member bases found in the reference stretch, at their first place there,
+    /// The member seeds `seeds` found in the reference stretch, at their first place there,
     /// checked base by base, in member order.
-    fn anchors(&self, bases: &[u8], codes: &[u8]) -> Vec<Anchor> {
+    fn anchors(&self, seeds: &[Kmer], codes: &[u8]) -> Vec<Anchor> {
         let reference = self.reference;
         let (k, length) = (reference.k, reference.length());
         let mut anchors = Vec::new();
-        self.seeder.seeds(bases, |kmer| {
+        for kmer in seeds {
             let Some(&(position, flipped)) = reference.seeds.get(&kmer.hash) else {
-                return;
+                continue;
             };
             let reverse = kmer.reverse != flipped;
             let rep = match reverse {
@@ -1581,7 +1639,7 @@ impl Mapper<'_> {
                     rep,
                 });
             }
-        });
+        }
         anchors.sort_unstable();
         anchors.dedup();
         anchors
@@ -1949,13 +2007,14 @@ fn cap_slice(
     })
 }
 
-/// For each member tile, the reference tiles its kept pieces use, ascending.
+/// For each `INDEX_BASES` member bases, the reference tiles (of `tile` bases) that its kept
+/// pieces use, ascending.
 fn member_tiles(pieces: &[Drafted], table: &ContigTable, tile: u64) -> Vec<Vec<u32>> {
-    let mut tiles = vec![Vec::new(); table.bases().div_ceil(tile) as usize];
+    let mut tiles = vec![Vec::new(); table.bases().div_ceil(INDEX_BASES) as usize];
     for piece in pieces.iter().filter(|piece| !piece.literal) {
         let span = piece.entry_span(table);
         let t = (u64::from(piece.record.rep_start) / tile) as u32;
-        for k in span.start / tile..=(span.end - 1) / tile {
+        for k in span.start / INDEX_BASES..=(span.end - 1) / INDEX_BASES {
             tiles[k as usize].push(t);
         }
     }

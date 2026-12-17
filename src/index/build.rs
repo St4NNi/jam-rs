@@ -427,8 +427,9 @@ fn encode_members<'a>(
     (piece_path, order_of): (&dyn Fn(usize) -> PathBuf, &ContigOrder<'a>),
     seeder: &Seeder,
 ) -> Result<ClusterRecord, IndexError> {
-    let read = (members.iter())
-        .map(|&entry| PieceContigs::read(&piece_path(entry as usize)))
+    let paths: Vec<PathBuf> = members.iter().map(|&e| piece_path(e as usize)).collect();
+    let read = (paths.par_iter())
+        .map(|path| PieceContigs::read(path))
         .collect::<Result<Vec<_>, _>>()?;
     let views: Vec<Vec<(&[u8], &[u8])>> = (read.iter().zip(members))
         .map(|(piece, &entry)| {
@@ -441,9 +442,8 @@ fn encode_members<'a>(
         .collect();
     let others: Vec<&[(&[u8], &[u8])]> = views[1..].iter().map(Vec::as_slice).collect();
     let record = write_cluster(path, &views[0], &others, seeder, &DeltaOptions::default())?;
-    for &entry in members {
-        let piece = piece_path(entry as usize);
-        std::fs::remove_file(&piece).at(&piece)?;
+    for piece in &paths {
+        std::fs::remove_file(piece).at(piece)?;
     }
     Ok(record)
 }

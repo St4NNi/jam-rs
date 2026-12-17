@@ -276,6 +276,66 @@ fn pack_directory_lean() {
     assert_eq!(stats.novel_bases, 127 * 10_000);
 }
 
+/// Short windows of shuffled draft members read only the reference tiles of the pieces near
+/// them, and a window inside a literal contig reads no reference tile or slice.
+#[test]
+fn short_windows_few_tiles() {
+    let mut random = rng(29);
+    let rep_bases = random_bases(&mut random, 1_000_000);
+    let rep = one_contig("rep", rep_bases.clone());
+    let members: Vec<Entry> = (0..16)
+        .map(|index| {
+            let mut bases = rep_bases.clone();
+            substitute(&mut bases, 0.002, &mut random);
+            let mut contigs = Vec::new();
+            let mut at = 0;
+            while at < bases.len() {
+                let end = (at + random.random_range(1_000..8_000)).min(bases.len());
+                let piece = match random.random_bool(0.4) {
+                    true => reverse_complement(&bases[at..end]),
+                    false => bases[at..end].to_vec(),
+                };
+                contigs.push((format!("m{index}_c{}", contigs.len()).into_bytes(), piece));
+                at = end;
+            }
+            for at in (1..contigs.len()).rev() {
+                contigs.swap(at, random.random_range(0..=at));
+            }
+            contigs.push((b"alone".to_vec(), random_bases(&mut random, 20_000)));
+            contigs
+        })
+        .collect();
+    let literal = DeltaOptions {
+        min_novel: u32::MAX,
+        ..DeltaOptions::default()
+    };
+    let stats = round_trip(&rep, &members, &literal);
+    let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
+    let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
+    let encoded = encode_cluster(&borrowed(&rep), &member_views, &seeder(), &literal).unwrap();
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    let (mut windows, mut tiles) = (0, 0);
+    for entry in 1..=16 {
+        let table = cluster.table(entry).unwrap().clone();
+        let mapped = table.bases() - 20_000;
+        for _ in 0..50 {
+            let start = random.random_range(0..mapped - 1_500);
+            let blocks = cluster.blocks(entry, &(start..start + 1_500));
+            tiles += blocks.iter().filter(|b| matches!(b, Block::Rep(_))).count();
+            windows += 1;
+        }
+        let alone = mapped + 5_000..mapped + 6_500;
+        let blocks = cluster.blocks(entry, &alone);
+        assert!(
+            blocks.iter().all(|b| matches!(b, Block::Literal(..))),
+            "{blocks:?}"
+        );
+    }
+    let mean = tiles as f64 / windows as f64;
+    eprintln!("{mean:.2} reference tiles per window, {stats:?}");
+    assert!(mean <= 2.5, "{mean:.2} reference tiles per window");
+}
+
 #[test]
 fn damage_detected() {
     let rep_bases = representative(12, 60_000);
