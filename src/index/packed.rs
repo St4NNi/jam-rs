@@ -510,9 +510,6 @@ impl PackedSequence {
         ranges: impl IntoIterator<Item = (usize, &'a Range<u64>)>,
         ahead: u64,
     ) {
-        if self.source.read_cost() == ReadCost::Network && !self.advised {
-            return;
-        }
         if self.check_header().is_err() {
             return;
         }
@@ -524,8 +521,19 @@ impl PackedSequence {
             let bases = contig_range.start + range.start..contig_range.start + range.end;
             stored.extend(self.stored_range(bases).map(|r| (r.start, r.end)));
         }
+        self.hint_stored(self.source.as_ref(), stored, ahead);
+    }
+
+    /// Hints stored ranges of `source` once they pass `ahead` bytes. Ranges on a network file
+    /// system are hinted only as read-ahead advice; a local pin before one is checked per range.
+    fn hint_stored(&self, source: &dyn ReadAt, mut stored: Vec<(u64, u64)>, ahead: u64) {
+        if !self.advised {
+            stored.retain(|&(start, end)| {
+                source.read_cost_at(start, end - start) != ReadCost::Network
+            });
+        }
         if stored.iter().map(|(start, end)| end - start).sum::<u64>() > ahead {
-            will_need_ranges(self.source.as_ref(), &mut stored);
+            will_need_ranges(source, &mut stored);
         }
     }
 

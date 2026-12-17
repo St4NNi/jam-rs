@@ -166,6 +166,29 @@ fn hints_skip_names() {
     );
 }
 
+/// Without read-ahead advice, window hints skip ranges on a network file system, also behind a
+/// local pin that makes the whole file look local; the pinned ranges are still hinted.
+#[test]
+fn network_hints_skipped() {
+    let pinned = Arc::new(crate::storage::Hinted(Default::default(), ReadCost::Local));
+    let rest = Arc::new(crate::storage::Hinted(
+        Default::default(),
+        ReadCost::Network,
+    ));
+    let source = PinnedSource::new(pinned.clone(), 0..2 * BLOCK_BYTES, rest.clone());
+    assert_eq!(source.read_cost(), ReadCost::Local);
+    let block_bases = 4 * BLOCK_DATA;
+    let table = Arc::new(ContigTable::new([8 * block_bases], Vec::new()));
+    let mut packed = PackedSequence::open_checked(Arc::new(source), table, NameBlocks::default());
+    let ranges = [0..100, 6 * block_bases..6 * block_bases + 100];
+    packed.hint_windows(ranges.iter().map(|range| (0, range)), 0);
+    assert_eq!(*pinned.0.lock().unwrap(), [(0, BLOCK_BYTES)]);
+    assert!(rest.0.lock().unwrap().is_empty());
+    packed.advised = true;
+    packed.hint_windows(ranges.iter().map(|range| (0, range)), 0);
+    assert_eq!(*rest.0.lock().unwrap(), [(6 * BLOCK_BYTES, BLOCK_BYTES)]);
+}
+
 #[test]
 fn empty_bad_names() {
     let directory = tempfile::tempdir().unwrap();
