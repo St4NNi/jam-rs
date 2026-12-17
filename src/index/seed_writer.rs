@@ -4,14 +4,14 @@
 // SPDX-License-Identifier: MIT
 
 use super::bits::u32_at;
-use super::color_offsets::encode_color_offsets;
+use super::color_offsets::{BlockPacker, encode_color_offsets};
 use super::pages::{PartLayout, PartTable};
 use super::seed_file::{
-    BUCKET_BITS_AT, CRCS_AT, ENTRIES_AT, EXACT_REVERSIBLE, FILTER_BITS, FILTER_BITS_AT,
-    FILTER_KIND_AT, GATE_RANKS_AT, HEADER_BYTES, HEADER_CRC_AT, KEY_BITS_AT, KEY_KIND_AT,
-    LOCATOR_BITS_AT, MAGIC, MANIFEST_AT, OVERFLOW_BUCKETS_AT, OVERFLOW_KEY_AT, OverflowFilter,
-    PAGE_BITS, PAGE_BITS_AT, PAGES_AT, SECTIONS, SECTIONS_AT, SEED_HEADER_BYTES, SPLIT_BLOOM,
-    VERSION, VERSION_AT,
+    BUCKET_BITS_AT, COLOR_BYTES_AT, CRCS_AT, ENTRIES_AT, EXACT_REVERSIBLE, FILTER_BITS,
+    FILTER_BITS_AT, FILTER_KIND_AT, GATE_RANKS_AT, HEADER_BYTES, HEADER_CRC_AT, KEY_BITS_AT,
+    KEY_KIND_AT, LOCATOR_BITS_AT, MAGIC, MANIFEST_AT, OVERFLOW_BUCKETS_AT, OVERFLOW_KEY_AT,
+    OverflowFilter, PAGE_BITS, PAGE_BITS_AT, PAGES_AT, SECTIONS, SECTIONS_AT, SEED_HEADER_BYTES,
+    SPLIT_BLOOM, VERSION, VERSION_AT,
 };
 use super::{AtPath, IndexError};
 use crate::seeds::KeyWidths;
@@ -334,6 +334,7 @@ impl StreamOutput {
         main: &FinishedDirectPart,
         overflow: Option<&FinishedDirectPart>,
         extra: &[&[u32]],
+        ends: &[u64],
     ) -> Result<((u64, u64), u32), IndexError> {
         let start = self.written.next_multiple_of(8);
         self.pad_to(start)?;
@@ -351,6 +352,9 @@ impl StreamOutput {
         }
         for checksums in extra {
             write_u32_slice(checksums, &mut write)?;
+        }
+        for end in ends {
+            write(&end.to_le_bytes())?;
         }
         Ok(((start, self.written - start), hasher.finalize()))
     }
@@ -551,6 +555,8 @@ pub(crate) struct StreamingSeedWriter {
     overflow_seeds: u64,
     locations: u64,
     multi_color_sets: u64,
+    /// Logical bytes of the multi-entry color sets.
+    color_bytes: u64,
 }
 
 impl StreamingSeedWriter {
@@ -589,6 +595,7 @@ impl StreamingSeedWriter {
             overflow_seeds: 0,
             locations: 0,
             multi_color_sets: 0,
+            color_bytes: 0,
         })
     }
 
@@ -667,22 +674,27 @@ impl StreamingSeedWriter {
         } else {
             self.sections[3] = (out.written, 0);
         }
-        // Section 4: multi-entry color sets.
+        // Section 4: multi-entry color sets, in blocks of their logical stream.
         let mut color_sets_page_crcs = Vec::new();
+        let mut color_ends = Vec::new();
         if multi_count > 0 {
             let at = out.written.next_multiple_of(page);
             out.pad_to(at)?;
             let mut hasher = crc32fast::Hasher::new();
             let mut page_checksums = PageCrcAccumulator::new(self.shape.page_bits);
-            let mut set_bytes = 0u64;
-            for bytes in multi_color_sets {
+            let mut packer = BlockPacker::new()?;
+            let mut emit = |bytes: &[u8]| {
                 hasher.update(bytes);
                 page_checksums.update(bytes);
-                out.write_bytes(bytes)?;
-                set_bytes += bytes.len() as u64;
+                out.write_bytes(bytes)
+            };
+            for bytes in multi_color_sets {
+                packer.push(bytes, &mut emit)?;
+                self.color_bytes += bytes.len() as u64;
             }
+            color_ends = packer.finish(&mut emit)?;
             color_sets_page_crcs = page_checksums.finish();
-            self.sections[4] = (at, set_bytes);
+            self.sections[4] = (at, color_ends.last().copied().unwrap_or(0));
             self.crcs[4] = hasher.finalize();
         } else {
             self.sections[4] = (out.written, 0);
@@ -691,6 +703,7 @@ impl StreamingSeedWriter {
             &sketches.main,
             sketches.overflow.as_ref(),
             &[&offsets_page_crcs, &color_sets_page_crcs],
+            &color_ends,
         )?;
         self.sketch_finished = true;
         if self.shape.locators {
@@ -780,7 +793,7 @@ impl StreamingSeedWriter {
             (self.sections[8], self.crcs[8]) =
                 self.tiers
                     .sink
-                    .write_directory(&tiers.main, tiers.overflow.as_ref(), &[])?;
+                    .write_directory(&tiers.main, tiers.overflow.as_ref(), &[], &[])?;
         } else {
             self.sections[6..].fill((self.tiers.sink.written, 0));
         }
@@ -790,6 +803,7 @@ impl StreamingSeedWriter {
             overflow_seeds: self.overflow_seeds,
             locations: self.locations,
             multi_color_sets: self.multi_color_sets,
+            color_bytes: self.color_bytes,
         };
         let header = header_fields.encode(&self.sections, &self.crcs, self.pages);
         let part = |at: usize| self.sections[at].0..self.sections[at].0 + self.sections[at].1;
@@ -849,6 +863,7 @@ struct HeaderFields {
     overflow_seeds: u64,
     locations: u64,
     multi_color_sets: u64,
+    color_bytes: u64,
 }
 
 impl HeaderFields {
@@ -872,6 +887,8 @@ impl HeaderFields {
         header[FILTER_KIND_AT] = SPLIT_BLOOM;
         header[FILTER_BITS_AT] = FILTER_BITS;
         header[OVERFLOW_KEY_AT] = self.shape.widths.overflow as u8;
+        let color = self.color_bytes.to_le_bytes();
+        header[COLOR_BYTES_AT..COLOR_BYTES_AT + 8].copy_from_slice(&color);
         let counts = [
             self.shape.entries,
             self.main_seeds,
@@ -1045,6 +1062,100 @@ mod tests {
         let written = writer.finish(&filter, encoded.iter().map(Vec::as_slice));
         written.unwrap().append_manifest(b"{}").unwrap();
         SeedFile::open(Arc::new(std::fs::read(&path).unwrap())).unwrap()
+    }
+
+    #[test]
+    fn color_blocks_exact() {
+        let directory = tempfile::tempdir().unwrap();
+        let entries = 1u32 << 26;
+        let mut draws = rng(0xb10c);
+        // Clonal small sets compress; sparse sets of 20,000 members stay raw across blocks.
+        let mut sets: Vec<Vec<u32>> = Vec::new();
+        for round in 0..3u32 {
+            sets.extend((0..6_000u32).map(|at| vec![7, 9 + at % 5, 1_000 + round]));
+            sets.extend((0..2).map(|_| {
+                let set = (0..20_000).map(|_| draws.random_range(0..entries));
+                let mut set: Vec<u32> = set.collect();
+                set.sort_unstable();
+                set.dedup();
+                set
+            }));
+        }
+        let encoded: Vec<Vec<u8>> = (sets.iter())
+            .map(|set| {
+                let mut bytes = Vec::new();
+                encode_color_set(set, entries, &mut bytes);
+                bytes
+            })
+            .collect();
+        let logical: u64 = encoded.iter().map(|bytes| bytes.len() as u64).sum();
+        let shape = SeedFileShape {
+            bucket_bits: 8,
+            overflow_bucket_bits: 0,
+            widths: WIDTHS,
+            page_bits: 12,
+            locator_page_bits: 14,
+            gate_ranks: DEFAULT_GATE,
+            entries: u64::from(entries),
+            locators: false,
+        };
+        let path = directory.path().join("colors");
+        let writer = SeedWriter::create(&path, directory.path(), shape).unwrap();
+        let filter = OverflowFilter::new(0);
+        let written = writer.finish(&filter, encoded.iter().map(Vec::as_slice));
+        written.unwrap().append_manifest(b"{}").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let file = SeedFile::open(Arc::new(bytes.clone())).unwrap();
+        file.verify_checksums().unwrap();
+        let stored = file.section_range(4);
+        let (raw, blocks) = file.color_modes();
+        assert!(raw > 0 && raw < blocks, "{raw} of {blocks}");
+        assert!(stored.end - stored.start < logical);
+        let ids: Vec<ColorSetId> = (0..sets.len() as u32)
+            .map(|rank| ColorSetId(entries + rank))
+            .collect();
+        let large: Vec<usize> = (0..sets.len()).filter(|&r| sets[r].len() > 3).collect();
+        let check = |file: &SeedFile, wanted: &[usize]| {
+            let read = file
+                .read_color_sets(wanted.iter().map(|&r| ids[r]))
+                .unwrap();
+            for &rank in wanted {
+                assert_eq!(read.entries(ids[rank]), Some(&sets[rank][..]), "set {rank}");
+            }
+        };
+        let all: Vec<usize> = (0..sets.len()).collect();
+        let mut indexed = SeedFile::open(Arc::new(bytes.clone())).unwrap();
+        indexed.index_colors(u64::MAX);
+        assert!(indexed.has_offsets());
+        for file in [&file, &indexed] {
+            // Repeats take the decoded blocks this thread kept.
+            check(file, &all);
+            check(file, &all);
+            check(file, &large);
+            for _ in 0..200 {
+                let mut wanted: Vec<usize> = (0..draws.random_range(1..12))
+                    .map(|_| draws.random_range(0..sets.len()))
+                    .collect();
+                wanted.sort_unstable();
+                wanted.dedup();
+                check(file, &wanted);
+            }
+        }
+        let pinned = file.extract_pinned_colors().unwrap();
+        let mut members = Vec::new();
+        for (rank, set) in sets.iter().enumerate() {
+            members.clear();
+            pinned.decode_into(ids[rank], &mut members).unwrap();
+            assert_eq!(&members, set);
+            assert_eq!(pinned.shared_bytes(rank).unwrap(), encoded[rank]);
+        }
+        // A damaged stored byte fails the page checksum of its block.
+        let mut damaged = bytes;
+        damaged[stored.start as usize + 100] ^= 1;
+        let damaged = SeedFile::open(Arc::new(damaged)).unwrap();
+        let error = damaged.read_color_sets(ids.iter().copied()).unwrap_err();
+        assert!(matches!(error, IndexError::Checksum(_)), "{error:?}");
+        assert!(damaged.extract_pinned_colors().is_err());
     }
 
     #[test]

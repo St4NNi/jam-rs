@@ -7,7 +7,8 @@ use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use super::buckets::{LocatorBucket, SketchBucket};
 use super::color_offsets::{
-    EF_BLOCK, EF_DIR_ENTRY_BYTES, decode_dir_pair, decode_ef_block, directory_bytes,
+    COLOR_BLOCK, ColorBlocks, EF_BLOCK, EF_DIR_ENTRY_BYTES, decode_dir_pair, decode_ef_block,
+    directory_bytes,
 };
 use super::manifest::Parameters;
 use super::pages::{BucketSlot, PartTable};
@@ -18,7 +19,7 @@ use crate::seeds::{
 use crate::storage::{ReadAt, ReadCost, hint_sorted, read_exact_ahead, will_need_ranges};
 use integer_encoding::VarInt;
 use rayon::prelude::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -61,6 +62,8 @@ pub(crate) const FILTER_KIND_AT: usize = GATE_RANKS_AT + 3;
 pub(crate) const FILTER_BITS_AT: usize = GATE_RANKS_AT + 4;
 pub(crate) const OVERFLOW_KEY_AT: usize = GATE_RANKS_AT + 5;
 pub(crate) const LOCATOR_BITS_AT: usize = OVERFLOW_KEY_AT + 1;
+/// Where the logical bytes (u64) of the multi-entry color sets lie, before their blocks.
+pub(crate) const COLOR_BYTES_AT: usize = LOCATOR_BITS_AT + 2;
 /// The bits that the keys of a tier may have.
 pub(crate) const KEY_WIDTHS: std::ops::RangeInclusive<u32> = 8..=64;
 /// Seed keys are exact, reversible codes of canonical k-mers, as `Seeder` builds them.
@@ -107,6 +110,78 @@ const REMOTE_WINDOWS: u64 = 65_536;
 
 thread_local! {
     static READ_BUFFER: Cell<Vec<u8>> = const { Cell::new(Vec::new()) };
+    static COLOR_CACHE: RefCell<ColorCache> = const { RefCell::new(ColorCache::new()) };
+}
+
+/// Decoded zstd color blocks a thread keeps for its next color set reads.
+const CACHED_BLOCKS: usize = 16;
+/// Gives each open seeds file its own key in the color block caches.
+static COLOR_FILES: AtomicU64 = AtomicU64::new(0);
+
+/// The decoded zstd color blocks of one thread, least recently used first out. A read holds the
+/// blocks it planned to take from here, so its own decoded blocks never evict them.
+struct ColorCache {
+    blocks: Vec<CachedBlock>,
+    clock: u64,
+}
+
+struct CachedBlock {
+    file: u64,
+    block: usize,
+    used: u64,
+    bytes: Vec<u8>,
+}
+
+impl ColorCache {
+    const fn new() -> Self {
+        Self {
+            blocks: Vec::new(),
+            clock: 0,
+        }
+    }
+
+    /// Starts a read and returns its mark.
+    fn begin(&mut self) -> u64 {
+        self.clock += 2;
+        self.clock
+    }
+
+    /// Whether `block` of `file` is here; it then stays until the read of `mark` ends.
+    fn hold(&mut self, file: u64, block: usize, mark: u64) -> bool {
+        let found = self
+            .blocks
+            .iter_mut()
+            .find(|b| (b.file, b.block) == (file, block));
+        found.map(|cached| cached.used = mark).is_some()
+    }
+
+    fn get(&self, file: u64, block: usize) -> Option<&[u8]> {
+        let found = self
+            .blocks
+            .iter()
+            .find(|b| (b.file, b.block) == (file, block));
+        found.map(|cached| &cached.bytes[..])
+    }
+
+    /// Keeps `bytes` of `block`, in place of the least recently used block not held by `mark`.
+    fn keep(&mut self, file: u64, block: usize, mark: u64, bytes: &mut Vec<u8>) {
+        let used = mark - 1;
+        if self.blocks.len() < CACHED_BLOCKS {
+            let bytes = std::mem::take(bytes);
+            self.blocks.push(CachedBlock {
+                file,
+                block,
+                used,
+                bytes,
+            });
+            return;
+        }
+        let free = (self.blocks.iter_mut().filter(|b| b.used < mark)).min_by_key(|b| b.used);
+        if let Some(cached) = free {
+            (cached.file, cached.block, cached.used) = (file, block, used);
+            std::mem::swap(&mut cached.bytes, bytes);
+        }
+    }
 }
 
 // Take ownership while visiting ranges so recursive lookups can use their own buffer.
@@ -589,6 +664,55 @@ impl PinnedColors {
     }
 }
 
+/// Hands out the color sets at ascending, disjoint logical ranges from the blocks of the color
+/// set stream, given in order. A set within one block is lent from it; others are joined first.
+struct SetWalk<'a, V> {
+    ranges: &'a [Range<u64>],
+    next: usize,
+    /// The bytes so far of a set that continues into later blocks.
+    window: Vec<u8>,
+    visit: V,
+}
+
+impl<V: FnMut(&[u8]) -> Result<(), IndexError>> SetWalk<'_, V> {
+    /// Takes the logical bytes `data` of the block at logical offset `start`.
+    fn block(&mut self, start: u64, data: &[u8]) -> Result<(), IndexError> {
+        let visit = &mut self.visit;
+        let end = start + data.len() as u64;
+        while let Some(range) = self.ranges.get(self.next).filter(|r| r.start < end) {
+            let piece = &data[(range.start.max(start) - start) as usize..];
+            let piece = &piece[..piece
+                .len()
+                .min((range.end - range.start.max(start)) as usize)];
+            if range.end > end {
+                self.window.extend_from_slice(piece);
+                return Ok(());
+            }
+            if range.start < start {
+                self.window.extend_from_slice(piece);
+                visit(&self.window)?;
+                self.window.clear();
+            } else {
+                visit(piece)?;
+            }
+            self.next += 1;
+        }
+        Ok(())
+    }
+
+    /// Visits the sets left after the last block, which can only be empty.
+    fn finish(mut self) -> Result<(), IndexError> {
+        while let Some(range) = self.ranges.get(self.next) {
+            if !range.is_empty() || !self.window.is_empty() {
+                return Err(IndexError::format("color set past its blocks"));
+            }
+            (self.visit)(&[])?;
+            self.next += 1;
+        }
+        Ok(())
+    }
+}
+
 /// The buckets of one read: the page table of their part and where each requested bucket lies.
 #[derive(Clone, Copy)]
 struct BucketView<'a> {
@@ -689,6 +813,9 @@ pub struct SeedFile {
     offsets_pages: VerifiedSection,
     color_sets_pages: VerifiedSection,
     mapped_offsets: Option<ColorOffsetTable>,
+    color_blocks: ColorBlocks,
+    /// The key of this file in the color block caches.
+    color_file: u64,
     pinned_colors: OnceLock<Option<PinnedColors>>,
     color_reads: AtomicU64,
     locators: Option<PartTable>,
@@ -779,13 +906,17 @@ impl SeedFile {
             .map_or(source.as_ref(), |data| data as &dyn ReadAt);
         let mut sketch_hasher = crc32fast::Hasher::new();
         let mut at = sections[5].start;
+        let color_bytes = field(COLOR_BYTES_AT);
+        let color_count = usize::try_from(color_bytes.div_ceil(COLOR_BLOCK))
+            .map_err(|_| IndexError::format("seeds color sets"))?;
         let expected_sketch_dir = PartTable::encoded_bytes(sketch_pages)
             + if overflow_bucket_bits > 0 {
                 PartTable::encoded_bytes(overflow_sketch_pages)
             } else {
                 0
             }
-            + 4 * (section_pages(0) + section_pages(1) + section_pages(3) + section_pages(4));
+            + 4 * (section_pages(0) + section_pages(1) + section_pages(3) + section_pages(4))
+            + ColorBlocks::encoded_bytes(color_count);
         if sections[5].end - sections[5].start != expected_sketch_dir as u64 {
             return Err(IndexError::format("seeds sketch directory"));
         }
@@ -824,6 +955,7 @@ impl SeedFile {
             read_u32_vec(tables, &mut at, section_pages(3), &mut sketch_hasher)?;
         let color_sets_page_crcs =
             read_u32_vec(tables, &mut at, section_pages(4), &mut sketch_hasher)?;
+        let color_ends = read_u64_vec(tables, &mut at, color_count, &mut sketch_hasher)?;
         if at != sections[5].end || sketch_hasher.finalize() != crcs[5] {
             return Err(IndexError::Checksum("seeds sketch directory".into()));
         }
@@ -894,9 +1026,14 @@ impl SeedFile {
                 (None, None, Vec::new(), Vec::new())
             };
         let multi_color_sets = field(MULTI_COLOR_SETS_AT);
-        if multi_color_sets == 0 && (!sections[3].is_empty() || !sections[4].is_empty()) {
+        if (multi_color_sets == 0) != (color_bytes == 0)
+            || color_bytes < multi_color_sets
+            || multi_color_sets == 0 && (!sections[3].is_empty() || !sections[4].is_empty())
+        {
             return Err(IndexError::format("seeds color sets"));
         }
+        let color_blocks =
+            ColorBlocks::new(color_bytes, color_ends, sections[4].end - sections[4].start)?;
         if multi_color_sets > 0
             && (sections[3].end - sections[3].start) < directory_bytes(multi_color_sets)
         {
@@ -929,6 +1066,8 @@ impl SeedFile {
             offsets_pages: VerifiedSection::new(page_bits, offsets_page_crcs),
             color_sets_pages: VerifiedSection::new(page_bits, color_sets_page_crcs),
             mapped_offsets: None,
+            color_blocks,
+            color_file: COLOR_FILES.fetch_add(1, Ordering::Relaxed),
             pinned_colors: OnceLock::new(),
             color_reads: AtomicU64::new(0),
             locators,
@@ -1052,7 +1191,8 @@ impl SeedFile {
             &self.overflow_locators,
         ];
         let optional = tables.into_iter().flatten().map(PartTable::resident_bytes);
-        self.sketch.resident_bytes() + optional.sum::<u64>()
+        let colors = self.color_blocks.resident_bytes();
+        self.sketch.resident_bytes() + optional.sum::<u64>() + colors
     }
 
     /// Bytes in RAM of the overflow filter.
@@ -1745,9 +1885,9 @@ impl SeedFile {
         let sec4_len = (sec4.end - sec4.start) as usize;
         let page_bytes = 1usize << self.color_sets_pages.page_bits;
         let mut sec3_bytes = vec![0; sec3_len];
-        let mut data = vec![0; sec4_len];
+        let mut stored = vec![0; sec4_len];
         let mut ranges = Vec::new();
-        for (section, bytes) in [(sec3, &mut sec3_bytes), (sec4, &mut data)] {
+        for (section, bytes) in [(sec3, &mut sec3_bytes), (sec4, &mut stored)] {
             for (index, chunk) in bytes.chunks_mut(STREAM_BYTES).enumerate() {
                 ranges.push((section.start + (index * STREAM_BYTES) as u64, chunk));
             }
@@ -1774,16 +1914,28 @@ impl SeedFile {
         } else if self.color_cost() == ReadCost::Network {
             drop(ranges);
             read_exact_ahead(self.source.as_ref(), sec3.start, &mut sec3_bytes)?;
-            read_exact_ahead(self.source.as_ref(), sec4.start, &mut data)?;
+            read_exact_ahead(self.source.as_ref(), sec4.start, &mut stored)?;
         } else {
             for batch in ranges.chunks_mut(IO_BATCH_GROUPS) {
                 self.source.read_ranges_at(batch)?;
             }
         }
-        let offsets = self.decode_offsets(&sec3_bytes, sec4_len)?;
-        for (page, chunk) in data.chunks(page_bytes).enumerate() {
+        let blocks = &self.color_blocks;
+        let offsets = self.decode_offsets(&sec3_bytes, blocks.bytes() as usize)?;
+        for (page, chunk) in stored.chunks(page_bytes).enumerate() {
             self.check_page_crc(&self.color_sets_pages, page, chunk, "color set")?;
             self.color_sets_pages.verified.mark_verified(page);
+        }
+        let mut data = Vec::with_capacity(blocks.bytes() as usize);
+        let mut block = Vec::new();
+        for index in 0..blocks.bytes().div_ceil(COLOR_BLOCK) as usize {
+            let range = blocks.stored(index);
+            blocks.decode(
+                index,
+                &stored[range.start as usize..range.end as usize],
+                &mut block,
+            )?;
+            data.extend_from_slice(&block);
         }
         Ok(PinnedColors {
             entries: self.entries,
@@ -1795,7 +1947,7 @@ impl SeedFile {
     /// Keep only the flat offsets. The mapped sets retain their usual per-page CRC checks.
     pub(super) fn index_colors(&mut self, room: u64) {
         let (offsets, data) = (&self.sections[3], &self.sections[4]);
-        let length = data.end - data.start;
+        let length = self.color_blocks.bytes();
         if self.multi_color_sets == 0
             || length > u64::from(u32::MAX)
             || self.multi_color_sets.saturating_add(1).saturating_mul(4) > room
@@ -1901,10 +2053,12 @@ impl SeedFile {
         self.pinned_colors
             .get_or_init(|| {
                 let room = crate::cli::memory::free_room()? / 16;
-                let bytes = self.sections[3..5]
+                // Pinning holds the stored and the decoded sets at once.
+                let stored = self.sections[3..5]
                     .iter()
                     .map(|s| s.end - s.start)
                     .sum::<u64>();
+                let bytes = stored + self.color_blocks.bytes();
                 let offsets = self.multi_color_sets.saturating_add(1).saturating_mul(4);
                 if bytes > 128 << 20 || bytes.saturating_add(offsets) > room {
                     return None;
@@ -1988,29 +2142,103 @@ impl SeedFile {
             return Ok(read);
         }
         let set_ranges = self.color_ranges(multis)?;
-        if set_ranges.windows(2).any(|w| w[0].start > w[1].start) {
+        if set_ranges.windows(2).any(|w| w[0].end > w[1].start) {
             return Err(IndexError::format("color set ranges out of order"));
         }
         read.ids.extend_from_slice(multis);
-        self.read_checked_ranges(
-            &self.sections[4],
-            &self.color_sets_pages,
-            &set_ranges,
-            None,
-            "color set",
-            true,
-            |_, bytes| {
-                decode_color_set(bytes, self.entries, &mut read.entries)
-                    .ok_or_else(|| IndexError::format("color set"))?;
-                read.starts.push(read.entries.len());
-                Ok(())
-            },
-        )?;
+        self.read_logical(&set_ranges, |bytes| {
+            decode_color_set(bytes, self.entries, &mut read.entries)
+                .ok_or_else(|| IndexError::format("color set"))?;
+            read.starts.push(read.entries.len());
+            Ok(())
+        })?;
         Ok(read)
     }
 
+    /// Visits the color sets at ascending, disjoint `ranges` of the logical color set stream.
+    /// Reads each stored block they touch once, except zstd blocks this thread kept decoded.
+    fn read_logical(
+        &self,
+        ranges: &[Range<u64>],
+        visit: impl FnMut(&[u8]) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        let blocks = &self.color_blocks;
+        let mut needed: Vec<usize> = Vec::new();
+        for range in ranges.iter().filter(|range| !range.is_empty()) {
+            let first = (range.start / COLOR_BLOCK) as usize;
+            let last = ((range.end - 1) / COLOR_BLOCK) as usize;
+            let from = needed.last().map_or(first, |&before| first.max(before + 1));
+            needed.extend(from..=last);
+        }
+        let file = self.color_file;
+        let (mark, cached) = COLOR_CACHE.with_borrow_mut(|cache| {
+            let mark = cache.begin();
+            let held = needed.iter().map(|&block| cache.hold(file, block, mark));
+            (mark, held.collect::<Vec<bool>>())
+        });
+        let mut places = Vec::new();
+        let mut stored = Vec::new();
+        for (place, &block) in needed
+            .iter()
+            .enumerate()
+            .filter(|&(place, _)| !cached[place])
+        {
+            let range = blocks.stored(block);
+            let start = self.sections[4].start;
+            stored.push(start + range.start..start + range.end);
+            places.push(place);
+        }
+        let mut walk = SetWalk {
+            ranges,
+            next: 0,
+            window: Vec::new(),
+            visit,
+        };
+        // Hands the cached blocks from `next` to `until` to the walk, in order.
+        let take_cached = |walk: &mut SetWalk<'_, _>, next: &mut usize, until: usize| {
+            while *next < until {
+                let block = needed[*next];
+                COLOR_CACHE.with_borrow(|cache| {
+                    let bytes = (cache.get(file, block))
+                        .ok_or_else(|| IndexError::format("color set block cache"))?;
+                    walk.block(blocks.logical(block).start, bytes)
+                })?;
+                *next += 1;
+            }
+            Ok::<_, IndexError>(())
+        };
+        let mut next = 0usize;
+        let mut decoded = Vec::new();
+        self.read_checked_ranges(
+            &self.sections[4],
+            &self.color_sets_pages,
+            &stored,
+            None,
+            "color set",
+            true,
+            |index, bytes| {
+                let place = places[index];
+                take_cached(&mut walk, &mut next, place)?;
+                let block = needed[place];
+                let start = blocks.logical(block).start;
+                if blocks.is_raw(block) {
+                    walk.block(start, bytes)?;
+                } else {
+                    blocks.decode(block, bytes, &mut decoded)?;
+                    walk.block(start, &decoded)?;
+                    COLOR_CACHE
+                        .with_borrow_mut(|cache| cache.keep(file, block, mark, &mut decoded));
+                }
+                next = place + 1;
+                Ok(())
+            },
+        )?;
+        take_cached(&mut walk, &mut next, needed.len())?;
+        walk.finish()
+    }
+
+    /// The ranges of the multi-entry color sets `multis` (ascending) in the logical stream.
     fn color_ranges(&self, multis: &[ColorSetId]) -> Result<Vec<Range<u64>>, IndexError> {
-        let sec4 = &self.sections[4];
         if let Some(offsets) = &self.mapped_offsets {
             self.source.version()?;
             return multis
@@ -2020,7 +2248,7 @@ impl SeedFile {
                     let range = offsets
                         .range(rank)
                         .ok_or_else(|| IndexError::format("color set offsets"))?;
-                    Ok(sec4.start + range.start as u64..sec4.start + range.end as u64)
+                    Ok(range.start as u64..range.end as u64)
                 })
                 .collect();
         }
@@ -2031,7 +2259,7 @@ impl SeedFile {
         blocks.dedup();
         let sec3 = &self.sections[3];
         let sec3_len = sec3.end - sec3.start;
-        let sec4_len = sec4.end - sec4.start;
+        let sec4_len = self.color_blocks.bytes();
         let dir_bytes = directory_bytes(self.multi_color_sets);
         let dir_ranges: Vec<Range<u64>> = blocks
             .iter()
@@ -2082,9 +2310,7 @@ impl SeedFile {
                         break;
                     }
                     let slot = (multi_idx % EF_BLOCK as u64) as usize;
-                    let start = sec4.start + decoded_block[slot];
-                    let end = sec4.start + decoded_block[slot + 1];
-                    set_ranges.push(start..end);
+                    set_ranges.push(decoded_block[slot]..decoded_block[slot + 1]);
                     cursor += 1;
                 }
                 Ok(())
@@ -2912,6 +3138,21 @@ impl SeedFile {
         self.page_crc_checks.store(0, Ordering::Relaxed);
     }
 
+    /// The raw color set blocks and all of them.
+    pub(crate) fn color_modes(&self) -> (usize, usize) {
+        let blocks = &self.color_blocks;
+        let count = blocks.bytes().div_ceil(COLOR_BLOCK) as usize;
+        (
+            (0..count).filter(|&block| blocks.is_raw(block)).count(),
+            count,
+        )
+    }
+
+    /// Whether the flat color set offsets are in RAM.
+    pub(crate) fn has_offsets(&self) -> bool {
+        self.mapped_offsets.is_some()
+    }
+
     /// Number of locator buckets read so far (for tests).
     pub(crate) fn locator_bucket_reads(&self) -> u64 {
         self.locator_bucket_reads.load(Ordering::Relaxed)
@@ -3017,10 +3258,14 @@ impl Metadata {
             return Err(IndexError::format("seeds overflow filter"));
         }
         let pages = |i| u32_at(header, PAGES_AT + 4 * i).unwrap_or(0) as usize;
+        let color_blocks = u64_at(header, COLOR_BYTES_AT)
+            .unwrap_or(0)
+            .div_ceil(COLOR_BLOCK);
         let directory = |n: usize, first: usize, parts: &[usize], bits: u32| {
             let rows = pages(first) + pages(first + 1);
             let checks: u64 = parts.iter().map(|&i| length(i).div_ceil(1 << bits)).sum();
-            let bytes = PartTable::encoded_bytes(rows) as u64 + 4 * checks;
+            let ends = if n == 5 { color_blocks } else { 0 };
+            let bytes = PartTable::encoded_bytes(rows) as u64 + 4 * checks + 8 * ends;
             if length(n) != bytes {
                 return Err(IndexError::format("seeds directory"));
             }
@@ -3093,6 +3338,27 @@ fn read_u32_vec(
     #[cfg(target_endian = "big")]
     for value in &mut values {
         *value = u32::from_le(*value);
+    }
+    Ok(values)
+}
+
+/// Reads `count` little-endian u64 values from `source` at `*offset`, like `read_u32_vec`.
+fn read_u64_vec(
+    source: &dyn ReadAt,
+    offset: &mut u64,
+    count: usize,
+    hasher: &mut crc32fast::Hasher,
+) -> Result<Vec<u64>, IndexError> {
+    let mut values = vec![0u64; count];
+    let bytes = bytemuck::cast_slice_mut::<u64, u8>(&mut values);
+    if !bytes.is_empty() {
+        read_exact_ahead(source, *offset, bytes)?;
+        hasher.update(bytes);
+        *offset += bytes.len() as u64;
+    }
+    #[cfg(target_endian = "big")]
+    for value in &mut values {
+        *value = u64::from_le(*value);
     }
     Ok(values)
 }
