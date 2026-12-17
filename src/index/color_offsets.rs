@@ -1,10 +1,186 @@
-//! Block-partitioned Elias-Fano offsets for multi-entry color sets: 256 color sets per block,
-//! with a 16-byte directory entry per block so a lookup decodes only the touched blocks.
+//! Elias-Fano offsets of multi-entry color sets into their logical stream, and the blocks of
+//! 16 KiB that store that stream raw or as zstd frames.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
 use super::bits::{BitWriter, bits_needed, read_bits, u64_at};
+use std::cell::RefCell;
+use std::ops::Range;
+
+/// Logical bytes of one color set block; the last block may be shorter.
+pub(crate) const COLOR_BLOCK: u64 = 16 << 10;
+/// The zstd level of color set blocks.
+const BLOCK_LEVEL: i32 = 3;
+
+thread_local! {
+    static INFLATER: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const {
+        RefCell::new(None)
+    };
+}
+
+/// Packs the logical stream of color sets into blocks of `COLOR_BLOCK` bytes. A block is stored
+/// as a zstd frame when that saves at least a sixteenth of it, else raw.
+pub(crate) struct BlockPacker {
+    block: Vec<u8>,
+    frame: Vec<u8>,
+    compressor: zstd::bulk::Compressor<'static>,
+    /// The stored end of each finished block.
+    ends: Vec<u64>,
+}
+
+impl BlockPacker {
+    pub(crate) fn new() -> Result<Self, IndexError> {
+        Ok(Self {
+            block: Vec::with_capacity(COLOR_BLOCK as usize),
+            frame: Vec::with_capacity(COLOR_BLOCK as usize),
+            compressor: zstd::bulk::Compressor::new(BLOCK_LEVEL)?,
+            ends: Vec::new(),
+        })
+    }
+
+    /// Appends logical bytes and hands each finished block to `emit`.
+    pub(crate) fn push(
+        &mut self,
+        mut bytes: &[u8],
+        mut emit: impl FnMut(&[u8]) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        while !bytes.is_empty() {
+            let take = bytes.len().min(COLOR_BLOCK as usize - self.block.len());
+            self.block.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            if self.block.len() == COLOR_BLOCK as usize {
+                self.flush(&mut emit)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands the last block to `emit` and returns the stored end of every block.
+    pub(crate) fn finish(
+        mut self,
+        mut emit: impl FnMut(&[u8]) -> Result<(), IndexError>,
+    ) -> Result<Vec<u64>, IndexError> {
+        if !self.block.is_empty() {
+            self.flush(&mut emit)?;
+        }
+        Ok(self.ends)
+    }
+
+    fn flush(
+        &mut self,
+        mut emit: impl FnMut(&[u8]) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        let room = self.block.len() * 15 / 16;
+        let packed = self
+            .compressor
+            .compress_to_buffer(&self.block, &mut self.frame)
+            .ok()
+            .filter(|&bytes| bytes <= room);
+        let stored = match packed {
+            Some(bytes) => &self.frame[..bytes],
+            None => &self.block[..],
+        };
+        emit(stored)?;
+        let start = self.ends.last().copied().unwrap_or(0);
+        self.ends.push(start + stored.len() as u64);
+        self.block.clear();
+        Ok(())
+    }
+}
+
+/// Where the blocks of the color set stream lie in their section. A block stored with as many
+/// bytes as it holds is raw; a shorter one is a zstd frame.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ColorBlocks {
+    /// Logical bytes of the stream.
+    bytes: u64,
+    /// The stored end of each block in the section.
+    ends: Vec<u64>,
+}
+
+impl ColorBlocks {
+    /// Checks the stored ends of a stream of `bytes` logical bytes in a section of `stored` bytes:
+    /// one per block, ascending, and no block stored larger than it holds.
+    pub(crate) fn new(bytes: u64, ends: Vec<u64>, stored: u64) -> Result<Self, IndexError> {
+        let blocks = Self { bytes, ends };
+        let mut start = 0u64;
+        if blocks.ends.len() as u64 != bytes.div_ceil(COLOR_BLOCK) {
+            return Err(IndexError::format("color set blocks"));
+        }
+        let mut sound = true;
+        for (block, &end) in blocks.ends.iter().enumerate() {
+            let holds = blocks.logical(block);
+            sound &= start < end && end - start <= holds.end - holds.start;
+            start = end;
+        }
+        match sound && start == stored {
+            true => Ok(blocks),
+            false => Err(IndexError::format("color set blocks")),
+        }
+    }
+
+    /// Bytes of block count `blocks` in the directory.
+    pub(crate) fn encoded_bytes(blocks: usize) -> usize {
+        8 * blocks
+    }
+
+    /// Logical bytes of the stream.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Bytes of the directory in RAM.
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        8 * self.ends.capacity() as u64
+    }
+
+    /// The logical bytes of `block` in the stream.
+    pub(crate) fn logical(&self, block: usize) -> Range<u64> {
+        let start = block as u64 * COLOR_BLOCK;
+        start..(start + COLOR_BLOCK).min(self.bytes)
+    }
+
+    /// The stored bytes of `block` in its section.
+    pub(crate) fn stored(&self, block: usize) -> Range<u64> {
+        let start = block.checked_sub(1).map_or(0, |before| self.ends[before]);
+        start..self.ends[block]
+    }
+
+    /// Whether `block` is stored as it is.
+    pub(crate) fn is_raw(&self, block: usize) -> bool {
+        let (stored, logical) = (self.stored(block), self.logical(block));
+        stored.end - stored.start == logical.end - logical.start
+    }
+
+    /// Decodes the stored bytes of `block` into `out`.
+    pub(crate) fn decode(
+        &self,
+        block: usize,
+        stored: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
+        let logical = self.logical(block);
+        let bytes = (logical.end - logical.start) as usize;
+        out.clear();
+        if stored.len() == bytes {
+            out.extend_from_slice(stored);
+            return Ok(());
+        }
+        out.reserve(bytes);
+        let size = INFLATER.with_borrow_mut(|slot| {
+            let inflater = match slot {
+                Some(inflater) => inflater,
+                None => slot.insert(zstd::bulk::Decompressor::new().ok()?),
+            };
+            inflater.decompress_to_buffer(stored, out).ok()
+        });
+        match size == Some(bytes) && out.len() == bytes {
+            true => Ok(()),
+            false => Err(IndexError::format(format!("color set block {block}"))),
+        }
+    }
+}
 
 /// Multi-entry color sets per Elias-Fano offset block.
 pub(crate) const EF_BLOCK: usize = 256;
@@ -246,6 +422,97 @@ mod tests {
             encoded.len() < typical.len() * 2,
             "got {} bytes",
             encoded.len()
+        );
+    }
+
+    /// Packs `stream` in pieces of `piece` bytes and decodes every block back.
+    fn packed_blocks(stream: &[u8], piece: usize) -> (Vec<u8>, ColorBlocks) {
+        let mut packer = BlockPacker::new().unwrap();
+        let mut stored = Vec::new();
+        for chunk in stream.chunks(piece) {
+            packer
+                .push(chunk, |bytes| {
+                    stored.extend_from_slice(bytes);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let ends = packer
+            .finish(|bytes| {
+                stored.extend_from_slice(bytes);
+                Ok(())
+            })
+            .unwrap();
+        let blocks = ColorBlocks::new(stream.len() as u64, ends, stored.len() as u64).unwrap();
+        let mut logical = Vec::new();
+        let mut block = Vec::new();
+        for index in 0..stream.len().div_ceil(COLOR_BLOCK as usize) {
+            let range = blocks.stored(index);
+            let bytes = &stored[range.start as usize..range.end as usize];
+            blocks.decode(index, bytes, &mut block).unwrap();
+            assert_eq!(block.len() as u64, {
+                let holds = blocks.logical(index);
+                holds.end - holds.start
+            });
+            logical.extend_from_slice(&block);
+        }
+        assert_eq!(logical, stream);
+        (stored, blocks)
+    }
+
+    #[test]
+    fn blocks_round_trip() {
+        let mut draws = rng(0xc010);
+        let noise: Vec<u8> = (0..100_000).map(|_| draws.random()).collect();
+        let repeats: Vec<u8> = (0..100_000u32).map(|at| (at % 7) as u8).collect();
+        let mixed: Vec<u8> = noise[..30_000]
+            .iter()
+            .chain(&repeats[..50_000])
+            .chain(&noise[..20_001])
+            .copied()
+            .collect();
+        let cases = [
+            (&noise, 1, 7),
+            (&repeats, 333, 0),
+            (&mixed, 16_384, 3),
+            (&mixed, 99_999, 3),
+        ];
+        for (stream, piece, raw) in cases {
+            let (stored, blocks) = packed_blocks(stream, piece);
+            let count = stream.len().div_ceil(COLOR_BLOCK as usize);
+            let stays = (0..count).filter(|&block| blocks.is_raw(block)).count();
+            assert_eq!(stays, raw, "{piece}");
+            assert!(stored.len() <= stream.len());
+        }
+        let (_, blocks) = packed_blocks(&repeats[..10], 3);
+        assert!(blocks.is_raw(0));
+        assert!(packed_blocks(&[], 1).0.is_empty());
+    }
+
+    #[test]
+    fn damaged_blocks_refused() {
+        let repeats: Vec<u8> = (0..40_000u32).map(|at| (at % 5) as u8).collect();
+        let (stored, blocks) = packed_blocks(&repeats, 4_096);
+        let ends: Vec<u64> = (0..3).map(|block| blocks.stored(block).end).collect();
+        let total = stored.len() as u64;
+        let bytes = repeats.len() as u64;
+        assert!(ColorBlocks::new(bytes, ends.clone(), total).is_ok());
+        assert!(ColorBlocks::new(bytes, ends.clone(), total + 1).is_err());
+        assert!(ColorBlocks::new(bytes, ends[..2].to_vec(), total).is_err());
+        assert!(ColorBlocks::new(bytes + COLOR_BLOCK, ends.clone(), total).is_err());
+        assert!(ColorBlocks::new(bytes, vec![ends[1], ends[0], ends[2]], total).is_err());
+        assert!(ColorBlocks::new(bytes, vec![0, ends[1], ends[2]], total).is_err());
+        // A stored block larger than it holds is neither raw nor a frame.
+        assert!(ColorBlocks::new(10, vec![11], 11).is_err());
+        assert!(ColorBlocks::new(0, Vec::new(), 0).is_ok());
+        let mut frame = stored[..ends[0] as usize].to_vec();
+        let mut out = Vec::new();
+        frame[ends[0] as usize / 2] ^= 0x55;
+        assert!(blocks.decode(0, &frame, &mut out).is_err() || out != repeats[..out.len()]);
+        assert!(
+            blocks
+                .decode(0, &frame[..frame.len() - 1], &mut out)
+                .is_err()
         );
     }
 

@@ -433,6 +433,15 @@ const PACKED_LEVEL: i32 = 3;
 /// A packed bucket replaces the smallest bit-packed one only at this percentage of its size
 /// or less, since reading it decompresses the whole bucket.
 const PACKED_PERCENT: usize = 88;
+/// The modes of the first header word of a zstd frame around a raw, runs or modal bucket, whose
+/// bytes the low bits hold. Its next word repeats the second word of that bucket.
+const WRAPPED: u32 = SHARED_FLAG | PACKED_FLAG;
+/// Header bytes of a wrapped bucket.
+const WRAP_HEADER_BYTES: usize = 8;
+/// Smaller buckets stay plain, so a lookup reads them in place.
+const WRAP_BYTES: usize = 128;
+/// The most bytes of packed buffers a thread keeps for its next bucket.
+const SPARE_BYTES: usize = 4 << 20;
 
 thread_local! {
     static COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> = const {
@@ -536,6 +545,7 @@ pub(crate) fn encode_locator_bucket(
     if pairs < SHARED_PAIRS && pack_lists(seed_pairs, pair_locations, locations, smallest, out) {
         return;
     }
+    let start = out.len();
     match best {
         None => {
             out.reserve_exact(raw_bytes);
@@ -557,6 +567,59 @@ pub(crate) fn encode_locator_bucket(
             write_lists(out, shape, &shared.values, &flags);
         }
     }
+    wrap_bucket(out, start);
+}
+
+/// Replaces the raw, runs or modal bucket at `out[start..]` by a zstd frame around it when that
+/// saves at least a sixteenth of its bytes.
+fn wrap_bucket(out: &mut Vec<u8>, start: usize) {
+    let inner = &out[start..];
+    let bytes = inner.len();
+    if bytes < WRAP_BYTES || bytes as u64 >= SHARED_PAIRS {
+        return;
+    }
+    let room = (bytes * 15 / 16).saturating_sub(WRAP_HEADER_BYTES);
+    let mut frame = Vec::with_capacity(room);
+    let compressed = COMPRESSOR.with_borrow_mut(|slot| {
+        let compressor = match slot {
+            Some(compressor) => compressor,
+            None => slot.insert(zstd::bulk::Compressor::new(PACKED_LEVEL).ok()?),
+        };
+        compressor.compress_to_buffer(inner, &mut frame).ok()
+    });
+    let Some(compressed) = compressed.filter(|&size| size > 0 && size <= room) else {
+        return;
+    };
+    let second = u32_at(inner, 4).unwrap_or_default();
+    out.truncate(start);
+    out.extend_from_slice(&(WRAPPED | bytes as u32).to_le_bytes());
+    out.extend_from_slice(&second.to_le_bytes());
+    out.extend_from_slice(&frame[..compressed]);
+}
+
+/// Whether `bytes` are a zstd frame around a raw, runs or modal bucket.
+fn is_wrapped(bytes: &[u8]) -> bool {
+    u32_at(bytes, 0).is_some_and(|first| first & (WRAPPED | MODAL_FLAG) == WRAPPED)
+}
+
+/// Inflates the bucket that the wrapped bucket `bytes` holds into `out`: exactly as long as its
+/// header says, with the same second word, and never itself wrapped or packed.
+fn inflate(bytes: &[u8], out: &mut Vec<u8>) -> Option<()> {
+    let size = (u32_at(bytes, 0)? & !WRAPPED) as usize;
+    let second = u32_at(bytes, 4)?;
+    let frame = bytes.get(WRAP_HEADER_BYTES..)?;
+    out.clear();
+    out.reserve(size);
+    let inflated = DECOMPRESSOR.with_borrow_mut(|slot| {
+        let decompressor = match slot {
+            Some(decompressor) => decompressor,
+            None => slot.insert(zstd::bulk::Decompressor::new().ok()?),
+        };
+        decompressor.decompress_to_buffer(frame, out).ok()
+    })?;
+    let plain = u32_at(out, 0)? & WRAPPED != WRAPPED;
+    let sound = inflated == size && out.len() == size && size >= WRAP_BYTES;
+    (sound && plain && u32_at(out, 4) == Some(second)).then_some(())
 }
 
 /// Appends the packed bucket of these lists when it takes at most `PACKED_PERCENT` of `smallest`
@@ -781,7 +844,7 @@ impl PackedLists {
 impl Drop for PackedLists {
     /// Keeps the buffers for the next packed bucket read on this thread.
     fn drop(&mut self) {
-        if self.stream.capacity() == 0 {
+        if self.stream.capacity() == 0 || self.stream.capacity() > SPARE_BYTES {
             return;
         }
         let _ = SPARE.try_with(|spare| {
@@ -1069,7 +1132,22 @@ struct ListCursor {
 }
 
 impl<'a> LocatorBucket<'a> {
-    /// Checks the header and size of a bucket; empty bytes are an empty bucket.
+    /// Decodes a bucket and lends it to `visit`. A wrapped bucket inflates into this thread's
+    /// spare packed buffers, so its lookups allocate nothing once those have grown.
+    pub(crate) fn lend<R>(
+        bytes: &[u8],
+        visit: impl FnOnce(LocatorBucket<'_>) -> Result<R, IndexError>,
+    ) -> Result<R, IndexError> {
+        if !is_wrapped(bytes) {
+            return visit(LocatorBucket::decode(bytes)?);
+        }
+        let mut spare = SPARE.with_borrow_mut(std::mem::take);
+        inflate(bytes, &mut spare.stream)
+            .ok_or_else(|| IndexError::format("seeds locator bucket"))?;
+        visit(LocatorBucket::decode(&spare.stream)?)
+    }
+
+    /// Checks the header and size of a plain bucket; empty bytes are an empty bucket.
     pub(crate) fn decode(bytes: &'a [u8]) -> Result<Self, IndexError> {
         if bytes.is_empty() {
             return Ok(Self {
@@ -2077,7 +2155,8 @@ mod tests {
             &mut bytes,
             &mut Vec::new(),
         );
-        let bucket = LocatorBucket::decode(&bytes[3..]).unwrap();
+        let inner = plain(&bytes[3..]);
+        let bucket = LocatorBucket::decode(&inner).unwrap();
         let mut visited = Vec::new();
         bucket
             .for_each(|place, rank, value| {
@@ -2127,7 +2206,16 @@ mod tests {
             assert!(back.is_err() || count == 1);
         }
         assert!(bucket.locations(200, 0, &mut Vec::new()).is_err());
-        assert!(LocatorBucket::decode(&bytes[4..]).is_err());
+        assert!(LocatorBucket::lend(&bytes[4..], |_| Ok(())).is_err());
+    }
+
+    /// The plain bucket of encoded bytes: what a wrapped bucket holds, else the bytes.
+    fn plain(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        match is_wrapped(bytes) {
+            true => inflate(bytes, &mut out).map(|()| out).unwrap(),
+            false => bytes.to_vec(),
+        }
     }
 
     fn choose_width_naive(ids: &[u32]) -> (u32, usize, u32) {
@@ -2468,7 +2556,8 @@ mod tests {
             "unexpected locator size: {}",
             bytes.len()
         );
-        let bucket = LocatorBucket::decode(&bytes).unwrap();
+        let inner = plain(&bytes);
+        let bucket = LocatorBucket::decode(&inner).unwrap();
         let mut decoded = Vec::new();
         bucket
             .for_each(|_, _, value| {
@@ -2537,7 +2626,8 @@ mod tests {
     /// Every way of reading a bucket gives exactly the stored lists: whole, by place and rank,
     /// by ranks of one cursor, by place ranges and by selected ranks of several seeds.
     fn assert_lists(bytes: &[u8], lists: &BucketLists, draws: &mut rand::rngs::StdRng) {
-        let bucket = LocatorBucket::decode(bytes).unwrap();
+        let inner = plain(bytes);
+        let bucket = LocatorBucket::decode(&inner).unwrap();
         let mut visited = Vec::new();
         bucket
             .for_each(|place, rank, value| {
@@ -2545,6 +2635,15 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+        let mut lent = Vec::new();
+        LocatorBucket::lend(bytes, |bucket| {
+            bucket.for_each(|place, rank, value| {
+                lent.push((place, rank, value));
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert_eq!(lent, visited);
         let mut expected = Vec::new();
         for (place, pairs) in lists.iter().enumerate() {
             for (rank, list) in pairs.iter().enumerate() {
@@ -2647,12 +2746,15 @@ mod tests {
             for clonal in [true, false] {
                 let lists = bucket_lists(&mut draws, seeds, clonal);
                 let (bytes, raw) = encode_lists(&lists);
-                let bucket = LocatorBucket::decode(&bytes).unwrap();
+                let inner = plain(&bytes);
+                let bucket = LocatorBucket::decode(&inner).unwrap();
                 shared[bucket.lists as usize] += 1;
                 assert!(bytes.len() <= raw, "case {case}");
                 assert_lists(&bytes, &lists, &mut draws);
-                assert!(LocatorBucket::decode(&bytes[..bytes.len() - 1]).is_err());
-                assert!(LocatorBucket::decode(&[&bytes[..], &[0]].concat()).is_err());
+                let cut = LocatorBucket::lend(&bytes[..bytes.len() - 1], |_| Ok(()));
+                assert!(cut.is_err());
+                let longer = LocatorBucket::lend(&[&bytes[..], &[0]].concat(), |_| Ok(()));
+                assert!(longer.is_err());
             }
         }
         assert!(shared[1] + shared[2] + shared[3] >= 4, "{shared:?}");
@@ -2691,20 +2793,26 @@ mod tests {
         let mut draws = rng(0x5a2ee);
         let (mut clonal, mut clonal_raw) = (0usize, 0usize);
         let (mut diverse, mut diverse_raw) = (0usize, 0usize);
+        let mut unwrapped = 0usize;
         for _ in 0..40 {
             let lists = bucket_lists(&mut draws, 120, true);
             let (bytes, raw) = encode_lists(&lists);
             (clonal, clonal_raw) = (clonal + bytes.len(), clonal_raw + raw);
+            unwrapped += plain(&bytes).len();
             let lists = bucket_lists(&mut draws, 120, false);
             let (bytes, raw) = encode_lists(&lists);
             (diverse, diverse_raw) = (diverse + bytes.len(), diverse_raw + raw);
-            assert_eq!(LocatorBucket::decode(&bytes).unwrap().lists, Lists::Raw);
+            assert_eq!(
+                LocatorBucket::decode(&plain(&bytes)).unwrap().lists,
+                Lists::Raw
+            );
         }
         let ratio = clonal_raw as f64 / clonal as f64;
         eprintln!("clonal locator buckets: {clonal_raw} -> {clonal} bytes, {ratio:.2}x");
+        eprintln!("clonal locator buckets without frames: {unwrapped} bytes");
         eprintln!("diverse locator buckets: {diverse_raw} -> {diverse} bytes");
         assert!(ratio >= 2.0, "{ratio:.2}x");
-        assert_eq!(diverse, diverse_raw);
+        assert!(diverse <= diverse_raw);
         // Identical bins in every member of large clusters shrink the most.
         let same: BucketLists = (0..100u32).map(|seed| vec![vec![seed * 3]; 256]).collect();
         let (bytes, raw) = encode_lists(&same);
@@ -2748,6 +2856,84 @@ mod tests {
             changed[at] ^= change;
             assert!(LocatorBucket::decode(&changed).is_err(), "byte {at}");
         }
+    }
+
+    /// The raw bucket, or the shared one of `mode`, of these lists, as `encode_locator_bucket`
+    /// writes it before it tries a frame around it.
+    fn plain_bucket(lists: &BucketLists, mode: Lists) -> Vec<u8> {
+        let seed_pairs: Vec<u32> = lists.iter().map(|pairs| pairs.len() as u32).collect();
+        let pair_locations: Vec<u32> = lists.iter().flatten().map(|l| l.len() as u32).collect();
+        let locations: Vec<u32> = lists.iter().flatten().flatten().copied().collect();
+        let pairs = pair_locations.len() as u32;
+        let mut out = Vec::new();
+        if mode == Lists::Raw {
+            let shape = choose_width_in(&mut locations.clone());
+            out.extend_from_slice(&pairs.to_le_bytes());
+            out.extend_from_slice(&(locations.len() as u32).to_le_bytes());
+            write_lists(&mut out, shape, &locations, &[&seed_pairs, &pair_locations]);
+            return out;
+        }
+        let shared = SharedLists::plan(mode, &seed_pairs, &pair_locations, &locations);
+        let shape = choose_width_in(&mut shared.values.clone());
+        let modal = if mode == Lists::Modal { MODAL_FLAG } else { 0 };
+        out.extend_from_slice(&(pairs | SHARED_FLAG | modal).to_le_bytes());
+        out.extend_from_slice(&(shared.lengths.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(shared.values.len() as u32).to_le_bytes());
+        let flags = [&seed_pairs[..], &shared.shares, &shared.lengths];
+        write_lists(&mut out, shape, &shared.values, &flags);
+        out
+    }
+
+    /// Raw, runs and modal buckets of at least `WRAP_BYTES` bytes take a zstd frame around them
+    /// when it saves a sixteenth, and read back exactly; small and packed buckets stay plain.
+    #[test]
+    fn wrapped_buckets_exact() {
+        let mut draws = rng(0x3a77);
+        // Bins of a short period keep the bit-packed lists repetitive.
+        let periodic: BucketLists = (0..300).map(|seed| vec![vec![seed % 4 * 1_000]]).collect();
+        let runs: BucketLists = (0..60u32)
+            .map(|seed| (0..8).map(|rank| vec![seed % 3, 7 + rank / 4]).collect())
+            .collect();
+        for (lists, mode) in [
+            (&periodic, Lists::Raw),
+            (&runs, Lists::Runs),
+            (&runs, Lists::Modal),
+        ] {
+            let inner = plain_bucket(lists, mode);
+            assert_eq!(LocatorBucket::decode(&inner).unwrap().lists, mode);
+            let mut bytes = inner.clone();
+            wrap_bucket(&mut bytes, 0);
+            assert!(is_wrapped(&bytes), "{mode:?}");
+            assert!(bytes.len() * 16 <= inner.len() * 15, "{mode:?}");
+            assert_eq!(u32_at(&bytes, 4), u32_at(&inner, 4));
+            assert_eq!(plain(&bytes), inner);
+            assert_lists(&bytes, lists, &mut draws);
+            let kept = SPARE.with_borrow(|spare| spare.stream.capacity());
+            assert!(kept >= inner.len());
+        }
+        // Encoded buckets: small ones stay plain, packed ones are never wrapped.
+        let small: BucketLists = vec![vec![vec![1], vec![1]], vec![vec![2]]];
+        let (bytes, _) = encode_lists(&small);
+        assert!(!is_wrapped(&bytes) && bytes.len() < WRAP_BYTES);
+        let (bytes, _) = encode_lists(&periodic);
+        assert!(!is_wrapped(&bytes));
+        assert_eq!(LocatorBucket::decode(&bytes).unwrap().lists, Lists::Packed);
+        // Damage: a cut or longer frame, another size or second word, or a packed bucket inside.
+        let mut bytes = plain_bucket(&periodic, Lists::Raw);
+        wrap_bucket(&mut bytes, 0);
+        let refused = |bytes: &[u8]| LocatorBucket::lend(bytes, |_| Ok(())).is_err();
+        assert!(!refused(&bytes));
+        assert!(refused(&bytes[..bytes.len() - 1]));
+        assert!(refused(&[&bytes[..], &[0]].concat()));
+        for (at, change) in [(0, 1u8), (4, 1), (9, 0x10)] {
+            let mut changed = bytes.clone();
+            changed[at] ^= change;
+            assert!(refused(&changed), "byte {at}");
+        }
+        let mut forced = (WRAPPED | bytes.len() as u32).to_le_bytes().to_vec();
+        forced.extend_from_slice(&bytes[4..8]);
+        forced.extend_from_slice(&zstd::bulk::compress(&bytes, PACKED_LEVEL).unwrap());
+        assert!(is_wrapped(&forced) && refused(&forced));
     }
 
     /// The word-at-a-time scans of packed streams agree with decoding each varint: sums of list
