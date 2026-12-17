@@ -297,9 +297,13 @@ pub(crate) fn decode_block(
     }
     match body.split_last() {
         Some((&BLOCK_RAW, bytes)) if bytes.len() <= limit => Ok(bytes.into()),
-        Some((&BLOCK_ZSTD, bytes)) => zstd::bulk::decompress(bytes, limit)
-            .map(Into::into)
-            .map_err(|_| IndexError::format("stored block")),
+        Some((&BLOCK_ZSTD, bytes)) => {
+            // The frame records its size; a buffer of `limit` would reserve up to 1 GiB per block.
+            let size = zstd::bulk::Decompressor::upper_bound(bytes).map_or(limit, |s| s.min(limit));
+            zstd::bulk::decompress(bytes, size)
+                .map(Into::into)
+                .map_err(|_| IndexError::format("stored block"))
+        }
         _ => Err(IndexError::format("stored block")),
     }
 }
