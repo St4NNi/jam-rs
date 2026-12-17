@@ -69,6 +69,12 @@ fn table(record: &StatsRecord) -> String {
         ("sketch bytes", record.stats.sketch_bytes.to_string()),
         ("locator bytes", record.stats.locator_bytes.to_string()),
         ("packed bytes", record.stats.packed_bytes.to_string()),
+        ("clusters", record.stats.clusters.to_string()),
+        (
+            "clustered entries",
+            record.stats.clustered_entries.to_string(),
+        ),
+        ("delta bytes", record.stats.delta_bytes.to_string()),
         ("table RAM bytes", record.stats.table_bytes.to_string()),
         ("filter RAM bytes", record.stats.filter_bytes.to_string()),
     ];

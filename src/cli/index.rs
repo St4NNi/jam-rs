@@ -6,6 +6,7 @@
 use super::memory::default_budget;
 use super::storage::ShardStorage;
 use super::{CliError, read_list};
+use crate::index::order::EntryOrder;
 use crate::index::{
     BuildOptions, EntryInput, Manifest, Parameters, Part, Place, Plan, ReshardOptions, Split,
     build_shard, copy_index, index_file_path, reshard, warm,
@@ -14,6 +15,7 @@ use crate::index::{Location, Shard, ShardOptions};
 use crate::screen::{FILTER_WARNING_BYTES, KeyFilter};
 use crate::seeds::SeedScheme;
 use bytesize::ByteSize;
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, Subcommand};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -88,6 +90,10 @@ struct BuildArgs {
     /// Split the sequence file into N chunks of about equal size
     #[arg(long, value_name = "N", default_value_t = 1)]
     chunks: usize,
+    /// How entries are ordered and stored: similarity puts similar entries together and stores
+    /// each cluster of them as deltas to one of them; input keeps the input order
+    #[arg(long, default_value = "similarity", value_parser = order_parser())]
+    order: EntryOrder,
     #[command(flatten)]
     common: CommonArgs,
     /// Bases per k-mer, 9 to 32, with an odd anchor of at least 9 bases: k when k <= w, else
@@ -464,6 +470,7 @@ fn build_options(args: &BuildArgs, threads: usize, temp_dir: PathBuf) -> BuildOp
     parameters.bin_bits = args.bin_bits.unwrap_or(parameters.bin_bits);
     parameters.page_bits = args.page_bits;
     parameters.locator_page_bits = args.locator_page_bits;
+    parameters.order = args.order;
     BuildOptions {
         parameters,
         bucket_bits: None,
@@ -473,6 +480,14 @@ fn build_options(args: &BuildArgs, threads: usize, temp_dir: PathBuf) -> BuildOp
         sketch_only: args.sketch_only,
         chunks: args.chunks,
     }
+}
+
+/// The values of `--order`.
+fn order_parser() -> impl TypedValueParser<Value = EntryOrder> {
+    PossibleValuesParser::new(["similarity", "input"]).map(|order| match &*order {
+        "input" => EntryOrder::Input,
+        _ => EntryOrder::Similarity,
+    })
 }
 
 fn inputs_of(paths: &[PathBuf]) -> Vec<EntryInput> {
