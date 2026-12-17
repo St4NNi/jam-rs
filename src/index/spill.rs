@@ -7,6 +7,7 @@ use super::bits::BitWriter;
 use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
 use super::manifest::{Parameters, choose_bucket_bits};
+use super::order::SketchStore;
 use super::seed_file::OverflowFilter;
 use super::seed_writer::{SeedFileShape, SeedWriter, WrittenSeeds};
 use super::{AtPath, IndexError};
@@ -51,6 +52,7 @@ struct SpillRecord {
 pub(crate) struct SpillScratch {
     radix: Vec<(u64, u32)>,
     bytes: Vec<u8>,
+    sketch: Vec<u64>,
 }
 
 /// Reusable per-thread buffers for reading and radix-sorting spill partitions.
@@ -108,13 +110,17 @@ pub(crate) struct SeedSpill {
     splits: [KeySplit; 2],
     paths: [Vec<PathBuf>; 2],
     writers: [Vec<Mutex<BufWriter<File>>>; 2],
+    /// Bottom sketches of the spilled keys of each entry, when the build orders its entries.
+    sketches: Option<SketchStore>,
 }
 
 impl SeedSpill {
-    /// Creates the spill files of keys of `widths` in `temporary_directory`.
+    /// Creates the spill files of keys of `widths` in `temporary_directory`, which also sketch
+    /// the keys of each entry when `sketches` is set.
     pub(crate) fn create(
         temporary_directory: &Path,
         widths: KeyWidths,
+        sketches: bool,
     ) -> Result<Self, IndexError> {
         let directory = tempfile::Builder::new()
             .prefix("jam-spill")
@@ -145,7 +151,16 @@ impl SeedSpill {
             splits,
             paths: [main_paths, overflow_paths],
             writers: [main_writers, overflow_writers],
+            sketches: sketches.then(SketchStore::new),
         })
+    }
+
+    /// The bottom sketches of entries `0..entries`, empty when the spill keeps none.
+    pub(crate) fn take_sketches(&mut self, entries: usize) -> Vec<Vec<u64>> {
+        match self.sketches.take() {
+            Some(store) => store.take(entries),
+            None => vec![Vec::new(); entries],
+        }
     }
 
     /// Sorts, deduplicates, and spills a batch of `(tagged_key, location)` pairs for `entry`,
@@ -170,6 +185,10 @@ impl SeedSpill {
         }
         radix_sort_key_locs(records, &mut scratch.radix);
         records.dedup();
+        if let Some(store) = &self.sketches {
+            let keys = records.chunk_by(|a, b| a.0 == b.0).map(|run| run[0].0);
+            store.add_keys(entry, keys, &mut scratch.sketch);
+        }
         let split = records.partition_point(|&(key, _)| !self.widths.is_overflow(key));
         let (main, overflow) = records.split_at(split);
         self.push_tier(entry, main, 0, &mut scratch.bytes)?;
@@ -222,7 +241,8 @@ impl SeedSpill {
     }
 
     /// Writes the seeds of the index file at `path` from the spilled records, up to the manifest,
-    /// and returns their totals.
+    /// and returns their totals. With `remap`, records spilled under input entry ids are read
+    /// under the physical ids it gives, so the order needs no second pass over the input.
     pub(crate) fn write(
         self,
         path: &Path,
@@ -230,7 +250,11 @@ impl SeedSpill {
         parameters: &Parameters,
         entries: u64,
         locators: bool,
+        remap: Option<&[u32]>,
     ) -> Result<(SeedTotals, WrittenSeeds), IndexError> {
+        if remap.is_some_and(|remap| remap.len() as u64 != entries) {
+            return Err(IndexError::Input("an entry order of another shard".into()));
+        }
         for (writer, path) in self
             .writers
             .into_iter()
@@ -245,7 +269,7 @@ impl SeedSpill {
         }
         let tiers = self.paths.each_ref().map(Vec::as_slice);
         let (colors, main_seeds, overflow_seeds, entry_seed_locations) =
-            count_color_sets(tiers, self.splits, entries)?;
+            count_color_sets(tiers, self.splits, entries, remap)?;
         let widths = self.widths;
         let bucket_bits = match forced_bucket_bits {
             Some(bits) => u32::from(bits),
@@ -271,6 +295,7 @@ impl SeedSpill {
             paths: tiers[0],
             split: self.splits[0],
             bucket_bits,
+            remap,
         };
         let written_main = stream_tier(&main_units, &colors, locators, &mut writer, None)?;
         let mut overflow_filter = OverflowFilter::new(overflow_seeds);
@@ -280,6 +305,7 @@ impl SeedSpill {
                 paths: tiers[1],
                 split: self.splits[1],
                 bucket_bits: overflow_bucket_bits,
+                remap,
             };
             written_overflow = stream_tier(
                 &overflow_units,
@@ -337,6 +363,8 @@ struct Units<'a> {
     paths: &'a [PathBuf],
     split: KeySplit,
     bucket_bits: u32,
+    /// Physical entry id of each spilled entry id.
+    remap: Option<&'a [u32]>,
 }
 
 impl Units<'_> {
@@ -356,6 +384,7 @@ impl Units<'_> {
                 self.split,
                 &mut scratch.bytes,
                 &mut scratch.records,
+                self.remap,
             )?;
             // Partitions are disjoint and strictly ascending in top key bits, so sorting each
             // partition slice in place produces a globally sorted unit before deduplication.
@@ -372,6 +401,7 @@ fn read_spill_file(
     split: KeySplit,
     bytes: &mut Vec<u8>,
     out: &mut Vec<SpillRecord>,
+    remap: Option<&[u32]>,
 ) -> Result<(), IndexError> {
     bytes.clear();
     File::open(path)
@@ -384,7 +414,10 @@ fn read_spill_file(
     while at < bytes.len() {
         let header = bytes.get(at..at + 8).ok_or_else(damaged)?;
         at += 8;
-        let entry = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let mut entry = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        if let Some(remap) = remap {
+            entry = *remap.get(entry as usize).ok_or_else(damaged)?;
+        }
         let raw_count = u32::from_le_bytes(header[4..8].try_into().unwrap());
         let (part, count) = match split.part_bits {
             0 => (0, raw_count as usize),
@@ -496,6 +529,7 @@ fn count_color_sets(
     [main_paths, overflow_paths]: [&[PathBuf]; 2],
     [main_split, overflow_split]: [KeySplit; 2],
     entries: u64,
+    remap: Option<&[u32]>,
 ) -> Result<(ColorTable, u64, u64, Vec<u64>), IndexError> {
     let counter = ColorCounter::new();
     let entry_locations: Vec<AtomicU64> =
@@ -515,6 +549,7 @@ fn count_color_sets(
                 paths,
                 split,
                 bucket_bits: split.file_bits,
+                remap,
             };
             (units, AtomicUsize::new(0))
         });
@@ -743,7 +778,7 @@ mod tests {
             .enumerate()
         {
             let widths = KeyWidths { main, overflow };
-            let spill = SeedSpill::create(directory.path(), widths).unwrap();
+            let spill = SeedSpill::create(directory.path(), widths, false).unwrap();
             // Half of the keys share two prefixes, so their files hold long runs.
             let pool: Vec<u64> = (0..2_000)
                 .map(|_| {
@@ -792,7 +827,8 @@ mod tests {
                     file,
                     spill.splits[0],
                     &mut scratch.bytes,
-                    &mut scratch.records
+                    &mut scratch.records,
+                    None,
                 )
                 .is_err()
             );
@@ -807,7 +843,7 @@ mod tests {
             };
             let entries = if main == 64 { DENSE_ENTRIES + 1 } else { 3 };
             let (totals, written) = spill
-                .write(&path, None, &parameters, entries, true)
+                .write(&path, None, &parameters, entries, true, None)
                 .unwrap();
             written.append_manifest(b"{}").unwrap();
             assert_eq!(totals.seeds, expected.len() as u64);

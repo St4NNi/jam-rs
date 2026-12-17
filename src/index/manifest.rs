@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
+use super::order::{EntryOrder, OrderPlan};
 use super::packed::BLOCK_BYTES;
 use super::seed_file::{
     EXACT_REVERSIBLE, FILTER_BITS, HEADER_BYTES, PAGE_BITS, SPLIT_BLOOM, check_parameters,
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ops::Range;
 /// The format version that this code reads and writes.
-pub(crate) const FORMAT_VERSION: u32 = 2;
+pub(crate) const FORMAT_VERSION: u32 = 3;
 
 /// The parameters of a shard.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -38,6 +39,8 @@ pub struct Parameters {
     pub filter_kind: u8,
     /// Bits of the overflow filter per overflow seed (`FILTER_BITS`).
     pub filter_bits: u8,
+    /// How the build orders the entries.
+    pub order: EntryOrder,
 }
 
 impl Default for Parameters {
@@ -51,6 +54,7 @@ impl Default for Parameters {
             key_kind: EXACT_REVERSIBLE,
             filter_kind: SPLIT_BLOOM,
             filter_bits: FILTER_BITS,
+            order: EntryOrder::default(),
         }
     }
 }
@@ -174,12 +178,15 @@ pub struct Manifest {
     pub color_sets: u64,
     /// Seed locations of all entries.
     pub seed_locations: u64,
+    /// The input order and clusters of the entries, which are in their physical order; none when
+    /// they keep the input order, each entry its own cluster.
+    pub order: Option<OrderPlan>,
 }
 
 impl Manifest {
     /// Parses and checks the bytes of a manifest.
     pub fn parse(bytes: &[u8]) -> Result<Self, IndexError> {
-        let manifest: Self = postcard::from_bytes(bytes)
+        let mut manifest: Self = postcard::from_bytes(bytes)
             .map_err(|error| IndexError::format(format!("manifest: {error}")))?;
         if manifest.format_version != FORMAT_VERSION {
             return Err(IndexError::format(format!(
@@ -189,6 +196,9 @@ impl Manifest {
         }
         manifest.parameters.validate()?;
         check_names(manifest.entries.iter().map(|entry| entry.name.as_str()))?;
+        if let Some(plan) = &mut manifest.order {
+            plan.restore(manifest.entries.len())?;
+        }
         let files = &manifest.sequence_files;
         let placed = |sequence: &SequenceRecord| {
             (files.get(sequence.file)).is_some_and(|file| {
@@ -396,9 +406,14 @@ mod tests {
             stored_seeds: 10,
             color_sets: 1,
             seed_locations: 11,
+            order: Some(OrderPlan::identity(1)),
         };
         let bytes = manifest.to_bytes().unwrap();
         assert_eq!(Manifest::parse(&bytes).unwrap(), manifest);
+        // A plan must cover the entries exactly.
+        let mut wrong = manifest.clone();
+        wrong.order = Some(OrderPlan::identity(2));
+        assert!(Manifest::parse(&wrong.to_bytes().unwrap()).is_err());
         assert_eq!(Parameters::default().bin_bits, 14);
         assert!(bytes.len() < serde_json::to_vec(&manifest).unwrap().len());
         let record = file("abc");
