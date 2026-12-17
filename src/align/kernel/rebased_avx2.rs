@@ -5,7 +5,7 @@
 use super::AlignmentConfig;
 use super::geometry::{BestCell, START, WaveRange};
 use super::rebased::{Offset16, RebaseState, zero_offset};
-use super::waves::{ScoreWave, WAVE_PAD};
+use super::waves::{ScoreWave, WAVE_PAD, WaveScore};
 use std::arch::x86_64::*;
 
 /// Loop-invariant SIMD constants hoisted across all waves of one i16 pass.
@@ -195,8 +195,8 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
     }
 }
 
-/// The buffers and traceback of a traced pass that `fill_interior` writes: the wave buffers
-/// (older, previous, current), the traceback cells, their wave offsets and the cells so far.
+/// What `fill_interior` writes: the wave buffers (older, previous, current) and, in a traced
+/// pass, the traceback cells, their wave offsets and the cells so far.
 pub(super) struct TracedWaves<'a> {
     pub(super) buffers: [*mut i16; 3],
     pub(super) cells: *mut u8,
@@ -204,12 +204,12 @@ pub(super) struct TracedWaves<'a> {
     pub(super) traced: &'a mut usize,
 }
 
-/// Fills the traced waves `first..=last` as `fill_span16_rebased` does, while each is interior:
-/// no matrix edge clips its rows or those of the two waves before, so vector blocks fill all
-/// its rows. Returns the waves filled; the caller vouches that none of them needs rebase checks.
+/// Fills waves `first..=last` as `fill_span16_rebased` does, while each is interior: no matrix
+/// edge clips its rows or those of the two waves before. Returns the waves filled; the caller
+/// vouches that none needs rebase checks and that score-only waves read and store H.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(super) unsafe fn fill_interior<const BEST: bool>(
+pub(super) unsafe fn fill_interior<const TRACEBACK: bool, const BEST: bool>(
     query: &[u8],
     contig: &[u8],
     config: AlignmentConfig,
@@ -279,9 +279,11 @@ pub(super) unsafe fn fill_interior<const BEST: bool>(
                 *plane.sub(1) = zero;
                 *plane.add(width) = zero;
             }
-            offsets.push(*traced);
             let wave_base = *traced;
-            *traced += width;
+            if TRACEBACK {
+                offsets.push(wave_base);
+                *traced += width;
+            }
             let planes = |first: *mut i16, row: i64| {
                 [0, 1, 2].map(|state| {
                     first
@@ -315,10 +317,27 @@ pub(super) unsafe fn fill_interior<const BEST: bool>(
                     as i16,
                 match_row: None,
             };
-            fill_span_blocks::<true, BEST, false, false, false, false>(
-                &span, start, end, &mut stats,
-            );
-            if BEST {
+            if TRACEBACK {
+                fill_span_blocks::<true, BEST, false, false, false, false>(
+                    &span, start, end, &mut stats,
+                );
+            } else {
+                fill_span_blocks::<false, BEST, true, true, false, false>(
+                    &span, start, end, &mut stats,
+                );
+            }
+            if BEST && !TRACEBACK {
+                if let Some(row) = stats.match_row {
+                    best.consider_match(row, wave - row, base + i32::from(stats.threshold));
+                }
+                if upper == query_len {
+                    for state in 0..3 {
+                        let cell = *span.current[state].wrapping_add(end);
+                        let score = Offset16(cell).read(base);
+                        best.exit_scores[state] = best.exit_scores[state].max(score);
+                    }
+                }
+            } else if BEST {
                 let reached =
                     _mm256_cmpgt_epi16(stats.wave_best, _mm256_set1_epi16(stats.threshold));
                 if _mm256_movemask_epi8(reached) != 0 {

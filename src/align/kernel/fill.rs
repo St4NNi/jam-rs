@@ -161,10 +161,19 @@ impl AlignmentWorkspace {
         let (mut older_h, mut prev_h) = (false, false);
         let mut wave = active_first;
         while wave <= active_last {
-            // Traced interior waves skip the generic edge and rebase handling of each wave.
+            // Interior waves skip the generic edge and rebase handling of each wave.
             #[cfg(target_arch = "x86_64")]
-            if S::REBASED && VECTOR && TRACEBACK && rebase.base <= SENTINEL_BASE {
-                let safe = rebase.safe_waves().min(active_last + 1 - wave);
+            if S::REBASED
+                && VECTOR
+                && rebase.base <= SENTINEL_BASE
+                && (TRACEBACK || (gotoh && older_h && prev_h))
+            {
+                let mut safe = rebase.safe_waves().min(active_last + 1 - wave);
+                // Score-only interior waves store H, which the final two waves of a `plain_end`
+                // pass must not.
+                if !TRACEBACK && pass.plain_end {
+                    safe = safe.min(last_wave.saturating_sub(wave + 1));
+                }
                 #[cfg(test)]
                 let safe =
                     forced_violation.map_or(safe, |after| safe.min(after.saturating_sub(wave)));
@@ -184,7 +193,7 @@ impl AlignmentWorkspace {
                     };
                     // SAFETY: forwarded from this function's contract; the run checks its rows.
                     let filled = unsafe {
-                        super::rebased_avx2::fill_interior::<BEST>(
+                        super::rebased_avx2::fill_interior::<TRACEBACK, BEST>(
                             pass.query,
                             pass.contig,
                             pass.config,
