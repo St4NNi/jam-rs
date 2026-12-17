@@ -960,3 +960,7 @@ fn for_each_record(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "build_tests.rs"]
+mod tests;
