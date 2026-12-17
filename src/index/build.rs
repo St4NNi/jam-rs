@@ -6,27 +6,31 @@
 //! The output never depends on the thread count. Entries take their physical order from an
 //! order plan once all are spilled, which the manifest keeps with their input order.
 
+use super::delta::DeltaOptions;
 use super::manifest::{
-    EntryRecord, FORMAT_VERSION, FileRecord, Manifest, Parameters, SequenceRecord, check_names,
+    ClusterRecord, ClusterRef, EntryRecord, FORMAT_VERSION, FileRecord, Manifest, Parameters,
+    SequenceRecord, check_names,
 };
 use super::order::{EntryOrder, OrderPlan, Profile, contig_n50, plan_order};
-use super::packed::PackedWriter;
+use super::packed::{PackedSequence, PackedWriter};
 use super::seed_file::SeedLocation;
 use super::seed_writer::WrittenSeeds;
 use super::sequence_file::{
-    INDEX_EXTENSION, Piece, Place, place_entries, sequence_file_names, write_sequence_files,
+    INDEX_EXTENSION, Piece, Place, place_entries, sequence_file_names, write_cluster,
+    write_sequence_files,
 };
 use super::spill::{SeedSpill, SeedTotals, SpillScratch};
 use super::{AtPath, IndexError};
 use crate::seeds::{SeedScheme, SeedScratch, Seeder};
-use crate::storage::lock;
+use crate::storage::{LocalFile, ReadAt, lock};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// Sequence bytes collected before a parallel round, in singleton mode.
 const RECORD_ROUND_BYTES: usize = 256 << 20;
@@ -40,6 +44,9 @@ const WAITING_BASES: u64 = 256 << 20;
 const READ_AHEAD: usize = 64;
 /// Files larger than this are not read ahead: their own thread reads them as a stream.
 const READ_AHEAD_BYTES: u64 = 64 << 20;
+/// Bases of the clusters encoded at once, as each holds the bases of its entries as bytes while it
+/// is encoded; a larger cluster is encoded alone.
+const CLUSTER_BASES: u64 = 1 << 30;
 
 /// One input file and the name of its entry.
 #[derive(Clone, Debug)]
@@ -160,31 +167,46 @@ pub fn build_shard(
             let mut entries = physical_entries(built, plan.as_ref());
             let (index, chunk_paths) = partial.split_last().unwrap_or((&partial[0], &[]));
             let pieces = context.packed.as_deref().unwrap_or(Path::new(""));
-            let to_logical = plan.as_ref().map(|plan| plan.to_logical.as_slice());
-            let (pieces, places) = place_sequences(&mut entries, pieces, chunks, to_logical)?;
             let locators = !options.sketch_only;
             let names = &names[..chunk_paths.len()];
-            // The chunks are written while the seeds are, as both take long.
+            let output = Output {
+                pieces,
+                paths: chunk_paths,
+                names,
+            };
+            // The chunks are written while the seeds are, as both take long. Clusters are
+            // encoded in the pool, since a thread outside it that waits for the pool could wait
+            // for itself; the chunks are copied on a thread of their own.
+            let parameters = options.parameters;
             std::thread::scope(|scope| {
-                let files = scope
-                    .spawn(|| write_sequence_files(chunk_paths, names, &pieces, &places, true));
-                let parameters = options.parameters;
-                let bucket_bits = options.bucket_bits;
                 let remap = (plan.as_ref())
                     .filter(|plan| !plan.is_identity())
                     .map(|plan| plan.to_physical.as_slice());
-                let seeds = write_seeds(
-                    index,
-                    parameters,
-                    &entries,
-                    context.spill,
-                    bucket_bits,
-                    (locators, remap),
+                let (seeds, copying) = rayon::join(
+                    || {
+                        let bucket_bits = options.bucket_bits;
+                        let (spill, kind) = (context.spill, (locators, remap));
+                        write_seeds(index, parameters, &entries, spill, bucket_bits, kind)
+                    },
+                    || {
+                        let stored =
+                            store_sequences(&entries, plan.as_ref(), &output, &context.seeder)?;
+                        let (paths, names) = (output.paths, output.names);
+                        Ok::<_, IndexError>(scope.spawn(move || {
+                            let (pieces, places) = (&stored.pieces, &stored.places);
+                            let files = write_sequence_files(paths, names, pieces, places, true)?;
+                            Ok::<_, IndexError>((files, stored))
+                        }))
+                    },
                 );
-                let files = files
+                let (files, stored) = copying?
                     .join()
                     .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
-                finish_index(seeds?, entries, files, plan)
+                let places = stored.sequences.into_iter().zip(stored.refs);
+                for (entry, (sequence, cluster)) in entries.iter_mut().zip(places) {
+                    (entry.sequence, entry.cluster) = (sequence, cluster);
+                }
+                finish_index(seeds?, entries, (files, stored.clusters), plan)
             })
         })
     })
@@ -214,38 +236,191 @@ fn physical_entries(built: Vec<BuiltEntry>, plan: Option<&OrderPlan>) -> Vec<Ent
     }
 }
 
-/// Gives each entry its place in `chunks` chunks, and returns the packed sequence of each entry,
-/// in the file named by its input entry id in `pieces`, with the places.
-fn place_sequences(
-    entries: &mut [EntryRecord],
-    pieces: &Path,
-    chunks: usize,
-    to_logical: Option<&[u32]>,
-) -> Result<(Vec<Piece>, Vec<Place>), IndexError> {
-    let pieces: Vec<Piece> = (entries.iter().enumerate())
-        .filter_map(|(entry, record)| {
-            let sequence = record.sequence.as_ref()?;
-            let input = to_logical.map_or(entry, |order| order[entry] as usize);
-            Some(Piece {
-                path: pieces.join(input.to_string()),
-                meta: sequence.meta_range(),
-                bases: sequence.range(),
-            })
+/// Where the chunks of a build are written from and to: the directory of the packed sequences
+/// of Pass 1, and the path and name of each chunk.
+struct Output<'a> {
+    pieces: &'a Path,
+    paths: &'a [PathBuf],
+    names: &'a [String],
+}
+
+/// Where the sequence of each entry lies once the chunks are written: its packed sequence or
+/// its place in a cluster, with the pieces of the chunks, their places and the clusters.
+struct Stored {
+    pieces: Vec<Piece>,
+    places: Vec<Place>,
+    sequences: Vec<Option<SequenceRecord>>,
+    refs: Vec<Option<ClusterRef>>,
+    clusters: Vec<ClusterRecord>,
+}
+
+/// Encodes each cluster of several entries in `plan` into one cluster file, then places these
+/// files and the packed sequences of the other entries in the chunks, in physical order.
+fn store_sequences(
+    entries: &[EntryRecord],
+    plan: Option<&OrderPlan>,
+    output: &Output<'_>,
+    seeder: &Seeder,
+) -> Result<Stored, IndexError> {
+    let mut sequences: Vec<_> = entries.iter().map(|entry| entry.sequence.clone()).collect();
+    let mut refs = vec![None; entries.len()];
+    let input = |physical: usize| plan.map_or(physical, |plan| plan.to_logical[physical] as usize);
+    let piece_path = |physical: usize| output.pieces.join(input(physical).to_string());
+    let spans: Vec<(Range<u32>, u32)> = (plan.iter())
+        .flat_map(|plan| {
+            plan.cluster_spans
+                .iter()
+                .cloned()
+                .zip(plan.rep_of.iter().copied())
         })
+        .filter(|(span, _)| span.len() > 1 && span.clone().all(|e| sequences[e as usize].is_some()))
         .collect();
-    if chunks == 0 {
-        return Ok((pieces, Vec::new()));
+    let mut clusters = Vec::with_capacity(spans.len());
+    let mut batch = 0..0;
+    while batch.end < spans.len() {
+        let mut bases = 0;
+        batch = batch.end..batch.end;
+        while batch.end < spans.len() && (batch.is_empty() || bases < CLUSTER_BASES) {
+            bases += (spans[batch.end].0.clone())
+                .map(|e| entries[e as usize].bases)
+                .sum::<u64>();
+            batch.end += 1;
+        }
+        let encode = |index: usize| {
+            let (span, rep) = &spans[index];
+            let members: Vec<u32> = std::iter::once(*rep)
+                .chain(span.clone().filter(|entry| entry != rep))
+                .collect();
+            let path = output.pieces.join(format!("cluster{index}"));
+            let record = encode_members(&path, &members, &piece_path, seeder)?;
+            Ok::<_, IndexError>((record, path, members))
+        };
+        let encoded = batch
+            .clone()
+            .into_par_iter()
+            .map(encode)
+            .collect::<Result<Vec<_>, _>>()?;
+        for (record, path, members) in encoded {
+            for (local, &entry) in members.iter().enumerate() {
+                let cluster = clusters.len() as u32;
+                let local = local as u32;
+                refs[entry as usize] = Some(ClusterRef { cluster, local });
+                sequences[entry as usize] = None;
+            }
+            clusters.push((record, path));
+        }
+    }
+    // Each cluster lies where its first entry does.
+    let mut pieces = Vec::new();
+    let mut owners = Vec::new();
+    for physical in 0..entries.len() {
+        let stored = match (refs[physical], &sequences[physical]) {
+            (Some(at), _) if spans[at.cluster as usize].0.start as usize == physical => {
+                let (record, path) = &clusters[at.cluster as usize];
+                (
+                    path.clone(),
+                    0..0,
+                    0..record.bytes,
+                    Err(at.cluster as usize),
+                )
+            }
+            (None, Some(sequence)) => {
+                let path = piece_path(physical);
+                (path, sequence.meta_range(), sequence.range(), Ok(physical))
+            }
+            _ => continue,
+        };
+        let (path, meta, bases, owner) = stored;
+        pieces.push(Piece { path, meta, bases });
+        owners.push(owner);
+    }
+    if output.paths.is_empty() {
+        pieces.clear();
     }
     let sizes: Vec<_> = pieces.iter().map(Piece::sizes).collect();
-    let places = place_entries(&sizes, chunks)?.0;
-    let sequences = entries
-        .iter_mut()
-        .filter_map(|entry| entry.sequence.as_mut());
-    for (sequence, place) in sequences.zip(&places) {
-        sequence.meta_offset = place.meta_offset;
-        (sequence.file, sequence.offset) = (place.chunk, place.offset);
+    let places = match output.paths.len() {
+        0 => Vec::new(),
+        chunks => place_entries(&sizes, chunks)?.0,
+    };
+    for (owner, place) in owners.iter().zip(&places) {
+        match *owner {
+            Ok(physical) => {
+                let sequence = sequences[physical].as_mut().ok_or(IndexError::SketchOnly)?;
+                sequence.meta_offset = place.meta_offset;
+                (sequence.file, sequence.offset) = (place.chunk, place.offset);
+            }
+            Err(cluster) => {
+                let record = &mut clusters[cluster].0;
+                (record.file, record.offset) = (place.chunk, place.offset);
+            }
+        }
     }
-    Ok((pieces, places))
+    let clusters = clusters.into_iter().map(|(record, _)| record).collect();
+    Ok(Stored {
+        pieces,
+        places,
+        sequences,
+        refs,
+        clusters,
+    })
+}
+
+/// Encodes the cluster of `members`, the representative first, into a cluster file at `path`
+/// from their packed sequences of Pass 1, so no input is read again, and removes these.
+fn encode_members(
+    path: &Path,
+    members: &[u32],
+    piece_path: &dyn Fn(usize) -> PathBuf,
+    seeder: &Seeder,
+) -> Result<ClusterRecord, IndexError> {
+    let read = (members.iter())
+        .map(|&entry| PieceContigs::read(&piece_path(entry as usize)))
+        .collect::<Result<Vec<_>, _>>()?;
+    let views: Vec<Vec<(&[u8], &[u8])>> = read.iter().map(PieceContigs::contigs).collect();
+    let others: Vec<&[(&[u8], &[u8])]> = views[1..].iter().map(Vec::as_slice).collect();
+    let record = write_cluster(path, &views[0], &others, seeder, &DeltaOptions::default())?;
+    for &entry in members {
+        let piece = piece_path(entry as usize);
+        std::fs::remove_file(&piece).at(&piece)?;
+    }
+    Ok(record)
+}
+
+/// The contig names and bases of the packed sequence that Pass 1 wrote for an entry.
+struct PieceContigs {
+    names: Vec<Vec<u8>>,
+    bases: Vec<u8>,
+    ranges: Vec<Range<u64>>,
+}
+
+impl PieceContigs {
+    fn read(path: &Path) -> Result<Self, IndexError> {
+        let source: Arc<dyn ReadAt> = Arc::new(LocalFile::open(path)?);
+        let table = PackedSequence::read_contig_table(source.as_ref())?;
+        let packed = PackedSequence::open(source, table);
+        let mut bases = Vec::new();
+        packed.read_bases(0..packed.bases(), &mut bases)?;
+        let ranges = (0..packed.contig_count())
+            .map(|contig| packed.contig_range(contig))
+            .collect::<Result<_, _>>()?;
+        let names = packed.contig_names()?;
+        Ok(Self {
+            names,
+            bases,
+            ranges,
+        })
+    }
+
+    fn contigs(&self) -> Vec<(&[u8], &[u8])> {
+        (self.names.iter().zip(&self.ranges))
+            .map(|(name, range)| {
+                (
+                    &name[..],
+                    &self.bases[range.start as usize..range.end as usize],
+                )
+            })
+            .collect()
+    }
 }
 
 /// Runs `build` on fresh partial files next to `outputs`, and moves them to `outputs` in order
@@ -347,7 +522,7 @@ fn write_seeds(
 fn finish_index(
     seeds: Seeds,
     mut entries: Vec<EntryRecord>,
-    sequence_files: Vec<FileRecord>,
+    (sequence_files, clusters): (Vec<FileRecord>, Vec<ClusterRecord>),
     order: Option<OrderPlan>,
 ) -> Result<Manifest, IndexError> {
     let written = seeds.written;
@@ -368,6 +543,7 @@ fn finish_index(
         color_sets: seeds.totals.color_sets,
         seed_locations,
         order,
+        clusters,
     };
     written.append_manifest(&manifest.to_bytes()?)?;
     Ok(manifest)
@@ -697,6 +873,7 @@ impl<'a> EntryBuilder<'a> {
             bases,
             shortest_contig,
             sequence,
+            cluster: None,
             seed_locations: 0,
         };
         let n50 = contig_n50(&mut self.lengths);
