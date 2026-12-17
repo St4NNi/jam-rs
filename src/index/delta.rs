@@ -11,7 +11,7 @@ use super::packed::{
 };
 use crate::FastMap;
 use crate::seeds::{Kmer, Seeder, base_code};
-use crate::storage::ReadAt;
+use crate::storage::{ReadAt, ReadCost};
 use hashbrown::hash_map::Entry;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -839,9 +839,9 @@ impl ClusterSequence {
             return Ok(());
         }
         let blocks = self.blocks(entry, range);
-        let decoded = self.decode(&blocks)?;
         out.reserve((range.end - range.start) as usize);
         if entry == 0 {
+            let decoded = self.decode(&blocks)?;
             for (block, data) in blocks.iter().zip(&decoded) {
                 if let (Block::Rep(t), Decoded::Tile(packed)) = (block, data) {
                     let start = *t as u64 * self.tile;
@@ -850,10 +850,55 @@ impl ClusterSequence {
                     unpack_2bit_slice(packed, 0, from..to, out);
                 }
             }
-        } else {
-            self.copy_parts(entry, range, &blocks, &decoded, out)?;
+            return Ok(());
         }
-        Ok(())
+        let (blocks, decoded) = match self.lazy_reps(&blocks) {
+            true => self.decode_lazily(entry, range, blocks)?,
+            false => {
+                let decoded = self.decode(&blocks)?;
+                (blocks, decoded)
+            }
+        };
+        self.copy_parts(entry, range, &blocks, &decoded, out)
+    }
+
+    /// Whether a member read decodes reference tiles in a second round, once its slices show
+    /// the tiles that its pieces copy: only on a local source, where one more read costs little,
+    /// and only while a candidate tile is not decoded. Remote reads stay one round.
+    fn lazy_reps(&self, blocks: &[Block]) -> bool {
+        let cache = decoded_cache();
+        let missing =
+            |block: &Block| matches!(block, Block::Rep(_)) && !cache.contains(&(self.id, *block));
+        self.source.read_cost() == ReadCost::Local && blocks.iter().any(missing)
+    }
+
+    /// Decodes the slices and literal tiles of a member read, then only the reference tiles
+    /// that its pieces within `range` copy. Gives the blocks and their data in block order.
+    fn decode_lazily(
+        &self,
+        entry: usize,
+        range: &Range<u64>,
+        blocks: Vec<Block>,
+    ) -> Result<(Vec<Block>, Vec<Decoded>), IndexError> {
+        let mut first: Vec<Block> = (blocks.into_iter())
+            .filter(|block| !matches!(block, Block::Rep(_)))
+            .collect();
+        let mut decoded = self.decode(&first)?;
+        let mut needed = Vec::new();
+        for (block, data) in first.iter().zip(&decoded) {
+            if let (Block::Slice(t, _), Decoded::Slice(slice)) = (block, data)
+                && slice.pieces_of(entry, range).next().is_some()
+            {
+                needed.push(Block::Rep(*t));
+            }
+        }
+        needed.sort_unstable();
+        needed.dedup();
+        decoded.extend(self.decode(&needed)?);
+        first.extend(needed);
+        let mut paired: Vec<(Block, Decoded)> = first.into_iter().zip(decoded).collect();
+        paired.sort_unstable_by_key(|(block, _)| *block);
+        Ok(paired.into_iter().unzip())
     }
 
     /// Where bases `range` of an entry copy the shared reference without a change, if one chain

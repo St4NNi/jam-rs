@@ -1100,3 +1100,104 @@ fn repeat_copies_kept() {
     let last = u64::from(copies[MAX_COPIES - 1].0);
     assert!(last < rep_length + 7 * 600, "{copies:?}");
 }
+
+/// Counts the rounds of reads of a source and the ranges each reads.
+struct Counted {
+    bytes: Vec<u8>,
+    cost: ReadCost,
+    rounds: std::sync::Mutex<Vec<Vec<Range<u64>>>>,
+}
+
+impl ReadAt for Counted {
+    fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        self.bytes.read_exact_at(offset, buffer)
+    }
+
+    fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_cost(&self) -> ReadCost {
+        self.cost
+    }
+
+    fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
+        let round = (ranges.iter()).map(|(at, buffer)| *at..*at + buffer.len() as u64);
+        self.rounds.lock().unwrap().push(round.collect());
+        for (offset, buffer) in ranges {
+            self.bytes.read_exact_at(*offset, buffer)?;
+        }
+        Ok(())
+    }
+}
+
+/// A short window of a member of short contigs from far apart in the representative reads only
+/// the reference tile its pieces copy from a local source, in a second round, while a remote
+/// source reads every candidate tile in one round. Both rebuild the same bases.
+#[test]
+fn local_reps_lazy() {
+    let options = DeltaOptions {
+        tile_bases: 4_096,
+        ..DeltaOptions::default()
+    };
+    let rep_bases = random_bases(&mut rng(28), 80_000);
+    let rep = one_contig("rep", rep_bases.clone());
+    let member: Entry = (0..8)
+        .map(|at| {
+            let start = at * 9_000 + 500;
+            (
+                format!("c{at}").into_bytes(),
+                rep_bases[start..start + 900].to_vec(),
+            )
+        })
+        .collect();
+    let bytes = encode_entries(&rep, &[member], &options).bytes;
+    let window = 1_000..1_400;
+    let expected = &rep_bases[9_600..10_000];
+    let mut out = Vec::new();
+    for cost in [ReadCost::Local, ReadCost::Request] {
+        let source = Arc::new(Counted {
+            bytes: bytes.clone(),
+            cost,
+            rounds: Default::default(),
+        });
+        let cluster = ClusterSequence::open(source.clone()).unwrap();
+        let candidates: Vec<usize> = (cluster.blocks(1, &window).into_iter())
+            .filter_map(|block| match block {
+                Block::Rep(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        let planned = cluster.plan_reads(&[(1, window.clone())]);
+        cluster.read_bases(1, window.clone(), &mut out).unwrap();
+        assert!(out == expected, "{cost:?}");
+        let rounds = std::mem::take(&mut *source.rounds.lock().unwrap());
+        let read = |t: &usize| {
+            let tile = &cluster.rep_at[*t];
+            rounds
+                .iter()
+                .flatten()
+                .any(|r| r.start <= tile.start && tile.end <= r.end)
+        };
+        let reps: Vec<usize> = candidates.iter().copied().filter(read).collect();
+        eprintln!(
+            "{cost:?}: {} rounds, reference tiles {reps:?} of {candidates:?}",
+            rounds.len()
+        );
+        assert!(candidates.len() >= 4, "{candidates:?}");
+        let covered = |t: &usize| {
+            let tile = &cluster.rep_at[*t];
+            planned
+                .iter()
+                .any(|r| r.start <= tile.start && tile.end <= r.end)
+        };
+        assert!(candidates.iter().all(covered), "plans stay one round");
+        match cost {
+            ReadCost::Local => assert!(rounds.len() == 2 && reps == [2], "{rounds:?}"),
+            _ => assert!(rounds.len() == 1 && reps == candidates, "{rounds:?}"),
+        }
+        // Decoded tiles and slices answer the next read of the window without a read.
+        cluster.read_bases(1, window.clone(), &mut out).unwrap();
+        assert!(out == expected && source.rounds.lock().unwrap().is_empty());
+    }
+}
