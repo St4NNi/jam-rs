@@ -1796,7 +1796,7 @@ impl SeedFile {
             Some(BucketView::new(table, &slots)),
             "locator",
             hint,
-            |index, bytes| visit(buckets[index], LocatorBucket::decode(bytes)?),
+            |index, bytes| LocatorBucket::lend(bytes, |bucket| visit(buckets[index], bucket)),
         )?;
         if !buckets.is_empty() {
             self.finish_locators(false);
@@ -1851,7 +1851,7 @@ impl SeedFile {
             Some(BucketView::new(table, &slots)),
             "overflow locator",
             hint,
-            |index, bytes| visit(buckets[index], LocatorBucket::decode(bytes)?),
+            |index, bytes| LocatorBucket::lend(bytes, |bucket| visit(buckets[index], bucket)),
         )?;
         if !buckets.is_empty() {
             self.finish_locators(true);
