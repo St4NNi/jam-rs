@@ -10,6 +10,7 @@ mod color_offsets;
 mod color_table;
 mod contig_table;
 mod copy;
+mod delta;
 mod index_file;
 mod manifest;
 pub mod order;

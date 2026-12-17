@@ -1,0 +1,370 @@
+//! Round-trip, layout and read-size tests of split-tile reference-delta cluster files.
+// Copyright (c) 2023-2026 Sebastian Beyvers
+// SPDX-License-Identifier: MIT
+
+use super::*;
+use crate::seeds::{SeedScheme, reverse_complement};
+use crate::test_support::{random_bases, rng};
+use rand::RngExt;
+use rand::rngs::StdRng;
+
+/// One entry: its contigs as names and bases.
+type Entry = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn seeder() -> Seeder {
+    Seeder::new(SeedScheme::default()).unwrap()
+}
+
+fn borrowed(entry: &Entry) -> Vec<(&[u8], &[u8])> {
+    entry
+        .iter()
+        .map(|(n, b)| (n.as_slice(), b.as_slice()))
+        .collect()
+}
+
+/// Encodes `rep` and `members`, opens the file and checks that every contig of every entry reads
+/// back exactly, whole and in parts, with its name.
+fn round_trip(rep: &Entry, members: &[Entry], options: &DeltaOptions) -> ClusterStats {
+    let rep_view = borrowed(rep);
+    let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
+    let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
+    let encoded = encode_cluster(&rep_view, &member_views, &seeder(), options).unwrap();
+    let total = encoded.bytes.len() as u64;
+    let stats = encoded.stats;
+    let parts = stats.directory_bytes + stats.rep_bytes + stats.slice_bytes + stats.literal_bytes;
+    assert_eq!(parts, total);
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    assert_eq!(cluster.entry_count(), members.len() + 1);
+    let mut random = rng(17);
+    let mut out = Vec::new();
+    for (entry, contigs) in std::iter::once(rep).chain(members).enumerate() {
+        let names: Vec<Vec<u8>> = contigs.iter().map(|(name, _)| name.clone()).collect();
+        assert_eq!(cluster.contig_names(entry).unwrap(), names, "entry {entry}");
+        for (contig, (_, bases)) in contigs.iter().enumerate() {
+            let expected = bases.to_ascii_uppercase();
+            let length = bases.len() as u64;
+            cluster.read(entry, contig, 0..length, &mut out).unwrap();
+            assert!(out == expected, "entry {entry} contig {contig} differs");
+            for _ in 0..4 {
+                let start = random.random_range(0..=length);
+                let end = random.random_range(start..=length);
+                cluster.read(entry, contig, start..end, &mut out).unwrap();
+                assert!(out[..] == expected[start as usize..end as usize]);
+            }
+        }
+    }
+    stats
+}
+
+/// Single-entry contig list.
+fn one_contig(name: &str, bases: Vec<u8>) -> Entry {
+    vec![(name.as_bytes().to_vec(), bases)]
+}
+
+/// Substitutes about `rate` of the bases with another base.
+fn substitute(bases: &mut [u8], rate: f64, random: &mut StdRng) {
+    for base in bases.iter_mut() {
+        if random.random_bool(rate) {
+            let others: Vec<u8> = b"ACGT".iter().copied().filter(|b| b != base).collect();
+            *base = others[random.random_range(0..3)];
+        }
+    }
+}
+
+/// Inserts and deletes a few short stretches.
+fn indels(bases: &[u8], count: usize, random: &mut StdRng) -> Vec<u8> {
+    let mut out = bases.to_vec();
+    for _ in 0..count {
+        let at = random.random_range(100..out.len() - 100);
+        let length = random.random_range(1..40);
+        if random.random_bool(0.5) {
+            out.splice(at..at, random_bases(random, length));
+        } else {
+            out.drain(at..at + length);
+        }
+    }
+    out
+}
+
+/// A representative with N runs and other ambiguity codes, lower case and upper case.
+fn representative(seed: u64, length: usize) -> Vec<u8> {
+    let mut bases = random_bases(&mut rng(seed), length);
+    bases[1_000..1_300].fill(b'N');
+    bases[5_000] = b'R';
+    bases[5_001] = b'y';
+    bases[40_000..40_100].make_ascii_lowercase();
+    bases
+}
+
+#[test]
+fn clonal_members_exact() {
+    let rep_bases = representative(1, 120_000);
+    let rep = one_contig("rep", rep_bases.clone());
+    let mut random = rng(2);
+    let mut members = Vec::new();
+    for index in 0..20 {
+        let mut bases = rep_bases.clone();
+        if index % 4 != 0 {
+            substitute(&mut bases, 0.001, &mut random);
+        }
+        if index % 3 == 1 {
+            bases = indels(&bases, 6, &mut random);
+        }
+        // Every ambiguity code, at mapped positions and over the representative's run of N.
+        let codes = b"NRYKMSWBDHVnryk";
+        for (at, &code) in codes.iter().enumerate() {
+            bases[20_000 + 7 * at] = code;
+        }
+        bases[1_100..1_150].fill(b'A');
+        members.push(one_contig(&format!("member_{index}"), bases));
+    }
+    let stats = round_trip(&rep, &members, &DeltaOptions::default());
+    assert!(stats.pieces > 0 && stats.exact_pieces > 0, "{stats:?}");
+    let raw = 21 * 120_000 / 4;
+    let stored = stats.rep_bytes + stats.slice_bytes + stats.literal_bytes;
+    assert!(stored * 5 < raw, "{stats:?}");
+}
+
+#[test]
+fn reverse_contigs_exact() {
+    let rep_bases = representative(3, 90_000);
+    let rep = one_contig("rep", rep_bases.clone());
+    let mut random = rng(4);
+    let mut flipped = reverse_complement(&rep_bases);
+    substitute(&mut flipped, 0.002, &mut random);
+    let half = [
+        reverse_complement(&rep_bases[..45_000]),
+        rep_bases[45_000..].to_vec(),
+    ]
+    .concat();
+    let members = vec![one_contig("flipped", flipped), one_contig("half", half)];
+    let stats = round_trip(&rep, &members, &DeltaOptions::default());
+    assert!(stats.literal_bases < 2_000, "{stats:?}");
+}
+
+#[test]
+fn fragmented_drafts_exact() {
+    let rep_bases = representative(5, 150_000);
+    let rep = vec![
+        (b"rep_a".to_vec(), rep_bases[..100_000].to_vec()),
+        (b"rep_b".to_vec(), rep_bases[100_000..].to_vec()),
+    ];
+    let mut random = rng(6);
+    let mut members = Vec::new();
+    for index in 0..6 {
+        let mut bases = rep_bases.clone();
+        substitute(&mut bases, 0.0005, &mut random);
+        let mut contigs = Vec::new();
+        let mut at = 0;
+        // Contig breaks fall anywhere inside tiles, and some contigs are reversed.
+        while at < bases.len() {
+            let end = (at + random.random_range(3_000..17_000)).min(bases.len());
+            let mut piece = bases[at..end].to_vec();
+            if random.random_bool(0.3) {
+                piece = reverse_complement(&piece);
+            }
+            contigs.push((format!("m{index}_c{}", contigs.len()).into_bytes(), piece));
+            at = end;
+        }
+        contigs.push((format!("m{index}_empty").into_bytes(), Vec::new()));
+        members.push(contigs);
+    }
+    let stats = round_trip(&rep, &members, &DeltaOptions::default());
+    assert!(stats.literal_bases * 20 < 6 * 150_000, "{stats:?}");
+}
+
+#[test]
+fn repeats_literals_exact() {
+    let mut random = rng(7);
+    let unit = random_bases(&mut random, 3_000);
+    let rep_bases = [
+        random_bases(&mut random, 30_000),
+        unit.clone(),
+        random_bases(&mut random, 20_000),
+        unit.clone(),
+        random_bases(&mut random, 30_000),
+    ]
+    .concat();
+    let rep = one_contig("rep", rep_bases.clone());
+    let novel = random_bases(&mut random, 20_000);
+    let duplicated = [
+        &rep_bases[..60_000],
+        &novel[..],
+        &rep_bases[10_000..25_000],
+        &rep_bases[60_000..],
+    ]
+    .concat();
+    let unrelated = random_bases(&mut random, 15_000);
+    let members = vec![
+        one_contig("duplicated", duplicated),
+        one_contig("unrelated", unrelated),
+    ];
+    let stats = round_trip(&rep, &members, &DeltaOptions::default());
+    // The novel and unrelated bases are literal, but for bases an extension matches by chance.
+    assert!(stats.literal_bases >= 34_900, "{stats:?}");
+    assert!(stats.literal_bases <= 40_000, "{stats:?}");
+}
+
+#[test]
+fn slice_cap_escapes() {
+    let rep_bases = representative(9, 70_000);
+    let rep = one_contig("rep", rep_bases.clone());
+    let mut random = rng(10);
+    let members: Vec<Entry> = (0..8)
+        .map(|index| {
+            let mut bases = rep_bases.clone();
+            substitute(&mut bases, 0.02, &mut random);
+            one_contig(&format!("diverged_{index}"), bases)
+        })
+        .collect();
+    let options = DeltaOptions {
+        slice_cap: 1_024,
+        ..DeltaOptions::default()
+    };
+    let capped = round_trip(&rep, &members, &options);
+    let open = round_trip(&rep, &members, &DeltaOptions::default());
+    assert!(
+        capped.literal_bases > open.literal_bases,
+        "{capped:?} {open:?}"
+    );
+}
+
+#[test]
+fn singleton_tiles_compact() {
+    let random_rep = one_contig("random", random_bases(&mut rng(11), 100_000));
+    let stats = round_trip(&random_rep, &[], &DeltaOptions::default());
+    let raw = 100_000u64 / 4;
+    // Random bases stay raw: five bytes per tile and a small directory.
+    assert!(stats.rep_bytes <= raw + 5 * 4, "{stats:?}");
+    assert!(stats.directory_bytes < 128, "{stats:?}");
+    let repeat = b"ACGTTGCAAC".repeat(10_000);
+    let low = round_trip(&one_contig("low", repeat), &[], &DeltaOptions::default());
+    assert!(low.rep_bytes * 10 < raw, "{low:?}");
+}
+
+#[test]
+fn damage_detected() {
+    let rep_bases = representative(12, 60_000);
+    let mut member = rep_bases.clone();
+    substitute(&mut member, 0.001, &mut rng(13));
+    let rep = one_contig("rep", rep_bases);
+    let member = one_contig("member", member);
+    let (rep_view, member_view) = (borrowed(&rep), borrowed(&member));
+    let options = DeltaOptions::default();
+    let encoded = encode_cluster(&rep_view, &[&member_view], &seeder(), &options).unwrap();
+    let mut bytes = encoded.bytes;
+    let at = encoded.stats.directory_bytes as usize + 100;
+    bytes[at] ^= 1;
+    let cluster = ClusterSequence::open(Arc::new(bytes)).unwrap();
+    let mut out = Vec::new();
+    let error = cluster.read(1, 0, 0..1_000, &mut out).unwrap_err();
+    assert!(matches!(error, IndexError::Checksum(_)), "{error}");
+    let mut header = encode_cluster(&rep_view, &[], &seeder(), &options)
+        .unwrap()
+        .bytes;
+    header[40] ^= 1;
+    assert!(ClusterSequence::open(Arc::new(header)).is_err());
+}
+
+/// Builds `count` strains of a clonal tree: each strain copies an earlier one and adds a few
+/// private substitutions, so many tiles stay identical across strains.
+fn clonal_strains(rep: &[u8], count: usize, random: &mut StdRng) -> Vec<Entry> {
+    let mut strains: Vec<Vec<u8>> = Vec::with_capacity(count);
+    for index in 0..count {
+        let mut bases = match index {
+            0 => rep.to_vec(),
+            _ => strains[random.random_range(0..index)].clone(),
+        };
+        for _ in 0..random.random_range(0..4) {
+            let at = random.random_range(0..bases.len());
+            bases[at] = b"ACGT"[(base_code(bases[at]).unwrap_or(0) as usize + 1) % 4];
+        }
+        strains.push(bases);
+    }
+    (strains.into_iter().enumerate())
+        .map(|(index, bases)| one_contig(&format!("strain_{index}"), bases))
+        .collect()
+}
+
+#[test]
+fn clonal_cluster_ratio() {
+    let rep_bases = random_bases(&mut rng(14), 64_000);
+    let rep = one_contig("rep", rep_bases.clone());
+    let members = clonal_strains(&rep_bases, 256, &mut rng(15));
+    let stats = round_trip(&rep, &members, &DeltaOptions::default());
+    let raw = 257 * 64_000 / 4;
+    let total = stats.directory_bytes + stats.rep_bytes + stats.slice_bytes + stats.literal_bytes;
+    let ratio = raw as f64 / total as f64;
+    eprintln!("clonal 256 x 64 kb: raw {raw} B, stored {total} B, ratio {ratio:.1}, {stats:?}");
+    assert!(ratio >= 20.0, "ratio {ratio:.1}: {stats:?}");
+}
+
+#[test]
+fn sparse_dense_reads() {
+    let rep_bases = random_bases(&mut rng(16), 200_000);
+    let rep = one_contig("rep", rep_bases.clone());
+    let members = clonal_strains(&rep_bases, 256, &mut rng(18));
+    let rep_view = borrowed(&rep);
+    let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
+    let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
+    let options = DeltaOptions::default();
+    let encoded = encode_cluster(&rep_view, &member_views, &seeder(), &options).unwrap();
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    let locus = 70_000..71_000;
+    let bytes = |ranges: &[Range<u64>]| ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+    // One member touches one representative tile and one slice: about one 8 KiB tile.
+    let sparse = cluster.plan_reads(&[(37, locus.clone())]);
+    let sparse_bytes = bytes(&sparse);
+    assert!(
+        sparse.len() <= 2 && sparse_bytes <= 8_192 + 5 + 2_048,
+        "{sparse:?}"
+    );
+    // All members of the locus share the tile and read the slices of one tile column at once.
+    let all: Vec<(usize, Range<u64>)> = (1..=256).map(|m| (m, locus.clone())).collect();
+    let dense = cluster.plan_reads(&all);
+    let dense_bytes = bytes(&dense);
+    let baseline = 256 * (locus.end - locus.start).div_ceil(16_368) * 4_096;
+    eprintln!(
+        "locus reads: sparse {sparse_bytes} B in {} ranges, dense {dense_bytes} B in {} ranges, \
+         0.11 page baseline {baseline} B",
+        sparse.len(),
+        dense.len()
+    );
+    assert!(dense.len() <= 2, "{dense:?}");
+    assert!(dense_bytes * 10 < baseline, "{dense_bytes} vs {baseline}");
+    let mut out = Vec::new();
+    for (member, range) in &all {
+        cluster
+            .read_bases(*member, range.clone(), &mut out)
+            .unwrap();
+        let (_, expected) = &members[member - 1][0];
+        assert!(out[..] == expected[range.start as usize..range.end as usize]);
+    }
+}
+
+#[test]
+fn edits_rebuild_exactly() {
+    let oriented = [0u8, 1, 2, 3, 0, 1, 2, 3];
+    let script = [
+        Edit::Snp { skip: 1, code: 3 },
+        Edit::Del { skip: 1, length: 2 },
+        Edit::Ins {
+            skip: 1,
+            length: 5,
+            packed: pack_codes(&[2, 2, 1, 0, 3]),
+        },
+    ];
+    let mut out = Vec::new();
+    rebuild(&oriented, &script, &mut out).unwrap();
+    assert_eq!(out, [0, 3, 2, 1, 2, 2, 1, 0, 3, 2, 3]);
+    let past = [Edit::Del { skip: 7, length: 2 }];
+    assert!(rebuild(&oriented, &past, &mut out).is_err());
+    assert_eq!(
+        literal_spans(vec![5..9, 0..2, 9..12], 20),
+        [(2, 3), (12, 8)]
+    );
+    assert_eq!(
+        unpack_codes(&pack_codes(&[3, 1, 0, 2, 1]), 5),
+        [3, 1, 0, 2, 1]
+    );
+}

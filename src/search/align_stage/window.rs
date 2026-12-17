@@ -90,7 +90,8 @@ pub(super) fn walk_extent(walk: &Walk, window_length: u64) -> (u64, u64) {
     }
 }
 
-/// Reads bases `range` of a contig and finds their chains and dense walks.
+/// Reads bases `range` of a contig, unless `preread` holds them, and finds their chains and
+/// dense walks.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_window(
     packed: &PackedSequence,
@@ -102,9 +103,13 @@ pub(super) fn prepare_window(
     precomputed_anchors: Option<&[Anchor]>,
     work: &mut AlignWork,
     control: SearchControl<'_>,
+    preread: Option<&[u8]>,
 ) -> Result<PreparedWindow, AlignStageError> {
     let mut bases = Vec::new();
-    packed.read(contig as usize, range.clone(), &mut bases)?;
+    match preread {
+        Some(read) => bases.extend_from_slice(read),
+        None => packed.read(contig as usize, range.clone(), &mut bases)?,
+    }
     work.windows += 1;
     work.bases_read += bases.len() as u64;
     let stopped = || control.check().is_err();
@@ -223,7 +228,7 @@ mod tests {
         let mut read = |range: Range<u64>, buffers: &mut WindowBuffers| {
             let control = crate::test_support::no_stop();
             prepare_window(
-                &packed, 0, range, &query, &config, buffers, None, &mut work, control,
+                &packed, 0, range, &query, &config, buffers, None, &mut work, control, None,
             )
             .unwrap()
         };
@@ -279,6 +284,7 @@ mod tests {
                     None,
                     &mut work,
                     crate::test_support::no_stop(),
+                    None,
                 )
                 .unwrap();
                 assert_eq!(window.chains, expected.chains);
@@ -305,7 +311,7 @@ mod tests {
             let (buffers, work) = (&mut WindowBuffers::default(), &mut AlignWork::default());
             let control = crate::test_support::no_stop();
             prepare_window(
-                &packed, 0, range, query, &config, buffers, None, work, control,
+                &packed, 0, range, query, &config, buffers, None, work, control, None,
             )
             .unwrap()
         };

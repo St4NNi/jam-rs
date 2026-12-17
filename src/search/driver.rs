@@ -4,8 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 use super::align_stage::{
-    AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, EntryRequest, KeptContigs,
-    Limit, Limited, PreparedQuery, align_packed_entry,
+    AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, AlignedEntry, EntryRequest,
+    ExactReuse, KeptContigs, Limit, Limited, PreparedQuery, ReuseCounts, align_packed_entry,
+    align_shared_entry,
 };
 use super::control::{SearchControl, Stopped};
 use super::error::SearchError;
@@ -519,6 +520,10 @@ pub struct Searcher<'a> {
     locate_slice: usize,
     /// Maximum materialized locations across the group and current slice.
     location_limit: usize,
+    /// Whether stage 3 aligns contigs of equal complete input once per search.
+    reuse: bool,
+    /// The reuse claims of all searches so far.
+    reuse_counts: Mutex<ReuseCounts>,
 }
 
 /// Lookup plans by query length and form, with the rule and target each is for.
@@ -551,6 +556,8 @@ impl<'a> Searcher<'a> {
             plans: Mutex::default(),
             locate_slice,
             location_limit: LOCATION_LIMIT,
+            reuse: true,
+            reuse_counts: Mutex::default(),
         })
     }
 
@@ -1084,6 +1091,8 @@ impl<'a> Searcher<'a> {
                 parts,
                 passed: &passed,
                 stealer,
+                reuse: None,
+                deferred: None,
             };
             let known = (held, own_known);
             let run = (&query_kmers, circular, &plan, budget);
@@ -1193,8 +1202,17 @@ impl<'a> Searcher<'a> {
         } else {
             None
         };
+        // Exact reuse needs the window bases at hand: a remote shard reads them when it aligns.
+        let reuse = (self.reuse
+            && config.last_stage == SearchStage::Align
+            && !self.shard.is_remote()
+            && sketch.candidates.len() >= 2)
+            .then(|| ExactReuse::for_search(config.align.memory_budget));
+        let deferred = Mutex::new(Vec::new());
         let request = &Request {
             cache: cache.as_ref(),
+            reuse: reuse.as_ref(),
+            deferred: Some(&deferred),
             ..base
         };
         if !sketch.candidates.is_empty()
@@ -1415,6 +1433,10 @@ impl<'a> Searcher<'a> {
                     };
                     let queue = EntryQueue::new(slice, request);
                     stolen_resource_incomplete |= queue.run(finish, prefetch, &mut summary);
+                    let waiting = std::mem::take(&mut *lock(&deferred));
+                    if !waiting.is_empty() {
+                        self.align_deferred(waiting, request, &mut summary);
+                    }
                     offset = end;
                 }
                 if let Some((names, shard)) = request.names {
@@ -1447,8 +1469,93 @@ impl<'a> Searcher<'a> {
         if stolen_resource_incomplete && matches!(summary.completion, Completion::Complete) {
             summary.completion = Completion::ResourceIncomplete;
         }
+        if let Some(reuse) = &reuse {
+            lock(&self.reuse_counts).add(&reuse.counts());
+        }
         summary.times.entries = start.finish();
         summary
+    }
+
+    /// Aligns the entries of a batch that waited for other workers' contigs of equal input, on
+    /// all threads now that those are aligned, and reports their last events.
+    fn align_deferred(
+        &self,
+        deferred: Vec<(LocatedEntry, PackedSequence)>,
+        request: &Request<'_>,
+        summary: &mut SearchSummary,
+    ) {
+        let (Some(lazy), Some(reuse), Completion::Complete) =
+            (request.prepared, request.reuse, &summary.completion)
+        else {
+            // After a stop or a failure the waiting entries are not decided.
+            for (located, _) in deferred {
+                let unfinished = EntryEvent::Unfinished {
+                    entry: located.entry,
+                    stage: SearchStage::Align,
+                };
+                let _ = request.emit(unfinished, SearchStage::Align, None);
+            }
+            return;
+        };
+        let ends: Vec<WorkerEnd> = (deferred.into_par_iter())
+            .map(|(located, packed)| {
+                let mut worker = Worker::default();
+                let entry = located.entry;
+                let waited = (lazy, reuse);
+                let result = self.align_waited(located, packed, request, waited, &mut worker);
+                if let Err(Halt { stage, .. }) = &result {
+                    let unfinished = EntryEvent::Unfinished {
+                        entry,
+                        stage: *stage,
+                    };
+                    let _ = request.emit(unfinished, *stage, None);
+                }
+                let result = result.map_err(|halt| halt.error);
+                WorkerEnd { worker, result }
+            })
+            .collect();
+        for end in ends {
+            summary.align.add(&end.worker.align);
+            summary.raised.extend(end.worker.raised);
+            summary.limited.extend(end.worker.limited);
+            if let (Completion::Complete, Err(error)) = (&summary.completion, end.result) {
+                summary.completion = error.into();
+            }
+        }
+    }
+
+    /// Stage 3 of one entry that waited, without waiting again, and its last event.
+    fn align_waited(
+        &self,
+        located: LocatedEntry,
+        packed: PackedSequence,
+        request: &Request<'_>,
+        (lazy, reuse): (LazyPrepared<'_>, &ExactReuse),
+        worker: &mut Worker,
+    ) -> Result<(), Halt> {
+        let halt = |error: SearchError| Halt {
+            stage: SearchStage::Align,
+            error,
+        };
+        (request.control.check()).map_err(|stopped| halt(SearchError::Stopped(stopped)))?;
+        let prepared = lazy.get().map_err(|error| halt(error.into()))?;
+        let started = Instant::now();
+        let last = self.align_reused(prepared, &packed, &located, request, worker, reuse, false);
+        let last = match last.map_err(halt)? {
+            Some(last) => last,
+            None => {
+                (self.align(prepared, &packed, &located, request, worker, None)).map_err(halt)?
+            }
+        };
+        worker.align.entries += 1;
+        worker.align.seconds += started.elapsed().as_secs_f64();
+        match last {
+            Ok((last, _)) => request.emit(last, SearchStage::Align, Some(packed)),
+            Err(passed) => {
+                lock(request.passed).push((located, passed));
+                Ok(())
+            }
+        }
     }
 
     /// Aligns the entries that passed a limit of stage 3 again, one at a time on all threads of
@@ -1759,13 +1866,28 @@ impl<'a> Searcher<'a> {
             error: error.into(),
         })?;
         let started = Instant::now();
-        let last = self.align(prepared, &packed, &located, request, worker, None);
-        worker.align.entries += 1;
+        let last = match request.reuse {
+            Some(reuse) => {
+                let defer = request.deferred.is_some();
+                self.align_reused(prepared, &packed, &located, request, worker, reuse, defer)
+            }
+            None => self
+                .align(prepared, &packed, &located, request, worker, None)
+                .map(Some),
+        };
         worker.align.seconds += started.elapsed().as_secs_f64();
         let last = last.map_err(|error| Halt {
             stage: SearchStage::Align,
             error,
         })?;
+        let Some(last) = last else {
+            // Aligned after the batch, once the worker aligning an equal contig is done.
+            if let Some(deferred) = request.deferred {
+                lock(deferred).push((located, packed));
+            }
+            return Ok(());
+        };
+        worker.align.entries += 1;
         match last {
             Ok((last, _)) => request.emit(last, SearchStage::Align, Some(packed)),
             // Aligned again alone, once the other entries are done.
@@ -1804,6 +1926,51 @@ impl<'a> Searcher<'a> {
             kept,
             request.cache,
         );
+        self.conclude(aligned, packed, located, request, worker)
+    }
+
+    /// As `align`, where contigs of equal complete input to contigs aligned before in the search
+    /// take their results. `None` with `defer` when the entry waits for another worker.
+    #[allow(clippy::too_many_arguments)]
+    fn align_reused(
+        &self,
+        prepared: &PreparedQuery,
+        packed: &PackedSequence,
+        located: &LocatedEntry,
+        request: &Request<'_>,
+        worker: &mut Worker,
+        reuse: &ExactReuse,
+        defer: bool,
+    ) -> Result<Option<Concluded>, SearchError> {
+        let entry = EntryRequest {
+            packed,
+            query: prepared,
+            located,
+            config: &request.config.align,
+            rule: &request.config.rule,
+            workspace: &self.workspace,
+            control: request.control,
+        };
+        match align_shared_entry(&entry, request.cache, reuse, defer) {
+            Ok(None) => Ok(None),
+            Ok(Some(aligned)) => {
+                (self.conclude(Ok(aligned), packed, located, request, worker)).map(Some)
+            }
+            Err(error) => self
+                .conclude(Err(error), packed, located, request, worker)
+                .map(Some),
+        }
+    }
+
+    /// The last event of an aligned entry, or the error of a limit it passed.
+    fn conclude(
+        &self,
+        aligned: Result<AlignedEntry, AlignStageError>,
+        packed: &PackedSequence,
+        located: &LocatedEntry,
+        request: &Request<'_>,
+        worker: &mut Worker,
+    ) -> Result<Concluded, SearchError> {
         let dropped = |reason| EntryEvent::Dropped {
             entry: located.entry,
             stage: SearchStage::Align,
@@ -2042,6 +2209,17 @@ impl Searcher<'_> {
         self.location_limit = budget;
         self
     }
+
+    /// The searcher with exact-input reuse of stage 3 on or off.
+    pub(crate) fn with_reuse(mut self, reuse: bool) -> Self {
+        self.reuse = reuse;
+        self
+    }
+
+    /// How often contigs of the searches so far led, took or waited for an exact reuse class.
+    pub(crate) fn reuse_counts(&self) -> ReuseCounts {
+        *lock(&self.reuse_counts)
+    }
 }
 
 /// What every entry of one search shares besides the stage 2 request.
@@ -2067,7 +2245,14 @@ struct Request<'a> {
     passed: &'a Mutex<Vec<(LocatedEntry, AlignStageError)>>,
     /// Optional stage-3 work stealer invoked after stage 2 locates a candidate entry.
     stealer: Option<&'a Stage3StealerFn<'a>>,
+    /// The exact-input reuse of stage 3 in the first try of each entry.
+    reuse: Option<&'a ExactReuse>,
+    /// Entries that wait for another worker's alignment of an equal contig.
+    deferred: Option<&'a Mutex<Vec<(LocatedEntry, PackedSequence)>>>,
 }
+
+/// The last event of an aligned entry and how it kept within its limits, or the limit it passed.
+type Concluded = Result<(EntryEvent, Option<Limited>), AlignStageError>;
 
 /// Callback that can offload a located entry's stage-3 alignment when backlog is high.
 #[allow(clippy::type_complexity)]
@@ -2486,6 +2671,8 @@ mod tests {
                 parts: BatchParts::default(),
                 passed: &Mutex::new(Vec::new()),
                 stealer: None,
+                reuse: None,
+                deferred: None,
             };
             let (event, _) = searcher
                 .align(
