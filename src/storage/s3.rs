@@ -5,6 +5,7 @@
 
 use super::counts::{GETS, GetCounts};
 use super::etags::{EtagBook, Latch, Start, Tag, changed_error, version_of};
+use super::kept::KeptRanges;
 use super::{ReadAt, ReadCost, StorageError, checked_end, lock};
 use crate::RandomMap;
 use base64::Engine as _;
@@ -23,6 +24,7 @@ use std::cell::Cell;
 use std::io;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::Poll;
 use std::time::Duration;
@@ -78,6 +80,8 @@ pub struct S3Config {
     operators: Arc<Mutex<RandomMap<String, Operator>>>,
     /// The ETags of the objects read so far.
     etags: Arc<EtagBook>,
+    /// Ranges of index heads kept in the cache directory, once one is given.
+    kept: Arc<OnceLock<KeptRanges>>,
     /// Sends requests without signing them (tests against a local store).
     #[cfg(test)]
     unsigned: bool,
@@ -159,6 +163,7 @@ impl S3Config {
             upload_concurrency,
             operators: Arc::default(),
             etags: Arc::default(),
+            kept: Arc::default(),
             #[cfg(test)]
             unsigned: false,
         })
@@ -207,14 +212,21 @@ impl S3Config {
     }
 
     /// Keeps the ETags of the objects in `directory` as well, so a later run knows which version
-    /// its cached blocks belong to. Call it before the first read.
+    /// its cached blocks belong to, and the manifests of index files under their ETags. Call it
+    /// before the first read.
     pub fn keep_etags(&self, directory: &Path) -> Result<(), StorageError> {
-        self.etags
-            .keep(directory)
-            .map_err(|source| StorageError::File {
-                path: directory.to_path_buf(),
-                source,
-            })
+        let failed = |source| StorageError::File {
+            path: directory.to_path_buf(),
+            source,
+        };
+        self.etags.keep(directory).map_err(failed)?;
+        if self.kept.get().is_none() {
+            let origin = self.endpoint.as_deref().unwrap_or(&self.region);
+            let _ = self
+                .kept
+                .set(KeptRanges::open(directory, origin).map_err(failed)?);
+        }
+        Ok(())
     }
 
     /// Forgets the ETag of the object `s3://bucket/key`. It is learned again at the next read.
@@ -1142,6 +1154,10 @@ pub struct S3Object {
     bound: Option<u64>,
     /// Requests in flight at once over the config.
     limit: usize,
+    /// Ranges of index heads kept in the cache directory, shared with the config.
+    kept: Arc<OnceLock<KeptRanges>>,
+    /// Whether a GET of this handle has confirmed the ETag of the object.
+    confirmed: AtomicBool,
 }
 
 /// What to do when an object is found replaced.
@@ -1162,6 +1178,8 @@ impl S3Object {
             on_change: None,
             bound: None,
             limit: config.limits.max_in_flight,
+            kept: Arc::clone(&config.kept),
+            confirmed: AtomicBool::new(false),
         })
     }
 
@@ -1205,13 +1223,38 @@ impl S3Object {
     /// One GET of `range`. It sends the known ETag as `If-Match`; without one it learns the ETag
     /// from the answer.
     pub(crate) async fn get_bytes(&self, range: Range<u64>) -> io::Result<Bytes> {
+        Ok(self.get_tagged(range).await?.0)
+    }
+
+    /// Like `get_bytes`, but the head of an index file, opened before its size is known, keeps
+    /// the ranges after its first read in the cache directory. A later run reads them there once
+    /// its first read, a GET that must match the known ETag, confirmed the same ETag.
+    async fn get_kept(&self, range: Range<u64>) -> io::Result<Bytes> {
+        let head = self.size == u64::MAX && self.confirmed.load(Ordering::Acquire);
+        let Some(kept) = self.kept.get().filter(|_| head) else {
+            return self.get_bytes(range).await;
+        };
+        if let Some(tag) = self.tag()?
+            && let Some(bytes) = kept.get(&self.location, &tag.text, range.clone())
+        {
+            return Ok(bytes.into());
+        }
+        let (bytes, etag) = self.get_tagged(range.clone()).await?;
+        if let Some(etag) = etag {
+            kept.put(&self.location, &etag, range, &bytes);
+        }
+        Ok(bytes)
+    }
+
+    /// One GET of `range`, and the ETag that its bytes have.
+    async fn get_tagged(&self, range: Range<u64>) -> io::Result<(Bytes, Option<String>)> {
         let length = range
             .end
             .checked_sub(range.start)
             .filter(|_| range.end <= self.size)
             .ok_or_else(super::past_the_end)?;
         if length == 0 {
-            return Ok(Bytes::new());
+            return Ok((Bytes::new(), None));
         }
         let tag = self.tag()?;
         let known = tag.as_ref().map(|tag| tag.text.as_str());
@@ -1237,19 +1280,26 @@ impl S3Object {
                 bytes.len()
             )));
         }
-        if known.is_none() {
-            let seen = seen.ok_or_else(|| invalid(&format!("{} has no ETag", self.location)))?;
-            match self.etags.settle_at(&self.location, &seen, self.bound) {
-                Ok(()) => {}
-                Err(Some(old)) => return Err(self.changed(Some(&old))),
-                Err(None) => return Err(changed_error()),
+        let etag = match known {
+            None => {
+                let seen =
+                    seen.ok_or_else(|| invalid(&format!("{} has no ETag", self.location)))?;
+                match self.etags.settle_at(&self.location, &seen, self.bound) {
+                    Ok(()) => seen,
+                    Err(Some(old)) => return Err(self.changed(Some(&old))),
+                    Err(None) => return Err(changed_error()),
+                }
             }
-        } else if tag.is_some_and(|tag| !tag.valid())
-            || self.bound.is_some_and(|at| self.etags.changes() != at)
-        {
-            return Err(changed_error());
-        }
-        Ok(bytes)
+            Some(_)
+                if tag.as_ref().is_some_and(|tag| !tag.valid())
+                    || self.bound.is_some_and(|at| self.etags.changes() != at) =>
+            {
+                return Err(changed_error());
+            }
+            Some(etag) => etag.to_string(),
+        };
+        self.confirmed.store(true, Ordering::Release);
+        Ok((bytes, Some(etag)))
     }
 
     /// Checks even a persisted ETag once before sharing it with another process.
@@ -1368,7 +1418,7 @@ fn split_location(location: &str) -> Result<(&str, &str), StorageError> {
 impl ReadAt for S3Object {
     fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> io::Result<()> {
         let end = checked_end(offset, buffer.len(), self.size)?;
-        buffer.copy_from_slice(&self.get(offset..end)?);
+        buffer.copy_from_slice(&self.runtime.block_on(self.get_kept(offset..end))?);
         Ok(())
     }
 
@@ -1381,7 +1431,7 @@ impl ReadAt for S3Object {
             stream::iter(ranges)
                 .map(|(offset, buffer)| async move {
                     let end = checked_end(*offset, buffer.len(), self.size)?;
-                    buffer.copy_from_slice(&self.get_bytes(*offset..end).await?);
+                    buffer.copy_from_slice(&self.get_kept(*offset..end).await?);
                     Ok(())
                 })
                 .buffer_unordered(self.limit.max(1))

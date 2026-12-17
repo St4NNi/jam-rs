@@ -912,3 +912,42 @@ fn bound_object_stale() {
     assert_eq!(server.requests.load(Ordering::SeqCst), before);
     assert!(!object.is_known());
 }
+
+/// The head of an index file keeps the ranges after its first read in the cache directory. A
+/// later run reads them there after one GET that matches the kept ETag; once the object is
+/// replaced, that GET fails and a new read fetches and keeps the new bytes.
+#[test]
+fn heads_kept_locally() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let path = root.path().join("shard.jam");
+    let (server, seen) = crate::test_support::serve_seen(root.path());
+    let run = |data: &[u8]| {
+        let config = config(&server, quick());
+        config.keep_etags(cache.path()).unwrap();
+        let object = S3Object::open(&config, "s3://bucket/shard.jam", u64::MAX).unwrap();
+        let mut header = [0u8; 100];
+        object.read_exact_at(0, &mut header)?;
+        let mut tail = vec![0u8; 200_000];
+        let (first, second) = tail.split_at_mut(100_000);
+        object.read_ranges_at(&mut [(100_000, first), (200_000, second)])?;
+        let mut last = [0u8; 10];
+        object.read_exact_at(290_000, &mut last)?;
+        assert_eq!(&header[..], &data[..100]);
+        assert!(tail == data[100_000..] && last[..] == data[290_000..290_010]);
+        Ok::<_, io::Error>(std::mem::take(&mut *seen.lock().unwrap()))
+    };
+    let data = pattern(300_000);
+    std::fs::write(&path, &data).unwrap();
+    assert_eq!(run(&data).unwrap().len(), 4);
+    let again = run(&data).unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].if_match.as_deref(), Some(etag_of(&data).as_str()));
+    let mut replaced = data.clone();
+    replaced[150_000] ^= 1;
+    std::fs::write(&path, &replaced).unwrap();
+    assert!(is_changed(&run(&replaced).unwrap_err()));
+    seen.lock().unwrap().clear();
+    assert_eq!(run(&replaced).unwrap().len(), 4);
+    assert_eq!(run(&replaced).unwrap().len(), 1);
+}

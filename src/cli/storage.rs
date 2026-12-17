@@ -727,12 +727,12 @@ mod tests {
         assert_eq!(budget(pinned), budget(cold));
         assert!(budget(pinned).0 > 0);
         // The next start finds the plan and reads the seeds from the pins alone: the seeds file
-        // only gets the reads of its header and manifest, which also check it.
+        // only gets the read of its header, which checks it, as its manifest is kept locally.
         let before = asked.lock().unwrap().len();
         assert_eq!(open(true), 1);
         let asked = asked.lock().unwrap();
         let seeds = asked[before..].iter().filter(|k| *k == "shard.jam").count();
-        assert_eq!(seeds, 2);
+        assert_eq!(seeds, 1);
     }
 
     /// RAM pins of plans that fit alone but not together share the room: the second plan's pin

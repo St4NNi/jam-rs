@@ -7,6 +7,7 @@ mod checked;
 mod counts;
 mod error;
 mod etags;
+mod kept;
 mod local;
 mod mapped;
 mod pinned;
