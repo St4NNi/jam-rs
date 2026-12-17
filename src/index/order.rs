@@ -1,4 +1,4 @@
-//! Similarity order of the entries of a shard: bottom sketches of re-hashed seed keys, greedy
+//! Similarity order of the entries of a shard: scaled sketches of re-hashed seed keys, greedy
 //! leader clusters and a bounded neighbour order of the clusters, kept as a reversible plan.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
@@ -10,8 +10,13 @@ use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::Mutex;
 
-/// Mixed seed keys kept per entry: 1 KiB of hashes.
-const SKETCH_SIZE: usize = 128;
+/// Sketches keep every mixed key below this, one in eight: the same share of each entry, so
+/// entries of very unequal size, such as plasmids, compare on the same keys.
+const SCALED_LIMIT: u64 = u64::MAX / 8;
+/// Mixed keys a sketch keeps at least, the smallest, so short entries compare on enough keys.
+const MIN_HASHES: usize = 32;
+/// Mixed keys a sketch keeps at most, the smallest: 2 KiB per entry.
+const SKETCH_SIZE: usize = 256;
 /// Smallest hashes of a sketch that look up candidate leaders and neighbours.
 const PROBES: usize = 32;
 /// Members of one cluster at most, its leader included; a full leader takes no more.
@@ -19,8 +24,12 @@ const MAX_MEMBERS: u32 = 256;
 /// Fixed-point unit of similarity scores.
 const SCORE_ONE: u64 = 1 << 16;
 /// Smaller of both containments, in `SCORE_ONE` units, at which an entry joins a leader.
-const MIN_SHARED: u64 = SCORE_ONE * 35 / 100;
-/// Entries with fewer distinct seeds stay alone: so few hashes compare too noisily.
+const MIN_MUTUAL: u64 = SCORE_ONE * 35 / 100;
+/// Larger of both containments at which an entry joins a leader: a plasmid inside a larger one
+/// or a mosaic of it.
+const MIN_CONTAINED: u64 = SCORE_ONE * 40 / 100;
+/// Entries with fewer distinct seeds stay alone, and pairs with fewer shared sampled keys on
+/// either side are not judged: so few hashes compare too noisily.
 const MIN_SEEDS: usize = 16;
 /// Postings a lookup reads per probe hash, so a hash common to many entries costs bounded work.
 const MAX_POSTINGS: usize = 64;
@@ -180,22 +189,29 @@ pub(crate) fn mix_key(key: u64) -> u64 {
     mixed ^ (mixed >> 31)
 }
 
-/// Adds a hash to a bottom sketch: its distinct smallest hashes, ascending, at most
-/// `SKETCH_SIZE`.
+/// Adds a hash to a sketch: its distinct hashes below `SCALED_LIMIT` and at least its
+/// `MIN_HASHES` smallest, ascending, at most `SKETCH_SIZE`.
 #[inline]
 pub(crate) fn add_hash(sketch: &mut Vec<u64>, hash: u64) {
-    if sketch.len() == SKETCH_SIZE && sketch.last().is_some_and(|&last| hash >= last) {
+    let full = sketch.len() >= MIN_HASHES;
+    if hash >= SCALED_LIMIT && full && sketch[MIN_HASHES - 1] < hash
+        || sketch.len() == SKETCH_SIZE && sketch.last().is_some_and(|&last| hash >= last)
+    {
         return;
     }
     if let Err(at) = sketch.binary_search(&hash) {
-        if sketch.len() == SKETCH_SIZE {
-            sketch.pop();
-        }
         sketch.insert(at, hash);
+        trim_sketch(sketch);
     }
 }
 
-/// Merges the bottom sketch `other` of more keys of the same entry into `sketch`.
+/// Drops the hashes that a sketch of these distinct ascending hashes does not keep.
+fn trim_sketch(sketch: &mut Vec<u64>) {
+    let below = sketch.partition_point(|&hash| hash < SCALED_LIMIT);
+    sketch.truncate(below.clamp(MIN_HASHES, SKETCH_SIZE));
+}
+
+/// Merges the sketch `other` of more keys of the same entry into `sketch`.
 pub(crate) fn merge_sketch(sketch: &mut Vec<u64>, other: &[u64]) {
     let mut merged = Vec::with_capacity(SKETCH_SIZE.min(sketch.len() + other.len()));
     let (mut left, mut right) = (0, 0);
@@ -218,10 +234,11 @@ pub(crate) fn merge_sketch(sketch: &mut Vec<u64>, other: &[u64]) {
         };
         merged.push(next);
     }
+    trim_sketch(&mut merged);
     *sketch = merged;
 }
 
-/// Bottom sketches of the entries of a build, filled by the threads that spill seed records.
+/// Sketches of the entries of a build, filled by the threads that spill seed records.
 pub(crate) struct SketchStore {
     stripes: Vec<Mutex<FastMap<u32, Vec<u64>>>>,
 }
@@ -271,7 +288,7 @@ impl SketchStore {
 /// What the order needs of one entry.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Profile {
-    /// Bottom sketch of the entry's distinct seed keys.
+    /// Sketch of the entry's distinct seed keys.
     pub(crate) sketch: Vec<u64>,
     /// N50 of the entry's contigs.
     pub(crate) n50: u64,
@@ -344,7 +361,7 @@ fn content_digest(profile: &Profile) -> u64 {
 }
 
 /// Greedy leader clusters: each entry, in rank order, joins the most similar active leader that
-/// clears `MIN_SHARED`, or leads a cluster itself. A full leader leaves the postings.
+/// it may join (`similarity`), or leads a cluster itself. A full leader leaves the postings.
 fn gather_clusters(profiles: &[Profile], by_rank: &[u32]) -> Vec<Cluster> {
     let entries = profiles.len();
     let mut postings = Postings::new(entries);
@@ -370,13 +387,10 @@ fn gather_clusters(profiles: &[Profile], by_rank: &[u32]) -> Vec<Cluster> {
         }
         counter.top(MAX_SCORED, |leader| rank[leader as usize], &mut scored);
         let best = (scored.iter())
-            .map(|&leader| {
-                (
-                    similarity(sketch, &profiles[leader as usize].sketch),
-                    leader,
-                )
+            .filter_map(|&leader| {
+                let similar = similarity(sketch, &profiles[leader as usize].sketch)?;
+                Some((similar, leader))
             })
-            .filter(|&(similar, _)| similar >= MIN_SHARED)
             .max_by_key(|&(similar, leader)| (similar, std::cmp::Reverse(rank[leader as usize])));
         match best {
             Some((similar, leader)) => {
@@ -469,17 +483,16 @@ fn chain_clusters(profiles: &[Profile], mut clusters: Vec<Cluster>) -> Vec<Clust
         .collect()
 }
 
-/// The smaller of the two containments of the entries of sketches `a` and `b` in each other, in
-/// `SCORE_ONE` units. Both are compared below the smaller threshold of a full sketch, so sets of
-/// unequal size are sampled alike; a sketch of fewer than `SKETCH_SIZE` hashes is its whole set.
-fn similarity(a: &[u64], b: &[u64]) -> u64 {
-    let threshold = |sketch: &[u64]| match sketch.len() == SKETCH_SIZE {
-        true => sketch.last().copied().unwrap_or(u64::MAX),
-        false => u64::MAX,
-    };
+/// How well an entry of sketch `a` fits a leader of sketch `b` when it may join: the sum of both
+/// containments in `SCORE_ONE` units, when the smaller clears `MIN_MUTUAL` or the larger clears
+/// `MIN_CONTAINED`. Both compare below the smaller threshold, so unequal sizes sample alike.
+fn similarity(a: &[u64], b: &[u64]) -> Option<u64> {
     let below = threshold(a).min(threshold(b));
     let within = |sketch: &[u64]| sketch.partition_point(|&hash| hash <= below) as u64;
     let (a_size, b_size) = (within(a), within(b));
+    if a_size.min(b_size) < MIN_SEEDS as u64 {
+        return None;
+    }
     let (mut left, mut right, mut shared) = (0, 0, 0u64);
     while left < a.len() && right < b.len() {
         match a[left].cmp(&b[right]) {
@@ -491,11 +504,21 @@ fn similarity(a: &[u64], b: &[u64]) -> u64 {
             }
         }
     }
-    let larger = a_size.max(b_size);
-    if larger == 0 {
-        return 0;
+    let (in_b, in_a) = (shared * SCORE_ONE / a_size, shared * SCORE_ONE / b_size);
+    let (low, high) = (in_b.min(in_a), in_b.max(in_a));
+    (low >= MIN_MUTUAL || high >= MIN_CONTAINED).then_some(low + high)
+}
+
+/// The largest hash below which a sketch holds every hash of its entry: all of them when it
+/// holds fewer than `MIN_HASHES`, else those below `SCALED_LIMIT` or up to its largest, which a
+/// short entry's floor or a long entry's cap sets.
+fn threshold(sketch: &[u64]) -> u64 {
+    let last = sketch.last().copied().unwrap_or(u64::MAX);
+    match sketch.len() {
+        held if held < MIN_HASHES => u64::MAX,
+        SKETCH_SIZE => last,
+        _ => last.max(SCALED_LIMIT - 1),
     }
-    shared * SCORE_ONE / larger
 }
 
 /// Lists of ids per hash in one flat table: open addressing over the hashes, which are already

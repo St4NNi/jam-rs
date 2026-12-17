@@ -56,24 +56,33 @@ fn assert_consistent(plan: &OrderPlan) {
     }
 }
 
-/// Sketches keep the smallest distinct mixed keys, whatever the batches and their order.
+/// Sketches keep the distinct mixed keys below the scaled limit, at least the smallest few and
+/// at most a full sketch, whatever the batches and their order.
 #[test]
-fn sketch_bottom_exact() {
+fn sketch_scaled_exact() {
     let mut random = rng(0x0de1);
-    let keys: Vec<u64> = (0..5_000).map(|_| random.random_range(0..3_000)).collect();
-    let mut expected: Vec<u64> = keys.iter().map(|&key| mix_key(key)).collect();
-    expected.sort_unstable();
-    expected.dedup();
-    expected.truncate(SKETCH_SIZE);
-    for batch in [1, 7, 500, 5_000] {
-        let store = SketchStore::new();
-        let mut scratch = Vec::new();
-        for chunk in keys.chunks(batch).rev() {
-            store.add_keys(3, chunk.iter().copied(), &mut scratch);
+    for distinct in [20, 200, 3_000] {
+        let keys: Vec<u64> = (0..5_000)
+            .map(|_| random.random_range(0..distinct))
+            .collect();
+        let mut expected: Vec<u64> = keys.iter().map(|&key| mix_key(key)).collect();
+        expected.sort_unstable();
+        expected.dedup();
+        let below = expected.partition_point(|&hash| hash < SCALED_LIMIT);
+        expected.truncate(below.clamp(MIN_HASHES, SKETCH_SIZE));
+        for batch in [1, 7, 500, 5_000] {
+            let store = SketchStore::new();
+            let mut scratch = Vec::new();
+            for chunk in keys.chunks(batch).rev() {
+                store.add_keys(3, chunk.iter().copied(), &mut scratch);
+            }
+            let sketches = store.take(5);
+            assert_eq!(
+                sketches[3], expected,
+                "{distinct} keys in batches of {batch}"
+            );
+            assert!(sketches[4].is_empty());
         }
-        let sketches = store.take(5);
-        assert_eq!(sketches[3], expected, "batches of {batch}");
-        assert!(sketches[4].is_empty());
     }
     let mut short = vec![4, 9];
     merge_sketch(&mut short, &[1, 4]);
@@ -141,10 +150,10 @@ fn full_leaders_retire() {
     assert!(plan.is_identity());
 }
 
-/// Short and seedless entries stay alone; a small entry inside a large one is no member of it,
-/// as the smaller containment decides.
+/// Short and seedless entries stay alone; a small entry inside a large one joins it, as plasmids
+/// inside larger ones do, and so does a mosaic that shares half of its keys.
 #[test]
-fn short_entries_alone() {
+fn contained_entries_join() {
     let mut random = rng(0x0de5);
     let large: Vec<u64> = (0..20_000).map(|_| random.random()).collect();
     let mut profiles = vec![profile_of(&large, 1_000), profile_of(&large, 999)];
@@ -152,16 +161,22 @@ fn short_entries_alone() {
     profiles.push(profile_of(&[], 0));
     profiles.push(profile_of(&large[..2_000], 4));
     profiles.push(profile_of(&large[..19_000], 998));
+    let mut mosaic: Vec<u64> = large[..1_000].to_vec();
+    mosaic.extend((0..1_000).map(|_| random.random::<u64>()));
+    profiles.push(profile_of(&mosaic, 3));
+    let unrelated: Vec<u64> = (0..2_000).map(|_| random.random()).collect();
+    profiles.push(profile_of(&unrelated, 2));
     let plan = plan_order(&profiles);
     assert_consistent(&plan);
     let clusters = clusters_by_logical(&plan);
-    assert_eq!(clusters[0], clusters[1]);
-    assert_eq!(clusters[0], clusters[5]);
+    for member in [1, 4, 5, 6] {
+        assert_eq!(clusters[member], clusters[0], "entry {member}");
+    }
     let alone = |logical: usize| {
         let span = &plan.cluster_spans[clusters[logical] as usize];
         span.len() == 1
     };
-    assert!(alone(2) && alone(3) && alone(4));
+    assert!(alone(2) && alone(3) && alone(7));
 }
 
 /// Related clusters follow each other in the chain even when the input separates them.
