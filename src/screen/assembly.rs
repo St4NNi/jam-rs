@@ -614,20 +614,11 @@ impl<'a> Screener<'a> {
     }
 
     /// The entries that the surveyed contigs of the assembly share enough seeds with to cover the
-    /// query coverage that is asked for; with `contig_seeds`, one contig alone must share them.
+    /// query coverage that is asked for.
     fn kept_entries(&self, surveyed: &[Vec<Surveyed>]) -> Result<FastSet<u32>, ScreenError> {
         let mut shared: FastMap<u32, u64> = FastMap::default();
-        let mut by_contig: FastMap<(u32, u32), u64> = FastMap::default();
         for found in surveyed.iter().flatten() {
             *shared.entry(found.entry).or_default() += found.seeds;
-            if self.config.contig_seeds {
-                *by_contig.entry((found.entry, found.contig)).or_default() += found.seeds;
-            }
-        }
-        let mut best: FastMap<u32, u64> = FastMap::default();
-        for ((entry, _), seeds) in by_contig {
-            let most = best.entry(entry).or_default();
-            *most = (*most).max(seeds);
         }
         let rule = &self.config.rule;
         let identity = rule.min_identity.max(rule.min_contig_identity);
@@ -637,8 +628,7 @@ impl<'a> Screener<'a> {
             let required = rule.min_query_coverage.required_bases(length) as f64;
             // Rounded down, so that a short entry is kept with one seed fewer than its share.
             let needed = (SEEDS_PART * expected_seeds(&self.seeder, required, identity)).floor();
-            let one_contig = || best.get(&entry).copied().unwrap_or(0) as f64 >= needed;
-            if seeds as f64 >= needed.max(1.0) && (!self.config.contig_seeds || one_contig()) {
+            if seeds as f64 >= needed.max(1.0) {
                 kept.insert(entry);
             }
         }

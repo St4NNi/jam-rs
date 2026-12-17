@@ -78,11 +78,6 @@ pub struct ScreenArgs {
     /// qualify can then differ from earlier builds
     #[arg(long)]
     low_complexity: bool,
-    /// Screen faster at a small loss of recall: an entry is aligned only when one contig alone
-    /// shares the seeds it needs, and sparse chains align in a narrower band. Entries near the
-    /// identity or coverage limits can be missed or report less; without it output is exact
-    #[arg(long)]
-    fast: bool,
     /// Threads to use [default: all cores]
     #[arg(short, long)]
     threads: Option<usize>,
@@ -148,9 +143,6 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
         },
         ..ScreenConfig::new(args.rule.rule())
     };
-    if args.fast {
-        config = config.fast();
-    }
     let assemblies = read_list(&args.assemblies)?;
     check_names(&assemblies, args.contig_dir.is_some())?;
     let threads = super::thread_count(args.threads)?;
@@ -477,26 +469,6 @@ mod tests {
         };
         assert!(!parse(&[]));
         assert!(parse(&["--low-complexity"]));
-    }
-
-    /// `--fast` is off unless given, and sets both the contig seed check and the sparse band.
-    #[test]
-    fn fast_switch_parsed() {
-        #[derive(clap::Parser)]
-        struct Command {
-            #[command(flatten)]
-            args: ScreenArgs,
-        }
-        let parse = |more: &[&str]| {
-            let line = ["jam", "INDEX", "--assemblies", "LIST"].iter().chain(more);
-            <Command as clap::Parser>::parse_from(line).args.fast
-        };
-        assert!(!parse(&[]));
-        assert!(parse(&["--fast"]));
-        let fast = ScreenConfig::default().fast();
-        assert!(fast.contig_seeds && !ScreenConfig::default().contig_seeds);
-        assert!(fast.align.band.sparse_band < fast.align.band.alignment.band_width);
-        assert_eq!(ScreenConfig::default().align.band.sparse_band, 0);
     }
 
     #[test]

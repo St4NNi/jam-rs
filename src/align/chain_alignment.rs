@@ -206,9 +206,6 @@ pub struct BandConfig {
     pub alignment: AlignmentConfig,
     /// Largest drift of a chain's anchors off its first diagonal; drifting chains are split.
     pub max_drift: u32,
-    /// The narrowest band of sparse chains (one anchor, or anchors that cover less than half of
-    /// their span) when below `alignment.band_width`; 0 keeps that band for every chain.
-    pub sparse_band: u32,
 }
 
 impl Default for BandConfig {
@@ -216,7 +213,6 @@ impl Default for BandConfig {
         Self {
             alignment: AlignmentConfig::default(),
             max_drift: 1_024,
-            sparse_band: 0,
         }
     }
 }
@@ -331,11 +327,10 @@ fn align_chain_kernel_with_buf(
     (bases, points): (&mut Vec<u8>, &mut Vec<(usize, usize)>),
     reach: u64,
 ) -> Result<Option<Alignment>, AlignmentError> {
-    let a = u64::from(table.anchors().a);
-    let coverage = (chain.anchors.len() as u64).saturating_mul(u64::from(table.anchors().stride));
-    let config = sparse_config(chain, coverage, a, config);
     let geometry = ChainGeometry::new(chain, window.len() as u64, table, config, reach);
+    let a = u64::from(table.anchors().a);
     let length = u64::from(table.query_length());
+    let coverage = (chain.anchors.len() as u64).saturating_mul(u64::from(table.anchors().stride));
     let widest = geometry.stretch(geometry.extension);
     let widest_right = widest.query_span - widest.left - geometry.span.min(widest.query_span);
     // A window that reaches at most the margin beyond the chain always counts as run into: the
@@ -503,23 +498,6 @@ fn align_chain_kernel_with_buf(
                 .map(Some);
         }
         return Ok(Some(alignment));
-    }
-}
-
-/// `config` with the sparse band as its narrowest band when `chain` is sparse: one anchor, or
-/// anchors that cover less than half of the chain's span.
-fn sparse_config(chain: &Chain, coverage: u64, a: u64, config: BandConfig) -> BandConfig {
-    let span = u64::from(*chain.offsets.last().unwrap_or(&0)) + a;
-    let sparse = chain.anchors.len() == 1 || coverage.saturating_mul(2) < span;
-    if config.sparse_band == 0 || config.sparse_band >= config.alignment.band_width || !sparse {
-        return config;
-    }
-    BandConfig {
-        alignment: AlignmentConfig {
-            band_width: config.sparse_band,
-            ..config.alignment
-        },
-        ..config
     }
 }
 

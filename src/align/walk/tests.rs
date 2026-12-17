@@ -166,7 +166,6 @@ fn optimum_reuse_matches() {
             band_width: 1,
             ..config.alignment
         },
-        ..config
     };
     let shifted = Walk {
         contig: 100,
