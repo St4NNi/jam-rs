@@ -95,7 +95,8 @@ fn built(directory: &Path, name: &str, inputs: &[EntryInput], order: EntryOrder)
     Shard::open(&output).unwrap()
 }
 
-/// Checks that every entry of `shards`, found by its name `entry{index}`, holds its contigs.
+/// Checks that every entry of `shards`, found by its name `entry{index}`, holds its contigs,
+/// each by its name `entry{index}_contig{contig}` in any stored order.
 fn assert_exact(shards: &[&Shard], entries: &[Vec<Vec<u8>>]) {
     let mut bases = Vec::new();
     let mut seen = 0;
@@ -104,13 +105,22 @@ fn assert_exact(shards: &[&Shard], entries: &[Vec<Vec<u8>>]) {
             let input: usize = record.name.strip_prefix("entry").unwrap().parse().unwrap();
             let packed = shard.packed(id as u32).unwrap();
             let named = packed.contigs(0..packed.contig_count() as u32).unwrap();
-            for (contig, sequence) in entries[input].iter().enumerate() {
-                let expected = format!("entry{input}_contig{contig}");
-                assert_eq!(named[&(contig as u32)].name, expected);
-                packed
-                    .read(contig, 0..sequence.len() as u64, &mut bases)
+            assert_eq!(named.len(), entries[input].len());
+            for (&stored, contig) in &named {
+                let name = contig
+                    .name
+                    .strip_prefix(&format!("entry{input}_contig"))
                     .unwrap();
-                assert!(bases == sequence.to_ascii_uppercase(), "{expected} differs");
+                let sequence = &entries[input][name.parse::<usize>().unwrap()];
+                assert_eq!(contig.length, sequence.len() as u64);
+                packed
+                    .read(stored as usize, 0..sequence.len() as u64, &mut bases)
+                    .unwrap();
+                assert!(
+                    bases == sequence.to_ascii_uppercase(),
+                    "{} differs",
+                    contig.name
+                );
             }
             seen += 1;
         }

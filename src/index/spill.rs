@@ -7,7 +7,7 @@ use super::bits::BitWriter;
 use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
 use super::manifest::{Parameters, choose_bucket_bits};
-use super::order::SketchStore;
+use super::order::{AnchorStore, ContigMap, ContigMaps, SketchStore, anchor_of};
 use super::seed_file::OverflowFilter;
 use super::seed_writer::{SeedFileShape, SeedWriter, WrittenSeeds};
 use super::{AtPath, IndexError};
@@ -38,6 +38,30 @@ const DENSE_ENTRIES: u64 = 1_000_000;
 const SPILL_RADIX_THRESHOLD: usize = 256;
 /// Minimum slice length for LSD radix sort of `(key, location)` slices in `push_entry`.
 const ENTRY_RADIX_THRESHOLD: usize = 512;
+/// Set in the entry of a run whose locations are bins although the spill holds positions: the
+/// part of an entry past 2^32 bases.
+pub(crate) const COARSE: u32 = 1 << 31;
+
+/// How the locations of a spill that holds positions become bins: through the contig map of
+/// their entry, by input entry, or else by their bin bits alone.
+#[derive(Clone, Copy)]
+struct Positions<'a> {
+    bin_bits: u32,
+    maps: Option<&'a ContigMaps>,
+}
+
+impl Positions<'_> {
+    /// The bin of `value` in a run whose entry has the contig map `map`, or none, and that is
+    /// `coarse` or not.
+    #[inline]
+    fn bin_of(&self, map: Option<&ContigMap>, coarse: bool, value: u32) -> u32 {
+        match (coarse, map) {
+            (true, _) => value,
+            (false, Some(map)) => map.bin_of(u64::from(value), self.bin_bits),
+            (false, None) => value >> self.bin_bits,
+        }
+    }
+}
 
 /// One globally deduplicated seed location read back from a spill partition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -110,17 +134,23 @@ pub(crate) struct SeedSpill {
     splits: [KeySplit; 2],
     paths: [Vec<PathBuf>; 2],
     writers: [Vec<Mutex<BufWriter<File>>>; 2],
-    /// Bottom sketches of the spilled keys of each entry, when the build orders its entries.
+    /// Sketches of the spilled keys of each entry, when the build orders its entries.
     sketches: Option<SketchStore>,
+    /// Whether records hold positions instead of bins.
+    positions: bool,
+    /// Anchors of each entry in a spill of positions, until taken.
+    anchors: Option<AnchorStore>,
 }
 
 impl SeedSpill {
     /// Creates the spill files of keys of `widths` in `temporary_directory`, which also sketch
-    /// the keys of each entry when `sketches` is set.
+    /// the keys of each entry when `sketches` is set, and keep anchors when `positions` is set:
+    /// records then hold positions in the entry, below 2^32, or bins in runs marked `COARSE`.
     pub(crate) fn create(
         temporary_directory: &Path,
         widths: KeyWidths,
         sketches: bool,
+        positions: bool,
     ) -> Result<Self, IndexError> {
         let directory = tempfile::Builder::new()
             .prefix("jam-spill")
@@ -152,10 +182,20 @@ impl SeedSpill {
             paths: [main_paths, overflow_paths],
             writers: [main_writers, overflow_writers],
             sketches: sketches.then(SketchStore::new),
+            positions,
+            anchors: positions.then(AnchorStore::new),
         })
     }
 
-    /// The bottom sketches of entries `0..entries`, empty when the spill keeps none.
+    /// The sorted anchors of each entry with any, empty when the spill keeps none.
+    pub(crate) fn take_anchors(&mut self) -> FastMap<u32, Vec<u64>> {
+        self.anchors
+            .take()
+            .map(AnchorStore::take)
+            .unwrap_or_default()
+    }
+
+    /// The sketches of entries `0..entries`, empty when the spill keeps none.
     pub(crate) fn take_sketches(&mut self, entries: usize) -> Vec<Vec<u64>> {
         match self.sketches.take() {
             Some(store) => store.take(entries),
@@ -164,7 +204,7 @@ impl SeedSpill {
     }
 
     /// Sorts, deduplicates, and spills a batch of `(tagged_key, location)` pairs for `entry`,
-    /// clearing `records` afterwards.
+    /// which carries `COARSE` when they are bins in a spill of positions, clearing `records`.
     pub(crate) fn push_entry(
         &self,
         entry: u32,
@@ -183,11 +223,19 @@ impl SeedSpill {
         if records.is_empty() {
             return Ok(());
         }
+        let coarse = self.positions && entry & COARSE != 0;
+        let input = if coarse { entry & !COARSE } else { entry };
         radix_sort_key_locs(records, &mut scratch.radix);
         records.dedup();
         if let Some(store) = &self.sketches {
             let keys = records.chunk_by(|a, b| a.0 == b.0).map(|run| run[0].0);
-            store.add_keys(entry, keys, &mut scratch.sketch);
+            store.add_keys(input, keys, &mut scratch.sketch);
+        }
+        if let Some(store) = self.anchors.as_ref().filter(|_| !coarse) {
+            scratch.sketch.clear();
+            let anchors = records.iter().filter_map(|&(key, at)| anchor_of(key, at));
+            scratch.sketch.extend(anchors);
+            store.add(entry, &scratch.sketch);
         }
         let split = records.partition_point(|&(key, _)| !self.widths.is_overflow(key));
         let (main, overflow) = records.split_at(split);
@@ -241,8 +289,8 @@ impl SeedSpill {
     }
 
     /// Writes the seeds of the index file at `path` from the spilled records, up to the manifest,
-    /// and returns their totals. With `remap`, records spilled under input entry ids are read
-    /// under the physical ids it gives, so the order needs no second pass over the input.
+    /// and returns their totals. Records take the physical entry ids of `remap`, so the order
+    /// needs no second pass over the input, and positions the bins of the contig maps `maps`.
     pub(crate) fn write(
         self,
         path: &Path,
@@ -250,8 +298,12 @@ impl SeedSpill {
         parameters: &Parameters,
         entries: u64,
         locators: bool,
-        remap: Option<&[u32]>,
+        (remap, maps): (Option<&[u32]>, Option<&ContigMaps>),
     ) -> Result<(SeedTotals, WrittenSeeds), IndexError> {
+        let positions = (self.positions).then_some(Positions {
+            bin_bits: u32::from(parameters.bin_bits),
+            maps,
+        });
         if remap.is_some_and(|remap| remap.len() as u64 != entries) {
             return Err(IndexError::Input("an entry order of another shard".into()));
         }
@@ -269,7 +321,7 @@ impl SeedSpill {
         }
         let tiers = self.paths.each_ref().map(Vec::as_slice);
         let (colors, main_seeds, overflow_seeds, entry_seed_locations) =
-            count_color_sets(tiers, self.splits, entries, remap)?;
+            count_color_sets(tiers, self.splits, entries, (remap, positions))?;
         let widths = self.widths;
         let bucket_bits = match forced_bucket_bits {
             Some(bits) => u32::from(bits),
@@ -296,6 +348,7 @@ impl SeedSpill {
             split: self.splits[0],
             bucket_bits,
             remap,
+            positions,
         };
         let written_main = stream_tier(&main_units, &colors, locators, &mut writer, None)?;
         let mut overflow_filter = OverflowFilter::new(overflow_seeds);
@@ -306,6 +359,7 @@ impl SeedSpill {
                 split: self.splits[1],
                 bucket_bits: overflow_bucket_bits,
                 remap,
+                positions,
             };
             written_overflow = stream_tier(
                 &overflow_units,
@@ -365,6 +419,8 @@ struct Units<'a> {
     bucket_bits: u32,
     /// Physical entry id of each spilled entry id.
     remap: Option<&'a [u32]>,
+    /// How locations become bins in a spill of positions.
+    positions: Option<Positions<'a>>,
 }
 
 impl Units<'_> {
@@ -384,7 +440,7 @@ impl Units<'_> {
                 self.split,
                 &mut scratch.bytes,
                 &mut scratch.records,
-                self.remap,
+                (self.remap, self.positions),
             )?;
             // Partitions are disjoint and strictly ascending in top key bits, so sorting each
             // partition slice in place produces a globally sorted unit before deduplication.
@@ -401,7 +457,7 @@ fn read_spill_file(
     split: KeySplit,
     bytes: &mut Vec<u8>,
     out: &mut Vec<SpillRecord>,
-    remap: Option<&[u32]>,
+    (remap, positions): (Option<&[u32]>, Option<Positions<'_>>),
 ) -> Result<(), IndexError> {
     bytes.clear();
     File::open(path)
@@ -415,6 +471,15 @@ fn read_spill_file(
         let header = bytes.get(at..at + 8).ok_or_else(damaged)?;
         at += 8;
         let mut entry = u32::from_le_bytes(header[0..4].try_into().unwrap());
+        let coarse = positions.is_some() && entry & COARSE != 0;
+        if coarse {
+            entry &= !COARSE;
+        }
+        let map = positions.and_then(|positions| positions.maps?.get(&entry));
+        let bin = |value: u32| match positions {
+            Some(positions) => positions.bin_of(map, coarse, value),
+            None => value,
+        };
         if let Some(remap) = remap {
             entry = *remap.get(entry as usize).ok_or_else(damaged)?;
         }
@@ -445,7 +510,7 @@ fn read_spill_file(
                             packed >> 32
                         },
                     entry,
-                    location: packed as u32,
+                    location: bin(packed as u32),
                 });
             }
         } else {
@@ -455,7 +520,7 @@ fn read_spill_file(
                 out.push(SpillRecord {
                     key: key_prefix | (reader.read() << 32) | (packed >> 32),
                     entry,
-                    location: packed as u32,
+                    location: bin(packed as u32),
                 });
             }
         }
@@ -529,7 +594,7 @@ fn count_color_sets(
     [main_paths, overflow_paths]: [&[PathBuf]; 2],
     [main_split, overflow_split]: [KeySplit; 2],
     entries: u64,
-    remap: Option<&[u32]>,
+    (remap, positions): (Option<&[u32]>, Option<Positions<'_>>),
 ) -> Result<(ColorTable, u64, u64, Vec<u64>), IndexError> {
     let counter = ColorCounter::new();
     let entry_locations: Vec<AtomicU64> =
@@ -550,6 +615,7 @@ fn count_color_sets(
                 split,
                 bucket_bits: split.file_bits,
                 remap,
+                positions,
             };
             (units, AtomicUsize::new(0))
         });
@@ -778,7 +844,7 @@ mod tests {
             .enumerate()
         {
             let widths = KeyWidths { main, overflow };
-            let spill = SeedSpill::create(directory.path(), widths, false).unwrap();
+            let spill = SeedSpill::create(directory.path(), widths, false, false).unwrap();
             // Half of the keys share two prefixes, so their files hold long runs.
             let pool: Vec<u64> = (0..2_000)
                 .map(|_| {
@@ -828,7 +894,7 @@ mod tests {
                     spill.splits[0],
                     &mut scratch.bytes,
                     &mut scratch.records,
-                    None,
+                    (None, None),
                 )
                 .is_err()
             );
@@ -843,7 +909,7 @@ mod tests {
             };
             let entries = if main == 64 { DENSE_ENTRIES + 1 } else { 3 };
             let (totals, written) = spill
-                .write(&path, None, &parameters, entries, true, None)
+                .write(&path, None, &parameters, entries, true, (None, None))
                 .unwrap();
             written.append_manifest(b"{}").unwrap();
             assert_eq!(totals.seeds, expected.len() as u64);
@@ -882,6 +948,76 @@ mod tests {
                     .unwrap();
                     assert!(values.iter().eq(locations), "{key:#x}");
                 }
+            }
+        }
+    }
+
+    /// A spill of positions turns them into bins in the stored contig order of each entry's map,
+    /// or by the bin bits alone, keeps the bins of coarse runs as they are, and keeps anchors of
+    /// positions only.
+    #[test]
+    fn positions_become_bins() {
+        use crate::index::buckets::LocatorBucket;
+        use crate::index::seed_file::SeedFile;
+        let directory = tempfile::tempdir().unwrap();
+        let widths = KeyWidths {
+            main: 41,
+            overflow: 0,
+        };
+        let mut spill = SeedSpill::create(directory.path(), widths, false, true).unwrap();
+        // Entry 0 stores its contigs of 1,000, 500 and 2,500 bases as the third, first, second.
+        let map = ContigMap::new(&[0..1_000, 1_000..1_500, 1_500..4_000], vec![2, 0, 1]);
+        let maps: ContigMaps = [(0, map)].into_iter().collect();
+        let mut records = vec![(11, 10), (12, 1_200), (13, 1_600), (13, 3_999)];
+        spill.push_entry(0, &mut records).unwrap();
+        spill
+            .push_entry(1, &mut vec![(11, 300), (12, 70_000)])
+            .unwrap();
+        spill.push_entry(2 | COARSE, &mut vec![(12, 77)]).unwrap();
+        let anchors = spill.take_anchors();
+        assert!(anchors.keys().all(|&entry| entry < 2));
+        let path = directory.path().join("seeds");
+        let parameters = Parameters {
+            scheme: crate::seeds::SeedScheme {
+                gate_ranks: 0,
+                ..Default::default()
+            },
+            bin_bits: 8,
+            page_bits: 12,
+            ..Parameters::default()
+        };
+        let (totals, written) = spill
+            .write(&path, None, &parameters, 3, true, (None, Some(&maps)))
+            .unwrap();
+        written.append_manifest(b"{}").unwrap();
+        assert_eq!(totals.entry_seed_locations, [4, 2, 1]);
+        let file = SeedFile::open(std::sync::Arc::new(std::fs::read(&path).unwrap())).unwrap();
+        // Entry 0 moves its first contig to 2,500, its second to 3,500 and its third to 0.
+        type Bins<'a> = &'a [(u32, &'a [u32])];
+        let expected: [(u64, Bins<'_>); 3] = [
+            (11, &[(0, &[2_510 >> 8]), (1, &[300 >> 8])]),
+            (12, &[(0, &[3_700 >> 8]), (1, &[70_000 >> 8]), (2, &[77])]),
+            (13, &[(0, &[100 >> 8, 2_499 >> 8])]),
+        ];
+        let keys: Vec<u64> = expected.iter().map(|&(key, _)| key).collect();
+        let found = file.find_seeds(&keys).unwrap();
+        let ids = found.iter().flatten().map(|stored| stored.color_set);
+        let sets = file.read_color_sets(ids).unwrap();
+        for ((key, wanted), stored) in expected.into_iter().zip(found) {
+            let stored = stored.unwrap();
+            let set = sets.entries(stored.color_set).unwrap();
+            assert!(
+                set.iter().eq(wanted.iter().map(|(entry, _)| entry)),
+                "{key}"
+            );
+            for (rank, &(_, bins)) in wanted.iter().enumerate() {
+                let mut values = Vec::new();
+                let mut visit = |_, bucket: LocatorBucket<'_>| {
+                    bucket.locations(stored.place, rank as u32, &mut values)
+                };
+                file.read_locator_buckets(&[stored.bucket], &mut visit)
+                    .unwrap();
+                assert_eq!(values, bins, "key {key} rank {rank}");
             }
         }
     }

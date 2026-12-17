@@ -341,11 +341,22 @@ fn check_entries(shard: &crate::index::Shard, entries: &[(u32, &[Vec<u8>])]) {
     let mut bases = Vec::new();
     for &(physical, contigs) in entries {
         let packed = shard.packed(physical).unwrap();
+        let named = packed.contigs(0..packed.contig_count() as u32).unwrap();
+        assert_eq!(named.len(), contigs.len());
         let mut bins: BTreeMap<u64, BTreeSet<u32>> = BTreeMap::new();
         let mut start = 0u64;
-        for (index, sequence) in contigs.iter().enumerate() {
+        // Cluster members store their contigs in the order of their representative.
+        for (&stored, contig) in &named {
+            let index: usize = contig
+                .name
+                .rsplit("_contig")
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let sequence = &contigs[index];
             packed
-                .read(index, 0..sequence.len() as u64, &mut bases)
+                .read(stored as usize, 0..sequence.len() as u64, &mut bases)
                 .unwrap();
             assert_eq!(bases, sequence.to_ascii_uppercase());
             seeder.seeds(sequence, |seed| {
