@@ -151,6 +151,8 @@ pub struct AlignmentWorkspace {
     pub(in crate::align) chain_query: Vec<u8>,
     /// Reusable anchor points for split-alignment probes across chain alignments.
     pub(in crate::align) chain_points: Vec<(usize, usize)>,
+    /// Reusable reverse complement of a chain's window slice, keyed as the kernel reads it.
+    pub(in crate::align) chain_target: Vec<u8>,
     endpoint: endpoints::EndpointWorkspace,
     wfa: WfaWorkspace,
 }
@@ -264,11 +266,7 @@ impl AlignmentWorkspace {
                 self.align_raw_fast(input.query, input.contig, config, probe, query_clean)
             }
             Strand::Reverse => {
-                if probe.anchor.is_none()
-                    && probe.penalty(input.query.len(), config) == 0
-                    && input.query.len() > input.contig.len()
-                    && (query_clean || input.query.len() < 64)
-                {
+                if reverse_direct(input, config, probe, query_clean) {
                     return self.align_raw_reverse(input.query, input.contig, config, query_clean);
                 }
                 let mut reverse = std::mem::take(&mut self.reverse);
@@ -278,6 +276,19 @@ impl AlignmentWorkspace {
                 result
             }
         }
+    }
+
+    /// As `align_raw_probed` for a call that `reverse_direct` leaves to the oriented path, on a
+    /// window slice the caller already oriented on its strand.
+    pub(in crate::align) fn align_raw_oriented(
+        &mut self,
+        query: &[u8],
+        target: &[u8],
+        config: AlignmentConfig,
+        probe: WfaProbe<'_>,
+        query_clean: bool,
+    ) -> Result<RawAlignment, AlignmentError> {
+        self.align_raw_fast(query, target, config, probe, query_clean)
     }
 
     fn align_raw_fast(
@@ -765,8 +776,22 @@ unsafe fn complement_known_avx2(sequence: &[u8], output: &mut Vec<u8>) {
     unsafe { output.set_len(offset) };
 }
 
+/// Whether `align_raw_probed` aligns a reverse-strand input with the direct reverse kernel on the
+/// forward window. Every other call aligns the window as oriented on its strand.
+pub(in crate::align) fn reverse_direct(
+    input: AlignmentInput<'_>,
+    config: AlignmentConfig,
+    probe: WfaProbe<'_>,
+    query_clean: bool,
+) -> bool {
+    probe.anchor.is_none()
+        && probe.penalty(input.query.len(), config) == 0
+        && input.query.len() > input.contig.len()
+        && (query_clean || input.query.len() < 64)
+}
+
 /// Writes the reverse complement of `sequence` into `output`, so the kernel can reuse it.
-fn reverse_complement_into(sequence: &[u8], output: &mut Vec<u8>) {
+pub(in crate::align) fn reverse_complement_into(sequence: &[u8], output: &mut Vec<u8>) {
     reverse_into::<true>(sequence, output, Backend::Detected.vector());
 }
 
