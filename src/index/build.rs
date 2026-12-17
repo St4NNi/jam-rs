@@ -51,10 +51,13 @@ const CLUSTER_BASES: u64 = 256 << 20;
 /// Entries of at most this many bases, plasmids and small genomes, are packed; larger ones, such
 /// as metagenome assemblies, keep a file of their own, as do the clusters they lead.
 const SMALL_BASES: u64 = 256_000;
+/// Entries of one contig, whole plasmids, are packed up to this many bases; multi-contig drafts
+/// of isolates above `SMALL_BASES` keep their own clusters.
+const SINGLE_BASES: u64 = 4_000_000;
 /// Bases and entries of one pack at most. Its entries share one reference and one file, so a
-/// read opens a bounded directory and an encode holds a few megabases.
-const PACK_BASES: u64 = 8 << 20;
-const PACK_ENTRIES: usize = 256;
+/// read opens a bounded directory and an encode holds a few tens of megabases.
+const PACK_BASES: u64 = 32_000_000;
+const PACK_ENTRIES: usize = 1_024;
 
 /// One input file and the name of its entry.
 #[derive(Clone, Debug)]
@@ -292,17 +295,24 @@ fn store_sequences(
     let mut refs = vec![None; entries.len()];
     let input = |physical: usize| plan.map_or(physical, |plan| plan.to_logical[physical] as usize);
     let piece_path = |physical: usize| output.pieces.join(input(physical).to_string());
-    let groups: Vec<Vec<u32>> = (plan.map(|plan| stored_groups(plan, entries)).into_iter())
+    let mut groups: Vec<StoredGroup> = (plan.map(|plan| stored_groups(plan, entries)))
+        .into_iter()
         .flatten()
-        .filter(|group| group.len() > 1 && group.iter().all(|&e| sequences[e as usize].is_some()))
         .collect();
+    if !output.paths.is_empty() {
+        keep_pieces(&mut groups, entries.len(), output.paths.len());
+    }
+    groups.retain(|group| {
+        let members = &group.members;
+        members.len() > 1 && members.iter().all(|&e| sequences[e as usize].is_some())
+    });
     let mut clusters = Vec::with_capacity(groups.len());
     let mut batch = 0..0;
     while batch.end < groups.len() {
         let mut bases = 0;
         batch = batch.end..batch.end;
         while batch.end < groups.len() && (batch.is_empty() || bases < CLUSTER_BASES) {
-            bases += held_bases(&groups[batch.end], entries);
+            bases += held_bases(&groups[batch.end].members, entries);
             batch.end += 1;
         }
         let order_of = |physical: usize| {
@@ -310,11 +320,17 @@ fn store_sequences(
             Some(map.order())
         };
         let encode = |index: usize| {
-            let members = &groups[index];
+            let StoredGroup {
+                members, rescue, ..
+            } = &groups[index];
             let bases = members.iter().map(|&e| entries[e as usize].bases).sum();
             let path = output.pieces.join(format!("cluster{index}"));
             let paths: (&dyn Fn(usize) -> PathBuf, &ContigOrder<'_>) = (&piece_path, &order_of);
-            let record = encode_members(&path, (members, bases), paths, seeder)?;
+            let options = DeltaOptions {
+                repeat_rescue: *rescue,
+                ..DeltaOptions::default()
+            };
+            let record = encode_members(&path, (members, bases), paths, (seeder, &options))?;
             Ok::<_, IndexError>((record, path, members))
         };
         let encoded = batch
@@ -396,30 +412,88 @@ fn held_bases(group: &[u32], entries: &[EntryRecord]) -> u64 {
     sizes.iter().take(BATCH + 1).sum()
 }
 
-/// The entries that each cluster file stores, the representative first: every cluster of `plan`,
-/// where runs of small clusters and singletons that follow each other form packs of at most
-/// `PACK_BASES` and `PACK_ENTRIES`, so they share one reference and pay no padding each.
-fn stored_groups(plan: &OrderPlan, entries: &[EntryRecord]) -> Vec<Vec<u32>> {
+/// The entries that one cluster file stores, the representative first, where each logical
+/// cluster of the plan starts in them, and whether its encode tries repeat rescue.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct StoredGroup {
+    members: Vec<u32>,
+    spans: Vec<usize>,
+    rescue: bool,
+}
+
+/// The entries that each cluster file stores: every cluster of `plan`, where small clusters and
+/// singletons form packs of at most `PACK_BASES` and `PACK_ENTRIES`, so they share one reference
+/// and pay no padding each. A larger cluster between them leaves the open pack open.
+fn stored_groups(plan: &OrderPlan, entries: &[EntryRecord]) -> Vec<StoredGroup> {
     let mut groups = Vec::new();
-    let (mut pack, mut pack_bases) = (Vec::new(), 0u64);
+    let (mut pack, mut pack_bases) = (StoredGroup::default(), 0u64);
     for (span, &rep) in plan.cluster_spans.iter().zip(&plan.rep_of) {
         let members = std::iter::once(rep).chain(span.clone().filter(|&entry| entry != rep));
         let sizes = span.clone().map(|entry| entries[entry as usize].bases);
         let (bases, largest) = (sizes.clone().sum::<u64>(), sizes.max().unwrap_or(0));
-        let small = bases <= PACK_BASES && largest <= SMALL_BASES;
-        if !small || pack_bases + bases > PACK_BASES || pack.len() + span.len() > PACK_ENTRIES {
-            groups.extend((!pack.is_empty()).then(|| std::mem::take(&mut pack)));
+        let single = span
+            .clone()
+            .all(|entry| entries[entry as usize].contigs <= 1);
+        let plasmids = single && largest <= SINGLE_BASES;
+        let small = bases <= PACK_BASES
+            && span.len() <= PACK_ENTRIES
+            && (largest <= SMALL_BASES || plasmids);
+        if !small {
+            let members = members.collect();
+            let (spans, rescue) = (vec![0], plasmids);
+            groups.push(StoredGroup {
+                members,
+                spans,
+                rescue,
+            });
+            continue;
+        }
+        if pack_bases + bases > PACK_BASES || pack.members.len() + span.len() > PACK_ENTRIES {
+            groups.push(std::mem::take(&mut pack));
             pack_bases = 0;
         }
-        if small {
-            pack.extend(members);
-            pack_bases += bases;
-        } else {
-            groups.push(members.collect());
-        }
+        pack.spans.push(pack.members.len());
+        pack.members.extend(members);
+        pack.rescue = true;
+        pack_bases += bases;
     }
-    groups.extend((!pack.is_empty()).then_some(pack));
+    groups.push(pack);
+    groups.retain(|group| !group.members.is_empty());
     groups
+}
+
+/// Splits packs at the boundaries of their logical clusters, the largest pack first, while the
+/// files of `entries` entries are fewer than `chunks`: each chunk needs one at least.
+fn keep_pieces(groups: &mut Vec<StoredGroup>, entries: usize, chunks: usize) {
+    let pieces = |groups: &[StoredGroup]| {
+        let joined: usize = (groups.iter().filter(|group| group.members.len() > 1))
+            .map(|group| group.members.len() - 1)
+            .sum();
+        entries - joined
+    };
+    while pieces(groups) < chunks {
+        let largest = (groups.iter().enumerate())
+            .filter(|(_, group)| group.spans.len() > 1)
+            .max_by_key(|&(at, group)| (group.members.len(), std::cmp::Reverse(at)));
+        let Some((at, _)) = largest else {
+            return;
+        };
+        let group = &mut groups[at];
+        let cut = group.spans.len() / 2;
+        let spans = group.spans.split_off(cut);
+        let first = spans[0];
+        let members = group.members.split_off(first);
+        let spans = spans.iter().map(|&start| start - first).collect();
+        let rescue = group.rescue;
+        groups.insert(
+            at + 1,
+            StoredGroup {
+                members,
+                spans,
+                rescue,
+            },
+        );
+    }
 }
 
 /// The input contigs of a physical entry in their stored order, when they move.
@@ -432,7 +506,7 @@ fn encode_members<'a>(
     path: &Path,
     (members, bases): (&[u32], u64),
     (piece_path, order_of): (&dyn Fn(usize) -> PathBuf, &ContigOrder<'a>),
-    seeder: &Seeder,
+    (seeder, options): (&Seeder, &DeltaOptions),
 ) -> Result<ClusterRecord, IndexError> {
     let paths: Vec<PathBuf> = members.iter().map(|&e| piece_path(e as usize)).collect();
     let orders: Vec<_> = members.iter().map(|&e| order_of(e as usize)).collect();
@@ -445,7 +519,7 @@ fn encode_members<'a>(
         bases: bases - rep_bases,
     };
     let view = ordered(rep.contigs(), orders[0]);
-    let record = write_cluster(path, &view, &others, seeder, &DeltaOptions::default())?;
+    let record = write_cluster(path, &view, &others, seeder, options)?;
     for piece in &paths {
         std::fs::remove_file(piece).at(piece)?;
     }

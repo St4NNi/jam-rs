@@ -737,3 +737,136 @@ fn mosaic_pack_sizes() {
     assert_exact(&[&input], &entries);
     assert_exact(&[&similar], &entries);
 }
+
+/// Manifest records of entries of these contig counts and bases, for packing decisions.
+fn sized_records(sizes: &[(u64, u64)]) -> Vec<EntryRecord> {
+    (sizes.iter().enumerate())
+        .map(|(at, &(contigs, bases))| EntryRecord {
+            name: format!("entry{at}"),
+            contigs,
+            bases,
+            shortest_contig: 1,
+            seed_locations: 0,
+            sequence: None,
+            cluster: None,
+        })
+        .collect()
+}
+
+/// The plan of clusters of these sizes in physical order, each led by its first entry.
+fn spans_plan(sizes: &[usize]) -> OrderPlan {
+    let total = sizes.iter().sum::<usize>() as u32;
+    let mut start = 0;
+    let (mut cluster_spans, mut rep_of) = (Vec::new(), Vec::new());
+    for &size in sizes {
+        cluster_spans.push(start..start + size as u32);
+        rep_of.push(start);
+        start += size as u32;
+    }
+    let mut plan = OrderPlan {
+        to_logical: (0..total).collect(),
+        to_physical: Vec::new(),
+        cluster_of: Vec::new(),
+        rep_of,
+        cluster_spans,
+    };
+    plan.restore(total as usize).unwrap();
+    plan
+}
+
+/// Members and rescue flags of the stored groups of these entries, each its own cluster.
+fn singles(sizes: &[(u64, u64)]) -> Vec<(Vec<u32>, bool)> {
+    let plan = spans_plan(&vec![1; sizes.len()]);
+    (stored_groups(&plan, &sized_records(sizes)).into_iter())
+        .map(|group| (group.members, group.rescue))
+        .collect()
+}
+
+/// A large or multi-contig entry between small ones is stored alone without closing the open
+/// pack; single-contig entries up to 4 Mbp join packs with repeat rescue, isolate drafts do not.
+#[test]
+fn packs_skip_large() {
+    let sizes = [
+        (1, 5_000),
+        (2, 300_000),
+        (1, 6_000),
+        (1, 3_000_000),
+        (3, 300_000),
+        (1, 4_000_001),
+        (1, 7_000),
+    ];
+    let groups = singles(&sizes);
+    let expected = [
+        (vec![1], false),
+        (vec![4], false),
+        (vec![5], false),
+        (vec![0, 2, 3, 6], true),
+    ];
+    assert_eq!(groups, expected);
+    // A multi-contig cluster of small drafts still packs; one of large drafts stays apart.
+    let plan = spans_plan(&[2, 3, 1]);
+    let records = sized_records(&[
+        (2, 100_000),
+        (3, 90_000),
+        (40, 2_000_000),
+        (38, 2_100_000),
+        (41, 1_900_000),
+        (1, 9_000),
+    ]);
+    let groups = stored_groups(&plan, &records);
+    assert_eq!(groups.len(), 2);
+    assert_eq!(
+        (&groups[0].members, groups[0].rescue),
+        (&vec![2, 3, 4], false)
+    );
+    assert_eq!(groups[1].members, [0, 1, 5]);
+    assert_eq!(
+        (groups[1].spans.as_slice(), groups[1].rescue),
+        (&[0, 2][..], true)
+    );
+}
+
+/// Packs hold at most 1,024 entries and 32,000,000 bases, checked before each cluster joins.
+#[test]
+fn pack_caps_hold() {
+    let counts: Vec<usize> = (singles(&vec![(1, 10_000); 1_100]).iter())
+        .map(|(members, rescue)| {
+            assert!(rescue);
+            members.len()
+        })
+        .collect();
+    assert_eq!(counts, [1_024, 76]);
+    let counts: Vec<usize> = (singles(&[(1, 3_000_000); 12]).iter())
+        .map(|(members, _)| members.len())
+        .collect();
+    assert_eq!(counts, [10, 2]);
+    // A cluster that alone passes the cap is stored as it is.
+    let plan = spans_plan(&[1, 11, 1]);
+    let groups = stored_groups(&plan, &sized_records(&vec![(1, 3_000_000); 13]));
+    let shapes: Vec<_> = (groups.iter())
+        .map(|group| (group.members.len(), group.rescue))
+        .collect();
+    assert_eq!(shapes, [(11, true), (2, true)]);
+}
+
+/// Packs split at the boundaries of their logical clusters, the largest first, until each chunk
+/// gets a file; a single cluster is never split.
+#[test]
+fn chunks_split_packs() {
+    let plan = spans_plan(&[1, 1, 1, 1, 1, 1, 3]);
+    let records = sized_records(&[(1, 10_000); 9]);
+    let pieces = |groups: &[StoredGroup]| {
+        let joined: usize = groups.iter().map(|group| group.members.len() - 1).sum();
+        9 - joined
+    };
+    let mut groups = stored_groups(&plan, &records);
+    assert_eq!(pieces(&groups), 1);
+    keep_pieces(&mut groups, 9, 4);
+    let members: Vec<&[u32]> = groups.iter().map(|group| &group.members[..]).collect();
+    assert_eq!(members, [&[0, 1, 2][..], &[3, 4], &[5], &[6, 7, 8]]);
+    assert_eq!(pieces(&groups), 4);
+    assert!(groups.iter().all(|group| group.rescue));
+    keep_pieces(&mut groups, 9, 9);
+    assert_eq!(groups.last().unwrap().members, [6, 7, 8]);
+    assert_eq!(pieces(&groups), 7);
+}
