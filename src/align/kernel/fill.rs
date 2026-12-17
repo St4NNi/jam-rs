@@ -159,7 +159,54 @@ impl AlignmentWorkspace {
         let mut older_range = carry.older;
         let mut previous_range = carry.previous;
         let (mut older_h, mut prev_h) = (false, false);
-        for wave in active_first..=active_last {
+        let mut wave = active_first;
+        while wave <= active_last {
+            // Traced interior waves skip the generic edge and rebase handling of each wave.
+            #[cfg(target_arch = "x86_64")]
+            if S::REBASED && VECTOR && TRACEBACK && rebase.base <= SENTINEL_BASE {
+                let safe = rebase.safe_waves().min(active_last + 1 - wave);
+                #[cfg(test)]
+                let safe =
+                    forced_violation.map_or(safe, |after| safe.min(after.saturating_sub(wave)));
+                let buffers = [
+                    &mut *older_buffer,
+                    &mut *previous_buffer,
+                    &mut *current_buffer,
+                ]
+                .map(|buffer| bytemuck::cast_slice_mut::<_, i16>(&mut buffer[..]))
+                .map(|cells| (cells.len() >= 3 * stride).then_some(cells.as_mut_ptr()));
+                if let ([Some(older), Some(previous), Some(current)], true) = (buffers, safe > 0) {
+                    let traced = super::rebased_avx2::TracedWaves {
+                        buffers: [older, previous, current],
+                        cells: self.compact_cells.as_mut_ptr(),
+                        offsets: &mut self.wave_offsets,
+                        traced: &mut traced,
+                    };
+                    // SAFETY: forwarded from this function's contract; the run checks its rows.
+                    let filled = unsafe {
+                        super::rebased_avx2::fill_interior::<BEST>(
+                            pass.query,
+                            pass.contig,
+                            pass.config,
+                            stride,
+                            (wave, wave + safe - 1),
+                            (&mut older_range, &mut previous_range),
+                            traced,
+                            best,
+                            rebase.base,
+                        )
+                    };
+                    if filled > 0 {
+                        rebase.take_safe(filled);
+                        for _ in 0..filled % 3 {
+                            (older_buffer, previous_buffer, current_buffer) =
+                                (previous_buffer, current_buffer, older_buffer);
+                        }
+                        wave += filled;
+                        continue;
+                    }
+                }
+            }
             let current_range = wave_range(query_len, contig_len, pass.config, wave);
             if TRACEBACK {
                 self.wave_offsets.push(traced);
@@ -249,6 +296,7 @@ impl AlignmentWorkspace {
             older_range = previous_range;
             previous_range = current_range;
             (older_h, prev_h) = (prev_h, current_h);
+            wave += 1;
         }
         if TRACEBACK {
             self.wave_offsets.resize(last_wave - first_wave + 2, traced);
