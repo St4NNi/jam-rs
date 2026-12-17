@@ -10,6 +10,7 @@ mod etags;
 mod kept;
 mod local;
 mod mapped;
+mod pack_index;
 mod pinned;
 mod readahead;
 mod s3;
