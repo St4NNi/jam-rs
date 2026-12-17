@@ -243,6 +243,9 @@ pub fn align_entry(
         },
         None,
         None,
+        shard.manifest().entries[located.entry as usize]
+            .cluster
+            .is_some(),
     )
 }
 
@@ -250,13 +253,15 @@ pub fn align_entry(
 /// source, such as S3 or a block cache), and decides the entry from the fragments. Chains and
 /// dense walks are aligned per window; a window grows while an alignment reaches its edge.
 /// With `kept`, the contigs it holds from the try before are not aligned again, and when the
-/// entry passes a limit it gets the fragments of the contigs that did not.
+/// entry passes a limit it gets the fragments of the contigs that did not. `clustered` tells
+/// that a cluster stores the entry, in the contig order of the cluster.
 pub(super) fn align_packed_entry(
     request: &EntryRequest<'_>,
     kept: Option<&mut KeptContigs>,
     cache: Option<&ChainAlignCache>,
+    clustered: bool,
 ) -> Result<AlignedEntry, AlignStageError> {
-    decide_entry(request, kept, cache, Vec::new())
+    decide_entry(request, kept, cache, Vec::new(), clustered)
 }
 
 /// As `align_packed_entry`, where a contig whose complete input another contig of the search
@@ -267,6 +272,7 @@ pub(super) fn align_shared_entry(
     cache: Option<&ChainAlignCache>,
     reuse: &ExactReuse,
     defer: bool,
+    clustered: bool,
 ) -> Result<Option<AlignedEntry>, AlignStageError> {
     // A circular query reads its windows only when it aligns them, so it takes no part.
     let claims = match request.query.circular() {
@@ -276,7 +282,7 @@ pub(super) fn align_shared_entry(
             None => return Ok(None),
         },
     };
-    decide_entry(request, None, cache, claims).map(Some)
+    decide_entry(request, None, cache, claims, clustered).map(Some)
 }
 
 /// Aligns and decides one entry with the reuse claims of its contigs, if any.
@@ -285,6 +291,7 @@ fn decide_entry(
     kept: Option<&mut KeptContigs>,
     cache: Option<&ChainAlignCache>,
     claims: Vec<Claim<'_>>,
+    clustered: bool,
 ) -> Result<AlignedEntry, AlignStageError> {
     let EntryRequest {
         packed,
@@ -298,11 +305,18 @@ fn decide_entry(
     // An entry whose fragments cannot reach the coverage is decided without them.
     let (fragments, work, limited) =
         request.fragments(Some(required), kept, None, cache, claims)?;
-    let fragments = fragments.unwrap_or_default();
+    let mut fragments = fragments.unwrap_or_default();
     control.check()?;
+    // A cluster stores the contigs of its members in its own order and keeps no input order, so
+    // the decision breaks ties in name order: assemblers number contigs in the order they write.
+    let named = match clustered {
+        true => name_order(packed, &mut fragments)?,
+        false => Vec::new(),
+    };
+    let stored = |contig: u32| named.get(contig as usize).copied().unwrap_or(contig);
     let contig_length = |contig: u32| {
         packed
-            .contig_range(contig as usize)
+            .contig_range(stored(contig) as usize)
             .map_or(0, |range| range.end - range.start)
     };
     let stopped = || control.check().is_err();
@@ -315,13 +329,75 @@ fn decide_entry(
     );
     // A stop inside the decision shows here as `Stopped`.
     control.check()?;
-    let decision = decided?;
+    let mut decision = decided?;
+    let mosaic = &mut decision.mosaic;
+    let primary = mosaic
+        .primary
+        .iter_mut()
+        .map(|selected| &mut selected.fragment);
+    for fragment in primary.chain(&mut mosaic.alternatives) {
+        fragment.contig_index = stored(fragment.contig_index);
+    }
     Ok(AlignedEntry {
         entry: located.entry,
         decision,
         work,
         limited,
     })
+}
+
+/// Renumbers the contigs of `fragments` by the order of their names and gives the stored contig
+/// of each new number; nothing when they lie on one contig.
+fn name_order(packed: &PackedSequence, fragments: &mut [Fragment]) -> Result<Vec<u32>, IndexError> {
+    let mut contigs: Vec<u32> = fragments.iter().map(|f| f.contig_index).collect();
+    contigs.sort_unstable();
+    contigs.dedup();
+    if contigs.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let named = packed.contigs(contigs.iter().copied())?;
+    let mut order = contigs.clone();
+    order.sort_by(|a, b| {
+        let name = |contig: &u32| named.get(contig).map_or(&[][..], |c| c.name.as_bytes());
+        natural_order(name(a), name(b)).then(a.cmp(b))
+    });
+    let mut number = vec![0; contigs.len()];
+    for (rank, contig) in order.iter().enumerate() {
+        number[contigs.binary_search(contig).unwrap_or_default()] = rank as u32;
+    }
+    for fragment in fragments {
+        let at = contigs.binary_search(&fragment.contig_index);
+        fragment.contig_index = number[at.unwrap_or_default()];
+    }
+    Ok(order)
+}
+
+/// Orders names as text, with each run of digits compared by its number, so that `contig9`
+/// comes before `contig10`.
+fn natural_order(mut left: &[u8], mut right: &[u8]) -> std::cmp::Ordering {
+    /// The leading run of digits of `text` without its leading zeros, and the rest of `text`.
+    fn number(text: &[u8]) -> (&[u8], &[u8]) {
+        let end = text.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        let zeros = text[..end].iter().take_while(|&&byte| byte == b'0').count();
+        (&text[zeros..end], &text[end..])
+    }
+    loop {
+        let (Some(&a), Some(&b)) = (left.first(), right.first()) else {
+            return left.len().cmp(&right.len());
+        };
+        if a.is_ascii_digit() && b.is_ascii_digit() {
+            let ((a_number, a_rest), (b_number, b_rest)) = (number(left), number(right));
+            let order = (a_number.len().cmp(&b_number.len())).then(a_number.cmp(b_number));
+            if order.is_ne() {
+                return order;
+            }
+            (left, right) = (a_rest, b_rest);
+        } else if a != b {
+            return a.cmp(&b);
+        } else {
+            (left, right) = (&left[1..], &right[1..]);
+        }
+    }
 }
 
 /// Optional precomputed Round-1 anchors for windows of one entry, keyed by `(contig, range)`.
