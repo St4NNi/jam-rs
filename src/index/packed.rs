@@ -847,6 +847,76 @@ impl PackedSequence {
         result
     }
 
+    /// Lends the clean 2-bit bases `range` (contig coordinates) to `visit` from checked frames
+    /// that are resident or mapped, never reading or rebuilding; `None` when that is not possible
+    /// or the window holds an ambiguity run. A damaged mapped frame is an error, never `None`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "packed window scan owner calls it")
+    )]
+    pub(crate) fn visit_clean_packed<T>(
+        &self,
+        contig: usize,
+        range: Range<u64>,
+        visit: impl FnOnce(CleanPackedView<'_>) -> T,
+    ) -> Result<Option<T>, IndexError> {
+        let Ok(bounds) = self.contig_range(contig) else {
+            return Ok(None);
+        };
+        if range.is_empty() || range.end > bounds.end - bounds.start || self.cluster.is_some() {
+            return Ok(None);
+        }
+        let absolute = bounds.start + range.start..bounds.start + range.end;
+        if self.table.runs_in(absolute.clone()).next().is_some() {
+            return Ok(None);
+        }
+        self.check_header()?;
+        let Some(stored) = self.stored_range(absolute.clone()) else {
+            return Ok(None);
+        };
+        let first = (absolute.start % (4 * BLOCK_DATA)) as usize;
+        let length = (absolute.end - absolute.start) as usize;
+        let frames = (stored.start..stored.end).step_by(BLOCK_BYTES as usize);
+        let count = (stored.end - stored.start).div_ceil(BLOCK_BYTES) as usize;
+        let resident = |at: u64| {
+            (self.windows.get(&at).cloned()).or_else(|| {
+                let (cache, key) = self.cached(at)?;
+                cache.bases.get(&key).map(|data| data.value().clone())
+            })
+        };
+        let mut visit = Some(visit);
+        if count <= VIEW_FRAMES {
+            let mut held: [Option<Arc<[u8]>>; VIEW_FRAMES] = Default::default();
+            for (slot, at) in held.iter_mut().zip(frames.clone()) {
+                *slot = resident(at);
+            }
+            let held = &held[..count];
+            if let Some(visit) = visit.take_if(|_| held.iter().all(Option::is_some)) {
+                let blocks = held
+                    .iter()
+                    .map(|block| block.as_deref().unwrap_or_default());
+                return Ok(Some(lend_frames(blocks, (first, length), visit)));
+            }
+        } else if let Some(held) = frames.clone().map(resident).collect::<Option<Vec<_>>>()
+            && let Some(visit) = visit.take()
+        {
+            let blocks = held.iter().map(|block| &block[..]);
+            return Ok(Some(lend_frames(blocks, (first, length), visit)));
+        }
+        let mut lent = None;
+        let length_bytes = stored.end - stored.start;
+        self.source
+            .with_mapped(stored.start, length_bytes, &mut |bytes| {
+                let checked = self.verify_stored(stored.start, bytes);
+                lent = Some(checked.map(|()| {
+                    let visit = visit.take()?;
+                    let blocks = bytes.chunks(BLOCK_BYTES as usize);
+                    Some(lend_frames(blocks, (first, length), visit))
+                }));
+            });
+        lent.transpose().map(Option::flatten)
+    }
+
     /// Where windows `spans` (contig coordinates) of a contig copy the shared reference of its
     /// cluster without a change, found without reading bases: equal keys hold equal bases.
     /// `None` for a packed entry and when any window differs.
@@ -1110,6 +1180,50 @@ impl Blocks {
 
 fn name_weight(names: &[Vec<u8>]) -> usize {
     64 + std::mem::size_of_val(names) + names.iter().map(Vec::capacity).sum::<usize>()
+}
+
+/// Frames a borrowed view lends from the stack, about 260,000 bases; longer windows allocate.
+const VIEW_FRAMES: usize = 16;
+
+/// Clean 2-bit bases of one window, borrowed from checked frames for one callback: the first
+/// base's offset in the first chunk, the bases, and each touched frame without its CRC-32.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "packed window scan owner calls it")
+)]
+pub(crate) struct CleanPackedView<'a> {
+    pub first_base_offset: usize,
+    pub len: usize,
+    pub chunks: &'a [&'a [u8]],
+}
+
+/// Calls `visit` with the view of `blocks`, whole stored frames with their CRC-32, from the stack
+/// when they are few.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "packed window scan owner calls it")
+)]
+fn lend_frames<'a, T>(
+    blocks: impl ExactSizeIterator<Item = &'a [u8]>,
+    (first, length): (usize, usize),
+    visit: impl FnOnce(CleanPackedView<'_>) -> T,
+) -> T {
+    let count = blocks.len();
+    let payload = |block: &'a [u8]| &block[..block.len().saturating_sub(4)];
+    let view = |chunks| CleanPackedView {
+        first_base_offset: first,
+        len: length,
+        chunks,
+    };
+    if count <= VIEW_FRAMES {
+        let mut chunks: [&[u8]; VIEW_FRAMES] = [&[]; VIEW_FRAMES];
+        for (slot, block) in chunks.iter_mut().zip(blocks) {
+            *slot = payload(block);
+        }
+        return visit(view(&chunks[..count]));
+    }
+    let chunks: Vec<&[u8]> = blocks.map(payload).collect();
+    visit(view(&chunks))
 }
 
 #[derive(PartialEq, Eq, Hash)]
