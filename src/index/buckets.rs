@@ -5,6 +5,8 @@
 
 use super::IndexError;
 use super::bits::{BitWriter, bits_needed, read_bits, u32_at};
+use integer_encoding::VarInt;
+use std::cell::RefCell;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
@@ -420,8 +422,26 @@ const SHARED_HEADER_BYTES: usize = 16;
 const SHARED_FLAG: u32 = 1 << 31;
 /// Set with `SHARED_FLAG` when a shared pair takes its seed's modal list.
 const MODAL_FLAG: u32 = 1 << 30;
-/// Pairs of a bucket that shares lists, below the flags of its first header word.
-const SHARED_PAIRS: u64 = 1 << 30;
+/// Set with `SHARED_FLAG` and `MODAL_FLAG` in a packed bucket.
+const PACKED_FLAG: u32 = 1 << 29;
+/// Pairs of a bucket that shares or packs lists, below the flags of its first header word.
+const SHARED_PAIRS: u64 = 1 << 29;
+/// Header bytes of a packed bucket: its first word, values, seeds and stream bytes.
+const PACKED_HEADER_BYTES: usize = 16;
+/// The zstd level of packed buckets.
+const PACKED_LEVEL: i32 = 3;
+/// A packed bucket replaces the smallest bit-packed one only at this percentage of its size
+/// or less, since reading it decodes the whole bucket.
+const PACKED_PERCENT: usize = 88;
+
+thread_local! {
+    static COMPRESSOR: RefCell<Option<zstd::bulk::Compressor<'static>>> = const {
+        RefCell::new(None)
+    };
+    static DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const {
+        RefCell::new(None)
+    };
+}
 
 /// How a locator bucket stores the bin lists of its pairs of seed and entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,6 +452,46 @@ enum Lists {
     Runs,
     /// A shared pair takes its seed's modal list, which the seed stores before its other lists.
     Modal,
+    /// The pair count of each seed, the length of each list and its bins as differences to the
+    /// list of the pair before (`push_deltas`), all as varints compressed with zstd. Entries in
+    /// similarity order keep similar bins, so the differences are mostly small.
+    Packed,
+}
+
+/// The zigzag code of a difference, so small differences of either sign are small values.
+#[inline]
+fn zigzag(difference: u32) -> u32 {
+    let signed = difference as i32;
+    ((signed << 1) ^ (signed >> 31)) as u32
+}
+
+/// The difference of a zigzag code.
+#[inline]
+fn unzigzag(code: u32) -> u32 {
+    (code >> 1) ^ (code & 1).wrapping_neg()
+}
+
+/// Appends the values of `list` in a packed bucket: the differences to `base`, the list of the
+/// pair before, when both are as long; else the first bin, as a difference to the first bin of
+/// `base` when there is one, then the gaps between the bins.
+fn push_deltas(list: &[u32], base: Option<&[u32]>, values: &mut Vec<u32>) {
+    match base {
+        Some(base) if base.len() == list.len() => {
+            let differences = list
+                .iter()
+                .zip(base)
+                .map(|(&bin, &before)| bin.wrapping_sub(before));
+            values.extend(differences.map(zigzag));
+        }
+        _ => {
+            values.push(match base {
+                Some(base) => zigzag(list[0].wrapping_sub(base[0])),
+                None => list[0],
+            });
+            let gaps = list.windows(2).map(|bins| bins[1].wrapping_sub(bins[0]));
+            values.extend(gaps.map(|gap| gap.wrapping_sub(1)));
+        }
+    }
 }
 
 /// Appends the locator bucket of the seeds of one sketch bucket, in its order, sharing equal bin
@@ -470,6 +530,10 @@ pub(crate) fn encode_locator_bucket(
             }
         }
     }
+    let smallest = best.as_ref().map_or(raw_bytes, |(bytes, ..)| *bytes);
+    if pairs < SHARED_PAIRS && pack_lists(seed_pairs, pair_locations, locations, smallest, out) {
+        return;
+    }
     match best {
         None => {
             out.reserve_exact(raw_bytes);
@@ -491,6 +555,204 @@ pub(crate) fn encode_locator_bucket(
             write_lists(out, shape, &shared.values, &flags);
         }
     }
+}
+
+/// Appends the packed bucket of these lists when it takes at most `PACKED_PERCENT` of `smallest`
+/// bytes, and tells whether it did. Its streams hold the pair count of each seed, the length of
+/// each list, and the values of the lists as differences to the list before (`push_deltas`).
+fn pack_lists(
+    seed_pairs: &[u32],
+    pair_locations: &[u32],
+    locations: &[u32],
+    smallest: usize,
+    out: &mut Vec<u8>,
+) -> bool {
+    let mut stream = Vec::with_capacity(seed_pairs.len() + pair_locations.len() + locations.len());
+    let mut buffer = [0u8; 5];
+    let mut push = |stream: &mut Vec<u8>, value: u32| {
+        let used = value.encode_var(&mut buffer);
+        stream.extend_from_slice(&buffer[..used]);
+    };
+    for &count in seed_pairs.iter().chain(pair_locations) {
+        push(&mut stream, count);
+    }
+    let mut deltas = Vec::new();
+    let (mut pair, mut at) = (0usize, 0usize);
+    for &count in seed_pairs {
+        let mut before: Option<&[u32]> = None;
+        for &length in &pair_locations[pair..pair + count as usize] {
+            let list = &locations[at..at + length as usize];
+            deltas.clear();
+            push_deltas(list, before, &mut deltas);
+            for &value in &deltas {
+                push(&mut stream, value);
+            }
+            (before, at) = (Some(list), at + length as usize);
+        }
+        pair += count as usize;
+    }
+    let room = (smallest * PACKED_PERCENT / 100).saturating_sub(PACKED_HEADER_BYTES);
+    let Ok(stream_bytes) = u32::try_from(stream.len()) else {
+        return false;
+    };
+    let mut packed = Vec::with_capacity(room);
+    let compressed = COMPRESSOR.with_borrow_mut(|slot| {
+        let compressor = match slot {
+            Some(compressor) => compressor,
+            None => slot.insert(zstd::bulk::Compressor::new(PACKED_LEVEL).ok()?),
+        };
+        compressor.compress_to_buffer(&stream, &mut packed).ok()
+    });
+    let Some(compressed) = compressed.filter(|&bytes| bytes > 0) else {
+        return false;
+    };
+    let pairs = pair_locations.len() as u32;
+    out.reserve_exact(PACKED_HEADER_BYTES + compressed);
+    let first = pairs | SHARED_FLAG | MODAL_FLAG | PACKED_FLAG;
+    let words = [
+        first,
+        locations.len() as u32,
+        seed_pairs.len() as u32,
+        stream_bytes,
+    ];
+    for word in words {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+    out.extend_from_slice(&packed[..compressed]);
+    true
+}
+
+/// The lists of a packed bucket, decoded whole.
+#[derive(Clone, Debug, Default)]
+struct Plain {
+    /// The first pair of each seed, and the number of pairs last.
+    seeds: Vec<u32>,
+    /// The first value of each pair, and the number of values last.
+    pairs: Vec<u32>,
+    values: Vec<u32>,
+}
+
+impl Plain {
+    /// Decodes the streams of a packed bucket of `seeds` seeds, `pairs` pairs and `values`
+    /// values, or fails when they do not hold exactly these.
+    fn unpack(stream: &[u8], seeds: usize, pairs: usize, values: usize) -> Option<Self> {
+        let mut codes = Varints { stream, at: 0 };
+        let mut plain = Self {
+            seeds: Vec::with_capacity(seeds + 1),
+            pairs: Vec::with_capacity(pairs + 1),
+            values: Vec::with_capacity(values),
+        };
+        let mut total = 0u64;
+        plain.seeds.push(0);
+        for _ in 0..seeds {
+            let count = codes.next()?;
+            total += u64::from(count);
+            plain.seeds.push(u32::try_from(total).ok()?);
+        }
+        if total != pairs as u64 {
+            return None;
+        }
+        total = 0;
+        plain.pairs.push(0);
+        for _ in 0..pairs {
+            let length = codes.next()?;
+            if length == 0 {
+                return None;
+            }
+            total += u64::from(length);
+            plain.pairs.push(u32::try_from(total).ok()?);
+        }
+        if total != values as u64 {
+            return None;
+        }
+        for seed in 0..seeds {
+            let first = plain.seeds[seed] as usize;
+            for pair in first..plain.seeds[seed + 1] as usize {
+                let before = pair.checked_sub(1).filter(|&before| before >= first);
+                let base = before.map(|at| plain.pairs[at] as usize..plain.pairs[at + 1] as usize);
+                let length = (plain.pairs[pair + 1] - plain.pairs[pair]) as usize;
+                plain.push_list(length, base, &mut codes)?;
+            }
+        }
+        (codes.at == stream.len()).then_some(plain)
+    }
+
+    /// Decodes a list of `length` values from `codes`, against the values at `base`, as
+    /// `push_deltas` coded it.
+    #[inline]
+    fn push_list(
+        &mut self,
+        length: usize,
+        base: Option<Range<usize>>,
+        codes: &mut Varints<'_>,
+    ) -> Option<()> {
+        match base {
+            Some(base) if base.len() == length => {
+                for offset in 0..length {
+                    let before = self.values[base.start + offset];
+                    self.values
+                        .push(before.wrapping_add(unzigzag(codes.next()?)));
+                }
+            }
+            _ => {
+                let first = codes.next()?;
+                let mut bin = match base {
+                    Some(base) => self.values[base.start].wrapping_add(unzigzag(first)),
+                    None => first,
+                };
+                self.values.push(bin);
+                for _ in 1..length {
+                    bin = bin.wrapping_add(codes.next()?).wrapping_add(1);
+                    self.values.push(bin);
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// The values of the pair of the seed at `place` and the entry at `rank`.
+    fn range(&self, place: u32, rank: u32) -> Option<Range<u64>> {
+        let first = *self.seeds.get(place as usize)?;
+        let pair = first.checked_add(rank)?;
+        if pair >= *self.seeds.get(place as usize + 1)? {
+            return None;
+        }
+        let pair = pair as usize;
+        Some(u64::from(self.pairs[pair])..u64::from(self.pairs[pair + 1]))
+    }
+}
+
+/// A reader of the varints of the streams of a packed bucket.
+struct Varints<'a> {
+    stream: &'a [u8],
+    at: usize,
+}
+
+impl Varints<'_> {
+    /// The next varint; most are a single byte.
+    #[inline]
+    fn next(&mut self) -> Option<u32> {
+        let byte = *self.stream.get(self.at)?;
+        if byte < 0x80 {
+            self.at += 1;
+            return Some(u32::from(byte));
+        }
+        let (value, used) = u32::decode_var(&self.stream[self.at..])?;
+        self.at += used;
+        Some(value)
+    }
+}
+
+/// Decompresses the streams of a packed bucket, `bytes` long.
+fn unpack_stream(compressed: &[u8], bytes: usize) -> Option<Vec<u8>> {
+    DECOMPRESSOR.with_borrow_mut(|slot| {
+        let decompressor = match slot {
+            Some(decompressor) => decompressor,
+            None => slot.insert(zstd::bulk::Decompressor::new().ok()?),
+        };
+        let stream = decompressor.decompress(compressed, bytes).ok()?;
+        (stream.len() == bytes).then_some(stream)
+    })
 }
 
 /// Bytes of a locator bucket with this header, flag bits, values and value width.
@@ -618,7 +880,7 @@ impl SharedLists {
 }
 
 /// A decoded view of one locator bucket.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct LocatorBucket<'a> {
     bytes: &'a [u8],
     bits: &'a [u8],
@@ -634,6 +896,8 @@ pub struct LocatorBucket<'a> {
     /// Bit offsets of the flags that end each list, and of the values.
     ends_at: u64,
     values_at: u64,
+    /// The lists of a packed bucket.
+    plain: Plain,
 }
 
 /// Where the lists of one seed of a shared bucket start.
@@ -676,14 +940,18 @@ impl<'a> LocatorBucket<'a> {
                 escapes_at: LOCATOR_HEADER_BYTES,
                 ends_at: 0,
                 values_at: 0,
+                plain: Plain::default(),
             });
         }
         let damaged = || IndexError::format("seeds locator bucket");
         let first = u32_at(bytes, 0).ok_or_else(damaged)?;
-        let (lists, header) = match (first & SHARED_FLAG, first & MODAL_FLAG) {
-            (0, _) => (Lists::Raw, LOCATOR_HEADER_BYTES),
-            (_, 0) => (Lists::Runs, SHARED_HEADER_BYTES),
-            _ => (Lists::Modal, SHARED_HEADER_BYTES),
+        let modes = (first & SHARED_FLAG, first & MODAL_FLAG, first & PACKED_FLAG);
+        let (lists, header) = match modes {
+            (0, _, _) => (Lists::Raw, LOCATOR_HEADER_BYTES),
+            (_, 0, 0) => (Lists::Runs, SHARED_HEADER_BYTES),
+            (_, _, 0) => (Lists::Modal, SHARED_HEADER_BYTES),
+            (_, 0, _) => return Err(damaged()),
+            _ => return Self::unpack(bytes, first & !(SHARED_FLAG | MODAL_FLAG | PACKED_FLAG)),
         };
         let pairs = u64::from(match lists {
             Lists::Raw => first,
@@ -727,11 +995,56 @@ impl<'a> LocatorBucket<'a> {
             escapes_at: header,
             ends_at,
             values_at: ends_at + locations,
+            plain: Plain::default(),
         })
     }
 
+    /// Decodes a packed bucket of `pairs` pairs whole.
+    fn unpack(bytes: &'a [u8], pairs: u32) -> Result<Self, IndexError> {
+        let damaged = || IndexError::format("seeds locator bucket");
+        let word = |at: usize| {
+            u32_at(bytes, at)
+                .map(|word| word as usize)
+                .ok_or_else(damaged)
+        };
+        let (values, seeds, stream) = (word(4)?, word(8)?, word(12)?);
+        let pairs = pairs as usize;
+        // Each count and value takes one to five bytes; the page checksums catch other damage.
+        let least = seeds + pairs + values;
+        if pairs > values || seeds > pairs || stream < least || stream > 5 * least {
+            return Err(damaged());
+        }
+        let compressed = bytes.get(PACKED_HEADER_BYTES..).ok_or_else(damaged)?;
+        let stream = unpack_stream(compressed, stream).ok_or_else(damaged)?;
+        let plain = Plain::unpack(&stream, seeds, pairs, values).ok_or_else(damaged)?;
+        Ok(Self {
+            bytes,
+            bits: &[],
+            pairs: pairs as u64,
+            locations: values as u64,
+            width: 0,
+            escape_bytes: 1,
+            direct: 0,
+            lists: Lists::Packed,
+            escapes_at: PACKED_HEADER_BYTES,
+            ends_at: 0,
+            values_at: 0,
+            plain,
+        })
+    }
+
+    /// The seed location value at `index` of a range that this view gave.
     #[inline]
     pub(crate) fn location_at(&self, index: u64) -> u32 {
+        match self.lists {
+            Lists::Packed => self.plain.values[index as usize],
+            _ => self.stored_at(index),
+        }
+    }
+
+    /// The stored value at `index`.
+    #[inline]
+    fn stored_at(&self, index: u64) -> u32 {
         let bit = self.values_at + index * u64::from(self.width);
         let value = read_bits(self.bits, bit, self.width);
         decoded_value(
@@ -748,6 +1061,11 @@ impl<'a> LocatorBucket<'a> {
     #[cfg(test)]
     pub fn locations(&self, place: u32, rank: u32, out: &mut Vec<u32>) -> Result<(), IndexError> {
         let missing = || IndexError::format("seeds locator bucket misses a seed location");
+        if self.lists == Lists::Packed {
+            let range = self.plain.range(place, rank).ok_or_else(missing)?;
+            out.extend(range.map(|index| self.location_at(index)));
+            return Ok(());
+        }
         if self.lists != Lists::Raw {
             // A sequential walk, apart from the cursor that `location_ranges` uses.
             let mut found = false;
@@ -814,6 +1132,15 @@ impl<'a> LocatorBucket<'a> {
         mut visit: impl FnMut(u32, std::ops::Range<u64>),
     ) -> Result<(), IndexError> {
         let missing = || IndexError::format("seeds locator bucket misses a seed location");
+        if self.lists == Lists::Packed {
+            let mut next = 0;
+            for rank in ranks {
+                let range = (rank >= next).then(|| self.plain.range(place, rank));
+                visit(rank, range.flatten().ok_or_else(missing)?);
+                next = rank + 1;
+            }
+            return Ok(());
+        }
         if self.lists != Lists::Raw {
             let seed = self.seek(None, place)?;
             let mut cursor = self.cursor(&seed)?;
@@ -870,6 +1197,17 @@ impl<'a> LocatorBucket<'a> {
         &self,
         mut visit: impl FnMut(u32, u32, u32) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
+        if self.lists == Lists::Packed {
+            for (place, seed) in self.plain.seeds.windows(2).enumerate() {
+                for (rank, pair) in (seed[0]..seed[1]).enumerate() {
+                    let pair = pair as usize;
+                    for index in self.plain.pairs[pair]..self.plain.pairs[pair + 1] {
+                        visit(place as u32, rank as u32, self.plain.values[index as usize])?;
+                    }
+                }
+            }
+            return Ok(());
+        }
         if self.lists != Lists::Raw && self.pairs > 0 {
             return self.walk(self.seek(None, 0)?, None, |place, rank, range, _| {
                 for index in range {
@@ -907,6 +1245,24 @@ impl<'a> LocatorBucket<'a> {
         out_values: &mut Vec<u32>,
     ) -> Result<(), IndexError> {
         if place_start >= place_end {
+            return Ok(());
+        }
+        if self.lists == Lists::Packed {
+            let missing = || IndexError::format("seeds locator bucket misses a seed location");
+            let seeds = &self.plain.seeds;
+            let last = place_end as usize;
+            let (Some(&first), Some(&end)) = (seeds.get(place_start as usize), seeds.get(last))
+            else {
+                return Err(missing());
+            };
+            for seed in seeds[place_start as usize..=last].windows(2) {
+                out_seed_pairs.push(seed[1] - seed[0]);
+            }
+            for pair in first as usize..end as usize {
+                let range = self.plain.pairs[pair] as usize..self.plain.pairs[pair + 1] as usize;
+                out_values.extend_from_slice(&self.plain.values[range]);
+                out_pair_offsets.push(out_values.len());
+            }
             return Ok(());
         }
         if self.lists != Lists::Raw {
@@ -994,6 +1350,23 @@ impl<'a> LocatorBucket<'a> {
             return Ok(());
         }
         let missing = || IndexError::format("seeds locator bucket misses a seed location");
+        if self.lists == Lists::Packed {
+            let mut next = (0u32, 0u32);
+            for &(place, r_start, r_end) in items {
+                if place < next.0 {
+                    return Err(missing());
+                }
+                next = (place.saturating_add(1), 0);
+                for &rank in &kept_ranks[r_start..r_end] {
+                    let range = (rank >= next.1).then(|| self.plain.range(place, rank));
+                    let range = range.flatten().ok_or_else(missing)?;
+                    out_values.extend(range.map(|index| self.location_at(index)));
+                    out_pair_offsets.push(out_values.len());
+                    next.1 = rank + 1;
+                }
+            }
+            return Ok(());
+        }
         if self.lists != Lists::Raw {
             let mut previous: Option<SeedLists> = None;
             for &(place, r_start, r_end) in items {
@@ -2120,7 +2493,7 @@ mod tests {
     #[test]
     fn shared_lists_exact() {
         let mut draws = rng(0x5a2ed);
-        let mut shared = [0usize; 3];
+        let mut shared = [0usize; 4];
         for (case, seeds) in [1, 2, 7, 60, 200].into_iter().enumerate() {
             for clonal in [true, false] {
                 let lists = bucket_lists(&mut draws, seeds, clonal);
@@ -2133,7 +2506,7 @@ mod tests {
                 assert!(LocatorBucket::decode(&[&bytes[..], &[0]].concat()).is_err());
             }
         }
-        assert!(shared[1] + shared[2] >= 4, "{shared:?}");
+        assert!(shared[1] + shared[2] + shared[3] >= 4, "{shared:?}");
         assert!(shared[0] >= 4, "{shared:?}");
         // Runs, modal lists and lists of several bins, with a modal list that no first pair has.
         let lists: BucketLists = vec![
@@ -2193,6 +2566,77 @@ mod tests {
         );
         assert!(ratio >= 5.0, "{ratio:.2}x");
         assert_lists(&bytes, &same, &mut draws);
+    }
+
+    /// Lists that drift by a bin from rank to rank, as those of cluster members that follow their
+    /// representative's contig order do, pack to below half their bit-packed size, read back
+    /// exactly in every way, and are refused when cut, longer or with another header.
+    #[test]
+    fn drifting_lists_pack() {
+        let mut draws = rng(0x9ac4);
+        let lists: BucketLists = (0..150)
+            .map(|_| {
+                let mut bin = draws.random_range(0..300u32);
+                (0..draws.random_range(1..80))
+                    .map(|_| {
+                        bin = bin.saturating_add_signed(draws.random_range(-1..=1));
+                        match draws.random_range(0..20) {
+                            0 => vec![bin, bin + draws.random_range(1..40)],
+                            _ => vec![bin],
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let (bytes, raw) = encode_lists(&lists);
+        assert_eq!(LocatorBucket::decode(&bytes).unwrap().lists, Lists::Packed);
+        assert!(bytes.len() * 2 < raw, "{raw} -> {} bytes", bytes.len());
+        assert_lists(&bytes, &lists, &mut draws);
+        assert!(LocatorBucket::decode(&bytes[..bytes.len() - 1]).is_err());
+        assert!(LocatorBucket::decode(&[&bytes[..], &[0]].concat()).is_err());
+        for (at, change) in [(0, 1u8), (4, 1), (8, 1), (12, 1), (3, 0x20)] {
+            let mut changed = bytes.clone();
+            changed[at] ^= change;
+            assert!(LocatorBucket::decode(&changed).is_err(), "byte {at}");
+        }
+    }
+
+    /// Packed lists read back exactly whatever their bins: the largest values, falling lists and
+    /// lists of other lengths than the one before.
+    #[test]
+    fn packed_values_exact() {
+        let mut draws = rng(0x9ac5);
+        let mut lists: BucketLists = vec![
+            vec![
+                vec![u32::MAX],
+                vec![0],
+                vec![u32::MAX - 1, u32::MAX],
+                vec![5, 3],
+                vec![7],
+                vec![7],
+            ],
+            vec![vec![1, 2, 3], vec![1, 2, 3], vec![9], vec![u32::MAX, 0, 1]],
+        ];
+        lists.extend((0..40).map(|_| {
+            (0..draws.random_range(1..30))
+                .map(|_| {
+                    let length = draws.random_range(1..4);
+                    (0..length).map(|_| draws.random::<u32>()).collect()
+                })
+                .collect()
+        }));
+        let seed_pairs: Vec<u32> = lists.iter().map(|pairs| pairs.len() as u32).collect();
+        let pair_locations: Vec<u32> = lists.iter().flatten().map(|l| l.len() as u32).collect();
+        let locations: Vec<u32> = lists.iter().flatten().flatten().copied().collect();
+        let mut bytes = vec![3];
+        assert!(pack_lists(
+            &seed_pairs,
+            &pair_locations,
+            &locations,
+            1 << 20,
+            &mut bytes
+        ));
+        assert_lists(&bytes[1..], &lists, &mut draws);
     }
 
     fn select_reference(bits: &[u8], start: u64, count: u64, index: u64, one: bool) -> Option<u64> {
