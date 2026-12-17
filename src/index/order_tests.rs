@@ -329,28 +329,30 @@ fn similar_build_exact() {
     use crate::index::{Shard, build_shard};
     use crate::test_support::{build_options, write_entries};
     let directory = tempfile::tempdir().unwrap();
-    let entries = interleaved_entries(3, 8, 12_000);
+    let entries = interleaved_entries(3, 20, 12_000);
     let inputs = write_entries(directory.path(), &entries);
     let mut options = build_options(directory.path(), 3);
     options.parameters.order = EntryOrder::Similarity;
     let path = |name: &str| directory.path().join(name);
-    build_shard(&inputs, &path("ordered"), &options).unwrap();
-    options.threads = 1;
-    build_shard(&inputs, &path("single"), &options).unwrap();
-    for extension in ["jam", "jamseq"] {
-        let read = |name: &str| std::fs::read(path(&format!("{name}.{extension}"))).unwrap();
-        assert!(
-            read("ordered") == read("single"),
-            "{extension} depends on threads"
-        );
+    // Sequence file names are in the manifest, so both builds name their output alike.
+    for (output, threads) in [("three", 3), ("one", 1)] {
+        std::fs::create_dir(path(output)).unwrap();
+        options.threads = threads;
+        build_shard(&inputs, &path(output).join("ordered"), &options).unwrap();
     }
+    for file in ["ordered.jam", "ordered.jamseq"] {
+        let read = |output: &str| std::fs::read(path(output).join(file)).unwrap();
+        assert!(read("three") == read("one"), "{file} depends on threads");
+    }
+    std::fs::rename(path("three/ordered.jam"), path("ordered.jam")).unwrap();
+    std::fs::rename(path("three/ordered.jamseq"), path("ordered.jamseq")).unwrap();
     options.parameters.order = EntryOrder::Input;
     build_shard(&inputs, &path("plain"), &options).unwrap();
     let shard = Shard::open(&path("ordered.jam")).unwrap();
     let plan = shard.manifest().order.as_ref().expect("an order plan");
     assert_consistent(plan);
     assert!(!plan.is_identity());
-    assert_eq!(plan.cluster_spans.len(), 3 + 8);
+    assert_eq!(plan.cluster_spans.len(), 3 + 20);
     let inputs_of = input_entries(&shard);
     assert!(
         inputs_of
@@ -377,10 +379,21 @@ fn similar_build_exact() {
         .map(|input| (input as u32, &entries[input][..]))
         .collect();
     check_entries(&plain, &held);
-    let size = |name: &str| std::fs::metadata(path(name)).unwrap().len();
-    let (ordered, input) = (size("ordered.jam"), size("plain.jam"));
-    eprintln!("similarity order: seeds file {input} -> {ordered} bytes");
-    assert!(ordered < input, "{input} -> {ordered}");
+    // The manifest grows by the plan; the color sets shrink, and the seeds before the manifest
+    // shrink once the saving passes the page padding of the next section.
+    let sizes = |shard: &Shard| {
+        let file = shard.seed_file();
+        let colors = file
+            .color_set_bytes()
+            .map_or(0, |range| range.end - range.start);
+        (file.manifest_range().start, colors)
+    };
+    let ((ordered, ordered_colors), (input, input_colors)) = (sizes(&shard), sizes(&plain));
+    eprintln!(
+        "similarity order: seeds {input} -> {ordered} bytes, color sets {input_colors} -> \
+         {ordered_colors} bytes"
+    );
+    assert!(ordered <= input && ordered_colors < input_colors);
 }
 
 /// A reshard keeps the order of its input: one output repeats it, and splits keep the kept members
