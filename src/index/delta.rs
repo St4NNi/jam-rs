@@ -12,6 +12,7 @@ use super::packed::{
 use crate::FastMap;
 use crate::seeds::{Kmer, Seeder, base_code};
 use crate::storage::ReadAt;
+use hashbrown::hash_map::Entry;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -55,6 +56,16 @@ const CACHE_BYTES: usize = 256 << 20;
 /// Bases of an entry at most that the decoded cache keeps whole as packed blocks: windows of a
 /// plasmid compared again and again read at memory speed, while a large entry decodes windows.
 const WHOLE_BASES: u64 = 256_000;
+/// Unmapped member stretches at least this long try the copies of repeated seeds.
+const RESCUE_GAP: u64 = 256;
+/// Places that a repeated seed keeps for repeat rescue: the first ones in reference order.
+const MAX_COPIES: usize = 8;
+/// Member bases that repeat rescue may extend over per gap base, which bounds its work.
+const RESCUE_WORK: u64 = 16;
+/// Stored bytes of one more piece or literal stretch, and what one more reference tile of a
+/// member costs repeat rescue: it prefers fewer tiles per read.
+const PIECE_BYTES: u64 = 16;
+const FANOUT_BYTES: u64 = 32;
 
 /// Settings of the split-tile layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,6 +79,9 @@ pub(crate) struct DeltaOptions {
     /// Unmapped member stretches this long or longer join the shared reference, so later
     /// members copy them; shorter ones stay literal.
     pub min_novel: u32,
+    /// Maps long unmapped member stretches onto copies of repeated seeds where that stores
+    /// fewer bytes. Whole-entry clusters keep it off; packs of small entries turn it on.
+    pub repeat_rescue: bool,
 }
 
 impl Default for DeltaOptions {
@@ -77,6 +91,7 @@ impl Default for DeltaOptions {
             group: 16,
             slice_cap: 24 << 10,
             min_novel: 256,
+            repeat_rescue: false,
         }
     }
 }
@@ -265,7 +280,7 @@ fn encode<M: Members + ?Sized>(
     options.validate()?;
     let (mut rep_shape, _) = form.describe(rep)?;
     rep_shape.set_order(members.rep_order());
-    let mut reference = Reference::new(rep, seeder)?;
+    let mut reference = Reference::new(rep, seeder, options.repeat_rescue)?;
     let rep_bases = reference.length();
     let tile = options.tile_for(rep_bases + members.bases());
     let count = members.count();
@@ -535,6 +550,7 @@ impl ClusterSequence {
             group: directory.group,
             slice_cap: u32::MAX,
             min_novel: u32::MAX,
+            repeat_rescue: false,
         };
         options.validate()?;
         let tile = u64::from(directory.tile_bases);
@@ -1983,6 +1999,8 @@ struct Reference {
     reverse: Vec<u8>,
     reverse_at: usize,
     seeds: FastMap<u64, (u32, bool)>,
+    /// With repeat rescue, the first `MAX_COPIES` positions and strands of each repeated seed.
+    copies: Option<FastMap<u64, Vec<(u32, bool)>>>,
     k: u64,
     offset: u64,
 }
@@ -1992,12 +2010,13 @@ struct Reference {
 const REPEATED: u32 = u32::MAX;
 
 impl Reference {
-    fn new(rep: EntryContigs<'_>, seeder: &Seeder) -> Result<Self, IndexError> {
+    fn new(rep: EntryContigs<'_>, seeder: &Seeder, rescue: bool) -> Result<Self, IndexError> {
         let mut reference = Self {
             forward: Vec::new(),
             reverse: Vec::new(),
             reverse_at: 0,
             seeds: FastMap::default(),
+            copies: rescue.then(FastMap::default),
             k: u64::from(seeder.scheme().k),
             offset: 0,
         };
@@ -2018,6 +2037,7 @@ impl Reference {
             reverse: Vec::new(),
             reverse_at: 0,
             seeds: FastMap::default(),
+            copies: before.copies.as_ref().map(|_| FastMap::default()),
             k: before.k,
             offset: before.offset + before.length(),
         }
@@ -2038,10 +2058,23 @@ impl Reference {
         }
         self.forward.extend_from_slice(codes);
         for kmer in seeds {
-            let position = (start + kmer.position) as u32;
-            (self.seeds.entry(kmer.hash))
-                .and_modify(|seen| seen.0 = REPEATED)
-                .or_insert((position, kmer.reverse));
+            let site = ((start + kmer.position) as u32, kmer.reverse);
+            let Some(copies) = &mut self.copies else {
+                (self.seeds.entry(kmer.hash))
+                    .and_modify(|seen| seen.0 = REPEATED)
+                    .or_insert(site);
+                continue;
+            };
+            match self.seeds.entry(kmer.hash) {
+                Entry::Vacant(slot) => {
+                    slot.insert(site);
+                }
+                Entry::Occupied(mut slot) => {
+                    let list = copies.entry(kmer.hash).or_default();
+                    keep_copies(list, *slot.get(), [site]);
+                    slot.get_mut().0 = REPEATED;
+                }
+            }
         }
         Ok(self.offset + start)
     }
@@ -2064,21 +2097,44 @@ impl Reference {
         self.reverse_at = start;
     }
 
-    /// Appends the stretch that started at this one's end, with its seeds.
+    /// Appends the stretch that started at this one's end, with its seeds and their copies.
     fn absorb(&mut self, after: Self) -> Result<(), IndexError> {
         if after.offset != self.offset + self.length() {
             return Err(layout_wrong());
         }
         let shift = self.length() as u32;
+        let mut later_copies = after.copies.unwrap_or_default();
         for (hash, (position, flipped)) in after.seeds {
             let moved = if position == REPEATED {
                 REPEATED
             } else {
                 position + shift
             };
-            (self.seeds.entry(hash))
-                .and_modify(|seen| seen.0 = REPEATED)
-                .or_insert((moved, flipped));
+            let Some(copies) = &mut self.copies else {
+                (self.seeds.entry(hash))
+                    .and_modify(|seen| seen.0 = REPEATED)
+                    .or_insert((moved, flipped));
+                continue;
+            };
+            let later = match later_copies.remove(&hash) {
+                Some(list) => list,
+                None if position != REPEATED => vec![(position, flipped)],
+                None => Vec::new(),
+            };
+            let later = later.into_iter().map(|(at, flipped)| (at + shift, flipped));
+            match self.seeds.entry(hash) {
+                Entry::Vacant(slot) => {
+                    slot.insert((moved, flipped));
+                    if moved == REPEATED {
+                        copies.insert(hash, later.collect());
+                    }
+                }
+                Entry::Occupied(mut slot) => {
+                    let list = copies.entry(hash).or_default();
+                    keep_copies(list, *slot.get(), later);
+                    slot.get_mut().0 = REPEATED;
+                }
+            }
         }
         self.forward.extend_from_slice(&after.forward);
         self.orient();
@@ -2092,6 +2148,23 @@ impl Reference {
             &self.forward
         }
     }
+}
+
+/// Adds the copies of a seed seen again: its first unique place `first`, unless it was repeated
+/// before, then `later` ones, keeping the first `MAX_COPIES` in reference order.
+fn keep_copies(
+    list: &mut Vec<(u32, bool)>,
+    first: (u32, bool),
+    later: impl IntoIterator<Item = (u32, bool)>,
+) {
+    if first.0 != REPEATED {
+        list.push(first);
+    }
+    list.extend(
+        later
+            .into_iter()
+            .take(MAX_COPIES.saturating_sub(list.len())),
+    );
 }
 
 /// A verified seed match: member contig position, oriented reference position, strand.
@@ -2174,7 +2247,137 @@ impl Mapper<'_> {
         for segment in build_segments(self.reference, codes, &anchors) {
             pieces.extend(cut_segment(self.reference, segment, self.tile, codes));
         }
+        if let Some(copies) = &self.reference.copies {
+            self.rescue(copies, seeds, codes, &mut pieces);
+        }
         pieces
+    }
+
+    /// Maps the gaps of `RESCUE_GAP` bases or more between the kept pieces of member bases
+    /// `codes` onto copies of repeated seeds, after unique seeds placed all they could. Keeps
+    /// the pieces in member order.
+    fn rescue(
+        &self,
+        copies: &FastMap<u64, Vec<(u32, bool)>>,
+        seeds: &[Kmer],
+        codes: &[u8],
+        pieces: &mut Vec<Drafted>,
+    ) {
+        let kept: Vec<&Drafted> = pieces.iter().filter(|piece| !piece.literal).collect();
+        let spans = (kept.iter()).map(|piece| {
+            let record = &piece.record;
+            record.offset..record.offset + u64::from(record.length)
+        });
+        let gaps = literal_spans(spans.collect(), codes.len() as u64);
+        let mut tiles: Vec<u64> = (kept.iter())
+            .map(|piece| u64::from(piece.record.rep_start) / self.tile)
+            .collect();
+        tiles.sort_unstable();
+        tiles.dedup();
+        let mut found = Vec::new();
+        for (start, length) in gaps.into_iter().filter(|gap| gap.1 >= RESCUE_GAP) {
+            let gap = start..start + length;
+            found.extend(self.rescue_gap(copies, seeds, codes, gap, &mut tiles));
+        }
+        if !found.is_empty() {
+            pieces.extend(found);
+            pieces.sort_by_key(|piece| piece.record.offset);
+        }
+    }
+
+    /// Rescue within one gap: at each member place with copy anchors in turn, the segment of
+    /// the copy that saves the most bytes, kept only if it saves any; ties keep the first copy
+    /// in anchor order. Segments stay inside the gap, and the work per gap is bounded.
+    fn rescue_gap(
+        &self,
+        copies: &FastMap<u64, Vec<(u32, bool)>>,
+        seeds: &[Kmer],
+        codes: &[u8],
+        gap: Range<u64>,
+        tiles: &mut Vec<u64>,
+    ) -> Vec<Drafted> {
+        let window = &codes[gap.start as usize..gap.end as usize];
+        let anchors = self.copy_anchors(copies, seeds, window, &gap);
+        let mut budget = RESCUE_WORK * (gap.end - gap.start);
+        let (mut covered, mut next) = (0u64, 0usize);
+        let mut rescued = Vec::new();
+        while next < anchors.len() && budget > 0 {
+            let member = anchors[next].member;
+            let same = next + anchors[next..].partition_point(|anchor| anchor.member == member);
+            let mut best: Option<(u64, Vec<Drafted>)> = None;
+            for index in next..same {
+                let segment = extend_anchor(self.reference, window, &anchors, index, covered);
+                // A failed extension still scans past its end, so each costs a short piece.
+                let spent = segment.member.end - segment.member.start + MIN_PIECE;
+                budget = budget.saturating_sub(spent);
+                let cut = cut_segment(self.reference, segment, self.tile, window);
+                let gain = rescue_gain(&cut, covered, tiles, self.tile);
+                if gain > best.as_ref().map_or(0, |best| best.0) {
+                    best = Some((gain, cut));
+                }
+            }
+            let Some((_, cut)) = best else {
+                next = same;
+                continue;
+            };
+            for piece in cut.into_iter().filter(|piece| !piece.literal) {
+                let t = u64::from(piece.record.rep_start) / self.tile;
+                if let Err(at) = tiles.binary_search(&t) {
+                    tiles.insert(at, t);
+                }
+                covered = piece.record.offset + u64::from(piece.record.length);
+                rescued.push(piece);
+            }
+            next = (anchors.partition_point(|anchor| anchor.member < covered)).max(same);
+        }
+        for piece in &mut rescued {
+            piece.record.offset += gap.start;
+        }
+        rescued
+    }
+
+    /// Anchors of the member seeds within `gap` on each kept copy of a repeated seed, checked
+    /// base by base, at places within `window`, the gap's codes. Sorted, so equal member places
+    /// list their copies by strand and reference position.
+    fn copy_anchors(
+        &self,
+        copies: &FastMap<u64, Vec<(u32, bool)>>,
+        seeds: &[Kmer],
+        window: &[u8],
+        gap: &Range<u64>,
+    ) -> Vec<Anchor> {
+        let reference = self.reference;
+        let (k, length) = (reference.k, reference.length());
+        let first = seeds.partition_point(|kmer| kmer.position < gap.start);
+        let mut anchors = Vec::new();
+        for kmer in seeds[first..]
+            .iter()
+            .take_while(|kmer| kmer.position + k <= gap.end)
+        {
+            let Some(sites) = copies.get(&kmer.hash) else {
+                continue;
+            };
+            let member = kmer.position - gap.start;
+            let seed = window.get(member as usize..(member + k) as usize);
+            for &(position, flipped) in sites {
+                let reverse = kmer.reverse != flipped;
+                let rep = match reverse {
+                    true => length - u64::from(position) - k,
+                    false => u64::from(position),
+                };
+                let oriented = reference.strand(reverse);
+                if seed.is_some() && seed == oriented.get(rep as usize..(rep + k) as usize) {
+                    anchors.push(Anchor {
+                        member,
+                        reverse,
+                        rep,
+                    });
+                }
+            }
+        }
+        anchors.sort_unstable();
+        anchors.dedup();
+        anchors
     }
 
     /// The member seeds `seeds` that occur once in the reference stretch, checked base by base,
@@ -2502,6 +2705,29 @@ fn cut_segment(reference: &Reference, segment: Segment, tile: u64, codes: &[u8])
         start = end;
     }
     pieces
+}
+
+/// Bytes that the kept pieces of a rescued segment save against storing their member bases at
+/// two bits each, less their records and edits, one record per stretch they split off after
+/// `covered` and `FANOUT_BYTES` per reference tile not in `tiles`; zero when they save nothing.
+fn rescue_gain(pieces: &[Drafted], covered: u64, tiles: &[u64], tile: u64) -> u64 {
+    let (mut saved, mut cost, mut at) = (0u64, 0u64, covered);
+    let mut added: Vec<u64> = Vec::new();
+    for piece in pieces.iter().filter(|piece| !piece.literal) {
+        let record = &piece.record;
+        saved += u64::from(record.length) / 4;
+        cost += piece.weight() as u64;
+        if record.offset > at {
+            cost += PIECE_BYTES;
+        }
+        at = record.offset + u64::from(record.length);
+        let t = u64::from(record.rep_start) / tile;
+        if tiles.binary_search(&t).is_err() && !added.contains(&t) {
+            added.push(t);
+            cost += FANOUT_BYTES;
+        }
+    }
+    saved.saturating_sub(cost)
 }
 
 /// One slice that fits its cap: its stored bytes, none for a slice without pieces, and the

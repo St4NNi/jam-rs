@@ -672,6 +672,11 @@ fn encode_entries(rep: &Entry, members: &[Entry], options: &DeltaOptions) -> Enc
     encode_cluster(&borrowed(rep), &member_views[..], &seeder(), options).unwrap()
 }
 
+/// Stored bytes of a cluster file.
+fn total(stats: &ClusterStats) -> u64 {
+    stats.directory_bytes + stats.rep_bytes + stats.slice_bytes + stats.literal_bytes
+}
+
 /// The nonempty slices of an open cluster in file order: tile, group and stored bytes.
 fn listed(cluster: &ClusterSequence) -> Vec<(usize, usize, u32)> {
     let table = &cluster.slices;
@@ -943,4 +948,155 @@ fn slot_pack_exact() {
         forward(30_000, 37_000)
     );
     assert!(cluster.exact_slot_span(9, 0..1).is_err());
+}
+
+/// Plasmids of shared backbones with inserts of mobile elements, which the representative
+/// carries twice, and cargo genes. Each one is built of `bases` and inserted copies.
+fn mosaic_plasmids(seed: u64) -> (Entry, Vec<Entry>) {
+    let mut random = rng(seed);
+    let elements: Vec<Vec<u8>> = [1_300, 800, 1_500, 3_000, 2_500]
+        .iter()
+        .map(|&length| random_bases(&mut random, length))
+        .collect();
+    let families: Vec<Vec<u8>> = (0..4).map(|_| random_bases(&mut random, 20_000)).collect();
+    let rep_bases = [
+        &families[0][..10_000],
+        &elements[0][..],
+        &elements[3][..],
+        &elements[0][..],
+        &families[0][10_000..],
+        &elements[1][..],
+        &reverse_complement(&elements[1])[..],
+    ]
+    .concat();
+    let rep = one_contig("rep", rep_bases);
+    let members: Vec<Entry> = (0..40)
+        .map(|index| {
+            let mut backbone = families[random.random_range(0..4)].clone();
+            substitute(&mut backbone, 0.002, &mut random);
+            let mut cuts: Vec<usize> = (0..random.random_range(2..5))
+                .map(|_| random.random_range(500..19_500))
+                .collect();
+            cuts.sort_unstable();
+            let mut bases = Vec::new();
+            let mut at = 0;
+            for cut in cuts {
+                bases.extend_from_slice(&backbone[at..cut]);
+                let mut insert = elements[random.random_range(0..5)].clone();
+                substitute(&mut insert, 0.001, &mut random);
+                if random.random_bool(0.5) {
+                    insert = reverse_complement(&insert);
+                }
+                bases.extend_from_slice(&insert);
+                at = cut;
+            }
+            bases.extend_from_slice(&backbone[at..]);
+            one_contig(&format!("mosaic_{index}"), bases)
+        })
+        .collect();
+    (rep, members)
+}
+
+/// Repeat rescue maps the inserts of mobile elements onto the copies of the representative
+/// instead of adding them again, stores fewer bytes and rebuilds every plasmid exactly. Without
+/// repeated seeds it changes no byte.
+#[test]
+fn repeat_rescue_mosaic() {
+    let (rep, members) = mosaic_plasmids(31);
+    let rescue = DeltaOptions {
+        repeat_rescue: true,
+        ..DeltaOptions::default()
+    };
+    let plain = round_trip(&rep, &members, &DeltaOptions::default());
+    let rescued = round_trip(&rep, &members, &rescue);
+    let raw = (std::iter::once(&rep).chain(&members))
+        .map(|entry| entry[0].1.len() as u64)
+        .sum::<u64>()
+        / 4;
+    let ratio = |stats: &ClusterStats| raw as f64 / total(stats) as f64;
+    eprintln!(
+        "mosaic: raw {raw} B, plain {} B ratio {:.2}, rescue {} B ratio {:.2}\n{plain:?}\n{rescued:?}",
+        total(&plain),
+        ratio(&plain),
+        total(&rescued),
+        ratio(&rescued)
+    );
+    assert!(
+        total(&rescued) * 10 < total(&plain) * 9,
+        "{plain:?} {rescued:?}"
+    );
+    assert!(
+        rescued.novel_bases * 10 < plain.novel_bases * 8,
+        "{plain:?} {rescued:?}"
+    );
+    let small = DeltaOptions {
+        tile_bases: 4_096,
+        group: 4,
+        ..rescue
+    };
+    round_trip(&rep, &members, &small);
+    let rep_bases = random_bases(&mut rng(14), 64_000);
+    let strains = clonal_strains(&rep_bases, 40, &mut rng(15));
+    let rep = one_contig("rep", rep_bases);
+    let off = encode_entries(&rep, &strains, &DeltaOptions::default()).bytes;
+    assert!(encode_entries(&rep, &strains, &rescue).bytes == off);
+}
+
+/// A seed seen again keeps its first places and strands in reference order, also across a
+/// stretch absorbed later, up to `MAX_COPIES`, and stays repeated past them.
+#[test]
+fn repeat_copies_kept() {
+    let seeder = seeder();
+    let mut random = rng(27);
+    let unit = random_bases(&mut random, 600);
+    let flank = random_bases(&mut random, 2_000);
+    let rep_bases = [
+        &flank[..],
+        &unit[..],
+        &flank[1_000..],
+        &reverse_complement(&unit)[..],
+    ]
+    .concat();
+    let rep = [(&b"rep"[..], &rep_bases[..])];
+    let mut reference = Reference::new(&rep, &seeder, true).unwrap();
+    assert!(
+        Reference::new(&rep, &seeder, false)
+            .unwrap()
+            .copies
+            .is_none()
+    );
+    let rep_length = reference.length();
+    let mut fresh = Reference::after(&reference);
+    let mut unit_seeds = Vec::new();
+    seeder.seeds(&unit, |kmer| unit_seeds.push(kmer));
+    let codes: Vec<u8> = unit.iter().map(|&b| base_code(b).unwrap()).collect();
+    for _ in 0..8 {
+        fresh.append(&codes, &unit_seeds).unwrap();
+    }
+    fresh.orient();
+    reference.absorb(fresh).unwrap();
+    let k = reference.k;
+    let kmer = unit_seeds[unit_seeds.len() / 2];
+    let copies = &reference.copies.as_ref().unwrap()[&kmer.hash];
+    assert_eq!(reference.seeds[&kmer.hash].0, REPEATED);
+    assert_eq!(copies.len(), MAX_COPIES);
+    assert_eq!(copies[0], (2_000 + kmer.position as u32, kmer.reverse));
+    let codes_at = |at: u64| &reference.forward[at as usize..(at + k) as usize];
+    let seed = &codes[kmer.position as usize..(kmer.position + k) as usize];
+    for pair in copies.windows(2) {
+        assert!(pair[0].0 < pair[1].0, "{copies:?}");
+    }
+    for &(position, flipped) in copies {
+        let position = u64::from(position);
+        let expected = match flipped == kmer.reverse {
+            true => seed.to_vec(),
+            false => seed.iter().rev().map(|&code| 3 - code).collect(),
+        };
+        assert_eq!(codes_at(position), &expected[..], "{position} {flipped}");
+        if position >= rep_length {
+            assert_eq!((position - rep_length - kmer.position) % 600, 0);
+        }
+    }
+    let last = u64::from(copies[MAX_COPIES - 1].0);
+    assert!(last < rep_length + 7 * 600, "{copies:?}");
 }
