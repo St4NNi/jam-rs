@@ -6,6 +6,7 @@
 use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use super::contig_table::{ContigTable, Run};
+use super::delta::ClusterSequence;
 use crate::seeds::base_code;
 use crate::storage::{ReadAt, ReadCost, will_need_ranges};
 use rayon::prelude::*;
@@ -337,6 +338,34 @@ pub struct PackedSequence {
     pub(super) verified: Option<(Arc<[AtomicU16]>, u64)>,
     /// CLI search on CephFS: window hints reach the kernel as read-ahead advice.
     pub(super) advised: bool,
+    /// The cluster that stores the entry instead of a packed file, if one does.
+    cluster: Option<ClusterMember>,
+}
+
+/// An entry stored in a cluster: the open cluster, the entry there, and the bases that `batch`
+/// read ahead, by their first base in entry coordinates.
+#[derive(Clone)]
+struct ClusterMember {
+    cluster: Arc<ClusterSequence>,
+    local: usize,
+    spans: BTreeMap<u64, Arc<[u8]>>,
+}
+
+impl ClusterMember {
+    /// Bases `range` (entry coordinates) from the bases read ahead when they hold all of them,
+    /// else from the cluster.
+    fn read(&self, range: Range<u64>, out: &mut Vec<u8>) -> Result<(), IndexError> {
+        if let Some((&start, bases)) = self.spans.range(..=range.start).next_back()
+            && range.end <= start + bases.len() as u64
+        {
+            out.clear();
+            out.extend_from_slice(
+                &bases[(range.start - start) as usize..(range.end - start) as usize],
+            );
+            return Ok(());
+        }
+        self.cluster.read_bases(self.local, range, out)
+    }
 }
 
 impl PackedSequence {
@@ -360,6 +389,7 @@ impl PackedSequence {
             network: None,
             verified: None,
             advised: false,
+            cluster: None,
         }
     }
 
@@ -378,7 +408,31 @@ impl PackedSequence {
             network: None,
             verified: None,
             advised: false,
+            cluster: None,
         }
+    }
+
+    /// Opens entry `local` of an open cluster.
+    pub(crate) fn from_cluster(
+        cluster: Arc<ClusterSequence>,
+        local: usize,
+    ) -> Result<Self, IndexError> {
+        let table = cluster.table(local)?.clone();
+        Ok(Self {
+            source: cluster.source().clone(),
+            table,
+            names: OnceLock::new(),
+            cache: None,
+            windows: BTreeMap::new(),
+            network: None,
+            verified: None,
+            advised: false,
+            cluster: Some(ClusterMember {
+                cluster,
+                local,
+                spans: BTreeMap::new(),
+            }),
+        })
     }
 
     /// Bases of all contigs.
@@ -453,17 +507,26 @@ impl PackedSequence {
             .collect()
     }
 
+    /// The names of all contigs, in contig order.
+    pub(crate) fn contig_names(&self) -> Result<Vec<Vec<u8>>, IndexError> {
+        let contigs = (0..self.contig_count() as u32).collect();
+        Ok(self
+            .read_names(contigs, false, None)?
+            .into_values()
+            .collect())
+    }
+
     pub(crate) fn batched_names(&self) -> bool {
-        matches!(
-            self.source.read_cost_at(0, self.source.size()),
-            ReadCost::Request | ReadCost::Network
-        )
+        self.cluster.is_none()
+            && matches!(
+                self.source.read_cost_at(0, self.source.size()),
+                ReadCost::Request | ReadCost::Network
+            )
     }
 
     pub(crate) fn names_prefetched(&self) -> bool {
-        self.names
-            .get()
-            .is_some_and(|names| names.inline_names.is_some())
+        self.cluster.is_some()
+            || (self.names.get()).is_some_and(|names| names.inline_names.is_some())
     }
 
     /// Hints only the compressed name blocks of the confirmed contigs.
@@ -473,6 +536,9 @@ impl PackedSequence {
     }
 
     pub(super) fn name_hints(&self, contigs: &[u32]) -> Vec<(u64, u64)> {
+        if self.cluster.is_some() {
+            return Vec::new();
+        }
         let Ok(names) = self.check_header() else {
             return Vec::new();
         };
@@ -510,17 +576,23 @@ impl PackedSequence {
         ranges: impl IntoIterator<Item = (usize, &'a Range<u64>)>,
         ahead: u64,
     ) {
+        let bases = ranges.into_iter().filter_map(|(contig, range)| {
+            let start = self.contig_range(contig).ok()?.start;
+            Some(start + range.start..start + range.end)
+        });
+        if let Some(member) = &self.cluster {
+            let requests: Vec<_> = bases.map(|range| (member.local, range)).collect();
+            let planned = member.cluster.plan_reads(&requests).into_iter();
+            let stored = planned.map(|r| (r.start, r.end)).collect();
+            self.hint_stored(member.cluster.source().as_ref(), stored, ahead);
+            return;
+        }
         if self.check_header().is_err() {
             return;
         }
-        let mut stored: Vec<(u64, u64)> = Vec::new();
-        for (contig, range) in ranges {
-            let Ok(contig_range) = self.contig_range(contig) else {
-                continue;
-            };
-            let bases = contig_range.start + range.start..contig_range.start + range.end;
-            stored.extend(self.stored_range(bases).map(|r| (r.start, r.end)));
-        }
+        let stored = (bases.filter_map(|range| self.stored_range(range)))
+            .map(|r| (r.start, r.end))
+            .collect();
         self.hint_stored(self.source.as_ref(), stored, ahead);
     }
 
@@ -543,6 +615,19 @@ impl PackedSequence {
         spans: impl Iterator<Item = &'a Range<u64>>,
     ) -> Result<Self, IndexError> {
         let start = self.contig_range(contig)?.start;
+        if let Some(member) = &self.cluster {
+            let mut read = member.clone();
+            for span in spans {
+                let mut bases = Vec::new();
+                let range = start + span.start..start + span.end;
+                member.read(range.clone(), &mut bases)?;
+                read.spans.insert(range.start, bases.into());
+            }
+            return Ok(Self {
+                cluster: Some(read),
+                ..Self::from_cluster(member.cluster.clone(), member.local)?
+            });
+        }
         self.check_header()?;
         let ranges = spans.filter_map(|r| self.stored_range(start + r.start..start + r.end));
         Ok(Self {
@@ -554,6 +639,7 @@ impl PackedSequence {
             network: self.network.clone(),
             verified: self.verified.clone(),
             advised: self.advised,
+            cluster: None,
         })
     }
 
@@ -677,6 +763,11 @@ impl PackedSequence {
         if self.table.runs_in(absolute.clone()).next().is_some() {
             return None;
         }
+        if self.cluster.is_some() {
+            let mut bases = Vec::new();
+            self.read_bases(absolute, &mut bases).ok()?;
+            return Some(visit(0, PackedSpan::Cached(packed_blocks(&bases))));
+        }
         self.check_header().ok()?;
         let stored = self.stored_range(absolute.clone())?;
         let offset = absolute.start % (4 * BLOCK_DATA);
@@ -726,6 +817,9 @@ impl PackedSequence {
             return Err(IndexError::Input(format!(
                 "bases {range:?} lie outside the entry"
             )));
+        }
+        if let Some(member) = &self.cluster {
+            return member.read(range, out);
         }
         self.check_header()?;
         let Some(stored) = self.stored_range(range.clone()) else {
@@ -790,6 +884,11 @@ impl PackedSequence {
         wanted.dedup();
         if let Some(&last) = wanted.last() {
             self.contig_range(last as usize)?;
+        }
+        if let Some(member) = &self.cluster {
+            let names = member.cluster.contig_names(member.local)?;
+            let named = |contig: u32| (contig, names[contig as usize].clone());
+            return Ok(wanted.into_iter().map(named).collect());
         }
         let names = self.check_header()?;
         let ends = &names.ends;
@@ -998,6 +1097,18 @@ fn read_cold(blocks: &mut [ColdBlock<'_>]) -> Result<(), IndexError> {
         }
     }
     Ok(())
+}
+
+/// Bases packed four per byte (other bytes as A) into blocks of a packed sequence, each with its
+/// CRC-32, so a cluster entry lends its windows to the same 2-bit comparisons.
+fn packed_blocks(bases: &[u8]) -> Vec<Arc<[u8]>> {
+    let code = |byte: u8| base_code(byte).unwrap_or(0);
+    let packed: Vec<u8> = (bases.chunks(4))
+        .map(|quad| (quad.iter().enumerate()).fold(0, |byte, (at, &b)| byte | code(b) << (2 * at)))
+        .collect();
+    (packed.chunks(BLOCK_DATA as usize))
+        .map(|data| [data, &crc32fast::hash(data).to_le_bytes()].concat().into())
+        .collect()
 }
 
 /// Name-block directory and optional inline data from a verified record.

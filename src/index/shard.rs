@@ -5,7 +5,8 @@
 
 use super::IndexError;
 use super::contig_table::ContigTable;
-use super::manifest::{EntryRecord, Manifest, SequenceRecord, sha256_hex};
+use super::delta::ClusterSequence;
+use super::manifest::{ClusterRef, EntryRecord, Manifest, SequenceRecord, sha256_hex};
 #[cfg(test)]
 use super::manifest::{sha256_range, verify_source};
 use super::packed::{self, PackedSequence};
@@ -13,6 +14,7 @@ use super::plan::Plan;
 #[cfg(test)]
 use super::seed_file::HEADER_BYTES;
 use super::seed_file::{SeedFile, check_parameters};
+use super::sequence_file::open_cluster;
 use super::sources::{IndexHead, Location, SeedLoad, ShardFiles, ShardOptions};
 use crate::storage::{
     Checked, ReadAt, ReadCost, S3Object, SliceSource, hint_kept_ranges, will_need_ranges,
@@ -23,7 +25,7 @@ use std::ops::Range;
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 
 /// Decoded contig tables kept for the next uses of their entries, shared by all shards opened
@@ -211,8 +213,13 @@ pub struct ShardStats {
     pub sketch_bytes: u64,
     /// Bytes of the locator part of the seeds file, 0 without it.
     pub locator_bytes: u64,
-    /// Bytes of the packed sequences of all entries.
+    /// Bytes of the sequences of all entries: packed sequences and clusters.
     pub packed_bytes: u64,
+    /// Clusters that store entries, and the entries they store.
+    pub clusters: u64,
+    pub clustered_entries: u64,
+    /// Bytes of the clusters, a part of `packed_bytes`.
+    pub delta_bytes: u64,
     /// Bytes in RAM of the page tables of the seeds file.
     pub table_bytes: u64,
     /// Bytes in RAM of the overflow filter of the seeds file.
@@ -243,6 +250,8 @@ pub struct Shard {
     tables: Option<Arc<ContigTables>>,
     /// The number of the shard in `tables`.
     number: u64,
+    /// Each cluster once opened, shared by all its entries.
+    clusters: Vec<OnceLock<Arc<ClusterSequence>>>,
 }
 
 impl Shard {
@@ -329,6 +338,9 @@ impl Shard {
         } else if !files.is_remote() && (!options.network_only || files.on_ceph) {
             seeds.cache_pages(options.ram_budget.saturating_sub(load.ram_bytes));
         }
+        let clusters = (0..manifest.clusters.len())
+            .map(|_| OnceLock::new())
+            .collect();
         // Only whole-file anonymous copies are immutable. Neither tmpfs nor a file mmap qualifies.
         let mut verified = vec![None; manifest.sequence_files.len()];
         for &index in &files.load_plan().sequences {
@@ -346,6 +358,7 @@ impl Shard {
             open_reported: AtomicBool::new(false),
             tables: options.tables.clone(),
             number: (options.tables.as_ref()).map_or(0, |tables| tables.shard_number()),
+            clusters,
         })
     }
 
@@ -411,6 +424,9 @@ impl Shard {
     /// The block-indexed contig table of an entry from its packed sequence file, checked against
     /// the manifest.
     pub fn contig_table(&self, entry: u32) -> Result<ContigTable, IndexError> {
+        if let Some((cluster, local)) = self.cluster_member(entry)? {
+            return Ok(ContigTable::clone(cluster.table(local)?));
+        }
         let (record, sequence) = self.packed_record(entry)?;
         let file = self.files.sequence(sequence.file)?;
         checked_table(file, record, sequence).map(|(table, _)| table)
@@ -439,6 +455,9 @@ impl Shard {
 
     /// Opens the packed sequence of an entry (stage 3) with its contig table.
     pub fn packed(&self, entry: u32) -> Result<PackedSequence, IndexError> {
+        if let Some((cluster, local)) = self.cluster_member(entry)? {
+            return PackedSequence::from_cluster(cluster.clone(), local);
+        }
         let (record, sequence) = self.packed_record(entry)?;
         let file = self.files.sequence(sequence.file)?;
         let source = SliceSource::new(file.clone(), sequence.range())?;
@@ -518,6 +537,11 @@ impl Shard {
     }
 
     pub(crate) fn sequence_order(&self, entry: u32) -> (usize, u64, u32) {
+        let manifest = self.manifest();
+        let cluster = (manifest.entries.get(entry as usize)).and_then(|record| record.cluster);
+        if let Some(record) = cluster.and_then(|at| manifest.clusters.get(at.cluster as usize)) {
+            return (record.file, record.offset, entry);
+        }
         self.packed_record(entry)
             .map_or((usize::MAX, u64::MAX, entry), |(_, sequence)| {
                 (sequence.file, sequence.offset, entry)
@@ -536,7 +560,14 @@ impl Shard {
         with_names: bool,
     ) {
         let mut files = BTreeMap::new();
+        let mut clustered = BTreeMap::<u32, Vec<(usize, Range<u64>)>>::new();
         for (entry, ranges) in entries {
+            let cluster = (self.manifest().entries.get(entry as usize)).and_then(|e| e.cluster);
+            if let Some(ClusterRef { cluster, local }) = cluster {
+                let requests = ranges.into_iter().map(|range| (local as usize, range));
+                clustered.entry(cluster).or_default().extend(requests);
+                continue;
+            }
             let Ok((record, sequence)) = self.packed_record(entry) else {
                 continue;
             };
@@ -560,6 +591,24 @@ impl Shard {
                 packed::base_hints(record.bases, ranges)
                     .map(|r| (offset + r.start, offset + r.end)),
             );
+        }
+        // The planned reads of all members of a cluster join, so their shared tiles come once.
+        for (index, requests) in clustered {
+            let record = &self.manifest().clusters[index as usize];
+            let Ok(cluster) = self.cluster(index) else {
+                continue;
+            };
+            let hints = match files.entry(record.file) {
+                std::collections::btree_map::Entry::Occupied(slot) => &mut slot.into_mut().1,
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    let Ok(file) = self.files.sequence(record.file) else {
+                        continue;
+                    };
+                    &mut slot.insert((file, Vec::new())).1
+                }
+            };
+            let planned = cluster.plan_reads(&requests).into_iter();
+            hints.extend(planned.map(|r| (record.offset + r.start, record.offset + r.end)));
         }
         for (file, ranges) in files.into_values() {
             hint_sequences(file.as_ref(), ranges, with_names);
@@ -758,6 +807,7 @@ impl Shard {
     /// Sizes and counts of the shard.
     pub fn stats(&self) -> ShardStats {
         let entries = &self.manifest().entries;
+        let delta_bytes = self.manifest().clusters.iter().map(|c| c.bytes).sum();
         ShardStats {
             entries: entries.len() as u64,
             contigs: entries.iter().map(|entry| entry.contigs).sum(),
@@ -771,10 +821,51 @@ impl Shard {
             locator_bytes: part_bytes(self.manifest().locator_part.as_ref()),
             packed_bytes: (entries.iter().filter_map(|entry| entry.sequence.as_ref()))
                 .map(|sequence| sequence.meta_bytes + sequence.bytes)
-                .sum(),
+                .sum::<u64>()
+                + delta_bytes,
+            clusters: self.manifest().clusters.len() as u64,
+            clustered_entries: entries
+                .iter()
+                .filter(|entry| entry.cluster.is_some())
+                .count() as u64,
+            delta_bytes,
             table_bytes: self.seed_file().table_bytes(),
             filter_bytes: self.seed_file().filter_bytes(),
         }
+    }
+
+    /// The open cluster that stores an entry and the entry there, if a cluster stores it. The
+    /// cluster is opened at its first use and checked against the manifest record of the entry.
+    fn cluster_member(
+        &self,
+        entry: u32,
+    ) -> Result<Option<(&Arc<ClusterSequence>, usize)>, IndexError> {
+        let record =
+            (self.manifest().entries.get(entry as usize)).ok_or(IndexError::NoEntry(entry))?;
+        let Some(at) = record.cluster else {
+            return Ok(None);
+        };
+        let cluster = self.cluster(at.cluster)?;
+        let table = cluster.table(at.local as usize)?;
+        if table.contig_count() as u64 != record.contigs || table.bases() != record.bases {
+            return Err(IndexError::format(format!(
+                "the contig table of {} differs from the manifest",
+                record.name
+            )));
+        }
+        Ok(Some((cluster, at.local as usize)))
+    }
+
+    /// Cluster `index`, opened once; two threads may open it at once and keep one.
+    fn cluster(&self, index: u32) -> Result<&Arc<ClusterSequence>, IndexError> {
+        let slot = (self.clusters.get(index as usize))
+            .ok_or_else(|| IndexError::format("the manifest names no such cluster"))?;
+        if let Some(cluster) = slot.get() {
+            return Ok(cluster);
+        }
+        let record = &self.manifest().clusters[index as usize];
+        let opened = open_cluster(self.files.sequence(record.file)?, record)?;
+        Ok(slot.get_or_init(|| Arc::new(opened)))
     }
 
     /// The manifest record of an entry and where its packed sequence lies; an error for a shard
@@ -853,8 +944,13 @@ impl Shard {
 
     /// The local path of the sequence file of an entry; an error when it lies on S3.
     pub fn sequence_path(&self, entry: u32) -> Result<PathBuf, IndexError> {
-        let (record, sequence) = self.packed_record(entry)?;
-        self.files.sequence_path(sequence.file).ok_or_else(|| {
+        let manifest = self.manifest();
+        let record = (manifest.entries.get(entry as usize)).ok_or(IndexError::NoEntry(entry))?;
+        let file = match record.cluster {
+            Some(at) => manifest.clusters[at.cluster as usize].file,
+            None => self.packed_record(entry)?.1.file,
+        };
+        self.files.sequence_path(file).ok_or_else(|| {
             IndexError::Input(format!("the packed sequence of {} is on S3", record.name))
         })
     }
