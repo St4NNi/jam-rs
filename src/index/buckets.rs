@@ -431,7 +431,7 @@ const PACKED_HEADER_BYTES: usize = 16;
 /// The zstd level of packed buckets.
 const PACKED_LEVEL: i32 = 3;
 /// A packed bucket replaces the smallest bit-packed one only at this percentage of its size
-/// or less, since reading it decodes the whole bucket.
+/// or less, since reading it decompresses the whole bucket.
 const PACKED_PERCENT: usize = 88;
 
 thread_local! {
@@ -441,6 +441,8 @@ thread_local! {
     static DECOMPRESSOR: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const {
         RefCell::new(None)
     };
+    /// The buffers of a packed bucket dropped on this thread, kept for the next one.
+    static SPARE: RefCell<PackedLists> = RefCell::new(PackedLists::default());
 }
 
 /// How a locator bucket stores the bin lists of its pairs of seed and entry.
@@ -622,104 +624,258 @@ fn pack_lists(
     true
 }
 
-/// The lists of a packed bucket, decoded whole.
+/// The lists of a packed bucket: its decompressed streams, where the lists of each seed start
+/// in them, and the lists of the seed decoded last. A lookup decodes only the lists of its seed.
 #[derive(Clone, Debug, Default)]
-struct Plain {
-    /// The first pair of each seed, and the number of pairs last.
-    seeds: Vec<u32>,
-    /// The first value of each pair, and the number of values last.
+struct PackedLists {
+    stream: Vec<u8>,
+    /// Per seed, and once more past the last seed: where its lists start.
+    starts: Vec<SeedStart>,
+    seed: RefCell<SeedValues>,
+}
+
+/// Where the lists of one seed of a packed bucket start: its first pair and its first value in
+/// the bucket, and the offsets of its list lengths and of its values in the streams.
+#[derive(Clone, Copy, Debug, Default)]
+struct SeedStart {
+    pair: u32,
+    value: u32,
+    lengths_at: usize,
+    values_at: usize,
+}
+
+/// The decoded lists of one seed of a packed bucket.
+#[derive(Clone, Debug, Default)]
+struct SeedValues {
+    place: Option<u32>,
+    /// The first value of each pair of the seed as a value index of the bucket, then the end.
     pairs: Vec<u32>,
+    /// The values of the seed, from its first value on.
     values: Vec<u32>,
 }
 
-impl Plain {
-    /// Decodes the streams of a packed bucket of `seeds` seeds, `pairs` pairs and `values`
-    /// values, or fails when they do not hold exactly these.
-    fn unpack(stream: &[u8], seeds: usize, pairs: usize, values: usize) -> Option<Self> {
-        let mut codes = Varints { stream, at: 0 };
-        let mut plain = Self {
-            seeds: Vec::with_capacity(seeds + 1),
-            pairs: Vec::with_capacity(pairs + 1),
-            values: Vec::with_capacity(values),
-        };
-        let mut total = 0u64;
-        plain.seeds.push(0);
-        for _ in 0..seeds {
-            let count = codes.next()?;
-            total += u64::from(count);
-            plain.seeds.push(u32::try_from(total).ok()?);
-        }
-        if total != pairs as u64 {
+impl PackedLists {
+    /// Decompresses the streams of a packed bucket, `bytes` long, into the buffers this thread
+    /// kept, and finds where the lists of each seed start; `None` unless the streams hold
+    /// exactly `seeds` seeds, `pairs` pairs and `values` values.
+    fn unpack(compressed: &[u8], bytes: usize, counts: (usize, usize, usize)) -> Option<Self> {
+        let mut lists = SPARE.with_borrow_mut(std::mem::take);
+        lists.stream.clear();
+        lists.stream.reserve(bytes);
+        let size = DECOMPRESSOR.with_borrow_mut(|slot| {
+            let decompressor = match slot {
+                Some(decompressor) => decompressor,
+                None => slot.insert(zstd::bulk::Decompressor::new().ok()?),
+            };
+            decompressor
+                .decompress_to_buffer(compressed, &mut lists.stream)
+                .ok()
+        });
+        if size != Some(bytes) || lists.stream.len() != bytes {
             return None;
         }
-        total = 0;
-        plain.pairs.push(0);
-        for _ in 0..pairs {
-            let length = codes.next()?;
-            if length == 0 {
-                return None;
-            }
-            total += u64::from(length);
-            plain.pairs.push(u32::try_from(total).ok()?);
-        }
-        if total != values as u64 {
-            return None;
-        }
-        for seed in 0..seeds {
-            let first = plain.seeds[seed] as usize;
-            for pair in first..plain.seeds[seed + 1] as usize {
-                let before = pair.checked_sub(1).filter(|&before| before >= first);
-                let base = before.map(|at| plain.pairs[at] as usize..plain.pairs[at + 1] as usize);
-                let length = (plain.pairs[pair + 1] - plain.pairs[pair]) as usize;
-                plain.push_list(length, base, &mut codes)?;
-            }
-        }
-        (codes.at == stream.len()).then_some(plain)
+        lists.seed.get_mut().place = None;
+        lists.index(counts)?;
+        Some(lists)
     }
 
-    /// Decodes a list of `length` values from `codes`, against the values at `base`, as
-    /// `push_deltas` coded it.
-    #[inline]
-    fn push_list(
-        &mut self,
-        length: usize,
-        base: Option<Range<usize>>,
-        codes: &mut Varints<'_>,
-    ) -> Option<()> {
-        match base {
-            Some(base) if base.len() == length => {
-                for offset in 0..length {
-                    let before = self.values[base.start + offset];
-                    self.values
-                        .push(before.wrapping_add(unzigzag(codes.next()?)));
-                }
-            }
-            _ => {
-                let first = codes.next()?;
-                let mut bin = match base {
-                    Some(base) => self.values[base.start].wrapping_add(unzigzag(first)),
-                    None => first,
-                };
-                self.values.push(bin);
-                for _ in 1..length {
-                    bin = bin.wrapping_add(codes.next()?).wrapping_add(1);
-                    self.values.push(bin);
-                }
-            }
+    /// Finds where the lists of each seed start, or `None` when the streams do not hold exactly
+    /// these counts of seeds, pairs and values, each list at least one value long.
+    fn index(&mut self, (seeds, pairs, values): (usize, usize, usize)) -> Option<()> {
+        let (stream, starts) = (&self.stream, &mut self.starts);
+        starts.clear();
+        let mut codes = Varints { stream, at: 0 };
+        let mut pair = 0u32;
+        for _ in 0..seeds {
+            starts.push(SeedStart {
+                pair,
+                ..SeedStart::default()
+            });
+            pair = pair.checked_add(codes.next()?)?;
         }
+        starts.push(SeedStart {
+            pair,
+            ..SeedStart::default()
+        });
+        let mut value = 0u32;
+        for seed in 0..seeds {
+            let count = (starts[seed + 1].pair - starts[seed].pair) as usize;
+            (starts[seed].value, starts[seed].lengths_at) = (value, codes.at);
+            let (sum, at) = sum_lengths(stream, codes.at, count)?;
+            value = value.checked_add(u32::try_from(sum).ok()?)?;
+            codes.at = at;
+        }
+        if pair as usize != pairs || value as usize != values {
+            return None;
+        }
+        (starts[seeds].value, starts[seeds].lengths_at) = (value, codes.at);
+        let mut at = codes.at;
+        for seed in 0..seeds {
+            starts[seed].values_at = at;
+            let count = (starts[seed + 1].value - starts[seed].value) as usize;
+            at = skip_varints(stream, at, count)?;
+        }
+        starts[seeds].values_at = at;
+        (at == stream.len()).then_some(())
+    }
+
+    /// The number of seeds.
+    fn seeds(&self) -> usize {
+        self.starts.len().saturating_sub(1)
+    }
+
+    /// Decodes the lists of the seed at `place`, unless they are the ones decoded last; `None`
+    /// past the last seed or for lists that do not decode.
+    fn decode(&self, place: u32) -> Option<()> {
+        let mut seed = self.seed.borrow_mut();
+        if seed.place == Some(place) {
+            return Some(());
+        }
+        seed.place = None;
+        let start = *self.starts.get(place as usize)?;
+        let end = *self.starts.get((place as usize).checked_add(1)?)?;
+        let mut lengths = Varints {
+            stream: &self.stream,
+            at: start.lengths_at,
+        };
+        let mut codes = Varints {
+            stream: &self.stream,
+            at: start.values_at,
+        };
+        let SeedValues { pairs, values, .. } = &mut *seed;
+        pairs.clear();
+        values.clear();
+        pairs.push(start.value);
+        for pair in 0..(end.pair - start.pair) as usize {
+            let length = lengths.next()? as usize;
+            let local = |at: usize| (pairs[at] - start.value) as usize;
+            let base = pair.checked_sub(1).map(|before| local(before)..local(pair));
+            push_list(values, length, base, &mut codes)?;
+            pairs.push(start.value.checked_add(u32::try_from(values.len()).ok()?)?);
+        }
+        if lengths.at != end.lengths_at || codes.at != end.values_at {
+            return None;
+        }
+        seed.place = Some(place);
         Some(())
     }
 
-    /// The values of the pair of the seed at `place` and the entry at `rank`.
+    /// The values of the pair of the seed at `place` and the entry at `rank`, as value indices of
+    /// the bucket that `value` reads while the seed stays the one decoded last.
     fn range(&self, place: u32, rank: u32) -> Option<Range<u64>> {
-        let first = *self.seeds.get(place as usize)?;
-        let pair = first.checked_add(rank)?;
-        if pair >= *self.seeds.get(place as usize + 1)? {
-            return None;
-        }
-        let pair = pair as usize;
-        Some(u64::from(self.pairs[pair])..u64::from(self.pairs[pair + 1]))
+        self.decode(place)?;
+        let seed = self.seed.borrow();
+        let first = *seed.pairs.get(rank as usize)?;
+        let end = *seed.pairs.get((rank as usize).checked_add(1)?)?;
+        Some(u64::from(first)..u64::from(end))
     }
+
+    /// The value at value index `index` of the bucket, which lies in the seed decoded last.
+    fn value(&self, index: u64) -> u32 {
+        let seed = self.seed.borrow();
+        let first = seed.pairs.first().copied().unwrap_or(0);
+        seed.values[index.wrapping_sub(u64::from(first)) as usize]
+    }
+}
+
+impl Drop for PackedLists {
+    /// Keeps the buffers for the next packed bucket read on this thread.
+    fn drop(&mut self) {
+        if self.stream.capacity() == 0 {
+            return;
+        }
+        let _ = SPARE.try_with(|spare| {
+            if let Ok(mut slot) = spare.try_borrow_mut()
+                && slot.stream.capacity() == 0
+            {
+                *slot = std::mem::take(self);
+            }
+        });
+    }
+}
+
+/// Appends a list of `length` values decoded from `codes` to `values`, against the values at
+/// `base` of them, as `push_deltas` coded it.
+#[inline]
+fn push_list(
+    values: &mut Vec<u32>,
+    length: usize,
+    base: Option<Range<usize>>,
+    codes: &mut Varints<'_>,
+) -> Option<()> {
+    match base {
+        Some(base) if base.len() == length => {
+            for offset in 0..length {
+                let before = values[base.start + offset];
+                values.push(before.wrapping_add(unzigzag(codes.next()?)));
+            }
+        }
+        _ => {
+            let first = codes.next()?;
+            let mut bin = match base {
+                Some(base) => values[base.start].wrapping_add(unzigzag(first)),
+                None => first,
+            };
+            values.push(bin);
+            for _ in 1..length {
+                bin = bin.wrapping_add(codes.next()?).wrapping_add(1);
+                values.push(bin);
+            }
+        }
+    }
+    Some(())
+}
+
+/// The high bit of each byte of a word: clear in the last byte of a varint.
+const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+
+/// The eight bytes at `at` as a little-endian word, when the stream holds them.
+#[inline]
+fn word_at(stream: &[u8], at: usize) -> Option<u64> {
+    let bytes = stream.get(at..at.checked_add(8)?)?;
+    Some(u64::from_le_bytes(bytes.try_into().ok()?))
+}
+
+/// Sums `count` list lengths, varints of at least 1, from `at` on and gives where the next varint
+/// starts; eight one-byte lengths at a time.
+fn sum_lengths(stream: &[u8], at: usize, mut count: usize) -> Option<(u64, usize)> {
+    const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+    const LANES: u64 = 0x00ff_00ff_00ff_00ff;
+    let mut codes = Varints { stream, at };
+    let mut sum = 0u64;
+    while count > 0 {
+        if count >= 8
+            && let Some(word) = word_at(stream, codes.at)
+            && word & HIGH_BITS == 0
+            && word.wrapping_sub(LOW_BITS) & !word & HIGH_BITS == 0
+        {
+            // Bytes below 128 add up in 16-bit lanes without carries.
+            let lanes = (word & LANES) + ((word >> 8) & LANES);
+            sum += lanes.wrapping_mul(0x0001_0001_0001_0001) >> 48;
+            (codes.at, count) = (codes.at + 8, count - 8);
+            continue;
+        }
+        let length = codes.next().filter(|&length| length > 0)?;
+        (sum, count) = (sum + u64::from(length), count - 1);
+    }
+    Some((sum, codes.at))
+}
+
+/// Skips `count` varints from `at` on and gives where the next one starts; a word at a time
+/// while fewer varints end in it, or exactly the rest with its last byte ending one.
+fn skip_varints(stream: &[u8], mut at: usize, mut count: usize) -> Option<usize> {
+    while count > 0 {
+        if let Some(word) = word_at(stream, at) {
+            let ends = (!word & HIGH_BITS).count_ones() as usize;
+            if ends < count || (ends == count && word >> 63 == 0) {
+                (at, count) = (at + 8, count - ends);
+                continue;
+            }
+        }
+        let byte = *stream.get(at)?;
+        (at, count) = (at + 1, count - usize::from(byte < 0x80));
+    }
+    Some(at)
 }
 
 /// A reader of the varints of the streams of a packed bucket.
@@ -741,18 +897,6 @@ impl Varints<'_> {
         self.at += used;
         Some(value)
     }
-}
-
-/// Decompresses the streams of a packed bucket, `bytes` long.
-fn unpack_stream(compressed: &[u8], bytes: usize) -> Option<Vec<u8>> {
-    DECOMPRESSOR.with_borrow_mut(|slot| {
-        let decompressor = match slot {
-            Some(decompressor) => decompressor,
-            None => slot.insert(zstd::bulk::Decompressor::new().ok()?),
-        };
-        let stream = decompressor.decompress(compressed, bytes).ok()?;
-        (stream.len() == bytes).then_some(stream)
-    })
 }
 
 /// Bytes of a locator bucket with this header, flag bits, values and value width.
@@ -897,7 +1041,7 @@ pub struct LocatorBucket<'a> {
     ends_at: u64,
     values_at: u64,
     /// The lists of a packed bucket.
-    plain: Plain,
+    packed: PackedLists,
 }
 
 /// Where the lists of one seed of a shared bucket start.
@@ -940,7 +1084,7 @@ impl<'a> LocatorBucket<'a> {
                 escapes_at: LOCATOR_HEADER_BYTES,
                 ends_at: 0,
                 values_at: 0,
-                plain: Plain::default(),
+                packed: PackedLists::default(),
             });
         }
         let damaged = || IndexError::format("seeds locator bucket");
@@ -995,11 +1139,11 @@ impl<'a> LocatorBucket<'a> {
             escapes_at: header,
             ends_at,
             values_at: ends_at + locations,
-            plain: Plain::default(),
+            packed: PackedLists::default(),
         })
     }
 
-    /// Decodes a packed bucket of `pairs` pairs whole.
+    /// Decompresses a packed bucket of `pairs` pairs and finds where the lists of each seed start.
     fn unpack(bytes: &'a [u8], pairs: u32) -> Result<Self, IndexError> {
         let damaged = || IndexError::format("seeds locator bucket");
         let word = |at: usize| {
@@ -1015,8 +1159,8 @@ impl<'a> LocatorBucket<'a> {
             return Err(damaged());
         }
         let compressed = bytes.get(PACKED_HEADER_BYTES..).ok_or_else(damaged)?;
-        let stream = unpack_stream(compressed, stream).ok_or_else(damaged)?;
-        let plain = Plain::unpack(&stream, seeds, pairs, values).ok_or_else(damaged)?;
+        let packed =
+            PackedLists::unpack(compressed, stream, (seeds, pairs, values)).ok_or_else(damaged)?;
         Ok(Self {
             bytes,
             bits: &[],
@@ -1029,15 +1173,16 @@ impl<'a> LocatorBucket<'a> {
             escapes_at: PACKED_HEADER_BYTES,
             ends_at: 0,
             values_at: 0,
-            plain,
+            packed,
         })
     }
 
-    /// The seed location value at `index` of a range that this view gave.
+    /// The seed location value at `index` of a range that this view gave; of a packed bucket,
+    /// of the seed it gave a range of last.
     #[inline]
     pub(crate) fn location_at(&self, index: u64) -> u32 {
         match self.lists {
-            Lists::Packed => self.plain.values[index as usize],
+            Lists::Packed => self.packed.value(index),
             _ => self.stored_at(index),
         }
     }
@@ -1062,7 +1207,7 @@ impl<'a> LocatorBucket<'a> {
     pub fn locations(&self, place: u32, rank: u32, out: &mut Vec<u32>) -> Result<(), IndexError> {
         let missing = || IndexError::format("seeds locator bucket misses a seed location");
         if self.lists == Lists::Packed {
-            let range = self.plain.range(place, rank).ok_or_else(missing)?;
+            let range = self.packed.range(place, rank).ok_or_else(missing)?;
             out.extend(range.map(|index| self.location_at(index)));
             return Ok(());
         }
@@ -1135,7 +1280,7 @@ impl<'a> LocatorBucket<'a> {
         if self.lists == Lists::Packed {
             let mut next = 0;
             for rank in ranks {
-                let range = (rank >= next).then(|| self.plain.range(place, rank));
+                let range = (rank >= next).then(|| self.packed.range(place, rank));
                 visit(rank, range.flatten().ok_or_else(missing)?);
                 next = rank + 1;
             }
@@ -1198,11 +1343,15 @@ impl<'a> LocatorBucket<'a> {
         mut visit: impl FnMut(u32, u32, u32) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         if self.lists == Lists::Packed {
-            for (place, seed) in self.plain.seeds.windows(2).enumerate() {
-                for (rank, pair) in (seed[0]..seed[1]).enumerate() {
-                    let pair = pair as usize;
-                    for index in self.plain.pairs[pair]..self.plain.pairs[pair + 1] {
-                        visit(place as u32, rank as u32, self.plain.values[index as usize])?;
+            let damaged = || IndexError::format("seeds locator bucket");
+            for place in 0..self.packed.seeds() as u32 {
+                self.packed.decode(place).ok_or_else(damaged)?;
+                let seed = self.packed.seed.borrow();
+                for (rank, pair) in seed.pairs.windows(2).enumerate() {
+                    let first = (pair[0] - seed.pairs[0]) as usize;
+                    let end = (pair[1] - seed.pairs[0]) as usize;
+                    for &value in &seed.values[first..end] {
+                        visit(place, rank as u32, value)?;
                     }
                 }
             }
@@ -1249,19 +1398,19 @@ impl<'a> LocatorBucket<'a> {
         }
         if self.lists == Lists::Packed {
             let missing = || IndexError::format("seeds locator bucket misses a seed location");
-            let seeds = &self.plain.seeds;
-            let last = place_end as usize;
-            let (Some(&first), Some(&end)) = (seeds.get(place_start as usize), seeds.get(last))
-            else {
+            if place_end as usize > self.packed.seeds() {
                 return Err(missing());
-            };
-            for seed in seeds[place_start as usize..=last].windows(2) {
-                out_seed_pairs.push(seed[1] - seed[0]);
             }
-            for pair in first as usize..end as usize {
-                let range = self.plain.pairs[pair] as usize..self.plain.pairs[pair + 1] as usize;
-                out_values.extend_from_slice(&self.plain.values[range]);
-                out_pair_offsets.push(out_values.len());
+            for place in place_start..place_end {
+                self.packed.decode(place).ok_or_else(missing)?;
+                let seed = self.packed.seed.borrow();
+                out_seed_pairs.push(seed.pairs.len() as u32 - 1);
+                for pair in seed.pairs.windows(2) {
+                    let first = (pair[0] - seed.pairs[0]) as usize;
+                    let end = (pair[1] - seed.pairs[0]) as usize;
+                    out_values.extend_from_slice(&seed.values[first..end]);
+                    out_pair_offsets.push(out_values.len());
+                }
             }
             return Ok(());
         }
@@ -1358,7 +1507,7 @@ impl<'a> LocatorBucket<'a> {
                 }
                 next = (place.saturating_add(1), 0);
                 for &rank in &kept_ranks[r_start..r_end] {
-                    let range = (rank >= next.1).then(|| self.plain.range(place, rank));
+                    let range = (rank >= next.1).then(|| self.packed.range(place, rank));
                     let range = range.flatten().ok_or_else(missing)?;
                     out_values.extend(range.map(|index| self.location_at(index)));
                     out_pair_offsets.push(out_values.len());
@@ -2599,6 +2748,48 @@ mod tests {
             changed[at] ^= change;
             assert!(LocatorBucket::decode(&changed).is_err(), "byte {at}");
         }
+    }
+
+    /// The word-at-a-time scans of packed streams agree with decoding each varint: sums of list
+    /// lengths of one to five bytes, skips that end inside, at and past a word, and zero lengths
+    /// or cut streams are refused.
+    #[test]
+    fn varint_scans_exact() {
+        let mut draws = rng(0x9ac6);
+        for _ in 0..200 {
+            let codes: Vec<u32> = (0..draws.random_range(1..80))
+                .map(|_| match draws.random_range(0..10) {
+                    0 => draws.random::<u32>().max(1),
+                    1 => draws.random_range(128..20_000),
+                    _ => draws.random_range(1..128),
+                })
+                .collect();
+            let mut stream = Vec::new();
+            let mut ends = vec![0];
+            for &code in &codes {
+                stream.extend_from_slice(&code.encode_var_vec());
+                ends.push(stream.len());
+            }
+            let from = draws.random_range(0..codes.len());
+            let count = draws.random_range(0..=codes.len() - from);
+            let sum: u64 = codes[from..from + count]
+                .iter()
+                .map(|&c| u64::from(c))
+                .sum();
+            let at = ends[from];
+            assert_eq!(
+                sum_lengths(&stream, at, count),
+                Some((sum, ends[from + count]))
+            );
+            assert_eq!(skip_varints(&stream, at, count), Some(ends[from + count]));
+            assert_eq!(skip_varints(&stream, 0, codes.len() + 1), None);
+            assert_eq!(sum_lengths(&stream, 0, codes.len() + 1), None);
+        }
+        let mut stream = vec![1u8; 16];
+        stream[11] = 0;
+        assert_eq!(sum_lengths(&stream, 0, 16), None);
+        assert_eq!(sum_lengths(&stream, 0, 11), Some((11, 11)));
+        assert_eq!(skip_varints(&stream, 0, 16), Some(16));
     }
 
     /// Packed lists read back exactly whatever their bins: the largest values, falling lists and
