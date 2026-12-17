@@ -657,3 +657,63 @@ fn score_only_agreement() {
         }
     }
 }
+
+#[test]
+fn interior_scores_agree() {
+    if !avx2() {
+        return;
+    }
+    // Low rebase limits split long score-only passes into interior runs between rebases. An
+    // inserted stretch moves some paths to the band edge, where the exit row is interior.
+    let mut random = rng(0x1d7e_5c0e_0bad_cafe);
+    TEST_HOOKS.set(TestHooks {
+        limits: Some(RebaseLimits {
+            high: 150,
+            settle: 60,
+            low: 30,
+        }),
+        ..TestHooks::NONE
+    });
+    let (mut vector, mut scalar) = (AlignmentWorkspace::default(), AlignmentWorkspace::scalar());
+    let mut chunked = 0;
+    for case in 0..60usize {
+        let query = random_bases(&mut random, 300 + case * 37);
+        let changes = 10 + case as u64 % 5 * 30;
+        let mut contig = mutate(&mut random, &query, changes, case % 2 == 0);
+        if case % 3 == 0 {
+            let at = contig.len() / 2;
+            contig.splice(at..at, random_bases(&mut random, 40));
+        }
+        for band_width in [16, 31, 64] {
+            let config = AlignmentConfig {
+                band_width,
+                diagonal_offset: [0, 5, -7][case % 3],
+                ..AlignmentConfig::default()
+            };
+            for reversed in [false, true] {
+                let bound = |workspace: &mut AlignmentWorkspace| {
+                    workspace.flank_upper_bound(&query, &contig, config, i64::MAX, reversed)
+                };
+                let (score, exits) = bound(&mut vector).unwrap();
+                let (expected, [matched, deleted, inserted]) = bound(&mut scalar).unwrap();
+                // Plane 0 of these passes holds H, so the first exit score is the largest one.
+                let largest = matched.max(deleted).max(inserted);
+                let case = format!("case {case} band {band_width} {reversed}");
+                assert_eq!(score, expected, "{case}");
+                assert_eq!(exits, [largest, deleted, inserted], "{case}");
+            }
+            // Past 65,536 max cells, vector passes above max cells fill score-first chunks.
+            let config = AlignmentConfig {
+                max_cells: 70_000,
+                ..config
+            };
+            let (cells, _) = geometry::band_shape(query.len(), contig.len(), config).unwrap();
+            if cells > config.max_cells {
+                chunked += 1;
+                let _ = assert_paths_agree(&query, &contig, Strand::Forward, config);
+            }
+        }
+    }
+    let hooks = TEST_HOOKS.replace(TestHooks::NONE);
+    assert!(chunked > 50 && hooks.shifts_up > 100, "{chunked} {hooks:?}");
+}
