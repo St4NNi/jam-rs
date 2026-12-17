@@ -143,11 +143,6 @@ impl PackedWriter {
         self.shortest
     }
 
-    /// The packed bases so far, four per byte with the first base lowest; other bytes are A.
-    pub(crate) fn packed_bytes(&self) -> &[u8] {
-        &self.packed
-    }
-
     /// Every contig name so far, each followed by a line feed.
     pub(crate) fn name_lines(&self) -> &[u8] {
         &self.names

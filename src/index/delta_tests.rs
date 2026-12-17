@@ -199,10 +199,22 @@ fn repeats_literals_exact() {
         one_contig("duplicated", duplicated),
         one_contig("unrelated", unrelated),
     ];
-    let stats = round_trip(&rep, &members, &DeltaOptions::default());
+    let literal = DeltaOptions {
+        min_novel: u32::MAX,
+        ..DeltaOptions::default()
+    };
+    let stats = round_trip(&rep, &members, &literal);
     // The novel and unrelated bases are literal, but for bases an extension matches by chance.
     assert!(stats.literal_bases >= 34_900, "{stats:?}");
     assert!(stats.literal_bases <= 40_000, "{stats:?}");
+    assert_eq!(stats.novel_bases, 0);
+    // By default they join the shared reference instead.
+    let shared = round_trip(&rep, &members, &DeltaOptions::default());
+    assert!(shared.literal_bases < 1_000, "{shared:?}");
+    assert!(
+        (34_000..=40_000).contains(&shared.novel_bases),
+        "{shared:?}"
+    );
 }
 
 #[test]
@@ -377,7 +389,7 @@ fn plan_past_end() {
     let rep = one_contig("rep", rep_bases.clone());
     let mut member = rep_bases.clone();
     substitute(&mut member, 0.001, &mut rng(20));
-    let members = vec![one_contig("member", member)];
+    let members = [one_contig("member", member)];
     let rep_view = borrowed(&rep);
     let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
     let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
@@ -398,9 +410,16 @@ fn plan_past_end() {
 /// last base of the entry read back exactly.
 #[test]
 fn tile_multiple_literals() {
+    for min_novel in [u32::MAX, 256] {
+        multiple_literals(min_novel);
+    }
+}
+
+fn multiple_literals(min_novel: u32) {
     let tile = 1_024u64;
     let options = DeltaOptions {
         tile_bases: tile as u32,
+        min_novel,
         ..DeltaOptions::default()
     };
     let mut random = rng(21);
@@ -415,7 +434,8 @@ fn tile_multiple_literals() {
     ];
     let members = vec![one_contig("unrelated", unrelated.clone()), draft.clone()];
     let stats = round_trip(&rep, &members, &options);
-    assert!(stats.literal_bases >= 4 * tile - 1, "{stats:?}");
+    let stored = stats.literal_bases + stats.novel_bases;
+    assert!(stored >= 4 * tile - 1, "{stats:?}");
     let rep_view = borrowed(&rep);
     let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
     let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
@@ -436,4 +456,71 @@ fn tile_multiple_literals() {
         assert!(out.is_empty());
         assert!(cluster.read_bases(entry, 0..length + 1, &mut out).is_err());
     }
+}
+
+/// Accessory contigs that the representative lacks and many members share, in one batch and
+/// across batches, join the shared reference once: later members copy them.
+#[test]
+fn shared_accessory_once() {
+    let mut random = rng(22);
+    let core = random_bases(&mut random, 30_000);
+    let rep = one_contig("rep", core.clone());
+    let plasmid = random_bases(&mut random, 12_000);
+    let members: Vec<Entry> = (0..40)
+        .map(|index| {
+            let mut bases = core.clone();
+            substitute(&mut bases, 0.0005, &mut random);
+            let mut carried = plasmid.clone();
+            substitute(&mut carried, 0.0005, &mut random);
+            if index % 2 == 1 {
+                carried = reverse_complement(&carried);
+            }
+            vec![
+                (format!("m{index}").into_bytes(), bases),
+                (format!("p{index}").into_bytes(), carried),
+            ]
+        })
+        .collect();
+    let shared = round_trip(&rep, &members, &DeltaOptions::default());
+    let literal = DeltaOptions {
+        min_novel: u32::MAX,
+        ..DeltaOptions::default()
+    };
+    let separate = round_trip(&rep, &members, &literal);
+    let total =
+        |s: &ClusterStats| s.directory_bytes + s.rep_bytes + s.slice_bytes + s.literal_bytes;
+    eprintln!("accessory: shared {shared:?}, literal {separate:?}");
+    assert!(shared.novel_bases <= 13_000, "{shared:?}");
+    assert!(shared.literal_bases < 2_000, "{shared:?}");
+    assert!(
+        total(&shared) * 5 < total(&separate),
+        "{shared:?} {separate:?}"
+    );
+}
+
+/// Circular plasmids cut at other places map both parts onto the representative.
+#[test]
+fn rotated_plasmids_exact() {
+    let mut random = rng(23);
+    let ring = random_bases(&mut random, 9_700);
+    let rep = one_contig("rep", ring.clone());
+    let members: Vec<Entry> = (0..12)
+        .map(|index| {
+            let cut = random.random_range(100..9_600);
+            let mut rotated = [&ring[cut..], &ring[..cut]].concat();
+            substitute(&mut rotated, 0.001, &mut random);
+            if index % 3 == 0 {
+                rotated = reverse_complement(&rotated);
+            }
+            one_contig(&format!("rotated_{index}"), rotated)
+        })
+        .collect();
+    let stats = round_trip(&rep, &members, &DeltaOptions::default());
+    assert!(
+        stats.literal_bases + stats.novel_bases < 12 * 200,
+        "{stats:?}"
+    );
+    let raw = 13 * 9_700 / 4;
+    let stored = stats.rep_bytes + stats.slice_bytes + stats.literal_bytes;
+    assert!(stored * 6 < raw, "{stats:?}");
 }
