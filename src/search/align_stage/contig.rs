@@ -5,6 +5,7 @@
 
 use super::paths::PathIndex;
 use super::place::Collected;
+use super::reuse::ContigInput;
 use super::window::{PreparedWindow, merge_spans, prepare_window, widen};
 use super::{
     AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, EntryAnchors, Limit,
@@ -40,6 +41,17 @@ pub(super) struct ContigRound {
     pub prepared: Option<Vec<PreparedWindow>>,
 }
 
+impl ContigRound {
+    /// The round of a contig that takes the result of an equal contig instead of aligning.
+    pub fn reused() -> Self {
+        Self {
+            spans: Vec::new(),
+            step: 0,
+            prepared: None,
+        }
+    }
+}
+
 /// One contig of an entry and everything its windows are aligned with.
 pub(super) struct ContigJob<'a> {
     pub packed: &'a PackedSequence,
@@ -51,6 +63,8 @@ pub(super) struct ContigJob<'a> {
     pub precomputed: Option<EntryAnchors<'a>>,
     pub cache: Option<&'a ChainAlignCache>,
     pub control: SearchControl<'a>,
+    /// Window bases already read for the reuse key, taken instead of reading them again.
+    pub preread: Option<&'a ContigInput>,
 }
 
 /// What aligning one window of a round gives: the window's span (grown when an alignment reaches
@@ -86,6 +100,7 @@ impl<'a> ContigJob<'a> {
             precomputed,
             cache: None,
             control,
+            preread: None,
         })
     }
 
@@ -229,7 +244,7 @@ impl<'a> ContigJob<'a> {
     }
 
     /// The windows, checked against the contig and merged.
-    fn checked_spans(&self, ranges: &[Range<u64>]) -> Result<Vec<Range<u64>>, AlignStageError> {
+    pub fn checked_spans(&self, ranges: &[Range<u64>]) -> Result<Vec<Range<u64>>, AlignStageError> {
         let mut spans = Vec::with_capacity(ranges.len());
         for range in ranges {
             if range.start >= range.end || range.end > self.contig_length {
@@ -272,11 +287,11 @@ impl<'a> ContigJob<'a> {
             })
             .collect();
         let contig = self.contig as usize;
+        let preread = |span: &Range<u64>| self.preread.and_then(|input| input.bases_of(span));
         let unread = || {
-            spans
-                .iter()
-                .zip(&held)
-                .filter_map(|(span, kept)| kept.is_none().then_some(span))
+            spans.iter().zip(&held).filter_map(|(span, kept)| {
+                (kept.is_none() && preread(span).is_none()).then_some(span)
+            })
         };
         if step > config.widening.max(edge_reach(config)) {
             self.packed.will_need(unread().map(|span| (contig, span)));
@@ -307,6 +322,7 @@ impl<'a> ContigJob<'a> {
                     precomputed,
                     &mut read_work,
                     self.control,
+                    preread(span),
                 )
             })?;
             Ok((window, read_work))

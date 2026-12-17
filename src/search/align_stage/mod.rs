@@ -17,6 +17,9 @@ mod place;
 mod query;
 #[cfg(test)]
 mod reach_tests;
+mod reuse;
+#[cfg(test)]
+mod reuse_tests;
 #[cfg(test)]
 mod tests;
 mod walks;
@@ -26,6 +29,7 @@ pub(crate) use chains::PARALLEL_CHAINS_FROM;
 pub use config::{AlignStageConfig, Limit};
 pub(crate) use place::fragment_bytes;
 pub use query::PreparedQuery;
+pub(crate) use reuse::{ExactReuse, ReuseCounts};
 
 use super::{LocatedEntry, SearchControl, Stopped};
 use crate::align::{
@@ -36,6 +40,7 @@ use crate::index::{IndexError, PackedSequence};
 use crate::storage::lock;
 use place::Collected;
 use rayon::prelude::*;
+use reuse::{Claim, ClaimKind, ContigInput, Reused};
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
@@ -250,6 +255,36 @@ pub(super) fn align_packed_entry(
     kept: Option<&mut KeptContigs>,
     cache: Option<&ChainAlignCache>,
 ) -> Result<AlignedEntry, AlignStageError> {
+    decide_entry(request, kept, cache, Vec::new())
+}
+
+/// As `align_packed_entry`, where a contig whose complete input another contig of the search
+/// already aligned takes that result instead of aligning. `None` with `defer` when another
+/// worker aligns an equal contig now: the entry is to be aligned again once that is done.
+pub(super) fn align_shared_entry(
+    request: &EntryRequest<'_>,
+    cache: Option<&ChainAlignCache>,
+    reuse: &ExactReuse,
+    defer: bool,
+) -> Result<Option<AlignedEntry>, AlignStageError> {
+    // A circular query reads its windows only when it aligns them, so it takes no part.
+    let claims = match request.query.circular() {
+        true => Vec::new(),
+        false => match request.claim_contigs(reuse, defer) {
+            Some(claims) => claims,
+            None => return Ok(None),
+        },
+    };
+    decide_entry(request, None, cache, claims).map(Some)
+}
+
+/// Aligns and decides one entry with the reuse claims of its contigs, if any.
+fn decide_entry(
+    request: &EntryRequest<'_>,
+    kept: Option<&mut KeptContigs>,
+    cache: Option<&ChainAlignCache>,
+    claims: Vec<Claim<'_>>,
+) -> Result<AlignedEntry, AlignStageError> {
     let EntryRequest {
         packed,
         query,
@@ -260,7 +295,8 @@ pub(super) fn align_packed_entry(
     } = *request;
     let required = rule.min_query_coverage.required_bases(query.length());
     // An entry whose fragments cannot reach the coverage is decided without them.
-    let (fragments, work, limited) = request.fragments(Some(required), kept, None, cache)?;
+    let (fragments, work, limited) =
+        request.fragments(Some(required), kept, None, cache, claims)?;
     let fragments = fragments.unwrap_or_default();
     control.check()?;
     let contig_length = |contig: u32| {
@@ -331,13 +367,17 @@ pub(crate) fn fragments_with_anchors(
     precomputed: Option<EntryAnchors<'_>>,
     cache: Option<&ChainAlignCache>,
 ) -> Result<(Vec<Fragment>, AlignWork, Option<Limited>), AlignStageError> {
-    let (fragments, work, limited) = request.fragments(None, None, precomputed, cache)?;
+    let (fragments, work, limited) =
+        request.fragments(None, None, precomputed, cache, Vec::new())?;
     Ok((fragments.unwrap_or_default(), work, limited))
 }
 
 /// Prepared windows an entry keeps at once while its reach is computed; past them, a contig's
 /// windows are read again when it is aligned.
 const KEPT_PREPARED_BYTES: usize = 256 << 20;
+
+/// Window bases of one entry read up front for reuse keys; contigs past them align on their own.
+const REUSE_ENTRY_BASES: u64 = 64 << 20;
 
 /// Batches in which the contigs of an entry are aligned between checks of its reach.
 const REACH_BATCHES: usize = 64;
@@ -364,6 +404,16 @@ type PreparedContig = (contig::ContigRound, Option<Vec<Interval>>);
 
 /// The fragments of a contig, or why it failed.
 type ContigResult = Result<Vec<Fragment>, AlignStageError>;
+
+/// What preparing a contig that leads its reuse class gave, kept for its result.
+struct Prepared {
+    work: AlignWork,
+    reach: Option<Vec<Interval>>,
+    bytes: usize,
+}
+
+/// The reuse claim of one contig, with its preparation once it leads.
+type ContigClaim<'r> = (Claim<'r>, Option<Prepared>);
 
 impl EntryRequest<'_> {
     fn job<'a>(
@@ -393,6 +443,7 @@ impl EntryRequest<'_> {
         mut kept: Option<&mut KeptContigs>,
         precomputed: Option<EntryAnchors<'_>>,
         cache: Option<&ChainAlignCache>,
+        claims: Vec<Claim<'_>>,
     ) -> Result<EntryFragments, AlignStageError> {
         let config = self.config;
         config.validate()?;
@@ -408,7 +459,12 @@ impl EntryRequest<'_> {
         let mut needed: Vec<usize> = (reused.iter())
             .map(|reused| reused.as_ref().map_or(0, |(_, bytes)| *bytes))
             .collect();
-        let (mut rounds, mut results, mut work) = self.prepare(required, reused, precomputed);
+        let claims = match claims.len() == windows.len() && required.is_some() {
+            true => claims,
+            false => (0..windows.len()).map(|_| Claim::own()).collect(),
+        };
+        let (mut rounds, mut results, mut work, mut claims) =
+            self.prepare(required, reused, precomputed, claims);
         let reached = self.align_batches(
             &mut rounds,
             &mut results,
@@ -417,6 +473,7 @@ impl EntryRequest<'_> {
             required,
             precomputed,
             cache,
+            &mut claims,
         );
         if !reached {
             return Ok((None, work, None));
@@ -442,83 +499,112 @@ impl EntryRequest<'_> {
         Ok((Some(list), work, limited))
     }
 
-    /// The contigs of the entry prepared on all threads: the round of each contig to align, with
-    /// the query bases it can reach when `required` is given, or its result when it needs no
-    /// alignment, as `reused` holds its list or its preparation failed; and the work done.
-    fn prepare(
+    /// The contigs prepared on all threads: the round of each contig to align, with the query
+    /// bases it can reach when `required` is given, or its result when `reused` holds its list or
+    /// its preparation failed; the work done. A hit on a done class takes its reach and work.
+    #[allow(clippy::type_complexity)]
+    fn prepare<'r>(
         &self,
         required: Option<u64>,
         reused: KeptContigs,
         precomputed: Option<EntryAnchors<'_>>,
+        claims: Vec<Claim<'r>>,
     ) -> (
         Vec<Option<PreparedContig>>,
         Vec<Option<ContigResult>>,
         AlignWork,
+        Vec<ContigClaim<'r>>,
     ) {
         let (workspace, control) = (self.workspace, self.control);
         let windows = &self.located.alignment_windows;
         let prepared_bytes = std::sync::atomic::AtomicUsize::new(0);
+        let order = std::sync::atomic::Ordering::Relaxed;
         // Contigs are prepared and aligned on all threads, as an entry may hold thousands of
         // contigs with one window each. A kept list is moved, so its fragments keep the bytes
         // they hold and are charged as when aligned.
-        let prepare =
-            |(windows, reused): (&super::ContigWindows, Option<(Vec<Fragment>, usize)>)| {
-                let mut work = AlignWork::default();
-                if let Some((list, _)) = reused {
-                    return (None, Some(Ok(list)), work);
+        let prepare = |((windows, reused), claim): (
+            (&super::ContigWindows, Option<(Vec<Fragment>, usize)>),
+            Claim<'r>,
+        )| {
+            let mut work = AlignWork::default();
+            if let Some((list, _)) = reused {
+                return (None, Some(Ok(list)), work, (claim, None));
+            }
+            if let ClaimKind::Hit(done) = &claim.kind {
+                // Its windows count as held, so the other contigs keep theirs as without reuse.
+                let bytes = done.prepared_bytes;
+                if prepared_bytes.fetch_add(bytes, order) + bytes > KEPT_PREPARED_BYTES {
+                    prepared_bytes.fetch_sub(bytes, order);
                 }
-                let round = control
-                    .check()
-                    .map_err(AlignStageError::from)
-                    .and_then(|()| {
-                        let job = self.job(windows.contig, precomputed)?;
-                        // Without a coverage to reach the windows are read once, when aligned.
-                        if required.is_none() {
-                            return Ok((job.unread(&windows.ranges)?, None));
-                        }
-                        let mut round = job.prepare(&windows.ranges, workspace, &mut work)?;
-                        let reach =
-                            required.and(round.prepared.as_deref().and_then(|p| job.reach(p)));
-                        let bytes = round
-                            .prepared
-                            .iter()
-                            .flatten()
-                            .map(PreparedWindow::bytes)
-                            .sum();
-                        let order = std::sync::atomic::Ordering::Relaxed;
-                        if prepared_bytes.fetch_add(bytes, order) + bytes > KEPT_PREPARED_BYTES {
-                            round.prepared = None;
-                            prepared_bytes.fetch_sub(bytes, order);
-                        }
-                        Ok((round, reach))
-                    });
-                match round {
-                    Ok(round) => (Some(round), None, work),
-                    Err(error) => (None, Some(Err(error)), work),
-                }
-            };
+                let (round, work) = (
+                    (contig::ContigRound::reused(), done.reach.clone()),
+                    done.prepare_work,
+                );
+                return (Some(round), None, work, (claim, None));
+            }
+            let mut held = None;
+            let round = control
+                .check()
+                .map_err(AlignStageError::from)
+                .and_then(|()| {
+                    let mut job = self.job(windows.contig, precomputed)?;
+                    job.preread = claim.input.as_deref();
+                    // Without a coverage to reach the windows are read once, when aligned.
+                    if required.is_none() {
+                        return Ok((job.unread(&windows.ranges)?, None));
+                    }
+                    let mut round = job.prepare(&windows.ranges, workspace, &mut work)?;
+                    let reach = required.and(round.prepared.as_deref().and_then(|p| job.reach(p)));
+                    let bytes = round
+                        .prepared
+                        .iter()
+                        .flatten()
+                        .map(PreparedWindow::bytes)
+                        .sum();
+                    if prepared_bytes.fetch_add(bytes, order) + bytes > KEPT_PREPARED_BYTES {
+                        round.prepared = None;
+                        prepared_bytes.fetch_sub(bytes, order);
+                    }
+                    if matches!(claim.kind, ClaimKind::Lead(_)) {
+                        let reach = reach.clone();
+                        held = Some(Prepared { work, reach, bytes });
+                    }
+                    Ok((round, reach))
+                });
+            match round {
+                Ok(round) => (Some(round), None, work, (claim, held)),
+                Err(error) => (None, Some(Err(error)), work, (claim, None)),
+            }
+        };
         let prepared: Vec<_> = if windows.len() <= 1 {
-            windows.iter().zip(reused).map(prepare).collect()
+            windows
+                .iter()
+                .zip(reused)
+                .zip(claims)
+                .map(prepare)
+                .collect()
         } else {
             windows
                 .par_iter()
                 .zip(reused.into_par_iter())
+                .zip(claims.into_par_iter())
                 .map(prepare)
                 .collect()
         };
-        let (mut rounds, mut results) = (Vec::new(), Vec::new());
+        let (mut rounds, mut results, mut claims) = (Vec::new(), Vec::new(), Vec::new());
         let mut work = AlignWork::default();
-        for (round, result, contig_work) in prepared {
+        for (round, result, contig_work, claim) in prepared {
             rounds.push(round);
             results.push(result);
+            claims.push(claim);
             work.add(&contig_work);
         }
-        (rounds, results, work)
+        (rounds, results, work, claims)
     }
 
     /// Aligns the prepared `rounds` in batches, contigs that may still grow first, then those
-    /// that reach the most query bases, and puts the result of each and the bytes it needed in
-    /// place. False when the entry stops, as the contigs fall short of `required` query bases.
+    /// that reach the most query bases, and puts each result and its bytes in place. False when
+    /// the contigs fall short of `required` query bases. Hits take and leads give class results.
     #[allow(clippy::too_many_arguments)]
     fn align_batches(
         &self,
@@ -529,6 +615,7 @@ impl EntryRequest<'_> {
         required: Option<u64>,
         precomputed: Option<EntryAnchors<'_>>,
         cache: Option<&ChainAlignCache>,
+        claims: &mut [ContigClaim<'_>],
     ) -> bool {
         let (config, workspace, control) = (self.config, self.workspace, self.control);
         let windows = &self.located.alignment_windows;
@@ -545,11 +632,24 @@ impl EntryRequest<'_> {
             if required.is_some_and(|required| Self::short_of(rounds, results, required)) {
                 return false;
             }
-            let taken: Vec<(usize, contig::ContigRound)> = (part.iter())
-                .filter_map(|&at| Some((at, rounds[at].take()?.0)))
+            let taken: Vec<_> = (part.iter())
+                .filter_map(|&at| {
+                    let round = rounds[at].take()?.0;
+                    let claim = std::mem::replace(&mut claims[at], (Claim::own(), None));
+                    Some((at, round, claim))
+                })
                 .collect();
-            let align = |(at, contig_round): (usize, contig::ContigRound)| {
+            let align = |(at, contig_round, (claim, held)): (
+                usize,
+                contig::ContigRound,
+                ContigClaim<'_>,
+            )| {
                 let mut contig_work = AlignWork::default();
+                if let ClaimKind::Hit(done) = &claim.kind {
+                    let result = control.check().map_err(AlignStageError::from);
+                    let list = result.map(|()| done.fragments_on(windows[at].contig));
+                    return (at, list, done.needed, done.finish_work);
+                }
                 let mut fragments = collected(config);
                 let result = control
                     .check()
@@ -560,12 +660,22 @@ impl EntryRequest<'_> {
                         job.finish(contig_round, workspace, &mut fragments, &mut contig_work)
                     });
                 let bytes = fragments.needed();
-                (
-                    at,
-                    result.and_then(|()| fragments.into_list()),
-                    bytes,
-                    contig_work,
-                )
+                let list = result.and_then(|()| fragments.into_list());
+                // Only a closed contig examined nothing beyond its input.
+                if let (ClaimKind::Lead(lead), Ok(list), Some(held)) = (claim.kind, &list, held)
+                    && held.work.widenings == 0
+                    && contig_work.widenings == 0
+                {
+                    lead.fill(Reused {
+                        prepare_work: held.work,
+                        reach: held.reach,
+                        prepared_bytes: held.bytes,
+                        fragments: list.clone(),
+                        finish_work: contig_work,
+                        needed: bytes,
+                    });
+                }
+                (at, list, bytes, contig_work)
             };
             let aligned: Vec<_> = if taken.len() <= 1 {
                 taken.into_iter().map(align).collect()
@@ -579,6 +689,62 @@ impl EntryRequest<'_> {
             }
         }
         true
+    }
+
+    /// The reuse claim of each contig, after reading the windows of its key. `None` when
+    /// `defer` is set and another worker aligns an equal contig now. Contigs past
+    /// `REUSE_ENTRY_BASES` window bases align on their own.
+    fn claim_contigs<'r>(&self, reuse: &'r ExactReuse, defer: bool) -> Option<Vec<Claim<'r>>> {
+        let windows = &self.located.alignment_windows;
+        let mut left = REUSE_ENTRY_BASES;
+        let wanted: Vec<bool> = (windows.iter())
+            .map(|windows| {
+                let bases: u64 = windows.ranges.iter().map(|r| r.end - r.start).sum();
+                let fits = bases <= left;
+                left = left.saturating_sub(bases);
+                fits
+            })
+            .collect();
+        let input = |(windows, wanted): (&super::ContigWindows, &bool)| {
+            wanted.then(|| self.contig_input(windows)).flatten()
+        };
+        let inputs: Vec<Option<ContigInput>> = if windows.len() <= 1 {
+            windows.iter().zip(&wanted).map(input).collect()
+        } else {
+            windows.par_iter().zip(&wanted).map(input).collect()
+        };
+        let claims: Vec<Claim<'r>> = (inputs.into_iter())
+            .map(|input| input.map_or_else(Claim::own, |input| reuse.claim(input)))
+            .collect();
+        let busy = (claims.iter()).any(|claim| matches!(claim.kind, ClaimKind::Busy));
+        // Dropping the claims frees the classes this entry led.
+        (!(busy && defer)).then_some(claims)
+    }
+
+    /// The complete input of a contig: its merged windows, whether each ends at the contig
+    /// end, and their bases. `None` when they cannot be read, so the contig fails as before.
+    fn contig_input(&self, windows: &super::ContigWindows) -> Option<ContigInput> {
+        self.control.check().ok()?;
+        let job = self.job(windows.contig, None).ok()?;
+        let spans = job.checked_spans(&windows.ranges).ok()?;
+        let total: u64 = spans.iter().map(|span| span.end - span.start).sum();
+        if total > self.config.max_window_bases {
+            return None;
+        }
+        let mut bases = Vec::with_capacity(spans.len());
+        for span in &spans {
+            let mut read = Vec::new();
+            (self.packed)
+                .read(windows.contig as usize, span.clone(), &mut read)
+                .ok()?;
+            bases.push(read);
+        }
+        let at_end = (spans.iter()).map(|s| s.end == job.contig_length).collect();
+        Some(ContigInput {
+            spans,
+            at_end,
+            bases,
+        })
     }
 
     /// The fragments of the aligned contigs, whose `results` needed `needed` bytes each, added in
