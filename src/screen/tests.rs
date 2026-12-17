@@ -354,6 +354,34 @@ fn both_strands_placed() {
     }
 }
 
+/// A fast screen keeps an entry only when one contig alone shares the seeds it needs: a plasmid
+/// split over three contigs is reported by the exact screen alone, a whole copy by both alike.
+#[test]
+fn fast_one_contig() {
+    let directory = tempfile::tempdir().unwrap();
+    let plasmid = random_bases(&mut rng(31), 6_000);
+    let shard = plasmids(directory.path(), &[("plasmid", &plasmid)]);
+    let split = [
+        ("one", plasmid[..2_100].to_vec()),
+        ("two", plasmid[2_200..4_200].to_vec()),
+        ("three", plasmid[4_300..].to_vec()),
+    ];
+    let (exact, fast) = (close_lineage(), close_lineage().fast());
+    assert_eq!(
+        names(&screen(&shard, directory.path(), &split, &exact).0),
+        ["plasmid"]
+    );
+    let (reported, summary) = screen(&shard, directory.path(), &split, &fast);
+    assert!(reported.is_empty());
+    assert_eq!(summary.surveyed_entries, 0);
+    let whole = [("whole", plasmid.clone())];
+    let expected = screen(&shard, directory.path(), &whole, &exact).0;
+    let found = screen(&shard, directory.path(), &whole, &fast).0;
+    assert_eq!(names(&expected), ["plasmid"]);
+    assert_eq!(names(&found), ["plasmid"]);
+    assert_eq!(placed(&found[0]), placed(&expected[0]));
+}
+
 #[test]
 fn split_plasmid_counts() {
     let directory = tempfile::tempdir().unwrap();

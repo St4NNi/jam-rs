@@ -195,6 +195,155 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
     }
 }
 
+/// The buffers and traceback of a traced pass that `fill_interior` writes: the wave buffers
+/// (older, previous, current), the traceback cells, their wave offsets and the cells so far.
+pub(super) struct TracedWaves<'a> {
+    pub(super) buffers: [*mut i16; 3],
+    pub(super) cells: *mut u8,
+    pub(super) offsets: &'a mut Vec<usize>,
+    pub(super) traced: &'a mut usize,
+}
+
+/// Fills the traced waves `first..=last` as `fill_span16_rebased` does, while each is interior:
+/// no matrix edge clips its rows or those of the two waves before, so vector blocks fill all
+/// its rows. Returns the waves filled; the caller vouches that none of them needs rebase checks.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) unsafe fn fill_interior<const BEST: bool>(
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+    stride: usize,
+    (first, last): (usize, usize),
+    ranges: (&mut Option<WaveRange>, &mut Option<WaveRange>),
+    traced: TracedWaves<'_>,
+    best: &mut BestCell,
+    base: i32,
+) -> usize {
+    let (diagonal, band) = (config.diagonal_offset, i64::from(config.band_width));
+    // The rows of a wave when no edge clips them, as `wave_range` computes them.
+    let rows = |wave: i64| {
+        (
+            -((diagonal + band - wave) >> 1),
+            (wave - (diagonal - band)) >> 1,
+        )
+    };
+    let unclipped = |range: Option<WaveRange>, wave: i64| {
+        range.is_some_and(|range| rows(wave) == (range.start as i64, range.end as i64))
+    };
+    if first < 2
+        || (last as u64) >= 1 << 60
+        || diagonal.unsigned_abs() >= 1 << 60
+        || !unclipped(*ranges.0, first as i64 - 2)
+        || !unclipped(*ranges.1, first as i64 - 1)
+    {
+        return 0;
+    }
+    let (query_len, contig_len) = (query.len() as i64, contig.len() as i64);
+    let TracedWaves {
+        buffers: [mut older, mut previous, mut current],
+        cells,
+        offsets,
+        traced,
+    } = traced;
+    let (mut older_start, mut previous_start) =
+        (rows(first as i64 - 2).0, rows(first as i64 - 1).0);
+    let zero = zero_offset(base);
+    let gap_open_score = config.gap_open();
+    let mut wave = first;
+    unsafe {
+        let span_vectors = ScoreVectors {
+            floor: _mm256_set1_epi16(zero),
+            gap_open: _mm256_set1_epi16(gap_open_score as i16),
+            gap_extend: _mm256_set1_epi16(config.gap_extend_score as i16),
+            match_score: _mm256_set1_epi16(config.match_score as i16),
+            mismatch_score: _mm256_set1_epi16(config.mismatch_score as i16),
+        };
+        while wave <= last {
+            let at = wave as i64;
+            let (lower, upper) = rows(at);
+            if lower < 1
+                || lower < at - contig_len
+                || upper > query_len
+                || upper >= at
+                || upper - lower < 15
+                || WAVE_PAD as i64 + upper - lower + 1 >= stride as i64
+            {
+                break;
+            }
+            let (start, end) = (lower as usize, upper as usize);
+            let width = end - start + 1;
+            // The spare cells around each plane, as `RebaseState::write_pads` writes them.
+            for state in 0..3 {
+                let plane = current.add(state * stride + WAVE_PAD);
+                *plane.sub(1) = zero;
+                *plane.add(width) = zero;
+            }
+            offsets.push(*traced);
+            let wave_base = *traced;
+            *traced += width;
+            let planes = |first: *mut i16, row: i64| {
+                [0, 1, 2].map(|state| {
+                    first
+                        .wrapping_add(state * stride + WAVE_PAD)
+                        .wrapping_sub(row as usize)
+                        .cast_const()
+                })
+            };
+            let span = SpanPlanes {
+                query: query.as_ptr().wrapping_sub(1),
+                contig: contig
+                    .as_ptr()
+                    .wrapping_add(contig.len())
+                    .wrapping_sub(wave),
+                older: planes(older, older_start + 1),
+                previous: planes(previous, previous_start),
+                current: planes(current, lower).map(<*const i16>::cast_mut),
+                trace: cells.wrapping_add(wave_base).wrapping_sub(start),
+                floor: span_vectors.floor,
+                gap_open: span_vectors.gap_open,
+                gap_extend: span_vectors.gap_extend,
+                match_score: span_vectors.match_score,
+                mismatch_score: span_vectors.mismatch_score,
+            };
+            let mut stats = SpanStats {
+                wave_max: _mm256_set1_epi16(i16::MIN),
+                wave_low: _mm256_set1_epi16(i16::MAX),
+                wave_best: _mm256_set1_epi16(i16::MIN),
+                threshold: (best.score.max(1) - 1 - base)
+                    .clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                    as i16,
+                match_row: None,
+            };
+            fill_span_blocks::<true, BEST, false, false, false, false>(
+                &span, start, end, &mut stats,
+            );
+            if BEST {
+                let reached =
+                    _mm256_cmpgt_epi16(stats.wave_best, _mm256_set1_epi16(stats.threshold));
+                if _mm256_movemask_epi8(reached) != 0 {
+                    let best_offset = horizontal_max(stats.wave_best);
+                    scan_wave_best(span.current[0], start, end, wave, base, best_offset, best);
+                }
+            }
+            (older, previous, current) = (previous, current, older);
+            (older_start, previous_start) = (previous_start, lower);
+            wave += 1;
+        }
+    }
+    if wave > first {
+        let range = |wave: i64| {
+            let (start, end) = rows(wave);
+            Some(WaveRange {
+                start: start as usize,
+                end: end as usize,
+            })
+        };
+        (*ranges.0, *ranges.1) = (range(wave as i64 - 2), range(wave as i64 - 1));
+    }
+    wave - first
+}
+
 #[inline(always)]
 unsafe fn dispatch_blocks<
     const TRACEBACK: bool,

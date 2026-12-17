@@ -944,3 +944,58 @@ fn chain_cache_exact() {
     }
     cache.clear();
 }
+
+/// A sparse band narrows only sparse chains: one anchor before a 100-base deletion aligns past
+/// it in the default band but not in a band of 64 diagonals, and a dense chain aligns the same.
+#[test]
+fn sparse_band_narrows() {
+    let query = random_bases(&mut rng(31), 2000);
+    let window = [
+        &query[..1000],
+        &random_bases(&mut rng(32), 100),
+        &query[1000..],
+    ]
+    .concat();
+    let table = QueryTable::new(
+        &query,
+        false,
+        AnchorConfig::default(),
+        ChainConfig::default(),
+    )
+    .unwrap();
+    let chain = |queries: &[u32]| {
+        let anchors: Vec<Anchor> = (queries.iter())
+            .map(|&query| Anchor {
+                strand: Strand::Forward,
+                contig: if query < 1000 { query } else { query + 100 },
+                query,
+            })
+            .collect();
+        let offsets = anchors.iter().map(|a| a.query - queries[0]).collect();
+        Chain {
+            strand: Strand::Forward,
+            anchors,
+            offsets,
+            score: 100,
+        }
+    };
+    let narrow = BandConfig {
+        sparse_band: 64,
+        ..BandConfig::default()
+    };
+    let mut workspace = AlignmentWorkspace::default();
+    let mut align = |chain: &Chain, config| {
+        let found = align_chain(chain, &window, 0, &table, config, &mut workspace, 2000);
+        found.unwrap().unwrap()
+    };
+    let sparse = chain(&[400]);
+    let wide = align(&sparse, BandConfig::default());
+    assert_eq!(wide.counts().deletions, 100);
+    assert!(wide.query_interval.start == 0 && wide.query_interval.end > 1900);
+    let cut = align(&sparse, narrow);
+    assert_eq!(cut.counts().deletions, 0);
+    assert!(cut.query_interval.end <= 1010);
+    let dense: Vec<u32> = (0..2000 - 15).step_by(4).collect();
+    let dense = chain(&dense);
+    assert_eq!(align(&dense, narrow), align(&dense, BandConfig::default()));
+}

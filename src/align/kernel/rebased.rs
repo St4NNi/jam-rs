@@ -251,6 +251,23 @@ impl RebaseState {
         }
     }
 
+    /// The waves from the next one on that need no rebase checks, if they fill no scalar cell;
+    /// `usize::MAX` when no wave of the pass does.
+    #[inline(always)]
+    pub(super) fn safe_waves(&self) -> usize {
+        self.safe_waves
+    }
+
+    /// Ends `count` waves that `safe_waves` covered and that filled no scalar cell, as
+    /// `start_wave` and `finish_wave` end each of them.
+    #[inline(always)]
+    pub(super) fn take_safe(&mut self, count: usize) {
+        self.start_wave();
+        if self.safe_waves != usize::MAX {
+            self.safe_waves -= count;
+        }
+    }
+
     #[inline(always)]
     pub(super) fn reset_horizon(&mut self) {
         if self.safe_waves != usize::MAX {
