@@ -27,7 +27,7 @@ fn config(flank: u64) -> SearchConfig {
 /// fragments, CIGARs, coordinates, scores, alternatives, work) and the summary are equal, and
 /// returns the reuse counts.
 fn parity(shard: &Shard, query: &[u8], config: &SearchConfig) -> (ReuseCounts, Events) {
-    let reused = Searcher::new(shard).unwrap();
+    let reused = Searcher::new(shard).unwrap().with_reuse(true);
     let (summary, events) = search_with(&reused, query, false, config, false);
     let plain = Searcher::new(shard).unwrap().with_reuse(false);
     let (plain_summary, plain_events) = search_with(&plain, query, false, config, false);
@@ -205,7 +205,7 @@ fn operon_drafts(count: usize, length: usize) -> (Vec<Vec<Vec<u8>>>, Vec<u8>) {
 /// and the reuse counts.
 fn named_search(shard: &Shard, query: &[u8]) -> (BTreeMap<String, String>, f64, ReuseCounts) {
     use crate::report::DecisionRecord;
-    let searcher = Searcher::new(shard).unwrap();
+    let searcher = Searcher::new(shard).unwrap().with_reuse(true);
     let started = std::time::Instant::now();
     let (_, events) = search_with(&searcher, query, false, &search_config(4), false);
     let seconds = started.elapsed().as_secs_f64();
@@ -275,6 +275,56 @@ fn clustered_drafts_parity() {
 #[ignore = "timing run of 256 draft genomes"]
 fn clustered_drafts_timing() {
     drafts_compare(256, 200_000);
+}
+
+/// Entries with the same two contigs in either order, each contig with one copy of a gene: a
+/// cluster stores them in one contig order, yet the copy that wins the tie and the order of the
+/// alternatives stay those of the input order, as names follow it.
+#[test]
+fn swapped_copies_named() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(76);
+    let gene = random_bases(&mut random, 1_500);
+    let contig = |random: &mut _, at: usize| {
+        let mut bases = random_bases(random, 20_000);
+        bases[at..at + gene.len()].copy_from_slice(&gene);
+        bases
+    };
+    let (first, second) = (contig(&mut random, 6_000), contig(&mut random, 11_000));
+    let entries: Vec<Vec<Vec<u8>>> = (0..8)
+        .map(|entry| match entry % 2 {
+            0 => vec![first.clone(), second.clone()],
+            _ => vec![second.clone(), first.clone()],
+        })
+        .collect();
+    let inputs = write_entries(directory.path(), &entries);
+    let built = |name: &str, order: EntryOrder| {
+        let mut options = build_options(directory.path(), 2);
+        options.parameters.order = order;
+        let output = directory.path().join(format!("{name}.jam"));
+        build_shard(&inputs, &output, &options).unwrap();
+        Shard::open(&output).unwrap()
+    };
+    let (input, similar) = (
+        built("input", EntryOrder::Input),
+        built("similar", EntryOrder::Similarity),
+    );
+    let moved = (0..entries.len() as u32)
+        .filter(|&entry| {
+            let name = similar.packed(entry).unwrap().contig_name(0).unwrap();
+            !name.ends_with(b"_contig0")
+        })
+        .count();
+    assert!(moved > 0, "the cluster keeps every input contig order");
+    let (expected, _, _) = named_search(&input, &gene);
+    let (found, _, _) = named_search(&similar, &gene);
+    assert_eq!(expected.len(), entries.len());
+    assert!(
+        expected
+            .values()
+            .all(|record| record.contains("alternatives: [Fragment"))
+    );
+    assert!(found == expected);
 }
 
 /// Clones in a shard built in similarity order are stored as clusters: windows that copy the

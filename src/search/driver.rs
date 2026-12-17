@@ -82,6 +82,11 @@ pub(super) const ENTRIES_AHEAD: usize = 512;
 /// Candidate entries whose seed locations stage 2 reads and holds at once.
 const LOCATE_SLICE: usize = 4096;
 
+/// Query bases from which stage 3 aligns contigs of equal complete input once per search. A
+/// shorter query aligns a window in about the time that reading, hashing and comparing it for
+/// reuse takes, so reuse only slowed such queries down on draft genomes.
+const REUSE_QUERY_BASES: u64 = 16 << 10;
+
 /// The least frequent-seed limit that `SearchConfig::frequent_seed_entries` takes by default.
 pub const MIN_FREQUENT_LIMIT: u64 = 32;
 
@@ -520,8 +525,8 @@ pub struct Searcher<'a> {
     locate_slice: usize,
     /// Maximum materialized locations across the group and current slice.
     location_limit: usize,
-    /// Whether stage 3 aligns contigs of equal complete input once per search.
-    reuse: bool,
+    /// Query bases from which stage 3 aligns contigs of equal complete input once per search.
+    reuse_from: u64,
     /// The reuse claims of all searches so far.
     reuse_counts: Mutex<ReuseCounts>,
 }
@@ -556,7 +561,7 @@ impl<'a> Searcher<'a> {
             plans: Mutex::default(),
             locate_slice,
             location_limit: LOCATION_LIMIT,
-            reuse: true,
+            reuse_from: REUSE_QUERY_BASES,
             reuse_counts: Mutex::default(),
         })
     }
@@ -1203,7 +1208,7 @@ impl<'a> Searcher<'a> {
             None
         };
         // Exact reuse needs the window bases at hand: a remote shard reads them when it aligns.
-        let reuse = (self.reuse
+        let reuse = (length >= self.reuse_from
             && config.last_stage == SearchStage::Align
             && !self.shard.is_remote()
             && sketch.candidates.len() >= 2)
@@ -1925,8 +1930,15 @@ impl<'a> Searcher<'a> {
             },
             kept,
             request.cache,
+            self.clustered(located.entry),
         );
         self.conclude(aligned, packed, located, request, worker)
+    }
+
+    /// Whether a cluster stores `entry`, in the contig order of the cluster.
+    fn clustered(&self, entry: u32) -> bool {
+        let entries = &self.shard.manifest().entries;
+        (entries.get(entry as usize)).is_some_and(|record| record.cluster.is_some())
     }
 
     /// As `align`, where contigs of equal complete input to contigs aligned before in the search
@@ -1951,7 +1963,8 @@ impl<'a> Searcher<'a> {
             workspace: &self.workspace,
             control: request.control,
         };
-        match align_shared_entry(&entry, request.cache, reuse, defer) {
+        let clustered = self.clustered(located.entry);
+        match align_shared_entry(&entry, request.cache, reuse, defer, clustered) {
             Ok(None) => Ok(None),
             Ok(Some(aligned)) => {
                 (self.conclude(Ok(aligned), packed, located, request, worker)).map(Some)
@@ -2088,6 +2101,7 @@ impl Searcher<'_> {
                 },
                 kept,
                 None,
+                self.clustered(located.entry),
             );
             let aligned = match aligned {
                 Ok(aligned) => aligned,
@@ -2210,9 +2224,9 @@ impl Searcher<'_> {
         self
     }
 
-    /// The searcher with exact-input reuse of stage 3 on or off.
+    /// The searcher with exact-input reuse of stage 3 on for every query, or off.
     pub(crate) fn with_reuse(mut self, reuse: bool) -> Self {
-        self.reuse = reuse;
+        self.reuse_from = if reuse { 0 } else { u64::MAX };
         self
     }
 

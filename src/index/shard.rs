@@ -17,7 +17,7 @@ use super::seed_file::{SeedFile, check_parameters};
 use super::sequence_file::open_cluster;
 use super::sources::{IndexHead, Location, SeedLoad, ShardFiles, ShardOptions};
 use crate::storage::{
-    Checked, ReadAt, ReadCost, S3Object, SliceSource, hint_kept_ranges, will_need_ranges,
+    Checked, ReadAt, ReadCost, S3Object, SliceSource, hint_kept_ranges, lock, will_need_ranges,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -25,7 +25,7 @@ use std::ops::Range;
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 /// Decoded contig tables kept for the next uses of their entries, shared by all shards opened
@@ -251,7 +251,7 @@ pub struct Shard {
     /// The number of the shard in `tables`.
     number: u64,
     /// Each cluster once opened, shared by all its entries.
-    clusters: Vec<OnceLock<Arc<ClusterSequence>>>,
+    clusters: Vec<OnceSlot<Arc<ClusterSequence>>>,
 }
 
 impl Shard {
@@ -339,7 +339,7 @@ impl Shard {
             seeds.cache_pages(options.ram_budget.saturating_sub(load.ram_bytes));
         }
         let clusters = (0..manifest.clusters.len())
-            .map(|_| OnceLock::new())
+            .map(|_| OnceSlot::default())
             .collect();
         // Only whole-file anonymous copies are immutable. Neither tmpfs nor a file mmap qualifies.
         let mut verified = vec![None; manifest.sequence_files.len()];
@@ -856,16 +856,17 @@ impl Shard {
         Ok(Some((cluster, at.local as usize)))
     }
 
-    /// Cluster `index`, opened once; two threads may open it at once and keep one.
+    /// Cluster `index`, opened once by the first thread that asks for it.
     fn cluster(&self, index: u32) -> Result<&Arc<ClusterSequence>, IndexError> {
         let slot = (self.clusters.get(index as usize))
             .ok_or_else(|| IndexError::format("the manifest names no such cluster"))?;
-        if let Some(cluster) = slot.get() {
-            return Ok(cluster);
-        }
-        let record = &self.manifest().clusters[index as usize];
-        let opened = open_cluster(self.files.sequence(record.file)?, record)?;
-        Ok(slot.get_or_init(|| Arc::new(opened)))
+        slot.get_or_open(|| {
+            let record = &self.manifest().clusters[index as usize];
+            Ok(Arc::new(open_cluster(
+                self.files.sequence(record.file)?,
+                record,
+            )?))
+        })
     }
 
     /// The manifest record of an entry and where its packed sequence lies; an error for a shard
@@ -875,6 +876,38 @@ impl Shard {
             (self.manifest().entries.get(entry as usize)).ok_or(IndexError::NoEntry(entry))?;
         let sequence = record.sequence.as_ref().ok_or(IndexError::SketchOnly)?;
         Ok((record, sequence))
+    }
+}
+
+/// A value opened at its first use. Threads that ask while it opens wait for it instead of
+/// opening it again, as every search thread reaches the same few clusters at once.
+struct OnceSlot<T> {
+    value: OnceLock<T>,
+    opening: Mutex<()>,
+}
+
+impl<T> Default for OnceSlot<T> {
+    fn default() -> Self {
+        Self {
+            value: OnceLock::new(),
+            opening: Mutex::new(()),
+        }
+    }
+}
+
+impl<T> OnceSlot<T> {
+    /// The value, opened by `open` unless another thread opened it. A failed open keeps
+    /// nothing, so the next thread tries again.
+    fn get_or_open<E>(&self, open: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
+        if let Some(value) = self.value.get() {
+            return Ok(value);
+        }
+        let _opening = lock(&self.opening);
+        if let Some(value) = self.value.get() {
+            return Ok(value);
+        }
+        let opened = open()?;
+        Ok(self.value.get_or_init(|| opened))
     }
 }
 
@@ -983,6 +1016,37 @@ fn part_bytes(part: Option<&std::ops::Range<u64>>) -> u64 {
 mod tests {
     use super::*;
     use crate::test_support::{random_bases, rng, test_shard};
+
+    /// Threads that ask for a slot at once open it once and share the value; a failed open
+    /// keeps nothing. The opener waits until all threads asked, so each one finds it opening.
+    #[test]
+    fn slot_opens_once() {
+        const THREADS: usize = 8;
+        let slot = OnceSlot::default();
+        assert_eq!(slot.get_or_open(|| Err::<u32, _>("failed")), Err("failed"));
+        let (asked, opened) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let values: Vec<u32> = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..THREADS)
+                .map(|thread| {
+                    let (slot, asked, opened) = (&slot, &asked, &opened);
+                    scope.spawn(move || {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        let value = slot.get_or_open(|| {
+                            opened.fetch_add(1, Ordering::SeqCst);
+                            while asked.load(Ordering::SeqCst) < THREADS {
+                                std::thread::yield_now();
+                            }
+                            Ok::<_, ()>(thread as u32)
+                        });
+                        *value.unwrap()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        assert!(values.iter().all(|&value| value == values[0]), "{values:?}");
+    }
 
     #[test]
     fn sparse_sequence_hints() {
