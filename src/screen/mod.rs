@@ -95,7 +95,14 @@ pub struct ScreenConfig {
     pub dedup_windows: bool,
     /// Optional in-process exact acceptance filter applied to reported entries before emission.
     pub accept: AcceptFilter,
+    /// Keep an entry for stage 3 only when one assembly contig alone shares the seeds it needs.
+    /// Set by `fast`, which trades a little recall for speed.
+    pub contig_seeds: bool,
 }
+
+/// The narrowest band of sparse chains in a fast screen. The drift margin keeps every chain band
+/// at least this wide, so a narrower setting aligns the same.
+const FAST_BAND: u32 = 64;
 
 /// Default per-assembly RAM cap for single-pass hit piece retention (128 MiB).
 pub const DEFAULT_RETAINED_BYTES: usize = 128 << 20;
@@ -122,7 +129,17 @@ impl ScreenConfig {
             retained_bytes: DEFAULT_RETAINED_BYTES,
             dedup_windows: true,
             accept: AcceptFilter::default(),
+            contig_seeds: false,
         }
+    }
+
+    /// The settings of a fast screen: an entry goes on to stage 3 only when one contig alone
+    /// shares the seeds it needs, and sparse chains align in a band of 64 instead of 128
+    /// diagonals. Entries near the limits can be missed or aligned shorter.
+    pub fn fast(mut self) -> Self {
+        self.contig_seeds = true;
+        self.align.band.sparse_band = FAST_BAND;
+        self
     }
 
     /// Checks that the settings make sense.
