@@ -174,7 +174,7 @@ fn fragmented_drafts_exact() {
 }
 
 #[test]
-fn repeats_and_literals_exact() {
+fn repeats_literals_exact() {
     let mut random = rng(7);
     let unit = random_bases(&mut random, 3_000);
     let rep_bases = [

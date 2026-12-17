@@ -65,7 +65,8 @@ impl Default for DeltaOptions {
 
 impl DeltaOptions {
     fn validate(&self) -> Result<(), IndexError> {
-        let tile_ok = (1_024..=1 << 20).contains(&self.tile_bases) && self.tile_bases % 4 == 0;
+        let tile_ok =
+            (1_024..=1 << 20).contains(&self.tile_bases) && self.tile_bases.is_multiple_of(4);
         if !tile_ok || self.group == 0 || self.slice_cap < 256 {
             return Err(IndexError::Input(format!("invalid delta options {self:?}")));
         }
