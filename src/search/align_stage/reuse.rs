@@ -6,11 +6,12 @@
 use super::AlignWork;
 use crate::align::Interval;
 use crate::decide::Fragment;
+use crate::index::ExactKey;
 use crate::storage::lock;
 use std::hash::BuildHasher;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// The complete input of one contig of an entry that its alignment depends on within one
 /// search, which fixes the query, settings and rule: the merged window spans, whether each ends
@@ -32,6 +33,15 @@ impl ContigInput {
     fn bytes(&self) -> usize {
         self.bases.iter().map(Vec::len).sum::<usize>() + 32 * self.spans.len()
     }
+}
+
+/// What fixes the input of a contig without its bases: its merged window spans, whether each
+/// ends at the contig end, and the cluster reference bases each window copies.
+#[derive(Debug, Eq, Hash, PartialEq)]
+pub(super) struct CopyInput {
+    pub spans: Vec<Range<u64>>,
+    pub at_end: Vec<bool>,
+    pub key: ExactKey,
 }
 
 /// What aligning one contig gave, with everything the entry takes from it: the work and reach
@@ -63,6 +73,9 @@ impl Reused {
 /// window nor failed, are kept, as their alignment examined nothing beyond the input.
 pub(crate) struct ExactReuse {
     classes: Mutex<crate::FastMap<u64, Vec<Class>>>,
+    /// The input hash and the input of the class of each copy key seen: equal keys hold equal
+    /// bases, so a later claim with the key finds that class without reading its bases.
+    copies: Mutex<crate::FastMap<CopyInput, (u64, Weak<ContigInput>)>>,
     /// Bytes of inputs and fragments that the classes may hold.
     budget: usize,
     held: AtomicUsize,
@@ -100,6 +113,7 @@ impl ExactReuse {
     pub(crate) fn new(budget: usize) -> Self {
         Self {
             classes: Mutex::default(),
+            copies: Mutex::default(),
             budget,
             held: AtomicUsize::new(0),
             counts: Default::default(),
@@ -125,18 +139,56 @@ impl ExactReuse {
     /// Claims the class of `input`: its result when done, the lead when new, else nothing.
     pub(super) fn claim(&self, input: ContigInput) -> Claim<'_> {
         let key = foldhash::fast::FixedState::default().hash_one(&input);
-        let input = Arc::new(input);
+        self.claim_hashed(key, Arc::new(input)).0
+    }
+
+    /// Whether a claim of `copy` finds its class by the key alone.
+    pub(super) fn knows(&self, copy: &CopyInput) -> bool {
+        (lock(&self.copies).get(copy)).is_some_and(|(_, input)| input.strong_count() > 0)
+    }
+
+    /// Claims as `claim` does for a contig whose windows copy a cluster reference: by its key
+    /// when a class of the key is known, else by `input` or the input `read` gives, which then
+    /// teaches the key. The outcome is the one its bases would give.
+    pub(super) fn claim_copy(
+        &self,
+        copy: CopyInput,
+        input: Option<ContigInput>,
+        read: impl FnOnce() -> Option<ContigInput>,
+    ) -> Claim<'_> {
+        let known =
+            (lock(&self.copies).get(&copy)).and_then(|(key, input)| Some((*key, input.upgrade()?)));
+        if let Some((key, input)) = known {
+            return self.claim_hashed(key, input).0;
+        }
+        let Some(input) = input.or_else(read) else {
+            return Claim::own();
+        };
+        let key = foldhash::fast::FixedState::default().hash_one(&input);
+        let (claim, class) = self.claim_hashed(key, Arc::new(input));
+        if let Some(class) = class {
+            lock(&self.copies).insert(copy, (key, Arc::downgrade(&class)));
+        }
+        claim
+    }
+
+    /// Claims the class of `input` with hash `key`, and gives the input that the class keeps.
+    fn claim_hashed(
+        &self,
+        key: u64,
+        input: Arc<ContigInput>,
+    ) -> (Claim<'_>, Option<Arc<ContigInput>>) {
         let mut classes = lock(&self.classes);
         let found = classes.get(&key).and_then(|list| {
             list.iter()
-                .find(|class| *class.input == *input)
-                .map(|class| class.done.clone())
+                .find(|class| Arc::ptr_eq(&class.input, &input) || *class.input == *input)
+                .map(|class| (class.input.clone(), class.done.clone()))
         });
-        let kind = match found {
-            Some(Some(done)) => ClaimKind::Hit(done),
-            Some(None) => ClaimKind::Busy,
+        let (kind, class) = match found {
+            Some((class, Some(done))) => (ClaimKind::Hit(done), Some(class)),
+            Some((class, None)) => (ClaimKind::Busy, Some(class)),
             None if self.held.load(Ordering::Relaxed) + input.bytes() > self.budget => {
-                ClaimKind::Own
+                (ClaimKind::Own, None)
             }
             None => {
                 self.held.fetch_add(input.bytes(), Ordering::Relaxed);
@@ -145,12 +197,13 @@ impl ExactReuse {
                     done: None,
                 };
                 classes.entry(key).or_default().push(class);
-                ClaimKind::Lead(Lead {
+                let lead = ClaimKind::Lead(Lead {
                     reuse: self,
                     key,
                     input: input.clone(),
                     filled: false,
-                })
+                });
+                (lead, Some(input.clone()))
             }
         };
         let slot = match kind {
@@ -160,10 +213,11 @@ impl ExactReuse {
             ClaimKind::Own => 3,
         };
         self.counts[slot].fetch_add(1, Ordering::Relaxed);
-        Claim {
+        let claim = Claim {
             input: Some(input),
             kind,
-        }
+        };
+        (claim, class)
     }
 
     /// Removes the class of a lead that gave no result, so a later contig can lead it.
@@ -312,5 +366,60 @@ mod tests {
         assert!(matches!(full.claim(input(b"ACGT")).kind, ClaimKind::Own));
         let counts = reuse.counts();
         assert_eq!((counts.leads, counts.hits, counts.busy), (5, 1, 1));
+    }
+
+    /// A copy key of its own for each `cluster`.
+    fn copy(cluster: u64) -> CopyInput {
+        CopyInput {
+            spans: std::iter::once(10..14).collect(),
+            at_end: vec![false],
+            key: ExactKey {
+                cluster,
+                copies: Vec::new(),
+            },
+        }
+    }
+
+    /// A new copy key claims by its bases and learns its class; a later claim of the key takes
+    /// that class without reading, also once the lead dropped it, and the counts match bases.
+    #[test]
+    fn copy_keys_skip_reads() {
+        let reuse = ExactReuse::new(1 << 20);
+        let unread = || -> Option<ContigInput> { panic!("a known key reads no bases") };
+        let first = reuse.claim_copy(copy(7), Some(input(b"ACGT")), unread);
+        let ClaimKind::Lead(lead) = first.kind else {
+            panic!("the first claim leads");
+        };
+        assert!(reuse.knows(&copy(7)) && !reuse.knows(&copy(8)));
+        let busy = reuse.claim_copy(copy(7), None, unread);
+        assert!(matches!(busy.kind, ClaimKind::Busy));
+        assert_eq!(busy.input.as_deref(), Some(&input(b"ACGT")));
+        lead.fill(reused());
+        assert!(matches!(
+            reuse.claim_copy(copy(7), None, unread).kind,
+            ClaimKind::Hit(_)
+        ));
+        assert!(matches!(
+            reuse.claim(input(b"ACGT")).kind,
+            ClaimKind::Hit(_)
+        ));
+        // Another key with equal bases finds the class by its bases.
+        let read = || Some(input(b"ACGT"));
+        assert!(matches!(
+            reuse.claim_copy(copy(8), None, read).kind,
+            ClaimKind::Hit(_)
+        ));
+        let ClaimKind::Lead(dropped) = reuse.claim_copy(copy(9), Some(input(b"TTTT")), unread).kind
+        else {
+            panic!("a new input leads");
+        };
+        drop(dropped);
+        let held = reuse.claim_copy(copy(9), None, || Some(input(b"TTTT")));
+        assert!(
+            matches!(held.kind, ClaimKind::Lead(_)),
+            "a freed class is led again"
+        );
+        let counts = reuse.counts();
+        assert_eq!((counts.leads, counts.hits, counts.busy), (3, 3, 1));
     }
 }

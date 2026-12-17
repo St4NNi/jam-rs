@@ -524,3 +524,61 @@ fn rotated_plasmids_exact() {
     let stored = stats.rep_bytes + stats.slice_bytes + stats.literal_bytes;
     assert!(stored * 6 < raw, "{stats:?}");
 }
+
+/// Windows of exact clones, forward and reverse complemented and across a tile edge, copy the
+/// reference and equal keys read equal bases; windows with a change or an N run copy nothing.
+#[test]
+fn exact_spans_copy() {
+    let tile = 4_096u64;
+    let options = DeltaOptions {
+        tile_bases: tile as u32,
+        ..DeltaOptions::default()
+    };
+    let mut random = rng(24);
+    let rep_bases = random_bases(&mut random, 20_000);
+    let rep = one_contig("rep", rep_bases.clone());
+    let mut changed = rep_bases.clone();
+    changed[9_000] = if changed[9_000] == b'A' { b'C' } else { b'A' };
+    let mut gapped = rep_bases.clone();
+    gapped[2_000..2_010].fill(b'N');
+    let members = [
+        one_contig("clone", rep_bases.clone()),
+        one_contig("flipped", reverse_complement(&rep_bases)),
+        one_contig("changed", changed),
+        one_contig("gapped", gapped),
+    ];
+    let rep_view = borrowed(&rep);
+    let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
+    let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
+    let encoded = encode_cluster(&rep_view, &member_views, &seeder(), &options).unwrap();
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    let span = |entry: usize, range: Range<u64>| cluster.exact_span(entry, range).unwrap();
+    let forward = |start, end| {
+        let reverse = false;
+        Some(ExactSpan {
+            reverse,
+            start,
+            end,
+        })
+    };
+    for window in [1_000..3_000, 3_000..9_500, 0..20_000, 19_999..20_000] {
+        let expected = forward(window.start, window.end);
+        assert_eq!(span(0, window.clone()), expected);
+        assert_eq!(span(1, window.clone()), expected, "{window:?}");
+        let flipped = 20_000 - window.end..20_000 - window.start;
+        let reverse = span(2, flipped.clone()).unwrap();
+        assert!(reverse.reverse && reverse.start == window.start && reverse.end == window.end);
+        let mut bases = Vec::new();
+        cluster.read_bases(2, flipped, &mut bases).unwrap();
+        assert!(
+            bases == reverse_complement(&rep_bases[window.start as usize..window.end as usize])
+        );
+    }
+    assert_eq!(span(3, 8_000..10_000), None);
+    assert_eq!(span(3, 1_000..3_000), forward(1_000, 3_000));
+    assert_eq!(span(4, 1_000..3_000), None);
+    // The N run changes the first tile's piece, so only windows past that tile copy.
+    assert_eq!(span(4, 3_000..5_000), None);
+    assert_eq!(span(4, 5_000..7_000), forward(5_000, 7_000));
+    assert_eq!(span(1, 5..5), None);
+}

@@ -6,7 +6,7 @@
 use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use super::contig_table::{ContigTable, Run};
-use super::delta::ClusterSequence;
+use super::delta::{ClusterSequence, ExactKey};
 use crate::seeds::base_code;
 use crate::storage::{ReadAt, ReadCost, will_need_ranges};
 use rayon::prelude::*;
@@ -787,6 +787,26 @@ impl PackedSequence {
                 result = Some(visit(offset, PackedSpan::Mapped(bytes)));
             });
         result
+    }
+
+    /// Where windows `spans` (contig coordinates) of a contig copy the shared reference of its
+    /// cluster without a change, found without reading bases: equal keys hold equal bases.
+    /// `None` for a packed entry and when any window differs.
+    pub(crate) fn exact_key(&self, contig: usize, spans: &[Range<u64>]) -> Option<ExactKey> {
+        let member = self.cluster.as_ref()?;
+        let start = self.contig_range(contig).ok()?.start;
+        let copies = (spans.iter())
+            .map(|span| {
+                let range = start + span.start..start + span.end;
+                member
+                    .cluster
+                    .exact_span(member.local, range)
+                    .ok()
+                    .flatten()
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let cluster = member.cluster.id();
+        Some(ExactKey { cluster, copies })
     }
 
     /// Replaces `out` with bases `range` of a contig (contig coordinates) as upper case ASCII.

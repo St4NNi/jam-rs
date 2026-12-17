@@ -40,8 +40,9 @@ use crate::index::{IndexError, PackedSequence};
 use crate::storage::lock;
 use place::Collected;
 use rayon::prelude::*;
-use reuse::{Claim, ClaimKind, ContigInput, Reused};
+use reuse::{Claim, ClaimKind, ContigInput, CopyInput, Reused};
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
 use window::PreparedWindow;
@@ -415,6 +416,13 @@ struct Prepared {
 /// The reuse claim of one contig, with its preparation once it leads.
 type ContigClaim<'r> = (Claim<'r>, Option<Prepared>);
 
+/// How a contig claims its reuse class: by its complete input, or by the cluster reference
+/// bases its windows copy, with its complete input when the key may be new.
+enum ContigKey {
+    Bases(ContigInput),
+    Copy(CopyInput, Option<ContigInput>),
+}
+
 impl EntryRequest<'_> {
     fn job<'a>(
         &'a self,
@@ -705,25 +713,55 @@ impl EntryRequest<'_> {
                 fits
             })
             .collect();
-        let input = |(windows, wanted): (&super::ContigWindows, &bool)| {
-            wanted.then(|| self.contig_input(windows)).flatten()
+        let key = |(windows, wanted): (&super::ContigWindows, &bool)| {
+            wanted.then(|| self.contig_key(windows, reuse)).flatten()
         };
-        let inputs: Vec<Option<ContigInput>> = if windows.len() <= 1 {
-            windows.iter().zip(&wanted).map(input).collect()
+        let keys: Vec<Option<ContigKey>> = if windows.len() <= 1 {
+            windows.iter().zip(&wanted).map(key).collect()
         } else {
-            windows.par_iter().zip(&wanted).map(input).collect()
+            windows.par_iter().zip(&wanted).map(key).collect()
         };
-        let claims: Vec<Claim<'r>> = (inputs.into_iter())
-            .map(|input| input.map_or_else(Claim::own, |input| reuse.claim(input)))
+        let claims: Vec<Claim<'r>> = (keys.into_iter().zip(windows))
+            .map(|(key, windows)| match key {
+                None => Claim::own(),
+                Some(ContigKey::Bases(input)) => reuse.claim(input),
+                Some(ContigKey::Copy(copy, input)) => {
+                    reuse.claim_copy(copy, input, || self.contig_input(windows))
+                }
+            })
             .collect();
         let busy = (claims.iter()).any(|claim| matches!(claim.kind, ClaimKind::Busy));
         // Dropping the claims frees the classes this entry led.
         (!(busy && defer)).then_some(claims)
     }
 
+    /// The reuse key of a contig: the cluster reference bases its windows copy, with its
+    /// complete input unless the reuse knows that key, or else its complete input. `None` when
+    /// its windows cannot be read, so the contig fails as before.
+    fn contig_key(&self, windows: &super::ContigWindows, reuse: &ExactReuse) -> Option<ContigKey> {
+        let (spans, at_end) = self.input_spans(windows)?;
+        let contig = windows.contig as usize;
+        let Some(key) = self.packed.exact_key(contig, &spans) else {
+            return self.read_input(contig, spans, at_end).map(ContigKey::Bases);
+        };
+        let copy = CopyInput { spans, at_end, key };
+        let input = match reuse.knows(&copy) {
+            true => None,
+            false => Some(self.read_input(contig, copy.spans.clone(), copy.at_end.clone())?),
+        };
+        Some(ContigKey::Copy(copy, input))
+    }
+
     /// The complete input of a contig: its merged windows, whether each ends at the contig
     /// end, and their bases. `None` when they cannot be read, so the contig fails as before.
     fn contig_input(&self, windows: &super::ContigWindows) -> Option<ContigInput> {
+        let (spans, at_end) = self.input_spans(windows)?;
+        self.read_input(windows.contig as usize, spans, at_end)
+    }
+
+    /// The merged windows of a contig and whether each ends at the contig end, within the
+    /// window limit.
+    fn input_spans(&self, windows: &super::ContigWindows) -> Option<(Vec<Range<u64>>, Vec<bool>)> {
         self.control.check().ok()?;
         let job = self.job(windows.contig, None).ok()?;
         let spans = job.checked_spans(&windows.ranges).ok()?;
@@ -731,15 +769,22 @@ impl EntryRequest<'_> {
         if total > self.config.max_window_bases {
             return None;
         }
+        let at_end = (spans.iter()).map(|s| s.end == job.contig_length).collect();
+        Some((spans, at_end))
+    }
+
+    fn read_input(
+        &self,
+        contig: usize,
+        spans: Vec<Range<u64>>,
+        at_end: Vec<bool>,
+    ) -> Option<ContigInput> {
         let mut bases = Vec::with_capacity(spans.len());
         for span in &spans {
             let mut read = Vec::new();
-            (self.packed)
-                .read(windows.contig as usize, span.clone(), &mut read)
-                .ok()?;
+            self.packed.read(contig, span.clone(), &mut read).ok()?;
             bases.push(read);
         }
-        let at_end = (spans.iter()).map(|s| s.end == job.contig_length).collect();
         Some(ContigInput {
             spans,
             at_end,

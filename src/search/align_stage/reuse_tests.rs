@@ -284,3 +284,42 @@ fn clustered_drafts_parity() {
 fn clustered_drafts_timing() {
     drafts_compare(256, 200_000);
 }
+
+/// Clones in a shard built in similarity order are stored as clusters: windows that copy the
+/// cluster reference claim by key, and every result equals the search without reuse.
+#[test]
+fn clustered_clones_parity() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(75);
+    let genome = random_bases(&mut random, 40_000);
+    let mut entries: Vec<Vec<Vec<u8>>> = (0..12).map(|_| vec![genome.clone()]).collect();
+    let mut inside = genome.clone();
+    inside[19_500] = if inside[19_500] == b'A' { b'C' } else { b'A' };
+    entries.push(vec![inside]);
+    for _ in 0..3 {
+        entries.push(vec![reverse_complement(&genome)]);
+    }
+    let inputs = write_entries(directory.path(), &entries);
+    let mut options = build_options(directory.path(), 2);
+    options.parameters.order = EntryOrder::Similarity;
+    let output = directory.path().join("clustered.jam");
+    build_shard(&inputs, &output, &options).unwrap();
+    let shard = Shard::open(&output).unwrap();
+    assert!(!shard.manifest().clusters.is_empty());
+    let keyed = (0..entries.len() as u32)
+        .filter(|&entry| {
+            let packed = shard.packed(entry).unwrap();
+            let window = 18_000..21_000;
+            packed.exact_key(0, std::slice::from_ref(&window)).is_some()
+        })
+        .count();
+    assert_eq!(
+        keyed, 15,
+        "every clone but the changed one copies the reference"
+    );
+    let query = diverged(&mut random, &genome[18_000..21_000], 0.99);
+    let (counts, events) = parity(&shard, &query, &config(8_192));
+    assert_eq!(confirmed(&events), 16, "{counts:?}");
+    assert!(counts.hits + counts.busy >= 13, "{counts:?}");
+    assert!(counts.leads <= 3, "{counts:?}");
+}
