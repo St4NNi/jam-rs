@@ -368,3 +368,72 @@ fn edits_rebuild_exactly() {
         [3, 1, 0, 2, 1]
     );
 }
+
+/// Hints pad windows past the entry end: planning cuts them there instead of asking for a tile
+/// past the last one, for the representative and for members.
+#[test]
+fn plan_past_end() {
+    let rep_bases = representative(19, 60_000);
+    let rep = one_contig("rep", rep_bases.clone());
+    let mut member = rep_bases.clone();
+    substitute(&mut member, 0.001, &mut rng(20));
+    let members = vec![one_contig("member", member)];
+    let rep_view = borrowed(&rep);
+    let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
+    let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
+    let options = DeltaOptions::default();
+    let encoded = encode_cluster(&rep_view, &member_views, &seeder(), &options).unwrap();
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    for entry in 0..2 {
+        let whole = cluster.plan_reads(&[(entry, 0..60_000)]);
+        assert!(!cluster.plan_reads(&[(entry, 50_000..120_000)]).is_empty());
+        assert_eq!(cluster.plan_reads(&[(entry, 0..u64::MAX)]), whole);
+        assert!(cluster.plan_reads(&[(entry, 60_000..90_000)]).is_empty());
+        assert!(cluster.plan_reads(&[(entry, 70_000..80_000)]).is_empty());
+    }
+    assert!(cluster.plan_reads(&[(2, 0..10)]).is_empty());
+}
+
+/// Literal streams of exact tile multiples, single bases at every tile edge, empty ranges and the
+/// last base of the entry read back exactly.
+#[test]
+fn tile_multiple_literals() {
+    let tile = 1_024u64;
+    let options = DeltaOptions {
+        tile_bases: tile as u32,
+        ..DeltaOptions::default()
+    };
+    let mut random = rng(21);
+    let rep_bases = random_bases(&mut random, 3 * tile as usize);
+    let rep = one_contig("rep", rep_bases.clone());
+    let unrelated = random_bases(&mut random, 2 * tile as usize);
+    let draft = vec![
+        (b"a".to_vec(), random_bases(&mut random, tile as usize)),
+        (b"b".to_vec(), rep_bases[..2 * tile as usize].to_vec()),
+        (b"c".to_vec(), random_bases(&mut random, tile as usize - 1)),
+        (b"d".to_vec(), Vec::new()),
+    ];
+    let members = vec![one_contig("unrelated", unrelated.clone()), draft.clone()];
+    let stats = round_trip(&rep, &members, &options);
+    assert!(stats.literal_bases >= 4 * tile - 1, "{stats:?}");
+    let rep_view = borrowed(&rep);
+    let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
+    let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
+    let encoded = encode_cluster(&rep_view, &member_views, &seeder(), &options).unwrap();
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    let mut out = Vec::new();
+    let joined: Vec<u8> = draft.iter().flat_map(|(_, bases)| bases.clone()).collect();
+    let expected = [rep_bases.clone(), unrelated, joined];
+    for (entry, bases) in expected.iter().enumerate() {
+        let length = bases.len() as u64;
+        let edges = (0..=length / tile).map(|k| k * tile);
+        for at in edges.flat_map(|edge| [edge.saturating_sub(1), edge]) {
+            let range = at.min(length)..(at + 1).min(length);
+            cluster.read_bases(entry, range.clone(), &mut out).unwrap();
+            assert!(out[..] == bases[range.start as usize..range.end as usize]);
+        }
+        cluster.read_bases(entry, length..length, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert!(cluster.read_bases(entry, 0..length + 1, &mut out).is_err());
+    }
+}

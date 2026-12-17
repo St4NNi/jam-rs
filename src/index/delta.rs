@@ -275,7 +275,8 @@ impl ClusterSequence {
             let mut total = 0u64;
             let mut end = 0u64;
             for &(start, length) in &entry.literals {
-                if start < end || start.checked_add(length).is_none_or(|e| e > table.bases()) {
+                let past = start.checked_add(length).is_none_or(|e| e > table.bases());
+                if start < end || length == 0 || past {
                     return Err(wrong());
                 }
                 starts.push(total);
@@ -407,11 +408,16 @@ impl ClusterSequence {
 
     /// The stored byte ranges that reads of these entry ranges need, in file order with adjacent
     /// blocks joined: members of one group share slices, and one tile's slices lie together.
+    /// Hints pad their windows, so ranges are cut at the entry end.
     pub(crate) fn plan_reads(&self, requests: &[(usize, Range<u64>)]) -> Vec<Range<u64>> {
         let mut blocks = BTreeSet::new();
         for (entry, range) in requests {
-            if *entry < self.tables.len() && !range.is_empty() {
-                blocks.extend(self.blocks(*entry, range));
+            let Some(table) = self.tables.get(*entry) else {
+                continue;
+            };
+            let range = range.start..range.end.min(table.bases());
+            if !range.is_empty() {
+                blocks.extend(self.blocks(*entry, &range));
             }
         }
         join_ranges(blocks.iter().map(|b| self.stored(*b)).collect())
