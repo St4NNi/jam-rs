@@ -664,3 +664,283 @@ fn exact_spans_copy() {
     assert_eq!(span(4, 5_000..7_000), forward(5_000, 7_000));
     assert_eq!(span(1, 5..5), None);
 }
+
+/// Encodes `rep` and `members` as a whole-entry cluster.
+fn encode_entries(rep: &Entry, members: &[Entry], options: &DeltaOptions) -> EncodedCluster {
+    let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
+    let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
+    encode_cluster(&borrowed(rep), &member_views[..], &seeder(), options).unwrap()
+}
+
+/// The nonempty slices of an open cluster in file order: tile, group and stored bytes.
+fn listed(cluster: &ClusterSequence) -> Vec<(usize, usize, u32)> {
+    let table = &cluster.slices;
+    let mut slices = Vec::new();
+    for t in 0..table.rows.len() - 1 {
+        for at in table.rows[t] as usize..table.rows[t + 1] as usize {
+            slices.push((t, table.groups[at] as usize, table.lengths[at]));
+        }
+    }
+    slices
+}
+
+/// A cluster file with its directory changed by `edit` and the body bytes `cut` (file offsets)
+/// left out, so a test damages the directory and the body consistently.
+fn rewrite(bytes: &[u8], edit: impl FnOnce(&mut Directory), cut: Range<u64>) -> Vec<u8> {
+    let stored = u64::from_le_bytes(bytes[20..28].try_into().unwrap()) as usize;
+    let block = decode_block(&bytes[32..32 + stored], BLOCK_LIMIT).unwrap();
+    let mut directory: Directory = postcard::from_bytes(&block).unwrap();
+    edit(&mut directory);
+    let mut out = bytes[..32].to_vec();
+    encode_block(&postcard::to_allocvec(&directory).unwrap(), &mut out).unwrap();
+    let written = (out.len() - 32) as u64;
+    out[20..28].copy_from_slice(&written.to_le_bytes());
+    let mut body = bytes[32 + stored..].to_vec();
+    let body_at = (32 + stored) as u64;
+    if !cut.is_empty() {
+        body.drain((cut.start - body_at) as usize..(cut.end - body_at) as usize);
+    }
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Replaces the slice lists of a directory with those of `slices`.
+fn relist(slices: Vec<(usize, usize, u32)>, groups: usize) -> impl FnOnce(&mut Directory) {
+    move |directory: &mut Directory| {
+        let tiles = directory.rep_tiles.len();
+        let (counts, steps, bytes) = slice_lists(&slices, tiles, groups);
+        (directory.slice_counts, directory.slice_groups) = (counts, steps);
+        directory.slice_bytes = bytes;
+    }
+}
+
+/// A pack of unrelated plasmids and clones of its representative, in small tiles and groups,
+/// lists few of its pairs of tile and group and reads back exactly. Opening fails when a slice
+/// a member needs is missing, when a record names a wrong group or length, or counts are off.
+#[test]
+fn sparse_slices_checked() {
+    let mut random = rng(25);
+    let rep_bases = random_bases(&mut random, 6_000);
+    let plasmids: Vec<Entry> = (0..48)
+        .map(|at| match at % 4 {
+            _ if at == 0 => one_contig("rep", rep_bases.clone()),
+            1 => {
+                let mut bases = rep_bases.clone();
+                substitute(&mut bases, 0.002, &mut random);
+                one_contig(&format!("clone_{at}"), bases)
+            }
+            _ => one_contig(&format!("p{at}"), random_bases(&mut random, 6_000)),
+        })
+        .collect();
+    let options = DeltaOptions {
+        tile_bases: 4_096,
+        group: 4,
+        ..DeltaOptions::default()
+    };
+    let stats = round_trip(&plasmids[0], &plasmids[1..], &options);
+    let groups = 47usize.div_ceil(4);
+    eprintln!(
+        "sparse slices: {} of {} pairs, {stats:?}",
+        stats.slices,
+        stats.tiles * 12
+    );
+    assert!(stats.slices * 4 < stats.tiles * groups as u64, "{stats:?}");
+    let bytes = encode_entries(&plasmids[0], &plasmids[1..], &options).bytes;
+    let cluster = ClusterSequence::open(Arc::new(bytes.clone())).unwrap();
+    let slices = listed(&cluster);
+    assert_eq!(slices.len() as u64, stats.slices);
+    // The lists round trip through the directory, and clones fill every group of tile 0.
+    let same = rewrite(&bytes, relist(slices.clone(), groups), 0..0);
+    assert_eq!(same, bytes);
+    assert_eq!(cluster.slices.rows[1] as usize, groups);
+    let open = |bytes: Vec<u8>| {
+        ClusterSequence::open(Arc::new(bytes))
+            .err()
+            .map(|e| e.to_string())
+    };
+    // A slice of a tile that lacks some group, in a group that is not the last.
+    let partial = (slices.iter().position(|s| s.1 + 1 < groups && s.0 > 1)).unwrap();
+    let (t, g, _) = slices[partial];
+    // A missing slice that a member's tiles need is damage, with or without its body bytes.
+    let at = cluster.slices.find(t, g).unwrap();
+    let mut missing = slices.clone();
+    missing.retain(|&(tile, group, _)| (tile, group) != (t, g));
+    let cut = cluster.slices.stored(at);
+    let error = open(rewrite(
+        &bytes,
+        relist(missing.clone(), groups),
+        cut.clone(),
+    ))
+    .unwrap();
+    assert!(error.contains("cluster sequence slices"), "{error}");
+    assert!(open(rewrite(&bytes, relist(missing, groups), 0..0)).is_some());
+    // A record of a slice in another stored group, past the last group, or without bytes.
+    for wrong in [groups, g + 1] {
+        let mut moved = slices.clone();
+        moved[partial].1 = wrong;
+        if slices.iter().any(|s| (s.0, s.1) == (t, wrong)) {
+            continue;
+        }
+        assert!(
+            open(rewrite(&bytes, relist(moved, groups), 0..0)).is_some(),
+            "{wrong}"
+        );
+    }
+    let mut empty = slices.clone();
+    empty[partial].2 = 0;
+    assert!(open(rewrite(&bytes, relist(empty, groups), cut)).is_some());
+    // A repeated group, a count past the records and a record past the counts.
+    let repeated = |directory: &mut Directory| {
+        let step = directory
+            .slice_groups
+            .iter()
+            .rposition(|&step| step > 0)
+            .unwrap();
+        directory.slice_groups[step] = 0;
+    };
+    assert!(open(rewrite(&bytes, repeated, 0..0)).is_some());
+    let counted = |directory: &mut Directory| directory.slice_counts[t] += 1;
+    assert!(open(rewrite(&bytes, counted, 0..0)).is_some());
+    let extra = |directory: &mut Directory| directory.slice_bytes.push(1);
+    assert!(open(rewrite(&bytes, extra, 0..0)).is_some());
+    // A member's tile list that names a tile past the reference.
+    let far = |directory: &mut Directory| {
+        let tiles = directory.rep_tiles.len() as u32;
+        let list = &mut directory.entries[1].tiles;
+        let first = list.iter().position(|&count| count > 0).unwrap();
+        list[first + 1] = tiles;
+    };
+    assert!(open(rewrite(&bytes, far, 0..0)).is_some());
+}
+
+/// A pack of 1,024 unrelated short plasmids, the largest pack of small entries, lists only its
+/// nonempty slices: directory and resident slice table grow with them, not with all pairs.
+#[test]
+fn pack_directory_sparse() {
+    let mut random = rng(30);
+    let plasmids: Vec<Entry> = (0..1_024)
+        .map(|at| {
+            let name = format!("NZ_CP{:06}.1", 200_000 + at);
+            one_contig(&name, random_bases(&mut random, 8_000))
+        })
+        .collect();
+    let encoded = encode_entries(&plasmids[0], &plasmids[1..], &DeltaOptions::default());
+    let stats = encoded.stats;
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    let (tiles, groups) = (stats.tiles, 1_023u64.div_ceil(16));
+    let table = &cluster.slices;
+    let resident = 4 * table.rows.len() + 16 * table.groups.len();
+    eprintln!(
+        "1,024 plasmids: {} tiles, {} of {} pairs stored, slice table {resident} B, \
+         directory {} B, {stats:?}",
+        tiles,
+        stats.slices,
+        tiles * groups,
+        stats.directory_bytes
+    );
+    assert_eq!(resident as u64, 4 * (tiles + 1) + 16 * stats.slices);
+    assert!(stats.slices < 2 * tiles + groups, "{stats:?}");
+    assert!(stats.directory_bytes < 48 * 1_024, "{stats:?}");
+    let mut out = Vec::new();
+    for entry in [0, 1, 511, 1_023] {
+        cluster.read(entry, 0, 0..8_000, &mut out).unwrap();
+        assert!(out == plasmids[entry][0].1);
+    }
+}
+
+/// A slot pack stores clean sequences without names or ambiguity runs: slots read back in upper
+/// case with ambiguity bytes as A, clones copy the reference exactly, and plans cover reads.
+#[test]
+fn slot_pack_exact() {
+    let mut random = rng(26);
+    let rep = random_bases(&mut random, 30_000);
+    let mut changed = rep.clone();
+    substitute(&mut changed, 0.002, &mut random);
+    let mut ambiguous = changed.clone();
+    ambiguous[3_000..3_200].fill(b'N');
+    ambiguous[9_000] = b'R';
+    ambiguous[12_000..14_000].make_ascii_lowercase();
+    let slots = [
+        rep.clone(),
+        changed,
+        reverse_complement(&rep),
+        random_bases(&mut random, 7_000),
+        ambiguous,
+        Vec::new(),
+        [&rep[20_000..], &random_bases(&mut random, 3_000)[..]].concat(),
+    ];
+    let views: Vec<&[u8]> = slots.iter().map(Vec::as_slice).collect();
+    let options = DeltaOptions::default();
+    let encoded = encode_slots(&rep, &views[..], &seeder(), &options).unwrap();
+    let stats = encoded.stats;
+    let entries: Vec<Entry> = (slots.iter().enumerate())
+        .map(|(at, bases)| one_contig(&format!("contig_{at}"), bases.clone()))
+        .collect();
+    let whole = encode_entries(&one_contig("rep", rep.clone()), &entries, &options).stats;
+    eprintln!("slot pack {stats:?}, whole entries {whole:?}");
+    assert!(
+        stats.directory_bytes < whole.directory_bytes,
+        "{stats:?} {whole:?}"
+    );
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    assert!(cluster.slot_pack() && cluster.entry_count() == slots.len() + 1);
+    for slot in 0..=slots.len() {
+        let all = 0..cluster.slot_len(slot).unwrap();
+        let plan = cluster.plan_slot_reads(&[(slot, all.clone())]);
+        assert!(plan.is_empty() == all.is_empty(), "slot {slot}");
+        assert_eq!(plan, cluster.plan_reads(&[(slot, all)]));
+    }
+    assert!(cluster.table(1).is_err() && cluster.contig_names(0).is_err());
+    assert!(matches!(cluster.table(9), Err(IndexError::NoEntry(9))));
+    assert!(cluster.contig_order(1).is_empty());
+    let (mut out, mut bases_read) = (Vec::new(), Vec::new());
+    for (slot, bases) in std::iter::once(&rep).chain(&slots).enumerate() {
+        let clean: Vec<u8> = (bases.iter())
+            .map(|&byte| b"ACGT"[usize::from(base_code(byte).unwrap_or(0))])
+            .collect();
+        let length = bases.len() as u64;
+        assert_eq!(cluster.slot_len(slot).unwrap(), length);
+        cluster.read_slot(slot, 0..length, &mut out).unwrap();
+        assert!(out == clean, "slot {slot} differs");
+        for _ in 0..6 {
+            let start = random.random_range(0..=length);
+            let end = random.random_range(start..=length);
+            cluster.read_slot(slot, start..end, &mut out).unwrap();
+            assert!(out[..] == clean[start as usize..end as usize]);
+            cluster
+                .read_bases(slot, start..end, &mut bases_read)
+                .unwrap();
+            assert_eq!(out, bases_read);
+        }
+        assert!(cluster.read_slot(slot, 0..length + 1, &mut out).is_err());
+        let whole = cluster.whole_blocks(slot).unwrap().unwrap();
+        let mut unpacked = Vec::new();
+        unpack_blocks(&whole, 0..length, &mut unpacked);
+        assert!(unpacked == clean);
+    }
+    let forward = |start, end| {
+        let reverse = false;
+        Some(ExactSpan {
+            reverse,
+            start,
+            end,
+        })
+    };
+    assert_eq!(
+        cluster.exact_slot_span(1, 1_000..9_000).unwrap(),
+        forward(1_000, 9_000)
+    );
+    let flipped = cluster.exact_slot_span(3, 1_000..9_000).unwrap().unwrap();
+    assert!(flipped.reverse && (flipped.start, flipped.end) == (21_000, 29_000));
+    assert_eq!(
+        cluster.exact_slot_span(7, 0..10_000).unwrap(),
+        forward(20_000, 30_000)
+    );
+    assert_eq!(cluster.exact_slot_span(5, 3_000..3_200).unwrap(), None);
+    // Unrelated bases join the reference after the representative and copy it exactly.
+    assert_eq!(
+        cluster.exact_slot_span(4, 0..7_000).unwrap(),
+        forward(30_000, 37_000)
+    );
+    assert!(cluster.exact_slot_span(9, 0..1).is_err());
+}
