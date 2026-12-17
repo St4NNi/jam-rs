@@ -47,7 +47,7 @@ const READ_AHEAD: usize = 64;
 const READ_AHEAD_BYTES: u64 = 64 << 20;
 /// Bases that the clusters encoded at once hold as bytes: each reads its representative and one
 /// batch of members at a time. A cluster that holds more is encoded alone.
-const CLUSTER_BASES: u64 = 512 << 20;
+const CLUSTER_BASES: u64 = 256 << 20;
 /// Entries of at most this many bases, plasmids and small genomes, are packed; larger ones, such
 /// as metagenome assemblies, keep a file of their own, as do the clusters they lead.
 const SMALL_BASES: u64 = 256_000;

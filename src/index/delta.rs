@@ -380,7 +380,7 @@ impl ClusterSequence {
             .map(|entry| decode_table(entry).map(Arc::new))
             .collect::<Result<Vec<_>, _>>()?;
         let rep_bases = tables.first().ok_or_else(wrong)?.bases();
-        if directory.reference < rep_bases || directory.reference >= u64::from(REFERENCE_LIMIT) {
+        if directory.reference < rep_bases || directory.reference >= u64::from(REPEATED) {
             return Err(wrong());
         }
         let tiles = directory.reference.div_ceil(tile) as usize;
@@ -1474,8 +1474,8 @@ fn exact_pieces(at: u64, stretch: Range<u64>, tile: u64) -> Vec<Drafted> {
 }
 
 /// A stretch of the shared reference prepared for mapping: its codes on both strands from
-/// reference position `offset` on, and the first position (from `offset`) and strand of each of
-/// its seeds, so copies of an insertion element in later members map to its first copy.
+/// reference position `offset` on, and the position (from `offset`) and strand of each unique
+/// seed, or `REPEATED` when a seed appears more than once.
 struct Reference {
     forward: Vec<u8>,
     /// The reverse strand ends this buffer from `reverse_at` on: added bases prepend their
@@ -1487,8 +1487,9 @@ struct Reference {
     offset: u64,
 }
 
-/// Bases of a shared reference, below which its positions fit 32 bits.
-const REFERENCE_LIMIT: u32 = u32::MAX;
+/// Sentinel position for seeds that appear more than once in the shared reference; below it
+/// reference positions fit 32 bits.
+const REPEATED: u32 = u32::MAX;
 
 impl Reference {
     fn new(rep: EntryContigs<'_>, seeder: &Seeder) -> Result<Self, IndexError> {
@@ -1530,7 +1531,7 @@ impl Reference {
     /// base; the reverse strand follows at `orient`. Gives the reference position of the first.
     fn append(&mut self, codes: &[u8], seeds: &[Kmer]) -> Result<u64, IndexError> {
         let start = self.length();
-        if self.offset + start + codes.len() as u64 >= u64::from(REFERENCE_LIMIT) {
+        if self.offset + start + codes.len() as u64 >= u64::from(REPEATED) {
             return Err(IndexError::Input(
                 "a cluster reference needs fewer than 4 Gbp".into(),
             ));
@@ -1538,7 +1539,9 @@ impl Reference {
         self.forward.extend_from_slice(codes);
         for kmer in seeds {
             let position = (start + kmer.position) as u32;
-            (self.seeds.entry(kmer.hash)).or_insert((position, kmer.reverse));
+            (self.seeds.entry(kmer.hash))
+                .and_modify(|seen| seen.0 = REPEATED)
+                .or_insert((position, kmer.reverse));
         }
         Ok(self.offset + start)
     }
@@ -1568,7 +1571,14 @@ impl Reference {
         }
         let shift = self.length() as u32;
         for (hash, (position, flipped)) in after.seeds {
-            (self.seeds.entry(hash)).or_insert((position + shift, flipped));
+            let moved = if position == REPEATED {
+                REPEATED
+            } else {
+                position + shift
+            };
+            (self.seeds.entry(hash))
+                .and_modify(|seen| seen.0 = REPEATED)
+                .or_insert((moved, flipped));
         }
         self.forward.extend_from_slice(&after.forward);
         self.orient();
@@ -1662,8 +1672,8 @@ impl Mapper<'_> {
         pieces
     }
 
-    /// The member seeds `seeds` found in the reference stretch, at their first place there,
-    /// checked base by base, in member order.
+    /// The member seeds `seeds` that occur once in the reference stretch, checked base by base,
+    /// in member order.
     fn anchors(&self, seeds: &[Kmer], codes: &[u8]) -> Vec<Anchor> {
         let reference = self.reference;
         let (k, length) = (reference.k, reference.length());
@@ -1672,6 +1682,9 @@ impl Mapper<'_> {
             let Some(&(position, flipped)) = reference.seeds.get(&kmer.hash) else {
                 continue;
             };
+            if position == REPEATED {
+                continue;
+            }
             let reverse = kmer.reverse != flipped;
             let rep = match reverse {
                 true => length - u64::from(position) - k,

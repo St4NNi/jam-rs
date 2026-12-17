@@ -364,6 +364,10 @@ fn content_digest(profile: &Profile) -> u64 {
     digest
 }
 
+/// Entries larger than this, such as metagenome assemblies, stay singletons: delta-encoding
+/// multi-hundred-megabase mixtures spends time and RAM for negligible savings.
+const MAX_CLUSTER_BASES: u64 = 32_000_000;
+
 /// Greedy leader clusters: each entry, in rank order, joins the most similar active leader that
 /// it may join (`similarity`), or leads a cluster itself. A full leader leaves the postings.
 fn gather_clusters(profiles: &[Profile], by_rank: &[u32]) -> Vec<Cluster> {
@@ -379,8 +383,9 @@ fn gather_clusters(profiles: &[Profile], by_rank: &[u32]) -> Vec<Cluster> {
     }
     let mut scored = Vec::with_capacity(MAX_SCORED);
     for &entry in by_rank {
-        let sketch = &profiles[entry as usize].sketch;
-        if sketch.len() < MIN_SEEDS {
+        let profile = &profiles[entry as usize];
+        let sketch = &profile.sketch;
+        if sketch.len() < MIN_SEEDS || profile.bases > MAX_CLUSTER_BASES {
             leader_of[entry as usize] = entry;
             continue;
         }
