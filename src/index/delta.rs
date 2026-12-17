@@ -1155,3 +1155,232 @@ fn cut_segment(reference: &Reference, segment: Segment, tile: u64, codes: &[u8])
     pieces
 }
 
+/// Moves the heaviest pieces of one slice to the literal tiles until it fits `cap`, then returns
+/// its stored bytes, or none for an empty slice.
+fn cap_slice(
+    members_at: &mut [(usize, usize)],
+    maps: &mut [(ContigTable, Vec<Drafted>)],
+    tile: u64,
+    cap: u32,
+) -> Result<Vec<u8>, IndexError> {
+    members_at.sort_unstable_by_key(|&(index, at)| {
+        let piece = &maps[index].1[at];
+        std::cmp::Reverse(piece.weight())
+    });
+    let mut dropped = 0;
+    loop {
+        let mut slice = Slice::default();
+        let mut ids: FastMap<Vec<Edit>, u32> = FastMap::default();
+        let mut kept: Vec<(usize, usize)> = (members_at[dropped..].iter())
+            .filter(|&&(index, at)| !maps[index].1[at].literal)
+            .copied()
+            .collect();
+        kept.sort_unstable();
+        for (index, at) in kept {
+            let piece = &maps[index].1[at];
+            let mut record = piece.record.clone();
+            record.rep_start = (u64::from(record.rep_start) % tile) as u32;
+            record.script = match piece.script.is_empty() {
+                true => 0,
+                false => *ids.entry(piece.script.clone()).or_insert_with(|| {
+                    slice.scripts.push(piece.script.clone());
+                    slice.scripts.len() as u32
+                }),
+            };
+            slice.pieces.push(record);
+        }
+        if slice.pieces.is_empty() {
+            return Ok(Vec::new());
+        }
+        let encoded = postcard::to_allocvec(&slice).map_err(layout_error)?;
+        let mut stored = Vec::new();
+        encode_block(&encoded, &mut stored)?;
+        if stored.len() <= cap as usize || dropped == members_at.len() {
+            return Ok(stored);
+        }
+        let (index, at) = members_at[dropped];
+        maps[index].1[at].literal = true;
+        dropped += 1;
+    }
+}
+
+/// For each member tile, the representative tiles its kept pieces use.
+fn member_tiles(pieces: &[Drafted], table: &ContigTable, tile: u64) -> Vec<(u32, u32)> {
+    let mut tiles = vec![(u32::MAX, 0u32); table.bases().div_ceil(tile) as usize];
+    for piece in pieces.iter().filter(|piece| !piece.literal) {
+        let span = piece.entry_span(table);
+        let t = (u64::from(piece.record.rep_start) / tile) as u32;
+        for k in span.start / tile..=(span.end - 1) / tile {
+            let slot = &mut tiles[k as usize];
+            *slot = (slot.0.min(t), slot.1.max(t + 1));
+        }
+    }
+    for slot in &mut tiles {
+        if slot.0 == u32::MAX {
+            *slot = (0, 0);
+        }
+    }
+    tiles
+}
+
+/// The parts of `0..bases` that no mapped span covers, ascending.
+fn literal_spans(mut mapped: Vec<Range<u64>>, bases: u64) -> Vec<(u64, u64)> {
+    mapped.sort_unstable_by_key(|span| span.start);
+    let mut spans = Vec::new();
+    let mut at = 0u64;
+    for span in mapped {
+        if span.start > at {
+            spans.push((at, span.start - at));
+        }
+        at = at.max(span.end);
+    }
+    if bases > at {
+        spans.push((at, bases - at));
+    }
+    spans
+}
+
+/// Rebuilds member codes from oriented representative codes and a piece script.
+fn rebuild(oriented: &[u8], script: &[Edit], out: &mut Vec<u8>) -> Result<(), IndexError> {
+    out.clear();
+    let mut at = 0usize;
+    let take = |at: usize, skip: u32| {
+        let end = at
+            .checked_add(skip as usize)
+            .filter(|&end| end <= oriented.len());
+        end.ok_or_else(layout_wrong)
+    };
+    for edit in script {
+        match edit {
+            Edit::Snp { skip, code } => {
+                let end = take(at, *skip)?;
+                out.extend_from_slice(&oriented[at..end]);
+                if end >= oriented.len() || *code > 3 {
+                    return Err(layout_wrong());
+                }
+                out.push(*code);
+                at = end + 1;
+            }
+            Edit::Del { skip, length } => {
+                let end = take(at, *skip)?;
+                out.extend_from_slice(&oriented[at..end]);
+                at = take(end, *length)?;
+            }
+            Edit::Ins {
+                skip,
+                length,
+                packed,
+            } => {
+                let end = take(at, *skip)?;
+                out.extend_from_slice(&oriented[at..end]);
+                if packed.len() != (*length as usize).div_ceil(4) {
+                    return Err(layout_wrong());
+                }
+                out.extend_from_slice(&unpack_codes(packed, *length as usize));
+                at = end;
+            }
+        }
+    }
+    out.extend_from_slice(&oriented[at..]);
+    Ok(())
+}
+
+/// Representative codes as the member reads them: as they are, or reverse complemented.
+fn orient(bases: &[u8], reverse: bool, out: &mut Vec<u8>) {
+    out.clear();
+    if reverse {
+        out.extend(bases.iter().rev().map(|&code| 3 - code));
+    } else {
+        out.extend_from_slice(bases);
+    }
+}
+
+/// Sorts ranges, drops empty ones and joins those that touch or overlap.
+fn join_ranges(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut joined: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+    for range in ranges.into_iter().filter(|range| !range.is_empty()) {
+        match joined.last_mut() {
+            Some(last) if last.end >= range.start => last.end = last.end.max(range.end),
+            _ => joined.push(range),
+        }
+    }
+    joined
+}
+
+/// Marks a base no block has written yet.
+const UNSET: u8 = 4;
+
+/// Copies the codes of entry positions `start..` that fall inside `range` into `codes`.
+fn copy_overlap(source: &[u8], start: u64, range: &Range<u64>, codes: &mut [u8]) {
+    let from = range.start.max(start);
+    let to = range.end.min(start + source.len() as u64);
+    if from < to {
+        let (a, b) = ((from - start) as usize, (to - start) as usize);
+        let at = (from - range.start) as usize;
+        codes[at..at + b - a].copy_from_slice(&source[a..b]);
+    }
+}
+
+/// The metadata and per-base codes (A for bytes other than A, C, G, T) of one entry.
+fn pack_entry(contigs: EntryContigs<'_>) -> Result<(EntryMeta, Vec<u8>), IndexError> {
+    let mut writer = PackedWriter::new();
+    for &(name, bases) in contigs {
+        writer.add_contig(name, bases)?;
+    }
+    Ok((entry_meta(&writer)?, codes_of(contigs)))
+}
+
+fn entry_meta(writer: &PackedWriter) -> Result<EntryMeta, IndexError> {
+    let mut table = Vec::new();
+    let runs_offset = writer.contig_table().encode(&mut table);
+    let names = zstd::bulk::compress(writer.name_lines(), NAME_LEVEL)?;
+    Ok(EntryMeta {
+        table,
+        runs_offset,
+        names,
+        ..EntryMeta::default()
+    })
+}
+
+fn decode_table(meta: &EntryMeta) -> Result<ContigTable, IndexError> {
+    ContigTable::decode(&meta.table, meta.runs_offset)
+}
+
+fn codes_of(contigs: EntryContigs<'_>) -> Vec<u8> {
+    (contigs.iter())
+        .flat_map(|(_, bases)| bases.iter().map(|&byte| base_code(byte).unwrap_or(0)))
+        .collect()
+}
+
+/// Packs codes four per byte, the first lowest, as packed sequences do.
+fn pack_codes(codes: &[u8]) -> Vec<u8> {
+    (codes.chunks(4))
+        .map(|quad| (quad.iter().enumerate()).fold(0u8, |byte, (at, &c)| byte | c << (2 * at)))
+        .collect()
+}
+
+/// The first `bases` codes of packed bytes.
+fn unpack_codes(packed: &[u8], bases: usize) -> Vec<u8> {
+    let mut codes = Vec::with_capacity(bases);
+    for &byte in packed {
+        for at in 0..4 {
+            if codes.len() < bases {
+                codes.push((byte >> (2 * at)) & 3);
+            }
+        }
+    }
+    codes
+}
+
+fn layout_error(_: postcard::Error) -> IndexError {
+    layout_wrong()
+}
+
+fn layout_wrong() -> IndexError {
+    IndexError::format("cluster sequence layout")
+}
+
+#[cfg(test)]
+#[path = "delta_tests.rs"]
+mod tests;
