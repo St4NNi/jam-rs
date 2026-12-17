@@ -1135,10 +1135,9 @@ fn packed_blocks(bases: &[u8]) -> Vec<Arc<[u8]>> {
         }
     }
     let code = |byte: u8| base_code(byte).unwrap_or(0);
-    packed.extend(
-        (bases[at..].chunks(4))
-            .map(|quad| (quad.iter().enumerate()).fold(0, |byte, (at, &b)| byte | code(b) << (2 * at))),
-    );
+    packed.extend((bases[at..].chunks(4)).map(|quad| {
+        (quad.iter().enumerate()).fold(0, |byte, (at, &b)| byte | code(b) << (2 * at))
+    }));
     (packed.chunks(BLOCK_DATA as usize))
         .map(|data| [data, &crc32fast::hash(data).to_le_bytes()].concat().into())
         .collect()
