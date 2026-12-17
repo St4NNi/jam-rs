@@ -3,7 +3,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::delta::{ClusterSequence, DeltaOptions, EntryContigs, encode_cluster};
+use super::delta::{ClusterSequence, DeltaOptions, EntryContigs, Members, encode_cluster};
 use super::manifest::{ClusterRecord, FileRecord};
 use super::packed::BLOCK_BYTES;
 use super::{AtPath, IndexError};
@@ -162,10 +162,10 @@ pub(crate) fn write_sequence_files(
 
 /// Encodes the cluster of `rep` and `members` into a new file at `path`. Gives its record, placed
 /// at the start of the file until the chunks are written.
-pub(crate) fn write_cluster(
+pub(crate) fn write_cluster<M: Members + ?Sized>(
     path: &Path,
     rep: EntryContigs<'_>,
-    members: &[EntryContigs<'_>],
+    members: &M,
     seeder: &Seeder,
     options: &DeltaOptions,
 ) -> Result<ClusterRecord, IndexError> {
@@ -177,7 +177,7 @@ pub(crate) fn write_cluster(
         offset: 0,
         bytes: encoded.bytes.len() as u64,
         meta_bytes: encoded.stats.directory_bytes,
-        entries: members.len() as u32 + 1,
+        entries: members.count() as u32 + 1,
         sha256: hex::encode(Sha256::digest(&encoded.bytes)),
     })
 }

@@ -6,7 +6,7 @@
 //! The output never depends on the thread count. Entries take their physical order from an
 //! order plan once all are spilled, which the manifest keeps with their input order.
 
-use super::delta::DeltaOptions;
+use super::delta::{BATCH, DeltaOptions, EntryContigs, Members};
 use super::manifest::{
     ClusterRecord, ClusterRef, EntryRecord, FORMAT_VERSION, FileRecord, Manifest, Parameters,
     SequenceRecord, check_names,
@@ -45,9 +45,9 @@ const WAITING_BASES: u64 = 256 << 20;
 const READ_AHEAD: usize = 64;
 /// Files larger than this are not read ahead: their own thread reads them as a stream.
 const READ_AHEAD_BYTES: u64 = 64 << 20;
-/// Bases of the clusters encoded at once, as each holds the bases of its entries as bytes while it
-/// is encoded; a larger cluster is encoded alone.
-const CLUSTER_BASES: u64 = 1 << 30;
+/// Bases that the clusters encoded at once hold as bytes: each reads its representative and one
+/// batch of members at a time. A cluster that holds more is encoded alone.
+const CLUSTER_BASES: u64 = 512 << 20;
 /// Entries of at most this many bases, plasmids and small genomes, are packed; larger ones, such
 /// as metagenome assemblies, keep a file of their own, as do the clusters they lead.
 const SMALL_BASES: u64 = 256_000;
@@ -302,9 +302,7 @@ fn store_sequences(
         let mut bases = 0;
         batch = batch.end..batch.end;
         while batch.end < groups.len() && (batch.is_empty() || bases < CLUSTER_BASES) {
-            bases += (groups[batch.end].iter())
-                .map(|&e| entries[e as usize].bases)
-                .sum::<u64>();
+            bases += held_bases(&groups[batch.end], entries);
             batch.end += 1;
         }
         let order_of = |physical: usize| {
@@ -313,9 +311,10 @@ fn store_sequences(
         };
         let encode = |index: usize| {
             let members = &groups[index];
+            let bases = members.iter().map(|&e| entries[e as usize].bases).sum();
             let path = output.pieces.join(format!("cluster{index}"));
             let paths: (&dyn Fn(usize) -> PathBuf, &ContigOrder<'_>) = (&piece_path, &order_of);
-            let record = encode_members(&path, members, paths, seeder)?;
+            let record = encode_members(&path, (members, bases), paths, seeder)?;
             Ok::<_, IndexError>((record, path, members))
         };
         let encoded = batch
@@ -389,6 +388,14 @@ fn store_sequences(
     })
 }
 
+/// The bases that the encode of `group` holds at most: its representative and its largest batch
+/// of members.
+fn held_bases(group: &[u32], entries: &[EntryRecord]) -> u64 {
+    let mut sizes: Vec<u64> = group.iter().map(|&e| entries[e as usize].bases).collect();
+    sizes[1..].sort_unstable_by(|a, b| b.cmp(a));
+    sizes.iter().take(BATCH + 1).sum()
+}
+
 /// The entries that each cluster file stores, the representative first: every cluster of `plan`,
 /// where runs of small clusters and singletons that follow each other form packs of at most
 /// `PACK_BASES` and `PACK_ENTRIES`, so they share one reference and pay no padding each.
@@ -420,32 +427,66 @@ type ContigOrder<'a> = dyn Fn(usize) -> Option<&'a [u32]> + 'a;
 
 /// Encodes the cluster of `members`, the representative first, into a cluster file at `path`
 /// from their packed sequences of Pass 1, so no input is read again, and removes these. Each
-/// member stores its contigs in the order that `order_of` gives.
+/// member stores its contigs in the order that `order_of` gives; `bases` are those of all.
 fn encode_members<'a>(
     path: &Path,
-    members: &[u32],
+    (members, bases): (&[u32], u64),
     (piece_path, order_of): (&dyn Fn(usize) -> PathBuf, &ContigOrder<'a>),
     seeder: &Seeder,
 ) -> Result<ClusterRecord, IndexError> {
     let paths: Vec<PathBuf> = members.iter().map(|&e| piece_path(e as usize)).collect();
-    let read = (paths.par_iter())
-        .map(|path| PieceContigs::read(path))
-        .collect::<Result<Vec<_>, _>>()?;
-    let views: Vec<Vec<(&[u8], &[u8])>> = (read.iter().zip(members))
-        .map(|(piece, &entry)| {
-            let contigs = piece.contigs();
-            match order_of(entry as usize) {
-                Some(order) => order.iter().map(|&at| contigs[at as usize]).collect(),
-                None => contigs,
-            }
-        })
-        .collect();
-    let others: Vec<&[(&[u8], &[u8])]> = views[1..].iter().map(Vec::as_slice).collect();
-    let record = write_cluster(path, &views[0], &others, seeder, &DeltaOptions::default())?;
+    let orders: Vec<_> = members.iter().map(|&e| order_of(e as usize)).collect();
+    let rep = PieceContigs::read(&paths[0])?;
+    let rep_bases = rep.bases.len() as u64;
+    let others = PieceMembers {
+        paths: &paths[1..],
+        orders: &orders[1..],
+        bases: bases - rep_bases,
+    };
+    let view = ordered(rep.contigs(), orders[0]);
+    let record = write_cluster(path, &view, &others, seeder, &DeltaOptions::default())?;
     for piece in &paths {
         std::fs::remove_file(piece).at(piece)?;
     }
     Ok(record)
+}
+
+/// The contigs of an entry in the stored `order`, when they move.
+fn ordered<'a>(
+    contigs: Vec<(&'a [u8], &'a [u8])>,
+    order: Option<&[u32]>,
+) -> Vec<(&'a [u8], &'a [u8])> {
+    match order {
+        Some(order) => order.iter().map(|&at| contigs[at as usize]).collect(),
+        None => contigs,
+    }
+}
+
+/// The members of a cluster after its representative, read from their packed sequences of
+/// Pass 1 when the encode asks for them, with their stored contig orders and their bases.
+struct PieceMembers<'a> {
+    paths: &'a [PathBuf],
+    orders: &'a [Option<&'a [u32]>],
+    bases: u64,
+}
+
+impl Members for PieceMembers<'_> {
+    fn count(&self) -> usize {
+        self.paths.len()
+    }
+
+    fn bases(&self) -> u64 {
+        self.bases
+    }
+
+    fn with_member<T>(
+        &self,
+        index: usize,
+        visit: impl FnOnce(EntryContigs<'_>) -> Result<T, IndexError>,
+    ) -> Result<T, IndexError> {
+        let piece = PieceContigs::read(&self.paths[index])?;
+        visit(&ordered(piece.contigs(), self.orders[index]))
+    }
 }
 
 /// The contig ranges of the packed sequence that Pass 1 wrote for an entry at `path`.

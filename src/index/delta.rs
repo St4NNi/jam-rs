@@ -48,7 +48,7 @@ const LEFT_EDGE: u8 = 2;
 const RIGHT_EDGE: u8 = 4;
 /// Members mapped at once on all threads against one state of the shared reference. A fixed
 /// count keeps the output independent of the thread count.
-const BATCH: usize = 32;
+pub(crate) const BATCH: usize = 32;
 /// The smallest tile of a short representative, in bases.
 const MIN_TILE: u32 = 4_096;
 /// Bytes of decoded tiles and slices that all clusters of a process keep: hot reads of a cluster
@@ -104,6 +104,42 @@ impl DeltaOptions {
 /// The contigs of one entry, each a name and its bases.
 pub(crate) type EntryContigs<'a> = &'a [(&'a [u8], &'a [u8])];
 
+/// The members of a cluster after its representative, read when an encode needs them: a batch
+/// at a time while it maps them and once more for their literal spans, so it never holds the
+/// bases of all of them.
+pub(crate) trait Members: Sync {
+    /// Members of the cluster after its representative.
+    fn count(&self) -> usize;
+    /// Bases of all members.
+    fn bases(&self) -> u64;
+    /// Calls `visit` with the contigs of member `index`.
+    fn with_member<T>(
+        &self,
+        index: usize,
+        visit: impl FnOnce(EntryContigs<'_>) -> Result<T, IndexError>,
+    ) -> Result<T, IndexError>;
+}
+
+impl Members for [EntryContigs<'_>] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn bases(&self) -> u64 {
+        (self.iter().flat_map(|contigs| contigs.iter()))
+            .map(|(_, bases)| bases.len() as u64)
+            .sum()
+    }
+
+    fn with_member<T>(
+        &self,
+        index: usize,
+        visit: impl FnOnce(EntryContigs<'_>) -> Result<T, IndexError>,
+    ) -> Result<T, IndexError> {
+        visit(self[index])
+    }
+}
+
 /// A cluster file and what its bytes hold.
 pub(crate) struct EncodedCluster {
     pub bytes: Vec<u8>,
@@ -130,30 +166,28 @@ pub(crate) struct ClusterStats {
 /// Encodes a cluster: the representative `rep` (entry 0) opens the shared reference, and each of
 /// `members` (entry 1 on) is stored as edit pieces against it. Member stretches that map nowhere
 /// join the reference for later members. Every piece is rebuilt and compared before it is kept.
-pub(crate) fn encode_cluster(
+pub(crate) fn encode_cluster<M: Members + ?Sized>(
     rep: EntryContigs<'_>,
-    members: &[EntryContigs<'_>],
+    members: &M,
     seeder: &Seeder,
     options: &DeltaOptions,
 ) -> Result<EncodedCluster, IndexError> {
     options.validate()?;
     let rep_meta = pack_meta(rep)?;
-    let bases = (members.iter().flat_map(|contigs| contigs.iter()))
-        .map(|(_, bases)| bases.len() as u64)
-        .sum::<u64>();
-    let tile = options.tile_for(decode_table(&rep_meta)?.bases() + bases);
+    let tile = options.tile_for(decode_table(&rep_meta)?.bases() + members.bases());
     let mut reference = Reference::new(rep, seeder)?;
     let rep_bases = reference.length();
-    let mut drafts: Vec<Draft> = Vec::with_capacity(members.len());
-    for batch in members.chunks(BATCH) {
-        let first = drafts.len() as u32 + 1;
+    let count = members.count();
+    let mut drafts: Vec<Draft> = Vec::with_capacity(count);
+    for first in (0..count).step_by(BATCH) {
         let mapper = Mapper {
             reference: &reference,
             seeder,
             tile,
         };
-        let mapped = (batch.par_iter().enumerate())
-            .map(|(at, &member)| mapper.member(member, first + at as u32))
+        let mapped = (first..(first + BATCH).min(count))
+            .into_par_iter()
+            .map(|at| members.with_member(at, |contigs| mapper.member(contigs, at as u32 + 1)))
             .collect::<Result<Vec<_>, _>>()?;
         let mut fresh = Reference::after(&reference);
         for mut draft in mapped {
@@ -164,7 +198,7 @@ pub(crate) fn encode_cluster(
     }
     let tiles = reference.length().div_ceil(tile) as usize;
     let group = options.group as usize;
-    let groups = members.len().div_ceil(group);
+    let groups = count.div_ceil(group);
     let mut slices: Vec<Vec<(usize, usize)>> = vec![Vec::new(); tiles * groups];
     for (index, draft) in drafts.iter().enumerate() {
         for (at, piece) in draft.pieces.iter().enumerate() {
@@ -190,8 +224,8 @@ pub(crate) fn encode_cluster(
             encode_tile(codes, &mut block).map(|()| block)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let finished = (drafts.par_iter_mut().zip(members.par_iter()))
-        .map(|(draft, member)| draft.finish(member, tile))
+    let finished = (drafts.par_iter_mut().enumerate())
+        .map(|(at, draft)| members.with_member(at, |contigs| draft.finish(contigs, tile)))
         .collect::<Result<Vec<_>, _>>()?;
     let mut stats = ClusterStats {
         novel_bases: reference.length() - rep_bases,

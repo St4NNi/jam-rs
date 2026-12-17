@@ -28,7 +28,7 @@ fn round_trip(rep: &Entry, members: &[Entry], options: &DeltaOptions) -> Cluster
     let rep_view = borrowed(rep);
     let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
     let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
-    let encoded = encode_cluster(&rep_view, &member_views, &seeder(), options).unwrap();
+    let encoded = encode_cluster(&rep_view, &member_views[..], &seeder(), options).unwrap();
     let total = encoded.bytes.len() as u64;
     let stats = encoded.stats;
     let parts = stats.directory_bytes + stats.rep_bytes + stats.slice_bytes + stats.literal_bytes;
@@ -312,7 +312,7 @@ fn short_windows_few_tiles() {
     let stats = round_trip(&rep, &members, &literal);
     let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
     let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
-    let encoded = encode_cluster(&borrowed(&rep), &member_views, &seeder(), &literal).unwrap();
+    let encoded = encode_cluster(&borrowed(&rep), &member_views[..], &seeder(), &literal).unwrap();
     let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
     let (mut windows, mut tiles) = (0, 0);
     for entry in 1..=16 {
@@ -345,7 +345,7 @@ fn damage_detected() {
     let member = one_contig("member", member);
     let (rep_view, member_view) = (borrowed(&rep), borrowed(&member));
     let options = DeltaOptions::default();
-    let encoded = encode_cluster(&rep_view, &[&member_view], &seeder(), &options).unwrap();
+    let encoded = encode_cluster(&rep_view, &[&member_view[..]][..], &seeder(), &options).unwrap();
     let mut bytes = encoded.bytes;
     let at = encoded.stats.directory_bytes as usize + 100;
     bytes[at] ^= 1;
@@ -353,7 +353,7 @@ fn damage_detected() {
     let mut out = Vec::new();
     let error = cluster.read(1, 0, 0..1_000, &mut out).unwrap_err();
     assert!(matches!(error, IndexError::Checksum(_)), "{error}");
-    let mut header = encode_cluster(&rep_view, &[], &seeder(), &options)
+    let mut header = encode_cluster(&rep_view, &[][..], &seeder(), &options)
         .unwrap()
         .bytes;
     header[40] ^= 1;
@@ -402,7 +402,7 @@ fn sparse_dense_reads() {
     let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
     let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
     let options = DeltaOptions::default();
-    let encoded = encode_cluster(&rep_view, &member_views, &seeder(), &options).unwrap();
+    let encoded = encode_cluster(&rep_view, &member_views[..], &seeder(), &options).unwrap();
     let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
     let locus = 70_000..71_000;
     let bytes = |ranges: &[Range<u64>]| ranges.iter().map(|r| r.end - r.start).sum::<u64>();
@@ -476,7 +476,7 @@ fn plan_past_end() {
     let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
     let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
     let options = DeltaOptions::default();
-    let encoded = encode_cluster(&rep_view, &member_views, &seeder(), &options).unwrap();
+    let encoded = encode_cluster(&rep_view, &member_views[..], &seeder(), &options).unwrap();
     let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
     for entry in 0..2 {
         let whole = cluster.plan_reads(&[(entry, 0..60_000)]);
@@ -521,7 +521,7 @@ fn multiple_literals(min_novel: u32) {
     let rep_view = borrowed(&rep);
     let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
     let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
-    let encoded = encode_cluster(&rep_view, &member_views, &seeder(), &options).unwrap();
+    let encoded = encode_cluster(&rep_view, &member_views[..], &seeder(), &options).unwrap();
     let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
     let mut out = Vec::new();
     let joined: Vec<u8> = draft.iter().flat_map(|(_, bases)| bases.clone()).collect();
@@ -632,7 +632,7 @@ fn exact_spans_copy() {
     let rep_view = borrowed(&rep);
     let views: Vec<Vec<(&[u8], &[u8])>> = members.iter().map(borrowed).collect();
     let member_views: Vec<EntryContigs<'_>> = views.iter().map(Vec::as_slice).collect();
-    let encoded = encode_cluster(&rep_view, &member_views, &seeder(), &options).unwrap();
+    let encoded = encode_cluster(&rep_view, &member_views[..], &seeder(), &options).unwrap();
     let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
     let span = |entry: usize, range: Range<u64>| cluster.exact_span(entry, range).unwrap();
     let forward = |start, end| {
