@@ -201,29 +201,23 @@ fn operon_drafts(count: usize, length: usize) -> (Vec<Vec<Vec<u8>>>, Vec<u8>) {
     (entries, operon)
 }
 
-/// The events of a search by entry name with entry ids cleared, the seconds it took and the
-/// reuse counts.
-fn named_search(shard: &Shard, query: &[u8]) -> (BTreeMap<String, Vec<String>>, f64, ReuseCounts) {
+/// The reported alignments of a search by entry name (with contigs by name), the seconds it took
+/// and the reuse counts.
+fn named_search(shard: &Shard, query: &[u8]) -> (BTreeMap<String, String>, f64, ReuseCounts) {
+    use crate::report::DecisionRecord;
     let searcher = Searcher::new(shard).unwrap();
     let started = std::time::Instant::now();
     let (_, events) = search_with(&searcher, query, false, &search_config(4), false);
     let seconds = started.elapsed().as_secs_f64();
     let mut named = BTreeMap::new();
     for (entry, list) in events {
-        let texts = (list.into_iter())
-            .map(|mut event| {
-                match &mut event {
-                    EntryEvent::Possible { entry, .. }
-                    | EntryEvent::Dropped { entry, .. }
-                    | EntryEvent::Unfinished { entry, .. } => *entry = 0,
-                    EntryEvent::Located(located, _) => located.entry = 0,
-                    EntryEvent::Confirmed { aligned, .. } => aligned.entry = 0,
-                }
-                format!("{event:?}")
-            })
-            .collect::<Vec<String>>();
-        let name = shard.manifest().entries[entry as usize].name.clone();
-        named.insert(name, texts);
+        for event in list {
+            if let EntryEvent::Confirmed { aligned, contigs } = event {
+                let record = DecisionRecord::new(&aligned.decision, &contigs).unwrap();
+                let name = shard.manifest().entries[entry as usize].name.clone();
+                named.insert(name, format!("{record:?}"));
+            }
+        }
     }
     (named, seconds, searcher.reuse_counts())
 }
@@ -261,9 +255,7 @@ fn drafts_compare(count: usize, length: usize) {
             plain = plain.min(named_search(&input_shard, &query).1);
             clustered = clustered.min(named_search(&Shard::open(&similar).unwrap(), &query).1);
         }
-        let found = (events.values())
-            .filter(|list| (list.iter()).any(|text| text.starts_with("Confirmed")))
-            .count();
+        let found = events.len();
         eprintln!(
             "operon search: input order {plain:.3} s {plain_counts:?}, clustered {clustered:.3} \
              s {counts:?}, {found} confirmed"
