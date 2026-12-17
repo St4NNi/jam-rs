@@ -10,6 +10,7 @@ use super::delta::{ClusterSequence, ExactKey};
 use crate::seeds::base_code;
 use crate::storage::{ReadAt, ReadCost, will_need_ranges};
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -262,6 +263,51 @@ const BLOCK_LEVEL: i32 = 3;
 /// Zstd must save at least 1/16 of a block, as random bases do not compress and decoding costs.
 const BLOCK_SAVING: usize = 16;
 
+/// Tag of a stored tile that holds the zstd frame of one code per base. It sees repeats at every
+/// offset, where packed bytes show one in four, but costs more on unique bases.
+const BLOCK_CODES: u8 = 2;
+
+/// Appends one stored tile of `codes`, one code per base: the smallest of their packed bytes,
+/// the zstd frame of these and the zstd frame of the codes, so unique bases cost 2 bits each.
+pub(crate) fn encode_tile(codes: &[u8], out: &mut Vec<u8>) -> Result<(), IndexError> {
+    let start = out.len();
+    encode_block(&pack_codes(codes), out)?;
+    let frame = zstd::bulk::compress(codes, BLOCK_LEVEL)?;
+    if frame.len() + 5 < out.len() - start {
+        out.truncate(start);
+        out.extend_from_slice(&frame);
+        out.push(BLOCK_CODES);
+        let crc = crc32fast::hash(&out[start..]);
+        out.extend_from_slice(&crc.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// The packed bytes of a stored tile of `bases` bases after checking its CRC-32.
+pub(crate) fn decode_tile(stored: &[u8], bases: usize) -> Result<Cow<'_, [u8]>, IndexError> {
+    let tag = stored.len().checked_sub(5).map(|at| stored[at]);
+    if tag != Some(BLOCK_CODES) {
+        return decode_block(stored, bases.div_ceil(4));
+    }
+    let (body, crc) = stored.split_at(stored.len() - 4);
+    if u32_at(crc, 0) != Some(crc32fast::hash(body)) {
+        return Err(IndexError::Checksum("stored block".into()));
+    }
+    let codes = zstd::bulk::decompress(&body[..body.len() - 1], bases)
+        .map_err(|_| IndexError::format("stored block"))?;
+    if codes.len() != bases || codes.iter().any(|&code| code > 3) {
+        return Err(IndexError::format("stored block"));
+    }
+    Ok(pack_codes(&codes).into())
+}
+
+/// Packs codes four per byte, the first lowest, as packed sequences do.
+pub(crate) fn pack_codes(codes: &[u8]) -> Vec<u8> {
+    (codes.chunks(4))
+        .map(|quad| (quad.iter().enumerate()).fold(0u8, |byte, (at, &c)| byte | c << (2 * at)))
+        .collect()
+}
+
 /// Appends one stored block of the split-tile layout: the smaller of `bytes` and their zstd
 /// frame, a tag byte, then the CRC-32 of both. Raw blocks keep their bytes at offset 0.
 pub(crate) fn encode_block(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), IndexError> {
@@ -281,10 +327,7 @@ pub(crate) fn encode_block(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), IndexE
 
 /// The bytes of one stored block after checking its CRC-32: borrowed when raw, else decoded
 /// into at most `limit` bytes.
-pub(crate) fn decode_block(
-    stored: &[u8],
-    limit: usize,
-) -> Result<std::borrow::Cow<'_, [u8]>, IndexError> {
+pub(crate) fn decode_block(stored: &[u8], limit: usize) -> Result<Cow<'_, [u8]>, IndexError> {
     let damaged = || IndexError::Checksum("stored block".into());
     let (body, crc) = stored.split_at(stored.len().checked_sub(4).ok_or_else(damaged)?);
     if u32_at(crc, 0) != Some(crc32fast::hash(body)) {
@@ -762,7 +805,14 @@ impl PackedSequence {
         if self.table.runs_in(absolute.clone()).next().is_some() {
             return None;
         }
-        if self.cluster.is_some() {
+        if let Some(member) = &self.cluster {
+            // A small entry lends the cached blocks of its whole bases, unpacked once.
+            if let Some(whole) = member.cluster.whole_blocks(member.local).ok()? {
+                let frame = 4 * BLOCK_DATA;
+                let (first, last) = (absolute.start / frame, (absolute.end - 1) / frame);
+                let blocks = whole.get(first as usize..=last as usize)?.to_vec();
+                return Some(visit(absolute.start % frame, PackedSpan::Cached(blocks)));
+            }
             let mut bases = Vec::new();
             self.read_bases(absolute, &mut bases).ok()?;
             return Some(visit(0, PackedSpan::Cached(packed_blocks(&bases))));
@@ -1120,7 +1170,7 @@ fn read_cold(blocks: &mut [ColdBlock<'_>]) -> Result<(), IndexError> {
 
 /// Bases packed four per byte (other bytes as A) into blocks of a packed sequence, each with its
 /// CRC-32, so a cluster entry lends its windows to the same 2-bit comparisons.
-fn packed_blocks(bases: &[u8]) -> Vec<Arc<[u8]>> {
+pub(crate) fn packed_blocks(bases: &[u8]) -> Vec<Arc<[u8]>> {
     let mut packed = Vec::with_capacity(bases.len().div_ceil(4));
     let mut at = 0;
     #[cfg(target_arch = "x86_64")]
@@ -1312,6 +1362,21 @@ fn verify_blocks(bytes: &[u8]) -> Result<(), IndexError> {
         }
     }
     Ok(())
+}
+
+/// Appends bases `range` as ASCII from the blocks of a packed sequence that start at base 0,
+/// each with its CRC-32.
+pub(crate) fn unpack_blocks(blocks: &[Arc<[u8]>], range: Range<u64>, out: &mut Vec<u8>) {
+    let frame = 4 * BLOCK_DATA;
+    for at in range.start / frame..range.end.div_ceil(frame) {
+        let Some(block) = blocks.get(at as usize) else {
+            return;
+        };
+        let data = &block[..block.len().saturating_sub(4)];
+        let first = at * BLOCK_DATA;
+        let end = (4 * (first + data.len() as u64)).min(range.end);
+        unpack_2bit_slice(data, first, range.start.max(4 * first)..end, out);
+    }
 }
 
 fn unpack_stored_bytes(

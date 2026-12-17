@@ -254,6 +254,28 @@ fn singleton_tiles_compact() {
     assert!(low.rep_bytes * 10 < raw, "{low:?}");
 }
 
+/// A pack of 128 unrelated plasmids of 10 kb keeps their bases at 2 bits each, its directory
+/// and slices under 2% of these, and its tiles at full size.
+#[test]
+fn pack_directory_lean() {
+    let mut random = rng(23);
+    let plasmids: Vec<Entry> = (0..128)
+        .map(|at| {
+            let name = format!("NZ_CP{:06}.1", 120_000 + at);
+            one_contig(&name, random_bases(&mut random, 10_000))
+        })
+        .collect();
+    let stats = round_trip(&plasmids[0], &plasmids[1..], &DeltaOptions::default());
+    let packed = 128 * 10_000 / 4;
+    eprintln!("{stats:?}");
+    assert!(stats.rep_bytes <= packed + 5 * 40, "{stats:?}");
+    assert!(
+        (stats.directory_bytes + stats.slice_bytes) * 50 < packed,
+        "{stats:?}"
+    );
+    assert_eq!(stats.novel_bases, 127 * 10_000);
+}
+
 #[test]
 fn damage_detected() {
     let rep_bases = representative(12, 60_000);

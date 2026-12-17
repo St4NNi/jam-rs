@@ -832,3 +832,50 @@ fn stored_blocks_choose() {
     ));
     assert!(decode_block(&[1, 2], 8_192).is_err());
 }
+
+/// Tiles keep the smallest of their packed bytes, the zstd frame of these and the zstd frame of
+/// their codes: random bases stay raw, a repeat of odd period takes the codes frame, both read
+/// back, and a codes frame rejects damage, other sizes and bad codes.
+#[test]
+fn tile_codecs_smallest() {
+    let mut random = rng(37);
+    let random_codes: Vec<u8> = (0..32_768).map(|_| random.random_range(0..4u8)).collect();
+    let unit: Vec<u8> = (0..1_001).map(|_| random.random_range(0..4u8)).collect();
+    let repeated: Vec<u8> = unit.iter().cycle().take(32_765).copied().collect();
+    let tag = |stored: &[u8]| stored[stored.len() - 5];
+    let mut raw = Vec::new();
+    encode_tile(&random_codes, &mut raw).unwrap();
+    assert_eq!((raw.len(), tag(&raw)), (8_192 + 5, BLOCK_RAW));
+    assert_eq!(
+        decode_tile(&raw, 32_768).unwrap(),
+        pack_codes(&random_codes)
+    );
+    let mut framed = Vec::new();
+    encode_tile(&repeated, &mut framed).unwrap();
+    let mut packed_frame = Vec::new();
+    encode_block(&pack_codes(&repeated), &mut packed_frame).unwrap();
+    assert_eq!(tag(&framed), BLOCK_CODES);
+    assert!(
+        framed.len() < packed_frame.len(),
+        "{} {}",
+        framed.len(),
+        packed_frame.len()
+    );
+    assert_eq!(decode_tile(&framed, 32_765).unwrap(), pack_codes(&repeated));
+    assert!(decode_tile(&framed, 32_764).is_err());
+    assert!(
+        decode_block(&framed, 8_192).is_err(),
+        "older readers refuse it"
+    );
+    let mut damaged = framed.clone();
+    damaged[3] ^= 1;
+    assert!(matches!(
+        decode_tile(&damaged, 32_765),
+        Err(IndexError::Checksum(_))
+    ));
+    let mut bad = zstd::bulk::compress(&[0, 1, 4, 2], 3).unwrap();
+    bad.push(BLOCK_CODES);
+    let crc = crc32fast::hash(&bad);
+    bad.extend_from_slice(&crc.to_le_bytes());
+    assert!(matches!(decode_tile(&bad, 4), Err(IndexError::Format(_))));
+}

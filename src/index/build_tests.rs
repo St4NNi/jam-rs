@@ -167,8 +167,9 @@ fn names_of(indexes: &[usize]) -> Vec<String> {
     names
 }
 
-/// Builds in input and in similarity order agree on every entry, search and screen, while the
-/// clusters make the sequence file far smaller and the color sets smaller.
+/// Builds in input and in similarity order agree on every entry, search and screen, while one
+/// pack of the clusters and the unrelated genomes makes the sequence file far smaller and the
+/// color sets smaller.
 #[test]
 fn clustered_search_parity() {
     let directory = tempfile::tempdir().unwrap();
@@ -178,15 +179,10 @@ fn clustered_search_parity() {
     let similar = built(directory.path(), "similar", &inputs, EntryOrder::Similarity);
     let manifest = similar.manifest();
     assert!(input.manifest().clusters.is_empty());
-    assert_eq!(manifest.clusters.len(), 3);
-    assert!(
-        manifest
-            .clusters
-            .iter()
-            .all(|cluster| cluster.entries == 10)
-    );
+    assert_eq!(manifest.clusters.len(), 1);
+    assert_eq!(manifest.clusters[0].entries, 35);
     let stats = similar.stats();
-    assert_eq!((stats.clusters, stats.clustered_entries), (3, 30));
+    assert_eq!((stats.clusters, stats.clustered_entries), (1, 35));
     let clusters: u64 = manifest.clusters.iter().map(|c| c.bytes).sum();
     assert_eq!(stats.delta_bytes, clusters);
     let file_bytes = |shard: &Shard, name: &str| {
@@ -226,33 +222,45 @@ fn clustered_search_parity() {
         assert!(named_events(&[&similar], query) == events);
     }
     // An assembly that holds one member of cluster 0 and one unrelated genome.
-    let mut fasta = Vec::new();
     let held = [data.members[0][3], 4];
-    for (at, contig) in held.iter().flat_map(|&e| &data.entries[e]).enumerate() {
+    let assembly = write_assembly(
+        directory.path(),
+        held.iter().flat_map(|&e| &data.entries[e]),
+    );
+    let screen = screened(&input, &assembly);
+    assert!(screen.0.iter().any(|report| report.contains("entry4/")));
+    let member = format!("entry{}/", data.members[0][3]);
+    assert!(screen.0.iter().any(|report| report.contains(&member)));
+    assert!(screened(&similar, &assembly) == screen);
+}
+
+/// Writes `directory/assembly.fa` of these contigs, named `assembly_{index}`.
+fn write_assembly<'a>(directory: &Path, contigs: impl Iterator<Item = &'a Vec<u8>>) -> PathBuf {
+    let mut fasta = Vec::new();
+    for (at, contig) in contigs.enumerate() {
         fasta.extend(format!(">assembly_{at}\n").bytes());
         fasta.extend_from_slice(contig);
         fasta.push(b'\n');
     }
-    let assembly = directory.path().join("assembly.fa");
+    let assembly = directory.join("assembly.fa");
     std::fs::write(&assembly, fasta).unwrap();
-    let screened = |shard: &Shard| {
-        let screener = Screener::new(shard, ScreenConfig::default()).unwrap();
-        let mut reported = Vec::new();
-        let summary = screener
-            .screen_assembly(&assembly, "assembly", no_stop(), &mut |report| {
-                reported.push(format!("{report:?}"));
-                Ok(())
-            })
-            .unwrap();
-        reported.sort();
-        let counts = (summary.surveyed_entries, summary.reported_entries);
-        (reported, counts, summary.fragments, summary.alignments)
-    };
-    let screen = screened(&input);
-    assert!(screen.0.iter().any(|report| report.contains("entry4/")));
-    let member = format!("entry{}/", data.members[0][3]);
-    assert!(screen.0.iter().any(|report| report.contains(&member)));
-    assert!(screened(&similar) == screen);
+    assembly
+}
+
+/// The sorted reports of a screen of `assembly` against `shard`, with its entry counts,
+/// fragments and alignments.
+fn screened(shard: &Shard, assembly: &Path) -> (Vec<String>, (u64, u64), u64, u64) {
+    let screener = Screener::new(shard, ScreenConfig::default()).unwrap();
+    let mut reported = Vec::new();
+    let summary = screener
+        .screen_assembly(assembly, "assembly", no_stop(), &mut |report| {
+            reported.push(format!("{report:?}"));
+            Ok(())
+        })
+        .unwrap();
+    reported.sort();
+    let counts = (summary.surveyed_entries, summary.reported_entries);
+    (reported, counts, summary.fragments, summary.alignments)
 }
 
 /// Reshards of a clustered shard, pointing into its sequence file or copying the clusters of
@@ -301,7 +309,7 @@ fn clustered_reshard_exact() {
     }
 }
 
-/// Warmed pins of named entries pin a cluster once for all its members, pins of all packed
+/// Warmed pins of named entries pin their pack once for all its members, pins of all packed
 /// sequences cover the whole sequence file, and entries read exactly from either.
 #[test]
 fn clustered_warm_exact() {
@@ -319,19 +327,22 @@ fn clustered_warm_exact() {
     let [first, second] = [data.members[1][0], data.members[1][7]].map(|at| format!("entry{at}"));
     let named = Part::Packed(Some(vec![first, second, "entry4".into()]));
     let file = &similar.manifest().sequence_files[0];
-    for (parts, packed_pins) in [
-        (vec![Part::Sketch, named], 2),
-        (vec![Part::Packed(None)], 1),
-    ] {
-        let cache = directory.path().join(format!("cache-{packed_pins}"));
+    for (index, (parts, whole)) in [
+        (vec![Part::Sketch, named], false),
+        (vec![Part::Packed(None)], true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cache = directory.path().join(format!("cache-{index}"));
         let plan = Plan::choose(&head, 1 << 30, 1 << 30, &parts).unwrap();
         let pins: Vec<_> = plan
             .pins
             .iter()
             .filter(|pin| pin.part == "packed")
             .collect();
-        assert_eq!(pins.len(), packed_pins);
-        if packed_pins == 1 {
+        assert_eq!(pins.len(), 1);
+        if whole {
             assert_eq!(
                 (pins[0].start, pins[0].end, &pins[0].meta),
                 (0, file.bytes, &None)
@@ -544,4 +555,185 @@ fn shuffled_drafts_shrink() {
             "lineage {lineage}"
         );
     }
+}
+
+/// Mosaic plasmids of `families` backbones: each joins a backbone of its family with SNPs to one
+/// to three cassettes and up to two insertion elements, each in either strand, and bases of its
+/// own, rotated at random; one in eight is unrelated to all others.
+fn mosaic_plasmids(count: usize, families: usize) -> Vec<Vec<Vec<u8>>> {
+    let mut random = rng(0x9a5d);
+    let mut pool = |count: usize, sizes: Range<usize>| -> Vec<Vec<u8>> {
+        (0..count)
+            .map(|_| {
+                let size = random.random_range(sizes.clone());
+                random_bases(&mut random, size)
+            })
+            .collect()
+    };
+    let backbones = pool(families, 3_000..10_000);
+    let cassettes = pool(families * 3 / 4, 2_000..8_000);
+    let elements = pool(4, 800..1_500);
+    let mut random = rng(0x9a5e);
+    let oriented = |bases: &[u8], random: &mut rand::rngs::StdRng| match random.random::<bool>() {
+        true => reverse_complement(bases),
+        false => bases.to_vec(),
+    };
+    (0..count)
+        .map(|_| {
+            if random.random_range(0..8) == 0 {
+                let size = random.random_range(5_000..30_000);
+                return vec![random_bases(&mut random, size)];
+            }
+            let backbone = &backbones[random.random_range(0..backbones.len())];
+            let mut parts = vec![with_substitutions(&mut random, backbone, 0.995)];
+            for _ in 0..random.random_range(1..4) {
+                let cassette = &cassettes[random.random_range(0..cassettes.len())];
+                parts.push(oriented(cassette, &mut random));
+            }
+            for _ in 0..random.random_range(0..3) {
+                let element = &elements[random.random_range(0..elements.len())];
+                parts.push(oriented(element, &mut random));
+            }
+            if random.random::<bool>() {
+                let size = random.random_range(200..3_000);
+                parts.push(random_bases(&mut random, size));
+            }
+            for at in (1..parts.len()).rev() {
+                parts.swap(at, random.random_range(0..=at));
+            }
+            let mut plasmid = parts.concat();
+            let turn = random.random_range(0..plasmid.len());
+            plasmid.rotate_left(turn);
+            vec![plasmid]
+        })
+        .collect()
+}
+
+/// The bytes of the sequence files of a shard.
+fn sequence_bytes(shard: &Shard) -> u64 {
+    let files = shard.manifest().sequence_files.iter();
+    files.map(|file| file.bytes).sum()
+}
+
+/// Mosaic plasmids, two in five of them without a cluster, pack in similarity order into files
+/// that share their backbones, cassettes and elements: the sequence file shrinks at least twice
+/// against the input order, while entries, searches, a screen and reshards stay exact.
+#[test]
+fn mosaic_packs_shrink() {
+    let directory = tempfile::tempdir().unwrap();
+    let entries = mosaic_plasmids(500, 200);
+    let inputs = write_entries(directory.path(), &entries);
+    let input = built(directory.path(), "input", &inputs, EntryOrder::Input);
+    let similar = built(directory.path(), "similar", &inputs, EntryOrder::Similarity);
+    let (input_bytes, similar_bytes) = (sequence_bytes(&input), sequence_bytes(&similar));
+    let stats = similar.stats();
+    eprintln!(
+        "jamseq {input_bytes} -> {similar_bytes} bytes ({:.2}x), {} packs of {} entries",
+        input_bytes as f64 / similar_bytes as f64,
+        stats.clusters,
+        stats.clustered_entries
+    );
+    assert!(similar_bytes * 2 <= input_bytes);
+    assert_eq!(stats.clustered_entries, 500);
+    assert_eq!(stats.packed_bytes, stats.delta_bytes);
+    assert_exact(&[&input], &entries);
+    assert_exact(&[&similar], &entries);
+    let mut random = rng(0x9a5f);
+    let mut queries: Vec<Vec<u8>> = (0..4)
+        .map(|at| {
+            let plasmid = &entries[at * 97][0];
+            let start = random.random_range(0..plasmid.len() - 2_000);
+            plasmid[start..start + 2_000].to_vec()
+        })
+        .collect();
+    queries[1] = reverse_complement(&queries[1]);
+    queries.push(random_bases(&mut random, 2_000));
+    let expected: Vec<_> = (queries.iter())
+        .map(|query| named_events(&[&input], query))
+        .collect();
+    assert!(
+        expected[..4]
+            .iter()
+            .all(|events| !confirmed(events).is_empty())
+    );
+    for (query, events) in queries.iter().zip(&expected) {
+        assert!(named_events(&[&similar], query) == *events);
+    }
+    let held = [
+        &entries[10][0],
+        &entries[250][0],
+        &random_bases(&mut random, 40_000),
+    ];
+    let assembly = write_assembly(directory.path(), held.into_iter());
+    let screen = screened(&input, &assembly);
+    assert!(screen.1.1 >= 2, "{:?}", screen.1);
+    assert!(screened(&similar, &assembly) == screen);
+    let source = directory.path().join("similar.jam");
+    for (parts, copy_sequences) in [(3, false), (1, true)] {
+        let output = directory.path().join(format!("split-{parts}"));
+        let options = ReshardOptions {
+            split: Split::Shards(parts),
+            copy_sequences,
+            threads: 2,
+            temporary_directory: directory.path().to_path_buf(),
+        };
+        let index = reshard(std::slice::from_ref(&source), &output, &options).unwrap();
+        let shards: Vec<Shard> = (index.shards.iter())
+            .map(|record| Shard::open(&output.join(&record.file)).unwrap())
+            .collect();
+        let shards: Vec<&Shard> = shards.iter().collect();
+        shards.iter().for_each(|shard| shard.verify().unwrap());
+        assert_exact(&shards, &entries);
+        for (query, events) in queries.iter().zip(&expected) {
+            assert!(named_events(&shards, query) == *events, "{parts} parts");
+        }
+        if let [whole] = shards[..] {
+            assert!(screened(whole, &assembly) == screen);
+        }
+    }
+}
+
+/// Prints the sequence bytes of mosaic plasmids in input and in similarity order, of
+/// `MOSAIC_COUNT` plasmids of `MOSAIC_FAMILIES` backbones.
+#[test]
+#[ignore = "benchmark"]
+fn mosaic_pack_sizes() {
+    let directory = tempfile::tempdir().unwrap();
+    let knob =
+        |name: &str, default: usize| std::env::var(name).map_or(default, |n| n.parse().unwrap());
+    let count = knob("MOSAIC_COUNT", 500);
+    let entries = mosaic_plasmids(count, knob("MOSAIC_FAMILIES", 200));
+    let bases: usize = entries.iter().flatten().map(Vec::len).sum();
+    let inputs = write_entries(directory.path(), &entries);
+    let build = |name: &str, order: EntryOrder| {
+        let mut options = build_options(directory.path(), 4);
+        options.parameters = Parameters {
+            order,
+            ..Parameters::default()
+        };
+        let output = directory.path().join(format!("{name}.jam"));
+        let started = std::time::Instant::now();
+        build_shard(&inputs, &output, &options).unwrap();
+        let took = started.elapsed();
+        let shard = Shard::open(&output).unwrap();
+        let stats = shard.stats();
+        eprintln!(
+            "{name}: jamseq {} bytes, packed {} delta {} clusters {} clustered {} in {took:?}",
+            sequence_bytes(&shard),
+            stats.packed_bytes,
+            stats.delta_bytes,
+            stats.clusters,
+            stats.clustered_entries
+        );
+        shard
+    };
+    let input = build("input", EntryOrder::Input);
+    let similar = build("similar", EntryOrder::Similarity);
+    eprintln!(
+        "{count} plasmids, {bases} bases ({} bytes at 2 bits): {:.2}x smaller",
+        bases / 4,
+        sequence_bytes(&input) as f64 / sequence_bytes(&similar) as f64
+    );
+    assert_exact(&[&input], &entries);
+    assert_exact(&[&similar], &entries);
 }

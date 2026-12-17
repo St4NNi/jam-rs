@@ -5,7 +5,10 @@
 
 use super::IndexError;
 use super::contig_table::ContigTable;
-use super::packed::{PackedWriter, decode_block, encode_block, unpack_2bit_slice};
+use super::packed::{
+    PackedWriter, decode_block, decode_tile, encode_block, encode_tile, pack_codes, packed_blocks,
+    unpack_2bit_slice, unpack_blocks,
+};
 use crate::FastMap;
 use crate::seeds::{Seeder, base_code};
 use crate::storage::ReadAt;
@@ -17,7 +20,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const MAGIC: [u8; 16] = *b"jam-rs delta seq";
-const VERSION: u32 = 1;
+/// Version 2 tiles may hold one code per base; version 1 files read alike.
+const VERSION: u32 = 2;
 /// Magic, version, the stored bytes of the directory block and four reserved bytes.
 const HEADER_BYTES: u64 = 32;
 /// The zstd level of contig names, as in packed sequences.
@@ -46,6 +50,9 @@ const MIN_TILE: u32 = 4_096;
 /// Bytes of decoded tiles and slices that all clusters of a process keep: hot reads of a cluster
 /// decode each block once, and the cap bounds memory over many clusters.
 const CACHE_BYTES: usize = 256 << 20;
+/// Bases of an entry at most that the decoded cache keeps whole as packed blocks: windows of a
+/// plasmid compared again and again read at memory speed, while a large entry decodes windows.
+const WHOLE_BASES: u64 = 256_000;
 
 /// Settings of the split-tile layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -82,8 +89,8 @@ impl DeltaOptions {
         Ok(())
     }
 
-    /// The tile of a cluster whose representative has `bases` bases: a short one takes a smaller
-    /// tile, so reading it does not decode the new bases of members after it.
+    /// The tile of a cluster whose entries have `bases` bases: a short one takes a smaller tile,
+    /// so a read does not decode bases far past it. Packs of short entries take full tiles.
     fn tile_for(&self, bases: u64) -> u64 {
         let fitted = bases.max(1).next_power_of_two().max(u64::from(MIN_TILE));
         u64::from(self.tile_bases).min(fitted)
@@ -127,7 +134,10 @@ pub(crate) fn encode_cluster(
 ) -> Result<EncodedCluster, IndexError> {
     options.validate()?;
     let rep_meta = pack_meta(rep)?;
-    let tile = options.tile_for(decode_table(&rep_meta)?.bases());
+    let bases = (members.iter().flat_map(|contigs| contigs.iter()))
+        .map(|(_, bases)| bases.len() as u64)
+        .sum::<u64>();
+    let tile = options.tile_for(decode_table(&rep_meta)?.bases() + bases);
     let mut reference = Reference::new(rep, seeder)?;
     let rep_bases = reference.length();
     let mut drafts: Vec<Draft> = Vec::with_capacity(members.len());
@@ -173,7 +183,7 @@ pub(crate) fn encode_cluster(
     let rep_blocks = (reference.forward.par_chunks(tile as usize))
         .map(|codes| {
             let mut block = Vec::new();
-            encode_block(&pack_codes(codes), &mut block).map(|()| block)
+            encode_tile(codes, &mut block).map(|()| block)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let finished = (drafts.par_iter_mut().zip(members.par_iter()))
@@ -246,20 +256,26 @@ pub(crate) struct ClusterSequence {
     id: u64,
 }
 
-/// One stored block a read needs.
+/// One stored block a read needs, or the whole packed bases of a small entry.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 enum Block {
     Rep(usize),
     Slice(usize),
     Literal(usize, usize),
+    Whole(usize),
 }
 
-/// A decoded block: the packed codes of a reference or literal tile, or a slice.
+/// A decoded block: the packed codes of a reference or literal tile, a slice, or the bases of a
+/// small entry.
 #[derive(Clone)]
 enum Decoded {
     Tile(Arc<[u8]>),
     Slice(Arc<SliceIndex>),
+    Whole(WholeBlocks),
 }
+
+/// The bases of a whole entry in the blocks of a packed sequence, each with its CRC-32.
+pub(crate) type WholeBlocks = Arc<[Arc<[u8]>]>;
 
 /// Where member bases copy the shared reference without a change: the strand and the reference
 /// bases, read reverse complemented on the reverse strand.
@@ -284,7 +300,8 @@ impl ClusterSequence {
         let mut header = [0u8; HEADER_BYTES as usize];
         source.read_exact_at(0, &mut header)?;
         let wrong = || IndexError::format("cluster sequence layout");
-        if header[..16] != MAGIC || header[16..20] != VERSION.to_le_bytes() {
+        let version = u32::from_le_bytes(header[16..20].try_into().map_err(|_| wrong())?);
+        if header[..16] != MAGIC || !(1..=VERSION).contains(&version) {
             return Err(IndexError::format("not a cluster sequence of this version"));
         }
         let stored = u64::from_le_bytes(header[20..28].try_into().map_err(|_| wrong())?);
@@ -318,7 +335,7 @@ impl ClusterSequence {
             .map(|entry| decode_table(entry).map(Arc::new))
             .collect::<Result<Vec<_>, _>>()?;
         let rep_bases = tables.first().ok_or_else(wrong)?.bases();
-        if directory.reference < rep_bases || directory.reference >= u64::from(REPEATED) {
+        if directory.reference < rep_bases || directory.reference >= u64::from(REFERENCE_LIMIT) {
             return Err(wrong());
         }
         let tiles = directory.reference.div_ceil(tile) as usize;
@@ -457,7 +474,56 @@ impl ClusterSequence {
         if range.is_empty() {
             return Ok(());
         }
-        let blocks = self.blocks(entry, &range);
+        if let Some(whole) = decoded_cache().get(&(self.id, Block::Whole(entry)))
+            && let Decoded::Whole(blocks) = whole.value()
+        {
+            unpack_blocks(blocks, range.clone(), out);
+        } else {
+            self.rebuild(entry, &range, out)?;
+        }
+        if out.len() as u64 != range.end - range.start {
+            return Err(coverage_wrong());
+        }
+        for run in table.runs_in(range.clone()) {
+            let from = run.start.max(range.start) - range.start;
+            let to = (run.start + u64::from(run.length)).min(range.end) - range.start;
+            out[from as usize..to as usize].fill(run.byte);
+        }
+        Ok(())
+    }
+
+    /// The packed bases of a small entry in the blocks of a packed sequence, each with its
+    /// CRC-32, from the decoded cache or rebuilt once; `None` for a large entry.
+    pub(crate) fn whole_blocks(&self, entry: usize) -> Result<Option<WholeBlocks>, IndexError> {
+        let bases = self.table(entry)?.bases();
+        if bases > WHOLE_BASES {
+            return Ok(None);
+        }
+        let (cache, key) = (decoded_cache(), (self.id, Block::Whole(entry)));
+        if let Some(whole) = cache.get(&key)
+            && let Decoded::Whole(blocks) = whole.value()
+        {
+            return Ok(Some(blocks.clone()));
+        }
+        let mut bases_read = Vec::with_capacity(bases as usize);
+        self.rebuild(entry, &(0..bases), &mut bases_read)?;
+        let blocks: WholeBlocks = packed_blocks(&bases_read).into();
+        cache.insert(key, Decoded::Whole(blocks.clone()));
+        Ok(Some(blocks))
+    }
+
+    /// Appends bases `range` of an entry, rebuilt from its stored blocks, with the bytes of its
+    /// ambiguity runs as A.
+    fn rebuild(
+        &self,
+        entry: usize,
+        range: &Range<u64>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        let blocks = self.blocks(entry, range);
         let decoded = self.decode(&blocks)?;
         out.reserve((range.end - range.start) as usize);
         if entry == 0 {
@@ -470,15 +536,7 @@ impl ClusterSequence {
                 }
             }
         } else {
-            self.copy_parts(entry, &range, &blocks, &decoded, out)?;
-        }
-        if out.len() as u64 != range.end - range.start {
-            return Err(coverage_wrong());
-        }
-        for run in table.runs_in(range.clone()) {
-            let from = run.start.max(range.start) - range.start;
-            let to = (run.start + u64::from(run.length)).min(range.end) - range.start;
-            out[from as usize..to as usize].fill(run.byte);
+            self.copy_parts(entry, range, &blocks, &decoded, out)?;
         }
         Ok(())
     }
@@ -540,18 +598,18 @@ impl ClusterSequence {
     /// tile's slices lie together. Hints pad their windows, so ranges are cut at the entry end.
     pub(crate) fn plan_reads(&self, requests: &[(usize, Range<u64>)]) -> Vec<Range<u64>> {
         let mut blocks = Vec::new();
+        let cache = decoded_cache();
         for (entry, range) in requests {
             let Some(table) = self.tables.get(*entry) else {
                 continue;
             };
             let range = range.start..range.end.min(table.bases());
-            if !range.is_empty() {
+            if !range.is_empty() && !cache.contains(&(self.id, Block::Whole(*entry))) {
                 blocks.extend(self.blocks(*entry, &range));
             }
         }
         blocks.sort_unstable();
         blocks.dedup();
-        let cache = decoded_cache();
         let stored = (blocks.into_iter())
             .filter(|block| !cache.contains(&(self.id, *block)))
             .map(|block| self.stored(block));
@@ -606,6 +664,7 @@ impl ClusterSequence {
             Block::Rep(t) => self.rep_at[t].clone(),
             Block::Slice(at) => self.slice_at[at].clone(),
             Block::Literal(entry, at) => self.literal_at[entry][at].clone(),
+            Block::Whole(_) => 0..0,
         }
     }
 
@@ -643,13 +702,14 @@ impl ClusterSequence {
     fn decode_block(&self, block: Block, stored: &[u8]) -> Result<Decoded, IndexError> {
         let bases = match block {
             Block::Slice(at) => return SliceIndex::decode(self, at, stored).map(Decoded::Slice),
+            Block::Whole(_) => return Err(layout_wrong()),
             Block::Rep(t) => self.tile_bases(t),
             Block::Literal(entry, at) => {
                 let total = self.literal_starts[entry].last().copied().unwrap_or(0);
                 (total - at as u64 * self.tile).min(self.tile)
             }
         };
-        let packed = decode_block(stored, self.tile as usize / 4)?;
+        let packed = decode_tile(stored, bases as usize)?;
         if packed.len() as u64 != bases.div_ceil(4) {
             return Err(layout_wrong());
         }
@@ -775,6 +835,7 @@ fn decoded_cache() -> &'static foyer::Cache<(u64, Block), Decoded> {
             .with_weighter(|_: &(u64, Block), data: &Decoded| match data {
                 Decoded::Tile(packed) => packed.len() + 64,
                 Decoded::Slice(slice) => slice.bytes,
+                Decoded::Whole(blocks) => 64 + blocks.iter().map(|b| b.len() + 64).sum::<usize>(),
             })
             .build()
     })
@@ -1295,7 +1356,7 @@ impl Draft {
         let mut body = Vec::new();
         for chunk in literal.chunks(tile as usize) {
             let start = body.len();
-            encode_block(&pack_codes(chunk), &mut body)?;
+            encode_tile(chunk, &mut body)?;
             self.meta.literal_tiles.push((body.len() - start) as u32);
         }
         Ok((body, stats))
@@ -1332,8 +1393,8 @@ fn exact_pieces(at: u64, stretch: Range<u64>, tile: u64) -> Vec<Drafted> {
 }
 
 /// A stretch of the shared reference prepared for mapping: its codes on both strands from
-/// reference position `offset` on, and the single position (from `offset`) and strand of each
-/// of its seeds that occurs once.
+/// reference position `offset` on, and the first position (from `offset`) and strand of each of
+/// its seeds, so copies of an insertion element in later members map to its first copy.
 struct Reference {
     forward: Vec<u8>,
     reverse: Vec<u8>,
@@ -1342,8 +1403,8 @@ struct Reference {
     offset: u64,
 }
 
-/// Position marking a seed that occurs more than once in the reference.
-const REPEATED: u32 = u32::MAX;
+/// Bases of a shared reference, below which its positions fit 32 bits.
+const REFERENCE_LIMIT: u32 = u32::MAX;
 
 impl Reference {
     fn new(rep: EntryContigs<'_>, seeder: &Seeder) -> Result<Self, IndexError> {
@@ -1381,7 +1442,7 @@ impl Reference {
     /// reverse strand follows at `orient`. Gives the reference position of the first one.
     fn append(&mut self, bases: &[u8], codes: &[u8], seeder: &Seeder) -> Result<u64, IndexError> {
         let start = self.length();
-        if self.offset + start + codes.len() as u64 >= u64::from(REPEATED) {
+        if self.offset + start + codes.len() as u64 >= u64::from(REFERENCE_LIMIT) {
             return Err(IndexError::Input(
                 "a cluster reference needs fewer than 4 Gbp".into(),
             ));
@@ -1389,9 +1450,7 @@ impl Reference {
         self.forward.extend_from_slice(codes);
         seeder.seeds(bases, |kmer| {
             let position = (start + kmer.position) as u32;
-            (self.seeds.entry(kmer.hash))
-                .and_modify(|seen| seen.0 = REPEATED)
-                .or_insert((position, kmer.reverse));
+            (self.seeds.entry(kmer.hash)).or_insert((position, kmer.reverse));
         });
         Ok(self.offset + start)
     }
@@ -1409,14 +1468,7 @@ impl Reference {
         }
         let shift = self.length() as u32;
         for (hash, (position, flipped)) in after.seeds {
-            let moved = if position == REPEATED {
-                REPEATED
-            } else {
-                position + shift
-            };
-            (self.seeds.entry(hash))
-                .and_modify(|seen| seen.0 = REPEATED)
-                .or_insert((moved, flipped));
+            (self.seeds.entry(hash)).or_insert((position + shift, flipped));
         }
         self.forward.extend_from_slice(&after.forward);
         self.orient();
@@ -1505,8 +1557,8 @@ impl Mapper<'_> {
         pieces
     }
 
-    /// The seeds of member bases that occur once in the reference stretch, checked base by
-    /// base, in member order.
+    /// The seeds of member bases found in the reference stretch, at their first place there,
+    /// checked base by base, in member order.
     fn anchors(&self, bases: &[u8], codes: &[u8]) -> Vec<Anchor> {
         let reference = self.reference;
         let (k, length) = (reference.k, reference.length());
@@ -1515,9 +1567,6 @@ impl Mapper<'_> {
             let Some(&(position, flipped)) = reference.seeds.get(&kmer.hash) else {
                 return;
             };
-            if position == REPEATED {
-                return;
-            }
             let reverse = kmer.reverse != flipped;
             let rep = match reverse {
                 true => length - u64::from(position) - k,
@@ -2025,13 +2074,6 @@ fn decode_table(meta: &EntryMeta) -> Result<ContigTable, IndexError> {
 fn codes_of(contigs: EntryContigs<'_>) -> Vec<u8> {
     (contigs.iter())
         .flat_map(|(_, bases)| bases.iter().map(|&byte| base_code(byte).unwrap_or(0)))
-        .collect()
-}
-
-/// Packs codes four per byte, the first lowest, as packed sequences do.
-fn pack_codes(codes: &[u8]) -> Vec<u8> {
-    (codes.chunks(4))
-        .map(|quad| (quad.iter().enumerate()).fold(0u8, |byte, (at, &c)| byte | c << (2 * at)))
         .collect()
 }
 
