@@ -56,24 +56,33 @@ fn assert_consistent(plan: &OrderPlan) {
     }
 }
 
-/// Sketches keep the smallest distinct mixed keys, whatever the batches and their order.
+/// Sketches keep the distinct mixed keys below the scaled limit, at least the smallest few and
+/// at most a full sketch, whatever the batches and their order.
 #[test]
-fn sketch_bottom_exact() {
+fn sketch_scaled_exact() {
     let mut random = rng(0x0de1);
-    let keys: Vec<u64> = (0..5_000).map(|_| random.random_range(0..3_000)).collect();
-    let mut expected: Vec<u64> = keys.iter().map(|&key| mix_key(key)).collect();
-    expected.sort_unstable();
-    expected.dedup();
-    expected.truncate(SKETCH_SIZE);
-    for batch in [1, 7, 500, 5_000] {
-        let store = SketchStore::new();
-        let mut scratch = Vec::new();
-        for chunk in keys.chunks(batch).rev() {
-            store.add_keys(3, chunk.iter().copied(), &mut scratch);
+    for distinct in [20, 200, 3_000] {
+        let keys: Vec<u64> = (0..5_000)
+            .map(|_| random.random_range(0..distinct))
+            .collect();
+        let mut expected: Vec<u64> = keys.iter().map(|&key| mix_key(key)).collect();
+        expected.sort_unstable();
+        expected.dedup();
+        let below = expected.partition_point(|&hash| hash < SCALED_LIMIT);
+        expected.truncate(below.clamp(MIN_HASHES, SKETCH_SIZE));
+        for batch in [1, 7, 500, 5_000] {
+            let store = SketchStore::new();
+            let mut scratch = Vec::new();
+            for chunk in keys.chunks(batch).rev() {
+                store.add_keys(3, chunk.iter().copied(), &mut scratch);
+            }
+            let sketches = store.take(5);
+            assert_eq!(
+                sketches[3], expected,
+                "{distinct} keys in batches of {batch}"
+            );
+            assert!(sketches[4].is_empty());
         }
-        let sketches = store.take(5);
-        assert_eq!(sketches[3], expected, "batches of {batch}");
-        assert!(sketches[4].is_empty());
     }
     let mut short = vec![4, 9];
     merge_sketch(&mut short, &[1, 4]);
@@ -141,10 +150,10 @@ fn full_leaders_retire() {
     assert!(plan.is_identity());
 }
 
-/// Short and seedless entries stay alone; a small entry inside a large one is no member of it,
-/// as the smaller containment decides.
+/// Short and seedless entries stay alone; a small entry inside a large one joins it, as plasmids
+/// inside larger ones do, and so does a mosaic that shares half of its keys.
 #[test]
-fn short_entries_alone() {
+fn contained_entries_join() {
     let mut random = rng(0x0de5);
     let large: Vec<u64> = (0..20_000).map(|_| random.random()).collect();
     let mut profiles = vec![profile_of(&large, 1_000), profile_of(&large, 999)];
@@ -152,16 +161,22 @@ fn short_entries_alone() {
     profiles.push(profile_of(&[], 0));
     profiles.push(profile_of(&large[..2_000], 4));
     profiles.push(profile_of(&large[..19_000], 998));
+    let mut mosaic: Vec<u64> = large[..1_000].to_vec();
+    mosaic.extend((0..1_000).map(|_| random.random::<u64>()));
+    profiles.push(profile_of(&mosaic, 3));
+    let unrelated: Vec<u64> = (0..2_000).map(|_| random.random()).collect();
+    profiles.push(profile_of(&unrelated, 2));
     let plan = plan_order(&profiles);
     assert_consistent(&plan);
     let clusters = clusters_by_logical(&plan);
-    assert_eq!(clusters[0], clusters[1]);
-    assert_eq!(clusters[0], clusters[5]);
+    for member in [1, 4, 5, 6] {
+        assert_eq!(clusters[member], clusters[0], "entry {member}");
+    }
     let alone = |logical: usize| {
         let span = &plan.cluster_spans[clusters[logical] as usize];
         span.len() == 1
     };
-    assert!(alone(2) && alone(3) && alone(4));
+    assert!(alone(2) && alone(3) && alone(7));
 }
 
 /// Related clusters follow each other in the chain even when the input separates them.
@@ -184,6 +199,55 @@ fn neighbours_follow() {
     let physical: Vec<u32> = plan.to_logical.clone();
     assert_eq!(&physical[..4], &[0, 1, 7, 8]);
     assert_eq!(&physical[4..], &[2, 3, 4, 5, 6]);
+}
+
+/// The member anchors of a genome of four pieces of 1,000 bases that a representative lists as
+/// its pieces 2, 0, 3 and 1: one every 50 bases of the given genome spans, as (member position,
+/// representative position). A reversed span runs backwards in the member.
+fn pieces_matched(spans: &[(Range<u64>, bool)]) -> Matched {
+    let place = |genome: u64| [1_000, 3_000, 0, 2_000][(genome / 1_000) as usize] + genome % 1_000;
+    let (mut ranges, mut pairs, mut start) = (Vec::new(), Vec::new(), 0);
+    for (span, reversed) in spans {
+        for genome in span.clone().step_by(50) {
+            let offset = match reversed {
+                true => span.end - 1 - genome,
+                false => genome - span.start,
+            };
+            pairs.push((start + offset, place(genome)));
+        }
+        ranges.push(start..start + span.end - span.start);
+        start += span.end - span.start;
+    }
+    pairs.sort_unstable();
+    Matched {
+        entry: 1,
+        ranges,
+        pairs,
+    }
+}
+
+/// A representative's contigs take the genome order that member contigs bridge, and members
+/// place their contigs by where their anchors lie in that order, reversed ones included, with
+/// contigs that share no anchor last.
+#[test]
+fn contigs_follow_bridges() {
+    let pieces: Vec<Range<u64>> = (0..4)
+        .map(|piece| piece * 1_000..(piece + 1) * 1_000)
+        .collect();
+    let first = pieces_matched(&[(1_500..4_000, false), (0..1_500, false)]);
+    let second = pieces_matched(&[(2_500..4_000, true), (0..2_500, false)]);
+    let order = bridged_order(&pieces, &[first, second]);
+    assert_eq!(order, [1, 3, 0, 2]);
+    let rep = ContigMap::new(&pieces, order);
+    let member = pieces_matched(&[(2_500..4_000, true), (300..2_500, false), (0..300, false)]);
+    let genome_pairs: Vec<(u64, u64)> = (member.pairs.iter())
+        .map(|&(position, place)| (position, rep.moved_to(place)))
+        .collect();
+    assert_eq!(placed_order(&member.ranges, &genome_pairs), [2, 1, 0]);
+    let mut ranges = member.ranges.clone();
+    ranges.push(ranges[2].end..ranges[2].end + 500);
+    assert_eq!(placed_order(&ranges, &genome_pairs), [2, 1, 0, 3]);
+    assert_eq!(rep.bin_of(3_999, 8), 1_999 >> 8);
 }
 
 /// Damaged plans are refused; the manifest keeps only the maps it cannot rebuild.
@@ -277,11 +341,22 @@ fn check_entries(shard: &crate::index::Shard, entries: &[(u32, &[Vec<u8>])]) {
     let mut bases = Vec::new();
     for &(physical, contigs) in entries {
         let packed = shard.packed(physical).unwrap();
+        let named = packed.contigs(0..packed.contig_count() as u32).unwrap();
+        assert_eq!(named.len(), contigs.len());
         let mut bins: BTreeMap<u64, BTreeSet<u32>> = BTreeMap::new();
         let mut start = 0u64;
-        for (index, sequence) in contigs.iter().enumerate() {
+        // Cluster members store their contigs in the order of their representative.
+        for (&stored, contig) in &named {
+            let index: usize = contig
+                .name
+                .rsplit("_contig")
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let sequence = &contigs[index];
             packed
-                .read(index, 0..sequence.len() as u64, &mut bases)
+                .read(stored as usize, 0..sequence.len() as u64, &mut bases)
                 .unwrap();
             assert_eq!(bases, sequence.to_ascii_uppercase());
             seeder.seeds(sequence, |seed| {

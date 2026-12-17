@@ -11,15 +11,16 @@ use super::manifest::{
     ClusterRecord, ClusterRef, EntryRecord, FORMAT_VERSION, FileRecord, Manifest, Parameters,
     SequenceRecord, check_names,
 };
-use super::order::{EntryOrder, OrderPlan, Profile, contig_n50, plan_order};
+use super::order::{
+    ContigMaps, EntryOrder, OrderPlan, Profile, contig_n50, plan_layouts, plan_order,
+};
 use super::packed::{PackedSequence, PackedWriter};
-use super::seed_file::SeedLocation;
 use super::seed_writer::WrittenSeeds;
 use super::sequence_file::{
     INDEX_EXTENSION, Piece, Place, place_entries, sequence_file_names, write_cluster,
     write_sequence_files,
 };
-use super::spill::{SeedSpill, SeedTotals, SpillScratch};
+use super::spill::{COARSE, SeedSpill, SeedTotals, SpillScratch};
 use super::{AtPath, IndexError};
 use crate::seeds::{SeedScheme, SeedScratch, Seeder};
 use crate::storage::{LocalFile, ReadAt, lock};
@@ -147,11 +148,16 @@ pub fn build_shard(
     outputs.push(index.clone());
     in_partial_files(&outputs, |partial| {
         let similar = options.parameters.order == EntryOrder::Similarity;
+        // Members of clusters store their contigs in the order of their representative, so
+        // the records keep positions until that order is known.
+        let positions = similar && !options.singleton && !options.sketch_only;
+        let widths = options.parameters.key_widths();
         let mut context = Context {
             seeder: Seeder::new(options.parameters.scheme)?,
             parameters: options.parameters,
             packed: pieces.as_ref().map(|pieces| pieces.path().to_path_buf()),
-            spill: SeedSpill::create(temporary, options.parameters.key_widths(), similar)?,
+            spill: SeedSpill::create(temporary, widths, similar, positions)?,
+            positions,
             waiting: AtomicU64::new(0),
         };
         pool.install(|| {
@@ -164,15 +170,25 @@ pub fn build_shard(
             check_names(built.iter().map(|entry| entry.record.name.as_str()))?;
             let plan =
                 similar.then(|| order_plan(&built, context.spill.take_sketches(built.len())));
+            let pieces = context.packed.as_deref().unwrap_or(Path::new(""));
+            let anchors = context.spill.take_anchors();
+            let maps = match (&plan, positions) {
+                (Some(plan), true) => {
+                    let ranges = |input: u32| piece_ranges(&pieces.join(input.to_string()));
+                    Some(plan_layouts(plan, &anchors, &ranges)?)
+                }
+                _ => None,
+            };
+            drop(anchors);
             let mut entries = physical_entries(built, plan.as_ref());
             let (index, chunk_paths) = partial.split_last().unwrap_or((&partial[0], &[]));
-            let pieces = context.packed.as_deref().unwrap_or(Path::new(""));
             let locators = !options.sketch_only;
             let names = &names[..chunk_paths.len()];
             let output = Output {
                 pieces,
                 paths: chunk_paths,
                 names,
+                maps: maps.as_ref(),
             };
             // The chunks are written while the seeds are, as both take long. Clusters are
             // encoded in the pool, since a thread outside it that waits for the pool could wait
@@ -185,7 +201,7 @@ pub fn build_shard(
                 let (seeds, copying) = rayon::join(
                     || {
                         let bucket_bits = options.bucket_bits;
-                        let (spill, kind) = (context.spill, (locators, remap));
+                        let (spill, kind) = (context.spill, (locators, remap, maps.as_ref()));
                         write_seeds(index, parameters, &entries, spill, bucket_bits, kind)
                     },
                     || {
@@ -237,11 +253,13 @@ fn physical_entries(built: Vec<BuiltEntry>, plan: Option<&OrderPlan>) -> Vec<Ent
 }
 
 /// Where the chunks of a build are written from and to: the directory of the packed sequences
-/// of Pass 1, and the path and name of each chunk.
+/// of Pass 1, the path and name of each chunk, and the contig maps of cluster members by input
+/// entry.
 struct Output<'a> {
     pieces: &'a Path,
     paths: &'a [PathBuf],
     names: &'a [String],
+    maps: Option<&'a ContigMaps>,
 }
 
 /// Where the sequence of each entry lies once the chunks are written: its packed sequence or
@@ -286,13 +304,18 @@ fn store_sequences(
                 .sum::<u64>();
             batch.end += 1;
         }
+        let order_of = |physical: usize| {
+            let map = output.maps?.get(&(input(physical) as u32))?;
+            Some(map.order())
+        };
         let encode = |index: usize| {
             let (span, rep) = &spans[index];
             let members: Vec<u32> = std::iter::once(*rep)
                 .chain(span.clone().filter(|entry| entry != rep))
                 .collect();
             let path = output.pieces.join(format!("cluster{index}"));
-            let record = encode_members(&path, &members, &piece_path, seeder)?;
+            let paths: (&dyn Fn(usize) -> PathBuf, &ContigOrder<'_>) = (&piece_path, &order_of);
+            let record = encode_members(&path, &members, paths, seeder)?;
             Ok::<_, IndexError>((record, path, members))
         };
         let encoded = batch
@@ -365,18 +388,30 @@ fn store_sequences(
     })
 }
 
+/// The input contigs of a physical entry in their stored order, when they move.
+type ContigOrder<'a> = dyn Fn(usize) -> Option<&'a [u32]> + 'a;
+
 /// Encodes the cluster of `members`, the representative first, into a cluster file at `path`
-/// from their packed sequences of Pass 1, so no input is read again, and removes these.
-fn encode_members(
+/// from their packed sequences of Pass 1, so no input is read again, and removes these. Each
+/// member stores its contigs in the order that `order_of` gives.
+fn encode_members<'a>(
     path: &Path,
     members: &[u32],
-    piece_path: &dyn Fn(usize) -> PathBuf,
+    (piece_path, order_of): (&dyn Fn(usize) -> PathBuf, &ContigOrder<'a>),
     seeder: &Seeder,
 ) -> Result<ClusterRecord, IndexError> {
     let read = (members.iter())
         .map(|&entry| PieceContigs::read(&piece_path(entry as usize)))
         .collect::<Result<Vec<_>, _>>()?;
-    let views: Vec<Vec<(&[u8], &[u8])>> = read.iter().map(PieceContigs::contigs).collect();
+    let views: Vec<Vec<(&[u8], &[u8])>> = (read.iter().zip(members))
+        .map(|(piece, &entry)| {
+            let contigs = piece.contigs();
+            match order_of(entry as usize) {
+                Some(order) => order.iter().map(|&at| contigs[at as usize]).collect(),
+                None => contigs,
+            }
+        })
+        .collect();
     let others: Vec<&[(&[u8], &[u8])]> = views[1..].iter().map(Vec::as_slice).collect();
     let record = write_cluster(path, &views[0], &others, seeder, &DeltaOptions::default())?;
     for &entry in members {
@@ -384,6 +419,16 @@ fn encode_members(
         std::fs::remove_file(&piece).at(&piece)?;
     }
     Ok(record)
+}
+
+/// The contig ranges of the packed sequence that Pass 1 wrote for an entry at `path`.
+fn piece_ranges(path: &Path) -> Result<Vec<Range<u64>>, IndexError> {
+    let source: Arc<dyn ReadAt> = Arc::new(LocalFile::open(path)?);
+    let table = PackedSequence::read_contig_table(source.as_ref())?;
+    let packed = PackedSequence::open(source, table);
+    (0..packed.contig_count())
+        .map(|contig| packed.contig_range(contig))
+        .collect()
 }
 
 /// The contig names and bases of the packed sequence that Pass 1 wrote for an entry.
@@ -471,14 +516,15 @@ struct Seeds {
 }
 
 /// Writes the seeds of the index file `path` from the seed records in `spill`, with locators when
-/// asked and entry ids taken through `remap`, up to the manifest that `finish_index` adds.
+/// asked, entry ids taken through `remap` and bins through the contig maps `maps`, up to the
+/// manifest that `finish_index` adds.
 fn write_seeds(
     path: &Path,
     parameters: Parameters,
     entries: &[EntryRecord],
     spill: SeedSpill,
     bucket_bits: Option<u8>,
-    (locators, remap): (bool, Option<&[u32]>),
+    (locators, remap, maps): (bool, Option<&[u32]>, Option<&ContigMaps>),
 ) -> Result<Seeds, IndexError> {
     if u32::try_from(entries.len()).is_err() {
         return Err(IndexError::Input(
@@ -504,7 +550,7 @@ fn write_seeds(
         &parameters,
         entries.len() as u64,
         locators,
-        remap,
+        (remap, maps),
     )?;
     let parameters = Parameters {
         bucket_bits: totals.bucket_bits,
@@ -557,8 +603,20 @@ struct Context {
     /// when they are not written.
     packed: Option<PathBuf>,
     spill: SeedSpill,
+    /// Whether seed records hold positions in the entry instead of bins.
+    positions: bool,
     /// Bases in batches handed to other threads and not seeded yet.
     waiting: AtomicU64,
+}
+
+impl Context {
+    /// The bits that a record drops of a seed's position: none while records hold positions.
+    fn shift(&self, coarse: bool) -> u32 {
+        match self.positions && !coarse {
+            true => 0,
+            false => u32::from(self.parameters.bin_bits),
+        }
+    }
 }
 
 /// An entry's manifest record and what its order needs besides its seeds.
@@ -764,6 +822,9 @@ struct EntryBuilder<'a> {
     batch: Batch,
     /// Lengths of the contigs, for the N50 that ranks cluster leaders.
     lengths: Vec<u64>,
+    /// Whether its records are bins although they would be positions: positions past 2^32
+    /// bases do not fit a record.
+    coarse: bool,
 }
 
 impl<'a> EntryBuilder<'a> {
@@ -775,6 +836,15 @@ impl<'a> EntryBuilder<'a> {
             records: Vec::new(),
             batch: Batch::default(),
             lengths: Vec::new(),
+            coarse: false,
+        }
+    }
+
+    /// The entry id its records spill under, marked when they are coarse.
+    fn spilled(&self) -> u32 {
+        match self.coarse {
+            true => self.entry | COARSE,
+            false => self.entry,
         }
     }
 
@@ -782,6 +852,11 @@ impl<'a> EntryBuilder<'a> {
     /// bases; gives the batch when it is full.
     fn add_contig(&mut self, name: &[u8], sequence: &[u8]) -> Result<Option<Batch>, IndexError> {
         let start = self.packed.bases();
+        if self.context.positions && self.entry >= COARSE {
+            return Err(IndexError::Input(
+                "a shard in similarity order holds below 2^31 entries".into(),
+            ));
+        }
         self.packed.add_contig(name, sequence)?;
         self.lengths.push(sequence.len() as u64);
         let bin_bits = self.context.parameters.bin_bits;
@@ -790,9 +865,15 @@ impl<'a> EntryBuilder<'a> {
                 "an entry has too many bases for its bins".into(),
             ));
         }
+        if self.context.positions && !self.coarse && self.packed.bases() > 1 << 32 {
+            for record in &mut self.records {
+                record.1 >>= bin_bits;
+            }
+            self.coarse = true;
+        }
         if start < SEED_BATCH {
-            let records = &mut self.records;
-            seed_contig(self.context, start, sequence, records);
+            let shift = self.context.shift(self.coarse);
+            seed_contig(self.context, start, sequence, &mut self.records, shift);
             return Ok(None);
         }
         self.batch.bases.extend_from_slice(sequence);
@@ -804,7 +885,7 @@ impl<'a> EntryBuilder<'a> {
     fn flush_records(&mut self, spill_scratch: &mut SpillScratch) -> Result<(), IndexError> {
         self.context
             .spill
-            .push_buffered(self.entry, &mut self.records, spill_scratch)
+            .push_buffered(self.spilled(), &mut self.records, spill_scratch)
     }
 
     /// Seeds and spills a batch on another thread of `scope`, or on this one when too many bases
@@ -829,10 +910,11 @@ impl<'a> EntryBuilder<'a> {
             self.seed_batch(&batch);
             return self.flush_records(spill_scratch);
         }
-        let (context, entry) = (self.context, self.entry);
+        let (context, entry) = (self.context, self.spilled());
+        let shift = context.shift(self.coarse);
         scope.spawn(move |_| {
             let mut records = Vec::new();
-            seed_batch(context, &batch, &mut records);
+            seed_batch(context, &batch, &mut records, shift);
             if let Err(failure) = context.spill.push_entry(entry, &mut records) {
                 lock(&error.0).get_or_insert(failure);
             }
@@ -843,7 +925,8 @@ impl<'a> EntryBuilder<'a> {
 
     /// Seeds a batch on this thread.
     fn seed_batch(&mut self, batch: &Batch) {
-        seed_batch(self.context, batch, &mut self.records);
+        let shift = self.context.shift(self.coarse);
+        seed_batch(self.context, batch, &mut self.records, shift);
     }
 
     /// Flushes any remaining seed records and writes the packed sequence of the entry.
@@ -881,12 +964,12 @@ impl<'a> EntryBuilder<'a> {
     }
 }
 
-/// Adds the seed records of the contigs of a batch.
-fn seed_batch(context: &Context, batch: &Batch, records: &mut Vec<(u64, u32)>) {
+/// Adds the seed records of the contigs of a batch, their positions shifted by `shift`.
+fn seed_batch(context: &Context, batch: &Batch, records: &mut Vec<(u64, u32)>, shift: u32) {
     let mut at = 0;
     for &(start, length) in &batch.contigs {
         let sequence = &batch.bases[at..at + length];
-        seed_contig(context, start, sequence, records);
+        seed_contig(context, start, sequence, records, shift);
         at += length;
     }
 }
@@ -897,17 +980,22 @@ thread_local! {
     static SCANNER: RefCell<Option<(SeedScheme, SeedScratch)>> = const { RefCell::new(None) };
 }
 
-/// Adds the seed records of a contig that starts at `start` in the entry.
-fn seed_contig(context: &Context, start: u64, sequence: &[u8], records: &mut Vec<(u64, u32)>) {
-    let bin_bits = context.parameters.bin_bits;
+/// Adds the seed records of a contig that starts at `start` in the entry: its seed positions in
+/// the entry shifted by `shift`, so bins or positions.
+fn seed_contig(
+    context: &Context,
+    start: u64,
+    sequence: &[u8],
+    records: &mut Vec<(u64, u32)>,
+    shift: u32,
+) {
     SCANNER.with_borrow_mut(|slot| {
         let scheme = context.parameters.scheme;
         let (cached, scratch) = slot.get_or_insert_with(|| (scheme, SeedScratch::new(scheme)));
         debug_assert_eq!(*cached, scheme);
         context.seeder.seeds_into(sequence, scratch, |seed| {
-            let bin = ((start + seed.position) >> bin_bits) as u32;
-            let location = SeedLocation { bin };
-            records.push((seed.hash, location.value()));
+            let location = ((start + seed.position) >> shift) as u32;
+            records.push((seed.hash, location));
         });
     });
 }
