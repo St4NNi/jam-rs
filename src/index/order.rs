@@ -1,11 +1,12 @@
-//! Similarity order of the entries of a shard: scaled sketches of re-hashed seed keys, greedy
-//! leader clusters and a bounded neighbour order of the clusters, kept as a reversible plan.
+//! Similarity order of a shard: scaled sketches, greedy leader clusters and a neighbour order
+//! of the clusters as a reversible plan, and the contig order that cluster members follow.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
 use crate::FastMap;
 use crate::storage::lock;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::Mutex;
@@ -41,6 +42,9 @@ const MIN_LINK: u32 = 2;
 const NONE: u32 = u32::MAX;
 /// Sketch stripes, so spilling threads rarely wait for one another.
 const STRIPES: usize = 64;
+/// Seed keys whose mixed value lies below this are anchors: about one in 64 seed locations,
+/// enough to place contigs of a few kilobases.
+const ANCHOR_LIMIT: u64 = u64::MAX / 64;
 
 /// How a build orders the entries of a shard. Searches report physical entry ids, so the input
 /// order stays the default until their callers map ids through the manifest's plan.
@@ -519,6 +523,316 @@ fn threshold(sketch: &[u64]) -> u64 {
         SKETCH_SIZE => last,
         _ => last.max(SCALED_LIMIT - 1),
     }
+}
+
+/// The anchor of a seed location: the mixed key's bits 26 to 58 (below `ANCHOR_LIMIT` its top
+/// bits are zero) and the position in the entry, as one sortable word.
+#[inline]
+pub(crate) fn anchor_of(key: u64, position: u32) -> Option<u64> {
+    let mixed = mix_key(key);
+    (mixed < ANCHOR_LIMIT).then(|| ((mixed >> 26) << 32) | u64::from(position))
+}
+
+/// Anchors of the entries of a build, filled by the threads that spill seed records.
+pub(crate) struct AnchorStore {
+    stripes: Vec<Mutex<FastMap<u32, Vec<u64>>>>,
+}
+
+impl AnchorStore {
+    pub(crate) fn new() -> Self {
+        Self {
+            stripes: (0..STRIPES).map(|_| Mutex::default()).collect(),
+        }
+    }
+
+    /// Adds anchors of `entry`.
+    pub(crate) fn add(&self, entry: u32, anchors: &[u64]) {
+        if anchors.is_empty() {
+            return;
+        }
+        let mut stripe = lock(&self.stripes[entry as usize % STRIPES]);
+        stripe.entry(entry).or_default().extend_from_slice(anchors);
+    }
+
+    /// The anchors of each entry that has any, sorted.
+    pub(crate) fn take(self) -> FastMap<u32, Vec<u64>> {
+        let mut anchors = FastMap::default();
+        for stripe in self.stripes {
+            let stripe = stripe
+                .into_inner()
+                .unwrap_or_else(|poison| poison.into_inner());
+            for (entry, mut list) in stripe {
+                list.sort_unstable();
+                list.dedup();
+                anchors.insert(entry, list);
+            }
+        }
+        anchors
+    }
+}
+
+/// The contig maps of the entries whose contigs move, by input entry.
+pub(crate) type ContigMaps = FastMap<u32, ContigMap>;
+
+/// Where the contigs of a cluster member lie in its stored order. Draft assemblies list their
+/// contigs in any order, which scatters the bins of the seeds they share.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ContigMap {
+    /// Start of each contig in the input order, ascending.
+    starts: Vec<u64>,
+    /// Start of each contig in the stored order, by input contig.
+    moved: Vec<u64>,
+    /// The input contig at each stored place.
+    order: Vec<u32>,
+}
+
+impl ContigMap {
+    /// The map that stores the contigs of `ranges`, in input order, at the places of `order`.
+    pub(crate) fn new(ranges: &[Range<u64>], order: Vec<u32>) -> Self {
+        let mut moved = vec![0; ranges.len()];
+        let mut start = 0;
+        for &contig in &order {
+            moved[contig as usize] = start;
+            start += ranges[contig as usize].end - ranges[contig as usize].start;
+        }
+        Self {
+            starts: ranges.iter().map(|range| range.start).collect(),
+            moved,
+            order,
+        }
+    }
+
+    /// Whether the map keeps the input order.
+    fn is_identity(&self) -> bool {
+        self.order
+            .iter()
+            .enumerate()
+            .all(|(at, &contig)| at == contig as usize)
+    }
+
+    /// The input contig at each stored place.
+    pub(crate) fn order(&self) -> &[u32] {
+        &self.order
+    }
+
+    /// The stored position of an input position.
+    #[inline]
+    fn moved_to(&self, position: u64) -> u64 {
+        let contig = self.starts.partition_point(|&start| start <= position) - 1;
+        self.moved[contig] + position - self.starts[contig]
+    }
+
+    /// The bin of an input position in the stored order.
+    #[inline]
+    pub(crate) fn bin_of(&self, position: u64, bin_bits: u32) -> u32 {
+        (self.moved_to(position) >> bin_bits) as u32
+    }
+}
+
+/// The contig maps of the clusters of `plan`, by input entry, for the entries whose contigs
+/// move: the representative stores its contigs in the order that the contigs of the other
+/// members bridge, and they follow it. `ranges` gives the contigs of an input entry.
+pub(crate) fn plan_layouts(
+    plan: &OrderPlan,
+    anchors: &FastMap<u32, Vec<u64>>,
+    ranges: &(dyn Fn(u32) -> Result<Vec<Range<u64>>, IndexError> + Sync),
+) -> Result<ContigMaps, IndexError> {
+    let clusters: Vec<usize> = (0..plan.cluster_spans.len())
+        .filter(|&cluster| plan.cluster_spans[cluster].len() > 1)
+        .collect();
+    let maps = clusters
+        .par_iter()
+        .map(|&cluster| {
+            let logical = |physical: u32| plan.to_logical[physical as usize];
+            let rep = logical(plan.rep_of[cluster]);
+            let members = plan.cluster_spans[cluster].clone().map(logical);
+            cluster_layouts(
+                rep,
+                members.filter(|&member| member != rep),
+                anchors,
+                ranges,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(maps.into_iter().flatten().collect())
+}
+
+/// A member of a cluster as its layout sees it: its contigs, and its anchors shared with the
+/// representative as (member position, representative position), by member position.
+struct Matched {
+    entry: u32,
+    ranges: Vec<Range<u64>>,
+    pairs: Vec<(u64, u64)>,
+}
+
+/// The contig maps of the representative `rep` and of the `members` of one cluster.
+fn cluster_layouts(
+    rep: u32,
+    members: impl Iterator<Item = u32>,
+    anchors: &FastMap<u32, Vec<u64>>,
+    ranges: &(dyn Fn(u32) -> Result<Vec<Range<u64>>, IndexError> + Sync),
+) -> Result<Vec<(u32, ContigMap)>, IndexError> {
+    let Some(places) = anchors.get(&rep).map(|list| unique_anchors(list)) else {
+        return Ok(Vec::new());
+    };
+    let mut matched = Vec::new();
+    for entry in members {
+        let Some(list) = anchors.get(&entry) else {
+            continue;
+        };
+        let mut pairs = Vec::new();
+        let mut at = 0;
+        for (key, position) in unique_anchors(list) {
+            at += places[at..].partition_point(|&(other, _)| other < key);
+            if let Some(&(_, place)) = places.get(at).filter(|&&(other, _)| other == key) {
+                pairs.push((u64::from(position), u64::from(place)));
+            }
+        }
+        pairs.sort_unstable();
+        matched.push(Matched {
+            entry,
+            ranges: ranges(entry)?,
+            pairs,
+        });
+    }
+    let rep_ranges = ranges(rep)?;
+    let rep_map = ContigMap::new(&rep_ranges, bridged_order(&rep_ranges, &matched));
+    let mut maps = Vec::with_capacity(matched.len() + 1);
+    for member in matched.into_iter().filter(|member| member.ranges.len() > 1) {
+        let pairs: Vec<(u64, u64)> = (member.pairs.iter())
+            .map(|&(position, place)| (position, rep_map.moved_to(place)))
+            .collect();
+        let map = ContigMap::new(&member.ranges, placed_order(&member.ranges, &pairs));
+        if !map.is_identity() {
+            maps.push((member.entry, map));
+        }
+    }
+    if !rep_map.is_identity() {
+        maps.push((rep, rep_map));
+    }
+    Ok(maps)
+}
+
+/// The anchors of a sorted list whose key occurs once, as (key, position), by key.
+fn unique_anchors(list: &[u64]) -> Vec<(u32, u32)> {
+    (list.chunk_by(|a, b| a >> 32 == b >> 32))
+        .filter(|run| run.len() == 1)
+        .map(|run| ((run[0] >> 32) as u32, run[0] as u32))
+        .collect()
+}
+
+/// The pairs of `pairs` (by member position) in each of the contigs `ranges`.
+fn pairs_by_contig<'a>(
+    ranges: &'a [Range<u64>],
+    pairs: &'a [(u64, u64)],
+) -> impl Iterator<Item = (usize, &'a [(u64, u64)])> + 'a {
+    let mut next = 0;
+    ranges.iter().enumerate().map(move |(contig, range)| {
+        let first = next + pairs[next..].partition_point(|&(position, _)| position < range.start);
+        next = first + pairs[first..].partition_point(|&(position, _)| position < range.end);
+        (contig, &pairs[first..next])
+    })
+}
+
+/// Whether places rise along the member positions of `pairs`: a reverse complemented contig
+/// meets the representative with falling places.
+fn rises(pairs: &[(u64, u64)]) -> bool {
+    let rising = pairs.windows(2).filter(|two| two[1].1 > two[0].1).count();
+    2 * rising + 1 >= pairs.len()
+}
+
+/// The order of the representative's contigs `ranges` that the contigs of `members` bridge:
+/// where a member contig runs from one representative contig into another, they are neighbours.
+/// Greedy chains take the best supported neighbours; chains start by input order.
+fn bridged_order(ranges: &[Range<u64>], members: &[Matched]) -> Vec<u32> {
+    let contig_of = |place: u64| (ranges.partition_point(|range| range.start <= place) - 1) as u32;
+    let mut votes: FastMap<(u32, u32), u32> = FastMap::default();
+    let mut runs: Vec<(u32, Option<bool>)> = Vec::new();
+    for member in members {
+        for (_, inside) in pairs_by_contig(&member.ranges, &member.pairs) {
+            runs.clear();
+            for run in inside.chunk_by(|a, b| contig_of(a.1) == contig_of(b.1)) {
+                let forward = (run.len() > 1).then(|| rises(run));
+                runs.push((contig_of(run[0].1), forward));
+            }
+            for two in runs.windows(2) {
+                let ((before, first), (after, second)) = (two[0], two[1]);
+                // A run read backwards puts the contig after it before it.
+                let link = match first.or(second) {
+                    Some(true) => (before, after),
+                    Some(false) => (after, before),
+                    None => continue,
+                };
+                *votes.entry(link).or_default() += 1;
+            }
+        }
+    }
+    let mut links: Vec<((u32, u32), u32)> = votes.into_iter().collect();
+    links.sort_unstable_by_key(|&(link, count)| (std::cmp::Reverse(count), link));
+    let contigs = ranges.len();
+    let (mut next, mut previous) = (vec![NONE; contigs], vec![NONE; contigs]);
+    let mut chain: Vec<u32> = (0..contigs as u32).collect();
+    let root = |chain: &mut Vec<u32>, mut contig: u32| {
+        while chain[contig as usize] != contig {
+            chain[contig as usize] = chain[chain[contig as usize] as usize];
+            contig = chain[contig as usize];
+        }
+        contig
+    };
+    for ((before, after), _) in links {
+        if before == after || next[before as usize] != NONE || previous[after as usize] != NONE {
+            continue;
+        }
+        let (left, right) = (root(&mut chain, before), root(&mut chain, after));
+        if left != right {
+            chain[right as usize] = left;
+            (next[before as usize], previous[after as usize]) = (after, before);
+        }
+    }
+    let mut order = Vec::with_capacity(contigs);
+    for head in (0..contigs as u32).filter(|&contig| previous[contig as usize] == NONE) {
+        let mut contig = head;
+        while contig != NONE {
+            order.push(contig);
+            contig = next[contig as usize];
+        }
+    }
+    order
+}
+
+/// The stored order of a member's contigs `ranges` with `pairs` (by member position): contigs
+/// by the estimated start of their span in the representative, ties by input order, then the
+/// contigs without a shared anchor in input order.
+fn placed_order(ranges: &[Range<u64>], pairs: &[(u64, u64)]) -> Vec<u32> {
+    let mut placed: Vec<(i64, u32)> = Vec::new();
+    let mut alone = Vec::new();
+    let mut starts = Vec::new();
+    for (contig, inside) in pairs_by_contig(ranges, pairs) {
+        if inside.is_empty() {
+            alone.push(contig as u32);
+            continue;
+        }
+        let range = &ranges[contig];
+        let forward = rises(inside);
+        let length = (range.end - range.start) as i64;
+        starts.clear();
+        starts.extend(inside.iter().map(|&(position, place)| {
+            let offset = (position - range.start) as i64;
+            match forward {
+                true => place as i64 - offset,
+                false => place as i64 + offset - length,
+            }
+        }));
+        let middle = starts.len() / 2;
+        let (_, &mut start, _) = starts.select_nth_unstable(middle);
+        placed.push((start, contig as u32));
+    }
+    placed.sort_unstable();
+    placed
+        .into_iter()
+        .map(|(_, contig)| contig)
+        .chain(alone)
+        .collect()
 }
 
 /// Lists of ids per hash in one flat table: open addressing over the hashes, which are already

@@ -201,6 +201,55 @@ fn neighbours_follow() {
     assert_eq!(&physical[4..], &[2, 3, 4, 5, 6]);
 }
 
+/// The member anchors of a genome of four pieces of 1,000 bases that a representative lists as
+/// its pieces 2, 0, 3 and 1: one every 50 bases of the given genome spans, as (member position,
+/// representative position). A reversed span runs backwards in the member.
+fn pieces_matched(spans: &[(Range<u64>, bool)]) -> Matched {
+    let place = |genome: u64| [1_000, 3_000, 0, 2_000][(genome / 1_000) as usize] + genome % 1_000;
+    let (mut ranges, mut pairs, mut start) = (Vec::new(), Vec::new(), 0);
+    for (span, reversed) in spans {
+        for genome in span.clone().step_by(50) {
+            let offset = match reversed {
+                true => span.end - 1 - genome,
+                false => genome - span.start,
+            };
+            pairs.push((start + offset, place(genome)));
+        }
+        ranges.push(start..start + span.end - span.start);
+        start += span.end - span.start;
+    }
+    pairs.sort_unstable();
+    Matched {
+        entry: 1,
+        ranges,
+        pairs,
+    }
+}
+
+/// A representative's contigs take the genome order that member contigs bridge, and members
+/// place their contigs by where their anchors lie in that order, reversed ones included, with
+/// contigs that share no anchor last.
+#[test]
+fn contigs_follow_bridges() {
+    let pieces: Vec<Range<u64>> = (0..4)
+        .map(|piece| piece * 1_000..(piece + 1) * 1_000)
+        .collect();
+    let first = pieces_matched(&[(1_500..4_000, false), (0..1_500, false)]);
+    let second = pieces_matched(&[(2_500..4_000, true), (0..2_500, false)]);
+    let order = bridged_order(&pieces, &[first, second]);
+    assert_eq!(order, [1, 3, 0, 2]);
+    let rep = ContigMap::new(&pieces, order);
+    let member = pieces_matched(&[(2_500..4_000, true), (300..2_500, false), (0..300, false)]);
+    let genome_pairs: Vec<(u64, u64)> = (member.pairs.iter())
+        .map(|&(position, place)| (position, rep.moved_to(place)))
+        .collect();
+    assert_eq!(placed_order(&member.ranges, &genome_pairs), [2, 1, 0]);
+    let mut ranges = member.ranges.clone();
+    ranges.push(ranges[2].end..ranges[2].end + 500);
+    assert_eq!(placed_order(&ranges, &genome_pairs), [2, 1, 0, 3]);
+    assert_eq!(rep.bin_of(3_999, 8), 1_999 >> 8);
+}
+
 /// Damaged plans are refused; the manifest keeps only the maps it cannot rebuild.
 #[test]
 fn plan_restore_checks() {
