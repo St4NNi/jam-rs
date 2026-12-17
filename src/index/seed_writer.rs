@@ -418,15 +418,10 @@ impl StreamDirectPart {
     }
 
     fn push(&mut self, bucket: &[u8], out: &mut impl PartSink) -> Result<(), IndexError> {
-        let mut emit = |bytes: &[u8]| {
+        self.layout.push(bucket, |bytes: &[u8]| {
             self.page_crcs.update(bytes);
             out.write_bytes(bytes)
-        };
-        self.layout.place(bucket.len() as u64, &mut emit)?;
-        if !bucket.is_empty() {
-            emit(bucket)?;
-        }
-        Ok(())
+        })
     }
 
     fn finish(mut self, out: &mut impl PartSink) -> Result<FinishedDirectPart, IndexError> {
@@ -1258,8 +1253,11 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let check_bits = WIDTHS.main - 8;
         let in_five = (0..3_000u64).map(|at| (5 << check_bits) | (at * 7_919_993));
-        let others = [1u64, 9, 200].map(|bucket| bucket << check_bits);
-        let seeds: Seeds = (in_five.chain(others))
+        let others = [100u64, 109, 200].map(|bucket| bucket << check_bits);
+        // Unread buckets between keep the small buckets off the pages of the large one.
+        let filler = (20..60u64).flat_map(|bucket| (0..200).map(move |at| (bucket, at)));
+        let filler = filler.map(|(bucket, at)| (bucket << check_bits) | (at * 7_919_993));
+        let seeds: Seeds = (in_five.clone().chain(others).chain(filler))
             .map(|key| (key, (1, vec![vec![(key % 1_000) as u32]])))
             .collect();
         let shape = SeedFileShape {
@@ -1282,7 +1280,8 @@ mod tests {
             .1
             .iter()
             .for_each(|most| most.store(0, std::sync::atomic::Ordering::Relaxed));
-        let keys: Vec<u64> = seeds.keys().copied().collect();
+        let mut keys: Vec<u64> = in_five.chain(others).collect();
+        keys.sort_unstable();
         let found = file.find_seeds(&keys).unwrap();
         assert_eq!(found, copied.find_seeds(&keys).unwrap());
         assert!(found.iter().all(Option::is_some));
@@ -1695,8 +1694,14 @@ mod tests {
         source.reset_counts();
         file.reset_page_crc_checks();
         assert_eq!(file.find_seeds(&keys).unwrap(), expected);
-        assert!(source.hints.lock().unwrap().is_empty());
-        assert!(source.mapped.lock().unwrap().len() > 1);
+        // The overflow buckets straddle their pages into one cold span, which is hinted.
+        let overflow = file.section_range(1);
+        let hints = source.hints.lock().unwrap().clone();
+        assert!(
+            hints.iter().all(|&(at, _)| overflow.contains(&at)),
+            "{hints:?}"
+        );
+        assert!(!source.mapped.lock().unwrap().is_empty());
         assert!(source.batched_calls.load(Ordering::Relaxed) >= 1);
         assert!(file.page_crc_checks() > 0);
 
@@ -1717,13 +1722,15 @@ mod tests {
             .collect();
         main_buckets.sort_unstable();
         main_buckets.dedup();
+        // Straddling buckets chain a full read into one span; spaced buckets keep several.
+        let spaced: Vec<u32> = main_buckets.iter().copied().step_by(97).collect();
         source.reset_counts();
         file.reset_page_crc_checks();
         let mut locs_cold = Vec::new();
-        file.read_locator_buckets(&main_buckets[..1], |_, _| Ok(()))
+        file.read_locator_buckets(&spaced[..1], |_, _| Ok(()))
             .unwrap();
         source.reset_counts();
-        file.read_locator_buckets_prehinted(&main_buckets, |bucket, part| {
+        file.read_locator_buckets_prehinted(&spaced, |bucket, part| {
             part.for_each(|place, rank, value| {
                 locs_cold.push((bucket, place, rank, value));
                 Ok(())
@@ -1737,7 +1744,7 @@ mod tests {
         source.reset_counts();
         file.reset_page_crc_checks();
         let mut locs_warm = Vec::new();
-        file.read_locator_buckets(&main_buckets, |bucket, part| {
+        file.read_locator_buckets(&spaced, |bucket, part| {
             part.for_each(|place, rank, value| {
                 locs_warm.push((bucket, place, rank, value));
                 Ok(())

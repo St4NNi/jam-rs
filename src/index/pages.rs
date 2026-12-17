@@ -1,5 +1,5 @@
-//! The page table of a seeds part: one row per page in RAM, and per page a trailing table of the
-//! starts of the buckets that share it, so a lookup reads whole pages and slices one bucket.
+//! The page table of a seeds part: one row per page in RAM, and per page a table of the buckets
+//! that start in it, so every bucket is one contiguous slice of its pages.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -11,21 +11,45 @@ use crate::storage::{ReadAt, read_exact_ahead};
 use bytemuck::{Pod, Zeroable};
 use std::ops::Range;
 
-/// Bytes of one page row: buckets that start before the page (u32), data end in the page (u32).
+/// Bytes of one page row: starts before the page (u32), prefix (u16), payload bytes - 1 (u16).
 pub(crate) const PAGE_ROW_BYTES: usize = 8;
 
-/// One page of a part.
+/// The prefix of a row whose page starts buckets but holds no payload; its payload field is 0.
+const NO_PAYLOAD: u16 = u16::MAX;
+
+/// One page of a part, laid out as `[prefix][starts][payload][padding]`: the end of the bucket of
+/// the page before, the u16 starts of the later buckets that begin here, then their bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Pod, Zeroable)]
 struct PageRow {
     /// Buckets that start in earlier pages, so the first bucket that may start in this page.
     starts_before: u32,
-    /// Bytes of bucket data in this page; the start table and then padding follow.
-    data_end: u32,
+    /// Payload bytes before the first start; 0 in a page without starts.
+    prefix: u16,
+    /// Payload bytes, without starts and padding, minus one.
+    payload_minus_one: u16,
 }
 
-/// Where the pages of every bucket of one part lie. A page that holds `k >= 2` buckets ends its
-/// data with the starts of buckets `1..k` as u16; a bucket larger than a page owns whole pages.
+/// The decoded row of one page.
+#[derive(Clone, Copy, Debug)]
+struct PageShape {
+    /// Buckets that start in the page.
+    count: u32,
+    /// Payload bytes of the bucket from the page before.
+    prefix: u32,
+    /// Payload bytes of the page.
+    payload: u32,
+}
+
+impl PageShape {
+    /// Bytes of the starts after the first.
+    fn starts(self) -> u32 {
+        2 * self.count.saturating_sub(1)
+    }
+}
+
+/// Where the pages of every bucket of one part lie. A page holds the continuation of the bucket
+/// before it, the u16 starts of its buckets after the first, then their payload.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PartTable {
     page_bits: u32,
@@ -42,67 +66,56 @@ pub(crate) struct BucketSlot {
     index: u32,
     /// Buckets that start in its first page.
     count: u32,
-    /// Bytes of bucket data from the first page on, before the start table.
-    data_end: u64,
+    /// Where the starts lie in the first page: after the prefix.
+    table: u32,
+    /// Where the payload of the first bucket that starts in the first page begins.
+    base: u32,
+    /// The end of the last bucket that starts in the first page, past the pages it continues in.
+    tail: u64,
 }
 
 impl BucketSlot {
     #[inline]
     fn start_of(&self, bytes: &[u8], slot: u32) -> Option<usize> {
-        if slot == 0 {
-            return Some(0);
+        let base = self.base as usize;
+        match slot {
+            0 => Some(base),
+            slot => {
+                let entry = self.table as usize + 2 * (slot as usize - 1);
+                u16_at(bytes, entry).map(|start| base + usize::from(start))
+            }
         }
-        let end = usize::try_from(self.data_end).ok()?;
-        let start = u16_at(bytes, end + 2 * (slot as usize - 1)).map(usize::from)?;
-        (start <= end).then_some(start)
     }
 
     /// The bucket within the bytes of its pages, or `None` when the start table is damaged.
     pub(crate) fn slice<'a>(&self, bytes: &'a [u8]) -> Option<&'a [u8]> {
-        let data_end = usize::try_from(self.data_end).ok()?;
         if self.pages.is_empty() {
             return Some(&[]);
-        }
-        if self.count <= 1 {
-            return bytes.get(..data_end);
         }
         let start = self.start_of(bytes, self.index)?;
         let end = match self.index + 1 < self.count {
             true => self.start_of(bytes, self.index + 1)?,
-            false => data_end,
+            false => usize::try_from(self.tail).ok()?,
         };
         bytes.get(start..end)
     }
 
-    /// Where the start of the bucket lies in its pages, for a prefetch before the slice.
+    /// Where the bucket or its start entry lies in its pages, for a prefetch before the slice.
     pub(crate) fn table_at(&self) -> u64 {
         match self.index {
-            0 => 0,
-            index => self.data_end + 2 * u64::from(index - 1),
+            0 => u64::from(self.base),
+            index => u64::from(self.table) + 2 * u64::from(index - 1),
         }
+    }
+
+    /// Whether the start of the bucket is read from its first page.
+    pub(crate) fn has_entry(&self) -> bool {
+        self.index > 0
     }
 
     /// Start offset of this bucket inside its first page, for two-stage prefetching.
     pub(crate) fn start_in(&self, bytes: &[u8]) -> Option<usize> {
         self.start_of(bytes, self.index)
-    }
-
-    /// Checks that every bucket start in the page trailer is non-decreasing and within `data_end`.
-    pub(crate) fn check_trailer(&self, page_bytes: &[u8]) -> bool {
-        if self.count <= 1 {
-            return true;
-        }
-        let mut previous = 0usize;
-        for slot in 1..self.count {
-            let Some(start) = self.start_of(page_bytes, slot) else {
-                return false;
-            };
-            if start < previous {
-                return false;
-            }
-            previous = start;
-        }
-        true
     }
 }
 
@@ -125,7 +138,8 @@ impl PartTable {
         #[cfg(target_endian = "big")]
         for row in &mut rows {
             row.starts_before = u32::from_le(row.starts_before);
-            row.data_end = u32::from_le(row.data_end);
+            row.prefix = u16::from_le(row.prefix);
+            row.payload_minus_one = u16::from_le(row.payload_minus_one);
         }
         Self::validated(rows, page_bits, buckets, part_bytes)
     }
@@ -144,7 +158,8 @@ impl PartTable {
                 let at = page * PAGE_ROW_BYTES;
                 Some(PageRow {
                     starts_before: u32_at(bytes, at)?,
-                    data_end: u32_at(bytes, at + 4)?,
+                    prefix: u16_at(bytes, at + 4)?,
+                    payload_minus_one: u16_at(bytes, at + 6)?,
                 })
             })
             .collect::<Option<Vec<_>>>()
@@ -155,8 +170,8 @@ impl PartTable {
         Self::validated(rows, page_bits, buckets, part_bytes)
     }
 
-    /// Checks that every page holds its start table, that only the pages of a bucket larger than
-    /// one page hold no start, and that the pages fill `part_bytes`.
+    /// Checks every row: ascending starts, a first page that starts the first bucket, canonical
+    /// prefixes and payloads that fit their pages, and continuations only after full pages.
     fn validated(
         rows: Vec<PageRow>,
         page_bits: u32,
@@ -171,24 +186,28 @@ impl PartTable {
             pages: rows,
             buckets,
         };
-        let mut ordered = table
-            .pages
-            .first()
-            .map_or(buckets == 0 && part_bytes == 0, |row| {
-                row.starts_before == 0 && (table.pages.len() as u64) << page_bits == part_bytes
-            });
-        let mut whole = false;
-        for (page, row) in table.pages.iter().enumerate() {
-            let count = table.count(page);
-            let trailer = 2 * u64::from(count.saturating_sub(1));
-            ordered &= u64::from(row.data_end) + trailer <= page_bytes
-                && table.next_before(page) >= row.starts_before
-                && (count > 0 || whole);
-            // Only a page filled to its end may continue into the next page.
-            whole = count <= 1 && u64::from(row.data_end) == page_bytes;
-        }
-        if !ordered {
+        let whole = (table.pages.len() as u64).checked_mul(page_bytes) == Some(part_bytes);
+        if !whole || table.pages.is_empty() != (buckets == 0) {
             return Err(damaged());
+        }
+        // Whether the page before ends full with a bucket that may continue here.
+        let mut feeds = false;
+        for (page, row) in table.pages.iter().enumerate() {
+            if row.starts_before > table.next_before(page) || page == 0 && row.starts_before != 0 {
+                return Err(damaged());
+            }
+            let shape = table.shape(page);
+            let canonical = match shape.count {
+                0 => page > 0 && row.prefix == 0,
+                _ => u64::from(shape.prefix) < page_bytes && shape.prefix <= shape.payload,
+            };
+            let used = u64::from(shape.payload) + u64::from(shape.starts());
+            if !canonical || used > page_bytes || shape.prefix > 0 && !feeds {
+                return Err(damaged());
+            }
+            // An empty last start never continues: the bucket of a page ends at its payload end.
+            let last_empty = shape.count > 0 && shape.payload == shape.prefix;
+            feeds = used == page_bytes && !last_empty;
         }
         Ok(table)
     }
@@ -213,11 +232,28 @@ impl PartTable {
         self.pages.len()
     }
 
+    /// Checks the start table of `page` against its row: ascending starts within its payload,
+    /// and no empty last start before a continuation.
     pub(crate) fn check_page(&self, page: usize, bytes: &[u8]) -> bool {
-        self.count(page) <= 1
-            || self
-                .slot(self.pages[page].starts_before, page)
-                .check_trailer(bytes)
+        let Some(shape) = (page < self.pages.len()).then(|| self.shape(page)) else {
+            return false;
+        };
+        if shape.count < 2 {
+            return true;
+        }
+        let span = shape.payload - shape.prefix;
+        let mut previous = 0u32;
+        for slot in 1..shape.count {
+            let entry = (shape.prefix + 2 * (slot - 1)) as usize;
+            let Some(start) = u16_at(bytes, entry).map(u32::from) else {
+                return false;
+            };
+            if start < previous || start > span {
+                return false;
+            }
+            previous = start;
+        }
+        previous < span || !self.continues(page)
     }
 
     /// Where `bucket` lies, or `None` for a bucket past the last.
@@ -260,24 +296,36 @@ impl PartTable {
     }
 
     fn slot(&self, bucket: u32, first: usize) -> BucketSlot {
-        let count = self.count(first);
-        let mut last = first;
-        while count == 1 && last + 1 < self.pages.len() && self.count(last + 1) == 0 {
-            last += 1;
-        }
+        let shape = self.shape(first);
+        let index = bucket - self.pages[first].starts_before;
         let page_bytes = 1u64 << self.page_bits;
-        let data_end = ((last - first) as u64) * page_bytes + u64::from(self.pages[last].data_end);
+        let mut last = first;
+        let mut tail = u64::from(shape.payload + shape.starts());
+        if index + 1 == shape.count {
+            while last + 1 < self.pages.len() {
+                let next = self.shape(last + 1);
+                if next.prefix == 0 {
+                    break;
+                }
+                last += 1;
+                tail = (last - first) as u64 * page_bytes + u64::from(next.prefix);
+                if next.count > 0 {
+                    break;
+                }
+            }
+        }
         let start = (first as u64) << self.page_bits;
-        let end = ((last as u64) + 1) << self.page_bits;
+        let end = match shape.payload == shape.prefix {
+            true => start,
+            false => (last as u64 + 1) << self.page_bits,
+        };
         BucketSlot {
-            pages: if data_end == 0 {
-                start..start
-            } else {
-                start..end
-            },
-            index: bucket - self.pages[first].starts_before,
-            count,
-            data_end,
+            pages: start..end,
+            index,
+            count: shape.count,
+            table: shape.prefix,
+            base: shape.prefix + shape.starts(),
+            tail,
         }
     }
 
@@ -286,7 +334,8 @@ impl PartTable {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) {
         for row in &self.pages {
             out.extend_from_slice(&row.starts_before.to_le_bytes());
-            out.extend_from_slice(&row.data_end.to_le_bytes());
+            out.extend_from_slice(&row.prefix.to_le_bytes());
+            out.extend_from_slice(&row.payload_minus_one.to_le_bytes());
         }
     }
 
@@ -300,9 +349,32 @@ impl PartTable {
         #[cfg(target_endian = "big")]
         for row in &self.pages {
             write(&row.starts_before.to_le_bytes())?;
-            write(&row.data_end.to_le_bytes())?;
+            write(&row.prefix.to_le_bytes())?;
+            write(&row.payload_minus_one.to_le_bytes())?;
         }
         Ok(())
+    }
+
+    /// The decoded row of `page`. A page without starts holds only its prefix.
+    fn shape(&self, page: usize) -> PageShape {
+        let row = self.pages[page];
+        let count = self.count(page);
+        let payload = u32::from(row.payload_minus_one) + 1;
+        let (prefix, payload) = match (count, row.prefix, row.payload_minus_one) {
+            (0, _, _) => (payload, payload),
+            (_, NO_PAYLOAD, 0) => (0, 0),
+            (_, prefix, _) => (u32::from(prefix), payload),
+        };
+        PageShape {
+            count,
+            prefix,
+            payload,
+        }
+    }
+
+    /// Whether the last bucket of `page` continues into the next page.
+    fn continues(&self, page: usize) -> bool {
+        page + 1 < self.pages.len() && self.shape(page + 1).prefix > 0
     }
 
     /// Buckets that start in `page`.
@@ -319,22 +391,24 @@ impl PartTable {
     }
 }
 
-/// Places the buckets of one part as they are written, in bucket order, and hands out the start
-/// tables and padding that close each page.
+/// Places the buckets of one part as they are written, in bucket order. The open page waits in a
+/// staging buffer until its starts are known; whole pages of a large bucket stream through.
 pub(crate) struct PartLayout {
     table: PartTable,
-    /// Bytes of the part so far, start tables and padding included.
-    written: u64,
-    /// Starts in the open page of its buckets after the first.
+    /// The open page: the prefix it continues, then the payload of the buckets that start in it.
+    stage: Vec<u8>,
+    /// Bytes of `stage` that continue the bucket of the page before.
+    prefix: usize,
+    /// Starts of the open page after its first, relative to the end of its starts.
     starts: Vec<u16>,
-    /// Whether the last page takes more buckets; false after a bucket larger than a page.
-    open: bool,
-    /// Whether the start table and padding of the last page are written.
-    closed: bool,
+    /// Buckets that start in the open page, or `None` when no page is open.
+    open: Option<u32>,
+    /// Buckets that start before the open page.
+    before: u32,
 }
 
 impl PartLayout {
-    /// An empty part with pages of 2^`page_bits` bytes (at most 64 KiB).
+    /// An empty part with pages of 2^`page_bits` bytes (64 bytes to 64 KiB).
     pub(crate) fn new(page_bits: u32) -> Self {
         Self {
             table: PartTable {
@@ -342,97 +416,126 @@ impl PartLayout {
                 pages: Vec::new(),
                 buckets: 0,
             },
-            written: 0,
+            stage: Vec::with_capacity(1 << page_bits),
+            prefix: 0,
             starts: Vec::new(),
-            open: false,
-            closed: true,
+            open: None,
+            before: 0,
         }
     }
 
-    /// Places the next bucket of `length` bytes. Hands the bytes that close the previous page to
-    /// `emit` when the bucket does not fit it; the caller writes the bucket after this call.
-    pub(crate) fn place<E>(
+    /// Places the next bucket and hands every finished page to `emit`, in file order.
+    pub(crate) fn push<E>(
         &mut self,
-        length: u64,
-        emit: impl FnMut(&[u8]) -> Result<(), E>,
+        bucket: &[u8],
+        mut emit: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<(), E> {
-        let page_bytes = 1u64 << self.table.page_bits;
-        if self.open {
-            let in_page = self.in_page();
-            let trailer = 2 * (self.starts.len() as u64 + 1);
-            if in_page + length + trailer <= page_bytes {
-                self.starts.push(in_page as u16);
-                self.table.buckets += 1;
-                self.written += length;
-                return Ok(());
-            }
-        }
-        self.close(emit)?;
-        let mut starts_before = self.table.buckets;
-        let mut rest = length;
+        let page_bytes = 1usize << self.table.page_bits;
         loop {
-            let data = rest.min(page_bytes);
-            self.table.pages.push(PageRow {
-                starts_before,
-                data_end: data as u32,
-            });
-            rest -= data;
-            if rest == 0 {
-                break;
+            if let Some(count) = self.open {
+                let held = self.stage.len();
+                // The start of a later bucket takes two bytes, and a bucket starts at its payload.
+                let starts = 2 * count as usize;
+                let least = starts + held + usize::from(!bucket.is_empty());
+                if held < page_bytes && least <= page_bytes {
+                    if count > 0 {
+                        self.starts.push((held - self.prefix) as u16);
+                    }
+                    self.open = Some(count + 1);
+                    self.table.buckets += 1;
+                    let take = bucket.len().min(page_bytes - starts - held);
+                    self.stage.extend_from_slice(&bucket[..take]);
+                    if take < bucket.len() {
+                        self.close(&mut emit)?;
+                        self.carry(&bucket[take..], &mut emit)?;
+                    }
+                    return Ok(());
+                }
+                self.close(&mut emit)?;
             }
-            starts_before = self.table.buckets + 1;
+            self.open = Some(0);
+            self.before = self.table.buckets;
         }
-        self.table.buckets += 1;
-        self.written += length;
-        self.open = length <= page_bytes;
-        self.closed = false;
-        Ok(())
     }
 
-    /// Ends the part: hands the bytes that close its last page to `emit`.
+    /// Ends the part: hands its last page to `emit`.
     pub(crate) fn finish<E>(
         mut self,
-        emit: impl FnMut(&[u8]) -> Result<(), E>,
+        mut emit: impl FnMut(&[u8]) -> Result<(), E>,
     ) -> Result<PartTable, E> {
-        self.close(emit)?;
+        self.close(&mut emit)?;
         Ok(self.table)
     }
 
-    /// Bytes of data in the last page.
-    fn in_page(&self) -> u64 {
-        let page_bytes = 1u64 << self.table.page_bits;
-        let start = ((self.table.pages.len() as u64).saturating_sub(1)) * page_bytes;
-        self.written - start
+    /// Streams the whole pages of the rest of a bucket and opens a page with what remains.
+    fn carry<E>(
+        &mut self,
+        mut rest: &[u8],
+        mut emit: impl FnMut(&[u8]) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let page_bytes = 1usize << self.table.page_bits;
+        while rest.len() >= page_bytes {
+            let (page, after) = rest.split_at(page_bytes);
+            self.table.pages.push(PageRow {
+                starts_before: self.table.buckets,
+                prefix: 0,
+                payload_minus_one: (page_bytes - 1) as u16,
+            });
+            emit(page)?;
+            rest = after;
+        }
+        if !rest.is_empty() {
+            self.stage.extend_from_slice(rest);
+            self.prefix = rest.len();
+            self.open = Some(0);
+            self.before = self.table.buckets;
+        }
+        Ok(())
     }
 
-    /// Writes the start table of the last page and pads it to its end.
+    /// Writes the open page: its prefix, the starts, the payload, then padding to its end.
     fn close<E>(&mut self, mut emit: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
-        let data_end = self.in_page();
-        let Some(last) = self.table.pages.last_mut().filter(|_| !self.closed) else {
+        let Some(count) = self.open.take() else {
             return Ok(());
         };
-        last.data_end = data_end as u32;
-        let end = self.table.byte_len();
-        if !self.starts.is_empty() {
-            let mut buffer = [0u8; 4096];
-            for chunk in self.starts.chunks(buffer.len() / 2) {
-                for (index, &start) in chunk.iter().enumerate() {
-                    buffer[2 * index..2 * index + 2].copy_from_slice(&start.to_le_bytes());
-                }
-                let len = chunk.len() * 2;
-                emit(&buffer[..len])?;
-                self.written += len as u64;
+        let (prefix, held) = (self.prefix, self.stage.len());
+        let (prefix_field, payload_field) = match (count, held) {
+            (0, _) => (0, held - 1),
+            (_, 0) => (NO_PAYLOAD, 0),
+            _ => (prefix as u16, held - 1),
+        };
+        self.table.pages.push(PageRow {
+            starts_before: self.before,
+            prefix: prefix_field,
+            payload_minus_one: payload_field as u16,
+        });
+        emit_some(&self.stage[..prefix], &mut emit)?;
+        let mut buffer = [0u8; 4096];
+        for chunk in self.starts.chunks(buffer.len() / 2) {
+            for (index, &start) in chunk.iter().enumerate() {
+                buffer[2 * index..2 * index + 2].copy_from_slice(&start.to_le_bytes());
             }
-            self.starts.clear();
+            emit(&buffer[..2 * chunk.len()])?;
         }
-        while self.written < end {
-            let take = (end - self.written).min(ZERO_PAGE.len() as u64);
-            emit(&ZERO_PAGE[..take as usize])?;
-            self.written += take;
+        emit_some(&self.stage[prefix..], &mut emit)?;
+        let page_bytes = 1usize << self.table.page_bits;
+        let mut padding = page_bytes - held - 2 * self.starts.len();
+        while padding > 0 {
+            let take = padding.min(ZERO_PAGE.len());
+            emit(&ZERO_PAGE[..take])?;
+            padding -= take;
         }
-        self.open = false;
-        self.closed = true;
+        self.stage.clear();
+        self.starts.clear();
+        self.prefix = 0;
         Ok(())
+    }
+}
+
+fn emit_some<E>(bytes: &[u8], mut emit: impl FnMut(&[u8]) -> Result<(), E>) -> Result<(), E> {
+    match bytes.is_empty() {
+        true => Ok(()),
+        false => emit(bytes),
     }
 }
 
