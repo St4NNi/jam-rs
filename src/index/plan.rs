@@ -206,6 +206,31 @@ impl Plan {
         (ram, disk)
     }
 
+    /// Keeps the RAM pins of all `plans` in RAM while they fit in `room` bytes together, by the
+    /// order of their parts in [`Plan::choose`], then by plan. The others are read from their
+    /// files on disk instead, with the same checks. Returns the bytes kept in RAM.
+    pub fn admit_ram(plans: &mut [Self], room: u64) -> u64 {
+        let order = [Part::Headers, Part::Sketch, Part::Locators].map(|part| part.to_string());
+        let rank = |part: &str| (order.iter().position(|name| name == part)).unwrap_or(order.len());
+        let mut ram: Vec<_> = (plans.iter().enumerate())
+            .flat_map(|(at, plan)| {
+                (plan.pins.iter().enumerate())
+                    .filter(|(_, pin)| pin.place == Place::Ram)
+                    .map(move |(index, pin)| (rank(&pin.part), at, index))
+            })
+            .collect();
+        ram.sort_unstable();
+        let mut kept = 0u64;
+        for (_, at, index) in ram {
+            let pin = &mut plans[at].pins[index];
+            match kept.checked_add(pin.bytes()).filter(|total| *total <= room) {
+                Some(total) => kept = total,
+                None => pin.place = Place::Ssd,
+            }
+        }
+        kept
+    }
+
     /// The local file of a pin in `cache`, by part and range, as one file may hold several.
     pub fn pin_path(&self, cache: &Path, pin: &Pin) -> PathBuf {
         let file = pin.file.replace('%', "%25").replace('/', "%2F");
