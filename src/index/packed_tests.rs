@@ -774,3 +774,38 @@ fn frame_one_block() {
     let frame = 2 * BLOCK_BYTES;
     assert_eq!(*spy.reads.lock().unwrap(), [(frame, 4_096)]);
 }
+
+/// Packed random bases stay raw at five bytes over their size, repeats compress, and a stored
+/// block rejects damage, a wrong tag and a decoded size above its limit.
+#[test]
+fn stored_blocks_choose() {
+    let random = crate::test_support::random_bytes(&mut rng(31), 8_192);
+    let mut stored = Vec::new();
+    encode_block(&random, &mut stored).unwrap();
+    assert_eq!(stored.len(), random.len() + 5);
+    assert!(matches!(
+        decode_block(&stored, 8_192).unwrap(),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    assert_eq!(decode_block(&stored, 8_192).unwrap(), &random[..]);
+    let repeated = b"ACGTTGCA".repeat(1_024);
+    let mut packed = Vec::new();
+    encode_block(&repeated, &mut packed).unwrap();
+    assert!(packed.len() < 200);
+    assert_eq!(decode_block(&packed, 8_192).unwrap(), &repeated[..]);
+    assert!(decode_block(&packed, 8_191).is_err());
+    let mut damaged = stored.clone();
+    damaged[10] ^= 1;
+    assert!(matches!(
+        decode_block(&damaged, 8_192),
+        Err(IndexError::Checksum(_))
+    ));
+    let mut tagged = vec![1, 2, 3, 9];
+    let crc = crc32fast::hash(&tagged);
+    tagged.extend_from_slice(&crc.to_le_bytes());
+    assert!(matches!(
+        decode_block(&tagged, 8_192),
+        Err(IndexError::Format(_))
+    ));
+    assert!(decode_block(&[1, 2], 8_192).is_err());
+}

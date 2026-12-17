@@ -142,6 +142,16 @@ impl PackedWriter {
         self.shortest
     }
 
+    /// The packed bases so far, four per byte with the first base lowest; other bytes are A.
+    pub(crate) fn packed_bytes(&self) -> &[u8] {
+        &self.packed
+    }
+
+    /// Every contig name so far, each followed by a line feed.
+    pub(crate) fn name_lines(&self) -> &[u8] {
+        &self.names
+    }
+
     /// The contig table of the contigs added so far.
     pub(crate) fn contig_table(&self) -> ContigTable {
         let ends = self.starts.iter().skip(1).chain([&self.bases]);
@@ -244,6 +254,52 @@ impl PackedFile {
         parts.extend(blocks.flat_map(|(block, crc)| [block, &crc[..]]));
         parts.push(&self.names);
         parts
+    }
+}
+
+/// Tag of a stored block that holds its bytes as they are.
+const BLOCK_RAW: u8 = 0;
+/// Tag of a stored block that holds its bytes compressed with zstd.
+const BLOCK_ZSTD: u8 = 1;
+/// The zstd level of stored blocks, as for name blocks.
+const BLOCK_LEVEL: i32 = 3;
+/// Zstd must save at least 1/16 of a block, as random bases do not compress and decoding costs.
+const BLOCK_SAVING: usize = 16;
+
+/// Appends one stored block of the split-tile layout: the smaller of `bytes` and their zstd
+/// frame, a tag byte, then the CRC-32 of both. Raw blocks keep their bytes at offset 0.
+pub(crate) fn encode_block(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), IndexError> {
+    let start = out.len();
+    let compressed = zstd::bulk::compress(bytes, BLOCK_LEVEL)?;
+    if compressed.len() + bytes.len() / BLOCK_SAVING < bytes.len() {
+        out.extend_from_slice(&compressed);
+        out.push(BLOCK_ZSTD);
+    } else {
+        out.extend_from_slice(bytes);
+        out.push(BLOCK_RAW);
+    }
+    let crc = crc32fast::hash(&out[start..]);
+    out.extend_from_slice(&crc.to_le_bytes());
+    Ok(())
+}
+
+/// The bytes of one stored block after checking its CRC-32: borrowed when raw, else decoded
+/// into at most `limit` bytes.
+pub(crate) fn decode_block(
+    stored: &[u8],
+    limit: usize,
+) -> Result<std::borrow::Cow<'_, [u8]>, IndexError> {
+    let damaged = || IndexError::Checksum("stored block".into());
+    let (body, crc) = stored.split_at(stored.len().checked_sub(4).ok_or_else(damaged)?);
+    if u32_at(crc, 0) != Some(crc32fast::hash(body)) {
+        return Err(damaged());
+    }
+    match body.split_last() {
+        Some((&BLOCK_RAW, bytes)) if bytes.len() <= limit => Ok(bytes.into()),
+        Some((&BLOCK_ZSTD, bytes)) => zstd::bulk::decompress(bytes, limit)
+            .map(Into::into)
+            .map_err(|_| IndexError::format("stored block")),
+        _ => Err(IndexError::format("stored block")),
     }
 }
 
