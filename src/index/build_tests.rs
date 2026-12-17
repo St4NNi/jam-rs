@@ -350,3 +350,198 @@ fn clustered_warm_exact() {
         );
     }
 }
+
+/// Draft assemblies of two clonal lineages, interleaved: each member has SNPs and indels of 1
+/// to 5 kb, breaks into 30 to 60 contigs, mostly at sites its lineage shares as repeats do and at
+/// three places of its own, and lists them shuffled.
+fn shuffled_drafts(members: usize, length: usize) -> Vec<Vec<Vec<u8>>> {
+    let mut random = rng(0xd4af);
+    let ancestors: [Vec<u8>; 2] = std::array::from_fn(|_| random_bases(&mut random, length));
+    let sites: Vec<f64> = (0..80).map(|_| random.random::<f64>()).collect();
+    let mut entries = Vec::new();
+    for _ in 0..members {
+        for ancestor in &ancestors {
+            let mut genome = with_substitutions(&mut random, ancestor, 0.999);
+            for _ in 0..random.random_range(2..6) {
+                let at = random.random_range(0..genome.len() - 6_000);
+                let size = random.random_range(1_000..5_000);
+                match random.random::<bool>() {
+                    true => drop(genome.drain(at..at + size)),
+                    false => {
+                        let inserted = random_bases(&mut random, size);
+                        genome.splice(at..at, inserted);
+                    }
+                }
+            }
+            let scale = genome.len() as f64;
+            let mut cuts: Vec<usize> = (1..random.random_range(30..61))
+                .map(|piece| match piece <= 3 {
+                    true => random.random_range(1..genome.len()),
+                    false => (sites[random.random_range(0..sites.len())] * scale) as usize,
+                })
+                .collect();
+            cuts.extend([0, genome.len()]);
+            cuts.sort_unstable();
+            cuts.dedup();
+            let mut contigs: Vec<Vec<u8>> = (cuts.windows(2))
+                .map(|pair| genome[pair[0]..pair[1]].to_vec())
+                .collect();
+            for at in (1..contigs.len()).rev() {
+                contigs.swap(at, random.random_range(0..=at));
+            }
+            entries.push(contigs);
+        }
+    }
+    entries
+}
+
+/// The bins of every seed of each entry of `shard` in its stored contig order, by entry and key.
+fn stored_bins(shard: &Shard) -> Vec<BTreeMap<u64, Vec<u32>>> {
+    let parameters = shard.manifest().parameters;
+    let seeder = crate::seeds::Seeder::new(parameters.scheme).unwrap();
+    let mut bases = Vec::new();
+    (0..shard.manifest().entries.len() as u32)
+        .map(|entry| {
+            let packed = shard.packed(entry).unwrap();
+            let mut bins: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+            let mut start = 0u64;
+            for contig in 0..packed.contig_count() {
+                let range = packed.contig_range(contig).unwrap();
+                assert_eq!(range.start, start, "contigs lie one after another");
+                packed
+                    .read(contig, 0..range.end - range.start, &mut bases)
+                    .unwrap();
+                seeder.seeds(&bases, |seed| {
+                    let bin = ((start + seed.position) >> parameters.bin_bits) as u32;
+                    bins.entry(seed.hash).or_default().push(bin);
+                });
+                start = range.end;
+            }
+            for list in bins.values_mut() {
+                list.sort_unstable();
+                list.dedup();
+            }
+            bins
+        })
+        .collect()
+}
+
+/// Checks that the locators of `shard` hold exactly the bins of every seed in every entry as
+/// its stored contigs give them, and no other pair.
+fn assert_locators(shard: &Shard) {
+    use crate::index::LocatorBucket;
+    use std::collections::HashMap;
+    let file = shard.seed_file();
+    let expected = stored_bins(shard);
+    let mut stored: HashMap<(bool, u32, u32, u32), Vec<u32>> = HashMap::new();
+    for overflow in [false, true] {
+        let bits = match overflow {
+            true => file.overflow_bucket_bits(),
+            false => file.bucket_bits(),
+        };
+        if overflow && bits == 0 {
+            continue;
+        }
+        let buckets: Vec<u32> = (0..1u32 << bits).collect();
+        let mut visit = |bucket, part: LocatorBucket<'_>| {
+            part.for_each(|place, rank, bin| {
+                stored
+                    .entry((overflow, bucket, place, rank))
+                    .or_default()
+                    .push(bin);
+                Ok(())
+            })
+        };
+        match overflow {
+            true => file.read_overflow_locator_buckets(&buckets, &mut visit),
+            false => file.read_locator_buckets(&buckets, &mut visit),
+        }
+        .unwrap();
+    }
+    let mut pairs = 0;
+    for (entry, bins) in expected.iter().enumerate() {
+        let keys: Vec<u64> = bins.keys().copied().collect();
+        let found = file.find_seeds(&keys).unwrap();
+        let ids = found
+            .iter()
+            .map(|seed| seed.expect("every seed stored").color_set);
+        let sets = file.read_color_sets(ids).unwrap();
+        for (seed, wanted) in found.iter().flatten().zip(bins.values()) {
+            let set = sets.entries(seed.color_set).unwrap();
+            let rank = set
+                .binary_search(&(entry as u32))
+                .expect("the entry in its set") as u32;
+            let at = (seed.overflow, seed.bucket, seed.place, rank);
+            assert_eq!(stored.get(&at), Some(wanted), "entry {entry}");
+            pairs += 1;
+        }
+    }
+    assert_eq!(pairs, stored.len(), "no pair beyond the entries' seeds");
+}
+
+/// The reported alignments of a search of `query` in `shard`, by entry name, with contigs by name.
+fn named_decisions(shard: &Shard, query: &[u8]) -> BTreeMap<String, String> {
+    use crate::report::DecisionRecord;
+    let (_, events) = search_events(shard, query, false, &search_config(2), false);
+    let mut named = BTreeMap::new();
+    for (entry, events) in events {
+        for event in events {
+            if let EntryEvent::Confirmed { aligned, contigs } = event {
+                let record = DecisionRecord::new(&aligned.decision, &contigs).unwrap();
+                let name = shard.manifest().entries[entry as usize].name.clone();
+                named.insert(name, format!("{record:?}"));
+            }
+        }
+    }
+    named
+}
+
+/// Shuffled draft assemblies of clonal lineages, interleaved in the input, keep exact seeds, bins
+/// and search results in similarity order, while their locators shrink at least 2.5 times.
+#[test]
+fn shuffled_drafts_shrink() {
+    let directory = tempfile::tempdir().unwrap();
+    let entries = shuffled_drafts(25, 2_000_000);
+    let inputs = write_entries(directory.path(), &entries);
+    let build = |name: &str, order: EntryOrder| {
+        let mut options = build_options(directory.path(), 4);
+        options.parameters = Parameters {
+            order,
+            ..Parameters::default()
+        };
+        let output = directory.path().join(format!("{name}.jam"));
+        build_shard(&inputs, &output, &options).unwrap();
+        let shard = Shard::open(&output).unwrap();
+        let (stats, bytes) = (shard.stats(), std::fs::metadata(&output).unwrap().len());
+        let bits = stats.locator_bytes as f64 * 8.0 / shard.manifest().seed_locations as f64;
+        eprintln!(
+            "{name}: jam {bytes} bytes, locators {} bytes ({bits:.2} bits per seed location)",
+            stats.locator_bytes
+        );
+        (shard, stats.locator_bytes, bytes)
+    };
+    let (input, input_locators, input_bytes) = build("input", EntryOrder::Input);
+    let (similar, similar_locators, similar_bytes) = build("similar", EntryOrder::Similarity);
+    let ratio = input_locators as f64 / similar_locators as f64;
+    eprintln!(
+        "locators {ratio:.2}x smaller, jam {:.2}x smaller",
+        input_bytes as f64 / similar_bytes as f64
+    );
+    assert!(ratio >= 2.5, "{ratio:.2}x");
+    assert_eq!(similar.manifest().clusters.len(), 2);
+    assert_exact(&[&input], &entries);
+    assert_exact(&[&similar], &entries);
+    assert_locators(&similar);
+    let mut random = rng(0xd4b0);
+    for (lineage, contigs) in entries.iter().take(2).enumerate() {
+        let long = contigs.iter().max_by_key(|contig| contig.len()).unwrap();
+        let at = random.random_range(0..long.len() - 3_000);
+        let query = &long[at..at + 3_000];
+        let found = named_decisions(&input, query);
+        assert!(found.len() >= 10, "lineage {lineage}: {}", found.len());
+        assert!(
+            named_decisions(&similar, query) == found,
+            "lineage {lineage}"
+        );
+    }
+}
