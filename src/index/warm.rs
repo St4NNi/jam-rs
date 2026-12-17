@@ -3,7 +3,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::manifest::{EntryRecord, FileRecord, sha256_range, sha256_ranges};
+use super::manifest::{FileRecord, Manifest, sha256_range, sha256_ranges};
 use super::packed::BLOCK_BYTES;
 use super::plan::{PLAN_FILE, Pin, Plan, etag_file};
 use super::seed_file::{HEADER_BYTES, header_sections, verify_part};
@@ -47,7 +47,7 @@ pub fn warm(
     let files = &head.manifest.sequence_files;
     plan.pins.iter().try_for_each(|pin| {
         let file = (files.iter().position(|file| file.path == pin.file))
-            .map(|place| (&head.manifest.entries[..], place));
+            .map(|place| (&head.manifest, place));
         let record = match file {
             Some((_, place)) => &files[place],
             None if pin.file == head.file => &seeds,
@@ -68,12 +68,12 @@ pub fn warm(
     plan.write(cache)
 }
 
-/// A pin with the record of its file; for a sequence file also the entries and the place of the
-/// file in the manifest.
+/// A pin with the record of its file; for a sequence file also the manifest and the place of the
+/// file there.
 struct Pinned<'a> {
     pin: &'a Pin,
     record: &'a FileRecord,
-    file: Option<(&'a [EntryRecord], usize)>,
+    file: Option<(&'a Manifest, usize)>,
     header: &'a [u8; HEADER_BYTES as usize],
 }
 
@@ -97,8 +97,8 @@ fn is_complete(location: &Location, path: &Path, pinned: &Pinned<'_>) -> bool {
 }
 
 /// Checks a pin file: its size; for a sequence file the digest of the whole file, else of each
-/// packed sequence the range holds; for the seeds file the CRC-32 of every section that the
-/// range holds, with the header from the pin when it starts the file, else from `location`.
+/// packed sequence and cluster the range holds; for the seeds file the CRC-32 of every section
+/// the range holds, with the header from the pin when it starts the file, else from `location`.
 fn verify_pin(file: &LocalFile, pinned: &Pinned<'_>) -> Result<(), IndexError> {
     let pin = pinned.pin;
     if file.size() != pin.bytes() {
@@ -108,13 +108,14 @@ fn verify_pin(file: &LocalFile, pinned: &Pinned<'_>) -> Result<(), IndexError> {
         )));
     }
     let damaged = || IndexError::Checksum(format!("the pin of {} is damaged", pin.file));
-    if let Some((entries, place)) = pinned.file {
+    if let Some((manifest, place)) = pinned.file {
         let Some(meta) = &pin.meta else {
             return (sha256_range(file, 0..pin.bytes())? == pinned.digest())
                 .then_some(())
                 .ok_or_else(damaged);
         };
-        let inside = (entries.iter().filter_map(|entry| entry.sequence.as_ref())).filter(|s| {
+        let entries = manifest.entries.iter();
+        let inside = (entries.filter_map(|entry| entry.sequence.as_ref())).filter(|s| {
             s.file == place
                 && pin.start <= s.offset
                 && s.range().end <= pin.end
@@ -130,6 +131,14 @@ fn verify_pin(file: &LocalFile, pinned: &Pinned<'_>) -> Result<(), IndexError> {
                 base..base + sequence.bytes,
             ];
             if sha256_ranges(file, ranges)? != sequence.sha256 {
+                return Err(damaged());
+            }
+        }
+        let clusters = (manifest.clusters.iter())
+            .filter(|c| c.file == place && pin.start <= c.offset && c.range().end <= pin.end);
+        for cluster in clusters {
+            let base = prefix + (cluster.offset - pin.start);
+            if sha256_range(file, base..base + cluster.bytes)? != cluster.sha256 {
                 return Err(damaged());
             }
         }

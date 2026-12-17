@@ -549,7 +549,8 @@ impl ShardFiles {
                 Place::Ssd if file.is_tmpfs() => Arc::new(MappedFile::open(path, false)?),
                 Place::Ssd => Arc::new(file),
             };
-            let data = if let Some(meta) = &pin.meta {
+            // A pin of clusters alone has no metadata before its bases.
+            let data = if let Some(meta) = pin.meta.as_ref().filter(|meta| !meta.is_empty()) {
                 let split = meta.end - meta.start;
                 let prefix = SliceSource::new(local.clone(), 0..split)?;
                 source = Arc::new(PinnedSource::new(Arc::new(prefix), meta.clone(), source));

@@ -8,6 +8,7 @@ use super::sources::IndexHead;
 use super::{AtPath, IndexError};
 use crate::storage::BlockCache;
 use serde::{Deserialize, Serialize};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 /// The file name of the plan in the directory of a shard in the cache directory.
@@ -269,36 +270,48 @@ pub fn part_pins(head: &IndexHead, part: &Part, place: Place) -> Result<Vec<Pin>
         place,
         meta: None,
     };
-    // The packed sequences of the entries in each sequence file, joined where they follow each
-    // other; a shard built with the sketch part only has none.
-    let packed = |entries: &mut dyn Iterator<Item = &super::EntryRecord>| {
-        let mut sequences: Vec<_> = entries
-            .filter_map(|entry| entry.sequence.as_ref())
-            .collect();
-        sequences.sort_by_key(|sequence| (sequence.file, sequence.offset));
+    // The packed sequence or cluster of each entry, as its file, metadata and bases; a cluster
+    // keeps its metadata with its bases. A shard built with the sketch part only has none.
+    let stored = |entry: &super::EntryRecord| {
+        if let Some(sequence) = &entry.sequence {
+            return Some((sequence.file, sequence.meta_range(), sequence.range()));
+        }
+        let cluster = manifest.clusters.get(entry.cluster?.cluster as usize)?;
+        Some((
+            cluster.file,
+            cluster.offset..cluster.offset,
+            cluster.range(),
+        ))
+    };
+    // The stored ranges of each sequence file, joined where they follow each other.
+    let packed = |mut ranges: Vec<(usize, Range<u64>, Range<u64>)>| {
+        ranges.sort_by_key(|(file, _, bases)| (*file, bases.start));
+        ranges.dedup();
         let mut pins: Vec<Pin> = Vec::new();
-        for sequence in sequences {
-            let file = &manifest.sequence_files[sequence.file];
+        for (index, meta, bases) in ranges {
+            let file = &manifest.sequence_files[index];
             match pins.last_mut() {
                 Some(last)
                     if last.file == file.path
-                        && last
-                            .meta
-                            .as_ref()
-                            .is_some_and(|m| m.end == sequence.meta_offset)
-                        && last.end.checked_next_multiple_of(BLOCK_BYTES)
-                            == Some(sequence.offset) =>
+                        && last.meta.as_ref().is_some_and(|m| {
+                            m.is_empty() || meta.is_empty() || m.end == meta.start
+                        })
+                        && last.end.checked_next_multiple_of(BLOCK_BYTES) == Some(bases.start) =>
                 {
-                    last.end = sequence.range().end;
-                    if let Some(meta) = &mut last.meta {
-                        meta.end = sequence.meta_range().end;
+                    last.end = bases.end;
+                    if let Some(kept) = last.meta.as_mut().filter(|_| !meta.is_empty()) {
+                        *kept = if kept.is_empty() {
+                            meta
+                        } else {
+                            kept.start..meta.end
+                        };
                     }
                 }
                 _ => pins.push(Pin {
                     file: file.path.clone(),
                     sha256: file.sha256.clone(),
-                    meta: Some(sequence.meta_range()),
-                    ..seeds(&sequence.range())
+                    meta: Some(meta),
+                    ..seeds(&bases)
                 }),
             }
             if let Some(pin) = pins.last_mut()
@@ -316,13 +329,18 @@ pub fn part_pins(head: &IndexHead, part: &Part, place: Place) -> Result<Vec<Pin>
         // The header and the bucket table of the seeds file belong to the sketch part.
         Part::Sketch => vec![seeds(&(0..manifest.sketch_part.end))],
         Part::Locators => manifest.locator_part.iter().map(seeds).collect(),
-        Part::Packed(None) => packed(&mut manifest.entries.iter()),
+        Part::Packed(None) => packed(manifest.entries.iter().filter_map(stored).collect()),
         Part::Packed(Some(names)) => {
-            let mut pins = Vec::new();
+            let mut pins: Vec<Pin> = Vec::new();
             for name in names {
                 let record = (manifest.entries.iter().find(|entry| &entry.name == name))
                     .ok_or_else(|| IndexError::Input(format!("no entry is named {name}")))?;
-                pins.extend(packed(&mut std::iter::once(record)));
+                // Members of one cluster share its pin.
+                for pin in packed(stored(record).into_iter().collect()) {
+                    if !pins.contains(&pin) {
+                        pins.push(pin);
+                    }
+                }
             }
             pins
         }

@@ -7,7 +7,8 @@ use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
 use super::index_file::{INDEX_FILE, INDEX_FORMAT_VERSION, IndexFile, ShardRecord};
 use super::manifest::{
-    FORMAT_VERSION, FileRecord, Manifest, Parameters, check_names, choose_bucket_bits, sha256_hex,
+    ClusterRecord, FORMAT_VERSION, FileRecord, Manifest, Parameters, check_names,
+    choose_bucket_bits, sha256_hex,
 };
 use super::order::OrderPlan;
 use super::seed_file::{ColorSetId, OverflowFilter, PinnedColors, SeedFile, check_parameters};
@@ -1089,7 +1090,7 @@ fn open_one_input(
     let packed = manifest
         .entries
         .iter()
-        .all(|entry| entry.sequence.is_some());
+        .all(|entry| entry.sequence.is_some() || entry.cluster.is_some());
     check_parameters(seeds.header(), &manifest.parameters)?;
     if seeds.entry_count() != manifest.entries.len() as u64 || (seeds.has_locators() && !packed) {
         let display = match &origin {
@@ -1304,67 +1305,91 @@ fn write_shard(
     let mut files: Vec<FileRecord> = Vec::new();
     let mut pieces = Vec::new();
     let mut any_s3_piece = false;
+    // Per piece its entry, or its cluster in `clusters`; a kept cluster is stored once.
+    let mut owners: Vec<Result<usize, usize>> = Vec::new();
+    let mut clusters: Vec<ClusterRecord> = Vec::new();
+    let mut cluster_of: FastMap<(usize, u32), u32> = FastMap::default();
+    // The origin of sequence file `file_idx` of input `shard` and, unless it is copied, its
+    // place in the output files.
+    let mut locate = |shard: usize, file_idx: usize| -> Result<_, IndexError> {
+        let input = &shards[shard];
+        let file = &input.manifest.sequence_files[file_idx];
+        let (origin, path) = match &input.origin {
+            InputOrigin::Local(input_path) => {
+                let ShardDestination::Local { target, .. } = dest else {
+                    return Err(IndexError::Input(
+                        "local sequence files require a local output directory".into(),
+                    ));
+                };
+                let source = normalized(&input_path.with_file_name("").join(&file.path));
+                let path = relative_path(target, &source)?;
+                (PieceOrigin::Local(source), Some(path))
+            }
+            InputOrigin::S3 { url, .. } => {
+                any_s3_piece = true;
+                let origin = PieceOrigin::S3 { shard, file_idx };
+                if options.copy_sequences {
+                    (origin, None)
+                } else {
+                    let base = sequence_base.ok_or_else(|| {
+                        IndexError::Input(
+                            "s3:// inputs without --copy-sequences require --sequence-base \
+                             <s3://bucket/prefix> (or pass --copy-sequences)"
+                                .into(),
+                        )
+                    })?;
+                    let (bucket, key) = resolve_s3_sequence_url(url, &file.path)?;
+                    (origin, Some(relative_s3_url(base, &bucket, &key)?))
+                }
+            }
+        };
+        let place = path.map(
+            |path| match files.iter().position(|known| known.path == path) {
+                Some(known) => known,
+                None => {
+                    files.push(FileRecord {
+                        path,
+                        ..file.clone()
+                    });
+                    files.len() - 1
+                }
+            },
+        );
+        Ok((origin, place))
+    };
     for &EntrySource { shard, entry } in part {
         let input = &shards[shard];
         let mut record = input.manifest.entries[entry as usize].clone();
+        if let Some(at) = &mut record.cluster {
+            let kept = cluster_of.get(&(shard, at.cluster)).copied();
+            let place = match kept {
+                Some(place) => place,
+                None => {
+                    let mut cluster = input.manifest.clusters[at.cluster as usize].clone();
+                    let (origin, file) = locate(shard, cluster.file)?;
+                    pieces.push(Piece {
+                        path: origin,
+                        meta: cluster.offset..cluster.offset,
+                        bases: cluster.range(),
+                    });
+                    owners.push(Err(clusters.len()));
+                    cluster.file = file.unwrap_or(cluster.file);
+                    clusters.push(cluster);
+                    cluster_of.insert((shard, at.cluster), clusters.len() as u32 - 1);
+                    clusters.len() as u32 - 1
+                }
+            };
+            at.cluster = place;
+        }
         if let Some(sequence) = &mut record.sequence {
-            let file_idx = sequence.file;
-            let file = &input.manifest.sequence_files[file_idx];
-            match &input.origin {
-                InputOrigin::Local(input_path) => {
-                    let ShardDestination::Local { target, .. } = dest else {
-                        return Err(IndexError::Input(
-                            "local sequence files require a local output directory".into(),
-                        ));
-                    };
-                    let source = normalized(&input_path.with_file_name("").join(&file.path));
-                    let path = relative_path(target, &source)?;
-                    pieces.push(Piece {
-                        path: PieceOrigin::Local(source),
-                        meta: sequence.meta_range(),
-                        bases: sequence.range(),
-                    });
-                    sequence.file = match files.iter().position(|known| known.path == path) {
-                        Some(known) => known,
-                        None => {
-                            files.push(FileRecord {
-                                path,
-                                ..file.clone()
-                            });
-                            files.len() - 1
-                        }
-                    };
-                }
-                InputOrigin::S3 { url, .. } => {
-                    any_s3_piece = true;
-                    pieces.push(Piece {
-                        path: PieceOrigin::S3 { shard, file_idx },
-                        meta: sequence.meta_range(),
-                        bases: sequence.range(),
-                    });
-                    if !options.copy_sequences {
-                        let base = sequence_base.ok_or_else(|| {
-                            IndexError::Input(
-                                "s3:// inputs without --copy-sequences require --sequence-base \
-                                 <s3://bucket/prefix> (or pass --copy-sequences)"
-                                    .into(),
-                            )
-                        })?;
-                        let (bucket, key) = resolve_s3_sequence_url(url, &file.path)?;
-                        let path = relative_s3_url(base, &bucket, &key)?;
-                        sequence.file = match files.iter().position(|known| known.path == path) {
-                            Some(known) => known,
-                            None => {
-                                files.push(FileRecord {
-                                    path,
-                                    ..file.clone()
-                                });
-                                files.len() - 1
-                            }
-                        };
-                    }
-                }
-            }
+            let (origin, file) = locate(shard, sequence.file)?;
+            pieces.push(Piece {
+                path: origin,
+                meta: sequence.meta_range(),
+                bases: sequence.range(),
+            });
+            owners.push(Ok(entries.len()));
+            sequence.file = file.unwrap_or(sequence.file);
         }
         entries.push(record);
     }
@@ -1394,12 +1419,20 @@ fn write_shard(
                 .collect();
             write_sequence_files(&paths, &names, &local_pieces, &places, false)?
         };
-        let sequences = entries
-            .iter_mut()
-            .filter_map(|entry| entry.sequence.as_mut());
-        for (sequence, place) in sequences.zip(&places) {
-            sequence.meta_offset = place.meta_offset;
-            (sequence.file, sequence.offset) = (0, place.offset);
+        for (owner, place) in owners.iter().zip(&places) {
+            match *owner {
+                Ok(entry) => {
+                    let sequence = entries[entry]
+                        .sequence
+                        .as_mut()
+                        .ok_or(IndexError::SketchOnly)?;
+                    sequence.meta_offset = place.meta_offset;
+                    (sequence.file, sequence.offset) = (0, place.offset);
+                }
+                Err(cluster) => {
+                    (clusters[cluster].file, clusters[cluster].offset) = (0, place.offset)
+                }
+            }
         }
     }
     let mut active = build_active_inputs(shards, part);
@@ -1513,6 +1546,7 @@ fn write_shard(
             color_sets: color_sets_total,
             seed_locations,
             order,
+            clusters,
         };
         let bytes = manifest.to_bytes()?;
         built_manifest = Some(manifest);
