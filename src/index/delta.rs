@@ -3,11 +3,6 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-#![allow(
-    dead_code,
-    reason = "build and shard reads take this layout in the integration step"
-)]
-
 use super::IndexError;
 use super::contig_table::ContigTable;
 use super::packed::{PackedWriter, decode_block, encode_block};
@@ -198,7 +193,7 @@ pub(crate) struct ClusterSequence {
     group: usize,
     groups: usize,
     entries: Vec<EntryMeta>,
-    tables: Vec<ContigTable>,
+    tables: Vec<Arc<ContigTable>>,
     /// Stored ranges of the representative tiles, of the slices (tile-major) and of the
     /// literal tiles of each entry.
     rep_at: Vec<Range<u64>>,
@@ -252,7 +247,7 @@ impl ClusterSequence {
         options.validate()?;
         let tile = u64::from(directory.tile_bases);
         let tables = (directory.entries.iter())
-            .map(decode_table)
+            .map(|entry| decode_table(entry).map(Arc::new))
             .collect::<Result<Vec<_>, _>>()?;
         let rep_bases = tables.first().ok_or_else(wrong)?.bases();
         let tiles = rep_bases.div_ceil(tile) as usize;
@@ -324,8 +319,13 @@ impl ClusterSequence {
     }
 
     /// The contig table of an entry.
-    pub(crate) fn table(&self, entry: usize) -> Result<&ContigTable, IndexError> {
+    pub(crate) fn table(&self, entry: usize) -> Result<&Arc<ContigTable>, IndexError> {
         (self.tables.get(entry)).ok_or_else(|| IndexError::NoEntry(entry as u32))
+    }
+
+    /// The source of the cluster file, which its stored ranges are offsets into.
+    pub(crate) fn source(&self) -> &Arc<dyn ReadAt> {
+        &self.source
     }
 
     /// The contig names of an entry, in contig order.
@@ -345,6 +345,7 @@ impl ClusterSequence {
 
     /// Replaces `out` with bases `range` of a contig of an entry (contig coordinates) as upper
     /// case ASCII, as `PackedSequence::read` does.
+    #[cfg(test)]
     pub(crate) fn read(
         &self,
         entry: usize,

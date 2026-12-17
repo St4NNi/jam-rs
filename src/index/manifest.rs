@@ -122,8 +122,42 @@ pub struct EntryRecord {
     pub shortest_contig: u64,
     /// Seed locations of the entry: its distinct pairs of seed and seed location.
     pub seed_locations: u64,
-    /// Where the packed sequence lies; none in a shard built with the sketch part only.
+    /// Where the packed sequence lies; none in a shard built with the sketch part only or for an
+    /// entry stored in a cluster.
     pub sequence: Option<SequenceRecord>,
+    /// The cluster that stores the entry, if one does.
+    pub cluster: Option<ClusterRef>,
+}
+
+/// An entry stored in a cluster: the cluster, by its place in the manifest, and the entry there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterRef {
+    pub cluster: u32,
+    /// The entry in the cluster, the representative 0.
+    pub local: u32,
+}
+
+/// Where a cluster lies: one split-tile reference-delta file in a sequence file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterRecord {
+    /// The sequence file, by its place in the list of sequence files.
+    pub file: usize,
+    /// First byte, on a 4 KiB boundary.
+    pub offset: u64,
+    pub bytes: u64,
+    /// Bytes of the header and directory at its start.
+    pub meta_bytes: u64,
+    /// Entries of the cluster, the representative first.
+    pub entries: u32,
+    /// SHA-256 of its bytes, lower case hex.
+    pub sha256: String,
+}
+
+impl ClusterRecord {
+    /// The bytes of the cluster in the sequence file.
+    pub fn range(&self) -> Range<u64> {
+        self.offset..self.offset + self.bytes
+    }
 }
 
 /// Where the packed sequence of an entry lies.
@@ -181,6 +215,8 @@ pub struct Manifest {
     /// The input order and clusters of the entries, which are in their physical order; none when
     /// they keep the input order, each entry its own cluster.
     pub order: Option<OrderPlan>,
+    /// The clusters that store entries in the sequence files.
+    pub clusters: Vec<ClusterRecord>,
 }
 
 impl Manifest {
@@ -222,6 +258,25 @@ impl Manifest {
         let entries = manifest.entries.iter();
         if !files.iter().all(plain) || !entries.filter_map(|e| e.sequence.as_ref()).all(placed) {
             return Err(IndexError::format("manifest sequence files"));
+        }
+        let clusters = &manifest.clusters;
+        let stored = |cluster: &ClusterRecord| {
+            (files.get(cluster.file)).is_some_and(|file| {
+                cluster.offset.is_multiple_of(BLOCK_BYTES)
+                    && cluster.offset >= file.meta_bytes
+                    && cluster.meta_bytes <= cluster.bytes
+                    && (cluster.offset.checked_add(cluster.bytes)).is_some_and(|e| e <= file.bytes)
+            })
+        };
+        let member = |entry: &EntryRecord| match entry.cluster {
+            Some(at) => {
+                let cluster = clusters.get(at.cluster as usize);
+                entry.sequence.is_none() && cluster.is_some_and(|c| at.local < c.entries)
+            }
+            None => true,
+        };
+        if !clusters.iter().all(stored) || !manifest.entries.iter().all(member) {
+            return Err(IndexError::format("manifest clusters"));
         }
         Ok(manifest)
     }
@@ -394,6 +449,7 @@ mod tests {
                 shortest_contig: 400,
                 seed_locations: 90,
                 sequence: Some(sequence),
+                cluster: None,
             }],
             sequence_files: vec![FileRecord {
                 meta_bytes: 4096,
@@ -407,6 +463,7 @@ mod tests {
             color_sets: 1,
             seed_locations: 11,
             order: Some(OrderPlan::identity(1)),
+            clusters: Vec::new(),
         };
         let bytes = manifest.to_bytes().unwrap();
         assert_eq!(Manifest::parse(&bytes).unwrap(), manifest);
@@ -435,6 +492,35 @@ mod tests {
             assert!(Manifest::parse(&manifest.to_bytes().unwrap()).is_err());
         }
         manifest.entries[0].sequence.as_mut().unwrap().meta_offset = 0;
+        // An entry lies in a cluster within its file, on a 4 KiB boundary, or in a packed file.
+        let mut clustered = manifest.clone();
+        clustered.sequence_files[0].bytes = 16_384;
+        clustered.clusters.push(ClusterRecord {
+            file: 0,
+            offset: 8_192,
+            bytes: 8_192,
+            meta_bytes: 100,
+            entries: 2,
+            sha256: sha256_hex(&[b""]),
+        });
+        let member = ClusterRef {
+            cluster: 0,
+            local: 1,
+        };
+        clustered.entries[0].cluster = Some(member);
+        assert!(Manifest::parse(&clustered.to_bytes().unwrap()).is_err());
+        clustered.entries[0].sequence = None;
+        assert_eq!(
+            Manifest::parse(&clustered.to_bytes().unwrap()).unwrap(),
+            clustered
+        );
+        for wrong in [(0, 2, 8_192), (1, 1, 8_192), (0, 1, 4_000), (0, 1, 12_288)] {
+            let mut damaged = clustered.clone();
+            let (cluster, local, offset) = wrong;
+            damaged.entries[0].cluster = Some(ClusterRef { cluster, local });
+            damaged.clusters[0].offset = offset;
+            assert!(Manifest::parse(&damaged.to_bytes().unwrap()).is_err());
+        }
         // Unknown key and filter encodings are refused.
         assert!(Manifest::parse(&manifest.to_bytes().unwrap()).is_ok());
         let parameters = manifest.parameters;

@@ -3,13 +3,12 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::delta::{ClusterSequence, ClusterStats, DeltaOptions, EntryContigs, encode_cluster};
-use super::manifest::FileRecord;
+use super::delta::{ClusterSequence, DeltaOptions, EntryContigs, encode_cluster};
+use super::manifest::{ClusterRecord, FileRecord};
 use super::packed::BLOCK_BYTES;
 use super::{AtPath, IndexError};
 use crate::seeds::Seeder;
 use crate::storage::{ReadAt, SliceSource};
-use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -161,87 +160,42 @@ pub(crate) fn write_sequence_files(
     Ok(records.into_iter().flatten().collect())
 }
 
-/// One cluster to store: its representative and its members, each as its contigs.
-pub(crate) struct ClusterInput<'a> {
-    pub rep: EntryContigs<'a>,
-    pub members: Vec<EntryContigs<'a>>,
-}
-
-/// Where one cluster lies in a clustered sequence file, and what its bytes hold.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct ClusterRecord {
-    pub offset: u64,
-    pub bytes: u64,
-    /// Entries of the cluster, the representative first.
-    pub entries: u32,
-    pub stats: ClusterStats,
-}
-
-/// Encodes `clusters` on all threads and writes them in order into a new file at `path`, each
-/// on a 4 KiB boundary. Gives the record of each cluster and that of the file under `name`. A
-/// cluster without members stores its representative as tiles of raw or zstd bases.
-#[allow(
-    dead_code,
-    reason = "build takes clustered sequences in the integration step"
-)]
-pub(crate) fn write_clustered_sequences(
+/// Encodes the cluster of `rep` and `members` into a new file at `path`. Gives its record, placed
+/// at the start of the file until the chunks are written.
+pub(crate) fn write_cluster(
     path: &Path,
-    name: String,
-    clusters: &[ClusterInput<'_>],
+    rep: EntryContigs<'_>,
+    members: &[EntryContigs<'_>],
     seeder: &Seeder,
     options: &DeltaOptions,
-) -> Result<(Vec<ClusterRecord>, FileRecord), IndexError> {
-    let file = std::fs::File::create_new(path).at(path)?;
-    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
-    let mut digest = Sha256::new();
-    let mut records = Vec::with_capacity(clusters.len());
-    let mut written = 0u64;
-    // A batch per thread at a time bounds the encoded bytes held before they are written.
-    for batch in clusters.chunks(rayon::current_num_threads().max(1)) {
-        let encoded = (batch.par_iter())
-            .map(|cluster| encode_cluster(cluster.rep, &cluster.members, seeder, options))
-            .collect::<Result<Vec<_>, _>>()?;
-        for (cluster, encoded) in batch.iter().zip(encoded) {
-            let offset = aligned(written);
-            let padding = &ZERO_BLOCK[..(offset - written) as usize];
-            for part in [padding, &encoded.bytes[..]] {
-                digest.update(part);
-                out.write_all(part).at(path)?;
-            }
-            written = offset + encoded.bytes.len() as u64;
-            records.push(ClusterRecord {
-                offset,
-                bytes: encoded.bytes.len() as u64,
-                entries: cluster.members.len() as u32 + 1,
-                stats: encoded.stats,
-            });
-        }
-    }
-    let file = (out.into_inner())
-        .map_err(|error| error.into_error())
-        .at(path)?;
-    file.sync_all().at(path)?;
-    let record = FileRecord {
-        path: name,
-        meta_bytes: 0,
-        meta_sha256: String::new(),
-        bytes: written,
-        sha256: hex::encode(digest.finalize()),
-    };
-    Ok((records, record))
+) -> Result<ClusterRecord, IndexError> {
+    let encoded = encode_cluster(rep, members, seeder, options)?;
+    let mut file = std::fs::File::create_new(path).at(path)?;
+    file.write_all(&encoded.bytes).at(path)?;
+    Ok(ClusterRecord {
+        file: 0,
+        offset: 0,
+        bytes: encoded.bytes.len() as u64,
+        meta_bytes: encoded.stats.directory_bytes,
+        entries: members.len() as u32 + 1,
+        sha256: hex::encode(Sha256::digest(&encoded.bytes)),
+    })
 }
 
-/// Opens the cluster of `record` in a clustered sequence `file`.
-#[allow(
-    dead_code,
-    reason = "shard reads take clustered sequences in the integration step"
-)]
+/// Opens the cluster of `record` in its sequence file `file`.
 pub(crate) fn open_cluster(
     file: Arc<dyn ReadAt>,
     record: &ClusterRecord,
 ) -> Result<ClusterSequence, IndexError> {
-    let slice = SliceSource::new(file, record.offset..record.offset + record.bytes)?;
-    ClusterSequence::open(Arc::new(slice))
+    let slice = SliceSource::new(file, record.range())?;
+    if record.meta_bytes <= slice.size() {
+        slice.will_need(0, record.meta_bytes);
+    }
+    let cluster = ClusterSequence::open(Arc::new(slice))?;
+    if cluster.entry_count() != record.entries as usize {
+        return Err(IndexError::format("the cluster differs from the manifest"));
+    }
+    Ok(cluster)
 }
 
 /// Writes the pieces of one chunk at their places into a new file at `path`; gives its size
@@ -384,8 +338,8 @@ mod tests {
         assert!(pieces.iter().all(|piece| !piece.path.exists()));
     }
 
-    /// Clusters lie on 4 KiB boundaries in order, the file digest covers every byte, and each
-    /// cluster opens from its record and reads back its entries exactly.
+    /// Cluster files placed as pieces without metadata lie on 4 KiB boundaries after the packed
+    /// metadata, keep their digests, and open from their records to read their entries exactly.
     #[test]
     fn clusters_written() {
         let directory = tempfile::tempdir().unwrap();
@@ -394,44 +348,67 @@ mod tests {
         let mut member = rep.clone();
         member[25_000] = if member[25_000] == b'A' { b'C' } else { b'A' };
         let alone = crate::test_support::random_bases(&mut rng, 9_000);
-        let rep_contigs = [(&b"rep"[..], &rep[..])];
-        let member_contigs = [(&b"member"[..], &member[..])];
-        let alone_contigs = [(&b"alone"[..], &alone[..])];
-        let clusters = [
-            ClusterInput {
-                rep: &rep_contigs,
-                members: vec![&member_contigs[..], &member_contigs[..]],
-            },
-            ClusterInput {
-                rep: &alone_contigs,
-                members: Vec::new(),
-            },
-        ];
-        let path = directory.path().join("x.jamseq");
         let seeder = Seeder::new(crate::seeds::SeedScheme::default()).unwrap();
         let options = DeltaOptions::default();
-        let (records, file) =
-            write_clustered_sequences(&path, "x.jamseq".into(), &clusters, &seeder, &options)
-                .unwrap();
-        let source: Arc<dyn ReadAt> = Arc::new(LocalFile::open(&path).unwrap());
-        assert_eq!(
-            file.sha256,
-            sha256_range(source.as_ref(), 0..file.bytes).unwrap()
+        let rep_contigs = [(&b"rep"[..], &rep[..])];
+        let member_contigs = [(&b"member"[..], &member[..])];
+        let members = [&member_contigs[..], &member_contigs[..]];
+        let mut records = Vec::new();
+        let mut pieces = Vec::new();
+        for (index, (rep, members)) in [(&rep_contigs[..], &members[..]), (&rep_contigs, &[])]
+            .into_iter()
+            .enumerate()
+        {
+            let path = directory.path().join(format!("cluster{index}"));
+            let record = write_cluster(&path, rep, members, &seeder, &options).unwrap();
+            pieces.push(Piece {
+                path,
+                meta: 0..0,
+                bases: 0..record.bytes,
+            });
+            records.push(record);
+        }
+        let packed = directory.path().join("alone");
+        let mut writer = crate::index::packed::PackedWriter::new();
+        writer.add_contig(b"alone", &alone).unwrap();
+        let written = writer.finish().unwrap();
+        std::fs::write(&packed, written.parts().concat()).unwrap();
+        let meta = written.meta.len() as u64;
+        let size = std::fs::metadata(&packed).unwrap().len();
+        pieces.insert(
+            1,
+            Piece {
+                path: packed,
+                meta: 0..meta,
+                bases: meta..size,
+            },
         );
-        assert_eq!((records[0].offset, records[0].entries), (0, 3));
-        assert_eq!(
-            records[1].offset,
-            records[0].bytes.next_multiple_of(BLOCK_BYTES)
-        );
-        assert_eq!(file.bytes, records[1].offset + records[1].bytes);
+        let sizes: Vec<_> = pieces.iter().map(Piece::sizes).collect();
+        let (places, _) = place_entries(&sizes, 1).unwrap();
+        let names = sequence_file_names("x", 1);
+        let paths = [directory.path().join(&names[0])];
+        let file = write_sequence_files(&paths, &names, &pieces, &places, true).unwrap();
+        let source: Arc<dyn ReadAt> = Arc::new(LocalFile::open(&paths[0]).unwrap());
+        assert_eq!(file[0].meta_bytes, BLOCK_BYTES);
+        assert_eq!(places[1].meta_offset, 0);
         let mut out = Vec::new();
+        for (record, place) in records.iter_mut().zip([places[0], places[2]]) {
+            record.offset = place.offset;
+            assert!(record.offset >= file[0].meta_bytes && record.offset % BLOCK_BYTES == 0);
+            let digest = sha256_range(source.as_ref(), record.range()).unwrap();
+            assert_eq!(digest, record.sha256);
+            let cluster = open_cluster(source.clone(), record).unwrap();
+            cluster.read(0, 0, 0..50_000, &mut out).unwrap();
+            assert!(out == rep);
+        }
+        assert_eq!(records[0].entries, 3);
         let first = open_cluster(source.clone(), &records[0]).unwrap();
         first.read(2, 0, 0..50_000, &mut out).unwrap();
         assert!(out == member);
-        let second = open_cluster(source, &records[1]).unwrap();
-        second.read(0, 0, 0..9_000, &mut out).unwrap();
-        assert!(out == alone);
         // The representative and the members cost about one copy of the representative.
         assert!(records[0].bytes < 50_000 / 4 + 1_024, "{:?}", records[0]);
+        let mut wrong = records[1].clone();
+        wrong.entries = 2;
+        assert!(open_cluster(source, &wrong).is_err());
     }
 }
