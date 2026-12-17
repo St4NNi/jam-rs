@@ -14,7 +14,9 @@ use super::plan::Plan;
 use super::seed_file::HEADER_BYTES;
 use super::seed_file::{SeedFile, check_parameters};
 use super::sources::{IndexHead, Location, SeedLoad, ShardFiles, ShardOptions};
-use crate::storage::{Checked, ReadAt, ReadCost, S3Object, SliceSource, will_need_ranges};
+use crate::storage::{
+    Checked, ReadAt, ReadCost, S3Object, SliceSource, hint_kept_ranges, will_need_ranges,
+};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -786,14 +788,8 @@ impl Shard {
 }
 
 fn hint_sequences(file: &dyn ReadAt, mut ranges: Vec<(u64, u64)>, with_names: bool) {
-    if with_names && file.read_cost() == ReadCost::Request {
-        ranges.sort_unstable();
-        crate::storage::hint_joined_kept(
-            file,
-            ranges.into_iter().map(|(start, end)| start..end),
-            128 << 10,
-            1 << 20,
-        );
+    if with_names {
+        hint_kept_ranges(file, &mut ranges);
     } else {
         will_need_ranges(file, &mut ranges);
     }
@@ -904,6 +900,85 @@ mod tests {
         file.0.lock().unwrap().clear();
         hint_sequences(&file, ranges, false);
         assert_eq!(*file.0.lock().unwrap(), [(0, last + 8)]);
+    }
+
+    /// A local pin of the head of an S3 file makes its whole-file cost local, yet its remote
+    /// ranges keep the kept-only policy: 4 KiB ranges 96 KiB apart join and keep only their
+    /// 8 KiB, 192 KiB apart they split, and no hint joins local and remote ranges.
+    #[test]
+    fn pinned_hints_kept() {
+        use crate::storage::{Hinted, PinnedSource, S3Config, S3Limits};
+        use std::sync::Mutex;
+        /// Each hinted span and the ranges to keep of it.
+        type Spans = Vec<(Range<u64>, Vec<Range<u64>>)>;
+        #[derive(Default)]
+        struct Remote(Mutex<Spans>);
+        impl ReadAt for Remote {
+            fn read_exact_at(&self, _: u64, _: &mut [u8]) -> std::io::Result<()> {
+                panic!("unexpected read")
+            }
+            fn size(&self) -> u64 {
+                4 << 20
+            }
+            fn will_need(&self, offset: u64, length: u64) {
+                let span = offset..offset + length;
+                self.0.lock().unwrap().push((span.clone(), vec![span]));
+            }
+            fn will_need_kept(&self, offset: u64, length: u64, keep: &[Range<u64>]) {
+                let span = offset..offset + length;
+                self.0.lock().unwrap().push((span, keep.to_vec()));
+            }
+            fn read_cost(&self) -> ReadCost {
+                ReadCost::Request
+            }
+        }
+        let config = S3Config::new(
+            "test",
+            None,
+            true,
+            S3Limits::default(),
+            crate::test_support::runtime(),
+        )
+        .unwrap()
+        .unsigned();
+        let object = Arc::new(S3Object::open(&config, "s3://bucket/key", 4 << 20).unwrap());
+        let (head, remote) = (Arc::new(Hinted::default()), Arc::new(Remote::default()));
+        let kib = 1 << 10;
+        let pinned = PinnedSource::new(head.clone(), 0..64 * kib, remote.clone());
+        let file = Checked::new(Arc::new(pinned), object);
+        assert_eq!(file.read_cost(), ReadCost::Local);
+        let at = 1 << 20;
+        let ranges = vec![
+            (0, 4 * kib),
+            (at + 296 * kib, at + 300 * kib),
+            (at + 100 * kib, at + 104 * kib),
+            (8 * kib, 12 * kib),
+            (at, at + 4 * kib),
+        ];
+        hint_sequences(&file, ranges.clone(), true);
+        let joined = (
+            at..at + 104 * kib,
+            vec![at..at + 4 * kib, at + 100 * kib..at + 104 * kib],
+        );
+        let single = at + 296 * kib..at + 300 * kib;
+        assert_eq!(
+            *remote.0.lock().unwrap(),
+            [joined, (single.clone(), vec![single])]
+        );
+        let kept = |hints: &Spans| -> u64 {
+            (hints.iter().flat_map(|(_, keep)| keep))
+                .map(|range| range.end - range.start)
+                .sum()
+        };
+        assert_eq!(kept(&remote.0.lock().unwrap()), 12 * kib);
+        assert_eq!(*head.0.lock().unwrap(), [(0, 12 * kib)]);
+        // Plain hints still split local from remote ranges.
+        remote.0.lock().unwrap().clear();
+        head.0.lock().unwrap().clear();
+        hint_sequences(&file, ranges, false);
+        assert_eq!(*head.0.lock().unwrap(), [(0, 12 * kib)]);
+        let span = at..at + 300 * kib;
+        assert_eq!(*remote.0.lock().unwrap(), [(span.clone(), vec![span])]);
     }
 
     /// Shards opened with one set of tables find their own table of an entry again, never the

@@ -294,6 +294,53 @@ fn sparse_hints_coalesce() {
     }
 }
 
+/// Behind a local head pin and an object check, kept hints of S3 ranges fetch 4 KiB ranges
+/// 96 KiB apart with one request but cache only their two blocks, and split at 192 KiB.
+#[test]
+fn pinned_kept_hints() {
+    let config = CacheConfig {
+        read_ahead: 2,
+        ..CacheConfig::new(8 << 20, 4096)
+    };
+    let cache = BlockCache::open(&config, runtime()).unwrap();
+    let source = Arc::new(Watched {
+        cost: ReadCost::Request,
+        ..Watched::new(random_bytes(&mut rng(50), 2 << 20))
+    });
+    let cached = Arc::new(cache.wrap(source.clone(), DIGEST, None).unwrap());
+    let kib = 1 << 10;
+    let head = Arc::new(source.data[..64 * kib].to_vec());
+    let pinned = PinnedSource::new(head, 0..64 * kib as u64, cached.clone());
+    let s3 = crate::storage::S3Config::new(
+        "test",
+        None,
+        true,
+        crate::storage::S3Limits::default(),
+        runtime(),
+    )
+    .unwrap()
+    .unsigned();
+    let object = crate::storage::S3Object::open(&s3, "s3://bucket/key", 2 << 20).unwrap();
+    let file = crate::storage::Checked::new(Arc::new(pinned), Arc::new(object));
+    let at = 1 << 20;
+    let kib = kib as u64;
+    let mut ranges = [
+        (0, 4 * kib),
+        (at, at + 4 * kib),
+        (at + 100 * kib, at + 104 * kib),
+        (at + 296 * kib, at + 300 * kib),
+    ];
+    crate::storage::hint_kept_ranges(&file, &mut ranges);
+    cache.wait_workers();
+    assert_eq!(source.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(source.largest.load(Ordering::SeqCst), 104 << 10);
+    let kept = [at, at + 100 * kib, at + 296 * kib].map(|offset| offset / 4096);
+    for number in 0..(2 << 20) / 4096 {
+        let key = cached.file.block(number);
+        assert_eq!(cache.blocks.memory().contains(&key), kept.contains(&number));
+    }
+}
+
 #[test]
 fn read_ahead_fills() {
     let data = random_bytes(&mut rng(9), 1 << 20);

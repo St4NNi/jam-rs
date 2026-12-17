@@ -297,23 +297,61 @@ const HINT_GAP: u64 = 128 << 10;
 /// without changing `ReadCost::Local` `read_exact_at` grouping.
 const HINT_LIMIT: u64 = 2 << 20;
 
+/// Kept hints join remote ranges across smaller gaps and into smaller spans than plain hints:
+/// the bytes between kept ranges are fetched but never cached.
+const KEPT_GAP: u64 = 128 << 10;
+const KEPT_LIMIT: u64 = 1 << 20;
+
 /// Tells `source` that the byte ranges `start..end` will be read soon, joining ranges that lie
-/// close together by its read cost. It never changes what is read.
+/// close together by their read cost. It never changes what is read.
 pub fn will_need_ranges(source: &dyn ReadAt, ranges: &mut [(u64, u64)]) {
     ranges.sort_unstable();
     hint_sorted(source, ranges.iter().map(|&(start, end)| start..end));
 }
 
+/// Like [`will_need_ranges`], but ranges read by request join across at most 128 KiB into spans
+/// of at most 1 MiB, and a block cache keeps only the blocks of the ranges themselves.
+pub fn hint_kept_ranges(source: &dyn ReadAt, ranges: &mut [(u64, u64)]) {
+    ranges.sort_unstable();
+    let remote = hint_local(source, ranges.iter().map(|&(start, end)| start..end));
+    hint_joined_kept(source, remote.into_iter(), KEPT_GAP, KEPT_LIMIT);
+}
+
 /// Input ranges must be in ascending order by start offset.
-pub(crate) fn hint_sorted(
-    source: &dyn ReadAt,
-    ranges: impl DoubleEndedIterator<Item = Range<u64>> + Clone,
-) {
-    let Some(first) = ranges.clone().next() else {
-        return;
-    };
-    let end = ranges.clone().next_back().map_or(first.end, |r| r.end);
-    let cost = source.read_cost_at(first.start, end - first.start);
+pub(crate) fn hint_sorted(source: &dyn ReadAt, ranges: impl Iterator<Item = Range<u64>>) {
+    let remote = hint_local(source, ranges);
+    hint_cost(source, ReadCost::Request, remote.into_iter());
+}
+
+/// Hints the ascending `ranges` read without requests, in runs of one cost with no request bytes
+/// between, and returns the others. The cost of each range decides, so a local pin of part of a
+/// remote file neither sets the policy of its remote ranges nor joins across remote bytes.
+fn hint_local(source: &dyn ReadAt, ranges: impl Iterator<Item = Range<u64>>) -> Vec<Range<u64>> {
+    let mut remote = Vec::new();
+    let mut run = Vec::new();
+    let (mut cost, mut end) = (ReadCost::Local, 0);
+    for range in ranges.filter(|range| !range.is_empty()) {
+        let at = source.read_cost_at(range.start, range.end - range.start);
+        if at == ReadCost::Request {
+            remote.push(range);
+            continue;
+        }
+        let gap = range.start.saturating_sub(end);
+        let joined =
+            !run.is_empty() && at == cost && (gap == 0 || source.read_cost_at(end, gap) == cost);
+        if !joined {
+            hint_cost(source, cost, run.drain(..));
+            (cost, end) = (at, 0);
+        }
+        end = end.max(range.end);
+        run.push(range);
+    }
+    hint_cost(source, cost, run.into_iter());
+    remote
+}
+
+/// Joins ascending `ranges` as reads of cost `cost` would be joined, and hints each span.
+fn hint_cost(source: &dyn ReadAt, cost: ReadCost, ranges: impl Iterator<Item = Range<u64>>) {
     let (gap, limit) = (
         cost.join_gap().max(HINT_GAP),
         cost.join_limit().max(HINT_LIMIT),
