@@ -1121,10 +1121,24 @@ fn read_cold(blocks: &mut [ColdBlock<'_>]) -> Result<(), IndexError> {
 /// Bases packed four per byte (other bytes as A) into blocks of a packed sequence, each with its
 /// CRC-32, so a cluster entry lends its windows to the same 2-bit comparisons.
 fn packed_blocks(bases: &[u8]) -> Vec<Arc<[u8]>> {
+    let mut packed = Vec::with_capacity(bases.len().div_ceil(4));
+    let mut at = 0;
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2() {
+        while at + 32 <= bases.len() {
+            // SAFETY: `has_avx2()` was verified above, and `at` is a multiple of four bases.
+            let consumed = unsafe { pack_clean_avx2(&bases[at..], &mut packed) };
+            if consumed == 0 {
+                break;
+            }
+            at += consumed;
+        }
+    }
     let code = |byte: u8| base_code(byte).unwrap_or(0);
-    let packed: Vec<u8> = (bases.chunks(4))
-        .map(|quad| (quad.iter().enumerate()).fold(0, |byte, (at, &b)| byte | code(b) << (2 * at)))
-        .collect();
+    packed.extend(
+        (bases[at..].chunks(4))
+            .map(|quad| (quad.iter().enumerate()).fold(0, |byte, (at, &b)| byte | code(b) << (2 * at))),
+    );
     (packed.chunks(BLOCK_DATA as usize))
         .map(|data| [data, &crc32fast::hash(data).to_le_bytes()].concat().into())
         .collect()
