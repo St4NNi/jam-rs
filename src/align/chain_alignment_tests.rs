@@ -817,8 +817,54 @@ fn search_cache_scales() {
         let cache = ChainAlignCache::for_search(memory << 20);
         assert!(cache.compact_runs);
         assert_eq!(cache.shard_budget * CACHE_SHARDS, budget << 20);
-        assert_eq!(cache.max_contig(), longest);
+        assert_eq!(cache.max_target(), longest);
     }
+    // Screen batches key long targets by their share of a shard, short ones always.
+    for (budget, longest) in [(8, 16_384), (32, 65_536), (0, COMPACT_CONTIG)] {
+        assert_eq!(
+            ChainAlignCache::with_budget(budget << 20).max_target(),
+            longest
+        );
+    }
+}
+
+#[test]
+fn long_targets_admitted() {
+    let cache = ChainAlignCache::with_budget(8 << 20);
+    let probe = WfaProbe {
+        cap: 0,
+        left: 0,
+        right: 0,
+        anchor: None,
+    };
+    let key = |length: usize, target: &[u8]| CacheKey {
+        table_id: length as u64,
+        direct: false,
+        scores: AlignmentConfig::default(),
+        query_start: 0,
+        query_span: 64,
+        target_hash: ChainAlignCache::hash_target(target),
+        target_len: target.len(),
+    };
+    // A shard of 256 KiB takes long targets up to 16 KiB with their overhead.
+    for (length, kept) in [
+        (8_192, true),
+        (16_000, true),
+        (16_384, false),
+        (65_536, false),
+    ] {
+        let target = vec![b'A'; length];
+        cache.insert(key(length, &target), &target, probe, None);
+        let found = cache.get(key(length, &target), &target, probe);
+        assert_eq!(found.is_some(), kept, "{length}");
+    }
+    let large = ChainAlignCache::with_budget(64 << 20);
+    let target = vec![b'C'; 65_536];
+    large.insert(key(1, &target), &target, probe, None);
+    assert!(matches!(
+        large.get(key(1, &target), &target, probe),
+        Some(None)
+    ));
 }
 
 #[test]
@@ -826,12 +872,12 @@ fn cache_checks_inputs() {
     let mut cache = ChainAlignCache::with_budget(4096 * CACHE_SHARDS);
     let mut key = CacheKey {
         table_id: 0,
-        strand: Strand::Forward,
+        direct: false,
         scores: AlignmentConfig::default(),
         query_start: 4,
         query_span: 4,
-        contig_hash: ChainAlignCache::hash_contig(b"ACGT"),
-        contig_len: 4,
+        target_hash: ChainAlignCache::hash_target(b"ACGT"),
+        target_len: 4,
     };
     let probe = WfaProbe {
         cap: 160,
@@ -943,4 +989,138 @@ fn chain_cache_exact() {
         }
     }
     cache.clear();
+}
+
+/// The chain alignments of `window` against `table`, without and then through `cache`, with the
+/// cache hits the cached calls made.
+fn cached_chains(
+    table: &QueryTable,
+    window: &[u8],
+    offset: u64,
+    cache: &ChainAlignCache,
+) -> (Vec<Option<Alignment>>, Vec<Option<Alignment>>, usize) {
+    let chains = window_chains(
+        table,
+        window,
+        &mut Vec::new(),
+        CHAINING_BYTES,
+        MAX_EXAMINED,
+        &|| false,
+    )
+    .unwrap()
+    .chains;
+    assert!(!chains.is_empty());
+    let config = BandConfig::default();
+    let before = cache.usage().0;
+    let mut plain = Vec::new();
+    let mut cached = Vec::new();
+    for chain in &chains {
+        let mut workspace = AlignmentWorkspace::default();
+        let run = |workspace: &mut AlignmentWorkspace, cache| {
+            align_kernel_cached(chain, window, offset, table, config, workspace, cache, 400)
+                .unwrap()
+        };
+        plain.push(run(&mut workspace, None));
+        cached.push(run(&mut workspace, Some(cache)));
+    }
+    (plain, cached, cache.usage().0 - before)
+}
+
+/// A window and its reverse complement give the kernel one oriented target, so either strand
+/// reuses the other's raw alignment and still reports its own contig positions.
+#[test]
+fn oriented_cache_shared() {
+    let mut random = rng(0x0e1e_47ed);
+    let query = random_bases(&mut random, 1_500);
+    let mut copy = random_bases(&mut random, 300);
+    copy.extend(with_substitutions(&mut random, &query[200..1_300], 0.97));
+    // Looked-up window positions are multiples of the stride. The reverse window keeps the
+    // anchors of the forward one when its length minus the anchor length is one too.
+    copy.extend(random_bases(&mut random, 303));
+    let table = QueryTable::new(
+        &query,
+        false,
+        AnchorConfig::default(),
+        ChainConfig::default(),
+    )
+    .unwrap();
+    assert_eq!((copy.len() - 15) % 4, 0);
+    for first_reverse in [false, true] {
+        let cache = ChainAlignCache::with_budget(8 << 20);
+        let windows = [copy.clone(), reverse_complement(&copy)];
+        let order = if first_reverse { [1, 0] } else { [0, 1] };
+        let mut reported = Vec::new();
+        for (step, &at) in order.iter().enumerate() {
+            let (plain, cached, hits) = cached_chains(&table, &windows[at], 1_000, &cache);
+            assert_eq!(cached, plain);
+            for (cached, plain) in cached.iter().zip(&plain) {
+                let capacity =
+                    |found: &Option<Alignment>| found.as_ref().map(|a| a.runs.capacity());
+                assert_eq!(capacity(cached), capacity(plain));
+            }
+            // The second strand finds the entries of the first.
+            assert_eq!(hits > 0, step == 1, "step {step}, hits {hits}");
+            reported.push((at, plain));
+        }
+        reported.sort_by_key(|(at, _)| *at);
+        let (forward, reverse) = (&reported[0].1, &reported[1].1);
+        let length = copy.len() as u64;
+        let forward = forward.iter().flatten().next().unwrap();
+        let reverse = reverse.iter().flatten().next().unwrap();
+        assert_eq!(reverse.strand, Strand::Reverse);
+        assert_eq!(reverse.runs, forward.runs);
+        assert_eq!(reverse.query_interval, forward.query_interval);
+        let mirrored = |at: u64| 2 * 1_000 + length - at;
+        assert_eq!(
+            (reverse.contig_interval.start, reverse.contig_interval.end),
+            (
+                mirrored(forward.contig_interval.end),
+                mirrored(forward.contig_interval.start)
+            )
+        );
+    }
+}
+
+/// Two equal copies in one band: the kernel keeps the earlier one in its oriented target, and a
+/// cache hit from the other strand keeps that same choice.
+#[test]
+fn equal_optimum_ties() {
+    let mut random = rng(0x0e1e_7135);
+    let query = random_bases(&mut random, 600);
+    let mut part = query[100..400].to_vec();
+    part[150] = if part[150] == b'A' { b'C' } else { b'A' };
+    let mut copy = random_bases(&mut random, 200);
+    copy.extend_from_slice(&part);
+    copy.extend(random_bases(&mut random, 24));
+    copy.extend_from_slice(&part);
+    // Both strands look up the same positions, as in `oriented_cache_shared`.
+    copy.extend(random_bases(&mut random, 203));
+    let table = QueryTable::new(
+        &query,
+        false,
+        AnchorConfig::default(),
+        ChainConfig::default(),
+    )
+    .unwrap();
+    let cache = ChainAlignCache::with_budget(8 << 20);
+    let (forward, cached, _) = cached_chains(&table, &copy, 0, &cache);
+    assert_eq!(cached, forward);
+    let reverse_window = reverse_complement(&copy);
+    let (reverse, cached, hits) = cached_chains(&table, &reverse_window, 0, &cache);
+    assert_eq!(cached, reverse);
+    assert!(hits > 0);
+    let length = copy.len() as u64;
+    let forward: Vec<_> = forward.into_iter().flatten().collect();
+    let reverse: Vec<_> = reverse.into_iter().flatten().collect();
+    assert!(!forward.is_empty() && forward.len() == reverse.len());
+    for (forward, reverse) in forward.iter().zip(&reverse) {
+        assert_eq!(reverse.score, forward.score);
+        assert_eq!(reverse.runs, forward.runs);
+        assert_eq!(
+            reverse.contig_interval.start,
+            length - forward.contig_interval.end
+        );
+    }
+    // Both copies score alike; the first in the oriented target is the one kept.
+    assert!(forward[0].contig_interval.start < 200 + part.len() as u64);
 }

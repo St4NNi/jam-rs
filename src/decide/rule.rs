@@ -4,7 +4,7 @@
 
 use super::contigs::counted_contig_fragments;
 use super::mosaic::{build_mosaic, normal_covered};
-use super::segments::{RunOffsets, maximal_segments, reaches, slice_fragment};
+use super::segments::{SegmentScratch, reaches, slice_fragment};
 use super::{DecideError, Fragment, Mosaic, QueryCoverage};
 use crate::align::{Alignment, EditCounts, Interval};
 use serde::{Deserialize, Serialize};
@@ -120,17 +120,21 @@ impl DecisionRule {
         &self,
         fragment: Fragment,
         output: &mut Vec<Fragment>,
+        scratch: &mut SegmentScratch,
     ) -> Result<(), DecideError> {
-        if self.counts_edit_counts(fragment.counts()) {
+        let counts = fragment.counts();
+        if self.counts_edit_counts(counts) {
             output.push(fragment);
             return Ok(());
         }
-        let runs = &fragment.alignment.runs;
-        let offsets = RunOffsets::new(runs, self.min_fragment_identity);
-        for (first, last) in maximal_segments(runs, &offsets) {
-            let part = slice_fragment(&fragment, &offsets, first, last)?;
-            if part.counts().columns() >= self.min_fragment_columns {
-                output.push(part);
+        // No stretch has more columns than its whole fragment.
+        if counts.columns() < self.min_fragment_columns {
+            return Ok(());
+        }
+        scratch.scan(&fragment.alignment.runs, self.min_fragment_identity);
+        for (first, last) in scratch.segments() {
+            if scratch.offsets.columns(first, last) >= self.min_fragment_columns {
+                output.push(slice_fragment(&fragment, &scratch.offsets, first, last)?);
             }
         }
         Ok(())
@@ -160,12 +164,13 @@ impl DecisionRule {
         };
         let mut counted = Vec::new();
         let mut kept = 0;
+        let mut scratch = SegmentScratch::default();
         for fragment in fragments {
             if stopped() {
                 return Err(DecideError::Stopped);
             }
             let found = counted.len();
-            self.counted_parts(fragment, &mut counted)?;
+            self.counted_parts(fragment, &mut counted, &mut scratch)?;
             kept += usize::from(counted.len() > found);
         }
         let dropped_fragments = before - kept;
@@ -809,5 +814,51 @@ mod tests {
             },
         ];
         assert!(invalid.iter().all(|rule| rule.validate().is_err()));
+    }
+
+    /// The counted parts as each fragment alone found them: offsets and segments built afresh,
+    /// every segment cut and then dropped when short.
+    fn fresh_parts(rule: &DecisionRule, fragment: &Fragment) -> Vec<Fragment> {
+        use crate::decide::segments::{RunOffsets, maximal_segments};
+        if rule.counts_edit_counts(fragment.counts()) {
+            return vec![fragment.clone()];
+        }
+        let runs = &fragment.alignment.runs;
+        let offsets = RunOffsets::new(runs, rule.min_fragment_identity);
+        let segments = maximal_segments(runs, &offsets).into_iter();
+        let parts = segments.map(|(first, last)| slice_fragment(fragment, &offsets, first, last));
+        let parts = parts.map(Result::unwrap);
+        parts
+            .filter(|part| part.counts().columns() >= rule.min_fragment_columns)
+            .collect()
+    }
+
+    /// One scan buffer across fragments of all sizes, and the early skip of short fragments,
+    /// keep the parts of fresh scans.
+    #[test]
+    fn scratch_parts_agree() {
+        use rand::RngExt;
+        let mut random = rng(0x5c4a_7c11);
+        let mut scratch = SegmentScratch::default();
+        for round in 0..3_000 {
+            let mut cigar = String::new();
+            for _ in 0..random.random_range(1..40) {
+                let other = ["X", "I", "D"][random.random_range(0..3)];
+                let (matches, edits) = (random.random_range(1..60), random.random_range(1..8));
+                cigar += &format!("{matches}={edits}{other}");
+            }
+            let probe = fragment(0, &[(0, 1)], &cigar);
+            let bases = probe.counts().query_bases();
+            let whole = fragment(1, &[(5, 5 + bases)], &cigar);
+            let rule = DecisionRule {
+                min_fragment_identity: [0.0, 0.8, 0.9, 0.95, 1.0][random.random_range(0..5)],
+                min_fragment_columns: [1, 40, 100, 400][random.random_range(0..4)],
+                ..DecisionRule::default()
+            };
+            let mut found = Vec::new();
+            rule.counted_parts(whole.clone(), &mut found, &mut scratch)
+                .unwrap();
+            assert_eq!(found, fresh_parts(&rule, &whole), "round {round}: {cigar}");
+        }
     }
 }

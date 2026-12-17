@@ -9,10 +9,12 @@
 use super::anchors::{Anchor, QueryTable};
 use super::chains::Chain;
 use super::cigar::{MAX_RUN_LENGTH, push_run_len};
-use super::kernel::{AlignmentInput, RawAlignment, WfaProbe, finish};
+use super::kernel::{
+    AlignmentInput, RawAlignment, WfaProbe, finish, reverse_complement_into, reverse_direct,
+};
 use super::{
     Alignment, AlignmentConfig, AlignmentError, AlignmentWorkspace, EditOperation, EditRun,
-    HIGH_BITS, Interval, Strand, bases_match, bases_match_mask_u64, rc_bases_match_u64,
+    HIGH_BITS, Interval, bases_match, bases_match_mask_u64, rc_bases_match_u64,
 };
 use crate::seeds::complement;
 use std::hash::Hasher;
@@ -25,20 +27,31 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const CACHE_SHARDS: usize = 32;
 /// Longer slices retain the original run capacity used for fragment accounting.
 const COMPACT_CONTIG: usize = 8_192;
+/// Longest kernel target a cache entry holds.
+const MAX_TARGET: usize = 65_536;
+/// Targets beyond `COMPACT_CONTIG` are kept only up to this share of a shard, as a full shard is
+/// cleared at once and a few long entries would drop its many short ones.
+const LONG_SHARE: usize = 16;
+/// Allocator bytes charged for the three boxes of one entry.
+const ENTRY_OVERHEAD: usize = 64;
 
+/// One kernel call apart from its target bytes. The target is the window slice as the kernel
+/// reads it, so a forward and a reverse-complemented copy of one slice share an entry. A target
+/// known by an exact span of a pack could later replace the hashed bytes here.
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 struct CacheKey {
     table_id: u64,
-    strand: Strand,
+    /// The direct reverse kernel, which reads the forward slice and never shares with others.
+    direct: bool,
     scores: AlignmentConfig,
     query_start: u64,
     query_span: u64,
-    contig_hash: u64,
-    contig_len: usize,
+    target_hash: u64,
+    target_len: usize,
 }
 
 struct CacheEntry {
-    contig: Box<[u8]>,
+    target: Box<[u8]>,
     probe: (i32, usize, usize),
     points: Box<[(usize, usize)]>,
     result: Option<RawAlignment>,
@@ -74,8 +87,12 @@ impl ChainAlignCache {
         }
     }
 
-    fn max_contig(&self) -> usize {
-        if self.compact_runs && self.shard_budget >= (64 << 20) / CACHE_SHARDS {
+    /// The longest target keyed. Every target up to `COMPACT_CONTIG` is, as its runs compact.
+    fn max_target(&self) -> usize {
+        // Long search targets did not repeat in measurements, so search keeps its earlier limit.
+        if !self.compact_runs {
+            (self.shard_budget / LONG_SHARE).clamp(COMPACT_CONTIG, MAX_TARGET)
+        } else if self.shard_budget >= (64 << 20) / CACHE_SHARDS {
             16_384
         } else {
             COMPACT_CONTIG
@@ -98,21 +115,21 @@ impl ChainAlignCache {
         }
     }
 
-    fn hash_contig(contig: &[u8]) -> u64 {
+    fn hash_target(target: &[u8]) -> u64 {
         let mut hasher = crate::fast_hasher();
-        hasher.write(contig);
+        hasher.write(target);
         hasher.finish()
     }
 
     fn shard_index(key: CacheKey) -> usize {
-        let mixed = key.contig_hash ^ key.query_start.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mixed = key.target_hash ^ key.query_start.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         (mixed as usize) & (CACHE_SHARDS - 1)
     }
 
     fn get(
         &self,
         key: CacheKey,
-        contig: &[u8],
+        target: &[u8],
         probe: WfaProbe<'_>,
     ) -> Option<Option<RawAlignment>> {
         let shard = self.shards[Self::shard_index(key)]
@@ -120,7 +137,7 @@ impl ChainAlignCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = shard.entries.get(&key)?;
         // Different probes may select different exact kernels with different run capacities.
-        (entry.contig.as_ref() == contig
+        (entry.target.as_ref() == target
             && entry.probe == (probe.cap, probe.left, probe.right)
             && entry.points.as_ref() == probe.anchor.unwrap_or_default())
         .then(|| {
@@ -133,14 +150,19 @@ impl ChainAlignCache {
     fn insert(
         &self,
         key: CacheKey,
-        contig: &[u8],
+        target: &[u8],
         probe: WfaProbe<'_>,
         result: Option<&RawAlignment>,
     ) {
         let points = probe.anchor.unwrap_or_default();
         let runs_bytes = result.map_or(0, |raw| raw.runs_capacity() * size_of::<EditRun>());
-        let entry_bytes = contig.len() + size_of_val(points) + runs_bytes + 64;
-        if entry_bytes > self.shard_budget {
+        let entry_bytes = target.len() + size_of_val(points) + runs_bytes + ENTRY_OVERHEAD;
+        let admitted = if target.len() > COMPACT_CONTIG {
+            self.shard_budget / LONG_SHARE
+        } else {
+            self.shard_budget
+        };
+        if entry_bytes > admitted {
             return;
         }
         let mut shard = self.shards[Self::shard_index(key)]
@@ -172,7 +194,7 @@ impl ChainAlignCache {
         shard.entries.insert(
             key,
             CacheEntry {
-                contig: Box::from(contig),
+                target: Box::from(target),
                 probe: (probe.cap, probe.left, probe.right),
                 points: Box::from(points),
                 result: result.map(RawAlignment::copy_reserved),
@@ -297,8 +319,11 @@ fn align_kernel_cached(
     cache: Option<&ChainAlignCache>,
     reach: u64,
 ) -> Result<Option<Alignment>, AlignmentError> {
-    let mut bases = std::mem::take(&mut workspace.chain_query);
-    let mut points = std::mem::take(&mut workspace.chain_points);
+    let mut buffers = ChainBuffers {
+        query: std::mem::take(&mut workspace.chain_query),
+        points: std::mem::take(&mut workspace.chain_points),
+        target: std::mem::take(&mut workspace.chain_target),
+    };
     let result = align_chain_kernel_with_buf(
         chain,
         window,
@@ -307,12 +332,20 @@ fn align_kernel_cached(
         config,
         workspace,
         cache,
-        (&mut bases, &mut points),
+        &mut buffers,
         reach,
     );
-    workspace.chain_query = bases;
-    workspace.chain_points = points;
+    workspace.chain_query = buffers.query;
+    workspace.chain_points = buffers.points;
+    workspace.chain_target = buffers.target;
     result
+}
+
+/// The buffers of one chain alignment, lent by its workspace for the call.
+struct ChainBuffers {
+    query: Vec<u8>,
+    points: Vec<(usize, usize)>,
+    target: Vec<u8>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -324,9 +357,14 @@ fn align_chain_kernel_with_buf(
     config: BandConfig,
     workspace: &mut AlignmentWorkspace,
     cache: Option<&ChainAlignCache>,
-    (bases, points): (&mut Vec<u8>, &mut Vec<(usize, usize)>),
+    buffers: &mut ChainBuffers,
     reach: u64,
 ) -> Result<Option<Alignment>, AlignmentError> {
+    let ChainBuffers {
+        query: bases,
+        points,
+        target: oriented,
+    } = buffers;
     let geometry = ChainGeometry::new(chain, window.len() as u64, table, config, reach);
     let a = u64::from(table.anchors().a);
     let length = u64::from(table.query_length());
@@ -426,44 +464,58 @@ fn align_chain_kernel_with_buf(
             right: right as usize,
             anchor: (!points.is_empty()).then_some(points.as_slice()),
         };
-        let cache_key = cache
-            .filter(|cache| input.contig.len() <= cache.max_contig())
-            .map(|_| CacheKey {
-                table_id: table.table_id(),
-                strand: chain.strand,
-                scores,
-                query_start,
-                query_span,
-                contig_hash: ChainAlignCache::hash_contig(input.contig),
-                contig_len: input.contig.len(),
+        let query_clean = table.query_clean();
+        let keyed = cache
+            .filter(|cache| input.contig.len() <= cache.max_target())
+            .map(|cache| {
+                let direct =
+                    chain.strand.is_reverse() && reverse_direct(input, scores, probe, query_clean);
+                // The kernel reads this reverse complement, so it is the target to compare.
+                let target = if chain.strand.is_reverse() && !direct {
+                    reverse_complement_into(input.contig, oriented);
+                    oriented.as_slice()
+                } else {
+                    input.contig
+                };
+                let key = CacheKey {
+                    table_id: table.table_id(),
+                    direct,
+                    scores,
+                    query_start,
+                    query_span,
+                    target_hash: ChainAlignCache::hash_target(target),
+                    target_len: target.len(),
+                };
+                (cache, key, target)
             });
-        let raw = if let (Some(cache), Some(key)) = (cache, cache_key)
-            && let Some(cached) = cache.get(key, input.contig, probe)
+        let raw = if let Some((cache, key, target)) = keyed
+            && let Some(cached) = cache.get(key, target, probe)
         {
             match cached {
                 Some(raw) => raw,
                 None => return Ok(None),
             }
         } else {
-            match workspace.align_raw_probed(
-                input,
-                chain.strand,
-                scores,
-                probe,
-                table.query_clean(),
-            ) {
+            let computed = match keyed {
+                // The target is the slice as oriented for the key, so it is not oriented again.
+                Some((_, key, target)) if !key.direct => {
+                    workspace.align_raw_oriented(input.query, target, scores, probe, query_clean)
+                }
+                _ => workspace.align_raw_probed(input, chain.strand, scores, probe, query_clean),
+            };
+            match computed {
                 Ok(mut raw) => {
-                    if let (Some(cache), Some(key)) = (cache, cache_key) {
+                    if let Some((cache, key, target)) = keyed {
                         if cache.compact_runs && input.contig.len() <= COMPACT_CONTIG {
                             raw.shrink_runs();
                         }
-                        cache.insert(key, input.contig, probe, Some(&raw));
+                        cache.insert(key, target, probe, Some(&raw));
                     }
                     raw
                 }
                 Err(AlignmentError::NoAlignment) => {
-                    if let (Some(cache), Some(key)) = (cache, cache_key) {
-                        cache.insert(key, input.contig, probe, None);
+                    if let Some((cache, key, target)) = keyed {
+                        cache.insert(key, target, probe, None);
                     }
                     return Ok(None);
                 }
