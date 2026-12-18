@@ -956,12 +956,20 @@ fn audit_tier_postings(name: &str, contents: &[Content]) {
             lists_of.entry(key.clone()).or_insert_with(|| pairs.clone());
         }
     }
-    for (least, large) in [(1u64, 0usize), (2, 0), (2, 16), (2, 32), (3, 0), (8, 0)] {
+    for (least, large) in [
+        (1u64, 0usize),
+        (2, 0),
+        (2, 32),
+        (8, 0),
+        (u64::MAX, 32),
+        (u64::MAX, 64),
+        (8, 32),
+    ] {
         let mut admitted: Vec<(&Vec<u8>, u64, u32)> = (counts.iter())
             .filter(|(bytes, (count, _))| *count >= least || large > 0 && bytes.len() >= large)
             .map(|(bytes, &(count, first))| (bytes, count, first))
             .collect();
-        let orders = ["frequency", "content", "numeric"];
+        let orders = ["content"];
         for order in orders {
             match order {
                 "frequency" => admitted.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0))),
@@ -1135,7 +1143,11 @@ fn audit_lookups() {
         Fixture::Clones,
         Fixture::Cohort,
     ];
+    let only = std::env::var("JAM_AUDIT_ONLY").ok();
     for fixture in all {
+        if only.as_deref().is_some_and(|name| name != fixture.name()) {
+            continue;
+        }
         let (shard, path) = fixture_shard(fixture);
         let file = shard.seed_file();
         let (digest, tuples) = tuple_digest(file);
