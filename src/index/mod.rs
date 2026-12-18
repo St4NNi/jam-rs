@@ -19,6 +19,8 @@ mod pages;
 mod placement;
 mod plan;
 mod reshard;
+#[cfg_attr(not(test), expect(dead_code, reason = "the build routes contigs next"))]
+mod router;
 mod seed_file;
 mod seed_writer;
 mod sequence_file;
