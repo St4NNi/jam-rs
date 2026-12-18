@@ -6,6 +6,7 @@
 use super::bits::BitWriter;
 use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
+use super::locator_sets::SetTable;
 use super::manifest::{Parameters, choose_bucket_bits};
 use super::order::{AnchorStore, ContigMap, ContigMaps, SketchStore, anchor_of};
 use super::seed_file::OverflowFilter;
@@ -369,7 +370,7 @@ impl SeedSpill {
                 Some(&mut overflow_filter),
             )?;
         }
-        let written = writer.finish(&overflow_filter, colors.sets())?;
+        let written = writer.finish(&overflow_filter, colors.sets(), &SetTable::default())?;
         let totals = SeedTotals {
             seeds: written_main + written_overflow,
             color_sets: entries + colors.len() as u64,

@@ -5,11 +5,12 @@
 
 use super::IndexError;
 use super::bits::{u32_at, u64_at};
-use super::buckets::{LocatorBucket, SketchBucket};
+use super::buckets::{LocatorBucket, PostingSource, SketchBucket};
 use super::color_offsets::{
     COLOR_BLOCK, ColorBlocks, EF_BLOCK, EF_ENTRY_BYTES, decode_dir_pair, decode_ef_block,
     directory_bytes,
 };
+use super::locator_sets::{ROW_BYTES, SetBlock, SetBlocks, SetRow};
 use super::manifest::Parameters;
 use super::pages::{BucketSlot, PartTable};
 use super::{MAX_BUCKET_BITS, MIN_BUCKET_BITS};
@@ -37,9 +38,19 @@ pub const SEED_HEADER_BYTES: usize = 384;
 pub(crate) const HEADER_BYTES: u64 = SEED_HEADER_BYTES as u64;
 /// Pages from 64 bytes (for tests) to 64 KiB, so a start within a page fits 16 bits.
 pub(crate) const PAGE_BITS: Range<u32> = 6..17;
-/// Sections 0 to 5 hold the two sketches, overflow filter, color offsets and sets,
-/// and sketch directory. Sections 6 to 8 hold both locator tiers and their directory.
-pub(crate) const SECTIONS: usize = 9;
+/// Sections 0 to 5 hold the two sketches, overflow filter, color offsets and sets, and sketch
+/// directory. Sections 6 to 8 hold both locator tiers and their directory, and Section 9 the
+/// posting table, which lies before the locator tiers in the file (`FILE_ORDER`).
+pub(crate) const SECTIONS: usize = 10;
+pub(crate) const MAIN_LOCATORS: usize = 6;
+pub(crate) const OVERFLOW_LOCATORS: usize = 7;
+/// Page tables and CRC-32s of the locator tiers, CRC-32s of the posting pages, posting rows.
+pub(crate) const LOCATOR_DIRECTORY: usize = 8;
+/// The posting table that locator buckets name, in blocks of whole postings.
+pub(crate) const POSTINGS: usize = 9;
+/// The sections in the order of the file: the posting table opens the locator part, since its
+/// ids are fixed before the first locator bucket is written.
+const FILE_ORDER: [usize; SECTIONS] = [0, 1, 2, 3, 4, 5, 9, 6, 7, 8];
 pub(crate) const VERSION_AT: usize = 16;
 pub(crate) const BUCKET_BITS_AT: usize = 20;
 pub(crate) const OVERFLOW_BUCKETS_AT: usize = 21;
@@ -64,6 +75,10 @@ pub(crate) const OVERFLOW_KEY_AT: usize = GATE_RANKS_AT + 5;
 pub(crate) const LOCATOR_BITS_AT: usize = OVERFLOW_KEY_AT + 1;
 /// Where the logical bytes (u64) of the multi-entry color sets lie, before their blocks.
 pub(crate) const COLOR_BYTES_AT: usize = LOCATOR_BITS_AT + 2;
+/// Where the postings of the table (u64) and its blocks (u64) lie.
+pub(crate) const POSTINGS_AT: usize = COLOR_BYTES_AT + 8;
+pub(crate) const POSTING_BLOCKS_AT: usize = POSTINGS_AT + 8;
+const _: () = assert!(POSTING_BLOCKS_AT + 8 <= HEADER_CRC_AT);
 /// The bits that the keys of a tier may have.
 pub(crate) const KEY_WIDTHS: std::ops::RangeInclusive<u32> = 8..=64;
 /// Seed keys are exact, reversible codes of canonical k-mers, as `Seeder` builds them.
@@ -115,6 +130,27 @@ thread_local! {
 
 /// Decoded zstd color blocks a thread keeps for its next color set reads.
 const CACHED_BLOCKS: usize = 16;
+/// Bytes of decoded posting blocks that all open seeds files keep, past which a block decodes
+/// for each read. Stage 2 reads postings in hash order, so a block must stay to be read again.
+static POSTING_ROOM: OnceLock<u64> = OnceLock::new();
+static POSTING_HELD: AtomicU64 = AtomicU64::new(0);
+
+fn posting_room() -> u64 {
+    *POSTING_ROOM.get_or_init(|| crate::cli::memory::free_room().map_or(4 << 30, |free| free / 8))
+}
+
+/// The decoded posting blocks of one seeds file, by block, and their bytes in the shared room.
+#[derive(Debug, Default)]
+struct PostingCache {
+    blocks: Vec<OnceLock<SetBlock>>,
+    held: AtomicU64,
+}
+
+impl Drop for PostingCache {
+    fn drop(&mut self) {
+        POSTING_HELD.fetch_sub(*self.held.get_mut(), Ordering::Relaxed);
+    }
+}
 /// Gives each open seeds file its own key in the color block caches.
 static COLOR_FILES: AtomicU64 = AtomicU64::new(0);
 
@@ -832,6 +868,9 @@ pub struct SeedFile {
     pub(super) hint_ahead: Option<u64>,
     locator_pages: VerifiedSection,
     overflow_locator_pages: VerifiedSection,
+    posting_pages: VerifiedSection,
+    posting_blocks: SetBlocks,
+    posting_cache: PostingCache,
     cold_locators: AtomicU64,
     locator_calls: AtomicU64,
     warm_limit: OnceLock<u64>,
@@ -971,19 +1010,28 @@ impl SeedFile {
             crcs[2],
             filter,
         )?;
-        // Read Section 8 (locator directory) when locators are present.
+        let length = |index: usize| sections[index].end - sections[index].start;
+        let (mut posting_crcs, mut posting_rows) = (Vec::new(), Vec::new());
+        let postings = field(POSTINGS_AT);
+        let posting_blocks = usize::try_from(field(POSTING_BLOCKS_AT))
+            .ok()
+            .filter(|&blocks| blocks as u64 <= length(POSTINGS))
+            .ok_or_else(|| IndexError::format("seeds locator postings"))?;
+        // Read Section 9 (locator directory) when locators are present.
         let (locators, overflow_locators, locator_page_crcs, overflow_locator_crcs) =
             if locator_pages > 0 {
                 let mut loc_hasher = crc32fast::Hasher::new();
-                let mut at = sections[8].start;
+                let mut at = sections[LOCATOR_DIRECTORY].start;
                 let expected_loc_dir = PartTable::encoded_bytes(locator_pages)
                     + if overflow_bucket_bits > 0 {
                         PartTable::encoded_bytes(overflow_locator_pages)
                     } else {
                         0
                     }
-                    + 4 * (section_pages(6) + section_pages(7));
-                if sections[8].end - sections[8].start != expected_loc_dir as u64 {
+                    + 4 * (section_pages(MAIN_LOCATORS) + section_pages(OVERFLOW_LOCATORS))
+                    + 4 * section_pages(POSTINGS)
+                    + ROW_BYTES * posting_blocks;
+                if length(LOCATOR_DIRECTORY) != expected_loc_dir as u64 {
                     return Err(IndexError::format("seeds locator directory"));
                 }
                 let loc = PartTable::read_from(
@@ -992,7 +1040,7 @@ impl SeedFile {
                     locator_bits,
                     buckets,
                     locator_pages,
-                    sections[6].end - sections[6].start,
+                    length(MAIN_LOCATORS),
                     &mut loc_hasher,
                 )?;
                 at += PartTable::encoded_bytes(locator_pages) as u64;
@@ -1003,33 +1051,52 @@ impl SeedFile {
                         locator_bits,
                         overflow_buckets,
                         overflow_locator_pages,
-                        sections[7].end - sections[7].start,
+                        length(OVERFLOW_LOCATORS),
                         &mut loc_hasher,
                     )?;
                     at += PartTable::encoded_bytes(overflow_locator_pages) as u64;
                     Some(part)
                 } else {
-                    if overflow_locator_pages != 0 || !sections[7].is_empty() {
+                    if overflow_locator_pages != 0 || !sections[OVERFLOW_LOCATORS].is_empty() {
                         return Err(IndexError::format("seeds overflow locators"));
                     }
                     None
                 };
-                let loc_crcs = read_u32_vec(tables, &mut at, section_pages(6), &mut loc_hasher)?;
-                let ov_loc_crcs = read_u32_vec(tables, &mut at, section_pages(7), &mut loc_hasher)?;
-                if at != sections[8].end || loc_hasher.finalize() != crcs[8] {
+                let hasher = &mut loc_hasher;
+                let loc_crcs = read_u32_vec(tables, &mut at, section_pages(MAIN_LOCATORS), hasher)?;
+                let ov_loc_crcs =
+                    read_u32_vec(tables, &mut at, section_pages(OVERFLOW_LOCATORS), hasher)?;
+                posting_crcs = read_u32_vec(tables, &mut at, section_pages(POSTINGS), hasher)?;
+                let words = read_u64_vec(tables, &mut at, 2 * posting_blocks, hasher)?;
+                posting_rows = (words.chunks_exact(2))
+                    .map(|row| SetRow {
+                        first: row[0] as u32,
+                        logical: (row[0] >> 32) as u32,
+                        end: row[1],
+                    })
+                    .collect();
+                if at != sections[LOCATOR_DIRECTORY].end
+                    || loc_hasher.finalize() != crcs[LOCATOR_DIRECTORY]
+                {
                     return Err(IndexError::Checksum("seeds locator directory".into()));
                 }
                 (Some(loc), ov_loc, loc_crcs, ov_loc_crcs)
             } else {
-                if !sections[6].is_empty()
-                    || !sections[7].is_empty()
-                    || !sections[8].is_empty()
+                if sections[MAIN_LOCATORS..]
+                    .iter()
+                    .any(|section| !section.is_empty())
                     || overflow_locator_pages != 0
+                    || postings != 0
                 {
                     return Err(IndexError::format("seeds locator directory"));
                 }
                 (None, None, Vec::new(), Vec::new())
             };
+        let posting_blocks = SetBlocks::new(posting_rows, postings, length(POSTINGS))?;
+        let posting_cache = PostingCache {
+            blocks: (0..posting_blocks.len()).map(|_| OnceLock::new()).collect(),
+            held: AtomicU64::new(0),
+        };
         let multi_color_sets = field(MULTI_SETS_AT);
         if (multi_color_sets == 0) != (color_bytes == 0)
             || color_bytes < multi_color_sets
@@ -1082,6 +1149,9 @@ impl SeedFile {
             hint_ahead: None,
             locator_pages: VerifiedSection::new(locator_bits, locator_page_crcs),
             overflow_locator_pages: VerifiedSection::new(locator_bits, overflow_locator_crcs),
+            posting_pages: VerifiedSection::new(locator_bits, posting_crcs),
+            posting_blocks,
+            posting_cache,
             cold_locators: AtomicU64::new(0),
             locator_calls: AtomicU64::new(0),
             warm_limit: OnceLock::new(),
@@ -1197,7 +1267,9 @@ impl SeedFile {
         ];
         let optional = tables.into_iter().flatten().map(PartTable::resident_bytes);
         let colors = self.color_blocks.resident_bytes();
-        self.sketch.resident_bytes() + optional.sum::<u64>() + colors
+        let cache = size_of::<OnceLock<SetBlock>>() * self.posting_cache.blocks.capacity();
+        let postings = self.posting_blocks.resident_bytes() + cache as u64;
+        self.sketch.resident_bytes() + optional.sum::<u64>() + colors + postings
     }
 
     /// Bytes in RAM of the overflow filter.
@@ -1326,7 +1398,8 @@ impl SeedFile {
 
     /// The bytes of the locator part in the file, if it has one.
     pub fn locator_part(&self) -> Option<Range<u64>> {
-        (self.locators.as_ref()).map(|_| self.sections[6].start..self.sections[8].end)
+        (self.locators.as_ref())
+            .map(|_| self.sections[POSTINGS].start..self.sections[LOCATOR_DIRECTORY].end)
     }
 
     /// Finds the stored seed of a single seed key, checking the in-RAM overflow filter first for
@@ -1553,7 +1626,7 @@ impl SeedFile {
         let Some(table) = self.locators.as_ref() else {
             return;
         };
-        if !self.can_warm(6) {
+        if !self.can_warm(MAIN_LOCATORS) {
             return;
         }
         let split = held.partition_point(|(_, seed)| !seed.overflow);
@@ -1574,25 +1647,26 @@ impl SeedFile {
                 covered += slot.pages.end.saturating_sub(slot.pages.start.max(end));
                 end = end.max(slot.pages.end);
                 if (covered >> self.locator_pages.page_bits) * 5 >= table.page_count() as u64 {
-                    self.warm_locator(6);
+                    self.warm_locator(MAIN_LOCATORS);
                     break;
                 }
             }
         }
         if split < held.len() && self.warmed[0].get().is_some() {
-            self.warm_locator(7);
+            self.warm_locator(OVERFLOW_LOCATORS);
         }
     }
 
     fn warm_locator(&self, index: usize) {
         // Claim the stream before spawning work. Other Rayon workers must never wait on it.
-        if self.warmed[index - 6].get().is_some()
+        let tier = index - MAIN_LOCATORS;
+        if self.warmed[tier].get().is_some()
             || !self.can_warm(index)
-            || self.warmed[index - 6].set(()).is_err()
+            || self.warmed[tier].set(()).is_err()
         {
             return;
         }
-        let (table, check) = if index == 6 {
+        let (table, check) = if index == MAIN_LOCATORS {
             (&self.locators, &self.locator_pages)
         } else {
             (&self.overflow_locators, &self.overflow_locator_pages)
@@ -1626,16 +1700,16 @@ impl SeedFile {
     }
 
     fn finish_locators(&self, overflow: bool) {
-        if self.locators.is_none() || !self.can_warm(6) {
+        if self.locators.is_none() || !self.can_warm(MAIN_LOCATORS) {
             return;
         }
         if self.locator_calls.fetch_add(1, Ordering::Relaxed) >= 4
             && self.cold_locators.load(Ordering::Relaxed) >= 2048
         {
-            self.warm_locator(6);
+            self.warm_locator(MAIN_LOCATORS);
         }
         if overflow && self.warmed[0].get().is_some() {
-            self.warm_locator(7);
+            self.warm_locator(OVERFLOW_LOCATORS);
         }
     }
 
@@ -1643,9 +1717,14 @@ impl SeedFile {
     pub fn will_need_locator_buckets(&self, main_buckets: &[u32], overflow_buckets: &[u32]) {
         let mut hints = Vec::new();
         for (index, table, check, buckets) in [
-            (6, &self.locators, &self.locator_pages, main_buckets),
             (
-                7,
+                MAIN_LOCATORS,
+                &self.locators,
+                &self.locator_pages,
+                main_buckets,
+            ),
+            (
+                OVERFLOW_LOCATORS,
                 &self.overflow_locators,
                 &self.overflow_locator_pages,
                 overflow_buckets,
@@ -1795,18 +1874,23 @@ impl SeedFile {
         mut visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         let table = self.locators.as_ref().ok_or(IndexError::SketchOnly)?;
-        let (ranges, slots) = Self::bucket_ranges(table, self.sections[6].start, buckets)?;
+        let section = &self.sections[MAIN_LOCATORS];
+        let (ranges, slots) = Self::bucket_ranges(table, section.start, buckets)?;
         #[cfg(test)]
         self.locator_bucket_reads
             .fetch_add(buckets.len() as u64, Ordering::Relaxed);
+        let postings = FilePostings(self);
+        let source = self.posting_source(&postings);
         self.read_checked_ranges(
-            &self.sections[6],
+            section,
             &self.locator_pages,
             &ranges,
             Some(BucketView::new(table, &slots)),
             "locator",
             hint,
-            |index, bytes| LocatorBucket::lend(bytes, |bucket| visit(buckets[index], bucket)),
+            |index, bytes| {
+                LocatorBucket::lend_with(bytes, source, |bucket| visit(buckets[index], bucket))
+            },
         )?;
         if !buckets.is_empty() {
             self.finish_locators(false);
@@ -1850,23 +1934,68 @@ impl SeedFile {
                 Err(IndexError::Input("no overflow locator buckets".into()))
             };
         };
-        let (ranges, slots) = Self::bucket_ranges(table, self.sections[7].start, buckets)?;
+        let section = &self.sections[OVERFLOW_LOCATORS];
+        let (ranges, slots) = Self::bucket_ranges(table, section.start, buckets)?;
         #[cfg(test)]
         self.locator_bucket_reads
             .fetch_add(buckets.len() as u64, Ordering::Relaxed);
+        let postings = FilePostings(self);
+        let source = self.posting_source(&postings);
         self.read_checked_ranges(
-            &self.sections[7],
+            section,
             &self.overflow_locator_pages,
             &ranges,
             Some(BucketView::new(table, &slots)),
             "overflow locator",
             hint,
-            |index, bytes| LocatorBucket::lend(bytes, |bucket| visit(buckets[index], bucket)),
+            |index, bytes| {
+                LocatorBucket::lend_with(bytes, source, |bucket| visit(buckets[index], bucket))
+            },
         )?;
         if !buckets.is_empty() {
             self.finish_locators(true);
         }
         Ok(())
+    }
+
+    /// The posting table of this file for the locator buckets that name postings, when it has
+    /// one.
+    fn posting_source<'a>(&self, postings: &'a FilePostings<'_>) -> Option<&'a dyn PostingSource> {
+        (self.posting_blocks.len() > 0).then_some(postings as &dyn PostingSource)
+    }
+
+    /// Reads and decodes the posting block `block` through the page checks of its section.
+    fn read_postings(&self, block: usize) -> Result<SetBlock, IndexError> {
+        let section = &self.sections[POSTINGS];
+        let stored = self.posting_blocks.stored(block);
+        let range = section.start + stored.start..section.start + stored.end;
+        let mut decoded = None;
+        self.read_checked_ranges(
+            section,
+            &self.posting_pages,
+            &[range],
+            None,
+            "locator posting",
+            true,
+            |_, bytes| {
+                decoded = Some(self.posting_blocks.decode(block, bytes)?);
+                Ok(())
+            },
+        )?;
+        decoded.ok_or_else(|| IndexError::format("seeds locator posting block"))
+    }
+
+    /// Keeps the decoded posting block `block` for later reads while the shared room allows.
+    fn keep_postings(&self, block: usize, decoded: SetBlock) {
+        let size = decoded.heap_bytes() as u64;
+        if POSTING_HELD.fetch_add(size, Ordering::Relaxed) + size > posting_room() {
+            POSTING_HELD.fetch_sub(size, Ordering::Relaxed);
+            return;
+        }
+        match self.posting_cache.blocks[block].set(decoded) {
+            Ok(()) => drop(self.posting_cache.held.fetch_add(size, Ordering::Relaxed)),
+            Err(_) => drop(POSTING_HELD.fetch_sub(size, Ordering::Relaxed)),
+        }
     }
 
     /// The bytes of the multi-entry color sets and their offsets (sections 3 and 4), or `None`
@@ -2034,7 +2163,7 @@ impl SeedFile {
         })
     }
 
-    /// The byte range of one section (`0..9`) in the seeds file.
+    /// The byte range of one section (`0..10`) in the seeds file.
     pub(crate) fn section_range(&self, index: usize) -> Range<u64> {
         self.sections[index].clone()
     }
@@ -3271,11 +3400,15 @@ impl Metadata {
         let color_blocks = u64_at(header, COLOR_BYTES_AT)
             .unwrap_or(0)
             .div_ceil(COLOR_BLOCK);
+        let posting_rows = u64_at(header, POSTING_BLOCKS_AT).unwrap_or(0);
         let directory = |n: usize, first: usize, parts: &[usize], bits: u32| {
             let rows = pages(first) + pages(first + 1);
             let checks: u64 = parts.iter().map(|&i| length(i).div_ceil(1 << bits)).sum();
-            let ends = if n == 5 { color_blocks } else { 0 };
-            let bytes = PartTable::encoded_bytes(rows) as u64 + 4 * checks + 8 * ends;
+            let tail = match n {
+                5 => 8 * color_blocks,
+                _ => (ROW_BYTES as u64).saturating_mul(posting_rows),
+            };
+            let bytes = PartTable::encoded_bytes(rows) as u64 + 4 * checks + tail;
             if length(n) != bytes {
                 return Err(IndexError::format("seeds directory"));
             }
@@ -3283,7 +3416,12 @@ impl Metadata {
         };
         let mut directories = [
             directory(5, 0, &[0, 1, 3, 4], bits)?,
-            directory(8, 2, &[6, 7], locator_bits)?,
+            directory(
+                LOCATOR_DIRECTORY,
+                2,
+                &[MAIN_LOCATORS, OVERFLOW_LOCATORS, POSTINGS],
+                locator_bits,
+            )?,
         ];
         let mut filter = vec![BloomBlock::default(); blocks];
         let mut reads = Vec::new();
@@ -3312,6 +3450,35 @@ impl ReadAt for Metadata {
 
     fn size(&self) -> u64 {
         self.directories[1].0 + self.directories[1].1.len() as u64
+    }
+}
+
+/// The posting table of a seeds file, read through the page checks of its section and kept
+/// decoded by block while the shared room allows.
+struct FilePostings<'a>(&'a SeedFile);
+
+impl std::fmt::Debug for FilePostings<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FilePostings")
+    }
+}
+
+impl PostingSource for FilePostings<'_> {
+    fn with_posting(
+        &self,
+        id: u32,
+        visit: &mut dyn FnMut(&[u8]) -> Option<()>,
+    ) -> Result<(), IndexError> {
+        let file = self.0;
+        let damaged = || IndexError::format("seeds locator posting");
+        let block = file.posting_blocks.block_of(id).ok_or_else(damaged)?;
+        if let Some(decoded) = file.posting_cache.blocks[block].get() {
+            return visit(decoded.posting(id).ok_or_else(damaged)?).ok_or_else(damaged);
+        }
+        let decoded = file.read_postings(block)?;
+        let read = visit(decoded.posting(id).ok_or_else(damaged)?).ok_or_else(damaged);
+        file.keep_postings(block, decoded);
+        read
     }
 }
 
@@ -3492,7 +3659,7 @@ fn check_sections(
     let on_locator = |offset: u64| offset.is_multiple_of(1 << locator_bits);
     let on_page = |offset: u64| offset.is_multiple_of(page);
     let mut end = HEADER_BYTES;
-    for section in sections {
+    for section in FILE_ORDER.map(|index| &sections[index]) {
         if section.start < end || section.end < section.start {
             return Err(IndexError::format("seeds sections"));
         }
@@ -3502,8 +3669,10 @@ fn check_sections(
         && (sections[1].is_empty() || on_page(sections[1].start))
         && (sections[3].is_empty() || on_page(sections[3].start))
         && (sections[4].is_empty() || on_page(sections[4].start))
-        && (sections[6].is_empty() || on_locator(sections[6].start))
-        && (sections[7].is_empty() || on_locator(sections[7].start))
+        && (sections[POSTINGS].is_empty() || on_locator(sections[POSTINGS].start))
+        && (sections[MAIN_LOCATORS].is_empty() || on_locator(sections[MAIN_LOCATORS].start))
+        && (sections[OVERFLOW_LOCATORS].is_empty()
+            || on_locator(sections[OVERFLOW_LOCATORS].start))
         && manifest.start == end
         && manifest.end > manifest.start
         && manifest.end == size;

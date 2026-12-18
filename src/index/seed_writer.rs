@@ -5,12 +5,14 @@
 
 use super::bits::u32_at;
 use super::color_offsets::{BlockPacker, encode_color_offsets};
+use super::locator_sets::{SetBlocks, SetPacker, SetRow, SetTable};
 use super::pages::{PartLayout, PartTable};
 use super::seed_file::{
     BUCKET_BITS_AT, COLOR_BYTES_AT, CRCS_AT, ENTRIES_AT, EXACT_REVERSIBLE, FILTER_BITS,
     FILTER_BITS_AT, FILTER_KIND_AT, GATE_RANKS_AT, HEADER_BYTES, HEADER_CRC_AT, KEY_BITS_AT,
-    KEY_KIND_AT, LOCATOR_BITS_AT, MAGIC, MANIFEST_AT, OVERFLOW_BUCKETS_AT, OVERFLOW_KEY_AT,
-    OverflowFilter, PAGE_BITS, PAGE_BITS_AT, PAGES_AT, SECTIONS, SECTIONS_AT, SEED_HEADER_BYTES,
+    KEY_KIND_AT, LOCATOR_BITS_AT, LOCATOR_DIRECTORY, MAGIC, MAIN_LOCATORS, MANIFEST_AT,
+    OVERFLOW_BUCKETS_AT, OVERFLOW_KEY_AT, OverflowFilter, PAGE_BITS, PAGE_BITS_AT, PAGES_AT,
+    POSTING_BLOCKS_AT, POSTINGS, POSTINGS_AT, SECTIONS, SECTIONS_AT, SEED_HEADER_BYTES,
     SPLIT_BLOOM, VERSION, VERSION_AT,
 };
 use super::{AtPath, IndexError};
@@ -197,15 +199,19 @@ impl SeedWriter {
     }
 
     /// Writes the overflow filter, Elias-Fano multi-entry color-set offsets, multi-entry color
-    /// sets, sketch directory, optional locator buckets and locator directory, and returns the
-    /// handle to append the manifest and write the real header.
+    /// sets, sketch directory, optional posting table, locator buckets and locator directory,
+    /// and returns the handle to append the manifest and write the real header.
     pub(crate) fn finish<'a>(
         mut self,
         overflow_filter: &OverflowFilter,
         multi_color_sets: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
+        postings: &SetTable,
     ) -> Result<WrittenSeeds, IndexError> {
         self.writer
             .finish_sketch_part(overflow_filter, multi_color_sets)?;
+        if self.locators.is_some() {
+            self.writer.write_postings(postings)?;
+        }
         let locators = if let Some(mut tiers) = self.locators {
             let mut parts = tiers.finish()?;
             let out = &mut self.writer.tiers.sink;
@@ -334,7 +340,7 @@ impl StreamOutput {
         main: &FinishedDirectPart,
         overflow: Option<&FinishedDirectPart>,
         extra: &[&[u32]],
-        ends: &[u64],
+        (ends, rows): (&[u64], &[u8]),
     ) -> Result<((u64, u64), u32), IndexError> {
         let start = self.written.next_multiple_of(8);
         self.pad_to(start)?;
@@ -356,6 +362,7 @@ impl StreamOutput {
         for end in ends {
             write(&end.to_le_bytes())?;
         }
+        write(rows)?;
         Ok(((start, self.written - start), hasher.finalize()))
     }
 
@@ -557,6 +564,10 @@ pub(crate) struct StreamingSeedWriter {
     multi_color_sets: u64,
     /// Logical bytes of the multi-entry color sets.
     color_bytes: u64,
+    /// The postings of the table, its block rows and the CRC-32 of each of its pages.
+    postings: u64,
+    posting_rows: Vec<SetRow>,
+    posting_crcs: Vec<u32>,
 }
 
 impl StreamingSeedWriter {
@@ -596,6 +607,9 @@ impl StreamingSeedWriter {
             locations: 0,
             multi_color_sets: 0,
             color_bytes: 0,
+            postings: 0,
+            posting_rows: Vec::new(),
+            posting_crcs: Vec::new(),
         })
     }
 
@@ -703,16 +717,52 @@ impl StreamingSeedWriter {
             &sketches.main,
             sketches.overflow.as_ref(),
             &[&offsets_page_crcs, &color_sets_page_crcs],
-            &color_ends,
+            (&color_ends, &[]),
         )?;
         self.sketch_finished = true;
         if self.shape.locators {
             let bits = self.shape.locator_page_bits;
             out.pad_to(out.written.next_multiple_of(1 << bits))?;
+            self.sections[POSTINGS] = (out.written, 0);
             self.tiers.part = StreamDirectPart::new(out.written, bits);
             self.tiers.page_bits = bits;
             self.tiers.locators = true;
         }
+        Ok(())
+    }
+
+    /// Writes Section 6, the posting table that locator buckets name, at the start of the locator
+    /// part, and starts the locator buckets on the next locator page. Call it after
+    /// `finish_sketch_part` and before any locator bucket; without it the table is empty.
+    pub(crate) fn write_postings(&mut self, table: &SetTable) -> Result<(), IndexError> {
+        let started = self.tiers.next > 0 || self.tiers.main.is_some();
+        if !self.sketch_finished || !self.shape.locators || started || self.postings > 0 {
+            return Err(IndexError::format("seeds locator postings out of order"));
+        }
+        if table.is_empty() {
+            return Ok(());
+        }
+        let bits = self.shape.locator_page_bits;
+        let out = &mut self.tiers.sink;
+        let at = out.written;
+        let mut hasher = crc32fast::Hasher::new();
+        let mut pages = PageCrcAccumulator::new(bits);
+        let mut packer = SetPacker::new()?;
+        let mut emit = |bytes: &[u8]| {
+            hasher.update(bytes);
+            pages.update(bytes);
+            out.write_bytes(bytes)
+        };
+        for posting in table.postings() {
+            packer.push(posting, &mut emit)?;
+        }
+        self.posting_rows = packer.finish(&mut emit)?;
+        self.sections[POSTINGS] = (at, out.written - at);
+        self.crcs[POSTINGS] = hasher.finalize();
+        self.posting_crcs = pages.finish();
+        self.postings = table.len() as u64;
+        out.pad_to(out.written.next_multiple_of(1 << bits))?;
+        self.tiers.part = StreamDirectPart::new(out.written, bits);
         Ok(())
     }
 
@@ -789,13 +839,19 @@ impl StreamingSeedWriter {
         locators: Option<FinishedTiers>,
     ) -> Result<(Vec<u8>, WrittenMeta), IndexError> {
         if let Some(tiers) = locators {
-            self.record_tiers(&tiers, 6, 2);
-            (self.sections[8], self.crcs[8]) =
-                self.tiers
-                    .sink
-                    .write_directory(&tiers.main, tiers.overflow.as_ref(), &[], &[])?;
+            self.record_tiers(&tiers, MAIN_LOCATORS, 2);
+            let rows = SetBlocks::encode_rows(&self.posting_rows);
+            (
+                self.sections[LOCATOR_DIRECTORY],
+                self.crcs[LOCATOR_DIRECTORY],
+            ) = self.tiers.sink.write_directory(
+                &tiers.main,
+                tiers.overflow.as_ref(),
+                &[&self.posting_crcs],
+                (&[], &rows),
+            )?;
         } else {
-            self.sections[6..].fill((self.tiers.sink.written, 0));
+            self.sections[MAIN_LOCATORS..].fill((self.tiers.sink.written, 0));
         }
         let header_fields = HeaderFields {
             shape: self.shape,
@@ -804,13 +860,15 @@ impl StreamingSeedWriter {
             locations: self.locations,
             multi_color_sets: self.multi_color_sets,
             color_bytes: self.color_bytes,
+            postings: (self.postings, self.posting_rows.len() as u64),
         };
         let header = header_fields.encode(&self.sections, &self.crcs, self.pages);
         let part = |at: usize| self.sections[at].0..self.sections[at].0 + self.sections[at].1;
         let meta = WrittenMeta {
             sha256: hex::encode(self.tiers.sink.digest.clone().finalize()),
             sketch_part: part(0).start..part(5).end,
-            locator_part: self.shape.locators.then(|| part(6).start..part(8).end),
+            locator_part: (self.shape.locators)
+                .then(|| part(POSTINGS).start..part(LOCATOR_DIRECTORY).end),
         };
         Ok((header, meta))
     }
@@ -864,6 +922,8 @@ struct HeaderFields {
     locations: u64,
     multi_color_sets: u64,
     color_bytes: u64,
+    /// Postings of the table and its blocks.
+    postings: (u64, u64),
 }
 
 impl HeaderFields {
@@ -889,6 +949,9 @@ impl HeaderFields {
         header[OVERFLOW_KEY_AT] = self.shape.widths.overflow as u8;
         let color = self.color_bytes.to_le_bytes();
         header[COLOR_BYTES_AT..COLOR_BYTES_AT + 8].copy_from_slice(&color);
+        let (postings, blocks) = (self.postings.0.to_le_bytes(), self.postings.1.to_le_bytes());
+        header[POSTINGS_AT..POSTINGS_AT + 8].copy_from_slice(&postings);
+        header[POSTING_BLOCKS_AT..POSTING_BLOCKS_AT + 8].copy_from_slice(&blocks);
         let counts = [
             self.shape.entries,
             self.main_seeds,
@@ -1060,7 +1123,11 @@ mod tests {
                 bytes
             })
             .collect();
-        let written = writer.finish(&filter, encoded.iter().map(Vec::as_slice));
+        let written = writer.finish(
+            &filter,
+            encoded.iter().map(Vec::as_slice),
+            &SetTable::default(),
+        );
         written.unwrap().append_manifest(b"{}").unwrap();
         SeedFile::open(Arc::new(std::fs::read(&path).unwrap())).unwrap()
     }
@@ -1103,7 +1170,11 @@ mod tests {
         let path = directory.path().join("colors");
         let writer = SeedWriter::create(&path, directory.path(), shape).unwrap();
         let filter = OverflowFilter::new(0);
-        let written = writer.finish(&filter, encoded.iter().map(Vec::as_slice));
+        let written = writer.finish(
+            &filter,
+            encoded.iter().map(Vec::as_slice),
+            &SetTable::default(),
+        );
         written.unwrap().append_manifest(b"{}").unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let file = SeedFile::open(Arc::new(bytes.clone())).unwrap();
@@ -1988,8 +2059,9 @@ mod tests {
                     active_filter.insert(widths.payload(**key));
                 }
             }
+            let sets = encoded_sets.iter().map(Vec::as_slice);
             let ref_written = ref_w
-                .finish(&active_filter, encoded_sets.iter().map(Vec::as_slice))
+                .finish(&active_filter, sets, &SetTable::default())
                 .unwrap();
             let ref_sha = ref_written.sha256.clone();
             ref_written.append_manifest(manifest).unwrap();
