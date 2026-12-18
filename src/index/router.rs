@@ -228,11 +228,11 @@ fn route_unit(
         .map(|&start| start - base)
         .collect();
     let limit = RUN_BYTES / 16;
-    let keys = Runs::new(directory.path().join("keys"), limit);
+    let keys = Runs::new(directory.path().join("keys"), limit, false);
     let sketched = (unit.clone(), &starts[..], &extents[unit.clone()]);
     let (postings, lengths) = sketch_samples(samples, sketched, k, keys, &mut routes.counts)?;
     let length = |ordinal: u32| lengths[ordinal as usize];
-    let mut votes = Runs::new(directory.path().join("votes"), limit);
+    let mut votes = Runs::new(directory.path().join("votes"), limit, true);
     let mut owners: Vec<u32> = Vec::with_capacity(HOT_OWNERS);
     let (mut current, mut count) = (None, 0);
     for posting in postings.merge()? {
@@ -595,19 +595,21 @@ fn flattened_groups(mut leaders: Vec<u64>, counts: &mut RouteCounts) -> (Vec<u32
 }
 
 /// Records of two words sorted on disk in runs of at most `limit` records, then merged in
-/// order.
+/// order. Runs that `coalesce` sum the second words of records of one first word.
 struct Runs {
     stem: PathBuf,
     limit: usize,
+    coalesce: bool,
     files: Vec<PathBuf>,
     buffer: Vec<[u64; 2]>,
 }
 
 impl Runs {
-    fn new(stem: PathBuf, limit: usize) -> Self {
+    fn new(stem: PathBuf, limit: usize, coalesce: bool) -> Self {
         Self {
             stem,
             limit,
+            coalesce,
             files: Vec::new(),
             buffer: Vec::new(),
         }
@@ -624,11 +626,29 @@ impl Runs {
         self.flush_full()
     }
 
+    /// Sorts the buffer, summing records of one first word when the runs coalesce.
+    fn settle(&mut self) {
+        self.buffer.sort_unstable();
+        if self.coalesce {
+            self.buffer.dedup_by(|next, kept| {
+                let same = next[0] == kept[0];
+                if same {
+                    kept[1] = kept[1].saturating_add(next[1]);
+                }
+                same
+            });
+        }
+    }
+
+    /// Writes a full buffer as one run; a coalesced buffer that shrank to half stays in memory.
     fn flush_full(&mut self) -> Result<(), IndexError> {
         if self.buffer.len() < self.limit {
             return Ok(());
         }
-        self.buffer.sort_unstable();
+        self.settle();
+        if self.coalesce && self.buffer.len() <= self.limit / 2 {
+            return Ok(());
+        }
         let path = PathBuf::from(format!("{}.{}", self.stem.display(), self.files.len()));
         let mut out =
             BufWriter::with_capacity(1 << 20, std::fs::File::create_new(&path).at(&path)?);
@@ -673,7 +693,7 @@ impl Runs {
             }
             (self.files, pass) = (longer, pass + 1);
         }
-        self.buffer.sort_unstable();
+        self.settle();
         Merged::open(&self.files, std::mem::take(&mut self.buffer))
     }
 }
@@ -757,7 +777,7 @@ mod merge_tests {
             .map(|_| [random.random_range(0..64), random.random()])
             .collect();
         let runs = |name: &str| {
-            let mut runs = Runs::new(directory.path().join(name), 2);
+            let mut runs = Runs::new(directory.path().join(name), 2, false);
             for &record in &records {
                 runs.push(record).unwrap();
             }
