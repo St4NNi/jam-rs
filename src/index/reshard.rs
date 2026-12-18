@@ -55,6 +55,9 @@ const MAIN_SLICE_BITS: u32 = 13;
 const OVERFLOW_SLICE_BITS: u32 = 10;
 /// Maximum section-4 size (1 GiB) to pre-decode into `PinnedColors` for local mmap inputs.
 const LOCAL_PIN_COLORS_MAX_BYTES: u64 = 1 << 30;
+/// Bytes that pinned color sets of all inputs of one reshard take together while they decode:
+/// stored offsets and sets with the decoded sets. Inputs past it read their sets on demand.
+const PIN_COLORS_BYTES: u64 = 16 << 30;
 
 /// How the entries are split into output shards.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1028,11 +1031,51 @@ fn open_input_locations(
         })
         .collect::<Result<Vec<_>, IndexError>>()?;
     validate_input_shards(&shards)?;
+    pin_colors(&shards, PIN_COLORS_BYTES)?;
     Ok(shards)
 }
 
-/// Opens one local or S3 shard input, wrapping S3 sources in a [`PrefetchReader`] and extracting
-/// pre-decoded O(1) color sets once.
+/// Pins the color sets of the inputs that `admit_pins` admits within `budget` bytes, all at once.
+fn pin_colors(shards: &[InputShard], budget: u64) -> Result<(), IndexError> {
+    let costs: Vec<(u64, bool)> = shards.iter().map(pin_cost).collect();
+    let admitted = admit_pins(&costs, budget);
+    (shards.par_iter().zip(admitted))
+        .filter(|(_, admitted)| *admitted)
+        .try_for_each(|(shard, _)| {
+            let pinned = shard.seeds.extract_pinned_colors()?;
+            *lock(&shard.pinned_colors) = Some(Arc::new(pinned));
+            Ok(())
+        })
+}
+
+/// The bytes that pinning the color sets of `shard` holds at once, its stored offsets and sets
+/// with the decoded sets, and whether it may pin: a local input pins at most
+/// `LOCAL_PIN_COLORS_MAX_BYTES`, as its pages come from its file.
+fn pin_cost(shard: &InputShard) -> (u64, bool) {
+    let stored = [3, 4].map(|section| shard.seeds.section_range(section));
+    let stored: u64 = stored.iter().map(|range| range.end - range.start).sum();
+    let decoded = shard.seeds.color_bytes();
+    let eligible = shard.is_s3() || decoded <= LOCAL_PIN_COLORS_MAX_BYTES;
+    (stored + decoded, eligible)
+}
+
+/// Whether each input of `costs` (bytes of its pin, whether it may pin) pins its color sets: the
+/// eligible ones in input order while their pins fit `budget` together.
+fn admit_pins(costs: &[(u64, bool)], budget: u64) -> Vec<bool> {
+    let mut left = budget;
+    (costs.iter())
+        .map(|&(cost, eligible)| {
+            let fits = eligible && cost <= left;
+            if fits {
+                left -= cost;
+            }
+            fits
+        })
+        .collect()
+}
+
+/// Opens one local or S3 shard input, wrapping S3 sources in a [`PrefetchReader`]; its color
+/// sets are pinned later, within the budget of all inputs.
 fn open_one_input(
     location: Location,
     expected_digest: Option<&str>,
@@ -1048,17 +1091,12 @@ fn open_one_input(
         )));
     }
     let manifest = head.manifest;
-    let (origin, seeds, prefetch, pinned) = match location {
+    let (origin, seeds, prefetch) = match location {
         Location::File(path) => {
             let file = LocalFile::open(&path)?;
             let seeds = SeedFile::open(Arc::new(file))?;
-            let pinned = if seeds.color_bytes() <= LOCAL_PIN_COLORS_MAX_BYTES {
-                Some(Arc::new(seeds.extract_pinned_colors()?))
-            } else {
-                None
-            };
             let canonical = std::fs::canonicalize(&path).at(&path)?;
-            (InputOrigin::Local(canonical), seeds, None, pinned)
+            (InputOrigin::Local(canonical), seeds, None)
         }
         Location::S3 {
             location: ref url,
@@ -1077,13 +1115,7 @@ fn open_one_input(
                 .filter(|r| !r.is_empty())
                 .collect();
             prefetch.set_prefetch_bounds(bounds);
-            let pinned = Some(Arc::new(seeds.extract_pinned_colors()?));
-            (
-                InputOrigin::S3 { location, url },
-                seeds,
-                Some(prefetch),
-                pinned,
-            )
+            (InputOrigin::S3 { location, url }, seeds, Some(prefetch))
         }
     };
     let packed = manifest
@@ -1105,7 +1137,7 @@ fn open_one_input(
         manifest,
         seeds,
         prefetch,
-        pinned_colors: Mutex::new(pinned),
+        pinned_colors: Mutex::new(None),
     })
 }
 
@@ -2292,7 +2324,7 @@ fn read_sketch_slice(
         }
         return Ok(out);
     }
-    // Unpinned fallback for very large (>1 GiB section 4) local mmap shards.
+    // Unpinned fallback for inputs past the pin budget and large local mmap shards.
     let mut raw_seeds: Vec<(u64, ColorSetId)> = Vec::new();
     let mut collect = |bucket: u32, part: super::buckets::SketchBucket<'_>| {
         let prefix = u64::from(bucket) << check_bits;
@@ -3220,6 +3252,70 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    /// Inputs pin their color sets in input order while the pins fit one budget together; the
+    /// others read their sets on demand, and a reshard writes the same files either way.
+    #[test]
+    fn pins_share_budget() {
+        let costs = [(5, true), (8, true), (3, false), (4, true), (2, true)];
+        assert_eq!(admit_pins(&costs, 12), [true, false, false, true, true]);
+        let directory = tempfile::tempdir().unwrap();
+        let inputs = write_entries(directory.path(), &sample_entries(6));
+        let parts: Vec<PathBuf> = (0..3)
+            .map(|at| {
+                let part = directory.path().join(format!("part{at}.jam"));
+                let options = build_options(directory.path(), 2);
+                build_shard(&inputs[2 * at..2 * at + 2], &part, &options).unwrap();
+                part
+            })
+            .collect();
+        let gate = PrefetchGate::new(PREFETCH_BG_LIMIT);
+        let _guard = GateGuard(Arc::clone(&gate));
+        let open = || -> Vec<InputShard> {
+            let opened = parts
+                .iter()
+                .map(|part| open_one_input(Location::File(part.clone()), None, &gate).unwrap());
+            opened.collect()
+        };
+        let (partial, whole) = (open(), open());
+        let costs: Vec<(u64, bool)> = partial.iter().map(pin_cost).collect();
+        assert!(costs.iter().all(|&(cost, eligible)| cost > 0 && eligible));
+        let budget = costs[0].0 + costs[1].0 - 1;
+        let admitted = admit_pins(&costs, budget);
+        assert_eq!(admitted[..2], [true, false]);
+        pin_colors(&partial, budget).unwrap();
+        pin_colors(&whole, u64::MAX).unwrap();
+        let pinned = |shards: &[InputShard]| -> Vec<bool> {
+            (shards.iter())
+                .map(|shard| shard.pinned_colors().is_some())
+                .collect()
+        };
+        assert_eq!(
+            (pinned(&partial), pinned(&whole)),
+            (admitted, vec![true; 3])
+        );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let options = ReshardOptions {
+            split: Split::Shards(2),
+            copy_sequences: true,
+            threads: 2,
+            temporary_directory: directory.path().to_path_buf(),
+        };
+        let outputs = [&partial, &whole].map(|shards| {
+            let output = directory.path().join(format!("out-{}", pinned(shards)[1]));
+            let target = OutputTarget::Local(&output);
+            let index = reshard_opened_shards(shards, target, &options, None, &pool, &gate);
+            (output, index.unwrap())
+        });
+        assert_eq!(outputs[0].1, outputs[1].1);
+        for record in &outputs[0].1.shards {
+            let read = |at: usize| std::fs::read(outputs[at].0.join(&record.file)).unwrap();
+            assert!(read(0) == read(1), "{}", record.file);
+        }
     }
 
     #[test]

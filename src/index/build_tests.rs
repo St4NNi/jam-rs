@@ -11,7 +11,7 @@ use crate::index::{
     IndexFile, Location, Part, Plan, ReshardOptions, Shard, ShardOptions, Split, reshard, warm,
 };
 use crate::screen::{ScreenConfig, Screener};
-use crate::search::EntryEvent;
+use crate::search::{EntryEvent, SearchConfig, SearchStage};
 use crate::seeds::reverse_complement;
 use crate::storage::SliceSource;
 use crate::test_support::{
@@ -411,23 +411,25 @@ fn shuffled_drafts(members: usize, length: usize) -> Vec<Vec<Vec<u8>>> {
     entries
 }
 
-/// The bins of every seed of each entry of `shard` in its stored contig order, by entry and key.
-fn stored_bins(shard: &Shard) -> Vec<BTreeMap<u64, Vec<u32>>> {
+/// The bins of every seed of each entry of `shard` in the input contig order of `entries`,
+/// which its name `entry{index}` gives, by entry and key. The entry stores its contigs in that
+/// order, one after another.
+fn input_bins(shard: &Shard, entries: &[Vec<Vec<u8>>]) -> Vec<BTreeMap<u64, Vec<u32>>> {
     let parameters = shard.manifest().parameters;
     let seeder = crate::seeds::Seeder::new(parameters.scheme).unwrap();
-    let mut bases = Vec::new();
-    (0..shard.manifest().entries.len() as u32)
-        .map(|entry| {
-            let packed = shard.packed(entry).unwrap();
+    (shard.manifest().entries.iter().enumerate())
+        .map(|(id, record)| {
+            let input: usize = record.name.strip_prefix("entry").unwrap().parse().unwrap();
+            let packed = shard.packed(id as u32).unwrap();
+            let named = packed.contigs(0..packed.contig_count() as u32).unwrap();
             let mut bins: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
             let mut start = 0u64;
-            for contig in 0..packed.contig_count() {
-                let range = packed.contig_range(contig).unwrap();
-                assert_eq!(range.start, start, "contigs lie one after another");
-                packed
-                    .read(contig, 0..range.end - range.start, &mut bases)
-                    .unwrap();
-                seeder.seeds(&bases, |seed| {
+            for (at, contig) in entries[input].iter().enumerate() {
+                let range = packed.contig_range(at).unwrap();
+                assert_eq!(range, start..start + contig.len() as u64, "{}", record.name);
+                let name = format!("entry{input}_contig{at}");
+                assert_eq!(named[&(at as u32)].name, name, "stored in input order");
+                seeder.seeds(contig, |seed| {
                     let bin = ((start + seed.position) >> parameters.bin_bits) as u32;
                     bins.entry(seed.hash).or_default().push(bin);
                 });
@@ -443,12 +445,12 @@ fn stored_bins(shard: &Shard) -> Vec<BTreeMap<u64, Vec<u32>>> {
 }
 
 /// Checks that the locators of `shard` hold exactly the bins of every seed in every entry as
-/// its stored contigs give them, and no other pair.
-fn assert_locators(shard: &Shard) {
+/// its input contigs `entries` give them, and no other pair.
+fn assert_locators(shard: &Shard, entries: &[Vec<Vec<u8>>]) {
     use crate::index::LocatorBucket;
     use std::collections::HashMap;
     let file = shard.seed_file();
-    let expected = stored_bins(shard);
+    let expected = input_bins(shard, entries);
     let mut stored: HashMap<(bool, u32, u32, u32), Vec<u32>> = HashMap::new();
     for overflow in [false, true] {
         let bits = match overflow {
@@ -512,8 +514,9 @@ fn named_decisions(shard: &Shard, query: &[u8]) -> BTreeMap<String, String> {
     named
 }
 
-/// Shuffled draft assemblies of clonal lineages, interleaved in the input, keep exact seeds, bins
-/// and search results in similarity order, while their locators shrink at least 2.3 times.
+/// Shuffled draft assemblies of clonal lineages, interleaved in the input, keep their input
+/// contig order, exact seeds, bins and search results in similarity order, while delta storage
+/// shrinks their sequence files at least 12 times and the color sets shrink.
 #[test]
 fn shuffled_drafts_shrink() {
     let directory = tempfile::tempdir().unwrap();
@@ -528,26 +531,35 @@ fn shuffled_drafts_shrink() {
         let output = directory.path().join(format!("{name}.jam"));
         build_shard(&inputs, &output, &options).unwrap();
         let shard = Shard::open(&output).unwrap();
-        let (stats, bytes) = (shard.stats(), std::fs::metadata(&output).unwrap().len());
-        let bits = stats.locator_bytes as f64 * 8.0 / shard.manifest().seed_locations as f64;
-        eprintln!(
-            "{name}: jam {bytes} bytes, locators {} bytes ({bits:.2} bits per seed location)",
-            stats.locator_bytes
-        );
-        (shard, stats.locator_bytes, bytes)
+        let colors =
+            (shard.seed_file().color_set_bytes()).map_or(0, |range| range.end - range.start);
+        let jam = std::fs::metadata(&output).unwrap().len();
+        let sizes = [
+            shard.stats().locator_bytes,
+            colors,
+            jam,
+            sequence_bytes(&shard),
+        ];
+        eprintln!("{name}: locators, color sets, jam and jamseq {sizes:?} bytes");
+        (shard, sizes)
     };
-    let (input, input_locators, input_bytes) = build("input", EntryOrder::Input);
-    let (similar, similar_locators, similar_bytes) = build("similar", EntryOrder::Similarity);
-    let ratio = input_locators as f64 / similar_locators as f64;
-    eprintln!(
-        "locators {ratio:.2}x smaller, jam {:.2}x smaller",
-        input_bytes as f64 / similar_bytes as f64
+    let (input, input_sizes) = build("input", EntryOrder::Input);
+    let (similar, similar_sizes) = build("similar", EntryOrder::Similarity);
+    let ratios: Vec<f64> = (input_sizes.iter().zip(similar_sizes))
+        .map(|(&input, similar)| input as f64 / similar as f64)
+        .collect();
+    eprintln!("smaller in similarity order: {ratios:.2?}");
+    // Input-order bins keep the locators; the clusters delta-code both lineages.
+    assert!(
+        ratios[0] >= 1.0 && ratios[1] > 1.0 && ratios[2] >= 1.0,
+        "{ratios:.2?}"
     );
-    assert!(ratio >= 2.3, "{ratio:.2}x");
+    assert!(ratios[3] >= 12.0, "{ratios:.2?}");
     assert_eq!(similar.manifest().clusters.len(), 2);
     assert_exact(&[&input], &entries);
     assert_exact(&[&similar], &entries);
-    assert_locators(&similar);
+    assert_locators(&input, &entries);
+    assert_locators(&similar, &entries);
     let mut random = rng(0xd4b0);
     for (lineage, contigs) in entries.iter().take(2).enumerate() {
         let long = contigs.iter().max_by_key(|contig| contig.len()).unwrap();
@@ -559,6 +571,140 @@ fn shuffled_drafts_shrink() {
             named_decisions(&similar, query) == found,
             "lineage {lineage}"
         );
+    }
+}
+
+/// A genome with a segment at two places, whole, then two members of a seeded contig, a seedless
+/// tip 160 bases before or right at the end of the first bin, and the rest, later part first,
+/// then two unrelated genomes; with the queries ending on each tip and the copied segment.
+fn boundary_entries() -> (Vec<Vec<Vec<u8>>>, [Vec<u8>; 3]) {
+    let mut random = rng(0xb1a5);
+    let seeder = Seeder::new(Parameters::default().scheme).unwrap();
+    let copy = random_bases(&mut random, 1_500);
+    let mut genome = random_bases(&mut random, 48_000);
+    genome.splice(36_000..36_000, copy.iter().copied());
+    genome.splice(24_000..24_000, copy.iter().copied());
+    // Runs of 23 bases between the N codes are shorter than a seed.
+    let mut tip = random_bases(&mut random, 96);
+    for at in (23..tip.len()).step_by(24) {
+        tip[at] = b'N';
+    }
+    let mut seeds = 0;
+    seeder.seeds(&tip, |_| seeds += 1);
+    assert_eq!(seeds, 0);
+    let bin = 1 << Parameters::default().bin_bits;
+    let mut entries = vec![vec![genome.clone()]];
+    let mut queries = Vec::new();
+    for cut in [bin - 160, bin] {
+        let middle = 34_000;
+        let contigs = [
+            &genome[..cut],
+            &tip,
+            &genome[middle..],
+            &genome[cut..middle],
+        ];
+        entries.push(contigs.map(<[u8]>::to_vec).to_vec());
+        queries.push([&genome[cut - 1_500..cut], &tip[..]].concat());
+    }
+    entries.extend((0..2).map(|_| vec![random_bases(&mut random, 20_000)]));
+    let tie = copy.clone();
+    (entries, [queries.remove(0), queries.remove(0), tie])
+}
+
+/// The names of the contigs of the alignment windows of each entry for a search of `query` in
+/// `shard` up to stage 2.
+fn window_contigs(shard: &Shard, query: &[u8]) -> BTreeMap<String, Vec<String>> {
+    let config = SearchConfig {
+        last_stage: SearchStage::Locate,
+        ..search_config(2)
+    };
+    let (_, events) = search_events(shard, query, false, &config, false);
+    let mut named = BTreeMap::new();
+    for (entry, events) in events {
+        for event in events {
+            if let EntryEvent::Located(_, contigs) = event {
+                let names = contigs.into_values().map(|contig| contig.name).collect();
+                named.insert(shard.manifest().entries[entry as usize].name.clone(), names);
+            }
+        }
+    }
+    named
+}
+
+/// A seedless tip next to a seeded contig is aligned exactly when it shares the hit's bin in
+/// the input, and similarity order and its reshards keep every window, fragment, alternative,
+/// CIGAR and decision of the input order, also for a segment with two equal copies.
+#[test]
+fn bin_boundary_parity() {
+    let directory = tempfile::tempdir().unwrap();
+    let (entries, queries) = boundary_entries();
+    let inputs = write_entries(directory.path(), &entries);
+    let build = |name: &str, order: EntryOrder| {
+        let mut options = build_options(directory.path(), 2);
+        options.parameters = Parameters {
+            order,
+            ..Parameters::default()
+        };
+        let output = directory.path().join(format!("{name}.jam"));
+        build_shard(&inputs, &output, &options).unwrap();
+        Shard::open(&output).unwrap()
+    };
+    let input = build("input", EntryOrder::Input);
+    let similar = build("similar", EntryOrder::Similarity);
+    let plan = similar.manifest().order.as_ref().unwrap();
+    assert!(plan.cluster_spans.iter().any(|span| span.len() == 3));
+    assert_eq!(similar.manifest().clusters.len(), 1);
+    for shard in [&input, &similar] {
+        assert_exact(&[shard], &entries);
+        assert_locators(shard, &entries);
+    }
+    let windows = window_contigs(&input, &queries[0]);
+    assert!(windows["entry1"].contains(&"entry1_contig1".to_string()));
+    let windows = window_contigs(&input, &queries[1]);
+    assert!(!windows["entry2"].contains(&"entry2_contig1".to_string()));
+    let tied = named_decisions(&input, &queries[2]);
+    assert!(
+        tied.values()
+            .all(|record| record.contains("alternatives: [FragmentRecord"))
+    );
+    let expected: Vec<_> = (queries.iter())
+        .map(|query| {
+            let events = named_events(&[&input], query);
+            assert!(!confirmed(&events).is_empty());
+            let found = (
+                named_decisions(&input, query),
+                window_contigs(&input, query),
+            );
+            assert!(named_events(&[&similar], query) == events);
+            assert!(
+                (
+                    named_decisions(&similar, query),
+                    window_contigs(&similar, query)
+                ) == found
+            );
+            events
+        })
+        .collect();
+    let source = directory.path().join("similar.jam");
+    for (parts, copy_sequences) in [(2, false), (1, true)] {
+        let output = directory.path().join(format!("split-{parts}"));
+        let options = ReshardOptions {
+            split: Split::Shards(parts),
+            copy_sequences,
+            threads: 2,
+            temporary_directory: directory.path().to_path_buf(),
+        };
+        let index = reshard(std::slice::from_ref(&source), &output, &options).unwrap();
+        let shards: Vec<Shard> = (index.shards.iter())
+            .map(|record| Shard::open(&output.join(&record.file)).unwrap())
+            .collect();
+        let shards: Vec<&Shard> = shards.iter().collect();
+        for shard in &shards {
+            assert_locators(shard, &entries);
+        }
+        for (query, events) in queries.iter().zip(&expected) {
+            assert!(named_events(&shards, query) == *events, "{parts} parts");
+        }
     }
 }
 
@@ -856,7 +1002,7 @@ fn pack_caps_hold() {
 }
 
 /// Packs split at the boundaries of their logical clusters, the largest first, until each chunk
-/// gets a file; a single cluster is never split.
+/// gets a file; only then a cluster splits in half, until every entry may stand alone.
 #[test]
 fn chunks_split_packs() {
     let plan = spans_plan(&[1, 1, 1, 1, 1, 1, 3]);
@@ -865,16 +1011,109 @@ fn chunks_split_packs() {
         let joined: usize = groups.iter().map(|group| group.members.len() - 1).sum();
         9 - joined
     };
+    let members = |groups: &[StoredGroup]| -> Vec<Vec<u32>> {
+        groups.iter().map(|group| group.members.clone()).collect()
+    };
     let mut groups = stored_groups(&plan, &records);
     assert_eq!(pieces(&groups), 1);
     keep_pieces(&mut groups, 9, 4);
-    let members: Vec<&[u32]> = groups.iter().map(|group| &group.members[..]).collect();
-    assert_eq!(members, [&[0, 1, 2][..], &[3, 4], &[5], &[6, 7, 8]]);
+    assert_eq!(
+        members(&groups),
+        [vec![0, 1, 2], vec![3, 4], vec![5], vec![6, 7, 8]]
+    );
     assert_eq!(pieces(&groups), 4);
     assert!(groups.iter().all(|group| group.rescue));
-    keep_pieces(&mut groups, 9, 9);
+    keep_pieces(&mut groups, 9, 7);
     assert_eq!(groups.last().unwrap().members, [6, 7, 8]);
     assert_eq!(pieces(&groups), 7);
+    keep_pieces(&mut groups, 9, 9);
+    let alone: Vec<Vec<u32>> = (0..9).map(|entry| vec![entry]).collect();
+    assert_eq!(members(&groups), alone);
+    assert!(
+        groups
+            .iter()
+            .all(|group| group.spans == [0] && group.rescue)
+    );
+    // A single cluster of two keeps its representative and leaves its member alone.
+    let mut groups = stored_groups(&spans_plan(&[2]), &sized_records(&[(1, 10_000); 2]));
+    keep_pieces(&mut groups, 2, 2);
+    assert_eq!(members(&groups), [vec![0], vec![1]]);
+}
+
+/// Builds `NAME.jam` of `inputs` in similarity order into `chunks` sequence files, checks that
+/// every file holds bytes and every entry reads exactly, and opens it.
+fn chunked(directory: &Path, name: &str, inputs: &[EntryInput], chunks: usize) -> Shard {
+    let mut options = build_options(directory, 2);
+    options.parameters.order = EntryOrder::Similarity;
+    options.chunks = chunks;
+    let output = directory.join(format!("{name}.jam"));
+    build_shard(inputs, &output, &options).unwrap();
+    let shard = Shard::open(&output).unwrap();
+    let files = &shard.manifest().sequence_files;
+    assert_eq!(files.len(), chunks, "{name}");
+    for file in files {
+        let bytes = std::fs::metadata(directory.join(&file.path)).unwrap().len();
+        assert!(
+            file.bytes > 0 && bytes == file.bytes,
+            "{name}: {}",
+            file.path
+        );
+    }
+    shard.verify().unwrap();
+    shard
+}
+
+/// Similarity order keeps every valid chunk count, also when its clusters would leave fewer
+/// files than chunks, and refuses more chunks than entries before writing anything.
+#[test]
+fn chunk_counts_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| {
+        let path = directory.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        path
+    };
+    let mut random = rng(0xc4a2);
+    let genome = random_bases(&mut random, 20_000);
+    let pair: Vec<Vec<Vec<u8>>> = (0..2)
+        .map(|_| vec![with_substitutions(&mut random, &genome, 0.998)])
+        .collect();
+    let similar = path("pair");
+    let inputs = write_entries(&similar, &pair);
+    for chunks in [1, 2] {
+        let shard = chunked(&similar, &format!("pair{chunks}"), &inputs, chunks);
+        assert_eq!(shard.manifest().clusters.len(), 2 - chunks);
+        assert_exact(&[&shard], &pair);
+    }
+    let mut options = build_options(&similar, 2);
+    options.parameters.order = EntryOrder::Similarity;
+    options.chunks = 3;
+    let error = build_shard(&inputs, &similar.join("three.jam"), &options).unwrap_err();
+    assert!(
+        error.to_string().contains("the chunks must be 1 to 2"),
+        "{error}"
+    );
+    let left = std::fs::read_dir(&similar).unwrap().filter_map(Result::ok);
+    let names: Vec<String> = left
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().all(|name| !name.starts_with("three")),
+        "{names:?}"
+    );
+    let nine = path("nine");
+    let plasmids = mosaic_plasmids(9, 2);
+    let inputs = write_entries(&nine, &plasmids);
+    let shard = chunked(&nine, "nine", &inputs, 9);
+    assert_exact(&[&shard], &plasmids);
+    let mixed = path("mixed");
+    let samples = metagenomes(6, true);
+    let inputs = write_entries(&mixed, &samples);
+    let shard = chunked(&mixed, "mixed", &inputs, 4);
+    let records = &shard.manifest().entries;
+    assert!(records.iter().any(|record| record.mixed.is_some()));
+    assert_exact(&[&shard], &samples);
+    assert_slices(&shard, &samples);
 }
 
 /// Metagenomes, each a list of contigs: with `shared`, the contigs of 12 of 24 species cut alike
@@ -1068,6 +1307,56 @@ fn unique_metagenomes_alone() {
     assert_eq!(left.count(), 0);
 }
 
+/// Samples of a shared contig of 20,000 bases and a unique one keep a slot pack of the shared
+/// contigs only when it frees two frames in each sample, as its placement map takes a block
+/// where one frame was: else every sample stays standalone and no pack is written.
+#[test]
+fn sparse_packs_declined() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x5a7e);
+    let shared = random_bases(&mut random, 20_000);
+    // Bases of one frame of a packed sequence.
+    let frame = 4 * (BLOCK_BYTES - 4);
+    for (past, kept) in [(6_000, false), (2_000, true)] {
+        // A sample holds 17 frames and `past` bases, its unique contig 20,000 bases less.
+        let unique = (17 * frame + past - 20_000) as usize;
+        let entries: Vec<Vec<Vec<u8>>> = (0..24)
+            .map(|_| {
+                let variant = with_substitutions(&mut random, &shared, 0.995);
+                vec![variant, random_bases(&mut random, unique)]
+            })
+            .collect();
+        let path = directory.path().join(format!("past{past}"));
+        std::fs::create_dir(&path).unwrap();
+        let inputs = write_entries(&path, &entries);
+        let input = built(&path, "input", &inputs, EntryOrder::Input);
+        let similar = built(&path, "similar", &inputs, EntryOrder::Similarity);
+        let manifest = similar.manifest();
+        let mixed = (manifest.entries.iter())
+            .filter(|e| e.mixed.is_some())
+            .count();
+        let (input_bytes, similar_bytes) = (sequence_bytes(&input), sequence_bytes(&similar));
+        eprintln!(
+            "{past} bases past the frames: {mixed} mixed samples, {} packs, jamseq \
+             {input_bytes} -> {similar_bytes} bytes",
+            manifest.clusters.len()
+        );
+        assert_eq!(mixed >= 12, kept, "{mixed} mixed");
+        assert_eq!(manifest.clusters.is_empty(), !kept);
+        match kept {
+            true => assert!(similar_bytes < input_bytes),
+            false => assert_eq!(similar_bytes, input_bytes),
+        }
+        similar.verify().unwrap();
+        assert_exact(&[&similar], &entries);
+        let left = std::fs::read_dir(&path).unwrap().filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("jam-")
+        });
+        assert_eq!(left.count(), 0);
+    }
+}
+
 /// Packs that tests hold in memory, counting their opens.
 struct HeldPacks(Vec<Arc<ClusterSequence>>, AtomicUsize);
 
@@ -1117,9 +1406,7 @@ impl MixedFixture {
             .collect();
         placed.sort_unstable();
         let mixed = directory.join("mixed");
-        let record = write_mixed(&piece, &mixed, &placed, &sequence)
-            .unwrap()
-            .unwrap();
+        let record = write_mixed(&piece, &mixed, &placed, &sequence).unwrap();
         let record = EntryRecord {
             name: "sample".into(),
             contigs: contigs.len() as u64,
