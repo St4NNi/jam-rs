@@ -160,22 +160,26 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
     run_with(args, &RunHooks::default())
 }
 
-/// What a test changes of a run: its settings, the RAM it reads as free at its start, the
-/// stage 3 budget of each query searched alone, from the budget of the run and the queries
-/// searched beside it, the share of the kept events with the count of their bytes, the count of
-/// groups that end as their kept events pass that share, whether every query gets a shared lookup
-/// pass, a look at the batch parts when a search starts to raise a limit, and the bases that the
-/// read hints of each group were offered and passed on.
+/// What a test changes of a run.
 #[derive(Default)]
 struct RunHooks<'a> {
+    /// Changes the settings.
     adjust: Option<&'a dyn Fn(&mut SearchConfig)>,
+    /// The RAM that the run reads as free at its start.
     free: Option<&'a dyn Fn() -> Option<u64>>,
+    /// The stage 3 budget of each query searched alone, from the budget of the run and the
+    /// queries searched beside it.
     room: Option<&'a dyn Fn(u64, usize, usize) -> u64>,
+    /// The share of the kept events, with the count of their bytes.
     events: Option<(u64, &'a AtomicU64)>,
+    /// Counts the groups that end as their kept events pass that share.
     overflows: Option<&'a AtomicUsize>,
+    /// Whether every query gets a shared lookup pass.
     shared_pass: bool,
+    /// Looks at the batch parts when a search starts to raise a limit.
     #[cfg(test)]
     raising: Option<&'a (dyn Fn(&BatchParts<'_>) + Sync)>,
+    /// Takes the bases that the read hints of each group were offered and passed on.
     #[cfg(test)]
     hinted: Option<&'a dyn Fn(u64, u64)>,
 }
@@ -653,7 +657,7 @@ impl<'a> LocalRun<'a> {
                     let shared = self.shared_bytes_for(sequence, together).iter().sum();
                     query_bytes(length, lookups, self.workers, shared)
                 };
-                // The read hints of a group come out of the same room.
+                // The read hints of a group allocate at most this, out of the same room.
                 let room = self.plan.together.saturating_sub(BatchParts::HINT_BYTES);
                 group_size(next.iter().map(bytes), room)
             } else {

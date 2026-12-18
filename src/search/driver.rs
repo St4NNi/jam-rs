@@ -1473,13 +1473,16 @@ impl<'a> Searcher<'a> {
             }
         }
         let passed = std::mem::take(&mut *lock(request.passed));
-        if !passed.is_empty()
-            && config.align.memory_budget > 0
-            && let Some(cache) = &mut cache
-        {
-            cache.release();
+        // Retries run one entry at a time without reuse, so the kernel cache and the reuse
+        // classes give their memory to the raises.
+        if !passed.is_empty() && config.align.memory_budget > 0 {
+            if let Some(cache) = &mut cache {
+                cache.release();
+            }
+            if let Some(reuse) = &reuse {
+                reuse.release();
+            }
         }
-        // Retries run one entry at a time.
         self.align_again(
             passed,
             &Request {

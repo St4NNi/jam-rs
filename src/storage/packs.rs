@@ -397,7 +397,8 @@ fn encode(blocks: &[(BlockKey, &Vec<u8>)]) -> Vec<u8> {
     bytes
 }
 
-/// The blocks of a pack and where their bytes lie in it; none for a pack that does not parse.
+/// The blocks of a pack and where their bytes lie in it; none for a pack that does not parse
+/// whole, so that its blocks miss.
 fn entries(pack: &[u8]) -> Vec<(BlockKey, Range<usize>)> {
     let Some((count, rest)) = pack.split_first_chunk::<2>() else {
         return Vec::new();
@@ -415,12 +416,16 @@ fn entries(pack: &[u8]) -> Vec<(BlockKey, Range<usize>)> {
         let Ok(length) = <[u8; 4]>::try_from(length) else {
             return Vec::new();
         };
-        let end = at + u32::from_le_bytes(length) as usize;
-        if end > pack.len() {
+        let end = at.checked_add(u32::from_le_bytes(length) as usize);
+        let Some(end) = end.filter(|&end| end <= pack.len()) else {
             return Vec::new();
-        }
+        };
         found.push((BlockKey::from_bytes(key), at..end));
         at = end;
+    }
+    // The blocks fill the rest of the pack exactly, else it was damaged.
+    if at != pack.len() {
+        return Vec::new();
     }
     found
 }
@@ -428,6 +433,10 @@ fn entries(pack: &[u8]) -> Vec<(BlockKey, Range<usize>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use foyer::{
+        BlockEngineConfig, DeviceBuilder, FsDeviceBuilder, HybridCacheBuilder, PsyncIoEngineConfig,
+        Spawner,
+    };
 
     fn key(block: u64) -> BlockKey {
         BlockKey {
@@ -459,5 +468,51 @@ mod tests {
         }
         assert!(entries(&pack[..pack.len() - 1]).is_empty());
         assert!(entries(&[]).is_empty());
+    }
+
+    /// A pack with bytes past its last block, a cut directory or a block past its end gives no
+    /// block. Loaded from the disk level, such a pack misses and its block is forgotten, while a
+    /// whole pack gives its block.
+    #[test]
+    fn damaged_packs_miss() {
+        let block = vec![5u8; 100];
+        let pack = encode(&[(key(1), &block), (key(2), &block)]);
+        assert_eq!(entries(&pack).len(), 2);
+        let mut trailing = pack.clone();
+        trailing.push(0);
+        assert!(entries(&trailing).is_empty());
+        assert!(entries(&pack[..2 + RECORD_BYTES]).is_empty());
+        let mut long = pack.clone();
+        long[2 + BlockKey::BYTES..2 + RECORD_BYTES].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(entries(&long).is_empty());
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = crate::test_support::runtime();
+        let packs = Packs::open(directory.path(), 64 << 20, 1 << 20);
+        let device = FsDeviceBuilder::new(directory.path())
+            .with_capacity(64 << 20)
+            .build()
+            .unwrap();
+        let storage = HybridCacheBuilder::new()
+            .memory(1 << 20)
+            .storage()
+            .with_spawner(Spawner::from(runtime.clone()))
+            .with_io_engine_config(PsyncIoEngineConfig::new())
+            .with_engine_config(BlockEngineConfig::new(device));
+        let blocks: Blocks = runtime.block_on(storage.build()).unwrap();
+        let disk_only = || HybridCacheProperties::default().with_location(Location::OnDisk);
+        let whole = encode(&[(key(1), &block)]);
+        drop(blocks.insert_with_properties(pack_key(8), whole, disk_only()));
+        drop(blocks.insert_with_properties(pack_key(9), trailing, disk_only()));
+        runtime.block_on(blocks.storage().wait());
+        let stored = runtime.block_on(blocks.storage().load(&pack_key(9)));
+        let length = pack.len() + 1;
+        assert!(matches!(stored, Ok(Load::Entry { value, .. }) if value.len() == length));
+        packs.index.insert(&key(1), 8);
+        packs.index.insert(&key(2), 9);
+        let whole = runtime.block_on(packs.load(&blocks, key(1)));
+        assert_eq!(whole.as_deref().map(Vec::as_slice), Some(&block[..]));
+        assert!(runtime.block_on(packs.load(&blocks, key(2))).is_none());
+        assert_eq!(packs.index.get(&key(2)), None);
+        assert!(blocks.memory().get(&key(2)).is_none());
     }
 }
