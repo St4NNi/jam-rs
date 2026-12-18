@@ -1,5 +1,5 @@
-//! `jam index`: build an index file and its sequence files from FASTA files, reshard index files
-//! (merge and split them), copy them, or warm a cache directory with pinned parts of an index.
+//! `jam index`: build an index file and its sequence files from FASTA files, plan or reshard
+//! shards, copy index files, or warm a cache directory with pinned parts of an index.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -8,8 +8,9 @@ use super::storage::ShardStorage;
 use super::{CliError, read_list};
 use crate::index::order::EntryOrder;
 use crate::index::{
-    BuildOptions, EntryInput, Manifest, Parameters, Part, Place, Plan, ReshardOptions, Split,
-    build_shard, copy_index, index_file_path, reshard, warm,
+    BuildOptions, EntryInput, Manifest, Parameters, Part, PartitionOptions, PartitionSplit, Place,
+    Plan, ReshardOptions, Split, build_shard, copy_index, index_file_path, partition, reshard,
+    warm,
 };
 use crate::index::{Location, Shard, ShardOptions};
 use crate::screen::{FILTER_WARNING_BYTES, KeyFilter};
@@ -34,6 +35,9 @@ enum IndexCommand {
     Build(BuildArgs),
     /// Merge and split index files into an index directory of new index files
     Reshard(ReshardArgs),
+    /// Plan shards of FASTA files or records from their sequences alone: related ones sit
+    /// together, and shards hold about equal predicted bytes and seed locations
+    Partition(PartitionArgs),
     /// Pin parts of an index in a local cache directory, within RAM and disk budgets
     Warm(WarmArgs),
     /// Copy an index file and its sequence files between local directories and S3
@@ -150,6 +154,33 @@ struct ReshardArgs {
     common: CommonArgs,
 }
 
+/// The options of `jam index partition`.
+#[derive(Debug, Args)]
+#[command(group = clap::ArgGroup::new("split").required(true))]
+struct PartitionArgs {
+    /// The directory to create for the plan: shard-NNN.list with the files of each shard, or
+    /// assignments.tsv with the shard of each record with --singleton, and partition.json
+    #[arg(short, long)]
+    output: PathBuf,
+    /// FASTA files (plain or compressed), one entry per file
+    inputs: Vec<PathBuf>,
+    /// A file with one FASTA path per line, added to the paths
+    #[arg(short, long)]
+    list: Option<PathBuf>,
+    /// Plan each FASTA record as an entry instead of each file
+    #[arg(long)]
+    singleton: bool,
+    /// Number of shards, even in predicted bytes and seed locations
+    #[arg(long, group = "split")]
+    shards: Option<usize>,
+    /// Most predicted bytes per shard, for example 64GB
+    #[arg(long, group = "split")]
+    shard_bytes: Option<ByteSize>,
+    /// Threads to use [default: all cores]
+    #[arg(short, long)]
+    threads: Option<usize>,
+}
+
 /// The options of `jam index warm`.
 #[derive(Debug, Args)]
 struct WarmArgs {
@@ -204,6 +235,7 @@ pub fn run(args: &IndexArgs) -> Result<(), CliError> {
     match &args.command {
         IndexCommand::Build(args) => run_build(args),
         IndexCommand::Reshard(args) => run_reshard(args),
+        IndexCommand::Partition(args) => run_partition(args),
         IndexCommand::Warm(args) => run_warm(args),
         IndexCommand::Copy(args) => run_copy(args),
         IndexCommand::Filter(args) => write_filter_file(&args.index, args.threads.unwrap_or(0)),
@@ -341,6 +373,49 @@ fn run_build(args: &BuildArgs) -> Result<(), CliError> {
     println!(
         "{}",
         summary_line(&index_file_path(&args.output), &manifest)
+    );
+    Ok(())
+}
+
+fn run_partition(args: &PartitionArgs) -> Result<(), CliError> {
+    let mut inputs = args.inputs.clone();
+    if let Some(list) = &args.list {
+        inputs.extend(read_list(list)?);
+    }
+    if inputs.is_empty() {
+        return Err(CliError::Usage(
+            "give at least one input path or a --list file".into(),
+        ));
+    }
+    let split = match (args.shards, args.shard_bytes) {
+        (Some(shards), _) => PartitionSplit::Shards(shards),
+        (None, Some(bytes)) => PartitionSplit::Bytes(bytes.as_u64()),
+        (None, None) => return Err(CliError::Usage("give --shards or --shard-bytes".into())),
+    };
+    if args.output.exists() {
+        return Err(CliError::Usage(format!(
+            "{} already exists: remove it or choose another output",
+            args.output.display()
+        )));
+    }
+    let options = PartitionOptions {
+        records: args.singleton,
+        split,
+        threads: super::thread_count(args.threads)?,
+    };
+    let plan = partition(&inputs, &options)?;
+    plan.write(&args.output)?;
+    let summary = &plan.summary;
+    println!(
+        "wrote {}: {} entries in {} shards and {} groups, largest shard {:.3} of the mean in bytes \
+         and {:.3} in seed locations, in {:.1} s",
+        args.output.display(),
+        summary.entries,
+        summary.shards,
+        summary.groups,
+        summary.bytes.ratio,
+        summary.seed_locations.ratio,
+        summary.seconds.total
     );
     Ok(())
 }
@@ -724,5 +799,31 @@ mod tests {
             "s3://pt-spire-v3-indexes/shards/s00"
         );
         assert!(reshard.sequence_base.is_none());
+    }
+
+    /// A partition takes exactly one of --shards and --shard-bytes, and plans records with
+    /// --singleton.
+    #[test]
+    fn partition_split_parsed() {
+        let parse = |extra: &[&str]| {
+            let words = ["jam", "index", "partition", "-o", "plan", "a.fa", "b.fa"];
+            let Command::Index(args) = Cli::try_parse_from(words.iter().chain(extra))?.command
+            else {
+                panic!("not index");
+            };
+            let IndexCommand::Partition(partition) = args.command else {
+                panic!("not partition");
+            };
+            Ok::<_, clap::Error>(partition)
+        };
+        let by_count = parse(&["--shards", "8", "--singleton"]).unwrap();
+        assert_eq!((by_count.shards, by_count.shard_bytes), (Some(8), None));
+        assert!(by_count.singleton);
+        assert_eq!(by_count.inputs.len(), 2);
+        let by_bytes = parse(&["--shard-bytes", "64GB"]).unwrap();
+        assert_eq!(by_bytes.shard_bytes, Some(ByteSize::gb(64)));
+        assert!(!by_bytes.singleton);
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--shards", "2", "--shard-bytes", "1GB"]).is_err());
     }
 }

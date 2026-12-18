@@ -6,15 +6,18 @@
 // No name, path, label or input place informs a plan: ties fall to a digest of the sequence, and
 // only identical sequences fall back to their input place.
 
-use super::IndexError;
 use super::order::mix_key;
+use super::{AtPath, IndexError};
 use crate::radix::sort_u64;
 use crate::seeds::base_code;
 use rayon::prelude::*;
+use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::io::{BufWriter, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 /// Bits of a posting that name its owner; the 40 bits above them hold the key.
 const OWNER_BITS: u32 = 24;
@@ -930,6 +933,240 @@ fn local_overlap(a: &Profile, b: &Profile) -> u64 {
     let covered = distinct(&mut in_a).min(distinct(&mut in_b));
     let spanned = (shared * WITNESS_BASES).min(covered << WINDOW_BITS);
     spanned.min(a.bases).min(b.bases)
+}
+
+/// The options of a partition plan.
+#[derive(Clone, Debug)]
+pub struct PartitionOptions {
+    /// Plan each FASTA record as an entry instead of each file.
+    pub records: bool,
+    pub split: PartitionSplit,
+    pub threads: usize,
+}
+
+/// One planned entry, in planned order: its source, size, loads and shard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Planned {
+    pub source: Source,
+    pub shard: usize,
+    pub bases: u64,
+    /// Predicted index bytes and seed locations.
+    pub bytes: u64,
+    pub locations: u64,
+}
+
+/// How evenly a load spreads over the shards. The lower bound is the largest entry over the
+/// mean: no cut of whole entries can beat it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Balance {
+    pub max: u64,
+    pub mean: f64,
+    pub ratio: f64,
+    pub lower_bound: f64,
+}
+
+/// What one shard of a plan holds.
+#[derive(Clone, Debug, Serialize)]
+pub struct ShardLoad {
+    pub entries: usize,
+    pub bases: u64,
+    pub bytes: u64,
+    pub seed_locations: u64,
+}
+
+/// Seconds that each phase of a plan took.
+#[derive(Clone, Debug, Serialize)]
+pub struct Timing {
+    pub profile: f64,
+    pub plan: f64,
+    pub total: f64,
+}
+
+/// The summary of a plan, written as `partition.json`.
+#[derive(Clone, Debug, Serialize)]
+pub struct Summary {
+    pub mode: &'static str,
+    pub entries: usize,
+    pub shards: usize,
+    /// Groups of related entries, and pairs of related entries found.
+    pub groups: usize,
+    pub edges: usize,
+    pub bytes: Balance,
+    pub seed_locations: Balance,
+    /// The larger ratio of the largest shard to the mean, by bytes or by seed locations.
+    pub balance_ratio: f64,
+    /// Sum of the links that the cuts break.
+    pub cut_links: u64,
+    pub seconds: Timing,
+    pub per_shard: Vec<ShardLoad>,
+}
+
+/// A plan of input files or records into shards: entries in planned order with their shards.
+#[derive(Clone, Debug)]
+pub struct Partition {
+    pub paths: Vec<PathBuf>,
+    pub records: bool,
+    pub entries: Vec<Planned>,
+    pub summary: Summary,
+}
+
+/// Plans shards of the inputs `paths` from their sequences alone, on the threads of `options`.
+pub fn partition(paths: &[PathBuf], options: &PartitionOptions) -> Result<Partition, IndexError> {
+    let started = Instant::now();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(options.threads)
+        .build()?;
+    pool.install(|| {
+        let profiled = profile_inputs(paths, options.records)?;
+        let profiled_at = started.elapsed().as_secs_f64();
+        let (sources, profiles): (Vec<Source>, Vec<Profile>) = profiled.into_iter().unzip();
+        let plan = plan_profiles(&profiles, options.records, options.split)?;
+        let total = started.elapsed().as_secs_f64();
+        let seconds = Timing {
+            profile: profiled_at,
+            plan: total - profiled_at,
+            total,
+        };
+        Ok(Partition::new(
+            paths,
+            options.records,
+            sources,
+            &profiles,
+            &plan,
+            seconds,
+        ))
+    })
+}
+
+impl Partition {
+    /// The partition of a plan of the entries of `sources` and `profiles`.
+    fn new(
+        paths: &[PathBuf],
+        records: bool,
+        sources: Vec<Source>,
+        profiles: &[Profile],
+        plan: &ShardPlan,
+        seconds: Timing,
+    ) -> Self {
+        let mut sources: Vec<Option<Source>> = sources.into_iter().map(Some).collect();
+        let mut entries = Vec::with_capacity(plan.order.len());
+        let mut per_shard = Vec::with_capacity(plan.shards.len());
+        for (shard, range) in plan.shards.iter().enumerate() {
+            let mut held = ShardLoad {
+                entries: range.len(),
+                bases: 0,
+                bytes: 0,
+                seed_locations: 0,
+            };
+            for at in range.clone() {
+                let entry = plan.order[at] as usize;
+                let (bases, [bytes, locations]) = (profiles[entry].bases, plan.loads[at]);
+                held.bases += bases;
+                held.bytes += bytes;
+                held.seed_locations += locations;
+                entries.push(Planned {
+                    source: sources[entry]
+                        .take()
+                        .expect("a plan places each entry once"),
+                    shard,
+                    bases,
+                    bytes,
+                    locations,
+                });
+            }
+            per_shard.push(held);
+        }
+        let largest = |side: usize| plan.loads.iter().map(|load| load[side]).max();
+        let bytes: Vec<u64> = per_shard.iter().map(|shard| shard.bytes).collect();
+        let locations: Vec<u64> = per_shard.iter().map(|shard| shard.seed_locations).collect();
+        let (bytes, seed_locations) = (
+            balance(&bytes, largest(0).unwrap_or(0)),
+            balance(&locations, largest(1).unwrap_or(0)),
+        );
+        let summary = Summary {
+            mode: if records { "records" } else { "samples" },
+            entries: entries.len(),
+            shards: per_shard.len(),
+            groups: plan.links.iter().filter(|&&link| link == 0).count(),
+            edges: plan.edges,
+            balance_ratio: bytes.ratio.max(seed_locations.ratio),
+            bytes,
+            seed_locations,
+            cut_links: plan.shards[1..]
+                .iter()
+                .map(|range| plan.links[range.start])
+                .sum(),
+            seconds,
+            per_shard,
+        };
+        Self {
+            paths: paths.to_vec(),
+            records,
+            entries,
+            summary,
+        }
+    }
+
+    /// Writes the plan into the new directory `directory`: `shard-NNN.list` of the files of each
+    /// shard, or `assignments.tsv` with the shard of every record, and `partition.json`.
+    pub fn write(&self, directory: &Path) -> Result<(), IndexError> {
+        std::fs::create_dir(directory).at(directory)?;
+        let width = self
+            .summary
+            .shards
+            .saturating_sub(1)
+            .to_string()
+            .len()
+            .max(3);
+        let create = |name: &str| -> Result<(PathBuf, BufWriter<std::fs::File>), IndexError> {
+            let path = directory.join(name);
+            let file = std::fs::File::create_new(&path).at(&path)?;
+            Ok((path, BufWriter::new(file)))
+        };
+        let mut lines: Vec<(PathBuf, BufWriter<std::fs::File>)> = Vec::new();
+        if self.records {
+            let (path, mut out) = create("assignments.tsv")?;
+            writeln!(out, "shard\torder\tfile\trecord\tname").at(&path)?;
+            for (order, entry) in self.entries.iter().enumerate() {
+                let source = &entry.source;
+                let file = self.paths[source.file].display();
+                let (shard, record, name) = (entry.shard, source.record, &source.name);
+                writeln!(out, "{shard}\t{order}\t{file}\t{record}\t{name}").at(&path)?;
+            }
+            lines.push((path, out));
+        } else {
+            for shard in 0..self.summary.shards {
+                lines.push(create(&format!("shard-{shard:0width$}.list"))?);
+            }
+            for entry in &self.entries {
+                let (path, out) = &mut lines[entry.shard];
+                writeln!(out, "{}", self.paths[entry.source.file].display()).at(path)?;
+            }
+        }
+        let (path, mut out) = create("partition.json")?;
+        serde_json::to_writer_pretty(&mut out, &self.summary)
+            .map_err(std::io::Error::from)
+            .at(&path)?;
+        writeln!(out).at(&path)?;
+        lines.push((path, out));
+        for (path, mut out) in lines {
+            out.flush().at(&path)?;
+        }
+        Ok(())
+    }
+}
+
+/// The balance of shards with these loads, whose largest entry has `largest`.
+fn balance(loads: &[u64], largest: u64) -> Balance {
+    let max = loads.iter().copied().max().unwrap_or(0);
+    let mean = loads.iter().sum::<u64>() as f64 / loads.len().max(1) as f64;
+    let share = |value: u64| if mean > 0.0 { value as f64 / mean } else { 1.0 };
+    Balance {
+        max,
+        mean,
+        ratio: share(max),
+        lower_bound: share(largest),
+    }
 }
 
 #[cfg(test)]

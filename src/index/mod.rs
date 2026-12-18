@@ -45,6 +45,7 @@ pub use manifest::{
     ClusterRecord, ClusterRef, EntryRecord, FileRecord, Manifest, Parameters, SequenceRecord,
 };
 pub use packed::{Contig, PackedSequence};
+pub use partition::{Partition, PartitionOptions, PartitionSplit, partition};
 pub use plan::{Part, Pin, Place, Plan, part_pins};
 pub use reshard::{ReshardOptions, Split, reshard};
 #[cfg(target_arch = "x86_64")]
