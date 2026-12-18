@@ -2171,6 +2171,7 @@ fn encode_locator_slice(
             seed_pairs,
             pair_locations,
             values,
+            &[],
             &mut locators,
             &mut widths,
         );

@@ -815,6 +815,7 @@ fn encode_unit(
                 &seed_pairs,
                 &pair_locations,
                 &values,
+                &[],
                 &mut bucket.locators,
                 &mut widths,
             );

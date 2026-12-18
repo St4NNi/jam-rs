@@ -423,6 +423,14 @@ const SHARED_HEADER_BYTES: usize = 16;
 const LAYER_FLAG: u32 = 1 << 30;
 /// Header bytes of a layered bucket: its first word and the value shape of its simple seeds.
 const LAYER_HEADER_BYTES: usize = 8;
+/// Set with `LAYER_FLAG` in a layered bucket whose other seeds may name a posting of the table
+/// of the seeds file instead of storing their lists.
+const REFS_FLAG: u32 = 1 << 29;
+/// Header bytes of a layered bucket with posting ids: its first word and the value shapes of
+/// its simple seeds and of its ids.
+const REFS_HEADER_BYTES: usize = 12;
+/// The posting id of a seed that keeps its lists in its bucket.
+pub(crate) const NO_POSTING: u32 = u32::MAX;
 /// Set in the first header word of a locator bucket that shares bin lists between pairs.
 const SHARED_FLAG: u32 = 1 << 31;
 /// Set with `SHARED_FLAG` when a shared pair takes its seed's modal list.
@@ -510,13 +518,94 @@ fn push_deltas(list: &[u32], base: Option<&[u32]>, values: &mut Vec<u32>) {
     }
 }
 
+/// The posting table of a seeds file, as the layered buckets that name its postings read it.
+pub(crate) trait PostingSource: std::fmt::Debug + Sync {
+    /// Calls `visit` with the table bytes of the posting `id`; fails when there is no such
+    /// posting or `visit` finds its bytes damaged.
+    fn with_posting(
+        &self,
+        id: u32,
+        visit: &mut dyn FnMut(&[u8]) -> Option<()>,
+    ) -> Result<(), IndexError>;
+}
+
+/// Appends the table bytes of the lists of one seed, of these lengths: its pair count, the
+/// length of each list, then its values as `push_deltas` codes them, all as varints.
+pub(crate) fn encode_posting(
+    lengths: &[u32],
+    values: &[u32],
+    scratch: &mut Vec<u32>,
+    out: &mut Vec<u8>,
+) {
+    let mut buffer = [0u8; 5];
+    let mut push = |out: &mut Vec<u8>, value: u32| {
+        let used = value.encode_var(&mut buffer);
+        out.extend_from_slice(&buffer[..used]);
+    };
+    push(out, lengths.len() as u32);
+    for &length in lengths {
+        push(out, length);
+    }
+    scratch.clear();
+    let (mut at, mut before) = (0usize, None);
+    for &length in lengths {
+        let list = &values[at..at + length as usize];
+        push_deltas(list, before, scratch);
+        (before, at) = (Some(list), at + length as usize);
+    }
+    for &value in scratch.iter() {
+        push(out, value);
+    }
+}
+
+/// Decodes the posting `bytes` into the first value of each list and the end (`pairs`), and the
+/// values; `None` unless they hold at least one list, each at least one value long, exactly.
+pub(crate) fn decode_posting(
+    bytes: &[u8],
+    pairs: &mut Vec<u32>,
+    values: &mut Vec<u32>,
+) -> Option<()> {
+    pairs.clear();
+    values.clear();
+    let mut lengths = Varints {
+        stream: bytes,
+        at: 0,
+    };
+    let count = lengths.next().filter(|&count| count > 0)? as usize;
+    let values_at = skip_varints(bytes, lengths.at, count)?;
+    let mut codes = Varints {
+        stream: bytes,
+        at: values_at,
+    };
+    pairs.push(0);
+    for pair in 0..count {
+        let length = lengths.next().filter(|&length| length > 0)? as usize;
+        let base = pair
+            .checked_sub(1)
+            .map(|before| pairs[before] as usize..pairs[pair] as usize);
+        push_list(values, length, base, &mut codes)?;
+        pairs.push(u32::try_from(values.len()).ok()?);
+    }
+    (lengths.at == values_at && codes.at == bytes.len()).then_some(())
+}
+
+/// Where the posting that starts at `at` of `bytes` ends, or `None` when it does not.
+pub(crate) fn posting_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let mut codes = Varints { stream: bytes, at };
+    let count = codes.next().filter(|&count| count > 0)? as usize;
+    let (values, values_at) = sum_lengths(bytes, codes.at, count)?;
+    skip_varints(bytes, values_at, usize::try_from(values).ok()?)
+}
+
 /// Appends the locator bucket of the seeds of one sketch bucket, in its order: the plain bucket,
-/// or the layered one when strictly smaller. `seed_pairs` holds the entries of each seed's color
-/// set, `pair_locations` the bins of each pair, and `locations` the values of all.
+/// or a layered one when strictly smaller. `seed_pairs` holds the entries of each seed's color
+/// set, `pair_locations` the bins of each pair, and `locations` the values of all. `postings`
+/// is empty or names, per seed, the posting of the table with its lists, else `NO_POSTING`.
 pub(crate) fn encode_locator_bucket(
     seed_pairs: &[u32],
     pair_locations: &[u32],
     locations: &[u32],
+    postings: &[u32],
     out: &mut Vec<u8>,
     scratch: &mut Vec<u32>,
 ) {
@@ -526,9 +615,20 @@ pub(crate) fn encode_locator_bucket(
     let start = out.len();
     encode_plain(seed_pairs, pair_locations, locations, out, scratch, true);
     let simple = simple_seeds(seed_pairs, pair_locations).any(|simple| simple);
-    if simple && (seed_pairs.len() as u64) < u64::from(LAYER_FLAG) {
-        let mut layered = Vec::new();
+    let small = (seed_pairs.len() as u64) < SHARED_PAIRS;
+    let mut layered = Vec::new();
+    if simple && small {
         encode_layered(seed_pairs, pair_locations, locations, &mut layered, scratch);
+        if layered.len() < out.len() - start {
+            out.truncate(start);
+            out.extend_from_slice(&layered);
+        }
+    }
+    let named = postings.iter().any(|&id| id != NO_POSTING);
+    if named && small {
+        layered.clear();
+        let lists = (seed_pairs, pair_locations, locations);
+        encode_named(lists, postings, &mut layered, scratch);
         if layered.len() < out.len() - start {
             out.truncate(start);
             out.extend_from_slice(&layered);
@@ -593,6 +693,84 @@ fn encode_layered(
         writer.push(u64::from(single), 1);
     }
     push_codes(&mut writer, &simple, width, direct);
+    writer.finish();
+    if other_pairs.is_empty() {
+        return wrap_bucket(out, start);
+    }
+    let inner = out.len();
+    encode_plain(
+        &other_pairs,
+        &other_lengths,
+        &other_values,
+        out,
+        scratch,
+        false,
+    );
+    let packed = SHARED_FLAG | MODAL_FLAG | PACKED_FLAG;
+    if u32_at(out, inner).is_some_and(|first| first & packed != packed) {
+        wrap_bucket(out, start);
+    }
+}
+
+/// Appends the layered bucket of these seeds whose other seeds name postings of the table where
+/// `postings` has an id: a flag per seed, set for a simple one, the bins of the simple seeds at
+/// one width, a flag per other seed, set when it names a posting, the ids at one width, then
+/// the plain bucket of the rest. A zstd frame wraps it like a layered bucket.
+fn encode_named(
+    (seed_pairs, pair_locations, locations): (&[u32], &[u32], &[u32]),
+    postings: &[u32],
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u32>,
+) {
+    let (mut simple, mut ids, mut named) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut other_pairs, mut other_lengths, mut other_values) =
+        (Vec::new(), Vec::new(), Vec::new());
+    let (mut pair, mut at) = (0usize, 0usize);
+    let seeds = seed_pairs
+        .iter()
+        .zip(simple_seeds(seed_pairs, pair_locations));
+    for ((&count, single), &id) in seeds.zip(postings) {
+        let lengths = &pair_locations[pair..pair + count as usize];
+        let values = lengths.iter().sum::<u32>() as usize;
+        if single {
+            simple.push(locations[at]);
+        } else if id != NO_POSTING {
+            ids.push(id);
+            named.push(true);
+        } else {
+            named.push(false);
+            other_pairs.push(count);
+            other_lengths.extend_from_slice(lengths);
+            other_values.extend_from_slice(&locations[at..at + values]);
+        }
+        (pair, at) = (pair + count as usize, at + values);
+    }
+    let start = out.len();
+    out.extend_from_slice(&(LAYER_FLAG | REFS_FLAG | seed_pairs.len() as u32).to_le_bytes());
+    let mut shapes = [(0, 0, 1); 2];
+    for (shape, values) in shapes.iter_mut().zip([&simple, &ids]) {
+        scratch.clear();
+        scratch.extend_from_slice(values);
+        *shape = choose_width_in(scratch);
+        let (width, escapes, escape_bytes) = *shape;
+        out.extend_from_slice(&pack_header(width, escapes, escape_bytes).to_le_bytes());
+    }
+    let directs = shapes.map(|(width, escapes, _)| (1u64 << width) - escapes as u64);
+    for ((values, direct), (_, _, escape_bytes)) in [&simple, &ids].iter().zip(directs).zip(shapes)
+    {
+        for &value in values.iter().filter(|&&value| u64::from(value) >= direct) {
+            push_le_var(out, value, escape_bytes);
+        }
+    }
+    let mut writer = BitWriter::new(out);
+    for single in simple_seeds(seed_pairs, pair_locations) {
+        writer.push(u64::from(single), 1);
+    }
+    push_codes(&mut writer, &simple, shapes[0].0, directs[0]);
+    for &flag in &named {
+        writer.push(u64::from(flag), 1);
+    }
+    push_codes(&mut writer, &ids, shapes[1].0, directs[1]);
     writer.finish();
     if other_pairs.is_empty() {
         return wrap_bucket(out, start);
@@ -2656,6 +2834,7 @@ mod tests {
             &seed_pairs,
             &pair_locations,
             &locations,
+            &[],
             &mut bytes,
             &mut Vec::new(),
         );
@@ -2879,6 +3058,7 @@ mod tests {
                 &seed_pairs,
                 &pair_locations,
                 &ids,
+                &[],
                 &mut lbytes,
                 &mut Vec::new(),
             );
@@ -2924,7 +3104,7 @@ mod tests {
         );
         // Empty locator bucket.
         let mut empty_loc = Vec::new();
-        encode_locator_bucket(&[], &[], &[], &mut empty_loc, &mut Vec::new());
+        encode_locator_bucket(&[], &[], &[], &[], &mut empty_loc, &mut Vec::new());
         assert!(empty_loc.is_empty());
         assert!(LocatorBucket::decode(&empty_loc).is_ok());
     }
@@ -3052,6 +3232,7 @@ mod tests {
             &seed_pairs,
             &pair_locations,
             &locations,
+            &[],
             &mut bytes,
             &mut Vec::new(),
         );
@@ -3116,6 +3297,7 @@ mod tests {
             &seed_pairs,
             &pair_locations,
             &locations,
+            &[],
             &mut bytes,
             &mut Vec::new(),
         );

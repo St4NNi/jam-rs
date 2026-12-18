@@ -1012,6 +1012,7 @@ mod tests {
             &seed_pairs,
             &pair_locations,
             &values,
+            &[],
             &mut locators,
             &mut widths,
         );

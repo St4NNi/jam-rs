@@ -343,6 +343,7 @@ fn audit(contents: &[Content], entries: u64) -> Anatomy {
             &seed_pairs,
             &pair_locations,
             &values,
+            &[],
             &mut bytes,
             &mut scratch,
         );
@@ -445,6 +446,7 @@ fn estimate_lists(lists: &[Vec<Vec<u32>>], values: &[u32], mode: usize, current:
                 &seed_pairs,
                 &pair_locations,
                 &values,
+                &[],
                 &mut out,
                 &mut scratch,
             );
@@ -589,6 +591,7 @@ fn encode_tier(contents: &[Content], check_bits: u32) -> Encoded {
                 &seed_pairs,
                 &pair_locations,
                 &values,
+                &[],
                 &mut locator,
                 &mut scratch,
             );
