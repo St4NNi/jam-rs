@@ -3526,6 +3526,194 @@ mod tests {
         assert_lists(&bytes[1..], &lists, &mut draws);
     }
 
+    /// Buckets of mostly simple seeds, as of short plasmids or metagenome contigs: a share of
+    /// simple seeds, of bin zero or of wide bins, among seeds of several pairs or bins.
+    fn simple_lists(draws: &mut rand::rngs::StdRng, seeds: usize, simple: f64) -> BucketLists {
+        let wide = draws.random_bool(0.5);
+        let bin = |draws: &mut rand::rngs::StdRng| match (wide, draws.random_range(0..4)) {
+            (_, 0) => 0,
+            (true, _) => draws.random_range(0..1 << 20),
+            (false, _) => draws.random_range(0..20),
+        };
+        (0..seeds)
+            .map(|_| {
+                if draws.random_bool(simple) {
+                    return vec![vec![bin(draws)]];
+                }
+                let common = bin(draws);
+                (0..draws.random_range(1..12))
+                    .map(|_| match draws.random_range(0..6) {
+                        0..3 => vec![common],
+                        3 => vec![common, common + 1 + draws.random_range(0..9)],
+                        _ => vec![bin(draws)],
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Layered buckets read back exactly in every way and never exceed the plain bucket: all
+    /// simple, one simple seed, mostly simple, with raw, shared or packed other seeds.
+    #[test]
+    fn layered_lists_exact() {
+        let mut draws = rng(0x1a7e);
+        let mut layered = 0usize;
+        for (case, (seeds, simple)) in [(1, 1.0), (2, 0.5), (40, 1.0), (300, 0.9), (300, 0.6)]
+            .into_iter()
+            .enumerate()
+        {
+            for _ in 0..6 {
+                let lists = simple_lists(&mut draws, seeds, simple);
+                let (bytes, raw) = encode_lists(&lists);
+                let mut plain_bytes = Vec::new();
+                let flat = flat_lists(&lists);
+                let scratch = &mut Vec::new();
+                encode_plain(&flat.0, &flat.1, &flat.2, &mut plain_bytes, scratch, true);
+                assert!(bytes.len() <= plain_bytes.len().min(raw), "case {case}");
+                layered +=
+                    usize::from(LocatorBucket::lend(&bytes, |b| Ok(b.layer.is_some())).unwrap());
+                assert_lists(&bytes, &lists, &mut draws);
+            }
+        }
+        assert!(layered >= 20, "{layered}");
+        // Reads append after what the outputs already hold, as a merge of several buckets does.
+        let lists = simple_lists(&mut draws, 200, 0.8);
+        let (bytes, _) = encode_lists(&lists);
+        let inner = plain(&bytes);
+        let bucket = LocatorBucket::decode(&inner).unwrap();
+        let (mut seed_pairs, mut offsets, mut values) = (vec![9], vec![1], vec![7]);
+        bucket
+            .decode_all_range(3, 150, &mut seed_pairs, &mut offsets, &mut values)
+            .unwrap();
+        let counts: Vec<u32> = lists[3..150]
+            .iter()
+            .map(|pairs| pairs.len() as u32)
+            .collect();
+        assert_eq!(seed_pairs, [&[9][..], &counts].concat());
+        let flat: Vec<u32> = lists[3..150].iter().flatten().flatten().copied().collect();
+        assert_eq!(values, [&[7][..], &flat].concat());
+        let mut end = 1;
+        let ends: Vec<usize> = (lists[3..150].iter().flatten())
+            .map(|list| {
+                end += list.len();
+                end
+            })
+            .collect();
+        assert_eq!(offsets, [&[1][..], &ends].concat());
+        let items: Vec<(u32, usize, usize)> = (0..200).step_by(3).map(|p| (p, 0, 1)).collect();
+        let (mut offsets, mut values) = (vec![1], vec![7]);
+        bucket
+            .decode_selected_cursor(&items, &[0], &mut offsets, &mut values)
+            .unwrap();
+        let firsts: Vec<u32> = (0..200)
+            .step_by(3)
+            .flat_map(|p| lists[p][0].clone())
+            .collect();
+        assert_eq!(values, [&[7][..], &firsts].concat());
+        assert_eq!(offsets.len(), items.len() + 1);
+        // Every seed simple, the first and last simple, and simple seeds of escaped bins.
+        let mut escaped: BucketLists = (0..200u32).map(|seed| vec![vec![seed % 7]]).collect();
+        escaped[3] = vec![vec![u32::MAX]];
+        escaped[150] = vec![vec![1 << 30]];
+        escaped[100] = vec![vec![2, 9], vec![2, 9], vec![4]];
+        for lists in [
+            escaped.clone(),
+            escaped[..100].to_vec(),
+            escaped[100..].to_vec(),
+        ] {
+            let (bytes, _) = encode_lists(&lists);
+            assert_lists(&bytes, &lists, &mut draws);
+        }
+    }
+
+    /// The flat seed pairs, pair lengths and values of these lists.
+    fn flat_lists(lists: &BucketLists) -> (Vec<u32>, Vec<u32>, Vec<u32>) {
+        let seed_pairs = lists.iter().map(|pairs| pairs.len() as u32).collect();
+        let lengths = lists
+            .iter()
+            .flatten()
+            .map(|list| list.len() as u32)
+            .collect();
+        let values = lists.iter().flatten().flatten().copied().collect();
+        (seed_pairs, lengths, values)
+    }
+
+    /// A layered bucket of `lists` without a frame around it.
+    fn layered_bucket(lists: &BucketLists) -> Vec<u8> {
+        let (seed_pairs, lengths, values) = flat_lists(lists);
+        let mut bytes = Vec::new();
+        encode_layered(&seed_pairs, &lengths, &values, &mut bytes, &mut Vec::new());
+        plain(&bytes)
+    }
+
+    /// Damaged layered buckets are refused: cut or longer, other flags, a nested layer, a frame
+    /// inside, or other seeds that are more or fewer than the seeds that are not simple.
+    #[test]
+    fn layered_damage_refused() {
+        let mut draws = rng(0x1a7f);
+        let lists = simple_lists(&mut draws, 120, 0.7);
+        let bytes = layered_bucket(&lists);
+        let refused = |bytes: &[u8]| {
+            LocatorBucket::lend(bytes, |bucket| {
+                bucket.for_each(|_, _, _| Ok(()))?;
+                bucket.decode_all_range(0, 120, &mut Vec::new(), &mut Vec::new(), &mut Vec::new())
+            })
+            .is_err()
+        };
+        assert!(!refused(&bytes));
+        assert!(refused(&bytes[..bytes.len() - 1]));
+        assert!(refused(&[&bytes[..], &[0]].concat()));
+        let seeds = u32_at(&bytes, 0).unwrap() & !LAYER_FLAG;
+        for first in [seeds + 1, seeds - 1, 0] {
+            let mut changed = bytes.clone();
+            changed[..4].copy_from_slice(&(LAYER_FLAG | first).to_le_bytes());
+            assert!(refused(&changed), "{first} seeds");
+        }
+        // A simple seed more or fewer than the other bucket holds.
+        let (_, escapes, escape_bytes) = unpack_header(u32_at(&bytes, 4).unwrap());
+        let flags = LAYER_HEADER_BYTES + (escapes * escape_bytes) as usize;
+        let mut flipped = bytes.clone();
+        flipped[flags] ^= 1;
+        assert!(refused(&flipped));
+        // A layer around a layer, or around a wrapped bucket.
+        let simple: BucketLists = (0..50u32).map(|seed| vec![vec![seed]]).collect();
+        let inner = layered_bucket(&simple);
+        let mut nested = bytes.clone();
+        let (seed_pairs, lengths, values) = flat_lists(&lists);
+        let mut outer = Vec::new();
+        encode_layered(&seed_pairs, &lengths, &values, &mut outer, &mut Vec::new());
+        let start = plain(&outer).len() - inner_bytes(&lists).len();
+        nested.truncate(start);
+        nested.extend_from_slice(&inner);
+        assert!(refused(&nested));
+        let mut framed = inner_bytes(&lists);
+        wrap_bucket(&mut framed, 0);
+        if is_wrapped(&framed) {
+            let mut wrapped = bytes[..start].to_vec();
+            wrapped.extend_from_slice(&framed);
+            assert!(refused(&wrapped));
+        }
+    }
+
+    /// The plain bucket of the seeds of `lists` that are not simple.
+    fn inner_bytes(lists: &BucketLists) -> Vec<u8> {
+        let others: BucketLists = (lists.iter())
+            .filter(|pairs| pairs.len() > 1 || pairs[0].len() > 1)
+            .cloned()
+            .collect();
+        let (seed_pairs, lengths, values) = flat_lists(&others);
+        let mut bytes = Vec::new();
+        encode_plain(
+            &seed_pairs,
+            &lengths,
+            &values,
+            &mut bytes,
+            &mut Vec::new(),
+            false,
+        );
+        bytes
+    }
+
     /// Word-wise bit counts agree with counting each bit, from any start and past the end.
     #[test]
     fn counts_match_bits() {
