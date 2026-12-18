@@ -39,6 +39,8 @@ pub(super) struct ContigRound {
     spans: Vec<Range<u64>>,
     step: u64,
     pub prepared: Option<Vec<RoundWindow>>,
+    /// The bases of the contig, which aligning the round takes instead of looking them up again.
+    pub contig_length: Option<u64>,
 }
 
 impl ContigRound {
@@ -48,6 +50,7 @@ impl ContigRound {
             spans: Vec::new(),
             step: 0,
             prepared: None,
+            contig_length: None,
         }
     }
 }
@@ -90,10 +93,36 @@ impl<'a> ContigJob<'a> {
         control: SearchControl<'a>,
     ) -> Result<Self, AlignStageError> {
         let range = packed.contig_range(contig as usize)?;
-        Ok(Self {
+        let length = range.end - range.start;
+        let job = Self::sized(
             packed,
             contig,
-            contig_length: range.end - range.start,
+            length,
+            query,
+            config,
+            rule,
+            precomputed,
+            control,
+        );
+        Ok(job)
+    }
+
+    /// As `new`, for a contig of `contig_length` bases.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sized(
+        packed: &'a PackedSequence,
+        contig: u32,
+        contig_length: u64,
+        query: &'a PreparedQuery,
+        config: &'a AlignStageConfig,
+        rule: &'a DecisionRule,
+        precomputed: Option<EntryAnchors<'a>>,
+        control: SearchControl<'a>,
+    ) -> Self {
+        Self {
+            packed,
+            contig,
+            contig_length,
             query,
             config,
             rule,
@@ -101,7 +130,7 @@ impl<'a> ContigJob<'a> {
             cache: None,
             control,
             preread: None,
-        })
+        }
     }
 
     /// Reads the windows `ranges` of the contig and finds their chains and walks, widening them
@@ -123,6 +152,7 @@ impl<'a> ContigJob<'a> {
             spans: self.checked_spans(ranges)?,
             step: self.config.widening.max(edge_reach(self.config)),
             prepared: None,
+            contig_length: Some(self.contig_length),
         })
     }
 
@@ -145,6 +175,7 @@ impl<'a> ContigJob<'a> {
                     spans,
                     step,
                     prepared: Some(prepared),
+                    contig_length: Some(self.contig_length),
                 });
             }
             known = still_windows(prepared, &spans);
@@ -167,6 +198,7 @@ impl<'a> ContigJob<'a> {
             mut spans,
             mut step,
             prepared,
+            ..
         } = round;
         let mut prepared = match prepared {
             Some(prepared) => prepared,
