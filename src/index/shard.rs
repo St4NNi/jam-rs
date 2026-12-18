@@ -22,6 +22,7 @@ use super::sources::{IndexHead, Location, SeedLoad, ShardFiles, ShardOptions};
 use crate::storage::{
     Checked, ReadAt, ReadCost, S3Object, SliceSource, hint_kept_ranges, lock, will_need_ranges,
 };
+use rayon::prelude::*;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -805,12 +806,17 @@ impl Shard {
                 hints.extend(stored.map(|r| (offset + r.start, offset + r.end)));
             }
         }
-        // The planned reads of all members of a cluster join, so their shared tiles come once.
-        for (index, requests) in clustered {
+        // The planned reads of all members of a cluster join, so their shared tiles come once. A
+        // search hints before its workers start, so one thread would open all clusters in turn.
+        let plan = |(index, requests): (u32, Vec<(usize, Range<u64>)>)| {
+            Some((index, self.cluster(index).ok()?.plan_reads(&requests)))
+        };
+        let planned: Vec<_> = match clustered.len() {
+            0 | 1 => clustered.into_iter().filter_map(plan).collect(),
+            _ => clustered.into_par_iter().filter_map(plan).collect(),
+        };
+        for (index, planned) in planned {
             let record = &self.manifest().clusters[index as usize];
-            let Ok(cluster) = self.cluster(index) else {
-                continue;
-            };
             let hints = match files.entry(record.file) {
                 std::collections::btree_map::Entry::Occupied(slot) => &mut slot.into_mut().1,
                 std::collections::btree_map::Entry::Vacant(slot) => {
@@ -820,7 +826,7 @@ impl Shard {
                     &mut slot.insert((file, Vec::new())).1
                 }
             };
-            let planned = cluster.plan_reads(&requests).into_iter();
+            let planned = planned.into_iter();
             hints.extend(planned.map(|r| (record.offset + r.start, record.offset + r.end)));
         }
         for (file, ranges) in files.into_values() {
