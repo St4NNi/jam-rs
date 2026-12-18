@@ -17,7 +17,7 @@ use super::plan::Plan;
 #[cfg(test)]
 use super::seed_file::HEADER_BYTES;
 use super::seed_file::{SeedFile, check_parameters};
-use super::sequence_file::open_cluster;
+use super::sequence_file::{open_cluster, open_cluster_id};
 use super::sources::{IndexHead, Location, SeedLoad, ShardFiles, ShardOptions};
 use crate::storage::{
     Checked, ReadAt, ReadCost, S3Object, SliceSource, hint_kept_ranges, lock, will_need_ranges,
@@ -28,7 +28,7 @@ use std::ops::Range;
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Instant;
 
 /// Decoded contig tables kept for the next uses of their entries, shared by all shards opened
@@ -171,12 +171,20 @@ fn table_weight(table: &KeptTable) -> usize {
 
 /// Bytes of open slot pack directories that a shard keeps for its mixed samples; past them the
 /// least used close, so a shard of many packs never holds a directory each for its lifetime.
-const PACK_BYTES: usize = 64 << 20;
+const PACK_BYTES: usize = 256 << 20;
+
+/// Metadata, stable decoded-cache key and singleflight handle for one slot pack.
+struct PackSlot {
+    record: ClusterRecord,
+    id: u64,
+    opening: Mutex<()>,
+    live: Mutex<Weak<ClusterSequence>>,
+}
 
 /// The slot packs that the mixed samples of a shard name, opened on use and kept within
 /// `PACK_BYTES`, with the source of each sequence file once a sample needed it.
 pub(crate) struct SlotPacks {
-    records: crate::FastMap<u32, ClusterRecord>,
+    records: crate::FastMap<u32, PackSlot>,
     sources: Vec<OnceLock<Arc<dyn ReadAt>>>,
     open: foyer::Cache<u32, (Arc<ClusterSequence>, usize)>,
     /// Bytes of one cache shard: a larger directory is never kept, as the cache would hold it.
@@ -191,7 +199,12 @@ impl SlotPacks {
         let named = (manifest.entries.iter()).filter_map(|entry| entry.mixed.as_deref());
         for &cluster in named.flat_map(|mixed| &mixed.packs) {
             let record = manifest.clusters.get(cluster as usize)?;
-            records.entry(cluster).or_insert_with(|| record.clone());
+            records.entry(cluster).or_insert_with(|| PackSlot {
+                record: record.clone(),
+                id: ClusterSequence::next_id(),
+                opening: Mutex::new(()),
+                live: Mutex::new(Weak::new()),
+            });
         }
         let shards = if bytes >= 4 << 20 { 4 } else { 1 };
         let open = foyer::CacheBuilder::new(bytes.max(1))
@@ -214,15 +227,26 @@ impl PackOpener for SlotPacks {
             return Ok(open.value().0.clone());
         }
         let wrong = || IndexError::format("the manifest names no such slot pack");
-        let record = self.records.get(&cluster).ok_or_else(wrong)?;
-        let source = (self.sources.get(record.file)).and_then(OnceLock::get);
-        let pack = open_cluster(source.ok_or_else(wrong)?.clone(), record)?;
+        let slot = self.records.get(&cluster).ok_or_else(wrong)?;
+        let _opening = lock(&slot.opening);
+        if let Some(open) = self.open.get(&cluster) {
+            return Ok(open.value().0.clone());
+        }
+        let weight =
+            2 * slot.record.meta_bytes as usize + 48 * slot.record.entries as usize + 4_096;
+        if let Some(pack) = lock(&slot.live).upgrade() {
+            if weight <= self.shard_bytes {
+                self.open.insert(cluster, (pack.clone(), weight));
+            }
+            return Ok(pack);
+        }
+        let source = (self.sources.get(slot.record.file)).and_then(OnceLock::get);
+        let pack = open_cluster_id(source.ok_or_else(wrong)?.clone(), &slot.record, slot.id)?;
         if !pack.slot_pack() {
             return Err(wrong());
         }
-        // Directories decode to a few times their stored bytes, plus fixed state per slot.
-        let weight = 4 * record.meta_bytes as usize + 128 * record.entries as usize + 4_096;
         let pack = Arc::new(pack);
+        *lock(&slot.live) = Arc::downgrade(&pack);
         if weight <= self.shard_bytes {
             self.open.insert(cluster, (pack.clone(), weight));
         }
@@ -983,7 +1007,7 @@ impl Shard {
         let wrong = || IndexError::format("mixed sample placement");
         let packs = self.packs.as_ref().ok_or_else(wrong)?;
         for cluster in &mixed.packs {
-            let file = packs.records.get(cluster).ok_or_else(wrong)?.file;
+            let file = packs.records.get(cluster).ok_or_else(wrong)?.record.file;
             let slot = packs.sources.get(file).ok_or_else(wrong)?;
             if slot.get().is_none() {
                 let _ = slot.set(self.files.sequence(file)?);

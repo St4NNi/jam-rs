@@ -20,10 +20,10 @@ use std::sync::Mutex;
 pub(crate) const MIN_CONTIG: u64 = 256;
 /// Contigs longer than this stay in their sample, so a pack holds many of them.
 pub(crate) const MAX_CONTIG: u64 = 4_000_000;
-/// Contigs of at least this many bases keep four keys, shorter ones two.
+/// Contigs of at least this many bases keep eight keys, shorter ones three.
 const LONG_CONTIG: u64 = 1_024;
-const LONG_KEYS: usize = 4;
-const SHORT_KEYS: usize = 2;
+const LONG_KEYS: usize = 8;
+const SHORT_KEYS: usize = 3;
 /// Bases of one key, a canonical k-mer.
 const KEY_BASES: u32 = 21;
 /// Bytes of postings or votes sorted in memory before they go to disk as one run: two buffers
@@ -35,7 +35,7 @@ const LOCAL_RECORDS: usize = 1 << 16;
 /// quadratic work.
 const HOT_OWNERS: usize = 1_024;
 /// Followers kept at most, 16 bytes each, held twice while their chains flatten.
-const MAX_FOLLOWERS: usize = 8 << 20;
+const MAX_FOLLOWERS: usize = 16 << 20;
 /// Steps at most from a follower up its chain of leaders.
 const MAX_HOPS: usize = 16;
 /// Slots and bases of one slot pack at most; a placement names slots below 8,192.

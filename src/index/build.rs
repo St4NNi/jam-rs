@@ -311,6 +311,7 @@ fn store_sequences(
         let members = &group.members;
         members.len() > 1 && members.iter().all(|&e| sequences[e as usize].is_some())
     });
+    let dense = delta_seeder()?;
     let mut clusters = Vec::with_capacity(groups.len());
     let mut batch = 0..0;
     while batch.end < groups.len() {
@@ -335,7 +336,8 @@ fn store_sequences(
                 repeat_rescue: *rescue,
                 ..DeltaOptions::default()
             };
-            let record = encode_members(&path, (members, bases), paths, (seeder, &options))?;
+            let used = if *rescue { &dense } else { seeder };
+            let record = encode_members(&path, (members, bases), paths, (used, &options))?;
             Ok::<_, IndexError>((record, path, members))
         };
         let encoded = batch
@@ -363,7 +365,7 @@ fn store_sequences(
             .filter(|&e| refs[e].is_none() && sequences[e].is_some() && entries[e].contigs > 1)
             .collect();
         let pieces = (&piece_path as &dyn Fn(usize) -> PathBuf, output.pieces);
-        let shared = share_contigs(&samples, &sequences, pieces, (clusters.len(), seeder))?;
+        let shared = share_contigs(&samples, &sequences, pieces, (clusters.len(), &dense))?;
         for (physical, record, path) in shared.samples {
             sequences[physical] = None;
             (mixed[physical], mixed_paths[physical]) = (Some(record), Some(path));
@@ -453,6 +455,14 @@ struct Shared {
     samples: Vec<(usize, Box<MixedRecord>, PathBuf)>,
 }
 
+/// Dense internal anchor seeder for short-contig and small-entry delta packs.
+fn delta_seeder() -> Result<Seeder, IndexError> {
+    Ok(Seeder::new(SeedScheme {
+        min_entropy: 0.0,
+        ..SeedScheme::for_window(19, 8)
+    })?)
+}
+
 /// Routes the contigs of the multi-contig `samples` into slot packs, from the pieces that
 /// `piece_path` gives, and keeps a pack only when it stores fewer bytes than its contigs at
 /// two bits each. Packs take cluster ids from `first`; a sample with a kept contig turns mixed.
@@ -460,7 +470,7 @@ fn share_contigs(
     samples: &[usize],
     sequences: &[Option<SequenceRecord>],
     (piece_path, directory): (&dyn Fn(usize) -> PathBuf, &Path),
-    (first, seeder): (usize, &Seeder),
+    (first, dense): (usize, &Seeder),
 ) -> Result<Shared, IndexError> {
     if samples.len() < 2 {
         return Ok(Shared::default());
@@ -484,7 +494,7 @@ fn share_contigs(
         let encoded = (batch.clone().into_par_iter())
             .map(|at| {
                 let path = directory.join(format!("slots{at}"));
-                encode_pack(&packs[at], &held, (&routes, &path), seeder)
+                encode_pack(&packs[at], &held, (&routes, &path), dense)
                     .map(|record| record.map(|record| (record, path, at)))
             })
             .collect::<Result<Vec<_>, IndexError>>()?;

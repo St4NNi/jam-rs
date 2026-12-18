@@ -199,11 +199,20 @@ pub(crate) fn open_cluster(
     file: Arc<dyn ReadAt>,
     record: &ClusterRecord,
 ) -> Result<ClusterSequence, IndexError> {
+    open_cluster_id(file, record, ClusterSequence::next_id())
+}
+
+/// Opens the cluster of `record` in its sequence file `file` under a caller-chosen cache key.
+pub(crate) fn open_cluster_id(
+    file: Arc<dyn ReadAt>,
+    record: &ClusterRecord,
+    id: u64,
+) -> Result<ClusterSequence, IndexError> {
     let slice = SliceSource::new(file, record.range())?;
     if record.meta_bytes <= slice.size() {
         slice.will_need(0, record.meta_bytes);
     }
-    let cluster = ClusterSequence::open(Arc::new(slice))?;
+    let cluster = ClusterSequence::open_with_id(Arc::new(slice), id)?;
     if cluster.entry_count() != record.entries as usize {
         return Err(IndexError::format("the cluster differs from the manifest"));
     }

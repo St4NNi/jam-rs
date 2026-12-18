@@ -461,17 +461,86 @@ pub(crate) struct ClusterSequence {
     orders: Vec<Vec<u32>>,
     /// The reference tiles that each `INDEX_BASES` of each member need.
     index: TileIndex,
-    /// Stored ranges of the reference tiles, of the nonempty slices of each tile and of the
-    /// literal tiles of each entry.
+    /// Stored ranges of the reference tiles, nonempty slices, and flat literal tables.
     rep_at: Vec<Range<u64>>,
     slices: SliceTable,
-    literal_at: Vec<Vec<Range<u64>>>,
-    /// Literal spans of each entry in entry coordinates, ascending and disjoint: start, length.
-    literals: Vec<Vec<(u64, u64)>>,
-    /// Literal stream position of each literal span of each entry, then the stream length.
-    literal_starts: Vec<Vec<u64>>,
+    literals: LiteralTable,
     /// The key of this open cluster in the decoded cache.
     id: u64,
+}
+
+/// Flat CSR storage of every entry's literal tiles and literal spans, avoiding per-entry Vecs.
+struct LiteralTable {
+    tile_rows: Vec<u32>,
+    tiles: Vec<Range<u64>>,
+    span_rows: Vec<u32>,
+    spans: Vec<(u64, u64)>,
+    starts: Vec<u64>,
+}
+
+impl LiteralTable {
+    fn with_entries(entries: usize) -> Self {
+        let mut tile_rows = Vec::with_capacity(entries + 1);
+        let mut span_rows = Vec::with_capacity(entries + 1);
+        tile_rows.push(0);
+        span_rows.push(0);
+        Self {
+            tile_rows,
+            tiles: Vec::new(),
+            span_rows,
+            spans: Vec::new(),
+            starts: Vec::new(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        tiles: impl IntoIterator<Item = Range<u64>>,
+        spans: &[(u64, u64)],
+        starts: &[u64],
+    ) -> Result<(), IndexError> {
+        self.tiles.extend(tiles);
+        self.spans.extend_from_slice(spans);
+        self.starts.extend_from_slice(starts);
+        let t = u32::try_from(self.tiles.len()).map_err(|_| layout_wrong())?;
+        let s = u32::try_from(self.spans.len()).map_err(|_| layout_wrong())?;
+        self.tile_rows.push(t);
+        self.span_rows.push(s);
+        Ok(())
+    }
+
+    fn tiles_of(&self, entry: usize) -> &[Range<u64>] {
+        let (a, b) = (
+            self.tile_rows[entry] as usize,
+            self.tile_rows[entry + 1] as usize,
+        );
+        &self.tiles[a..b]
+    }
+
+    fn spans_of(&self, entry: usize) -> &[(u64, u64)] {
+        let (a, b) = (
+            self.span_rows[entry] as usize,
+            self.span_rows[entry + 1] as usize,
+        );
+        &self.spans[a..b]
+    }
+
+    fn starts_of(&self, entry: usize) -> &[u64] {
+        let (a, b) = (
+            self.span_rows[entry] as usize,
+            self.span_rows[entry + 1] as usize,
+        );
+        &self.starts[a..b]
+    }
+
+    fn total_of(&self, entry: usize) -> u64 {
+        let spans = self.spans_of(entry);
+        let starts = self.starts_of(entry);
+        match (spans.last(), starts.last()) {
+            (Some(&(_, length)), Some(&start)) => start + length,
+            _ => 0,
+        }
+    }
 }
 
 /// One stored block a read needs, or the whole packed bases of a small entry. A slice is named
@@ -514,8 +583,20 @@ pub(crate) struct ExactKey {
 }
 
 impl ClusterSequence {
+    /// Allocates a fresh process-unique decoded-cache key for a cluster or slot pack.
+    pub(crate) fn next_id() -> u64 {
+        static OPENED: AtomicU64 = AtomicU64::new(0);
+        OPENED.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Opens a cluster file and checks its header, directory and block layout.
+    #[cfg(test)]
     pub(crate) fn open(source: Arc<dyn ReadAt>) -> Result<Self, IndexError> {
+        Self::open_with_id(source, Self::next_id())
+    }
+
+    /// Opens a cluster file under a caller-chosen cache key, so a reopened pack reuses cached tiles.
+    pub(crate) fn open_with_id(source: Arc<dyn ReadAt>, id: u64) -> Result<Self, IndexError> {
         let mut header = [0u8; HEADER_BYTES as usize];
         source.read_exact_at(0, &mut header)?;
         let wrong = || IndexError::format("cluster sequence layout");
@@ -531,7 +612,7 @@ impl ClusterSequence {
         source.read_exact_at(HEADER_BYTES, &mut block)?;
         let encoded = decode_block(&block, BLOCK_LIMIT)?;
         let directory: Directory = postcard::from_bytes(&encoded).map_err(layout_error)?;
-        Self::layout(source, directory, body_at)
+        Self::layout(source, directory, body_at, id)
     }
 
     /// Checks the directory against the entries and places every stored block after `body_at`:
@@ -540,6 +621,7 @@ impl ClusterSequence {
         source: Arc<dyn ReadAt>,
         directory: Directory,
         body_at: u64,
+        id: u64,
     ) -> Result<Self, IndexError> {
         let wrong = layout_wrong;
         let options = DeltaOptions {
@@ -624,11 +706,11 @@ impl ClusterSequence {
             return Err(wrong());
         }
         let mut index = TileIndex::default();
-        let (mut literal_at, mut literals, mut literal_starts) =
-            (Vec::new(), Vec::new(), Vec::new());
+        let mut literals = LiteralTable::with_entries(lengths.len());
+        let mut starts = Vec::new();
         for (entry, meta) in entries.into_iter().enumerate() {
             let bases = lengths[entry];
-            let mut starts = Vec::with_capacity(meta.literals.len() + 1);
+            starts.clear();
             let (mut total, mut end) = (0u64, 0u64);
             for &(start, length) in &meta.literals {
                 let past = start.checked_add(length).is_none_or(|e| e > bases);
@@ -639,7 +721,6 @@ impl ClusterSequence {
                 total += length;
                 end = start + length;
             }
-            starts.push(total);
             let rows = match entry {
                 0 => 0,
                 _ => bases.div_ceil(INDEX_BASES),
@@ -650,16 +731,17 @@ impl ClusterSequence {
                 return Err(wrong());
             }
             index.push(&meta.tiles, rows, tiles as u64)?;
-            literal_at.push(meta.literal_tiles.iter().map(|&b| take(b)).collect());
-            literal_starts.push(starts);
-            literals.push(meta.literals);
+            literals.push(
+                meta.literal_tiles.iter().map(|&b| take(b)),
+                &meta.literals,
+                &starts,
+            )?;
         }
         index.close()?;
         if at != source.size() {
             return Err(wrong());
         }
         slices.check_required(&index, group)?;
-        static OPENED: AtomicU64 = AtomicU64::new(0);
         Ok(Self {
             source,
             tile,
@@ -672,10 +754,8 @@ impl ClusterSequence {
             index,
             rep_at,
             slices,
-            literal_at,
             literals,
-            literal_starts,
-            id: OPENED.fetch_add(1, Ordering::Relaxed),
+            id,
         })
     }
 
@@ -934,7 +1014,7 @@ impl ClusterSequence {
                 end,
             }));
         }
-        let literals = &self.literals[slot];
+        let literals = self.literals.spans_of(slot);
         let first = literals.partition_point(|&(start, length)| start + length <= range.start);
         if literals
             .get(first)
@@ -1019,7 +1099,7 @@ impl ClusterSequence {
 
     /// Whether one literal span of an entry holds all of `range`.
     fn literal_holds(&self, entry: usize, range: &Range<u64>) -> bool {
-        let spans = &self.literals[entry];
+        let spans = self.literals.spans_of(entry);
         let at = spans.partition_point(|&(start, length)| start + length <= range.start);
         (spans.get(at))
             .is_some_and(|&(start, length)| start <= range.start && range.end <= start + length)
@@ -1027,15 +1107,16 @@ impl ClusterSequence {
 
     /// Literal tiles of the literal spans of an entry that overlap `range`.
     fn literal_tiles(&self, entry: usize, range: &Range<u64>) -> Vec<usize> {
-        let spans = &self.literals[entry];
+        let spans = self.literals.spans_of(entry);
+        let starts = self.literals.starts_of(entry);
         let first = spans.partition_point(|&(start, length)| start + length <= range.start);
         let mut tiles = Vec::new();
         for (at, &(start, length)) in spans.iter().enumerate().skip(first) {
             if start >= range.end {
                 break;
             }
-            let from = self.literal_starts[entry][at] + range.start.max(start) - start;
-            let to = self.literal_starts[entry][at] + range.end.min(start + length) - start;
+            let from = starts[at] + range.start.max(start) - start;
+            let to = starts[at] + range.end.min(start + length) - start;
             for tile in from / self.tile..=(to - 1) / self.tile {
                 if tiles.last() != Some(&(tile as usize)) {
                     tiles.push(tile as usize);
@@ -1053,7 +1134,7 @@ impl ClusterSequence {
             Block::Slice(t, group) => {
                 (self.slices.find(t, group)).map_or(0..0, |at| self.slices.stored(at))
             }
-            Block::Literal(entry, at) => self.literal_at[entry][at].clone(),
+            Block::Literal(entry, at) => self.literals.tiles_of(entry)[at].clone(),
             Block::Whole(_) => 0..0,
         }
     }
@@ -1106,7 +1187,7 @@ impl ClusterSequence {
             Block::Whole(_) => return Err(layout_wrong()),
             Block::Rep(t) => self.tile_bases(t),
             Block::Literal(entry, at) => {
-                let total = self.literal_starts[entry].last().copied().unwrap_or(0);
+                let total = self.literals.total_of(entry);
                 (total - at as u64 * self.tile).min(self.tile)
             }
         };
@@ -1156,7 +1237,7 @@ impl ClusterSequence {
                 parts.extend(pieces.map(|p| (p.start.max(range.start), Part::Piece(index, *p))));
             }
         }
-        let spans = &self.literals[entry];
+        let spans = self.literals.spans_of(entry);
         let first = spans.partition_point(|&(start, length)| start + length <= range.start);
         for (at, &(start, _)) in spans.iter().enumerate().skip(first) {
             if start >= range.end {
@@ -1200,9 +1281,9 @@ impl ClusterSequence {
         decoded: &[Decoded],
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
-        let (start, length) = self.literals[entry][at];
+        let (start, length) = self.literals.spans_of(entry)[at];
         let (mut base, to) = (range.start.max(start), range.end.min(start + length));
-        let mut position = self.literal_starts[entry][at] + base - start;
+        let mut position = self.literals.starts_of(entry)[at] + base - start;
         while base < to {
             let tile = (position / self.tile) as usize;
             let found = blocks.binary_search(&Block::Literal(entry, tile));
@@ -1823,10 +1904,10 @@ impl Drafted {
 
     /// Bytes the script adds to its slice, roughly, to choose which pieces turn literal.
     fn weight(&self) -> usize {
-        16 + (self.script.iter())
+        12 + (self.script.iter())
             .map(|edit| match edit {
-                Edit::Ins { packed, .. } => 8 + packed.len(),
-                _ => 6,
+                Edit::Ins { packed, .. } => 4 + packed.len(),
+                _ => 3,
             })
             .sum::<usize>()
     }
@@ -2736,7 +2817,7 @@ fn cut_segment(reference: &Reference, segment: Segment, tile: u64, codes: &[u8])
         )
         .is_ok_and(|()| rebuilt == expected);
         debug_assert!(exact, "a delta piece must rebuild its member bases");
-        let costly = drafted.weight() as u64 * 8 > member_bases;
+        let costly = drafted.weight() as u64 * 4 > member_bases;
         drafted.literal = !exact || costly || member_bases < MIN_PIECE;
         if member_bases > 0 {
             pieces.push(drafted);

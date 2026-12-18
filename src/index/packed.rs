@@ -416,9 +416,8 @@ pub(crate) struct MixedSample {
     pub(super) placement: Arc<Placement>,
     pub(super) packs: Vec<u32>,
     pub(super) opener: Arc<dyn PackOpener>,
-    /// The packs this sample opened, held while it is open: a pack directory larger than the
-    /// shared budget still opens once per sample.
-    pub(super) held: std::sync::Mutex<BTreeMap<u32, Arc<ClusterSequence>>>,
+    /// The last pack this sample touched, so sequential contigs reuse it without pinning all packs.
+    pub(super) held: std::sync::Mutex<Option<(u32, Arc<ClusterSequence>)>>,
 }
 
 impl MixedSample {
@@ -433,12 +432,15 @@ impl MixedSample {
         };
         let wrong = || IndexError::format("mixed sample slot");
         let cluster = *self.packs.get(slot.pack as usize).ok_or_else(wrong)?;
-        let held = crate::storage::lock(&self.held).get(&cluster).cloned();
+        let held = crate::storage::lock(&self.held)
+            .as_ref()
+            .filter(|(id, _)| *id == cluster)
+            .map(|(_, pack)| pack.clone());
         let pack = match held {
             Some(pack) => pack,
             None => {
                 let pack = self.opener.open_pack(cluster)?;
-                crate::storage::lock(&self.held).insert(cluster, pack.clone());
+                *crate::storage::lock(&self.held) = Some((cluster, pack.clone()));
                 pack
             }
         };
