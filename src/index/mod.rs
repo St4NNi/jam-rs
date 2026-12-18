@@ -12,6 +12,7 @@ mod contig_table;
 mod copy;
 mod delta;
 mod index_file;
+mod locator_sets;
 mod manifest;
 pub mod order;
 mod packed;

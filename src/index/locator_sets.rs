@@ -1,0 +1,420 @@
+//! The posting table of a seeds file: counting the lists of seeds while a shard is written,
+//! ranking them by content, and storing them in zstd blocks of whole postings.
+// Copyright (c) 2023-2026 Sebastian Beyvers
+// SPDX-License-Identifier: MIT
+
+use super::IndexError;
+use super::bits::{u32_at, u64_at};
+use super::buckets::{NO_POSTING, posting_end};
+use hashbrown::HashTable;
+use std::cell::RefCell;
+use std::hash::BuildHasher;
+use std::ops::Range;
+
+/// Logical bytes of a block of postings; a longer posting fills a block of its own.
+pub(crate) const SET_BLOCK: usize = 16 << 10;
+/// A posting of at least this many bytes enters the table even when it occurs once: next to
+/// similar postings in content order it compresses well. Shorter ones enter when they repeat.
+pub(crate) const LARGE_POSTING: usize = 32;
+/// Bytes of distinct postings, with their slots, that a shard counts. Postings first seen past
+/// it keep their lists in their buckets, so the table never outgrows this in RAM.
+pub(crate) const COUNT_BYTES: usize = 8 << 30;
+/// Bytes of one directory row: the first posting id and the logical bytes of a block (u32
+/// each), then its stored end (u64).
+pub(crate) const ROW_BYTES: usize = 16;
+/// The zstd level of posting blocks.
+const BLOCK_LEVEL: i32 = 3;
+/// Bytes that a counted posting holds besides its own: its slot and its index entry.
+const SLOT_BYTES: usize = size_of::<Slot>() + size_of::<u32>() + 1;
+
+thread_local! {
+    static INFLATER: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const {
+        RefCell::new(None)
+    };
+}
+
+fn hash_of(bytes: &[u8]) -> u64 {
+    foldhash::fast::FixedState::default().hash_one(bytes)
+}
+
+/// One distinct posting of a counter: where its bytes lie in the arena and how often it occurs.
+#[derive(Clone, Copy, Debug)]
+struct Slot {
+    start: u64,
+    length: u32,
+    count: u32,
+}
+
+/// Distinct postings, in the order first seen, and how often each occurs.
+#[derive(Debug)]
+pub(crate) struct SetCounter {
+    arena: Vec<u8>,
+    slots: Vec<Slot>,
+    index: HashTable<u32>,
+    /// Bytes past which new postings are not counted.
+    budget: usize,
+}
+
+impl SetCounter {
+    pub(crate) fn new(budget: usize) -> Self {
+        Self {
+            arena: Vec::new(),
+            slots: Vec::new(),
+            index: HashTable::new(),
+            budget,
+        }
+    }
+
+    /// Bytes that the postings and their slots take.
+    pub(crate) fn held_bytes(&self) -> usize {
+        self.arena.len() + self.slots.len() * SLOT_BYTES
+    }
+
+    fn bytes(&self, slot: &Slot) -> &[u8] {
+        &self.arena[slot.start as usize..][..slot.length as usize]
+    }
+
+    /// Counts `posting` `count` more times; a new posting only while the counter holds fewer
+    /// bytes than its budget and fewer postings than ids exist.
+    pub(crate) fn add(&mut self, posting: &[u8], count: u32) {
+        let hash = hash_of(posting);
+        let (arena, slots) = (&self.arena, &self.slots);
+        let same = |&slot: &u32| {
+            let slot = slots[slot as usize];
+            &arena[slot.start as usize..][..slot.length as usize] == posting
+        };
+        if let Some(&slot) = self.index.find(hash, same) {
+            let slot = &mut self.slots[slot as usize];
+            slot.count = slot.count.saturating_add(count);
+            return;
+        }
+        let room = self.held_bytes() + posting.len() + SLOT_BYTES <= self.budget;
+        if !room || self.slots.len() >= NO_POSTING as usize - 1 {
+            return;
+        }
+        let slot = self.slots.len() as u32;
+        self.slots.push(Slot {
+            start: self.arena.len() as u64,
+            length: posting.len() as u32,
+            count,
+        });
+        self.arena.extend_from_slice(posting);
+        let (arena, slots) = (&self.arena, &self.slots);
+        let rehash = |&slot: &u32| {
+            let slot = slots[slot as usize];
+            hash_of(&arena[slot.start as usize..][..slot.length as usize])
+        };
+        self.index.insert_unique(hash, slot, rehash);
+    }
+
+    /// Adds the counts of `other`, its postings in the order it first saw them, so that merging
+    /// the counters of parts in one order gives the same table every time.
+    pub(crate) fn merge(&mut self, other: &SetCounter) {
+        for slot in &other.slots {
+            self.add(other.bytes(slot), slot.count);
+        }
+    }
+
+    /// The table of the postings that repeat or are large, in ascending byte order.
+    pub(crate) fn finish(self) -> SetTable {
+        let mut kept: Vec<Slot> = (self.slots.iter())
+            .filter(|slot| slot.count >= 2 || slot.length as usize >= LARGE_POSTING)
+            .copied()
+            .collect();
+        let arena = self.arena;
+        let bytes = |slot: &Slot| &arena[slot.start as usize..][..slot.length as usize];
+        kept.sort_unstable_by(|a, b| bytes(a).cmp(bytes(b)));
+        let mut index = HashTable::with_capacity(kept.len());
+        for (id, slot) in kept.iter().enumerate() {
+            let rehash = |&id: &u32| hash_of(bytes(&kept[id as usize]));
+            index.insert_unique(hash_of(bytes(slot)), id as u32, rehash);
+        }
+        SetTable {
+            arena,
+            postings: kept.iter().map(|slot| (slot.start, slot.length)).collect(),
+            index,
+        }
+    }
+}
+
+/// The postings of a table in id order, and their ids by content.
+#[derive(Debug, Default)]
+pub(crate) struct SetTable {
+    arena: Vec<u8>,
+    /// Start and length of each posting in the arena, by id.
+    postings: Vec<(u64, u32)>,
+    index: HashTable<u32>,
+}
+
+impl SetTable {
+    /// Number of postings.
+    pub(crate) fn len(&self) -> usize {
+        self.postings.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.postings.is_empty()
+    }
+
+    fn get(&self, id: usize) -> &[u8] {
+        let (start, length) = self.postings[id];
+        &self.arena[start as usize..][..length as usize]
+    }
+
+    /// The id of `posting`, or `NO_POSTING` when the table lacks it.
+    pub(crate) fn id_of(&self, posting: &[u8]) -> u32 {
+        let same = |&id: &u32| self.get(id as usize) == posting;
+        let found = self.index.find(hash_of(posting), same);
+        found.copied().unwrap_or(NO_POSTING)
+    }
+
+    /// The postings in id order.
+    pub(crate) fn postings(&self) -> impl ExactSizeIterator<Item = &[u8]> + Clone {
+        (0..self.postings.len()).map(|id| self.get(id))
+    }
+}
+
+/// One block of postings in the directory: its first posting id, its logical bytes, and the end
+/// of its stored bytes in the posting section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SetRow {
+    pub(crate) first: u32,
+    pub(crate) logical: u32,
+    pub(crate) end: u64,
+}
+
+/// Packs whole postings into blocks of up to `SET_BLOCK` logical bytes, a longer one alone. A
+/// block is stored as a zstd frame when that saves at least a sixteenth of it, else raw.
+pub(crate) struct SetPacker {
+    block: Vec<u8>,
+    frame: Vec<u8>,
+    compressor: zstd::bulk::Compressor<'static>,
+    rows: Vec<SetRow>,
+    /// The id of the first posting of the current block, and of the next posting.
+    first: u32,
+    next: u32,
+}
+
+impl SetPacker {
+    pub(crate) fn new() -> Result<Self, IndexError> {
+        Ok(Self {
+            block: Vec::with_capacity(SET_BLOCK),
+            frame: Vec::with_capacity(SET_BLOCK),
+            compressor: zstd::bulk::Compressor::new(BLOCK_LEVEL)?,
+            rows: Vec::new(),
+            first: 0,
+            next: 0,
+        })
+    }
+
+    /// Appends the next posting and hands each finished block to `emit`.
+    pub(crate) fn push(
+        &mut self,
+        posting: &[u8],
+        mut emit: impl FnMut(&[u8]) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        if !self.block.is_empty() && self.block.len() + posting.len() > SET_BLOCK {
+            self.flush(&mut emit)?;
+        }
+        if self.next == NO_POSTING || u32::try_from(self.block.len() + posting.len()).is_err() {
+            return Err(IndexError::Input("too many or too long postings".into()));
+        }
+        self.block.extend_from_slice(posting);
+        self.next += 1;
+        Ok(())
+    }
+
+    /// Hands the last block to `emit` and returns the directory rows of all blocks.
+    pub(crate) fn finish(
+        mut self,
+        mut emit: impl FnMut(&[u8]) -> Result<(), IndexError>,
+    ) -> Result<Vec<SetRow>, IndexError> {
+        if !self.block.is_empty() {
+            self.flush(&mut emit)?;
+        }
+        Ok(self.rows)
+    }
+
+    fn flush(
+        &mut self,
+        mut emit: impl FnMut(&[u8]) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        let logical = self.block.len();
+        let room = (logical - logical / 16).min(logical - 1);
+        self.frame.clear();
+        self.frame.reserve(logical);
+        let packed = (self.compressor)
+            .compress_to_buffer(&self.block, &mut self.frame)
+            .ok()
+            .filter(|&bytes| bytes <= room);
+        let stored = match packed {
+            Some(bytes) => &self.frame[..bytes],
+            None => &self.block[..],
+        };
+        emit(stored)?;
+        let start = self.rows.last().map_or(0, |row| row.end);
+        self.rows.push(SetRow {
+            first: self.first,
+            logical: logical as u32,
+            end: start + stored.len() as u64,
+        });
+        self.first = self.next;
+        self.block.clear();
+        Ok(())
+    }
+}
+
+/// Where the posting blocks lie in their section, and which ids each holds. A block stored with
+/// as many bytes as it holds is raw; a shorter one is a zstd frame.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SetBlocks {
+    rows: Vec<SetRow>,
+    postings: u64,
+}
+
+impl SetBlocks {
+    /// Checks the rows of `postings` postings in a section of `stored` bytes: the first block
+    /// starts at id 0, ids and ends ascend, and no block is stored larger than it holds.
+    pub(crate) fn new(rows: Vec<SetRow>, postings: u64, stored: u64) -> Result<Self, IndexError> {
+        let damaged = || IndexError::format("seeds locator posting blocks");
+        if (postings == 0) != rows.is_empty() || postings >= u64::from(NO_POSTING) {
+            return Err(damaged());
+        }
+        let (mut start, mut first) = (0u64, None);
+        for row in &rows {
+            let holds = u64::from(row.logical);
+            let after = first.is_none_or(|first| row.first > first);
+            let sound = after && start < row.end && row.end - start <= holds && holds > 0;
+            if !sound || (first.is_none() && row.first != 0) {
+                return Err(damaged());
+            }
+            (start, first) = (row.end, Some(row.first));
+        }
+        if start != stored || first.is_some_and(|first| u64::from(first) >= postings) {
+            return Err(damaged());
+        }
+        Ok(Self { rows, postings })
+    }
+
+    /// Reads the directory rows of `blocks` blocks from `bytes`.
+    pub(crate) fn read_rows(bytes: &[u8], blocks: usize) -> Option<Vec<SetRow>> {
+        (0..blocks)
+            .map(|block| {
+                let at = block * ROW_BYTES;
+                Some(SetRow {
+                    first: u32_at(bytes, at)?,
+                    logical: u32_at(bytes, at + 4)?,
+                    end: u64_at(bytes, at + 8)?,
+                })
+            })
+            .collect()
+    }
+
+    /// The directory bytes of `rows`.
+    pub(crate) fn encode_rows(rows: &[SetRow]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(rows.len() * ROW_BYTES);
+        for row in rows {
+            out.extend_from_slice(&row.first.to_le_bytes());
+            out.extend_from_slice(&row.logical.to_le_bytes());
+            out.extend_from_slice(&row.end.to_le_bytes());
+        }
+        out
+    }
+
+    /// Number of blocks.
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Bytes of the directory in RAM.
+    pub(crate) fn resident_bytes(&self) -> u64 {
+        (self.rows.capacity() * size_of::<SetRow>()) as u64
+    }
+
+    /// The block that holds posting `id`, or `None` past the last posting.
+    pub(crate) fn block_of(&self, id: u32) -> Option<usize> {
+        if u64::from(id) >= self.postings {
+            return None;
+        }
+        Some(self.rows.partition_point(|row| row.first <= id) - 1)
+    }
+
+    /// The stored bytes of `block` in its section.
+    pub(crate) fn stored(&self, block: usize) -> Range<u64> {
+        let start = block
+            .checked_sub(1)
+            .map_or(0, |before| self.rows[before].end);
+        start..self.rows[block].end
+    }
+
+    /// The ids of the postings of `block`.
+    pub(crate) fn ids(&self, block: usize) -> Range<u32> {
+        let end = self
+            .rows
+            .get(block + 1)
+            .map_or(self.postings as u32, |row| row.first);
+        self.rows[block].first..end
+    }
+
+    /// Decodes the stored bytes of `block` and finds where each of its postings starts; fails
+    /// unless they hold exactly its postings.
+    pub(crate) fn decode(&self, block: usize, stored: &[u8]) -> Result<SetBlock, IndexError> {
+        let damaged = || IndexError::format(format!("seeds locator posting block {block}"));
+        let logical = self.rows[block].logical as usize;
+        let mut bytes = Vec::new();
+        if stored.len() == logical {
+            bytes.extend_from_slice(stored);
+        } else {
+            bytes.reserve_exact(logical);
+            let size = INFLATER.with_borrow_mut(|slot| {
+                let inflater = match slot {
+                    Some(inflater) => inflater,
+                    None => slot.insert(zstd::bulk::Decompressor::new().ok()?),
+                };
+                inflater.decompress_to_buffer(stored, &mut bytes).ok()
+            });
+            if size != Some(logical) || bytes.len() != logical {
+                return Err(damaged());
+            }
+        }
+        let ids = self.ids(block);
+        let mut starts = Vec::with_capacity(ids.len() + 1);
+        let mut at = 0usize;
+        for _ in ids {
+            starts.push(at as u32);
+            at = posting_end(&bytes, at).ok_or_else(damaged)?;
+        }
+        starts.push(at as u32);
+        match at == bytes.len() {
+            true => Ok(SetBlock {
+                first: self.rows[block].first,
+                bytes,
+                starts,
+            }),
+            false => Err(damaged()),
+        }
+    }
+}
+
+/// The decoded postings of one block and where each starts, then the end.
+#[derive(Debug)]
+pub(crate) struct SetBlock {
+    first: u32,
+    bytes: Vec<u8>,
+    starts: Vec<u32>,
+}
+
+impl SetBlock {
+    /// The bytes of posting `id`, when this block holds it.
+    pub(crate) fn posting(&self, id: u32) -> Option<&[u8]> {
+        let index = id.checked_sub(self.first)? as usize;
+        let start = *self.starts.get(index)? as usize;
+        let end = *self.starts.get(index + 1)? as usize;
+        self.bytes.get(start..end)
+    }
+
+    /// Bytes this block holds in RAM.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.bytes.capacity() + 4 * self.starts.capacity()
+    }
+}
