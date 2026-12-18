@@ -2222,3 +2222,41 @@ fn pack_reads() {
     }
     eprintln!("{mode}: {reads} windows in {:?}", started.elapsed());
 }
+
+impl Slice {
+    /// The slice that `parse_slice` reads, its scripts as edits again.
+    fn decode(bytes: &[u8]) -> Result<Self, IndexError> {
+        let parsed = parse_slice(bytes)?;
+        let edit = |step: &Step| match step.kind {
+            StepKind::Snp => Edit::Snp {
+                skip: step.skip,
+                code: step.value as u8,
+            },
+            StepKind::Del => Edit::Del {
+                skip: step.skip,
+                length: step.length,
+            },
+            StepKind::Ins => {
+                let at = step.value as usize;
+                let packed = parsed.inserted[at..at + (step.length as usize).div_ceil(4)].to_vec();
+                Edit::Ins {
+                    skip: step.skip,
+                    length: step.length,
+                    packed,
+                }
+            }
+        };
+        let scripts = (1..=parsed.ends.len() as u32)
+            .map(|id| {
+                (script_steps(&parsed.steps, &parsed.ends, id)
+                    .iter()
+                    .map(edit))
+                .collect()
+            })
+            .collect();
+        Ok(Self {
+            scripts,
+            pieces: parsed.pieces,
+        })
+    }
+}

@@ -1508,7 +1508,8 @@ impl ClusterSequence {
                     };
                     let end = range.end.min(piece.start + u64::from(piece.length));
                     let window = start - piece.start..end - piece.start;
-                    append_piece(tile, &piece, slice.script(&piece), window, out);
+                    let script = (slice.script(&piece), &slice.inserted[..]);
+                    append_piece(tile, &piece, script, window, out);
                 }
                 Part::Literal(at) => self.append_literal(entry, at, range, blocks, decoded, out)?,
             }
@@ -2052,59 +2053,6 @@ impl Slice {
         }
         out
     }
-
-    /// Reads the stored form of `encode`, all of its bytes; the scripts in order of first use.
-    fn decode(bytes: &[u8]) -> Result<Self, IndexError> {
-        let wrong = layout_wrong;
-        let mut values = Values(bytes);
-        let count = values.count()?;
-        let mut slice = Self {
-            scripts: Vec::new(),
-            pieces: Vec::with_capacity(count),
-        };
-        let mut last = Piece::default();
-        for _ in 0..count {
-            let member = add_zigzag(u64::from(last.member), values.long()?);
-            let member = member
-                .and_then(|m| u32::try_from(m).ok())
-                .ok_or_else(wrong)?;
-            let contig = values.short()?;
-            let offset = match (member, contig) == (last.member, last.contig) {
-                true => add_zigzag(last.offset + u64::from(last.length), values.long()?),
-                false => Some(values.long()?),
-            };
-            let length = values.short()?;
-            let rep_start = add_zigzag(u64::from(last.rep_start), values.long()?);
-            let rep_length = add_zigzag(u64::from(length), values.long()?);
-            let tag = values.long()?;
-            let kind = tag >> TAG_SHIFT;
-            let script = match kind {
-                TAG_EXACT => 0,
-                TAG_INLINE => {
-                    slice.scripts.push(read_script(&mut values)?);
-                    slice.scripts.len() as u32
-                }
-                id if id - TAG_INLINE <= slice.scripts.len() as u64 => (id - TAG_INLINE) as u32,
-                _ => return Err(wrong()),
-            };
-            let short = |value: Option<u64>| value.and_then(|v| u32::try_from(v).ok());
-            last = Piece {
-                member,
-                contig,
-                offset: offset.ok_or_else(wrong)?,
-                length,
-                rep_start: short(rep_start).ok_or_else(wrong)?,
-                rep_length: short(rep_length).ok_or_else(wrong)?,
-                flags: (tag & ((1 << TAG_SHIFT) - 1)) as u8,
-                script,
-            };
-            slice.pieces.push(last.clone());
-        }
-        match values.0.is_empty() {
-            true => Ok(slice),
-            false => Err(wrong()),
-        }
-    }
 }
 
 /// Edit heads: a substitution keeps its code above this bit clear, a deletion or insertion
@@ -2136,34 +2084,120 @@ fn put_script(out: &mut Vec<u8>, script: &[Edit]) {
     }
 }
 
-/// Reads one script that `put_script` stored.
-fn read_script(values: &mut Values<'_>) -> Result<Vec<Edit>, IndexError> {
+/// The parts of a stored slice: its pieces, the steps of its scripts in order of first use,
+/// where each script ends among them, and the inserted bases at two bits each.
+#[derive(Default)]
+struct Parsed {
+    pieces: Vec<Piece>,
+    steps: Vec<Step>,
+    ends: Vec<u32>,
+    inserted: Vec<u8>,
+}
+
+/// One decoded edit of a script, `skip` bases after the one before: a substitution by code
+/// `value`, a deletion of `length` reference bases, or an insertion of `length` bases packed in
+/// the inserted bytes of its slice from byte `value`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Step {
+    skip: u32,
+    length: u32,
+    value: u32,
+    kind: StepKind,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StepKind {
+    Snp,
+    Del,
+    Ins,
+}
+
+/// Reads the stored form of `Slice::encode`, all of its bytes, into flat parts: one buffer for
+/// the steps of all scripts and one for their inserted bases.
+fn parse_slice(bytes: &[u8]) -> Result<Parsed, IndexError> {
+    let wrong = layout_wrong;
+    let mut values = Values(bytes);
     let count = values.count()?;
-    let mut script = Vec::with_capacity(count);
+    let mut parsed = Parsed {
+        pieces: Vec::with_capacity(count),
+        ..Parsed::default()
+    };
+    let mut last = Piece::default();
+    for _ in 0..count {
+        let member = add_zigzag(u64::from(last.member), values.long()?);
+        let member = member
+            .and_then(|m| u32::try_from(m).ok())
+            .ok_or_else(wrong)?;
+        let contig = values.short()?;
+        let offset = match (member, contig) == (last.member, last.contig) {
+            true => add_zigzag(last.offset + u64::from(last.length), values.long()?),
+            false => Some(values.long()?),
+        };
+        let length = values.short()?;
+        let rep_start = add_zigzag(u64::from(last.rep_start), values.long()?);
+        let rep_length = add_zigzag(u64::from(length), values.long()?);
+        let tag = values.long()?;
+        let scripts = parsed.ends.len() as u64;
+        let script = match tag >> TAG_SHIFT {
+            TAG_EXACT => 0,
+            TAG_INLINE => {
+                read_steps(&mut values, &mut parsed)?;
+                parsed.ends.len() as u32
+            }
+            id if id - TAG_INLINE <= scripts => (id - TAG_INLINE) as u32,
+            _ => return Err(wrong()),
+        };
+        let short = |value: Option<u64>| value.and_then(|v| u32::try_from(v).ok());
+        last = Piece {
+            member,
+            contig,
+            offset: offset.ok_or_else(wrong)?,
+            length,
+            rep_start: short(rep_start).ok_or_else(wrong)?,
+            rep_length: short(rep_length).ok_or_else(wrong)?,
+            flags: (tag & ((1 << TAG_SHIFT) - 1)) as u8,
+            script,
+        };
+        parsed.pieces.push(last.clone());
+    }
+    match values.0.is_empty() {
+        true => Ok(parsed),
+        false => Err(wrong()),
+    }
+}
+
+/// Reads one script that `put_script` stored into the steps and inserted bytes of `parsed`.
+fn read_steps(values: &mut Values<'_>, parsed: &mut Parsed) -> Result<(), IndexError> {
+    let count = values.count()?;
+    parsed.steps.reserve(count);
     let short = |value: u64| u32::try_from(value).map_err(|_| layout_wrong());
     for _ in 0..count {
         let head = values.long()?;
-        script.push(match head & (HEAD_INSERT | HEAD_OTHER) {
-            0 | HEAD_INSERT => Edit::Snp {
-                skip: short(head >> 3)?,
-                code: ((head >> 1) & 3) as u8,
-            },
-            HEAD_OTHER => Edit::Del {
-                skip: short(head >> 2)?,
-                length: values.short()?,
-            },
-            _ => {
+        let (kind, skip) = match head & (HEAD_INSERT | HEAD_OTHER) {
+            0 | HEAD_INSERT => (StepKind::Snp, head >> 3),
+            HEAD_OTHER => (StepKind::Del, head >> 2),
+            _ => (StepKind::Ins, head >> 2),
+        };
+        let (length, value) = match kind {
+            StepKind::Snp => (0, ((head >> 1) & 3) as u32),
+            StepKind::Del => (values.short()?, 0),
+            StepKind::Ins => {
                 let length = values.short()?;
-                let packed = values.take((length as usize).div_ceil(4))?.to_vec();
-                Edit::Ins {
-                    skip: short(head >> 2)?,
-                    length,
-                    packed,
-                }
+                let at = short(parsed.inserted.len() as u64)?;
+                let packed = values.take((length as usize).div_ceil(4))?;
+                parsed.inserted.extend_from_slice(packed);
+                (length, at)
             }
+        };
+        parsed.steps.push(Step {
+            skip: short(skip)?,
+            length,
+            value,
+            kind,
         });
     }
-    Ok(script)
+    parsed.ends.push(short(parsed.steps.len() as u64)?);
+    Ok(())
 }
 
 /// Appends `value` as a LEB128 varint.
@@ -2186,11 +2220,13 @@ fn add_zigzag(base: u64, value: u64) -> Option<u64> {
     base.checked_add_signed(step)
 }
 
-/// A decoded slice: its scripts and its checked pieces in entry coordinates, by member and
-/// start, with the bytes they take in memory.
+/// A decoded slice: its checked pieces in entry coordinates, by member and start, the steps,
+/// script ends and inserted bases of its scripts, and the bytes they take in memory.
 struct SliceIndex {
-    scripts: Vec<Vec<Edit>>,
     pieces: Vec<Placed>,
+    steps: Vec<Step>,
+    ends: Vec<u32>,
+    inserted: Vec<u8>,
     bytes: usize,
 }
 
@@ -2218,9 +2254,8 @@ impl SliceIndex {
         if stored.is_empty() {
             return Err(slices_wrong());
         }
-        let slice = Slice::decode(&decode_block(stored, BLOCK_LIMIT)?)?;
+        let slice = parse_slice(&decode_block(stored, BLOCK_LIMIT)?)?;
         let tile_bases = cluster.tile_bases(t);
-        let mut used = vec![false; slice.scripts.len()];
         let mut pieces = Vec::with_capacity(slice.pieces.len());
         // Pieces of one contig follow each other: its span is decoded once for them.
         let mut last: Option<((u32, u32), Range<u64>)> = None;
@@ -2246,14 +2281,7 @@ impl SliceIndex {
                 .ok_or_else(layout_wrong)?;
             let end = start.checked_add(u64::from(piece.length));
             let rep_end = u64::from(piece.rep_start) + u64::from(piece.rep_length);
-            let script = match piece.script {
-                0 => &[][..],
-                id => {
-                    let at = id as usize - 1;
-                    *used.get_mut(at).ok_or_else(layout_wrong)? = true;
-                    &slice.scripts[at]
-                }
-            };
+            let script = script_steps(&slice.steps, &slice.ends, piece.script);
             let rebuilt = script_bases(script, u64::from(piece.rep_length));
             if end.is_none_or(|end| end > contig.end)
                 || rep_end > tile_bases
@@ -2273,7 +2301,7 @@ impl SliceIndex {
                 script: piece.script,
             });
         }
-        if pieces.is_empty() || used.contains(&false) {
+        if pieces.is_empty() {
             return Err(layout_wrong());
         }
         pieces.sort_unstable_by_key(|piece| (piece.member, piece.start));
@@ -2285,18 +2313,22 @@ impl SliceIndex {
         if pieces.windows(2).any(overlap) {
             return Err(layout_wrong());
         }
-        let scripts = slice.scripts;
-        let inserted = |edit: &Edit| match edit {
-            Edit::Ins { packed, .. } => capacity_bytes(packed),
-            _ => 0,
-        };
-        let edits = (scripts.iter())
-            .map(|script| capacity_bytes(script) + script.iter().map(inserted).sum::<usize>())
-            .sum::<usize>();
-        let bytes = 64 + capacity_bytes(&pieces) + capacity_bytes(&scripts) + edits;
+        let Parsed {
+            steps,
+            ends,
+            inserted,
+            ..
+        } = slice;
+        let bytes = 64
+            + capacity_bytes(&pieces)
+            + capacity_bytes(&steps)
+            + capacity_bytes(&ends)
+            + capacity_bytes(&inserted);
         Ok(Arc::new(Self {
-            scripts,
             pieces,
+            steps,
+            ends,
+            inserted,
             bytes,
         }))
     }
@@ -2312,42 +2344,33 @@ impl SliceIndex {
         (self.pieces[first..].iter()).take_while(move |p| p.member == member && p.start < end)
     }
 
-    fn script(&self, piece: &Placed) -> &[Edit] {
-        match piece.script {
-            0 => &[],
-            id => &self.scripts[id as usize - 1],
-        }
+    fn script(&self, piece: &Placed) -> &[Step] {
+        script_steps(&self.steps, &self.ends, piece.script)
+    }
+}
+
+/// The steps of script `id` among `steps` that end at `ends`; none for the exact copy, id 0.
+/// A parsed slice names only scripts stored before.
+fn script_steps<'a>(steps: &'a [Step], ends: &[u32], id: u32) -> &'a [Step] {
+    match id as usize {
+        0 => &[],
+        1 => &steps[..ends[0] as usize],
+        id => &steps[ends[id - 2] as usize..ends[id - 1] as usize],
     }
 }
 
 /// Member bases of a script applied to `rep_length` oriented reference bases, or `None` when
-/// it reaches past them or holds a bad code.
-fn script_bases(script: &[Edit], rep_length: u64) -> Option<u64> {
+/// it reaches past them.
+fn script_bases(script: &[Step], rep_length: u64) -> Option<u64> {
     let (mut at, mut bases) = (0u64, 0u64);
-    for edit in script {
-        match edit {
-            Edit::Snp { skip, code } => {
-                at += u64::from(*skip);
-                if at >= rep_length || *code > 3 {
-                    return None;
-                }
-                (at, bases) = (at + 1, bases + u64::from(*skip) + 1);
-            }
-            Edit::Del { skip, length } => {
-                at += u64::from(*skip) + u64::from(*length);
-                bases += u64::from(*skip);
-            }
-            Edit::Ins {
-                skip,
-                length,
-                packed,
-            } => {
-                at += u64::from(*skip);
-                if packed.len() != (*length as usize).div_ceil(4) {
-                    return None;
-                }
-                bases += u64::from(*skip) + u64::from(*length);
-            }
+    for step in script {
+        let skip = u64::from(step.skip);
+        at += skip;
+        match step.kind {
+            StepKind::Snp if at >= rep_length => return None,
+            StepKind::Snp => (at, bases) = (at + 1, bases + skip + 1),
+            StepKind::Del => (at, bases) = (at + u64::from(step.length), bases + skip),
+            StepKind::Ins => bases += skip + u64::from(step.length),
         }
         if at > rep_length {
             return None;
@@ -2357,40 +2380,38 @@ fn script_bases(script: &[Edit], rep_length: u64) -> Option<u64> {
 }
 
 /// Appends member bases `window` (piece coordinates) of a checked piece as ASCII, from the packed
-/// codes of its reference tile and its script.
+/// codes of its reference tile, its script and the inserted bases of its slice.
 fn append_piece(
     tile: &[u8],
     piece: &Placed,
-    script: &[Edit],
+    (script, inserted): (&[Step], &[u8]),
     window: Range<u64>,
     out: &mut Vec<u8>,
 ) {
     let (mut member, mut oriented) = (0u64, 0u64);
-    for edit in script {
+    for step in script {
         if member >= window.end {
             return;
         }
-        let skip = match edit {
-            Edit::Snp { skip, .. } | Edit::Del { skip, .. } | Edit::Ins { skip, .. } => *skip,
-        };
-        let skip = u64::from(skip);
+        let skip = u64::from(step.skip);
         // A window deep in a long piece passes many edits before it: they only move on.
         if member + skip > window.start {
             append_oriented(tile, piece, (member, oriented, skip), &window, out);
         }
         (member, oriented) = (member + skip, oriented + skip);
-        match edit {
-            Edit::Snp { code, .. } => {
+        match step.kind {
+            StepKind::Snp => {
                 if window.contains(&member) {
-                    out.push(b"ACGT"[usize::from(*code)]);
+                    out.push(b"ACGT"[step.value as usize & 3]);
                 }
                 (member, oriented) = (member + 1, oriented + 1);
             }
-            Edit::Del { length, .. } => oriented += u64::from(*length),
-            Edit::Ins { length, packed, .. } => {
-                let end = member + u64::from(*length);
+            StepKind::Del => oriented += u64::from(step.length),
+            StepKind::Ins => {
+                let end = member + u64::from(step.length);
                 let (from, to) = (member.max(window.start), end.min(window.end));
                 if from < to {
+                    let packed = &inserted[step.value as usize..];
                     unpack_2bit_slice(packed, 0, from - member..to - member, out);
                 }
                 member = end;
