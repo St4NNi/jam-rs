@@ -18,7 +18,8 @@ use super::order::{
 use super::packed::{BLOCK_BYTES, PackedSequence, PackedWriter, frame_bytes};
 use super::placement::{MAX_PACKS, MAX_SLOTS, Placement, Slot};
 use super::router::{
-    ContigVisit, Extent, Owner, PACK_CAPS, Routes, Samples, owner, pack_groups, parts, route,
+    ContigVisit, Extent, Owner, PACK_CAPS, PackCaps, RouteCounts, Routes, Samples, owner,
+    pack_groups, parts, route,
 };
 use super::seed_writer::WrittenSeeds;
 use super::sequence_file::{
@@ -377,7 +378,8 @@ fn store_sequences(
             .filter(|&e| refs[e].is_none() && sequences[e].is_some() && entries[e].contigs > 1)
             .collect();
         let pieces = (&piece_path as &dyn Fn(usize) -> PathBuf, output.pieces);
-        let shared = share_contigs(&samples, &sequences, pieces, (clusters.len(), &dense))?;
+        let caps = (clusters.len(), &dense, PACK_CAPS);
+        let shared = share_contigs(&samples, &sequences, pieces, caps)?;
         for (physical, record, path) in shared.samples {
             sequences[physical] = None;
             (mixed[physical], mixed_paths[physical]) = (Some(record), Some(path));
@@ -460,11 +462,70 @@ fn store_sequences(
 }
 
 /// The slot packs and mixed samples of `share_contigs`: each pack with its file and the first
-/// sample that names it, each sample with its record and the file of its own region.
+/// sample that names it, each sample with its record and the file of its own region, and the
+/// counts of the routing and its packs.
 #[derive(Default)]
 struct Shared {
     packs: Vec<(ClusterRecord, PathBuf, usize)>,
     samples: Vec<(usize, Box<MixedRecord>, PathBuf)>,
+    counts: ShareCounts,
+}
+
+/// Exact counts of the routing and the slot packs of one build, to log and to test.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ShareCounts {
+    route: RouteCounts,
+    /// Packs formed, encodes run, packs encoded again after a sample left, and packs kept.
+    packs: u64,
+    encodes: u64,
+    repairs: u64,
+    kept: u64,
+    /// Packs that their guard, a repair or their cohort dropped.
+    declined_packs: u64,
+    /// Bases of the contigs of the kept packs.
+    packed_bases: u64,
+    /// Samples that could not shrink however their contigs packed, that declined after an
+    /// encode, that left with their cohort, and that keep contigs in packs.
+    hopeless: u64,
+    declined_samples: u64,
+    cohort_samples: u64,
+    mixed: u64,
+}
+
+impl ShareCounts {
+    /// Writes the counts on one line of standard error when `JAM_ROUTE_LOG` is set.
+    fn log(&self) {
+        if std::env::var_os("JAM_ROUTE_LOG").is_none() {
+            return;
+        }
+        let route = &self.route;
+        eprintln!(
+            "jam: routing: units {} contigs {} postings {} hot_keys {} votes {} weak {} \
+             followers {} deep {} groups {} links {}; packs {} encodes {} repairs {} kept {} \
+             declined_packs {} packed_bases {}; samples hopeless {} declined {} cohort {} \
+             mixed {}",
+            route.units,
+            route.contigs,
+            route.postings,
+            route.hot_keys,
+            route.votes,
+            route.weak,
+            route.followers,
+            route.deep,
+            route.groups,
+            route.links,
+            self.packs,
+            self.encodes,
+            self.repairs,
+            self.kept,
+            self.declined_packs,
+            self.packed_bases,
+            self.hopeless,
+            self.declined_samples,
+            self.cohort_samples,
+            self.mixed
+        );
+    }
 }
 
 /// Dense internal anchor seeder for short-contig and small-entry delta packs.
@@ -475,13 +536,17 @@ fn delta_seeder() -> Result<Seeder, IndexError> {
     })?)
 }
 
-/// Rounds of routing at most in which samples that would not shrink leave the slot packs. Past
-/// them every sample stays standalone, so no pack keeps contigs that no sample reads.
-const MIXED_ROUNDS: usize = 4;
+/// Rounds at most in which declined samples leave the packs that held them and these packs are
+/// encoded again; later rounds drop such packs instead, so that repairs end.
+const REPAIR_ROUNDS: usize = 4;
 /// Manifest bytes of the record of a slot pack and of a mixed sample beyond its sequence record,
 /// at most: varints and a 64-character digest. A sample adds five for each pack it names.
 const PACK_RECORD_BYTES: u64 = 128;
 const MIXED_RECORD_BYTES: u64 = 32;
+/// Share of the bytes of its contigs at two bits each that a slot pack stores at most, with 4
+/// placement bytes per slot and a block of padding: a pack of low return would cost each cold
+/// search that reads it more than it saves.
+const PACK_SHARE: (u64, u64) = (19, 20);
 /// Bytes of the contig tables of pieces that the encodes keep in memory at most.
 const TABLE_BYTES: u64 = 256 << 20;
 
@@ -492,14 +557,17 @@ struct KeptPack {
     owners: Vec<Owner>,
 }
 
-/// Routes the contigs of the multi-contig `samples` into slot packs, from the pieces that
-/// `piece_path` gives. The packs are kept only when every sample with a contig in them, and the
-/// whole cohort with the packs, store fewer bytes; packs take cluster ids from `first`.
+/// What the encodes of slot packs read: the routes, the pieces and the seeder of anchors.
+type Sources<'a> = (&'a Routes, &'a Pieces<'a>, &'a Seeder);
+
+/// Routes the contigs of the multi-contig `samples` into slot packs within `caps`, from the
+/// pieces that `piece_path` gives. A pack is kept only when every sample with a contig in it, and
+/// its cohort of samples that packs join, store fewer bytes; packs take cluster ids from `first`.
 fn share_contigs(
     samples: &[usize],
     sequences: &[Option<SequenceRecord>],
     (piece_path, directory): (&dyn Fn(usize) -> PathBuf, &Path),
-    (first, dense): (usize, &Seeder),
+    (first, dense, caps): (usize, &Seeder, PackCaps),
 ) -> Result<Shared, IndexError> {
     if samples.len() < 2 {
         return Ok(Shared::default());
@@ -510,59 +578,29 @@ fn share_contigs(
         .collect::<Result<Vec<_>, _>>()?;
     let pieces = Pieces::new(&paths);
     let mut routes = route(&pieces, directory)?;
+    let mut counts = ShareCounts {
+        route: routes.counts,
+        ..ShareCounts::default()
+    };
     let mut out = vec![false; samples.len()];
-    drop_hopeless(&mut routes, &records, &mut out)?;
-    for _ in 0..MIXED_ROUNDS {
-        let kept = encode_packs(&routes, &pieces, directory, dense)?;
-        let mut placed = vec![Vec::new(); samples.len()];
-        for (cluster, pack) in kept.iter().enumerate() {
-            let cluster = (first + cluster) as u32;
-            for (slot, &owner) in pack.owners.iter().enumerate() {
-                let (sample, contig) = parts(owner);
-                placed[sample].push((contig, cluster, slot as u32));
-            }
-        }
-        let sizes = (placed.par_iter_mut().enumerate())
-            .map(|(sample, placed)| {
-                placed.sort_unstable();
-                match placed.is_empty() {
-                    true => Ok(None),
-                    false => mixed_size(sample, placed, &routes, records[sample]).map(Some),
-                }
-            })
-            .collect::<Result<Vec<_>, IndexError>>()?;
-        // A sample that cannot name its slots or whose own region does not shrink leaves.
-        let declined: Vec<bool> = (sizes.iter().enumerate())
-            .map(|(sample, size)| match size {
-                Some(Some(size)) => !shrinks(size, records[sample]),
-                Some(None) => true,
-                None => false,
-            })
-            .collect();
-        if declined.iter().any(|&declined| declined) {
-            remove_packs(&kept)?;
-            routes.drop_samples(&declined);
-            continue;
-        }
-        let (mut before, mut after) = (0, PACK_RECORD_BYTES * kept.len() as u64);
-        after += kept
-            .iter()
-            .map(|pack| aligned(pack.record.bytes))
-            .sum::<u64>();
-        for (sample, size) in sizes.iter().enumerate() {
-            let Some(Some(size)) = size else {
-                continue;
-            };
-            before += aligned(records[sample].bytes);
-            after += aligned(size.bytes) + MIXED_RECORD_BYTES + 5 * size.packs as u64;
-        }
-        if after >= before {
-            remove_packs(&kept)?;
-            break;
-        }
-        return commit_mixed(samples, kept, placed, (&paths, records), directory);
+    counts.hopeless = drop_hopeless(&mut routes, &records, &mut out)?;
+    let groups = pack_groups(&routes, caps);
+    counts.packs = groups.len() as u64;
+    let sources = (&routes, &pieces, dense);
+    let mut packs: Vec<Option<KeptPack>> = (0..groups.len()).map(|_| None).collect();
+    let all = groups.into_iter().enumerate().collect();
+    for (at, pack) in encode_packs(all, sources, (directory, 0), &mut counts)? {
+        packs[at] = pack;
     }
-    Ok(Shared::default())
+    let settled = (&records[..], &mut out[..]);
+    let sizes = settle_samples(&mut packs, sources, settled, directory, &mut counts)?;
+    drop_cohorts(&mut packs, &sizes, &records, &mut counts)?;
+    let sources = (&paths[..], &records[..], &routes);
+    let commit = ((packs, &sizes[..]), (first, directory));
+    let mut shared = commit_mixed(samples, commit.0, sources, commit.1, &mut counts)?;
+    shared.counts = counts;
+    counts.log();
+    Ok(shared)
 }
 
 /// Drops from `routes` the samples that could not shrink even if every routed contig of theirs
@@ -596,6 +634,156 @@ fn drop_hopeless(
     }
 }
 
+/// Settles the encoded `packs`: while a sample with contigs in them would not shrink, it leaves
+/// them, and only the packs that held it are encoded again, led by their longest contig when
+/// their leader left, or dropped past `REPAIR_ROUNDS`. Gives each sample's size with its packs.
+fn settle_samples(
+    packs: &mut [Option<KeptPack>],
+    sources: Sources<'_>,
+    (records, out): (&[&SequenceRecord], &mut [bool]),
+    directory: &Path,
+    counts: &mut ShareCounts,
+) -> Result<Vec<Option<MixedSize>>, IndexError> {
+    let routes = sources.0;
+    let mut round = 0;
+    loop {
+        let placed = placements(packs, records.len());
+        let mut sizes = Vec::with_capacity(records.len());
+        let mut declined = Vec::new();
+        for (sample, placed) in placed.iter().enumerate() {
+            if placed.is_empty() {
+                sizes.push(None);
+                continue;
+            }
+            let size = mixed_size(sample, placed, routes, records[sample])?;
+            if !size
+                .as_ref()
+                .is_some_and(|size| shrinks(size, records[sample]))
+            {
+                declined.push(sample);
+            }
+            sizes.push(size);
+        }
+        if declined.is_empty() {
+            return Ok(sizes);
+        }
+        counts.declined_samples += declined.len() as u64;
+        let mut affected: Vec<usize> = (declined.iter())
+            .flat_map(|&sample| placed[sample].iter().map(|&(_, pack, _)| pack as usize))
+            .collect();
+        affected.sort_unstable();
+        affected.dedup();
+        for &sample in &declined {
+            out[sample] = true;
+        }
+        round += 1;
+        let mut again = Vec::new();
+        for at in affected {
+            let Some(pack) = packs[at].take() else {
+                continue;
+            };
+            std::fs::remove_file(&pack.path).at(&pack.path)?;
+            let mut owners = pack.owners;
+            let leader = owners[0];
+            owners.retain(|&owner| !out[parts(owner).0]);
+            if owners.len() < 2 || round > REPAIR_ROUNDS {
+                counts.declined_packs += 1;
+                continue;
+            }
+            if owners[0] != leader {
+                lead_longest(&mut owners, routes);
+            }
+            again.push((at, owners));
+        }
+        counts.repairs += again.len() as u64;
+        for (at, pack) in encode_packs(again, sources, (directory, round), counts)? {
+            packs[at] = pack;
+        }
+    }
+}
+
+/// Moves the longest of `owners`, the lowest on ties, to the front, keeping the others' order.
+fn lead_longest(owners: &mut [Owner], routes: &Routes) {
+    let longest = (0..owners.len())
+        .max_by_key(|&at| (routes.length(owners[at]), std::cmp::Reverse(owners[at])))
+        .unwrap_or(0);
+    owners[..=longest].rotate_right(1);
+}
+
+/// The contigs that `packs` place, by sample of `samples`: (contig, pack, slot), sorted.
+fn placements(packs: &[Option<KeptPack>], samples: usize) -> Vec<Vec<(usize, u32, u32)>> {
+    let mut placed = vec![Vec::new(); samples];
+    for (at, pack) in packs.iter().enumerate() {
+        for (slot, &owner) in pack.iter().flat_map(|pack| &pack.owners).enumerate() {
+            let (sample, contig) = parts(owner);
+            placed[sample].push((contig, at as u32, slot as u32));
+        }
+    }
+    for placed in &mut placed {
+        placed.sort_unstable();
+    }
+    placed
+}
+
+/// Drops the packs of each cohort, the samples that packs join and their packs, that would not
+/// store fewer bytes with its packs than without, counting each pack and sample record and the
+/// 4 KiB alignment of every piece; other cohorts keep theirs.
+fn drop_cohorts(
+    packs: &mut [Option<KeptPack>],
+    sizes: &[Option<MixedSize>],
+    records: &[&SequenceRecord],
+    counts: &mut ShareCounts,
+) -> Result<(), IndexError> {
+    let mut parent: Vec<usize> = (0..records.len()).collect();
+    for pack in packs.iter().flatten() {
+        let first = parts(pack.owners[0]).0;
+        for &owner in &pack.owners[1..] {
+            let (one, other) = (
+                cohort_of(&mut parent, first),
+                cohort_of(&mut parent, parts(owner).0),
+            );
+            parent[one.max(other)] = one.min(other);
+        }
+    }
+    let (mut before, mut after) = (vec![0u64; records.len()], vec![0u64; records.len()]);
+    for pack in packs.iter().flatten() {
+        let cohort = cohort_of(&mut parent, parts(pack.owners[0]).0);
+        after[cohort] += aligned(pack.record.bytes) + PACK_RECORD_BYTES;
+    }
+    for (sample, size) in sizes.iter().enumerate() {
+        if let Some(size) = size {
+            let cohort = cohort_of(&mut parent, sample);
+            before[cohort] += aligned(records[sample].bytes);
+            after[cohort] += aligned(size.bytes) + MIXED_RECORD_BYTES + 5 * size.packs as u64;
+        }
+    }
+    let loses = |cohort: usize| after[cohort] >= before[cohort];
+    for slot in packs.iter_mut() {
+        let Some(pack) = slot else {
+            continue;
+        };
+        if loses(cohort_of(&mut parent, parts(pack.owners[0]).0)) {
+            std::fs::remove_file(&pack.path).at(&pack.path)?;
+            (*slot, counts.declined_packs) = (None, counts.declined_packs + 1);
+        }
+    }
+    for (sample, size) in sizes.iter().enumerate() {
+        if size.is_some() && loses(cohort_of(&mut parent, sample)) {
+            counts.cohort_samples += 1;
+        }
+    }
+    Ok(())
+}
+
+/// The cohort of `sample`: the root of its tree in `parent`, which this flattens on the way.
+fn cohort_of(parent: &mut [usize], mut sample: usize) -> usize {
+    while parent[sample] != sample {
+        parent[sample] = parent[parent[sample]];
+        sample = parent[sample];
+    }
+    sample
+}
+
 /// `bytes` rounded up to whole 4 KiB blocks, as a chunk starts each piece on a block boundary.
 fn aligned(bytes: u64) -> u64 {
     bytes.next_multiple_of(BLOCK_BYTES)
@@ -615,66 +803,102 @@ fn remove_packs(kept: &[KeptPack]) -> Result<(), IndexError> {
     Ok(())
 }
 
-/// Encodes the slot packs of `routes` in batches of about `CLUSTER_BASES` bases, from `pieces`,
-/// into files in `directory`, and keeps those that the screen of `encode_pack` keeps.
+/// Encodes the slot packs `packs` (place, contigs) in batches of about `CLUSTER_BASES` bases
+/// from the pieces of `sources`, into files in `directory` named by their place and `round`, and
+/// gives each the pack that the guard of `encode_pack` keeps.
 fn encode_packs(
-    routes: &Routes,
-    pieces: &Pieces<'_>,
-    directory: &Path,
-    dense: &Seeder,
-) -> Result<Vec<KeptPack>, IndexError> {
-    let packs = pack_groups(routes, PACK_CAPS);
-    let mut kept = Vec::new();
+    packs: Vec<(usize, Vec<Owner>)>,
+    sources: Sources<'_>,
+    (directory, round): (&Path, usize),
+    counts: &mut ShareCounts,
+) -> Result<Vec<(usize, Option<KeptPack>)>, IndexError> {
+    let (routes, pieces, dense) = sources;
+    let mut encoded = Vec::with_capacity(packs.len());
     let mut batch = 0..0;
     while batch.end < packs.len() {
         let mut bases = 0;
         batch = batch.end..batch.end;
         while batch.end < packs.len() && (batch.is_empty() || bases < CLUSTER_BASES) {
-            bases += packs[batch.end]
-                .iter()
+            bases += (packs[batch.end].1.iter())
                 .map(|&o| routes.length(o))
                 .sum::<u64>();
             batch.end += 1;
         }
         let held = gather_contigs(&packs[batch.clone()], pieces)?;
-        let encoded = (batch.clone().into_par_iter())
-            .map(|at| {
-                let path = directory.join(format!("slots{at}"));
-                encode_pack(&packs[at], &held, (routes, &path), dense)
-                    .map(|record| record.map(|record| (record, path, at)))
+        let records = (packs[batch.clone()].par_iter())
+            .map(|(at, owners)| {
+                let path = match round {
+                    0 => directory.join(format!("slots{at}")),
+                    _ => directory.join(format!("slots{at}-{round}")),
+                };
+                encode_pack(owners, &held, (routes, &path), dense)
+                    .map(|record| record.map(|record| (record, path)))
             })
             .collect::<Result<Vec<_>, IndexError>>()?;
-        kept.extend(encoded.into_iter().flatten().map(|(record, path, at)| {
-            let owners = packs[at].clone();
-            KeptPack {
-                record,
-                path,
-                owners,
-            }
-        }));
+        encoded.extend(records);
     }
-    Ok(kept)
+    counts.encodes += packs.len() as u64;
+    counts.declined_packs += encoded.iter().filter(|record| record.is_none()).count() as u64;
+    let kept = (packs.into_iter().zip(encoded)).map(|((at, owners), record)| {
+        let pack = record.map(|(record, path)| KeptPack {
+            record,
+            path,
+            owners,
+        });
+        (at, pack)
+    });
+    Ok(kept.collect())
 }
 
-/// Writes the own region of every sample that `placed` lists contigs of (contig, cluster, slot)
-/// and removes its piece; the `kept` packs each follow the first sample that names them.
+/// Writes the own region of every sample with contigs in the kept `packs`, with cluster ids from
+/// `first`, and removes its piece; each pack follows its first sample. Keeps no pack and every
+/// piece unless the mixed samples of `sizes` and the packs store fewer bytes than the pieces.
 fn commit_mixed(
     samples: &[usize],
-    kept: Vec<KeptPack>,
-    placed: Vec<Vec<(usize, u32, u32)>>,
-    (paths, records): (&[PathBuf], Vec<&SequenceRecord>),
-    directory: &Path,
+    (packs, sizes): (Vec<Option<KeptPack>>, &[Option<MixedSize>]),
+    (paths, records, routes): (&[PathBuf], &[&SequenceRecord], &Routes),
+    (first, directory): (usize, &Path),
+    counts: &mut ShareCounts,
 ) -> Result<Shared, IndexError> {
+    let mut placed = placements(&packs, samples.len());
+    let mut ids = vec![0u32; packs.len()];
+    let mut kept = Vec::new();
+    for (at, pack) in packs.into_iter().enumerate() {
+        if let Some(pack) = pack {
+            ids[at] = (first + kept.len()) as u32;
+            kept.push(pack);
+        }
+    }
+    let mut after: u64 = (kept.iter())
+        .map(|pack| aligned(pack.record.bytes) + PACK_RECORD_BYTES)
+        .sum();
+    let mut before = 0;
+    for (sample, size) in sizes.iter().enumerate() {
+        if let Some(size) = size.as_ref().filter(|_| !placed[sample].is_empty()) {
+            before += aligned(records[sample].bytes);
+            after += aligned(size.bytes) + MIXED_RECORD_BYTES + 5 * size.packs as u64;
+        }
+    }
+    if kept.is_empty() || after >= before {
+        counts.declined_packs += kept.len() as u64;
+        remove_packs(&kept)?;
+        return Ok(Shared::default());
+    }
+    for placed in &mut placed {
+        for (_, pack, _) in placed.iter_mut() {
+            *pack = ids[*pack as usize];
+        }
+    }
     let mut shared = Shared::default();
+    counts.kept = kept.len() as u64;
     for pack in kept {
+        counts.packed_bases += (pack.owners.iter()).map(|&o| routes.length(o)).sum::<u64>();
         let anchor = pack
             .owners
             .iter()
             .map(|&owner| samples[parts(owner).0])
             .min();
-        shared
-            .packs
-            .push((pack.record, pack.path, anchor.unwrap_or(0)));
+        (shared.packs).push((pack.record, pack.path, anchor.unwrap_or(0)));
     }
     let written = (placed.into_par_iter().enumerate())
         .filter(|(_, placed)| !placed.is_empty())
@@ -686,6 +910,7 @@ fn commit_mixed(
             Ok((physical, mixed, output))
         })
         .collect::<Result<Vec<_>, IndexError>>()?;
+    counts.mixed = written.len() as u64;
     shared.samples = written;
     Ok(shared)
 }
@@ -736,13 +961,17 @@ fn own_size(
     Ok(MixedSize { bytes, packs })
 }
 
-/// The bases of every contig of `packs`, read from `pieces` one sample at a time in contig
-/// order, sorted by owner.
+/// The bases of every contig of `packs` (place, contigs), read from `pieces` one sample at a
+/// time in contig order, sorted by owner.
 fn gather_contigs(
-    packs: &[Vec<Owner>],
+    packs: &[(usize, Vec<Owner>)],
     pieces: &Pieces<'_>,
 ) -> Result<Vec<(Owner, Vec<u8>)>, IndexError> {
-    let mut owners: Vec<Owner> = packs.iter().flatten().copied().collect();
+    let mut owners: Vec<Owner> = packs
+        .iter()
+        .flat_map(|(_, owners)| owners)
+        .copied()
+        .collect();
     owners.sort_unstable();
     let samples: Vec<&[Owner]> = owners.chunk_by(|a, b| parts(*a).0 == parts(*b).0).collect();
     let read = (samples.into_par_iter())
@@ -761,8 +990,8 @@ fn gather_contigs(
 }
 
 /// Encodes the slot pack of the contigs `pack`, its leader first, from their bases `held`, into
-/// a file at `path`; `None`, and no file, unless it stores at most 95% of their bytes at two
-/// bits each, counting 4 placement bytes per slot and a block of padding.
+/// a file at `path`; `None`, and no file, unless it stores at most `PACK_SHARE` of their bytes
+/// at two bits each, counting 4 placement bytes per slot and a block of padding.
 fn encode_pack(
     pack: &[Owner],
     held: &[(Owner, Vec<u8>)],
@@ -786,7 +1015,8 @@ fn encode_pack(
         .map(|&owner| routes.length(owner).div_ceil(4))
         .sum();
     let cost = encoded.bytes.len() as u64 + 4 * pack.len() as u64 + BLOCK_BYTES;
-    if cost * 20 > raw * 19 {
+    let (share, whole) = PACK_SHARE;
+    if cost * whole > raw * share {
         return Ok(None);
     }
     write_encoded(path, &encoded, pack.len() as u32).map(Some)
