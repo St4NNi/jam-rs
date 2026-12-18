@@ -34,6 +34,9 @@ const LOCAL_RECORDS: usize = 1 << 16;
 /// Owners of one key at most: keys of more, such as repeats, vote for nothing, so no key costs
 /// quadratic work.
 const HOT_OWNERS: usize = 1_024;
+/// Runs that one merge reads at once at most, each through a 64 KiB buffer and a descriptor:
+/// more runs merge in groups into longer runs first.
+const MERGE_RUNS: usize = 64;
 /// Followers kept at most, 16 bytes each, held twice while their chains flatten.
 const MAX_FOLLOWERS: usize = 16 << 20;
 /// Steps at most from a follower up its chain of leaders.
@@ -365,24 +368,39 @@ impl Runs {
     }
 
     /// All records in sorted order: the last run from memory, the others from disk.
-    fn merge(mut self) -> Result<impl Iterator<Item = Result<[u64; 2], IndexError>>, IndexError> {
-        self.buffer.sort_unstable();
-        let mut readers = Vec::with_capacity(self.files.len());
-        for path in &self.files {
-            let file = std::fs::File::open(path).at(path)?;
-            readers.push((BufReader::with_capacity(64 << 10, file), path.clone()));
-        }
-        let mut merged = Merged {
-            readers,
-            memory: std::mem::take(&mut self.buffer).into_iter(),
-            heap: BinaryHeap::new(),
-        };
-        for source in 0..=merged.readers.len() {
-            if let Some(record) = merged.next_of(source)? {
-                merged.heap.push(Reverse((record, source)));
+    fn merge(self) -> Result<Merged, IndexError> {
+        self.merged(MERGE_RUNS)
+    }
+
+    /// As `merge`, reading at most `width` runs from disk at once: while there are more, each
+    /// group of `width` runs merges into one new run, and the runs it read are removed.
+    fn merged(mut self, width: usize) -> Result<Merged, IndexError> {
+        let (width, mut pass) = (width.max(2), 0);
+        while self.files.len() > width {
+            let mut longer = Vec::with_capacity(self.files.len().div_ceil(width));
+            for (at, group) in self.files.chunks(width).enumerate() {
+                if let [single] = group {
+                    longer.push(single.clone());
+                    continue;
+                }
+                let path = PathBuf::from(format!("{}.{pass}-{at}", self.stem.display()));
+                let file = std::fs::File::create_new(&path).at(&path)?;
+                let mut out = BufWriter::with_capacity(1 << 20, file);
+                for record in Merged::open(group, Vec::new())? {
+                    let record = record?;
+                    out.write_all(&record[0].to_le_bytes()).at(&path)?;
+                    out.write_all(&record[1].to_le_bytes()).at(&path)?;
+                }
+                out.flush().at(&path)?;
+                for read in group {
+                    std::fs::remove_file(read).at(read)?;
+                }
+                longer.push(path);
             }
+            (self.files, pass) = (longer, pass + 1);
         }
-        Ok(merged)
+        self.buffer.sort_unstable();
+        Merged::open(&self.files, std::mem::take(&mut self.buffer))
     }
 }
 
@@ -394,6 +412,26 @@ struct Merged {
 }
 
 impl Merged {
+    /// The merge of the sorted runs at `files` and the sorted run `memory`.
+    fn open(files: &[PathBuf], memory: Vec<[u64; 2]>) -> Result<Self, IndexError> {
+        let mut readers = Vec::with_capacity(files.len());
+        for path in files {
+            let file = std::fs::File::open(path).at(path)?;
+            readers.push((BufReader::with_capacity(64 << 10, file), path.clone()));
+        }
+        let mut merged = Self {
+            readers,
+            memory: memory.into_iter(),
+            heap: BinaryHeap::new(),
+        };
+        for source in 0..=merged.readers.len() {
+            if let Some(record) = merged.next_of(source)? {
+                merged.heap.push(Reverse((record, source)));
+            }
+        }
+        Ok(merged)
+    }
+
     fn next_of(&mut self, source: usize) -> Result<Option<[u64; 2]>, IndexError> {
         let Some((reader, path)) = self.readers.get_mut(source) else {
             return Ok(self.memory.next());
@@ -429,3 +467,43 @@ impl Iterator for Merged {
 #[cfg(test)]
 #[path = "router_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+    use rand::RngExt;
+
+    /// More runs than one merge reads at once merge in passes into the records of one merge
+    /// of all of them, and each pass removes the runs it read.
+    #[test]
+    fn passes_merge_alike() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut random = crate::test_support::rng(0x3e26);
+        let records: Vec<[u64; 2]> = (0..301)
+            .map(|_| [random.random_range(0..64), random.random()])
+            .collect();
+        let runs = |name: &str| {
+            let mut runs = Runs::new(directory.path().join(name), 2);
+            for &record in &records {
+                runs.push(record).unwrap();
+            }
+            runs
+        };
+        let single = runs("single");
+        assert_eq!(single.files.len(), 150);
+        let merged = single.merged(usize::MAX).unwrap();
+        let expected: Vec<[u64; 2]> = merged.map(Result::unwrap).collect();
+        let mut sorted = records.clone();
+        sorted.sort_unstable();
+        assert_eq!(expected, sorted);
+        let merged = runs("passes").merge().unwrap();
+        let left = std::fs::read_dir(directory.path())
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("passes")
+            });
+        assert_eq!(left.count(), 150usize.div_ceil(MERGE_RUNS));
+        assert_eq!(merged.map(Result::unwrap).collect::<Vec<_>>(), expected);
+    }
+}
