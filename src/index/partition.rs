@@ -6,12 +6,15 @@
 // No name, path, label or input place informs a plan: ties fall to a digest of the sequence, and
 // only identical sequences fall back to their input place.
 
+use super::IndexError;
 use super::order::mix_key;
 use crate::radix::sort_u64;
+use crate::seeds::base_code;
 use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 /// Bits of a posting that name its owner; the 40 bits above them hold the key.
 const OWNER_BITS: u32 = 24;
@@ -26,6 +29,11 @@ const MAX_VISITS: usize = 64;
 const MAX_CANDIDATES: usize = 8;
 /// Keys of more owners are universal, such as repeats and conserved genes: they find nothing.
 const HOT_OWNERS: usize = 1 << 15;
+/// Fixed-point unit of containments.
+const SCORE_ONE: u64 = 1 << 16;
+/// Shared sampled keys that make two entries related: one alone may be chance.
+const MIN_SHARED: u64 = 2;
+
 /// Postings `(key, owner)` packed into words and sorted, with a directory of the top key bits,
 /// so a lookup reads one directory word and a short run. Keys are mixed again first, so keys
 /// from any part of the hash space spread evenly.
@@ -474,9 +482,412 @@ fn far_ends(prefix: &[[u128; 2]], limits: [u128; 2]) -> Vec<usize> {
     far
 }
 
+/// Bases of one profile key, a canonical k-mer.
+const KEY_BASES: u32 = 21;
+/// Hashes of the bottom sketch of a whole sample, which scores its pairs.
+const SAMPLE_HASHES: usize = 1_024;
+/// Smallest hashes of a sample that find its neighbours.
+const SAMPLE_PROBES: usize = 128;
+/// Hashes of the bottom sketch of a single record.
+const RECORD_HASHES: usize = 256;
+/// A record keeps as witnesses its k-mer hashes below this, one in 256 wherever they lie, so a
+/// cassette of 2 kb inside a long plasmid still shares several with its other carriers.
+const WITNESS_LIMIT: u64 = u64::MAX / 256;
+/// Bases one witness stands for, and bases of one witness window as a power of two.
+const WITNESS_BASES: u64 = 256;
+const WINDOW_BITS: u32 = 10;
+/// Seed windows of the default sample and singleton builds, with about 2 / (w + 1) seed
+/// locations per k-mer.
+const SAMPLE_WINDOW: u64 = 90;
+const RECORD_WINDOW: u64 = 8;
+/// Predicted index bytes per seed location and per contig, beside two bits per base.
+const LOCATION_BYTES: u64 = 4;
+const CONTIG_BYTES: u64 = 16;
 /// Bases and entries of one group of records at most: the caps of one pack of a build.
 pub(crate) const GROUP_BASES: u64 = 32_000_000;
 pub(crate) const GROUP_ENTRIES: u64 = 1_024;
+/// Bytes of records that are profiled at once.
+const ROUND_BYTES: usize = 64 << 20;
+
+/// What a plan knows of one entry, from its sequence alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Profile {
+    pub(crate) bases: u64,
+    pub(crate) contigs: u64,
+    /// Canonical k-mers of A, C, G and T only.
+    pub(crate) kmers: u64,
+    /// Digest of the content, the same under any names and record order.
+    pub(crate) digest: u64,
+    /// Bottom sketch of the k-mer hashes, ascending.
+    pub(crate) sketch: Vec<u64>,
+    /// Witnesses of a record, ascending, and the window of the first place of each.
+    pub(crate) witnesses: Vec<u64>,
+    pub(crate) windows: Vec<u32>,
+}
+
+impl Profile {
+    /// Predicted index bytes and seed locations of the entry in a build with seed windows of
+    /// `window` k-mers.
+    pub(crate) fn load(&self, window: u64) -> Load {
+        let locations = self.kmers * 2 / (window + 1);
+        let sequence = self.bases.div_ceil(4) + self.contigs * CONTIG_BYTES;
+        [sequence + locations * LOCATION_BYTES, locations]
+    }
+}
+
+/// Builds the profile of one entry from its records, one after another.
+pub(crate) struct Profiler {
+    profile: Profile,
+    capacity: usize,
+    found: Option<Vec<(u64, u32)>>,
+}
+
+impl Profiler {
+    /// A profiler of a whole sample, or of a record with witnesses.
+    pub(crate) fn new(records: bool) -> Self {
+        Self {
+            profile: Profile::default(),
+            capacity: if records {
+                RECORD_HASHES
+            } else {
+                SAMPLE_HASHES
+            },
+            found: records.then(Vec::new),
+        }
+    }
+
+    /// Adds the k-mers of one record; a byte other than A, C, G or T breaks k-mers.
+    pub(crate) fn add(&mut self, sequence: &[u8]) {
+        let mask = (1u64 << (2 * KEY_BASES)) - 1;
+        let (mut forward, mut reverse, mut valid) = (0u64, 0u64, 0u32);
+        let (mut sum, mut other) = (0u64, 0u64);
+        let offset = self.profile.bases;
+        let mut limit = self.threshold();
+        for (at, &byte) in sequence.iter().enumerate() {
+            let Some(code) = base_code(byte) else {
+                (valid, other) = (0, other + 1);
+                continue;
+            };
+            let code = u64::from(code);
+            forward = ((forward << 2) | code) & mask;
+            reverse = (reverse >> 2) | ((3 - code) << (2 * (KEY_BASES - 1)));
+            valid += 1;
+            if valid < KEY_BASES {
+                continue;
+            }
+            let hash = mix_key(forward.min(reverse));
+            self.profile.kmers += 1;
+            sum = sum.wrapping_add(hash);
+            if hash < limit {
+                let sketch = &mut self.profile.sketch;
+                if let Err(place) = sketch.binary_search(&hash) {
+                    sketch.insert(place, hash);
+                    sketch.truncate(self.capacity);
+                    limit = self.threshold();
+                }
+            }
+            if let Some(found) = &mut self.found
+                && hash < WITNESS_LIMIT
+            {
+                let start = offset + at as u64 + 1 - u64::from(KEY_BASES);
+                found.push((hash, (start >> WINDOW_BITS) as u32));
+            }
+        }
+        let length = sequence.len() as u64;
+        let record = mix_key(sum ^ mix_key(length) ^ mix_key(other).rotate_left(17));
+        self.profile.digest = self.profile.digest.wrapping_add(mix_key(record));
+        self.profile.bases += length;
+        self.profile.contigs += 1;
+    }
+
+    /// Hashes below this may enter the sketch.
+    fn threshold(&self) -> u64 {
+        match self.profile.sketch.len() < self.capacity {
+            true => u64::MAX,
+            false => self.profile.sketch[self.capacity - 1],
+        }
+    }
+
+    /// The profile. A record without witnesses keeps its smallest hash as one, which finds
+    /// equal copies but no containment.
+    pub(crate) fn finish(mut self) -> Profile {
+        if let Some(mut found) = self.found.take() {
+            found.sort_unstable();
+            found.dedup_by_key(|&mut (hash, _)| hash);
+            if let (true, Some(&least)) = (found.is_empty(), self.profile.sketch.first()) {
+                found.push((least, 0));
+            }
+            (self.profile.witnesses, self.profile.windows) = found.into_iter().unzip();
+        }
+        self.profile.digest = mix_key(self.profile.digest ^ self.profile.bases);
+        self.profile
+    }
+}
+
+/// Where a planned entry comes from: its input file, and for records its place and name there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub file: usize,
+    pub record: usize,
+    pub name: String,
+}
+
+/// Profiles the inputs, each file an entry, or with `records` each record, read in rounds.
+pub(crate) fn profile_inputs(
+    paths: &[PathBuf],
+    records: bool,
+) -> Result<Vec<(Source, Profile)>, IndexError> {
+    if !records {
+        return (paths.par_iter().enumerate())
+            .map(|(file, path)| {
+                let mut profiler = Profiler::new(false);
+                read_records(path, |_, sequence| {
+                    profiler.add(sequence);
+                    Ok(())
+                })?;
+                let name = String::new();
+                Ok((
+                    Source {
+                        file,
+                        record: 0,
+                        name,
+                    },
+                    profiler.finish(),
+                ))
+            })
+            .collect();
+    }
+    let mut profiled = Vec::new();
+    let (mut round, mut bytes) = (Vec::new(), 0usize);
+    let run = |round: &mut Vec<(Source, Vec<u8>)>, profiled: &mut Vec<(Source, Profile)>| {
+        let done: Vec<_> = (round.par_drain(..))
+            .map(|(source, sequence)| {
+                let mut profiler = Profiler::new(true);
+                profiler.add(&sequence);
+                (source, profiler.finish())
+            })
+            .collect();
+        profiled.extend(done);
+    };
+    for (file, path) in paths.iter().enumerate() {
+        let mut record = 0;
+        read_records(path, |name, sequence| {
+            let name = String::from_utf8_lossy(name).into_owned();
+            round.push((Source { file, record, name }, sequence.to_vec()));
+            (record, bytes) = (record + 1, bytes + sequence.len());
+            if bytes >= ROUND_BYTES {
+                bytes = 0;
+                run(&mut round, &mut profiled);
+            }
+            Ok(())
+        })?;
+    }
+    run(&mut round, &mut profiled);
+    Ok(profiled)
+}
+
+/// Calls `visit(name, sequence)` for every record of a FASTA or FASTQ file.
+fn read_records(
+    path: &Path,
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), IndexError>,
+) -> Result<(), IndexError> {
+    let failed =
+        |error: &dyn std::fmt::Display| IndexError::Input(format!("{}: {error}", path.display()));
+    let mut reader = match needletail::parse_fastx_file(path) {
+        Ok(reader) => reader,
+        Err(error) if error.kind == needletail::errors::ParseErrorKind::EmptyFile => {
+            return Ok(());
+        }
+        Err(error) => return Err(failed(&error)),
+    };
+    while let Some(record) = reader.next() {
+        let record = record.map_err(|error| failed(&error))?;
+        let name = record.id().split(u8::is_ascii_whitespace).next();
+        visit(name.unwrap_or_default(), &record.seq())?;
+    }
+    Ok(())
+}
+
+/// How a plan splits its entries: into this many shards, or into shards of at most this many
+/// predicted bytes each, as few as the order allows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartitionSplit {
+    Shards(usize),
+    Bytes(u64),
+}
+
+/// The plan of profiled entries: their order, the link of each to the entries before it, their
+/// loads, and the shards as ranges of the order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShardPlan {
+    /// Entries, by their place in the input, in planned order.
+    pub(crate) order: Vec<u32>,
+    /// Score that placed each entry after the ones before it; zero starts a group.
+    pub(crate) links: Vec<u64>,
+    pub(crate) loads: Vec<Load>,
+    pub(crate) shards: Vec<Range<usize>>,
+    /// Pairs of related entries that the plan found.
+    pub(crate) edges: usize,
+}
+
+/// Plans `profiles`, of records or whole samples: entries rank by content digest, related ones
+/// grow groups together, and a minimax cut on bytes and seed locations makes the shards.
+pub(crate) fn plan_profiles(
+    profiles: &[Profile],
+    records: bool,
+    split: PartitionSplit,
+) -> Result<ShardPlan, IndexError> {
+    let entries = profiles.len();
+    if entries == 0 {
+        return Err(IndexError::Input("the inputs hold no entries".into()));
+    }
+    if entries > MAX_OWNERS {
+        return Err(IndexError::Input(format!(
+            "a plan holds at most {MAX_OWNERS} entries"
+        )));
+    }
+    let mut by_rank: Vec<u32> = (0..entries as u32).collect();
+    by_rank.sort_unstable_by_key(|&entry| (profiles[entry as usize].digest, entry));
+    let ranked = |rank: usize| &profiles[by_rank[rank] as usize];
+    let keys_of = |rank: usize| {
+        let profile = ranked(rank);
+        match records {
+            true => &profile.witnesses[..],
+            false => &profile.sketch[..SAMPLE_PROBES.min(profile.sketch.len())],
+        }
+    };
+    let windows_of = |rank: usize| records.then(|| &ranked(rank).windows[..]);
+    let capacity = if records {
+        RECORD_HASHES
+    } else {
+        SAMPLE_HASHES
+    };
+    let score = |low: u32, high: u32| {
+        pair_score(
+            ranked(low as usize),
+            ranked(high as usize),
+            records,
+            capacity,
+        )
+    };
+    let links = link_owners(entries, keys_of, windows_of, score);
+    let window = if records {
+        RECORD_WINDOW
+    } else {
+        SAMPLE_WINDOW
+    };
+    let ranked_loads: Vec<Load> = (0..entries).map(|rank| ranked(rank).load(window)).collect();
+    let (count, caps) = match split {
+        PartitionSplit::Shards(count) if count == 0 || count > entries => {
+            return Err(IndexError::Input(format!(
+                "the shard count must be 1 to {entries}, the entries of the inputs"
+            )));
+        }
+        PartitionSplit::Bytes(0) => {
+            return Err(IndexError::Input(
+                "the shard bytes must be at least 1".into(),
+            ));
+        }
+        PartitionSplit::Shards(count) => (count, [u64::MAX; 2]),
+        PartitionSplit::Bytes(bytes) => {
+            let total: u64 = ranked_loads.iter().map(|load| load[0]).sum();
+            (total.div_ceil(bytes).max(1) as usize, [bytes, u64::MAX])
+        }
+    };
+    // Groups stay well below a shard, so cuts can fall between them.
+    let total_bases: u64 = profiles.iter().map(|profile| profile.bases).sum();
+    let mut group_bases = (total_bases / (4 * count as u64)).max(1);
+    if records {
+        group_bases = group_bases.min(GROUP_BASES);
+    }
+    let caps_of = GroupCaps {
+        bases: group_bases,
+        entries: GROUP_ENTRIES,
+    };
+    let sizes: Vec<(u64, u64)> = (0..entries).map(|rank| (ranked(rank).bases, 1)).collect();
+    let grown = grow_groups(&links, &sizes, 0..entries as u32, caps_of);
+    let order: Vec<u32> = grown
+        .iter()
+        .map(|&(rank, _)| by_rank[rank as usize])
+        .collect();
+    let chain: Vec<u64> = grown.iter().map(|&(_, link)| link).collect();
+    let loads: Vec<Load> = (grown.iter())
+        .map(|&(rank, _)| ranked_loads[rank as usize])
+        .collect();
+    let count = match split {
+        PartitionSplit::Shards(_) => count,
+        PartitionSplit::Bytes(bytes) => greedy_shards(&loads, bytes),
+    };
+    let shards = balanced_cut(&loads, &chain, count.min(entries), caps);
+    Ok(ShardPlan {
+        order,
+        links: chain,
+        loads,
+        shards,
+        edges: links.edges.len() / 2,
+    })
+}
+
+/// Shards that entries with `loads`, in order, need at `bytes` predicted bytes each; a larger
+/// entry takes one alone.
+fn greedy_shards(loads: &[Load], bytes: u64) -> usize {
+    let (mut count, mut held) = (0, None::<u64>);
+    for load in loads {
+        held = match held {
+            Some(sum) if sum + load[0] <= bytes => Some(sum + load[0]),
+            _ => {
+                count += 1;
+                Some(load[0])
+            }
+        };
+    }
+    count
+}
+
+/// How much storing two entries together saves, as estimated shared bases weighted by how they
+/// overlap: by Jaccard for samples, so reciprocal neighbours come first, and by the containment
+/// `C = I / min(a, b)` for records, with the bases their shared witnesses span.
+fn pair_score(a: &Profile, b: &Profile, records: bool, capacity: usize) -> u64 {
+    let overlap = sketch_overlap(a, b, capacity);
+    let weigh = |bases: u64, share: u64| (u128::from(bases) * u128::from(share)) >> 16;
+    if !records {
+        return overlap.map_or(0, |found| weigh(found.shared, found.jaccard) as u64);
+    }
+    let (shared, high) = overlap.map_or((0, 0), |found| (found.shared, found.high));
+    let saved = shared.max(local_overlap(a, b));
+    weigh(saved, SCORE_ONE + high) as u64
+}
+
+/// What two bottom sketches share below their common threshold: the estimated shared bases, and
+/// their Jaccard index and larger containment in `SCORE_ONE` units.
+struct Overlap {
+    shared: u64,
+    jaccard: u64,
+    high: u64,
+}
+
+fn sketch_overlap(a: &Profile, b: &Profile, capacity: usize) -> Option<Overlap> {
+    let threshold = |sketch: &[u64]| match sketch.len() < capacity {
+        true => u64::MAX,
+        false => sketch[capacity - 1],
+    };
+    let below = threshold(&a.sketch).min(threshold(&b.sketch));
+    let within = |sketch: &[u64]| sketch.partition_point(|&hash| hash <= below) as u64;
+    let (left, right) = (within(&a.sketch), within(&b.sketch));
+    let shared = shared_count(&a.sketch[..left as usize], &b.sketch[..right as usize]);
+    if shared < MIN_SHARED {
+        return None;
+    }
+    let bases = |profile: &Profile, held: u64| {
+        (u128::from(profile.bases) * u128::from(shared) / u128::from(held)) as u64
+    };
+    Some(Overlap {
+        shared: bases(a, left).min(bases(b, right)),
+        jaccard: shared * SCORE_ONE / (left + right - shared),
+        high: shared * SCORE_ONE / left.min(right),
+    })
+}
+
 /// Hashes two ascending lists share.
 pub(crate) fn shared_count(a: &[u64], b: &[u64]) -> u64 {
     let (mut left, mut right, mut shared) = (0, 0, 0);
@@ -488,6 +899,37 @@ pub(crate) fn shared_count(a: &[u64], b: &[u64]) -> u64 {
         }
     }
     shared
+}
+
+/// Bases that the shared witnesses of two records span: their count times the bases of one,
+/// at most the distinct windows they lie in on either side, at most either record. One shared
+/// cassette counts once however often it repeats.
+fn local_overlap(a: &Profile, b: &Profile) -> u64 {
+    let (mut left, mut right) = (0, 0);
+    let (mut in_a, mut in_b) = (Vec::new(), Vec::new());
+    while left < a.witnesses.len() && right < b.witnesses.len() {
+        match a.witnesses[left].cmp(&b.witnesses[right]) {
+            std::cmp::Ordering::Less => left += 1,
+            std::cmp::Ordering::Greater => right += 1,
+            std::cmp::Ordering::Equal => {
+                in_a.push(a.windows[left]);
+                in_b.push(b.windows[right]);
+                (left, right) = (left + 1, right + 1);
+            }
+        }
+    }
+    let shared = in_a.len() as u64;
+    if shared < MIN_SHARED {
+        return 0;
+    }
+    let distinct = |windows: &mut Vec<u32>| {
+        windows.sort_unstable();
+        windows.dedup();
+        windows.len() as u64
+    };
+    let covered = distinct(&mut in_a).min(distinct(&mut in_b));
+    let spanned = (shared * WITNESS_BASES).min(covered << WINDOW_BITS);
+    spanned.min(a.bases).min(b.bases)
 }
 
 #[cfg(test)]
