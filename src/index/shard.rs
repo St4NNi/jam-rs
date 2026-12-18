@@ -44,6 +44,8 @@ pub struct ContigTables {
     pages: std::sync::Mutex<Vec<super::seed_file::PageCache>>,
     /// Shards opened with the tables so far, which number them.
     shards: AtomicU64,
+    /// The open cluster and slot pack directories of all these shards, within `PACK_BYTES`.
+    packs: Arc<PackPool>,
 }
 
 impl ContigTables {
@@ -55,6 +57,7 @@ impl ContigTables {
             raising: Arc::default(),
             pages: std::sync::Mutex::default(),
             shards: AtomicU64::new(0),
+            packs: Arc::new(PackPool::new(PACK_BYTES)),
         }
     }
 
@@ -169,92 +172,169 @@ fn table_weight(table: &KeptTable) -> usize {
             .map_or(0, |map| map.memory_bytes())
 }
 
-/// Bytes of open slot pack directories that a shard keeps for its mixed samples; past them the
-/// least used close, so a shard of many packs never holds a directory each for its lifetime.
-const PACK_BYTES: usize = 256 << 20;
+/// Bytes of open cluster and slot pack directories that all shards opened with one set of
+/// tables keep together, as do all shards opened without; past them the least used close and
+/// open again on use. A directory larger than this is shared only while a reader holds it.
+pub(crate) const PACK_BYTES: usize = 256 << 20;
 
-/// Metadata, stable decoded-cache key and singleflight handle for one slot pack.
+/// Open directories of clusters and slot packs, keyed by the process-unique id of each pack and
+/// weighted by `pack_weight`, within one budget in bytes. One cache shard, so a directory up to
+/// the whole budget is kept.
+pub(crate) struct PackPool {
+    open: foyer::Cache<u64, (Arc<ClusterSequence>, usize)>,
+    bytes: usize,
+}
+
+impl PackPool {
+    fn new(bytes: usize) -> Self {
+        let open = foyer::CacheBuilder::new(bytes.max(1))
+            .with_shards(1)
+            .with_weighter(|_: &u64, open: &(Arc<ClusterSequence>, usize)| open.1)
+            .build();
+        Self { open, bytes }
+    }
+
+    /// The pool of all shards opened without contig tables.
+    fn shared() -> Arc<Self> {
+        static SHARED: OnceLock<Arc<PackPool>> = OnceLock::new();
+        SHARED
+            .get_or_init(|| Arc::new(Self::new(PACK_BYTES)))
+            .clone()
+    }
+
+    fn get(&self, id: u64) -> Option<Arc<ClusterSequence>> {
+        self.open.get(&id).map(|open| open.value().0.clone())
+    }
+
+    /// Keeps `pack` if its `weight` fits the budget; the cache would hold a larger one anyway.
+    fn keep(&self, id: u64, pack: &Arc<ClusterSequence>, weight: usize) {
+        if weight <= self.bytes {
+            self.open.insert(id, (pack.clone(), weight));
+        }
+    }
+
+    /// The bytes of the kept directories.
+    #[cfg(test)]
+    fn usage(&self) -> usize {
+        self.open.usage()
+    }
+}
+
+/// The bytes that an open cluster or slot pack holds, charged to its pool: a conservative bound
+/// of its contig tables, its decoded directory at eight times its stored size, and 64 bytes for
+/// each entry.
+fn pack_weight(pack: &ClusterSequence, record: &ClusterRecord) -> usize {
+    let tables = (0..pack.entry_count()).filter_map(|entry| pack.table(entry).ok());
+    let tables: usize = tables.map(|table| table.memory_bytes()).sum();
+    // wired to ClusterSequence::resident_bytes on merge
+    tables + 8 * record.meta_bytes as usize + 64 * record.entries as usize + 4_096
+}
+
+/// Metadata, decoded-cache key and singleflight handle for one cluster or slot pack. The key is
+/// the process-unique id of its first open, which every reopen keeps, so cached tiles stay valid.
 struct PackSlot {
     record: ClusterRecord,
-    id: u64,
+    id: OnceLock<u64>,
     opening: Mutex<()>,
     live: Mutex<Weak<ClusterSequence>>,
 }
 
-/// The slot packs that the mixed samples of a shard name, opened on use and kept within
-/// `PACK_BYTES`, with the source of each sequence file once a sample needed it.
+impl PackSlot {
+    fn new(record: &ClusterRecord) -> Self {
+        Self {
+            record: record.clone(),
+            id: OnceLock::new(),
+            opening: Mutex::new(()),
+            live: Mutex::new(Weak::new()),
+        }
+    }
+
+    /// The pack if `pool` keeps it.
+    fn kept(&self, pool: &PackPool) -> Option<Arc<ClusterSequence>> {
+        pool.get(*self.id.get()?)
+    }
+
+    /// The open pack: kept in `pool`, still held by a reader, or else opened by `open` with the
+    /// id of the slot, none at first, by the first thread that asks while the others wait for
+    /// it. A failed open keeps nothing, so the next ask tries again.
+    fn get_or_open(
+        &self,
+        pool: &PackPool,
+        open: impl FnOnce(&ClusterRecord, Option<u64>) -> Result<ClusterSequence, IndexError>,
+    ) -> Result<Arc<ClusterSequence>, IndexError> {
+        if let Some(pack) = self.kept(pool) {
+            return Ok(pack);
+        }
+        let _opening = lock(&self.opening);
+        if let Some(pack) = self.kept(pool) {
+            return Ok(pack);
+        }
+        let pack = match lock(&self.live).upgrade() {
+            Some(pack) => pack,
+            None => Arc::new(open(&self.record, self.id.get().copied())?),
+        };
+        let id = *self.id.get_or_init(|| pack.id());
+        *lock(&self.live) = Arc::downgrade(&pack);
+        pool.keep(id, &pack, pack_weight(&pack, &self.record));
+        Ok(pack)
+    }
+}
+
+/// Opens the cluster of `record` in its sequence file `file` under `id`, or under a fresh id at
+/// its first open.
+fn open_slot(
+    file: Arc<dyn ReadAt>,
+    record: &ClusterRecord,
+    id: Option<u64>,
+) -> Result<ClusterSequence, IndexError> {
+    match id {
+        Some(id) => open_cluster_id(file, record, id),
+        None => open_cluster(file, record),
+    }
+}
+
+/// The slot packs that the mixed samples of a shard name, opened on use and kept in the pool of
+/// the shard, with the source of each sequence file once a sample needed it.
 pub(crate) struct SlotPacks {
-    records: crate::FastMap<u32, PackSlot>,
+    clusters: Arc<[PackSlot]>,
     sources: Vec<OnceLock<Arc<dyn ReadAt>>>,
-    open: foyer::Cache<u32, (Arc<ClusterSequence>, usize)>,
-    /// Bytes of one cache shard: a larger directory is never kept, as the cache would hold it.
-    shard_bytes: usize,
+    pool: Arc<PackPool>,
 }
 
 impl SlotPacks {
-    /// The packs that the mixed samples of `manifest` name, kept open within `bytes`; none
+    /// The packs of the mixed samples of `manifest` among its `clusters`, kept in `pool`; none
     /// without mixed samples.
-    fn new(manifest: &Manifest, bytes: usize) -> Option<Self> {
-        let mut records = crate::FastMap::default();
+    fn new(manifest: &Manifest, clusters: &Arc<[PackSlot]>, pool: &Arc<PackPool>) -> Option<Self> {
         let named = (manifest.entries.iter()).filter_map(|entry| entry.mixed.as_deref());
-        for &cluster in named.flat_map(|mixed| &mixed.packs) {
-            let record = manifest.clusters.get(cluster as usize)?;
-            records.entry(cluster).or_insert_with(|| PackSlot {
-                record: record.clone(),
-                id: ClusterSequence::next_id(),
-                opening: Mutex::new(()),
-                live: Mutex::new(Weak::new()),
-            });
-        }
-        let shards = if bytes >= 4 << 20 { 4 } else { 1 };
-        let open = foyer::CacheBuilder::new(bytes.max(1))
-            .with_shards(shards)
-            .with_weighter(|_: &u32, open: &(Arc<ClusterSequence>, usize)| open.1)
-            .build();
+        let mut packs = named.flat_map(|mixed| &mixed.packs).peekable();
+        packs.peek()?;
         let sources = (0..manifest.sequence_files.len()).map(|_| OnceLock::new());
-        (!records.is_empty()).then(|| Self {
-            records,
+        Some(Self {
+            clusters: clusters.clone(),
             sources: sources.collect(),
-            open,
-            shard_bytes: bytes / shards,
+            pool: pool.clone(),
         })
+    }
+
+    /// The slot of `cluster`, which a mixed sample names.
+    fn slot(&self, cluster: u32) -> Result<&PackSlot, IndexError> {
+        (self.clusters.get(cluster as usize))
+            .ok_or_else(|| IndexError::format("the manifest names no such slot pack"))
     }
 }
 
 impl PackOpener for SlotPacks {
     fn open_pack(&self, cluster: u32) -> Result<Arc<ClusterSequence>, IndexError> {
-        if let Some(open) = self.open.get(&cluster) {
-            return Ok(open.value().0.clone());
-        }
         let wrong = || IndexError::format("the manifest names no such slot pack");
-        let slot = self.records.get(&cluster).ok_or_else(wrong)?;
-        let _opening = lock(&slot.opening);
-        if let Some(open) = self.open.get(&cluster) {
-            return Ok(open.value().0.clone());
-        }
-        let weight =
-            2 * slot.record.meta_bytes as usize + 48 * slot.record.entries as usize + 4_096;
-        if let Some(pack) = lock(&slot.live).upgrade() {
-            if weight <= self.shard_bytes {
-                self.open.insert(cluster, (pack.clone(), weight));
-            }
-            return Ok(pack);
-        }
-        let source = (self.sources.get(slot.record.file)).and_then(OnceLock::get);
-        let pack = open_cluster_id(source.ok_or_else(wrong)?.clone(), &slot.record, slot.id)?;
-        if !pack.slot_pack() {
-            return Err(wrong());
-        }
-        let pack = Arc::new(pack);
-        *lock(&slot.live) = Arc::downgrade(&pack);
-        if weight <= self.shard_bytes {
-            self.open.insert(cluster, (pack.clone(), weight));
-        }
-        Ok(pack)
+        self.slot(cluster)?.get_or_open(&self.pool, |record, id| {
+            let source = (self.sources.get(record.file)).and_then(OnceLock::get);
+            let pack = open_slot(source.ok_or_else(wrong)?.clone(), record, id)?;
+            pack.slot_pack().then_some(pack).ok_or_else(wrong)
+        })
     }
 
     fn open_already(&self, cluster: u32) -> Option<Arc<ClusterSequence>> {
-        self.open.get(&cluster).map(|open| open.value().0.clone())
+        self.slot(cluster).ok()?.kept(&self.pool)
     }
 }
 
@@ -347,8 +427,10 @@ pub struct Shard {
     tables: Option<Arc<ContigTables>>,
     /// The number of the shard in `tables`.
     number: u64,
-    /// Each cluster once opened, shared by all its entries.
-    clusters: Vec<OnceSlot<Arc<ClusterSequence>>>,
+    /// Each cluster and slot pack, opened on use and shared by all its entries.
+    clusters: Arc<[PackSlot]>,
+    /// The open directories that this shard keeps with others.
+    pool: Arc<PackPool>,
     /// The slot packs of the mixed samples, if there are any.
     packs: Option<Arc<SlotPacks>>,
 }
@@ -437,9 +519,7 @@ impl Shard {
         } else if !files.is_remote() && (!options.network_only || files.on_ceph) {
             seeds.cache_pages(options.ram_budget.saturating_sub(load.ram_bytes));
         }
-        let clusters = (0..manifest.clusters.len())
-            .map(|_| OnceSlot::default())
-            .collect();
+        let clusters: Arc<[PackSlot]> = manifest.clusters.iter().map(PackSlot::new).collect();
         // Only whole-file anonymous copies are immutable. Neither tmpfs nor a file mmap qualifies.
         let mut verified = vec![None; manifest.sequence_files.len()];
         for &index in &files.load_plan().sequences {
@@ -448,7 +528,8 @@ impl Shard {
                 .div_ceil(packed::BLOCK_BYTES);
             verified[index] = Some((0..count).map(|_| AtomicU16::new(0)).collect());
         }
-        let packs = SlotPacks::new(manifest, PACK_BYTES).map(Arc::new);
+        let pool = (options.tables.as_ref()).map_or_else(PackPool::shared, |t| t.packs.clone());
+        let packs = SlotPacks::new(manifest, &clusters, &pool).map(Arc::new);
         Ok(Self {
             verified,
             files,
@@ -459,6 +540,7 @@ impl Shard {
             tables: options.tables.clone(),
             number: (options.tables.as_ref()).map_or(0, |tables| tables.shard_number()),
             clusters,
+            pool,
             packs,
         })
     }
@@ -557,7 +639,7 @@ impl Shard {
     /// Opens the packed sequence of an entry (stage 3) with its contig table.
     pub fn packed(&self, entry: u32) -> Result<PackedSequence, IndexError> {
         if let Some((cluster, local)) = self.cluster_member(entry)? {
-            return PackedSequence::from_cluster(cluster.clone(), local);
+            return PackedSequence::from_cluster(cluster, local);
         }
         let (record, sequence) = self.stored_record(entry)?;
         let file = self.files.sequence(sequence.file)?;
@@ -947,11 +1029,11 @@ impl Shard {
     }
 
     /// The open cluster that stores an entry and the entry there, if a cluster stores it. The
-    /// cluster is opened at its first use and checked against the manifest record of the entry.
+    /// cluster is opened on use and checked against the manifest record of the entry.
     fn cluster_member(
         &self,
         entry: u32,
-    ) -> Result<Option<(&Arc<ClusterSequence>, usize)>, IndexError> {
+    ) -> Result<Option<(Arc<ClusterSequence>, usize)>, IndexError> {
         let record =
             (self.manifest().entries.get(entry as usize)).ok_or(IndexError::NoEntry(entry))?;
         let Some(at) = record.cluster else {
@@ -968,16 +1050,12 @@ impl Shard {
         Ok(Some((cluster, at.local as usize)))
     }
 
-    /// Cluster `index`, opened once by the first thread that asks for it.
-    fn cluster(&self, index: u32) -> Result<&Arc<ClusterSequence>, IndexError> {
+    /// Cluster `index`, from the pool of the shard or opened by the first thread that asks.
+    fn cluster(&self, index: u32) -> Result<Arc<ClusterSequence>, IndexError> {
         let slot = (self.clusters.get(index as usize))
             .ok_or_else(|| IndexError::format("the manifest names no such cluster"))?;
-        slot.get_or_open(|| {
-            let record = &self.manifest().clusters[index as usize];
-            Ok(Arc::new(open_cluster(
-                self.files.sequence(record.file)?,
-                record,
-            )?))
+        slot.get_or_open(&self.pool, |record, id| {
+            open_slot(self.files.sequence(record.file)?, record, id)
         })
     }
 
@@ -1006,8 +1084,8 @@ impl Shard {
     ) -> Result<MixedSample, IndexError> {
         let wrong = || IndexError::format("mixed sample placement");
         let packs = self.packs.as_ref().ok_or_else(wrong)?;
-        for cluster in &mixed.packs {
-            let file = packs.records.get(cluster).ok_or_else(wrong)?.record.file;
+        for &cluster in &mixed.packs {
+            let file = packs.slot(cluster).map_err(|_| wrong())?.record.file;
             let slot = packs.sources.get(file).ok_or_else(wrong)?;
             if slot.get().is_none() {
                 let _ = slot.set(self.files.sequence(file)?);
@@ -1020,38 +1098,6 @@ impl Shard {
             opener: packs.clone(),
             held: Default::default(),
         })
-    }
-}
-
-/// A value opened at its first use. Threads that ask while it opens wait for it instead of
-/// opening it again, as every search thread reaches the same few clusters at once.
-struct OnceSlot<T> {
-    value: OnceLock<T>,
-    opening: Mutex<()>,
-}
-
-impl<T> Default for OnceSlot<T> {
-    fn default() -> Self {
-        Self {
-            value: OnceLock::new(),
-            opening: Mutex::new(()),
-        }
-    }
-}
-
-impl<T> OnceSlot<T> {
-    /// The value, opened by `open` unless another thread opened it. A failed open keeps
-    /// nothing, so the next thread tries again.
-    fn get_or_open<E>(&self, open: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
-        if let Some(value) = self.value.get() {
-            return Ok(value);
-        }
-        let _opening = lock(&self.opening);
-        if let Some(value) = self.value.get() {
-            return Ok(value);
-        }
-        let opened = open()?;
-        Ok(self.value.get_or_init(|| opened))
     }
 }
 
@@ -1177,35 +1223,117 @@ mod tests {
     use super::*;
     use crate::test_support::{random_bases, rng, test_shard};
 
-    /// Threads that ask for a slot at once open it once and share the value; a failed open
-    /// keeps nothing. The opener waits until all threads asked, so each one finds it opening.
+    /// A slot pack file of three variants of 3,000 bases, its record, and its slot bases.
+    fn slot_file() -> (Arc<dyn ReadAt>, ClusterRecord, Vec<Vec<u8>>) {
+        use crate::index::delta::{DeltaOptions, encode_slots};
+        let mut random = rng(0x9a11);
+        let rep = random_bases(&mut random, 3_000);
+        let slots: Vec<Vec<u8>> = (0..3)
+            .map(|_| crate::test_support::with_substitutions(&mut random, &rep, 0.99))
+            .collect();
+        let seeder = crate::seeds::Seeder::new(crate::seeds::SeedScheme::default()).unwrap();
+        let others: Vec<&[u8]> = slots[1..].iter().map(Vec::as_slice).collect();
+        let options = DeltaOptions::default();
+        let encoded = encode_slots(&slots[0], &others[..], &seeder, &options).unwrap();
+        let record = ClusterRecord {
+            file: 0,
+            offset: 0,
+            bytes: encoded.bytes.len() as u64,
+            meta_bytes: 64,
+            entries: 3,
+            sha256: String::new(),
+        };
+        (Arc::new(encoded.bytes), record, slots)
+    }
+
+    /// A source whose reads fail while `failing` is set.
+    struct Flaky(Arc<dyn ReadAt>, AtomicBool);
+
+    impl ReadAt for Flaky {
+        fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+            match self.1.load(Ordering::SeqCst) {
+                true => Err(std::io::Error::other("transient")),
+                false => self.0.read_exact_at(offset, buffer),
+            }
+        }
+
+        fn size(&self) -> u64 {
+            self.0.size()
+        }
+    }
+
+    /// Threads that ask for a pack at once open it once and share it; an open that failed
+    /// keeps nothing, and the next ask opens it. The opener waits until all threads asked.
     #[test]
-    fn slot_opens_once() {
+    fn pack_opens_once() {
         const THREADS: usize = 8;
-        let slot = OnceSlot::default();
-        assert_eq!(slot.get_or_open(|| Err::<u32, _>("failed")), Err("failed"));
+        let (file, record, slots) = slot_file();
+        let flaky = Arc::new(Flaky(file, AtomicBool::new(true)));
+        let (pool, slot) = (PackPool::new(PACK_BYTES), PackSlot::new(&record));
         let (asked, opened) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let values: Vec<u32> = std::thread::scope(|scope| {
+        let open = |record: &ClusterRecord, id| {
+            opened.fetch_add(1, Ordering::SeqCst);
+            while asked.load(Ordering::SeqCst) < THREADS {
+                std::thread::yield_now();
+            }
+            open_slot(flaky.clone(), record, id)
+        };
+        asked.store(THREADS, Ordering::SeqCst);
+        assert!(slot.get_or_open(&pool, open).is_err());
+        assert!(slot.id.get().is_none() && pool.usage() == 0);
+        asked.store(0, Ordering::SeqCst);
+        flaky.1.store(false, Ordering::SeqCst);
+        let packs: Vec<Arc<ClusterSequence>> = std::thread::scope(|scope| {
             let threads: Vec<_> = (0..THREADS)
-                .map(|thread| {
-                    let (slot, asked, opened) = (&slot, &asked, &opened);
-                    scope.spawn(move || {
+                .map(|_| {
+                    scope.spawn(|| {
                         asked.fetch_add(1, Ordering::SeqCst);
-                        let value = slot.get_or_open(|| {
-                            opened.fetch_add(1, Ordering::SeqCst);
-                            while asked.load(Ordering::SeqCst) < THREADS {
-                                std::thread::yield_now();
-                            }
-                            Ok::<_, ()>(thread as u32)
-                        });
-                        *value.unwrap()
+                        slot.get_or_open(&pool, open)
                     })
                 })
                 .collect();
-            threads.into_iter().map(|t| t.join().unwrap()).collect()
+            (threads.into_iter())
+                .map(|thread| thread.join().unwrap().unwrap())
+                .collect()
         });
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
+        assert!(packs.iter().all(|pack| Arc::ptr_eq(pack, &packs[0])));
+        assert_eq!(slot.id.get(), Some(&packs[0].id()));
+        assert!(pool.usage() > 0);
+        let mut out = Vec::new();
+        packs[0].read_slot(2, 0..3_000, &mut out).unwrap();
+        assert!(out == slots[2]);
+    }
+
+    /// A pack that its pool cannot keep stays shared while a reader holds it, and once none
+    /// does it opens again under the id of its first open, which a pool with room then keeps.
+    #[test]
+    fn evicted_pack_reopens() {
+        let (file, record, slots) = slot_file();
+        let (none, slot) = (PackPool::new(1), PackSlot::new(&record));
+        let opened = AtomicUsize::new(0);
+        let open = |record: &ClusterRecord, id| {
+            opened.fetch_add(1, Ordering::SeqCst);
+            open_slot(file.clone(), record, id)
+        };
+        let held = slot.get_or_open(&none, open).unwrap();
+        assert_eq!(none.usage(), 0);
+        let again = slot.get_or_open(&none, open).unwrap();
+        assert!(Arc::ptr_eq(&held, &again));
         assert_eq!(opened.load(Ordering::SeqCst), 1);
-        assert!(values.iter().all(|&value| value == values[0]), "{values:?}");
+        let id = held.id();
+        drop((held, again));
+        let reopened = slot.get_or_open(&none, open).unwrap();
+        assert_eq!((opened.load(Ordering::SeqCst), reopened.id()), (2, id));
+        let mut out = Vec::new();
+        reopened.read_slot(1, 0..3_000, &mut out).unwrap();
+        assert!(out == slots[1]);
+        drop(reopened);
+        let roomy = PackPool::new(PACK_BYTES);
+        drop(slot.get_or_open(&roomy, open).unwrap());
+        assert!(slot.kept(&roomy).is_some_and(|pack| pack.id() == id));
+        assert!(slot.kept(&none).is_none());
+        assert_eq!(opened.load(Ordering::SeqCst), 3);
     }
 
     #[test]
@@ -1560,7 +1688,9 @@ mod tests {
         let cluster = mixed.expect("a mixed sample").packs[0];
         let mut out = Vec::new();
         for budget in [1, PACK_BYTES] {
-            shard.packs = SlotPacks::new(shard.manifest(), budget).map(Arc::new);
+            shard.pool = Arc::new(PackPool::new(budget));
+            let packs = SlotPacks::new(shard.manifest(), &shard.clusters, &shard.pool);
+            shard.packs = packs.map(Arc::new);
             for (id, record) in shard.manifest().entries.iter().enumerate() {
                 let input: usize = record.name.strip_prefix("entry").unwrap().parse().unwrap();
                 let packed = shard.packed(id as u32).unwrap();
@@ -1570,6 +1700,79 @@ mod tests {
             let open = shard.packs.as_ref().unwrap().open_already(cluster);
             assert_eq!(open.is_some(), budget == PACK_BYTES);
         }
+    }
+
+    /// Builds `directory/shard.jam` of three variants of a genome of 20,000 bases, which one
+    /// cluster stores in similarity order, and gives the entries.
+    fn clustered_shard(directory: &Path, seed: u64) -> Vec<Vec<Vec<u8>>> {
+        let mut random = rng(seed);
+        let genome = random_bases(&mut random, 20_000);
+        let entries: Vec<Vec<Vec<u8>>> = (0..3)
+            .map(|_| {
+                let variant = crate::test_support::with_substitutions(&mut random, &genome, 0.995);
+                vec![variant]
+            })
+            .collect();
+        let inputs = crate::test_support::write_entries(directory, &entries);
+        let mut options = crate::test_support::build_options(directory, 2);
+        options.parameters.order = super::super::order::EntryOrder::Similarity;
+        super::super::build_shard(&inputs, &directory.join("shard.jam"), &options).unwrap();
+        entries
+    }
+
+    /// Shards opened with one set of tables keep their open clusters in one pool within one
+    /// budget, as do shards opened without; every read stays exact when a cluster closes.
+    #[test]
+    fn shards_share_packs() {
+        let directories = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let entries: Vec<_> = (directories.iter().zip([0x5a1, 0x5a2]))
+            .map(|(directory, seed)| clustered_shard(directory.path(), seed))
+            .collect();
+        let path = |at: usize| Location::File(directories[at].path().join("shard.jam"));
+        let mut out = Vec::new();
+        let read_all = |shard: &Shard, at: usize, out: &mut Vec<u8>| {
+            assert_eq!(shard.manifest().clusters.len(), 1);
+            for (id, record) in shard.manifest().entries.iter().enumerate() {
+                let input: usize = record.name.strip_prefix("entry").unwrap().parse().unwrap();
+                let packed = shard.packed(id as u32).unwrap();
+                packed.read_bases(0..record.bases, out).unwrap();
+                assert!(*out == entries[at][input][0]);
+            }
+        };
+        let plain: Vec<Shard> = (0..2)
+            .map(|at| Shard::open_with(&path(at), &ShardOptions::default()).unwrap())
+            .collect();
+        assert!(Arc::ptr_eq(&plain[0].pool, &plain[1].pool));
+        let mut weights = Vec::new();
+        for (at, shard) in plain.iter().enumerate() {
+            let pool = PackPool::new(PACK_BYTES);
+            let cluster = shard.clusters[0].get_or_open(&pool, |record, id| {
+                open_slot(shard.files.sequence(record.file)?, record, id)
+            });
+            read_all(shard, at, &mut out);
+            weights.push(pool.usage());
+            drop(cluster);
+        }
+        // Room for the larger cluster, not for both.
+        let budget = weights[0].max(weights[1]) + weights[0].min(weights[1]) / 2;
+        let mut tables = ContigTables::new(64 << 20);
+        tables.packs = Arc::new(PackPool::new(budget));
+        let options = ShardOptions {
+            tables: Some(Arc::new(tables)),
+            ..ShardOptions::default()
+        };
+        let shards: Vec<Shard> = (0..2)
+            .map(|at| Shard::open_with(&path(at), &options).unwrap())
+            .collect();
+        assert!(Arc::ptr_eq(&shards[0].pool, &shards[1].pool));
+        for round in 0..2 {
+            for (at, shard) in shards.iter().enumerate() {
+                read_all(shard, at, &mut out);
+                assert!(shard.pool.usage() <= budget, "round {round}");
+            }
+        }
+        let kept = (shards.iter()).filter(|shard| shard.clusters[0].kept(&shard.pool).is_some());
+        assert_eq!(kept.count(), 1);
     }
 
     #[test]
