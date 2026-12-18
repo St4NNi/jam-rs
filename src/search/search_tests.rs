@@ -6,7 +6,7 @@ use super::align_stage::AlignStageConfig;
 use super::control::{SearchControl, Stopped};
 use super::driver::{BatchParts, SearchConfig, Searcher};
 use super::events::{Completion, DropReason, EntryEvent, SearchStage};
-use super::locate_stage::prefetch_batch;
+use super::locate_stage::{GroupHints, prefetch_batch};
 use super::query::lookups_bytes;
 use crate::align::{Strand, format_cigar};
 use crate::decide::{Fragment, QueryCoverage};
@@ -692,9 +692,14 @@ fn raise_lets_go() {
         &limited,
         (u64::MAX, None),
     ))];
+    // Read hints of a group, which the raise forgets too.
+    let hints = GroupHints::default();
+    let hinted = std::iter::once(0..1_000).collect();
+    assert!(hints.unhinted(&shard, 0, hinted).is_some());
     let parts = BatchParts {
         seeds: &others,
         shared: &other_shared,
+        hints: Some(&hints),
         raising: None,
     };
     assert!(parts.holds_any());
@@ -718,6 +723,7 @@ fn raise_lets_go() {
     assert_eq!(summary.raised.len(), 1);
     assert!(seeds.upgrade().is_none(), "the held seeds are dropped");
     assert!(!later.holds_seeds() && !shared.holds_lookups() && !parts.holds_any());
+    assert!(!hints.holds_any());
     let (_, alone) = search_events(&shard, &later_query, false, &limited, false);
     let (_, after) = searched(&later_query, Some(later), None, BatchParts::default());
     assert_eq!(after, alone);

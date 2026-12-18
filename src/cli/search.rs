@@ -532,6 +532,7 @@ impl<'a> LocalRun<'a> {
         let batch_parts = BatchParts {
             seeds,
             shared: &shared,
+            hints: None,
             #[cfg(test)]
             raising: hooks.raising,
         };
@@ -649,7 +650,9 @@ impl<'a> LocalRun<'a> {
                     let shared = self.shared_bytes_for(sequence, together).iter().sum();
                     query_bytes(length, lookups, self.workers, shared)
                 };
-                group_size(next.iter().map(bytes), self.plan.together)
+                // The read hints of a group come out of the same room.
+                let room = self.plan.together.saturating_sub(BatchParts::HINT_BYTES);
+                group_size(next.iter().map(bytes), room)
             } else {
                 1
             };
@@ -671,7 +674,7 @@ impl<'a> LocalRun<'a> {
                 count,
                 together,
                 &kmers_of,
-                hooks.overflows,
+                hooks,
                 (event_room, kept_bytes, full),
                 sink,
                 &mut incomplete,
@@ -696,6 +699,7 @@ impl<'a> LocalRun<'a> {
 
     /// Searches `count` queries starting at `first` concurrently and streams their buffered
     /// results in order, stopping the group early if kept events overflow or a limit is passed.
+    /// The queries share their read hints in each shard until the group ends, before any retry.
     #[allow(clippy::too_many_arguments)]
     fn search_group(
         &self,
@@ -704,11 +708,17 @@ impl<'a> LocalRun<'a> {
         count: usize,
         together: &SearchConfig,
         kmers_of: &(impl Fn(usize) -> Vec<Option<PreparedKmers>> + Sync),
-        overflows: Option<&AtomicUsize>,
+        hooks: &RunHooks<'_>,
         (event_room, kept_bytes, full): (u64, &AtomicU64, &AtomicBool),
         sink: &mut Sink,
         incomplete: &mut usize,
     ) -> Result<(), GroupEnd> {
+        // A `GroupHints`, so a range that one query hinted is not hinted again by another.
+        let hints = Default::default();
+        let parts = BatchParts {
+            hints: Some(&hints),
+            ..BatchParts::default()
+        };
         let run = |offset: usize| {
             self.active.fetch_add(1, Ordering::Relaxed);
             let index = first + offset;
@@ -724,11 +734,7 @@ impl<'a> LocalRun<'a> {
                     skip_entry: self.skipped(shard, name),
                     ..*together
                 };
-                let parts = (
-                    kmers,
-                    shared[self.first_of[shard]].as_ref(),
-                    BatchParts::default(),
-                );
+                let parts = (kmers, shared[self.first_of[shard]].as_ref(), parts);
                 let searcher = &self.searchers[shard];
                 let summary =
                     search_one(self.args, self.pool, searcher, &config, &query, parts, keep);
@@ -741,11 +747,11 @@ impl<'a> LocalRun<'a> {
             self.active.fetch_sub(1, Ordering::Relaxed);
             results
         };
-        in_order(count, count, run, |offset, results| {
+        let ended = in_order(count, count, run, |offset, results| {
             let index = first + offset;
             let results = results.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             if full.load(Ordering::Relaxed) {
-                if let Some(overflows) = overflows {
+                if let Some(overflows) = hooks.overflows {
                     overflows.fetch_add(1, Ordering::Relaxed);
                 }
                 return Err(GroupEnd::Alone(index));
@@ -758,7 +764,18 @@ impl<'a> LocalRun<'a> {
             }
             self.write_group_query(&batch[index].0, results, sink, incomplete)
                 .map_err(GroupEnd::Failed)
-        })
+        });
+        let counts = hints.counts();
+        if self.args.verbose > 1 {
+            eprintln!(
+                "jam: {count} queries at once hinted {} of {} locator buckets and {} of {} bases",
+                counts.passed_buckets,
+                counts.offered_buckets,
+                counts.passed_bases,
+                counts.offered_bases
+            );
+        }
+        ended
     }
 
     fn write_group_query(
