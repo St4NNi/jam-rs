@@ -208,6 +208,20 @@ impl PackedWriter {
         })
     }
 
+    /// Only the base frames of the contigs added, each block with its CRC-32, as a mixed sample
+    /// stores its own contigs after the metadata of all of them.
+    pub(crate) fn into_frames(mut self) -> Vec<u8> {
+        let data = BLOCK_DATA as usize;
+        self.packed
+            .resize(self.packed.len().next_multiple_of(data), 0);
+        let mut frames = Vec::with_capacity(self.packed.len() / data * BLOCK_BYTES as usize);
+        for block in self.packed.chunks(data) {
+            frames.extend_from_slice(block);
+            frames.extend_from_slice(&crc32fast::hash(block).to_le_bytes());
+        }
+        frames
+    }
+
     /// Adds one byte other than A, C, G or T, extending the last run when it continues it.
     fn push_run(&mut self, byte: u8) {
         if let Some(run) = self.runs.last_mut()

@@ -1504,6 +1504,50 @@ mod tests {
         assert_eq!(crate::storage::lock(pages).usage(), 0);
     }
 
+    /// Slot packs past the budget close and open again on use, while every read stays exact;
+    /// within the budget a read leaves its pack open.
+    #[test]
+    fn slot_packs_bounded() {
+        let mut random = rng(0x5107);
+        let shared: Vec<Vec<u8>> = (0..30).map(|_| random_bases(&mut random, 2_000)).collect();
+        let entries: Vec<Vec<Vec<u8>>> = (0..3)
+            .map(|_| {
+                let mut contigs: Vec<Vec<u8>> = (shared.iter())
+                    .map(|contig| {
+                        crate::test_support::with_substitutions(&mut random, contig, 0.995)
+                    })
+                    .collect();
+                contigs.push(random_bases(&mut random, 270_000));
+                contigs
+            })
+            .collect();
+        let directory = tempfile::tempdir().unwrap();
+        let inputs = crate::test_support::write_entries(directory.path(), &entries);
+        let mut options = crate::test_support::build_options(directory.path(), 2);
+        options.parameters.order = super::super::order::EntryOrder::Similarity;
+        let path = directory.path().join("shard.jam");
+        super::super::build_shard(&inputs, &path, &options).unwrap();
+        let mut shard = Shard::open(&path).unwrap();
+        let mixed = shard
+            .manifest()
+            .entries
+            .iter()
+            .find_map(|e| e.mixed.clone());
+        let cluster = mixed.expect("a mixed sample").packs[0];
+        let mut out = Vec::new();
+        for budget in [1, PACK_BYTES] {
+            shard.packs = SlotPacks::new(shard.manifest(), budget).map(Arc::new);
+            for (id, record) in shard.manifest().entries.iter().enumerate() {
+                let input: usize = record.name.strip_prefix("entry").unwrap().parse().unwrap();
+                let packed = shard.packed(id as u32).unwrap();
+                packed.read_bases(0..record.bases, &mut out).unwrap();
+                assert!(out == entries[input].concat());
+            }
+            let open = shard.packs.as_ref().unwrap().open_already(cluster);
+            assert_eq!(open.is_some(), budget == PACK_BYTES);
+        }
+    }
+
     #[test]
     fn blocks_share_budget() {
         let tables = ContigTables::new(256 << 20);

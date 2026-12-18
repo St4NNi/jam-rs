@@ -3,7 +3,9 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::delta::{ClusterSequence, DeltaOptions, EntryContigs, Members, encode_cluster};
+use super::delta::{
+    ClusterSequence, DeltaOptions, EncodedCluster, EntryContigs, Members, encode_cluster,
+};
 use super::manifest::{ClusterRecord, FileRecord};
 use super::packed::BLOCK_BYTES;
 use super::{AtPath, IndexError};
@@ -170,6 +172,16 @@ pub(crate) fn write_cluster<M: Members + ?Sized>(
     options: &DeltaOptions,
 ) -> Result<ClusterRecord, IndexError> {
     let encoded = encode_cluster(rep, members, seeder, options)?;
+    write_encoded(path, &encoded, members.count() as u32 + 1)
+}
+
+/// Writes an encoded cluster or slot pack of `entries` entries or slots into a new file at
+/// `path`. Gives its record, placed at the start of the file until the chunks are written.
+pub(crate) fn write_encoded(
+    path: &Path,
+    encoded: &EncodedCluster,
+    entries: u32,
+) -> Result<ClusterRecord, IndexError> {
     let mut file = std::fs::File::create_new(path).at(path)?;
     file.write_all(&encoded.bytes).at(path)?;
     Ok(ClusterRecord {
@@ -177,7 +189,7 @@ pub(crate) fn write_cluster<M: Members + ?Sized>(
         offset: 0,
         bytes: encoded.bytes.len() as u64,
         meta_bytes: encoded.stats.directory_bytes,
-        entries: members.count() as u32 + 1,
+        entries,
         sha256: hex::encode(Sha256::digest(&encoded.bytes)),
     })
 }

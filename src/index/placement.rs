@@ -43,7 +43,6 @@ impl Placement {
 
     /// The map of the contigs of `lengths`, each in its slot when it has one; an error when a
     /// pack or slot does not fit a placement.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the contig router writes maps"))]
     pub(crate) fn encode(lengths: &[u64], slots: &[Option<Slot>]) -> Result<Vec<u8>, IndexError> {
         let clustered = slots.iter().flatten().count() as u64;
         let mut bytes = Vec::with_capacity(Self::size(lengths.len() as u64, clustered) as usize);

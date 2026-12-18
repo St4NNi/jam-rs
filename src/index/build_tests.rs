@@ -4,18 +4,23 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::index::delta::{ClusterSequence, encode_cluster};
+use crate::index::packed::{MixedSample, PackOpener};
+use crate::index::shard::checked_table;
 use crate::index::{
     IndexFile, Location, Part, Plan, ReshardOptions, Shard, ShardOptions, Split, reshard, warm,
 };
 use crate::screen::{ScreenConfig, Screener};
 use crate::search::EntryEvent;
 use crate::seeds::reverse_complement;
+use crate::storage::SliceSource;
 use crate::test_support::{
     build_options, no_stop, random_bases, rng, search_config, search_events, with_substitutions,
     write_entries,
 };
 use rand::RngExt;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Genomes of three clonal clusters of ten members and five unrelated genomes, interleaved in
 /// input order, with the entries of each cluster and the four queries of the searches.
@@ -870,4 +875,436 @@ fn chunks_split_packs() {
     keep_pieces(&mut groups, 9, 9);
     assert_eq!(groups.last().unwrap().members, [6, 7, 8]);
     assert_eq!(pieces(&groups), 7);
+}
+
+/// Metagenomes, each a list of contigs: with `shared`, the contigs of 12 of 24 species cut alike
+/// in every sample, with SNPs and strands of its own and a run of N; then unique contigs, one
+/// of 260 kbp, so that no sample is small enough to pack whole.
+fn metagenomes(samples: usize, shared: bool) -> Vec<Vec<Vec<u8>>> {
+    let mut random = rng(0x3e7a);
+    let species: Vec<Vec<Vec<u8>>> = (0..24)
+        .map(|_| {
+            let genome = random_bases(&mut random, 16_000);
+            let mut cuts = vec![0];
+            while *cuts.last().unwrap() < genome.len() {
+                let next = cuts.last().unwrap() + random.random_range(300..4_000);
+                cuts.push(next.min(genome.len()));
+            }
+            (cuts.windows(2))
+                .map(|pair| genome[pair[0]..pair[1]].to_vec())
+                .collect()
+        })
+        .collect();
+    (0..samples)
+        .map(|_| {
+            let mut contigs = Vec::new();
+            for _ in 0..if shared { 12 } else { 0 } {
+                for contig in &species[random.random_range(0..species.len())] {
+                    let variant = with_substitutions(&mut random, contig, 0.995);
+                    contigs.push(match random.random::<bool>() {
+                        true => reverse_complement(&variant),
+                        false => variant,
+                    });
+                }
+            }
+            if let Some(contig) = contigs.first_mut() {
+                contig[100..120].fill(b'N');
+            }
+            for _ in 0..12 {
+                let size = random.random_range(200..6_000);
+                contigs.push(random_bases(&mut random, size));
+            }
+            contigs.push(random_bases(&mut random, 260_000));
+            let last = contigs.last_mut().unwrap();
+            last[50..80].fill(b'N');
+            last[100..110].make_ascii_lowercase();
+            for at in (1..contigs.len()).rev() {
+                contigs.swap(at, random.random_range(0..=at));
+            }
+            contigs
+        })
+        .collect()
+}
+
+/// Checks whole-entry reads and random slices across contigs of every entry of `shard`.
+fn assert_slices(shard: &Shard, entries: &[Vec<Vec<u8>>]) {
+    let mut random = rng(0x3e7b);
+    let mut out = Vec::new();
+    for (id, record) in shard.manifest().entries.iter().enumerate() {
+        let input: usize = record.name.strip_prefix("entry").unwrap().parse().unwrap();
+        let whole: Vec<u8> = entries[input].concat().to_ascii_uppercase();
+        let packed = shard.packed(id as u32).unwrap();
+        packed.read_bases(0..whole.len() as u64, &mut out).unwrap();
+        assert!(out == whole, "{}", record.name);
+        for _ in 0..40 {
+            let start = random.random_range(0..whole.len());
+            let end = random.random_range(start..=whole.len().min(start + 9_000));
+            packed
+                .read_bases(start as u64..end as u64, &mut out)
+                .unwrap();
+            assert!(out == whole[start..end], "{} {start}..{end}", record.name);
+        }
+    }
+}
+
+/// Metagenomes that share species contigs keep their own entries, contig tables, names and
+/// runs, while slot packs store the shared contigs once: the sequence files shrink, reads stay
+/// exact, searches match the input order, and reshards remap the packs that samples name.
+#[test]
+fn metagenome_contigs_shared() {
+    let directory = tempfile::tempdir().unwrap();
+    let entries = metagenomes(8, true);
+    let inputs = write_entries(directory.path(), &entries);
+    let input = built(directory.path(), "input", &inputs, EntryOrder::Input);
+    let similar = built(directory.path(), "similar", &inputs, EntryOrder::Similarity);
+    let bases: usize = entries.iter().flatten().map(Vec::len).sum();
+    let (input_bytes, similar_bytes) = (sequence_bytes(&input), sequence_bytes(&similar));
+    let records = &similar.manifest().entries;
+    let mixed: Vec<&MixedRecord> = records.iter().filter_map(|e| e.mixed.as_deref()).collect();
+    let clustered: u64 = mixed.iter().map(|record| record.clustered).sum();
+    let shared_bases: u64 = (records.iter())
+        .filter_map(|e| Some(e.bases - e.mixed.as_ref()?.local_bases))
+        .sum();
+    let stats = similar.stats();
+    eprintln!(
+        "{bases} bases ({} bytes at 2 bits): jamseq {input_bytes} -> {similar_bytes} bytes \
+         ({:.2}x), {} mixed samples; {clustered} shared contigs of {shared_bases} bases \
+         ({} bytes at 2 bits) in {} packs of {} bytes ({:.2}x)",
+        bases / 4,
+        input_bytes as f64 / similar_bytes as f64,
+        mixed.len(),
+        shared_bases / 4,
+        stats.clusters,
+        stats.delta_bytes,
+        shared_bases as f64 / 4.0 / stats.delta_bytes as f64
+    );
+    assert!(mixed.len() >= 6 && records.iter().all(|e| e.cluster.is_none()));
+    assert!(stats.delta_bytes * 8 < shared_bases, "{stats:?}");
+    assert!(
+        similar_bytes * 5 < input_bytes * 4,
+        "{similar_bytes} {input_bytes}"
+    );
+    similar.verify().unwrap();
+    assert_exact(&[&similar], &entries);
+    assert_slices(&similar, &entries);
+    let mut random = rng(0x3e7c);
+    let queries: Vec<Vec<u8>> = (0..4)
+        .map(|at| {
+            let contig = entries[at]
+                .iter()
+                .max_by_key(|contig| contig.len())
+                .unwrap();
+            let start = random.random_range(0..contig.len() - 600);
+            contig[start..start + 600].to_vec()
+        })
+        .collect();
+    let expected: Vec<_> = (queries.iter())
+        .map(|query| named_events(&[&input], query))
+        .collect();
+    assert!(expected.iter().all(|events| !confirmed(events).is_empty()));
+    for (query, events) in queries.iter().zip(&expected) {
+        assert!(named_events(&[&similar], query) == *events);
+    }
+    let source = directory.path().join("similar.jam");
+    for (parts, copy_sequences) in [(3, false), (2, true)] {
+        let output = directory.path().join(format!("split-{parts}"));
+        let options = ReshardOptions {
+            split: Split::Shards(parts),
+            copy_sequences,
+            threads: 2,
+            temporary_directory: directory.path().to_path_buf(),
+        };
+        let index = reshard(std::slice::from_ref(&source), &output, &options).unwrap();
+        let shards: Vec<Shard> = (index.shards.iter())
+            .map(|record| Shard::open(&output.join(&record.file)).unwrap())
+            .collect();
+        let shards: Vec<&Shard> = shards.iter().collect();
+        for shard in &shards {
+            shard.verify().unwrap();
+            let manifest = shard.manifest();
+            let named = (manifest.entries.iter()).filter_map(|e| e.mixed.as_deref());
+            assert!(
+                named
+                    .flat_map(|m| &m.packs)
+                    .all(|&p| (p as usize) < manifest.clusters.len())
+            );
+            assert_slices(shard, &entries);
+        }
+        assert_exact(&shards, &entries);
+        for (query, events) in queries.iter().zip(&expected) {
+            assert!(named_events(&shards, query) == *events, "{parts} parts");
+        }
+    }
+}
+
+/// Metagenomes that share nothing stay standalone: no pack, no mixed sample, no added byte.
+#[test]
+fn unique_metagenomes_alone() {
+    let directory = tempfile::tempdir().unwrap();
+    let entries = metagenomes(6, false);
+    let inputs = write_entries(directory.path(), &entries);
+    let input = built(directory.path(), "input", &inputs, EntryOrder::Input);
+    let similar = built(directory.path(), "similar", &inputs, EntryOrder::Similarity);
+    let manifest = similar.manifest();
+    assert!(manifest.clusters.is_empty());
+    assert!(
+        manifest
+            .entries
+            .iter()
+            .all(|e| e.mixed.is_none() && e.sequence.is_some())
+    );
+    assert_eq!(similar.stats().packed_bytes, input.stats().packed_bytes);
+    let (input_bytes, similar_bytes) = (sequence_bytes(&input), sequence_bytes(&similar));
+    assert!(similar_bytes.abs_diff(input_bytes) < 4_096);
+    assert_exact(&[&similar], &entries);
+    let pieces = std::fs::read_dir(directory.path()).unwrap();
+    let left = pieces.filter(|e| {
+        e.as_ref()
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("jam-")
+    });
+    assert_eq!(left.count(), 0);
+}
+
+/// Packs that tests hold in memory, counting their opens.
+struct HeldPacks(Vec<Arc<ClusterSequence>>, AtomicUsize);
+
+impl PackOpener for HeldPacks {
+    fn open_pack(&self, cluster: u32) -> Result<Arc<ClusterSequence>, IndexError> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        Ok(self.0[cluster as usize].clone())
+    }
+
+    fn open_already(&self, cluster: u32) -> Option<Arc<ClusterSequence>> {
+        self.0.get(cluster as usize).cloned()
+    }
+}
+
+/// The contigs of a mixed sample and the piece of Pass 1 they came from.
+struct MixedFixture {
+    contigs: Vec<Vec<u8>>,
+    piece: PathBuf,
+    mixed: PathBuf,
+    record: EntryRecord,
+}
+
+impl MixedFixture {
+    /// A sample whose contigs `clustered` lie in one slot pack in that order, the others in its
+    /// own frames, written by `write_mixed` into `directory`.
+    fn new(
+        directory: &Path,
+        contigs: Vec<Vec<u8>>,
+        clustered: &[usize],
+    ) -> (Self, Arc<ClusterSequence>) {
+        let piece = directory.join("piece");
+        let mut writer = PackedWriter::new();
+        for (at, contig) in contigs.iter().enumerate() {
+            writer
+                .add_contig(format!("c{at}").as_bytes(), contig)
+                .unwrap();
+        }
+        let shortest_contig = writer.shortest_contig();
+        let sequence = write_packed(writer, &piece).unwrap();
+        let slots: Vec<Vec<u8>> = clustered
+            .iter()
+            .map(|&contig| contigs[contig].to_ascii_uppercase())
+            .collect();
+        let pack = slot_pack(&slots);
+        let mut placed: Vec<(usize, u32, u32)> = (clustered.iter().enumerate())
+            .map(|(slot, &contig)| (contig, 0, slot as u32))
+            .collect();
+        placed.sort_unstable();
+        let mixed = directory.join("mixed");
+        let record = write_mixed(&piece, &mixed, &placed, &sequence)
+            .unwrap()
+            .unwrap();
+        let record = EntryRecord {
+            name: "sample".into(),
+            contigs: contigs.len() as u64,
+            bases: contigs.iter().map(|c| c.len() as u64).sum(),
+            shortest_contig,
+            seed_locations: 0,
+            sequence: None,
+            cluster: None,
+            mixed: Some(record),
+        };
+        let fixture = Self {
+            contigs,
+            piece,
+            mixed,
+            record,
+        };
+        (fixture, pack)
+    }
+
+    /// The sample opened with `pack` as its only pack, and the opener that counts its opens.
+    fn open(
+        &self,
+        pack: Arc<ClusterSequence>,
+    ) -> Result<(PackedSequence, Arc<HeldPacks>), IndexError> {
+        let mixed = self.record.mixed.as_deref().unwrap();
+        let file: Arc<dyn ReadAt> = Arc::new(LocalFile::open(&self.mixed)?);
+        let (table, names) = checked_table(file.clone(), &self.record, &mixed.sequence)?;
+        let opener = Arc::new(HeldPacks(vec![pack], AtomicUsize::new(0)));
+        let sample = MixedSample {
+            local_bases: mixed.local_bases,
+            placement: names.placement.clone().unwrap(),
+            packs: mixed.packs.clone(),
+            opener: opener.clone(),
+            held: Default::default(),
+        };
+        let source = SliceSource::new(file, mixed.sequence.range())?;
+        let mut packed = PackedSequence::open_checked(Arc::new(source), Arc::new(table), names);
+        packed.mixed = Some(Arc::new(sample));
+        Ok((packed, opener))
+    }
+}
+
+/// The slot pack of these clean sequences, the first the representative.
+fn slot_pack(slots: &[Vec<u8>]) -> Arc<ClusterSequence> {
+    let seeder = Seeder::new(crate::seeds::SeedScheme::default()).unwrap();
+    let others: Vec<&[u8]> = slots[1..].iter().map(Vec::as_slice).collect();
+    let options = DeltaOptions {
+        repeat_rescue: true,
+        ..DeltaOptions::default()
+    };
+    let encoded = encode_slots(&slots[0], &others[..], &seeder, &options).unwrap();
+    Arc::new(ClusterSequence::open(Arc::new(encoded.bytes)).unwrap())
+}
+
+/// Contigs of a sample: a representative, a local one with a run of N, its variant with a run of
+/// N and lower case, an empty one, a long local one across frames and a reversed piece.
+fn fixture_contigs() -> Vec<Vec<u8>> {
+    let mut random = rng(0x3e7d);
+    let rep = random_bases(&mut random, 3_000);
+    let mut local = random_bases(&mut random, 700);
+    local[100..130].fill(b'N');
+    let mut variant = with_substitutions(&mut random, &rep, 0.995);
+    variant[50..60].fill(b'N');
+    variant[200..210].make_ascii_lowercase();
+    let long = random_bases(&mut random, 20_000);
+    let piece = reverse_complement(&rep[500..2_000]);
+    vec![rep, local, variant, Vec::new(), long, piece]
+}
+
+/// A mixed sample reads every contig, slice and name exactly, opens its pack once, lends clean
+/// views and packed windows of its own contigs, and keys exact copies only of clean clustered
+/// windows.
+#[test]
+fn mixed_sample_reads() {
+    let directory = tempfile::tempdir().unwrap();
+    let (fixture, pack) = MixedFixture::new(directory.path(), fixture_contigs(), &[0, 2, 5]);
+    let (packed, opener) = fixture.open(pack).unwrap();
+    let contigs = &fixture.contigs;
+    let mut out = Vec::new();
+    for (contig, bases) in contigs.iter().enumerate() {
+        packed
+            .read(contig, 0..bases.len() as u64, &mut out)
+            .unwrap();
+        assert!(out == bases.to_ascii_uppercase(), "contig {contig}");
+    }
+    let whole = contigs.concat().to_ascii_uppercase();
+    let mut random = rng(0x3e7e);
+    for _ in 0..200 {
+        let start = random.random_range(0..whole.len());
+        let end = random.random_range(start..=whole.len());
+        packed
+            .read_bases(start as u64..end as u64, &mut out)
+            .unwrap();
+        assert!(out == whole[start..end], "{start}..{end}");
+    }
+    let names: Vec<String> = (packed.contigs(0..6).unwrap().into_values())
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(names, ["c0", "c1", "c2", "c3", "c4", "c5"]);
+    assert_eq!(opener.1.load(Ordering::Relaxed), 1);
+    assert!(packed.exact_key(0, &[0..100, 2_000..2_900]).is_some());
+    assert!(
+        packed
+            .exact_key(2, std::slice::from_ref(&(45..70)))
+            .is_none()
+    );
+    assert!(
+        packed
+            .exact_key(1, std::slice::from_ref(&(0..50)))
+            .is_none()
+    );
+    let plain = PackedSequence::open(Arc::new(LocalFile::open(&fixture.piece).unwrap()), {
+        let source = LocalFile::open(&fixture.piece).unwrap();
+        PackedSequence::read_contig_table(&source).unwrap()
+    });
+    for (contig, range) in [(0, 0..64), (2, 300..900), (4, 15_000..16_000), (1, 0..90)] {
+        let hash = |packed: &PackedSequence| packed.packed_window_hash(contig, range.clone());
+        assert_eq!(hash(&packed), hash(&plain), "{contig} {range:?}");
+        assert!(hash(&packed).is_some());
+    }
+    for (contig, range) in [(1, 0..90), (4, 15_000..16_000)] {
+        let expected = &contigs[contig][range.start as usize..range.end as usize];
+        let lent = packed.visit_clean_packed(contig, range.clone(), |view| {
+            let frame = 4 * crate::index::packed::BLOCK_BYTES as usize - 16;
+            (view.first_base_offset..view.first_base_offset + view.len)
+                .map(|at| {
+                    let byte = view.chunks[at / frame][(at % frame) / 4];
+                    b"ACGT"[usize::from((byte >> (2 * (at % 4))) & 3)]
+                })
+                .collect::<Vec<u8>>()
+        });
+        assert_eq!(lent.unwrap().unwrap(), expected);
+    }
+    assert!(
+        packed
+            .visit_clean_packed(0, 0..100, |_| ())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        packed
+            .visit_clean_packed(1, 90..140, |_| ())
+            .unwrap()
+            .is_none()
+    );
+    packed.will_need([(0, &(0..100)), (4, &(0..20_000))]);
+    let span = 15_000..16_000;
+    let batch = packed.batch(4, std::iter::once(&span)).unwrap();
+    batch.read(4, span.clone(), &mut out).unwrap();
+    assert!(out == contigs[4][15_000..16_000]);
+    batch.read(2, 0..3_000, &mut out).unwrap();
+    assert!(out == contigs[2].to_ascii_uppercase());
+}
+
+/// A slot of another length, a pack that is no slot pack and a damaged placement map are all
+/// refused, never read as other bases.
+#[test]
+fn mixed_slots_checked() {
+    let directory = tempfile::tempdir().unwrap();
+    let contigs = fixture_contigs();
+    let (fixture, _) = MixedFixture::new(directory.path(), contigs.clone(), &[0, 2, 5]);
+    let mut shorter = contigs[2].to_ascii_uppercase();
+    shorter.pop();
+    let wrong = slot_pack(&[contigs[0].clone(), shorter, contigs[5].clone()]);
+    let (packed, _) = fixture.open(wrong).unwrap();
+    let mut out = Vec::new();
+    packed.read(0, 0..100, &mut out).unwrap();
+    assert!(matches!(
+        packed.read(2, 0..100, &mut out),
+        Err(IndexError::Format(_))
+    ));
+    let seeder = Seeder::new(crate::seeds::SeedScheme::default()).unwrap();
+    let rep = [(&b"rep"[..], &contigs[0][..])];
+    let whole = encode_cluster(
+        &rep,
+        &[][..] as &[EntryContigs<'_>],
+        &seeder,
+        &DeltaOptions::default(),
+    );
+    let whole = Arc::new(ClusterSequence::open(Arc::new(whole.unwrap().bytes)).unwrap());
+    let (packed, _) = fixture.open(whole).unwrap();
+    assert!(packed.read(0, 0..100, &mut out).is_err());
+    let mut bytes = std::fs::read(&fixture.mixed).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&fixture.mixed, &bytes).unwrap();
+    let pack = slot_pack(&[contigs[0].clone(), contigs[2].clone(), contigs[5].clone()]);
+    assert!(matches!(fixture.open(pack), Err(IndexError::Checksum(_))));
 }
