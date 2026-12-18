@@ -57,7 +57,7 @@ impl ContigTables {
             raising: Arc::default(),
             pages: std::sync::Mutex::default(),
             shards: AtomicU64::new(0),
-            packs: Arc::new(PackPool::new(PACK_BYTES)),
+            packs: Arc::new(PackPool::new(bytes.min(PACK_BYTES))),
         }
     }
 
@@ -76,6 +76,7 @@ impl ContigTables {
         }
         let empty = table_cache(self.bytes());
         drop(std::mem::replace(&mut *write(&self.tables), empty));
+        self.packs.clear();
     }
 
     /// Ends a `pause`.
@@ -178,20 +179,30 @@ fn table_weight(table: &KeptTable) -> usize {
 pub(crate) const PACK_BYTES: usize = 256 << 20;
 
 /// Open directories of clusters and slot packs, keyed by the process-unique id of each pack and
-/// weighted by `pack_weight`, within one budget in bytes. One cache shard, so a directory up to
-/// the whole budget is kept.
+/// weighted by `ClusterSequence::resident_bytes`, within one budget in bytes.
 pub(crate) struct PackPool {
-    open: foyer::Cache<u64, (Arc<ClusterSequence>, usize)>,
+    open: RwLock<foyer::Cache<u64, (Arc<ClusterSequence>, usize)>>,
     bytes: usize,
+    shard_bytes: usize,
+    shards: usize,
 }
 
 impl PackPool {
-    fn new(bytes: usize) -> Self {
-        let open = foyer::CacheBuilder::new(bytes.max(1))
-            .with_shards(1)
+    fn make_cache(bytes: usize, shards: usize) -> foyer::Cache<u64, (Arc<ClusterSequence>, usize)> {
+        foyer::CacheBuilder::new(bytes.max(1))
+            .with_shards(shards)
             .with_weighter(|_: &u64, open: &(Arc<ClusterSequence>, usize)| open.1)
-            .build();
-        Self { open, bytes }
+            .build()
+    }
+
+    fn new(bytes: usize) -> Self {
+        let shards = if bytes >= 4 << 20 { 4 } else { 1 };
+        Self {
+            open: RwLock::new(Self::make_cache(bytes, shards)),
+            bytes,
+            shard_bytes: bytes / shards,
+            shards,
+        }
     }
 
     /// The pool of all shards opened without contig tables.
@@ -203,31 +214,32 @@ impl PackPool {
     }
 
     fn get(&self, id: u64) -> Option<Arc<ClusterSequence>> {
-        self.open.get(&id).map(|open| open.value().0.clone())
+        read(&self.open).get(&id).map(|open| open.value().0.clone())
     }
 
-    /// Keeps `pack` if its `weight` fits the budget; the cache would hold a larger one anyway.
+    /// Keeps `pack` if its `weight` fits one cache shard; the cache would hold a larger one anyway.
     fn keep(&self, id: u64, pack: &Arc<ClusterSequence>, weight: usize) {
-        if weight <= self.bytes {
-            self.open.insert(id, (pack.clone(), weight));
+        if weight <= self.shard_bytes {
+            read(&self.open).insert(id, (pack.clone(), weight));
         }
+    }
+
+    /// Drops kept directories and resets foyer shard usage.
+    fn clear(&self) {
+        let empty = Self::make_cache(self.bytes, self.shards);
+        drop(std::mem::replace(&mut *write(&self.open), empty));
     }
 
     /// The bytes of the kept directories.
     #[cfg(test)]
     fn usage(&self) -> usize {
-        self.open.usage()
+        read(&self.open).usage()
     }
 }
 
-/// The bytes that an open cluster or slot pack holds, charged to its pool: a conservative bound
-/// of its contig tables, its decoded directory at eight times its stored size, and 64 bytes for
-/// each entry.
-fn pack_weight(pack: &ClusterSequence, record: &ClusterRecord) -> usize {
-    let tables = (0..pack.entry_count()).filter_map(|entry| pack.table(entry).ok());
-    let tables: usize = tables.map(|table| table.memory_bytes()).sum();
-    // wired to ClusterSequence::resident_bytes on merge
-    tables + 8 * record.meta_bytes as usize + 64 * record.entries as usize + 4_096
+/// The exact decoded bytes that an open cluster or slot pack holds, charged to its pool.
+fn pack_weight(pack: &ClusterSequence) -> usize {
+    pack.resident_bytes()
 }
 
 /// Metadata, decoded-cache key and singleflight handle for one cluster or slot pack. The key is
@@ -275,7 +287,7 @@ impl PackSlot {
         };
         let id = *self.id.get_or_init(|| pack.id());
         *lock(&self.live) = Arc::downgrade(&pack);
-        pool.keep(id, &pack, pack_weight(&pack, &self.record));
+        pool.keep(id, &pack, pack_weight(&pack));
         Ok(pack)
     }
 }
@@ -357,12 +369,12 @@ fn table_cache(bytes: usize) -> TableCache {
 }
 
 /// The cache behind `lock`; a thread that panicked holding it leaves a whole cache.
-fn read(lock: &RwLock<TableCache>) -> std::sync::RwLockReadGuard<'_, TableCache> {
+fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
     lock.read()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn write(lock: &RwLock<TableCache>) -> std::sync::RwLockWriteGuard<'_, TableCache> {
+fn write<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
     lock.write()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -1239,7 +1251,7 @@ mod tests {
             file: 0,
             offset: 0,
             bytes: encoded.bytes.len() as u64,
-            meta_bytes: 64,
+            meta_bytes: encoded.stats.directory_bytes,
             entries: 3,
             sha256: String::new(),
         };

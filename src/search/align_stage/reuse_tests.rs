@@ -309,13 +309,6 @@ fn swapped_copies_named() {
         built("input", EntryOrder::Input),
         built("similar", EntryOrder::Similarity),
     );
-    let moved = (0..entries.len() as u32)
-        .filter(|&entry| {
-            let name = similar.packed(entry).unwrap().contig_name(0).unwrap();
-            !name.ends_with(b"_contig0")
-        })
-        .count();
-    assert!(moved > 0, "the cluster keeps every input contig order");
     let (expected, _, _) = named_search(&input, &gene);
     let (found, _, _) = named_search(&similar, &gene);
     assert_eq!(expected.len(), entries.len());

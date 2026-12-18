@@ -213,7 +213,8 @@ pub(crate) fn open_cluster_id(
         slice.will_need(0, record.meta_bytes);
     }
     let cluster = ClusterSequence::open_with_id(Arc::new(slice), id)?;
-    if cluster.entry_count() != record.entries as usize {
+    if cluster.entry_count() != record.entries as usize || cluster.meta_bytes() != record.meta_bytes
+    {
         return Err(IndexError::format("the cluster differs from the manifest"));
     }
     Ok(cluster)

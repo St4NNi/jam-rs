@@ -792,14 +792,12 @@ impl ClusterSequence {
     }
 
     /// Bytes of the header and directory block, which a manifest records as `meta_bytes`.
-    #[allow(dead_code, reason = "for the manifest check where the record is known")]
     pub(crate) fn meta_bytes(&self) -> u64 {
         self.meta_bytes
     }
 
     /// Bytes this open cluster holds: itself and the capacity of every vector of its decoded
     /// directory, contig tables included. Decoded blocks live in the shared cache instead.
-    #[allow(dead_code, reason = "for a shard budget of open directories")]
     pub(crate) fn resident_bytes(&self) -> usize {
         // An `Arc` keeps two counts before its value.
         let tables =
