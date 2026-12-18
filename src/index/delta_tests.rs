@@ -900,29 +900,39 @@ fn structure_damage_refused() {
         })
         .unwrap();
     let stored = cluster.stored(Block::Slice(t, 0));
-    let slice: Slice = postcard::from_bytes(
-        &decode_block(
-            &bytes[stored.start as usize..stored.end as usize],
-            BLOCK_LIMIT,
-        )
-        .unwrap(),
+    let raw = decode_block(
+        &bytes[stored.start as usize..stored.end as usize],
+        BLOCK_LIMIT,
     )
     .unwrap();
+    let slice = Slice::decode(&raw).unwrap();
+    assert!(slice.encode() == *raw, "a slice stores the bytes it read");
+    let restored = |encoded: &[u8]| {
+        let mut block = Vec::new();
+        encode_block(encoded, &mut block).unwrap();
+        SliceIndex::decode(&cluster, (t, 0), &block).is_ok()
+    };
     let decodes = |edit: &dyn Fn(&mut Slice), extra: &[u8]| {
         let mut changed = Slice {
             scripts: slice.scripts.clone(),
             pieces: slice.pieces.clone(),
         };
         edit(&mut changed);
-        let mut encoded = postcard::to_allocvec(&changed).unwrap();
+        let mut encoded = changed.encode();
         encoded.extend_from_slice(extra);
-        let mut block = Vec::new();
-        encode_block(&encoded, &mut block).unwrap();
-        SliceIndex::decode(&cluster, (t, 0), &block).is_ok()
+        restored(&encoded)
     };
     assert!(decodes(&|_| {}, &[]));
     assert!(!decodes(&|_| {}, &[0]));
-    assert!(!decodes(&|s| s.pieces[0].flags |= 8, &[]));
+    assert!(!restored(&raw[..raw.len() - 1]), "a cut slice is refused");
+    assert!(!decodes(&|s| s.pieces[0].length += 50_000, &[]));
+    assert!(!decodes(&|s| s.pieces[0].member += 16, &[]));
+    // A piece that names a script no piece before it stored.
+    let mut ahead = Vec::new();
+    for value in [1, 2, 0, 0, 100, 0, 0, (TAG_INLINE + 2) << TAG_SHIFT] {
+        put(&mut ahead, value);
+    }
+    assert!(Slice::decode(&ahead).is_err());
     let first = slice.pieces[0].clone();
     assert!(!decodes(&|s| s.pieces.push(first.clone()), &[]));
     let empty = Piece {
@@ -1766,12 +1776,16 @@ impl Anatomy {
                 let range = table.stored(at);
                 let block = &bytes[range.start as usize..range.end as usize];
                 let decoded = decode_block(block, BLOCK_LIMIT).unwrap();
-                let slice: Slice = decode_exact(&decoded).unwrap();
+                let slice = Slice::decode(&decoded).unwrap();
+                let mut scripts = Vec::new();
+                for script in &slice.scripts {
+                    put_script(&mut scripts, script);
+                }
                 self.slices += 1;
                 self.slice_bytes += block.len() as u64;
                 self.slice_raw += decoded.len() as u64;
-                self.piece_raw += size(&slice.pieces);
-                self.script_raw += size(&slice.scripts);
+                self.piece_raw += (decoded.len() - scripts.len()) as u64;
+                self.script_raw += scripts.len() as u64;
                 self.scripts += slice.scripts.len() as u64;
                 for piece in &slice.pieces {
                     let edits = match piece.script {

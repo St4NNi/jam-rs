@@ -1798,7 +1798,12 @@ impl<'a> Values<'a> {
 
     fn bytes(&mut self) -> Result<&'a [u8], IndexError> {
         let count = self.count()?;
-        let (bytes, rest) = self.0.split_at(count);
+        self.take(count)
+    }
+
+    /// The next `length` bytes.
+    fn take(&mut self, length: usize) -> Result<&'a [u8], IndexError> {
+        let (bytes, rest) = self.0.split_at_checked(length).ok_or_else(layout_wrong)?;
         self.0 = rest;
         Ok(bytes)
     }
@@ -1986,10 +1991,199 @@ fn ascending(last: Option<u32>, step: u32) -> Option<u32> {
 
 /// The pieces of one reference tile and one member group, with their deduplicated edit scripts.
 /// Script 0 is the exact copy and is not stored.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default)]
 struct Slice {
     scripts: Vec<Vec<Edit>>,
     pieces: Vec<Piece>,
+}
+
+/// Piece tags above the flags: an exact copy, a script stored after its piece, or the script
+/// stored with an earlier piece, by its number plus this.
+const TAG_SHIFT: u32 = 3;
+const TAG_EXACT: u64 = 0;
+const TAG_INLINE: u64 = 1;
+
+impl Slice {
+    /// The stored form before the block codec: the piece count, then per piece the steps of
+    /// its member and contig, its offset, length, reference start step, reference length less
+    /// length and a tag of flags and script, each script after the first piece that uses it.
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16 * self.pieces.len());
+        put(&mut out, self.pieces.len() as u64);
+        let mut stored = vec![0u64; self.scripts.len()];
+        let (mut written, mut last) = (0u64, Piece::default());
+        for piece in &self.pieces {
+            put(
+                &mut out,
+                zigzag(i64::from(piece.member) - i64::from(last.member)),
+            );
+            put(&mut out, u64::from(piece.contig));
+            let same = (piece.member, piece.contig) == (last.member, last.contig);
+            let end = last.offset + u64::from(last.length);
+            match same {
+                true => put(&mut out, zigzag(piece.offset as i64 - end as i64)),
+                false => put(&mut out, piece.offset),
+            }
+            put(&mut out, u64::from(piece.length));
+            put(
+                &mut out,
+                zigzag(i64::from(piece.rep_start) - i64::from(last.rep_start)),
+            );
+            put(
+                &mut out,
+                zigzag(i64::from(piece.rep_length) - i64::from(piece.length)),
+            );
+            let flags = u64::from(piece.flags);
+            let id = piece.script as usize;
+            let kind = match id {
+                0 => TAG_EXACT,
+                _ if stored[id - 1] > 0 => TAG_INLINE + stored[id - 1],
+                _ => {
+                    written += 1;
+                    stored[id - 1] = written;
+                    TAG_INLINE
+                }
+            };
+            put(&mut out, kind << TAG_SHIFT | flags);
+            if kind == TAG_INLINE {
+                put_script(&mut out, &self.scripts[id - 1]);
+            }
+            last = piece.clone();
+        }
+        out
+    }
+
+    /// Reads the stored form of `encode`, all of its bytes; the scripts in order of first use.
+    fn decode(bytes: &[u8]) -> Result<Self, IndexError> {
+        let wrong = layout_wrong;
+        let mut values = Values(bytes);
+        let count = values.count()?;
+        let mut slice = Self {
+            scripts: Vec::new(),
+            pieces: Vec::with_capacity(count),
+        };
+        let mut last = Piece::default();
+        for _ in 0..count {
+            let member = add_zigzag(u64::from(last.member), values.long()?);
+            let member = member
+                .and_then(|m| u32::try_from(m).ok())
+                .ok_or_else(wrong)?;
+            let contig = values.short()?;
+            let offset = match (member, contig) == (last.member, last.contig) {
+                true => add_zigzag(last.offset + u64::from(last.length), values.long()?),
+                false => Some(values.long()?),
+            };
+            let length = values.short()?;
+            let rep_start = add_zigzag(u64::from(last.rep_start), values.long()?);
+            let rep_length = add_zigzag(u64::from(length), values.long()?);
+            let tag = values.long()?;
+            let kind = tag >> TAG_SHIFT;
+            let script = match kind {
+                TAG_EXACT => 0,
+                TAG_INLINE => {
+                    slice.scripts.push(read_script(&mut values)?);
+                    slice.scripts.len() as u32
+                }
+                id if id - TAG_INLINE <= slice.scripts.len() as u64 => (id - TAG_INLINE) as u32,
+                _ => return Err(wrong()),
+            };
+            let short = |value: Option<u64>| value.and_then(|v| u32::try_from(v).ok());
+            last = Piece {
+                member,
+                contig,
+                offset: offset.ok_or_else(wrong)?,
+                length,
+                rep_start: short(rep_start).ok_or_else(wrong)?,
+                rep_length: short(rep_length).ok_or_else(wrong)?,
+                flags: (tag & ((1 << TAG_SHIFT) - 1)) as u8,
+                script,
+            };
+            slice.pieces.push(last.clone());
+        }
+        match values.0.is_empty() {
+            true => Ok(slice),
+            false => Err(wrong()),
+        }
+    }
+}
+
+/// Edit heads: a substitution keeps its code above this bit clear, a deletion or insertion
+/// sets it and tells them apart by the next bit; the skip lies above.
+const HEAD_OTHER: u64 = 1;
+const HEAD_INSERT: u64 = 2;
+
+/// Appends the edit count of a script, then each edit as one head and, for a deletion or an
+/// insertion, its length and inserted bases at two bits each.
+fn put_script(out: &mut Vec<u8>, script: &[Edit]) {
+    put(out, script.len() as u64);
+    for edit in script {
+        match edit {
+            Edit::Snp { skip, code } => put(out, u64::from(*skip) << 3 | u64::from(*code) << 1),
+            Edit::Del { skip, length } => {
+                put(out, u64::from(*skip) << 2 | HEAD_OTHER);
+                put(out, u64::from(*length));
+            }
+            Edit::Ins {
+                skip,
+                length,
+                packed,
+            } => {
+                put(out, u64::from(*skip) << 2 | HEAD_INSERT | HEAD_OTHER);
+                put(out, u64::from(*length));
+                out.extend_from_slice(packed);
+            }
+        }
+    }
+}
+
+/// Reads one script that `put_script` stored.
+fn read_script(values: &mut Values<'_>) -> Result<Vec<Edit>, IndexError> {
+    let count = values.count()?;
+    let mut script = Vec::with_capacity(count);
+    let short = |value: u64| u32::try_from(value).map_err(|_| layout_wrong());
+    for _ in 0..count {
+        let head = values.long()?;
+        script.push(match head & (HEAD_INSERT | HEAD_OTHER) {
+            0 | HEAD_INSERT => Edit::Snp {
+                skip: short(head >> 3)?,
+                code: ((head >> 1) & 3) as u8,
+            },
+            HEAD_OTHER => Edit::Del {
+                skip: short(head >> 2)?,
+                length: values.short()?,
+            },
+            _ => {
+                let length = values.short()?;
+                let packed = values.take((length as usize).div_ceil(4))?.to_vec();
+                Edit::Ins {
+                    skip: short(head >> 2)?,
+                    length,
+                    packed,
+                }
+            }
+        });
+    }
+    Ok(script)
+}
+
+/// Appends `value` as a LEB128 varint.
+fn put(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// A signed step as an unsigned varint value: small steps either way stay small.
+fn zigzag(step: i64) -> u64 {
+    ((step << 1) ^ (step >> 63)) as u64
+}
+
+/// `base` moved by the step that `zigzag` gave as `value`, if it stays within `u64`.
+fn add_zigzag(base: u64, value: u64) -> Option<u64> {
+    let step = (value >> 1) as i64 ^ -((value & 1) as i64);
+    base.checked_add_signed(step)
 }
 
 /// A decoded slice: its scripts and its checked pieces in entry coordinates, by member and
@@ -2024,7 +2218,7 @@ impl SliceIndex {
         if stored.is_empty() {
             return Err(slices_wrong());
         }
-        let slice: Slice = decode_exact(&decode_block(stored, BLOCK_LIMIT)?)?;
+        let slice = Slice::decode(&decode_block(stored, BLOCK_LIMIT)?)?;
         let tile_bases = cluster.tile_bases(t);
         let mut used = vec![false; slice.scripts.len()];
         let mut pieces = Vec::with_capacity(slice.pieces.len());
@@ -2241,7 +2435,7 @@ fn append_oriented(
 
 /// One difference of a member piece from its oriented reference bases, `skip` bases after the
 /// previous one.
-#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Edit {
     /// One base replaced by `code`.
     Snp { skip: u32, code: u8 },
@@ -2256,7 +2450,7 @@ enum Edit {
 }
 
 /// One member stretch within one contig that copies bases of one reference tile.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
 struct Piece {
     member: u32,
     contig: u32,
@@ -3275,7 +3469,7 @@ fn cap_slice(
         if slice.pieces.is_empty() {
             return Ok(Vec::new());
         }
-        let encoded = postcard::to_allocvec(&slice).map_err(layout_error)?;
+        let encoded = slice.encode();
         let mut stored = Vec::new();
         encode_block(&encoded, &mut stored)?;
         Ok(stored)
@@ -3472,14 +3666,6 @@ fn permutes(order: &[u32], count: usize) -> bool {
         }
     }
     order.len() == count
-}
-
-/// The value that `bytes` encode, all of them: trailing bytes are damage.
-fn decode_exact<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, IndexError> {
-    match postcard::take_from_bytes(bytes) {
-        Ok((value, [])) => Ok(value),
-        _ => Err(layout_wrong()),
-    }
 }
 
 fn layout_error(_: postcard::Error) -> IndexError {
