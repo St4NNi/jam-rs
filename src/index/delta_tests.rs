@@ -279,7 +279,7 @@ fn pack_directory_lean() {
 /// Short windows of shuffled draft members read only the reference tiles of the pieces near
 /// them, and a window inside a literal contig reads no reference tile or slice.
 #[test]
-fn short_windows_few_tiles() {
+fn short_window_tiles() {
     let mut random = rng(29);
     let rep_bases = random_bases(&mut random, 1_000_000);
     let rep = one_contig("rep", rep_bases.clone());
@@ -692,12 +692,24 @@ fn listed(cluster: &ClusterSequence) -> Vec<(usize, usize, u32)> {
 /// A cluster file with its directory changed by `edit` and the body bytes `cut` (file offsets)
 /// left out, so a test damages the directory and the body consistently.
 fn rewrite(bytes: &[u8], edit: impl FnOnce(&mut Directory), cut: Range<u64>) -> Vec<u8> {
+    let recode = |encoded: &mut Vec<u8>| {
+        let mut directory: Directory = postcard::from_bytes(encoded).unwrap();
+        edit(&mut directory);
+        *encoded = postcard::to_allocvec(&directory).unwrap();
+    };
+    rewrite_block(bytes, recode, cut)
+}
+
+/// A cluster file with the encoded bytes of its directory changed by `edit` and the body bytes
+/// `cut` (file offsets) left out.
+fn rewrite_block(bytes: &[u8], edit: impl FnOnce(&mut Vec<u8>), cut: Range<u64>) -> Vec<u8> {
     let stored = u64::from_le_bytes(bytes[20..28].try_into().unwrap()) as usize;
-    let block = decode_block(&bytes[32..32 + stored], BLOCK_LIMIT).unwrap();
-    let mut directory: Directory = postcard::from_bytes(&block).unwrap();
-    edit(&mut directory);
+    let mut encoded = decode_block(&bytes[32..32 + stored], BLOCK_LIMIT)
+        .unwrap()
+        .to_vec();
+    edit(&mut encoded);
     let mut out = bytes[..32].to_vec();
-    encode_block(&postcard::to_allocvec(&directory).unwrap(), &mut out).unwrap();
+    encode_block(&encoded, &mut out).unwrap();
     let written = (out.len() - 32) as u64;
     out[20..28].copy_from_slice(&written.to_le_bytes());
     let mut body = bytes[32 + stored..].to_vec();
@@ -816,6 +828,158 @@ fn sparse_slices_checked() {
         list[first + 1] = tiles;
     };
     assert!(open(rewrite(&bytes, far, 0..0)).is_some());
+}
+
+/// Structure that block checksums cannot vouch for is checked: reserved header bytes, empty
+/// tile extents, contig orders that are no permutation, trailing directory or slice bytes, a cut
+/// last name, unknown piece flags, empty pieces and pieces of a member that overlap.
+#[test]
+fn structure_damage_refused() {
+    let rep_bases = random_bases(&mut rng(32), 40_000);
+    let rep = vec![
+        (b"r0".to_vec(), rep_bases[..20_000].to_vec()),
+        (b"r1".to_vec(), rep_bases[20_000..].to_vec()),
+    ];
+    let mut copy = rep_bases.clone();
+    substitute(&mut copy, 0.002, &mut rng(33));
+    let member = vec![
+        (b"m0".to_vec(), copy[..15_000].to_vec()),
+        (b"m1".to_vec(), copy[15_000..30_000].to_vec()),
+        (b"m2".to_vec(), random_bases(&mut rng(34), 2_000)),
+    ];
+    let options = DeltaOptions {
+        tile_bases: 4_096,
+        min_novel: u32::MAX,
+        ..DeltaOptions::default()
+    };
+    let bytes = encode_entries(&rep, &[member], &options).bytes;
+    let open = |bytes: Vec<u8>| ClusterSequence::open(Arc::new(bytes));
+    let cluster = open(bytes.clone()).unwrap();
+    let mut flagged = bytes.clone();
+    flagged[28] = 1;
+    assert!(open(flagged).is_err());
+    // Extents of a reference tile and a literal tile of zero bytes, their bytes cut.
+    let tile = cluster.rep_at[1].clone();
+    assert!(open(rewrite(&bytes, |d| d.rep_tiles[1] = 0, tile)).is_err());
+    let literal = cluster.literals.tiles_of(1)[0].clone();
+    let empty = |d: &mut Directory| d.entries[1].literal_tiles[0] = 0;
+    assert!(open(rewrite(&bytes, empty, literal)).is_err());
+    // A contig order must name each contig once.
+    let order = |order: Vec<u32>| {
+        move |d: &mut Directory| {
+            if let Shapes::Contigs(metas) = &mut d.shapes {
+                metas[1].input_order = order;
+            }
+        }
+    };
+    assert!(open(rewrite(&bytes, order(vec![2, 0, 1]), 0..0)).is_ok());
+    assert!(open(rewrite(&bytes, order(vec![0, 0, 1]), 0..0)).is_err());
+    assert!(open(rewrite(&bytes, order(vec![0, 1]), 0..0)).is_err());
+    assert!(open(rewrite_block(&bytes, |encoded| encoded.push(0), 0..0)).is_err());
+    // The last name keeps its newline.
+    let names = |lines: &'static [u8]| {
+        move |d: &mut Directory| {
+            if let Shapes::Contigs(metas) = &mut d.shapes {
+                metas[1].names = zstd::bulk::compress(lines, NAME_LEVEL).unwrap();
+            }
+        }
+    };
+    let named = open(rewrite(&bytes, names(b"m0\nm1\nm2\n"), 0..0)).unwrap();
+    assert_eq!(named.contig_names(1).unwrap(), [&b"m0"[..], b"m1", b"m2"]);
+    let cut = open(rewrite(&bytes, names(b"m0\nm1\nm2"), 0..0)).unwrap();
+    assert!(cut.contig_names(1).is_err());
+    // Slices: the stored slice of a tile where member 1 has two pieces, changed and re-stored.
+    let t = (0..cluster.rep_at.len())
+        .find(|&t| {
+            let slice = cluster.decode(&[Block::Slice(t, 0)]).unwrap();
+            let Decoded::Slice(slice) = &slice[0] else {
+                return false;
+            };
+            slice.pieces.len() >= 2
+        })
+        .unwrap();
+    let stored = cluster.stored(Block::Slice(t, 0));
+    let slice: Slice = postcard::from_bytes(
+        &decode_block(
+            &bytes[stored.start as usize..stored.end as usize],
+            BLOCK_LIMIT,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let decodes = |edit: &dyn Fn(&mut Slice), extra: &[u8]| {
+        let mut changed = Slice {
+            scripts: slice.scripts.clone(),
+            pieces: slice.pieces.clone(),
+        };
+        edit(&mut changed);
+        let mut encoded = postcard::to_allocvec(&changed).unwrap();
+        encoded.extend_from_slice(extra);
+        let mut block = Vec::new();
+        encode_block(&encoded, &mut block).unwrap();
+        SliceIndex::decode(&cluster, (t, 0), &block).is_ok()
+    };
+    assert!(decodes(&|_| {}, &[]));
+    assert!(!decodes(&|_| {}, &[0]));
+    assert!(!decodes(&|s| s.pieces[0].flags |= 8, &[]));
+    let first = slice.pieces[0].clone();
+    assert!(!decodes(&|s| s.pieces.push(first.clone()), &[]));
+    let empty = Piece {
+        length: 0,
+        rep_length: 0,
+        script: 0,
+        ..slice.pieces[0].clone()
+    };
+    assert!(!decodes(&|s| s.pieces.push(empty.clone()), &[]));
+}
+
+/// An open cluster counts the capacity of every vector of its decoded directory: more than the
+/// stored directory, whose varints and zstd frame are smaller, and more with more members.
+#[test]
+fn resident_directory_bytes() {
+    let rep_bases = random_bases(&mut rng(35), 64_000);
+    let rep = one_contig("rep", rep_bases.clone());
+    let open = |count: u64| {
+        let members: Vec<Entry> = (0..count)
+            .map(|index| {
+                let mut bases = rep_bases.clone();
+                substitute(&mut bases, 0.001, &mut rng(100 + index));
+                (bases.chunks(1_000).enumerate())
+                    .map(|(at, piece)| (format!("m{index}_{at}").into_bytes(), piece.to_vec()))
+                    .collect()
+            })
+            .collect();
+        let options = DeltaOptions {
+            tile_bases: 4_096,
+            ..DeltaOptions::default()
+        };
+        let encoded = encode_entries(&rep, &members, &options);
+        let meta = encoded.stats.directory_bytes;
+        (
+            ClusterSequence::open(Arc::new(encoded.bytes)).unwrap(),
+            meta,
+        )
+    };
+    let mut resident = Vec::new();
+    for count in [8, 32] {
+        let (cluster, meta) = open(count);
+        assert_eq!(cluster.meta_bytes(), meta);
+        let tables: usize = cluster.tables.iter().map(|t| t.memory_bytes()).sum();
+        let floor = size_of::<ClusterSequence>()
+            + tables
+            + 8 * cluster.lengths.len()
+            + 4 * (cluster.index.tiles.len() + cluster.index.bounds.len())
+            + 16 * (cluster.rep_at.len() + cluster.literals.spans.len())
+            + cluster.names.iter().map(Vec::len).sum::<usize>();
+        let bytes = cluster.resident_bytes();
+        eprintln!("{count} members: {bytes} B resident, {meta} B stored directory");
+        assert!(
+            bytes >= floor && bytes as u64 > meta,
+            "{bytes} {floor} {meta}"
+        );
+        resident.push(bytes);
+    }
+    assert!(resident[1] > 2 * resident[0], "{resident:?}");
 }
 
 /// A pack of 1,024 unrelated short plasmids, the largest pack of small entries, lists only its
@@ -1108,6 +1272,23 @@ struct Counted {
     rounds: std::sync::Mutex<Vec<Vec<Range<u64>>>>,
 }
 
+impl Counted {
+    fn new(bytes: &[u8], cost: ReadCost) -> Arc<Self> {
+        Arc::new(Self {
+            bytes: bytes.to_vec(),
+            cost,
+            rounds: Default::default(),
+        })
+    }
+
+    /// The rounds of reads since the last call and the bytes they fetched.
+    fn take(&self) -> (usize, u64) {
+        let rounds = std::mem::take(&mut *self.rounds.lock().unwrap());
+        let bytes = rounds.iter().flatten().map(|r| r.end - r.start).sum();
+        (rounds.len(), bytes)
+    }
+}
+
 impl ReadAt for Counted {
     fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
         self.bytes.read_exact_at(offset, buffer)
@@ -1131,9 +1312,66 @@ impl ReadAt for Counted {
     }
 }
 
-/// A short window of a member of short contigs from far apart in the representative reads only
-/// the reference tile its pieces copy from a local source, in a second round, while a remote
-/// source reads every candidate tile in one round. Both rebuild the same bases.
+/// How a cluster that follows `OTHER_BYTES` of another sequence in its file is stored: on one
+/// source of a cost, or over a remote rest with a local pin of its header, of other bytes (as
+/// a range or as pages) or of all of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Backing {
+    Uniform(ReadCost),
+    Header,
+    Unrelated,
+    Pages,
+    Complete,
+}
+
+const OTHER_BYTES: usize = 8_192;
+
+/// The cluster file `bytes` in a slice of its file as `backing` stores it, and the counted
+/// sources below: the rest, then the pin.
+fn backed(bytes: &[u8], header: u64, backing: Backing) -> (Arc<dyn ReadAt>, Vec<Arc<Counted>>) {
+    use crate::storage::{PinnedPages, PinnedSource, SliceSource};
+    let mut file = random_bases(&mut rng(31), OTHER_BYTES);
+    file.extend_from_slice(bytes);
+    let cluster = OTHER_BYTES as u64..file.len() as u64;
+    let cost = match backing {
+        Backing::Uniform(cost) => cost,
+        _ => ReadCost::Request,
+    };
+    let rest = Counted::new(&file, cost);
+    let part = |range: &Range<u64>| &file[range.start as usize..range.end as usize];
+    let pinned = |range: Range<u64>| {
+        let pin = Counted::new(part(&range), ReadCost::Local);
+        let source = PinnedSource::new(pin.clone(), range, rest.clone());
+        (Arc::new(source) as Arc<dyn ReadAt>, pin)
+    };
+    let (top, pin) = match backing {
+        Backing::Uniform(_) => (rest.clone() as Arc<dyn ReadAt>, None),
+        Backing::Header => {
+            let (top, pin) = pinned(cluster.start..cluster.start + header);
+            (top, Some(pin))
+        }
+        Backing::Unrelated => {
+            let (top, pin) = pinned(0..4_096);
+            (top, Some(pin))
+        }
+        Backing::Pages => {
+            let pages = [part(&(0..1_024)), part(&(4_096..5_120))].concat();
+            let pin = Counted::new(&pages, ReadCost::Local);
+            let source = PinnedPages::new(pin.clone(), vec![0, 4_096], 1_024, rest.clone());
+            (Arc::new(source) as Arc<dyn ReadAt>, Some(pin))
+        }
+        Backing::Complete => {
+            let (top, pin) = pinned(cluster.clone());
+            (top, Some(pin))
+        }
+    };
+    let source = Arc::new(SliceSource::new(top, cluster).unwrap());
+    (source, std::iter::once(rest).chain(pin).collect())
+}
+
+/// A short window of a member of short contigs from far apart in the representative reads the
+/// reference tile its pieces copy in a second round only when all cluster bytes are local.
+/// Other backings, even with a local header or other pin, read every candidate in one round.
 #[test]
 fn local_reps_lazy() {
     let options = DeltaOptions {
@@ -1151,53 +1389,77 @@ fn local_reps_lazy() {
             )
         })
         .collect();
-    let bytes = encode_entries(&rep, &[member], &options).bytes;
+    let encoded = encode_entries(&rep, &[member], &options);
+    let (bytes, header) = (encoded.bytes, encoded.stats.directory_bytes);
     let window = 1_000..1_400;
     let expected = &rep_bases[9_600..10_000];
     let mut out = Vec::new();
-    for cost in [ReadCost::Local, ReadCost::Request] {
-        let source = Arc::new(Counted {
-            bytes: bytes.clone(),
-            cost,
-            rounds: Default::default(),
-        });
+    for backing in [
+        Backing::Uniform(ReadCost::Local),
+        Backing::Uniform(ReadCost::Network),
+        Backing::Uniform(ReadCost::Request),
+        Backing::Header,
+        Backing::Unrelated,
+        Backing::Pages,
+        Backing::Complete,
+    ] {
+        let lazy = matches!(
+            backing,
+            Backing::Uniform(ReadCost::Local) | Backing::Complete
+        );
+        // The source that serves body reads; the others must read nothing.
+        let serving = usize::from(backing == Backing::Complete);
+        let (source, counters) = backed(&bytes, header, backing);
+        let take = || -> Vec<(usize, u64)> { counters.iter().map(|c| c.take()).collect() };
+        let alone = |rounds: usize, fetched: u64| -> Vec<(usize, u64)> {
+            let mut all = vec![(0, 0); counters.len()];
+            all[serving] = (rounds, fetched);
+            all
+        };
         let cluster = ClusterSequence::open(source.clone()).unwrap();
-        let candidates: Vec<usize> = (cluster.blocks(1, &window).into_iter())
+        assert_eq!(cluster.local, lazy, "{backing:?}");
+        let blocks = cluster.blocks(1, &window);
+        let size = |block: &Block| {
+            let stored = cluster.stored(*block);
+            stored.end - stored.start
+        };
+        let candidates: Vec<usize> = (blocks.iter())
             .filter_map(|block| match block {
-                Block::Rep(t) => Some(t),
+                Block::Rep(t) => Some(*t),
                 _ => None,
             })
             .collect();
-        let planned = cluster.plan_reads(&[(1, window.clone())]);
-        cluster.read_bases(1, window.clone(), &mut out).unwrap();
-        assert!(out == expected, "{cost:?}");
-        let rounds = std::mem::take(&mut *source.rounds.lock().unwrap());
-        let read = |t: &usize| {
-            let tile = &cluster.rep_at[*t];
-            rounds
-                .iter()
-                .flatten()
-                .any(|r| r.start <= tile.start && tile.end <= r.end)
-        };
-        let reps: Vec<usize> = candidates.iter().copied().filter(read).collect();
-        eprintln!(
-            "{cost:?}: {} rounds, reference tiles {reps:?} of {candidates:?}",
-            rounds.len()
-        );
         assert!(candidates.len() >= 4, "{candidates:?}");
+        let others: u64 = (blocks.iter())
+            .filter(|block| !matches!(block, Block::Rep(_)))
+            .map(size)
+            .sum();
+        let all: u64 = blocks.iter().map(size).sum();
+        let planned = cluster.plan_reads(&[(1, window.clone())]);
         let covered = |t: &usize| {
             let tile = &cluster.rep_at[*t];
-            planned
-                .iter()
-                .any(|r| r.start <= tile.start && tile.end <= r.end)
+            (planned.iter()).any(|r| r.start <= tile.start && tile.end <= r.end)
         };
         assert!(candidates.iter().all(covered), "plans stay one round");
-        match cost {
-            ReadCost::Local => assert!(rounds.len() == 2 && reps == [2], "{rounds:?}"),
-            _ => assert!(rounds.len() == 1 && reps == candidates, "{rounds:?}"),
-        }
-        // Decoded tiles and slices answer the next read of the window without a read.
+        // Cold: two rounds of the slices and one tile, or one round of every candidate.
+        take();
         cluster.read_bases(1, window.clone(), &mut out).unwrap();
-        assert!(out == expected && source.rounds.lock().unwrap().is_empty());
+        assert!(out == expected, "{backing:?}");
+        let cold = match lazy {
+            true => alone(2, others + size(&Block::Rep(2))),
+            false => alone(1, all),
+        };
+        assert_eq!(take(), cold, "{backing:?}");
+        // Warm: decoded tiles and slices answer the next read of the window.
+        cluster.read_bases(1, window.clone(), &mut out).unwrap();
+        assert!(out == expected);
+        assert_eq!(take(), alone(0, 0), "{backing:?}");
+        // Decoded reference tiles alone: one round of the slices and literals.
+        let cluster = ClusterSequence::open(source).unwrap();
+        cluster.read_bases(0, 0..80_000, &mut out).unwrap();
+        take();
+        cluster.read_bases(1, window.clone(), &mut out).unwrap();
+        assert!(out == expected);
+        assert_eq!(take(), alone(1, others), "{backing:?}");
     }
 }

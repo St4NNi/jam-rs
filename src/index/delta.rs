@@ -45,6 +45,8 @@ const BLOCK_LIMIT: usize = 1 << 30;
 const REVERSE: u8 = 1;
 const LEFT_EDGE: u8 = 2;
 const RIGHT_EDGE: u8 = 4;
+/// All piece flags this version knows; a stored piece with another bit is damage.
+const FLAGS: u8 = REVERSE | LEFT_EDGE | RIGHT_EDGE;
 /// Members mapped at once on all threads against one state of the shared reference. A fixed
 /// count keeps the output independent of the thread count.
 pub(crate) const BATCH: usize = 32;
@@ -449,6 +451,9 @@ fn slice_drafts(
 /// blocks it lacks at once and keeps them decoded in a cache that all clusters share.
 pub(crate) struct ClusterSequence {
     source: Arc<dyn ReadAt>,
+    /// Whether every byte of the cluster is on a local source or pin, so a second read is cheap.
+    local: bool,
+    meta_bytes: u64,
     tile: u64,
     group: usize,
     /// Bases of the shared reference.
@@ -541,6 +546,22 @@ impl LiteralTable {
             _ => 0,
         }
     }
+
+    fn shrink(&mut self) {
+        self.tile_rows.shrink_to_fit();
+        self.tiles.shrink_to_fit();
+        self.span_rows.shrink_to_fit();
+        self.spans.shrink_to_fit();
+        self.starts.shrink_to_fit();
+    }
+
+    fn resident_bytes(&self) -> usize {
+        capacity_bytes(&self.tile_rows)
+            + capacity_bytes(&self.tiles)
+            + capacity_bytes(&self.span_rows)
+            + capacity_bytes(&self.spans)
+            + capacity_bytes(&self.starts)
+    }
 }
 
 /// One stored block a read needs, or the whole packed bases of a small entry. A slice is named
@@ -605,13 +626,13 @@ impl ClusterSequence {
         }
         let stored = u64::from_le_bytes(header[20..28].try_into().map_err(|_| wrong())?);
         let body_at = HEADER_BYTES.checked_add(stored).ok_or_else(wrong)?;
-        if body_at > source.size() || stored > BLOCK_LIMIT as u64 {
+        // This version sets no header flags, so reserved bytes are zero.
+        if body_at > source.size() || stored > BLOCK_LIMIT as u64 || header[28..] != [0; 4] {
             return Err(wrong());
         }
         let mut block = vec![0u8; stored as usize];
         source.read_exact_at(HEADER_BYTES, &mut block)?;
-        let encoded = decode_block(&block, BLOCK_LIMIT)?;
-        let directory: Directory = postcard::from_bytes(&encoded).map_err(layout_error)?;
+        let directory: Directory = decode_exact(&decode_block(&block, BLOCK_LIMIT)?)?;
         Self::layout(source, directory, body_at, id)
     }
 
@@ -651,10 +672,7 @@ impl ClusterSequence {
                 for meta in metas {
                     let table = ContigTable::decode(&meta.table, meta.runs_offset)?;
                     let count = table.contig_count();
-                    let order = &meta.input_order;
-                    let order_ok = order.is_empty()
-                        || (order.len() == count && order.iter().all(|&at| (at as usize) < count));
-                    if !order_ok {
+                    if !permutes(&meta.input_order, count) {
                         return Err(wrong());
                     }
                     lengths.push(table.bases());
@@ -674,7 +692,8 @@ impl ClusterSequence {
         let tiles = reference.div_ceil(tile) as usize;
         let group = options.group as usize;
         let groups = (lengths.len() - 1).div_ceil(group);
-        if rep_tiles.len() != tiles || slice_counts.len() != tiles {
+        // Every stored tile holds bases, so it takes bytes.
+        if rep_tiles.len() != tiles || slice_counts.len() != tiles || rep_tiles.contains(&0) {
             return Err(wrong());
         }
         let mut at = body_at;
@@ -726,6 +745,7 @@ impl ClusterSequence {
                 _ => bases.div_ceil(INDEX_BASES),
             };
             if meta.literal_tiles.len() as u64 != total.div_ceil(tile)
+                || meta.literal_tiles.contains(&0)
                 || (entry == 0 && !meta.literals.is_empty())
             {
                 return Err(wrong());
@@ -742,8 +762,20 @@ impl ClusterSequence {
             return Err(wrong());
         }
         slices.check_required(&index, group)?;
+        // A local pin of only some bytes, such as the header, leaves body reads remote.
+        let local = source.read_cost_at(0, source.size()) == ReadCost::Local;
+        // The directory stays open as long as its shard: it keeps no growth room.
+        lengths.shrink_to_fit();
+        tables.shrink_to_fit();
+        names.shrink_to_fit();
+        orders.shrink_to_fit();
+        index.shrink();
+        slices.shrink();
+        literals.shrink();
         Ok(Self {
             source,
+            local,
+            meta_bytes: body_at,
             tile,
             group,
             reference,
@@ -757,6 +789,35 @@ impl ClusterSequence {
             literals,
             id,
         })
+    }
+
+    /// Bytes of the header and directory block, which a manifest records as `meta_bytes`.
+    #[allow(dead_code, reason = "for the manifest check where the record is known")]
+    pub(crate) fn meta_bytes(&self) -> u64 {
+        self.meta_bytes
+    }
+
+    /// Bytes this open cluster holds: itself and the capacity of every vector of its decoded
+    /// directory, contig tables included. Decoded blocks live in the shared cache instead.
+    #[allow(dead_code, reason = "for a shard budget of open directories")]
+    pub(crate) fn resident_bytes(&self) -> usize {
+        // An `Arc` keeps two counts before its value.
+        let tables =
+            (self.tables.iter()).map(|table| 2 * size_of::<usize>() + table.memory_bytes());
+        let names = self.names.iter().map(capacity_bytes);
+        let orders = self.orders.iter().map(capacity_bytes);
+        size_of::<Self>()
+            + capacity_bytes(&self.lengths)
+            + capacity_bytes(&self.tables)
+            + tables.sum::<usize>()
+            + capacity_bytes(&self.names)
+            + names.sum::<usize>()
+            + capacity_bytes(&self.orders)
+            + orders.sum::<usize>()
+            + self.index.resident_bytes()
+            + capacity_bytes(&self.rep_at)
+            + self.slices.resident_bytes()
+            + self.literals.resident_bytes()
     }
 
     /// Entries of the cluster, the representative first; slots of a slot pack.
@@ -795,6 +856,10 @@ impl ClusterSequence {
         let table = self.table(entry)?;
         let wrong = || IndexError::format("cluster sequence names");
         let lines = zstd::bulk::decompress(&self.names[entry], BLOCK_LIMIT).map_err(|_| wrong())?;
+        // Each name ends with a newline, the last one too: a cut name is damage.
+        if lines.last().is_some_and(|&byte| byte != b'\n') {
+            return Err(wrong());
+        }
         let names: Vec<Vec<u8>> = (lines.split_inclusive(|b| *b == b'\n'))
             .map(|line| line[..line.len() - 1].to_vec())
             .collect();
@@ -870,7 +935,11 @@ impl ClusterSequence {
         if range.is_empty() {
             return Ok(());
         }
-        if let Some(whole) = decoded_cache().get(&(self.id, Block::Whole(slot)))
+        // Only entries up to `WHOLE_BASES` are ever cached whole.
+        let whole = (bases <= WHOLE_BASES)
+            .then(|| decoded_cache().get(&(self.id, Block::Whole(slot))))
+            .flatten();
+        if let Some(whole) = whole
             && let Decoded::Whole(blocks) = whole.value()
         {
             unpack_blocks(blocks, range.clone(), out);
@@ -928,53 +997,41 @@ impl ClusterSequence {
             }
             return Ok(());
         }
-        let (blocks, decoded) = match self.lazy_reps(&blocks) {
-            true => self.decode_lazily(entry, range, blocks)?,
-            false => {
-                let decoded = self.decode(&blocks)?;
-                (blocks, decoded)
-            }
-        };
+        let (blocks, decoded) = self.decode_member(entry, range, blocks)?;
         self.copy_parts(entry, range, &blocks, &decoded, out)
     }
 
-    /// Whether a member read decodes reference tiles in a second round, once its slices show
-    /// the tiles that its pieces copy: only on a local source, where one more read costs little,
-    /// and only while a candidate tile is not decoded. Remote reads stay one round.
-    fn lazy_reps(&self, blocks: &[Block]) -> bool {
-        let cache = decoded_cache();
-        let missing =
-            |block: &Block| matches!(block, Block::Rep(_)) && !cache.contains(&(self.id, *block));
-        self.source.read_cost() == ReadCost::Local && blocks.iter().any(missing)
-    }
-
-    /// Decodes the slices and literal tiles of a member read, then only the reference tiles
-    /// that its pieces within `range` copy. Gives the blocks and their data in block order.
-    fn decode_lazily(
+    /// The blocks of a member read with their data, in block order, from one lookup in the
+    /// cache. Only when all cluster bytes are local and a candidate tile is not decoded, it reads
+    /// the slices first, then the tiles their pieces copy. Other reads stay one round.
+    fn decode_member(
         &self,
         entry: usize,
         range: &Range<u64>,
         blocks: Vec<Block>,
     ) -> Result<(Vec<Block>, Vec<Decoded>), IndexError> {
-        let mut first: Vec<Block> = (blocks.into_iter())
-            .filter(|block| !matches!(block, Block::Rep(_)))
-            .collect();
-        let mut decoded = self.decode(&first)?;
-        let mut needed = Vec::new();
-        for (block, data) in first.iter().zip(&decoded) {
-            if let (Block::Slice(t, _), Decoded::Slice(slice)) = (block, data)
-                && slice.pieces_of(entry, range).next().is_some()
-            {
-                needed.push(Block::Rep(*t));
+        let mut found = self.cached(&blocks);
+        let rep = |block: &Block| matches!(block, Block::Rep(_));
+        let missing = (blocks.iter().zip(&found)).any(|(block, data)| rep(block) && data.is_none());
+        if !(self.local && missing) {
+            self.fill(&blocks, &mut found, |_| true)?;
+        } else {
+            self.fill(&blocks, &mut found, |block| !rep(block))?;
+            let mut needed = Vec::new();
+            for (block, data) in blocks.iter().zip(&found) {
+                if let (Block::Slice(t, _), Some(Decoded::Slice(slice))) = (block, data)
+                    && slice.pieces_of(entry, range).next().is_some()
+                {
+                    needed.push(*t);
+                }
             }
+            let copied = |block: &Block| matches!(block, Block::Rep(t) if needed.contains(t));
+            self.fill(&blocks, &mut found, copied)?;
         }
-        needed.sort_unstable();
-        needed.dedup();
-        decoded.extend(self.decode(&needed)?);
-        first.extend(needed);
-        let mut paired: Vec<(Block, Decoded)> = first.into_iter().zip(decoded).collect();
-        paired.sort_unstable_by_key(|(block, _)| *block);
-        Ok(paired.into_iter().unzip())
+        // Tiles that no piece in the range copies stay undecoded and leave the read.
+        Ok((blocks.into_iter().zip(found))
+            .filter_map(|(block, data)| data.map(|data| (block, data)))
+            .unzip())
     }
 
     /// Where bases `range` of an entry copy the shared reference without a change, if one chain
@@ -1053,7 +1110,8 @@ impl ClusterSequence {
                 continue;
             };
             let range = range.start..range.end.min(bases);
-            if !range.is_empty() && !cache.contains(&(self.id, Block::Whole(*entry))) {
+            let whole = bases <= WHOLE_BASES && cache.contains(&(self.id, Block::Whole(*entry)));
+            if !range.is_empty() && !whole {
                 blocks.extend(self.blocks(*entry, &range));
             }
         }
@@ -1155,28 +1213,47 @@ impl ClusterSequence {
 
     /// The decoded blocks, from the cache or read in one request of joined ranges and decoded.
     fn decode(&self, blocks: &[Block]) -> Result<Vec<Decoded>, IndexError> {
-        let cache = decoded_cache();
-        let mut found: Vec<Option<Decoded>> = (blocks.iter())
-            .map(|block| cache.get(&(self.id, *block)).map(|e| e.value().clone()))
-            .collect();
-        let missing: Vec<Block> = (blocks.iter().zip(&found))
-            .filter_map(|(block, data)| data.is_none().then_some(*block))
-            .collect();
-        if !missing.is_empty() {
-            let mut stored = self.fetch(&missing)?.into_iter();
-            for (slot, block) in found.iter_mut().zip(blocks) {
-                if slot.is_none() {
-                    let bytes = stored.next().ok_or_else(layout_wrong)?;
-                    let data = self.decode_block(*block, &bytes)?;
-                    cache.insert((self.id, *block), data.clone());
-                    *slot = Some(data);
-                }
-            }
-        }
+        let mut found = self.cached(blocks);
+        self.fill(blocks, &mut found, |_| true)?;
         found
             .into_iter()
             .map(|d| d.ok_or_else(layout_wrong))
             .collect()
+    }
+
+    /// The decoded blocks that the cache holds, `None` for the others.
+    fn cached(&self, blocks: &[Block]) -> Vec<Option<Decoded>> {
+        let cache = decoded_cache();
+        (blocks.iter())
+            .map(|block| cache.get(&(self.id, *block)).map(|e| e.value().clone()))
+            .collect()
+    }
+
+    /// Reads in one request and decodes the blocks that `found` lacks and `wanted` selects.
+    fn fill(
+        &self,
+        blocks: &[Block],
+        found: &mut [Option<Decoded>],
+        wanted: impl Fn(&Block) -> bool,
+    ) -> Result<(), IndexError> {
+        let missing: Vec<Block> = (blocks.iter().zip(found.iter()))
+            .filter(|(block, data)| data.is_none() && wanted(block))
+            .map(|(block, _)| *block)
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let (cache, fetched) = (decoded_cache(), self.fetch(&missing)?);
+        let mut next = 0..missing.len();
+        for (slot, block) in found.iter_mut().zip(blocks) {
+            if slot.is_none() && wanted(block) {
+                let at = next.next().ok_or_else(layout_wrong)?;
+                let data = self.decode_block(*block, fetched.bytes(at))?;
+                cache.insert((self.id, *block), data.clone());
+                *slot = Some(data);
+            }
+        }
+        Ok(())
     }
 
     fn decode_block(&self, block: Block, stored: &[u8]) -> Result<Decoded, IndexError> {
@@ -1199,7 +1276,7 @@ impl ClusterSequence {
     }
 
     /// Reads all blocks in one request of joined ranges, so they arrive in one round trip.
-    fn fetch(&self, blocks: &[Block]) -> Result<Vec<Vec<u8>>, IndexError> {
+    fn fetch(&self, blocks: &[Block]) -> Result<Fetched, IndexError> {
         let ranges: Vec<Range<u64>> = blocks.iter().map(|&block| self.stored(block)).collect();
         let joined = join_ranges(ranges.clone());
         let mut buffers: Vec<Vec<u8>> = (joined.iter())
@@ -1209,15 +1286,11 @@ impl ClusterSequence {
             .map(|(range, buffer)| (range.start, buffer.as_mut_slice()))
             .collect();
         self.source.read_ranges_at(&mut reads)?;
-        let block = |range: &Range<u64>| {
-            if range.is_empty() {
-                return Vec::new();
-            }
-            let at = joined.partition_point(|joined| joined.end <= range.start);
-            let start = (range.start - joined[at].start) as usize;
-            buffers[at][start..start + (range.end - range.start) as usize].to_vec()
-        };
-        Ok(ranges.iter().map(block).collect())
+        Ok(Fetched {
+            ranges,
+            joined,
+            buffers,
+        })
     }
 
     /// Appends the pieces and literal spans of `entry` within `range` in entry order; each must
@@ -1299,6 +1372,29 @@ impl ClusterSequence {
             (base, position) = (base + count, position + count);
         }
         Ok(())
+    }
+}
+
+/// The stored bytes of blocks read together: the range of each block, and the joined reads
+/// that hold them, which lend each block its bytes without a copy.
+struct Fetched {
+    ranges: Vec<Range<u64>>,
+    joined: Vec<Range<u64>>,
+    buffers: Vec<Vec<u8>>,
+}
+
+impl Fetched {
+    /// The stored bytes of block `at` of the fetch.
+    fn bytes(&self, at: usize) -> &[u8] {
+        let range = &self.ranges[at];
+        if range.is_empty() {
+            return &[];
+        }
+        let read = self
+            .joined
+            .partition_point(|joined| joined.end <= range.start);
+        let start = (range.start - self.joined[read].start) as usize;
+        &self.buffers[read][start..start + (range.end - range.start) as usize]
     }
 }
 
@@ -1543,6 +1639,16 @@ impl TileIndex {
         let (first, next) = (self.firsts[entry] as usize, self.firsts[entry + 1] as usize);
         &self.tiles[self.bounds[first] as usize..self.bounds[next] as usize]
     }
+
+    fn shrink(&mut self) {
+        self.firsts.shrink_to_fit();
+        self.bounds.shrink_to_fit();
+        self.tiles.shrink_to_fit();
+    }
+
+    fn resident_bytes(&self) -> usize {
+        capacity_bytes(&self.firsts) + capacity_bytes(&self.bounds) + capacity_bytes(&self.tiles)
+    }
 }
 
 /// The nonempty slices of each reference tile: tile t holds `rows[t]..rows[t + 1]`, with their
@@ -1587,6 +1693,20 @@ impl SliceTable {
 
     fn stored(&self, at: usize) -> Range<u64> {
         self.starts[at]..self.starts[at] + u64::from(self.lengths[at])
+    }
+
+    fn shrink(&mut self) {
+        self.rows.shrink_to_fit();
+        self.groups.shrink_to_fit();
+        self.starts.shrink_to_fit();
+        self.lengths.shrink_to_fit();
+    }
+
+    fn resident_bytes(&self) -> usize {
+        capacity_bytes(&self.rows)
+            + capacity_bytes(&self.groups)
+            + capacity_bytes(&self.starts)
+            + capacity_bytes(&self.lengths)
     }
 
     /// Checks that every slice a member's tile lists need is stored, and that every stored
@@ -1655,11 +1775,12 @@ impl SliceIndex {
         if stored.is_empty() {
             return Err(slices_wrong());
         }
-        let slice: Slice =
-            postcard::from_bytes(&decode_block(stored, BLOCK_LIMIT)?).map_err(layout_error)?;
+        let slice: Slice = decode_exact(&decode_block(stored, BLOCK_LIMIT)?)?;
         let tile_bases = cluster.tile_bases(t);
         let mut used = vec![false; slice.scripts.len()];
         let mut pieces = Vec::with_capacity(slice.pieces.len());
+        // Pieces of one contig follow each other: its span is decoded once for them.
+        let mut last: Option<((u32, u32), Range<u64>)> = None;
         for piece in &slice.pieces {
             let member = piece.member as usize;
             if member == 0
@@ -1668,7 +1789,14 @@ impl SliceIndex {
             {
                 return Err(layout_wrong());
             }
-            let contig = cluster.contig_span(member, piece.contig as usize)?;
+            let key = (piece.member, piece.contig);
+            let contig = match &last {
+                Some((known, span)) if *known == key => span.clone(),
+                _ => {
+                    let span = cluster.contig_span(member, piece.contig as usize)?;
+                    last.insert((key, span)).1.clone()
+                }
+            };
             let start = contig
                 .start
                 .checked_add(piece.offset)
@@ -1686,6 +1814,8 @@ impl SliceIndex {
             let rebuilt = script_bases(script, u64::from(piece.rep_length));
             if end.is_none_or(|end| end > contig.end)
                 || rep_end > tile_bases
+                || piece.length == 0
+                || piece.flags & !FLAGS != 0
                 || rebuilt != Some(u64::from(piece.length))
             {
                 return Err(layout_wrong());
@@ -1704,6 +1834,14 @@ impl SliceIndex {
             return Err(layout_wrong());
         }
         pieces.sort_unstable_by_key(|piece| (piece.member, piece.start));
+        // Pieces of a member must not overlap, so their ends ascend as `pieces_of` searches.
+        let overlap = |pair: &[Placed]| {
+            let (a, b) = (&pair[0], &pair[1]);
+            a.member == b.member && a.start + u64::from(a.length) > b.start
+        };
+        if pieces.windows(2).any(overlap) {
+            return Err(layout_wrong());
+        }
         let edits: usize = (slice.scripts.iter().flatten())
             .map(|edit| match edit {
                 Edit::Ins { packed, .. } => 32 + packed.len(),
@@ -1791,14 +1929,12 @@ fn append_piece(
         let skip = match edit {
             Edit::Snp { skip, .. } | Edit::Del { skip, .. } | Edit::Ins { skip, .. } => *skip,
         };
-        append_oriented(
-            tile,
-            piece,
-            (member, oriented, u64::from(skip)),
-            &window,
-            out,
-        );
-        (member, oriented) = (member + u64::from(skip), oriented + u64::from(skip));
+        let skip = u64::from(skip);
+        // A window deep in a long piece passes many edits before it: they only move on.
+        if member + skip > window.start {
+            append_oriented(tile, piece, (member, oriented, skip), &window, out);
+        }
+        (member, oriented) = (member + skip, oriented + skip);
         match edit {
             Edit::Snp { code, .. } => {
                 if window.contains(&member) {
@@ -3066,6 +3202,34 @@ fn unpack_codes(packed: &[u8], bases: usize) -> Vec<u8> {
         }
     }
     codes
+}
+
+/// Bytes that the buffer of a vector takes, its spare room included.
+fn capacity_bytes<T>(items: &Vec<T>) -> usize {
+    items.capacity() * size_of::<T>()
+}
+
+/// Whether `order` is empty or names each of `count` contigs exactly once.
+fn permutes(order: &[u32], count: usize) -> bool {
+    if order.is_empty() {
+        return true;
+    }
+    let mut seen = vec![false; count];
+    for &at in order {
+        match seen.get_mut(at as usize) {
+            Some(slot) if !*slot => *slot = true,
+            _ => return false,
+        }
+    }
+    order.len() == count
+}
+
+/// The value that `bytes` encode, all of them: trailing bytes are damage.
+fn decode_exact<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, IndexError> {
+    match postcard::take_from_bytes(bytes) {
+        Ok((value, [])) => Ok(value),
+        _ => Err(layout_wrong()),
+    }
 }
 
 fn layout_error(_: postcard::Error) -> IndexError {
