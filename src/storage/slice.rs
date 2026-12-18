@@ -67,6 +67,10 @@ impl ReadAt for SliceSource {
         }
     }
 
+    fn kernel_advice(&self) -> bool {
+        self.inner.kernel_advice()
+    }
+
     fn read_cost(&self) -> ReadCost {
         self.inner.read_cost()
     }

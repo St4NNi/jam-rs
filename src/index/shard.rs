@@ -443,6 +443,31 @@ impl SlotPacks {
             let Some(source) = self.sources.get(file).and_then(OnceLock::get) else {
                 continue;
             };
+            // On CLI CephFS (`kernel_advice`), `read_ranges_at` loops serially; advise the
+            // headers first and read them across all search threads instead.
+            if source.kernel_advice() {
+                let mut ranges: Vec<(u64, u64)> = (slots.iter())
+                    .map(|slot| {
+                        (
+                            slot.record.offset,
+                            slot.record.offset.saturating_add(slot.record.meta_bytes),
+                        )
+                    })
+                    .collect();
+                will_need_ranges(source.as_ref(), &mut ranges);
+                slots.par_iter().for_each(|slot| {
+                    let mut meta = vec![0; slot.record.meta_bytes as usize];
+                    if source.read_exact_at(slot.record.offset, &mut meta).is_err() {
+                        return;
+                    }
+                    let _ = slot.get_or_open(&self.pool, |record, id| {
+                        let id = id.unwrap_or_else(ClusterSequence::next_id);
+                        let pack = cluster_from_meta(source.clone(), record, &meta, id)?;
+                        pack.slot_pack().then_some(pack).ok_or_else(wrong)
+                    });
+                });
+                continue;
+            }
             for batch in slots.chunks(OPEN_BATCH) {
                 let mut metas: Vec<Vec<u8>> = (batch.iter())
                     .map(|slot| vec![0; slot.record.meta_bytes as usize])
@@ -963,6 +988,13 @@ impl Shard {
             let planned = planned.into_iter();
             hints.extend(planned.map(|r| (record.offset + r.start, record.offset + r.end)));
         }
+        if !mixed_entries.is_empty() {
+            for (file, ranges) in files.values_mut() {
+                if file.kernel_advice() && !ranges.is_empty() {
+                    hint_sequences(file.as_ref(), std::mem::take(ranges), with_names);
+                }
+            }
+        }
         for (index, ranges) in self.mixed_hints(mixed_entries) {
             let hints = match files.entry(index) {
                 std::collections::btree_map::Entry::Occupied(slot) => &mut slot.into_mut().1,
@@ -976,7 +1008,9 @@ impl Shard {
             hints.extend(ranges);
         }
         for (file, ranges) in files.into_values() {
-            hint_sequences(file.as_ref(), ranges, with_names);
+            if !ranges.is_empty() {
+                hint_sequences(file.as_ref(), ranges, with_names);
+            }
         }
     }
 
@@ -2045,6 +2079,81 @@ mod tests {
         let keys: Vec<_> = keys.collect();
         assert!(keys.iter().all(|(resident, exact)| resident == exact));
         assert!(keys.iter().any(|(resident, _)| resident.is_some()));
+    }
+
+    /// On CLI CephFS (`kernel_advice`), hinting mixed samples advises tables and pack headers
+    /// before reading them directly across threads instead of calling serial `read_ranges_at`.
+    #[test]
+    fn hints_advise_packs() {
+        let directory = tempfile::tempdir().unwrap();
+        let (path, entries) = mixed_shard(directory.path());
+        let location = Location::File(path);
+        let options = ShardOptions {
+            tables: Some(Arc::new(ContigTables::new(64 << 20))),
+            ..ShardOptions::default()
+        };
+        let shard = Shard::open_with(&location, &options).unwrap();
+        struct Advised(crate::storage::LocalFile, AtomicUsize, AtomicUsize);
+        impl ReadAt for Advised {
+            fn read_cost(&self) -> ReadCost {
+                self.0.read_cost()
+            }
+            fn kernel_advice(&self) -> bool {
+                self.0.kernel_advice()
+            }
+            fn size(&self) -> u64 {
+                self.0.size()
+            }
+            fn will_need(&self, offset: u64, length: u64) {
+                self.1.fetch_add(1, Ordering::Relaxed);
+                self.0.will_need(offset, length);
+            }
+            fn read_exact_at(&self, at: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+                self.0.read_exact_at(at, buffer)
+            }
+            fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
+                self.2.fetch_add(1, Ordering::Relaxed);
+                self.0.read_ranges_at(ranges)
+            }
+        }
+        let mut file = crate::storage::LocalFile::open(shard.sequence_path(0).unwrap()).unwrap();
+        file.simulate_ceph();
+        let file = file.for_search();
+        assert!(file.kernel_advice());
+        let advised = Arc::new(Advised(file, AtomicUsize::new(0), AtomicUsize::new(0)));
+        shard.files.set_sequence(0, advised.clone());
+        let mixed: Vec<(u32, u64)> = (shard.manifest().entries.iter().enumerate())
+            .filter(|(_, record)| record.mixed.is_some())
+            .map(|(entry, record)| (entry as u32, record.bases))
+            .collect();
+        let clusters: BTreeMap<u32, ()> = (mixed.iter())
+            .flat_map(|&(entry, _)| shard.manifest().entries[entry as usize].mixed.clone())
+            .flat_map(|record| record.packs)
+            .map(|cluster| (cluster, ()))
+            .collect();
+        shard.hint_entries(
+            mixed
+                .iter()
+                .map(|&(entry, bases)| (entry, std::iter::once(0..bases))),
+            false,
+        );
+        let packs = shard.packs.as_ref().unwrap();
+        let open = (clusters.keys())
+            .filter(|&&c| packs.open_already(c).is_some())
+            .count();
+        assert_eq!(open, clusters.len());
+        assert!(advised.1.load(Ordering::Relaxed) >= 2);
+        assert_eq!(advised.2.load(Ordering::Relaxed), 0);
+        let mut out = Vec::new();
+        for (id, record) in shard.manifest().entries.iter().enumerate() {
+            let input: usize = record.name.strip_prefix("entry").unwrap().parse().unwrap();
+            shard
+                .packed(id as u32)
+                .unwrap()
+                .read_bases(0..record.bases, &mut out)
+                .unwrap();
+            assert!(out == entries[input].concat());
+        }
     }
 
     /// Builds `directory/shard.jam` of three variants of a genome of 20,000 bases, which one
