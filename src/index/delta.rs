@@ -997,53 +997,41 @@ impl ClusterSequence {
             }
             return Ok(());
         }
-        let (blocks, decoded) = match self.lazy_reps(&blocks) {
-            true => self.decode_lazily(entry, range, blocks)?,
-            false => {
-                let decoded = self.decode(&blocks)?;
-                (blocks, decoded)
-            }
-        };
+        let (blocks, decoded) = self.decode_member(entry, range, blocks)?;
         self.copy_parts(entry, range, &blocks, &decoded, out)
     }
 
-    /// Whether a member read decodes reference tiles in a second round, once its slices show
-    /// the tiles that its pieces copy: only when all cluster bytes are local, and only while a
-    /// candidate tile is not decoded. Remote, mixed and partly pinned reads stay one round.
-    fn lazy_reps(&self, blocks: &[Block]) -> bool {
-        let cache = decoded_cache();
-        let missing =
-            |block: &Block| matches!(block, Block::Rep(_)) && !cache.contains(&(self.id, *block));
-        self.local && blocks.iter().any(missing)
-    }
-
-    /// Decodes the slices and literal tiles of a member read, then only the reference tiles
-    /// that its pieces within `range` copy. Gives the blocks and their data in block order.
-    fn decode_lazily(
+    /// The blocks of a member read with their data, in block order, from one lookup in the
+    /// cache. Only when all cluster bytes are local and a candidate tile is not decoded, it reads
+    /// the slices first, then the tiles their pieces copy. Other reads stay one round.
+    fn decode_member(
         &self,
         entry: usize,
         range: &Range<u64>,
         blocks: Vec<Block>,
     ) -> Result<(Vec<Block>, Vec<Decoded>), IndexError> {
-        let mut first: Vec<Block> = (blocks.into_iter())
-            .filter(|block| !matches!(block, Block::Rep(_)))
-            .collect();
-        let mut decoded = self.decode(&first)?;
-        let mut needed = Vec::new();
-        for (block, data) in first.iter().zip(&decoded) {
-            if let (Block::Slice(t, _), Decoded::Slice(slice)) = (block, data)
-                && slice.pieces_of(entry, range).next().is_some()
-            {
-                needed.push(Block::Rep(*t));
+        let mut found = self.cached(&blocks);
+        let rep = |block: &Block| matches!(block, Block::Rep(_));
+        let missing = (blocks.iter().zip(&found)).any(|(block, data)| rep(block) && data.is_none());
+        if !(self.local && missing) {
+            self.fill(&blocks, &mut found, |_| true)?;
+        } else {
+            self.fill(&blocks, &mut found, |block| !rep(block))?;
+            let mut needed = Vec::new();
+            for (block, data) in blocks.iter().zip(&found) {
+                if let (Block::Slice(t, _), Some(Decoded::Slice(slice))) = (block, data)
+                    && slice.pieces_of(entry, range).next().is_some()
+                {
+                    needed.push(*t);
+                }
             }
+            let copied = |block: &Block| matches!(block, Block::Rep(t) if needed.contains(t));
+            self.fill(&blocks, &mut found, copied)?;
         }
-        needed.sort_unstable();
-        needed.dedup();
-        decoded.extend(self.decode(&needed)?);
-        first.extend(needed);
-        let mut paired: Vec<(Block, Decoded)> = first.into_iter().zip(decoded).collect();
-        paired.sort_unstable_by_key(|(block, _)| *block);
-        Ok(paired.into_iter().unzip())
+        // Tiles that no piece in the range copies stay undecoded and leave the read.
+        Ok((blocks.into_iter().zip(found))
+            .filter_map(|(block, data)| data.map(|data| (block, data)))
+            .unzip())
     }
 
     /// Where bases `range` of an entry copy the shared reference without a change, if one chain
@@ -1225,29 +1213,47 @@ impl ClusterSequence {
 
     /// The decoded blocks, from the cache or read in one request of joined ranges and decoded.
     fn decode(&self, blocks: &[Block]) -> Result<Vec<Decoded>, IndexError> {
-        let cache = decoded_cache();
-        let mut found: Vec<Option<Decoded>> = (blocks.iter())
-            .map(|block| cache.get(&(self.id, *block)).map(|e| e.value().clone()))
-            .collect();
-        let missing: Vec<Block> = (blocks.iter().zip(&found))
-            .filter_map(|(block, data)| data.is_none().then_some(*block))
-            .collect();
-        if !missing.is_empty() {
-            let fetched = self.fetch(&missing)?;
-            let mut next = 0..missing.len();
-            for (slot, block) in found.iter_mut().zip(blocks) {
-                if slot.is_none() {
-                    let at = next.next().ok_or_else(layout_wrong)?;
-                    let data = self.decode_block(*block, fetched.bytes(at))?;
-                    cache.insert((self.id, *block), data.clone());
-                    *slot = Some(data);
-                }
-            }
-        }
+        let mut found = self.cached(blocks);
+        self.fill(blocks, &mut found, |_| true)?;
         found
             .into_iter()
             .map(|d| d.ok_or_else(layout_wrong))
             .collect()
+    }
+
+    /// The decoded blocks that the cache holds, `None` for the others.
+    fn cached(&self, blocks: &[Block]) -> Vec<Option<Decoded>> {
+        let cache = decoded_cache();
+        (blocks.iter())
+            .map(|block| cache.get(&(self.id, *block)).map(|e| e.value().clone()))
+            .collect()
+    }
+
+    /// Reads in one request and decodes the blocks that `found` lacks and `wanted` selects.
+    fn fill(
+        &self,
+        blocks: &[Block],
+        found: &mut [Option<Decoded>],
+        wanted: impl Fn(&Block) -> bool,
+    ) -> Result<(), IndexError> {
+        let missing: Vec<Block> = (blocks.iter().zip(found.iter()))
+            .filter(|(block, data)| data.is_none() && wanted(block))
+            .map(|(block, _)| *block)
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let (cache, fetched) = (decoded_cache(), self.fetch(&missing)?);
+        let mut next = 0..missing.len();
+        for (slot, block) in found.iter_mut().zip(blocks) {
+            if slot.is_none() && wanted(block) {
+                let at = next.next().ok_or_else(layout_wrong)?;
+                let data = self.decode_block(*block, fetched.bytes(at))?;
+                cache.insert((self.id, *block), data.clone());
+                *slot = Some(data);
+            }
+        }
+        Ok(())
     }
 
     fn decode_block(&self, block: Block, stored: &[u8]) -> Result<Decoded, IndexError> {
