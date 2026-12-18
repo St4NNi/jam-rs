@@ -688,7 +688,6 @@ impl ClusterSequence {
     }
 
     /// Whether the cluster is a slot pack of clean sequences, without contig tables or names.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the slot pack owner calls it"))]
     pub(crate) fn slot_pack(&self) -> bool {
         self.tables.is_empty()
     }
@@ -990,7 +989,6 @@ impl ClusterSequence {
     }
 
     /// The stored byte ranges that `read_slot` of these slot ranges needs, as for entries.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the slot pack owner calls it"))]
     pub(crate) fn plan_slot_reads(&self, requests: &[(usize, Range<u64>)]) -> Vec<Range<u64>> {
         self.plan_reads(requests)
     }

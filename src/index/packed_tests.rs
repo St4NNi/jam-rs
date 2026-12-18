@@ -661,7 +661,7 @@ fn table_read_coalesced() {
     let size = frame_bytes(expected.bases());
     let end = spy.size() - size;
     let meta = SliceSource::new(spy.clone(), 0..end).unwrap();
-    let (table, names) = read_table_sized(&meta, size, table_bytes).unwrap();
+    let (table, names) = read_table_sized(&meta, size, table_bytes, None).unwrap();
     assert_eq!(table, expected);
     let bases = SliceSource::new(spy.clone(), end..spy.size()).unwrap();
     let packed = PackedSequence::open_checked(Arc::new(bases), Arc::new(table), names);
@@ -670,7 +670,7 @@ fn table_read_coalesced() {
     assert_eq!(*spy.reads.lock().unwrap(), [(0, end as usize)]);
     assert!(spy.hints.lock().unwrap().is_empty());
     for (length, bytes) in [(size, table_bytes + 1), (size + 1, table_bytes)] {
-        let err = read_table_sized(&meta, length, bytes).unwrap_err();
+        let err = read_table_sized(&meta, length, bytes, None).unwrap_err();
         assert!(matches!(err, IndexError::Format(_)), "got {err:?}");
     }
 }
@@ -726,7 +726,8 @@ fn table_boundaries() {
         );
         spy.reads.lock().unwrap().clear();
         let meta = SliceSource::new(spy.clone(), 0..total).unwrap();
-        let sized = read_table_sized(&meta, spy.size() - total, table.encoded_bytes()).unwrap();
+        let sized =
+            read_table_sized(&meta, spy.size() - total, table.encoded_bytes(), None).unwrap();
         assert_eq!(sized.0, table);
         assert_eq!(*spy.reads.lock().unwrap(), [(0, total as usize)]);
         let bases: Vec<u8> = contigs
@@ -786,7 +787,7 @@ fn frame_one_block() {
     file.truncate(BLOCK_BYTES as usize);
     let pinned = Arc::new(PinnedSource::new(Arc::new(file), 0..BLOCK_BYTES, cached));
     let meta = SliceSource::new(pinned.clone(), 0..end as u64).unwrap();
-    let (read, names) = read_table_sized(&meta, size, table.encoded_bytes()).unwrap();
+    let (read, names) = read_table_sized(&meta, size, table.encoded_bytes(), None).unwrap();
     let bases = SliceSource::new(pinned, BLOCK_BYTES..BLOCK_BYTES + size).unwrap();
     let packed = PackedSequence::open_checked(Arc::new(bases), Arc::new(read), names);
     assert_eq!(packed.contig_name(0).unwrap(), b"cached");
@@ -983,7 +984,7 @@ fn clean_views_checked() {
 
 /// An entry stored in a cluster never rebuilds a window to lend it.
 #[test]
-fn clean_views_skip_clusters() {
+fn views_skip_clusters() {
     use crate::index::delta::{ClusterSequence, DeltaOptions, encode_cluster};
     let mut random = rng(0x71e5);
     let rep = random_bases(&mut random, 20_000);

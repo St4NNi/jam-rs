@@ -16,6 +16,7 @@ mod manifest;
 pub mod order;
 mod packed;
 mod pages;
+mod placement;
 mod plan;
 mod reshard;
 mod seed_file;

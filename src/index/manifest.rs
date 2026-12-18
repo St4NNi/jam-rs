@@ -127,6 +127,44 @@ pub struct EntryRecord {
     pub sequence: Option<SequenceRecord>,
     /// The cluster that stores the entry, if one does.
     pub cluster: Option<ClusterRef>,
+    /// Where a sample lies whose contigs are partly in slot packs, if it is one.
+    pub mixed: Option<Box<MixedRecord>>,
+}
+
+impl EntryRecord {
+    /// The packed sequence of a standalone entry or the own region of a mixed sample.
+    pub(crate) fn stored(&self) -> Option<&SequenceRecord> {
+        (self.sequence.as_ref()).or(self.mixed.as_ref().map(|mixed| &mixed.sequence))
+    }
+
+    pub(crate) fn stored_mut(&mut self) -> Option<&mut SequenceRecord> {
+        match (&mut self.sequence, &mut self.mixed) {
+            (Some(sequence), _) => Some(sequence),
+            (None, Some(mixed)) => Some(&mut mixed.sequence),
+            (None, None) => None,
+        }
+    }
+}
+
+/// A sample whose contigs lie partly in slot packs that it shares with other samples. Its own
+/// region is a packed sequence of its input contig table and names whose frames hold only its
+/// other contigs, followed by its placement map.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MixedRecord {
+    pub sequence: SequenceRecord,
+    /// Bases of its own frames.
+    pub local_bases: u64,
+    /// Contigs that slot packs hold.
+    pub clustered: u64,
+    /// The cluster of each pack that its placement map names, by the pack's place there.
+    pub packs: Vec<u32>,
+}
+
+impl MixedRecord {
+    /// Bytes of its placement map at the end of its own region.
+    pub(crate) fn placement_bytes(&self, contigs: u64) -> u64 {
+        super::placement::Placement::size(contigs, self.clustered)
+    }
 }
 
 /// An entry stored in a cluster: the cluster, by its place in the manifest, and the entry there.
@@ -161,7 +199,7 @@ impl ClusterRecord {
 }
 
 /// Where the packed sequence of an entry lies.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SequenceRecord {
     /// The sequence file, by its place in the list of sequence files.
     pub file: usize,
@@ -256,7 +294,7 @@ impl Manifest {
                 && file.meta_bytes <= file.bytes
         };
         let entries = manifest.entries.iter();
-        if !files.iter().all(plain) || !entries.filter_map(|e| e.sequence.as_ref()).all(placed) {
+        if !files.iter().all(plain) || !entries.filter_map(EntryRecord::stored).all(placed) {
             return Err(IndexError::format("manifest sequence files"));
         }
         let clusters = &manifest.clusters;
@@ -268,12 +306,23 @@ impl Manifest {
                     && (cluster.offset.checked_add(cluster.bytes)).is_some_and(|e| e <= file.bytes)
             })
         };
-        let member = |entry: &EntryRecord| match entry.cluster {
-            Some(at) => {
+        let member = |entry: &EntryRecord| match (entry.cluster, &entry.mixed) {
+            (Some(at), None) => {
                 let cluster = clusters.get(at.cluster as usize);
                 entry.sequence.is_none() && cluster.is_some_and(|c| at.local < c.entries)
             }
-            None => true,
+            (None, Some(mixed)) => {
+                let packs = &mixed.packs;
+                let room = mixed.placement_bytes(entry.contigs) <= mixed.sequence.bytes;
+                entry.sequence.is_none()
+                    && room
+                    && mixed.local_bases <= entry.bases
+                    && mixed.clustered <= entry.contigs
+                    && packs.len() <= super::placement::MAX_PACKS
+                    && packs.iter().all(|&pack| (pack as usize) < clusters.len())
+            }
+            (None, None) => true,
+            (Some(_), Some(_)) => false,
         };
         if !clusters.iter().all(stored) || !manifest.entries.iter().all(member) {
             return Err(IndexError::format("manifest clusters"));
@@ -450,6 +499,7 @@ mod tests {
                 seed_locations: 90,
                 sequence: Some(sequence),
                 cluster: None,
+                mixed: None,
             }],
             sequence_files: vec![FileRecord {
                 meta_bytes: 4096,

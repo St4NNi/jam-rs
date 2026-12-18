@@ -1090,7 +1090,7 @@ fn open_one_input(
     let packed = manifest
         .entries
         .iter()
-        .all(|entry| entry.sequence.is_some() || entry.cluster.is_some());
+        .all(|entry| entry.stored().is_some() || entry.cluster.is_some());
     check_parameters(seeds.header(), &manifest.parameters)?;
     if seeds.entry_count() != manifest.entries.len() as u64 || (seeds.has_locators() && !packed) {
         let display = match &origin {
@@ -1305,7 +1305,8 @@ fn write_shard(
     let mut files: Vec<FileRecord> = Vec::new();
     let mut pieces = Vec::new();
     let mut any_s3_piece = false;
-    // Per piece its entry, or its cluster in `clusters`; a kept cluster is stored once.
+    // Per piece its entry, or its cluster in `clusters`; a kept cluster or slot pack is stored
+    // once, and mixed samples name their packs by their new places.
     let mut owners: Vec<Result<usize, usize>> = Vec::new();
     let mut clusters: Vec<ClusterRecord> = Vec::new();
     let mut cluster_of: FastMap<(usize, u32), u32> = FastMap::default();
@@ -1360,12 +1361,18 @@ fn write_shard(
     for &EntrySource { shard, entry } in part {
         let input = &shards[shard];
         let mut record = input.manifest.entries[entry as usize].clone();
-        if let Some(at) = &mut record.cluster {
-            let kept = cluster_of.get(&(shard, at.cluster)).copied();
-            let place = match kept {
+        let named = (record.cluster.iter().map(|at| at.cluster)).chain(
+            record
+                .mixed
+                .iter()
+                .flat_map(|mixed| mixed.packs.iter().copied()),
+        );
+        let mut places = Vec::new();
+        for named in named.collect::<Vec<_>>() {
+            let place = match cluster_of.get(&(shard, named)).copied() {
                 Some(place) => place,
                 None => {
-                    let mut cluster = input.manifest.clusters[at.cluster as usize].clone();
+                    let mut cluster = input.manifest.clusters[named as usize].clone();
                     let (origin, file) = locate(shard, cluster.file)?;
                     pieces.push(Piece {
                         path: origin,
@@ -1375,13 +1382,20 @@ fn write_shard(
                     owners.push(Err(clusters.len()));
                     cluster.file = file.unwrap_or(cluster.file);
                     clusters.push(cluster);
-                    cluster_of.insert((shard, at.cluster), clusters.len() as u32 - 1);
+                    cluster_of.insert((shard, named), clusters.len() as u32 - 1);
                     clusters.len() as u32 - 1
                 }
             };
-            at.cluster = place;
+            places.push(place);
         }
-        if let Some(sequence) = &mut record.sequence {
+        let mut places = places.into_iter();
+        if let Some(at) = &mut record.cluster {
+            at.cluster = places.next().unwrap_or(at.cluster);
+        }
+        if let Some(mixed) = &mut record.mixed {
+            mixed.packs = places.collect();
+        }
+        if let Some(sequence) = record.stored_mut() {
             let (origin, file) = locate(shard, sequence.file)?;
             pieces.push(Piece {
                 path: origin,
@@ -1422,10 +1436,7 @@ fn write_shard(
         for (owner, place) in owners.iter().zip(&places) {
             match *owner {
                 Ok(entry) => {
-                    let sequence = entries[entry]
-                        .sequence
-                        .as_mut()
-                        .ok_or(IndexError::SketchOnly)?;
+                    let sequence = entries[entry].stored_mut().ok_or(IndexError::SketchOnly)?;
                     sequence.meta_offset = place.meta_offset;
                     (sequence.file, sequence.offset) = (0, place.offset);
                 }

@@ -6,10 +6,13 @@
 use super::IndexError;
 use super::contig_table::ContigTable;
 use super::delta::ClusterSequence;
-use super::manifest::{ClusterRef, EntryRecord, Manifest, SequenceRecord, sha256_hex};
+use super::manifest::{
+    ClusterRecord, ClusterRef, EntryRecord, Manifest, MixedRecord, SequenceRecord, sha256_hex,
+};
 #[cfg(test)]
 use super::manifest::{sha256_range, verify_source};
-use super::packed::{self, PackedSequence};
+use super::packed::{self, MixedSample, PackOpener, PackedSequence};
+use super::placement::Placement;
 use super::plan::Plan;
 #[cfg(test)]
 use super::seed_file::HEADER_BYTES;
@@ -159,6 +162,76 @@ fn table_weight(table: &KeptTable) -> usize {
     table.0.memory_bytes()
         + std::mem::size_of_val(&*table.1.ends)
         + table.1.inline_names.as_ref().map_or(0, |names| names.len())
+        + table
+            .1
+            .placement
+            .as_ref()
+            .map_or(0, |map| map.memory_bytes())
+}
+
+/// Bytes of open slot pack directories that a shard keeps for its mixed samples; past them the
+/// least used close, so a shard of many packs never holds a directory each for its lifetime.
+const PACK_BYTES: usize = 64 << 20;
+
+/// The slot packs that the mixed samples of a shard name, opened on use and kept within
+/// `PACK_BYTES`, with the source of each sequence file once a sample needed it.
+pub(crate) struct SlotPacks {
+    records: crate::FastMap<u32, ClusterRecord>,
+    sources: Vec<OnceLock<Arc<dyn ReadAt>>>,
+    open: foyer::Cache<u32, (Arc<ClusterSequence>, usize)>,
+    /// Bytes of one cache shard: a larger directory is never kept, as the cache would hold it.
+    shard_bytes: usize,
+}
+
+impl SlotPacks {
+    /// The packs that the mixed samples of `manifest` name, kept open within `bytes`; none
+    /// without mixed samples.
+    fn new(manifest: &Manifest, bytes: usize) -> Option<Self> {
+        let mut records = crate::FastMap::default();
+        let named = (manifest.entries.iter()).filter_map(|entry| entry.mixed.as_deref());
+        for &cluster in named.flat_map(|mixed| &mixed.packs) {
+            let record = manifest.clusters.get(cluster as usize)?;
+            records.entry(cluster).or_insert_with(|| record.clone());
+        }
+        let shards = if bytes >= 4 << 20 { 4 } else { 1 };
+        let open = foyer::CacheBuilder::new(bytes.max(1))
+            .with_shards(shards)
+            .with_weighter(|_: &u32, open: &(Arc<ClusterSequence>, usize)| open.1)
+            .build();
+        let sources = (0..manifest.sequence_files.len()).map(|_| OnceLock::new());
+        (!records.is_empty()).then(|| Self {
+            records,
+            sources: sources.collect(),
+            open,
+            shard_bytes: bytes / shards,
+        })
+    }
+}
+
+impl PackOpener for SlotPacks {
+    fn open_pack(&self, cluster: u32) -> Result<Arc<ClusterSequence>, IndexError> {
+        if let Some(open) = self.open.get(&cluster) {
+            return Ok(open.value().0.clone());
+        }
+        let wrong = || IndexError::format("the manifest names no such slot pack");
+        let record = self.records.get(&cluster).ok_or_else(wrong)?;
+        let source = (self.sources.get(record.file)).and_then(OnceLock::get);
+        let pack = open_cluster(source.ok_or_else(wrong)?.clone(), record)?;
+        if !pack.slot_pack() {
+            return Err(wrong());
+        }
+        // Directories decode to a few times their stored bytes, plus fixed state per slot.
+        let weight = 4 * record.meta_bytes as usize + 128 * record.entries as usize + 4_096;
+        let pack = Arc::new(pack);
+        if weight <= self.shard_bytes {
+            self.open.insert(cluster, (pack.clone(), weight));
+        }
+        Ok(pack)
+    }
+
+    fn open_already(&self, cluster: u32) -> Option<Arc<ClusterSequence>> {
+        self.open.get(&cluster).map(|open| open.value().0.clone())
+    }
 }
 
 fn table_shards(bytes: usize) -> usize {
@@ -252,6 +325,8 @@ pub struct Shard {
     number: u64,
     /// Each cluster once opened, shared by all its entries.
     clusters: Vec<OnceSlot<Arc<ClusterSequence>>>,
+    /// The slot packs of the mixed samples, if there are any.
+    packs: Option<Arc<SlotPacks>>,
 }
 
 impl Shard {
@@ -349,6 +424,7 @@ impl Shard {
                 .div_ceil(packed::BLOCK_BYTES);
             verified[index] = Some((0..count).map(|_| AtomicU16::new(0)).collect());
         }
+        let packs = SlotPacks::new(manifest, PACK_BYTES).map(Arc::new);
         Ok(Self {
             verified,
             files,
@@ -359,6 +435,7 @@ impl Shard {
             tables: options.tables.clone(),
             number: (options.tables.as_ref()).map_or(0, |tables| tables.shard_number()),
             clusters,
+            packs,
         })
     }
 
@@ -427,7 +504,7 @@ impl Shard {
         if let Some((cluster, local)) = self.cluster_member(entry)? {
             return Ok(ContigTable::clone(cluster.table(local)?));
         }
-        let (record, sequence) = self.packed_record(entry)?;
+        let (record, sequence) = self.stored_record(entry)?;
         let file = self.files.sequence(sequence.file)?;
         checked_table(file, record, sequence).map(|(table, _)| table)
     }
@@ -458,7 +535,7 @@ impl Shard {
         if let Some((cluster, local)) = self.cluster_member(entry)? {
             return PackedSequence::from_cluster(cluster.clone(), local);
         }
-        let (record, sequence) = self.packed_record(entry)?;
+        let (record, sequence) = self.stored_record(entry)?;
         let file = self.files.sequence(sequence.file)?;
         let source = SliceSource::new(file.clone(), sequence.range())?;
         let tables = self.tables.as_deref();
@@ -487,7 +564,12 @@ impl Shard {
                 kept
             }
         };
+        let mixed = match record.mixed.as_deref() {
+            Some(mixed) => Some(Arc::new(self.mixed_sample(mixed, names.placement.clone())?)),
+            None => None,
+        };
         let mut packed = PackedSequence::open_checked(Arc::new(source), table, names);
+        packed.mixed = mixed;
         packed.verified = checked;
         packed.advised = self.search_ceph();
         if let Some(blocks) = blocks {
@@ -515,7 +597,7 @@ impl Shard {
         };
         let meta = SliceSource::new(source.clone(), meta)?;
         let slice = SliceSource::new(source, range)?;
-        let (table, names) = packed::read_table_sized(&meta, slice.size(), table_bytes)?;
+        let (table, names) = packed::read_table_sized(&meta, slice.size(), table_bytes, None)?;
         Ok(PackedSequence::open_checked(
             Arc::new(slice),
             Arc::new(table),
@@ -542,7 +624,7 @@ impl Shard {
         if let Some(record) = cluster.and_then(|at| manifest.clusters.get(at.cluster as usize)) {
             return (record.file, record.offset, entry);
         }
-        self.packed_record(entry)
+        self.stored_record(entry)
             .map_or((usize::MAX, u64::MAX, entry), |(_, sequence)| {
                 (sequence.file, sequence.offset, entry)
             })
@@ -568,10 +650,11 @@ impl Shard {
                 clustered.entry(cluster).or_default().extend(requests);
                 continue;
             }
-            let Ok((record, sequence)) = self.packed_record(entry) else {
+            let Ok((record, sequence)) = self.stored_record(entry) else {
                 continue;
             };
             let cached = (self.tables.as_ref()).and_then(|tables| tables.get(self.number, entry));
+            let mixed = record.mixed.as_deref();
             let offset = sequence.offset;
             let (file, hints) = match files.entry(sequence.file) {
                 std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
@@ -586,11 +669,16 @@ impl Shard {
                 && file.read_cost_at(sequence.meta_offset, sequence.meta_bytes) != ReadCost::Local
             {
                 hints.push((sequence.meta_offset, sequence.meta_range().end));
+                if let Some(mixed) = mixed {
+                    let map = mixed.placement_bytes(record.contigs);
+                    hints.push((sequence.range().end - map, sequence.range().end));
+                }
             }
-            hints.extend(
-                packed::base_hints(record.bases, ranges)
-                    .map(|r| (offset + r.start, offset + r.end)),
-            );
+            // A mixed sample hints its own frames once its table shows where they lie.
+            if mixed.is_none() {
+                let stored = packed::base_hints(record.bases, ranges);
+                hints.extend(stored.map(|r| (offset + r.start, offset + r.end)));
+            }
         }
         // The planned reads of all members of a cluster join, so their shared tiles come once.
         for (index, requests) in clustered {
@@ -660,7 +748,7 @@ impl Shard {
                 }
             } else if let Ok((record, sequence)) = self.packed_record(entry)
                 && let Ok((table, ends)) =
-                    packed::table_from_bytes(data, sequence.bytes, sequence.table_bytes)
+                    packed::table_from_bytes(data, sequence.bytes, sequence.table_bytes, None)
                 && table.contig_count() as u64 == record.contigs
                 && table.bases() == record.bases
                 && table.encoded_bytes() == sequence.table_bytes
@@ -705,7 +793,7 @@ impl Shard {
     ) {
         let mut files = BTreeMap::<usize, Vec<_>>::new();
         for (entry, range) in parts {
-            let Ok((_, sequence)) = self.packed_record(entry) else {
+            let Ok((_, sequence)) = self.stored_record(entry) else {
                 continue;
             };
             let (range, at) = match range {
@@ -786,7 +874,7 @@ impl Shard {
     ) {
         let mut files = BTreeMap::<usize, Vec<_>>::new();
         for (entry, packed, contigs) in entries {
-            let Ok((_, sequence)) = self.packed_record(entry) else {
+            let Ok((_, sequence)) = self.stored_record(entry) else {
                 continue;
             };
             let offset = sequence.offset;
@@ -819,7 +907,7 @@ impl Shard {
             seed_locations: self.manifest().seed_locations,
             sketch_bytes: part_bytes(Some(&self.manifest().sketch_part)),
             locator_bytes: part_bytes(self.manifest().locator_part.as_ref()),
-            packed_bytes: (entries.iter().filter_map(|entry| entry.sequence.as_ref()))
+            packed_bytes: (entries.iter().filter_map(EntryRecord::stored))
                 .map(|sequence| sequence.meta_bytes + sequence.bytes)
                 .sum::<u64>()
                 + delta_bytes,
@@ -877,6 +965,38 @@ impl Shard {
         let sequence = record.sequence.as_ref().ok_or(IndexError::SketchOnly)?;
         Ok((record, sequence))
     }
+
+    /// As `packed_record`, also for the own region of a mixed sample.
+    fn stored_record(&self, entry: u32) -> Result<(&EntryRecord, &SequenceRecord), IndexError> {
+        let record =
+            (self.manifest().entries.get(entry as usize)).ok_or(IndexError::NoEntry(entry))?;
+        Ok((record, record.stored().ok_or(IndexError::SketchOnly)?))
+    }
+
+    /// What a mixed sample reads besides its frames, with the sources of the sequence files
+    /// of its packs opened.
+    fn mixed_sample(
+        &self,
+        mixed: &MixedRecord,
+        placement: Option<Arc<Placement>>,
+    ) -> Result<MixedSample, IndexError> {
+        let wrong = || IndexError::format("mixed sample placement");
+        let packs = self.packs.as_ref().ok_or_else(wrong)?;
+        for cluster in &mixed.packs {
+            let file = packs.records.get(cluster).ok_or_else(wrong)?.file;
+            let slot = packs.sources.get(file).ok_or_else(wrong)?;
+            if slot.get().is_none() {
+                let _ = slot.set(self.files.sequence(file)?);
+            }
+        }
+        Ok(MixedSample {
+            local_bases: mixed.local_bases,
+            placement: placement.ok_or_else(wrong)?,
+            packs: mixed.packs.clone(),
+            opener: packs.clone(),
+            held: Default::default(),
+        })
+    }
 }
 
 /// A value opened at its first use. Threads that ask while it opens wait for it instead of
@@ -919,14 +1039,21 @@ fn hint_sequences(file: &dyn ReadAt, mut ranges: Vec<(u64, u64)>, with_names: bo
     }
 }
 
-fn checked_table(
+/// The checked contig table and names of an entry, and the checked placement map of a mixed
+/// sample, which follows its frames and names.
+pub(super) fn checked_table(
     file: Arc<dyn ReadAt>,
     record: &EntryRecord,
     sequence: &SequenceRecord,
 ) -> Result<packed::TableHeader, IndexError> {
-    let source = SliceSource::new(file, sequence.meta_range())?;
+    let source = SliceSource::new(file.clone(), sequence.meta_range())?;
     let table_bytes = sequence.table_bytes;
-    let (table, names) = packed::read_table_sized(&source, sequence.bytes, table_bytes)?;
+    let mixed = record.mixed.as_deref();
+    let map_bytes = mixed.map_or(0, |mixed| mixed.placement_bytes(record.contigs));
+    let size = (sequence.bytes.checked_sub(map_bytes))
+        .ok_or_else(|| IndexError::format("mixed sample layout"))?;
+    let frames = mixed.map(|mixed| mixed.local_bases);
+    let (table, mut names) = packed::read_table_sized(&source, size, table_bytes, frames)?;
     if table.contig_count() as u64 != record.contigs
         || table.bases() != record.bases
         || table.encoded_bytes() != table_bytes
@@ -935,6 +1062,15 @@ fn checked_table(
             "the contig table of {} differs from the manifest",
             record.name
         )));
+    }
+    if let Some(mixed) = mixed {
+        let mut bytes = vec![0; map_bytes as usize];
+        file.read_exact_at(sequence.offset + size, &mut bytes)?;
+        let placement = Placement::decode(bytes, &table, mixed.local_bases, mixed.packs.len())?;
+        if placement.clustered() != mixed.clustered {
+            return Err(IndexError::format("mixed sample placement"));
+        }
+        names.placement = Some(Arc::new(placement));
     }
     Ok((table, names))
 }
@@ -981,7 +1117,7 @@ impl Shard {
         let record = (manifest.entries.get(entry as usize)).ok_or(IndexError::NoEntry(entry))?;
         let file = match record.cluster {
             Some(at) => manifest.clusters[at.cluster as usize].file,
-            None => self.packed_record(entry)?.1.file,
+            None => self.stored_record(entry)?.1.file,
         };
         self.files.sequence_path(file).ok_or_else(|| {
             IndexError::Input(format!("the packed sequence of {} is on S3", record.name))

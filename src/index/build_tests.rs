@@ -749,6 +749,7 @@ fn sized_records(sizes: &[(u64, u64)]) -> Vec<EntryRecord> {
             seed_locations: 0,
             sequence: None,
             cluster: None,
+            mixed: None,
         })
         .collect()
 }

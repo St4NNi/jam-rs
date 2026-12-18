@@ -270,18 +270,22 @@ pub fn part_pins(head: &IndexHead, part: &Part, place: Place) -> Result<Vec<Pin>
         place,
         meta: None,
     };
-    // The packed sequence or cluster of each entry, as its file, metadata and bases; a cluster
-    // keeps its metadata with its bases. A shard built with the sketch part only has none.
+    // The packed sequence, cluster or mixed region and slot packs of each entry, as their file,
+    // metadata and bases; a cluster keeps its metadata with its bases. A shard built with the
+    // sketch part only has none.
     let stored = |entry: &super::EntryRecord| {
-        if let Some(sequence) = &entry.sequence {
-            return Some((sequence.file, sequence.meta_range(), sequence.range()));
-        }
-        let cluster = manifest.clusters.get(entry.cluster?.cluster as usize)?;
-        Some((
-            cluster.file,
-            cluster.offset..cluster.offset,
-            cluster.range(),
-        ))
+        let own = (entry.stored().iter())
+            .map(|sequence| (sequence.file, sequence.meta_range(), sequence.range()))
+            .collect::<Vec<_>>();
+        let named = (entry.cluster.iter().map(|at| at.cluster)).chain(
+            entry
+                .mixed
+                .iter()
+                .flat_map(|mixed| mixed.packs.iter().copied()),
+        );
+        let clusters = named.filter_map(|at| manifest.clusters.get(at as usize));
+        let clusters = clusters.map(|c| (c.file, c.offset..c.offset, c.range()));
+        own.into_iter().chain(clusters).collect::<Vec<_>>()
     };
     // The stored ranges of each sequence file, joined where they follow each other.
     let packed = |mut ranges: Vec<(usize, Range<u64>, Range<u64>)>| {
@@ -329,14 +333,14 @@ pub fn part_pins(head: &IndexHead, part: &Part, place: Place) -> Result<Vec<Pin>
         // The header and the bucket table of the seeds file belong to the sketch part.
         Part::Sketch => vec![seeds(&(0..manifest.sketch_part.end))],
         Part::Locators => manifest.locator_part.iter().map(seeds).collect(),
-        Part::Packed(None) => packed(manifest.entries.iter().filter_map(stored).collect()),
+        Part::Packed(None) => packed(manifest.entries.iter().flat_map(stored).collect()),
         Part::Packed(Some(names)) => {
             let mut pins: Vec<Pin> = Vec::new();
             for name in names {
                 let record = (manifest.entries.iter().find(|entry| &entry.name == name))
                     .ok_or_else(|| IndexError::Input(format!("no entry is named {name}")))?;
                 // Members of one cluster share its pin.
-                for pin in packed(stored(record).into_iter().collect()) {
+                for pin in packed(stored(record)) {
                     if !pins.contains(&pin) {
                         pins.push(pin);
                     }

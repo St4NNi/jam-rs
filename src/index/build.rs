@@ -1109,6 +1109,7 @@ impl<'a> EntryBuilder<'a> {
             shortest_contig,
             sequence,
             cluster: None,
+            mixed: None,
             seed_locations: 0,
         };
         let n50 = contig_n50(&mut self.lengths);

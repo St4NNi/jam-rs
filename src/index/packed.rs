@@ -7,6 +7,7 @@ use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use super::contig_table::{ContigTable, Run};
 use super::delta::{ClusterSequence, ExactKey};
+use super::placement::Placement;
 use crate::seeds::base_code;
 use crate::storage::{ReadAt, ReadCost, will_need_ranges};
 use rayon::prelude::*;
@@ -382,6 +383,57 @@ pub struct PackedSequence {
     pub(super) advised: bool,
     /// The cluster that stores the entry instead of a packed file, if one does.
     cluster: Option<ClusterMember>,
+    /// The placement and packs of a mixed sample, whose frames hold only its own contigs.
+    pub(super) mixed: Option<Arc<MixedSample>>,
+}
+
+/// Opens the slot packs of a shard by their place in its list of clusters.
+pub(crate) trait PackOpener: Send + Sync {
+    /// The pack, opened now unless it is open.
+    fn open_pack(&self, cluster: u32) -> Result<Arc<ClusterSequence>, IndexError>;
+    /// The pack if it is open, without any read.
+    fn open_already(&self, cluster: u32) -> Option<Arc<ClusterSequence>>;
+}
+
+/// What a mixed sample reads besides its frames: the bases these hold, its checked placement
+/// map, the cluster of each pack that the map names, and the opener of these packs.
+pub(crate) struct MixedSample {
+    pub(super) local_bases: u64,
+    pub(super) placement: Arc<Placement>,
+    pub(super) packs: Vec<u32>,
+    pub(super) opener: Arc<dyn PackOpener>,
+    /// The packs this sample opened, held while it is open: a pack directory larger than the
+    /// shared budget still opens once per sample.
+    pub(super) held: std::sync::Mutex<BTreeMap<u32, Arc<ClusterSequence>>>,
+}
+
+impl MixedSample {
+    /// The open pack and slot of a clustered contig of `length` bases, checked against it.
+    fn slot_of(
+        &self,
+        contig: usize,
+        length: u64,
+    ) -> Result<Option<(Arc<ClusterSequence>, usize)>, IndexError> {
+        let Some(slot) = self.placement.slot(contig) else {
+            return Ok(None);
+        };
+        let wrong = || IndexError::format("mixed sample slot");
+        let cluster = *self.packs.get(slot.pack as usize).ok_or_else(wrong)?;
+        let held = crate::storage::lock(&self.held).get(&cluster).cloned();
+        let pack = match held {
+            Some(pack) => pack,
+            None => {
+                let pack = self.opener.open_pack(cluster)?;
+                crate::storage::lock(&self.held).insert(cluster, pack.clone());
+                pack
+            }
+        };
+        let slot = slot.slot as usize;
+        if !pack.slot_pack() || slot >= pack.entry_count() || pack.slot_len(slot)? != length {
+            return Err(wrong());
+        }
+        Ok(Some((pack, slot)))
+    }
 }
 
 /// An entry stored in a cluster: the open cluster, the entry there, and the bases that `batch`
@@ -432,6 +484,7 @@ impl PackedSequence {
             verified: None,
             advised: false,
             cluster: None,
+            mixed: None,
         }
     }
 
@@ -451,6 +504,7 @@ impl PackedSequence {
             verified: None,
             advised: false,
             cluster: None,
+            mixed: None,
         }
     }
 
@@ -474,6 +528,7 @@ impl PackedSequence {
                 local,
                 spans: BTreeMap::new(),
             }),
+            mixed: None,
         })
     }
 
@@ -626,7 +681,12 @@ impl PackedSequence {
         ranges: impl IntoIterator<Item = (usize, &'a Range<u64>)>,
         ahead: u64,
     ) {
-        let bases = ranges.into_iter().filter_map(|(contig, range)| {
+        let ranges = ranges.into_iter();
+        if let Some(mixed) = &self.mixed {
+            self.hint_mixed(mixed, ranges, ahead);
+            return;
+        }
+        let bases = ranges.filter_map(|(contig, range)| {
             let start = self.contig_range(contig).ok()?.start;
             Some(start + range.start..start + range.end)
         });
@@ -644,6 +704,51 @@ impl PackedSequence {
             .map(|r| (r.start, r.end))
             .collect();
         self.hint_stored(self.source.as_ref(), stored, ahead);
+    }
+
+    /// Hints the frames of the own contigs of a mixed sample, and the stored blocks of its
+    /// clustered contigs in packs that are open already: a hint never opens a pack.
+    fn hint_mixed<'a>(
+        &self,
+        mixed: &MixedSample,
+        ranges: impl Iterator<Item = (usize, &'a Range<u64>)>,
+        ahead: u64,
+    ) {
+        let (mut stored, mut packs) = (Vec::new(), BTreeMap::<u32, Vec<_>>::new());
+        for (contig, range) in ranges {
+            let Ok(bounds) = self.contig_range(contig) else {
+                continue;
+            };
+            let end = (bounds.start + range.end).min(bounds.end);
+            let absolute = (bounds.start + range.start).min(end)..end;
+            match mixed.placement.slot(contig) {
+                Some(slot) => {
+                    let Some(&cluster) = mixed.packs.get(slot.pack as usize) else {
+                        continue;
+                    };
+                    let inner = absolute.start - bounds.start..absolute.end - bounds.start;
+                    packs
+                        .entry(cluster)
+                        .or_default()
+                        .push((slot.slot as usize, inner));
+                }
+                None => {
+                    let local = self.local_span(contig, absolute);
+                    stored.extend(local.and_then(|local| self.stored_range(local)));
+                }
+            }
+        }
+        if self.check_header().is_ok() {
+            let stored = stored.into_iter().map(|r| (r.start, r.end)).collect();
+            self.hint_stored(self.source.as_ref(), stored, ahead);
+        }
+        for (cluster, requests) in packs {
+            if let Some(pack) = mixed.opener.open_already(cluster) {
+                let planned = pack.plan_slot_reads(&requests).into_iter();
+                let planned = planned.map(|r| (r.start, r.end)).collect();
+                self.hint_stored(pack.source().as_ref(), planned, ahead);
+            }
+        }
     }
 
     /// Hints stored ranges of `source` once they pass `ahead` bytes. Ranges on a network file
@@ -679,7 +784,10 @@ impl PackedSequence {
             });
         }
         self.check_header()?;
-        let ranges = spans.filter_map(|r| self.stored_range(start + r.start..start + r.end));
+        let ranges = spans.filter_map(|r| {
+            let local = self.local_span(contig, start + r.start..start + r.end)?;
+            self.stored_range(local)
+        });
         Ok(Self {
             source: self.source.clone(),
             table: self.table.clone(),
@@ -690,6 +798,7 @@ impl PackedSequence {
             verified: self.verified.clone(),
             advised: self.advised,
             cluster: None,
+            mixed: self.mixed.clone(),
         })
     }
 
@@ -772,7 +881,8 @@ impl PackedSequence {
                 continue;
             }
             packed.check_header()?;
-            let Some(stored) = packed.stored_range(absolute) else {
+            let local = packed.local_span(contig, absolute);
+            let Some(stored) = local.and_then(|local| packed.stored_range(local)) else {
                 continue;
             };
             for at in (stored.start..stored.end).step_by(BLOCK_BYTES as usize) {
@@ -813,6 +923,14 @@ impl PackedSequence {
         if self.table.runs_in(absolute.clone()).next().is_some() {
             return None;
         }
+        if self.mixed.is_some() && self.local_span(contig, absolute.clone()).is_none() {
+            let mut bases = Vec::new();
+            self.read_bases(absolute, &mut bases).ok()?;
+            return Some(visit(0, PackedSpan::Cached(packed_blocks(&bases))));
+        }
+        let absolute = self
+            .local_span(contig, absolute.clone())
+            .unwrap_or(absolute);
         if let Some(member) = &self.cluster {
             // A small entry lends the cached blocks of its whole bases, unpacked once.
             if let Some(whole) = member.cluster.whole_blocks(member.local).ok()? {
@@ -870,6 +988,9 @@ impl PackedSequence {
         if self.table.runs_in(absolute.clone()).next().is_some() {
             return Ok(None);
         }
+        let Some(absolute) = self.local_span(contig, absolute) else {
+            return Ok(None);
+        };
         self.check_header()?;
         let Some(stored) = self.stored_range(absolute.clone()) else {
             return Ok(None);
@@ -921,6 +1042,9 @@ impl PackedSequence {
     /// cluster without a change, found without reading bases: equal keys hold equal bases.
     /// `None` for a packed entry and when any window differs.
     pub(crate) fn exact_key(&self, contig: usize, spans: &[Range<u64>]) -> Option<ExactKey> {
+        if let Some(mixed) = &self.mixed {
+            return self.exact_slot_key(mixed, contig, spans);
+        }
         let member = self.cluster.as_ref()?;
         let start = self.contig_range(contig).ok()?.start;
         let copies = (spans.iter())
@@ -934,6 +1058,30 @@ impl PackedSequence {
             })
             .collect::<Option<Vec<_>>>()?;
         let cluster = member.cluster.id();
+        Some(ExactKey { cluster, copies })
+    }
+
+    /// The exact key of windows of a clustered contig of a mixed sample: each window must copy
+    /// the pack reference without a change and hold no ambiguity run of the sample.
+    fn exact_slot_key(
+        &self,
+        mixed: &MixedSample,
+        contig: usize,
+        spans: &[Range<u64>],
+    ) -> Option<ExactKey> {
+        let bounds = self.contig_range(contig).ok()?;
+        let ambiguous = |span: &Range<u64>| {
+            let absolute = bounds.start + span.start..bounds.start + span.end;
+            self.table.runs_in(absolute).next().is_some()
+        };
+        if spans.iter().any(ambiguous) {
+            return None;
+        }
+        let (pack, slot) = mixed.slot_of(contig, bounds.end - bounds.start).ok()??;
+        let copies = (spans.iter())
+            .map(|span| pack.exact_slot_span(slot, span.clone()).ok().flatten())
+            .collect::<Option<Vec<_>>>()?;
+        let cluster = pack.id();
         Some(ExactKey { cluster, copies })
     }
 
@@ -969,25 +1117,9 @@ impl PackedSequence {
             return member.read(range, out);
         }
         self.check_header()?;
-        let Some(stored) = self.stored_range(range.clone()) else {
-            return Ok(());
-        };
-        if self.windows.is_empty() && self.cache.is_none() {
-            unpack_stored(self, stored, self.bases_at(), range.clone(), out)?;
-        } else {
-            let loaded = self
-                .windows
-                .is_empty()
-                .then(|| self.read_blocks(std::iter::once(stored.clone())))
-                .transpose()?;
-            let source = loaded.as_ref().unwrap_or(&self.windows);
-            out.reserve((range.end - range.start) as usize);
-            for at in (stored.start..stored.end).step_by(BLOCK_BYTES as usize) {
-                let block = source
-                    .get(&at)
-                    .ok_or_else(|| IndexError::format("packed bases"))?;
-                unpack_stored_bytes(block, at, self.bases_at(), &range, out);
-            }
+        match &self.mixed {
+            Some(mixed) => self.read_mixed(mixed, range.clone(), out)?,
+            None => self.read_frames(range.clone(), out)?,
         }
         for run in self.table.runs_in(range.clone()) {
             let from = run.start.max(range.start) - range.start;
@@ -997,16 +1129,94 @@ impl PackedSequence {
         Ok(())
     }
 
+    /// Appends the clean bases `range` of the frames (frame coordinates).
+    fn read_frames(&self, range: Range<u64>, out: &mut Vec<u8>) -> Result<(), IndexError> {
+        let Some(stored) = self.stored_range(range.clone()) else {
+            return Ok(());
+        };
+        if self.windows.is_empty() && self.cache.is_none() {
+            return unpack_stored(self, stored, self.bases_at(), range, out);
+        }
+        let loaded = self
+            .windows
+            .is_empty()
+            .then(|| self.read_blocks(std::iter::once(stored.clone())))
+            .transpose()?;
+        let source = loaded.as_ref().unwrap_or(&self.windows);
+        out.reserve((range.end - range.start) as usize);
+        for at in (stored.start..stored.end).step_by(BLOCK_BYTES as usize) {
+            let block = source
+                .get(&at)
+                .ok_or_else(|| IndexError::format("packed bases"))?;
+            unpack_stored_bytes(block, at, self.bases_at(), &range, out);
+        }
+        Ok(())
+    }
+
+    /// Appends the clean bases `range` (entry coordinates) of a mixed sample, contig by contig
+    /// from its frames or the slots of its packs, in the order of its contigs.
+    fn read_mixed(
+        &self,
+        mixed: &MixedSample,
+        range: Range<u64>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
+        let mut parts = Vec::new();
+        (self.table).contigs_overlapping(range.clone(), |contig, bounds| {
+            parts.push((contig as usize, bounds));
+        })?;
+        out.reserve((range.end - range.start) as usize);
+        let (mut next_local, mut slot_bases) = (None, Vec::new());
+        for (contig, bounds) in parts {
+            let inner = range.start.max(bounds.start) - bounds.start
+                ..range.end.min(bounds.end) - bounds.start;
+            if let Some((pack, slot)) = mixed.slot_of(contig, bounds.end - bounds.start)? {
+                pack.read_slot(slot, inner, &mut slot_bases)?;
+                out.extend_from_slice(&slot_bases);
+                continue;
+            }
+            let start = match next_local {
+                Some(start) => start,
+                None => mixed.placement.local_start(&self.table, contig)?,
+            };
+            next_local = Some(start + (bounds.end - bounds.start));
+            self.read_frames(start + inner.start..start + inner.end, out)?;
+        }
+        if out.len() as u64 != range.end - range.start {
+            return Err(IndexError::format("mixed sample bases"));
+        }
+        Ok(())
+    }
+
+    /// Frame coordinates of bases `absolute` (entry coordinates) of a contig: the same for a
+    /// packed entry, its own frames for a mixed sample, `None` for a contig in a slot pack.
+    fn local_span(&self, contig: usize, absolute: Range<u64>) -> Option<Range<u64>> {
+        let Some(mixed) = &self.mixed else {
+            return Some(absolute);
+        };
+        if mixed.placement.slot(contig).is_some() {
+            return None;
+        }
+        let bounds = self.contig_range(contig).ok()?;
+        let start = mixed.placement.local_start(&self.table, contig).ok()?;
+        Some(start + absolute.start - bounds.start..start + absolute.end - bounds.start)
+    }
+
     fn bases_at(&self) -> u64 {
         self.names.get().map_or(0, |names| names.frames_at)
     }
 
+    /// Bases of the frames: all bases of a packed entry, the own contigs of a mixed sample.
+    fn frame_bases(&self) -> u64 {
+        (self.mixed.as_ref()).map_or(self.bases(), |mixed| mixed.local_bases)
+    }
+
     fn stored_range(&self, range: Range<u64>) -> Option<Range<u64>> {
-        stored_range(self.bases(), self.bases_at(), range)
+        stored_range(self.frame_bases(), self.bases_at(), range)
     }
 
     fn names_at(&self) -> u64 {
-        self.bases_at() + frame_bytes(self.bases())
+        self.bases_at() + frame_bytes(self.frame_bases())
     }
 
     /// Standalone pieces include their metadata. Shard reads already have it.
@@ -1321,6 +1531,8 @@ pub(crate) struct NameBlocks {
     pub(super) ends: Arc<[u64]>,
     pub(super) inline_names: Option<Arc<[u8]>>,
     frames_at: u64,
+    /// The checked placement map of a mixed sample.
+    pub(super) placement: Option<Arc<Placement>>,
 }
 
 /// Borrow a mapped range or read it once, reusing any prefix already read from the source.
@@ -1362,6 +1574,7 @@ pub(super) fn table_from_bytes(
     bytes: &[u8],
     size: u64,
     table_bytes: u64,
+    frames: Option<u64>,
 ) -> Result<TableHeader, IndexError> {
     let wrong = || IndexError::format("packed sequence layout");
     let Some(header) = bytes.get(..HEADER_BYTES as usize) else {
@@ -1379,7 +1592,7 @@ pub(super) fn table_from_bytes(
         || u64_at(header, 56) != Some(table_bytes)
         || u32_at(header, 52).map(u64::from) != Some(inline)
         || table_end.checked_add(inline) != Some(bytes.len() as u64)
-        || frame_bytes(bases).checked_add(names - inline) != Some(size)
+        || frame_bytes(frames.unwrap_or(bases)).checked_add(names - inline) != Some(size)
         || runs_offset > table_bytes
     {
         return Err(wrong());
@@ -1404,6 +1617,7 @@ pub(super) fn table_from_bytes(
             ends: name_ends,
             inline_names,
             frames_at: 0,
+            placement: None,
         },
     ))
 }
@@ -1422,24 +1636,27 @@ fn read_table_header(source: &dyn ReadAt) -> Result<TableHeader, IndexError> {
             .filter(|&end| end <= source.size())
             .ok_or_else(|| IndexError::format("packed sequence layout"))?;
         with_bytes(source, 0..total, head, |bytes| {
-            let (table, mut names) = table_from_bytes(bytes, source.size() - total, table_bytes)?;
+            let size = source.size() - total;
+            let (table, mut names) = table_from_bytes(bytes, size, table_bytes, None)?;
             names.frames_at = total;
             Ok((table, names))
         })
     })
 }
 
-/// The manifest supplies the exact metadata range and the size of the separate base slice.
+/// The manifest supplies the exact metadata range, the size of the separate base slice and,
+/// for a mixed sample, the bases of its frames.
 pub(crate) fn read_table_sized(
     source: &dyn ReadAt,
     size: u64,
     table_bytes: u64,
+    frames: Option<u64>,
 ) -> Result<TableHeader, IndexError> {
     if source.size().saturating_sub(table_bytes) > BLOCK_BYTES + INLINE_NAMES_MAX {
         return Err(IndexError::format("packed sequence metadata length"));
     }
     with_bytes(source, 0..source.size(), &[], |bytes| {
-        table_from_bytes(bytes, size, table_bytes)
+        table_from_bytes(bytes, size, table_bytes, frames)
     })
 }
 
