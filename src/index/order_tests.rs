@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use crate::index::partition::shared_count;
 use crate::test_support::rng;
 use rand::RngExt;
 use rand::rngs::StdRng;
@@ -541,4 +542,226 @@ fn similar_reshard_keeps() {
             check_entries(&shard, &held);
         }
     }
+}
+
+/// Seed keys of plasmids of 50 to 200 kb at one seed per 4.5 bases, with random backbones, and
+/// cassettes of 2 to 10 kb that each sit in three or four of them: the profiles and families.
+fn mosaic_profiles(random: &mut StdRng, plasmids: usize) -> (Vec<Profile>, Vec<Vec<usize>>) {
+    let mut keys: Vec<Vec<u64>> = Vec::new();
+    let mut bases = Vec::new();
+    for _ in 0..plasmids {
+        let length = random.random_range(50_000..200_000u64);
+        keys.push((0..length * 2 / 9).map(|_| random.random()).collect());
+        bases.push(length);
+    }
+    let mut free: Vec<usize> = (0..plasmids).collect();
+    for at in (1..plasmids).rev() {
+        free.swap(at, random.random_range(0..=at));
+    }
+    let mut families = Vec::new();
+    while free.len() >= 4 && families.len() < plasmids / 5 {
+        let length = random.random_range(2_000..10_000u64);
+        let cassette: Vec<u64> = (0..length * 2 / 9).map(|_| random.random()).collect();
+        let carriers = free.split_off(free.len() - random.random_range(3..=4));
+        for &carrier in &carriers {
+            keys[carrier].extend_from_slice(&cassette);
+            bases[carrier] += length;
+        }
+        families.push(carriers);
+    }
+    let profiles = (keys.iter().zip(bases))
+        .map(|(keys, bases)| Profile {
+            bases,
+            n50: bases,
+            ..profile_of(keys, bases)
+        })
+        .collect();
+    (profiles, families)
+}
+
+/// Whether the members of a family lie within a stretch no longer than the family and one more.
+fn together(place: &[usize], family: &[usize]) -> bool {
+    let spots: Vec<usize> = family.iter().map(|&entry| place[entry]).collect();
+    spots.iter().max().unwrap() - spots.iter().min().unwrap() <= family.len()
+}
+
+/// Plasmids that share a cassette of 2 to 10 kb but too little to cluster follow each other, so
+/// they share a pack; 32 probes of their sketches would link few of them.
+#[test]
+fn cassettes_chain_together() {
+    let mut random = rng(0x0dea);
+    let (profiles, families) = mosaic_profiles(&mut random, 150);
+    let plan = plan_order(&profiles);
+    assert_consistent(&plan);
+    assert_eq!(
+        plan.cluster_spans.len(),
+        profiles.len(),
+        "cassettes alone do not cluster"
+    );
+    let place: Vec<usize> = (0..profiles.len())
+        .map(|logical| plan.to_physical[logical] as usize)
+        .collect();
+    let near = families
+        .iter()
+        .filter(|family| together(&place, family))
+        .count();
+    let input: Vec<usize> = (0..profiles.len()).collect();
+    let near_input = families
+        .iter()
+        .filter(|family| together(&input, family))
+        .count();
+    let probes = |entry: usize| {
+        let sketch = score_sketch(&profiles[entry].sketch);
+        &sketch[..PROBES.min(sketch.len())]
+    };
+    let (mut pairs, mut probed) = (0, 0);
+    for family in &families {
+        for (at, &a) in family.iter().enumerate() {
+            for &b in &family[at + 1..] {
+                pairs += 1;
+                probed += usize::from(shared_count(probes(a), probes(b)) >= MIN_LINK);
+            }
+        }
+    }
+    eprintln!(
+        "cassette families side by side: {near} of {} chained, {near_input} in input order; \
+         {probed} of {pairs} carrier pairs share two of 32 probes",
+        families.len()
+    );
+    assert!(
+        near * 10 >= families.len() * 9,
+        "{near} of {}",
+        families.len()
+    );
+    assert!(
+        probed * 4 < pairs,
+        "32 probes link {probed} of {pairs} pairs"
+    );
+}
+
+/// Mosaic plasmids, one record each, built in similarity order put carriers of a cassette side
+/// by side and search and screen exactly as in input order.
+#[test]
+fn mosaic_build_parity() {
+    use crate::index::{EntryInput, Shard, build_shard};
+    use crate::screen::{ScreenConfig, Screener};
+    use crate::search::EntryEvent;
+    use crate::seeds::{SeedScheme, reverse_complement};
+    use crate::test_support::{build_options, no_stop, random_bases, search_config, search_events};
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x0deb);
+    let mut plasmids: Vec<Vec<u8>> = (0..30)
+        .map(|_| {
+            let length = random.random_range(20_000..60_000);
+            random_bases(&mut random, length)
+        })
+        .collect();
+    let mut cassettes = Vec::new();
+    for family in 0..5 {
+        let length = random.random_range(3_000..6_000);
+        let cassette = random_bases(&mut random, length);
+        let carriers = [family, family + 10, family + 20];
+        for (copy, &carrier) in carriers.iter().enumerate() {
+            let bases = match copy {
+                1 => reverse_complement(&cassette),
+                _ => cassette.clone(),
+            };
+            let at = random.random_range(0..plasmids[carrier].len());
+            plasmids[carrier].splice(at..at, bases);
+        }
+        cassettes.push((cassette, carriers));
+    }
+    let mut fasta = Vec::new();
+    for (at, bases) in plasmids.iter().enumerate() {
+        fasta.extend(format!(">plasmid{at}\n").bytes());
+        fasta.extend_from_slice(bases);
+        fasta.push(b'\n');
+    }
+    let path = directory.path().join("plasmids.fa");
+    std::fs::write(&path, fasta).unwrap();
+    let build = |name: &str, order: EntryOrder| {
+        let mut options = build_options(directory.path(), 2);
+        options.singleton = true;
+        options.parameters.scheme = SeedScheme::for_window(21, 8);
+        options.parameters.order = order;
+        let output = directory.path().join(name);
+        build_shard(&[EntryInput::from_path(path.clone())], &output, &options).unwrap();
+        Shard::open(&directory.path().join(format!("{name}.jam"))).unwrap()
+    };
+    let (input, similar) = (
+        build("input", EntryOrder::Input),
+        build("similar", EntryOrder::Similarity),
+    );
+    let plan = similar.manifest().order.clone().expect("an order plan");
+    for (_, carriers) in &cassettes {
+        let spots: Vec<usize> = (carriers.iter())
+            .map(|&carrier| plan.to_physical[carrier] as usize)
+            .collect();
+        let span = spots.iter().max().unwrap() - spots.iter().min().unwrap();
+        assert!(span <= 3, "carriers {carriers:?} at {spots:?}");
+    }
+    let events = |shard: &Shard, query: &[u8]| {
+        let (_, found) = search_events(shard, query, false, &search_config(2), false);
+        let mut named = std::collections::BTreeMap::new();
+        for (entry, events) in found {
+            let texts: Vec<String> = (events.into_iter())
+                .map(|mut event| {
+                    match &mut event {
+                        EntryEvent::Possible { entry, .. }
+                        | EntryEvent::Dropped { entry, .. }
+                        | EntryEvent::Unfinished { entry, .. } => *entry = 0,
+                        EntryEvent::Located(located, _) => located.entry = 0,
+                        EntryEvent::Confirmed { aligned, .. } => aligned.entry = 0,
+                    }
+                    format!("{event:?}")
+                })
+                .collect();
+            named.insert(shard.manifest().entries[entry as usize].name.clone(), texts);
+        }
+        named
+    };
+    let mut queries: Vec<Vec<u8>> = cassettes
+        .iter()
+        .map(|(cassette, _)| cassette.clone())
+        .collect();
+    queries.push(plasmids[7][1_000..4_000].to_vec());
+    queries.push(random_bases(&mut random, 2_000));
+    for (at, query) in queries.iter().enumerate() {
+        let wanted = events(&input, query);
+        if let Some((_, carriers)) = cassettes.get(at) {
+            let confirmed = (wanted.iter())
+                .filter(|(_, texts)| texts.iter().any(|text| text.starts_with("Confirmed")))
+                .count();
+            assert_eq!(confirmed, carriers.len(), "query {at}");
+        }
+        assert!(events(&similar, query) == wanted, "query {at}");
+    }
+    let mut assembly = Vec::new();
+    for (at, plasmid) in [&plasmids[3], &plasmids[8]].into_iter().enumerate() {
+        assembly.extend(format!(">assembly_{at}\n").bytes());
+        assembly.extend_from_slice(plasmid);
+        assembly.push(b'\n');
+    }
+    let assembly_path = directory.path().join("assembly.fa");
+    std::fs::write(&assembly_path, assembly).unwrap();
+    let screened = |shard: &Shard| {
+        let screener = Screener::new(shard, ScreenConfig::default()).unwrap();
+        let mut reported = Vec::new();
+        let summary = screener
+            .screen_assembly(&assembly_path, "assembly", no_stop(), &mut |report| {
+                reported.push(format!("{report:?}"));
+                Ok(())
+            })
+            .unwrap();
+        reported.sort();
+        (
+            reported,
+            summary.surveyed_entries,
+            summary.reported_entries,
+            summary.fragments,
+        )
+    };
+    let screen = screened(&input);
+    assert!(screen.0.iter().any(|report| report.contains("plasmid3")));
+    assert!(screened(&similar) == screen);
 }

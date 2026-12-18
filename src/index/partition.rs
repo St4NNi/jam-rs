@@ -366,3 +366,7 @@ pub(crate) fn shared_count(a: &[u64], b: &[u64]) -> u64 {
     }
     shared
 }
+
+#[cfg(test)]
+#[path = "partition_tests.rs"]
+mod tests;
