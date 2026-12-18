@@ -129,11 +129,10 @@ impl ShardStorage {
             search: false,
             budget: None,
             reserved: RandomMap::new(),
-            // The share of the RAM free now; a search sets it again by its plan once its shards
-            // are open. An entry of 1,000 assemblies holds about 2.3 MB of them. The stage 3
-            // budget does not count them again: the bytes they hold are in use when it reads the
-            // free RAM, and while a limit is raised they hold none.
-            tables: Arc::new(ContigTables::new(MemoryPlan::now(0, 1).tables as usize)),
+            // The share of the RAM free now for tables, open pack directories and decoded blocks
+            // together; a search sets it again by its plan once its shards are open. The stage 3
+            // budget does not count them again: they are in use when it reads the free RAM.
+            tables: Arc::new(ContigTables::joint(MemoryPlan::now(0, 1).tables as usize)),
         })
     }
 
@@ -171,10 +170,11 @@ impl ShardStorage {
         self.budget.map_or(0, |budget| budget.memory)
     }
 
-    /// Sets the bytes that the contig tables of all shards may hold together.
+    /// Sets the bytes that the contig tables, open pack directories and decoded cluster blocks
+    /// of all shards may hold together; below 64 MiB the two readers keep 32 MiB each.
     pub(super) fn set_tables_bytes(&self, bytes: u64) {
         self.tables
-            .resize(usize::try_from(bytes).unwrap_or(usize::MAX));
+            .share(usize::try_from(bytes).unwrap_or(usize::MAX));
     }
 
     /// The bytes that the contig tables of the shards hold, which a raise of a limit empties.

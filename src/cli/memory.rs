@@ -426,8 +426,9 @@ mod tests {
         let entries = vec![vec![random_bases(&mut rng(11), 20_000)]];
         test_shard(directory.path(), &entries);
         let mut storage = ShardStorage::new().unwrap();
-        // A table budget of its own, as the share from the RAM free now can be zero.
-        storage.set_tables_bytes(64 << 20);
+        // A joint budget of its own, as the share from the RAM free now can be zero: 64 MiB
+        // of it for the tables beside the open packs and decoded blocks.
+        storage.set_tables_bytes(256 << 20);
         let path = directory.path().join("shard.jam");
         let shards = storage.open_all(&[path.clone(), path], &CacheArgs::default(), false);
         let shards = shards.unwrap();

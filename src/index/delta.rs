@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const MAGIC: [u8; 16] = *b"jam-rs delta seq";
@@ -54,8 +54,8 @@ pub(crate) const BATCH: usize = 32;
 /// The smallest tile of a short representative, in bases.
 const MIN_TILE: u32 = 4_096;
 /// Bytes of decoded tiles and slices that all clusters of a process keep: hot reads of a cluster
-/// decode each block once, and the cap bounds memory over many clusters.
-const CACHE_BYTES: usize = 256 << 20;
+/// decode each block once, and the cap bounds memory over many clusters. A run budget may set less.
+pub(crate) const CACHE_BYTES: usize = 256 << 20;
 /// Bases of an entry at most that the decoded cache keeps whole as packed blocks: windows of a
 /// plasmid compared again and again read at memory speed, while a large entry decodes windows.
 const WHOLE_BASES: u64 = 256_000;
@@ -1494,11 +1494,24 @@ enum Part {
     Literal(usize),
 }
 
+/// The decoded blocks of all open clusters, built on first use with `DECODED_BYTES`.
+static DECODED: OnceLock<foyer::Cache<(u64, Block), Decoded>> = OnceLock::new();
+static DECODED_BYTES: AtomicUsize = AtomicUsize::new(CACHE_BYTES);
+
+/// Sets the bytes that the decoded blocks of all clusters take together, the share of a joint
+/// budget; blocks past it leave the cache. A search that reads no cluster builds no cache.
+pub(crate) fn set_decoded_bytes(bytes: usize) {
+    // A capacity of zero cannot be built; resizing a built cache only fails without shards.
+    DECODED_BYTES.store(bytes.max(1), Ordering::Relaxed);
+    if let Some(cache) = DECODED.get() {
+        let _ = cache.resize(bytes.max(1));
+    }
+}
+
 /// The decoded blocks of all open clusters, by cluster and block.
 fn decoded_cache() -> &'static foyer::Cache<(u64, Block), Decoded> {
-    static CACHE: OnceLock<foyer::Cache<(u64, Block), Decoded>> = OnceLock::new();
-    CACHE.get_or_init(|| {
-        foyer::CacheBuilder::new(CACHE_BYTES)
+    DECODED.get_or_init(|| {
+        foyer::CacheBuilder::new(DECODED_BYTES.load(Ordering::Relaxed))
             .with_shards(16)
             .with_weighter(|_: &(u64, Block), data: &Decoded| match data {
                 Decoded::Tile(packed) => packed.len() + 64,

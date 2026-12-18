@@ -50,15 +50,28 @@ pub struct ContigTables {
 }
 
 impl ContigTables {
-    /// Tables that hold at most `bytes` bytes together.
+    /// Tables that hold at most `bytes` bytes together, beside a pool of open directories that
+    /// grows with them.
     pub fn new(bytes: usize) -> Self {
+        Self::with_pool(bytes, pool_bytes(bytes))
+    }
+
+    /// Tables, open directories and decoded cluster blocks within one budget of `total` bytes,
+    /// as `Shares::of` splits it.
+    pub fn joint(total: usize) -> Self {
+        let shares = Shares::of(total);
+        super::delta::set_decoded_bytes(shares.decoded);
+        Self::with_pool(shares.tables, shares.packs)
+    }
+
+    fn with_pool(bytes: usize, pool: usize) -> Self {
         Self {
             tables: RwLock::new(table_cache(bytes)),
             bytes: AtomicUsize::new(bytes),
             raising: Arc::default(),
             pages: std::sync::Mutex::default(),
             shards: AtomicU64::new(0),
-            packs: Arc::new(PackPool::new(pool_bytes(bytes))),
+            packs: Arc::new(PackPool::new(pool)),
         }
     }
 
@@ -97,6 +110,15 @@ impl ContigTables {
             &mut *write(&self.tables),
             table_cache(bytes),
         ));
+    }
+
+    /// Splits a new joint budget of `total` bytes as `joint` does: every share follows it, so a
+    /// smaller budget leaves no larger allowance in another cache.
+    pub fn share(&self, total: usize) {
+        let shares = Shares::of(total);
+        self.resize(shares.tables);
+        self.packs.resize(shares.packs);
+        super::delta::set_decoded_bytes(shares.decoded);
     }
 
     /// The bytes that the kept tables take.
@@ -186,30 +208,67 @@ fn pool_bytes(bytes: usize) -> usize {
     (bytes / 3).max(bytes.min(PACK_BYTES))
 }
 
+/// The least bytes of open directories, and of decoded blocks, in a joint budget: with fewer,
+/// each sample opens its packs again. A budget below twice this still keeps both floors.
+pub(crate) const READER_FLOOR: usize = 32 << 20;
+
+/// One budget split among contig tables, open directories and decoded cluster blocks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Shares {
+    pub tables: usize,
+    pub packs: usize,
+    pub decoded: usize,
+}
+
+impl Shares {
+    /// The shares of `total` bytes: decoded blocks a quarter, at most the default cache, open
+    /// directories a third or up to half of `PACK_BYTES`, each at least `READER_FLOOR`, and the
+    /// tables the rest. All fit `total` from `2 * READER_FLOOR` on.
+    pub(crate) fn of(total: usize) -> Self {
+        let decoded = (total / 4).clamp(READER_FLOOR, super::delta::CACHE_BYTES);
+        let packs = (total / 3).max(total.min(PACK_BYTES) / 2);
+        let packs = packs.max(READER_FLOOR);
+        Self {
+            tables: total.saturating_sub(decoded + packs),
+            packs,
+            decoded,
+        }
+    }
+}
+
 /// Open directories of clusters and slot packs, keyed by the process-unique id of each pack and
 /// weighted by `ClusterSequence::resident_bytes`, within one budget in bytes.
 pub(crate) struct PackPool {
-    open: RwLock<foyer::Cache<u64, (Arc<ClusterSequence>, usize)>>,
+    open: RwLock<OpenPacks>,
+}
+
+/// The cache of a pool and the budget it was built for: foyer reports its first capacity even
+/// after a resize, so a new budget builds a new cache.
+struct OpenPacks {
+    cache: foyer::Cache<u64, (Arc<ClusterSequence>, usize)>,
     bytes: usize,
-    shard_bytes: usize,
     shards: usize,
 }
 
-impl PackPool {
-    fn make_cache(bytes: usize, shards: usize) -> foyer::Cache<u64, (Arc<ClusterSequence>, usize)> {
-        foyer::CacheBuilder::new(bytes.max(1))
-            .with_shards(shards)
-            .with_weighter(|_: &u64, open: &(Arc<ClusterSequence>, usize)| open.1)
-            .build()
-    }
-
+impl OpenPacks {
     fn new(bytes: usize) -> Self {
         let shards = if bytes >= 4 << 20 { 4 } else { 1 };
+        let cache = foyer::CacheBuilder::new(bytes.max(1))
+            .with_shards(shards)
+            .with_weighter(|_: &u64, open: &(Arc<ClusterSequence>, usize)| open.1)
+            .build();
         Self {
-            open: RwLock::new(Self::make_cache(bytes, shards)),
+            cache,
             bytes,
-            shard_bytes: bytes / shards,
             shards,
+        }
+    }
+}
+
+impl PackPool {
+    fn new(bytes: usize) -> Self {
+        Self {
+            open: RwLock::new(OpenPacks::new(bytes)),
         }
     }
 
@@ -222,26 +281,42 @@ impl PackPool {
     }
 
     fn get(&self, id: u64) -> Option<Arc<ClusterSequence>> {
-        read(&self.open).get(&id).map(|open| open.value().0.clone())
+        (read(&self.open).cache.get(&id)).map(|open| open.value().0.clone())
     }
 
     /// Keeps `pack` if its `weight` fits one cache shard; the cache would hold a larger one anyway.
     fn keep(&self, id: u64, pack: &Arc<ClusterSequence>, weight: usize) {
-        if weight <= self.shard_bytes {
-            read(&self.open).insert(id, (pack.clone(), weight));
+        let open = read(&self.open);
+        if weight <= open.bytes / open.shards {
+            open.cache.insert(id, (pack.clone(), weight));
         }
     }
 
     /// Drops kept directories and resets foyer shard usage.
     fn clear(&self) {
-        let empty = Self::make_cache(self.bytes, self.shards);
-        drop(std::mem::replace(&mut *write(&self.open), empty));
+        let mut open = write(&self.open);
+        *open = OpenPacks::new(open.bytes);
+    }
+
+    /// Sets the budget to `bytes`; a changed one drops the kept directories, which readers that
+    /// hold them still share.
+    fn resize(&self, bytes: usize) {
+        let mut open = write(&self.open);
+        if open.bytes != bytes {
+            *open = OpenPacks::new(bytes);
+        }
+    }
+
+    /// The budget in bytes.
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        read(&self.open).bytes
     }
 
     /// The bytes of the kept directories.
     #[cfg(test)]
     fn usage(&self) -> usize {
-        read(&self.open).usage()
+        read(&self.open).cache.usage()
     }
 }
 
@@ -1821,7 +1896,38 @@ mod tests {
         );
         assert!(pool_bytes(1_500 << 20) >= 2 * 1_200 * (200 << 10));
         let tables = ContigTables::new(1_500 << 20);
-        assert_eq!(tables.packs.bytes, 500 << 20);
+        assert_eq!(tables.packs.bytes(), 500 << 20);
+    }
+
+    /// One joint budget holds the tables, open directories and decoded blocks together, each
+    /// reader at least its floor; the plan of a 16 GiB machine still keeps two metagenome
+    /// shards of 1,200 packs open, and a smaller budget leaves no larger share anywhere.
+    #[test]
+    fn joint_budget_holds() {
+        let (mib, gib) = (1usize << 20, 1usize << 30);
+        for total in [64 * mib, 100 * mib, 256 * mib, gib, 1_600 * mib, 16 * gib] {
+            let shares = Shares::of(total);
+            assert!(
+                shares.tables + shares.packs + shares.decoded <= total,
+                "{total}"
+            );
+            assert!(shares.packs >= READER_FLOOR && shares.decoded >= READER_FLOOR);
+        }
+        assert_eq!(Shares::of(0).tables, 0);
+        let sixteen = Shares::of(1_600 * mib);
+        assert!(sixteen.packs >= 2 * 1_200 * (200 << 10), "{sixteen:?}");
+        assert_eq!(sixteen.decoded, crate::index::delta::CACHE_BYTES);
+        // Decoded blocks keep their default share at both sizes, so no other test sees less.
+        let tables = ContigTables::joint(16 * gib);
+        let large = (tables.bytes(), tables.packs.bytes());
+        tables.share(gib);
+        let small = Shares::of(gib);
+        assert_eq!(
+            (tables.bytes(), tables.packs.bytes()),
+            (small.tables, small.packs)
+        );
+        assert!(small.tables < large.0 && small.packs < large.1);
+        assert_eq!(read(&tables.tables).budget, small.tables);
     }
 
     #[test]
