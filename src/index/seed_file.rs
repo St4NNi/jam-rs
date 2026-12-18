@@ -5,7 +5,7 @@
 
 use super::IndexError;
 use super::bits::{u32_at, u64_at};
-use super::buckets::{LocatorBucket, PostingSource, SketchBucket};
+use super::buckets::{LocatorBucket, Posting, PostingSource, SketchBucket};
 use super::color_offsets::{
     COLOR_BLOCK, ColorBlocks, EF_BLOCK, EF_ENTRY_BYTES, decode_dir_pair, decode_ef_block,
     directory_bytes,
@@ -2045,16 +2045,29 @@ impl SeedFile {
     /// Keeps the decoded posting block `block` for later reads while the shared room allows,
     /// else gives it back.
     fn keep_postings(&self, block: usize, decoded: SetBlock) -> Option<SetBlock> {
-        let size = decoded.heap_bytes() as u64;
-        if POSTING_HELD.fetch_add(size, Ordering::Relaxed) + size > posting_room() {
-            POSTING_HELD.fetch_sub(size, Ordering::Relaxed);
+        let size = decoded.heap_bytes();
+        if !self.reserve_postings(size) {
             return Some(decoded);
         }
-        match self.posting_cache.blocks[block].set(decoded) {
-            Ok(()) => drop(self.posting_cache.held.fetch_add(size, Ordering::Relaxed)),
-            Err(_) => drop(POSTING_HELD.fetch_sub(size, Ordering::Relaxed)),
+        if self.posting_cache.blocks[block].set(decoded).is_err() {
+            self.posting_cache
+                .held
+                .fetch_sub(size as u64, Ordering::Relaxed);
+            POSTING_HELD.fetch_sub(size as u64, Ordering::Relaxed);
         }
         None
+    }
+
+    /// Takes `bytes` of the shared room for kept postings of this file, unless it is full. Two
+    /// threads that decode one posting at once may both take its bytes; one copy stays.
+    fn reserve_postings(&self, bytes: usize) -> bool {
+        let size = bytes as u64;
+        if POSTING_HELD.fetch_add(size, Ordering::Relaxed) + size > posting_room() {
+            POSTING_HELD.fetch_sub(size, Ordering::Relaxed);
+            return false;
+        }
+        self.posting_cache.held.fetch_add(size, Ordering::Relaxed);
+        true
     }
 
     /// The bytes of the multi-entry color sets and their offsets (sections 3 and 4), or `None`
@@ -3526,23 +3539,35 @@ impl std::fmt::Debug for FilePostings<'_> {
 }
 
 impl PostingSource for FilePostings<'_> {
-    fn with_posting(
-        &self,
-        id: u32,
-        visit: &mut dyn FnMut(&[u8]) -> Option<()>,
-    ) -> Result<(), IndexError> {
+    #[inline]
+    fn lend(&self, id: u32) -> Option<Posting<'_>> {
+        let file = self.file;
+        let block = file.posting_blocks.block_of(id)?;
+        let cached = file.posting_cache.blocks[block].get()?;
+        if let Some(posting) = cached.decoded(id) {
+            return Some(posting);
+        }
+        cached.decode(id, |bytes| file.reserve_postings(bytes), &mut |_| {})?;
+        cached.decoded(id)
+    }
+
+    fn with_posting(&self, id: u32, visit: &mut dyn FnMut(Posting<'_>)) -> Result<(), IndexError> {
         let file = self.file;
         let damaged = || IndexError::format("seeds locator posting");
         let block = file.posting_blocks.block_of(id).ok_or_else(damaged)?;
+        if let Some(cached) = file.posting_cache.blocks[block].get() {
+            let keep = |bytes| file.reserve_postings(bytes);
+            return cached.decode(id, keep, visit).ok_or_else(damaged);
+        }
         let held =
             (self.held.binary_search_by_key(&block, |(at, _)| *at).ok()).map(|at| &self.held[at].1);
-        if let Some(decoded) = file.posting_cache.blocks[block].get().or(held) {
-            return visit(decoded.posting(id).ok_or_else(damaged)?).ok_or_else(damaged);
+        if let Some(held) = held {
+            return held.decode(id, |_| false, visit).ok_or_else(damaged);
         }
         let decoded = file.read_postings(block)?;
-        let read = visit(decoded.posting(id).ok_or_else(damaged)?).ok_or_else(damaged);
+        decoded.decode(id, |_| false, visit).ok_or_else(damaged)?;
         file.keep_postings(block, decoded);
-        read
+        Ok(())
     }
 }
 

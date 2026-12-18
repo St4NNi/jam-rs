@@ -4,11 +4,12 @@
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
-use super::buckets::{NO_POSTING, posting_end};
+use super::buckets::{NO_POSTING, Posting, decode_joined, posting_end};
 use hashbrown::HashTable;
 use std::cell::RefCell;
 use std::hash::BuildHasher;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 /// Logical bytes of a block of postings; a longer posting fills a block of its own.
 pub(crate) const SET_BLOCK: usize = 16 << 10;
@@ -25,6 +26,9 @@ pub(crate) const ROW_BYTES: usize = 16;
 const BLOCK_LEVEL: i32 = 3;
 /// Bytes that a counted posting holds besides its own: its slot and its index entry.
 const SLOT_BYTES: usize = size_of::<Slot>() + size_of::<u32>() + 1;
+/// Ids per entry of the index from ids to blocks: the block found there is the one of the id
+/// or lies a few blocks before it.
+const INDEX_SHIFT: u32 = 6;
 
 thread_local! {
     static INFLATER: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const {
@@ -269,6 +273,8 @@ impl SetPacker {
 pub(crate) struct SetBlocks {
     rows: Vec<SetRow>,
     postings: u64,
+    /// The block of every `1 << INDEX_SHIFT`-th id.
+    index: Vec<u32>,
 }
 
 impl SetBlocks {
@@ -292,7 +298,22 @@ impl SetBlocks {
         if start != stored || first.is_some_and(|first| u64::from(first) >= postings) {
             return Err(damaged());
         }
-        Ok(Self { rows, postings })
+        let mut index = Vec::with_capacity((postings >> INDEX_SHIFT) as usize + 1);
+        let mut block = 0usize;
+        for id in (0..postings).step_by(1 << INDEX_SHIFT) {
+            while rows
+                .get(block + 1)
+                .is_some_and(|row| u64::from(row.first) <= id)
+            {
+                block += 1;
+            }
+            index.push(block as u32);
+        }
+        Ok(Self {
+            rows,
+            postings,
+            index,
+        })
     }
 
     /// Reads the directory rows of `blocks` blocks from `bytes`.
@@ -327,17 +348,22 @@ impl SetBlocks {
         self.rows.len()
     }
 
-    /// Bytes of the directory in RAM.
+    /// Bytes of the directory and its index in RAM.
     pub(crate) fn resident_bytes(&self) -> u64 {
-        (self.rows.capacity() * size_of::<SetRow>()) as u64
+        (self.rows.capacity() * size_of::<SetRow>() + 4 * self.index.capacity()) as u64
     }
 
     /// The block that holds posting `id`, or `None` past the last posting.
+    #[inline]
     pub(crate) fn block_of(&self, id: u32) -> Option<usize> {
         if u64::from(id) >= self.postings {
             return None;
         }
-        Some(self.rows.partition_point(|row| row.first <= id) - 1)
+        let mut block = self.index[(id >> INDEX_SHIFT) as usize] as usize;
+        while self.rows.get(block + 1).is_some_and(|row| row.first <= id) {
+            block += 1;
+        }
+        Some(block)
     }
 
     /// The stored bytes of `block` in its section.
@@ -358,7 +384,7 @@ impl SetBlocks {
     }
 
     /// Decodes the stored bytes of `block` and finds where each of its postings starts; fails
-    /// unless they hold exactly its postings.
+    /// unless they hold exactly its postings. The postings decode when first read.
     pub(crate) fn decode(&self, block: usize, stored: &[u8]) -> Result<SetBlock, IndexError> {
         let damaged = || IndexError::format(format!("seeds locator posting block {block}"));
         let logical = self.rows[block].logical as usize;
@@ -381,49 +407,98 @@ impl SetBlocks {
         let ids = self.ids(block);
         let mut starts = Vec::with_capacity(ids.len() + 1);
         let mut at = 0usize;
-        for _ in ids {
+        for _ in ids.clone() {
             starts.push(at as u32);
             at = posting_end(&bytes, at).ok_or_else(damaged)?;
         }
         starts.push(at as u32);
-        match at == bytes.len() {
-            true => Ok(SetBlock {
-                first: self.rows[block].first,
-                bytes,
-                starts,
-            }),
-            false => Err(damaged()),
+        if at != bytes.len() {
+            return Err(damaged());
         }
+        Ok(SetBlock {
+            first: self.rows[block].first,
+            bytes,
+            starts,
+            decoded: ids.map(|_| OnceLock::new()).collect(),
+        })
     }
 }
 
-/// The decoded postings of one block and where each starts, then the end.
+/// The postings of one block: their bytes, where each starts, then the end, and each posting
+/// once decoded: its list count `n`, the `n + 1` bounds of its lists from 0, then its values.
 #[derive(Debug)]
 pub(crate) struct SetBlock {
     first: u32,
     bytes: Vec<u8>,
     starts: Vec<u32>,
+    decoded: Box<[OnceLock<Box<[u32]>>]>,
 }
 
 impl SetBlock {
     /// The bytes of posting `id`, when this block holds it.
-    pub(crate) fn posting(&self, id: u32) -> Option<&[u8]> {
+    fn bytes(&self, id: u32) -> Option<&[u8]> {
         let index = id.checked_sub(self.first)? as usize;
         let start = *self.starts.get(index)? as usize;
         let end = *self.starts.get(index + 1)? as usize;
         self.bytes.get(start..end)
     }
 
-    /// Bytes this block holds in RAM.
+    /// Posting `id` as decoded before, when this block holds it.
+    #[inline]
+    pub(crate) fn decoded(&self, id: u32) -> Option<Posting<'_>> {
+        let index = id.checked_sub(self.first)? as usize;
+        let joined = self.decoded.get(index)?.get()?;
+        let lists = joined[0] as usize;
+        Some(Posting {
+            bounds: &joined[1..lists + 2],
+            values: &joined[lists + 2..],
+        })
+    }
+
+    /// Decodes posting `id`, keeps it when `keep` grants its bytes and lends it to `visit`, else
+    /// hands `visit` a copy; `None` when this block lacks it or it is damaged.
+    pub(crate) fn decode(
+        &self,
+        id: u32,
+        keep: impl FnOnce(usize) -> bool,
+        visit: &mut dyn FnMut(Posting<'_>),
+    ) -> Option<()> {
+        if let Some(posting) = self.decoded(id) {
+            visit(posting);
+            return Some(());
+        }
+        let mut joined = Vec::new();
+        decode_joined(self.bytes(id)?, &mut joined)?;
+        let lists = joined[0] as usize;
+        let index = (id - self.first) as usize;
+        if keep(4 * joined.len()) {
+            match self.decoded[index].set(joined.into_boxed_slice()) {
+                Ok(()) => visit(self.decoded(id)?),
+                Err(joined) => visit(Posting {
+                    bounds: &joined[1..lists + 2],
+                    values: &joined[lists + 2..],
+                }),
+            }
+            return Some(());
+        }
+        visit(Posting {
+            bounds: &joined[1..lists + 2],
+            values: &joined[lists + 2..],
+        });
+        Some(())
+    }
+
+    /// Bytes this block holds in RAM besides its decoded postings.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.bytes.capacity() + 4 * self.starts.capacity()
+        let slots = self.decoded.len() * size_of::<OnceLock<Box<[u32]>>>();
+        self.bytes.capacity() + 4 * self.starts.capacity() + slots
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::buckets::encode_posting;
+    use crate::index::buckets::{decode_posting, encode_posting};
     use crate::test_support::rng;
     use rand::RngExt;
 
@@ -536,11 +611,21 @@ mod tests {
             let bytes = &stored[range.start as usize..range.end as usize];
             raw += usize::from(bytes.len() == row.logical as usize);
             let decoded = blocks.decode(block, bytes).unwrap();
-            for id in blocks.ids(block) {
+            let (mut bounds, mut values) = (Vec::new(), Vec::new());
+            for (id, keep) in blocks.ids(block).zip([true, false].into_iter().cycle()) {
                 assert_eq!(blocks.block_of(id), Some(block));
-                assert_eq!(decoded.posting(id), Some(&items[id as usize][..]));
+                decode_posting(&items[id as usize], &mut bounds, &mut values).unwrap();
+                for _ in 0..2 {
+                    let mut read = None;
+                    decoded.decode(id, |_| keep, &mut |posting| {
+                        read = Some((posting.bounds.to_vec(), posting.values.to_vec()));
+                    });
+                    assert_eq!(read, Some((bounds.clone(), values.clone())));
+                }
+                assert_eq!(decoded.decoded(id).is_some(), keep);
             }
-            assert!(decoded.posting(blocks.ids(block).end).is_none());
+            let past = blocks.ids(block).end;
+            assert!(decoded.decode(past, |_| true, &mut |_| {}).is_none());
             let mut cut = bytes.to_vec();
             cut.pop();
             assert!(blocks.decode(block, &cut).is_err());

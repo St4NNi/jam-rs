@@ -520,13 +520,18 @@ fn push_deltas(list: &[u32], base: Option<&[u32]>, values: &mut Vec<u32>) {
 
 /// The posting table of a seeds file, as the layered buckets that name its postings read it.
 pub(crate) trait PostingSource: std::fmt::Debug + Sync {
-    /// Calls `visit` with the table bytes of the posting `id`; fails when there is no such
-    /// posting or `visit` finds its bytes damaged.
-    fn with_posting(
-        &self,
-        id: u32,
-        visit: &mut dyn FnMut(&[u8]) -> Option<()>,
-    ) -> Result<(), IndexError>;
+    /// The posting `id` when the table keeps it decoded, lent without a copy or a read.
+    fn lend(&self, id: u32) -> Option<Posting<'_>>;
+
+    /// Calls `visit` with the decoded posting `id`; fails when there is no such posting.
+    fn with_posting(&self, id: u32, visit: &mut dyn FnMut(Posting<'_>)) -> Result<(), IndexError>;
+}
+
+/// A decoded posting: the first value of each of its lists and the end, as indices of `values`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Posting<'a> {
+    pub(crate) bounds: &'a [u32],
+    pub(crate) values: &'a [u32],
 }
 
 /// Appends the table bytes of the lists of one seed, of these lengths: its pair count, the
@@ -560,6 +565,7 @@ pub(crate) fn encode_posting(
 
 /// Decodes the posting `bytes` into the first value of each list and the end (`pairs`), and the
 /// values; `None` unless they hold at least one list, each at least one value long, exactly.
+#[cfg(test)]
 pub(crate) fn decode_posting(
     bytes: &[u8],
     pairs: &mut Vec<u32>,
@@ -587,6 +593,37 @@ pub(crate) fn decode_posting(
         pairs.push(u32::try_from(values.len()).ok()?);
     }
     (lengths.at == values_at && codes.at == bytes.len()).then_some(())
+}
+
+/// Appends the posting `bytes` to `out` as its list count `n`, the `n + 1` bounds of its lists
+/// from 0, then its values, in one exact reservation; `None` as `decode_posting` refuses it.
+pub(crate) fn decode_joined(bytes: &[u8], out: &mut Vec<u32>) -> Option<()> {
+    let mut lengths = Varints {
+        stream: bytes,
+        at: 0,
+    };
+    let count = lengths.next().filter(|&count| count > 0)? as usize;
+    let (total, values_at) = sum_lengths(bytes, lengths.at, count)?;
+    let start = out.len();
+    out.reserve_exact(2 + count + usize::try_from(total).ok()?);
+    out.push(count as u32);
+    out.push(0);
+    for _ in 0..count {
+        let end = out[out.len() - 1].checked_add(lengths.next()?)?;
+        out.push(end);
+    }
+    let first = start + 2 + count;
+    let mut codes = Varints {
+        stream: bytes,
+        at: values_at,
+    };
+    for pair in 0..count {
+        let bound = |at: usize| out[start + 1 + at] as usize + first;
+        let length = bound(pair + 1) - bound(pair);
+        let base = pair.checked_sub(1).map(|before| bound(before)..bound(pair));
+        push_list(out, length, base, &mut codes)?;
+    }
+    (codes.at == bytes.len()).then_some(())
 }
 
 /// Where the posting that starts at `at` of `bytes` ends, or `None` when it does not.
@@ -1408,8 +1445,8 @@ pub struct LocatorBucket<'a> {
     layer: Option<Layer<'a>>,
     /// The posting table that the ids of a layered bucket name.
     source: Option<&'a dyn PostingSource>,
-    /// The posting named last, by id, with the first value of each list and its values.
-    named: RefCell<SeedValues>,
+    /// The posting named last.
+    named: RefCell<NamedPosting<'a>>,
     /// The value index of the first value of a named posting: past the stored values and the
     /// bins of the simple seeds.
     named_at: u64,
@@ -1429,6 +1466,26 @@ struct Layer<'a> {
     escapes_at: usize,
     /// The posting ids of the other seeds, in a layered bucket that has them.
     named: Option<Named>,
+}
+
+/// The posting that a layered bucket named last, by id: lent by its table, else a copy whose
+/// bounds start at 0.
+#[derive(Clone, Debug, Default)]
+struct NamedPosting<'a> {
+    id: Option<u32>,
+    lent: Option<Posting<'a>>,
+    bounds: Vec<u32>,
+    values: Vec<u32>,
+}
+
+impl NamedPosting<'_> {
+    #[inline]
+    fn posting(&self) -> Posting<'_> {
+        self.lent.unwrap_or(Posting {
+            bounds: &self.bounds,
+            values: &self.values,
+        })
+    }
 }
 
 /// The posting ids of the other seeds of a layered bucket: a flag per other seed, set when it
@@ -1821,8 +1878,11 @@ impl<'a> LocatorBucket<'a> {
         if index >= self.locations {
             if index >= self.named_at {
                 let named = self.named.borrow();
-                let at = index - self.named_at;
-                return named.values.get(at as usize).copied().unwrap_or(0);
+                let values = named.posting().values;
+                return values
+                    .get((index - self.named_at) as usize)
+                    .copied()
+                    .unwrap_or(0);
             }
             let simple = index - self.locations;
             return self.layer.as_ref().map_or(0, |layer| layer.value(simple));
@@ -1941,11 +2001,11 @@ impl<'a> LocatorBucket<'a> {
             Layered::Named(index) => {
                 self.resolve(layer.id(index))?;
                 let named = self.named.borrow();
+                let bounds = named.posting().bounds;
                 let mut next = 0;
                 for rank in ranks {
                     let at = rank as usize;
-                    let (Some(&first), Some(&end)) = (named.pairs.get(at), named.pairs.get(at + 1))
-                    else {
+                    let (Some(&first), Some(&end)) = (bounds.get(at), bounds.get(at + 1)) else {
                         return Err(missing());
                     };
                     if rank < next {
@@ -1976,14 +2036,32 @@ impl<'a> LocatorBucket<'a> {
     /// decoded last.
     fn resolve(&self, id: u32) -> Result<(), IndexError> {
         let mut named = self.named.borrow_mut();
-        if named.place == Some(id) {
+        if named.id == Some(id) {
             return Ok(());
         }
-        named.place = None;
-        let source = (self.source).ok_or_else(|| IndexError::format("seeds locator postings"))?;
-        let SeedValues { pairs, values, .. } = &mut *named;
-        source.with_posting(id, &mut |bytes| decode_posting(bytes, pairs, values))?;
-        named.place = Some(id);
+        named.id = None;
+        let damaged = || IndexError::format("seeds locator postings");
+        let source = self.source.ok_or_else(damaged)?;
+        named.lent = source.lend(id);
+        if named.lent.is_none() {
+            let NamedPosting { bounds, values, .. } = &mut *named;
+            bounds.clear();
+            values.clear();
+            source.with_posting(id, &mut |posting| {
+                let (Some(&first), Some(&end)) = (posting.bounds.first(), posting.bounds.last())
+                else {
+                    return;
+                };
+                bounds.extend(posting.bounds.iter().map(|&bound| bound - first));
+                values.extend_from_slice(&posting.values[first as usize..end as usize]);
+            })?;
+        }
+        let posting = named.posting();
+        let sound = posting.bounds.len() >= 2 && posting.bounds[0] == 0;
+        if !sound || posting.values.len() < posting.bounds[posting.bounds.len() - 1] as usize {
+            return Err(damaged());
+        }
+        named.id = Some(id);
         Ok(())
     }
 
@@ -2146,8 +2224,9 @@ impl<'a> LocatorBucket<'a> {
             }
             self.resolve(layer.id(cursor.named))?;
             cursor.named += 1;
-            let posting = self.named.borrow();
-            for (rank, pair) in posting.pairs.windows(2).enumerate() {
+            let named = self.named.borrow();
+            let posting = named.posting();
+            for (rank, pair) in posting.bounds.windows(2).enumerate() {
                 for &value in &posting.values[pair[0] as usize..pair[1] as usize] {
                     visit(place, rank as u32, value)?;
                 }
@@ -2177,12 +2256,13 @@ impl<'a> LocatorBucket<'a> {
         out_values: &mut Vec<u32>,
     ) -> Result<u32, IndexError> {
         self.resolve(id)?;
-        let posting = self.named.borrow();
-        for pair in posting.pairs.windows(2) {
+        let named = self.named.borrow();
+        let posting = named.posting();
+        for pair in posting.bounds.windows(2) {
             out_values.extend_from_slice(&posting.values[pair[0] as usize..pair[1] as usize]);
             out_pair_offsets.push(out_values.len());
         }
-        Ok(posting.pairs.len() as u32 - 1)
+        Ok(posting.bounds.len() as u32 - 1)
     }
 
     /// `decode_all_range` of a layered bucket whose other seeds may name postings: the plain
@@ -2295,12 +2375,13 @@ impl<'a> LocatorBucket<'a> {
                 },
                 Layered::Named(index) => {
                     self.resolve(layer.id(index))?;
-                    let posting = self.named.borrow();
+                    let named = self.named.borrow();
+                    let posting = named.posting();
                     let mut next = 0;
                     for &rank in ranks {
                         let at = rank as usize;
                         let (Some(&first), Some(&last)) =
-                            (posting.pairs.get(at), posting.pairs.get(at + 1))
+                            (posting.bounds.get(at), posting.bounds.get(at + 1))
                         else {
                             return Err(missing());
                         };
@@ -4263,13 +4344,24 @@ mod tests {
     struct Table(Vec<Vec<u8>>);
 
     impl PostingSource for Table {
+        fn lend(&self, _: u32) -> Option<Posting<'_>> {
+            None
+        }
+
         fn with_posting(
             &self,
             id: u32,
-            visit: &mut dyn FnMut(&[u8]) -> Option<()>,
+            visit: &mut dyn FnMut(Posting<'_>),
         ) -> Result<(), IndexError> {
             let damaged = || IndexError::format("posting");
-            visit(self.0.get(id as usize).ok_or_else(damaged)?).ok_or_else(damaged)
+            let bytes = self.0.get(id as usize).ok_or_else(damaged)?;
+            let (mut bounds, mut values) = (Vec::new(), Vec::new());
+            decode_posting(bytes, &mut bounds, &mut values).ok_or_else(damaged)?;
+            visit(Posting {
+                bounds: &bounds,
+                values: &values,
+            });
+            Ok(())
         }
     }
 
@@ -4327,6 +4419,13 @@ mod tests {
                     })
                     .collect();
                 assert_eq!(pairs, [&[0][..], &ends].concat());
+                let mut joined = vec![9];
+                decode_joined(posting, &mut joined).unwrap();
+                let lists = [9, seed.len() as u32];
+                assert_eq!(joined, [&lists[..], &pairs, &flat].concat());
+                let cut = &posting[..posting.len() - 1];
+                assert!(decode_joined(cut, &mut Vec::new()).is_none());
+                assert!(decode_joined(&bytes[1..], &mut Vec::new()).is_none());
                 assert!(
                     decode_posting(&posting[..posting.len() - 1], &mut pairs, &mut values)
                         .is_none()
@@ -4337,6 +4436,7 @@ mod tests {
         }
         assert!(decode_posting(&[0], &mut pairs, &mut values).is_none());
         assert!(decode_posting(&[1, 0], &mut pairs, &mut values).is_none());
+        assert!(decode_joined(&[1, 0], &mut Vec::new()).is_none());
     }
 
     /// Buckets whose seeds name postings read back exactly in every way, wrapped or not, with or
