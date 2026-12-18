@@ -322,8 +322,12 @@ impl SeedSpill {
                 .at(path)?;
         }
         let tiers = self.paths.each_ref().map(Vec::as_slice);
-        let (colors, postings, (main_seeds, overflow_seeds), entry_seed_locations) =
-            count_color_sets(tiers, self.splits, (entries, locators), (remap, positions))?;
+        let Counted {
+            colors,
+            postings,
+            seeds: (main_seeds, overflow_seeds),
+            entry_locations: entry_seed_locations,
+        } = count_color_sets(tiers, self.splits, (entries, locators), (remap, positions))?;
         let widths = self.widths;
         let bucket_bits = match forced_bucket_bits {
             Some(bits) => u32::from(bits),
@@ -645,6 +649,16 @@ struct PostingScratch {
     bytes: Vec<u8>,
 }
 
+/// What the first pass over the spill counts.
+struct Counted {
+    colors: ColorTable,
+    postings: SetTable,
+    /// Distinct seeds of the main and of the overflow tier.
+    seeds: (u64, u64),
+    /// Globally deduplicated seed locations per entry.
+    entry_locations: Vec<u64>,
+}
+
 /// Counts distinct multi-entry color sets across main and overflow partitions, exact distinct
 /// seed counts per tier, globally deduplicated seed location counts per entry, and, when the
 /// shard has `locators`, the postings of the seeds that are not simple.
@@ -653,7 +667,7 @@ fn count_color_sets(
     [main_split, overflow_split]: [KeySplit; 2],
     (entries, locators): (u64, bool),
     (remap, positions): (Option<&[u32]>, Option<Positions<'_>>),
-) -> Result<(ColorTable, SetTable, (u64, u64), Vec<u64>), IndexError> {
+) -> Result<Counted, IndexError> {
     let counter = ColorCounter::new();
     let postings = Mutex::new(OrderedPostings {
         next: 0,
@@ -759,12 +773,12 @@ fn count_color_sets(
     let postings = postings
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
-    Ok((
-        counter.finish(entries as u32)?,
-        postings.total.finish(),
-        (main_seeds, overflow_seeds),
-        per_entry,
-    ))
+    Ok(Counted {
+        colors: counter.finish(entries as u32)?,
+        postings: postings.total.finish(),
+        seeds: (main_seeds, overflow_seeds),
+        entry_locations: per_entry,
+    })
 }
 
 /// What the buckets of a tier encode with: the ids of the color sets, and the ids of the

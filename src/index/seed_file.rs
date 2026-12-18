@@ -1068,11 +1068,11 @@ impl SeedFile {
                     read_u32_vec(tables, &mut at, section_pages(OVERFLOW_LOCATORS), hasher)?;
                 posting_crcs = read_u32_vec(tables, &mut at, section_pages(POSTINGS), hasher)?;
                 let words = read_u64_vec(tables, &mut at, 2 * posting_blocks, hasher)?;
-                posting_rows = (words.chunks_exact(2))
-                    .map(|row| SetRow {
-                        first: row[0] as u32,
-                        logical: (row[0] >> 32) as u32,
-                        end: row[1],
+                posting_rows = (words.as_chunks::<2>().0.iter())
+                    .map(|&[block, end]| SetRow {
+                        first: block as u32,
+                        logical: (block >> 32) as u32,
+                        end,
                     })
                     .collect();
                 if at != sections[LOCATOR_DIRECTORY].end

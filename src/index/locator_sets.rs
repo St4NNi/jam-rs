@@ -531,10 +531,10 @@ mod tests {
         let blocks = SetBlocks::new(rows.clone(), count, stored.len() as u64).unwrap();
         assert!(blocks.len() > 8);
         let mut raw = 0;
-        for block in 0..blocks.len() {
+        for (block, row) in rows.iter().enumerate() {
             let range = blocks.stored(block);
             let bytes = &stored[range.start as usize..range.end as usize];
-            raw += usize::from(bytes.len() == rows[block].logical as usize);
+            raw += usize::from(bytes.len() == row.logical as usize);
             let decoded = blocks.decode(block, bytes).unwrap();
             for id in blocks.ids(block) {
                 assert_eq!(blocks.block_of(id), Some(block));
