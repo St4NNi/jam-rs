@@ -45,6 +45,8 @@ const BLOCK_LIMIT: usize = 1 << 30;
 const REVERSE: u8 = 1;
 const LEFT_EDGE: u8 = 2;
 const RIGHT_EDGE: u8 = 4;
+/// All piece flags this version knows; a stored piece with another bit is damage.
+const FLAGS: u8 = REVERSE | LEFT_EDGE | RIGHT_EDGE;
 /// Members mapped at once on all threads against one state of the shared reference. A fixed
 /// count keeps the output independent of the thread count.
 pub(crate) const BATCH: usize = 32;
@@ -451,6 +453,7 @@ pub(crate) struct ClusterSequence {
     source: Arc<dyn ReadAt>,
     /// Whether every byte of the cluster is on a local source or pin, so a second read is cheap.
     local: bool,
+    meta_bytes: u64,
     tile: u64,
     group: usize,
     /// Bases of the shared reference.
@@ -607,13 +610,13 @@ impl ClusterSequence {
         }
         let stored = u64::from_le_bytes(header[20..28].try_into().map_err(|_| wrong())?);
         let body_at = HEADER_BYTES.checked_add(stored).ok_or_else(wrong)?;
-        if body_at > source.size() || stored > BLOCK_LIMIT as u64 {
+        // This version sets no header flags, so reserved bytes are zero.
+        if body_at > source.size() || stored > BLOCK_LIMIT as u64 || header[28..] != [0; 4] {
             return Err(wrong());
         }
         let mut block = vec![0u8; stored as usize];
         source.read_exact_at(HEADER_BYTES, &mut block)?;
-        let encoded = decode_block(&block, BLOCK_LIMIT)?;
-        let directory: Directory = postcard::from_bytes(&encoded).map_err(layout_error)?;
+        let directory: Directory = decode_exact(&decode_block(&block, BLOCK_LIMIT)?)?;
         Self::layout(source, directory, body_at, id)
     }
 
@@ -653,10 +656,7 @@ impl ClusterSequence {
                 for meta in metas {
                     let table = ContigTable::decode(&meta.table, meta.runs_offset)?;
                     let count = table.contig_count();
-                    let order = &meta.input_order;
-                    let order_ok = order.is_empty()
-                        || (order.len() == count && order.iter().all(|&at| (at as usize) < count));
-                    if !order_ok {
+                    if !permutes(&meta.input_order, count) {
                         return Err(wrong());
                     }
                     lengths.push(table.bases());
@@ -676,7 +676,8 @@ impl ClusterSequence {
         let tiles = reference.div_ceil(tile) as usize;
         let group = options.group as usize;
         let groups = (lengths.len() - 1).div_ceil(group);
-        if rep_tiles.len() != tiles || slice_counts.len() != tiles {
+        // Every stored tile holds bases, so it takes bytes.
+        if rep_tiles.len() != tiles || slice_counts.len() != tiles || rep_tiles.contains(&0) {
             return Err(wrong());
         }
         let mut at = body_at;
@@ -728,6 +729,7 @@ impl ClusterSequence {
                 _ => bases.div_ceil(INDEX_BASES),
             };
             if meta.literal_tiles.len() as u64 != total.div_ceil(tile)
+                || meta.literal_tiles.contains(&0)
                 || (entry == 0 && !meta.literals.is_empty())
             {
                 return Err(wrong());
@@ -749,6 +751,7 @@ impl ClusterSequence {
         Ok(Self {
             source,
             local,
+            meta_bytes: body_at,
             tile,
             group,
             reference,
@@ -762,6 +765,12 @@ impl ClusterSequence {
             literals,
             id,
         })
+    }
+
+    /// Bytes of the header and directory block, which a manifest records as `meta_bytes`.
+    #[allow(dead_code, reason = "for the manifest check where the record is known")]
+    pub(crate) fn meta_bytes(&self) -> u64 {
+        self.meta_bytes
     }
 
     /// Entries of the cluster, the representative first; slots of a slot pack.
@@ -800,6 +809,10 @@ impl ClusterSequence {
         let table = self.table(entry)?;
         let wrong = || IndexError::format("cluster sequence names");
         let lines = zstd::bulk::decompress(&self.names[entry], BLOCK_LIMIT).map_err(|_| wrong())?;
+        // Each name ends with a newline, the last one too: a cut name is damage.
+        if lines.last().is_some_and(|&byte| byte != b'\n') {
+            return Err(wrong());
+        }
         let names: Vec<Vec<u8>> = (lines.split_inclusive(|b| *b == b'\n'))
             .map(|line| line[..line.len() - 1].to_vec())
             .collect();
@@ -1660,8 +1673,7 @@ impl SliceIndex {
         if stored.is_empty() {
             return Err(slices_wrong());
         }
-        let slice: Slice =
-            postcard::from_bytes(&decode_block(stored, BLOCK_LIMIT)?).map_err(layout_error)?;
+        let slice: Slice = decode_exact(&decode_block(stored, BLOCK_LIMIT)?)?;
         let tile_bases = cluster.tile_bases(t);
         let mut used = vec![false; slice.scripts.len()];
         let mut pieces = Vec::with_capacity(slice.pieces.len());
@@ -1691,6 +1703,8 @@ impl SliceIndex {
             let rebuilt = script_bases(script, u64::from(piece.rep_length));
             if end.is_none_or(|end| end > contig.end)
                 || rep_end > tile_bases
+                || piece.length == 0
+                || piece.flags & !FLAGS != 0
                 || rebuilt != Some(u64::from(piece.length))
             {
                 return Err(layout_wrong());
@@ -1709,6 +1723,14 @@ impl SliceIndex {
             return Err(layout_wrong());
         }
         pieces.sort_unstable_by_key(|piece| (piece.member, piece.start));
+        // Pieces of a member must not overlap, so their ends ascend as `pieces_of` searches.
+        let overlap = |pair: &[Placed]| {
+            let (a, b) = (&pair[0], &pair[1]);
+            a.member == b.member && a.start + u64::from(a.length) > b.start
+        };
+        if pieces.windows(2).any(overlap) {
+            return Err(layout_wrong());
+        }
         let edits: usize = (slice.scripts.iter().flatten())
             .map(|edit| match edit {
                 Edit::Ins { packed, .. } => 32 + packed.len(),
@@ -3071,6 +3093,29 @@ fn unpack_codes(packed: &[u8], bases: usize) -> Vec<u8> {
         }
     }
     codes
+}
+
+/// Whether `order` is empty or names each of `count` contigs exactly once.
+fn permutes(order: &[u32], count: usize) -> bool {
+    if order.is_empty() {
+        return true;
+    }
+    let mut seen = vec![false; count];
+    for &at in order {
+        match seen.get_mut(at as usize) {
+            Some(slot) if !*slot => *slot = true,
+            _ => return false,
+        }
+    }
+    order.len() == count
+}
+
+/// The value that `bytes` encode, all of them: trailing bytes are damage.
+fn decode_exact<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, IndexError> {
+    match postcard::take_from_bytes(bytes) {
+        Ok((value, [])) => Ok(value),
+        _ => Err(layout_wrong()),
+    }
 }
 
 fn layout_error(_: postcard::Error) -> IndexError {

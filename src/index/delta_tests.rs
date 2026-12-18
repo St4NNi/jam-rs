@@ -692,12 +692,24 @@ fn listed(cluster: &ClusterSequence) -> Vec<(usize, usize, u32)> {
 /// A cluster file with its directory changed by `edit` and the body bytes `cut` (file offsets)
 /// left out, so a test damages the directory and the body consistently.
 fn rewrite(bytes: &[u8], edit: impl FnOnce(&mut Directory), cut: Range<u64>) -> Vec<u8> {
+    let recode = |encoded: &mut Vec<u8>| {
+        let mut directory: Directory = postcard::from_bytes(encoded).unwrap();
+        edit(&mut directory);
+        *encoded = postcard::to_allocvec(&directory).unwrap();
+    };
+    rewrite_block(bytes, recode, cut)
+}
+
+/// A cluster file with the encoded bytes of its directory changed by `edit` and the body bytes
+/// `cut` (file offsets) left out.
+fn rewrite_block(bytes: &[u8], edit: impl FnOnce(&mut Vec<u8>), cut: Range<u64>) -> Vec<u8> {
     let stored = u64::from_le_bytes(bytes[20..28].try_into().unwrap()) as usize;
-    let block = decode_block(&bytes[32..32 + stored], BLOCK_LIMIT).unwrap();
-    let mut directory: Directory = postcard::from_bytes(&block).unwrap();
-    edit(&mut directory);
+    let mut encoded = decode_block(&bytes[32..32 + stored], BLOCK_LIMIT)
+        .unwrap()
+        .to_vec();
+    edit(&mut encoded);
     let mut out = bytes[..32].to_vec();
-    encode_block(&postcard::to_allocvec(&directory).unwrap(), &mut out).unwrap();
+    encode_block(&encoded, &mut out).unwrap();
     let written = (out.len() - 32) as u64;
     out[20..28].copy_from_slice(&written.to_le_bytes());
     let mut body = bytes[32 + stored..].to_vec();
@@ -816,6 +828,109 @@ fn sparse_slices_checked() {
         list[first + 1] = tiles;
     };
     assert!(open(rewrite(&bytes, far, 0..0)).is_some());
+}
+
+/// Structure that block checksums cannot vouch for is checked: reserved header bytes, empty
+/// tile extents, contig orders that are no permutation, trailing directory or slice bytes, a cut
+/// last name, unknown piece flags, empty pieces and pieces of a member that overlap.
+#[test]
+fn structure_damage_refused() {
+    let rep_bases = random_bases(&mut rng(32), 40_000);
+    let rep = vec![
+        (b"r0".to_vec(), rep_bases[..20_000].to_vec()),
+        (b"r1".to_vec(), rep_bases[20_000..].to_vec()),
+    ];
+    let mut copy = rep_bases.clone();
+    substitute(&mut copy, 0.002, &mut rng(33));
+    let member = vec![
+        (b"m0".to_vec(), copy[..15_000].to_vec()),
+        (b"m1".to_vec(), copy[15_000..30_000].to_vec()),
+        (b"m2".to_vec(), random_bases(&mut rng(34), 2_000)),
+    ];
+    let options = DeltaOptions {
+        tile_bases: 4_096,
+        min_novel: u32::MAX,
+        ..DeltaOptions::default()
+    };
+    let bytes = encode_entries(&rep, &[member], &options).bytes;
+    let open = |bytes: Vec<u8>| ClusterSequence::open(Arc::new(bytes));
+    let cluster = open(bytes.clone()).unwrap();
+    let mut flagged = bytes.clone();
+    flagged[28] = 1;
+    assert!(open(flagged).is_err());
+    // Extents of a reference tile and a literal tile of zero bytes, their bytes cut.
+    let tile = cluster.rep_at[1].clone();
+    assert!(open(rewrite(&bytes, |d| d.rep_tiles[1] = 0, tile)).is_err());
+    let literal = cluster.literals.tiles_of(1)[0].clone();
+    let empty = |d: &mut Directory| d.entries[1].literal_tiles[0] = 0;
+    assert!(open(rewrite(&bytes, empty, literal)).is_err());
+    // A contig order must name each contig once.
+    let order = |order: Vec<u32>| {
+        move |d: &mut Directory| {
+            if let Shapes::Contigs(metas) = &mut d.shapes {
+                metas[1].input_order = order;
+            }
+        }
+    };
+    assert!(open(rewrite(&bytes, order(vec![2, 0, 1]), 0..0)).is_ok());
+    assert!(open(rewrite(&bytes, order(vec![0, 0, 1]), 0..0)).is_err());
+    assert!(open(rewrite(&bytes, order(vec![0, 1]), 0..0)).is_err());
+    assert!(open(rewrite_block(&bytes, |encoded| encoded.push(0), 0..0)).is_err());
+    // The last name keeps its newline.
+    let names = |lines: &'static [u8]| {
+        move |d: &mut Directory| {
+            if let Shapes::Contigs(metas) = &mut d.shapes {
+                metas[1].names = zstd::bulk::compress(lines, NAME_LEVEL).unwrap();
+            }
+        }
+    };
+    let named = open(rewrite(&bytes, names(b"m0\nm1\nm2\n"), 0..0)).unwrap();
+    assert_eq!(named.contig_names(1).unwrap(), [&b"m0"[..], b"m1", b"m2"]);
+    let cut = open(rewrite(&bytes, names(b"m0\nm1\nm2"), 0..0)).unwrap();
+    assert!(cut.contig_names(1).is_err());
+    // Slices: the stored slice of a tile where member 1 has two pieces, changed and re-stored.
+    let t = (0..cluster.rep_at.len())
+        .find(|&t| {
+            let slice = cluster.decode(&[Block::Slice(t, 0)]).unwrap();
+            let Decoded::Slice(slice) = &slice[0] else {
+                return false;
+            };
+            slice.pieces.len() >= 2
+        })
+        .unwrap();
+    let stored = cluster.stored(Block::Slice(t, 0));
+    let slice: Slice = postcard::from_bytes(
+        &decode_block(
+            &bytes[stored.start as usize..stored.end as usize],
+            BLOCK_LIMIT,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let decodes = |edit: &dyn Fn(&mut Slice), extra: &[u8]| {
+        let mut changed = Slice {
+            scripts: slice.scripts.clone(),
+            pieces: slice.pieces.clone(),
+        };
+        edit(&mut changed);
+        let mut encoded = postcard::to_allocvec(&changed).unwrap();
+        encoded.extend_from_slice(extra);
+        let mut block = Vec::new();
+        encode_block(&encoded, &mut block).unwrap();
+        SliceIndex::decode(&cluster, (t, 0), &block).is_ok()
+    };
+    assert!(decodes(&|_| {}, &[]));
+    assert!(!decodes(&|_| {}, &[0]));
+    assert!(!decodes(&|s| s.pieces[0].flags |= 8, &[]));
+    let first = slice.pieces[0].clone();
+    assert!(!decodes(&|s| s.pieces.push(first.clone()), &[]));
+    let empty = Piece {
+        length: 0,
+        rep_length: 0,
+        script: 0,
+        ..slice.pieces[0].clone()
+    };
+    assert!(!decodes(&|s| s.pieces.push(empty.clone()), &[]));
 }
 
 /// A pack of 1,024 unrelated short plasmids, the largest pack of small entries, lists only its
