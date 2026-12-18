@@ -42,6 +42,42 @@ pub(super) fn with_and_without<T>(mut work: impl FnMut() -> T) -> (T, T) {
 #[derive(Default)]
 pub(super) struct WindowBuffers {
     anchors: Vec<Anchor>,
+    lent: LendGate,
+}
+
+/// Proofs tried on windows that a cluster or slot pack holds, and how many held, halved now and
+/// then: a try that fails costs lookups or a scan beside the read, so tries go on while most hold.
+#[derive(Debug, Default)]
+struct LendGate {
+    tries: u32,
+    proofs: u32,
+    skipped: u32,
+}
+
+/// Tries of a gate before its counts decide, the share of skipped windows still tried to see a
+/// change, and the tries at which both counts halve, so the gate follows the current query.
+const WARMUP: u32 = 32;
+const PROBE: u32 = 16;
+const DECAY: u32 = 1_024;
+
+impl LendGate {
+    /// Whether to try the next lent window: within the warmup, while at least half of the tries
+    /// held, else one in `PROBE`. A window not tried is read, so the gate never changes results.
+    fn open(&mut self) -> bool {
+        if self.tries < WARMUP || 2 * self.proofs >= self.tries {
+            return true;
+        }
+        self.skipped = self.skipped.wrapping_add(1);
+        self.skipped.is_multiple_of(PROBE)
+    }
+
+    fn record(&mut self, proven: bool) {
+        self.tries += 1;
+        self.proofs += u32::from(proven);
+        if self.tries >= DECAY {
+            (self.tries, self.proofs) = (self.tries / 2, self.proofs / 2);
+        }
+    }
 }
 
 /// One window of a round: read with its chains and dense walks, or kept without its bases once
@@ -179,7 +215,8 @@ pub(super) fn prepare_window(
     // Bases and anchors at hand are taken as they are.
     if preread.is_none()
         && precomputed_anchors.is_none()
-        && let Some(anchors) = proven_empty(packed, contig, &range, query, config)?
+        && let Some(anchors) =
+            proven_empty(packed, contig, &range, query, config, &mut buffers.lent)?
     {
         #[cfg(test)]
         replay_empty(packed, contig, &range, query, config, anchors);
@@ -212,6 +249,7 @@ fn proven_empty(
     range: &Range<u64>,
     query: &PreparedQuery,
     config: &AlignStageConfig,
+    gate: &mut LendGate,
 ) -> Result<Option<usize>, AlignStageError> {
     #[cfg(test)]
     if PACKED_OFF.load(Ordering::Relaxed) {
@@ -221,16 +259,31 @@ fn proven_empty(
     if range.end - range.start < u64::from(config.anchors.a) {
         return Ok(None);
     }
-    let proven = packed.visit_clean_packed(contig as usize, range.clone(), |view| {
-        let bases = PackedBases {
-            chunks: view.chunks,
-            first: view.first_base_offset,
-            len: view.len,
-        };
+    let copied = packed.in_pack(contig as usize);
+    if copied && !gate.open() {
+        return Ok(None);
+    }
+    let prove = |chunks: &[&[u8]], first: usize, len: usize| {
+        let bases = PackedBases { chunks, first, len };
         let low = query.low.as_ref();
         let (dense, examined) = (config.max_dense_bytes, config.max_examined);
         packed_empty(&query.table, low, bases, dense, examined)
-    })?;
+    };
+    let (contig, range) = (contig as usize, range.clone());
+    let proven = match copied {
+        true => packed.visit_copied(contig, range, |v| {
+            prove(v.chunks, v.first_base_offset, v.len)
+        }),
+        false => {
+            (packed.visit_clean_packed(contig, range, |v| {
+                prove(v.chunks, v.first_base_offset, v.len)
+            }))?
+        }
+    };
+    // A window whose tile is not decoded yet lends nothing and counts as a failed try too.
+    if copied {
+        gate.record(proven.flatten().is_some());
+    }
     Ok(proven.flatten())
 }
 
@@ -665,6 +718,27 @@ mod tests {
                 "{error:?}"
             );
         }
+    }
+
+    /// A gate tries every lent window while at least half are proven, then one in `PROBE`, and
+    /// opens again once probes hold; halving keeps its counts bounded.
+    #[test]
+    fn gate_follows_proofs() {
+        let mut gate = LendGate::default();
+        for _ in 0..WARMUP {
+            assert!(gate.open());
+            gate.record(false);
+        }
+        let tried = (0..10 * PROBE).filter(|_| gate.open()).count();
+        assert_eq!(tried as u32, 10);
+        for _ in 0..2 * WARMUP {
+            gate.record(true);
+        }
+        assert!((0..PROBE).all(|_| gate.open()));
+        for _ in 0..4 * DECAY {
+            gate.record(true);
+        }
+        assert!(gate.tries < DECAY && gate.open());
     }
 
     #[test]

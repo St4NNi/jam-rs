@@ -1622,3 +1622,65 @@ fn open_reads_once() {
     assert!(matches!(error, IndexError::Checksum(_)), "{error}");
     assert!(ClusterSequence::from_meta(body, &encoded.bytes[..meta as usize - 1], 0).is_err());
 }
+
+/// Bases of a 2-bit view of one lent tile, as upper case ASCII.
+fn unpacked(view: CleanPackedView<'_>) -> Vec<u8> {
+    assert_eq!(view.chunks.len(), 1, "a lent tile is one chunk");
+    let codes = view.chunks[0];
+    (view.first_base_offset..view.first_base_offset + view.len)
+        .map(|base| b"ACGT"[usize::from(codes[base / 4] >> (2 * (base % 4)) & 3)])
+        .collect()
+}
+
+/// Windows that copy one reference tile forward without a change lend that tile, equal to the
+/// bases read, also to the empty-window view of an entry; reverse, changed, ambiguous and
+/// cross-tile windows lend nothing and are read.
+#[test]
+fn copies_lend_tiles() {
+    let tile = 4_096u64;
+    let options = DeltaOptions {
+        tile_bases: tile as u32,
+        ..DeltaOptions::default()
+    };
+    let mut random = rng(0x1e4d);
+    let rep_bases = random_bases(&mut random, 20_000);
+    let mut changed = rep_bases.clone();
+    changed[9_000] = if changed[9_000] == b'A' { b'C' } else { b'A' };
+    let mut gapped = rep_bases.clone();
+    gapped[2_000..2_010].fill(b'N');
+    let members = [
+        one_contig("clone", rep_bases.clone()),
+        one_contig("flipped", reverse_complement(&rep_bases)),
+        one_contig("changed", changed),
+        one_contig("gapped", gapped),
+    ];
+    let encoded = encode_entries(&one_contig("rep", rep_bases.clone()), &members, &options);
+    let cluster = Arc::new(ClusterSequence::open(Arc::new(encoded.bytes)).unwrap());
+    let cold = cluster.lend_copy(1, 1_000..3_000, unpacked).unwrap();
+    assert!(cold.is_none(), "a tile not decoded yet is read, not lent");
+    let mut out = Vec::new();
+    cluster.read_bases(0, 0..20_000, &mut out).unwrap();
+    let lent = |entry: usize, range: Range<u64>| {
+        let lent = cluster.lend_copy(entry, range.clone(), unpacked).unwrap();
+        if let Some(bases) = &lent {
+            assert!(bases[..] == rep_bases[range.start as usize..range.end as usize]);
+        }
+        lent.is_some()
+    };
+    assert!(lent(0, 5_000..7_000) && lent(1, 1_000..3_000) && lent(1, 4_096..8_192));
+    assert!(lent(3, 1_000..3_000) && lent(4, 5_000..7_000));
+    assert!(
+        !lent(1, 3_000..5_000),
+        "a window across a tile edge is read"
+    );
+    assert!(!lent(2, 1_000..3_000), "a reverse copy is read");
+    assert!(!lent(3, 8_500..9_500), "a changed window is read");
+    assert!(!lent(4, 1_000..3_000), "an edited tile is read");
+    let view = |entry: usize, range: Range<u64>| {
+        let packed = crate::index::PackedSequence::from_cluster(cluster.clone(), entry).unwrap();
+        packed.visit_copied(0, range, unpacked)
+    };
+    assert!(view(1, 1_000..3_000).unwrap() == rep_bases[1_000..3_000]);
+    assert_eq!(view(4, 1_990..2_020), None, "an ambiguous window is read");
+    assert_eq!(view(2, 1_000..3_000), None);
+}

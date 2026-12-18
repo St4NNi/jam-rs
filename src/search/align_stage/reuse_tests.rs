@@ -13,6 +13,7 @@ use crate::test_support::{
 };
 use rand::RngExt;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// Stage 3 on four threads with `flank` bases around each candidate bin.
 fn config(flank: u64) -> SearchConfig {
@@ -357,4 +358,89 @@ fn clustered_clones_parity() {
     assert_eq!(confirmed(&events), 16, "{counts:?}");
     assert!(counts.hits + counts.busy >= 13, "{counts:?}");
     assert!(counts.leads <= 3, "{counts:?}");
+}
+
+/// Builds `directory/clustered.jam` of `entries` in similarity order, so clones are stored as
+/// clusters, and opens it.
+fn clustered(directory: &std::path::Path, entries: &[Vec<Vec<u8>>]) -> Shard {
+    let inputs = write_entries(directory, entries);
+    let mut options = build_options(directory, 2);
+    options.parameters.order = EntryOrder::Similarity;
+    let output = directory.join("clustered.jam");
+    build_shard(&inputs, &output, &options).unwrap();
+    let shard = Shard::open(&output).unwrap();
+    assert!(!shard.manifest().clusters.is_empty());
+    shard
+}
+
+/// The input index of each entry of a shard built by `write_entries`.
+fn inputs(shard: &Shard) -> Vec<usize> {
+    let names = shard.manifest().entries.iter();
+    names
+        .map(|record| record.name.strip_prefix("entry").unwrap().parse().unwrap())
+        .collect()
+}
+
+/// Clones stored in a cluster prove their empty windows from the reference tile they copy;
+/// reverse, changed and ambiguous copies read theirs, and every entry decides alike with and
+/// without the proofs, work included.
+#[test]
+fn clustered_proofs_parity() {
+    use super::tests::{align_located, proven_windows, rule};
+    use crate::search::{ContigWindows, LocatedEntry};
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x7e4);
+    let genome = random_bases(&mut random, 40_000);
+    let mut changed = genome.clone();
+    changed[1_400] = if changed[1_400] == b'A' { b'C' } else { b'A' };
+    let mut gapped = genome.clone();
+    gapped[14_400..14_420].fill(b'N');
+    let mut entries: Vec<Vec<Vec<u8>>> = (0..4).map(|_| vec![genome.clone()]).collect();
+    entries.extend([
+        vec![changed],
+        vec![gapped],
+        vec![reverse_complement(&genome)],
+    ]);
+    let shard = clustered(directory.path(), &entries);
+    let query = diverged(&mut random, &genome[30_000..31_500], 0.99);
+    let located = |entry: u32| LocatedEntry {
+        entry,
+        coverage_bound: query.len() as u64,
+        containment_estimate: 1.0,
+        alignment_windows: vec![ContigWindows {
+            contig: 0,
+            ranges: vec![1_000..1_800, 14_000..14_900, 29_000..32_000],
+        }],
+    };
+    let mut proven = 0;
+    for (entry, input) in inputs(&shard).into_iter().enumerate() {
+        let located = located(entry as u32);
+        let (with, without) = super::window::with_and_without(|| {
+            let aligned = align_located(&shard, &query, false, &located, &rule("0.5"));
+            (aligned, proven_windows(&shard, &located, &query))
+        });
+        assert_eq!(with.0, without.0, "entry {input}");
+        assert_eq!(with.0.decision.qualifies, input != 6, "entry {input}");
+        assert_eq!(without.1, 0);
+        if shard.manifest().entries[entry].cluster.is_none() {
+            continue;
+        }
+        // Both empty windows lie in one tile of 4,096 bases each: a forward copy proves them.
+        let packed = shard.packed(entry as u32).unwrap();
+        let forward = |window: &Range<u64>| {
+            let key = packed.exact_key(0, std::slice::from_ref(window));
+            key.is_some_and(|key| !key.copies[0].reverse)
+        };
+        let windows = &located.alignment_windows[0].ranges[..2];
+        assert_eq!(
+            with.1,
+            windows.iter().filter(|w| forward(w)).count(),
+            "{input}"
+        );
+        if input == 6 {
+            assert_eq!(with.1, 0, "a reverse copy reads its windows");
+        }
+        proven += with.1;
+    }
+    assert!(proven >= 4, "{proven} windows proven");
 }

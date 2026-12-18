@@ -6,8 +6,8 @@
 use super::IndexError;
 use super::contig_table::ContigTable;
 use super::packed::{
-    PackedWriter, decode_block, decode_tile, encode_block, encode_tile, pack_codes, packed_blocks,
-    unpack_2bit_slice, unpack_blocks,
+    CleanPackedView, PackedWriter, decode_block, decode_tile, encode_block, encode_tile,
+    pack_codes, packed_blocks, unpack_2bit_slice, unpack_blocks,
 };
 use crate::FastMap;
 use crate::seeds::{Kmer, Seeder, base_code};
@@ -1118,6 +1118,16 @@ impl ClusterSequence {
         slot: usize,
         range: Range<u64>,
     ) -> Result<Option<ExactSpan>, IndexError> {
+        self.copied_span(slot, range, true)
+    }
+
+    /// As `exact_slot_span`; with `read` unset, slices missing from the decoded cache give `None`.
+    fn copied_span(
+        &self,
+        slot: usize,
+        range: Range<u64>,
+        read: bool,
+    ) -> Result<Option<ExactSpan>, IndexError> {
         let bases = self.slot_len(slot)?;
         if range.is_empty() || range.end > bases {
             return Ok(None);
@@ -1139,10 +1149,14 @@ impl ClusterSequence {
         {
             return Ok(None);
         }
-        let blocks: Vec<Block> = (self.blocks(slot, &range).into_iter())
-            .filter(|block| matches!(block, Block::Slice(..)))
-            .collect();
-        let decoded = self.decode(&blocks)?;
+        let blocks = self.slice_blocks(slot, &range);
+        let decoded = match read {
+            true => self.decode(&blocks)?,
+            false => match self.cached(&blocks).into_iter().collect() {
+                Some(decoded) => decoded,
+                None => return Ok(None),
+            },
+        };
         let mut chain = Vec::new();
         for (block, data) in blocks.iter().zip(&decoded) {
             if let (Block::Slice(t, _), Decoded::Slice(slice)) = (block, data) {
@@ -1152,6 +1166,52 @@ impl ClusterSequence {
         }
         chain.sort_unstable_by_key(|(piece, _)| piece.start);
         Ok(exact_chain(&chain, &range))
+    }
+
+    /// Lends the clean bases `range` of a slot or entry to `visit` as 2-bit codes when they copy
+    /// one decoded reference tile forward without a change, reading no tile and slices only when
+    /// local. `None` for reverse, edited, literal, cross-tile or undecoded bases, which are read.
+    pub(crate) fn lend_copy<T>(
+        &self,
+        slot: usize,
+        range: Range<u64>,
+        visit: impl FnOnce(CleanPackedView<'_>) -> T,
+    ) -> Result<Option<T>, IndexError> {
+        if range.is_empty() || range.end > self.slot_len(slot)? {
+            return Ok(None);
+        }
+        // Few tiles of a pack read cold are decoded: one lookup spares most windows their slices.
+        let first = match slot {
+            0 => Some(range.start / self.tile),
+            _ => (self.index.list(slot, range.start / INDEX_BASES).first()).map(|&t| u64::from(t)),
+        };
+        let decoded = |t: u64| decoded_cache().contains(&(self.id, Block::Rep(t as usize)));
+        if !first.is_some_and(decoded) {
+            return Ok(None);
+        }
+        let Some(span) = self.copied_span(slot, range, self.local)? else {
+            return Ok(None);
+        };
+        let t = span.start / self.tile;
+        if span.reverse || span.end <= span.start || (span.end - 1) / self.tile != t {
+            return Ok(None);
+        }
+        let cached = decoded_cache().get(&(self.id, Block::Rep(t as usize)));
+        let Some(Decoded::Tile(tile)) = cached.as_ref().map(|entry| entry.value()) else {
+            return Ok(None);
+        };
+        let (first, len) = (
+            (span.start - t * self.tile) as usize,
+            (span.end - span.start) as usize,
+        );
+        if (first + len).div_ceil(4) > tile.len() {
+            return Err(layout_wrong());
+        }
+        Ok(Some(visit(CleanPackedView {
+            first_base_offset: first,
+            len,
+            chunks: &[&tile[..]],
+        })))
     }
 
     /// The key of this open cluster in the decoded cache, unique within the process.
@@ -1210,6 +1270,22 @@ impl ClusterSequence {
         }
         let literals = self.literal_tiles(entry, range);
         blocks.extend(literals.into_iter().map(|at| Block::Literal(entry, at)));
+        blocks.sort_unstable();
+        blocks.dedup();
+        blocks
+    }
+
+    /// The slices of the pieces of a member within `range`, sorted, as `blocks` lists them.
+    fn slice_blocks(&self, entry: usize, range: &Range<u64>) -> Vec<Block> {
+        let group = (entry - 1) / self.group;
+        let mut blocks = Vec::new();
+        for k in range.start / INDEX_BASES..=(range.end - 1) / INDEX_BASES {
+            let part = range.start.max(k * INDEX_BASES)..range.end.min((k + 1) * INDEX_BASES);
+            if !self.literal_holds(entry, &part) {
+                let tiles = self.index.list(entry, k).iter();
+                blocks.extend(tiles.map(|&t| Block::Slice(t as usize, group)));
+            }
+        }
         blocks.sort_unstable();
         blocks.dedup();
         blocks

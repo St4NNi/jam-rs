@@ -454,6 +454,21 @@ impl MixedSample {
         }
         Ok(Some((pack, slot)))
     }
+
+    /// As `slot_of`, from a pack that is open already, held by the sample or kept by the pool;
+    /// `None` otherwise, or when the slot does not match.
+    fn open_slot(&self, contig: usize, length: u64) -> Option<(Arc<ClusterSequence>, usize)> {
+        let slot = self.placement.slot(contig)?;
+        let cluster = *self.packs.get(slot.pack as usize)?;
+        let held = crate::storage::lock(&self.held)
+            .as_ref()
+            .filter(|(id, _)| *id == cluster)
+            .map(|(_, pack)| pack.clone());
+        let pack = held.or_else(|| self.opener.open_already(cluster))?;
+        let slot = slot.slot as usize;
+        let fits = pack.slot_pack() && slot < pack.entry_count();
+        (fits && pack.slot_len(slot).ok() == Some(length)).then_some((pack, slot))
+    }
 }
 
 /// An entry stored in a cluster: the open cluster, the entry there, and the bases that `batch`
@@ -1054,6 +1069,36 @@ impl PackedSequence {
         lent.transpose().map(Option::flatten)
     }
 
+    /// Lends the clean 2-bit bases `range` (contig coordinates) of a contig in a cluster or an
+    /// open slot pack when they copy one decoded reference tile without a change; `None` else,
+    /// also on any failure there, which the read of the window then reports as before.
+    pub(crate) fn visit_copied<T>(
+        &self,
+        contig: usize,
+        range: Range<u64>,
+        visit: impl FnOnce(CleanPackedView<'_>) -> T,
+    ) -> Option<T> {
+        let bounds = self.contig_range(contig).ok()?;
+        if range.is_empty() || range.end > bounds.end - bounds.start {
+            return None;
+        }
+        let absolute = bounds.start + range.start..bounds.start + range.end;
+        if self.table.runs_in(absolute.clone()).next().is_some() {
+            return None;
+        }
+        if let Some(member) = &self.cluster {
+            return member
+                .cluster
+                .lend_copy(member.local, absolute, visit)
+                .ok()?;
+        }
+        let (pack, slot) = self
+            .mixed
+            .as_ref()?
+            .open_slot(contig, bounds.end - bounds.start)?;
+        pack.lend_copy(slot, range, visit).ok()?
+    }
+
     /// Where windows `spans` (contig coordinates) of a contig copy the shared reference of its
     /// cluster without a change, found without reading bases: equal keys hold equal bases.
     /// `None` for a packed entry and when any window differs.
@@ -1075,6 +1120,12 @@ impl PackedSequence {
             .collect::<Option<Vec<_>>>()?;
         let cluster = member.cluster.id();
         Some(ExactKey { cluster, copies })
+    }
+
+    /// Whether the bases of `contig` lie in a cluster or a slot pack, which lend only copies.
+    pub(crate) fn in_pack(&self, contig: usize) -> bool {
+        let slotted = |mixed: &Arc<MixedSample>| mixed.placement.slot(contig).is_some();
+        self.cluster.is_some() || self.mixed.as_ref().is_some_and(slotted)
     }
 
     /// The exact key of windows of a clustered contig of a mixed sample: each window must copy
