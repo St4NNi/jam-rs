@@ -115,7 +115,7 @@ fn verify_pin(file: &LocalFile, pinned: &Pinned<'_>) -> Result<(), IndexError> {
                 .ok_or_else(damaged);
         };
         let entries = manifest.entries.iter();
-        let inside = (entries.filter_map(|entry| entry.sequence.as_ref())).filter(|s| {
+        let inside = (entries.filter_map(|entry| entry.stored())).filter(|s| {
             s.file == place
                 && pin.start <= s.offset
                 && s.range().end <= pin.end

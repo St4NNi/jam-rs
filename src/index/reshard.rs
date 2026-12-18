@@ -1052,8 +1052,7 @@ fn open_one_input(
         Location::File(path) => {
             let file = LocalFile::open(&path)?;
             let seeds = SeedFile::open(Arc::new(file))?;
-            let sec4 = seeds.section_range(4);
-            let pinned = if sec4.end - sec4.start <= LOCAL_PIN_COLORS_MAX_BYTES {
+            let pinned = if seeds.color_bytes() <= LOCAL_PIN_COLORS_MAX_BYTES {
                 Some(Arc::new(seeds.extract_pinned_colors()?))
             } else {
                 None

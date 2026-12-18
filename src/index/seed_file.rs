@@ -1206,6 +1206,11 @@ impl SeedFile {
         self.overflow_filter.byte_len()
     }
 
+    /// Uncompressed bytes of all multi-entry color sets.
+    pub(crate) fn color_bytes(&self) -> u64 {
+        self.color_blocks.bytes()
+    }
+
     pub(crate) fn overflow_filter(&self) -> &OverflowFilter {
         &self.overflow_filter
     }
