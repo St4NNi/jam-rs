@@ -418,6 +418,11 @@ fn best_width(
 
 /// Header bytes of a locator bucket that shares bin lists between pairs.
 const SHARED_HEADER_BYTES: usize = 16;
+/// Set alone in the first header word of a layered locator bucket, which stores the single bin
+/// of each simple seed (one pair with one bin) apart from a plain bucket of its other seeds.
+const LAYER_FLAG: u32 = 1 << 30;
+/// Header bytes of a layered bucket: its first word and the value shape of its simple seeds.
+const LAYER_HEADER_BYTES: usize = 8;
 /// Set in the first header word of a locator bucket that shares bin lists between pairs.
 const SHARED_FLAG: u32 = 1 << 31;
 /// Set with `SHARED_FLAG` when a shared pair takes its seed's modal list.
@@ -522,10 +527,10 @@ pub(crate) fn encode_locator_bucket(
     scratch.extend_from_slice(locations);
     let raw = choose_width_in(scratch);
     let pairs = pair_locations.len() as u64;
-    // The flag of a shared bucket must stay clear in a raw one.
+    // The flags of shared and layered buckets must stay clear in a raw one.
     assert!(
-        pairs < u64::from(SHARED_FLAG),
-        "a locator bucket holds below 2^31 pairs"
+        pairs < u64::from(LAYER_FLAG),
+        "a locator bucket holds below 2^30 pairs"
     );
     let raw_bytes = list_bytes(LOCATOR_HEADER_BYTES, pairs, locations.len(), raw);
     let mut best: Option<(usize, SharedLists, (u32, usize, u32))> = None;
@@ -1115,6 +1120,73 @@ pub struct LocatorBucket<'a> {
     values_at: u64,
     /// The lists of a packed bucket.
     packed: PackedLists,
+    /// The simple seeds of a layered bucket; the other fields then hold its other seeds.
+    layer: Option<Layer<'a>>,
+}
+
+/// The simple seeds of a layered bucket: a flag per seed, set for a simple one, and the bins of
+/// the simple seeds, in seed order at one width.
+#[derive(Clone, Copy, Debug)]
+struct Layer<'a> {
+    bytes: &'a [u8],
+    bits: &'a [u8],
+    seeds: u32,
+    width: u32,
+    escape_bytes: u8,
+    direct: u64,
+}
+
+/// Where a seed of a layered bucket lies: at an index among the simple seeds, or at a place
+/// among the other seeds.
+enum Layered {
+    Simple(u64),
+    Other(u32),
+}
+
+impl Layer<'_> {
+    fn is_simple(&self, place: u32) -> bool {
+        read_bits(self.bits, u64::from(place), 1) == 1
+    }
+
+    /// Where the seed at `place` lies, or `None` past the last seed.
+    fn locate(&self, place: u32) -> Option<Layered> {
+        if place >= self.seeds {
+            return None;
+        }
+        let simple = count_ones(self.bits, 0, u64::from(place));
+        Some(match self.is_simple(place) {
+            true => Layered::Simple(simple),
+            false => Layered::Other(place - simple as u32),
+        })
+    }
+
+    /// Visits the simple seeds from the place `cursor.0` on, the simple seeds before it being
+    /// `cursor.1`, up to the next other seed, and gives its place; `None` after the last seed.
+    fn pass(
+        &self,
+        cursor: &mut (u32, u64),
+        visit: &mut impl FnMut(u32, u32, u32) -> Result<(), IndexError>,
+    ) -> Result<Option<u32>, IndexError> {
+        while cursor.0 < self.seeds {
+            let place = cursor.0;
+            cursor.0 += 1;
+            if !self.is_simple(place) {
+                return Ok(Some(place));
+            }
+            visit(place, 0, self.value(cursor.1))?;
+            cursor.1 += 1;
+        }
+        Ok(None)
+    }
+
+    /// The bin of the simple seed at `index` among the simple seeds.
+    #[inline(always)]
+    fn value(&self, index: u64) -> u32 {
+        let bit = u64::from(self.seeds) + index * u64::from(self.width);
+        let value = read_masked(self.bits, bit, mask_bits(self.width));
+        let header = LAYER_HEADER_BYTES;
+        decoded_value(self.bytes, header, value, self.direct, self.escape_bytes)
+    }
 }
 
 /// Where the lists of one seed of a shared bucket start.
@@ -1173,10 +1245,66 @@ impl<'a> LocatorBucket<'a> {
                 ends_at: 0,
                 values_at: 0,
                 packed: PackedLists::default(),
+                layer: None,
             });
         }
         let damaged = || IndexError::format("seeds locator bucket");
         let first = u32_at(bytes, 0).ok_or_else(damaged)?;
+        if first & (SHARED_FLAG | LAYER_FLAG) == LAYER_FLAG {
+            return Self::layered(bytes, first & !LAYER_FLAG);
+        }
+        Self::plain(bytes, first)
+    }
+
+    /// Checks the header and size of a layered bucket of `seeds` seeds and of the plain bucket
+    /// of its other seeds, which must hold exactly the seeds that are not simple.
+    fn layered(bytes: &'a [u8], seeds: u32) -> Result<Self, IndexError> {
+        let damaged = || IndexError::format("seeds locator bucket");
+        let (width, escapes, escape_bytes) = unpack_header(u32_at(bytes, 4).ok_or_else(damaged)?);
+        let table = u64::from(escape_bytes) * u64::from(escapes);
+        let start = LAYER_HEADER_BYTES as u64 + table;
+        let flags_end = start + u64::from(seeds).div_ceil(8);
+        if seeds == 0
+            || width > 32
+            || u64::from(escapes) > (1u64 << width)
+            || (escapes == 0 && escape_bytes != 1)
+            || flags_end > bytes.len() as u64
+        {
+            return Err(damaged());
+        }
+        let bits = &bytes[start as usize..];
+        let simple = count_ones(bits, 0, u64::from(seeds));
+        let end = start + (u64::from(seeds) + simple * u64::from(width)).div_ceil(8);
+        let inner = bytes.get(end as usize..).ok_or_else(damaged)?;
+        let others = u64::from(seeds) - simple;
+        let mut bucket = match inner.is_empty() {
+            true => Self::decode(inner)?,
+            false => {
+                let first = u32_at(inner, 0).ok_or_else(damaged)?;
+                if first & (SHARED_FLAG | LAYER_FLAG) == LAYER_FLAG {
+                    return Err(damaged());
+                }
+                Self::plain(inner, first)?
+            }
+        };
+        // Only a whole walk counts the other seeds; lookups check their own places.
+        if (others == 0) != inner.is_empty() || escapes as u64 > simple {
+            return Err(damaged());
+        }
+        bucket.layer = Some(Layer {
+            bytes,
+            bits,
+            seeds,
+            width,
+            escape_bytes: escape_bytes as u8,
+            direct: (1u64 << width) - u64::from(escapes),
+        });
+        Ok(bucket)
+    }
+
+    /// Checks the header and size of a raw, runs, modal or packed bucket with this first word.
+    fn plain(bytes: &'a [u8], first: u32) -> Result<Self, IndexError> {
+        let damaged = || IndexError::format("seeds locator bucket");
         let modes = (first & SHARED_FLAG, first & MODAL_FLAG, first & PACKED_FLAG);
         let (lists, header) = match modes {
             (0, _, _) => (Lists::Raw, LOCATOR_HEADER_BYTES),
@@ -1228,6 +1356,7 @@ impl<'a> LocatorBucket<'a> {
             ends_at,
             values_at: ends_at + locations,
             packed: PackedLists::default(),
+            layer: None,
         })
     }
 
@@ -1262,13 +1391,18 @@ impl<'a> LocatorBucket<'a> {
             ends_at: 0,
             values_at: 0,
             packed,
+            layer: None,
         })
     }
 
     /// The seed location value at `index` of a range that this view gave; of a packed bucket,
-    /// of the seed it gave a range of last.
+    /// of the seed it gave a range of last. The bins of simple seeds follow the stored values.
     #[inline]
     pub(crate) fn location_at(&self, index: u64) -> u32 {
+        if index >= self.locations {
+            let simple = index - self.locations;
+            return self.layer.as_ref().map_or(0, |layer| layer.value(simple));
+        }
         match self.lists {
             Lists::Packed => self.packed.value(index),
             _ => self.stored_at(index),
@@ -1293,6 +1427,17 @@ impl<'a> LocatorBucket<'a> {
     /// color set, or fails when the bucket holds no such pair.
     #[cfg(test)]
     pub fn locations(&self, place: u32, rank: u32, out: &mut Vec<u32>) -> Result<(), IndexError> {
+        if self.layer.is_none() {
+            return self.plain_locations(place, rank, out);
+        }
+        self.location_ranges(place, [rank], |_, range| {
+            out.extend(range.map(|index| self.location_at(index)));
+        })
+    }
+
+    /// `locations` of a plain bucket.
+    #[cfg(test)]
+    fn plain_locations(&self, place: u32, rank: u32, out: &mut Vec<u32>) -> Result<(), IndexError> {
         let missing = || IndexError::format("seeds locator bucket misses a seed location");
         if self.lists == Lists::Packed {
             let range = self.packed.range(place, rank).ok_or_else(missing)?;
@@ -1358,6 +1503,32 @@ impl<'a> LocatorBucket<'a> {
     /// the entry at each of `ranks` (ascending): `location_at` reads them. Equal lists of a
     /// shared bucket give the same range.
     pub(crate) fn location_ranges(
+        &self,
+        place: u32,
+        ranks: impl IntoIterator<Item = u32>,
+        mut visit: impl FnMut(u32, std::ops::Range<u64>),
+    ) -> Result<(), IndexError> {
+        let Some(layer) = &self.layer else {
+            return self.pair_ranges(place, ranks, visit);
+        };
+        let missing = || IndexError::format("seeds locator bucket misses a seed location");
+        match layer.locate(place).ok_or_else(missing)? {
+            Layered::Other(other) => self.pair_ranges(other, ranks, visit),
+            Layered::Simple(index) => {
+                let at = self.locations + index;
+                for (count, rank) in ranks.into_iter().enumerate() {
+                    if rank != 0 || count > 0 {
+                        return Err(missing());
+                    }
+                    visit(0, at..at + 1);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// `location_ranges` of a plain bucket.
+    fn pair_ranges(
         &self,
         place: u32,
         ranks: impl IntoIterator<Item = u32>,
@@ -1429,6 +1600,38 @@ impl<'a> LocatorBucket<'a> {
         &self,
         mut visit: impl FnMut(u32, u32, u32) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
+        let Some(layer) = &self.layer else {
+            return self.each_value(visit);
+        };
+        let damaged = || IndexError::format("seeds locator bucket");
+        let mut cursor = (0u32, 0u64);
+        // The other seed visited last and its place.
+        let mut current: Option<(u32, u32)> = None;
+        self.each_value(|other, rank, value| {
+            let place = match current {
+                Some((at, place)) if at == other => place,
+                _ => {
+                    if other != current.map_or(0, |(at, _)| at + 1) {
+                        return Err(damaged());
+                    }
+                    let place = layer.pass(&mut cursor, &mut visit)?.ok_or_else(damaged)?;
+                    current = Some((other, place));
+                    place
+                }
+            };
+            visit(place, rank, value)
+        })?;
+        match layer.pass(&mut cursor, &mut visit)? {
+            Some(_) => Err(damaged()),
+            None => Ok(()),
+        }
+    }
+
+    /// `for_each` of a plain bucket.
+    fn each_value(
+        &self,
+        mut visit: impl FnMut(u32, u32, u32) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
         if self.lists == Lists::Packed {
             let damaged = || IndexError::format("seeds locator bucket");
             for place in 0..self.packed.seeds() as u32 {
@@ -1473,6 +1676,94 @@ impl<'a> LocatorBucket<'a> {
     /// Appends pair counts, cumulative location offsets and values for the requested seed range.
     /// Each flag and location stream advances from the first selected seed.
     pub(crate) fn decode_all_range(
+        &self,
+        place_start: u32,
+        place_end: u32,
+        out_seed_pairs: &mut Vec<u32>,
+        out_pair_offsets: &mut Vec<usize>,
+        out_values: &mut Vec<u32>,
+    ) -> Result<(), IndexError> {
+        let Some(layer) = &self.layer else {
+            let outputs = (out_seed_pairs, out_pair_offsets, out_values);
+            return self.decode_range(place_start, place_end, outputs.0, outputs.1, outputs.2);
+        };
+        let missing = || IndexError::format("seeds locator bucket misses a seed location");
+        if place_start >= place_end {
+            return Ok(());
+        }
+        if place_end > layer.seeds {
+            return Err(missing());
+        }
+        let first = count_ones(layer.bits, 0, u64::from(place_start));
+        let last = count_ones(layer.bits, 0, u64::from(place_end));
+        let ends = (
+            out_seed_pairs.len(),
+            out_pair_offsets.len(),
+            out_values.len(),
+        );
+        let others = (place_start - first as u32, place_end - last as u32);
+        self.decode_range(
+            others.0,
+            others.1,
+            out_seed_pairs,
+            out_pair_offsets,
+            out_values,
+        )?;
+        // Spread runs of other seeds backward in place to make room for the simple ones.
+        let mut shift = (last - first) as usize;
+        out_seed_pairs.resize(out_seed_pairs.len() + shift, 0);
+        out_pair_offsets.resize(out_pair_offsets.len() + shift, 0);
+        out_values.resize(out_values.len() + shift, 0);
+        let mut write = (
+            out_seed_pairs.len(),
+            out_pair_offsets.len(),
+            out_values.len(),
+        );
+        let (mut place, mut simple) = (place_end, last);
+        let mut flags = (u64::MAX, 0u64);
+        let mut is_simple = |place: u32| {
+            let word = u64::from(place) / 64;
+            if flags.0 != word {
+                flags = (word, read_word_padded(layer.bits, word as usize * 8));
+            }
+            flags.1 >> (place % 64) & 1 == 1
+        };
+        while shift > 0 && place > place_start {
+            place -= 1;
+            if is_simple(place) {
+                (simple, shift) = (simple - 1, shift - 1);
+                write = (write.0 - 1, write.1 - 1, write.2 - 1);
+                out_seed_pairs[write.0] = 1;
+                out_values[write.2] = layer.value(simple);
+                out_pair_offsets[write.1] = write.2 + 1;
+                continue;
+            }
+            let mut run = 1;
+            while place > place_start && !is_simple(place - 1) {
+                (place, run) = (place - 1, run + 1);
+            }
+            let seeds = write.0 - shift - run..write.0 - shift;
+            let pairs = out_seed_pairs[seeds.clone()].iter().sum::<u32>() as usize;
+            let links = write.1 - shift - pairs..write.1 - shift;
+            let start = match links.start > ends.1 {
+                true => out_pair_offsets[links.start - 1],
+                false => ends.2,
+            };
+            let values = start..write.2 - shift;
+            shift_right(out_seed_pairs, seeds.clone(), shift, 0);
+            shift_right(out_values, values.clone(), shift, 0);
+            shift_right(out_pair_offsets, links.clone(), shift, shift);
+            write = (
+                seeds.start + shift,
+                links.start + shift,
+                values.start + shift,
+            );
+        }
+        Ok(())
+    }
+
+    /// `decode_all_range` of a plain bucket.
+    fn decode_range(
         &self,
         place_start: u32,
         place_end: u32,
@@ -1576,6 +1867,70 @@ impl<'a> LocatorBucket<'a> {
     /// `ranks` per seed) in a single `O(N)` forward cursor pass, appending kept pair locations to
     /// `out_values` and `out_pair_offsets`.
     pub(crate) fn decode_selected_cursor(
+        &self,
+        items: &[(u32, usize, usize)],
+        kept_ranks: &[u32],
+        out_pair_offsets: &mut Vec<usize>,
+        out_values: &mut Vec<u32>,
+    ) -> Result<(), IndexError> {
+        let Some(layer) = &self.layer else {
+            return self.decode_selected(items, kept_ranks, out_pair_offsets, out_values);
+        };
+        let missing = || IndexError::format("seeds locator bucket misses a seed location");
+        let mut others = Vec::with_capacity(items.len());
+        let (mut added, mut before) = (0usize, (0u32, 0u64));
+        for (at, &(place, start, end)) in items.iter().enumerate() {
+            if at > 0 && place <= items[at - 1].0 || place >= layer.seeds {
+                return Err(missing());
+            }
+            before.1 += count_ones(layer.bits, u64::from(before.0), u64::from(place - before.0));
+            before.0 = place;
+            if !layer.is_simple(place) {
+                others.push((place - before.1 as u32, start, end));
+                continue;
+            }
+            match kept_ranks.get(start..end).ok_or_else(missing)? {
+                [] => {}
+                [0] => added += 1,
+                _ => return Err(missing()),
+            }
+        }
+        let ends = (out_pair_offsets.len(), out_values.len());
+        self.decode_selected(&others, kept_ranks, out_pair_offsets, out_values)?;
+        // Spread the pairs of other seeds backward in place to make room for the simple ones.
+        let mut shift = added;
+        out_pair_offsets.resize(out_pair_offsets.len() + shift, 0);
+        out_values.resize(out_values.len() + shift, 0);
+        let mut write = (out_pair_offsets.len(), out_values.len());
+        for &(place, start, end) in items.iter().rev() {
+            if shift == 0 {
+                break;
+            }
+            before.1 -= count_ones(layer.bits, u64::from(place), u64::from(before.0 - place));
+            before.0 = place;
+            if layer.is_simple(place) {
+                if start < end {
+                    (shift, write) = (shift - 1, (write.0 - 1, write.1 - 1));
+                    out_values[write.1] = layer.value(before.1);
+                    out_pair_offsets[write.0] = write.1 + 1;
+                }
+                continue;
+            }
+            let links = write.0 - shift - (end - start)..write.0 - shift;
+            let first = match links.start > ends.0 {
+                true => out_pair_offsets[links.start - 1],
+                false => ends.1,
+            };
+            let values = first..write.1 - shift;
+            shift_right(out_values, values.clone(), shift, 0);
+            shift_right(out_pair_offsets, links.clone(), shift, shift);
+            write = (links.start + shift, values.start + shift);
+        }
+        Ok(())
+    }
+
+    /// `decode_selected_cursor` of a plain bucket.
+    fn decode_selected(
         &self,
         items: &[(u32, usize, usize)],
         kept_ranks: &[u32],
@@ -1850,6 +2205,27 @@ impl<'a> LocatorBucket<'a> {
             None if value != self.locations || rank != 0 => Err(damaged()),
             _ => Ok(()),
         }
+    }
+}
+
+/// Moves `range` of `items` `by` places to the right and adds `add` to each moved item; short
+/// ranges, the usual ones between simple seeds, item by item.
+#[inline]
+fn shift_right<T>(items: &mut [T], range: Range<usize>, by: usize, add: T)
+where
+    T: Copy + std::ops::AddAssign,
+{
+    if range.len() <= 8 {
+        for at in range.rev() {
+            items[at + by] = items[at];
+            items[at + by] += add;
+        }
+        return;
+    }
+    let start = range.start;
+    items.copy_within(range.clone(), start + by);
+    for item in &mut items[start + by..range.end + by] {
+        *item += add;
     }
 }
 
