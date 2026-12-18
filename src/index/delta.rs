@@ -163,7 +163,6 @@ impl Members for [EntryContigs<'_>] {
 
 /// The slots of a slot pack after its representative slot, each one clean sequence, read when an
 /// encode needs them.
-#[cfg_attr(not(test), expect(dead_code, reason = "the slot pack owner calls it"))]
 pub(crate) trait Slots: Sync {
     /// Slots after the representative slot.
     fn count(&self) -> usize;
@@ -196,7 +195,6 @@ impl Slots for [&[u8]] {
 }
 
 /// Slots read as members of one unnamed contig each.
-#[cfg_attr(not(test), expect(dead_code, reason = "the slot pack owner calls it"))]
 struct SlotMembers<'a, S: ?Sized>(&'a S);
 
 impl<S: Slots + ?Sized> Members for SlotMembers<'_, S> {
@@ -257,7 +255,6 @@ pub(crate) fn encode_cluster<M: Members + ?Sized>(
 
 /// Encodes a slot pack of clean sequences: slot 0 is `rep`, then `slots` in order. It stores no
 /// names and no ambiguity runs; the samples that own the slots keep them once.
-#[cfg_attr(not(test), expect(dead_code, reason = "the slot pack owner calls it"))]
 pub(crate) fn encode_slots<S: Slots + ?Sized>(
     rep: &[u8],
     slots: &S,
@@ -688,7 +685,6 @@ impl ClusterSequence {
     }
 
     /// Whether the cluster is a slot pack of clean sequences, without contig tables or names.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the slot pack owner calls it"))]
     pub(crate) fn slot_pack(&self) -> bool {
         self.tables.is_empty()
     }
@@ -990,7 +986,6 @@ impl ClusterSequence {
     }
 
     /// The stored byte ranges that `read_slot` of these slot ranges needs, as for entries.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the slot pack owner calls it"))]
     pub(crate) fn plan_slot_reads(&self, requests: &[(usize, Range<u64>)]) -> Vec<Range<u64>> {
         self.plan_reads(requests)
     }
@@ -1361,7 +1356,6 @@ impl Shape {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Form {
     Contigs,
-    #[cfg_attr(not(test), expect(dead_code, reason = "the slot pack owner calls it"))]
     Slots,
 }
 

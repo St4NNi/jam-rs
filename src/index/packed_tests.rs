@@ -661,7 +661,7 @@ fn table_read_coalesced() {
     let size = frame_bytes(expected.bases());
     let end = spy.size() - size;
     let meta = SliceSource::new(spy.clone(), 0..end).unwrap();
-    let (table, names) = read_table_sized(&meta, size, table_bytes).unwrap();
+    let (table, names) = read_table_sized(&meta, size, table_bytes, None).unwrap();
     assert_eq!(table, expected);
     let bases = SliceSource::new(spy.clone(), end..spy.size()).unwrap();
     let packed = PackedSequence::open_checked(Arc::new(bases), Arc::new(table), names);
@@ -670,7 +670,7 @@ fn table_read_coalesced() {
     assert_eq!(*spy.reads.lock().unwrap(), [(0, end as usize)]);
     assert!(spy.hints.lock().unwrap().is_empty());
     for (length, bytes) in [(size, table_bytes + 1), (size + 1, table_bytes)] {
-        let err = read_table_sized(&meta, length, bytes).unwrap_err();
+        let err = read_table_sized(&meta, length, bytes, None).unwrap_err();
         assert!(matches!(err, IndexError::Format(_)), "got {err:?}");
     }
 }
@@ -726,7 +726,8 @@ fn table_boundaries() {
         );
         spy.reads.lock().unwrap().clear();
         let meta = SliceSource::new(spy.clone(), 0..total).unwrap();
-        let sized = read_table_sized(&meta, spy.size() - total, table.encoded_bytes()).unwrap();
+        let sized =
+            read_table_sized(&meta, spy.size() - total, table.encoded_bytes(), None).unwrap();
         assert_eq!(sized.0, table);
         assert_eq!(*spy.reads.lock().unwrap(), [(0, total as usize)]);
         let bases: Vec<u8> = contigs
@@ -786,7 +787,7 @@ fn frame_one_block() {
     file.truncate(BLOCK_BYTES as usize);
     let pinned = Arc::new(PinnedSource::new(Arc::new(file), 0..BLOCK_BYTES, cached));
     let meta = SliceSource::new(pinned.clone(), 0..end as u64).unwrap();
-    let (read, names) = read_table_sized(&meta, size, table.encoded_bytes()).unwrap();
+    let (read, names) = read_table_sized(&meta, size, table.encoded_bytes(), None).unwrap();
     let bases = SliceSource::new(pinned, BLOCK_BYTES..BLOCK_BYTES + size).unwrap();
     let packed = PackedSequence::open_checked(Arc::new(bases), Arc::new(read), names);
     assert_eq!(packed.contig_name(0).unwrap(), b"cached");
@@ -878,4 +879,130 @@ fn tile_codecs_smallest() {
     let crc = crc32fast::hash(&bad);
     bad.extend_from_slice(&crc.to_le_bytes());
     assert!(matches!(decode_tile(&bad, 4), Err(IndexError::Format(_))));
+}
+
+/// The bases of a borrowed view as ASCII.
+fn view_bases(view: &CleanPackedView<'_>) -> Vec<u8> {
+    let frame = 4 * BLOCK_DATA as usize;
+    (view.first_base_offset..view.first_base_offset + view.len)
+        .map(|at| {
+            let byte = view.chunks[at / frame][(at % frame) / 4];
+            b"ACGT"[usize::from((byte >> (2 * (at % 4))) & 3)]
+        })
+        .collect()
+}
+
+/// Windows of every start lane, within one frame, across frames and past the stack limit lend
+/// their exact clean bases from mapped frames; ambiguous, empty or outside windows lend none.
+#[test]
+fn clean_views_lend() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("entry.packed");
+    let mut random = rng(0x71e3);
+    let mut ambiguous = random_bases(&mut random, 9_000);
+    ambiguous[4_000..4_010].fill(b'N');
+    let entry = [
+        (b"long".to_vec(), random_bases(&mut random, 300_001)),
+        (b"short".to_vec(), b"ACG".to_vec()),
+        (b"ambiguous".to_vec(), ambiguous),
+    ];
+    let table = write(&path, &entry);
+    let packed = open(&path, &table);
+    let frame = 4 * BLOCK_DATA;
+    let windows = [
+        (0, 0..100, 1),
+        (0, 1..101, 1),
+        (0, 2..102, 1),
+        (0, 3..103, 1),
+        (0, frame - 8..frame + 40, 2),
+        (0, 10..280_000, 18),
+        (1, 0..3, 1),
+        (2, 0..3_990, 1),
+        (2, 4_010..9_000, 1),
+    ];
+    for (contig, range, chunks) in windows {
+        let expected = &entry[contig].1[range.start as usize..range.end as usize];
+        let start = table.contig_range(contig).unwrap().start + range.start;
+        let lent = packed.visit_clean_packed(contig, range.clone(), |view| {
+            assert_eq!(view.chunks.len(), chunks, "{range:?}");
+            assert_eq!(view.first_base_offset as u64, start % frame);
+            assert!(
+                view.chunks
+                    .iter()
+                    .all(|chunk| chunk.len() <= BLOCK_DATA as usize)
+            );
+            view_bases(&view)
+        });
+        assert_eq!(lent.unwrap().unwrap(), expected.to_ascii_uppercase());
+    }
+    for (contig, range) in [(2, 3_990..4_001), (2, 0..0), (1, 0..4), (3, 0..1)] {
+        assert!(
+            packed
+                .visit_clean_packed(contig, range, |_| ())
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+/// Without a mapping only resident frames lend: a batch lends its windows, the plain source none.
+/// A damaged mapped frame is an error, while windows of intact frames still lend.
+#[test]
+fn clean_views_checked() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("entry.packed");
+    let bases = random_bases(&mut rng(0x71e4), 40_000);
+    let table = write(&path, &[(b"entry".to_vec(), bases.clone())]);
+    let unmapped = PackedSequence::open(spy(&path), table.clone());
+    assert!(
+        unmapped
+            .visit_clean_packed(0, 0..100, |_| ())
+            .unwrap()
+            .is_none()
+    );
+    let span = 20_000..20_100;
+    let batch = unmapped.batch(0, std::iter::once(&span)).unwrap();
+    let lent = batch.visit_clean_packed(0, 20_000..20_100, |view| view_bases(&view));
+    assert_eq!(lent.unwrap().unwrap(), &bases[20_000..20_100]);
+    assert!(
+        batch
+            .visit_clean_packed(0, 0..100, |_| ())
+            .unwrap()
+            .is_none()
+    );
+    let frames_at = open(&path, &table).check_header().unwrap().frames_at as usize;
+    let mut damaged = std::fs::read(&path).unwrap();
+    damaged[frames_at + BLOCK_BYTES as usize + 7] ^= 1;
+    let source = MappedFile::read_from(&damaged).unwrap();
+    let packed = PackedSequence::open(Arc::new(source), table);
+    let frame = 4 * BLOCK_DATA;
+    let lent = packed.visit_clean_packed(0, frame + 5..frame + 50, |_| ());
+    assert!(matches!(lent, Err(IndexError::Checksum(_))));
+    let lent = packed.visit_clean_packed(0, 0..frame, |view| view_bases(&view));
+    assert_eq!(lent.unwrap().unwrap(), &bases[..frame as usize]);
+}
+
+/// An entry stored in a cluster never rebuilds a window to lend it.
+#[test]
+fn views_skip_clusters() {
+    use crate::index::delta::{ClusterSequence, DeltaOptions, encode_cluster};
+    let mut random = rng(0x71e5);
+    let rep = random_bases(&mut random, 20_000);
+    let member = crate::test_support::with_substitutions(&mut random, &rep, 0.99);
+    let rep_contigs = [(&b"rep"[..], &rep[..])];
+    let member_contigs = [(&b"member"[..], &member[..])];
+    let seeder = crate::seeds::Seeder::new(crate::seeds::SeedScheme::default()).unwrap();
+    let members = [&member_contigs[..]];
+    let options = DeltaOptions::default();
+    let encoded = encode_cluster(&rep_contigs, &members[..], &seeder, &options).unwrap();
+    let cluster = Arc::new(ClusterSequence::open(Arc::new(encoded.bytes)).unwrap());
+    for local in 0..2 {
+        let packed = PackedSequence::from_cluster(cluster.clone(), local).unwrap();
+        assert!(
+            packed
+                .visit_clean_packed(0, 0..100, |_| ())
+                .unwrap()
+                .is_none()
+        );
+    }
 }

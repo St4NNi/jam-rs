@@ -186,6 +186,21 @@ impl ContigTable {
         Ok(())
     }
 
+    /// Calls `visit(contig, range)` for every contig of 256-contig block `block` in order, empty
+    /// contigs included, decoding only that block.
+    pub(crate) fn block_contigs(
+        &self,
+        block: usize,
+        mut visit: impl FnMut(usize, Range<u64>),
+    ) -> Result<(), IndexError> {
+        let mut cursor = self.block_cursor(block)?;
+        let first = block * CONTIG_BLOCK;
+        for contig in first..self.contig_count().min(first + CONTIG_BLOCK) {
+            visit(contig, cursor.next()?);
+        }
+        Ok(())
+    }
+
     /// All contig starts followed by total bases, for tests.
     #[cfg(test)]
     pub fn starts(&self) -> Vec<u64> {
