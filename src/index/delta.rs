@@ -449,6 +449,8 @@ fn slice_drafts(
 /// blocks it lacks at once and keeps them decoded in a cache that all clusters share.
 pub(crate) struct ClusterSequence {
     source: Arc<dyn ReadAt>,
+    /// Whether every byte of the cluster is on a local source or pin, so a second read is cheap.
+    local: bool,
     tile: u64,
     group: usize,
     /// Bases of the shared reference.
@@ -742,8 +744,11 @@ impl ClusterSequence {
             return Err(wrong());
         }
         slices.check_required(&index, group)?;
+        // A local pin of only some bytes, such as the header, leaves body reads remote.
+        let local = source.read_cost_at(0, source.size()) == ReadCost::Local;
         Ok(Self {
             source,
+            local,
             tile,
             group,
             reference,
@@ -939,13 +944,13 @@ impl ClusterSequence {
     }
 
     /// Whether a member read decodes reference tiles in a second round, once its slices show
-    /// the tiles that its pieces copy: only on a local source, where one more read costs little,
-    /// and only while a candidate tile is not decoded. Remote reads stay one round.
+    /// the tiles that its pieces copy: only when all cluster bytes are local, and only while a
+    /// candidate tile is not decoded. Remote, mixed and partly pinned reads stay one round.
     fn lazy_reps(&self, blocks: &[Block]) -> bool {
         let cache = decoded_cache();
         let missing =
             |block: &Block| matches!(block, Block::Rep(_)) && !cache.contains(&(self.id, *block));
-        self.source.read_cost() == ReadCost::Local && blocks.iter().any(missing)
+        self.local && blocks.iter().any(missing)
     }
 
     /// Decodes the slices and literal tiles of a member read, then only the reference tiles
