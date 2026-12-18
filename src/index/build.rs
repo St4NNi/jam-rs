@@ -510,6 +510,8 @@ fn share_contigs(
         .collect::<Result<Vec<_>, _>>()?;
     let pieces = Pieces::new(&paths);
     let mut routes = route(&pieces, directory)?;
+    let mut out = vec![false; samples.len()];
+    drop_hopeless(&mut routes, &records, &mut out)?;
     for _ in 0..MIXED_ROUNDS {
         let kept = encode_packs(&routes, &pieces, directory, dense)?;
         let mut placed = vec![Vec::new(); samples.len()];
@@ -525,14 +527,14 @@ fn share_contigs(
                 placed.sort_unstable();
                 match placed.is_empty() {
                     true => Ok(None),
-                    false => mixed_size(&paths[sample], placed, records[sample]).map(Some),
+                    false => mixed_size(sample, placed, &routes, records[sample]).map(Some),
                 }
             })
             .collect::<Result<Vec<_>, IndexError>>()?;
         // A sample that cannot name its slots or whose own region does not shrink leaves.
         let declined: Vec<bool> = (sizes.iter().enumerate())
             .map(|(sample, size)| match size {
-                Some(Some(size)) => aligned(size.bytes) >= aligned(records[sample].bytes),
+                Some(Some(size)) => !shrinks(size, records[sample]),
                 Some(None) => true,
                 None => false,
             })
@@ -563,9 +565,46 @@ fn share_contigs(
     Ok(Shared::default())
 }
 
+/// Drops from `routes` the samples that could not shrink even if every routed contig of theirs
+/// went into a pack for one placement: as others leave, theirs shrink too, so this repeats until
+/// none is left. Marks them `out` and gives their number.
+fn drop_hopeless(
+    routes: &mut Routes,
+    records: &[&SequenceRecord],
+    out: &mut [bool],
+) -> Result<u64, IndexError> {
+    let mut dropped = 0;
+    loop {
+        let mut routed = vec![0u64; records.len()];
+        for &member in routes.groups().flatten() {
+            routed[parts(member).0] += routes.length(member);
+        }
+        let mut hopeless = false;
+        for (sample, &routed) in routed.iter().enumerate() {
+            if routed == 0 {
+                continue;
+            }
+            let best = own_size(sample, (routed, 1, 1), routes, records[sample])?;
+            if !shrinks(&best, records[sample]) {
+                (out[sample], hopeless, dropped) = (true, true, dropped + 1);
+            }
+        }
+        if !hopeless {
+            return Ok(dropped);
+        }
+        routes.drop_samples(out);
+    }
+}
+
 /// `bytes` rounded up to whole 4 KiB blocks, as a chunk starts each piece on a block boundary.
 fn aligned(bytes: u64) -> u64 {
     bytes.next_multiple_of(BLOCK_BYTES)
+}
+
+/// Whether a mixed sample of `size` stores fewer bytes than its piece of `record` alone,
+/// counting the 4 KiB alignment and its manifest record.
+fn shrinks(size: &MixedSize, record: &SequenceRecord) -> bool {
+    aligned(size.bytes) + MIXED_RECORD_BYTES + 5 * (size.packs as u64) < aligned(record.bytes)
 }
 
 /// Removes the files of encoded slot packs that no sample takes.
@@ -658,37 +697,43 @@ struct MixedSize {
     packs: usize,
 }
 
-/// The size of the own region of a mixed sample whose contigs `placed` (contig, cluster, slot)
-/// lie in slot packs, from its piece at `input` with its `record`: the frames of its other
-/// contigs, the names and the placement map. `None` when the map cannot name the slots.
+/// The size of the own region of `sample` whose contigs `placed` (contig, pack, slot) lie in
+/// slot packs, from the lengths of `routes` and its `record`. `None` when its placement map
+/// cannot name the slots.
 fn mixed_size(
-    input: &Path,
+    sample: usize,
     placed: &[(usize, u32, u32)],
+    routes: &Routes,
     record: &SequenceRecord,
 ) -> Result<Option<MixedSize>, IndexError> {
-    let mut packs: Vec<u32> = placed.iter().map(|&(_, cluster, _)| cluster).collect();
+    let mut packs: Vec<u32> = placed.iter().map(|&(_, pack, _)| pack).collect();
     packs.sort_unstable();
     packs.dedup();
     if packs.len() > MAX_PACKS || placed.iter().any(|&(.., slot)| slot as usize >= MAX_SLOTS) {
         return Ok(None);
     }
-    let source = LocalFile::open(input)?;
-    let table = PackedSequence::read_contig_table(&source)?;
-    let mut clustered = 0;
-    let mut next = placed.iter().peekable();
-    for block in 0..table.contig_count().div_ceil(CONTIG_BLOCK) {
-        table.block_contigs(block, |contig, range| {
-            if next.next_if(|&&(at, ..)| at == contig).is_some() {
-                clustered += range.end - range.start;
-            }
-        })?;
-    }
-    let names = (record.bytes.checked_sub(frame_bytes(table.bases())))
-        .ok_or_else(|| IndexError::format("piece layout"))?;
-    let map = Placement::encoded_size(table.contig_count(), placed.len()) as u64;
-    let bytes = frame_bytes(table.bases() - clustered) + names + map;
-    let packs = packs.len();
-    Ok(Some(MixedSize { bytes, packs }))
+    let clustered = (placed.iter())
+        .map(|&(contig, ..)| routes.length(owner(sample, contig)))
+        .sum();
+    let placements = (clustered, placed.len(), packs.len());
+    own_size(sample, placements, routes, record).map(Some)
+}
+
+/// The size of the own region of `sample` with `clustered` bases in `placements` slots of
+/// `packs` packs: the frames of its other contigs, its names and its placement map.
+fn own_size(
+    sample: usize,
+    (clustered, placements, packs): (u64, usize, usize),
+    routes: &Routes,
+    record: &SequenceRecord,
+) -> Result<MixedSize, IndexError> {
+    let bases = routes.bases[sample];
+    let layout = || IndexError::format("piece layout");
+    let names = (record.bytes.checked_sub(frame_bytes(bases))).ok_or_else(layout)?;
+    let local = bases.checked_sub(clustered).ok_or_else(layout)?;
+    let map = Placement::encoded_size(routes.contigs(sample) as usize, placements) as u64;
+    let bytes = frame_bytes(local) + names + map;
+    Ok(MixedSize { bytes, packs })
 }
 
 /// The bases of every contig of `packs`, read from `pieces` one sample at a time in contig

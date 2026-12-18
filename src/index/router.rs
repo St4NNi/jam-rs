@@ -128,7 +128,7 @@ pub(crate) struct RouteCounts {
 }
 
 /// Groups of related contigs in packing order, each led by its longest member, with the bases
-/// of every contig.
+/// of every contig and sample.
 pub(crate) struct Routes {
     /// Members of all groups in order, each group's leader first.
     members: Vec<Owner>,
@@ -138,6 +138,8 @@ pub(crate) struct Routes {
     starts: Vec<u64>,
     /// Bases of every contig by its place among all contigs, at most `u32::MAX`.
     lengths: Vec<u32>,
+    /// Bases of every sample.
+    pub bases: Vec<u64>,
     pub counts: RouteCounts,
 }
 
@@ -151,6 +153,11 @@ impl Routes {
     pub(crate) fn length(&self, owner: Owner) -> u64 {
         let (sample, contig) = parts(owner);
         u64::from(self.lengths[(self.starts[sample] + contig as u64) as usize])
+    }
+
+    /// Contigs of `sample`.
+    pub(crate) fn contigs(&self, sample: usize) -> u64 {
+        self.starts[sample + 1] - self.starts[sample]
     }
 
     /// Takes the contigs of the samples that `dropped` marks out of their groups, and drops the
@@ -196,7 +203,8 @@ fn route_units(samples: &impl Samples, scratch: &Path, unit: u64) -> Result<Rout
     for extent in &extents {
         starts.push(starts[starts.len() - 1] + extent.contigs);
     }
-    let k = match extents.iter().map(|extent| extent.bases).sum::<u64>() > WIDE_BASES {
+    let bases: Vec<u64> = extents.iter().map(|extent| extent.bases).collect();
+    let k = match bases.iter().sum::<u64>() > WIDE_BASES {
         true => WIDE_KEY,
         false => KEY_BASES,
     };
@@ -205,6 +213,7 @@ fn route_units(samples: &impl Samples, scratch: &Path, unit: u64) -> Result<Rout
         bounds: vec![0],
         lengths: Vec::with_capacity(starts[extents.len()] as usize),
         starts,
+        bases,
         counts: RouteCounts::default(),
     };
     let mut first = 0;
