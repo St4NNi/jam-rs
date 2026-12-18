@@ -2,7 +2,10 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::anchors::{Anchor, QueryTable, count_anchors, find_anchors, occurrence_counts};
+use super::anchors::{
+    Anchor, PackedBases, QueryTable, count_anchors, find_anchors, occurrence_counts, packed_count,
+    packed_low_free,
+};
 use super::{AlignmentError, Budgeted, Strand};
 
 /// Colinear anchors of one strand, in increasing oriented contig position.
@@ -164,6 +167,39 @@ pub(crate) fn chains_with_anchors(
         },
         scratch.len(),
     ))
+}
+
+/// The anchors of a window whose clean packed `bases` provably give no chain in
+/// `chains_with_anchors` and no dense walk of `table` or `low`; `None` when not proven.
+pub(crate) fn packed_empty(
+    table: &QueryTable,
+    low: Option<&QueryTable>,
+    bases: PackedBases<'_>,
+    dense_bytes: usize,
+    max_examined: u64,
+) -> Option<usize> {
+    // Periodic and circular queries chain or walk copies without anchors, and low walks price
+    // the window itself against the dense budget even when they find no start.
+    if table.circular()
+        || table.is_periodic()
+        || u32::try_from(bases.len).is_err()
+        || (low.is_some() && bases.len > dense_bytes)
+    {
+        return None;
+    }
+    // Below the fewest anchors no strand chains. Within the anchor bytes no k-mer is left to
+    // dense walks, and so few predecessors neither pass the work limit nor ask to stop.
+    let fewest = table.fewest_anchors() as usize;
+    let fits = |count: usize| {
+        let pairs = (count as u64).saturating_mul(count.saturating_sub(1) as u64) / 2;
+        count < fewest
+            && anchor_bytes(count, table) <= CHAINING_BYTES
+            && pairs <= max_examined
+            && pairs < STOP_CHECK
+    };
+    let count = packed_count(table, bases, fits)?;
+    low.is_none_or(|low| packed_low_free(low, bases))
+        .then_some(count)
 }
 
 /// Forward window positions `start..end` covered by the anchors of a chain.

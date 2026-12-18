@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
-use window::PreparedWindow;
+use window::RoundWindow;
 
 /// Why stage 3 could not decide an entry.
 #[derive(Debug, Error)]
@@ -461,10 +461,12 @@ enum ContigKey {
 }
 
 impl EntryRequest<'_> {
+    /// The job of a contig, whose length a prepared round may already hold.
     fn job<'a>(
         &'a self,
         contig: u32,
         precomputed: Option<EntryAnchors<'a>>,
+        length: Option<u64>,
     ) -> Result<contig::ContigJob<'a>, AlignStageError> {
         let Self {
             packed,
@@ -474,7 +476,27 @@ impl EntryRequest<'_> {
             control,
             ..
         } = *self;
-        contig::ContigJob::new(packed, contig, query, config, rule, precomputed, control)
+        let Some(length) = length else {
+            return contig::ContigJob::new(
+                packed,
+                contig,
+                query,
+                config,
+                rule,
+                precomputed,
+                control,
+            );
+        };
+        Ok(contig::ContigJob::sized(
+            packed,
+            contig,
+            length,
+            query,
+            config,
+            rule,
+            precomputed,
+            control,
+        ))
     }
 
     /// The fragments of the entry in contig order. With `required`, `None` when the fragments
@@ -592,7 +614,7 @@ impl EntryRequest<'_> {
                 .check()
                 .map_err(AlignStageError::from)
                 .and_then(|()| {
-                    let mut job = self.job(windows.contig, precomputed)?;
+                    let mut job = self.job(windows.contig, precomputed, None)?;
                     job.preread = claim.input.as_deref();
                     // Without a coverage to reach the windows are read once, when aligned.
                     if required.is_none() {
@@ -604,7 +626,7 @@ impl EntryRequest<'_> {
                         .prepared
                         .iter()
                         .flatten()
-                        .map(PreparedWindow::bytes)
+                        .map(RoundWindow::bytes)
                         .sum();
                     if prepared_bytes.fetch_add(bytes, order) + bytes > KEPT_PREPARED_BYTES {
                         round.prepared = None;
@@ -696,10 +718,11 @@ impl EntryRequest<'_> {
                     return (at, list, done.needed, done.finish_work);
                 }
                 let mut fragments = collected(config);
+                let length = contig_round.contig_length;
                 let result = control
                     .check()
                     .map_err(AlignStageError::from)
-                    .and_then(|()| self.job(windows[at].contig, precomputed))
+                    .and_then(|()| self.job(windows[at].contig, precomputed, length))
                     .and_then(|mut job| {
                         job.cache = cache;
                         job.finish(contig_round, workspace, &mut fragments, &mut contig_work)
@@ -800,7 +823,7 @@ impl EntryRequest<'_> {
     /// window limit.
     fn input_spans(&self, windows: &super::ContigWindows) -> Option<(Vec<Range<u64>>, Vec<bool>)> {
         self.control.check().ok()?;
-        let job = self.job(windows.contig, None).ok()?;
+        let job = self.job(windows.contig, None, None).ok()?;
         let spans = job.checked_spans(&windows.ranges).ok()?;
         let total: u64 = spans.iter().map(|span| span.end - span.start).sum();
         if total > self.config.max_window_bases {

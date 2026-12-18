@@ -982,10 +982,6 @@ impl PackedSequence {
     /// Lends the clean 2-bit bases `range` (contig coordinates) to `visit` from checked frames
     /// that are resident or mapped, never reading or rebuilding; `None` when that is not possible
     /// or the window holds an ambiguity run. A damaged mapped frame is an error, never `None`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "packed window scan owner calls it")
-    )]
     pub(crate) fn visit_clean_packed<T>(
         &self,
         contig: usize,
@@ -1411,10 +1407,6 @@ const VIEW_FRAMES: usize = 16;
 
 /// Clean 2-bit bases of one window, borrowed from checked frames for one callback: the first
 /// base's offset in the first chunk, the bases, and each touched frame without its CRC-32.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "packed window scan owner calls it")
-)]
 pub(crate) struct CleanPackedView<'a> {
     pub first_base_offset: usize,
     pub len: usize,
@@ -1423,10 +1415,6 @@ pub(crate) struct CleanPackedView<'a> {
 
 /// Calls `visit` with the view of `blocks`, whole stored frames with their CRC-32, from the stack
 /// when they are few.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "packed window scan owner calls it")
-)]
 fn lend_frames<'a, T>(
     blocks: impl ExactSizeIterator<Item = &'a [u8]>,
     (first, length): (usize, usize),
