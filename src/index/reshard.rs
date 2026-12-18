@@ -3,9 +3,10 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
+use super::buckets::{NO_POSTING, encode_locator_bucket, encode_posting, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
 use super::index_file::{INDEX_FILE, INDEX_FORMAT_VERSION, IndexFile, ShardRecord};
+use super::locator_sets::{COUNT_BYTES, SetCounter, SetTable};
 use super::manifest::{
     ClusterRecord, FORMAT_VERSION, FileRecord, Manifest, Parameters, check_names,
     choose_bucket_bits, sha256_hex,
@@ -1556,14 +1557,27 @@ fn write_shard(
             shard.drop_pinned_colors();
         }
     }
-    // Pass 2B: stream Sections 6..8 (locators + locator directory) directly with zero PartFile.
+    // Pass 2B: count the postings of the merged seeds, write Section 9 (the posting table),
+    // then stream Sections 6..8 (locators + locator directory) directly with zero PartFile.
     if locators {
+        let tiers = std::iter::once(main).chain((overflow_bucket_bits > 0).then_some(overflow));
+        let mut counter = SetCounter::new(COUNT_BYTES);
+        for tier in tiers.clone() {
+            for input in &active {
+                input.set_prefetch_chunks(LOCATOR_PREFETCH_CHUNKS);
+            }
+            count_postings(&active, tier, &mut counter, pool)?;
+            for input in &active {
+                input.clear_prefetch();
+            }
+        }
+        let postings = counter.finish();
+        writer.write_postings(&postings)?;
         for input in &active {
             input.set_prefetch_chunks(LOCATOR_PREFETCH_CHUNKS);
         }
-        stream_locators(&active, main, &mut writer, pool)?;
-        if overflow_bucket_bits > 0 {
-            stream_locators(&active, overflow, &mut writer, pool)?;
+        for tier in tiers {
+            stream_locators(&active, tier, &postings, &mut writer, pool)?;
         }
         for input in &active {
             input.clear_prefetch();
@@ -2030,10 +2044,61 @@ fn stream_sketch(
     Ok(total_seeds)
 }
 
+/// Counts the postings of the merged seeds of a tier into `counter`, slice by slice in key
+/// order, so that its budget keeps the same postings for every thread count.
+fn count_postings(
+    active: &[ActiveInput<'_>],
+    tier: MergeTier,
+    counter: &mut SetCounter,
+    pool: &rayon::ThreadPool,
+) -> Result<(), IndexError> {
+    let slices = 1usize << tier.slice_bits;
+    let (workers, window) = slice_plan(active, pool.current_num_threads());
+    let single_pool = (slices == 1).then_some(pool);
+    run_sliding_slices(
+        slices,
+        workers,
+        window,
+        |slice| {
+            let mut counted = SetCounter::new(usize::MAX);
+            let mut scratch = (Vec::new(), Vec::new());
+            merge_locator_slice(active, tier, slice, single_pool, |_, lists| {
+                each_posting(lists, &mut scratch, |_, posting| counted.add(posting, 1));
+            })?;
+            Ok(counted)
+        },
+        |_, counted| {
+            counter.merge(&counted);
+            Ok(())
+        },
+    )
+}
+
+/// Calls `visit(seed, posting)` for each seed of a bucket's lists that is not simple: of more
+/// than one pair or bin.
+fn each_posting(
+    (seed_pairs, pair_locations, values): (&[u32], &[u32], &[u32]),
+    (deltas, bytes): &mut (Vec<u32>, Vec<u8>),
+    mut visit: impl FnMut(usize, &[u8]),
+) {
+    let (mut pair, mut at) = (0usize, 0usize);
+    for (seed, &count) in seed_pairs.iter().enumerate() {
+        let lengths = &pair_locations[pair..pair + count as usize];
+        let length = lengths.iter().sum::<u32>() as usize;
+        if count > 1 || length > 1 {
+            bytes.clear();
+            encode_posting(lengths, &values[at..at + length], deltas, bytes);
+            visit(seed, bytes);
+        }
+        (pair, at) = (pair + count as usize, at + length);
+    }
+}
+
 /// Stream locators in the same slices as their sketch buckets.
 fn stream_locators(
     active: &[ActiveInput<'_>],
     tier: MergeTier,
+    postings: &SetTable,
     writer: &mut StreamingSeedWriter,
     pool: &rayon::ThreadPool,
 ) -> Result<(), IndexError> {
@@ -2044,7 +2109,7 @@ fn stream_locators(
         slices,
         workers,
         window,
-        |slice| encode_locator_slice(active, tier, slice, single_pool),
+        |slice| encode_locator_slice(active, tier, slice, postings, single_pool),
         |_, buckets| {
             for bucket in buckets {
                 if tier.overflow {
@@ -2143,8 +2208,44 @@ fn encode_locator_slice(
     active: &[ActiveInput<'_>],
     tier: MergeTier,
     slice: usize,
+    postings: &SetTable,
     single_pool: Option<&rayon::ThreadPool>,
 ) -> Result<Vec<EncodedLocatorBucket>, IndexError> {
+    let mut encoded = Vec::new();
+    let (mut widths, mut ids) = (Vec::new(), Vec::new());
+    let mut scratch = (Vec::new(), Vec::new());
+    merge_locator_slice(active, tier, slice, single_pool, |bucket, lists| {
+        ids.clear();
+        if !postings.is_empty() {
+            ids.resize(lists.0.len(), NO_POSTING);
+            each_posting(lists, &mut scratch, |seed, posting| {
+                ids[seed] = postings.id_of(posting);
+            });
+        }
+        let mut locators = Vec::new();
+        let (seed_pairs, pair_locations, values) = lists;
+        encode_locator_bucket(
+            seed_pairs,
+            pair_locations,
+            values,
+            &ids,
+            &mut locators,
+            &mut widths,
+        );
+        encoded.push(EncodedLocatorBucket { bucket, locators });
+    })?;
+    Ok(encoded)
+}
+
+/// Merges the locator lists of the seeds of slice `slice` of a tier across the inputs, and
+/// hands those of each bucket, in key order, to `visit` as seed pairs, list lengths and bins.
+fn merge_locator_slice(
+    active: &[ActiveInput<'_>],
+    tier: MergeTier,
+    slice: usize,
+    single_pool: Option<&rayon::ThreadPool>,
+    mut visit: impl FnMut(usize, (&[u32], &[u32], &[u32])),
+) -> Result<(), IndexError> {
     let keys = tier.keys(slice);
     let inputs = read_active_slices(active, slice, single_pool, |input| {
         read_locator_slice(input, tier.overflow, keys.clone())
@@ -2152,30 +2253,18 @@ fn encode_locator_slice(
     // Track per-input pair cursor (each seed is visited strictly once in ascending order).
     let mut pair_cursors = vec![0usize; inputs.len()];
     let check_bits = tier.key_bits - tier.bucket_bits;
-    let mut encoded_buckets = Vec::new();
     let mut current_bucket: Option<usize> = None;
     let mut seed_pairs: Vec<u32> = Vec::new();
     let mut pair_locations: Vec<u32> = Vec::new();
     let mut values: Vec<u32> = Vec::new();
-    let mut widths = Vec::new();
     let mut flush = |bucket: usize,
                      seed_pairs: &mut Vec<u32>,
                      pair_locations: &mut Vec<u32>,
-                     values: &mut Vec<u32>,
-                     out: &mut Vec<EncodedLocatorBucket>| {
+                     values: &mut Vec<u32>| {
         if seed_pairs.is_empty() {
             return;
         }
-        let mut locators = Vec::new();
-        encode_locator_bucket(
-            seed_pairs,
-            pair_locations,
-            values,
-            &[],
-            &mut locators,
-            &mut widths,
-        );
-        out.push(EncodedLocatorBucket { bucket, locators });
+        visit(bucket, (seed_pairs, pair_locations, values));
         seed_pairs.clear();
         pair_locations.clear();
         values.clear();
@@ -2186,13 +2275,7 @@ fn encode_locator_slice(
         if let Some(previous) = current_bucket
             && previous != bucket
         {
-            flush(
-                previous,
-                &mut seed_pairs,
-                &mut pair_locations,
-                &mut values,
-                &mut encoded_buckets,
-            );
+            flush(previous, &mut seed_pairs, &mut pair_locations, &mut values);
         }
         current_bucket = Some(bucket);
         let mut pairs_for_seed = 0u32;
@@ -2214,15 +2297,9 @@ fn encode_locator_slice(
         Ok(())
     })?;
     if let Some(previous) = current_bucket {
-        flush(
-            previous,
-            &mut seed_pairs,
-            &mut pair_locations,
-            &mut values,
-            &mut encoded_buckets,
-        );
+        flush(previous, &mut seed_pairs, &mut pair_locations, &mut values);
     }
-    Ok(encoded_buckets)
+    Ok(())
 }
 
 /// The keys of slice `slice` of `1 << slice_bits` even slices of the keys of `key_bits` bits,
