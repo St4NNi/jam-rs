@@ -22,11 +22,9 @@ use std::sync::Mutex;
 pub(crate) const MIN_CONTIG: u64 = 256;
 /// Contigs longer than this stay in their sample, so a pack holds many of them.
 pub(crate) const MAX_CONTIG: u64 = 4_000_000;
-/// Bases of one key, a canonical k-mer: 21, or 25 once the routed samples hold more than
-/// `WIDE_BASES` bases, where a 21-mer of one contig often occurs by chance in another.
-const KEY_BASES: u32 = 21;
-const WIDE_KEY: u32 = 25;
-const WIDE_BASES: u64 = 120_000_000_000;
+/// Bases of one key, a canonical 25-mer: large enough to avoid chance collisions across tens
+/// of gigabases of metagenome contigs while keeping short-contig containment recall high.
+const KEY_BASES: u32 = 25;
 /// Mixed values below this, one in 256, are the keys of a contig (FracMinHash): a short contig
 /// and a long one that holds it keep the same keys of their shared stretch.
 const KEY_LIMIT: u64 = 1 << 56;
@@ -49,6 +47,10 @@ const FULL_WEIGHT: u64 = 1 << 16;
 /// Weight that a leader needs: one key of `HOT_OWNERS` owners in one copy each, so a conserved
 /// single-copy key still leads, while keys repeated in samples need several.
 const MIN_SUPPORT: u64 = weight(HOT_OWNERS, 1);
+/// Bit layout of a vote record's second word: 24-bit shared-key count above 40-bit IDF weight.
+const COUNT_SHIFT: u32 = 40;
+const WEIGHT_MASK: u64 = (1u64 << COUNT_SHIFT) - 1;
+const KEY_MAX: u64 = (1u64 << (64 - COUNT_SHIFT)) - 1;
 /// Runs that one merge reads at once at most, each through a 64 KiB buffer and a descriptor:
 /// more runs merge in groups into longer runs first.
 const MERGE_RUNS: usize = 64;
@@ -204,10 +206,7 @@ fn route_units(samples: &impl Samples, scratch: &Path, unit: u64) -> Result<Rout
         starts.push(starts[starts.len() - 1] + extent.contigs);
     }
     let bases: Vec<u64> = extents.iter().map(|extent| extent.bases).collect();
-    let k = match bases.iter().sum::<u64>() > WIDE_BASES {
-        true => WIDE_KEY,
-        false => KEY_BASES,
-    };
+    let k = KEY_BASES;
     let mut routes = Routes {
         members: Vec::new(),
         bounds: vec![0],
@@ -451,6 +450,35 @@ const fn weight(owners: usize, copies: usize) -> u64 {
     FULL_WEIGHT * 16 / (depth * copies)
 }
 
+/// Packs `keys` shared keys and summed `weight` into one vote word.
+const fn vote_word(keys: u64, weight: u64) -> u64 {
+    let keys = if keys > KEY_MAX { KEY_MAX } else { keys };
+    let weight = if weight > WEIGHT_MASK {
+        WEIGHT_MASK
+    } else {
+        weight
+    };
+    (keys << COUNT_SHIFT) | weight
+}
+
+/// Shared-key count stored in a vote word.
+const fn vote_keys(word: u64) -> u64 {
+    word >> COUNT_SHIFT
+}
+
+/// Summed IDF weight stored in a vote word.
+const fn vote_weight(word: u64) -> u64 {
+    word & WEIGHT_MASK
+}
+
+/// Sums the shared-key counts and weights of two vote words, saturating each field.
+const fn add_votes(one: u64, other: u64) -> u64 {
+    vote_word(
+        vote_keys(one).saturating_add(vote_keys(other)),
+        vote_weight(one).saturating_add(vote_weight(other)),
+    )
+}
+
 /// Adds the votes of the `owners` of one key, sorted, of `count` owners in all: each votes for
 /// the longest of them, the lowest on ties, when they come from two samples at least of
 /// `starts`, are at most `HOT_OWNERS` and their weight is not zero.
@@ -481,8 +509,9 @@ fn vote(
     let leader = (owners.iter().copied())
         .max_by_key(|&ordinal| (length(ordinal), Reverse(ordinal)))
         .unwrap_or_default();
+    let encoded = vote_word(1, weight);
     for &ordinal in owners.iter().filter(|&&ordinal| ordinal != leader) {
-        votes.push([u64::from(ordinal) << 32 | u64::from(leader), weight])?;
+        votes.push([u64::from(ordinal) << 32 | u64::from(leader), encoded])?;
         counts.votes += 1;
     }
     Ok(())
@@ -538,10 +567,10 @@ impl Tally {
         }
     }
 
-    /// Adds a vote of `weight` for `leader`; the votes of one leader come together.
+    /// Adds a vote word for `leader`; the votes of one leader come together.
     fn add(&mut self, leader: u32, weight: u64, length: &impl Fn(u32) -> u32) {
         if self.run.0 == leader && self.run.1 > 0 {
-            self.run.1 = self.run.1.saturating_add(weight);
+            self.run.1 = add_votes(self.run.1, weight);
             return;
         }
         self.offer(length);
@@ -550,9 +579,9 @@ impl Tally {
 
     /// Ranks the leader summed last against the best two.
     fn offer(&mut self, length: &impl Fn(u32) -> u32) {
-        let rank = |(leader, sum): (u32, u64)| (sum, length(leader), Reverse(leader));
+        let rank = |(leader, sum): (u32, u64)| (vote_weight(sum), length(leader), Reverse(leader));
         let run = self.run;
-        if run.1 == 0 {
+        if vote_weight(run.1) == 0 {
             return;
         }
         if self.best.is_none_or(|best| rank(run) > rank(best)) {
@@ -570,14 +599,20 @@ impl Tally {
     ) {
         self.offer(length);
         let follower = u64::from(self.follower) << 32;
+        let min_keys = if u64::from(length(self.follower)) >= SHORT_CONTIG {
+            2
+        } else {
+            1
+        };
+        let ok = |word: u64| vote_weight(word) >= MIN_SUPPORT && vote_keys(word) >= min_keys;
         match self.best {
-            Some((leader, sum)) if sum >= MIN_SUPPORT => {
+            Some((leader, sum)) if ok(sum) => {
                 leaders.push(follower | u64::from(leader));
                 counts.followers += 1;
             }
             _ => counts.weak += 1,
         }
-        if let Some((second, _)) = self.second.filter(|&(_, sum)| sum >= MIN_SUPPORT) {
+        if let Some((second, _)) = self.second.filter(|&(_, sum)| ok(sum)) {
             links.push(follower | u64::from(second));
         }
     }
@@ -639,7 +674,7 @@ fn flattened_groups(
         chunk.sort_unstable_by_key(|&pair| (Reverse(length(pair as u32)), pair as u32));
     }
     counts.groups += roots.len() as u64;
-    let order = linked_order(&roots, links, counts);
+    let order = linked_order(&roots, &spans, links, length, counts);
     let mut firsts = Vec::with_capacity(spans.len());
     let mut first = 0;
     for &span in &spans {
@@ -659,15 +694,23 @@ fn flattened_groups(
     (members, bounds)
 }
 
-/// The order of the groups led by `roots`, sorted: groups that `links` (two roots) join come
-/// together, each set in a breadth-first walk from its first group, so that groups of related
-/// contigs share packs; sets in the order of their first group.
-fn linked_order(roots: &[u32], links: Vec<u64>, counts: &mut RouteCounts) -> Vec<u32> {
+/// Orders `roots` by compression tier: multi-follower groups first (largest then longest), then
+/// 2-contig pairs (longest first). Breadth-first walks follow `links` only within a tier so weak
+/// pairs never mix into high-copy packs and trigger whole-pack declines.
+fn linked_order(
+    roots: &[u32],
+    spans: &[usize],
+    links: Vec<u64>,
+    length: &impl Fn(u32) -> u32,
+    counts: &mut RouteCounts,
+) -> Vec<u32> {
     let group = |root: u32| roots.binary_search(&root).ok().map(|at| at as u64);
+    let is_dense = |at: usize| spans[at] >= 2;
     let mut edges: Vec<u64> = Vec::with_capacity(2 * links.len());
     for link in links {
         if let (Some(from), Some(to)) = (group((link >> 32) as u32), group(link as u32))
             && from != to
+            && is_dense(from as usize) == is_dense(to as usize)
         {
             edges.extend([from << 32 | to, to << 32 | from]);
         }
@@ -675,9 +718,18 @@ fn linked_order(roots: &[u32], links: Vec<u64>, counts: &mut RouteCounts) -> Vec
     edges.sort_unstable();
     edges.dedup();
     counts.links += edges.len() as u64 / 2;
+    let mut seeds: Vec<usize> = (0..roots.len()).collect();
+    seeds.sort_unstable_by_key(|&at| {
+        (
+            !is_dense(at),
+            Reverse(spans[at]),
+            Reverse(length(roots[at])),
+            at,
+        )
+    });
     let mut seen = vec![false; roots.len()];
     let mut order = Vec::with_capacity(roots.len());
-    for start in 0..roots.len() {
+    for start in seeds {
         if seen[start] {
             continue;
         }
@@ -735,14 +787,14 @@ impl Runs {
         self.flush_full()
     }
 
-    /// Sorts the buffer, summing records of one first word when the runs coalesce.
+    /// Sorts the buffer, summing vote words of one first word when the runs coalesce.
     fn settle(&mut self) {
         self.buffer.sort_unstable();
         if self.coalesce {
             self.buffer.dedup_by(|next, kept| {
                 let same = next[0] == kept[0];
                 if same {
-                    kept[1] = kept[1].saturating_add(next[1]);
+                    kept[1] = add_votes(kept[1], next[1]);
                 }
                 same
             });

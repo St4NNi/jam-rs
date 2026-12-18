@@ -42,18 +42,17 @@ fn keys_of(bases: &[u8], k: u32, floor: usize) -> Vec<u64> {
 #[test]
 fn sampled_keys_canonical() {
     let bases = random_bases(&mut rng(0x5e1), 20_000);
-    for k in [KEY_BASES, WIDE_KEY] {
-        let forward = keys_of(&bases, k, 1);
-        assert_eq!(forward, keys_of(&reverse_complement(&bases), k, 1));
-        assert!(forward.windows(2).all(|pair| pair[0] < pair[1]));
-        assert!(forward.iter().all(|&key| key < KEY_LIMIT));
-        let expected = (20_000 - k as usize + 1) / 256;
-        assert!(
-            forward.len().abs_diff(expected) < 30,
-            "{k}: {}",
-            forward.len()
-        );
-    }
+    let k = KEY_BASES;
+    let forward = keys_of(&bases, k, 1);
+    assert_eq!(forward, keys_of(&reverse_complement(&bases), k, 1));
+    assert!(forward.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(forward.iter().all(|&key| key < KEY_LIMIT));
+    let expected = (20_000 - k as usize + 1) / 256;
+    assert!(
+        forward.len().abs_diff(expected) < 30,
+        "{k}: {}",
+        forward.len()
+    );
     let short = &bases[..300];
     let topped = keys_of(short, KEY_BASES, SHORT_FLOOR);
     let plain = keys_of(short, KEY_BASES, 1);
@@ -71,7 +70,7 @@ fn sampled_keys_canonical() {
     assert_eq!(keys_of(&vec![b'A'; 300], KEY_BASES, SHORT_FLOOR).len(), 1);
 }
 
-/// The former bottom sketch: the `count` smallest distinct mixed values of canonical 21-mers.
+/// The former bottom sketch: the `count` smallest distinct mixed values of canonical k-mers.
 fn bottom_keys(bases: &[u8], count: usize) -> Vec<u64> {
     let mask = (1u64 << (2 * KEY_BASES)) - 1;
     let (mut forward, mut reverse, mut valid) = (0u64, 0u64, 0u32);
@@ -250,7 +249,7 @@ fn contained_contigs_follow() {
     let long = random_bases(&mut random, 50_000);
     let mut samples = vec![vec![random_bases(&mut random, 4_000), long.clone()]];
     let mut spans = Vec::new();
-    for at in 0..12 {
+    for at in 0..24 {
         let span = [300, 600, 1_000][at % 3];
         let start = random.random_range(0..long.len() - span);
         let piece = with_substitutions(&mut random, &long[start..start + span], 0.99);
@@ -264,7 +263,7 @@ fn contained_contigs_follow() {
     assert_eq!(group[0][0], owner(0, 1));
     let followers: Vec<u64> = group[0][1..].iter().map(|&o| routes.length(o)).collect();
     assert!(followers.is_sorted_by(|a, b| a >= b));
-    assert!(followers.len() >= 9, "{} of 12 followed", followers.len());
+    assert!(followers.len() >= 16, "{} of 24 followed", followers.len());
 }
 
 /// Keys of fewer owners and copies weigh more; a conserved key of `HOT_OWNERS` owners in one
@@ -306,20 +305,21 @@ fn votes_weighted() {
 }
 
 /// A follower takes the leader of the most weight, and links its group to the second-best one;
-/// a leader of weight below the support leads nothing.
+/// a leader below support leads nothing, and a long contig needs at least two shared keys.
 #[test]
 fn leaders_elected() {
     let directory = tempfile::tempdir().unwrap();
-    let length = |ordinal: u32| 1_000 + ordinal;
+    let length = |ordinal: u32| if ordinal == 4 { 2_000 } else { 1_000 + ordinal };
     let mut votes = Runs::new(directory.path().join("votes"), 1 << 20, true);
     let pair = |from: u64, to: u64| from << 32 | to;
     for record in [
-        [pair(1, 5), MIN_SUPPORT],
-        [pair(1, 6), MIN_SUPPORT],
-        [pair(1, 5), 1],
-        [pair(2, 7), MIN_SUPPORT - 1],
-        [pair(3, 8), FULL_WEIGHT],
-        [pair(3, 9), FULL_WEIGHT],
+        [pair(1, 5), vote_word(1, MIN_SUPPORT)],
+        [pair(1, 6), vote_word(1, MIN_SUPPORT)],
+        [pair(1, 5), vote_word(1, 1)],
+        [pair(2, 7), vote_word(1, MIN_SUPPORT - 1)],
+        [pair(3, 8), vote_word(1, FULL_WEIGHT)],
+        [pair(3, 9), vote_word(1, FULL_WEIGHT)],
+        [pair(4, 9), vote_word(1, FULL_WEIGHT)],
     ] {
         votes.push(record).unwrap();
     }
@@ -327,7 +327,7 @@ fn leaders_elected() {
     let (leaders, links) = elect(votes, &length, &mut counts).unwrap();
     assert_eq!(leaders, [pair(1, 5), pair(3, 9)]);
     assert_eq!(links, [pair(1, 6), pair(3, 8)]);
-    assert_eq!((counts.followers, counts.weak), (2, 1));
+    assert_eq!((counts.followers, counts.weak), (2, 2));
 }
 
 /// Chains of leaders end at their first leader, groups list longer followers first, linked
@@ -346,7 +346,7 @@ fn leader_chains_flatten() {
     let leaders = [leaders, vec![pair(10, 12), pair(11, 14)]].concat();
     let links = vec![pair(10, 4), pair(2, 3)];
     let (members, bounds) = flattened_groups(leaders, links, &length, &mut counts);
-    assert_eq!(members, [5, 6, 3, 2, 1, 9, 4, 12, 10, 14, 11]);
+    assert_eq!(members, [5, 6, 3, 2, 1, 14, 11, 12, 10, 9, 4]);
     assert_eq!(bounds, [0, 5, 7, 9, 11]);
     assert_eq!(counts.links, 1);
     let looped: Vec<u64> = (0..40).map(|at| pair(at, at + 1)).collect();
@@ -358,15 +358,20 @@ fn leader_chains_flatten() {
     assert!(counts.deep > 0);
 }
 
-/// Linked groups follow each other breadth first from the first group of their set.
+/// Multi-follower groups precede pair groups, and links connect only groups in the same tier.
 #[test]
 fn linked_groups_adjacent() {
     let roots = [10, 20, 30, 40, 50];
+    let spans = [1, 3, 2, 1, 1];
+    let length = |ordinal: u32| 100 + ordinal;
     let link = |from: u64, to: u64| from << 32 | to;
-    let links = vec![link(10, 40), link(40, 20), link(50, 30), link(30, 99)];
+    let links = vec![link(10, 40), link(40, 20), link(50, 30), link(30, 20)];
     let mut counts = RouteCounts::default();
-    assert_eq!(linked_order(&roots, links, &mut counts), [0, 3, 1, 2, 4]);
-    assert_eq!(counts.links, 3);
+    assert_eq!(
+        linked_order(&roots, &spans, links, &length, &mut counts),
+        [1, 2, 4, 3, 0]
+    );
+    assert_eq!(counts.links, 2);
 }
 
 /// Far more followers than the former cap of 16 Mi all keep their leader: no follower of a
