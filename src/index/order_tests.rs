@@ -57,19 +57,26 @@ fn assert_consistent(plan: &OrderPlan) {
 }
 
 /// Sketches keep the distinct mixed keys below the scaled limit, at least the smallest few and
-/// at most a full sketch, whatever the batches and their order.
+/// at most a full sketch, and the witnesses up to their cap, whatever the batches and their
+/// order; the scoring part is the sketch of the scaled keys alone.
 #[test]
 fn sketch_scaled_exact() {
     let mut random = rng(0x0de1);
-    for distinct in [20, 200, 3_000] {
-        let keys: Vec<u64> = (0..5_000)
+    for (draws, distinct) in [(5_000, 20), (5_000, 200), (5_000, 3_000), (60_000, 50_000)]
+        .into_iter()
+        .chain([(300_000, 1_000_000)])
+    {
+        let keys: Vec<u64> = (0..draws)
             .map(|_| random.random_range(0..distinct))
             .collect();
         let mut expected: Vec<u64> = keys.iter().map(|&key| mix_key(key)).collect();
         expected.sort_unstable();
         expected.dedup();
         let below = expected.partition_point(|&hash| hash < SCALED_LIMIT);
-        expected.truncate(below.clamp(MIN_HASHES, SKETCH_SIZE));
+        let witnesses = expected.partition_point(|&hash| hash < WITNESS_LIMIT);
+        let scored = below.clamp(MIN_HASHES, SKETCH_SIZE).min(expected.len());
+        let scaled = expected[..scored].to_vec();
+        expected.truncate(scored.max(witnesses.min(MAX_WITNESSES)));
         for batch in [1, 7, 500, 5_000] {
             let store = SketchStore::new();
             let mut scratch = Vec::new();
@@ -81,6 +88,7 @@ fn sketch_scaled_exact() {
                 sketches[3], expected,
                 "{distinct} keys in batches of {batch}"
             );
+            assert_eq!(score_sketch(&sketches[3]), scaled);
             assert!(sketches[4].is_empty());
         }
     }

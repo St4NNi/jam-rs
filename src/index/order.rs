@@ -18,6 +18,12 @@ const SCALED_LIMIT: u64 = u64::MAX / 8;
 const MIN_HASHES: usize = 32;
 /// Mixed keys a sketch keeps at most, the smallest: 2 KiB per entry.
 const SKETCH_SIZE: usize = 256;
+/// Sketches also keep every mixed key below this as a witness, one in 64 seeds wherever it lies,
+/// so a cassette of 2 kb inside a long plasmid shares several with its other carriers.
+const WITNESS_LIMIT: u64 = u64::MAX / 64;
+/// Witnesses a sketch keeps at most, the smallest: 8 KiB per entry, all of them for a plasmid of
+/// about 300 kb in a singleton build.
+const MAX_WITNESSES: usize = 1_024;
 /// Smallest hashes of a sketch that look up candidate leaders and neighbours.
 const PROBES: usize = 32;
 /// Members of one cluster at most, its leader included; a full leader takes no more.
@@ -193,14 +199,12 @@ pub(crate) fn mix_key(key: u64) -> u64 {
     mixed ^ (mixed >> 31)
 }
 
-/// Adds a hash to a sketch: its distinct hashes below `SCALED_LIMIT` and at least its
-/// `MIN_HASHES` smallest, ascending, at most `SKETCH_SIZE`.
+/// Adds a hash to a sketch, which keeps its distinct hashes ascending: the scoring part, those
+/// below `SCALED_LIMIT` and at least the `MIN_HASHES` smallest, at most `SKETCH_SIZE`, and the
+/// witnesses below `WITNESS_LIMIT`, at most `MAX_WITNESSES`.
 #[inline]
 pub(crate) fn add_hash(sketch: &mut Vec<u64>, hash: u64) {
-    let full = sketch.len() >= MIN_HASHES;
-    if hash >= SCALED_LIMIT && full && sketch[MIN_HASHES - 1] < hash
-        || sketch.len() == SKETCH_SIZE && sketch.last().is_some_and(|&last| hash >= last)
-    {
+    if !kept(sketch, hash) {
         return;
     }
     if let Err(at) = sketch.binary_search(&hash) {
@@ -209,17 +213,36 @@ pub(crate) fn add_hash(sketch: &mut Vec<u64>, hash: u64) {
     }
 }
 
+/// Whether a sketch of these ascending hashes would keep `hash`: as one of its `MIN_HASHES`
+/// smallest, below `SCALED_LIMIT` within `SKETCH_SIZE`, or as a witness within `MAX_WITNESSES`.
+#[inline]
+fn kept(sketch: &[u64], hash: u64) -> bool {
+    let within = |count: usize| sketch.len() < count || hash < sketch[count - 1];
+    within(MIN_HASHES)
+        || hash < SCALED_LIMIT && within(SKETCH_SIZE)
+        || hash < WITNESS_LIMIT && within(MAX_WITNESSES)
+}
+
 /// Drops the hashes that a sketch of these distinct ascending hashes does not keep.
 fn trim_sketch(sketch: &mut Vec<u64>) {
     let below = sketch.partition_point(|&hash| hash < SCALED_LIMIT);
-    sketch.truncate(below.clamp(MIN_HASHES, SKETCH_SIZE));
+    let witnesses = sketch.partition_point(|&hash| hash < WITNESS_LIMIT);
+    let kept = below.clamp(MIN_HASHES, SKETCH_SIZE);
+    sketch.truncate(kept.max(witnesses.min(MAX_WITNESSES)));
+}
+
+/// The scoring part of a sketch: the sketch of the whole entry that clusters compare.
+fn score_sketch(sketch: &[u64]) -> &[u64] {
+    let below = sketch.partition_point(|&hash| hash < SCALED_LIMIT);
+    &sketch[..below.clamp(MIN_HASHES, SKETCH_SIZE).min(sketch.len())]
 }
 
 /// Merges the sketch `other` of more keys of the same entry into `sketch`.
 pub(crate) fn merge_sketch(sketch: &mut Vec<u64>, other: &[u64]) {
-    let mut merged = Vec::with_capacity(SKETCH_SIZE.min(sketch.len() + other.len()));
+    let most = SKETCH_SIZE.max(MAX_WITNESSES);
+    let mut merged = Vec::with_capacity(most.min(sketch.len() + other.len()));
     let (mut left, mut right) = (0, 0);
-    while merged.len() < SKETCH_SIZE {
+    while merged.len() < most {
         let next = match (sketch.get(left), other.get(right)) {
             (Some(&a), Some(&b)) => {
                 left += usize::from(a <= b);
@@ -292,7 +315,7 @@ impl SketchStore {
 /// What the order needs of one entry.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Profile {
-    /// Sketch of the entry's distinct seed keys.
+    /// Sketch of the entry's distinct seed keys, with its witnesses.
     pub(crate) sketch: Vec<u64>,
     /// N50 of the entry's contigs.
     pub(crate) n50: u64,
@@ -358,7 +381,7 @@ struct Cluster {
 /// under other names ties until the input order decides.
 fn content_digest(profile: &Profile) -> u64 {
     let mut digest = mix_key(profile.bases);
-    for &hash in &profile.sketch {
+    for &hash in score_sketch(&profile.sketch) {
         digest = mix_key(digest ^ hash);
     }
     digest
@@ -384,7 +407,7 @@ fn gather_clusters(profiles: &[Profile], by_rank: &[u32]) -> Vec<Cluster> {
     let mut scored = Vec::with_capacity(MAX_SCORED);
     for &entry in by_rank {
         let profile = &profiles[entry as usize];
-        let sketch = &profile.sketch;
+        let sketch = score_sketch(&profile.sketch);
         if sketch.len() < MIN_SEEDS || profile.bases > MAX_CLUSTER_BASES {
             leader_of[entry as usize] = entry;
             continue;
@@ -397,7 +420,7 @@ fn gather_clusters(profiles: &[Profile], by_rank: &[u32]) -> Vec<Cluster> {
         counter.top(MAX_SCORED, |leader| rank[leader as usize], &mut scored);
         let best = (scored.iter())
             .filter_map(|&leader| {
-                let similar = similarity(sketch, &profiles[leader as usize].sketch)?;
+                let similar = similarity(sketch, score_sketch(&profiles[leader as usize].sketch))?;
                 Some((similar, leader))
             })
             .max_by_key(|&(similar, leader)| (similar, std::cmp::Reverse(rank[leader as usize])));
