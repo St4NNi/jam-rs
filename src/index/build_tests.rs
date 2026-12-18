@@ -574,10 +574,9 @@ fn shuffled_drafts_shrink() {
     }
 }
 
-/// A genome with one segment at two places, listed whole by its representative, and two members
-/// that list a seeded contig, a seedless tip and the rest of the genome, later part first. The
-/// tip starts 160 bases inside the first bin of 16,384 bases in the first member, at its end in
-/// the second; two unrelated genomes follow. Also the queries that end on the tip and the copy.
+/// A genome with a segment at two places, whole, then two members of a seeded contig, a seedless
+/// tip 160 bases before or right at the end of the first bin, and the rest, later part first,
+/// then two unrelated genomes; with the queries ending on each tip and the copied segment.
 fn boundary_entries() -> (Vec<Vec<Vec<u8>>>, [Vec<u8>; 3]) {
     let mut random = rng(0xb1a5);
     let seeder = Seeder::new(Parameters::default().scheme).unwrap();
