@@ -1,5 +1,5 @@
-//! Bucket codec audits on synthetic plasmid, metagenome and isolate shards: lookup and decode
-//! speed.
+//! Bucket codec audits on synthetic plasmid, metagenome and isolate shards: byte anatomy,
+//! candidate code sizes and decode speed.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -9,7 +9,7 @@ use crate::seeds::reverse_complement;
 use crate::test_support::{random_bases, rng, with_substitutions, write_entries};
 use rand::RngExt;
 use rand::rngs::StdRng;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// The synthetic shards of the audit.
@@ -267,6 +267,301 @@ fn tier_content(file: &SeedFile, overflow: bool) -> Vec<Content> {
         false => file.read_locator_buckets(&buckets, locator).unwrap(),
     }
     contents
+}
+
+/// Byte and count totals of one tier.
+#[derive(Debug, Default)]
+struct Anatomy {
+    buckets: u64,
+    seeds: u64,
+    singletons: u64,
+    pairs: u64,
+    values: u64,
+    single_pairs: u64,
+    single_values: u64,
+    zero_lists: u64,
+    /// Seeds of one pair with one bin, those of bin zero, and seeds of several pairs whose
+    /// lists repeat those of an earlier seed of the bucket.
+    simple: u64,
+    simple_zero: u64,
+    repeated: u64,
+    sketch_bytes: u64,
+    check_bits: u64,
+    id_bits: u64,
+    class_bits: u64,
+    locator_bytes: u64,
+    /// Bytes and buckets of each locator mode: raw, runs, modal, packed, wrapped, layered.
+    modes: [(u64, u64); 6],
+    /// Smallest bytes with each candidate code where it is smaller.
+    candidates: [u64; 6],
+}
+
+const CANDIDATES: [&str; 6] = [
+    "default-list flag per pair on raw",
+    "redundant share bits skipped",
+    "two-width values on raw",
+    "simple-seed layer over current modes",
+    "simple layer with zero flags",
+    "best of all",
+];
+
+fn audit(contents: &[Content], entries: u64) -> Anatomy {
+    let mut sum = Anatomy::default();
+    let mut scratch = Vec::new();
+    for content in contents {
+        sum.buckets += 1;
+        let n = content.seeds.len() as u64;
+        sum.seeds += n;
+        let ids: Vec<u32> = content.seeds.iter().map(|&(_, id)| id).collect();
+        let (width, escapes, escape_bytes) = choose_width_in(&mut ids.clone());
+        sum.id_bits += n * u64::from(width) + escapes as u64 * u64::from(escape_bytes) * 8;
+        sum.singletons += ids.iter().filter(|&&id| u64::from(id) < entries).count() as u64;
+        sum.class_bits += class_bits(&ids, entries as u32);
+        if n == 0 {
+            continue;
+        }
+        let (seed_pairs, pair_locations, values) = content.flat();
+        sum.pairs += pair_locations.len() as u64;
+        sum.values += values.len() as u64;
+        sum.single_pairs += seed_pairs.iter().filter(|&&count| count == 1).count() as u64;
+        sum.single_values += pair_locations.iter().filter(|&&count| count == 1).count() as u64;
+        let lists = content.lists.iter().flatten();
+        sum.zero_lists += lists.filter(|list| list.as_slice() == [0]).count() as u64;
+        let simple = |pairs: &Vec<Vec<u32>>| pairs.len() == 1 && pairs[0].len() == 1;
+        for pairs in &content.lists {
+            if simple(pairs) {
+                sum.simple += 1;
+                sum.simple_zero += u64::from(pairs[0][0] == 0);
+            }
+        }
+        let mut seen = crate::FastSet::default();
+        for pairs in content.lists.iter().filter(|pairs| pairs.len() > 1) {
+            sum.repeated += u64::from(!seen.insert(pairs));
+        }
+        let mut bytes = Vec::new();
+        encode_locator_bucket(
+            &seed_pairs,
+            &pair_locations,
+            &values,
+            &mut bytes,
+            &mut scratch,
+        );
+        sum.locator_bytes += bytes.len() as u64;
+        let layered = LocatorBucket::lend(&bytes, |bucket| Ok(bucket.layer.is_some()));
+        let mode = match (layered.unwrap(), is_wrapped(&bytes)) {
+            (true, _) => 5,
+            (false, true) => 4,
+            (false, false) => LocatorBucket::decode(&bytes).unwrap().lists as usize,
+        };
+        sum.modes[mode].0 += bytes.len() as u64;
+        sum.modes[mode].1 += 1;
+        let current = bytes.len() as u64;
+        let estimates = estimate_lists(&content.lists, &values, mode, current);
+        for (slot, estimate) in estimates.into_iter().enumerate() {
+            sum.candidates[slot] += estimate.min(current);
+        }
+    }
+    sum
+}
+
+/// Id bits of a two-class code: one class bit per seed, singleton ids at their width, shared
+/// ids less `entries` at the best width with byte escapes.
+fn class_bits(ids: &[u32], entries: u32) -> u64 {
+    let (mut low, mut high): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+    for &id in ids {
+        match id < entries {
+            true => low.push(id),
+            false => high.push(id - entries),
+        }
+    }
+    let cost = |values: &mut Vec<u32>| {
+        let (width, escapes, bytes) = choose_width_in(values);
+        values.len() as u64 * u64::from(width) + escapes as u64 * u64::from(bytes) * 8
+    };
+    ids.len() as u64 + cost(&mut low) + cost(&mut high)
+}
+
+/// Bits of `values` at their best width with byte escapes, without end flags.
+fn width_bits(values: &[u32]) -> u64 {
+    let (width, escapes, bytes) = choose_width_in(&mut values.to_vec());
+    values.len() as u64 * u64::from(width) + escapes as u64 * u64::from(bytes) * 8
+}
+
+/// Estimated bytes of each candidate locator code for these lists.
+fn estimate_lists(lists: &[Vec<Vec<u32>>], values: &[u32], mode: usize, current: u64) -> [u64; 6] {
+    let pairs: u64 = lists.iter().map(|pairs| pairs.len() as u64).sum();
+    let seeds = lists.len() as u64;
+    let shape_bits = |values: &[u32]| values.len() as u64 + width_bits(values);
+    let bytes = |header: u64, bits: u64| header + bits.div_ceil(8);
+    let mut counts: crate::FastMap<&[u32], u64> = crate::FastMap::default();
+    for list in lists.iter().flatten() {
+        *counts.entry(list).or_default() += 1;
+    }
+    let default = (counts.iter())
+        .max_by_key(|&(list, count)| (*count, std::cmp::Reverse(*list)))
+        .map_or(&[][..], |(list, _)| *list);
+    let rest: Vec<u32> = (lists.iter().flatten())
+        .filter(|list| list.as_slice() != default)
+        .flatten()
+        .copied()
+        .collect();
+    let flagged = bytes(16 + 4 * default.len() as u64, 2 * pairs + shape_bits(&rest));
+    let single = lists.iter().filter(|pairs| pairs.len() == 1).count() as u64;
+    let skipped = match mode {
+        1 => current - seeds / 8,
+        2 => current - single / 8,
+        _ => u64::MAX,
+    };
+    let mut two = shape_bits(values);
+    for small in 0..8u32 {
+        let large: Vec<u32> = (values.iter().copied())
+            .filter(|&value| value >= 1 << small)
+            .collect();
+        let count = values.len() as u64;
+        let bits = 2 * count + (count - large.len() as u64) * u64::from(small);
+        two = two.min(bits + width_bits(&large));
+    }
+    let two = bytes(12, pairs + two);
+    let is_simple = |pairs: &&Vec<Vec<u32>>| pairs.len() == 1 && pairs[0].len() == 1;
+    let simple: Vec<u32> = (lists.iter().filter(is_simple))
+        .map(|pairs| pairs[0][0])
+        .collect();
+    let complex: Vec<Vec<Vec<u32>>> = (lists.iter())
+        .filter(|pairs| !is_simple(pairs))
+        .cloned()
+        .collect();
+    let inner = match complex.is_empty() {
+        true => 0,
+        false => {
+            let content = Content {
+                seeds: Vec::new(),
+                lists: complex,
+            };
+            let (seed_pairs, pair_locations, values) = content.flat();
+            let mut out = Vec::new();
+            let mut scratch = Vec::new();
+            encode_locator_bucket(
+                &seed_pairs,
+                &pair_locations,
+                &values,
+                &mut out,
+                &mut scratch,
+            );
+            out.len() as u64
+        }
+    };
+    let layered = bytes(8, seeds + width_bits(&simple)) + inner;
+    let nonzero: Vec<u32> = simple.iter().copied().filter(|&value| value > 0).collect();
+    let zeros = bytes(8, seeds + simple.len() as u64 + width_bits(&nonzero)) + inner;
+    let all = flagged.min(skipped).min(two).min(layered).min(zeros);
+    [flagged, skipped, two, layered, zeros, all]
+}
+
+fn report(fixture: Fixture, path: &Path, file: &SeedFile) {
+    let total = std::fs::metadata(path).unwrap().len();
+    println!(
+        "== {} ({} entries, {total} bytes)",
+        fixture.name(),
+        file.entry_count()
+    );
+    let names = [
+        "main sketch",
+        "overflow sketch",
+        "overflow filter",
+        "color offsets",
+        "color sets",
+        "sketch directory",
+        "main locators",
+        "overflow locators",
+        "locator directory",
+    ];
+    for (index, name) in names.iter().enumerate() {
+        let range = file.section_range(index);
+        println!("section {index} {name}: {} bytes", range.end - range.start);
+    }
+    for overflow in [false, true] {
+        let contents = tier_content(file, overflow);
+        if contents.is_empty() {
+            continue;
+        }
+        let mut anatomy = audit(&contents, file.entry_count());
+        let check_bits = match overflow {
+            true => file.widths().overflow - file.overflow_bucket_bits(),
+            false => file.widths().main - file.bucket_bits(),
+        };
+        let mut sketch = 0u64;
+        let mut scratch = Vec::new();
+        for content in &contents {
+            let mut bytes = Vec::new();
+            encode_sketch_bucket(&content.seeds, check_bits, &mut bytes, &mut scratch);
+            sketch += bytes.len() as u64;
+            let n = content.seeds.len() as u64;
+            if n > 0 {
+                let (high, low) = check_split(n, check_bits);
+                anatomy.check_bits += (1 << high) + n * u64::from(1 + low);
+            }
+        }
+        anatomy.sketch_bytes = sketch;
+        let a = &anatomy;
+        let per = |bits: u64| bits as f64 / a.seeds.max(1) as f64;
+        println!(
+            "tier {}: buckets {} seeds {} singletons {:.1}% pairs {} values {}",
+            if overflow { "overflow" } else { "main" },
+            a.buckets,
+            a.seeds,
+            100.0 * a.singletons as f64 / a.seeds.max(1) as f64,
+            a.pairs,
+            a.values
+        );
+        let share = |part: u64, whole: u64| 100.0 * part as f64 / whole.max(1) as f64;
+        println!(
+            "  single-pair seeds {:.1}% single-value pairs {:.1}% [0] lists {:.1}%",
+            share(a.single_pairs, a.seeds),
+            share(a.single_values, a.pairs),
+            share(a.zero_lists, a.pairs)
+        );
+        println!(
+            "  simple seeds {:.1}% (bin 0: {:.1}% of them) repeated multi-pair seeds {:.2}%",
+            share(a.simple, a.seeds),
+            share(a.simple_zero, a.simple),
+            share(a.repeated, a.seeds - a.single_pairs)
+        );
+        println!(
+            "  sketch {} B: checks {:.2} b/seed ids {:.2} b/seed two-class ids {:.2} b/seed",
+            a.sketch_bytes,
+            per(a.check_bits),
+            per(a.id_bits),
+            per(a.class_bits)
+        );
+        println!("  locators {} B", a.locator_bytes);
+        for (mode, name) in ["raw", "runs", "modal", "packed", "wrapped", "layered"]
+            .iter()
+            .enumerate()
+        {
+            let (bytes, buckets) = a.modes[mode];
+            println!("    {name}: {buckets} buckets {bytes} B");
+        }
+        for (slot, name) in CANDIDATES.iter().enumerate() {
+            let bytes = a.candidates[slot];
+            let saved = a.locator_bytes as f64 - bytes as f64;
+            println!(
+                "    candidate {name}: {bytes} B ({:+.2}%)",
+                -100.0 * saved / a.locator_bytes.max(1) as f64
+            );
+        }
+    }
+}
+
+/// Prints the byte anatomy of each synthetic shard; run with `--ignored --nocapture`.
+#[test]
+#[ignore = "builds synthetic shards of about 60 to 70 Mbp each"]
+fn audit_anatomy() {
+    for fixture in [Fixture::Plasmids, Fixture::Samples, Fixture::Isolates] {
+        let started = Instant::now();
+        let (shard, path) = fixture_shard(fixture);
+        println!("built {} in {:?}", fixture.name(), started.elapsed());
+        report(fixture, &path, shard.seed_file());
+    }
 }
 
 /// The encoded sketch and locator buckets of one tier and their check bits.
