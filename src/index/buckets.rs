@@ -17,7 +17,7 @@ const MAX_ESCAPES: usize = (1 << 24) - 1;
 const HISTOGRAM_SIZE: usize = 2048;
 /// Minimum Elias-Fano group size at which `SketchBucket::find` switches from linear scan to binary
 /// search over the sorted low parts of the group.
-const GROUP_BINARY_SEARCH_MIN: u64 = 8;
+const BISECT_GROUP: u64 = 8;
 
 /// Smallest little-endian byte width (1..=4) that represents `value`.
 #[inline]
@@ -227,7 +227,7 @@ impl<'a> SketchBucket<'a> {
         let (start_place, group_len) = select_zero_run(bits, self.upper_bits, group)?;
         let wanted = check & ((1u64 << low_bits) - 1);
         let low_stride = u64::from(low_bits);
-        if group_len < GROUP_BINARY_SEARCH_MIN {
+        if group_len < BISECT_GROUP {
             for place in start_place..start_place + group_len {
                 let low = read_bits(bits, self.upper_bits + place * low_stride, low_bits);
                 if low >= wanted {
@@ -1337,10 +1337,9 @@ impl<'a> LocatorBucket<'a> {
         Ok(())
     }
 
-    /// Calls `visit(rank, values)` with the seed location values of the seed at `place` in the
-    /// entry at each of `ranks` (ascending) of its color set, read with one cursor over the
-    /// pairs of the seed, so the flags before it are scanned once. `values` is the buffer they
-    /// are read into. Fails when the bucket holds no such pair.
+    /// Calls `visit(rank, values)` with the location values, read into `values`, of the seed at
+    /// `place` in the entry at each of `ranks` (ascending) of its color set. One cursor over its
+    /// pairs scans the flags before them once. Fails when the bucket holds no such pair.
     pub fn seed_locations(
         &self,
         place: u32,
@@ -2272,7 +2271,7 @@ mod tests {
     }
 
     #[test]
-    fn choose_width_matches_naive_on_adversarial_and_random() {
+    fn widths_match_naive() {
         let edge_cases: Vec<Vec<u32>> = vec![
             vec![],
             vec![0],
@@ -2337,7 +2336,7 @@ mod tests {
     }
 
     #[test]
-    fn variable_width_escapes_round_trip_all_boundaries() {
+    fn escapes_round_trip() {
         let boundaries: &[(u32, u32)] = &[
             (255, 1),
             (256, 2),
@@ -2474,7 +2473,7 @@ mod tests {
     }
 
     #[test]
-    fn sketch_find_word_scan_and_binary_search_match_dense_groups() {
+    fn group_searches_agree() {
         // Test count_ones_run against bit-by-bit reference across word boundaries.
         let mut draws = rng(0x1111_2222);
         let mut data = vec![0u8; 32];
@@ -2542,7 +2541,7 @@ mod tests {
     }
 
     #[test]
-    fn locator_buckets_compress_outliers_losslessly() {
+    fn outliers_compress_losslessly() {
         let mut draws = rng(0x10ca7);
         let seed_pairs = vec![1u32; 500];
         let pair_locations = vec![1u32; 500];
@@ -3071,7 +3070,7 @@ mod tests {
     }
 
     #[test]
-    fn select_matches_reference_exhaustively() {
+    fn select_matches_reference() {
         // Test select_in_word on edge words and random patterns.
         let mut draws = rng(0x5e1ec7);
         for word in [

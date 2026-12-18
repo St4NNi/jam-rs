@@ -279,7 +279,7 @@ fn pack_directory_lean() {
 /// Short windows of shuffled draft members read only the reference tiles of the pieces near
 /// them, and a window inside a literal contig reads no reference tile or slice.
 #[test]
-fn short_windows_few_tiles() {
+fn short_window_tiles() {
     let mut random = rng(29);
     let rep_bases = random_bases(&mut random, 1_000_000);
     let rep = one_contig("rep", rep_bases.clone());

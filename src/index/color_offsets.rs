@@ -185,7 +185,7 @@ impl ColorBlocks {
 /// Multi-entry color sets per Elias-Fano offset block.
 pub(crate) const EF_BLOCK: usize = 256;
 /// Bytes of one block directory entry: base byte offset (u64) and block byte start (u64).
-pub(crate) const EF_DIR_ENTRY_BYTES: u64 = 16;
+pub(crate) const EF_ENTRY_BYTES: u64 = 16;
 
 /// Bytes of the block directory for `multi_sets` multi-entry color sets (including its sentinel),
 /// or 0 when there are none.
@@ -193,7 +193,7 @@ pub(crate) fn directory_bytes(multi_sets: u64) -> u64 {
     if multi_sets == 0 {
         0
     } else {
-        (multi_sets.div_ceil(EF_BLOCK as u64) + 1) * EF_DIR_ENTRY_BYTES
+        (multi_sets.div_ceil(EF_BLOCK as u64) + 1) * EF_ENTRY_BYTES
     }
 }
 
@@ -205,7 +205,7 @@ pub(crate) fn encode_color_offsets(lengths: impl ExactSizeIterator<Item = usize>
         return Vec::new();
     }
     let blocks = total.div_ceil(EF_BLOCK);
-    let dir_bytes = (blocks + 1) * EF_DIR_ENTRY_BYTES as usize;
+    let dir_bytes = (blocks + 1) * EF_ENTRY_BYTES as usize;
     let mut out = vec![0u8; dir_bytes];
     let mut base_offset = 0u64;
     let mut ends = Vec::with_capacity(EF_BLOCK);
@@ -225,7 +225,7 @@ pub(crate) fn encode_color_offsets(lengths: impl ExactSizeIterator<Item = usize>
         assert!(block < blocks, "color offset iterator yielded extra items");
         seen += ends.len();
         let block_start = out.len() as u64;
-        let dir_at = block * EF_DIR_ENTRY_BYTES as usize;
+        let dir_at = block * EF_ENTRY_BYTES as usize;
         out[dir_at..dir_at + 8].copy_from_slice(&base_offset.to_le_bytes());
         out[dir_at + 8..dir_at + 16].copy_from_slice(&block_start.to_le_bytes());
         let span = rel;
@@ -253,7 +253,7 @@ pub(crate) fn encode_color_offsets(lengths: impl ExactSizeIterator<Item = usize>
     }
     assert_eq!(seen, total, "color offset iterator length mismatch");
     let total_section_bytes = out.len() as u64;
-    let sentinel_at = blocks * EF_DIR_ENTRY_BYTES as usize;
+    let sentinel_at = blocks * EF_ENTRY_BYTES as usize;
     out[sentinel_at..sentinel_at + 8].copy_from_slice(&base_offset.to_le_bytes());
     out[sentinel_at + 8..sentinel_at + 16].copy_from_slice(&total_section_bytes.to_le_bytes());
     out
@@ -382,7 +382,7 @@ mod tests {
     use rand::RngExt;
 
     #[test]
-    fn elias_fano_offsets_round_trip() {
+    fn offsets_round_trip() {
         assert!(encode_color_offsets(std::iter::empty()).is_empty());
         assert_eq!(directory_bytes(0), 0);
         let mut draws = rng(0xef01);
@@ -413,7 +413,7 @@ mod tests {
             let mut expected_at = 0u64;
             let mut decoded = Vec::new();
             for block in 0..blocks {
-                let at = block * EF_DIR_ENTRY_BYTES as usize;
+                let at = block * EF_ENTRY_BYTES as usize;
                 let pair = &encoded[at..at + 32];
                 let size = encoded.len() as u64;
                 let entry = decode_dir_pair(pair, (block, blocks), size, total_data, dir).unwrap();
@@ -536,7 +536,7 @@ mod tests {
     }
 
     #[test]
-    fn damaged_elias_fano_refused() {
+    fn damaged_offsets_refused() {
         let encoded = encode_color_offsets([10, 20, 30].into_iter());
         let (dir, size) = (directory_bytes(3), encoded.len() as u64);
         let entry = decode_dir_pair(&encoded[..32], (0, 1), size, 60, dir).unwrap();
@@ -589,14 +589,14 @@ mod tests {
         let encoded = encode_color_offsets(lengths.iter().copied());
         let (dir, size, blocks) = (directory_bytes(600), encoded.len() as u64, 3);
         let decode = |encoded: &[u8], block: usize| {
-            let at = block * EF_DIR_ENTRY_BYTES as usize;
+            let at = block * EF_ENTRY_BYTES as usize;
             let entry = decode_dir_pair(&encoded[at..at + 32], (block, blocks), size, total, dir)?;
             let count = (600 - block * EF_BLOCK).min(EF_BLOCK);
             let stored = entry.stored.start as usize..entry.stored.end as usize;
             decode_ef_block(&encoded[stored], &entry, count, &mut Vec::new())
         };
         assert!((0..blocks).all(|block| decode(&encoded, block).is_ok()));
-        let base = EF_DIR_ENTRY_BYTES as usize;
+        let base = EF_ENTRY_BYTES as usize;
         for change in [-1i64, 1] {
             let mut moved = encoded.clone();
             let value = u64_at(&moved, base)

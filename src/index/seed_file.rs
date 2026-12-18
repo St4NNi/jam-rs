@@ -7,7 +7,7 @@ use super::IndexError;
 use super::bits::{u32_at, u64_at};
 use super::buckets::{LocatorBucket, SketchBucket};
 use super::color_offsets::{
-    COLOR_BLOCK, ColorBlocks, EF_BLOCK, EF_DIR_ENTRY_BYTES, decode_dir_pair, decode_ef_block,
+    COLOR_BLOCK, ColorBlocks, EF_BLOCK, EF_ENTRY_BYTES, decode_dir_pair, decode_ef_block,
     directory_bytes,
 };
 use super::manifest::Parameters;
@@ -48,7 +48,7 @@ pub(crate) const PAGE_BITS_AT: usize = 23;
 pub(crate) const ENTRIES_AT: usize = 24;
 const MAIN_SEEDS_AT: usize = 32;
 const OVERFLOW_SEEDS_AT: usize = 40;
-const MULTI_COLOR_SETS_AT: usize = 48;
+const MULTI_SETS_AT: usize = 48;
 pub(crate) const PAGES_AT: usize = 64;
 pub(crate) const SECTIONS_AT: usize = 80;
 /// Where the CRC-32 of each section lies in the header.
@@ -955,12 +955,11 @@ impl SeedFile {
             None
         };
         let sketch_page_crcs = read_u32_vec(tables, &mut at, section_pages(0), &mut sketch_hasher)?;
-        let overflow_sketch_page_crcs =
+        let overflow_sketch_crcs =
             read_u32_vec(tables, &mut at, section_pages(1), &mut sketch_hasher)?;
         let offsets_page_crcs =
             read_u32_vec(tables, &mut at, section_pages(3), &mut sketch_hasher)?;
-        let color_sets_page_crcs =
-            read_u32_vec(tables, &mut at, section_pages(4), &mut sketch_hasher)?;
+        let set_page_crcs = read_u32_vec(tables, &mut at, section_pages(4), &mut sketch_hasher)?;
         let color_ends = read_u64_vec(tables, &mut at, color_count, &mut sketch_hasher)?;
         if at != sections[5].end || sketch_hasher.finalize() != crcs[5] {
             return Err(IndexError::Checksum("seeds sketch directory".into()));
@@ -973,7 +972,7 @@ impl SeedFile {
             filter,
         )?;
         // Read Section 8 (locator directory) when locators are present.
-        let (locators, overflow_locators, locator_page_crcs, overflow_locator_page_crcs) =
+        let (locators, overflow_locators, locator_page_crcs, overflow_locator_crcs) =
             if locator_pages > 0 {
                 let mut loc_hasher = crc32fast::Hasher::new();
                 let mut at = sections[8].start;
@@ -1031,7 +1030,7 @@ impl SeedFile {
                 }
                 (None, None, Vec::new(), Vec::new())
             };
-        let multi_color_sets = field(MULTI_COLOR_SETS_AT);
+        let multi_color_sets = field(MULTI_SETS_AT);
         if (multi_color_sets == 0) != (color_bytes == 0)
             || color_bytes < multi_color_sets
             || multi_color_sets == 0 && (!sections[3].is_empty() || !sections[4].is_empty())
@@ -1068,9 +1067,9 @@ impl SeedFile {
             #[cfg(target_arch = "x86_64")]
             use_popcnt: std::arch::is_x86_feature_detected!("popcnt"),
             sketch_pages: VerifiedSection::new(page_bits, sketch_page_crcs),
-            overflow_sketch_pages: VerifiedSection::new(page_bits, overflow_sketch_page_crcs),
+            overflow_sketch_pages: VerifiedSection::new(page_bits, overflow_sketch_crcs),
             offsets_pages: VerifiedSection::new(page_bits, offsets_page_crcs),
-            color_sets_pages: VerifiedSection::new(page_bits, color_sets_page_crcs),
+            color_sets_pages: VerifiedSection::new(page_bits, set_page_crcs),
             mapped_offsets: None,
             color_blocks,
             color_file: COLOR_FILES.fetch_add(1, Ordering::Relaxed),
@@ -1082,7 +1081,7 @@ impl SeedFile {
             page_pause: None,
             hint_ahead: None,
             locator_pages: VerifiedSection::new(locator_bits, locator_page_crcs),
-            overflow_locator_pages: VerifiedSection::new(locator_bits, overflow_locator_page_crcs),
+            overflow_locator_pages: VerifiedSection::new(locator_bits, overflow_locator_crcs),
             cold_locators: AtomicU64::new(0),
             locator_calls: AtomicU64::new(0),
             warm_limit: OnceLock::new(),
@@ -1776,7 +1775,7 @@ impl SeedFile {
         buckets: &[u32],
         visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
-        self.read_locator_buckets_inner(buckets, true, visit)
+        self.read_locators(buckets, true, visit)
     }
 
     /// Like `read_locator_buckets`, skipping duplicate per-chunk `will_need_ranges` hints when
@@ -1786,10 +1785,10 @@ impl SeedFile {
         buckets: &[u32],
         visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
-        self.read_locator_buckets_inner(buckets, false, visit)
+        self.read_locators(buckets, false, visit)
     }
 
-    fn read_locator_buckets_inner(
+    fn read_locators(
         &self,
         buckets: &[u32],
         hint: bool,
@@ -1822,7 +1821,7 @@ impl SeedFile {
         buckets: &[u32],
         visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
-        self.read_overflow_locator_buckets_inner(buckets, true, visit)
+        self.read_overflow_locators(buckets, true, visit)
     }
 
     /// Like `read_overflow_locator_buckets`, skipping duplicate per-chunk `will_need_ranges`
@@ -1832,10 +1831,10 @@ impl SeedFile {
         buckets: &[u32],
         visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
-        self.read_overflow_locator_buckets_inner(buckets, false, visit)
+        self.read_overflow_locators(buckets, false, visit)
     }
 
-    fn read_overflow_locator_buckets_inner(
+    fn read_overflow_locators(
         &self,
         buckets: &[u32],
         hint: bool,
@@ -2009,10 +2008,10 @@ impl SeedFile {
         let mut decoded_block = Vec::with_capacity(EF_BLOCK + 1);
         // Each block starts where the one before ends, so dropping its base loses nothing.
         for block in 0..blocks {
-            let dir_at = block * EF_DIR_ENTRY_BYTES as usize;
+            let dir_at = block * EF_ENTRY_BYTES as usize;
             let entry = decode_dir_pair(
                 sec3_bytes
-                    .get(dir_at..dir_at + 2 * EF_DIR_ENTRY_BYTES as usize)
+                    .get(dir_at..dir_at + 2 * EF_ENTRY_BYTES as usize)
                     .ok_or_else(|| IndexError::format("color set offsets"))?,
                 (block, blocks),
                 sec3_len as u64,
@@ -2273,8 +2272,8 @@ impl SeedFile {
         let dir_ranges: Vec<Range<u64>> = blocks
             .iter()
             .map(|&block| {
-                let start = sec3.start + block * EF_DIR_ENTRY_BYTES;
-                start..start + 2 * EF_DIR_ENTRY_BYTES
+                let start = sec3.start + block * EF_ENTRY_BYTES;
+                start..start + 2 * EF_ENTRY_BYTES
             })
             .collect();
         let mut dir_entries = Vec::with_capacity(blocks.len());
