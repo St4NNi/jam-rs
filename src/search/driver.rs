@@ -12,9 +12,10 @@ use super::control::{SearchControl, Stopped};
 use super::error::SearchError;
 use super::events::{Completion, DropReason, EntryEvent, LimitNote, SearchStage};
 use super::locate_stage::{
-    Hits, LOCATION_LIMIT, LocateOutcome, LocateRequest, LocateWork, LocateWorkspace, ahead_bytes,
-    batch_size, entry_ranges, frequent_locations, frequent_slice_groups, hint_slice, locate_hits,
-    merge_entry_locations, prefetch_batch, read_slice, share_locators,
+    GroupHints, HINT_BYTES, Hits, LOCATION_LIMIT, LocateOutcome, LocateRequest, LocateWork,
+    LocateWorkspace, ahead_bytes, batch_size, entry_ranges, frequent_locations,
+    frequent_slice_groups, hint_slice, locate_hits, merge_entry_locations, prefetch_batch,
+    read_slice, share_locators,
 };
 use super::located::{ContigWindows, LocatedEntry};
 use super::query::{
@@ -201,17 +202,23 @@ impl PreparedKmers {
 }
 
 /// What a batch of queries keeps for its later searches in all shards: the held seeds of each
-/// shard and the lookups made once for each seed scheme of the query.
+/// shard, the lookups made once for each seed scheme of the query, and the read hints of the
+/// queries searched at the same time.
 #[derive(Clone, Copy, Default)]
 pub struct BatchParts<'a> {
     pub seeds: &'a [Option<PreparedKmers>],
     pub shared: &'a [Option<SharedQuery>],
+    /// The hints that the queries of a group searched at the same time gave in every shard.
+    pub hints: Option<&'a GroupHints>,
     /// Called with these parts once they are let go, before the first raise, in tests.
     #[cfg(test)]
     pub raising: Option<&'a (dyn Fn(&BatchParts<'_>) + Sync)>,
 }
 
 impl BatchParts<'_> {
+    /// The most bytes that the `hints` of one group keep.
+    pub const HINT_BYTES: u64 = HINT_BYTES;
+
     fn let_go(&self) {
         for prepared in self.seeds.iter().flatten() {
             drop(lock(&prepared.seeds).take());
@@ -219,13 +226,17 @@ impl BatchParts<'_> {
         for shared in self.shared.iter().flatten() {
             drop(lock(&shared.lookups).take());
         }
+        if let Some(hints) = self.hints {
+            hints.clear();
+        }
     }
 
-    /// Whether any held seeds or lookups made once are still kept, in tests.
+    /// Whether any held seeds, lookups made once or hints are still kept, in tests.
     #[cfg(test)]
     pub fn holds_any(&self) -> bool {
         let seeds = self.seeds.iter().flatten().any(PreparedKmers::holds_seeds);
-        seeds || self.shared.iter().flatten().any(SharedQuery::holds_lookups)
+        let hints = self.hints.is_some_and(GroupHints::holds_any);
+        seeds || hints || self.shared.iter().flatten().any(SharedQuery::holds_lookups)
     }
 }
 
@@ -1342,6 +1353,7 @@ impl<'a> Searcher<'a> {
                         ahead,
                         &sketch.found,
                         &sketch.candidates[next..end],
+                        request.parts.hints,
                     );
                 };
                 let cost = if config.last_stage != SearchStage::Align {
@@ -1372,7 +1384,7 @@ impl<'a> Searcher<'a> {
                         &sketch.found,
                         slice,
                         control,
-                        limit,
+                        (limit, request.parts.hints),
                         &mut summary.locate,
                     ) {
                         Ok(None) if slice.len() > 1 => {
@@ -1420,7 +1432,7 @@ impl<'a> Searcher<'a> {
                         else {
                             return;
                         };
-                        let entries = indices.map(|index| {
+                        let entries = indices.filter_map(|index| {
                             let ranges = if config.last_stage == SearchStage::Align
                                 && let Some(entries) = &locations
                             {
@@ -1428,7 +1440,13 @@ impl<'a> Searcher<'a> {
                             } else {
                                 Vec::new()
                             };
-                            (slice[index].entry, ranges)
+                            let entry = slice[index].entry;
+                            match request.parts.hints {
+                                Some(hints) => hints
+                                    .unhinted(&self.shard, entry, ranges)
+                                    .map(|ranges| (entry, ranges)),
+                                None => Some((entry, ranges)),
+                            }
                         });
                         if speculate {
                             self.shard.prefetch_network_entries(entries);

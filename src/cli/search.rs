@@ -164,7 +164,8 @@ pub fn run(args: &SearchArgs) -> Result<(), CliError> {
 /// stage 3 budget of each query searched alone, from the budget of the run and the queries
 /// searched beside it, the share of the kept events with the count of their bytes, the count of
 /// groups that end as their kept events pass that share, whether every query gets a shared lookup
-/// pass, and a look at the batch parts when a search starts to raise a limit.
+/// pass, a look at the batch parts when a search starts to raise a limit, and the bases that the
+/// read hints of each group were offered and passed on.
 #[derive(Default)]
 struct RunHooks<'a> {
     adjust: Option<&'a dyn Fn(&mut SearchConfig)>,
@@ -175,6 +176,8 @@ struct RunHooks<'a> {
     shared_pass: bool,
     #[cfg(test)]
     raising: Option<&'a (dyn Fn(&BatchParts<'_>) + Sync)>,
+    #[cfg(test)]
+    hinted: Option<&'a dyn Fn(u64, u64)>,
 }
 
 /// The events of one query in one shard kept while it is searched beside other queries, with
@@ -532,6 +535,7 @@ impl<'a> LocalRun<'a> {
         let batch_parts = BatchParts {
             seeds,
             shared: &shared,
+            hints: None,
             #[cfg(test)]
             raising: hooks.raising,
         };
@@ -649,7 +653,9 @@ impl<'a> LocalRun<'a> {
                     let shared = self.shared_bytes_for(sequence, together).iter().sum();
                     query_bytes(length, lookups, self.workers, shared)
                 };
-                group_size(next.iter().map(bytes), self.plan.together)
+                // The read hints of a group come out of the same room.
+                let room = self.plan.together.saturating_sub(BatchParts::HINT_BYTES);
+                group_size(next.iter().map(bytes), room)
             } else {
                 1
             };
@@ -671,7 +677,7 @@ impl<'a> LocalRun<'a> {
                 count,
                 together,
                 &kmers_of,
-                hooks.overflows,
+                hooks,
                 (event_room, kept_bytes, full),
                 sink,
                 &mut incomplete,
@@ -696,6 +702,7 @@ impl<'a> LocalRun<'a> {
 
     /// Searches `count` queries starting at `first` concurrently and streams their buffered
     /// results in order, stopping the group early if kept events overflow or a limit is passed.
+    /// The queries share their read hints in each shard until the group ends, before any retry.
     #[allow(clippy::too_many_arguments)]
     fn search_group(
         &self,
@@ -704,11 +711,17 @@ impl<'a> LocalRun<'a> {
         count: usize,
         together: &SearchConfig,
         kmers_of: &(impl Fn(usize) -> Vec<Option<PreparedKmers>> + Sync),
-        overflows: Option<&AtomicUsize>,
+        hooks: &RunHooks<'_>,
         (event_room, kept_bytes, full): (u64, &AtomicU64, &AtomicBool),
         sink: &mut Sink,
         incomplete: &mut usize,
     ) -> Result<(), GroupEnd> {
+        // A `GroupHints`, so a range that one query hinted is not hinted again by another.
+        let hints = Default::default();
+        let parts = BatchParts {
+            hints: Some(&hints),
+            ..BatchParts::default()
+        };
         let run = |offset: usize| {
             self.active.fetch_add(1, Ordering::Relaxed);
             let index = first + offset;
@@ -724,11 +737,7 @@ impl<'a> LocalRun<'a> {
                     skip_entry: self.skipped(shard, name),
                     ..*together
                 };
-                let parts = (
-                    kmers,
-                    shared[self.first_of[shard]].as_ref(),
-                    BatchParts::default(),
-                );
+                let parts = (kmers, shared[self.first_of[shard]].as_ref(), parts);
                 let searcher = &self.searchers[shard];
                 let summary =
                     search_one(self.args, self.pool, searcher, &config, &query, parts, keep);
@@ -741,11 +750,11 @@ impl<'a> LocalRun<'a> {
             self.active.fetch_sub(1, Ordering::Relaxed);
             results
         };
-        in_order(count, count, run, |offset, results| {
+        let ended = in_order(count, count, run, |offset, results| {
             let index = first + offset;
             let results = results.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
             if full.load(Ordering::Relaxed) {
-                if let Some(overflows) = overflows {
+                if let Some(overflows) = hooks.overflows {
                     overflows.fetch_add(1, Ordering::Relaxed);
                 }
                 return Err(GroupEnd::Alone(index));
@@ -758,7 +767,22 @@ impl<'a> LocalRun<'a> {
             }
             self.write_group_query(&batch[index].0, results, sink, incomplete)
                 .map_err(GroupEnd::Failed)
-        })
+        });
+        let counts = hints.counts();
+        #[cfg(test)]
+        if let Some(hinted) = hooks.hinted {
+            hinted(counts.offered_bases, counts.passed_bases);
+        }
+        if self.args.verbose > 1 {
+            eprintln!(
+                "jam: {count} queries at once hinted {} of {} locator buckets and {} of {} bases",
+                counts.passed_buckets,
+                counts.offered_buckets,
+                counts.passed_bases,
+                counts.offered_bases
+            );
+        }
+        ended
     }
 
     fn write_group_query(
@@ -1872,6 +1896,7 @@ mod tests {
             events: None,
             overflows: None,
             raising: None,
+            hinted: None,
             shared_pass: false,
         };
         let (raises, parts) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -1883,6 +1908,7 @@ mod tests {
             events: None,
             overflows: None,
             raising: Some(&raising),
+            hinted: None,
             shared_pass: true,
         };
         run_with(
@@ -1981,6 +2007,7 @@ mod tests {
             events: None,
             overflows: None,
             raising: None,
+            hinted: None,
             shared_pass: false,
         };
         let four = RunHooks {
@@ -1990,6 +2017,7 @@ mod tests {
             events: None,
             overflows: None,
             raising: None,
+            hinted: None,
             shared_pass: false,
         };
         run_with(
@@ -2048,6 +2076,7 @@ mod tests {
                 events: Some((1, &kept)),
                 overflows: Some(&overflows),
                 raising: Some(&raising),
+                hinted: None,
                 shared_pass: true,
             };
             let name = format!("small{threads}");
@@ -2136,5 +2165,61 @@ mod tests {
             .map(String::from)
             .collect();
         assert_eq!(lines.len(), 2, "{lines:?}");
+    }
+
+    /// Queries searched at the same time with the read hints of their group give the records of
+    /// one thread, in its query order, circular and linear and with a query that leaves out the
+    /// entry of its name. No group hints more bases than its searches offered, and all fewer.
+    #[test]
+    fn grouped_hints_same() {
+        let (directory, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (shard, queries) = queries_and_shards(directory.path(), &[second.path()], false);
+        // The second query copies entry 1, whose name it takes.
+        let text = std::fs::read_to_string(&queries).unwrap();
+        std::fs::write(&queries, text.replace(">q1\n", ">entry1\n")).unwrap();
+        let out = |name: &str| directory.path().join(name);
+        let names = |name: &str| -> Vec<String> {
+            let text = std::fs::read_to_string(out(name)).unwrap();
+            let mut names: Vec<String> = (text.lines())
+                .map(|line| line.split('"').nth(3).unwrap_or_default().to_string())
+                .collect();
+            names.dedup();
+            names
+        };
+        for (circular, skip_self) in [(false, false), (true, false), (false, true)] {
+            let hinted = std::sync::Mutex::new(Vec::new());
+            let note = |offered, passed| hinted.lock().unwrap().push((offered, passed));
+            let four = RunHooks {
+                hinted: Some(&note),
+                ..RunHooks::default()
+            };
+            let runs = [("1", &RunHooks::default()), ("4", &four)];
+            let written = runs.map(|(threads, hooks)| {
+                let name = format!("{threads}-{circular}-{skip_self}");
+                let mut args = search_args(&shard, &queries, threads, &out(&name));
+                (args.circular, args.skip_self) = (circular, skip_self);
+                run_with(&args, hooks).unwrap();
+                name
+            });
+            let case = format!("{circular} {skip_self}");
+            assert!(!sorted(&out(&written[0])).is_empty(), "{case}");
+            assert_eq!(
+                sorted(&out(&written[1])),
+                sorted(&out(&written[0])),
+                "{case}"
+            );
+            assert_eq!(names(&written[1]), names(&written[0]), "{case}");
+            let skipped = sorted(&out(&written[0]))
+                .iter()
+                .any(|line| line.contains(r#""q":"entry1","a":"entry1""#));
+            assert_eq!(skipped, !skip_self, "{case}");
+            let groups = hinted.into_inner().unwrap();
+            assert!(!groups.is_empty(), "{case}");
+            let total = groups
+                .iter()
+                .fold((0, 0), |sum, group| (sum.0 + group.0, sum.1 + group.1));
+            assert!(groups.iter().all(|&(offered, passed)| passed <= offered));
+            assert!(total.1 < total.0, "{groups:?}");
+        }
     }
 }

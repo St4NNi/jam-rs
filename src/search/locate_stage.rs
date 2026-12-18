@@ -11,16 +11,24 @@ use super::located::{ContigWindows, LocatedEntry};
 use super::query::QueryKmers;
 use super::sketch_stage::{FoundSeeds, PossibleEntry, SketchOutcome};
 use crate::index::{PackedSequence, SeedFile, SeedLocation, Shard, StoredSeed};
-use crate::storage::ReadCost;
+use crate::storage::{ReadCost, lock};
 use crate::{FastMap, FastSet};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 /// Seeds whose seed locations one parallel step reads.
 const CHUNK_SEEDS: usize = 4096;
+
+/// Keys that the hints of one group of queries keep at most: hinted locator buckets, entries and
+/// their hinted ranges. Past them hints pass on unchanged.
+const HINT_KEYS: usize = 1 << 16;
+/// Bytes of the hints of one group at most: `HINT_KEYS` keys of 16 to 40 bytes in each table,
+/// with hash table slack and growth, and as many ranges of 16 bytes.
+pub(super) const HINT_BYTES: u64 = 8 << 20;
 
 /// Maximum distinct query k-mer index for using a dense bitset to deduplicate candidate seed hits.
 const SEED_BITSET_MAX_INDEX: usize = 1 << 23;
@@ -76,6 +84,168 @@ impl LocateWork {
         self.alignment_windows += other.alignment_windows;
         self.seconds += other.seconds;
     }
+}
+
+/// The read hints that the searches of one group of queries gave in each shard, so that a locator
+/// bucket or a range of bases hinted by one search is not hinted again by another. Hints never
+/// change what is read, so each search keeps its own reads, results and order.
+#[derive(Default)]
+pub struct GroupHints {
+    ledger: Mutex<HintLedger>,
+}
+
+/// The hints so far: locator buckets by seed file and tier, merged base ranges by shard and
+/// entry, the keys of both, and what was offered and passed on.
+#[derive(Default)]
+struct HintLedger {
+    buckets: FastSet<(usize, bool, u32)>,
+    ranges: FastMap<(usize, u32), Vec<Range<u64>>>,
+    keys: usize,
+    counts: HintCounts,
+}
+
+/// Locator buckets and bases that the searches of a group offered as hints, and those passed on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HintCounts {
+    pub offered_buckets: u64,
+    pub passed_buckets: u64,
+    pub offered_bases: u64,
+    pub passed_bases: u64,
+}
+
+impl HintCounts {
+    /// Adds the counts of another group.
+    pub fn add(&mut self, other: &Self) {
+        self.offered_buckets += other.offered_buckets;
+        self.passed_buckets += other.passed_buckets;
+        self.offered_bases += other.offered_bases;
+        self.passed_bases += other.passed_bases;
+    }
+}
+
+impl GroupHints {
+    /// What the searches offered and passed on so far.
+    pub fn counts(&self) -> HintCounts {
+        lock(&self.ledger).counts
+    }
+
+    /// Forgets every hint, so that its memory goes before a limit is raised.
+    pub(super) fn clear(&self) {
+        let mut ledger = lock(&self.ledger);
+        let counts = ledger.counts;
+        *ledger = HintLedger {
+            counts,
+            ..HintLedger::default()
+        };
+    }
+
+    /// Whether any hint is kept, in tests.
+    #[cfg(test)]
+    pub(super) fn holds_any(&self) -> bool {
+        lock(&self.ledger).keys > 0
+    }
+
+    /// Keeps of the ascending `buckets` of a tier of `file` those that no search hinted yet.
+    fn keep_new(&self, file: &SeedFile, overflow: bool, buckets: &mut Vec<u32>) {
+        let file = std::ptr::from_ref(file) as usize;
+        let mut ledger = lock(&self.ledger);
+        let HintLedger {
+            buckets: seen,
+            keys,
+            counts,
+            ..
+        } = &mut *ledger;
+        counts.offered_buckets += buckets.len() as u64;
+        buckets.retain(|&bucket| {
+            let key = (file, overflow, bucket);
+            if seen.contains(&key) {
+                return false;
+            }
+            if *keys < HINT_KEYS {
+                seen.insert(key);
+                *keys += 1;
+            }
+            true
+        });
+        counts.passed_buckets += buckets.len() as u64;
+    }
+
+    /// The parts of `ranges` (bases of `entry` in `shard`) that no search hinted yet, or `None`
+    /// when the entry and all of them were hinted before.
+    pub(super) fn unhinted(
+        &self,
+        shard: &Shard,
+        entry: u32,
+        ranges: Vec<Range<u64>>,
+    ) -> Option<Vec<Range<u64>>> {
+        let key = (std::ptr::from_ref(shard) as usize, entry);
+        let mut ledger = lock(&self.ledger);
+        let HintLedger {
+            ranges: seen,
+            keys,
+            counts,
+            ..
+        } = &mut *ledger;
+        counts.offered_bases += union_bases(&ranges);
+        let fresh = !seen.contains_key(&key);
+        if fresh && *keys >= HINT_KEYS {
+            counts.passed_bases += union_bases(&ranges);
+            return Some(ranges);
+        }
+        *keys += usize::from(fresh);
+        let hinted = seen.entry(key).or_default();
+        let mut left = Vec::new();
+        for range in ranges.into_iter().filter(|range| !range.is_empty()) {
+            uncovered(hinted, &range, &mut left);
+            if *keys < HINT_KEYS {
+                *keys = *keys + 1 - merge_range(hinted, range);
+            }
+        }
+        counts.passed_bases += union_bases(&left);
+        (fresh || !left.is_empty()).then_some(left)
+    }
+}
+
+/// Bases of the union of `ranges`, which ascend by start, as joined hints read them.
+fn union_bases(ranges: &[Range<u64>]) -> u64 {
+    let mut end = 0;
+    let bases = ranges.iter().map(|range| {
+        let bases = range.end.saturating_sub(range.start.max(end));
+        end = end.max(range.end);
+        bases
+    });
+    bases.sum()
+}
+
+/// Appends to `left` the parts of `range` outside the ascending, disjoint `hinted`.
+fn uncovered(hinted: &[Range<u64>], range: &Range<u64>, left: &mut Vec<Range<u64>>) {
+    let mut at = range.start;
+    let first = hinted.partition_point(|done| done.end <= range.start);
+    for done in hinted[first..]
+        .iter()
+        .take_while(|done| done.start < range.end)
+    {
+        if done.start > at {
+            left.push(at..done.start);
+        }
+        at = at.max(done.end);
+    }
+    if at < range.end {
+        left.push(at..range.end);
+    }
+}
+
+/// Merges `range` into the ascending, disjoint `hinted` and returns how many ranges it replaced.
+fn merge_range(hinted: &mut Vec<Range<u64>>, range: Range<u64>) -> usize {
+    let first = hinted.partition_point(|done| done.end < range.start);
+    let last = hinted.partition_point(|done| done.start <= range.end);
+    let mut merged = range;
+    if first < last {
+        merged.start = merged.start.min(hinted[first].start);
+        merged.end = merged.end.max(hinted[last - 1].end);
+    }
+    hinted.splice(first..last, [merged]);
+    last - first
 }
 
 /// The result of stage 2 for one entry.
@@ -353,7 +523,12 @@ pub(super) const LOCATION_LIMIT: usize = 8_000_000;
 
 /// Prefetches all main and overflow locator buckets referenced by `stored` (which must be sorted
 /// by `(overflow, bucket, place)`) in one coalesced batch before parallel chunk reads begin.
-fn prefetch_locator_buckets(seed_file: &SeedFile, stored: &[(StoredSeed, u32)]) {
+/// Buckets that another search of the group hinted are left out.
+fn prefetch_locator_buckets(
+    seed_file: &SeedFile,
+    stored: &[(StoredSeed, u32)],
+    hints: Option<&GroupHints>,
+) {
     if stored.is_empty() || seed_file.locator_cost() == ReadCost::Local {
         return;
     }
@@ -362,6 +537,13 @@ fn prefetch_locator_buckets(seed_file: &SeedFile, stored: &[(StoredSeed, u32)]) 
     main_buckets.dedup();
     let mut overflow_buckets: Vec<u32> = stored[split..].iter().map(|(s, _)| s.bucket).collect();
     overflow_buckets.dedup();
+    if let Some(hints) = hints {
+        hints.keep_new(seed_file, false, &mut main_buckets);
+        hints.keep_new(seed_file, true, &mut overflow_buckets);
+        if main_buckets.is_empty() && overflow_buckets.is_empty() {
+            return;
+        }
+    }
     seed_file.will_need_locator_buckets(&main_buckets, &overflow_buckets);
 }
 
@@ -373,9 +555,7 @@ fn locate_chunks<'a>(
     let target = (stored.len() / threads.max(1)).clamp(1024, CHUNK_SEEDS);
     let mut chunks = Vec::new();
     while stored.len() > target {
-        let page = file.locator_page(stored[target - 1].0);
-        let extra = stored[target..].partition_point(|item| file.locator_page(item.0) == page);
-        let (chunk, rest) = stored.split_at(target + extra);
+        let (chunk, rest) = stored.split_at(chunk_end(file, stored, target));
         chunks.push(chunk);
         stored = rest;
     }
@@ -383,6 +563,39 @@ fn locate_chunks<'a>(
         chunks.push(stored);
     }
     chunks
+}
+
+/// Where a chunk of `stored` of at least `target` seeds ends: after the seeds whose buckets start
+/// in one page, or at a later end within a quarter more seeds where the next chunk reads no page
+/// of it. Without such an end the chunks share the page where one bucket ends and the next starts.
+fn chunk_end(file: &SeedFile, stored: &[(StoredSeed, u32)], target: usize) -> usize {
+    let after_page = |end: usize| {
+        let first = file.locator_page(stored[end - 1].0);
+        end + stored[end..].partition_point(|item| file.locator_page(item.0) == first)
+    };
+    let first = after_page(target);
+    let most = target + target / 4;
+    let mut end = first;
+    while end < stored.len() && end <= most {
+        if pages_apart(file, stored[end - 1].0, stored[end].0) {
+            return end;
+        }
+        end = after_page(end + 1);
+    }
+    if end == stored.len() { end } else { first }
+}
+
+/// Whether the bucket of `next`, which follows that of `last`, starts after every page of it: a
+/// bucket continues past its first page only when it starts last there, and at most into the
+/// page where the bucket after it starts.
+fn pages_apart(file: &SeedFile, last: StoredSeed, next: StoredSeed) -> bool {
+    let page = file.locator_page(last);
+    let bucket = last.bucket.checked_add(1);
+    let after = bucket.and_then(|bucket| file.locator_page(StoredSeed { bucket, ..last }));
+    next.overflow != last.overflow
+        || after.is_none()
+        || after == page
+        || file.locator_page(next) > after
 }
 
 // Move cross-slice hits into the budgeted pass. Removing the expanded copies
@@ -635,7 +848,7 @@ pub(super) fn frequent_locations(
         return Ok(Some(empty_slices()));
     }
     stored.par_sort_unstable_by_key(|(seed, _)| (seed.overflow, seed.bucket, seed.place));
-    prefetch_locator_buckets(seed_file, &stored);
+    prefetch_locator_buckets(seed_file, &stored, None);
     let Some(flat) = read_limited(
         seed_file,
         found,
@@ -711,10 +924,11 @@ pub(super) fn hint_slice(
     request: &LocateRequest<'_>,
     found: &FoundSeeds,
     candidates: &[PossibleEntry],
+    hints: Option<&GroupHints>,
 ) {
     let mut stored = slice_seeds(seed_file, request, found, candidates).stored;
     stored.sort_unstable_by_key(|(seed, _)| (seed.overflow, seed.bucket));
-    prefetch_locator_buckets(seed_file, &stored);
+    prefetch_locator_buckets(seed_file, &stored, hints);
 }
 
 fn slice_seeds(
@@ -823,7 +1037,7 @@ pub fn read_entry_locations(
         found,
         candidates,
         control,
-        usize::MAX,
+        (usize::MAX, None),
         work,
     )?
     .ok_or(SearchError::InvalidConfig("too many seed locations"))
@@ -842,13 +1056,15 @@ pub(super) fn batch_size(candidates: &[PossibleEntry], limit: usize) -> usize {
     candidates.len()
 }
 
+/// As `read_entry_locations`, with at most `limit` locations, and hints that leave out the
+/// buckets another search of the group hinted.
 pub(super) fn read_slice(
     seed_file: &SeedFile,
     request: &LocateRequest<'_>,
     found: &FoundSeeds,
     candidates: &[PossibleEntry],
     control: SearchControl<'_>,
-    limit: usize,
+    (limit, hints): (usize, Option<&GroupHints>),
     work: &mut LocateWork,
 ) -> Result<Option<Vec<EntryLocations>>, SearchError> {
     if candidates.is_empty() || found.is_empty() {
@@ -861,7 +1077,7 @@ pub(super) fn read_slice(
         by_entry: candidates_by_entry,
     } = slice_seeds(seed_file, request, found, candidates);
     stored.par_sort_unstable_by_key(|(seed, _)| (seed.overflow, seed.bucket, seed.place));
-    prefetch_locator_buckets(seed_file, &stored);
+    prefetch_locator_buckets(seed_file, &stored, hints);
     let result = read_limited(
         seed_file,
         found,
@@ -1101,5 +1317,268 @@ mod unit_tests {
             merge_entry_locations(&mut a, &mut b);
             assert_eq!(a, expected);
         }
+    }
+
+    use std::sync::Arc;
+
+    /// The seeds file of a shard on a store read by request: logs the bytes read and hinted.
+    struct Counted {
+        bytes: Vec<u8>,
+        reads: Mutex<Vec<Range<u64>>>,
+        hints: Mutex<Vec<Range<u64>>>,
+    }
+
+    impl crate::storage::ReadAt for Counted {
+        fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+            lock(&self.reads).push(offset..offset + buffer.len() as u64);
+            self.bytes.read_exact_at(offset, buffer)
+        }
+
+        fn size(&self) -> u64 {
+            self.bytes.len() as u64
+        }
+
+        fn read_cost(&self) -> ReadCost {
+            ReadCost::Request
+        }
+
+        fn will_need(&self, offset: u64, length: u64) {
+            lock(&self.hints).push(offset..offset + length);
+        }
+    }
+
+    /// Bytes of the ranges of `log` inside `part`, which it forgets.
+    fn bytes_in(log: &Mutex<Vec<Range<u64>>>, part: &Range<u64>) -> u64 {
+        let ranges = std::mem::take(&mut *lock(log)).into_iter();
+        let inside = ranges.map(|range| {
+            range
+                .end
+                .min(part.end)
+                .saturating_sub(range.start.max(part.start))
+        });
+        inside.sum()
+    }
+
+    /// A shard of three entries of 120 kb with `bucket_bits` and locator pages of `page_bits`,
+    /// its seeds file on a counting store read by request, and three queries that overlap in
+    /// entry 0 and one of all three entries.
+    fn counted_shard(
+        root: &std::path::Path,
+        bucket_bits: Option<u8>,
+        page_bits: u8,
+    ) -> (Shard, SeedFile, Arc<Counted>, Vec<Vec<u8>>) {
+        use crate::index::build_shard;
+        use crate::test_support::{build_options, random_bases, write_entries};
+        let mut random = rng(0xc4a7);
+        let entries: Vec<Vec<Vec<u8>>> = (0..3)
+            .map(|_| vec![random_bases(&mut random, 120_000)])
+            .collect();
+        let output = root.join("pages.jam");
+        let mut options = build_options(root, 2);
+        options.parameters.locator_page_bits = page_bits;
+        options.bucket_bits = bucket_bits;
+        build_shard(&write_entries(root, &entries), &output, &options).unwrap();
+        let shard = Shard::open(&output).unwrap();
+        let counted = Arc::new(Counted {
+            bytes: std::fs::read(&output).unwrap(),
+            reads: Mutex::default(),
+            hints: Mutex::default(),
+        });
+        let file = SeedFile::open(counted.clone()).unwrap();
+        let bases = &entries[0][0];
+        let parts = [0..60_000, 30_000..90_000, 60_000..120_000];
+        let mut queries: Vec<Vec<u8>> = parts.map(|at| bases[at].to_vec()).to_vec();
+        queries.push(entries.concat().concat());
+        (shard, file, counted, queries)
+    }
+
+    /// Stages 1 and 2 of `query` in `file` on four threads: the locations of the candidates and
+    /// the chunks of their read.
+    fn located(
+        file: &SeedFile,
+        query: &[u8],
+        hints: Option<&GroupHints>,
+    ) -> (Vec<EntryLocations>, Vec<Vec<(StoredSeed, u32)>>) {
+        use super::super::sketch_stage::{SketchLimits, sketch_stage};
+        use crate::loss::MaxMiss;
+        use crate::seeds::Seeder;
+        use crate::test_support::{miss_model, no_stop, parameters};
+        let seeder = Seeder::new(parameters().scheme).unwrap();
+        let kmers = QueryKmers::new(&seeder, query, false);
+        let length = query.len() as u64;
+        let bound = CoverageBound::new(miss_model(), MaxMiss::default(), 0.95, length, false, 1);
+        let limits = SketchLimits {
+            frequent_seed_entries: u64::MAX,
+            max_seed_hits: u64::MAX,
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let sketch = sketch_stage(file, &kmers, &bound, limits, no_stop()).unwrap();
+            let request = LocateRequest {
+                query: &kmers,
+                bound: &bound,
+                frequent_seeds: &sketch.frequent_seeds,
+                flank: 1_000,
+            };
+            let (found, candidates) = (&sketch.found, &sketch.candidates);
+            let mut stored = slice_seeds(file, &request, found, candidates).stored;
+            stored.sort_unstable_by_key(|(seed, _)| (seed.overflow, seed.bucket, seed.place));
+            let chunks = locate_chunks(file, &stored, 4);
+            let chunks = chunks.into_iter().map(<[_]>::to_vec).collect();
+            let mut work = LocateWork::default();
+            let read = (usize::MAX, hints);
+            let locations = read_slice(
+                file,
+                &request,
+                found,
+                candidates,
+                no_stop(),
+                read,
+                &mut work,
+            );
+            (locations.unwrap().unwrap(), chunks)
+        })
+    }
+
+    /// The chunks at an end whose pages are apart read no byte twice, at least four such ends
+    /// arise among the ends of these queries, and the reads give the locations of the local file.
+    #[test]
+    fn apart_chunks_disjoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let (shard, file, counted, queries) = counted_shard(directory.path(), Some(14), 10);
+        let (mut apart, mut boundaries) = (0, 0);
+        for query in &queries {
+            let (locations, chunks) = located(&file, query, None);
+            let (local, _) = located(shard.seed_file(), query, None);
+            assert_eq!(locations, local);
+            lock(&counted.reads).clear();
+            let mut reads = Vec::new();
+            for chunk in &chunks {
+                let split = chunk.partition_point(|(seed, _)| !seed.overflow);
+                for (overflow, part) in [(false, &chunk[..split]), (true, &chunk[split..])] {
+                    let mut buckets: Vec<u32> = part.iter().map(|(seed, _)| seed.bucket).collect();
+                    buckets.dedup();
+                    match overflow {
+                        false => file.read_locator_buckets(&buckets, |_, _| Ok(())),
+                        true => file.read_overflow_locator_buckets(&buckets, |_, _| Ok(())),
+                    }
+                    .unwrap();
+                }
+                reads.push(std::mem::take(&mut *lock(&counted.reads)));
+            }
+            for (at, pair) in chunks.windows(2).enumerate() {
+                boundaries += 1;
+                let (last, next) = (pair[0][pair[0].len() - 1].0, pair[1][0].0);
+                if !pages_apart(&file, last, next) {
+                    continue;
+                }
+                apart += 1;
+                for (left, right) in reads[at]
+                    .iter()
+                    .flat_map(|l| reads[at + 1].iter().map(move |r| (l, r)))
+                {
+                    assert!(
+                        left.end <= right.start || right.end <= left.start,
+                        "{left:?} {right:?}"
+                    );
+                }
+            }
+        }
+        assert!(apart >= 4 && boundaries >= 8, "{apart} of {boundaries}");
+    }
+
+    /// Queries of one group hint each locator bucket once and read the same locations as alone.
+    /// The hinted bytes never grow, and shrink where later queries need no new bucket; with
+    /// sparse buckets the joined hints still span the buckets that are left out.
+    #[test]
+    fn group_hints_fewer() {
+        for (bucket_bits, page_bits) in [(None, 8), (Some(14), 10)] {
+            let directory = tempfile::tempdir().unwrap();
+            let (_, file, counted, queries) =
+                counted_shard(directory.path(), bucket_bits, page_bits);
+            let part = file.locator_part().unwrap();
+            let mut hinted = [0u64; 2];
+            let hints = GroupHints::default();
+            for (round, group) in [None, Some(&hints)].into_iter().enumerate() {
+                for query in &queries[..3] {
+                    let alone = located(&file, query, None).0;
+                    // Only the hints of the searches in the group count.
+                    lock(&counted.hints).clear();
+                    let together = located(&file, query, group).0;
+                    assert_eq!(together, alone);
+                    hinted[round] += bytes_in(&counted.hints, &part);
+                }
+            }
+            let counts = hints.counts();
+            assert!(counts.passed_buckets < counts.offered_buckets, "{counts:?}");
+            assert!(hinted[1] <= hinted[0], "{hinted:?}");
+            assert_eq!(hinted[1] < hinted[0], bucket_bits.is_none(), "{hinted:?}");
+            hints.clear();
+            assert!(!hints.holds_any());
+            assert_eq!(hints.counts(), counts);
+        }
+    }
+
+    #[test]
+    fn hinted_ranges_trimmed() {
+        let directory = tempfile::tempdir().unwrap();
+        let entries = [vec![crate::test_support::random_bases(&mut rng(5), 3_000)]];
+        let shard = crate::test_support::test_shard(directory.path(), &entries);
+        let hints = GroupHints::default();
+        let unhinted = |entry, ranges: &[(u64, u64)]| {
+            let ranges = ranges.iter().map(|&(start, end)| start..end).collect();
+            let left = hints.unhinted(&shard, entry, ranges)?;
+            Some(
+                left.iter()
+                    .map(|range| (range.start, range.end))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        assert_eq!(
+            unhinted(3, &[(100, 200), (150, 300)]),
+            Some(vec![(100, 200), (200, 300)])
+        );
+        assert_eq!(unhinted(3, &[(120, 180), (300, 300)]), None);
+        assert_eq!(
+            unhinted(3, &[(50, 120), (290, 400)]),
+            Some(vec![(50, 100), (300, 400)])
+        );
+        // A new entry passes for the hint of its contig table, even without bases.
+        assert_eq!(unhinted(4, &[]), Some(Vec::new()));
+        assert_eq!(unhinted(4, &[]), None);
+        let file = shard.seed_file();
+        let mut buckets = vec![1, 2, 5];
+        hints.keep_new(file, false, &mut buckets);
+        assert_eq!(buckets, [1, 2, 5]);
+        let mut buckets = vec![2, 5, 7];
+        hints.keep_new(file, false, &mut buckets);
+        assert_eq!(buckets, [7]);
+        let mut overflow = vec![2];
+        hints.keep_new(file, true, &mut overflow);
+        assert_eq!(overflow, [2]);
+        let expected = HintCounts {
+            offered_buckets: 7,
+            passed_buckets: 5,
+            offered_bases: 440,
+            passed_bases: 350,
+        };
+        assert_eq!(hints.counts(), expected);
+        // Past the key limit hints pass on and are not kept.
+        let mut many: Vec<u32> = (100..100 + HINT_KEYS as u32).collect();
+        hints.keep_new(file, false, &mut many);
+        assert_eq!(many.len(), HINT_KEYS);
+        let mut later = vec![100 + HINT_KEYS as u32];
+        for _ in 0..2 {
+            hints.keep_new(file, false, &mut later);
+            assert_eq!(later.len(), 1);
+        }
+        assert_eq!(unhinted(9, &[(0, 10)]), Some(vec![(0, 10)]));
+        assert_eq!(unhinted(9, &[(0, 10)]), Some(vec![(0, 10)]));
+        hints.clear();
+        assert!(!hints.holds_any());
+        assert_eq!(unhinted(3, &[(100, 200)]), Some(vec![(100, 200)]));
     }
 }
