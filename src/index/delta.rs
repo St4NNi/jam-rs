@@ -244,6 +244,21 @@ pub(crate) struct ClusterStats {
     pub slices: u64,
 }
 
+impl std::ops::AddAssign for ClusterStats {
+    fn add_assign(&mut self, other: Self) {
+        self.directory_bytes += other.directory_bytes;
+        self.rep_bytes += other.rep_bytes;
+        self.slice_bytes += other.slice_bytes;
+        self.literal_bytes += other.literal_bytes;
+        self.pieces += other.pieces;
+        self.exact_pieces += other.exact_pieces;
+        self.literal_bases += other.literal_bases;
+        self.novel_bases += other.novel_bases;
+        self.tiles += other.tiles;
+        self.slices += other.slices;
+    }
+}
+
 /// Encodes a cluster: the representative `rep` (entry 0) opens the shared reference, and each of
 /// `members` (entry 1 on) is stored as edit pieces against it. Member stretches that map nowhere
 /// join the reference for later members. Every piece is rebuilt and compared before it is kept.

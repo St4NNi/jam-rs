@@ -7,7 +7,7 @@
 //! order plan once all are spilled, which the manifest keeps with their input order.
 
 use super::contig_table::{CONTIG_BLOCK, ContigTable};
-use super::delta::{BATCH, DeltaOptions, EntryContigs, Members, encode_slots};
+use super::delta::{BATCH, ClusterStats, DeltaOptions, EntryContigs, Members, encode_slots};
 use super::manifest::{
     ClusterRecord, ClusterRef, EntryRecord, FORMAT_VERSION, FileRecord, Manifest, MixedRecord,
     Parameters, SequenceRecord, check_names,
@@ -480,10 +480,15 @@ struct ShareCounts {
     encodes: u64,
     repairs: u64,
     kept: u64,
-    /// Packs that their guard, a repair or their cohort dropped.
+    /// Packs that their guard, a repair or their cohort dropped, and those of the guard with
+    /// their stored bytes and the bytes of their contigs at two bits each.
     declined_packs: u64,
-    /// Bases of the contigs of the kept packs.
+    guard_packs: u64,
+    guard_bytes: u64,
+    guard_raw: u64,
+    /// Bases of the contigs of the kept packs, and where their stored bytes go.
     packed_bases: u64,
+    packed: ClusterStats,
     /// Samples that could not shrink however their contigs packed, that declined after an
     /// encode, that left with their cohort, and that keep contigs in packs.
     hopeless: u64,
@@ -503,7 +508,9 @@ impl ShareCounts {
             "jam: routing: units {} contigs {} postings {} hot_keys {} votes {} weak {} \
              followers {} deep {} groups {} links {}; packs {} encodes {} repairs {} kept {} \
              declined_packs {} packed_bases {}; samples hopeless {} declined {} cohort {} \
-             mixed {}",
+             mixed {}; guard declined {} packs of {} bytes for {} at 2 bits; kept packs \
+             directory {} reference {} slices {} literals {} bytes, novel {} literal {} bases, \
+             pieces {} exact {}",
             route.units,
             route.contigs,
             route.postings,
@@ -523,7 +530,18 @@ impl ShareCounts {
             self.hopeless,
             self.declined_samples,
             self.cohort_samples,
-            self.mixed
+            self.mixed,
+            self.guard_packs,
+            self.guard_bytes,
+            self.guard_raw,
+            self.packed.directory_bytes,
+            self.packed.rep_bytes,
+            self.packed.slice_bytes,
+            self.packed.literal_bytes,
+            self.packed.novel_bases,
+            self.packed.literal_bases,
+            self.packed.pieces,
+            self.packed.exact_pieces
         );
     }
 }
@@ -553,6 +571,7 @@ const TABLE_BYTES: u64 = 256 << 20;
 /// A slot pack that its encode kept: its record, its file, and its contigs, the leader first.
 struct KeptPack {
     record: ClusterRecord,
+    stats: ClusterStats,
     path: PathBuf,
     owners: Vec<Owner>,
 }
@@ -831,17 +850,24 @@ fn encode_packs(
                     0 => directory.join(format!("slots{at}")),
                     _ => directory.join(format!("slots{at}-{round}")),
                 };
-                encode_pack(owners, &held, (routes, &path), dense)
-                    .map(|record| record.map(|record| (record, path)))
+                encode_pack(owners, &held, (routes, &path), dense).map(|guard| (guard, path))
             })
             .collect::<Result<Vec<_>, IndexError>>()?;
         encoded.extend(records);
     }
     counts.encodes += packs.len() as u64;
-    counts.declined_packs += encoded.iter().filter(|record| record.is_none()).count() as u64;
-    let kept = (packs.into_iter().zip(encoded)).map(|((at, owners), record)| {
-        let pack = record.map(|(record, path)| KeptPack {
+    for (guard, _) in encoded.iter().filter(|(guard, _)| guard.kept.is_none()) {
+        counts.declined_packs += 1;
+        counts.guard_packs += 1;
+        (counts.guard_bytes, counts.guard_raw) = (
+            counts.guard_bytes + guard.bytes,
+            counts.guard_raw + guard.raw,
+        );
+    }
+    let kept = (packs.into_iter().zip(encoded)).map(|((at, owners), (guard, path))| {
+        let pack = guard.kept.map(|(record, stats)| KeptPack {
             record,
+            stats,
             path,
             owners,
         });
@@ -893,6 +919,7 @@ fn commit_mixed(
     counts.kept = kept.len() as u64;
     for pack in kept {
         counts.packed_bases += (pack.owners.iter()).map(|&o| routes.length(o)).sum::<u64>();
+        counts.packed += pack.stats;
         let anchor = pack
             .owners
             .iter()
@@ -989,15 +1016,23 @@ fn gather_contigs(
     Ok(read.into_iter().flatten().collect())
 }
 
+/// What the guard of `encode_pack` made of one pack: its record and stats when kept, the bytes
+/// it would store and the bytes of its contigs at two bits each.
+struct Guarded {
+    kept: Option<(ClusterRecord, ClusterStats)>,
+    bytes: u64,
+    raw: u64,
+}
+
 /// Encodes the slot pack of the contigs `pack`, its leader first, from their bases `held`, into
-/// a file at `path`; `None`, and no file, unless it stores at most `PACK_SHARE` of their bytes
-/// at two bits each, counting 4 placement bytes per slot and a block of padding.
+/// a file at `path`; no file unless it stores at most `PACK_SHARE` of their bytes at two bits
+/// each, counting 4 placement bytes per slot and a block of padding.
 fn encode_pack(
     pack: &[Owner],
     held: &[(Owner, Vec<u8>)],
     (routes, path): (&Routes, &Path),
     seeder: &Seeder,
-) -> Result<Option<ClusterRecord>, IndexError> {
+) -> Result<Guarded, IndexError> {
     let bases_of = |owner: Owner| {
         let at = held.binary_search_by_key(&owner, |(o, _)| *o);
         at.map(|at| &held[at].1[..])
@@ -1014,12 +1049,17 @@ fn encode_pack(
         .iter()
         .map(|&owner| routes.length(owner).div_ceil(4))
         .sum();
-    let cost = encoded.bytes.len() as u64 + 4 * pack.len() as u64 + BLOCK_BYTES;
+    let bytes = encoded.bytes.len() as u64;
+    let cost = bytes + 4 * pack.len() as u64 + BLOCK_BYTES;
     let (share, whole) = PACK_SHARE;
-    if cost * whole > raw * share {
-        return Ok(None);
-    }
-    write_encoded(path, &encoded, pack.len() as u32).map(Some)
+    let kept = match cost * whole > raw * share {
+        true => None,
+        false => Some((
+            write_encoded(path, &encoded, pack.len() as u32)?,
+            encoded.stats,
+        )),
+    };
+    Ok(Guarded { kept, bytes, raw })
 }
 
 /// Writes the own region of a mixed sample from its piece at `input` to `output`: the metadata

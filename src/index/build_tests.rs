@@ -1424,6 +1424,11 @@ fn declined_sample_repaired() {
     assert_eq!((counts.kept, counts.declined_packs), (3, 1));
     assert_eq!((counts.hopeless, counts.declined_samples), (0, 1));
     assert_eq!((counts.cohort_samples, counts.mixed), (0, 11));
+    assert!(counts.guard_packs == 1 && counts.guard_raw > 0 && counts.guard_bytes > 0);
+    let packed = &counts.packed;
+    let stored = packed.directory_bytes + packed.rep_bytes + packed.slice_bytes;
+    let records: u64 = shared.packs.iter().map(|(record, ..)| record.bytes).sum();
+    assert_eq!(stored + packed.literal_bytes, records, "{packed:?}");
     let files: Vec<String> = (shared.packs.iter())
         .map(|(_, path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
