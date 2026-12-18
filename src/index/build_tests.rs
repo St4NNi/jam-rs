@@ -1003,7 +1003,7 @@ fn pack_caps_hold() {
 }
 
 /// Packs split at the boundaries of their logical clusters, the largest first, until each chunk
-/// gets a file; a single cluster is never split.
+/// gets a file; only then a cluster splits in half, until every entry may stand alone.
 #[test]
 fn chunks_split_packs() {
     let plan = spans_plan(&[1, 1, 1, 1, 1, 1, 3]);
@@ -1012,16 +1012,109 @@ fn chunks_split_packs() {
         let joined: usize = groups.iter().map(|group| group.members.len() - 1).sum();
         9 - joined
     };
+    let members = |groups: &[StoredGroup]| -> Vec<Vec<u32>> {
+        groups.iter().map(|group| group.members.clone()).collect()
+    };
     let mut groups = stored_groups(&plan, &records);
     assert_eq!(pieces(&groups), 1);
     keep_pieces(&mut groups, 9, 4);
-    let members: Vec<&[u32]> = groups.iter().map(|group| &group.members[..]).collect();
-    assert_eq!(members, [&[0, 1, 2][..], &[3, 4], &[5], &[6, 7, 8]]);
+    assert_eq!(
+        members(&groups),
+        [vec![0, 1, 2], vec![3, 4], vec![5], vec![6, 7, 8]]
+    );
     assert_eq!(pieces(&groups), 4);
     assert!(groups.iter().all(|group| group.rescue));
-    keep_pieces(&mut groups, 9, 9);
+    keep_pieces(&mut groups, 9, 7);
     assert_eq!(groups.last().unwrap().members, [6, 7, 8]);
     assert_eq!(pieces(&groups), 7);
+    keep_pieces(&mut groups, 9, 9);
+    let alone: Vec<Vec<u32>> = (0..9).map(|entry| vec![entry]).collect();
+    assert_eq!(members(&groups), alone);
+    assert!(
+        groups
+            .iter()
+            .all(|group| group.spans == [0] && group.rescue)
+    );
+    // A single cluster of two keeps its representative and leaves its member alone.
+    let mut groups = stored_groups(&spans_plan(&[2]), &sized_records(&[(1, 10_000); 2]));
+    keep_pieces(&mut groups, 2, 2);
+    assert_eq!(members(&groups), [vec![0], vec![1]]);
+}
+
+/// Builds `NAME.jam` of `inputs` in similarity order into `chunks` sequence files, checks that
+/// every file holds bytes and every entry reads exactly, and opens it.
+fn chunked(directory: &Path, name: &str, inputs: &[EntryInput], chunks: usize) -> Shard {
+    let mut options = build_options(directory, 2);
+    options.parameters.order = EntryOrder::Similarity;
+    options.chunks = chunks;
+    let output = directory.join(format!("{name}.jam"));
+    build_shard(inputs, &output, &options).unwrap();
+    let shard = Shard::open(&output).unwrap();
+    let files = &shard.manifest().sequence_files;
+    assert_eq!(files.len(), chunks, "{name}");
+    for file in files {
+        let bytes = std::fs::metadata(directory.join(&file.path)).unwrap().len();
+        assert!(
+            file.bytes > 0 && bytes == file.bytes,
+            "{name}: {}",
+            file.path
+        );
+    }
+    shard.verify().unwrap();
+    shard
+}
+
+/// Similarity order keeps every valid chunk count, also when its clusters would leave fewer
+/// files than chunks, and refuses more chunks than entries before writing anything.
+#[test]
+fn chunk_counts_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = |name: &str| {
+        let path = directory.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        path
+    };
+    let mut random = rng(0xc4a2);
+    let genome = random_bases(&mut random, 20_000);
+    let pair: Vec<Vec<Vec<u8>>> = (0..2)
+        .map(|_| vec![with_substitutions(&mut random, &genome, 0.998)])
+        .collect();
+    let similar = path("pair");
+    let inputs = write_entries(&similar, &pair);
+    for chunks in [1, 2] {
+        let shard = chunked(&similar, &format!("pair{chunks}"), &inputs, chunks);
+        assert_eq!(shard.manifest().clusters.len(), 2 - chunks);
+        assert_exact(&[&shard], &pair);
+    }
+    let mut options = build_options(&similar, 2);
+    options.parameters.order = EntryOrder::Similarity;
+    options.chunks = 3;
+    let error = build_shard(&inputs, &similar.join("three.jam"), &options).unwrap_err();
+    assert!(
+        error.to_string().contains("the chunks must be 1 to 2"),
+        "{error}"
+    );
+    let left = std::fs::read_dir(&similar).unwrap().filter_map(Result::ok);
+    let names: Vec<String> = left
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().all(|name| !name.starts_with("three")),
+        "{names:?}"
+    );
+    let nine = path("nine");
+    let plasmids = mosaic_plasmids(9, 2);
+    let inputs = write_entries(&nine, &plasmids);
+    let shard = chunked(&nine, "nine", &inputs, 9);
+    assert_exact(&[&shard], &plasmids);
+    let mixed = path("mixed");
+    let samples = metagenomes(6, true);
+    let inputs = write_entries(&mixed, &samples);
+    let shard = chunked(&mixed, "mixed", &inputs, 4);
+    let records = &shard.manifest().entries;
+    assert!(records.iter().any(|record| record.mixed.is_some()));
+    assert_exact(&[&shard], &samples);
+    assert_slices(&shard, &samples);
 }
 
 /// Metagenomes, each a list of contigs: with `shared`, the contigs of 12 of 24 species cut alike

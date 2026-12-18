@@ -185,6 +185,13 @@ pub fn build_shard(
             };
             rayon::broadcast(|_| SCANNER.with_borrow_mut(|slot| *slot = None));
             check_names(built.iter().map(|entry| entry.record.name.as_str()))?;
+            // Each chunk holds an entry at least, whatever clusters store them.
+            let most = built.len().max(1);
+            if chunks > most {
+                return Err(IndexError::Input(format!(
+                    "the chunks must be 1 to {most}, the entries"
+                )));
+            }
             let plan =
                 similar.then(|| order_plan(&built, context.spill.take_sketches(built.len())));
             let pieces = context.packed.as_deref().unwrap_or(Path::new(""));
@@ -746,8 +753,9 @@ fn stored_groups(plan: &OrderPlan, entries: &[EntryRecord]) -> Vec<StoredGroup> 
     groups
 }
 
-/// Splits packs at the boundaries of their logical clusters, the largest pack first, while the
-/// files of `entries` entries are fewer than `chunks`: each chunk needs one at least.
+/// Splits stored groups while the files of `entries` entries are fewer than `chunks`, as each
+/// chunk needs one: the largest pack at the boundaries of its logical clusters, then, once no
+/// pack has several, the largest cluster in half, its second half led by its first entry.
 fn keep_pieces(groups: &mut Vec<StoredGroup>, entries: usize, chunks: usize) {
     let pieces = |groups: &[StoredGroup]| {
         let joined: usize = (groups.iter().filter(|group| group.members.len() > 1))
@@ -756,18 +764,28 @@ fn keep_pieces(groups: &mut Vec<StoredGroup>, entries: usize, chunks: usize) {
         entries - joined
     };
     while pieces(groups) < chunks {
-        let largest = (groups.iter().enumerate())
-            .filter(|(_, group)| group.spans.len() > 1)
-            .max_by_key(|&(at, group)| (group.members.len(), std::cmp::Reverse(at)));
-        let Some((at, _)) = largest else {
+        let largest = |packs: bool| {
+            (groups.iter().enumerate())
+                .filter(|(_, group)| group.members.len() > 1 && (!packs || group.spans.len() > 1))
+                .max_by_key(|&(at, group)| (group.members.len(), std::cmp::Reverse(at)))
+                .map(|(at, _)| at)
+        };
+        let Some(at) = largest(true).or_else(|| largest(false)) else {
             return;
         };
         let group = &mut groups[at];
-        let cut = group.spans.len() / 2;
-        let spans = group.spans.split_off(cut);
-        let first = spans[0];
+        let first = match group.spans.len() {
+            1 => group.members.len() / 2,
+            spans => group.spans[spans / 2],
+        };
+        let cut = group.spans.partition_point(|&start| start < first);
+        let mut spans: Vec<usize> = (group.spans.split_off(cut).iter())
+            .map(|&start| start - first)
+            .collect();
+        if spans.is_empty() {
+            spans.push(0);
+        }
         let members = group.members.split_off(first);
-        let spans = spans.iter().map(|&start| start - first).collect();
         let rescue = group.rescue;
         groups.insert(
             at + 1,
