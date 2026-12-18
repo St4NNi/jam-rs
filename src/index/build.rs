@@ -6,7 +6,7 @@
 //! The output never depends on the thread count. Entries take their physical order from an
 //! order plan once all are spilled, which the manifest keeps with their input order.
 
-use super::contig_table::CONTIG_BLOCK;
+use super::contig_table::{CONTIG_BLOCK, ContigTable};
 use super::delta::{BATCH, DeltaOptions, EntryContigs, Members, encode_slots};
 use super::manifest::{
     ClusterRecord, ClusterRef, EntryRecord, FORMAT_VERSION, FileRecord, Manifest, MixedRecord,
@@ -37,7 +37,7 @@ use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Sequence bytes collected before a parallel round, in singleton mode.
 const RECORD_ROUND_BYTES: usize = 256 << 20;
@@ -482,6 +482,8 @@ const MIXED_ROUNDS: usize = 4;
 /// at most: varints and a 64-character digest. A sample adds five for each pack it names.
 const PACK_RECORD_BYTES: u64 = 128;
 const MIXED_RECORD_BYTES: u64 = 32;
+/// Bytes of the contig tables of pieces that the encodes keep in memory at most.
+const TABLE_BYTES: u64 = 256 << 20;
 
 /// A slot pack that its encode kept: its record, its file, and its contigs, the leader first.
 struct KeptPack {
@@ -506,9 +508,10 @@ fn share_contigs(
     let records = (samples.iter())
         .map(|&e| sequences[e].as_ref().ok_or(IndexError::SketchOnly))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut routes = route(&PieceSamples(&paths), directory)?;
+    let pieces = Pieces::new(&paths);
+    let mut routes = route(&pieces, directory)?;
     for _ in 0..MIXED_ROUNDS {
-        let kept = encode_packs(&routes, &paths, directory, dense)?;
+        let kept = encode_packs(&routes, &pieces, directory, dense)?;
         let mut placed = vec![Vec::new(); samples.len()];
         for (cluster, pack) in kept.iter().enumerate() {
             let cluster = (first + cluster) as u32;
@@ -573,11 +576,11 @@ fn remove_packs(kept: &[KeptPack]) -> Result<(), IndexError> {
     Ok(())
 }
 
-/// Encodes the slot packs of `routes` in batches of about `CLUSTER_BASES` bases, from the pieces
-/// at `paths`, into files in `directory`, and keeps those that the screen of `encode_pack` keeps.
+/// Encodes the slot packs of `routes` in batches of about `CLUSTER_BASES` bases, from `pieces`,
+/// into files in `directory`, and keeps those that the screen of `encode_pack` keeps.
 fn encode_packs(
     routes: &Routes,
-    paths: &[PathBuf],
+    pieces: &Pieces<'_>,
     directory: &Path,
     dense: &Seeder,
 ) -> Result<Vec<KeptPack>, IndexError> {
@@ -594,7 +597,7 @@ fn encode_packs(
                 .sum::<u64>();
             batch.end += 1;
         }
-        let held = gather_contigs(&packs[batch.clone()], paths)?;
+        let held = gather_contigs(&packs[batch.clone()], pieces)?;
         let encoded = (batch.clone().into_par_iter())
             .map(|at| {
                 let path = directory.join(format!("slots{at}"));
@@ -688,21 +691,21 @@ fn mixed_size(
     Ok(Some(MixedSize { bytes, packs }))
 }
 
-/// The bases of every contig of `packs`, read from the pieces at `paths` one sample at a time
-/// in contig order, sorted by owner.
+/// The bases of every contig of `packs`, read from `pieces` one sample at a time in contig
+/// order, sorted by owner.
 fn gather_contigs(
     packs: &[Vec<Owner>],
-    paths: &[PathBuf],
+    pieces: &Pieces<'_>,
 ) -> Result<Vec<(Owner, Vec<u8>)>, IndexError> {
     let mut owners: Vec<Owner> = packs.iter().flatten().copied().collect();
     owners.sort_unstable();
     let samples: Vec<&[Owner]> = owners.chunk_by(|a, b| parts(*a).0 == parts(*b).0).collect();
     let read = (samples.into_par_iter())
         .map(|wanted| {
-            let mut held = Vec::with_capacity(wanted.len());
             let sample = parts(wanted[0]).0;
-            let wants = |contig: usize| wanted.binary_search(&owner(sample, contig)).is_ok();
-            read_piece(&paths[sample], &wants, &mut |contig, bases| {
+            let contigs: Vec<usize> = wanted.iter().map(|&owner| parts(owner).1).collect();
+            let mut held = Vec::with_capacity(wanted.len());
+            pieces.read(sample, Some(&contigs), &mut |contig, bases| {
                 held.push((owner(sample, contig), bases.to_vec()));
                 Ok(())
             })?;
@@ -756,8 +759,8 @@ fn write_mixed(
     let mut packs: Vec<u32> = placed.iter().map(|&(_, cluster, _)| cluster).collect();
     packs.sort_unstable();
     packs.dedup();
-    let source = LocalFile::open(input)?;
-    let table = PackedSequence::read_contig_table(&source)?;
+    let source: Arc<dyn ReadAt> = Arc::new(LocalFile::open(input)?);
+    let table = Arc::new(PackedSequence::read_contig_table(source.as_ref())?);
     let mut slots = vec![None; table.contig_count()];
     for &(contig, cluster, slot) in placed {
         let pack = packs.partition_point(|&p| p < cluster) as u32;
@@ -768,18 +771,18 @@ fn write_mixed(
         table.block_contigs(block, |_, range| lengths.push(range.end - range.start))?;
     }
     let map = Placement::encode(&lengths, &slots)?;
+    let own: Vec<usize> = (0..slots.len()).filter(|&c| slots[c].is_none()).collect();
     let mut writer = PackedWriter::new();
-    let own = |contig: usize| slots[contig].is_none();
-    read_piece(input, &own, &mut |_, bases| {
+    let bases_at = record.meta_bytes + frame_bytes(table.bases());
+    read_contigs(source.clone(), table, Some(&own), &mut |_, bases| {
         writer.add_contig(b"own", bases)
     })?;
     let local_bases = writer.bases();
     let frames = writer.into_frames();
     let mut meta = vec![0; record.meta_bytes as usize];
     source.read_exact_at(0, &mut meta).at(input)?;
-    let names_at = record.meta_bytes + frame_bytes(table.bases());
-    let mut names = vec![0; (source.size() - names_at) as usize];
-    source.read_exact_at(names_at, &mut names).at(input)?;
+    let mut names = vec![0; (source.size() - bases_at) as usize];
+    source.read_exact_at(bases_at, &mut names).at(input)?;
     let mut digest = Sha256::new();
     let mut out = std::io::BufWriter::new(std::fs::File::create_new(output).at(output)?);
     for part in [&meta, &frames, &names, &map] {
@@ -801,17 +804,58 @@ fn write_mixed(
     }))
 }
 
-/// The pieces of Pass 1 of routed samples, read one contig at a time.
-struct PieceSamples<'a>(&'a [PathBuf]);
+/// The pieces of Pass 1 of routed samples, read one contig at a time, with the contig tables
+/// that fit `TABLE_BYTES` kept once read.
+struct Pieces<'a> {
+    paths: &'a [PathBuf],
+    tables: Vec<OnceLock<Arc<ContigTable>>>,
+    held: AtomicU64,
+}
 
-impl Samples for PieceSamples<'_> {
+impl<'a> Pieces<'a> {
+    fn new(paths: &'a [PathBuf]) -> Self {
+        Self {
+            paths,
+            tables: (0..paths.len()).map(|_| OnceLock::new()).collect(),
+            held: AtomicU64::new(0),
+        }
+    }
+
+    /// The piece of `sample` and its contig table.
+    fn open(&self, sample: usize) -> Result<(Arc<dyn ReadAt>, Arc<ContigTable>), IndexError> {
+        let source: Arc<dyn ReadAt> = Arc::new(LocalFile::open(&self.paths[sample])?);
+        if let Some(table) = self.tables[sample].get() {
+            return Ok((source, table.clone()));
+        }
+        let table = Arc::new(PackedSequence::read_contig_table(source.as_ref())?);
+        let bytes = table.memory_bytes() as u64;
+        let fits = self.held.fetch_add(bytes, Ordering::Relaxed) + bytes <= TABLE_BYTES;
+        if !(fits && self.tables[sample].set(table.clone()).is_ok()) {
+            self.held.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        Ok((source, table))
+    }
+
+    /// Calls `visit(contig, bases)` for the contigs `wanted`, sorted, of the piece of `sample`,
+    /// or for all of them, in contig order.
+    fn read(
+        &self,
+        sample: usize,
+        wanted: Option<&[usize]>,
+        visit: &mut ContigVisit<'_>,
+    ) -> Result<(), IndexError> {
+        let (source, table) = self.open(sample)?;
+        read_contigs(source, table, wanted, visit)
+    }
+}
+
+impl Samples for Pieces<'_> {
     fn count(&self) -> usize {
-        self.0.len()
+        self.paths.len()
     }
 
     fn extent(&self, sample: usize) -> Result<Extent, IndexError> {
-        let source = LocalFile::open(&self.0[sample])?;
-        let table = PackedSequence::read_contig_table(&source)?;
+        let (_, table) = self.open(sample)?;
         let contigs = table.contig_count() as u64;
         Ok(Extent {
             contigs,
@@ -820,30 +864,42 @@ impl Samples for PieceSamples<'_> {
     }
 
     fn with_contigs(&self, sample: usize, visit: &mut ContigVisit<'_>) -> Result<(), IndexError> {
-        read_piece(&self.0[sample], &|_| true, visit)
+        self.read(sample, None, visit)
     }
 }
 
-/// Calls `visit(contig, bases)` with the ASCII bases of each contig that `wanted` picks of the
-/// piece of Pass 1 at `path`, in contig order.
-fn read_piece(
-    path: &Path,
-    wanted: &dyn Fn(usize) -> bool,
+/// Calls `visit(contig, bases)` with the ASCII bases of the contigs `wanted`, sorted, of the
+/// piece of Pass 1 in `source` with `table`, or of all its contigs, in contig order. It decodes
+/// only the blocks of the table that hold them, one at a time.
+fn read_contigs(
+    source: Arc<dyn ReadAt>,
+    table: Arc<ContigTable>,
+    wanted: Option<&[usize]>,
     visit: &mut ContigVisit<'_>,
 ) -> Result<(), IndexError> {
-    let source: Arc<dyn ReadAt> = Arc::new(LocalFile::open(path)?);
-    let table = PackedSequence::read_contig_table(source.as_ref())?;
-    let mut ranges = Vec::with_capacity(table.contig_count());
-    for block in 0..table.contig_count().div_ceil(CONTIG_BLOCK) {
-        table.block_contigs(block, |_, range| ranges.push(range))?;
-    }
-    let packed = PackedSequence::open(source, table);
-    let mut bases = Vec::new();
-    for (contig, range) in ranges.into_iter().enumerate() {
-        if wanted(contig) {
+    let blocks = table.contig_count().div_ceil(CONTIG_BLOCK);
+    let packed = PackedSequence::open(source, table.clone());
+    let (mut ranges, mut bases) = (Vec::with_capacity(CONTIG_BLOCK), Vec::new());
+    let (mut block, mut next) = (0, 0);
+    while block < blocks {
+        if let Some(wanted) = wanted {
+            let Some(&contig) = wanted.get(next) else {
+                break;
+            };
+            block = block.max(contig / CONTIG_BLOCK);
+        }
+        table.block_contigs(block, |contig, range| ranges.push((contig, range)))?;
+        for (contig, range) in ranges.drain(..) {
+            if let Some(wanted) = wanted {
+                if wanted.get(next) != Some(&contig) {
+                    continue;
+                }
+                next += 1;
+            }
             packed.read_bases(range, &mut bases)?;
             visit(contig, &bases)?;
         }
+        block += 1;
     }
     Ok(())
 }
