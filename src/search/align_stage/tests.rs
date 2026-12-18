@@ -522,6 +522,108 @@ fn exact_pieces_chained() {
     assert_eq!(fragments(&aligned).len(), 13);
 }
 
+/// Short contigs of a metagenome assembly large enough for a file of its own, each its own
+/// window: one in ten holds a diverged query piece on either strand, the others are unrelated.
+fn short_contigs(query: &[u8], seed: u64) -> Vec<(String, Vec<u8>)> {
+    use rand::RngExt;
+    let mut random = rng(seed);
+    (0..350)
+        .map(|index| {
+            let length = random.random_range(600..1_100);
+            let mut bases = random_bases(&mut random, length);
+            if index % 10 == 3 {
+                let start = random.random_range(0..query.len() - 400);
+                let piece = with_substitutions(&mut random, &query[start..start + 400], 0.97);
+                let piece = if index % 20 == 3 {
+                    reverse_complement(&piece)
+                } else {
+                    piece
+                };
+                bases[100..500].copy_from_slice(&piece);
+            }
+            (format!("k141_{index}"), bases)
+        })
+        .collect()
+}
+
+/// The windows of the last round of each contig of `located` that are proven empty.
+pub(super) fn proven_windows(shard: &Shard, located: &LocatedEntry, query: &[u8]) -> usize {
+    let config = AlignStageConfig::default();
+    let prepared = PreparedQuery::new(query, false, &config).unwrap();
+    let (rule, workspace) = (DecisionRule::default(), AlignStageWorkspace::default());
+    let packed = shard.packed(located.entry).unwrap();
+    let mut proven = 0;
+    for windows in &located.alignment_windows {
+        let contig = windows.contig;
+        let job =
+            contig::ContigJob::new(&packed, contig, &prepared, &config, &rule, None, no_stop());
+        let round = (job.unwrap())
+            .prepare(&windows.ranges, &workspace, &mut AlignWork::default())
+            .unwrap();
+        let read = round.prepared.unwrap_or_default();
+        proven += read.iter().filter(|window| window.read().is_none()).count();
+    }
+    proven
+}
+
+/// Entries decide alike with and without packed proofs, work counters included: short contigs
+/// of one window each, and a bin of a long copy that widens over empty windows beside it. Each
+/// entry has a shard of its own, as entries that share a cluster lend no packed bases.
+#[test]
+fn packed_proofs_same() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x5e5);
+    let long = random_bases(&mut random, 6_000);
+    let copy = [
+        random_bases(&mut random, 5_000),
+        long.clone(),
+        random_bases(&mut random, 5_000),
+    ]
+    .concat();
+    let shard = |name: &str, contigs: Vec<(String, Vec<u8>)>| {
+        let path = directory.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        build(&path, &[(name.to_string(), contigs)])
+    };
+    let short = shard("short", short_contigs(&long, 1));
+    let copy = shard("copy", vec![("c".to_string(), copy)]);
+    let windows = super::dense_tests::whole_contigs(&short, 0, long.len() as u64);
+    let on_copy = |ranges: Vec<Range<u64>>| LocatedEntry {
+        entry: 0,
+        coverage_bound: long.len() as u64,
+        containment_estimate: 1.0,
+        alignment_windows: vec![ContigWindows { contig: 0, ranges }],
+    };
+    // The bin of the copy grows over both empty windows, which are proven when read alone.
+    let (empty, widened) = (
+        on_copy(vec![1_000..1_800, 14_000..14_900]),
+        on_copy(vec![1_000..1_800, 7_168..8_192, 14_000..14_900]),
+    );
+    let cases = [
+        (&short, &windows, "0.05"),
+        (&short, &windows, "1"),
+        (&copy, &widened, "0.5"),
+    ];
+    for query in [&long[..], &long[2_000..2_600]] {
+        let (proven, _) = window::with_and_without(|| proven_windows(&copy, &empty, query));
+        assert_eq!(proven, 2);
+        for (shard, located, coverage) in cases {
+            let rule = rule(coverage);
+            let (with, without) = window::with_and_without(|| {
+                let aligned = align_located(shard, query, false, located, &rule);
+                (aligned, proven_windows(shard, located, query))
+            });
+            assert_eq!(with.0, without.0, "{coverage}");
+            assert_eq!(without.1, 0);
+            if located.entry == 0 && located.alignment_windows.len() == 1 {
+                assert!(with.0.work.widenings > 0 && with.0.decision.qualifies);
+            } else {
+                assert!(with.1 > 250, "{}", with.1);
+            }
+        }
+    }
+}
+
 /// A window that does not grow is not read again while another window of its contig grows, and
 /// the entry gets the fragments of both, as when every window is read again.
 #[test]

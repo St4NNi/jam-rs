@@ -292,6 +292,44 @@ fn low_complexity_aligned() {
 }
 
 #[test]
+fn low_runs_same() {
+    // Short contigs of a metagenome: a run of T pairs the run of A of the query on the reverse
+    // strand, a run of A on the forward one. Their windows are read; the unrelated are proven.
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(74);
+    let query = [random_bases(&mut random, 1_500), vec![b'A'; 100]].concat();
+    let mut contigs: Vec<(String, Vec<u8>)> = (0..350)
+        .map(|index| (format!("k{index}"), random_bases(&mut random, 800)))
+        .collect();
+    contigs[5].1[300..420].fill(b'T');
+    contigs[6].1[300..420].fill(b'A');
+    contigs[7].1[100..700].copy_from_slice(&query[400..1_000]);
+    let shard = build(directory.path(), &[("runs".to_string(), contigs)]);
+    let located = whole_contigs(&shard, 0, query.len() as u64);
+    let only = |contig: usize| LocatedEntry {
+        alignment_windows: vec![located.alignment_windows[contig].clone()],
+        ..located.clone()
+    };
+    for coverage in ["0.05", "0.3"] {
+        let rule = rule(coverage);
+        let (with, without) = super::window::with_and_without(|| {
+            let aligned = align_located(&shard, &query, false, &located, &rule);
+            let proven: Vec<usize> = (0..8)
+                .map(|contig| super::tests::proven_windows(&shard, &only(contig), &query))
+                .collect();
+            (aligned, proven)
+        });
+        assert_eq!(with.0, without.0);
+        assert_eq!(with.1, [1, 1, 1, 1, 1, 0, 0, 0]);
+        assert_eq!(without.1, [0; 8]);
+        let strands: Vec<Strand> = (fragments(&with.0).iter())
+            .map(|fragment| fragment.alignment.strand)
+            .collect();
+        assert!(strands.contains(&Strand::Reverse) && strands.contains(&Strand::Forward));
+    }
+}
+
+#[test]
 fn clustered_change_kept() {
     let directory = tempfile::tempdir().unwrap();
     let left = [random_bases(&mut rng(42), 998), b"GC".to_vec()].concat();

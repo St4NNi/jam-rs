@@ -170,3 +170,64 @@ fn short_entries_stop() {
         }
     }
 }
+
+#[test]
+fn proven_reach_same() {
+    // Query pieces among unrelated contigs, every contig one window: the windows proven empty
+    // reach nothing, and each contig reaches and aligns the same with and without proofs.
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(13);
+    let query = [
+        random_bases(&mut random, 9_000),
+        vec![b'A'; 150],
+        random_bases(&mut random, 3_000),
+    ]
+    .concat();
+    let mut contigs = piece_contigs(&query, 14, 1_700, 200);
+    for index in 0..40 {
+        contigs.push((
+            format!("u{index}"),
+            random_bases(&mut random, 700 + 13 * index),
+        ));
+    }
+    let entries: Vec<EntryContigs> = vec![("mixed".to_string(), contigs)];
+    let shard = build(directory.path(), &entries);
+    let located = super::dense_tests::whole_contigs(&shard, 0, query.len() as u64);
+    let config = AlignStageConfig::default();
+    let rule = DecisionRule::default();
+    let prepared = PreparedQuery::new(&query, false, &config).unwrap();
+    let workspace = AlignStageWorkspace::default();
+    let packed = shard.packed(0).unwrap();
+    let (with, without) = super::window::with_and_without(|| {
+        let mut results = Vec::new();
+        let mut proven = 0;
+        for windows in &located.alignment_windows {
+            let contig = windows.contig;
+            let job =
+                contig::ContigJob::new(&packed, contig, &prepared, &config, &rule, None, no_stop());
+            let job = job.unwrap();
+            let mut work = AlignWork::default();
+            let round = job.prepare(&windows.ranges, &workspace, &mut work).unwrap();
+            let read = round.prepared.as_deref().unwrap();
+            proven += read.iter().filter(|window| window.read().is_none()).count();
+            let reach = job.reach(read);
+            let mut fragments = place::Collected::new(config.max_fragment_bytes);
+            job.finish(round, &workspace, &mut fragments, &mut work)
+                .unwrap();
+            results.push((reach, fragments.into_list().unwrap(), work));
+        }
+        (results, proven)
+    });
+    assert_eq!(with.0, without.0);
+    assert!(with.1 >= 40 && without.1 == 0, "{} {}", with.1, without.1);
+    let reached =
+        |(reach, _, _): &(Option<Vec<Interval>>, _, _)| reach.as_ref().map(|r| covered(r.clone()));
+    assert!(
+        with.0
+            .iter()
+            .filter_map(reached)
+            .filter(|&bases| bases > 0)
+            .count()
+            >= 5
+    );
+}

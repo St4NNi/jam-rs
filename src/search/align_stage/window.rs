@@ -11,6 +11,32 @@ use crate::align::{
 use crate::index::PackedSequence;
 use std::mem::size_of;
 use std::ops::Range;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Set by tests to read every window, as without packed proofs.
+#[cfg(test)]
+pub(super) static PACKED_OFF: AtomicBool = AtomicBool::new(false);
+
+/// Runs `work` with packed proofs and then without them, one such test at a time, and returns
+/// both results.
+#[cfg(test)]
+pub(super) fn with_and_without<T>(mut work: impl FnMut() -> T) -> (T, T) {
+    static SWITCHED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PACKED_OFF.store(false, Ordering::Relaxed);
+        }
+    }
+    let _held = SWITCHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let with = work();
+    let _restore = Restore;
+    PACKED_OFF.store(true, Ordering::Relaxed);
+    (with, work())
+}
 
 /// Buffers of window reads, kept across rounds and entries.
 #[derive(Default)]
@@ -187,6 +213,10 @@ fn proven_empty(
     query: &PreparedQuery,
     config: &AlignStageConfig,
 ) -> Result<Option<usize>, AlignStageError> {
+    #[cfg(test)]
+    if PACKED_OFF.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     // From one anchor on, a read buffer holds exactly the bases that an empty window charges.
     if range.end - range.start < u64::from(config.anchors.a) {
         return Ok(None);
@@ -502,6 +532,139 @@ mod tests {
         let mut spans = vec![30..40, 0..10, 5..20, 20..25, 50..60];
         merge_spans(&mut spans);
         assert_eq!(spans, [0..25, 30..40, 50..60]);
+    }
+
+    /// A contig of three frames with copies of `query` parts and runs of single bases.
+    fn planted_contig(query: &[u8]) -> Vec<u8> {
+        let frame = 16_368;
+        let mut contig = random_bases(&mut rng(0x5e7), 2 * frame + 3_000);
+        let copies = [
+            (100, query[..300].to_vec()),
+            (frame - 150, query[400..700].to_vec()),
+            (9_000, crate::seeds::reverse_complement(&query[900..1_100])),
+            (11_000, query[1_200..1_218].to_vec()),
+            (13_000, vec![b'T'; 120]),
+            (2 * frame - 7, vec![b'A'; 90]),
+        ];
+        for (at, bases) in copies {
+            contig[at..at + bases.len()].copy_from_slice(&bases);
+        }
+        contig
+    }
+
+    #[test]
+    fn packed_proofs_parity() {
+        // Windows proven empty count, charge and range as when read, from mapped and resident
+        // frames, at every start lane and across frames; windows with chains or walks are read.
+        let directory = tempfile::tempdir().unwrap();
+        let mut random = rng(0x5e8);
+        let long = [random_bases(&mut random, 1_500), vec![b'A'; 80]].concat();
+        let contig = planted_contig(&long);
+        let shard = shard_of(directory.path(), &contig);
+        let packed = shard.packed(0).unwrap();
+        let config = AlignStageConfig::default();
+        let mut queries = vec![
+            PreparedQuery::new(&long, false, &config).unwrap(),
+            PreparedQuery::new(&long[..600], false, &config).unwrap(),
+        ];
+        let mut skipped = PreparedQuery::new(&long, false, &config).unwrap();
+        skipped.skip_low_complexity_walks();
+        queries.push(skipped);
+        assert!(queries[0].low.is_some());
+        let mut ranges = Vec::new();
+        for point in [0u64, 100, 9_000, 11_000, 13_000, 16_368, 32_729, 32_736] {
+            for lane in 0..4 {
+                for length in [15, 120, 806, 2_400, 17_000] {
+                    let start = (point + lane).saturating_sub(40);
+                    ranges.push(start..(start + length).min(contig.len() as u64));
+                }
+            }
+        }
+        let (mut empty, mut read) = (0, 0);
+        for query in &queries {
+            for range in &ranges {
+                let batch = packed.batch(0, std::iter::once(range)).unwrap();
+                for source in [&packed, &batch] {
+                    let prepare = |preread: Option<&[u8]>| {
+                        let (mut buffers, mut work) =
+                            (WindowBuffers::default(), AlignWork::default());
+                        let control = crate::test_support::no_stop();
+                        let (window, buffers) = (range.clone(), &mut buffers);
+                        let prepared = prepare_window(
+                            source, 0, window, query, &config, buffers, None, &mut work, control,
+                            preread,
+                        );
+                        (prepared.unwrap(), work)
+                    };
+                    let bases = &contig[range.start as usize..range.end as usize];
+                    let (window, work) = prepare(None);
+                    let (expected, expected_work) = prepare(Some(bases));
+                    assert_eq!(window.range(), expected.range());
+                    assert_eq!(window.bytes(), expected.bytes(), "{range:?}");
+                    assert_eq!(work, expected_work, "{range:?}");
+                    assert_eq!(found(&window), found(&expected), "{range:?}");
+                    match window {
+                        RoundWindow::Empty(_) => empty += 1,
+                        RoundWindow::Read(_) => read += 1,
+                    }
+                }
+            }
+        }
+        assert!(empty > 200 && read > 200, "{empty} proven, {read} read");
+    }
+
+    #[test]
+    fn damaged_frame_fails() {
+        // A flipped bit in the second frame fails a window there, with and without proofs; a
+        // window of the intact first frame is still proven empty.
+        let directory = tempfile::tempdir().unwrap();
+        let contig = random_bases(&mut rng(0x5e9), 40_000);
+        let shard = shard_of(directory.path(), &contig);
+        drop(shard);
+        let frame = 16_368;
+        let mut pattern = vec![0u8; 16];
+        for (at, &base) in contig[frame..frame + 64].iter().enumerate() {
+            let code = crate::seeds::base_code(base).unwrap();
+            pattern[at / 4] |= code << (2 * (at % 4));
+        }
+        let damaged = std::fs::read_dir(directory.path())
+            .unwrap()
+            .find_map(|file| {
+                let path = file.unwrap().path();
+                let mut bytes = std::fs::read(&path).ok()?;
+                let at = bytes.windows(16).position(|bytes| bytes == pattern)?;
+                bytes[at + 8] ^= 4;
+                std::fs::write(&path, bytes).unwrap();
+                Some(path)
+            });
+        assert!(damaged.is_some());
+        let shard = Shard::open(&directory.path().join("shard.jam")).unwrap();
+        let packed = shard.packed(0).unwrap();
+        let config = AlignStageConfig::default();
+        let query = PreparedQuery::new(&random_bases(&mut rng(0x5ea), 900), false, &config);
+        let query = query.unwrap();
+        let prepare = |range: Range<u64>| {
+            let (mut buffers, mut work) = (WindowBuffers::default(), AlignWork::default());
+            let control = crate::test_support::no_stop();
+            let buffers = &mut buffers;
+            prepare_window(
+                &packed, 0, range, &query, &config, buffers, None, &mut work, control, None,
+            )
+        };
+        let intact = prepare(100..900).unwrap();
+        assert!(matches!(intact, RoundWindow::Empty(_)));
+        let (with, without) = with_and_without(|| prepare(17_000..17_800).err());
+        for error in [with, without] {
+            assert!(
+                matches!(
+                    error,
+                    Some(AlignStageError::Index(crate::index::IndexError::Checksum(
+                        _
+                    )))
+                ),
+                "{error:?}"
+            );
+        }
     }
 
     #[test]
