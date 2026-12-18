@@ -1240,7 +1240,11 @@ fn metagenome_contigs_shared() {
     let expected: Vec<_> = (queries.iter())
         .map(|query| named_events(&[&input], query))
         .collect();
-    assert!(expected.iter().all(|events| !confirmed(events).is_empty()));
+    let found: Vec<usize> = expected
+        .iter()
+        .map(|events| confirmed(events).len())
+        .collect();
+    assert!(found.iter().all(|&found| found > 0), "{found:?}");
     for (query, events) in queries.iter().zip(&expected) {
         assert!(named_events(&[&similar], query) == *events);
     }
@@ -1354,6 +1358,194 @@ fn sparse_packs_declined() {
             name.to_string_lossy().starts_with("jam-")
         });
         assert_eq!(left.count(), 0);
+    }
+}
+
+/// Writes the piece of Pass 1 of each sample of `samples` into `directory`, named by its place,
+/// with contig names that `name` gives, and gives their records.
+fn write_pieces(
+    directory: &Path,
+    samples: &[Vec<Vec<u8>>],
+    name: impl Fn(usize, usize) -> String,
+) -> Vec<Option<SequenceRecord>> {
+    let pieces = samples.iter().enumerate().map(|(sample, contigs)| {
+        let mut writer = PackedWriter::new();
+        for (at, contig) in contigs.iter().enumerate() {
+            writer
+                .add_contig(name(sample, at).as_bytes(), contig)
+                .unwrap();
+        }
+        Some(write_packed(writer, &directory.join(sample.to_string())).unwrap())
+    });
+    pieces.collect()
+}
+
+/// A sample that counted on two packs declines once one fails its guard, as its placement map
+/// then takes the one block that its other pack frees: it leaves only the pack that held it,
+/// which is encoded again, while the packs of other samples keep the files of their first encode.
+#[test]
+fn declined_sample_repaired() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x5e7);
+    let frame = 4 * (BLOCK_BYTES as usize - 4);
+    let [x, y, z]: [Vec<u8>; 3] = std::array::from_fn(|_| random_bases(&mut random, 20_000));
+    let mut other = random_bases(&mut random, 20_000);
+    other[5_000..6_500].copy_from_slice(&z[5_000..6_500]);
+    let mut samples: Vec<Vec<Vec<u8>>> = Vec::new();
+    for shared in [&x, &x, &x, &x, &x, &x, &x, &x, &y, &y, &y] {
+        let variant = with_substitutions(&mut random, shared, 0.995);
+        samples.push(vec![variant, random_bases(&mut random, 30_000)]);
+    }
+    // The sample that declines: its unique contig leaves 10,000 bases past four frames.
+    let variant = with_substitutions(&mut random, &y, 0.995);
+    let unique = random_bases(&mut random, 4 * frame + 10_000 - 40_000);
+    samples.push(vec![variant, z.clone(), unique]);
+    samples.push(vec![other, random_bases(&mut random, 30_000)]);
+    let declining = 11;
+    let pieces = directory.path().join("pieces");
+    std::fs::create_dir(&pieces).unwrap();
+    let records = write_pieces(&pieces, &samples, |sample, contig| {
+        format!("s{sample}_{contig}")
+    });
+    let piece_path = |sample: usize| pieces.join(sample.to_string());
+    let physical: Vec<usize> = (0..samples.len()).collect();
+    let caps = PackCaps {
+        slots: 4,
+        bases: PACK_CAPS.bases,
+    };
+    let dense = delta_seeder().unwrap();
+    let output = directory.path().join("output");
+    std::fs::create_dir(&output).unwrap();
+    let parts = (&piece_path as &dyn Fn(usize) -> PathBuf, output.as_path());
+    let shared = share_contigs(&physical, &records, parts, (0, &dense, caps)).unwrap();
+    let counts = shared.counts;
+    eprintln!("{counts:?}");
+    assert_eq!((counts.packs, counts.encodes, counts.repairs), (4, 5, 1));
+    assert_eq!((counts.kept, counts.declined_packs), (3, 1));
+    assert_eq!((counts.hopeless, counts.declined_samples), (0, 1));
+    assert_eq!((counts.cohort_samples, counts.mixed), (0, 11));
+    let files: Vec<String> = (shared.packs.iter())
+        .map(|(_, path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(files, ["slots0", "slots1", "slots2-1"]);
+    let mixed: Vec<usize> = shared.samples.iter().map(|(sample, ..)| *sample).collect();
+    assert_eq!(mixed, (0..11).collect::<Vec<_>>());
+    assert!(piece_path(declining).exists() && piece_path(12).exists());
+    assert!(!piece_path(0).exists());
+    let anchors: Vec<usize> = shared.packs.iter().map(|(.., first)| *first).collect();
+    assert_eq!(anchors, [0, 4, 8]);
+}
+
+/// Metagenomes in which the genomes of 8 species are long contigs in some samples and pieces of
+/// 300 to 1,000 bases at 97 to 100% identity in either strand in others, with an exact copy of
+/// one stretch in each sample, runs of N and lower case, unique contigs and one of 260 kbp.
+fn contained_metagenomes(samples: usize) -> (Vec<Vec<Vec<u8>>>, Vec<Vec<u8>>) {
+    let mut random = rng(0x3e80);
+    let species: Vec<Vec<u8>> = (0..8).map(|_| random_bases(&mut random, 50_000)).collect();
+    let entries = (0..samples)
+        .map(|sample| {
+            let mut contigs: Vec<Vec<u8>> = [sample % 8, (sample + 3) % 8]
+                .iter()
+                .map(|&at| with_substitutions(&mut random, &species[at], 0.995))
+                .collect();
+            for _ in 0..40 {
+                let genome = &species[random.random_range(0..8)];
+                let span = random.random_range(300..1_000);
+                let start = random.random_range(0..genome.len() - span);
+                let identity = [1.0, 0.99, 0.97][random.random_range(0..3)];
+                let piece = with_substitutions(&mut random, &genome[start..start + span], identity);
+                contigs.push(match random.random::<bool>() {
+                    true => reverse_complement(&piece),
+                    false => piece,
+                });
+            }
+            contigs.push(species[0][10_000..12_000].to_vec());
+            for _ in 0..6 {
+                let size = random.random_range(500..5_000);
+                contigs.push(random_bases(&mut random, size));
+            }
+            contigs.push(random_bases(&mut random, 260_000));
+            contigs[0][100..130].fill(b'N');
+            contigs[2][20..40].make_ascii_lowercase();
+            for at in (1..contigs.len()).rev() {
+                contigs.swap(at, random.random_range(0..=at));
+            }
+            contigs
+        })
+        .collect();
+    (entries, species)
+}
+
+/// Pieces of species genomes inside long contigs of other samples go into slot packs with
+/// them: the sequence files shrink, reads stay exact, and searches in either strand, across
+/// runs of N and of exact copies match the input order, also after reshards.
+#[test]
+fn contained_contigs_parity() {
+    let directory = tempfile::tempdir().unwrap();
+    let (entries, species) = contained_metagenomes(8);
+    let inputs = write_entries(directory.path(), &entries);
+    let input = built(directory.path(), "input", &inputs, EntryOrder::Input);
+    let similar = built(directory.path(), "similar", &inputs, EntryOrder::Similarity);
+    let (input_bytes, similar_bytes) = (sequence_bytes(&input), sequence_bytes(&similar));
+    let records = &similar.manifest().entries;
+    let mixed: Vec<&MixedRecord> = records.iter().filter_map(|e| e.mixed.as_deref()).collect();
+    let clustered: u64 = mixed.iter().map(|record| record.clustered).sum();
+    let shared_bases: u64 = (records.iter())
+        .filter_map(|e| Some(e.bases - e.mixed.as_ref()?.local_bases))
+        .sum();
+    eprintln!(
+        "contained: jamseq {input_bytes} -> {similar_bytes} bytes ({:.3}x), {} mixed samples, \
+         {clustered} contigs of {shared_bases} bases in {} packs of {} bytes",
+        input_bytes as f64 / similar_bytes as f64,
+        mixed.len(),
+        similar.stats().clusters,
+        similar.stats().delta_bytes
+    );
+    assert!(mixed.len() >= 6 && similar_bytes < input_bytes);
+    similar.verify().unwrap();
+    assert_exact(&[&similar], &entries);
+    assert_slices(&similar, &entries);
+    let gapped = (entries[0].iter())
+        .find(|contig| contig.len() == 50_000 && contig.contains(&b'N'))
+        .unwrap();
+    let queries = [
+        species[1][20_000..20_600].to_vec(),
+        reverse_complement(&species[5][30_000..30_400]),
+        species[0][10_500..11_100].to_vec(),
+        gapped[..1_500].to_vec(),
+    ];
+    let expected: Vec<_> = (queries.iter())
+        .map(|query| named_events(&[&input], query))
+        .collect();
+    let found: Vec<usize> = expected
+        .iter()
+        .map(|events| confirmed(events).len())
+        .collect();
+    assert!(found.iter().all(|&found| found > 0), "{found:?}");
+    for (query, events) in queries.iter().zip(&expected) {
+        assert!(named_events(&[&similar], query) == *events);
+    }
+    let source = directory.path().join("similar.jam");
+    for (parts, copy_sequences) in [(3, false), (2, true)] {
+        let output = directory.path().join(format!("split-{parts}"));
+        let options = ReshardOptions {
+            split: Split::Shards(parts),
+            copy_sequences,
+            threads: 2,
+            temporary_directory: directory.path().to_path_buf(),
+        };
+        let index = reshard(std::slice::from_ref(&source), &output, &options).unwrap();
+        let shards: Vec<Shard> = (index.shards.iter())
+            .map(|record| Shard::open(&output.join(&record.file)).unwrap())
+            .collect();
+        let shards: Vec<&Shard> = shards.iter().collect();
+        for shard in &shards {
+            shard.verify().unwrap();
+        }
+        assert_exact(&shards, &entries);
+        for (query, events) in queries.iter().zip(&expected) {
+            assert!(named_events(&shards, query) == *events, "{parts} parts");
+        }
     }
 }
 
