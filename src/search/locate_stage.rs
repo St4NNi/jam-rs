@@ -555,9 +555,7 @@ fn locate_chunks<'a>(
     let target = (stored.len() / threads.max(1)).clamp(1024, CHUNK_SEEDS);
     let mut chunks = Vec::new();
     while stored.len() > target {
-        let page = file.locator_page(stored[target - 1].0);
-        let extra = stored[target..].partition_point(|item| file.locator_page(item.0) == page);
-        let (chunk, rest) = stored.split_at(target + extra);
+        let (chunk, rest) = stored.split_at(chunk_end(file, stored, target));
         chunks.push(chunk);
         stored = rest;
     }
@@ -565,6 +563,39 @@ fn locate_chunks<'a>(
         chunks.push(stored);
     }
     chunks
+}
+
+/// Where a chunk of `stored` of at least `target` seeds ends: after the seeds whose buckets start
+/// in one page, or at a later end within a quarter more seeds where the next chunk reads no page
+/// of it. Without such an end the chunks share the page where one bucket ends and the next starts.
+fn chunk_end(file: &SeedFile, stored: &[(StoredSeed, u32)], target: usize) -> usize {
+    let after_page = |end: usize| {
+        let first = file.locator_page(stored[end - 1].0);
+        end + stored[end..].partition_point(|item| file.locator_page(item.0) == first)
+    };
+    let first = after_page(target);
+    let most = target + target / 4;
+    let mut end = first;
+    while end < stored.len() && end <= most {
+        if pages_apart(file, stored[end - 1].0, stored[end].0) {
+            return end;
+        }
+        end = after_page(end + 1);
+    }
+    if end == stored.len() { end } else { first }
+}
+
+/// Whether the bucket of `next`, which follows that of `last`, starts after every page of it: a
+/// bucket continues past its first page only when it starts last there, and at most into the
+/// page where the bucket after it starts.
+fn pages_apart(file: &SeedFile, last: StoredSeed, next: StoredSeed) -> bool {
+    let page = file.locator_page(last);
+    let bucket = last.bucket.checked_add(1);
+    let after = bucket.and_then(|bucket| file.locator_page(StoredSeed { bucket, ..last }));
+    next.overflow != last.overflow
+        || after.is_none()
+        || after == page
+        || file.locator_page(next) > after
 }
 
 // Move cross-slice hits into the budgeted pass. Removing the expanded copies
@@ -1290,14 +1321,16 @@ mod unit_tests {
 
     use std::sync::Arc;
 
-    /// The seeds file of a shard on a store read by request: logs the bytes hinted.
+    /// The seeds file of a shard on a store read by request: logs the bytes read and hinted.
     struct Counted {
         bytes: Vec<u8>,
+        reads: Mutex<Vec<Range<u64>>>,
         hints: Mutex<Vec<Range<u64>>>,
     }
 
     impl crate::storage::ReadAt for Counted {
         fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+            lock(&self.reads).push(offset..offset + buffer.len() as u64);
             self.bytes.read_exact_at(offset, buffer)
         }
 
@@ -1348,6 +1381,7 @@ mod unit_tests {
         let shard = Shard::open(&output).unwrap();
         let counted = Arc::new(Counted {
             bytes: std::fs::read(&output).unwrap(),
+            reads: Mutex::default(),
             hints: Mutex::default(),
         });
         let file = SeedFile::open(counted.clone()).unwrap();
@@ -1407,6 +1441,53 @@ mod unit_tests {
             );
             (locations.unwrap().unwrap(), chunks)
         })
+    }
+
+    /// The chunks at an end whose pages are apart read no byte twice, at least four such ends
+    /// arise among the ends of these queries, and the reads give the locations of the local file.
+    #[test]
+    fn apart_chunks_disjoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let (shard, file, counted, queries) = counted_shard(directory.path(), Some(14), 10);
+        let (mut apart, mut boundaries) = (0, 0);
+        for query in &queries {
+            let (locations, chunks) = located(&file, query, None);
+            let (local, _) = located(shard.seed_file(), query, None);
+            assert_eq!(locations, local);
+            lock(&counted.reads).clear();
+            let mut reads = Vec::new();
+            for chunk in &chunks {
+                let split = chunk.partition_point(|(seed, _)| !seed.overflow);
+                for (overflow, part) in [(false, &chunk[..split]), (true, &chunk[split..])] {
+                    let mut buckets: Vec<u32> = part.iter().map(|(seed, _)| seed.bucket).collect();
+                    buckets.dedup();
+                    match overflow {
+                        false => file.read_locator_buckets(&buckets, |_, _| Ok(())),
+                        true => file.read_overflow_locator_buckets(&buckets, |_, _| Ok(())),
+                    }
+                    .unwrap();
+                }
+                reads.push(std::mem::take(&mut *lock(&counted.reads)));
+            }
+            for (at, pair) in chunks.windows(2).enumerate() {
+                boundaries += 1;
+                let (last, next) = (pair[0][pair[0].len() - 1].0, pair[1][0].0);
+                if !pages_apart(&file, last, next) {
+                    continue;
+                }
+                apart += 1;
+                for (left, right) in reads[at]
+                    .iter()
+                    .flat_map(|l| reads[at + 1].iter().map(move |r| (l, r)))
+                {
+                    assert!(
+                        left.end <= right.start || right.end <= left.start,
+                        "{left:?} {right:?}"
+                    );
+                }
+            }
+        }
+        assert!(apart >= 4 && boundaries >= 8, "{apart} of {boundaries}");
     }
 
     /// Queries of one group hint each locator bucket once and read the same locations as alone.
