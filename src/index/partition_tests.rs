@@ -4,9 +4,90 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
-use crate::test_support::rng;
+use crate::seeds::reverse_complement;
+use crate::test_support::{random_bases, rng, with_substitutions};
 use rand::RngExt;
-use std::collections::BTreeSet;
+use rand::rngs::StdRng;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Every canonical k-mer hash of `sequences`, one entry, with its first window.
+fn brute_hashes(sequences: &[&[u8]]) -> (BTreeMap<u64, u32>, u64) {
+    let (mut hashes, mut offset, mut kmers) = (BTreeMap::new(), 0u64, 0u64);
+    for sequence in sequences {
+        let k = KEY_BASES as usize;
+        for start in 0..sequence.len().saturating_sub(k - 1) {
+            let word = &sequence[start..start + k];
+            if !word.iter().all(|&base| base_code(base).is_some()) {
+                continue;
+            }
+            let code = |bases: &[u8]| {
+                (bases.iter()).fold(0u64, |code, &base| {
+                    code << 2 | u64::from(base_code(base).unwrap())
+                })
+            };
+            let hash = mix_key(code(word).min(code(&reverse_complement(word))));
+            let window = ((offset + start as u64) >> WINDOW_BITS) as u32;
+            hashes.entry(hash).or_insert(window);
+            kmers += 1;
+        }
+        offset += sequence.len() as u64;
+    }
+    (hashes, kmers)
+}
+
+/// The profile of these records as one entry.
+fn profile_of(sequences: &[&[u8]], records: bool) -> Profile {
+    let mut profiler = Profiler::new(records);
+    for sequence in sequences {
+        profiler.add(sequence);
+    }
+    profiler.finish()
+}
+
+/// Profiles hold the bottom sketch and the witnesses of all canonical k-mers, ambiguous ones
+/// left out, and a digest that names, record order and strands do not change.
+#[test]
+fn profiles_hash_exact() {
+    let mut random = rng(0x9a01);
+    let mut first = random_bases(&mut random, 40_000);
+    first[1_000..1_010].copy_from_slice(b"NNNNNNNNNN");
+    let second = random_bases(&mut random, 9_000).to_ascii_lowercase();
+    for records in [false, true] {
+        let profile = profile_of(&[&first, &second], records);
+        let (hashes, kmers) = brute_hashes(&[&first, &second]);
+        let capacity = if records {
+            RECORD_HASHES
+        } else {
+            SAMPLE_HASHES
+        };
+        let bottom: Vec<u64> = hashes.keys().copied().take(capacity).collect();
+        assert_eq!(profile.sketch, bottom);
+        assert_eq!(
+            (profile.kmers, profile.bases, profile.contigs),
+            (kmers, 49_000, 2)
+        );
+        if records {
+            let witnesses: Vec<(u64, u32)> = (hashes.iter())
+                .filter(|&(&hash, _)| hash < WITNESS_LIMIT)
+                .map(|(&hash, &window)| (hash, window))
+                .collect();
+            let found: Vec<(u64, u32)> = (profile.witnesses.iter().copied())
+                .zip(profile.windows.iter().copied())
+                .collect();
+            assert_eq!(found, witnesses);
+        }
+    }
+    let digest = |sequences: &[&[u8]]| profile_of(sequences, false).digest;
+    let reversed = reverse_complement(&first);
+    assert_eq!(digest(&[&first, &second]), digest(&[&second, &reversed]));
+    assert_ne!(digest(&[&first, &second]), digest(&[&first]));
+    let short = profile_of(&[b"ACGTACGTACGTACGTACGTACGT"], true);
+    assert_eq!(
+        short.witnesses.len(),
+        1,
+        "a record without witnesses keeps one"
+    );
+}
 
 /// Inverted lists hold each key's owners once, ascending, whatever repeats an owner has.
 #[test]
@@ -33,6 +114,219 @@ fn inverted_runs_exact() {
         assert_eq!(owners, expected);
     }
     assert!(index.run(random.random()).is_empty());
+}
+
+/// Samples of eight communities: each draws most of its contigs from the genomes of its
+/// community, so samples of one community share much of their sequence.
+fn community_samples(random: &mut StdRng, samples: usize) -> Vec<Vec<Vec<u8>>> {
+    let communities: Vec<Vec<Vec<u8>>> = (0..8)
+        .map(|_| (0..6).map(|_| random_bases(random, 30_000)).collect())
+        .collect();
+    (0..samples)
+        .map(|_| {
+            let community = &communities[random.random_range(0..communities.len())];
+            let mut contigs = Vec::new();
+            for genome in community {
+                if random.random_range(0..3) > 0 {
+                    contigs.push(with_substitutions(random, genome, 0.99));
+                }
+            }
+            let novel = random.random_range(5_000..80_000);
+            contigs.push(random_bases(random, novel));
+            contigs
+        })
+        .collect()
+}
+
+/// Named records of one FASTA file, and the file name with its records.
+type Records = Vec<(String, Vec<u8>)>;
+type FastaFile = (String, Records);
+
+/// Writes each file under `directory` and returns their paths.
+fn write_files(directory: &Path, entries: &[FastaFile]) -> Vec<PathBuf> {
+    (entries.iter())
+        .map(|(file, records)| {
+            let mut text = Vec::new();
+            for (name, bases) in records {
+                text.extend(format!(">{name} sample\n").bytes());
+                text.extend_from_slice(bases);
+                text.push(b'\n');
+            }
+            let path = directory.join(file);
+            std::fs::write(&path, text).unwrap();
+            path
+        })
+        .collect()
+}
+
+/// A random permutation of `0..count`.
+fn shuffled(random: &mut StdRng, count: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..count).collect();
+    for at in (1..count).rev() {
+        order.swap(at, random.random_range(0..=at));
+    }
+    order
+}
+
+/// The content of each planned shard, as the ids that `content` gives each entry's source.
+fn shard_contents(plan: &Partition, content: impl Fn(&Source) -> usize) -> Vec<Vec<usize>> {
+    let mut shards = vec![Vec::new(); plan.summary.shards];
+    for entry in &plan.entries {
+        shards[entry.shard].push(content(&entry.source));
+    }
+    shards
+}
+
+/// Plans depend on sequences alone: shuffled input files under other names, or shuffled records
+/// under other names, give the same groups in the same order and the same cuts.
+#[test]
+fn shuffled_names_invariant() {
+    let mut random = rng(0x9a03);
+    let directory = tempfile::tempdir().unwrap();
+    let samples = community_samples(&mut random, 36);
+    let options = PartitionOptions {
+        records: false,
+        split: PartitionSplit::Shards(4),
+        threads: 2,
+    };
+    let mut planned = Vec::new();
+    for (run, prefix) in ["sample", "renamed"].into_iter().enumerate() {
+        let order = match run {
+            0 => (0..samples.len()).collect(),
+            _ => shuffled(&mut random, samples.len()),
+        };
+        let entries: Vec<FastaFile> = (order.iter())
+            .map(|&content| {
+                let file = format!("{prefix}{}.fa", random.random::<u32>());
+                let records = (samples[content].iter().enumerate())
+                    .map(|(at, bases)| (format!("{prefix}{content}_{at}"), bases.clone()))
+                    .collect();
+                (file, records)
+            })
+            .collect();
+        let paths = write_files(directory.path(), &entries);
+        let plan = partition(&paths, &options).unwrap();
+        assert!(plan.summary.edges > 0 && plan.summary.groups < samples.len());
+        planned.push(shard_contents(&plan, |source| order[source.file]));
+        let output = directory.path().join(format!("plan{run}"));
+        plan.write(&output).unwrap();
+        let listed = std::fs::read_to_string(output.join("shard-000.list")).unwrap();
+        assert_eq!(listed.lines().count(), plan.summary.per_shard[0].entries);
+        assert!(output.join("partition.json").exists());
+        assert!(plan.write(&output).is_err(), "an existing plan stays");
+    }
+    assert_eq!(planned[0], planned[1]);
+    let records: Records = (samples.iter().flatten().enumerate())
+        .map(|(at, bases)| (format!("record{at}"), bases.clone()))
+        .collect();
+    let options = PartitionOptions {
+        records: true,
+        ..options
+    };
+    let mut assigned = Vec::new();
+    for run in 0..2 {
+        let order = match run {
+            0 => (0..records.len()).collect(),
+            _ => shuffled(&mut random, records.len()),
+        };
+        let renamed: Records = (order.iter())
+            .map(|&content| {
+                (
+                    format!("x{run}_{}", random.random::<u16>()),
+                    records[content].1.clone(),
+                )
+            })
+            .collect();
+        let paths = write_files(directory.path(), &[(format!("all{run}.fa"), renamed)]);
+        let plan = partition(&paths, &options).unwrap();
+        assigned.push(shard_contents(&plan, |source| order[source.record]));
+    }
+    assert_eq!(assigned[0], assigned[1]);
+}
+
+/// Plasmids of 50 to 200 kb with random backbones, and cassettes of 2 to 10 kb that each sit in
+/// three or four of them, some reversed: the plasmids and the carriers of each cassette.
+fn mosaic_plasmids(random: &mut StdRng, plasmids: usize) -> (Vec<Vec<u8>>, Vec<Vec<usize>>) {
+    let mut sequences: Vec<Vec<u8>> = (0..plasmids)
+        .map(|_| {
+            let length = random.random_range(50_000..200_000);
+            random_bases(random, length)
+        })
+        .collect();
+    let mut families = Vec::new();
+    let mut free: Vec<usize> = shuffled(random, plasmids);
+    while free.len() >= 4 && families.len() < plasmids / 5 {
+        let length = random.random_range(2_000..10_000);
+        let cassette = random_bases(random, length);
+        let carriers: Vec<usize> = free.split_off(free.len() - random.random_range(3..=4));
+        for &carrier in &carriers {
+            let copy = match random.random_range(0..2) {
+                0 => reverse_complement(&cassette),
+                _ => cassette.clone(),
+            };
+            let at = random.random_range(0..sequences[carrier].len());
+            sequences[carrier].splice(at..at, copy);
+        }
+        families.push(carriers);
+    }
+    (sequences, families)
+}
+
+/// Whether the carriers of a family lie within one stretch of the order no longer than the
+/// family and one entry more.
+fn together(place: &[usize], family: &[usize]) -> bool {
+    let spots: Vec<usize> = family.iter().map(|&entry| place[entry]).collect();
+    let span = spots.iter().max().unwrap() - spots.iter().min().unwrap();
+    span <= family.len()
+}
+
+/// Carriers of a cassette of 2 to 10 kb inside plasmids of 50 to 200 kb lie side by side in the
+/// plan, though their whole-plasmid sketches barely overlap.
+#[test]
+fn cassettes_sit_together() {
+    let mut random = rng(0x9a04);
+    let (sequences, families) = mosaic_plasmids(&mut random, 120);
+    let profiles: Vec<Profile> = (sequences.par_iter())
+        .map(|sequence| profile_of(&[sequence], true))
+        .collect();
+    let plan = plan_profiles(&profiles, true, PartitionSplit::Shards(3)).unwrap();
+    let mut place = vec![0usize; profiles.len()];
+    for (at, &entry) in plan.order.iter().enumerate() {
+        place[entry as usize] = at;
+    }
+    let near = families
+        .iter()
+        .filter(|family| together(&place, family))
+        .count();
+    let input: Vec<usize> = (0..profiles.len()).collect();
+    let near_input = families
+        .iter()
+        .filter(|family| together(&input, family))
+        .count();
+    eprintln!(
+        "cassette families side by side: {near} of {} planned, {near_input} in input order, {} \
+         edges",
+        families.len(),
+        plan.edges
+    );
+    assert!(
+        near * 10 >= families.len() * 9,
+        "{near} of {}",
+        families.len()
+    );
+    let shard_of = |entry: usize| {
+        plan.shards
+            .iter()
+            .position(|range| range.contains(&place[entry]))
+    };
+    let split = (families.iter())
+        .filter(|family| {
+            family
+                .iter()
+                .any(|&entry| shard_of(entry) != shard_of(family[0]))
+        })
+        .count();
+    assert!(split <= 2, "{split} families split over shards");
 }
 
 /// Gut-like small samples and soil-like large samples with denser seeds, in two blocks: the cut
@@ -117,6 +411,26 @@ fn cut_prefers_weak() {
         let ranges = balanced_cut(&loads, &links, 2, [u64::MAX; 2]);
         assert_eq!(ranges, [0..expected, expected..40], "weak link at {weak}");
     }
+}
+
+/// A byte cap bounds every shard but the one of a larger entry, with as few shards as it takes.
+#[test]
+fn byte_cap_holds() {
+    let mut random = rng(0x9a07);
+    let mut loads: Vec<Load> = (0..200)
+        .map(|_| [random.random_range(1..1_000), random.random_range(1..1_000)])
+        .collect();
+    loads[77] = [9_000, 10];
+    let cap = 5_000;
+    let shards = greedy_shards(&loads, cap);
+    let ranges = balanced_cut(&loads, &vec![0; loads.len()], shards, [cap, u64::MAX]);
+    assert_eq!(ranges.len(), shards);
+    for range in ranges {
+        let bytes: u64 = loads[range.clone()].iter().map(|load| load[0]).sum();
+        assert!(bytes <= cap || range == (77..78), "{range:?} holds {bytes}");
+    }
+    let total: u64 = loads.iter().map(|load| load[0]).sum();
+    assert!(shards as u64 <= total.div_ceil(cap) + 2);
 }
 
 /// Grown groups keep within their caps, start fresh where no link leads on, and place every
