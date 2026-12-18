@@ -259,34 +259,54 @@ pub(crate) fn encode_color_offsets(lengths: impl ExactSizeIterator<Item = usize>
     out
 }
 
-/// Decodes a directory pair (32 bytes at `block * 16`) into `(base_offset, block_start, block_end)`.
+/// One block of the offset directory: the stream offset where its sets start, its stored bytes
+/// in the section, and the stream offset where the next block, or the end, starts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OffsetBlock {
+    pub base: u64,
+    pub stored: Range<u64>,
+    pub end: u64,
+}
+
+/// Decodes the directory pair of `block` of `blocks` (32 bytes at `block * 16`), checked alike
+/// for every reader: offsets start at zero and ascend, and the sentinel after the last block
+/// closes both the stream and the section.
 pub(crate) fn decode_dir_pair(
     bytes: &[u8],
+    (block, blocks): (usize, usize),
     section_bytes: u64,
     total_data_bytes: u64,
     dir_bytes: u64,
-) -> Result<(u64, u64, u64), IndexError> {
+) -> Result<OffsetBlock, IndexError> {
     let damaged = || IndexError::format("color set offsets");
-    let base_offset = u64_at(bytes, 0).ok_or_else(damaged)?;
-    let block_start = u64_at(bytes, 8).ok_or_else(damaged)?;
-    let next_start = u64_at(bytes, 24).ok_or_else(damaged)?;
-    if base_offset > total_data_bytes
-        || block_start < dir_bytes
-        || block_start >= next_start
+    let word = |at: usize| u64_at(bytes, at).ok_or_else(damaged);
+    let (base, start, end, next_start) = (word(0)?, word(8)?, word(16)?, word(24)?);
+    let first = block == 0 && (base != 0 || start != dir_bytes);
+    let last = block + 1 == blocks && (end != total_data_bytes || next_start != section_bytes);
+    if block >= blocks
+        || first
+        || last
+        || base > end
+        || end > total_data_bytes
+        || start < dir_bytes
+        || start >= next_start
         || next_start > section_bytes
     {
         return Err(damaged());
     }
-    Ok((base_offset, block_start, next_start))
+    Ok(OffsetBlock {
+        base,
+        stored: start..next_start,
+        end,
+    })
 }
 
 /// Decodes one Elias-Fano block of `count` (`1..=EF_BLOCK`) multi-entry color sets into `out`,
-/// producing `count + 1` ascending byte offsets starting at `base_offset`.
+/// producing `count + 1` ascending byte offsets from `block.base` to exactly `block.end`.
 pub(crate) fn decode_ef_block(
     bytes: &[u8],
-    base_offset: u64,
+    block: &OffsetBlock,
     count: usize,
-    total_data_bytes: u64,
     out: &mut Vec<u64>,
 ) -> Result<(), IndexError> {
     let damaged = || IndexError::format("color set offsets");
@@ -331,23 +351,28 @@ pub(crate) fn decode_ef_block(
     }
     out.clear();
     out.reserve(count + 1);
-    out.push(base_offset);
-    let mut prev = base_offset;
+    out.push(block.base);
+    let mut prev = block.base;
     for (index, &high) in highs[..count].iter().enumerate() {
         let low = read_bits(
             payload,
             bit_pos + (index as u64) * u64::from(low_bits),
             low_bits,
         );
-        let rel = (high << low_bits) | low;
-        let abs = base_offset
+        // High bits shifted past 64 bits are damage, not a wrapped offset.
+        let rel = (high.checked_mul(1 << low_bits)).ok_or_else(damaged)? | low;
+        let abs = block
+            .base
             .checked_add(rel)
-            .filter(|&v| v >= prev && v <= total_data_bytes)
+            .filter(|&v| v >= prev && v <= block.end)
             .ok_or_else(damaged)?;
         out.push(abs);
         prev = abs;
     }
-    Ok(())
+    match prev == block.end {
+        true => Ok(()),
+        false => Err(damaged()),
+    }
 }
 
 #[cfg(test)]
@@ -389,18 +414,12 @@ mod tests {
             let mut decoded = Vec::new();
             for block in 0..blocks {
                 let at = block * EF_DIR_ENTRY_BYTES as usize;
-                let (base, start, end) =
-                    decode_dir_pair(&encoded[at..at + 32], encoded.len() as u64, total_data, dir)
-                        .unwrap();
+                let pair = &encoded[at..at + 32];
+                let size = encoded.len() as u64;
+                let entry = decode_dir_pair(pair, (block, blocks), size, total_data, dir).unwrap();
                 let count = (lengths.len() - block * EF_BLOCK).min(EF_BLOCK);
-                decode_ef_block(
-                    &encoded[start as usize..end as usize],
-                    base,
-                    count,
-                    total_data,
-                    &mut decoded,
-                )
-                .unwrap();
+                let stored = entry.stored.start as usize..entry.stored.end as usize;
+                decode_ef_block(&encoded[stored], &entry, count, &mut decoded).unwrap();
                 assert_eq!(decoded.len(), count + 1);
                 for (slot, &len) in lengths[block * EF_BLOCK..block * EF_BLOCK + count]
                     .iter()
@@ -519,31 +538,74 @@ mod tests {
     #[test]
     fn damaged_elias_fano_refused() {
         let encoded = encode_color_offsets([10, 20, 30].into_iter());
-        let dir = directory_bytes(3);
-        let (base, start, end) =
-            decode_dir_pair(&encoded[..32], encoded.len() as u64, 60, dir).unwrap();
+        let (dir, size) = (directory_bytes(3), encoded.len() as u64);
+        let entry = decode_dir_pair(&encoded[..32], (0, 1), size, 60, dir).unwrap();
+        let stored = entry.stored.start as usize..entry.stored.end as usize;
         let mut out = Vec::new();
-        assert!(decode_ef_block(&[], base, 3, 60, &mut out).is_err());
-        assert!(
-            decode_ef_block(
-                &encoded[start as usize..end as usize - 1],
-                base,
-                3,
-                60,
-                &mut out
-            )
-            .is_err()
-        );
-        assert!(decode_dir_pair(&encoded[..32], encoded.len() as u64, 59, dir).is_ok());
-        assert!(
-            decode_ef_block(
-                &encoded[start as usize..end as usize],
-                base,
-                3,
-                59,
-                &mut out
-            )
-            .is_err()
-        );
+        assert!(decode_ef_block(&[], &entry, 3, &mut out).is_err());
+        let cut = stored.start..stored.end - 1;
+        assert!(decode_ef_block(&encoded[cut], &entry, 3, &mut out).is_err());
+        // The sentinel closes the stream and the section exactly, and only after the last block.
+        assert!(decode_dir_pair(&encoded[..32], (0, 1), size, 59, dir).is_err());
+        assert!(decode_dir_pair(&encoded[..32], (0, 1), size + 1, 60, dir).is_err());
+        assert!(decode_dir_pair(&encoded[..32], (0, 2), size, 60, dir).is_ok());
+        assert!(decode_dir_pair(&encoded[..32], (1, 1), size, 60, dir).is_err());
+        // Offsets end at the next base: one short or one past fails.
+        for end in [59, 61] {
+            let short = OffsetBlock {
+                end,
+                ..entry.clone()
+            };
+            assert!(decode_ef_block(&encoded[stored.clone()], &short, 3, &mut out).is_err());
+        }
+        // High bits that a shift by the low width pushes past 64 bits do not wrap: one set in
+        // group 256 with 56 low bits of 7.
+        let mut block = vec![56u8];
+        let mut bits = vec![false; 256];
+        bits.push(true);
+        bits.extend((0..56).map(|at| (7u64 >> at) & 1 == 1));
+        block.extend(bits.chunks(8).map(|byte| {
+            (byte.iter().enumerate()).fold(0u8, |acc, (at, &bit)| acc | u8::from(bit) << at)
+        }));
+        let wrapped = OffsetBlock {
+            base: 0,
+            stored: 0..block.len() as u64,
+            end: 7,
+        };
+        assert!(decode_ef_block(&block, &wrapped, 1, &mut out).is_err());
+        let wide = OffsetBlock {
+            end: u64::MAX,
+            ..wrapped
+        };
+        assert!(decode_ef_block(&block, &wide, 1, &mut out).is_err());
+    }
+
+    /// Bases of later blocks that disagree with the end of the block before fail both the
+    /// block before and the block itself, so no reader takes another stream offset.
+    #[test]
+    fn blocks_chain_exactly() {
+        let lengths: Vec<usize> = (0..600).map(|at| 2 + at % 13).collect();
+        let total: u64 = lengths.iter().map(|&l| l as u64).sum();
+        let encoded = encode_color_offsets(lengths.iter().copied());
+        let (dir, size, blocks) = (directory_bytes(600), encoded.len() as u64, 3);
+        let decode = |encoded: &[u8], block: usize| {
+            let at = block * EF_DIR_ENTRY_BYTES as usize;
+            let entry = decode_dir_pair(&encoded[at..at + 32], (block, blocks), size, total, dir)?;
+            let count = (600 - block * EF_BLOCK).min(EF_BLOCK);
+            let stored = entry.stored.start as usize..entry.stored.end as usize;
+            decode_ef_block(&encoded[stored], &entry, count, &mut Vec::new())
+        };
+        assert!((0..blocks).all(|block| decode(&encoded, block).is_ok()));
+        let base = EF_DIR_ENTRY_BYTES as usize;
+        for change in [-1i64, 1] {
+            let mut moved = encoded.clone();
+            let value = u64_at(&moved, base)
+                .unwrap()
+                .checked_add_signed(change)
+                .unwrap();
+            moved[base..base + 8].copy_from_slice(&value.to_le_bytes());
+            assert!(decode(&moved, 0).is_err() && decode(&moved, 1).is_err());
+            assert!(decode(&moved, 2).is_ok());
+        }
     }
 }

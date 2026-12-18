@@ -2007,24 +2007,21 @@ impl SeedFile {
             Vec::new()
         };
         let mut decoded_block = Vec::with_capacity(EF_BLOCK + 1);
+        // Each block starts where the one before ends, so dropping its base loses nothing.
         for block in 0..blocks {
             let dir_at = block * EF_DIR_ENTRY_BYTES as usize;
-            let (base_offset, b_start, b_end) = decode_dir_pair(
+            let entry = decode_dir_pair(
                 sec3_bytes
                     .get(dir_at..dir_at + 2 * EF_DIR_ENTRY_BYTES as usize)
                     .ok_or_else(|| IndexError::format("color set offsets"))?,
+                (block, blocks),
                 sec3_len as u64,
                 sec4_len as u64,
                 dir_bytes,
             )?;
             let count = (multi - block * EF_BLOCK).min(EF_BLOCK);
-            decode_ef_block(
-                &sec3_bytes[b_start as usize..b_end as usize],
-                base_offset,
-                count,
-                sec4_len as u64,
-                &mut decoded_block,
-            )?;
+            let stored = entry.stored.start as usize..entry.stored.end as usize;
+            decode_ef_block(&sec3_bytes[stored], &entry, count, &mut decoded_block)?;
             if use_u32 {
                 off32.extend(decoded_block[1..].iter().map(|&v| v as u32));
             } else {
@@ -2272,6 +2269,7 @@ impl SeedFile {
         let sec3_len = sec3.end - sec3.start;
         let sec4_len = self.color_blocks.bytes();
         let dir_bytes = directory_bytes(self.multi_color_sets);
+        let all_blocks = (self.multi_color_sets as usize).div_ceil(EF_BLOCK);
         let dir_ranges: Vec<Range<u64>> = blocks
             .iter()
             .map(|&block| {
@@ -2287,14 +2285,17 @@ impl SeedFile {
             None,
             "color set offsets",
             true,
-            |_, bytes| {
-                dir_entries.push(decode_dir_pair(bytes, sec3_len, sec4_len, dir_bytes)?);
+            |index, bytes| {
+                let block = (blocks[index] as usize, all_blocks);
+                dir_entries.push(decode_dir_pair(
+                    bytes, block, sec3_len, sec4_len, dir_bytes,
+                )?);
                 Ok(())
             },
         )?;
         let block_ranges: Vec<Range<u64>> = dir_entries
             .iter()
-            .map(|&(_, start, end)| sec3.start + start..sec3.start + end)
+            .map(|entry| sec3.start + entry.stored.start..sec3.start + entry.stored.end)
             .collect();
         if block_ranges.windows(2).any(|w| w[0].start > w[1].start) {
             return Err(IndexError::format("color set offset blocks out of order"));
@@ -2311,10 +2312,9 @@ impl SeedFile {
             true,
             |block_idx, bytes| {
                 let block = blocks[block_idx];
-                let base_offset = dir_entries[block_idx].0;
                 let count =
                     (self.multi_color_sets - block * EF_BLOCK as u64).min(EF_BLOCK as u64) as usize;
-                decode_ef_block(bytes, base_offset, count, sec4_len, &mut decoded_block)?;
+                decode_ef_block(bytes, &dir_entries[block_idx], count, &mut decoded_block)?;
                 while let Some(&id) = multis.get(cursor) {
                     let multi_idx = u64::from(id.0) - self.entries;
                     if multi_idx / EF_BLOCK as u64 != block {
@@ -4630,6 +4630,55 @@ mod tests {
             assert_eq!(read.entries, expected.entries);
         }
         assert!(local.pinned_colors.get().is_none());
+    }
+
+    /// A color offset directory whose page checksums hold but whose bases disagree with the
+    /// stream fails alike when all offsets are decoded at once and when one block is read.
+    #[test]
+    fn offsets_fail_alike() {
+        use crate::test_support::{random_bases, rng, test_shard};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut random = rng(36);
+        let mut entries = vec![Vec::new(); 18];
+        for index in 1..entries.len() {
+            let shared = random_bases(&mut random, 600);
+            entries[0].push(shared.clone());
+            entries[index].push(shared);
+        }
+        let shard = test_shard(directory.path(), &entries);
+        let local = shard.seed_file();
+        let mut bytes = vec![0; local.source.size() as usize];
+        local.source.read_exact_at(0, &mut bytes).unwrap();
+        let section = local.sections[3].start as usize..local.sections[3].end as usize;
+        let total = local.color_blocks.bytes();
+        let ids: Vec<ColorSetId> = (18..34).map(ColorSetId).collect();
+        // Opens `bytes` with page checksums of their offsets section, so only structure fails.
+        let views = |bytes: Vec<u8>| {
+            let mut file = SeedFile::open(Arc::new(bytes.clone())).unwrap();
+            let bits = file.offsets_pages.page_bits;
+            let offsets = &bytes[section.clone()];
+            let crcs = offsets.chunks(1 << bits).map(crc32fast::hash).collect();
+            file.offsets_pages = VerifiedSection::new(bits, crcs);
+            let eager = file.decode_offsets(offsets, total as usize).map(|_| ());
+            let lazy = file.read_color_sets(ids.iter().copied()).map(|_| ());
+            (
+                eager.map_err(|e| e.to_string()),
+                lazy.map_err(|e| e.to_string()),
+            )
+        };
+        assert_eq!(views(bytes.clone()), (Ok(()), Ok(())));
+        // The sentinel base short of or past the stream, and a first base past zero.
+        for (at, value) in [(16, total - 1), (16, total + 1), (0, 1)] {
+            let mut changed = bytes.clone();
+            let place = section.start + at;
+            changed[place..place + 8].copy_from_slice(&value.to_le_bytes());
+            let (eager, lazy) = views(changed);
+            assert!(
+                eager.is_err() && eager == lazy,
+                "{at} {value}: {eager:?} {lazy:?}"
+            );
+        }
     }
 
     #[test]
