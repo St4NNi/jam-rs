@@ -21,6 +21,10 @@ enum Fixture {
     Samples,
     /// Isolates of one species, fragmented and reoriented, as in ATB.
     Isolates,
+    /// Many more isolates of one smaller species, as in a large ATB shard.
+    Clones,
+    /// Longitudinal samples of a few hosts that keep their strains, as in a SPIRE gut cohort.
+    Cohort,
 }
 
 impl Fixture {
@@ -29,6 +33,8 @@ impl Fixture {
             Self::Plasmids => "plasmids",
             Self::Samples => "samples",
             Self::Isolates => "isolates",
+            Self::Clones => "clones",
+            Self::Cohort => "cohort",
         }
     }
 
@@ -37,7 +43,9 @@ impl Fixture {
         match self {
             Self::Plasmids => plasmid_entries(&mut draws),
             Self::Samples => sample_entries(&mut draws),
-            Self::Isolates => isolate_entries(&mut draws),
+            Self::Isolates => isolate_entries(&mut draws, 40, 1_500_000),
+            Self::Clones => isolate_entries(&mut draws, 240, 400_000),
+            Self::Cohort => cohort_entries(&mut draws),
         }
     }
 }
@@ -128,15 +136,15 @@ fn sample_entries(draws: &mut StdRng) -> Vec<Vec<Vec<u8>>> {
         .collect()
 }
 
-fn isolate_entries(draws: &mut StdRng) -> Vec<Vec<Vec<u8>>> {
-    let ancestor = random_bases(draws, 1_500_000);
+fn isolate_entries(draws: &mut StdRng, count: usize, length: usize) -> Vec<Vec<Vec<u8>>> {
+    let ancestor = random_bases(draws, length);
     let accessory: Vec<Vec<u8>> = (0..30)
         .map(|_| {
             let length = spread_length(draws, 5_000, 40_000);
             random_bases(draws, length)
         })
         .collect();
-    (0..40)
+    (0..count)
         .map(|_| {
             let identity = draws.random_range(0.998..0.9999);
             let mut genome = with_substitutions(draws, &ancestor, identity);
@@ -157,6 +165,56 @@ fn isolate_entries(draws: &mut StdRng) -> Vec<Vec<Vec<u8>>> {
                 at += length;
             }
             contigs.sort_by_key(|contig| std::cmp::Reverse(contig.len()));
+            contigs
+        })
+        .collect()
+}
+
+/// Contigs of `genome` in pieces of 1 to 60 kbp, each kept at `keep` and reoriented at random.
+fn assembled(draws: &mut StdRng, genome: &[u8], keep: f64, contigs: &mut Vec<Vec<u8>>) {
+    let mut at = 0;
+    while at < genome.len() {
+        let length = spread_length(draws, 1_000, 60_000).min(genome.len() - at);
+        if draws.random_bool(keep) {
+            let contig = &genome[at..at + length];
+            contigs.push(match draws.random_bool(0.5) {
+                true => reverse_complement(contig),
+                false => contig.to_vec(),
+            });
+        }
+        at += length + draws.random_range(0..2_000);
+    }
+}
+
+fn cohort_entries(draws: &mut StdRng) -> Vec<Vec<Vec<u8>>> {
+    let species: Vec<Vec<u8>> = (0..60).map(|_| random_bases(draws, 200_000)).collect();
+    let hosts: Vec<Vec<Vec<u8>>> = (0..8)
+        .map(|_| {
+            (0..12)
+                .map(|_| {
+                    let genome = &species[skewed_pick(draws, species.len())];
+                    let identity = draws.random_range(0.97..0.995);
+                    with_substitutions(draws, genome, identity)
+                })
+                .collect()
+        })
+        .collect();
+    (0..48)
+        .map(|sample| {
+            let mut contigs = Vec::new();
+            for strain in &hosts[sample % hosts.len()] {
+                if draws.random_bool(0.8) {
+                    let drifted = with_substitutions(draws, strain, 0.9995);
+                    assembled(draws, &drifted, 0.6, &mut contigs);
+                }
+            }
+            let mut novel = contigs.iter().map(Vec::len).sum::<usize>() * 2 / 5;
+            while novel > 1_000 {
+                let length = spread_length(draws, 1_000, 30_000).min(novel);
+                contigs.push(random_bases(draws, length));
+                novel -= length;
+            }
+            contigs.sort_by_key(|contig| std::cmp::Reverse(contig.len() / 4_096));
             contigs
         })
         .collect()
@@ -753,6 +811,252 @@ fn audit_speed() {
             let encoded = encode_tier(&contents, check_bits);
             let tier = if overflow { "overflow" } else { "main" };
             bench_tier(&format!("{} {tier}", fixture.name()), &contents, &encoded);
+        }
+    }
+}
+
+/// The table bytes of one posting: its pair count, the length of each list, then its bins as
+/// `push_deltas` codes them, all as varints.
+fn posting_bytes(lists: &[Vec<u32>], out: &mut Vec<u8>) {
+    let mut buffer = [0u8; 5];
+    let mut push = |out: &mut Vec<u8>, value: u32| {
+        let used = value.encode_var(&mut buffer);
+        out.extend_from_slice(&buffer[..used]);
+    };
+    out.clear();
+    push(out, lists.len() as u32);
+    for list in lists {
+        push(out, list.len() as u32);
+    }
+    let (mut values, mut before) = (Vec::new(), None);
+    for list in lists {
+        push_deltas(list, before, &mut values);
+        before = Some(list.as_slice());
+    }
+    for value in values {
+        push(out, value);
+    }
+}
+
+/// Stored bytes of `stream` in blocks of `block` bytes, each zstd-3 when that saves a sixteenth.
+fn block_bytes(stream: &[u8], block: usize, compress: bool) -> u64 {
+    let mut total = 0u64;
+    for piece in stream.chunks(block) {
+        let size = match compress {
+            true => zstd::bulk::compress(piece, 3).unwrap().len(),
+            false => piece.len(),
+        };
+        total += size.min(piece.len()) as u64 + 8;
+    }
+    total
+}
+
+/// Bytes of a pilot layout of one bucket: simple seeds and their bins as now, a flag per other
+/// seed, the table ids of the referenced ones at one width, and the plain bucket of the rest.
+fn referencing_bytes(lists: &[Vec<Vec<u32>>], ids: &[Option<u32>]) -> u64 {
+    let simple = |pairs: &Vec<Vec<u32>>| pairs.len() == 1 && pairs[0].len() == 1;
+    let bins: Vec<u32> = (lists.iter().filter(|p| simple(p)))
+        .map(|p| p[0][0])
+        .collect();
+    let others = lists.len() - bins.len();
+    let referenced: Vec<u32> = ids.iter().flatten().copied().collect();
+    let inline: Vec<Vec<Vec<u32>>> = (lists.iter().zip(ids))
+        .filter(|(pairs, id)| !simple(pairs) && id.is_none())
+        .map(|(pairs, _)| pairs.clone())
+        .collect();
+    let mut bits = lists.len() as u64 + width_bits(&bins) + others as u64;
+    let mut bytes = 8u64;
+    if !referenced.is_empty() {
+        bytes += 4;
+        bits += width_bits(&referenced);
+    }
+    if !inline.is_empty() {
+        let content = Content {
+            seeds: Vec::new(),
+            lists: inline,
+        };
+        let (seed_pairs, pair_locations, values) = content.flat();
+        let (mut out, mut scratch) = (Vec::new(), Vec::new());
+        encode_locator_bucket(
+            &seed_pairs,
+            &pair_locations,
+            &values,
+            &[],
+            &mut out,
+            &mut scratch,
+        );
+        bytes += out.len() as u64;
+    }
+    bytes + bits.div_ceil(8)
+}
+
+/// Global repeats of the postings of seeds that are not simple, and the projected bytes of
+/// deduplicating them into a table, for one tier.
+fn audit_tier_postings(name: &str, contents: &[Content]) {
+    let simple = |pairs: &Vec<Vec<u32>>| pairs.len() == 1 && pairs[0].len() == 1;
+    let mut counts: crate::FastMap<Vec<u8>, (u64, u32)> = crate::FastMap::default();
+    let mut key = Vec::new();
+    let (mut seeds, mut others, mut simple_seeds) = (0u64, 0u64, 0u64);
+    let mut by_pairs = [0u64; 6];
+    for content in contents {
+        for pairs in &content.lists {
+            seeds += 1;
+            if simple(pairs) {
+                simple_seeds += 1;
+                continue;
+            }
+            others += 1;
+            by_pairs[pairs.len().min(5)] += 1;
+            posting_bytes(pairs, &mut key);
+            let next = counts.len() as u32;
+            counts.entry(key.clone()).or_insert((0, next)).0 += 1;
+        }
+    }
+    let mut current = 0u64;
+    let mut scratch = Vec::new();
+    for content in contents.iter().filter(|content| !content.lists.is_empty()) {
+        let (seed_pairs, pair_locations, values) = content.flat();
+        let mut out = Vec::new();
+        encode_locator_bucket(
+            &seed_pairs,
+            &pair_locations,
+            &values,
+            &[],
+            &mut out,
+            &mut scratch,
+        );
+        current += out.len() as u64;
+    }
+    let repeated: u64 = counts
+        .values()
+        .filter(|(count, _)| *count >= 2)
+        .map(|c| c.0)
+        .sum();
+    let mut histogram = [0u64; 8];
+    for &(count, _) in counts.values() {
+        histogram[(64 - count.leading_zeros() as usize).min(7)] += count;
+    }
+    println!(
+        "{name}: seeds {seeds} simple {simple_seeds} other {others} distinct postings {} \
+         repeated seeds {:.1}% of others; locators now {current} B",
+        counts.len(),
+        100.0 * repeated as f64 / others.max(1) as f64
+    );
+    println!(
+        "  others by pairs 1..5+: {:?}; seeds by posting count 1,2-3,4-7,..: {:?}",
+        &by_pairs[1..],
+        &histogram[1..]
+    );
+    let decoded: crate::FastMap<&Vec<u8>, Vec<Vec<u32>>> = crate::FastMap::default();
+    let _ = decoded;
+    let mut lists_of: crate::FastMap<Vec<u8>, Vec<Vec<u32>>> = crate::FastMap::default();
+    for content in contents {
+        for pairs in content.lists.iter().filter(|pairs| !simple(pairs)) {
+            posting_bytes(pairs, &mut key);
+            lists_of.entry(key.clone()).or_insert_with(|| pairs.clone());
+        }
+    }
+    for (least, large) in [(1u64, 0usize), (2, 0), (2, 16), (2, 32), (3, 0), (8, 0)] {
+        let mut admitted: Vec<(&Vec<u8>, u64, u32)> = (counts.iter())
+            .filter(|(bytes, (count, _))| *count >= least || large > 0 && bytes.len() >= large)
+            .map(|(bytes, &(count, first))| (bytes, count, first))
+            .collect();
+        let orders = ["frequency", "content", "numeric"];
+        for order in orders {
+            match order {
+                "frequency" => admitted.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0))),
+                "content" => admitted.sort_by(|a, b| a.0.cmp(b.0)),
+                _ => admitted.sort_by(|a, b| {
+                    let (x, y) = (&lists_of[a.0], &lists_of[b.0]);
+                    x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+                }),
+            }
+            let ids: crate::FastMap<&Vec<u8>, u32> = (admitted.iter().enumerate())
+                .map(|(id, item)| (item.0, id as u32))
+                .collect();
+            let stream: Vec<u8> = admitted
+                .iter()
+                .flat_map(|item| item.0.iter().copied())
+                .collect();
+            let sets = admitted.len() as u64;
+            let mean = stream.len() as u64 / sets.max(1);
+            let offsets = (sets * (2 + u64::from(64 - mean.leading_zeros()))).div_ceil(8)
+                + 16 * sets.div_ceil(256);
+            let zstd =
+                [4usize << 10, 16 << 10, 64 << 10].map(|size| block_bytes(&stream, size, true));
+            let raw = block_bytes(&stream, 16 << 10, false);
+            let mut buckets = 0u64;
+            for content in contents.iter().filter(|content| !content.lists.is_empty()) {
+                let bucket_ids: Vec<Option<u32>> = (content.lists.iter())
+                    .map(|pairs| {
+                        if simple(pairs) {
+                            return None;
+                        }
+                        posting_bytes(pairs, &mut key);
+                        ids.get(&key).copied()
+                    })
+                    .collect();
+                let (seed_pairs, pair_locations, values) = content.flat();
+                let mut out = Vec::new();
+                encode_locator_bucket(
+                    &seed_pairs,
+                    &pair_locations,
+                    &values,
+                    &[],
+                    &mut out,
+                    &mut scratch,
+                );
+                let referencing = referencing_bytes(&content.lists, &bucket_ids);
+                buckets += referencing.min(out.len() as u64);
+            }
+            let share = |bytes: u64| 100.0 * (bytes as f64 / current.max(1) as f64 - 1.0);
+            println!(
+                "  >={least}|{large}B {order}: sets {sets} stream {} B zstd4/16/64K {:?} raw {raw} \
+                 offsets {offsets} buckets {buckets}; total zstd4 {:+.2}% zstd16 {:+.2}% \
+                 zstd64 {:+.2}% raw {:+.2}%",
+                stream.len(),
+                zstd,
+                share(buckets + zstd[0] + offsets),
+                share(buckets + zstd[1] + offsets),
+                share(buckets + zstd[2] + offsets),
+                share(buckets + raw + offsets)
+            );
+        }
+    }
+}
+
+/// Prints global repeats of locator postings and projected table bytes on each synthetic shard;
+/// run with `--ignored --nocapture`.
+#[test]
+#[ignore = "builds synthetic shards and audits their postings"]
+fn audit_postings() {
+    let all = [
+        Fixture::Plasmids,
+        Fixture::Samples,
+        Fixture::Isolates,
+        Fixture::Clones,
+        Fixture::Cohort,
+    ];
+    for fixture in all {
+        let (shard, path) = fixture_shard(fixture);
+        let file = shard.seed_file();
+        let total = std::fs::metadata(&path).unwrap().len();
+        let locators: u64 = (6..9)
+            .map(|index| {
+                let range = file.section_range(index);
+                range.end - range.start
+            })
+            .sum();
+        println!(
+            "== {} file {total} B locator part {locators} B",
+            fixture.name()
+        );
+        for overflow in [false, true] {
+            let contents = tier_content(file, overflow);
+            if !contents.is_empty() {
+                let tier = if overflow { "overflow" } else { "main" };
+                audit_tier_postings(&format!("{} {tier}", fixture.name()), &contents);
+            }
         }
     }
 }
