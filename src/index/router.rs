@@ -1,5 +1,5 @@
-//! Routes contigs of multi-contig samples into slot packs of shared contigs: bottom sketches of
-//! canonical 21-mers per contig, external sorts of key postings and votes, and leader groups.
+//! Routes contigs of multi-contig samples into slot packs of shared contigs: FracMinHash samples
+//! of canonical k-mers per contig, external sorts of key postings and votes, and leader groups.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -20,12 +20,20 @@ use std::sync::Mutex;
 pub(crate) const MIN_CONTIG: u64 = 256;
 /// Contigs longer than this stay in their sample, so a pack holds many of them.
 pub(crate) const MAX_CONTIG: u64 = 4_000_000;
-/// Contigs of at least this many bases keep eight keys, shorter ones three.
-const LONG_CONTIG: u64 = 1_024;
-const LONG_KEYS: usize = 8;
-const SHORT_KEYS: usize = 3;
-/// Bases of one key, a canonical k-mer.
+/// Bases of one key, a canonical k-mer: 21, or 25 once the routed samples hold more than
+/// `WIDE_BASES` bases, where a 21-mer of one contig often occurs by chance in another.
 const KEY_BASES: u32 = 21;
+const WIDE_KEY: u32 = 25;
+const WIDE_BASES: u64 = 120_000_000_000;
+/// Mixed values below this, one in 256, are the keys of a contig (FracMinHash): a short contig
+/// and a long one that holds it keep the same keys of their shared stretch.
+const KEY_LIMIT: u64 = 1 << 56;
+/// Contigs shorter than this keep three keys at least, longer ones eight, topped up with their
+/// smallest values past `KEY_LIMIT`: each contig keeps its former bottom sketch, so two copies
+/// of one span share a key as often as before.
+const SHORT_CONTIG: u64 = 1_024;
+const SHORT_FLOOR: usize = 3;
+const LONG_FLOOR: usize = 8;
 /// Bytes of postings or votes sorted in memory before they go to disk as one run: two buffers
 /// with the sort scratch keep routing within 512 MiB.
 const RUN_BYTES: usize = 128 << 20;
@@ -65,9 +73,18 @@ pub(crate) fn parts(owner: Owner) -> (usize, usize) {
 /// A visitor of the contigs of a sample: their place and ASCII bases.
 pub(crate) type ContigVisit<'a> = dyn FnMut(usize, &[u8]) -> Result<(), IndexError> + 'a;
 
+/// The contigs and bases of a sample.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Extent {
+    pub contigs: u64,
+    pub bases: u64,
+}
+
 /// The samples to route, read one contig at a time.
 pub(crate) trait Samples: Sync {
     fn count(&self) -> usize;
+    /// The contigs and bases of `sample`, without reading its bases.
+    fn extent(&self, sample: usize) -> Result<Extent, IndexError>;
     /// Calls `visit(contig, bases)` for every contig of `sample` in order, bases as ASCII.
     fn with_contigs(&self, sample: usize, visit: &mut ContigVisit<'_>) -> Result<(), IndexError>;
 }
@@ -103,9 +120,17 @@ pub(crate) fn route(samples: &impl Samples, scratch: &Path) -> Result<Routes, In
         .prefix("jam-route")
         .tempdir_in(scratch)
         .at(scratch)?;
+    let extents = (0..samples.count())
+        .into_par_iter()
+        .map(|sample| samples.extent(sample))
+        .collect::<Result<Vec<_>, IndexError>>()?;
+    let k = match extents.iter().map(|extent| extent.bases).sum::<u64>() > WIDE_BASES {
+        true => WIDE_KEY,
+        false => KEY_BASES,
+    };
     let limit = RUN_BYTES / 16;
     let keys = Runs::new(directory.path().join("keys"), limit);
-    let (postings, lengths) = sketch_samples(samples, keys)?;
+    let (postings, lengths) = sketch_samples(samples, &extents, k, keys)?;
     let mut votes = Runs::new(directory.path().join("votes"), limit);
     let length = |owner: Owner| {
         let (sample, contig) = parts(owner);
@@ -188,29 +213,34 @@ pub(crate) fn pack_groups(routes: &Routes) -> Vec<Vec<Owner>> {
     packs
 }
 
-/// Sketches every contig of `samples` in parallel into the runs `postings`, and gives these with
-/// the bases of every contig.
+/// Sketches every contig of `samples` in parallel into the runs `postings` with keys of `k`
+/// bases, and gives these with the bases of every contig, which must match their `extents`.
 fn sketch_samples(
     samples: &impl Samples,
+    extents: &[Extent],
+    k: u32,
     postings: Runs,
 ) -> Result<(Runs, Vec<Vec<u32>>), IndexError> {
     let shared = Mutex::new(postings);
     let lengths = (0..samples.count())
         .into_par_iter()
         .map(|sample| {
-            let mut lengths = Vec::new();
+            let (mut lengths, mut bases) = (Vec::new(), 0u64);
             let mut local = Vec::with_capacity(LOCAL_RECORDS);
-            samples.with_contigs(sample, &mut |contig, bases| {
-                lengths.push(u32::try_from(bases.len()).unwrap_or(u32::MAX));
-                let length = bases.len() as u64;
+            let mut keys = Vec::new();
+            samples.with_contigs(sample, &mut |contig, sequence| {
+                lengths.push(u32::try_from(sequence.len()).unwrap_or(u32::MAX));
+                let length = sequence.len() as u64;
+                bases += length;
                 if (MIN_CONTIG..=MAX_CONTIG).contains(&length) {
-                    let keys = if length >= LONG_CONTIG {
-                        LONG_KEYS
+                    let floor = if length < SHORT_CONTIG {
+                        SHORT_FLOOR
                     } else {
-                        SHORT_KEYS
+                        LONG_FLOOR
                     };
+                    sampled_keys(sequence, k, floor, &mut keys);
                     let owner = owner(sample, contig);
-                    local.extend(bottom_keys(bases, keys).map(|key| [key, owner]));
+                    local.extend(keys.iter().map(|&key| [key, owner]));
                 }
                 if local.len() >= LOCAL_RECORDS {
                     crate::storage::lock(&shared).extend(&mut local)?;
@@ -218,18 +248,28 @@ fn sketch_samples(
                 Ok(())
             })?;
             crate::storage::lock(&shared).extend(&mut local)?;
-            Ok(lengths)
+            let extent = Extent {
+                contigs: lengths.len() as u64,
+                bases,
+            };
+            match extent == extents[sample] {
+                true => Ok(lengths),
+                false => Err(IndexError::format("routed sample extent")),
+            }
         })
         .collect::<Result<Vec<_>, IndexError>>()?;
     let postings = shared.into_inner().unwrap_or_else(|e| e.into_inner());
     Ok((postings, lengths))
 }
 
-/// The smallest `count` distinct mixed values of the canonical k-mers of `bases` that hold no
-/// byte other than A, C, G or T, smallest first.
-fn bottom_keys(bases: &[u8], count: usize) -> impl Iterator<Item = u64> {
-    let mask = (1u64 << (2 * KEY_BASES)) - 1;
-    let mut kept = [u64::MAX; LONG_KEYS];
+/// Fills `keys` with the distinct mixed values below `KEY_LIMIT` of the canonical `k`-mers of
+/// `bases`, sorted, then with their smallest other values until it holds `floor`. K-mers with a
+/// byte other than A, C, G or T have no value; a sequence without a clean k-mer has no key.
+fn sampled_keys(bases: &[u8], k: u32, floor: usize, keys: &mut Vec<u64>) {
+    keys.clear();
+    let mask = (1u64 << (2 * k)) - 1;
+    let mut spare = [u64::MAX; LONG_FLOOR];
+    let floor = floor.clamp(1, LONG_FLOOR);
     let (mut forward, mut reverse, mut valid) = (0u64, 0u64, 0u32);
     for &byte in bases {
         let Some(code) = base_code(byte) else {
@@ -238,22 +278,32 @@ fn bottom_keys(bases: &[u8], count: usize) -> impl Iterator<Item = u64> {
         };
         let code = u64::from(code);
         forward = ((forward << 2) | code) & mask;
-        reverse = (reverse >> 2) | ((3 - code) << (2 * (KEY_BASES - 1)));
-        valid += 1;
-        if valid < KEY_BASES {
+        reverse = (reverse >> 2) | ((3 - code) << (2 * (k - 1)));
+        valid = valid.saturating_add(1);
+        if valid < k {
             continue;
         }
         let key = mix(forward.min(reverse));
-        if key < kept[count - 1] && !kept[..count].contains(&key) {
-            let at = kept[..count].partition_point(|&k| k < key);
-            kept.copy_within(at..count - 1, at + 1);
-            kept[at] = key;
+        if key < KEY_LIMIT {
+            keys.push(key);
+        } else if key < spare[floor - 1] && !spare[..floor].contains(&key) {
+            let at = spare[..floor].partition_point(|&k| k < key);
+            spare.copy_within(at..floor - 1, at + 1);
+            spare[at] = key;
         }
     }
-    kept.into_iter().take(count).filter(|&key| key != u64::MAX)
+    keys.sort_unstable();
+    keys.dedup();
+    let wanted = floor.saturating_sub(keys.len());
+    keys.extend(
+        spare
+            .into_iter()
+            .take(wanted)
+            .filter(|&key| key != u64::MAX),
+    );
 }
 
-/// A strong 64-bit mix of a k-mer, so the smallest keys are a fair sample.
+/// A strong 64-bit mix of a k-mer, so the keys are a fair sample.
 fn mix(mut value: u64) -> u64 {
     value ^= value >> 30;
     value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);

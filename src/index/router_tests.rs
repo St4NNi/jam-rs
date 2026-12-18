@@ -5,6 +5,7 @@
 use super::*;
 use crate::seeds::reverse_complement;
 use crate::test_support::{random_bases, rng, with_substitutions};
+use rand::RngExt;
 
 /// Samples held in memory, each a list of contigs.
 struct Held(Vec<Vec<Vec<u8>>>);
@@ -14,28 +15,152 @@ impl Samples for Held {
         self.0.len()
     }
 
+    fn extent(&self, sample: usize) -> Result<Extent, IndexError> {
+        let contigs = &self.0[sample];
+        Ok(Extent {
+            contigs: contigs.len() as u64,
+            bases: contigs.iter().map(|contig| contig.len() as u64).sum(),
+        })
+    }
+
     fn with_contigs(&self, sample: usize, visit: &mut ContigVisit<'_>) -> Result<(), IndexError> {
         (self.0[sample].iter().enumerate()).try_for_each(|(contig, bases)| visit(contig, bases))
     }
 }
 
-/// Keys are the same on both strands, skip k-mers with other bytes, are distinct and sorted, and
-/// a sequence without a clean k-mer has none.
+/// The keys of `bases` with `floor` keys at least, in a new list.
+fn keys_of(bases: &[u8], k: u32, floor: usize) -> Vec<u64> {
+    let mut keys = Vec::new();
+    sampled_keys(bases, k, floor, &mut keys);
+    keys
+}
+
+/// Keys are the same on both strands, distinct and sorted, below the limit unless a short
+/// contig tops them up, skip k-mers with other bytes, and a sequence without a clean k-mer has
+/// none.
 #[test]
-fn bottom_keys_canonical() {
-    let bases = random_bases(&mut rng(0x5e1), 2_000);
-    let forward: Vec<u64> = bottom_keys(&bases, 4).collect();
-    let reverse: Vec<u64> = bottom_keys(&reverse_complement(&bases), 4).collect();
-    assert_eq!(forward.len(), 4);
-    assert_eq!(forward, reverse);
-    assert!(forward.is_sorted() && forward.windows(2).all(|pair| pair[0] < pair[1]));
-    assert_eq!(bottom_keys(&bases, 2).collect::<Vec<_>>(), forward[..2]);
+fn sampled_keys_canonical() {
+    let bases = random_bases(&mut rng(0x5e1), 20_000);
+    for k in [KEY_BASES, WIDE_KEY] {
+        let forward = keys_of(&bases, k, 1);
+        assert_eq!(forward, keys_of(&reverse_complement(&bases), k, 1));
+        assert!(forward.windows(2).all(|pair| pair[0] < pair[1]));
+        assert!(forward.iter().all(|&key| key < KEY_LIMIT));
+        let expected = (20_000 - k as usize + 1) / 256;
+        assert!(
+            forward.len().abs_diff(expected) < 30,
+            "{k}: {}",
+            forward.len()
+        );
+    }
+    let short = &bases[..300];
+    let topped = keys_of(short, KEY_BASES, SHORT_FLOOR);
+    let plain = keys_of(short, KEY_BASES, 1);
+    assert!(topped.len() >= SHORT_FLOOR && topped.starts_with(&plain));
+    assert!(topped[plain.len()..].iter().all(|&key| key >= KEY_LIMIT));
+    assert_eq!(
+        topped,
+        keys_of(&reverse_complement(short), KEY_BASES, SHORT_FLOOR)
+    );
     let mut gapped = bases.clone();
-    for at in (10..2_000).step_by(20) {
+    for at in (10..gapped.len()).step_by(20) {
         gapped[at] = b'N';
     }
-    assert_eq!(bottom_keys(&gapped, 4).count(), 0);
-    assert_eq!(bottom_keys(&vec![b'A'; 300], 4).count(), 1);
+    assert!(keys_of(&gapped, KEY_BASES, SHORT_FLOOR).is_empty());
+    assert_eq!(keys_of(&vec![b'A'; 300], KEY_BASES, SHORT_FLOOR).len(), 1);
+}
+
+/// The former bottom sketch: the `count` smallest distinct mixed values of canonical 21-mers.
+fn bottom_keys(bases: &[u8], count: usize) -> Vec<u64> {
+    let mask = (1u64 << (2 * KEY_BASES)) - 1;
+    let (mut forward, mut reverse, mut valid) = (0u64, 0u64, 0u32);
+    let mut all = Vec::new();
+    for &byte in bases {
+        let Some(code) = base_code(byte) else {
+            valid = 0;
+            continue;
+        };
+        let code = u64::from(code);
+        forward = ((forward << 2) | code) & mask;
+        reverse = (reverse >> 2) | ((3 - code) << (2 * (KEY_BASES - 1)));
+        valid += 1;
+        if valid >= KEY_BASES {
+            all.push(mix(forward.min(reverse)));
+        }
+    }
+    all.sort_unstable();
+    all.dedup();
+    all.truncate(count);
+    all
+}
+
+/// Whether two contigs share a key with the floors of routing, or with the former bottom
+/// sketches of 3 keys below 1,024 bases and 8 above.
+fn shared_keys(one: &[u8], other: &[u8], former: bool) -> bool {
+    let sketch = |bases: &[u8]| {
+        let short = bases.len() < SHORT_CONTIG as usize;
+        let floor = if short { SHORT_FLOOR } else { LONG_FLOOR };
+        match former {
+            true => bottom_keys(bases, floor),
+            false => keys_of(bases, KEY_BASES, floor),
+        }
+    };
+    let (one, other) = (sketch(one), sketch(other));
+    one.iter().any(|key| other.binary_search(key).is_ok())
+}
+
+/// Each sketch holds its former bottom sketch.
+#[test]
+fn sketches_hold_former() {
+    let mut random = rng(0x5e11);
+    for length in [300, 900, 1_100, 2_500, 20_000] {
+        let bases = random_bases(&mut random, length);
+        let floor = if length < 1_024 {
+            SHORT_FLOOR
+        } else {
+            LONG_FLOOR
+        };
+        let keys = keys_of(&bases, KEY_BASES, floor);
+        assert!(
+            bottom_keys(&bases, floor)
+                .iter()
+                .all(|key| keys.contains(key))
+        );
+    }
+}
+
+/// Posting-only replay of containment and equal spans: a stretch of 300 to 1,000 bases inside
+/// 50,000 at 95 to 100% identity shares a key far more often than with the former bottom
+/// sketches, and two copies of one span share one at least as often.
+#[test]
+fn containment_recall() {
+    let mut random = rng(0x5e10);
+    let trials = 300;
+    for span in [300, 600, 1_000, 2_000] {
+        for identity in [1.0, 0.99, 0.95] {
+            let (mut former, mut now) = (0, 0);
+            for _ in 0..trials {
+                let long = random_bases(&mut random, 50_000);
+                let start = random.random_range(0..50_000 - span);
+                let piece = with_substitutions(&mut random, &long[start..start + span], identity);
+                former += usize::from(shared_keys(&piece, &long, true));
+                now += usize::from(shared_keys(&reverse_complement(&piece), &long, false));
+            }
+            eprintln!("{span} bp in 50 kb at {identity}: former {former}, now {now} of {trials}");
+            assert!(now * 10 >= former * 12 && now > former + trials / 5);
+        }
+        for identity in [1.0, 0.99, 0.95] {
+            let (mut former, mut now) = (0, 0);
+            for _ in 0..trials {
+                let one = random_bases(&mut random, span);
+                let other = with_substitutions(&mut random, &one, identity);
+                former += usize::from(shared_keys(&one, &other, true));
+                now += usize::from(shared_keys(&one, &other, false));
+            }
+            eprintln!("{span} bp copies at {identity}: former {former}, now {now} of {trials}");
+            assert!(now >= former, "{span} {identity}");
+        }
+    }
 }
 
 /// Runs spilled to disk merge back into one sorted sequence with the records still in memory.
@@ -46,10 +171,7 @@ fn runs_merge_sorted() {
     let mut expected = Vec::new();
     let mut random = rng(0x5e2);
     for _ in 0..4_500 {
-        let record = [
-            rand::RngExt::random_range(&mut random, 0..50u64),
-            expected.len() as u64,
-        ];
+        let record = [random.random_range(0..50u64), expected.len() as u64];
         expected.push(record);
         runs.push(record).unwrap();
     }

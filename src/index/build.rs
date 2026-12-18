@@ -17,7 +17,9 @@ use super::order::{
 };
 use super::packed::{BLOCK_BYTES, PackedSequence, PackedWriter, frame_bytes};
 use super::placement::{MAX_PACKS, MAX_SLOTS, Placement, Slot};
-use super::router::{ContigVisit, Owner, Routes, Samples, owner, pack_groups, parts, route};
+use super::router::{
+    ContigVisit, Extent, Owner, Routes, Samples, owner, pack_groups, parts, route,
+};
 use super::seed_writer::WrittenSeeds;
 use super::sequence_file::{
     INDEX_EXTENSION, Piece, Place, place_entries, sequence_file_names, write_cluster,
@@ -805,6 +807,16 @@ struct PieceSamples<'a>(&'a [PathBuf]);
 impl Samples for PieceSamples<'_> {
     fn count(&self) -> usize {
         self.0.len()
+    }
+
+    fn extent(&self, sample: usize) -> Result<Extent, IndexError> {
+        let source = LocalFile::open(&self.0[sample])?;
+        let table = PackedSequence::read_contig_table(&source)?;
+        let contigs = table.contig_count() as u64;
+        Ok(Extent {
+            contigs,
+            bases: table.bases(),
+        })
     }
 
     fn with_contigs(&self, sample: usize, visit: &mut ContigVisit<'_>) -> Result<(), IndexError> {
