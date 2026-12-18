@@ -510,9 +510,9 @@ fn push_deltas(list: &[u32], base: Option<&[u32]>, values: &mut Vec<u32>) {
     }
 }
 
-/// Appends the locator bucket of the seeds of one sketch bucket, in its order, sharing equal bin
-/// lists of a seed's pairs when strictly smaller. `seed_pairs` holds the entries of each seed's
-/// color set, `pair_locations` the bins of each pair, and `locations` the values of all.
+/// Appends the locator bucket of the seeds of one sketch bucket, in its order: the plain bucket,
+/// or the layered one when strictly smaller. `seed_pairs` holds the entries of each seed's color
+/// set, `pair_locations` the bins of each pair, and `locations` the values of all.
 pub(crate) fn encode_locator_bucket(
     seed_pairs: &[u32],
     pair_locations: &[u32],
@@ -523,6 +523,118 @@ pub(crate) fn encode_locator_bucket(
     if seed_pairs.is_empty() {
         return;
     }
+    let start = out.len();
+    encode_plain(seed_pairs, pair_locations, locations, out, scratch, true);
+    let simple = simple_seeds(seed_pairs, pair_locations).any(|simple| simple);
+    if simple && (seed_pairs.len() as u64) < u64::from(LAYER_FLAG) {
+        let mut layered = Vec::new();
+        encode_layered(seed_pairs, pair_locations, locations, &mut layered, scratch);
+        if layered.len() < out.len() - start {
+            out.truncate(start);
+            out.extend_from_slice(&layered);
+        }
+    }
+}
+
+/// Whether each seed is simple: of one pair with one bin.
+fn simple_seeds<'a>(
+    seed_pairs: &'a [u32],
+    pair_locations: &'a [u32],
+) -> impl Iterator<Item = bool> + 'a {
+    let mut pair = 0usize;
+    seed_pairs.iter().map(move |&count| {
+        let simple = count == 1 && pair_locations[pair] == 1;
+        pair += count as usize;
+        simple
+    })
+}
+
+/// Appends the layered bucket of these seeds: a flag per seed, set for a simple one, the bins of
+/// the simple seeds at one width, then the plain bucket of the others. A zstd frame wraps it
+/// when that saves a sixteenth, unless its plain bucket is packed.
+fn encode_layered(
+    seed_pairs: &[u32],
+    pair_locations: &[u32],
+    locations: &[u32],
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u32>,
+) {
+    let mut simple = Vec::new();
+    let (mut other_pairs, mut other_lengths, mut other_values) =
+        (Vec::new(), Vec::new(), Vec::new());
+    let (mut pair, mut at) = (0usize, 0usize);
+    for (&count, single) in seed_pairs
+        .iter()
+        .zip(simple_seeds(seed_pairs, pair_locations))
+    {
+        let lengths = &pair_locations[pair..pair + count as usize];
+        let values = lengths.iter().sum::<u32>() as usize;
+        if single {
+            simple.push(locations[at]);
+        } else {
+            other_pairs.push(count);
+            other_lengths.extend_from_slice(lengths);
+            other_values.extend_from_slice(&locations[at..at + values]);
+        }
+        (pair, at) = (pair + count as usize, at + values);
+    }
+    scratch.clear();
+    scratch.extend_from_slice(&simple);
+    let (width, escapes, escape_bytes) = choose_width_in(scratch);
+    let start = out.len();
+    out.extend_from_slice(&(LAYER_FLAG | seed_pairs.len() as u32).to_le_bytes());
+    out.extend_from_slice(&pack_header(width, escapes, escape_bytes).to_le_bytes());
+    let direct = (1u64 << width) - escapes as u64;
+    for &value in simple.iter().filter(|&&value| u64::from(value) >= direct) {
+        push_le_var(out, value, escape_bytes);
+    }
+    let mut writer = BitWriter::new(out);
+    for single in simple_seeds(seed_pairs, pair_locations) {
+        writer.push(u64::from(single), 1);
+    }
+    push_codes(&mut writer, &simple, width, direct);
+    writer.finish();
+    if other_pairs.is_empty() {
+        return wrap_bucket(out, start);
+    }
+    let inner = out.len();
+    encode_plain(
+        &other_pairs,
+        &other_lengths,
+        &other_values,
+        out,
+        scratch,
+        false,
+    );
+    let packed = SHARED_FLAG | MODAL_FLAG | PACKED_FLAG;
+    if u32_at(out, inner).is_some_and(|first| first & packed != packed) {
+        wrap_bucket(out, start);
+    }
+}
+
+/// Pushes each value at `width` bits, or, from `direct` on, the code of its next escape.
+fn push_codes(writer: &mut BitWriter<'_>, values: &[u32], width: u32, direct: u64) {
+    let mut escaped = 0u64;
+    for &value in values {
+        if u64::from(value) < direct {
+            writer.push(u64::from(value), width);
+        } else {
+            writer.push(direct + escaped, width);
+            escaped += 1;
+        }
+    }
+}
+
+/// Appends the plain bucket of these seeds, sharing equal bin lists of a seed's pairs when
+/// strictly smaller, in a zstd frame when `wrap` is set and that saves a sixteenth.
+fn encode_plain(
+    seed_pairs: &[u32],
+    pair_locations: &[u32],
+    locations: &[u32],
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u32>,
+    wrap: bool,
+) {
     scratch.clear();
     scratch.extend_from_slice(locations);
     let raw = choose_width_in(scratch);
@@ -572,7 +684,9 @@ pub(crate) fn encode_locator_bucket(
             write_lists(out, shape, &shared.values, &flags);
         }
     }
-    wrap_bucket(out, start);
+    if wrap {
+        wrap_bucket(out, start);
+    }
 }
 
 /// Replaces the raw, runs or modal bucket at `out[start..]` by a zstd frame around it when that
@@ -1010,15 +1124,7 @@ fn write_lists(out: &mut Vec<u8>, shape: (u32, usize, u32), values: &[u32], flag
             }
         }
     }
-    let mut escaped = 0u64;
-    for &value in values {
-        if u64::from(value) < direct {
-            writer.push(u64::from(value), width);
-        } else {
-            writer.push(direct + escaped, width);
-            escaped += 1;
-        }
-    }
+    push_codes(&mut writer, values, width, direct);
     writer.finish();
 }
 
@@ -2772,7 +2878,9 @@ mod tests {
                 &mut lbytes,
                 &mut Vec::new(),
             );
-            let lpacked = u32_at(&lbytes, 8).unwrap();
+            // Every seed is simple, so the bucket is layered.
+            assert_eq!(u32_at(&lbytes, 0), Some(LAYER_FLAG | ids.len() as u32));
+            let lpacked = u32_at(&lbytes, 4).unwrap();
             let (lw, le, leb) = unpack_header(lpacked);
             assert_eq!((lw, le as usize, leb), (width, escapes, escape_bytes));
             let lbucket = LocatorBucket::decode(&lbytes).unwrap();
@@ -3305,13 +3413,21 @@ mod tests {
             let kept = SPARE.with_borrow(|spare| spare.stream.capacity());
             assert!(kept >= inner.len());
         }
-        // Encoded buckets: small ones stay plain, packed ones are never wrapped.
+        // Encoded buckets: small ones stay plain, packed ones are never wrapped, and layered
+        // ones of simple seeds only take a frame.
         let small: BucketLists = vec![vec![vec![1], vec![1]], vec![vec![2]]];
         let (bytes, _) = encode_lists(&small);
         assert!(!is_wrapped(&bytes) && bytes.len() < WRAP_BYTES);
-        let (bytes, _) = encode_lists(&periodic);
+        let doubled: BucketLists = (periodic.iter())
+            .map(|pairs| vec![pairs[0].clone(); 2])
+            .collect();
+        let (bytes, _) = encode_lists(&doubled);
         assert!(!is_wrapped(&bytes));
         assert_eq!(LocatorBucket::decode(&bytes).unwrap().lists, Lists::Packed);
+        let (bytes, _) = encode_lists(&periodic);
+        assert!(is_wrapped(&bytes));
+        assert!(LocatorBucket::lend(&bytes, |bucket| Ok(bucket.layer.is_some())).unwrap());
+        assert_lists(&bytes, &periodic, &mut draws);
         // Damage: a cut or longer frame, another size or second word, or a packed bucket inside.
         let mut bytes = plain_bucket(&periodic, Lists::Raw);
         wrap_bucket(&mut bytes, 0);
