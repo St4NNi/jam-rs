@@ -1684,3 +1684,461 @@ fn copies_lend_tiles() {
     assert_eq!(view(4, 1_990..2_020), None, "an ambiguous window is read");
     assert_eq!(view(2, 1_000..3_000), None);
 }
+
+/// Bytes of encoded clusters by part, summed over files, and how their pieces use the shared
+/// reference: an audit of where the bytes of slot packs and clusters go.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Anatomy {
+    pub files: u64,
+    pub bytes: u64,
+    /// Bytes to the next 4 KiB boundary after each file, as a chunk aligns its pieces.
+    pub padding: u64,
+    /// Header and stored directory, and the directory before zstd by part.
+    pub directory: u64,
+    pub directory_raw: u64,
+    pub tile_lists: u64,
+    pub placements: u64,
+    pub shapes: u64,
+    pub rep_tiles: u64,
+    pub rep_bytes: u64,
+    /// Bases of the shared reference and of entry 0.
+    pub reference: u64,
+    pub first: u64,
+    pub slices: u64,
+    pub slice_bytes: u64,
+    /// Slices before zstd, and the parts of their pieces and scripts.
+    pub slice_raw: u64,
+    pub piece_raw: u64,
+    pub script_raw: u64,
+    pub pieces: u64,
+    pub exact: u64,
+    pub scripts: u64,
+    pub snps: u64,
+    pub dels: u64,
+    pub inserts: u64,
+    pub inserted: u64,
+    pub literal_tiles: u64,
+    pub literal_bytes: u64,
+    pub literal_bases: u64,
+    pub literal_spans: u64,
+    pub entries: u64,
+    pub bases: u64,
+    /// New reference bases that pieces of two members or more copy, those of one member, and
+    /// the runs of the latter.
+    pub copied_novel: u64,
+    pub lone_novel: u64,
+    pub lone_runs: u64,
+    /// Member bases and edits of pieces by edits per base: none, below 0.5%, 1%, 2%, 4%, more.
+    pub divergence: [(u64, u64); 6],
+}
+
+impl Anatomy {
+    /// Adds the parts of the cluster file `bytes`.
+    pub(crate) fn add(&mut self, bytes: &[u8]) {
+        let cluster = ClusterSequence::open(Arc::new(bytes.to_vec())).unwrap();
+        let stored = u64::from_le_bytes(bytes[20..28].try_into().unwrap()) as usize;
+        let raw = decode_block(&bytes[32..32 + stored], BLOCK_LIMIT).unwrap();
+        let directory: Directory = postcard::from_bytes(&raw).unwrap();
+        self.files += 1;
+        self.bytes += bytes.len() as u64;
+        self.padding += (bytes.len() as u64).next_multiple_of(4_096) - bytes.len() as u64;
+        self.directory += (32 + stored) as u64;
+        self.directory_raw += raw.len() as u64;
+        let lists = (
+            &directory.rep_tiles,
+            &directory.slice_counts,
+            &directory.slice_groups,
+            &directory.slice_bytes,
+        );
+        self.tile_lists += size(&lists);
+        self.placements += size(&directory.entries);
+        self.shapes += size(&directory.shapes);
+        self.rep_tiles += cluster.rep_at.len() as u64;
+        self.rep_bytes += (cluster.rep_at.iter())
+            .map(|r| r.end - r.start)
+            .sum::<u64>();
+        self.reference += cluster.reference;
+        self.first += cluster.lengths[0];
+        let mut events = Vec::new();
+        for t in 0..cluster.rep_at.len() {
+            let table = &cluster.slices;
+            for at in table.rows[t] as usize..table.rows[t + 1] as usize {
+                let range = table.stored(at);
+                let block = &bytes[range.start as usize..range.end as usize];
+                let decoded = decode_block(block, BLOCK_LIMIT).unwrap();
+                let slice: Slice = decode_exact(&decoded).unwrap();
+                self.slices += 1;
+                self.slice_bytes += block.len() as u64;
+                self.slice_raw += decoded.len() as u64;
+                self.piece_raw += size(&slice.pieces);
+                self.script_raw += size(&slice.scripts);
+                self.scripts += slice.scripts.len() as u64;
+                for piece in &slice.pieces {
+                    let edits = match piece.script {
+                        0 => 0,
+                        id => slice.scripts[id as usize - 1].len() as u64,
+                    };
+                    let rate = edits as f64 / f64::from(piece.length);
+                    let bucket = [0.0, 0.005, 0.01, 0.02, 0.04].partition_point(|&r| rate > r);
+                    self.divergence[bucket].0 += u64::from(piece.length);
+                    self.divergence[bucket].1 += edits;
+                    self.pieces += 1;
+                    self.exact += u64::from(piece.script == 0);
+                    let start = t as u64 * cluster.tile + u64::from(piece.rep_start);
+                    events.push((start, 1i64));
+                    events.push((start + u64::from(piece.rep_length), -1));
+                }
+                for edit in slice.scripts.iter().flatten() {
+                    match edit {
+                        Edit::Snp { .. } => self.snps += 1,
+                        Edit::Del { .. } => self.dels += 1,
+                        Edit::Ins { length, .. } => {
+                            self.inserts += 1;
+                            self.inserted += u64::from(*length);
+                        }
+                    }
+                }
+            }
+        }
+        for (entry, &length) in cluster.lengths.iter().enumerate() {
+            self.entries += 1;
+            self.bases += length;
+            let tiles = cluster.literals.tiles_of(entry);
+            self.literal_tiles += tiles.len() as u64;
+            self.literal_bytes += tiles.iter().map(|r| r.end - r.start).sum::<u64>();
+            let spans = cluster.literals.spans_of(entry);
+            self.literal_spans += spans.len() as u64;
+            self.literal_bases += spans.iter().map(|span| span.1).sum::<u64>();
+        }
+        events.sort_unstable();
+        let (mut depth, mut at, mut lone) = (0i64, cluster.lengths[0], false);
+        for (place, step) in events {
+            let from = at.max(cluster.lengths[0]);
+            if place > from {
+                let run = place - from;
+                match depth {
+                    0 => {}
+                    1 => {
+                        self.lone_novel += run;
+                        self.lone_runs += u64::from(!lone);
+                    }
+                    _ => self.copied_novel += run,
+                }
+                lone = depth == 1;
+            }
+            (depth, at) = (depth + step, at.max(place));
+        }
+    }
+
+    /// The stored bytes of all files.
+    pub(crate) fn stored(&self) -> u64 {
+        self.directory + self.rep_bytes + self.slice_bytes + self.literal_bytes
+    }
+
+    /// Prints the parts, each with its share of the stored bytes, under `label`.
+    pub(crate) fn print(&self, label: &str) {
+        let total = self.stored().max(1) as f64;
+        let share = |bytes: u64| 100.0 * bytes as f64 / total;
+        let raw = self.bases.div_ceil(4);
+        eprintln!(
+            "{label}: {} files, {} entries, {} bases ({raw} B at 2 bits), stored {} B ({:.3} B/bp, \
+             {:.2}x), padding {} B",
+            self.files,
+            self.entries,
+            self.bases,
+            self.stored(),
+            self.stored() as f64 / self.bases.max(1) as f64,
+            raw as f64 / total,
+            self.padding
+        );
+        eprintln!(
+            "  directory {} B ({:.1}%), raw {} B: tile lists {} placements {} shapes {}",
+            self.directory,
+            share(self.directory),
+            self.directory_raw,
+            self.tile_lists,
+            self.placements,
+            self.shapes
+        );
+        eprintln!(
+            "  reference {} B ({:.1}%) in {} tiles: {} bases, entry 0 {}, new {} (copied {}, \
+             lone {} in {} runs)",
+            self.rep_bytes,
+            share(self.rep_bytes),
+            self.rep_tiles,
+            self.reference,
+            self.first,
+            self.reference - self.first,
+            self.copied_novel,
+            self.lone_novel,
+            self.lone_runs
+        );
+        eprintln!(
+            "  slices {} B ({:.1}%) in {}, raw {} B: pieces {} B, scripts {} B; {} pieces \
+             ({} exact), {} scripts, {} snps, {} dels, {} inserts of {} bases",
+            self.slice_bytes,
+            share(self.slice_bytes),
+            self.slices,
+            self.slice_raw,
+            self.piece_raw,
+            self.script_raw,
+            self.pieces,
+            self.exact,
+            self.scripts,
+            self.snps,
+            self.dels,
+            self.inserts,
+            self.inserted
+        );
+        eprintln!(
+            "  literals {} B ({:.1}%) in {} tiles: {} bases in {} spans",
+            self.literal_bytes,
+            share(self.literal_bytes),
+            self.literal_tiles,
+            self.literal_bases,
+            self.literal_spans
+        );
+        eprintln!(
+            "  piece bases (edits) at 0, <0.5, <1, <2, <4, >=4%: {:?}",
+            self.divergence
+        );
+    }
+}
+
+/// Postcard bytes of a directory or slice part.
+fn size<T: Serialize + ?Sized>(value: &T) -> u64 {
+    postcard::to_allocvec(value).unwrap().len() as u64
+}
+
+/// Best per-window times, in nanoseconds, of reading `windows` of a cluster file: its open from
+/// the directory, a first read of each window on a fresh open and a second read of each.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReadTimes {
+    pub open: f64,
+    pub cold: f64,
+    pub warm: f64,
+    pub span: f64,
+    /// Best mean times of decoding one stored slice and one reference tile.
+    pub slice: f64,
+    pub tile: f64,
+}
+
+/// Times reads of `windows` (slot, range) with their `expected` bases over `rounds` rounds,
+/// keeping the best round of each kind, and checks every base read.
+pub(crate) fn read_times(
+    bytes: &[u8],
+    windows: &[(usize, Range<u64>)],
+    expected: &[Vec<u8>],
+    rounds: usize,
+) -> ReadTimes {
+    let source: Arc<dyn ReadAt> = Arc::new(bytes.to_vec());
+    let stored = u64::from_le_bytes(bytes[20..28].try_into().unwrap()) as usize;
+    let meta = &bytes[..32 + stored];
+    let mut best = [f64::MAX; 6];
+    let mut out = Vec::new();
+    let each = windows.len().max(1) as f64;
+    for _ in 0..rounds {
+        let started = std::time::Instant::now();
+        let cluster =
+            ClusterSequence::from_meta(source.clone(), meta, ClusterSequence::next_id()).unwrap();
+        best[0] = best[0].min(started.elapsed().as_nanos() as f64);
+        for (kind, slot) in best[1..3].iter_mut().enumerate() {
+            let started = std::time::Instant::now();
+            for (at, (entry, range)) in windows.iter().enumerate() {
+                cluster.read_slot(*entry, range.clone(), &mut out).unwrap();
+                if kind == 0 {
+                    assert!(out == expected[at], "window {at} differs");
+                }
+            }
+            *slot = slot.min(started.elapsed().as_nanos() as f64 / each);
+        }
+        let started = std::time::Instant::now();
+        for (entry, range) in windows {
+            std::hint::black_box(cluster.exact_slot_span(*entry, range.clone()).unwrap());
+        }
+        best[3] = best[3].min(started.elapsed().as_nanos() as f64 / each);
+        let blocks: Vec<Block> = (0..cluster.rep_at.len())
+            .flat_map(|t| {
+                let table = &cluster.slices;
+                let rows = table.rows[t] as usize..table.rows[t + 1] as usize;
+                rows.map(move |at| Block::Slice(t, table.groups[at] as usize))
+            })
+            .collect();
+        for (kind, slot) in best[4..].iter_mut().enumerate() {
+            let started = std::time::Instant::now();
+            let mut count = 0;
+            for &block in &blocks {
+                let block = match (kind, block) {
+                    (0, block) => block,
+                    (_, Block::Slice(t, _)) => Block::Rep(t),
+                    (_, block) => block,
+                };
+                let range = cluster.stored(block);
+                let stored = &bytes[range.start as usize..range.end as usize];
+                std::hint::black_box(cluster.decode_block(block, stored).unwrap());
+                count += 1;
+            }
+            *slot = slot.min(started.elapsed().as_nanos() as f64 / f64::from(count.max(1)));
+        }
+    }
+    ReadTimes {
+        open: best[0],
+        cold: best[1],
+        warm: best[2],
+        span: best[3],
+        slice: best[4],
+        tile: best[5],
+    }
+}
+
+/// The anchor seeder of packs of small entries and slot packs, as builds make it.
+fn dense_seeder() -> Seeder {
+    let scheme = SeedScheme {
+        min_entropy: 0.0,
+        ..SeedScheme::for_window(19, 8)
+    };
+    Seeder::new(scheme).unwrap()
+}
+
+/// `count` mosaic plasmids of `families` backbones with cassettes, mobile elements in either
+/// strand and unique cargo, rotated at random, one in eight unrelated, as in a pack.
+fn plasmid_pack(count: usize, families: usize, seed: u64) -> Vec<Entry> {
+    let mut random = rng(seed);
+    let mut pool = |count: usize, sizes: Range<usize>| -> Vec<Vec<u8>> {
+        (0..count)
+            .map(|_| {
+                let size = random.random_range(sizes.clone());
+                random_bases(&mut random, size)
+            })
+            .collect()
+    };
+    let backbones = pool(families, 3_000..10_000);
+    let cassettes = pool(families * 3 / 4, 2_000..8_000);
+    let elements = pool(4, 800..1_500);
+    let mut random = rng(seed + 1);
+    let oriented = |bases: &[u8], random: &mut StdRng| match random.random::<bool>() {
+        true => reverse_complement(bases),
+        false => bases.to_vec(),
+    };
+    (0..count)
+        .map(|index| {
+            let name = format!("plasmid_{index}");
+            if random.random_range(0..8) == 0 {
+                let size = random.random_range(5_000..30_000);
+                return one_contig(&name, random_bases(&mut random, size));
+            }
+            let mut backbone = backbones[random.random_range(0..backbones.len())].clone();
+            substitute(&mut backbone, 0.005, &mut random);
+            let mut parts = vec![backbone];
+            for _ in 0..random.random_range(1..4) {
+                let cassette = &cassettes[random.random_range(0..cassettes.len())];
+                parts.push(oriented(cassette, &mut random));
+            }
+            for _ in 0..random.random_range(0..3) {
+                let element = &elements[random.random_range(0..elements.len())];
+                parts.push(oriented(element, &mut random));
+            }
+            if random.random::<bool>() {
+                let size = random.random_range(200..3_000);
+                parts.push(random_bases(&mut random, size));
+            }
+            for at in (1..parts.len()).rev() {
+                parts.swap(at, random.random_range(0..=at));
+            }
+            let mut plasmid = parts.concat();
+            let turn = random.random_range(0..plasmid.len());
+            plasmid.rotate_left(turn);
+            one_contig(&name, plasmid)
+        })
+        .collect()
+}
+
+/// `count` draft assemblies of clonal isolates of one `length` genome: each a few SNPs and
+/// indels from another, cut into 20 to 80 contigs at its own places, some reversed.
+fn clonal_drafts(count: usize, length: usize, seed: u64) -> Vec<Entry> {
+    let mut random = rng(seed);
+    let rep = random_bases(&mut random, length);
+    let strains = clonal_strains(&rep, count, &mut random);
+    (strains.into_iter().enumerate())
+        .map(|(index, strain)| {
+            let mut genome = strain[0].1.clone();
+            if index > 0 {
+                genome = indels(&genome, random.random_range(0..4), &mut random);
+            }
+            let pieces = random.random_range(20..80);
+            let mut cuts: Vec<usize> = (0..pieces)
+                .map(|_| random.random_range(1..genome.len()))
+                .collect();
+            cuts.extend([0, genome.len()]);
+            cuts.sort_unstable();
+            cuts.dedup();
+            (cuts.windows(2).enumerate())
+                .map(|(at, pair)| {
+                    let contig = &genome[pair[0]..pair[1]];
+                    let bases = match random.random_range(0..3) {
+                        0 => reverse_complement(contig),
+                        _ => contig.to_vec(),
+                    };
+                    (format!("isolate_{index}_{at}").into_bytes(), bases)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Encodes one cluster, prints its anatomy, encode time and read times of random windows, and
+/// checks every window read.
+fn audit_cluster(label: &str, entries: &[Entry], seeder: &Seeder, options: &DeltaOptions) {
+    let views: Vec<Vec<(&[u8], &[u8])>> = entries.iter().map(borrowed).collect();
+    let member_views: Vec<EntryContigs<'_>> = views[1..].iter().map(Vec::as_slice).collect();
+    let started = std::time::Instant::now();
+    let encoded = encode_cluster(&views[0], &member_views[..], seeder, options).unwrap();
+    let took = started.elapsed();
+    let mut anatomy = Anatomy::default();
+    anatomy.add(&encoded.bytes);
+    anatomy.print(label);
+    if let Ok(directory) = std::env::var("JAM_PACK_SAVE") {
+        let path = std::path::Path::new(&directory).join(label.replace(' ', "-"));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("cluster"), &encoded.bytes).unwrap();
+    }
+    let mut random = rng(0xa0d1);
+    let (mut windows, mut expected) = (Vec::new(), Vec::new());
+    for _ in 0..256 {
+        let entry = random.random_range(0..entries.len());
+        let whole: Vec<u8> = (entries[entry].iter())
+            .flat_map(|(_, bases)| bases.iter())
+            .map(|&byte| b"ACGT"[usize::from(base_code(byte).unwrap_or(0))])
+            .collect();
+        let width = random.random_range(150..2_000).min(whole.len());
+        let start = random.random_range(0..=whole.len() - width);
+        windows.push((entry, start as u64..(start + width) as u64));
+        expected.push(whole[start..start + width].to_vec());
+    }
+    let times = read_times(&encoded.bytes, &windows, &expected, 7);
+    eprintln!(
+        "  encode {took:?}; open {:.0} ns, cold {:.0} ns, warm {:.0} ns, exact span {:.0} ns per \
+         window; decode {:.0} ns per slice, {:.0} ns per tile",
+        times.open, times.cold, times.warm, times.span, times.slice, times.tile
+    );
+}
+
+/// Prints where the bytes of a pack of mosaic plasmids and a cluster of clonal isolate drafts
+/// go, with encode and read times; every window read is checked.
+#[test]
+#[ignore = "benchmark"]
+fn cluster_anatomy() {
+    let rescue = DeltaOptions {
+        repeat_rescue: true,
+        ..DeltaOptions::default()
+    };
+    let plasmids = plasmid_pack(1_024, 300, 0x91a5);
+    audit_cluster("mosaic plasmids", &plasmids, &dense_seeder(), &rescue);
+    let isolates = clonal_drafts(48, 1_000_000, 0x15c1);
+    audit_cluster(
+        "clonal isolates",
+        &isolates,
+        &seeder(),
+        &DeltaOptions::default(),
+    );
+}

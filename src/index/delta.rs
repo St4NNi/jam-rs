@@ -3500,4 +3500,4 @@ fn slices_wrong() -> IndexError {
 
 #[cfg(test)]
 #[path = "delta_tests.rs"]
-mod tests;
+pub(crate) mod tests;
