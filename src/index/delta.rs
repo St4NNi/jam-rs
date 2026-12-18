@@ -11,7 +11,7 @@ use super::packed::{
 };
 use crate::FastMap;
 use crate::seeds::{Kmer, Seeder, base_code};
-use crate::storage::{ReadAt, ReadCost};
+use crate::storage::{ReadAt, ReadCost, lock};
 use hashbrown::hash_map::Entry;
 use integer_encoding::VarInt;
 use rayon::prelude::*;
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAGIC: [u8; 16] = *b"jam-rs delta seq";
 const VERSION: u32 = 1;
@@ -473,6 +473,8 @@ pub(crate) struct ClusterSequence {
     literals: LiteralTable,
     /// The key of this open cluster in the decoded cache.
     id: u64,
+    /// The blocks that some thread reads and decodes now.
+    flights: Mutex<FastMap<Block, Flight>>,
 }
 
 /// Flat CSR storage of every entry's literal tiles and literal spans, avoiding per-entry Vecs.
@@ -602,6 +604,30 @@ enum Decoded {
     Tile(Arc<[u8]>),
     Slice(Arc<SliceIndex>),
     Whole(WholeBlocks),
+}
+
+/// A block that one thread reads while others wait for it: `None` when that thread failed. Reads
+/// and decodes run no rayon jobs, so that thread never takes on work that waits for itself.
+type Flight = Arc<OnceLock<Option<Decoded>>>;
+
+/// The blocks that a thread reads for all. Dropped, it ends their flights, also after an error.
+struct Claim<'a> {
+    cluster: &'a ClusterSequence,
+    blocks: Vec<Block>,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if self.blocks.is_empty() {
+            return;
+        }
+        let mut flights = lock(&self.cluster.flights);
+        for block in &self.blocks {
+            if let Some(flight) = flights.remove(block) {
+                let _ = flight.set(None);
+            }
+        }
+    }
 }
 
 /// The bases of a whole entry in the blocks of a packed sequence, each with its CRC-32.
@@ -798,6 +824,7 @@ impl ClusterSequence {
             slices,
             literals,
             id,
+            flights: Mutex::default(),
         })
     }
 
@@ -1237,29 +1264,59 @@ impl ClusterSequence {
             .collect()
     }
 
-    /// Reads in one request and decodes the blocks that `found` lacks and `wanted` selects.
+    /// Reads in one request and decodes the blocks that `found` lacks and `wanted` selects. The
+    /// entries of a cluster are searched together, so a block that another thread reads now is
+    /// waited for instead of read and decoded again.
     fn fill(
         &self,
         blocks: &[Block],
         found: &mut [Option<Decoded>],
         wanted: impl Fn(&Block) -> bool,
     ) -> Result<(), IndexError> {
-        let missing: Vec<Block> = (blocks.iter().zip(found.iter()))
-            .filter(|(block, data)| data.is_none() && wanted(block))
-            .map(|(block, _)| *block)
-            .collect();
+        let missing = (found.iter_mut().zip(blocks))
+            .filter(|(slot, block)| slot.is_none() && wanted(block))
+            .collect::<Vec<_>>();
         if missing.is_empty() {
             return Ok(());
         }
-        let (cache, fetched) = (decoded_cache(), self.fetch(&missing)?);
-        let mut next = 0..missing.len();
-        for (slot, block) in found.iter_mut().zip(blocks) {
-            if slot.is_none() && wanted(block) {
-                let at = next.next().ok_or_else(layout_wrong)?;
-                let data = self.decode_block(*block, fetched.bytes(at))?;
-                cache.insert((self.id, *block), data.clone());
+        let cache = decoded_cache();
+        let mut claim = Claim {
+            cluster: self,
+            blocks: Vec::new(),
+        };
+        let (mut own, mut waits) = (Vec::new(), Vec::new());
+        let mut flights = lock(&self.flights);
+        for (slot, &block) in missing {
+            match flights.entry(block) {
+                Entry::Occupied(flight) => waits.push((slot, block, flight.get().clone())),
+                // A flight ends only once the cache got its block.
+                Entry::Vacant(free) => match cache.get(&(self.id, block)) {
+                    Some(done) => *slot = Some(done.value().clone()),
+                    None => {
+                        claim.blocks.push(block);
+                        own.push((slot, free.insert(Flight::default()).clone()));
+                    }
+                },
+            }
+        }
+        drop(flights);
+        if !own.is_empty() {
+            let fetched = self.fetch(&claim.blocks)?;
+            for (at, (slot, flight)) in own.into_iter().enumerate() {
+                let block = claim.blocks[at];
+                let data = self.decode_block(block, fetched.bytes(at))?;
+                cache.insert((self.id, block), data.clone());
+                let _ = flight.set(Some(data.clone()));
                 *slot = Some(data);
             }
+        }
+        // Own flights end before any wait, so no two threads wait for each other.
+        drop(claim);
+        for (slot, block, flight) in waits {
+            *slot = Some(match flight.wait() {
+                Some(data) => data.clone(),
+                None => self.decode_block(block, self.fetch(&[block])?.bytes(0))?,
+            });
         }
         Ok(())
     }

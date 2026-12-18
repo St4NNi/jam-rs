@@ -7,6 +7,7 @@ use crate::seeds::{SeedScheme, reverse_complement};
 use crate::test_support::{random_bases, rng};
 use rand::RngExt;
 use rand::rngs::StdRng;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 /// One entry: its contigs as names and bases.
 type Entry = Vec<(Vec<u8>, Vec<u8>)>;
@@ -1310,6 +1311,87 @@ impl ReadAt for Counted {
         }
         Ok(())
     }
+}
+
+/// A source whose first round of reads fails if `fail` is set, and that holds every round back
+/// until all `threads` asked for bases.
+struct Gated {
+    inner: Arc<Counted>,
+    asked: AtomicUsize,
+    threads: usize,
+    fail: AtomicBool,
+}
+
+impl ReadAt for Gated {
+    fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        self.inner.read_exact_at(offset, buffer)
+    }
+
+    fn size(&self) -> u64 {
+        self.inner.size()
+    }
+
+    fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
+        while self.asked.load(Ordering::SeqCst) < self.threads {
+            std::thread::yield_now();
+        }
+        match self.fail.swap(false, Ordering::SeqCst) {
+            true => Err(std::io::Error::other("transient")),
+            false => self.inner.read_ranges_at(ranges),
+        }
+    }
+}
+
+/// Threads that read members of one group at once read each stored block once, and a failed
+/// read fails its own thread only: the threads that waited for it read for themselves.
+#[test]
+fn threads_share_blocks() {
+    const THREADS: usize = 8;
+    let mut random = rng(0xf11);
+    let rep = random_bases(&mut random, 20_000);
+    let members = clonal_strains(&rep, THREADS, &mut random);
+    let options = DeltaOptions::default();
+    let encoded = encode_entries(&one_contig("rep", rep), &members, &options);
+    let read_all = |fail: bool| {
+        let inner = Counted::new(&encoded.bytes, ReadCost::Local);
+        let source = Arc::new(Gated {
+            inner: inner.clone(),
+            asked: AtomicUsize::new(0),
+            threads: THREADS,
+            fail: AtomicBool::new(fail),
+        });
+        let cluster = ClusterSequence::open(source.clone()).unwrap();
+        let failed = std::thread::scope(|scope| {
+            let threads: Vec<_> = (1..=THREADS)
+                .map(|entry| {
+                    let (cluster, source) = (&cluster, &source);
+                    scope.spawn(move || {
+                        source.asked.fetch_add(1, Ordering::SeqCst);
+                        let mut out = Vec::new();
+                        let read = cluster.read_bases(entry, 0..cluster.lengths[entry], &mut out);
+                        (entry, read.map(|()| out))
+                    })
+                })
+                .collect();
+            let reads = threads.into_iter().map(|thread| thread.join().unwrap());
+            reads
+                .filter(|(entry, read)| match read {
+                    Ok(bases) => {
+                        let contigs = members[entry - 1].iter().map(|(_, bases)| &bases[..]);
+                        assert!(*bases == contigs.collect::<Vec<_>>().concat(), "{entry}");
+                        false
+                    }
+                    Err(_) => true,
+                })
+                .count()
+        });
+        assert!(lock(&cluster.flights).is_empty());
+        (failed, inner.take().1)
+    };
+    let body = encoded.stats.rep_bytes + encoded.stats.slice_bytes + encoded.stats.literal_bytes;
+    let (failed, bytes) = read_all(false);
+    assert!(failed == 0 && bytes <= body, "{bytes} of {body}");
+    assert_eq!(read_all(true).0, 1);
 }
 
 /// How a cluster that follows `OTHER_BYTES` of another sequence in its file is stored: on one
