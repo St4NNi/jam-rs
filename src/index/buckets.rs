@@ -3725,8 +3725,18 @@ mod tests {
     /// Every way of reading a bucket gives exactly the stored lists: whole, by place and rank,
     /// by ranks of one cursor, by place ranges and by selected ranks of several seeds.
     fn assert_lists(bytes: &[u8], lists: &BucketLists, draws: &mut rand::rngs::StdRng) {
+        assert_named(bytes, lists, draws, None);
+    }
+
+    /// `assert_lists` of a bucket whose ids name postings of `source`.
+    fn assert_named(
+        bytes: &[u8],
+        lists: &BucketLists,
+        draws: &mut rand::rngs::StdRng,
+        source: Option<&dyn PostingSource>,
+    ) {
         let inner = plain(bytes);
-        let bucket = LocatorBucket::decode(&inner).unwrap();
+        let bucket = LocatorBucket::decode(&inner).unwrap().with_source(source);
         let mut visited = Vec::new();
         bucket
             .for_each(|place, rank, value| {
@@ -3735,7 +3745,7 @@ mod tests {
             })
             .unwrap();
         let mut lent = Vec::new();
-        LocatorBucket::lend(bytes, |bucket| {
+        LocatorBucket::lend_with(bytes, source, |bucket| {
             bucket.for_each(|place, rank, value| {
                 lent.push((place, rank, value));
                 Ok(())
@@ -4233,6 +4243,183 @@ mod tests {
             .collect();
         let values = lists.iter().flatten().flatten().copied().collect();
         (seed_pairs, lengths, values)
+    }
+
+    /// A posting table in memory, as a seeds file holds it.
+    #[derive(Debug, Default)]
+    struct Table(Vec<Vec<u8>>);
+
+    impl PostingSource for Table {
+        fn with_posting(
+            &self,
+            id: u32,
+            visit: &mut dyn FnMut(&[u8]) -> Option<()>,
+        ) -> Result<(), IndexError> {
+            let damaged = || IndexError::format("posting");
+            visit(self.0.get(id as usize).ok_or_else(damaged)?).ok_or_else(damaged)
+        }
+    }
+
+    /// The posting ids of the seeds of `lists` that are not simple, each named at `share`, with
+    /// equal lists sharing one posting of `table`.
+    fn name_lists(
+        draws: &mut rand::rngs::StdRng,
+        lists: &BucketLists,
+        share: f64,
+        table: &mut Table,
+    ) -> Vec<u32> {
+        let mut ids = crate::FastMap::default();
+        let mut bytes = Vec::new();
+        (lists.iter())
+            .map(|pairs| {
+                let simple = pairs.len() == 1 && pairs[0].len() == 1;
+                if simple || !draws.random_bool(share) {
+                    return NO_POSTING;
+                }
+                let lengths: Vec<u32> = pairs.iter().map(|list| list.len() as u32).collect();
+                let values: Vec<u32> = pairs.iter().flatten().copied().collect();
+                bytes.clear();
+                encode_posting(&lengths, &values, &mut Vec::new(), &mut bytes);
+                *ids.entry(bytes.clone()).or_insert_with(|| {
+                    table.0.push(bytes.clone());
+                    table.0.len() as u32 - 1
+                })
+            })
+            .collect()
+    }
+
+    /// Postings decode to their lists and end where they do; cut or longer ones are refused.
+    #[test]
+    fn postings_round_trip() {
+        let mut draws = rng(0x9057);
+        let (mut pairs, mut values) = (Vec::new(), Vec::new());
+        for lists in [
+            bucket_lists(&mut draws, 40, true),
+            simple_lists(&mut draws, 40, 0.0),
+        ] {
+            for seed in &lists {
+                let lengths: Vec<u32> = seed.iter().map(|list| list.len() as u32).collect();
+                let flat: Vec<u32> = seed.iter().flatten().copied().collect();
+                let mut bytes = vec![7];
+                encode_posting(&lengths, &flat, &mut Vec::new(), &mut bytes);
+                bytes.push(3);
+                assert_eq!(posting_end(&bytes, 1), Some(bytes.len() - 1));
+                let posting = &bytes[1..bytes.len() - 1];
+                decode_posting(posting, &mut pairs, &mut values).unwrap();
+                assert_eq!(values, flat);
+                let ends: Vec<u32> = (seed.iter())
+                    .scan(0, |end, list| {
+                        *end += list.len() as u32;
+                        Some(*end)
+                    })
+                    .collect();
+                assert_eq!(pairs, [&[0][..], &ends].concat());
+                assert!(
+                    decode_posting(&posting[..posting.len() - 1], &mut pairs, &mut values)
+                        .is_none()
+                );
+                assert!(decode_posting(&bytes[1..], &mut pairs, &mut values).is_none());
+                assert!(posting_end(&posting[..posting.len() - 1], 0).is_none());
+            }
+        }
+        assert!(decode_posting(&[0], &mut pairs, &mut values).is_none());
+        assert!(decode_posting(&[1, 0], &mut pairs, &mut values).is_none());
+    }
+
+    /// Buckets whose seeds name postings read back exactly in every way, wrapped or not, with or
+    /// without plain seeds beside them; without their table, the named seeds fail to read.
+    #[test]
+    fn named_lists_exact() {
+        let mut draws = rng(0x4a3ed);
+        let mut chosen = 0usize;
+        for (case, (seeds, simple, share)) in [
+            (1, 0.0, 1.0),
+            (2, 0.5, 1.0),
+            (40, 0.6, 0.5),
+            (300, 0.8, 0.9),
+            (300, 0.3, 1.0),
+            (120, 0.0, 0.2),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for round in 0..6 {
+                let lists = match round % 2 {
+                    0 => simple_lists(&mut draws, seeds, simple),
+                    _ => bucket_lists(&mut draws, seeds, true),
+                };
+                let mut table = Table::default();
+                let ids = name_lists(&mut draws, &lists, share, &mut table);
+                let (seed_pairs, lengths, values) = flat_lists(&lists);
+                let mut bytes = Vec::new();
+                let scratch = &mut Vec::new();
+                encode_locator_bucket(&seed_pairs, &lengths, &values, &ids, &mut bytes, scratch);
+                let named = LocatorBucket::lend_with(&bytes, Some(&table), |bucket| {
+                    Ok(bucket.layer.is_some_and(|layer| layer.named.is_some()))
+                });
+                chosen += usize::from(named.unwrap());
+                assert_named(&bytes, &lists, &mut draws, Some(&table));
+                if ids.iter().all(|&id| id == NO_POSTING) {
+                    continue;
+                }
+                let mut direct = Vec::new();
+                encode_named((&seed_pairs, &lengths, &values), &ids, &mut direct, scratch);
+                assert_named(&direct, &lists, &mut draws, Some(&table));
+                let unread =
+                    LocatorBucket::lend(&direct, |bucket| bucket.for_each(|_, _, _| Ok(())));
+                assert!(unread.is_err(), "case {case}");
+            }
+        }
+        assert!(chosen >= 10, "{chosen}");
+    }
+
+    /// Damaged named buckets are refused: cut or longer, an id past the table, or fewer named
+    /// seeds than ids.
+    #[test]
+    fn named_damage_refused() {
+        let mut draws = rng(0x4a3ee);
+        let lists = simple_lists(&mut draws, 150, 0.5);
+        let mut table = Table::default();
+        let ids = name_lists(&mut draws, &lists, 0.7, &mut table);
+        let (seed_pairs, lengths, values) = flat_lists(&lists);
+        let mut bytes = Vec::new();
+        encode_named(
+            (&seed_pairs, &lengths, &values),
+            &ids,
+            &mut bytes,
+            &mut Vec::new(),
+        );
+        let bytes = plain(&bytes);
+        let refused = |bytes: &[u8], table: &Table| {
+            LocatorBucket::lend_with(bytes, Some(table), |bucket| {
+                bucket.for_each(|_, _, _| Ok(()))?;
+                bucket.decode_all_range(0, 150, &mut Vec::new(), &mut Vec::new(), &mut Vec::new())
+            })
+            .is_err()
+        };
+        assert!(!refused(&bytes, &table));
+        assert!(refused(&bytes[..bytes.len() - 1], &table));
+        assert!(refused(&[&bytes[..], &[0]].concat(), &table));
+        let short = Table(table.0[..table.0.len() - 1].to_vec());
+        assert!(refused(&bytes, &short));
+        let mut cut = table.0.clone();
+        let last = cut.len() - 1;
+        cut[last].pop();
+        assert!(refused(&bytes, &Table(cut)));
+        let (_, escapes, escape_bytes) = unpack_header(u32_at(&bytes, 4).unwrap());
+        let (_, id_escapes, id_bytes) = unpack_header(u32_at(&bytes, 8).unwrap());
+        let start = REFS_HEADER_BYTES + (escapes * escape_bytes + id_escapes * id_bytes) as usize;
+        let simple = count_ones(&bytes[start..], 0, 150);
+        let (width, _, _) = unpack_header(u32_at(&bytes, 4).unwrap());
+        let flags = 150 + simple * u64::from(width);
+        let others = 150 - simple;
+        let first = (0..others)
+            .find(|&other| read_bits(&bytes[start..], flags + other, 1) == 1)
+            .unwrap();
+        let mut changed = bytes.clone();
+        let bit = flags + first;
+        changed[start + (bit / 8) as usize] ^= 1 << (bit % 8);
+        assert!(refused(&changed, &table));
     }
 
     /// A layered bucket of `lists` without a frame around it.
