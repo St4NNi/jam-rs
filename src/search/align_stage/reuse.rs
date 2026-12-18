@@ -475,7 +475,7 @@ mod tests {
     /// A new copy key claims by its bases and learns its class; a later claim of the key takes
     /// that class without reading, also once the lead dropped it, and the counts match bases.
     #[test]
-    fn copy_keys_skip_reads() {
+    fn keys_skip_reads() {
         let reuse = ExactReuse::new(1 << 20);
         let unread = || -> Option<ContigInput> { panic!("a known key reads no bases") };
         let first = reuse.claim_copy(copy(7), Some(input(b"ACGT")), unread);

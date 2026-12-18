@@ -123,7 +123,7 @@ mod tests {
     /// A kept range is found under its ETag only, whole and undamaged, and a new ETag removes
     /// the ranges of the old one.
     #[test]
-    fn ranges_kept_by_etag() {
+    fn kept_by_etag() {
         let directory = tempfile::tempdir().unwrap();
         let kept = KeptRanges::open(directory.path(), "http://store").unwrap();
         let other = KeptRanges::open(directory.path(), "http://elsewhere").unwrap();
