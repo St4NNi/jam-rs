@@ -1545,3 +1545,80 @@ fn local_reps_lazy() {
         assert_eq!(take(), alone(1, others), "{backing:?}");
     }
 }
+
+/// A source that keeps the range of every read, single or batched.
+struct Reads {
+    bytes: Vec<u8>,
+    reads: std::sync::Mutex<Vec<Range<u64>>>,
+}
+
+impl ReadAt for Reads {
+    fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        let end = offset + buffer.len() as u64;
+        self.reads.lock().unwrap().push(offset..end);
+        self.bytes.read_exact_at(offset, buffer)
+    }
+
+    fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
+        for (offset, buffer) in ranges {
+            self.read_exact_at(*offset, buffer)?;
+        }
+        Ok(())
+    }
+}
+
+/// A cluster opens from the length its record gives with one read of its header and directory,
+/// reads exactly, and refuses any other length or a damaged directory block.
+#[test]
+fn open_reads_once() {
+    let mut random = rng(0x0e1);
+    let rep = random_bases(&mut random, 30_000);
+    let members = clonal_strains(&rep, 4, &mut random);
+    let encoded = encode_entries(&one_contig("rep", rep), &members, &DeltaOptions::default());
+    let meta = encoded.stats.directory_bytes;
+    let source = Arc::new(Reads {
+        bytes: encoded.bytes.clone(),
+        reads: Default::default(),
+    });
+    let cluster =
+        ClusterSequence::open_with_id(source.clone(), meta, ClusterSequence::next_id()).unwrap();
+    let reads = source.reads.lock().unwrap().clone();
+    assert!(reads.len() == 1 && reads[0] == (0..meta), "{reads:?}");
+    assert_eq!(cluster.meta_bytes(), meta);
+    let mut out = Vec::new();
+    cluster
+        .read_bases(2, 0..cluster.lengths[2], &mut out)
+        .unwrap();
+    assert!(
+        out == members[1]
+            .iter()
+            .map(|(_, b)| &b[..])
+            .collect::<Vec<_>>()
+            .concat()
+    );
+    for wrong in [
+        0,
+        HEADER_BYTES - 1,
+        HEADER_BYTES,
+        meta - 1,
+        meta + 1,
+        u64::MAX,
+    ] {
+        assert!(
+            ClusterSequence::open_with_id(source.clone(), wrong, 0).is_err(),
+            "{wrong}"
+        );
+    }
+    let mut damaged = encoded.bytes[..meta as usize].to_vec();
+    damaged[HEADER_BYTES as usize + 3] ^= 1;
+    let body = Arc::new(encoded.bytes.clone());
+    let Err(error) = ClusterSequence::from_meta(body.clone(), &damaged, 0) else {
+        panic!("a damaged directory block opens");
+    };
+    assert!(matches!(error, IndexError::Checksum(_)), "{error}");
+    assert!(ClusterSequence::from_meta(body, &encoded.bytes[..meta as usize - 1], 0).is_err());
+}

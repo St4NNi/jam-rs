@@ -660,26 +660,51 @@ impl ClusterSequence {
     /// Opens a cluster file and checks its header, directory and block layout.
     #[cfg(test)]
     pub(crate) fn open(source: Arc<dyn ReadAt>) -> Result<Self, IndexError> {
-        Self::open_with_id(source, Self::next_id())
-    }
-
-    /// Opens a cluster file under a caller-chosen cache key, so a reopened pack reuses cached tiles.
-    pub(crate) fn open_with_id(source: Arc<dyn ReadAt>, id: u64) -> Result<Self, IndexError> {
         let mut header = [0u8; HEADER_BYTES as usize];
         source.read_exact_at(0, &mut header)?;
-        let wrong = || IndexError::format("cluster sequence layout");
+        let stored = header.get(20..28).and_then(|bytes| bytes.try_into().ok());
+        let stored = u64::from_le_bytes(stored.ok_or_else(layout_wrong)?);
+        let meta_bytes = HEADER_BYTES.checked_add(stored).ok_or_else(layout_wrong)?;
+        Self::open_with_id(source, meta_bytes, Self::next_id())
+    }
+
+    /// Opens a cluster file whose header and directory take its first `meta_bytes`, as its
+    /// record says, in one read, under a caller-chosen cache key, so a reopen reuses cached tiles.
+    pub(crate) fn open_with_id(
+        source: Arc<dyn ReadAt>,
+        meta_bytes: u64,
+        id: u64,
+    ) -> Result<Self, IndexError> {
+        let stored = meta_bytes
+            .checked_sub(HEADER_BYTES)
+            .ok_or_else(layout_wrong)?;
+        if meta_bytes > source.size() || stored > BLOCK_LIMIT as u64 {
+            return Err(layout_wrong());
+        }
+        let mut meta = vec![0u8; meta_bytes as usize];
+        source.read_exact_at(0, &mut meta)?;
+        Self::from_meta(source, &meta, id)
+    }
+
+    /// Opens a cluster file from `meta`, its header and directory block read already: checks the
+    /// header, that the block takes all of `meta`, its CRC-32, the directory and the layout.
+    pub(crate) fn from_meta(
+        source: Arc<dyn ReadAt>,
+        meta: &[u8],
+        id: u64,
+    ) -> Result<Self, IndexError> {
+        let wrong = layout_wrong;
+        let (header, block) = (meta.split_at_checked(HEADER_BYTES as usize)).ok_or_else(wrong)?;
         if header[..16] != MAGIC || header[16..20] != VERSION.to_le_bytes() {
             return Err(IndexError::format("not a cluster sequence of this version"));
         }
         let stored = u64::from_le_bytes(header[20..28].try_into().map_err(|_| wrong())?);
-        let body_at = HEADER_BYTES.checked_add(stored).ok_or_else(wrong)?;
+        let body_at = meta.len() as u64;
         // This version sets no header flags, so reserved bytes are zero.
-        if body_at > source.size() || stored > BLOCK_LIMIT as u64 || header[28..] != [0; 4] {
+        if stored != block.len() as u64 || body_at > source.size() || header[28..] != [0; 4] {
             return Err(wrong());
         }
-        let mut block = vec![0u8; stored as usize];
-        source.read_exact_at(HEADER_BYTES, &mut block)?;
-        let directory = decode_block(&block, BLOCK_LIMIT)?;
+        let directory = decode_block(block, BLOCK_LIMIT)?;
         Self::layout(source, Values(&directory), body_at, id)
     }
 
