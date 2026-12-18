@@ -35,6 +35,90 @@ fn inverted_runs_exact() {
     assert!(index.run(random.random()).is_empty());
 }
 
+/// Gut-like small samples and soil-like large samples with denser seeds, in two blocks: the cut
+/// keeps every shard within 10% of the mean in both bytes and seed locations.
+#[test]
+fn dual_cut_balanced() {
+    let mut random = rng(0x9a05);
+    let mut loads: Vec<Load> = Vec::new();
+    for _ in 0..240 {
+        let bytes = random.random_range(40_000_000..120_000_000u64);
+        let density = random.random_range(95..105u64);
+        loads.push([bytes, bytes / 10 * density / 100]);
+    }
+    for _ in 0..60 {
+        let bytes = random.random_range(200_000_000..700_000_000u64);
+        let density = random.random_range(103..113u64);
+        loads.push([bytes, bytes / 10 * density / 100]);
+    }
+    let links = vec![0u64; loads.len()];
+    for shards in [4, 8] {
+        let ranges = balanced_cut(&loads, &links, shards, [u64::MAX; 2]);
+        assert_eq!(ranges.len(), shards);
+        assert_eq!((ranges[0].start, ranges[shards - 1].end), (0, loads.len()));
+        for side in 0..2 {
+            let sums: Vec<u64> = (ranges.iter())
+                .map(|range| loads[range.clone()].iter().map(|load| load[side]).sum())
+                .collect();
+            let mean = sums.iter().sum::<u64>() as f64 / shards as f64;
+            let worst = (sums.iter())
+                .map(|&sum| (sum as f64 / mean - 1.0).abs())
+                .fold(0.0, f64::max);
+            eprintln!("{shards} shards, load {side}: largest deviation {worst:.4} of the mean");
+            assert!(worst <= 0.10, "{shards} shards, load {side}: {sums:?}");
+        }
+    }
+}
+
+/// With one load, the cut reaches the same smallest maximum as the minimax cut of a reshard.
+#[test]
+fn single_load_minimax() {
+    let mut random = rng(0x9a06);
+    for round in 0..40 {
+        let count = random.random_range(1..60);
+        let weights: Vec<u64> = (0..count)
+            .map(|_| match random.random_range(0..4) {
+                0 => random.random_range(1..100_000),
+                _ => random.random_range(1..1_000),
+            })
+            .collect();
+        let loads: Vec<Load> = weights.iter().map(|&weight| [0, weight]).collect();
+        let links = vec![0u64; count];
+        for shards in [1, 2, 3, 7, 16]
+            .into_iter()
+            .filter(|&shards| shards <= count)
+        {
+            let split =
+                super::super::reshard::split_groups(&weights, crate::index::Split::Shards(shards));
+            let largest = |ranges: &[Range<usize>]| {
+                (ranges.iter())
+                    .map(|range| weights[range.clone()].iter().sum::<u64>())
+                    .max()
+                    .unwrap()
+            };
+            let ranges = balanced_cut(&loads, &links, shards, [u64::MAX; 2]);
+            assert_eq!(ranges.len(), shards, "round {round}");
+            assert!(ranges.iter().all(|range| !range.is_empty()));
+            assert_eq!(largest(&ranges), largest(&split.unwrap()), "round {round}");
+        }
+    }
+}
+
+/// Where several cuts are about as even, the cut falls at the weakest link; a weak link far from
+/// the even share does not pull it.
+#[test]
+fn cut_prefers_weak() {
+    // A heavy first entry leaves two cuts with the smallest maximum, 17 and 18.
+    let mut loads = vec![[10u64, 10u64]; 40];
+    loads[0] = [60, 60];
+    for (weak, expected) in [(17, 17), (18, 18), (10, 17)] {
+        let mut links = vec![100u64; 40];
+        links[weak] = 1;
+        let ranges = balanced_cut(&loads, &links, 2, [u64::MAX; 2]);
+        assert_eq!(ranges, [0..expected, expected..40], "weak link at {weak}");
+    }
+}
+
 /// Grown groups keep within their caps, start fresh where no link leads on, and place every
 /// owner once; the seeds order fresh starts.
 #[test]

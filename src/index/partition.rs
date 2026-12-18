@@ -351,6 +351,129 @@ pub(crate) fn grow_groups(
     order
 }
 
+/// The loads that a shard sums for each of its entries: predicted bytes and seed locations.
+pub(crate) type Load = [u64; 2];
+
+/// Fixed-point unit of a share of the even load of a shard.
+const SHARE_ONE: u128 = 1 << 20;
+/// Share of the even load by which a cut may stray from the most even cut there to cut a weak
+/// link instead.
+const CUT_SLACK: u128 = SHARE_ONE / 20;
+
+/// Cuts entries with `loads`, in order, into `shards` contiguous non-empty groups whose largest
+/// load relative to its total is smallest, each load also within `caps`. Among cuts that keep it,
+/// each cut is near the even share and then at the weakest link, `links[p]` joining `p - 1` to `p`.
+pub(crate) fn balanced_cut(
+    loads: &[Load],
+    links: &[u64],
+    shards: usize,
+    caps: Load,
+) -> Vec<Range<usize>> {
+    let entries = loads.len();
+    let mut prefix = vec![[0u128; 2]; entries + 1];
+    for (at, load) in loads.iter().enumerate() {
+        for side in 0..2 {
+            prefix[at + 1][side] = prefix[at][side] + u128::from(load[side]);
+        }
+    }
+    let totals = prefix[entries];
+    // The level is the limit of the larger load; the other load takes the same share of its total,
+    // so the search runs on whole units of one load and is exact when only one load counts.
+    let (big, small) = if totals[0] >= totals[1] {
+        (0, 1)
+    } else {
+        (1, 0)
+    };
+    let limits_at = |level: u128| -> [u128; 2] {
+        let mut limits = [0u128; 2];
+        limits[big] = level.min(u128::from(caps[big]));
+        limits[small] = match totals[big] {
+            0 => u128::from(caps[small]),
+            total => (level.saturating_mul(totals[small]) / total).min(u128::from(caps[small])),
+        };
+        limits
+    };
+    let reach = |limits: [u128; 2]| far_ends(&prefix, limits);
+    let groups = |far: &[usize]| {
+        let (mut start, mut count) = (0, 0);
+        while start < entries {
+            (start, count) = (far[start], count + 1);
+        }
+        count
+    };
+    let mut low = 0u128;
+    for load in loads {
+        low = low.max(u128::from(load[big]));
+        if totals[small] > 0 {
+            let share = u128::from(load[small]).saturating_mul(totals[big]);
+            low = low.max(share.div_ceil(totals[small]));
+        }
+    }
+    let mut high = totals[big].max(low);
+    let mut shards = shards.clamp(1, entries.max(1));
+    let widest = groups(&reach(limits_at(high)));
+    if widest > shards {
+        shards = widest;
+    }
+    while low < high {
+        let middle = low + (high - low) / 2;
+        match groups(&reach(limits_at(middle))) <= shards {
+            true => high = middle,
+            false => low = middle + 1,
+        }
+    }
+    let far = reach(limits_at(low));
+    let mut need = vec![0usize; entries + 1];
+    for start in (0..entries).rev() {
+        need[start] = 1 + need[far[start]];
+    }
+    let mut ranges = Vec::with_capacity(shards);
+    let mut start = 0;
+    for done in 0..shards - 1 {
+        let (remaining, rest) = (shards - done, shards - done - 1);
+        let last = far[start].min(entries - rest);
+        let first = start + 1 + need[start + 1..=last].partition_point(|&count| count > rest);
+        let fair = [0, 1].map(|side| (totals[side] - prefix[start][side]) / remaining as u128);
+        let error = |end: usize| {
+            (0..2)
+                .filter(|&side| fair[side] > 0)
+                .map(|side| {
+                    let load = prefix[end][side] - prefix[start][side];
+                    load.abs_diff(fair[side]) * SHARE_ONE / fair[side]
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let best = (first..=last).map(error).min().unwrap_or(0);
+        let end = (first..=last)
+            .filter(|&end| error(end) <= best + CUT_SLACK)
+            .min_by_key(|&end| (links[end], error(end), end))
+            .unwrap_or(last);
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges.push(start..entries);
+    ranges
+}
+
+/// For each start, the end of the longest group from it within `limits`. One entry always fits,
+/// so an entry larger than a cap takes a shard of its own.
+fn far_ends(prefix: &[[u128; 2]], limits: [u128; 2]) -> Vec<usize> {
+    let entries = prefix.len() - 1;
+    let mut far = vec![0usize; entries];
+    let mut end = 0;
+    for start in 0..entries {
+        end = end.max(start + 1);
+        let fits =
+            |end: usize| (0..2).all(|side| prefix[end][side] - prefix[start][side] <= limits[side]);
+        while end < entries && fits(end + 1) {
+            end += 1;
+        }
+        far[start] = end;
+    }
+    far
+}
+
 /// Bases and entries of one group of records at most: the caps of one pack of a build.
 pub(crate) const GROUP_BASES: u64 = 32_000_000;
 pub(crate) const GROUP_ENTRIES: u64 = 1_024;
