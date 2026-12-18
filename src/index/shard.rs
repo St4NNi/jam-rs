@@ -44,7 +44,7 @@ pub struct ContigTables {
     pages: std::sync::Mutex<Vec<super::seed_file::PageCache>>,
     /// Shards opened with the tables so far, which number them.
     shards: AtomicU64,
-    /// The open cluster and slot pack directories of all these shards, within `PACK_BYTES`.
+    /// The open cluster and slot pack directories of all these shards, within `pool_bytes`.
     packs: Arc<PackPool>,
 }
 
@@ -57,7 +57,7 @@ impl ContigTables {
             raising: Arc::default(),
             pages: std::sync::Mutex::default(),
             shards: AtomicU64::new(0),
-            packs: Arc::new(PackPool::new(bytes.min(PACK_BYTES))),
+            packs: Arc::new(PackPool::new(pool_bytes(bytes))),
         }
     }
 
@@ -173,10 +173,17 @@ fn table_weight(table: &KeptTable) -> usize {
             .map_or(0, |map| map.memory_bytes())
 }
 
-/// Bytes of open cluster and slot pack directories that all shards opened with one set of
-/// tables keep together, as do all shards opened without; past them the least used close and
-/// open again on use. A directory larger than this is shared only while a reader holds it.
+/// Bytes of open cluster and slot pack directories that all shards opened without tables keep
+/// together; past them the least used close and open again on use. A directory larger than this
+/// is shared only while a reader holds it.
 pub(crate) const PACK_BYTES: usize = 256 << 20;
+
+/// The bytes of open directories beside tables of `bytes`. A query reaches most slot packs of a
+/// metagenome shard from every sample, so a pool that holds fewer opens each again per sample:
+/// 1,200 packs of 100 samples take about 230 MiB.
+fn pool_bytes(bytes: usize) -> usize {
+    (bytes / 3).max(bytes.min(PACK_BYTES))
+}
 
 /// Open directories of clusters and slot packs, keyed by the process-unique id of each pack and
 /// weighted by `ClusterSequence::resident_bytes`, within one budget in bytes.
@@ -1796,6 +1803,19 @@ mod tests {
         assert!(blocks.ptr_eq(&tables.blocks().unwrap()));
         assert!(tables.get(0, 0).is_some());
         assert_eq!(tables.bytes() - read(&tables.tables).budget, 64 << 20);
+    }
+
+    /// The pool never shrinks below what it held before it followed the tables, and with the
+    /// tables of a 16 GiB machine it holds two metagenome shards of 1,200 packs.
+    #[test]
+    fn pool_follows_tables() {
+        assert_eq!(
+            [0, 64 << 20, 600 << 20].map(pool_bytes),
+            [0, 64 << 20, PACK_BYTES]
+        );
+        assert!(pool_bytes(1_500 << 20) >= 2 * 1_200 * (200 << 10));
+        let tables = ContigTables::new(1_500 << 20);
+        assert_eq!(tables.packs.bytes, 500 << 20);
     }
 
     #[test]
