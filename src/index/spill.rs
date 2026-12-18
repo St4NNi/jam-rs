@@ -1041,6 +1041,104 @@ mod tests {
         }
     }
 
+    /// Seeds whose lists repeat across buckets or are long name postings of the table, and read
+    /// back exactly; a damaged posting page fails their reads and a damaged row fails the open.
+    #[test]
+    fn postings_named_exact() {
+        use crate::index::bits::u64_at;
+        use crate::index::buckets::LocatorBucket;
+        use crate::index::seed_file::{LOCATOR_DIRECTORY, POSTINGS, POSTINGS_AT, SeedFile};
+        use std::collections::{BTreeMap, BTreeSet};
+        let directory = tempfile::tempdir().unwrap();
+        let mut random = rng(0x5a11_0007);
+        let widths = KeyWidths {
+            main: 41,
+            overflow: 0,
+        };
+        let spill = SeedSpill::create(directory.path(), widths, false, false).unwrap();
+        type Lists = BTreeMap<u32, BTreeSet<u32>>;
+        let shape = |random: &mut rand::rngs::StdRng, long: bool| -> Lists {
+            let mut lists = Lists::new();
+            while lists.len() < 2 {
+                let entry = random.random_range(0..3);
+                let bins = if long { 6..12 } else { 1..3 };
+                for _ in 0..random.random_range(bins) {
+                    let bin = random.random_range(0..1 << 20);
+                    lists.entry(entry).or_default().insert(bin);
+                }
+            }
+            lists
+        };
+        let pool: Vec<Lists> = (0..12).map(|_| shape(&mut random, false)).collect();
+        let mut expected: BTreeMap<u64, Lists> = BTreeMap::new();
+        while expected.len() < 1_500 {
+            let key = random.random::<u64>() >> 23;
+            let lists = match random.random_range(0..3) {
+                0 => [(0, [random.random_range(0..9)].into())].into(),
+                1 => pool[random.random_range(0..pool.len())].clone(),
+                _ => shape(&mut random, true),
+            };
+            expected.insert(key, lists);
+        }
+        for entry in 0..3u32 {
+            let mut records: Vec<(u64, u32)> = (expected.iter())
+                .flat_map(|(&key, lists)| {
+                    let bins = lists.get(&entry).into_iter().flatten();
+                    bins.map(move |&bin| (key, bin))
+                })
+                .collect();
+            spill.push_entry(entry, &mut records).unwrap();
+        }
+        let path = directory.path().join("seeds");
+        let parameters = Parameters {
+            scheme: crate::seeds::SeedScheme {
+                gate_ranks: 0,
+                ..Default::default()
+            },
+            page_bits: 12,
+            ..Parameters::default()
+        };
+        let (_, written) = spill
+            .write(&path, Some(8), &parameters, 3, true, (None, None))
+            .unwrap();
+        written.append_manifest(b"{}").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let open = |bytes: Vec<u8>| SeedFile::open(std::sync::Arc::new(bytes));
+        let file = open(bytes.clone()).unwrap();
+        let postings = u64_at(file.header(), POSTINGS_AT).unwrap();
+        assert!(postings >= 12, "{postings}");
+        let keys: Vec<u64> = expected.keys().copied().collect();
+        let read = |file: &SeedFile| -> Result<Vec<Vec<u32>>, IndexError> {
+            let found = file.find_seeds(&keys)?;
+            let mut lists = Vec::new();
+            for (stored, entries) in found.iter().zip(expected.values()) {
+                let stored = stored.unwrap();
+                for rank in 0..entries.len() as u32 {
+                    let mut values = Vec::new();
+                    file.read_locator_buckets(&[stored.bucket], |_, bucket: LocatorBucket<'_>| {
+                        bucket.locations(stored.place, rank, &mut values)
+                    })?;
+                    lists.push(values);
+                }
+            }
+            Ok(lists)
+        };
+        let wanted: Vec<Vec<u32>> = (expected.values())
+            .flat_map(|lists| lists.values().map(|bins| bins.iter().copied().collect()))
+            .collect();
+        assert_eq!(read(&file).unwrap(), wanted);
+        let section = file.section_range(POSTINGS);
+        let mut damaged = bytes.clone();
+        damaged[(section.start + section.end) as usize / 2] ^= 0x10;
+        let file = open(damaged).unwrap();
+        assert!(matches!(read(&file), Err(IndexError::Checksum(_))));
+        let directory = SeedFile::open(std::sync::Arc::new(bytes.clone())).unwrap();
+        let rows = directory.section_range(LOCATOR_DIRECTORY);
+        let mut damaged = bytes;
+        damaged[rows.end as usize - 3] ^= 1;
+        assert!(open(damaged).is_err());
+    }
+
     /// A spill of positions turns them into bins in the stored contig order of each entry's map,
     /// or by the bin bits alone, keeps the bins of coarse runs as they are, and keeps anchors of
     /// positions only.
