@@ -526,7 +526,7 @@ impl std::ops::Deref for ShardRef<'_> {
 /// Searches one shard.
 pub struct Searcher<'a> {
     shard: ShardRef<'a>,
-    workspace: AlignStageWorkspace,
+    workspace: Arc<AlignStageWorkspace>,
     /// The miss models of the shard's k and w, for seeds hit with 0, 1 and 2 mismatches.
     models: [MissModel; 3],
     seeder: Seeder,
@@ -566,7 +566,7 @@ impl<'a> Searcher<'a> {
             };
         Ok(Self {
             shard,
-            workspace: AlignStageWorkspace::default(),
+            workspace: Arc::default(),
             models: [model(0)?, model(1)?, model(2)?],
             seeder,
             plans: Mutex::default(),
@@ -575,6 +575,12 @@ impl<'a> Searcher<'a> {
             reuse_from: REUSE_QUERY_BASES,
             reuse_counts: Mutex::default(),
         })
+    }
+
+    /// Takes the stage 3 buffers of `other`, so the searchers of one run keep one set of them
+    /// between queries instead of one per shard.
+    pub fn share_workspace(&mut self, other: &Searcher<'_>) {
+        self.workspace = Arc::clone(&other.workspace);
     }
 
     /// The underlying shard searched by this searcher.
@@ -2868,6 +2874,41 @@ mod tests {
                     assert!(run(item) == run(None));
                 }
             }
+        }
+    }
+
+    /// Searchers of one run keep one set of stage 3 buffers, and find what their own would.
+    #[test]
+    fn searchers_share_workspace() {
+        use crate::test_support::{no_stop, search_config};
+        let mut random = rng(0x5ea);
+        let query = random_bases(&mut random, 3_000);
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let shards = dirs.each_ref().map(|dir| {
+            let copy = crate::test_support::with_substitutions(&mut random, &query, 0.98);
+            test_shard(dir.path(), &[vec![copy], vec![query.clone()]])
+        });
+        let config = search_config(1);
+        let run = |searcher: &Searcher<'_>| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(64);
+            searcher
+                .search(&query, false, &config, no_stop(), &tx)
+                .unwrap();
+            rx.try_iter().collect::<Vec<_>>()
+        };
+        let own = shards.each_ref().map(|shard| Searcher::new(shard).unwrap());
+        let mut shared = shards.each_ref().map(|shard| Searcher::new(shard).unwrap());
+        let (first, rest) = shared.split_first_mut().unwrap();
+        rest[0].share_workspace(first);
+        assert!(Arc::ptr_eq(&shared[0].workspace, &shared[1].workspace));
+        for (own, shared) in own.iter().zip(&shared) {
+            let found = run(own);
+            assert!(
+                found
+                    .iter()
+                    .any(|e| matches!(e, EntryEvent::Confirmed { .. }))
+            );
+            assert!(found == run(shared));
         }
     }
 

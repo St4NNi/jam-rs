@@ -295,10 +295,15 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     // A single query also reuses locator and color pages, without preloading whole files.
     let room = preload.min(plan.tables) / shards.len().max(1) as u64;
     let pages: u64 = shards.iter_mut().map(|s| s.shard.reserve_pages(room)).sum();
-    let searchers = shards
+    let mut searchers = shards
         .iter()
         .map(|open| Searcher::new(&open.shard))
         .collect::<Result<Vec<_>, _>>()?;
+    if let Some((first, rest)) = searchers.split_first_mut() {
+        for searcher in rest {
+            searcher.share_workspace(first);
+        }
+    }
     let mut sink = Sink::new(args)?;
     storage.set_tables_bytes(plan.tables.saturating_sub(pages));
     let local = LocalRun::new(
