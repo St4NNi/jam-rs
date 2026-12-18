@@ -839,12 +839,22 @@ impl PackedLists {
         let first = seed.pairs.first().copied().unwrap_or(0);
         seed.values[index.wrapping_sub(u64::from(first)) as usize]
     }
+
+    /// Bytes of all buffers these lists hold: the streams, the seed starts and the lists of the
+    /// seed decoded last, each with its spare room.
+    fn kept_bytes(&self) -> usize {
+        let seed = self.seed.borrow();
+        self.stream.capacity()
+            + self.starts.capacity() * size_of::<SeedStart>()
+            + (seed.pairs.capacity() + seed.values.capacity()) * size_of::<u32>()
+    }
 }
 
 impl Drop for PackedLists {
-    /// Keeps the buffers for the next packed bucket read on this thread.
+    /// Keeps the buffers for the next packed bucket read on this thread, unless an exceptional
+    /// bucket grew them past `SPARE_BYTES` together: then they are freed.
     fn drop(&mut self) {
-        if self.stream.capacity() == 0 || self.stream.capacity() > SPARE_BYTES {
+        if self.stream.capacity() == 0 || self.kept_bytes() > SPARE_BYTES {
             return;
         }
         let _ = SPARE.try_with(|spare| {
@@ -3014,6 +3024,36 @@ mod tests {
             &mut bytes
         ));
         assert_lists(&bytes[1..], &lists, &mut draws);
+    }
+
+    /// A packed bucket whose small stream decodes to more than `SPARE_BYTES` of lists frees all
+    /// its buffers after the read; an ordinary bucket leaves them for the next read.
+    #[test]
+    fn oversized_scratch_released() {
+        let kept = || SPARE.with_borrow(PackedLists::kept_bytes);
+        let read = |seed_pairs: &[u32], pair_locations: &[u32], locations: &[u32]| {
+            let mut bytes = Vec::new();
+            assert!(pack_lists(
+                seed_pairs,
+                pair_locations,
+                locations,
+                SPARE_BYTES,
+                &mut bytes
+            ));
+            let bucket = LocatorBucket::decode(&bytes).unwrap();
+            let mut out = Vec::new();
+            bucket.locations(0, 0, &mut out).unwrap();
+            assert_eq!(out, &locations[..pair_locations[0] as usize]);
+        };
+        // About a million bytes of stream, but four times as many of decoded values.
+        let values: Vec<u32> = (0..1_100_000).collect();
+        read(&[1], &[values.len() as u32], &values);
+        assert_eq!(kept(), 0);
+        read(&[2], &[3, 2], &[5, 9, 11, 5, 9]);
+        let small = kept();
+        assert!(small > 0 && small <= SPARE_BYTES, "{small}");
+        read(&[1], &[values.len() as u32], &values);
+        assert_eq!(kept(), 0);
     }
 
     fn select_reference(bits: &[u8], start: u64, count: u64, index: u64, one: bool) -> Option<u64> {
