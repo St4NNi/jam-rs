@@ -2592,6 +2592,10 @@ fn select(bits: &[u8], start: u64, count: u64, index: u64, one: bool) -> Option<
 }
 
 #[cfg(test)]
+#[path = "buckets_tests.rs"]
+mod audit;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::rng;
