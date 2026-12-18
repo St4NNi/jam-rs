@@ -316,7 +316,7 @@ fn audit(contents: &[Content], entries: u64) -> Anatomy {
         let (width, escapes, escape_bytes) = choose_width_in(&mut ids.clone());
         sum.id_bits += n * u64::from(width) + escapes as u64 * u64::from(escape_bytes) * 8;
         sum.singletons += ids.iter().filter(|&&id| u64::from(id) < entries).count() as u64;
-        sum.class_bits += class_bits(&ids, entries as u32);
+        sum.class_bits += class_bits(&ids);
         if n == 0 {
             continue;
         }
@@ -364,21 +364,22 @@ fn audit(contents: &[Content], entries: u64) -> Anatomy {
     sum
 }
 
-/// Id bits of a two-class code: one class bit per seed, singleton ids at their width, shared
-/// ids less `entries` at the best width with byte escapes.
-fn class_bits(ids: &[u32], entries: u32) -> u64 {
-    let (mut low, mut high): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
-    for &id in ids {
-        match id < entries {
-            true => low.push(id),
-            false => high.push(id - entries),
-        }
-    }
-    let cost = |values: &mut Vec<u32>| {
-        let (width, escapes, bytes) = choose_width_in(values);
+/// Id bits of the smaller of the current code and a two-class code: one class bit per seed,
+/// ids below a power of two at its width, the others above it at the best width with byte
+/// escapes, and four more header bytes.
+fn class_bits(ids: &[u32]) -> u64 {
+    let width_cost = |values: &[u32]| {
+        let (width, escapes, bytes) = choose_width_in(&mut values.to_vec());
         values.len() as u64 * u64::from(width) + escapes as u64 * u64::from(bytes) * 8
     };
-    ids.len() as u64 + cost(&mut low) + cost(&mut high)
+    let mut best = width_cost(ids);
+    for split in 0..32 {
+        let (low, high): (Vec<u32>, Vec<u32>) = ids.iter().partition(|&&id| id >> split == 0);
+        let high: Vec<u32> = high.iter().map(|&id| id - (1 << split)).collect();
+        let bits = ids.len() as u64 + low.len() as u64 * split as u64 + width_cost(&high);
+        best = best.min(32 + bits);
+    }
+    best
 }
 
 /// Bits of `values` at their best width with byte escapes, without end flags.
