@@ -1914,14 +1914,15 @@ impl SliceIndex {
         if pieces.windows(2).any(overlap) {
             return Err(layout_wrong());
         }
-        let edits: usize = (slice.scripts.iter().flatten())
-            .map(|edit| match edit {
-                Edit::Ins { packed, .. } => 32 + packed.len(),
-                _ => 24,
-            })
-            .sum();
-        let bytes = 64 + pieces.len() * size_of::<Placed>() + edits;
         let scripts = slice.scripts;
+        let inserted = |edit: &Edit| match edit {
+            Edit::Ins { packed, .. } => capacity_bytes(packed),
+            _ => 0,
+        };
+        let edits = (scripts.iter())
+            .map(|script| capacity_bytes(script) + script.iter().map(inserted).sum::<usize>())
+            .sum::<usize>();
+        let bytes = 64 + capacity_bytes(&pieces) + capacity_bytes(&scripts) + edits;
         Ok(Arc::new(Self {
             scripts,
             pieces,

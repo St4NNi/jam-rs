@@ -318,9 +318,13 @@ pub(crate) fn decode_tile(stored: &[u8], bases: usize) -> Result<Cow<'_, [u8]>, 
 
 /// Packs codes four per byte, the first lowest, as packed sequences do.
 pub(crate) fn pack_codes(codes: &[u8]) -> Vec<u8> {
-    (codes.chunks(4))
-        .map(|quad| (quad.iter().enumerate()).fold(0u8, |byte, (at, &c)| byte | c << (2 * at)))
-        .collect()
+    let (quads, tail) = codes.as_chunks::<4>();
+    let mut packed = Vec::with_capacity(codes.len().div_ceil(4));
+    packed.extend((quads.iter()).map(|&[a, b, c, d]| a | b << 2 | c << 4 | d << 6));
+    if !tail.is_empty() {
+        packed.push((tail.iter().enumerate()).fold(0, |byte, (at, &c)| byte | c << (2 * at)));
+    }
+    packed
 }
 
 /// Appends one stored block of the split-tile layout: the smaller of `bytes` and their zstd
