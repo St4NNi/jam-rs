@@ -4,6 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
+use super::partition::{
+    GROUP_BASES, GROUP_ENTRIES, GroupCaps, grow_groups, link_owners, shared_count,
+};
 use crate::FastMap;
 use crate::storage::lock;
 use rayon::prelude::*;
@@ -42,8 +45,8 @@ const MIN_SEEDS: usize = 16;
 const MAX_POSTINGS: usize = 64;
 /// Candidates per entry, by shared probes, that are scored with the whole sketch.
 const MAX_SCORED: usize = 8;
-/// Shared probe hashes that make a cluster the next neighbour of another.
-const MIN_LINK: u32 = 2;
+/// Shared link keys that make two clusters neighbours: one alone may be chance.
+const MIN_LINK: u64 = 2;
 /// Marks a missing slot or link.
 const NONE: u32 = u32::MAX;
 /// Sketch stripes, so spilling threads rarely wait for one another.
@@ -235,6 +238,20 @@ fn trim_sketch(sketch: &mut Vec<u64>) {
 fn score_sketch(sketch: &[u64]) -> &[u64] {
     let below = sketch.partition_point(|&hash| hash < SCALED_LIMIT);
     &sketch[..below.clamp(MIN_HASHES, SKETCH_SIZE).min(sketch.len())]
+}
+
+/// The keys of a sketch that link clusters, its witnesses or at least its `PROBES` smallest,
+/// and the largest hash up to which they hold every hash of their entry.
+fn link_keys(sketch: &[u64]) -> (&[u64], u64) {
+    let witnesses = sketch.partition_point(|&hash| hash < WITNESS_LIMIT);
+    let held = witnesses.max(PROBES).min(sketch.len());
+    let threshold = match held {
+        _ if sketch.len() < MIN_HASHES => u64::MAX,
+        _ if witnesses >= MAX_WITNESSES => sketch[held - 1],
+        _ if held == witnesses => WITNESS_LIMIT - 1,
+        _ => sketch[held - 1],
+    };
+    (&sketch[..held], threshold)
 }
 
 /// Merges the sketch `other` of more keys of the same entry into `sketch`.
@@ -466,53 +483,57 @@ fn gather_clusters(profiles: &[Profile], by_rank: &[u32]) -> Vec<Cluster> {
     clusters
 }
 
-/// Orders clusters as chains: from the unvisited cluster with the first input entry, each step
-/// goes to the unvisited cluster that shares the most probe hashes, at least `MIN_LINK`. Visited
-/// clusters leave the postings, and lookups read bounded lists, so a step costs bounded work.
+/// Orders clusters as grown groups: from the unplaced cluster with the first input entry, a group
+/// takes next the cluster that saves the most bases beside any of its clusters, up to the caps of a
+/// pack, and the best link out of a full group starts the next. Threads never change the result.
 fn chain_clusters(profiles: &[Profile], mut clusters: Vec<Cluster>) -> Vec<Cluster> {
     clusters.sort_unstable_by_key(|cluster| cluster.first);
-    let count = clusters.len();
-    let probes = |cluster: &Cluster| {
-        let sketch = &profiles[cluster.members[0] as usize].sketch;
-        match sketch.len() >= MIN_SEEDS {
-            true => &sketch[..PROBES.min(sketch.len())],
+    let rep = |index: usize| &profiles[clusters[index].members[0] as usize];
+    let keys_of = |index: usize| {
+        let sketch = &rep(index).sketch;
+        match score_sketch(sketch).len() >= MIN_SEEDS {
+            true => link_keys(sketch).0,
             false => &[][..],
         }
     };
-    let mut postings = Postings::new(count);
-    // Lists show their latest postings first, so the earliest clusters are posted last.
-    for (index, cluster) in clusters.iter().enumerate().rev() {
-        postings.add_all(probes(cluster), index as u32);
-    }
-    let mut counter = Counter::new(count);
-    let mut visited = vec![false; count];
-    let mut order = Vec::with_capacity(count);
-    let mut best = Vec::with_capacity(1);
-    let mut fallback = 0usize;
-    while order.len() < count {
-        while visited[fallback] {
-            fallback += 1;
-        }
-        let mut current = fallback;
-        loop {
-            visited[current] = true;
-            postings.remove(current as u32);
-            order.push(current);
-            counter.clear();
-            for &hash in probes(&clusters[current]) {
-                postings.each(hash, |other| counter.bump(other));
-            }
-            counter.top(1, |other| other, &mut best);
-            match best.first() {
-                Some(&next) if counter.count(next) >= MIN_LINK => current = next as usize,
-                _ => break,
-            }
-        }
-    }
+    let score = |low: u32, high: u32| link_score(rep(low as usize), rep(high as usize));
+    let links = link_owners(clusters.len(), keys_of, |_| None, score);
+    let sizes: Vec<(u64, u64)> = (clusters.iter())
+        .map(|cluster| {
+            let members = cluster.members.iter();
+            let bases = members.map(|&member| profiles[member as usize].bases).sum();
+            (bases, cluster.members.len() as u64)
+        })
+        .collect();
+    let caps = GroupCaps {
+        bases: GROUP_BASES,
+        entries: GROUP_ENTRIES,
+    };
+    let order = grow_groups(&links, &sizes, 0..clusters.len() as u32, caps);
     let mut slots: Vec<Option<Cluster>> = clusters.into_iter().map(Some).collect();
     (order.into_iter())
-        .filter_map(|index| slots[index].take())
+        .filter_map(|(index, _)| slots[index as usize].take())
         .collect()
+}
+
+/// What storing clusters of representatives `a` and `b` side by side saves: the bases that their
+/// shared link keys below a common threshold stand for, weighted up by the larger containment, or
+/// nothing below `MIN_LINK` shared keys. A shared cassette counts though the containment is low.
+fn link_score(a: &Profile, b: &Profile) -> u64 {
+    let ((left, left_top), (right, right_top)) = (link_keys(&a.sketch), link_keys(&b.sketch));
+    let below = left_top.min(right_top);
+    let within = |keys: &[u64]| keys.partition_point(|&hash| hash <= below);
+    let (left, right) = (&left[..within(left)], &right[..within(right)]);
+    let shared = shared_count(left, right);
+    if shared < MIN_LINK {
+        return 0;
+    }
+    let bases = |profile: &Profile, held: usize| {
+        u128::from(profile.bases) * u128::from(shared) / held as u128
+    };
+    let saved = bases(a, left.len()).min(bases(b, right.len()));
+    let high = u128::from(shared * SCORE_ONE / left.len().min(right.len()) as u64);
+    ((saved * (u128::from(SCORE_ONE) + high)) >> 16) as u64
 }
 
 /// How well an entry of sketch `a` fits a leader of sketch `b` when it may join: the sum of both
@@ -1019,10 +1040,6 @@ impl Counter {
             self.touched.push(id);
         }
         *count += 1;
-    }
-
-    fn count(&self, id: u32) -> u32 {
-        self.counts[id as usize]
     }
 
     /// The `most` ids with the highest counts, ties to the smallest `order`.
