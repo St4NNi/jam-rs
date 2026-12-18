@@ -1871,29 +1871,68 @@ impl SeedFile {
         &self,
         buckets: &[u32],
         hint: bool,
-        mut visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
+        visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         let table = self.locators.as_ref().ok_or(IndexError::SketchOnly)?;
-        let section = &self.sections[MAIN_LOCATORS];
+        let tier = (MAIN_LOCATORS, table, &self.locator_pages, "locator");
+        self.read_tier(tier, buckets, hint, visit)?;
+        if !buckets.is_empty() {
+            self.finish_locators(false);
+        }
+        Ok(())
+    }
+
+    /// Reads the locator buckets `buckets` of the tier in section `index` and lends each to
+    /// `visit` with the posting table. From remote files the posting blocks that the buckets
+    /// name come first, in one batch, so that no named seed waits on a request of its own.
+    fn read_tier(
+        &self,
+        (index, table, check, what): (usize, &PartTable, &VerifiedSection, &str),
+        buckets: &[u32],
+        hint: bool,
+        mut visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        let section = &self.sections[index];
         let (ranges, slots) = Self::bucket_ranges(table, section.start, buckets)?;
         #[cfg(test)]
         self.locator_bucket_reads
             .fetch_add(buckets.len() as u64, Ordering::Relaxed);
-        let postings = FilePostings(self);
-        let source = self.posting_source(&postings);
-        self.read_checked_ranges(
-            section,
-            &self.locator_pages,
-            &ranges,
-            Some(BucketView::new(table, &slots)),
-            "locator",
-            hint,
-            |index, bytes| {
-                LocatorBucket::lend_with(bytes, source, |bucket| visit(buckets[index], bucket))
-            },
-        )?;
-        if !buckets.is_empty() {
-            self.finish_locators(false);
+        let view = Some(BucketView::new(table, &slots));
+        let postings = &self.sections[POSTINGS];
+        let cost = (self.source).read_cost_at(postings.start, postings.end - postings.start);
+        if self.posting_blocks.len() == 0 || cost == ReadCost::Local {
+            let postings = FilePostings {
+                file: self,
+                held: Vec::new(),
+            };
+            let source = self.posting_source(&postings);
+            return self.read_checked_ranges(
+                section,
+                check,
+                &ranges,
+                view,
+                what,
+                hint,
+                |at, bytes| {
+                    LocatorBucket::lend_with(bytes, source, |bucket| visit(buckets[at], bucket))
+                },
+            );
+        }
+        let (mut copies, mut ids) = (Vec::new(), Vec::new());
+        self.read_checked_ranges(section, check, &ranges, view, what, hint, |at, bytes| {
+            LocatorBucket::lend_with(bytes, None, |bucket| {
+                bucket.named_ids(&mut ids);
+                Ok(())
+            })?;
+            copies.push((at, bytes.to_vec()));
+            Ok(())
+        })?;
+        let postings = FilePostings {
+            file: self,
+            held: self.fetch_postings(&ids)?,
+        };
+        for (at, bytes) in copies {
+            LocatorBucket::lend_with(&bytes, Some(&postings), |bucket| visit(buckets[at], bucket))?;
         }
         Ok(())
     }
@@ -1922,7 +1961,7 @@ impl SeedFile {
         &self,
         buckets: &[u32],
         hint: bool,
-        mut visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
+        visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         if self.locators.is_none() {
             return Err(IndexError::SketchOnly);
@@ -1934,23 +1973,12 @@ impl SeedFile {
                 Err(IndexError::Input("no overflow locator buckets".into()))
             };
         };
-        let section = &self.sections[OVERFLOW_LOCATORS];
-        let (ranges, slots) = Self::bucket_ranges(table, section.start, buckets)?;
-        #[cfg(test)]
-        self.locator_bucket_reads
-            .fetch_add(buckets.len() as u64, Ordering::Relaxed);
-        let postings = FilePostings(self);
-        let source = self.posting_source(&postings);
-        self.read_checked_ranges(
-            section,
-            &self.overflow_locator_pages,
-            &ranges,
-            Some(BucketView::new(table, &slots)),
-            "overflow locator",
+        let check = &self.overflow_locator_pages;
+        self.read_tier(
+            (OVERFLOW_LOCATORS, table, check, "overflow locator"),
+            buckets,
             hint,
-            |index, bytes| {
-                LocatorBucket::lend_with(bytes, source, |bucket| visit(buckets[index], bucket))
-            },
+            visit,
         )?;
         if !buckets.is_empty() {
             self.finish_locators(true);
@@ -1962,6 +1990,35 @@ impl SeedFile {
     /// one.
     fn posting_source<'a>(&self, postings: &'a FilePostings<'_>) -> Option<&'a dyn PostingSource> {
         (self.posting_blocks.len() > 0).then_some(postings as &dyn PostingSource)
+    }
+
+    /// Reads the posting blocks of `ids` that no read kept yet, in one batch, and returns those
+    /// that the shared room cannot keep, by block.
+    fn fetch_postings(&self, ids: &[u32]) -> Result<Vec<(usize, SetBlock)>, IndexError> {
+        let blocks = &self.posting_blocks;
+        let cache = &self.posting_cache.blocks;
+        let mut wanted: Vec<usize> = ids.iter().filter_map(|&id| blocks.block_of(id)).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        wanted.retain(|&block| cache[block].get().is_none());
+        let section = &self.sections[POSTINGS];
+        let ranges: Vec<Range<u64>> = (wanted.iter())
+            .map(|&block| {
+                let stored = blocks.stored(block);
+                section.start + stored.start..section.start + stored.end
+            })
+            .collect();
+        let mut held = Vec::new();
+        let what = "locator posting";
+        let check = &self.posting_pages;
+        self.read_checked_ranges(section, check, &ranges, None, what, true, |at, bytes| {
+            let block = wanted[at];
+            if let Some(decoded) = self.keep_postings(block, blocks.decode(block, bytes)?) {
+                held.push((block, decoded));
+            }
+            Ok(())
+        })?;
+        Ok(held)
     }
 
     /// Reads and decodes the posting block `block` through the page checks of its section.
@@ -1985,17 +2042,19 @@ impl SeedFile {
         decoded.ok_or_else(|| IndexError::format("seeds locator posting block"))
     }
 
-    /// Keeps the decoded posting block `block` for later reads while the shared room allows.
-    fn keep_postings(&self, block: usize, decoded: SetBlock) {
+    /// Keeps the decoded posting block `block` for later reads while the shared room allows,
+    /// else gives it back.
+    fn keep_postings(&self, block: usize, decoded: SetBlock) -> Option<SetBlock> {
         let size = decoded.heap_bytes() as u64;
         if POSTING_HELD.fetch_add(size, Ordering::Relaxed) + size > posting_room() {
             POSTING_HELD.fetch_sub(size, Ordering::Relaxed);
-            return;
+            return Some(decoded);
         }
         match self.posting_cache.blocks[block].set(decoded) {
             Ok(()) => drop(self.posting_cache.held.fetch_add(size, Ordering::Relaxed)),
             Err(_) => drop(POSTING_HELD.fetch_sub(size, Ordering::Relaxed)),
         }
+        None
     }
 
     /// The bytes of the multi-entry color sets and their offsets (sections 3 and 4), or `None`
@@ -3454,8 +3513,11 @@ impl ReadAt for Metadata {
 }
 
 /// The posting table of a seeds file, read through the page checks of its section and kept
-/// decoded by block while the shared room allows.
-struct FilePostings<'a>(&'a SeedFile);
+/// decoded by block while the shared room allows; `held` has blocks of one read beyond it.
+struct FilePostings<'a> {
+    file: &'a SeedFile,
+    held: Vec<(usize, SetBlock)>,
+}
 
 impl std::fmt::Debug for FilePostings<'_> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3469,10 +3531,12 @@ impl PostingSource for FilePostings<'_> {
         id: u32,
         visit: &mut dyn FnMut(&[u8]) -> Option<()>,
     ) -> Result<(), IndexError> {
-        let file = self.0;
+        let file = self.file;
         let damaged = || IndexError::format("seeds locator posting");
         let block = file.posting_blocks.block_of(id).ok_or_else(damaged)?;
-        if let Some(decoded) = file.posting_cache.blocks[block].get() {
+        let held =
+            (self.held.binary_search_by_key(&block, |(at, _)| *at).ok()).map(|at| &self.held[at].1);
+        if let Some(decoded) = file.posting_cache.blocks[block].get().or(held) {
             return visit(decoded.posting(id).ok_or_else(damaged)?).ok_or_else(damaged);
         }
         let decoded = file.read_postings(block)?;

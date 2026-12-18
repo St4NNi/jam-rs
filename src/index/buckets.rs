@@ -1435,6 +1435,8 @@ struct Layer<'a> {
 /// names a posting, then the ids at one width, all in the bits of the layer.
 #[derive(Clone, Copy, Debug)]
 struct Named {
+    /// The seeds that name a posting.
+    count: u64,
     /// Bit offsets of the flags and of the ids.
     flags_at: u64,
     ids_at: u64,
@@ -1578,6 +1580,15 @@ impl<'a> LocatorBucket<'a> {
         visit(LocatorBucket::decode(&spare.stream)?.with_source(source))
     }
 
+    /// Appends the posting ids that the seeds of this bucket name, in seed order.
+    pub(crate) fn named_ids(&self, ids: &mut Vec<u32>) {
+        if let Some(layer) = &self.layer
+            && let Some(named) = &layer.named
+        {
+            ids.extend((0..named.count).map(|index| layer.id(index)));
+        }
+    }
+
     /// This bucket, reading the postings that its ids name from `source`.
     pub(crate) fn with_source(mut self, source: Option<&'a dyn PostingSource>) -> Self {
         self.source = source;
@@ -1662,6 +1673,7 @@ impl<'a> LocatorBucket<'a> {
             plain_others = others - count;
             end = flags_at + others + count * u64::from(ids.0);
             named = Some(Named {
+                count,
                 flags_at,
                 ids_at: flags_at + others,
                 width: ids.0,

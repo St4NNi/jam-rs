@@ -1062,6 +1062,7 @@ mod tests {
         use crate::index::bits::u64_at;
         use crate::index::buckets::LocatorBucket;
         use crate::index::seed_file::{LOCATOR_DIRECTORY, POSTINGS, POSTINGS_AT, SeedFile};
+        use crate::storage::{ReadAt, ReadCost};
         use std::collections::{BTreeMap, BTreeSet};
         let directory = tempfile::tempdir().unwrap();
         let mut random = rng(0x5a11_0007);
@@ -1141,6 +1142,23 @@ mod tests {
             .flat_map(|lists| lists.values().map(|bins| bins.iter().copied().collect()))
             .collect();
         assert_eq!(read(&file).unwrap(), wanted);
+        struct Remote(Vec<u8>, ReadCost);
+        impl ReadAt for Remote {
+            fn size(&self) -> u64 {
+                self.0.len() as u64
+            }
+            fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+                self.0.read_exact_at(offset, buffer)
+            }
+            fn read_cost(&self) -> ReadCost {
+                self.1
+            }
+        }
+        // Remote files fetch the named posting blocks of a read in one batch first.
+        for cost in [ReadCost::Request, ReadCost::Network] {
+            let remote = SeedFile::open(std::sync::Arc::new(Remote(bytes.clone(), cost))).unwrap();
+            assert_eq!(read(&remote).unwrap(), wanted, "{cost:?}");
+        }
         let section = file.section_range(POSTINGS);
         let mut damaged = bytes.clone();
         damaged[(section.start + section.end) as usize / 2] ^= 0x10;
