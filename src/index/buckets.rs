@@ -1406,6 +1406,13 @@ pub struct LocatorBucket<'a> {
     packed: PackedLists,
     /// The simple seeds of a layered bucket; the other fields then hold its other seeds.
     layer: Option<Layer<'a>>,
+    /// The posting table that the ids of a layered bucket name.
+    source: Option<&'a dyn PostingSource>,
+    /// The posting named last, by id, with the first value of each list and its values.
+    named: RefCell<SeedValues>,
+    /// The value index of the first value of a named posting: past the stored values and the
+    /// bins of the simple seeds.
+    named_at: u64,
 }
 
 /// The simple seeds of a layered bucket: a flag per seed, set for a simple one, and the bins of
@@ -1418,12 +1425,31 @@ struct Layer<'a> {
     width: u32,
     escape_bytes: u8,
     direct: u64,
+    /// Byte offset of the escaped bins.
+    escapes_at: usize,
+    /// The posting ids of the other seeds, in a layered bucket that has them.
+    named: Option<Named>,
 }
 
-/// Where a seed of a layered bucket lies: at an index among the simple seeds, or at a place
-/// among the other seeds.
+/// The posting ids of the other seeds of a layered bucket: a flag per other seed, set when it
+/// names a posting, then the ids at one width, all in the bits of the layer.
+#[derive(Clone, Copy, Debug)]
+struct Named {
+    /// Bit offsets of the flags and of the ids.
+    flags_at: u64,
+    ids_at: u64,
+    width: u32,
+    escape_bytes: u8,
+    direct: u64,
+    /// Byte offset of the escaped ids.
+    escapes_at: usize,
+}
+
+/// Where a seed of a layered bucket lies: at an index among the simple seeds, at an index among
+/// the seeds that name a posting, or at a place among the plain seeds.
 enum Layered {
     Simple(u64),
+    Named(u64),
     Other(u32),
 }
 
@@ -1438,10 +1464,29 @@ impl Layer<'_> {
             return None;
         }
         let simple = count_ones(self.bits, 0, u64::from(place));
-        Some(match self.is_simple(place) {
-            true => Layered::Simple(simple),
-            false => Layered::Other(place - simple as u32),
+        if self.is_simple(place) {
+            return Some(Layered::Simple(simple));
+        }
+        let other = u64::from(place) - simple;
+        let Some(named) = &self.named else {
+            return Some(Layered::Other(other as u32));
+        };
+        let before = count_ones(self.bits, named.flags_at, other);
+        Some(match read_bits(self.bits, named.flags_at + other, 1) == 1 {
+            true => Layered::Named(before),
+            false => Layered::Other((other - before) as u32),
         })
+    }
+
+    /// The posting id of the seed at `index` among the seeds that name one.
+    fn id(&self, index: u64) -> u32 {
+        let Some(named) = &self.named else {
+            return NO_POSTING;
+        };
+        let bit = named.ids_at + index * u64::from(named.width);
+        let value = read_masked(self.bits, bit, mask_bits(named.width));
+        let escapes = named.escapes_at;
+        decoded_value(self.bytes, escapes, value, named.direct, named.escape_bytes)
     }
 
     /// Visits the simple seeds from the place `cursor.0` on, the simple seeds before it being
@@ -1468,7 +1513,7 @@ impl Layer<'_> {
     fn value(&self, index: u64) -> u32 {
         let bit = u64::from(self.seeds) + index * u64::from(self.width);
         let value = read_masked(self.bits, bit, mask_bits(self.width));
-        let header = LAYER_HEADER_BYTES;
+        let header = self.escapes_at;
         decoded_value(self.bytes, header, value, self.direct, self.escape_bytes)
     }
 }
@@ -1484,6 +1529,16 @@ struct SeedLists {
     /// The first stored list of the seed and its first value.
     list: u64,
     value: u64,
+}
+
+/// A forward cursor over the seeds of a layered bucket whose other seeds may name postings: the
+/// next place, and the simple, other and named seeds before it.
+#[derive(Clone, Copy, Debug, Default)]
+struct PassCursor {
+    place: u32,
+    simple: u64,
+    others: u64,
+    named: u64,
 }
 
 /// A forward cursor over the pairs and stored lists of one seed of a shared bucket.
@@ -1504,13 +1559,28 @@ impl<'a> LocatorBucket<'a> {
         bytes: &[u8],
         visit: impl FnOnce(LocatorBucket<'_>) -> Result<R, IndexError>,
     ) -> Result<R, IndexError> {
+        Self::lend_with(bytes, None, visit)
+    }
+
+    /// `lend`, with the posting table `source` that the ids of a layered bucket name.
+    pub(crate) fn lend_with<R>(
+        bytes: &[u8],
+        source: Option<&dyn PostingSource>,
+        visit: impl FnOnce(LocatorBucket<'_>) -> Result<R, IndexError>,
+    ) -> Result<R, IndexError> {
         if !is_wrapped(bytes) {
-            return visit(LocatorBucket::decode(bytes)?);
+            return visit(LocatorBucket::decode(bytes)?.with_source(source));
         }
         let mut spare = SPARE.with_borrow_mut(std::mem::take);
         inflate(bytes, &mut spare.stream)
             .ok_or_else(|| IndexError::format("seeds locator bucket"))?;
-        visit(LocatorBucket::decode(&spare.stream)?)
+        visit(LocatorBucket::decode(&spare.stream)?.with_source(source))
+    }
+
+    /// This bucket, reading the postings that its ids name from `source`.
+    pub(crate) fn with_source(mut self, source: Option<&'a dyn PostingSource>) -> Self {
+        self.source = source;
+        self
     }
 
     /// Checks the header and size of a plain bucket; empty bytes are an empty bucket.
@@ -1530,6 +1600,9 @@ impl<'a> LocatorBucket<'a> {
                 values_at: 0,
                 packed: PackedLists::default(),
                 layer: None,
+                source: None,
+                named: RefCell::default(),
+                named_at: u64::MAX,
             });
         }
         let damaged = || IndexError::format("seeds locator bucket");
@@ -1540,27 +1613,65 @@ impl<'a> LocatorBucket<'a> {
         Self::plain(bytes, first)
     }
 
-    /// Checks the header and size of a layered bucket of `seeds` seeds and of the plain bucket
-    /// of its other seeds, which must hold exactly the seeds that are not simple.
-    fn layered(bytes: &'a [u8], seeds: u32) -> Result<Self, IndexError> {
+    /// Checks the header and size of a layered bucket of `seeds` seeds, and the flag `REFS_FLAG`
+    /// when its other seeds may name postings, and of the plain bucket of the other seeds that do
+    /// not, which must hold exactly those.
+    fn layered(bytes: &'a [u8], word: u32) -> Result<Self, IndexError> {
         let damaged = || IndexError::format("seeds locator bucket");
-        let (width, escapes, escape_bytes) = unpack_header(u32_at(bytes, 4).ok_or_else(damaged)?);
+        let (seeds, refs) = (word & !REFS_FLAG, word & REFS_FLAG != 0);
+        let header = if refs {
+            REFS_HEADER_BYTES
+        } else {
+            LAYER_HEADER_BYTES
+        };
+        let shape = |at: usize| u32_at(bytes, at).map(unpack_header).ok_or_else(damaged);
+        let (width, escapes, escape_bytes) = shape(4)?;
+        let ids = if refs { shape(8)? } else { (0, 0, 1) };
+        let sound = |(width, escapes, escape_bytes): (u32, u32, u32)| {
+            width <= 32
+                && u64::from(escapes) <= (1u64 << width)
+                && (escapes > 0 || escape_bytes == 1)
+        };
         let table = u64::from(escape_bytes) * u64::from(escapes);
-        let start = LAYER_HEADER_BYTES as u64 + table;
+        let id_table = u64::from(ids.2) * u64::from(ids.1);
+        let start = header as u64 + table + id_table;
         let flags_end = start + u64::from(seeds).div_ceil(8);
         if seeds == 0
-            || width > 32
-            || u64::from(escapes) > (1u64 << width)
-            || (escapes == 0 && escape_bytes != 1)
+            || !sound((width, escapes, escape_bytes))
+            || !sound(ids)
             || flags_end > bytes.len() as u64
         {
             return Err(damaged());
         }
         let bits = &bytes[start as usize..];
         let simple = count_ones(bits, 0, u64::from(seeds));
-        let end = start + (u64::from(seeds) + simple * u64::from(width)).div_ceil(8);
-        let inner = bytes.get(end as usize..).ok_or_else(damaged)?;
         let others = u64::from(seeds) - simple;
+        let mut end = u64::from(seeds) + simple * u64::from(width);
+        let mut named = None;
+        let mut plain_others = others;
+        if refs {
+            let flags_at = end;
+            if (flags_at + others).div_ceil(8) > bits.len() as u64 {
+                return Err(damaged());
+            }
+            let count = count_ones(bits, flags_at, others);
+            if count == 0 || u64::from(ids.1) > count {
+                return Err(damaged());
+            }
+            plain_others = others - count;
+            end = flags_at + others + count * u64::from(ids.0);
+            named = Some(Named {
+                flags_at,
+                ids_at: flags_at + others,
+                width: ids.0,
+                escape_bytes: ids.2 as u8,
+                direct: (1u64 << ids.0) - u64::from(ids.1),
+                escapes_at: header + table as usize,
+            });
+        }
+        let end = start + end.div_ceil(8);
+        let inner = bytes.get(end as usize..).ok_or_else(damaged)?;
+        let others = plain_others;
         let mut bucket = match inner.is_empty() {
             true => Self::decode(inner)?,
             false => {
@@ -1582,7 +1693,12 @@ impl<'a> LocatorBucket<'a> {
             width,
             escape_bytes: escape_bytes as u8,
             direct: (1u64 << width) - u64::from(escapes),
+            escapes_at: header,
+            named,
         });
+        if refs {
+            bucket.named_at = bucket.locations + simple;
+        }
         Ok(bucket)
     }
 
@@ -1641,6 +1757,9 @@ impl<'a> LocatorBucket<'a> {
             values_at: ends_at + locations,
             packed: PackedLists::default(),
             layer: None,
+            source: None,
+            named: RefCell::default(),
+            named_at: u64::MAX,
         })
     }
 
@@ -1676,6 +1795,9 @@ impl<'a> LocatorBucket<'a> {
             values_at: 0,
             packed,
             layer: None,
+            source: None,
+            named: RefCell::default(),
+            named_at: u64::MAX,
         })
     }
 
@@ -1684,6 +1806,11 @@ impl<'a> LocatorBucket<'a> {
     #[inline]
     pub(crate) fn location_at(&self, index: u64) -> u32 {
         if index >= self.locations {
+            if index >= self.named_at {
+                let named = self.named.borrow();
+                let at = index - self.named_at;
+                return named.values.get(at as usize).copied().unwrap_or(0);
+            }
             let simple = index - self.locations;
             return self.layer.as_ref().map_or(0, |layer| layer.value(simple));
         }
@@ -1798,6 +1925,27 @@ impl<'a> LocatorBucket<'a> {
         let missing = || IndexError::format("seeds locator bucket misses a seed location");
         match layer.locate(place).ok_or_else(missing)? {
             Layered::Other(other) => self.pair_ranges(other, ranks, visit),
+            Layered::Named(index) => {
+                self.resolve(layer.id(index))?;
+                let named = self.named.borrow();
+                let mut next = 0;
+                for rank in ranks {
+                    let at = rank as usize;
+                    let (Some(&first), Some(&end)) = (named.pairs.get(at), named.pairs.get(at + 1))
+                    else {
+                        return Err(missing());
+                    };
+                    if rank < next {
+                        return Err(missing());
+                    }
+                    visit(
+                        rank,
+                        self.named_at + u64::from(first)..self.named_at + u64::from(end),
+                    );
+                    next = rank + 1;
+                }
+                Ok(())
+            }
             Layered::Simple(index) => {
                 let at = self.locations + index;
                 for (count, rank) in ranks.into_iter().enumerate() {
@@ -1809,6 +1957,21 @@ impl<'a> LocatorBucket<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// Decodes the posting `id` from the table into the named buffers, unless it is the one
+    /// decoded last.
+    fn resolve(&self, id: u32) -> Result<(), IndexError> {
+        let mut named = self.named.borrow_mut();
+        if named.place == Some(id) {
+            return Ok(());
+        }
+        named.place = None;
+        let source = (self.source).ok_or_else(|| IndexError::format("seeds locator postings"))?;
+        let SeedValues { pairs, values, .. } = &mut *named;
+        source.with_posting(id, &mut |bytes| decode_posting(bytes, pairs, values))?;
+        named.place = Some(id);
+        Ok(())
     }
 
     /// `location_ranges` of a plain bucket.
@@ -1887,6 +2050,9 @@ impl<'a> LocatorBucket<'a> {
         let Some(layer) = &self.layer else {
             return self.each_value(visit);
         };
+        if layer.named.is_some() {
+            return self.each_named(layer, visit);
+        }
         let damaged = || IndexError::format("seeds locator bucket");
         let mut cursor = (0u32, 0u64);
         // The other seed visited last and its place.
@@ -1909,6 +2075,242 @@ impl<'a> LocatorBucket<'a> {
             Some(_) => Err(damaged()),
             None => Ok(()),
         }
+    }
+
+    /// `for_each` of a layered bucket whose other seeds may name postings.
+    fn each_named(
+        &self,
+        layer: &Layer<'_>,
+        mut visit: impl FnMut(u32, u32, u32) -> Result<(), IndexError>,
+    ) -> Result<(), IndexError> {
+        let damaged = || IndexError::format("seeds locator bucket");
+        let mut cursor = PassCursor::default();
+        // The plain seed visited last and its place.
+        let mut current: Option<(u32, u32)> = None;
+        self.each_value(|plain, rank, value| {
+            let place = match current {
+                Some((at, place)) if at == plain => place,
+                _ => {
+                    if plain != current.map_or(0, |(at, _)| at + 1) {
+                        return Err(damaged());
+                    }
+                    let place =
+                        (self.pass_named(layer, &mut cursor, &mut visit)?).ok_or_else(damaged)?;
+                    current = Some((plain, place));
+                    place
+                }
+            };
+            visit(place, rank, value)
+        })?;
+        match self.pass_named(layer, &mut cursor, &mut visit)? {
+            Some(_) => Err(damaged()),
+            None => Ok(()),
+        }
+    }
+
+    /// Visits the simple and the named seeds from the cursor on, up to the next plain seed, and
+    /// gives its place; `None` after the last seed.
+    fn pass_named(
+        &self,
+        layer: &Layer<'_>,
+        cursor: &mut PassCursor,
+        visit: &mut impl FnMut(u32, u32, u32) -> Result<(), IndexError>,
+    ) -> Result<Option<u32>, IndexError> {
+        let damaged = || IndexError::format("seeds locator bucket");
+        let named = layer.named.as_ref().ok_or_else(damaged)?;
+        while cursor.place < layer.seeds {
+            let place = cursor.place;
+            cursor.place += 1;
+            if layer.is_simple(place) {
+                visit(place, 0, layer.value(cursor.simple))?;
+                cursor.simple += 1;
+                continue;
+            }
+            let other = cursor.others;
+            cursor.others += 1;
+            if read_bits(layer.bits, named.flags_at + other, 1) == 0 {
+                return Ok(Some(place));
+            }
+            self.resolve(layer.id(cursor.named))?;
+            cursor.named += 1;
+            let posting = self.named.borrow();
+            for (rank, pair) in posting.pairs.windows(2).enumerate() {
+                for &value in &posting.values[pair[0] as usize..pair[1] as usize] {
+                    visit(place, rank as u32, value)?;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// The seeds before `place` of a layered bucket whose other seeds may name postings: simple,
+    /// other, and named seeds.
+    fn named_before(&self, layer: &Layer<'_>, named: &Named, place: u32) -> PassCursor {
+        let simple = count_ones(layer.bits, 0, u64::from(place));
+        let others = u64::from(place) - simple;
+        PassCursor {
+            place,
+            simple,
+            others,
+            named: count_ones(layer.bits, named.flags_at, others),
+        }
+    }
+
+    /// Appends the lists of the named posting `id` as `decode_all_range` does.
+    fn push_named(
+        &self,
+        id: u32,
+        out_pair_offsets: &mut Vec<usize>,
+        out_values: &mut Vec<u32>,
+    ) -> Result<u32, IndexError> {
+        self.resolve(id)?;
+        let posting = self.named.borrow();
+        for pair in posting.pairs.windows(2) {
+            out_values.extend_from_slice(&posting.values[pair[0] as usize..pair[1] as usize]);
+            out_pair_offsets.push(out_values.len());
+        }
+        Ok(posting.pairs.len() as u32 - 1)
+    }
+
+    /// `decode_all_range` of a layered bucket whose other seeds may name postings: the plain
+    /// seeds decode at once, then all seeds join in place order.
+    fn decode_named_range(
+        &self,
+        layer: &Layer<'_>,
+        (place_start, place_end): (u32, u32),
+        out_seed_pairs: &mut Vec<u32>,
+        out_pair_offsets: &mut Vec<usize>,
+        out_values: &mut Vec<u32>,
+    ) -> Result<(), IndexError> {
+        let missing = || IndexError::format("seeds locator bucket misses a seed location");
+        let named = layer.named.as_ref().ok_or_else(missing)?;
+        if place_start >= place_end {
+            return Ok(());
+        }
+        if place_end > layer.seeds {
+            return Err(missing());
+        }
+        let mut cursor = self.named_before(layer, named, place_start);
+        let end = self.named_before(layer, named, place_end);
+        let plain = |cursor: &PassCursor| (cursor.others - cursor.named) as u32;
+        let (mut pairs, mut offsets, mut values) = (Vec::new(), Vec::new(), Vec::new());
+        self.decode_range(
+            plain(&cursor),
+            plain(&end),
+            &mut pairs,
+            &mut offsets,
+            &mut values,
+        )?;
+        let (mut seed, mut pair, mut value) = (0usize, 0usize, 0usize);
+        for place in place_start..place_end {
+            if layer.is_simple(place) {
+                out_values.push(layer.value(cursor.simple));
+                out_pair_offsets.push(out_values.len());
+                out_seed_pairs.push(1);
+                cursor.simple += 1;
+                continue;
+            }
+            let other = cursor.others;
+            cursor.others += 1;
+            if read_bits(layer.bits, named.flags_at + other, 1) == 1 {
+                let id = layer.id(cursor.named);
+                cursor.named += 1;
+                out_seed_pairs.push(self.push_named(id, out_pair_offsets, out_values)?);
+                continue;
+            }
+            let count = *pairs.get(seed).ok_or_else(missing)?;
+            seed += 1;
+            for _ in 0..count {
+                let next = *offsets.get(pair).ok_or_else(missing)?;
+                out_values.extend_from_slice(values.get(value..next).ok_or_else(missing)?);
+                out_pair_offsets.push(out_values.len());
+                (pair, value) = (pair + 1, next);
+            }
+            out_seed_pairs.push(count);
+        }
+        Ok(())
+    }
+
+    /// `decode_selected_cursor` of a layered bucket whose other seeds may name postings: the
+    /// kept pairs of the plain seeds decode at once, then all join in item order.
+    fn decode_named_selected(
+        &self,
+        layer: &Layer<'_>,
+        items: &[(u32, usize, usize)],
+        kept_ranks: &[u32],
+        out_pair_offsets: &mut Vec<usize>,
+        out_values: &mut Vec<u32>,
+    ) -> Result<(), IndexError> {
+        let missing = || IndexError::format("seeds locator bucket misses a seed location");
+        let named = layer.named.as_ref().ok_or_else(missing)?;
+        let mut kinds = Vec::with_capacity(items.len());
+        let mut plain_items = Vec::new();
+        let mut cursor = PassCursor::default();
+        for (at, &(place, start, end)) in items.iter().enumerate() {
+            if at > 0 && place <= items[at - 1].0 || place >= layer.seeds {
+                return Err(missing());
+            }
+            let skipped = u64::from(place - cursor.place);
+            let simple = count_ones(layer.bits, u64::from(cursor.place), skipped);
+            let others = skipped - simple;
+            cursor.named += count_ones(layer.bits, named.flags_at + cursor.others, others);
+            (cursor.place, cursor.simple, cursor.others) =
+                (place, cursor.simple + simple, cursor.others + others);
+            kinds.push(if layer.is_simple(place) {
+                Layered::Simple(cursor.simple)
+            } else if read_bits(layer.bits, named.flags_at + cursor.others, 1) == 1 {
+                Layered::Named(cursor.named)
+            } else {
+                let plain = (cursor.others - cursor.named) as u32;
+                plain_items.push((plain, start, end));
+                Layered::Other(plain)
+            });
+        }
+        let (mut offsets, mut values) = (Vec::new(), Vec::new());
+        self.decode_selected(&plain_items, kept_ranks, &mut offsets, &mut values)?;
+        let (mut pair, mut value) = (0usize, 0usize);
+        for (kind, &(_, start, end)) in kinds.into_iter().zip(items) {
+            let ranks = kept_ranks.get(start..end).ok_or_else(missing)?;
+            match kind {
+                Layered::Simple(index) => match ranks {
+                    [] => {}
+                    [0] => {
+                        out_values.push(layer.value(index));
+                        out_pair_offsets.push(out_values.len());
+                    }
+                    _ => return Err(missing()),
+                },
+                Layered::Named(index) => {
+                    self.resolve(layer.id(index))?;
+                    let posting = self.named.borrow();
+                    let mut next = 0;
+                    for &rank in ranks {
+                        let at = rank as usize;
+                        let (Some(&first), Some(&last)) =
+                            (posting.pairs.get(at), posting.pairs.get(at + 1))
+                        else {
+                            return Err(missing());
+                        };
+                        if rank < next {
+                            return Err(missing());
+                        }
+                        out_values
+                            .extend_from_slice(&posting.values[first as usize..last as usize]);
+                        out_pair_offsets.push(out_values.len());
+                        next = rank + 1;
+                    }
+                }
+                Layered::Other(_) => {
+                    for _ in ranks {
+                        let next = *offsets.get(pair).ok_or_else(missing)?;
+                        out_values.extend_from_slice(values.get(value..next).ok_or_else(missing)?);
+                        out_pair_offsets.push(out_values.len());
+                        (pair, value) = (pair + 1, next);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `for_each` of a plain bucket.
@@ -1971,6 +2373,11 @@ impl<'a> LocatorBucket<'a> {
             let outputs = (out_seed_pairs, out_pair_offsets, out_values);
             return self.decode_range(place_start, place_end, outputs.0, outputs.1, outputs.2);
         };
+        if layer.named.is_some() {
+            let places = (place_start, place_end);
+            let outputs = (out_seed_pairs, out_pair_offsets, out_values);
+            return self.decode_named_range(layer, places, outputs.0, outputs.1, outputs.2);
+        }
         let missing = || IndexError::format("seeds locator bucket misses a seed location");
         if place_start >= place_end {
             return Ok(());
@@ -2160,6 +2567,10 @@ impl<'a> LocatorBucket<'a> {
         let Some(layer) = &self.layer else {
             return self.decode_selected(items, kept_ranks, out_pair_offsets, out_values);
         };
+        if layer.named.is_some() {
+            let outputs = (out_pair_offsets, out_values);
+            return self.decode_named_selected(layer, items, kept_ranks, outputs.0, outputs.1);
+        }
         let missing = || IndexError::format("seeds locator bucket misses a seed location");
         let mut others = Vec::with_capacity(items.len());
         let (mut added, mut before) = (0usize, (0u32, 0u64));
