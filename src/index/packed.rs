@@ -413,6 +413,14 @@ pub(crate) trait PackOpener: Send + Sync {
     fn open_already(&self, cluster: u32) -> Option<Arc<ClusterSequence>>;
 }
 
+/// The reads of windows of a mixed sample: stored ranges of its own frames, and the slot ranges
+/// (slot coordinates) that each pack, by cluster, holds.
+#[derive(Debug, Default)]
+pub(crate) struct MixedReads {
+    pub frames: Vec<Range<u64>>,
+    pub slots: BTreeMap<u32, Vec<(usize, Range<u64>)>>,
+}
+
 /// What a mixed sample reads besides its frames: the bases these hold, its checked placement
 /// map, the cluster of each pack that the map names, and the opener of these packs.
 pub(crate) struct MixedSample {
@@ -749,41 +757,71 @@ impl PackedSequence {
         ranges: impl Iterator<Item = (usize, &'a Range<u64>)>,
         ahead: u64,
     ) {
-        let (mut stored, mut packs) = (Vec::new(), BTreeMap::<u32, Vec<_>>::new());
-        for (contig, range) in ranges {
-            let Ok(bounds) = self.contig_range(contig) else {
-                continue;
-            };
+        let parts = ranges.filter_map(|(contig, range)| {
+            let bounds = self.contig_range(contig).ok()?;
             let end = (bounds.start + range.end).min(bounds.end);
-            let absolute = (bounds.start + range.start).min(end)..end;
-            match mixed.placement.slot(contig) {
-                Some(slot) => {
-                    let Some(&cluster) = mixed.packs.get(slot.pack as usize) else {
-                        continue;
-                    };
-                    let inner = absolute.start - bounds.start..absolute.end - bounds.start;
-                    packs
-                        .entry(cluster)
-                        .or_default()
-                        .push((slot.slot as usize, inner));
-                }
-                None => {
-                    let local = self.local_span(contig, absolute);
-                    stored.extend(local.and_then(|local| self.stored_range(local)));
-                }
-            }
-        }
+            Some((contig, (bounds.start + range.start).min(end)..end, bounds))
+        });
+        let reads = self.split_mixed(mixed, parts);
         if self.check_header().is_ok() {
-            let stored = stored.into_iter().map(|r| (r.start, r.end)).collect();
+            let stored = reads.frames.into_iter().map(|r| (r.start, r.end)).collect();
             self.hint_stored(self.source.as_ref(), stored, ahead);
         }
-        for (cluster, requests) in packs {
+        for (cluster, requests) in reads.slots {
             if let Some(pack) = mixed.opener.open_already(cluster) {
                 let planned = pack.plan_slot_reads(&requests).into_iter();
                 let planned = planned.map(|r| (r.start, r.end)).collect();
                 self.hint_stored(pack.source().as_ref(), planned, ahead);
             }
         }
+    }
+
+    /// What bases `ranges` (entry coordinates) of a mixed sample read: the stored ranges of its
+    /// own frames and the slot ranges of each pack. `None` for another entry.
+    pub(crate) fn mixed_reads(&self, ranges: &[Range<u64>]) -> Option<MixedReads> {
+        let mixed = self.mixed.as_ref()?;
+        let mut parts = Vec::new();
+        for range in ranges {
+            let range = range.start..range.end.min(self.bases());
+            let found = self
+                .table
+                .contigs_overlapping(range.clone(), |contig, bounds| {
+                    let absolute = range.start.max(bounds.start)..range.end.min(bounds.end);
+                    parts.push((contig as usize, absolute, bounds));
+                });
+            found.ok()?;
+        }
+        self.check_header().ok()?;
+        Some(self.split_mixed(mixed, parts.into_iter()))
+    }
+
+    /// Splits `parts`, each a contig, its bases to read and its bounds (entry coordinates), into
+    /// the stored ranges of the own frames and the slot ranges by pack.
+    fn split_mixed(
+        &self,
+        mixed: &MixedSample,
+        parts: impl Iterator<Item = (usize, Range<u64>, Range<u64>)>,
+    ) -> MixedReads {
+        let mut reads = MixedReads::default();
+        for (contig, absolute, bounds) in parts {
+            match mixed.placement.slot(contig) {
+                Some(slot) => {
+                    let Some(&cluster) = mixed.packs.get(slot.pack as usize) else {
+                        continue;
+                    };
+                    let inner = absolute.start - bounds.start..absolute.end - bounds.start;
+                    let requests = reads.slots.entry(cluster).or_default();
+                    requests.push((slot.slot as usize, inner));
+                }
+                None => {
+                    let local = self.local_span(contig, absolute);
+                    reads
+                        .frames
+                        .extend(local.and_then(|local| self.stored_range(local)));
+                }
+            }
+        }
+        reads
     }
 
     /// Hints stored ranges of `source` once they pass `ahead` bytes. Ranges on a network file

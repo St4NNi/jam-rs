@@ -214,6 +214,24 @@ pub(crate) fn open_cluster_id(
     checked_cluster(cluster, record)
 }
 
+/// Opens the cluster of `record` in `file` from `meta`, its header and directory read already,
+/// as a batch of opens reads them together.
+pub(crate) fn cluster_from_meta(
+    file: Arc<dyn ReadAt>,
+    record: &ClusterRecord,
+    meta: &[u8],
+    id: u64,
+) -> Result<ClusterSequence, IndexError> {
+    if meta.len() as u64 != record.meta_bytes {
+        return Err(IndexError::format("the cluster differs from the manifest"));
+    }
+    let slice = SliceSource::new(file, record.range())?;
+    checked_cluster(
+        ClusterSequence::from_meta(Arc::new(slice), meta, id)?,
+        record,
+    )
+}
+
 /// The cluster when its entries and directory bytes are those of `record`.
 fn checked_cluster(
     cluster: ClusterSequence,

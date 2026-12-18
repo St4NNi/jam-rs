@@ -17,7 +17,7 @@ use super::plan::Plan;
 #[cfg(test)]
 use super::seed_file::HEADER_BYTES;
 use super::seed_file::{SeedFile, check_parameters};
-use super::sequence_file::{open_cluster, open_cluster_id};
+use super::sequence_file::{cluster_from_meta, open_cluster, open_cluster_id};
 use super::sources::{IndexHead, Location, SeedLoad, ShardFiles, ShardOptions};
 use crate::storage::{
     Checked, ReadAt, ReadCost, S3Object, SliceSource, hint_kept_ranges, lock, will_need_ranges,
@@ -308,7 +308,6 @@ impl PackPool {
     }
 
     /// The budget in bytes.
-    #[cfg(test)]
     fn bytes(&self) -> usize {
         read(&self.open).bytes
     }
@@ -416,7 +415,58 @@ impl SlotPacks {
         (self.clusters.get(cluster as usize))
             .ok_or_else(|| IndexError::format("the manifest names no such slot pack"))
     }
+
+    /// Opens those of `clusters` that are not open, reading the header and directory of each,
+    /// `OPEN_BATCH` at a time, in one batch of reads per file and checking them on all threads.
+    /// A failed read or open leaves the pack to its first use, which fails as before.
+    fn open_batch(&self, clusters: &[u32]) {
+        // Open directories take about 8 to 14 times their stored bytes; a batch fills at most
+        // half the pool, so it never evicts the packs that it opens.
+        let mut room = self.pool.bytes() / 2;
+        let mut files = BTreeMap::<usize, Vec<&PackSlot>>::new();
+        for &cluster in clusters {
+            let Ok(slot) = self.slot(cluster) else {
+                continue;
+            };
+            if slot.kept(&self.pool).is_some() || lock(&slot.live).strong_count() > 0 {
+                continue;
+            }
+            let weight = usize::try_from(slot.record.meta_bytes.saturating_mul(16));
+            let Some(left) = weight.ok().and_then(|weight| room.checked_sub(weight)) else {
+                break;
+            };
+            room = left;
+            files.entry(slot.record.file).or_default().push(slot);
+        }
+        let wrong = || IndexError::format("the manifest names no such slot pack");
+        for (file, slots) in files {
+            let Some(source) = self.sources.get(file).and_then(OnceLock::get) else {
+                continue;
+            };
+            for batch in slots.chunks(OPEN_BATCH) {
+                let mut metas: Vec<Vec<u8>> = (batch.iter())
+                    .map(|slot| vec![0; slot.record.meta_bytes as usize])
+                    .collect();
+                let mut reads: Vec<(u64, &mut [u8])> = (batch.iter().zip(&mut metas))
+                    .map(|(slot, meta)| (slot.record.offset, meta.as_mut_slice()))
+                    .collect();
+                if source.read_ranges_at(&mut reads).is_err() {
+                    continue;
+                }
+                batch.par_iter().zip(metas).for_each(|(slot, meta)| {
+                    let _ = slot.get_or_open(&self.pool, |record, id| {
+                        let id = id.unwrap_or_else(ClusterSequence::next_id);
+                        let pack = cluster_from_meta(source.clone(), record, &meta, id)?;
+                        pack.slot_pack().then_some(pack).ok_or_else(wrong)
+                    });
+                });
+            }
+        }
+    }
 }
+
+/// Slot packs whose headers and directories one batch of reads asks for at once.
+const OPEN_BATCH: usize = 64;
 
 impl PackOpener for SlotPacks {
     fn open_pack(&self, cluster: u32) -> Result<Arc<ClusterSequence>, IndexError> {
@@ -844,6 +894,7 @@ impl Shard {
     ) {
         let mut files = BTreeMap::new();
         let mut clustered = BTreeMap::<u32, Vec<(usize, Range<u64>)>>::new();
+        let mut mixed_entries = Vec::new();
         for (entry, ranges) in entries {
             let cluster = (self.manifest().entries.get(entry as usize)).and_then(|e| e.cluster);
             if let Some(ClusterRef { cluster, local }) = cluster {
@@ -875,10 +926,18 @@ impl Shard {
                     hints.push((sequence.range().end - map, sequence.range().end));
                 }
             }
-            // A mixed sample hints its own frames once its table shows where they lie.
-            if mixed.is_none() {
-                let stored = packed::base_hints(record.bases, ranges);
-                hints.extend(stored.map(|r| (offset + r.start, offset + r.end)));
+            // A mixed sample hints its own frames and slots once its table shows where they lie.
+            // Local packs open as fast on first use, so only slower storage opens them here.
+            let slow = file.read_cost_at(offset, sequence.bytes) != ReadCost::Local;
+            match mixed {
+                None => {
+                    let stored = packed::base_hints(record.bases, ranges);
+                    hints.extend(stored.map(|r| (offset + r.start, offset + r.end)));
+                }
+                Some(_) if slow && self.tables.is_some() && self.packs.is_some() => {
+                    mixed_entries.push((entry, ranges.into_iter().collect()));
+                }
+                Some(_) => {}
             }
         }
         // The planned reads of all members of a cluster join, so their shared tiles come once. A
@@ -904,9 +963,91 @@ impl Shard {
             let planned = planned.into_iter();
             hints.extend(planned.map(|r| (record.offset + r.start, record.offset + r.end)));
         }
+        for (index, ranges) in self.mixed_hints(mixed_entries) {
+            let hints = match files.entry(index) {
+                std::collections::btree_map::Entry::Occupied(slot) => &mut slot.into_mut().1,
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    let Ok(file) = self.files.sequence(index) else {
+                        continue;
+                    };
+                    &mut slot.insert((file, Vec::new())).1
+                }
+            };
+            hints.extend(ranges);
+        }
         for (file, ranges) in files.into_values() {
             hint_sequences(file.as_ref(), ranges, with_names);
         }
+    }
+
+    /// Opens the slot packs that bases `entries` (entry coordinates) of mixed samples read, in
+    /// bounded batches, and gives by sequence file the stored ranges of their own frames and of
+    /// the slots of all of them that the decoded cache lacks, joined across slots.
+    fn mixed_hints(&self, entries: Vec<(u32, Vec<Range<u64>>)>) -> Vec<(usize, Vec<(u64, u64)>)> {
+        let Some(packs) = self.packs.as_ref().filter(|_| !entries.is_empty()) else {
+            return Vec::new();
+        };
+        // The tables and maps read here are kept for the search, as `packed` keeps them.
+        let view = |(entry, ranges): (u32, Vec<Range<u64>>)| {
+            let (_, sequence) = self.stored_record(entry).ok()?;
+            let reads = self.mixed_view(entry).ok()??.mixed_reads(&ranges)?;
+            Some((sequence.file, sequence.offset, reads))
+        };
+        let views: Vec<_> = match entries.len() {
+            1 => entries.into_iter().filter_map(view).collect(),
+            _ => entries.into_par_iter().filter_map(view).collect(),
+        };
+        let mut slots = BTreeMap::<u32, Vec<(usize, Range<u64>)>>::new();
+        let mut hints = Vec::new();
+        for (file, offset, reads) in views {
+            let frames = reads.frames.into_iter();
+            hints.push((
+                file,
+                frames.map(|r| (offset + r.start, offset + r.end)).collect(),
+            ));
+            for (cluster, requests) in reads.slots {
+                slots.entry(cluster).or_default().extend(requests);
+            }
+        }
+        packs.open_batch(&slots.keys().copied().collect::<Vec<_>>());
+        let plan = |(cluster, requests): (u32, Vec<(usize, Range<u64>)>)| {
+            let (pack, record) = (
+                packs.open_already(cluster)?,
+                &packs.slot(cluster).ok()?.record,
+            );
+            let planned = pack.plan_slot_reads(&requests).into_iter();
+            let at = record.offset;
+            Some((
+                record.file,
+                planned.map(|r| (at + r.start, at + r.end)).collect(),
+            ))
+        };
+        hints.extend(slots.into_par_iter().filter_map(plan).collect::<Vec<_>>());
+        hints
+    }
+
+    /// The packed sequence of a mixed sample for hints, from its kept or newly read and kept
+    /// table and map, without checking its header again; `None` for another entry.
+    fn mixed_view(&self, entry: u32) -> Result<Option<PackedSequence>, IndexError> {
+        let (record, sequence) = self.stored_record(entry)?;
+        let (Some(mixed), Some(tables)) = (record.mixed.as_deref(), self.tables.as_deref()) else {
+            return Ok(None);
+        };
+        let file = self.files.sequence(sequence.file)?;
+        let (table, names) = match tables.get(self.number, entry) {
+            Some(kept) => kept,
+            None => {
+                let (table, names) = checked_table(file.clone(), record, sequence)?;
+                let kept = (Arc::new(table), names);
+                tables.keep(self.number, entry, &kept);
+                kept
+            }
+        };
+        let sample = self.mixed_sample(mixed, names.placement.clone())?;
+        let source = SliceSource::new(file, sequence.range())?;
+        let mut packed = PackedSequence::open_checked(Arc::new(source), table, names);
+        packed.mixed = Some(Arc::new(sample));
+        Ok(Some(packed))
     }
 
     pub(crate) fn prefetch_network_entries<I: IntoIterator<Item = Range<u64>>>(
@@ -1756,10 +1897,9 @@ mod tests {
         assert_eq!(crate::storage::lock(pages).usage(), 0);
     }
 
-    /// Slot packs past the budget close and open again on use, while every read stays exact;
-    /// within the budget a read leaves its pack open.
-    #[test]
-    fn slot_packs_bounded() {
+    /// Builds `directory/shard.jam` of three samples that share 30 contigs of 2,000 bases, which
+    /// slot packs store, beside a long contig of their own, and gives the samples.
+    fn mixed_shard(directory: &Path) -> (PathBuf, Vec<Vec<Vec<u8>>>) {
         let mut random = rng(0x5107);
         let shared: Vec<Vec<u8>> = (0..30).map(|_| random_bases(&mut random, 2_000)).collect();
         let entries: Vec<Vec<Vec<u8>>> = (0..3)
@@ -1773,12 +1913,20 @@ mod tests {
                 contigs
             })
             .collect();
-        let directory = tempfile::tempdir().unwrap();
-        let inputs = crate::test_support::write_entries(directory.path(), &entries);
-        let mut options = crate::test_support::build_options(directory.path(), 2);
+        let inputs = crate::test_support::write_entries(directory, &entries);
+        let mut options = crate::test_support::build_options(directory, 2);
         options.parameters.order = super::super::order::EntryOrder::Similarity;
-        let path = directory.path().join("shard.jam");
+        let path = directory.join("shard.jam");
         super::super::build_shard(&inputs, &path, &options).unwrap();
+        (path, entries)
+    }
+
+    /// Slot packs past the budget close and open again on use, while every read stays exact;
+    /// within the budget a read leaves its pack open.
+    #[test]
+    fn slot_packs_bounded() {
+        let directory = tempfile::tempdir().unwrap();
+        let (path, entries) = mixed_shard(directory.path());
         let mut shard = Shard::open(&path).unwrap();
         let mixed = shard
             .manifest()
@@ -1800,6 +1948,103 @@ mod tests {
             let open = shard.packs.as_ref().unwrap().open_already(cluster);
             assert_eq!(open.is_some(), budget == PACK_BYTES);
         }
+    }
+
+    /// A hint of the windows of mixed samples on CephFS opens the slot packs they read in
+    /// batches, and copy keys then come without opening anything; every read stays exact.
+    /// Without kept tables a hint opens no pack, as before.
+    #[test]
+    fn hints_open_packs() {
+        let directory = tempfile::tempdir().unwrap();
+        let (path, entries) = mixed_shard(directory.path());
+        let location = Location::File(path.clone());
+        let options = ShardOptions {
+            tables: Some(Arc::new(ContigTables::new(64 << 20))),
+            ..ShardOptions::default()
+        };
+        let plain = Shard::open(&path).unwrap();
+        let shard = Shard::open_with(&location, &options).unwrap();
+        // The sequence file as CephFS, which counts the batches that read pack directories.
+        struct Batches(crate::storage::LocalFile, Vec<u64>, AtomicUsize);
+        impl ReadAt for Batches {
+            fn read_cost(&self) -> ReadCost {
+                self.0.read_cost()
+            }
+            fn size(&self) -> u64 {
+                self.0.size()
+            }
+            fn read_exact_at(&self, at: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+                self.0.read_exact_at(at, buffer)
+            }
+            fn read_ranges_at(&self, ranges: &mut [(u64, &mut [u8])]) -> std::io::Result<()> {
+                let opens = ranges.first().is_some_and(|(at, _)| self.1.contains(at));
+                self.2.fetch_add(usize::from(opens), Ordering::Relaxed);
+                self.0.read_ranges_at(ranges)
+            }
+        }
+        let mut file = crate::storage::LocalFile::open(shard.sequence_path(0).unwrap()).unwrap();
+        file.simulate_ceph();
+        let offsets = shard.manifest().clusters.iter().map(|c| c.offset).collect();
+        let batches = Arc::new(Batches(file, offsets, AtomicUsize::new(0)));
+        shard.files.set_sequence(0, batches.clone());
+        let mixed: Vec<(u32, u64)> = (shard.manifest().entries.iter().enumerate())
+            .filter(|(_, record)| record.mixed.is_some())
+            .map(|(entry, record)| (entry as u32, record.bases))
+            .collect();
+        assert!(!mixed.is_empty());
+        let clusters: BTreeMap<u32, ()> = (mixed.iter())
+            .flat_map(|&(entry, _)| shard.manifest().entries[entry as usize].mixed.clone())
+            .flat_map(|record| record.packs)
+            .map(|cluster| (cluster, ()))
+            .collect();
+        let open = |shard: &Shard| {
+            let packs = shard.packs.as_ref().unwrap();
+            (clusters.keys())
+                .filter(|&&c| packs.open_already(c).is_some())
+                .count()
+        };
+        let whole = || (mixed.iter()).map(|&(entry, bases)| (entry, std::iter::once(0..bases)));
+        // Each slot contig of each sample; copy keys of their windows open no pack.
+        let mut slotted: Vec<(PackedSequence, usize)> = Vec::new();
+        for &(entry, _) in &mixed {
+            let packed = shard.packed(entry).unwrap();
+            let sample = packed.mixed.clone().unwrap();
+            for contig in 0..packed.contig_count() {
+                if sample.placement.slot(contig).is_some() {
+                    slotted.push((shard.packed(entry).unwrap(), contig));
+                }
+            }
+        }
+        assert!(!slotted.is_empty());
+        let span = 0..1_000;
+        let window = std::slice::from_ref(&span);
+        assert!(
+            slotted
+                .iter()
+                .all(|(p, c)| p.resident_key(*c, window).is_none())
+        );
+        assert_eq!(open(&shard), 0);
+        plain.hint_entries(whole(), false);
+        assert_eq!(open(&plain), 0, "a hint without tables opens nothing");
+        shard.hint_entries(whole(), false);
+        assert_eq!(open(&shard), clusters.len());
+        let rounds = batches.2.load(Ordering::Relaxed);
+        assert_eq!(rounds, clusters.len().div_ceil(OPEN_BATCH));
+        let mut out = Vec::new();
+        for (id, record) in shard.manifest().entries.iter().enumerate() {
+            let input: usize = record.name.strip_prefix("entry").unwrap().parse().unwrap();
+            shard
+                .packed(id as u32)
+                .unwrap()
+                .read_bases(0..record.bases, &mut out)
+                .unwrap();
+            assert!(out == entries[input].concat());
+        }
+        let keys =
+            (slotted.iter()).map(|(p, c)| (p.resident_key(*c, window), p.exact_key(*c, window)));
+        let keys: Vec<_> = keys.collect();
+        assert!(keys.iter().all(|(resident, exact)| resident == exact));
+        assert!(keys.iter().any(|(resident, _)| resident.is_some()));
     }
 
     /// Builds `directory/shard.jam` of three variants of a genome of 20,000 bases, which one
