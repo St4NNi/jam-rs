@@ -1308,6 +1308,56 @@ fn unique_metagenomes_alone() {
     assert_eq!(left.count(), 0);
 }
 
+/// Samples of a shared contig of 20,000 bases and a unique one keep a slot pack of the shared
+/// contigs only when it frees two frames in each sample, as its placement map takes a block
+/// where one frame was: else every sample stays standalone and no pack is written.
+#[test]
+fn sparse_packs_declined() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x5a7e);
+    let shared = random_bases(&mut random, 20_000);
+    // Bases of one frame of a packed sequence.
+    let frame = 4 * (BLOCK_BYTES - 4);
+    for (past, kept) in [(6_000, false), (2_000, true)] {
+        // A sample holds 17 frames and `past` bases, its unique contig 20,000 bases less.
+        let unique = (17 * frame + past - 20_000) as usize;
+        let entries: Vec<Vec<Vec<u8>>> = (0..24)
+            .map(|_| {
+                let variant = with_substitutions(&mut random, &shared, 0.995);
+                vec![variant, random_bases(&mut random, unique)]
+            })
+            .collect();
+        let path = directory.path().join(format!("past{past}"));
+        std::fs::create_dir(&path).unwrap();
+        let inputs = write_entries(&path, &entries);
+        let input = built(&path, "input", &inputs, EntryOrder::Input);
+        let similar = built(&path, "similar", &inputs, EntryOrder::Similarity);
+        let manifest = similar.manifest();
+        let mixed = (manifest.entries.iter())
+            .filter(|e| e.mixed.is_some())
+            .count();
+        let (input_bytes, similar_bytes) = (sequence_bytes(&input), sequence_bytes(&similar));
+        eprintln!(
+            "{past} bases past the frames: {mixed} mixed samples, {} packs, jamseq \
+             {input_bytes} -> {similar_bytes} bytes",
+            manifest.clusters.len()
+        );
+        assert_eq!(mixed >= 12, kept, "{mixed} mixed");
+        assert_eq!(manifest.clusters.is_empty(), !kept);
+        match kept {
+            true => assert!(similar_bytes < input_bytes),
+            false => assert_eq!(similar_bytes, input_bytes),
+        }
+        similar.verify().unwrap();
+        assert_exact(&[&similar], &entries);
+        let left = std::fs::read_dir(&path).unwrap().filter(|entry| {
+            let name = entry.as_ref().unwrap().file_name();
+            name.to_string_lossy().starts_with("jam-")
+        });
+        assert_eq!(left.count(), 0);
+    }
+}
+
 /// Packs that tests hold in memory, counting their opens.
 struct HeldPacks(Vec<Arc<ClusterSequence>>, AtomicUsize);
 
@@ -1357,9 +1407,7 @@ impl MixedFixture {
             .collect();
         placed.sort_unstable();
         let mixed = directory.join("mixed");
-        let record = write_mixed(&piece, &mixed, &placed, &sequence)
-            .unwrap()
-            .unwrap();
+        let record = write_mixed(&piece, &mixed, &placed, &sequence).unwrap();
         let record = EntryRecord {
             name: "sample".into(),
             contigs: contigs.len() as u64,

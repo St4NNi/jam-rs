@@ -84,6 +84,15 @@ impl Routes {
         let (sample, contig) = parts(owner);
         u64::from(self.lengths[sample][contig])
     }
+
+    /// Takes the contigs of the samples that `dropped` marks out of their groups, and drops the
+    /// groups left with one contig; the next member leads a group whose leader left.
+    pub(crate) fn drop_samples(&mut self, dropped: &[bool]) {
+        for group in &mut self.groups {
+            group.retain(|&owner| !dropped[parts(owner).0]);
+        }
+        self.groups.retain(|group| group.len() > 1);
+    }
 }
 
 /// Routes the contigs of `samples`, with sorted runs in a temporary directory below `scratch`

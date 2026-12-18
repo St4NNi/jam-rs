@@ -35,10 +35,15 @@ pub(crate) struct Placement {
 }
 
 impl Placement {
-    /// Bytes of the map of `contigs` contigs, `clustered` of them in slot packs.
+    /// Exact bytes of the map of `contigs` contigs with `placements` of them in slot packs: the
+    /// header, a record per block of 256 contigs and a word per placement.
+    pub(crate) fn encoded_size(contigs: usize, placements: usize) -> usize {
+        HEAD_BYTES + contigs.div_ceil(CONTIG_BLOCK) * RECORD_BYTES + 4 * placements
+    }
+
+    /// `encoded_size` in the units of the manifest.
     pub(crate) fn size(contigs: u64, clustered: u64) -> u64 {
-        let records = contigs.div_ceil(CONTIG_BLOCK as u64) * RECORD_BYTES as u64;
-        HEAD_BYTES as u64 + records + 4 * clustered
+        Self::encoded_size(contigs as usize, clustered as usize) as u64
     }
 
     /// The map of the contigs of `lengths`, each in its slot when it has one; an error when a
@@ -234,6 +239,8 @@ mod tests {
                 bytes.len() as u64,
                 20 + 44 * count.div_ceil(256) as u64 + 4 * clustered
             );
+            let size = Placement::encoded_size(count, clustered as usize);
+            assert_eq!(size, bytes.len());
             let local: u64 = (lengths.iter().zip(&slots))
                 .filter(|(_, slot)| slot.is_none())
                 .map(|(length, _)| length)
