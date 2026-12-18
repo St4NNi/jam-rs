@@ -1060,3 +1060,162 @@ fn audit_postings() {
         }
     }
 }
+
+/// A CRC-32 and count of every `(tier, key, entry, bin)` of a shard, with the entries of each
+/// seed's color set in rank order.
+fn tuple_digest(file: &SeedFile) -> (u32, u64) {
+    let mut hasher = crc32fast::Hasher::new();
+    let mut tuples = 0u64;
+    for overflow in [false, true] {
+        let contents = tier_content(file, overflow);
+        let ids = contents.iter().flat_map(|content| content.seeds.iter());
+        let sets = file
+            .read_color_sets(ids.map(|&(_, id)| crate::index::ColorSetId(id)))
+            .unwrap();
+        for (bucket, content) in contents.iter().enumerate() {
+            for (&(check, id), pairs) in content.seeds.iter().zip(&content.lists) {
+                let entries = sets.entries(crate::index::ColorSetId(id)).unwrap();
+                assert_eq!(entries.len(), pairs.len());
+                for (&entry, list) in entries.iter().zip(pairs) {
+                    for &bin in list {
+                        let words = [u64::from(overflow), bucket as u64, check];
+                        for word in words.into_iter().chain([u64::from(entry), u64::from(bin)]) {
+                            hasher.update(&word.to_le_bytes());
+                        }
+                        tuples += 1;
+                    }
+                }
+            }
+        }
+    }
+    (hasher.finalize(), tuples)
+}
+
+/// Seconds of Stage 2 style lookups of `seeds` (bucket, place, ranks), sorted, through the
+/// seeds file in chunks of 1,024 seeds; `all` reads every rank, else the first given one.
+fn lookup_pass(file: &SeedFile, seeds: &[(u32, u32, u32, u32)], all: bool) -> (f64, u64) {
+    let started = Instant::now();
+    let mut sum = 0u64;
+    for chunk in seeds.chunks(1_024) {
+        let mut buckets: Vec<u32> = chunk.iter().map(|seed| seed.0).collect();
+        buckets.dedup();
+        let mut next = 0;
+        file.read_locator_buckets(&buckets, |bucket, part| {
+            while let Some(&(_, place, ranks, rank)) =
+                chunk.get(next).filter(|seed| seed.0 == bucket)
+            {
+                next += 1;
+                let mut take = |_, range: std::ops::Range<u64>| {
+                    for index in range {
+                        sum = sum.wrapping_add(u64::from(part.location_at(index)));
+                    }
+                };
+                match all {
+                    true => part.location_ranges(place, 0..ranks, &mut take)?,
+                    false => part.location_ranges(place, [rank], &mut take)?,
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    (started.elapsed().as_secs_f64(), sum)
+}
+
+/// Prints the tuple digest of each synthetic shard of `JAM_AUDIT_TAG`, and Stage 2 lookup and
+/// whole-tier decode times through the seeds file: the first pass of a freshly opened shard
+/// (cold) and the fastest of five more (warm); run with `--ignored --nocapture`.
+#[test]
+#[ignore = "builds synthetic shards and times locator reads"]
+fn audit_lookups() {
+    let all = [
+        Fixture::Plasmids,
+        Fixture::Samples,
+        Fixture::Isolates,
+        Fixture::Clones,
+        Fixture::Cohort,
+    ];
+    for fixture in all {
+        let (shard, path) = fixture_shard(fixture);
+        let file = shard.seed_file();
+        let (digest, tuples) = tuple_digest(file);
+        let total = std::fs::metadata(&path).unwrap().len();
+        let locators = file.locator_part().map_or(0, |part| part.end - part.start);
+        println!(
+            "== {} file {total} B locator part {locators} B tuples {tuples} digest {digest:08x}",
+            fixture.name()
+        );
+        let contents = tier_content(file, false);
+        let mut draws = rng(0xbe4d);
+        let mut seeds = Vec::new();
+        for (bucket, content) in contents.iter().enumerate() {
+            for (place, pairs) in content.lists.iter().enumerate() {
+                if draws.random_bool(0.25) {
+                    let ranks = pairs.len() as u32;
+                    let rank = draws.random_range(0..ranks);
+                    seeds.push((bucket as u32, place as u32, ranks, rank));
+                }
+            }
+        }
+        let values: u64 = (contents.iter())
+            .map(|content| content.lists.iter().flatten().flatten().count() as u64)
+            .sum();
+        drop(shard);
+        for all in [false, true] {
+            let shard = Shard::open(&path).unwrap();
+            let (cold, sum) = lookup_pass(shard.seed_file(), &seeds, all);
+            let mut warm = f64::MAX;
+            for _ in 0..5 {
+                let (seconds, again) = lookup_pass(shard.seed_file(), &seeds, all);
+                assert_eq!(again, sum);
+                warm = warm.min(seconds);
+            }
+            let per = |seconds: f64| seconds * 1e9 / seeds.len().max(1) as f64;
+            println!(
+                "  {} rank(s): cold {:.1} ns warm {:.1} ns per seed ({} seeds, sum {sum})",
+                if all { "all" } else { "one" },
+                per(cold),
+                per(warm),
+                seeds.len()
+            );
+        }
+        let shard = Shard::open(&path).unwrap();
+        let file = shard.seed_file();
+        let buckets: Vec<u32> = (0..1u32 << file.bucket_bits()).collect();
+        let mut walks = Vec::new();
+        for _ in 0..4 {
+            let started = Instant::now();
+            let mut sum = 0u64;
+            file.read_locator_buckets(&buckets, |_, part| {
+                part.for_each(|place, rank, value| {
+                    sum = sum.wrapping_add(u64::from(place ^ rank ^ value));
+                    Ok(())
+                })
+            })
+            .unwrap();
+            let walked = started.elapsed().as_secs_f64();
+            let started = Instant::now();
+            let (mut pairs, mut offsets, mut decoded) = (Vec::new(), Vec::new(), Vec::new());
+            file.read_locator_buckets(&buckets, |bucket, part| {
+                let seeds = contents[bucket as usize].seeds.len() as u32;
+                part.decode_all_range(0, seeds, &mut pairs, &mut offsets, &mut decoded)
+            })
+            .unwrap();
+            assert_eq!(decoded.len() as u64, values);
+            walks.push((walked, started.elapsed().as_secs_f64(), sum));
+        }
+        let per = |seconds: f64| seconds * 1e9 / values.max(1) as f64;
+        let cold = walks[0];
+        let warm = (walks.iter().skip(1)).fold((f64::MAX, f64::MAX), |best, walk| {
+            (best.0.min(walk.0), best.1.min(walk.1))
+        });
+        println!(
+            "  walk cold {:.2} warm {:.2} ns per value; range decode cold {:.2} warm {:.2} ns \
+             per value ({values} values)",
+            per(cold.0),
+            per(warm.0),
+            per(cold.1),
+            per(warm.1)
+        );
+    }
+}
