@@ -58,6 +58,11 @@ const MAX_HOPS: usize = 16;
 /// would make each pack directory, which a cold read takes whole, larger.
 pub(crate) const PACK_SLOTS: usize = 4_096;
 pub(crate) const PACK_BASES: u64 = 32_000_000;
+/// The caps of every slot pack of a build.
+pub(crate) const PACK_CAPS: PackCaps = PackCaps {
+    slots: PACK_SLOTS,
+    bases: PACK_BASES,
+};
 
 /// A contig of a routed sample: the sample, by its place among them, in the upper 32 bits and the
 /// contig in the lower ones. Its order breaks every tie.
@@ -95,6 +100,13 @@ pub(crate) trait Samples: Sync {
     fn with_contigs(&self, sample: usize, visit: &mut ContigVisit<'_>) -> Result<(), IndexError>;
 }
 
+/// Slots and bases of one slot pack at most.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PackCaps {
+    pub slots: usize,
+    pub bases: u64,
+}
+
 /// Exact counts of one routing, to log and to test.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct RouteCounts {
@@ -110,11 +122,13 @@ pub(crate) struct RouteCounts {
     /// Contigs that follow a leader, and those left alone as their chain was too long.
     pub followers: u64,
     pub deep: u64,
-    /// Groups formed.
+    /// Groups formed, and links between them from second-best leaders.
     pub groups: u64,
+    pub links: u64,
 }
 
-/// Groups of related contigs, each led by its longest member, with the bases of every contig.
+/// Groups of related contigs in packing order, each led by its longest member, with the bases
+/// of every contig.
 pub(crate) struct Routes {
     /// Members of all groups in order, each group's leader first.
     members: Vec<Owner>,
@@ -128,7 +142,7 @@ pub(crate) struct Routes {
 }
 
 impl Routes {
-    /// The groups in order, each led by its leader.
+    /// The groups in packing order, each led by its leader.
     pub(crate) fn groups(&self) -> impl Iterator<Item = &[Owner]> {
         (self.bounds.windows(2)).map(|bound| &self.members[bound[0]..bound[1]])
     }
@@ -254,9 +268,9 @@ fn route_unit(
         &mut votes,
         &mut routes.counts,
     )?;
-    let leaders = elect(votes, &length, &mut routes.counts)?;
+    let (leaders, links) = elect(votes, &length, &mut routes.counts)?;
     drop(directory);
-    let (members, bounds) = flattened_groups(leaders, &mut routes.counts);
+    let (members, bounds) = flattened_groups(leaders, links, &length, &mut routes.counts);
     let offset = routes.members.len();
     routes.members.extend(members.into_iter().map(|ordinal| {
         let at = starts.partition_point(|&start| start <= u64::from(ordinal)) - 1;
@@ -270,10 +284,9 @@ fn route_unit(
     Ok(())
 }
 
-/// Packs the groups of `routes` in order into slot packs of at most `PACK_SLOTS` slots and
-/// `PACK_BASES` bases, each led by the leader of its first group; a group past either cap is
-/// cut into parts, each led by its first member.
-pub(crate) fn pack_groups(routes: &Routes) -> Vec<Vec<Owner>> {
+/// Packs the groups of `routes` in order into slot packs within `caps`, each led by the leader
+/// of its first group; a group past either cap is cut into parts, each led by its first member.
+pub(crate) fn pack_groups(routes: &Routes, caps: PackCaps) -> Vec<Vec<Owner>> {
     let mut packs = Vec::new();
     let (mut pack, mut bases) = (Vec::new(), 0u64);
     let mut close = |pack: &mut Vec<Owner>, bases: &mut u64| {
@@ -289,7 +302,7 @@ pub(crate) fn pack_groups(routes: &Routes) -> Vec<Vec<Owner>> {
         let mut parts = Vec::new();
         for &member in group {
             let length = routes.length(member);
-            if !part.is_empty() && (part.len() == PACK_SLOTS || part_bases + length > PACK_BASES) {
+            if !part.is_empty() && (part.len() == caps.slots || part_bases + length > caps.bases) {
                 parts.push((std::mem::take(&mut part), part_bases));
                 part_bases = 0;
             }
@@ -298,7 +311,7 @@ pub(crate) fn pack_groups(routes: &Routes) -> Vec<Vec<Owner>> {
         }
         parts.push((part, part_bases));
         for (part, part_bases) in parts {
-            if pack.len() + part.len() > PACK_SLOTS || bases + part_bases > PACK_BASES {
+            if pack.len() + part.len() > caps.slots || bases + part_bases > caps.bases {
                 close(&mut pack, &mut bases);
             }
             pack.extend(part);
@@ -466,15 +479,15 @@ fn vote(
     Ok(())
 }
 
-/// The leader of each follower with the support of `MIN_SUPPORT` at least, as the follower in
-/// the upper half of a word and the leader in the lower, sorted. Leaders rank by summed weight,
-/// then by length, then lowest first.
+/// The leader of each follower with the support of `MIN_SUPPORT` at least, and its second-best
+/// leader with as much, as a follower in the upper half of a word and a leader in the lower,
+/// sorted. Leaders rank by summed weight, then by length, then lowest first.
 fn elect(
     votes: Runs,
     length: &impl Fn(u32) -> u32,
     counts: &mut RouteCounts,
-) -> Result<Vec<u64>, IndexError> {
-    let mut leaders = Vec::new();
+) -> Result<(Vec<u64>, Vec<u64>), IndexError> {
+    let (mut leaders, mut links) = (Vec::new(), Vec::new());
     let mut tally: Option<Tally> = None;
     for record in votes.merge()? {
         let [pair, weight] = record?;
@@ -484,7 +497,7 @@ fn elect(
             .is_none_or(|tally| tally.follower != follower)
         {
             if let Some(done) = tally.take() {
-                done.close(length, &mut leaders, counts);
+                done.close(length, (&mut leaders, &mut links), counts);
             }
             tally = Some(Tally::new(follower));
         }
@@ -493,16 +506,17 @@ fn elect(
         }
     }
     if let Some(done) = tally {
-        done.close(length, &mut leaders, counts);
+        done.close(length, (&mut leaders, &mut links), counts);
     }
-    Ok(leaders)
+    Ok((leaders, links))
 }
 
-/// The summed votes of one follower: the leader it sums now, and the best before it.
+/// The summed votes of one follower: the leader it sums now, and the best two before it.
 struct Tally {
     follower: u32,
     run: (u32, u64),
     best: Option<(u32, u64)>,
+    second: Option<(u32, u64)>,
 }
 
 impl Tally {
@@ -511,6 +525,7 @@ impl Tally {
             follower,
             run: (0, 0),
             best: None,
+            second: None,
         }
     }
 
@@ -524,36 +539,50 @@ impl Tally {
         self.run = (leader, weight);
     }
 
-    /// Ranks the leader summed last against the best.
+    /// Ranks the leader summed last against the best two.
     fn offer(&mut self, length: &impl Fn(u32) -> u32) {
         let rank = |(leader, sum): (u32, u64)| (sum, length(leader), Reverse(leader));
         let run = self.run;
-        if run.1 > 0 && self.best.is_none_or(|best| rank(run) > rank(best)) {
-            self.best = Some(run);
+        if run.1 == 0 {
+            return;
+        }
+        if self.best.is_none_or(|best| rank(run) > rank(best)) {
+            self.second = self.best.replace(run);
+        } else if self.second.is_none_or(|second| rank(run) > rank(second)) {
+            self.second = Some(run);
         }
     }
 
     fn close(
         mut self,
         length: &impl Fn(u32) -> u32,
-        leaders: &mut Vec<u64>,
+        (leaders, links): (&mut Vec<u64>, &mut Vec<u64>),
         counts: &mut RouteCounts,
     ) {
         self.offer(length);
+        let follower = u64::from(self.follower) << 32;
         match self.best {
             Some((leader, sum)) if sum >= MIN_SUPPORT => {
-                leaders.push(u64::from(self.follower) << 32 | u64::from(leader));
+                leaders.push(follower | u64::from(leader));
                 counts.followers += 1;
             }
             _ => counts.weak += 1,
+        }
+        if let Some((second, _)) = self.second.filter(|&(_, sum)| sum >= MIN_SUPPORT) {
+            links.push(follower | u64::from(second));
         }
     }
 }
 
 /// The groups of `leaders` (follower above, leader below), each led by the leader at the end of
-/// its chain, as members and the bounds of each group in the order of their leaders. A leader
-/// is always longer, or as long and lower, so chains end; one longer than `MAX_HOPS` stays alone.
-fn flattened_groups(mut leaders: Vec<u64>, counts: &mut RouteCounts) -> (Vec<u32>, Vec<usize>) {
+/// its chain, its followers longest first, as members and the bounds of each group. A leader is
+/// always longer, or as long and lower, so chains end; one longer than `MAX_HOPS` stays alone.
+fn flattened_groups(
+    mut leaders: Vec<u64>,
+    mut links: Vec<u64>,
+    length: &impl Fn(u32) -> u32,
+    counts: &mut RouteCounts,
+) -> (Vec<u32>, Vec<usize>) {
     let find = |leaders: &[u64], ordinal: u32| {
         let at = leaders.partition_point(|&pair| (pair >> 32) < u64::from(ordinal));
         (at < leaders.len() && (leaders[at] >> 32) as u32 == ordinal).then_some(at)
@@ -567,6 +596,16 @@ fn flattened_groups(mut leaders: Vec<u64>, counts: &mut RouteCounts) -> (Vec<u32
             }
         }
         leaders[at] = (leaders[at] & !u64::from(u32::MAX)) | u64::from(root);
+    }
+    let root = |leaders: &[u64], ordinal: u32| {
+        find(leaders, ordinal).map_or(ordinal, |at| leaders[at] as u32)
+    };
+    for link in &mut links {
+        let (from, to) = (
+            root(&leaders, (*link >> 32) as u32),
+            root(&leaders, *link as u32),
+        );
+        *link = u64::from(from) << 32 | u64::from(to);
     }
     let deep: Vec<bool> = (leaders.iter())
         .map(|&pair| find(&leaders, pair as u32).is_some())
@@ -583,15 +622,76 @@ fn flattened_groups(mut leaders: Vec<u64>, counts: &mut RouteCounts) -> (Vec<u32
         *pair = pair.rotate_left(32);
     }
     pairs.sort_unstable();
-    let mut members = Vec::with_capacity(pairs.len() + pairs.len() / 2);
-    let mut bounds = vec![0];
-    for chunk in pairs.chunk_by(|a, b| a >> 32 == b >> 32) {
-        members.push((chunk[0] >> 32) as u32);
-        members.extend(chunk.iter().map(|&pair| pair as u32));
+    let mut roots = Vec::new();
+    let mut spans = Vec::new();
+    for chunk in pairs.chunk_by_mut(|a, b| a >> 32 == b >> 32) {
+        roots.push((chunk[0] >> 32) as u32);
+        spans.push(chunk.len());
+        chunk.sort_unstable_by_key(|&pair| (Reverse(length(pair as u32)), pair as u32));
+    }
+    counts.groups += roots.len() as u64;
+    let order = linked_order(&roots, links, counts);
+    let mut firsts = Vec::with_capacity(spans.len());
+    let mut first = 0;
+    for &span in &spans {
+        firsts.push(first);
+        first += span;
+    }
+    let mut members = Vec::with_capacity(pairs.len() + roots.len());
+    let mut bounds = Vec::with_capacity(roots.len() + 1);
+    bounds.push(0);
+    for group in order {
+        let group = group as usize;
+        members.push(roots[group]);
+        let followers = &pairs[firsts[group]..firsts[group] + spans[group]];
+        members.extend(followers.iter().map(|&pair| pair as u32));
         bounds.push(members.len());
     }
-    counts.groups += bounds.len() as u64 - 1;
     (members, bounds)
+}
+
+/// The order of the groups led by `roots`, sorted: groups that `links` (two roots) join come
+/// together, each set in a breadth-first walk from its first group, so that groups of related
+/// contigs share packs; sets in the order of their first group.
+fn linked_order(roots: &[u32], links: Vec<u64>, counts: &mut RouteCounts) -> Vec<u32> {
+    let group = |root: u32| roots.binary_search(&root).ok().map(|at| at as u64);
+    let mut edges: Vec<u64> = Vec::with_capacity(2 * links.len());
+    for link in links {
+        if let (Some(from), Some(to)) = (group((link >> 32) as u32), group(link as u32))
+            && from != to
+        {
+            edges.extend([from << 32 | to, to << 32 | from]);
+        }
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    counts.links += edges.len() as u64 / 2;
+    let mut seen = vec![false; roots.len()];
+    let mut order = Vec::with_capacity(roots.len());
+    for start in 0..roots.len() {
+        if seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let mut next = order.len();
+        order.push(start as u32);
+        while next < order.len() {
+            let from = u64::from(order[next]);
+            next += 1;
+            let first = edges.partition_point(|&edge| edge >> 32 < from);
+            for &edge in edges[first..]
+                .iter()
+                .take_while(|&&edge| edge >> 32 == from)
+            {
+                let to = (edge & u64::from(u32::MAX)) as usize;
+                if !seen[to] {
+                    seen[to] = true;
+                    order.push(to as u32);
+                }
+            }
+        }
+    }
+    order
 }
 
 /// Records of two words sorted on disk in runs of at most `limit` records, then merged in

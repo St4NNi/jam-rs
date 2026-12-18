@@ -18,7 +18,7 @@ use super::order::{
 use super::packed::{BLOCK_BYTES, PackedSequence, PackedWriter, frame_bytes};
 use super::placement::{MAX_PACKS, MAX_SLOTS, Placement, Slot};
 use super::router::{
-    ContigVisit, Extent, Owner, Routes, Samples, owner, pack_groups, parts, route,
+    ContigVisit, Extent, Owner, PACK_CAPS, Routes, Samples, owner, pack_groups, parts, route,
 };
 use super::seed_writer::WrittenSeeds;
 use super::sequence_file::{
@@ -581,7 +581,7 @@ fn encode_packs(
     directory: &Path,
     dense: &Seeder,
 ) -> Result<Vec<KeptPack>, IndexError> {
-    let packs = pack_groups(routes);
+    let packs = pack_groups(routes, PACK_CAPS);
     let mut kept = Vec::new();
     let mut batch = 0..0;
     while batch.end < packs.len() {

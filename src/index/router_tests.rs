@@ -242,6 +242,31 @@ fn shared_contigs_grouped() {
     assert_eq!((counts.followers, counts.hot_keys, counts.deep), (4, 0, 0));
 }
 
+/// Short copies of 300 to 1,000 bases at 99% identity inside one long contig of another sample
+/// follow it, and their group lists the longer followers first.
+#[test]
+fn contained_contigs_follow() {
+    let mut random = rng(0x5e4);
+    let long = random_bases(&mut random, 50_000);
+    let mut samples = vec![vec![random_bases(&mut random, 4_000), long.clone()]];
+    let mut spans = Vec::new();
+    for at in 0..12 {
+        let span = [300, 600, 1_000][at % 3];
+        let start = random.random_range(0..long.len() - span);
+        let piece = with_substitutions(&mut random, &long[start..start + span], 0.99);
+        samples.push(vec![random_bases(&mut random, 3_000), piece]);
+        spans.push(span);
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let routes = route(&Held(samples), directory.path()).unwrap();
+    let group: Vec<&[Owner]> = routes.groups().collect();
+    assert_eq!(group.len(), 1);
+    assert_eq!(group[0][0], owner(0, 1));
+    let followers: Vec<u64> = group[0][1..].iter().map(|&o| routes.length(o)).collect();
+    assert!(followers.is_sorted_by(|a, b| a >= b));
+    assert!(followers.len() >= 9, "{} of 12 followed", followers.len());
+}
+
 /// Keys of fewer owners and copies weigh more; a conserved key of `HOT_OWNERS` owners in one
 /// copy each still reaches the support of a leader, while a key past them is hot and votes for
 /// nothing.
@@ -271,7 +296,7 @@ fn votes_weighted() {
     )
     .unwrap();
     assert_eq!((counts.votes, counts.hot_keys), (HOT_OWNERS as u64 - 1, 1));
-    let leaders = elect(votes, &length, &mut counts).unwrap();
+    let (leaders, _) = elect(votes, &length, &mut counts).unwrap();
     assert_eq!(leaders.len(), HOT_OWNERS - 1);
     assert!(leaders.iter().all(|&pair| pair as u32 == 6));
     let one = [0u32, 1, 2];
@@ -280,8 +305,8 @@ fn votes_weighted() {
     assert_eq!(counts.votes, HOT_OWNERS as u64 - 1);
 }
 
-/// A follower takes the leader of the most weight, the longest on ties; a leader of weight
-/// below the support leads nothing.
+/// A follower takes the leader of the most weight, and links its group to the second-best one;
+/// a leader of weight below the support leads nothing.
 #[test]
 fn leaders_elected() {
     let directory = tempfile::tempdir().unwrap();
@@ -299,29 +324,49 @@ fn leaders_elected() {
         votes.push(record).unwrap();
     }
     let mut counts = RouteCounts::default();
-    let leaders = elect(votes, &length, &mut counts).unwrap();
+    let (leaders, links) = elect(votes, &length, &mut counts).unwrap();
     assert_eq!(leaders, [pair(1, 5), pair(3, 9)]);
+    assert_eq!(links, [pair(1, 6), pair(3, 8)]);
     assert_eq!((counts.followers, counts.weak), (2, 1));
 }
 
-/// Chains of leaders end at their first leader, and a contig never leads and follows at once.
+/// Chains of leaders end at their first leader, groups list longer followers first, linked
+/// groups come together, and a contig never leads and follows at once.
 #[test]
 fn leader_chains_flatten() {
     let pair = |from: u64, to: u64| from << 32 | to;
+    let length = |ordinal: u32| 100 + ordinal;
     let leaders = vec![pair(1, 5), pair(2, 1), pair(3, 2), pair(4, 9), pair(6, 5)];
     let mut counts = RouteCounts::default();
-    let (members, bounds) = flattened_groups(leaders, &mut counts);
+    let (members, bounds) = flattened_groups(leaders.clone(), Vec::new(), &length, &mut counts);
     assert_eq!(
         (members, bounds),
-        (vec![5, 1, 2, 3, 6, 9, 4], vec![0, 5, 7])
+        (vec![5, 6, 3, 2, 1, 9, 4], vec![0, 5, 7])
     );
+    let leaders = [leaders, vec![pair(10, 12), pair(11, 14)]].concat();
+    let links = vec![pair(10, 4), pair(2, 3)];
+    let (members, bounds) = flattened_groups(leaders, links, &length, &mut counts);
+    assert_eq!(members, [5, 6, 3, 2, 1, 9, 4, 12, 10, 14, 11]);
+    assert_eq!(bounds, [0, 5, 7, 9, 11]);
+    assert_eq!(counts.links, 1);
     let looped: Vec<u64> = (0..40).map(|at| pair(at, at + 1)).collect();
-    let (members, _) = flattened_groups(looped, &mut counts);
+    let (members, _) = flattened_groups(looped, Vec::new(), &length, &mut counts);
     let mut distinct = members.clone();
     distinct.sort_unstable();
     distinct.dedup();
     assert_eq!(distinct.len(), members.len());
     assert!(counts.deep > 0);
+}
+
+/// Linked groups follow each other breadth first from the first group of their set.
+#[test]
+fn linked_groups_adjacent() {
+    let roots = [10, 20, 30, 40, 50];
+    let link = |from: u64, to: u64| from << 32 | to;
+    let links = vec![link(10, 40), link(40, 20), link(50, 30), link(30, 99)];
+    let mut counts = RouteCounts::default();
+    assert_eq!(linked_order(&roots, links, &mut counts), [0, 3, 1, 2, 4]);
+    assert_eq!(counts.links, 3);
 }
 
 /// Far more followers than the former cap of 16 Mi all keep their leader: no follower of a
@@ -332,8 +377,9 @@ fn followers_uncapped() {
     let leaders: Vec<u64> = (0..followers)
         .map(|follower| follower << 32 | (followers + follower % 1_000))
         .collect();
+    let length = |ordinal: u32| ordinal;
     let mut counts = RouteCounts::default();
-    let (members, bounds) = flattened_groups(leaders, &mut counts);
+    let (members, bounds) = flattened_groups(leaders, Vec::new(), &length, &mut counts);
     assert_eq!(members.len() as u64, followers + 1_000);
     assert_eq!(
         (bounds.len(), counts.groups, counts.deep),
@@ -381,9 +427,8 @@ fn units_route_apart() {
     }
 }
 
-/// Groups fill packs in order up to 4,096 slots and 32,000,000 bases; a larger group is cut
-/// into parts that join the open pack when they fit, a lone slot forms no pack, and dropped
-/// samples leave their groups.
+/// Groups fill packs in order up to their caps; a larger group is cut into parts that join the
+/// open pack when they fit, a lone slot forms no pack, and dropped samples leave their groups.
 #[test]
 fn packs_capped() {
     let mut members: Vec<Owner> = (0..5_000).map(|contig| owner(0, contig)).collect();
@@ -402,7 +447,7 @@ fn packs_capped() {
         lengths,
         counts: RouteCounts::default(),
     };
-    let packs = pack_groups(&routes);
+    let packs = pack_groups(&routes, PACK_CAPS);
     let shapes: Vec<(usize, u64)> = (packs.iter())
         .map(|pack| (pack.len(), pack.iter().map(|&o| routes.length(o)).sum()))
         .collect();
@@ -412,6 +457,12 @@ fn packs_capped() {
     );
     assert_eq!(packs[1][0], owner(0, 4_096));
     assert_eq!(packs[2][..2], [owner(1, 10), owner(1, 11)]);
+    let caps = PackCaps {
+        slots: 8,
+        bases: u64::MAX,
+    };
+    let first: Vec<Owner> = (5_000..5_008).map(|contig| owner(0, contig)).collect();
+    assert_eq!(pack_groups(&routes, caps)[625], first);
     routes.drop_samples(&[true, false]);
     let groups: Vec<&[Owner]> = routes.groups().collect();
     assert_eq!(groups.len(), 1);
