@@ -935,7 +935,11 @@ impl ClusterSequence {
         if range.is_empty() {
             return Ok(());
         }
-        if let Some(whole) = decoded_cache().get(&(self.id, Block::Whole(slot)))
+        // Only entries up to `WHOLE_BASES` are ever cached whole.
+        let whole = (bases <= WHOLE_BASES)
+            .then(|| decoded_cache().get(&(self.id, Block::Whole(slot))))
+            .flatten();
+        if let Some(whole) = whole
             && let Decoded::Whole(blocks) = whole.value()
         {
             unpack_blocks(blocks, range.clone(), out);
@@ -1118,7 +1122,8 @@ impl ClusterSequence {
                 continue;
             };
             let range = range.start..range.end.min(bases);
-            if !range.is_empty() && !cache.contains(&(self.id, Block::Whole(*entry))) {
+            let whole = bases <= WHOLE_BASES && cache.contains(&(self.id, Block::Whole(*entry)));
+            if !range.is_empty() && !whole {
                 blocks.extend(self.blocks(*entry, &range));
             }
         }
@@ -1228,11 +1233,12 @@ impl ClusterSequence {
             .filter_map(|(block, data)| data.is_none().then_some(*block))
             .collect();
         if !missing.is_empty() {
-            let mut stored = self.fetch(&missing)?.into_iter();
+            let fetched = self.fetch(&missing)?;
+            let mut next = 0..missing.len();
             for (slot, block) in found.iter_mut().zip(blocks) {
                 if slot.is_none() {
-                    let bytes = stored.next().ok_or_else(layout_wrong)?;
-                    let data = self.decode_block(*block, &bytes)?;
+                    let at = next.next().ok_or_else(layout_wrong)?;
+                    let data = self.decode_block(*block, fetched.bytes(at))?;
                     cache.insert((self.id, *block), data.clone());
                     *slot = Some(data);
                 }
@@ -1264,7 +1270,7 @@ impl ClusterSequence {
     }
 
     /// Reads all blocks in one request of joined ranges, so they arrive in one round trip.
-    fn fetch(&self, blocks: &[Block]) -> Result<Vec<Vec<u8>>, IndexError> {
+    fn fetch(&self, blocks: &[Block]) -> Result<Fetched, IndexError> {
         let ranges: Vec<Range<u64>> = blocks.iter().map(|&block| self.stored(block)).collect();
         let joined = join_ranges(ranges.clone());
         let mut buffers: Vec<Vec<u8>> = (joined.iter())
@@ -1274,15 +1280,11 @@ impl ClusterSequence {
             .map(|(range, buffer)| (range.start, buffer.as_mut_slice()))
             .collect();
         self.source.read_ranges_at(&mut reads)?;
-        let block = |range: &Range<u64>| {
-            if range.is_empty() {
-                return Vec::new();
-            }
-            let at = joined.partition_point(|joined| joined.end <= range.start);
-            let start = (range.start - joined[at].start) as usize;
-            buffers[at][start..start + (range.end - range.start) as usize].to_vec()
-        };
-        Ok(ranges.iter().map(block).collect())
+        Ok(Fetched {
+            ranges,
+            joined,
+            buffers,
+        })
     }
 
     /// Appends the pieces and literal spans of `entry` within `range` in entry order; each must
@@ -1364,6 +1366,29 @@ impl ClusterSequence {
             (base, position) = (base + count, position + count);
         }
         Ok(())
+    }
+}
+
+/// The stored bytes of blocks read together: the range of each block, and the joined reads
+/// that hold them, which lend each block its bytes without a copy.
+struct Fetched {
+    ranges: Vec<Range<u64>>,
+    joined: Vec<Range<u64>>,
+    buffers: Vec<Vec<u8>>,
+}
+
+impl Fetched {
+    /// The stored bytes of block `at` of the fetch.
+    fn bytes(&self, at: usize) -> &[u8] {
+        let range = &self.ranges[at];
+        if range.is_empty() {
+            return &[];
+        }
+        let read = self
+            .joined
+            .partition_point(|joined| joined.end <= range.start);
+        let start = (range.start - self.joined[read].start) as usize;
+        &self.buffers[read][start..start + (range.end - range.start) as usize]
     }
 }
 
@@ -1748,6 +1773,8 @@ impl SliceIndex {
         let tile_bases = cluster.tile_bases(t);
         let mut used = vec![false; slice.scripts.len()];
         let mut pieces = Vec::with_capacity(slice.pieces.len());
+        // Pieces of one contig follow each other: its span is decoded once for them.
+        let mut last: Option<((u32, u32), Range<u64>)> = None;
         for piece in &slice.pieces {
             let member = piece.member as usize;
             if member == 0
@@ -1756,7 +1783,14 @@ impl SliceIndex {
             {
                 return Err(layout_wrong());
             }
-            let contig = cluster.contig_span(member, piece.contig as usize)?;
+            let key = (piece.member, piece.contig);
+            let contig = match &last {
+                Some((known, span)) if *known == key => span.clone(),
+                _ => {
+                    let span = cluster.contig_span(member, piece.contig as usize)?;
+                    last.insert((key, span)).1.clone()
+                }
+            };
             let start = contig
                 .start
                 .checked_add(piece.offset)
@@ -1889,14 +1923,12 @@ fn append_piece(
         let skip = match edit {
             Edit::Snp { skip, .. } | Edit::Del { skip, .. } | Edit::Ins { skip, .. } => *skip,
         };
-        append_oriented(
-            tile,
-            piece,
-            (member, oriented, u64::from(skip)),
-            &window,
-            out,
-        );
-        (member, oriented) = (member + u64::from(skip), oriented + u64::from(skip));
+        let skip = u64::from(skip);
+        // A window deep in a long piece passes many edits before it: they only move on.
+        if member + skip > window.start {
+            append_oriented(tile, piece, (member, oriented, skip), &window, out);
+        }
+        (member, oriented) = (member + skip, oriented + skip);
         match edit {
             Edit::Snp { code, .. } => {
                 if window.contains(&member) {
