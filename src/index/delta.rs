@@ -13,6 +13,7 @@ use crate::FastMap;
 use crate::seeds::{Kmer, Seeder, base_code};
 use crate::storage::{ReadAt, ReadCost};
 use hashbrown::hash_map::Entry;
+use integer_encoding::VarInt;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -498,15 +499,35 @@ impl LiteralTable {
         }
     }
 
+    /// Reads the literal spans of the next entry, ascending and disjoint, and the stored bytes of
+    /// the tiles that hold them, which `take` places in the file.
     fn push(
         &mut self,
-        tiles: impl IntoIterator<Item = Range<u64>>,
-        spans: &[(u64, u64)],
-        starts: &[u64],
+        values: &mut Values<'_>,
+        tile: u64,
+        take: &mut impl FnMut(u32) -> Range<u64>,
     ) -> Result<(), IndexError> {
-        self.tiles.extend(tiles);
-        self.spans.extend_from_slice(spans);
-        self.starts.extend_from_slice(starts);
+        let (mut total, mut end) = (0u64, 0u64);
+        for _ in 0..values.count()? {
+            let (start, length) = (values.long()?, values.long()?);
+            if start < end || length == 0 {
+                return Err(layout_wrong());
+            }
+            end = start.checked_add(length).ok_or_else(layout_wrong)?;
+            self.spans.push((start, length));
+            self.starts.push(total);
+            total += length;
+        }
+        let tiles = values.count()?;
+        if tiles as u64 != total.div_ceil(tile) {
+            return Err(layout_wrong());
+        }
+        for _ in 0..tiles {
+            match values.short()? {
+                0 => return Err(layout_wrong()),
+                bytes => self.tiles.push(take(bytes)),
+            }
+        }
         let t = u32::try_from(self.tiles.len()).map_err(|_| layout_wrong())?;
         let s = u32::try_from(self.spans.len()).map_err(|_| layout_wrong())?;
         self.tile_rows.push(t);
@@ -632,66 +653,38 @@ impl ClusterSequence {
         }
         let mut block = vec![0u8; stored as usize];
         source.read_exact_at(HEADER_BYTES, &mut block)?;
-        let directory: Directory = decode_exact(&decode_block(&block, BLOCK_LIMIT)?)?;
-        Self::layout(source, directory, body_at, id)
+        let directory = decode_block(&block, BLOCK_LIMIT)?;
+        Self::layout(source, Values(&directory), body_at, id)
     }
 
-    /// Checks the directory against the entries and places every stored block after `body_at`:
-    /// each reference tile, then its nonempty slices, then the literal tiles of each entry.
+    /// Reads the `Directory` in `values` and places every stored block after `body_at`: each
+    /// reference tile, then its nonempty slices, then the literal tiles of each entry. Packs open
+    /// again and again in a search, so the values go into flat tables without a vector per entry.
     fn layout(
         source: Arc<dyn ReadAt>,
-        directory: Directory,
+        mut values: Values<'_>,
         body_at: u64,
         id: u64,
     ) -> Result<Self, IndexError> {
         let wrong = layout_wrong;
         let options = DeltaOptions {
-            tile_bases: directory.tile_bases,
-            group: directory.group,
+            tile_bases: values.short()?,
+            group: values.short()?,
             slice_cap: u32::MAX,
             min_novel: u32::MAX,
             repeat_rescue: false,
         };
         options.validate()?;
-        let tile = u64::from(directory.tile_bases);
-        let Directory {
-            reference,
-            rep_tiles,
-            slice_counts,
-            slice_groups,
-            slice_bytes,
-            shapes,
-            entries,
-            ..
-        } = directory;
-        let (mut lengths, mut tables) = (Vec::new(), Vec::new());
-        let (mut names, mut orders) = (Vec::new(), Vec::new());
-        match shapes {
-            Shapes::Slots(bases) => lengths = bases,
-            Shapes::Contigs(metas) => {
-                for meta in metas {
-                    let table = ContigTable::decode(&meta.table, meta.runs_offset)?;
-                    let count = table.contig_count();
-                    if !permutes(&meta.input_order, count) {
-                        return Err(wrong());
-                    }
-                    lengths.push(table.bases());
-                    tables.push(Arc::new(table));
-                    names.push(meta.names);
-                    orders.push(meta.input_order);
-                }
-            }
-        }
-        if lengths.len() != entries.len() {
-            return Err(wrong());
-        }
-        let rep_bases = *lengths.first().ok_or_else(wrong)?;
-        if reference < rep_bases || reference >= u64::from(REPEATED) {
+        let (tile, group) = (u64::from(options.tile_bases), options.group as usize);
+        let reference = values.long()?;
+        let (rep_tiles, slice_counts) = (values.list()?, values.list()?);
+        let (slice_groups, slice_bytes) = (values.list()?, values.list()?);
+        let entries = values.count()?;
+        if entries == 0 || reference >= u64::from(REPEATED) {
             return Err(wrong());
         }
         let tiles = reference.div_ceil(tile) as usize;
-        let group = options.group as usize;
-        let groups = (lengths.len() - 1).div_ceil(group);
+        let groups = (entries - 1).div_ceil(group);
         // Every stored tile holds bases, so it takes bytes.
         if rep_tiles.len() != tiles || slice_counts.len() != tiles || rep_tiles.contains(&0) {
             return Err(wrong());
@@ -725,39 +718,57 @@ impl ClusterSequence {
             return Err(wrong());
         }
         let mut index = TileIndex::default();
-        let mut literals = LiteralTable::with_entries(lengths.len());
-        let mut starts = Vec::new();
-        for (entry, meta) in entries.into_iter().enumerate() {
-            let bases = lengths[entry];
-            starts.clear();
-            let (mut total, mut end) = (0u64, 0u64);
-            for &(start, length) in &meta.literals {
-                let past = start.checked_add(length).is_none_or(|e| e > bases);
-                if start < end || length == 0 || past {
-                    return Err(wrong());
+        let mut literals = LiteralTable::with_entries(entries);
+        for _ in 0..entries {
+            index.push(&mut values, tiles as u64)?;
+            literals.push(&mut values, tile, &mut take)?;
+        }
+        let (mut tables, mut names) = (Vec::new(), Vec::new());
+        let mut orders = Vec::new();
+        let lengths = match values.short()? {
+            SHAPES_CONTIGS => {
+                let count = values.count()?;
+                let mut lengths = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let (table, runs_offset) = (values.bytes()?, values.long()?);
+                    let table = ContigTable::decode(table, runs_offset)?;
+                    let (named, order) = (values.bytes()?.to_vec(), values.list()?);
+                    if !permutes(&order, table.contig_count()) {
+                        return Err(wrong());
+                    }
+                    lengths.push(table.bases());
+                    tables.push(Arc::new(table));
+                    names.push(named);
+                    orders.push(order);
                 }
-                starts.push(total);
-                total += length;
-                end = start + length;
+                lengths
             }
+            SHAPES_SLOTS => {
+                let count = values.count()?;
+                let mut lengths = Vec::with_capacity(count);
+                for _ in 0..count {
+                    lengths.push(values.long()?);
+                }
+                lengths
+            }
+            _ => return Err(wrong()),
+        };
+        if !values.0.is_empty() || lengths.len() != entries || reference < lengths[0] {
+            return Err(wrong());
+        }
+        index.close()?;
+        for (entry, &bases) in lengths.iter().enumerate() {
             let rows = match entry {
                 0 => 0,
                 _ => bases.div_ceil(INDEX_BASES),
             };
-            if meta.literal_tiles.len() as u64 != total.div_ceil(tile)
-                || meta.literal_tiles.contains(&0)
-                || (entry == 0 && !meta.literals.is_empty())
-            {
+            // Literal spans ascend, so the last one ends furthest.
+            let end =
+                (literals.spans_of(entry).last()).map_or(0, |&(start, length)| start + length);
+            if index.rows(entry) != rows || end > bases || (entry == 0 && end > 0) {
                 return Err(wrong());
             }
-            index.push(&meta.tiles, rows, tiles as u64)?;
-            literals.push(
-                meta.literal_tiles.iter().map(|&b| take(b)),
-                &meta.literals,
-                &starts,
-            )?;
         }
-        index.close()?;
         if at != source.size() {
             return Err(wrong());
         }
@@ -765,7 +776,6 @@ impl ClusterSequence {
         // A local pin of only some bytes, such as the header, leaves body reads remote.
         let local = source.read_cost_at(0, source.size()) == ReadCost::Local;
         // The directory stays open as long as its shard: it keeps no growth room.
-        lengths.shrink_to_fit();
         tables.shrink_to_fit();
         names.shrink_to_fit();
         orders.shrink_to_fit();
@@ -1566,6 +1576,57 @@ struct Directory {
     shapes: Shapes,
 }
 
+/// The postcard variants of `Shapes`.
+const SHAPES_CONTIGS: u32 = 0;
+const SHAPES_SLOTS: u32 = 1;
+
+/// The postcard values of a directory that are not read yet, taken in the order of its fields.
+struct Values<'a>(&'a [u8]);
+
+impl<'a> Values<'a> {
+    #[inline(always)]
+    fn long(&mut self) -> Result<u64, IndexError> {
+        // Most values are tile steps and counts of one or two bytes.
+        let (value, used) = match *self.0 {
+            [low, ..] if low < 0x80 => (u64::from(low), 1),
+            [low, high, ..] if high < 0x80 => (u64::from(low & 0x7f) | u64::from(high) << 7, 2),
+            _ => u64::decode_var(self.0).ok_or_else(layout_wrong)?,
+        };
+        self.0 = &self.0[used..];
+        Ok(value)
+    }
+
+    #[inline(always)]
+    fn short(&mut self) -> Result<u32, IndexError> {
+        u32::try_from(self.long()?).map_err(|_| layout_wrong())
+    }
+
+    /// The length of a list. Each item takes a byte at least, so damage reserves no more.
+    fn count(&mut self) -> Result<usize, IndexError> {
+        let count = self.long()?;
+        match count <= self.0.len() as u64 {
+            true => Ok(count as usize),
+            false => Err(layout_wrong()),
+        }
+    }
+
+    fn list(&mut self) -> Result<Vec<u32>, IndexError> {
+        let count = self.count()?;
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            items.push(self.short()?);
+        }
+        Ok(items)
+    }
+
+    fn bytes(&mut self) -> Result<&'a [u8], IndexError> {
+        let count = self.count()?;
+        let (bytes, rest) = self.0.split_at(count);
+        self.0 = rest;
+        Ok(bytes)
+    }
+}
+
 /// Flat lists of the reference tiles that the pieces of members use: list `firsts[e] + k` holds
 /// those of bases `k * INDEX_BASES..` of entry e, as `tiles[bounds[list]..bounds[list + 1]]`.
 struct TileIndex {
@@ -1586,17 +1647,19 @@ impl Default for TileIndex {
 }
 
 impl TileIndex {
-    /// Adds the `rows` lists of the next entry, each stored as its count and steps, checking
-    /// that each list ascends strictly, names tiles below `tiles` and that all values are used.
-    fn push(&mut self, stored: &[u32], rows: u64, tiles: u64) -> Result<(), IndexError> {
+    /// Reads the lists of the next entry, each stored as its count and steps, checking that each
+    /// list ascends strictly, names tiles below `tiles` and that all values are used.
+    fn push(&mut self, values: &mut Values<'_>, tiles: u64) -> Result<(), IndexError> {
         let wrong = layout_wrong;
         self.firsts
             .push(u32::try_from(self.bounds.len() - 1).map_err(|_| wrong())?);
-        let mut values = stored.iter();
-        for _ in 0..rows {
+        let mut left = values.count()?;
+        while left > 0 {
+            let count = values.short()? as usize;
+            left = (left - 1).checked_sub(count).ok_or_else(wrong)?;
             let mut last = None;
-            for _ in 0..*values.next().ok_or_else(wrong)? {
-                let next = ascending(last, *values.next().ok_or_else(wrong)?);
+            for _ in 0..count {
+                let next = ascending(last, values.short()?);
                 let next = (next.filter(|&t| u64::from(t) < tiles)).ok_or_else(wrong)?;
                 self.tiles.push(next);
                 last = Some(next);
@@ -1604,10 +1667,7 @@ impl TileIndex {
             self.bounds
                 .push(u32::try_from(self.tiles.len()).map_err(|_| wrong())?);
         }
-        match values.next() {
-            Some(_) => Err(wrong()),
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     /// Ends the lists of the last entry.
@@ -1615,6 +1675,11 @@ impl TileIndex {
         let lists = u32::try_from(self.bounds.len() - 1).map_err(|_| layout_wrong())?;
         self.firsts.push(lists);
         Ok(())
+    }
+
+    /// The lists of `entry`.
+    fn rows(&self, entry: usize) -> u64 {
+        u64::from(self.firsts[entry + 1] - self.firsts[entry])
     }
 
     /// The tiles of list `k` of `entry`, none past its lists.
@@ -1711,10 +1776,19 @@ impl SliceTable {
     /// slice is needed: a missing slice would lose pieces, an extra one is damage.
     fn check_required(&self, index: &TileIndex, group: usize) -> Result<(), IndexError> {
         let mut used = vec![false; self.groups.len()];
+        // Entries ascend by group as do the slices of a tile, so each tile keeps its place.
+        let mut next = self.rows.clone();
         for entry in 1..index.firsts.len().saturating_sub(1) {
+            let group = ((entry - 1) / group) as u32;
             for &t in index.all(entry) {
-                let at = self.find(t as usize, (entry - 1) / group);
-                used[at.ok_or_else(slices_wrong)?] = true;
+                let (at, end) = (&mut next[t as usize], self.rows[t as usize + 1]);
+                while *at < end && self.groups[*at as usize] < group {
+                    *at += 1;
+                }
+                if *at == end || self.groups[*at as usize] != group {
+                    return Err(slices_wrong());
+                }
+                used[*at as usize] = true;
             }
         }
         match used.contains(&false) {
