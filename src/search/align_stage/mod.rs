@@ -453,11 +453,12 @@ struct Prepared {
 /// The reuse claim of one contig, with its preparation once it leads.
 type ContigClaim<'r> = (Claim<'r>, Option<Prepared>);
 
-/// How a contig claims its reuse class: by its complete input, or by the cluster reference
-/// bases its windows copy, with its complete input when the key may be new.
+/// How a contig claims its reuse class: by its complete input, by the cluster reference bases
+/// its windows copy, with its complete input when the key may be new, or by that key alone.
 enum ContigKey {
     Bases(ContigInput),
     Copy(CopyInput, Option<ContigInput>),
+    Keyed(CopyInput),
 }
 
 impl EntryRequest<'_> {
@@ -773,8 +774,10 @@ impl EntryRequest<'_> {
                 fits
             })
             .collect();
-        let key = |(windows, wanted): (&super::ContigWindows, &bool)| {
-            wanted.then(|| self.contig_key(windows, reuse)).flatten()
+        let key = |(windows, wanted): (&super::ContigWindows, &bool)| match *wanted {
+            false => None,
+            true if reuse.is_selective() => self.resident_key(windows),
+            true => self.contig_key(windows, reuse),
         };
         let keys: Vec<Option<ContigKey>> = if windows.len() <= 1 {
             windows.iter().zip(&wanted).map(key).collect()
@@ -788,6 +791,7 @@ impl EntryRequest<'_> {
                 Some(ContigKey::Copy(copy, input)) => {
                     reuse.claim_copy(copy, input, || self.contig_input(windows))
                 }
+                Some(ContigKey::Keyed(copy)) => reuse.claim_key(copy),
             })
             .collect();
         let busy = (claims.iter()).any(|claim| matches!(claim.kind, ClaimKind::Busy));
@@ -810,6 +814,14 @@ impl EntryRequest<'_> {
             false => Some(self.read_input(contig, copy.spans.clone(), copy.at_end.clone())?),
         };
         Some(ContigKey::Copy(copy, input))
+    }
+
+    /// The copy key of a contig whose windows copy a cluster reference, found from local or
+    /// decoded bytes alone; `None` otherwise, and the contig aligns on its own.
+    fn resident_key(&self, windows: &super::ContigWindows) -> Option<ContigKey> {
+        let (spans, at_end) = self.input_spans(windows)?;
+        let key = self.packed.resident_key(windows.contig as usize, &spans)?;
+        Some(ContigKey::Keyed(CopyInput { spans, at_end, key }))
     }
 
     /// The complete input of a contig: its merged windows, whether each ends at the contig
@@ -849,6 +861,7 @@ impl EntryRequest<'_> {
             spans,
             at_end,
             bases,
+            copied: None,
         })
     }
 

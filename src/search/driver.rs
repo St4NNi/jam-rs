@@ -538,6 +538,9 @@ pub struct Searcher<'a> {
     location_limit: usize,
     /// Query bases from which stage 3 aligns contigs of equal complete input once per search.
     reuse_from: u64,
+    /// Whether shorter queries reuse by copy keys found without a read past local or decoded
+    /// bytes, as `ExactReuse::selective` does.
+    selective: bool,
     /// The reuse claims of all searches so far.
     reuse_counts: Mutex<ReuseCounts>,
 }
@@ -573,6 +576,7 @@ impl<'a> Searcher<'a> {
             locate_slice,
             location_limit: LOCATION_LIMIT,
             reuse_from: REUSE_QUERY_BASES,
+            selective: true,
             reuse_counts: Mutex::default(),
         })
     }
@@ -1225,11 +1229,16 @@ impl<'a> Searcher<'a> {
             None
         };
         // Exact reuse needs the window bases at hand: a remote shard reads them when it aligns.
-        let reuse = (length >= self.reuse_from
-            && config.last_stage == SearchStage::Align
+        // A shorter query aligns a window about as fast as it is read, so it reuses only by
+        // copy keys that local or decoded bytes give.
+        let shared = config.last_stage == SearchStage::Align
             && !self.shard.is_remote()
-            && sketch.candidates.len() >= 2)
-            .then(|| ExactReuse::for_search(config.align.memory_budget));
+            && sketch.candidates.len() >= 2;
+        let memory = config.align.memory_budget;
+        let reuse = match length >= self.reuse_from {
+            true => shared.then(|| ExactReuse::for_search(memory)),
+            false => (shared && self.selective).then(|| ExactReuse::selective(memory)),
+        };
         let deferred = Mutex::new(Vec::new());
         let request = &Request {
             cache: cache.as_ref(),
@@ -1900,7 +1909,8 @@ impl<'a> Searcher<'a> {
         let started = Instant::now();
         let last = match request.reuse {
             Some(reuse) => {
-                let defer = request.deferred.is_some();
+                // A selective contig busy elsewhere aligns at once, as without reuse.
+                let defer = request.deferred.is_some() && !reuse.is_selective();
                 self.align_reused(prepared, &packed, &located, request, worker, reuse, defer)
             }
             None => self
@@ -2245,6 +2255,14 @@ impl Searcher<'_> {
     /// The searcher with exact-input reuse of stage 3 on for every query, or off.
     pub(crate) fn with_reuse(mut self, reuse: bool) -> Self {
         self.reuse_from = if reuse { 0 } else { u64::MAX };
+        self.selective = reuse;
+        self
+    }
+
+    /// The searcher with the selective reuse of short queries for every query.
+    #[cfg(test)]
+    pub(crate) fn with_selective(mut self) -> Self {
+        (self.reuse_from, self.selective) = (u64::MAX, true);
         self
     }
 

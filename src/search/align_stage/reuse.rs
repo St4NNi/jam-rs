@@ -16,23 +16,36 @@ use std::sync::{Arc, Mutex, Weak};
 
 /// The complete input of one contig of an entry that its alignment depends on within one
 /// search, which fixes the query, settings and rule: the merged window spans, whether each ends
-/// at the contig end, and the window bases as read, ambiguity bytes included.
+/// at the contig end, and the window bases as read, ambiguity bytes included. A keyed input
+/// holds no bases but the cluster reference bases they copy, which fix them as well.
 #[derive(Debug, Eq, Hash, PartialEq)]
 pub(super) struct ContigInput {
     pub spans: Vec<Range<u64>>,
     pub at_end: Vec<bool>,
     pub bases: Vec<Vec<u8>>,
+    pub copied: Option<ExactKey>,
 }
 
 impl ContigInput {
-    /// The bases read for `span`, when it is one of the spans.
+    /// The input that a copy key fixes, without its bases: it equals only inputs of equal keys.
+    pub fn keyed(copy: CopyInput) -> Self {
+        Self {
+            spans: copy.spans,
+            at_end: copy.at_end,
+            bases: Vec::new(),
+            copied: Some(copy.key),
+        }
+    }
+
+    /// The bases read for `span`, when it is one of the spans and its bases are held.
     pub fn bases_of(&self, span: &Range<u64>) -> Option<&[u8]> {
         let at = self.spans.iter().position(|known| known == span)?;
-        Some(&self.bases[at])
+        self.bases.get(at).map(Vec::as_slice)
     }
 
     fn bytes(&self) -> usize {
-        self.bases.iter().map(Vec::len).sum::<usize>() + 32 * self.spans.len()
+        let copied = (self.copied.as_ref()).map_or(0, |key| capacity_bytes(&key.copies));
+        self.bases.iter().map(Vec::len).sum::<usize>() + 32 * self.spans.len() + copied
     }
 }
 
@@ -94,6 +107,9 @@ pub(crate) struct ExactReuse {
     /// Bytes held, which change only while `classes` is locked; `copies` is locked after it.
     held: AtomicUsize,
     counts: [AtomicU64; 4],
+    /// Whether contigs claim only by copy keys found without a read past local or decoded
+    /// bytes, as for a short query, whose windows align about as fast as they are read.
+    selective: bool,
 }
 
 /// One class of equal inputs: aligned by its leader now, or done, with the hashes of the copy
@@ -141,6 +157,7 @@ impl ExactReuse {
             budget,
             held: AtomicUsize::new(0),
             counts: Default::default(),
+            selective: false,
         }
     }
 
@@ -148,6 +165,19 @@ impl ExactReuse {
     pub(crate) fn for_search(memory: u64) -> Self {
         let budget = (memory / 16).clamp(16 << 20, 256 << 20);
         Self::new(usize::try_from(budget).unwrap_or(256 << 20))
+    }
+
+    /// As `for_search`, where contigs claim only by copy keys: see `selective`.
+    pub(crate) fn selective(memory: u64) -> Self {
+        Self {
+            selective: true,
+            ..Self::for_search(memory)
+        }
+    }
+
+    /// Whether contigs claim only by copy keys found without a read past local or decoded bytes.
+    pub(crate) fn is_selective(&self) -> bool {
+        self.selective
     }
 
     pub(crate) fn counts(&self) -> ReuseCounts {
@@ -210,6 +240,12 @@ impl ExactReuse {
             self.learn(copy, key, &class);
         }
         claim
+    }
+
+    /// Claims by `copy` alone, reading nothing: its class holds the contigs of an equal key,
+    /// whose bases are equal, and never one claimed by its bases.
+    pub(super) fn claim_key(&self, copy: CopyInput) -> Claim<'_> {
+        self.claim(ContigInput::keyed(copy))
     }
 
     /// Keeps that `copy` leads to the class of `input` with hash `key`, while that class lasts
@@ -409,6 +445,7 @@ mod tests {
             spans: vec![span],
             at_end: vec![false],
             bases: vec![bases.to_vec()],
+            copied: None,
         }
     }
 

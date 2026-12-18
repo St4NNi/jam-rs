@@ -1128,6 +1128,32 @@ impl PackedSequence {
         self.cluster.is_some() || self.mixed.as_ref().is_some_and(slotted)
     }
 
+    /// As `exact_key`, from local or decoded bytes of a cluster or pack that is open already:
+    /// `None` when finding it would read anything else, or open a pack.
+    pub(crate) fn resident_key(&self, contig: usize, spans: &[Range<u64>]) -> Option<ExactKey> {
+        let bounds = self.contig_range(contig).ok()?;
+        let ambiguous = |span: &Range<u64>| {
+            let absolute = bounds.start + span.start..bounds.start + span.end;
+            self.table.runs_in(absolute).next().is_some()
+        };
+        if spans.iter().any(ambiguous) {
+            return None;
+        }
+        let (pack, slot, start) = match (&self.cluster, &self.mixed) {
+            (Some(member), _) => (member.cluster.clone(), member.local, bounds.start),
+            (None, Some(mixed)) => {
+                let (pack, slot) = mixed.open_slot(contig, bounds.end - bounds.start)?;
+                (pack, slot, 0)
+            }
+            (None, None) => return None,
+        };
+        let copies = (spans.iter())
+            .map(|span| pack.resident_span(slot, start + span.start..start + span.end))
+            .collect::<Option<Vec<_>>>()?;
+        let cluster = pack.id();
+        Some(ExactKey { cluster, copies })
+    }
+
     /// The exact key of windows of a clustered contig of a mixed sample: each window must copy
     /// the pack reference without a change and hold no ambiguity run of the sample.
     fn exact_slot_key(

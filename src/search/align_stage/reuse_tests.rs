@@ -444,3 +444,43 @@ fn clustered_proofs_parity() {
     }
     assert!(proven >= 4, "{proven} windows proven");
 }
+
+/// A short query reuses by copy keys alone: clones stored as cluster members take the result
+/// of one aligned contig, and every result equals the search without reuse. The changed clone
+/// aligns on its own.
+#[test]
+fn selective_reuse_parity() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x5e1);
+    let genome = random_bases(&mut random, 40_000);
+    let mut entries: Vec<Vec<Vec<u8>>> = (0..12).map(|_| vec![genome.clone()]).collect();
+    let mut inside = genome.clone();
+    inside[19_500] = if inside[19_500] == b'A' { b'C' } else { b'A' };
+    entries.push(vec![inside]);
+    for _ in 0..3 {
+        entries.push(vec![reverse_complement(&genome)]);
+    }
+    let shard = clustered(directory.path(), &entries);
+    // One thread claims in turn, so each class is done before its next claim.
+    let config = SearchConfig {
+        last_stage: SearchStage::Align,
+        flank: 8_192,
+        ..search_config(1)
+    };
+    for query in [
+        diverged(&mut random, &genome[18_500..20_000], 0.99),
+        reverse_complement(&genome[5_000..6_400]),
+    ] {
+        let selective = Searcher::new(&shard).unwrap().with_selective();
+        let (summary, events) = search_with(&selective, &query, false, &config, false);
+        let plain = Searcher::new(&shard).unwrap().with_reuse(false);
+        let (plain_summary, plain_events) = search_with(&plain, &query, false, &config, false);
+        assert_eq!(events, plain_events);
+        assert_eq!(without_times(summary), without_times(plain_summary));
+        assert_eq!(confirmed(&events), 16);
+        let counts = selective.reuse_counts();
+        eprintln!("selective claims: {counts:?}");
+        assert!(counts.hits >= 12 && counts.leads <= 3, "{counts:?}");
+        assert_eq!(counts.busy, 0, "{counts:?}");
+    }
+}

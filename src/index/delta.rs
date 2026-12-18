@@ -1121,6 +1121,12 @@ impl ClusterSequence {
         self.copied_span(slot, range, true)
     }
 
+    /// As `exact_slot_span`, from local bytes or decoded slices alone: `None` when a slice it
+    /// needs is neither, or on any failure, which a read of the bases then reports.
+    pub(crate) fn resident_span(&self, slot: usize, range: Range<u64>) -> Option<ExactSpan> {
+        self.copied_span(slot, range, self.local).ok().flatten()
+    }
+
     /// As `exact_slot_span`; with `read` unset, slices missing from the decoded cache give `None`.
     fn copied_span(
         &self,
