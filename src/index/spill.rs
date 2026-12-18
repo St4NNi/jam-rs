@@ -4,9 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 use super::bits::BitWriter;
-use super::buckets::{encode_locator_bucket, encode_sketch_bucket};
+use super::buckets::{NO_POSTING, encode_locator_bucket, encode_posting, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
-use super::locator_sets::SetTable;
+use super::locator_sets::{COUNT_BYTES, SetCounter, SetTable};
 use super::manifest::{Parameters, choose_bucket_bits};
 use super::order::{AnchorStore, ContigMap, ContigMaps, SketchStore, anchor_of};
 use super::seed_file::OverflowFilter;
@@ -17,6 +17,7 @@ use crate::radix::{sort_keys, sort_positions};
 use crate::seeds::KeyWidths;
 use crate::storage::lock;
 use rayon::prelude::*;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -321,8 +322,8 @@ impl SeedSpill {
                 .at(path)?;
         }
         let tiers = self.paths.each_ref().map(Vec::as_slice);
-        let (colors, main_seeds, overflow_seeds, entry_seed_locations) =
-            count_color_sets(tiers, self.splits, entries, (remap, positions))?;
+        let (colors, postings, (main_seeds, overflow_seeds), entry_seed_locations) =
+            count_color_sets(tiers, self.splits, (entries, locators), (remap, positions))?;
         let widths = self.widths;
         let bucket_bits = match forced_bucket_bits {
             Some(bits) => u32::from(bits),
@@ -351,7 +352,11 @@ impl SeedSpill {
             remap,
             positions,
         };
-        let written_main = stream_tier(&main_units, &colors, locators, &mut writer, None)?;
+        let encoding = Encoding {
+            colors: &colors,
+            postings: locators.then_some(&postings),
+        };
+        let written_main = stream_tier(&main_units, encoding, &mut writer, None)?;
         let mut overflow_filter = OverflowFilter::new(overflow_seeds);
         let mut written_overflow = 0u64;
         if overflow_bucket_bits > 0 {
@@ -364,13 +369,12 @@ impl SeedSpill {
             };
             written_overflow = stream_tier(
                 &overflow_units,
-                &colors,
-                locators,
+                encoding,
                 &mut writer,
                 Some(&mut overflow_filter),
             )?;
         }
-        let written = writer.finish(&overflow_filter, colors.sets(), &SetTable::default())?;
+        let written = writer.finish(&overflow_filter, colors.sets(), &postings)?;
         let totals = SeedTotals {
             seeds: written_main + written_overflow,
             color_sets: entries + colors.len() as u64,
@@ -589,15 +593,73 @@ fn for_each_key(
     Ok(())
 }
 
+/// The postings that the units of both tiers counted, merged in unit order whichever worker
+/// finishes first, so a budget keeps the same postings for every thread count.
+struct OrderedPostings {
+    next: usize,
+    waiting: BTreeMap<usize, SetCounter>,
+    total: SetCounter,
+}
+
+impl OrderedPostings {
+    fn deposit(&mut self, unit: usize, counted: SetCounter) {
+        self.waiting.insert(unit, counted);
+        while let Some(counted) = self.waiting.remove(&self.next) {
+            self.total.merge(&counted);
+            self.next += 1;
+        }
+    }
+}
+
+/// The posting of the seed of `group`, records of one key sorted by entry and bin, or `None`
+/// when the seed is simple: one pair with one bin.
+fn posting_of<'a>(group: &[SpillRecord], scratch: &'a mut PostingScratch) -> Option<&'a [u8]> {
+    if group.len() == 1 {
+        return None;
+    }
+    let PostingScratch {
+        lengths,
+        values,
+        deltas,
+        bytes,
+    } = scratch;
+    lengths.clear();
+    lengths.extend(
+        group
+            .chunk_by(|a, b| a.entry == b.entry)
+            .map(|pair| pair.len() as u32),
+    );
+    values.clear();
+    values.extend(group.iter().map(|record| record.location));
+    bytes.clear();
+    encode_posting(lengths, values, deltas, bytes);
+    Some(bytes)
+}
+
+/// Buffers of the posting of one seed.
+#[derive(Default)]
+struct PostingScratch {
+    lengths: Vec<u32>,
+    values: Vec<u32>,
+    deltas: Vec<u32>,
+    bytes: Vec<u8>,
+}
+
 /// Counts distinct multi-entry color sets across main and overflow partitions, exact distinct
-/// seed counts per tier, and globally deduplicated seed location counts per entry.
+/// seed counts per tier, globally deduplicated seed location counts per entry, and, when the
+/// shard has `locators`, the postings of the seeds that are not simple.
 fn count_color_sets(
     [main_paths, overflow_paths]: [&[PathBuf]; 2],
     [main_split, overflow_split]: [KeySplit; 2],
-    entries: u64,
+    (entries, locators): (u64, bool),
     (remap, positions): (Option<&[u32]>, Option<Positions<'_>>),
-) -> Result<(ColorTable, u64, u64, Vec<u64>), IndexError> {
+) -> Result<(ColorTable, SetTable, (u64, u64), Vec<u64>), IndexError> {
     let counter = ColorCounter::new();
+    let postings = Mutex::new(OrderedPostings {
+        next: 0,
+        waiting: BTreeMap::new(),
+        total: SetCounter::new(COUNT_BYTES),
+    });
     let entry_locations: Vec<AtomicU64> =
         (0..entries as usize).map(|_| AtomicU64::new(0)).collect();
     #[derive(Default)]
@@ -608,6 +670,7 @@ fn count_color_sets(
         local: LocalColorCounter,
         entry_counts: Vec<u64>,
         sparse: FastMap<u32, u64>,
+        posting: PostingScratch,
     }
     let tiers =
         [(main_paths, main_split), (overflow_paths, overflow_split)].map(|(paths, split)| {
@@ -628,7 +691,8 @@ fn count_color_sets(
             scratch.entry_counts.resize(entries as usize, 0);
         }
         let mut counts = [0u64; 2];
-        for (seeds, (units, next)) in counts.iter_mut().zip(&tiers) {
+        let first_units = [0, tiers[0].0.count()];
+        for ((seeds, (units, next)), first) in counts.iter_mut().zip(&tiers).zip(first_units) {
             loop {
                 if cancelled.load(Ordering::Relaxed) {
                     return Ok(counts);
@@ -638,11 +702,15 @@ fn count_color_sets(
                     break;
                 }
                 units.read_into(unit, &mut scratch.read)?;
+                let mut counted = SetCounter::new(usize::MAX);
                 for_each_key(
                     &scratch.read.records,
                     &mut scratch.entries,
                     |_, members, group| {
                         *seeds += 1;
+                        if locators && let Some(posting) = posting_of(group, &mut scratch.posting) {
+                            counted.add(posting, 1);
+                        }
                         scratch
                             .local
                             .count(members, entries as u32, &mut scratch.encoded)?;
@@ -660,6 +728,7 @@ fn count_color_sets(
                         Ok(())
                     },
                 )?;
+                lock(&postings).deposit(first + unit, counted);
             }
         }
         counter.merge_local(scratch.local);
@@ -687,12 +756,23 @@ fn count_color_sets(
         .into_iter()
         .map(AtomicU64::into_inner)
         .collect();
+    let postings = postings
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
     Ok((
         counter.finish(entries as u32)?,
-        main_seeds,
-        overflow_seeds,
+        postings.total.finish(),
+        (main_seeds, overflow_seeds),
         per_entry,
     ))
+}
+
+/// What the buckets of a tier encode with: the ids of the color sets, and the ids of the
+/// posting table when the shard has locators.
+#[derive(Clone, Copy)]
+struct Encoding<'a> {
+    colors: &'a ColorTable,
+    postings: Option<&'a SetTable>,
 }
 
 struct EncodedBucket {
@@ -705,8 +785,7 @@ struct EncodedBucket {
 
 fn stream_tier(
     units: &Units<'_>,
-    colors: &ColorTable,
-    locators: bool,
+    encoding: Encoding<'_>,
     writer: &mut SeedWriter,
     mut filter: Option<&mut OverflowFilter>,
 ) -> Result<u64, IndexError> {
@@ -740,7 +819,7 @@ fn stream_tier(
             let round = round
                 .par_iter()
                 .map_init(SpillReadScratch::default, |scratch, &unit| {
-                    encode_unit(units, unit, colors, locators, overflow, scratch)
+                    encode_unit(units, unit, encoding, overflow, scratch)
                 })
                 .collect::<Result<Vec<_>, IndexError>>();
             match round.map(|round| send.send(round)) {
@@ -763,11 +842,14 @@ fn stream_tier(
 fn encode_unit(
     units: &Units<'_>,
     unit: usize,
-    colors: &ColorTable,
-    locators: bool,
+    Encoding { colors, postings }: Encoding<'_>,
     record_keys: bool,
     scratch: &mut SpillReadScratch,
 ) -> Result<Vec<EncodedBucket>, IndexError> {
+    let locators = postings.is_some();
+    let named = postings.filter(|table| !table.is_empty());
+    let mut posting = PostingScratch::default();
+    let mut ids = Vec::new();
     units.read_into(unit, scratch)?;
     let check_bits = units.split.bits - units.bucket_bits;
     let bucket_of = |record: &SpillRecord| (record.key >> check_bits) as usize;
@@ -787,6 +869,7 @@ fn encode_unit(
         seed_pairs.clear();
         pair_locations.clear();
         values.clear();
+        ids.clear();
         let mut keys = Vec::new();
         for_each_key(group, &mut key_entries, |key, entries, records| {
             let id = colors.id_of(entries, &mut set)?;
@@ -800,6 +883,10 @@ fn encode_unit(
                     pair_locations.push(pair.len() as u32);
                     values.extend(pair.iter().map(|record| record.location));
                 }
+            }
+            if let Some(table) = named {
+                let id = posting_of(records, &mut posting).map(|bytes| table.id_of(bytes));
+                ids.push(id.unwrap_or(NO_POSTING));
             }
             Ok(())
         })?;
@@ -816,7 +903,7 @@ fn encode_unit(
                 &seed_pairs,
                 &pair_locations,
                 &values,
-                &[],
+                &ids,
                 &mut bucket.locators,
                 &mut widths,
             );

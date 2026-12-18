@@ -1555,6 +1555,7 @@ struct ListCursor {
 impl<'a> LocatorBucket<'a> {
     /// Decodes a bucket and lends it to `visit`. A wrapped bucket inflates into this thread's
     /// spare packed buffers, so its lookups allocate nothing once those have grown.
+    #[cfg(test)]
     pub(crate) fn lend<R>(
         bytes: &[u8],
         visit: impl FnOnce(LocatorBucket<'_>) -> Result<R, IndexError>,

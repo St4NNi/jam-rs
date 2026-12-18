@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
-use super::bits::{u32_at, u64_at};
 use super::buckets::{NO_POSTING, posting_end};
 use hashbrown::HashTable;
 use std::cell::RefCell;
@@ -297,7 +296,9 @@ impl SetBlocks {
     }
 
     /// Reads the directory rows of `blocks` blocks from `bytes`.
+    #[cfg(test)]
     pub(crate) fn read_rows(bytes: &[u8], blocks: usize) -> Option<Vec<SetRow>> {
+        use super::bits::{u32_at, u64_at};
         (0..blocks)
             .map(|block| {
                 let at = block * ROW_BYTES;
