@@ -1853,14 +1853,23 @@ impl<'a> LocatorBucket<'a> {
     }
 }
 
-/// Set bits among the `count` bits from bit `start`.
+/// Set bits among the `count` bits from bit `start`: an unaligned head, then whole words.
 fn count_ones(bits: &[u8], start: u64, count: u64) -> u64 {
-    let mut ones = 0u64;
-    let mut offset = 0u64;
-    while offset < count {
-        let width = (count - offset).min(56) as u32;
-        ones += u64::from(read_masked(bits, start + offset, mask_bits(width)).count_ones());
-        offset += u64::from(width);
+    let head = count.min((8 - start % 8) % 8);
+    let mut ones = u64::from(read_masked(bits, start, mask_bits(head as u32)).count_ones());
+    let (mut at, mut left) = (((start + head) / 8) as usize, count - head);
+    let whole = (left / 64) as usize;
+    if let Some(words) = bits.get(at..at + 8 * whole) {
+        let (chunks, _) = words.as_chunks::<8>();
+        ones += (chunks.iter())
+            .map(|&chunk| u64::from(u64::from_le_bytes(chunk).count_ones()))
+            .sum::<u64>();
+        (at, left) = (at + 8 * whole, left - 64 * whole as u64);
+    }
+    while left > 0 {
+        let width = left.min(64) as u32;
+        ones += u64::from((read_word_padded(bits, at) & mask_bits(width)).count_ones());
+        (at, left) = (at + 8, left - u64::from(width));
     }
     ones
 }
@@ -3023,6 +3032,24 @@ mod tests {
             &mut bytes
         ));
         assert_lists(&bytes[1..], &lists, &mut draws);
+    }
+
+    /// Word-wise bit counts agree with counting each bit, from any start and past the end.
+    #[test]
+    fn counts_match_bits() {
+        let mut draws = rng(0xc0c0);
+        for _ in 0..2_000 {
+            let bits: Vec<u8> = (0..draws.random_range(0..80))
+                .map(|_| draws.random())
+                .collect();
+            let total = bits.len() as u64 * 8;
+            let start = draws.random_range(0..=total + 9);
+            let count = draws.random_range(0..=total + 130 - start.min(total));
+            let naive = (start..start + count)
+                .filter(|&bit| read_bits(&bits, bit, 1) == 1)
+                .count() as u64;
+            assert_eq!(count_ones(&bits, start, count), naive, "{start} {count}");
+        }
     }
 
     /// A packed bucket whose small stream decodes to more than `SPARE_BYTES` of lists frees all
