@@ -1745,3 +1745,91 @@ fn stolen_resource_incomplete_does_not_abort_later_slices_or_mask_stop() {
         summary2.completion
     );
 }
+
+/// Searches `query` in `searcher` with `parts`, and returns the summary without times and the
+/// events of each entry, in order.
+fn searched_with(
+    searcher: &Searcher<'_>,
+    (query, circular): (&[u8], bool),
+    config: &SearchConfig,
+    parts: BatchParts<'_>,
+) -> (String, BTreeMap<u32, Vec<EntryEvent>>) {
+    let (sender, receiver) = sync_channel(64);
+    let mut events = BTreeMap::<u32, Vec<EntryEvent>>::new();
+    let summary = std::thread::scope(|scope| {
+        let search = scope.spawn(|| {
+            let parts = (None, None, parts);
+            let summary =
+                searcher.search_prepared(query, circular, config, no_stop(), &sender, parts);
+            drop(sender);
+            summary
+        });
+        for event in receiver {
+            events.entry(event.entry()).or_default().push(event);
+        }
+        search.join().unwrap().unwrap()
+    });
+    (without_times(summary), events)
+}
+
+/// Overlapping queries searched at the same time in two shards with the read hints of their
+/// group give the events and summaries they give with hints of their own, linear, circular and
+/// with an entry left out, while the shared hints pass on fewer bases than the searches offer.
+#[test]
+fn grouped_hints_same() {
+    let (first, second) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut random = rng(0x6a7);
+    let entries: Vec<Vec<Vec<u8>>> = (0..4)
+        .map(|_| {
+            vec![
+                random_bases(&mut random, 30_000),
+                random_bases(&mut random, 6_000),
+            ]
+        })
+        .collect();
+    let shards = [
+        test_shard(first.path(), &entries),
+        test_shard(second.path(), &entries[1..]),
+    ];
+    let searchers: Vec<_> = shards.iter().map(|s| Searcher::new(s).unwrap()).collect();
+    let bases = &entries[1][0];
+    let mut queries: Vec<Vec<u8>> = [2_000..9_000, 4_000..11_000, 6_000..13_000]
+        .map(|at| bases[at].to_vec())
+        .to_vec();
+    queries.push(entries[2][1].clone());
+    for (circular, skip_entry) in [(false, None), (true, None), (false, Some(1))] {
+        let config = SearchConfig {
+            skip_entry,
+            ..config(SearchStage::Align)
+        };
+        let each = |parts: BatchParts<'_>| {
+            let search = |query: &Vec<u8>| {
+                let shards = searchers.iter();
+                let query = (&query[..], circular);
+                shards
+                    .map(|s| searched_with(s, query, &config, parts))
+                    .collect::<Vec<_>>()
+            };
+            std::thread::scope(|scope| {
+                let runs: Vec<_> = (queries.iter())
+                    .map(|query| scope.spawn(move || search(query)))
+                    .collect();
+                runs.into_iter()
+                    .map(|run| run.join().unwrap())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let separate = each(BatchParts::default());
+        let hints = GroupHints::default();
+        let together = each(BatchParts {
+            hints: Some(&hints),
+            ..BatchParts::default()
+        });
+        assert_eq!(together, separate, "{circular} {skip_entry:?}");
+        let confirmed = (separate.iter().flatten())
+            .filter(|(summary, _)| !summary.contains("confirmed_entries: 0"));
+        assert!(confirmed.count() >= 4, "{circular} {skip_entry:?}");
+        let counts = hints.counts();
+        assert!(counts.passed_bases < counts.offered_bases, "{counts:?}");
+    }
+}
