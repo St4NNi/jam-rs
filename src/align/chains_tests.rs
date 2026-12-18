@@ -800,3 +800,293 @@ fn index_priced() {
     }
     assert!(DiagonalIndex::new(&table, &anchors, most, drift).is_none());
 }
+
+/// Bases of one stored frame of a packed sequence.
+const FRAME: usize = 16_368;
+
+/// The bases of `contig` packed four per byte, lowest bits first, one buffer per frame.
+fn pack_frames(contig: &[u8]) -> Vec<Vec<u8>> {
+    let code = crate::align::anchors::clean_base_code;
+    (contig.chunks(FRAME))
+        .map(|frame| {
+            let mut packed = vec![0u8; frame.len().div_ceil(4)];
+            for (at, &base) in frame.iter().enumerate() {
+                packed[at / 4] |= (code(base) as u8) << (2 * (at % 4));
+            }
+            packed
+        })
+        .collect()
+}
+
+/// Whether bases `range` of a packed contig are proven empty, and their anchors if so.
+fn proof(
+    table: &QueryTable,
+    low: Option<&QueryTable>,
+    frames: &[Vec<u8>],
+    range: std::ops::Range<usize>,
+    (dense, examined): (usize, u64),
+) -> Option<usize> {
+    let last = (range.end.max(range.start + 1) - 1) / FRAME;
+    let chunks: Vec<&[u8]> = frames[range.start / FRAME..=last]
+        .iter()
+        .map(Vec::as_slice)
+        .collect();
+    let bases = PackedBases {
+        chunks: &chunks,
+        first: range.start % FRAME,
+        len: range.len(),
+    };
+    packed_empty(table, low, bases, dense, examined)
+}
+
+/// The anchors of `window` when stage 3 finds no chain and no dense walk in it, and no error;
+/// `None` otherwise.
+fn read_empty(
+    table: &QueryTable,
+    low: Option<&QueryTable>,
+    window: &[u8],
+    (dense, examined): (usize, u64),
+) -> Option<usize> {
+    let band = crate::align::BandConfig::default();
+    let mut scratch = Vec::new();
+    let (found, count) =
+        chains_with_anchors(table, window, &mut scratch, None, dense, examined, &|| {
+            false
+        })
+        .ok()?;
+    let main = found.dense_above.map(|above| (table, above));
+    for (table, above) in main.into_iter().chain(low.map(|low| (low, 0))) {
+        let walks = crate::align::dense_walks(table, window, above, band, dense).ok()?;
+        if !walks.walks.is_empty() {
+            return None;
+        }
+    }
+    found.chains.is_empty().then_some(count)
+}
+
+/// The table of `query` and its low-complexity table, if any.
+fn split_tables(query: &[u8], anchors: AnchorConfig) -> (QueryTable, Option<QueryTable>) {
+    let (table, low) = QueryTable::split(query, false, anchors, ChainConfig::default()).unwrap();
+    (table, (low.max_occurrences() > 0).then_some(low))
+}
+
+#[test]
+fn packed_proofs_replay() {
+    // Short and long queries, one just past the single-anchor length, one with low-complexity
+    // runs; a contig of three frames holds exact, reverse, sparse and mutated copies and runs.
+    let mut random = rng(0x9e57);
+    let long = random_bases(&mut random, 3_000);
+    let short = random_bases(&mut random, 300);
+    let edge = random_bases(&mut random, 1_001);
+    let runs = [
+        random_bases(&mut random, 500),
+        vec![b'A'; 60],
+        b"AT".repeat(30),
+        random_bases(&mut random, 500),
+    ]
+    .concat();
+    let mut contig = random_bases(&mut random, 3 * FRAME + 500);
+    let mut mutated = short[..200].to_vec();
+    for at in (5..200).step_by(12) {
+        mutated[at] = if mutated[at] == b'A' { b'C' } else { b'A' };
+    }
+    let planted: [(usize, Vec<u8>); 12] = [
+        (FRAME - 200, long[..400].to_vec()),
+        (5_000, reverse_complement(&long[1_000..1_400])),
+        (8_000, long[2_000..2_018].to_vec()),
+        (9_000, long[2_100..2_118].to_vec()),
+        (9_200, long[2_500..2_518].to_vec()),
+        (12_000, mutated),
+        (14_000, vec![b'T'; 80]),
+        (15_000, vec![b'A'; 80]),
+        (2 * FRAME - 50, b"TA".repeat(40)),
+        (20_000, edge[300..700].to_vec()),
+        (25_000, reverse_complement(&short[50..250])),
+        (3 * FRAME - 10, runs[480..640].to_vec()),
+    ];
+    for (at, bases) in &planted {
+        contig[*at..*at + bases.len()].copy_from_slice(bases);
+    }
+    let frames = pack_frames(&contig);
+    // Every start lane at each planted copy and across frame ends, and random windows.
+    let mut ranges = Vec::new();
+    for &(point, _) in &planted {
+        for lane in 0..4 {
+            for length in [15, 40, 200, 801, 2_000, 16_400] {
+                let start = point.saturating_sub(lane + 37);
+                ranges.push(start..(start + length).min(contig.len()));
+            }
+            ranges.push(point + lane..point + lane + 64);
+        }
+    }
+    for _ in 0..300 {
+        let start = random.random_range(0..contig.len() - 16);
+        let length = random.random_range(16..3_000).min(contig.len() - start);
+        ranges.push(start..start + length);
+    }
+    let limits = (CHAINING_BYTES, MAX_EXAMINED);
+    let (mut proven, mut missed, mut windows) = (0, 0, 0);
+    for (a, stride) in [8u8, 15, 31]
+        .into_iter()
+        .flat_map(|a| [1u8, 2, 4, 8, 16, 32].map(|stride| (a, stride)))
+    {
+        let anchors = AnchorConfig {
+            a,
+            stride,
+            ..AnchorConfig::default()
+        };
+        for query in [&long, &short, &edge, &runs] {
+            let (table, low) = split_tables(query, anchors);
+            for low in [low.as_ref(), None] {
+                for range in &ranges {
+                    windows += 1;
+                    let read = read_empty(&table, low, &contig[range.clone()], limits);
+                    match proof(&table, low, &frames, range.clone(), limits) {
+                        Some(count) => {
+                            assert_eq!(read, Some(count), "a={a} stride={stride} {range:?}");
+                            proven += 1;
+                        }
+                        None => missed += usize::from(read.is_some()),
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{windows} windows: {proven} proven empty, {missed} empty but unproven");
+    assert!(
+        proven > windows / 4 && missed > 0,
+        "{proven} {missed} {windows}"
+    );
+}
+
+#[test]
+fn single_anchor_unproven() {
+    // A 40-base query and a copy with substitutions at 15 and 29: at stride four only the word
+    // at zero survives, and its one anchor can align 38 of 40 bases. A long query needs three.
+    let mut random = rng(0x40);
+    let query = random_bases(&mut random, 40);
+    let mut copy = query.clone();
+    for at in [15, 29] {
+        copy[at] = if copy[at] == b'G' { b'T' } else { b'G' };
+    }
+    let window = [
+        random_bases(&mut random, 100),
+        copy,
+        random_bases(&mut random, 100),
+    ]
+    .concat();
+    let frames = pack_frames(&window);
+    let limits = (CHAINING_BYTES, MAX_EXAMINED);
+    let (table, low) = split_tables(&query, AnchorConfig::default());
+    assert!(low.is_none());
+    assert_eq!(count_anchors(&table, &window), 1);
+    assert_eq!(proof(&table, None, &frames, 0..window.len(), limits), None);
+    let mut scratch = Vec::new();
+    let found = window_chains(
+        &table,
+        &window,
+        &mut scratch,
+        CHAINING_BYTES,
+        MAX_EXAMINED,
+        &|| false,
+    );
+    assert_eq!(found.unwrap().chains.len(), 1);
+    let longer = [query.clone(), random_bases(&mut random, 1_200)].concat();
+    let (table, low) = split_tables(&longer, AnchorConfig::default());
+    let proven = proof(&table, low.as_ref(), &frames, 0..window.len(), limits);
+    assert_eq!(proven, Some(1));
+    assert_eq!(read_empty(&table, low.as_ref(), &window, limits), Some(1));
+}
+
+#[test]
+fn proof_limits_exact() {
+    // A copy of 200 query bases gives 47 anchors on one diagonal, below the 50 that chain: their
+    // 1,081 predecessors prove the window only within the work limit, as chaining fails past it.
+    let mut random = rng(0x47);
+    let query = random_bases(&mut random, 3_000);
+    let chains = ChainConfig {
+        min_anchors: 50,
+        ..ChainConfig::default()
+    };
+    let table = QueryTable::new(&query, false, AnchorConfig::default(), chains).unwrap();
+    let window = [random_bases(&mut random, 400), query[..200].to_vec()].concat();
+    let frames = pack_frames(&window);
+    for (examined, proven) in [(1_080, None), (1_081, Some(47))] {
+        let limits = (CHAINING_BYTES, examined);
+        assert_eq!(
+            proof(&table, None, &frames, 0..window.len(), limits),
+            proven
+        );
+        assert_eq!(read_empty(&table, None, &window, limits), proven);
+    }
+    // Copies of a 16-base unit occur thousands of times: past the anchor bytes their k-mers go
+    // to dense walks, so no proof holds even below the fewest anchors.
+    let unit = random_bases(&mut random, 16);
+    let chains = ChainConfig {
+        min_anchors: 1 << 30,
+        ..ChainConfig::default()
+    };
+    let table = QueryTable::new(&unit.repeat(4_096), false, AnchorConfig::default(), chains);
+    let (table, window) = (table.unwrap(), unit.repeat(150));
+    assert!(!table.is_periodic());
+    let frames = pack_frames(&window);
+    let limits = (CHAINING_BYTES, MAX_EXAMINED);
+    assert_eq!(proof(&table, None, &frames, 0..window.len(), limits), None);
+    let found = window_chains(
+        &table,
+        &window,
+        &mut Vec::new(),
+        CHAINING_BYTES,
+        MAX_EXAMINED,
+        &|| false,
+    );
+    assert!(found.unwrap().dense_above.is_some());
+    // Low walks price the window: one longer than the dense budget fails without a start.
+    let runs = [random_bases(&mut random, 700), vec![b'A'; 100]].concat();
+    let (table, low) = split_tables(&runs, AnchorConfig::default());
+    let window = random_bases(&mut random, 500);
+    let frames = pack_frames(&window);
+    for (dense, proven) in [(499, None), (500, Some(0))] {
+        let limits = (dense, MAX_EXAMINED);
+        assert_eq!(proof(&table, low.as_ref(), &frames, 0..500, limits), proven);
+        assert_eq!(read_empty(&table, low.as_ref(), &window, limits), proven);
+    }
+}
+
+#[test]
+fn walked_windows_unproven() {
+    // A run of T pairs the run of A of the query on the reverse strand, as low walks: no proof
+    // with the low table, a proof without it. Periodic and circular queries are never proven.
+    let mut random = rng(0x41);
+    let query = [random_bases(&mut random, 1_000), vec![b'A'; 100]].concat();
+    let window = [random_bases(&mut random, 64), vec![b'T'; 200]].concat();
+    let frames = pack_frames(&window);
+    let limits = (CHAINING_BYTES, MAX_EXAMINED);
+    let (table, low) = split_tables(&query, AnchorConfig::default());
+    let low = low.unwrap();
+    for range in [0..window.len(), 60..120, 64..200] {
+        assert_eq!(
+            proof(&table, Some(&low), &frames, range.clone(), limits),
+            None
+        );
+        assert_eq!(
+            read_empty(&table, Some(&low), &window[range.clone()], limits),
+            None
+        );
+        assert_eq!(proof(&table, None, &frames, range.clone(), limits), Some(0));
+    }
+    assert_eq!(proof(&table, Some(&low), &frames, 0..63, limits), Some(0));
+    let random_window = random_bases(&mut random, 800);
+    let frames = pack_frames(&random_window);
+    let periodic = split_tables(&b"ACGT".repeat(300), AnchorConfig::default()).0;
+    assert!(periodic.is_periodic());
+    let circular = QueryTable::new(
+        &query,
+        true,
+        AnchorConfig::default(),
+        ChainConfig::default(),
+    );
+    for table in [periodic, circular.unwrap()] {
+        assert_eq!(proof(&table, None, &frames, 0..800, limits), None);
+    }
+}
