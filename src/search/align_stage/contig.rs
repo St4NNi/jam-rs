@@ -6,7 +6,7 @@
 use super::paths::PathIndex;
 use super::place::Collected;
 use super::reuse::ContigInput;
-use super::window::{PreparedWindow, merge_spans, prepare_window, widen};
+use super::window::{PreparedWindow, RoundWindow, merge_spans, prepare_window, widen};
 use super::{
     AlignStageConfig, AlignStageError, AlignStageWorkspace, AlignWork, EntryAnchors, Limit,
     PreparedQuery, SearchControl, WindowWorkspace, chains, walks,
@@ -38,7 +38,7 @@ const WALK_SLACK: i64 = 4_096;
 pub(super) struct ContigRound {
     spans: Vec<Range<u64>>,
     step: u64,
-    pub prepared: Option<Vec<PreparedWindow>>,
+    pub prepared: Option<Vec<RoundWindow>>,
 }
 
 impl ContigRound {
@@ -135,7 +135,7 @@ impl<'a> ContigJob<'a> {
         mut step: u64,
         workspace: &AlignStageWorkspace,
         work: &mut AlignWork,
-        mut known: Vec<PreparedWindow>,
+        mut known: Vec<RoundWindow>,
     ) -> Result<ContigRound, AlignStageError> {
         loop {
             self.control.check()?;
@@ -206,10 +206,11 @@ impl<'a> ContigJob<'a> {
     /// The query bases that the fragments of a prepared round can cover, if the round is
     /// aligned without growing: each chain and walk paired along its band, over the whole
     /// window. `None` when a window with a chain or walk has a cut edge, as it may still grow.
-    pub fn reach(&self, prepared: &[PreparedWindow]) -> Option<Vec<Interval>> {
+    pub fn reach(&self, prepared: &[RoundWindow]) -> Option<Vec<Interval>> {
         let mut reach = Vec::new();
         let length = self.query.length() as i64;
-        for window in prepared {
+        // A window proven empty has no chain or walk to reach any query base.
+        for window in prepared.iter().filter_map(RoundWindow::read) {
             let width = window.bases.len() as i64;
             let chained = window.chains.iter().map(|chain| {
                 let diagonals = chain
@@ -268,8 +269,8 @@ impl<'a> ContigJob<'a> {
         step: u64,
         workspace: &AlignStageWorkspace,
         work: &mut AlignWork,
-        mut known: Vec<PreparedWindow>,
-    ) -> Result<(Vec<PreparedWindow>, bool), AlignStageError> {
+        mut known: Vec<RoundWindow>,
+    ) -> Result<(Vec<RoundWindow>, bool), AlignStageError> {
         let config = self.config;
         let bases: u64 = spans.iter().map(|span| span.end - span.start).sum();
         if bases > config.max_window_bases {
@@ -280,7 +281,7 @@ impl<'a> ContigJob<'a> {
                 kind: Limit::WindowBases,
             });
         }
-        let held: Vec<Option<PreparedWindow>> = (spans.iter())
+        let held: Vec<Option<RoundWindow>> = (spans.iter())
             .map(|span| {
                 let at = known.iter().position(|window| window.range() == *span)?;
                 Some(known.swap_remove(at))
@@ -300,7 +301,7 @@ impl<'a> ContigJob<'a> {
             .then(|| self.packed.batch(contig, unread()))
             .transpose()?;
         let packed = batch.as_ref().unwrap_or(self.packed);
-        let read = |(span, held): (&Range<u64>, Option<PreparedWindow>)| {
+        let read = |(span, held): (&Range<u64>, Option<RoundWindow>)| {
             if let Some(window) = held {
                 return Ok((window, AlignWork::default()));
             }
@@ -369,7 +370,7 @@ impl<'a> ContigJob<'a> {
     #[allow(clippy::too_many_arguments)]
     fn align_round(
         &self,
-        prepared: &[PreparedWindow],
+        prepared: &[RoundWindow],
         spans: &mut [Range<u64>],
         step: u64,
         workspace: &AlignStageWorkspace,
@@ -386,7 +387,7 @@ impl<'a> ContigJob<'a> {
             .collect();
         preserved.clear();
         let align =
-            |((window, span), kept): ((&PreparedWindow, &Range<u64>), Option<PreservedWindow>)| {
+            |((window, span), kept): ((&RoundWindow, &Range<u64>), Option<PreservedWindow>)| {
                 if let Some(kept) = kept {
                     return Ok(AlignedWindow::Preserved(kept));
                 }
@@ -397,6 +398,11 @@ impl<'a> ContigJob<'a> {
                     paths: PathIndex::default(),
                     fragments: Vec::new(),
                     work: AlignWork::default(),
+                };
+                // A window proven empty aligns nothing, though it answers a stop as one that does.
+                let RoundWindow::Read(window) = window else {
+                    let checked = self.control.check().map_err(AlignStageError::from);
+                    return checked.map(|()| AlignedWindow::Fresh(output));
                 };
                 workspace
                     .lend(|buffers| self.align_window(window, output, buffers, workspace))
@@ -426,21 +432,21 @@ impl<'a> ContigJob<'a> {
                 Ok(AlignedWindow::Preserved(_)) => false,
             })
             .unwrap_or(aligned.len());
-        let join =
-            |(window, output): (&PreparedWindow, &Result<AlignedWindow, AlignStageError>)| {
-                let held = match output {
-                    Ok(AlignedWindow::Preserved(kept)) if kept.joined.is_some() => return Ok(None),
-                    Ok(AlignedWindow::Preserved(kept)) => &kept.fragments[..],
-                    Ok(AlignedWindow::Fresh(output)) => &output.fragments[..],
-                    Err(_) => &[][..],
-                };
-                if window.walks.is_empty() {
-                    return Ok(Some(Vec::new()));
-                }
-                workspace
-                    .lend(|buffers| walks::join_short_walks(self, window, held, &mut buffers.joins))
-                    .map(Some)
+        let join = |(window, output): (&RoundWindow, &Result<AlignedWindow, AlignStageError>)| {
+            let held = match output {
+                Ok(AlignedWindow::Preserved(kept)) if kept.joined.is_some() => return Ok(None),
+                Ok(AlignedWindow::Preserved(kept)) => &kept.fragments[..],
+                Ok(AlignedWindow::Fresh(output)) => &output.fragments[..],
+                Err(_) => &[][..],
             };
+            let window = match window {
+                RoundWindow::Read(window) if !window.walks.is_empty() => window,
+                _ => return Ok(Some(Vec::new())),
+            };
+            workspace
+                .lend(|buffers| walks::join_short_walks(self, window, held, &mut buffers.joins))
+                .map(Some)
+        };
         let joins: Vec<Result<Option<Vec<Fragment>>, AlignStageError>> = if joined <= 1 {
             prepared[..joined]
                 .iter()
@@ -533,7 +539,7 @@ enum AlignedWindow {
 }
 
 /// The windows of `prepared` whose span in `spans` (in the same order) did not grow.
-fn still_windows(prepared: Vec<PreparedWindow>, spans: &[Range<u64>]) -> Vec<PreparedWindow> {
+fn still_windows(prepared: Vec<RoundWindow>, spans: &[Range<u64>]) -> Vec<RoundWindow> {
     (prepared.into_iter().zip(spans))
         .filter(|(window, span)| window.range() == **span)
         .map(|(window, _)| window)

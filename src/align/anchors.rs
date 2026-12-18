@@ -810,6 +810,141 @@ pub(super) fn count_anchors(table: &QueryTable, window: &[u8]) -> usize {
     count
 }
 
+/// Clean 2-bit bases of a window, borrowed in order: four per byte, lowest bits first (A 0, C 1,
+/// G 2, T 3), from base `first` of the first chunk on.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PackedBases<'a> {
+    pub chunks: &'a [&'a [u8]],
+    pub first: usize,
+    pub len: usize,
+}
+
+/// The anchors that the looked-up positions of a packed window give, as `count_anchors` counts
+/// them in its bases; `None` as soon as their running count leaves `fits`.
+pub(super) fn packed_count(
+    table: &QueryTable,
+    bases: PackedBases<'_>,
+    fits: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    // Words are hashed in batches, whose independent multiplies and filter loads overlap.
+    const BATCH: usize = 64;
+    let (mut words, mut held) = ([0u64; BATCH], 0);
+    let mut count = 0usize;
+    let mut within = fits(0);
+    let look_up = |words: &[u64], count: &mut usize| {
+        let mut hashes = [0u64; BATCH];
+        for (hash, &word) in hashes.iter_mut().zip(words) {
+            *hash = jamhash_u64(word);
+        }
+        for (&word, &hash) in words.iter().zip(&hashes) {
+            if !table.filter_may_hold(hash) {
+                continue;
+            }
+            let (key, flip, hash) = table.slot_hash(word, hash);
+            let more = table.slot_entries(key, flip, hash).len();
+            if more > 0 {
+                *count = count.saturating_add(more);
+                if !fits(*count) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    if within {
+        let anchors = table.anchors;
+        let (chunks, first) = (bases.chunks, bases.first);
+        scan_packed_strided(
+            chunks,
+            first,
+            bases.len,
+            anchors.a,
+            anchors.stride,
+            |_, forward| {
+                words[held] = forward;
+                held += 1;
+                if held == BATCH {
+                    held = 0;
+                    within = look_up(&words, &mut count);
+                }
+                within
+            },
+        );
+        within = within && look_up(&words[..held], &mut count);
+    }
+    within.then_some(count)
+}
+
+/// Whether no k-mer of a packed window occurs in `low` on either strand at any position whose
+/// base counts `low` could hold, so that its dense walks find no match start there.
+pub(super) fn packed_low_free(low: &QueryTable, bases: PackedBases<'_>) -> bool {
+    let a = usize::from(low.anchors.a);
+    let held = |forward: u64| {
+        let reverse = crate::seeds::reverse_code(forward, a);
+        low.has_kmer(forward) || low.has_kmer(reverse)
+    };
+    // As `low_kmers`: a table with an entropy limit starts walks only below it.
+    match low.below.as_ref() {
+        Some(limit) => kmers_free(bases, a, |counts, kmer| {
+            limit.below_limit(counts) && held(kmer)
+        }),
+        None => kmers_free(bases, a, |_, kmer| held(kmer)),
+    }
+}
+
+/// Whether `hit` is false for the base counts (one byte lane per base, A lowest) and the code of
+/// every k-mer of `a` bases of a packed window.
+fn kmers_free(bases: PackedBases<'_>, a: usize, hit: impl Fn(u32, u64) -> bool) -> bool {
+    // One entry adds the base that enters a k-mer and removes the one that leaves it. The counts
+    // start as a run of A, the k-mer of code zero, and wrap as a whole as no lane leaves 0..=a.
+    const STEP: [u32; 16] = {
+        let mut step = [0u32; 16];
+        let mut at = 0;
+        while at < 16 {
+            step[at] = (1u32 << (8 * (at >> 2))).wrapping_sub(1 << (8 * (at & 3)));
+            at += 1;
+        }
+        step
+    };
+    let (mask, shift) = ((1u64 << (2 * a)) - 1, 2 * (a - 1));
+    let (mut kmer, mut counts, mut seen) = (0u64, a as u32, 0usize);
+    packed_codes(bases, |code| {
+        counts = counts.wrapping_add(STEP[((code << 2) | (kmer >> shift)) as usize]);
+        kmer = ((kmer << 2) | code) & mask;
+        seen += 1;
+        seen < a || !hit(counts, kmer)
+    })
+}
+
+/// Calls `visit` with the code of every base of a packed window in order while it says yes, and
+/// returns whether it always did.
+#[inline(always)]
+fn packed_codes(bases: PackedBases<'_>, mut visit: impl FnMut(u64) -> bool) -> bool {
+    let (mut skip, mut left) = (bases.first, bases.len);
+    for chunk in bases.chunks {
+        let held = chunk.len() * 4;
+        if skip >= held {
+            skip -= held;
+            continue;
+        }
+        let (from, to) = (skip, skip + (held - skip).min(left));
+        (skip, left) = (0, left - (to - from));
+        // One call site, so that `visit` is inlined and its state stays in registers.
+        for (index, &byte) in chunk.iter().enumerate().take(to.div_ceil(4)).skip(from / 4) {
+            let lanes = from.saturating_sub(4 * index)..(to - 4 * index).min(4);
+            for lane in 0..4 {
+                if lanes.contains(&lane) && !visit(u64::from((byte >> (2 * lane)) & 3)) {
+                    return false;
+                }
+            }
+        }
+        if left == 0 {
+            break;
+        }
+    }
+    true
+}
+
 /// How many looked-up positions of `window` have k-mers of each query occurrence count.
 pub(super) fn occurrence_counts(
     table: &QueryTable,

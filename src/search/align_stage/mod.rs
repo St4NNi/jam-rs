@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
 use thiserror::Error;
-use window::PreparedWindow;
+use window::RoundWindow;
 
 /// Why stage 3 could not decide an entry.
 #[derive(Debug, Error)]
@@ -604,7 +604,7 @@ impl EntryRequest<'_> {
                         .prepared
                         .iter()
                         .flatten()
-                        .map(PreparedWindow::bytes)
+                        .map(RoundWindow::bytes)
                         .sum();
                     if prepared_bytes.fetch_add(bytes, order) + bytes > KEPT_PREPARED_BYTES {
                         round.prepared = None;

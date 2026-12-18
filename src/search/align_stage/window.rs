@@ -1,11 +1,12 @@
-//! Reading one alignment window and finding its chains and dense walks.
+//! Reading one alignment window and finding its chains and dense walks, or proving from its packed
+//! bases that it has neither.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
 use super::{AlignStageConfig, AlignStageError, AlignWork, PreparedQuery, SearchControl};
 use crate::align::{
-    AlignmentError, Anchor, Chain, DenseWalks, Walk, chains_with_anchors, dense_walks,
-    forward_extent,
+    AlignmentError, Anchor, Chain, DenseWalks, PackedBases, Walk, chains_with_anchors, dense_walks,
+    forward_extent, packed_empty,
 };
 use crate::index::PackedSequence;
 use std::mem::size_of;
@@ -15,6 +16,49 @@ use std::ops::Range;
 #[derive(Default)]
 pub(super) struct WindowBuffers {
     anchors: Vec<Anchor>,
+}
+
+/// One window of a round: read with its chains and dense walks, or kept without its bases once
+/// its packed bases prove that it has neither.
+pub(super) enum RoundWindow {
+    Read(PreparedWindow),
+    /// The contig positions of a window without chains and walks.
+    Empty(Range<u64>),
+}
+
+impl RoundWindow {
+    /// The contig positions of the window.
+    pub fn range(&self) -> Range<u64> {
+        match self {
+            Self::Read(window) => window.range(),
+            Self::Empty(range) => range.clone(),
+        }
+    }
+
+    /// The window as read, unless it was proven empty.
+    pub fn read(&self) -> Option<&PreparedWindow> {
+        match self {
+            Self::Read(window) => Some(window),
+            Self::Empty(_) => None,
+        }
+    }
+
+    /// Bytes held by the window. An empty one counts the bases its read would hold, so limits
+    /// and kept rounds act as when it is read.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Self::Read(window) => window.bytes(),
+            Self::Empty(range) => (range.end - range.start) as usize,
+        }
+    }
+
+    /// Whether a chain or walk lies within `reach` bases of the window's start and its end.
+    pub fn near_edges(&self, k: u64, reach: u64) -> (bool, bool) {
+        match self {
+            Self::Read(window) => window.near_edges(k, reach),
+            Self::Empty(_) => (false, false),
+        }
+    }
 }
 
 /// One alignment window as read in one widening round, with its chains and dense walks.
@@ -91,9 +135,116 @@ pub(super) fn walk_extent(walk: &Walk, window_length: u64) -> (u64, u64) {
 }
 
 /// Reads bases `range` of a contig, unless `preread` holds them, and finds their chains and
-/// dense walks.
+/// dense walks. A window whose clean packed bases prove that it has neither is not read; it
+/// counts as read in `work`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_window(
+    packed: &PackedSequence,
+    contig: u32,
+    range: Range<u64>,
+    query: &PreparedQuery,
+    config: &AlignStageConfig,
+    buffers: &mut WindowBuffers,
+    precomputed_anchors: Option<&[Anchor]>,
+    work: &mut AlignWork,
+    control: SearchControl<'_>,
+    preread: Option<&[u8]>,
+) -> Result<RoundWindow, AlignStageError> {
+    // Bases and anchors at hand are taken as they are.
+    if preread.is_none()
+        && precomputed_anchors.is_none()
+        && let Some(anchors) = proven_empty(packed, contig, &range, query, config)?
+    {
+        #[cfg(test)]
+        replay_empty(packed, contig, &range, query, config, anchors);
+        work.windows += 1;
+        work.bases_read += range.end - range.start;
+        work.anchors += anchors as u64;
+        buffers.anchors.clear();
+        return Ok(RoundWindow::Empty(range));
+    }
+    let window = read_window(
+        packed,
+        contig,
+        range,
+        query,
+        config,
+        buffers,
+        precomputed_anchors,
+        work,
+        control,
+        preread,
+    )?;
+    Ok(RoundWindow::Read(window))
+}
+
+/// The anchors of window `range` when its clean packed bases prove that it gives no chain and no
+/// dense walk; `None` when that is not proven. A damaged frame is an error, never a proof.
+fn proven_empty(
+    packed: &PackedSequence,
+    contig: u32,
+    range: &Range<u64>,
+    query: &PreparedQuery,
+    config: &AlignStageConfig,
+) -> Result<Option<usize>, AlignStageError> {
+    // From one anchor on, a read buffer holds exactly the bases that an empty window charges.
+    if range.end - range.start < u64::from(config.anchors.a) {
+        return Ok(None);
+    }
+    let proven = packed.visit_clean_packed(contig as usize, range.clone(), |view| {
+        let bases = PackedBases {
+            chunks: view.chunks,
+            first: view.first_base_offset,
+            len: view.len,
+        };
+        let low = query.low.as_ref();
+        let (dense, examined) = (config.max_dense_bytes, config.max_examined);
+        packed_empty(&query.table, low, bases, dense, examined)
+    })?;
+    Ok(proven.flatten())
+}
+
+/// Reads a window proven empty as before the proof and checks that it has no chain and no walk,
+/// the same anchors and the same bytes, so that no proof drops a hit.
+#[cfg(test)]
+fn replay_empty(
+    packed: &PackedSequence,
+    contig: u32,
+    range: &Range<u64>,
+    query: &PreparedQuery,
+    config: &AlignStageConfig,
+    anchors: usize,
+) {
+    let (mut buffers, mut work) = (WindowBuffers::default(), AlignWork::default());
+    let control = crate::test_support::no_stop();
+    let span = range.clone();
+    let read = read_window(
+        packed,
+        contig,
+        span,
+        query,
+        config,
+        &mut buffers,
+        None,
+        &mut work,
+        control,
+        None,
+    )
+    .expect("a window proven empty reads as before");
+    assert!(read.chains.is_empty() && read.walks.is_empty(), "{range:?}");
+    assert_eq!(read.range(), *range);
+    assert_eq!(
+        read.bytes(),
+        (range.end - range.start) as usize,
+        "{range:?}"
+    );
+    assert_eq!(work.anchors, anchors as u64, "{range:?}");
+}
+
+/// Reads bases `range` of a contig, unless `preread` holds them, and finds their chains and
+/// dense walks.
+#[allow(clippy::too_many_arguments)]
+fn read_window(
     packed: &PackedSequence,
     contig: u32,
     range: Range<u64>,
@@ -215,6 +366,21 @@ mod tests {
         Shard::open(&root).unwrap()
     }
 
+    /// The window as read; it must not have been proven empty.
+    fn read_of(window: RoundWindow) -> PreparedWindow {
+        match window {
+            RoundWindow::Read(window) => window,
+            RoundWindow::Empty(range) => panic!("{range:?} was proven empty"),
+        }
+    }
+
+    /// The chains and walks of a window, none when it was proven empty.
+    fn found(window: &RoundWindow) -> (&[Chain], &[Walk]) {
+        window
+            .read()
+            .map_or((&[], &[]), |read| (&read.chains, &read.walks))
+    }
+
     #[test]
     fn window_read_parts() {
         let directory = tempfile::tempdir().unwrap();
@@ -227,10 +393,12 @@ mod tests {
         let (mut buffers, mut work) = (WindowBuffers::default(), AlignWork::default());
         let mut read = |range: Range<u64>, buffers: &mut WindowBuffers| {
             let control = crate::test_support::no_stop();
-            prepare_window(
-                &packed, 0, range, &query, &config, buffers, None, &mut work, control, None,
+            read_of(
+                prepare_window(
+                    &packed, 0, range, &query, &config, buffers, None, &mut work, control, None,
+                )
+                .unwrap(),
             )
-            .unwrap()
         };
         let copy = read(900..2100, &mut buffers);
         assert_eq!(copy.range(), 900..2100);
@@ -274,19 +442,21 @@ mod tests {
             .unwrap();
             for source in [&packed, &cached] {
                 let mut work = AlignWork::default();
-                let window = prepare_window(
-                    source,
-                    0,
-                    range.clone(),
-                    &query,
-                    &config,
-                    &mut buffers,
-                    None,
-                    &mut work,
-                    crate::test_support::no_stop(),
-                    None,
-                )
-                .unwrap();
+                let window = read_of(
+                    prepare_window(
+                        source,
+                        0,
+                        range.clone(),
+                        &query,
+                        &config,
+                        &mut buffers,
+                        None,
+                        &mut work,
+                        crate::test_support::no_stop(),
+                        None,
+                    )
+                    .unwrap(),
+                );
                 assert_eq!(window.chains, expected.chains);
                 assert_eq!(window.range(), range);
                 assert_eq!(work.bases_read, range.end - range.start);
@@ -318,13 +488,13 @@ mod tests {
         // The run of T has only anchors of low-complexity k-mers: walks with the table, none
         // without it.
         let (with, without) = (read(3000..3200, &kept), read(3000..3200, &skipped));
-        assert!(with.chains.is_empty() && without.chains.is_empty());
-        assert!(!with.walks.is_empty() && without.walks.is_empty());
+        let (with, without) = (found(&with), found(&without));
+        assert!(with.0.is_empty() && without.0.is_empty());
+        assert!(!with.1.is_empty() && without.1.is_empty());
         // A window of ordinary k-mers is read the same both ways.
         let (with, without) = (read(900..2100, &kept), read(900..2100, &skipped));
-        assert_eq!(with.chains, without.chains);
-        assert_eq!(with.walks, without.walks);
-        assert!(!with.chains.is_empty() && with.walks.is_empty());
+        assert_eq!(found(&with), found(&without));
+        assert!(!found(&with).0.is_empty() && found(&with).1.is_empty());
     }
 
     #[test]
