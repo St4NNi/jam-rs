@@ -912,9 +912,25 @@ impl Shard {
         self.hint_entries(std::iter::once((entry, ranges)), false);
     }
 
+    /// Whether entry `entry` stores part of its contigs in shared slot packs.
+    pub(crate) fn is_mixed(&self, entry: u32) -> bool {
+        (self.manifest().entries.get(entry as usize)).is_some_and(|record| record.mixed.is_some())
+    }
+
     pub(crate) fn hint_entries<I: IntoIterator<Item = Range<u64>>>(
         &self,
         entries: impl Iterator<Item = (u32, I)>,
+        with_names: bool,
+    ) {
+        self.hint_windows(entries, 0, with_names);
+    }
+
+    /// As `hint_entries`, widening mixed-sample core bin ranges by `flank` only within the
+    /// contigs each core range touches, matching Stage 2 alignment windows.
+    pub(crate) fn hint_windows<I: IntoIterator<Item = Range<u64>>>(
+        &self,
+        entries: impl Iterator<Item = (u32, I)>,
+        flank: u64,
         with_names: bool,
     ) {
         let mut files = BTreeMap::new();
@@ -995,7 +1011,7 @@ impl Shard {
                 }
             }
         }
-        for (index, ranges) in self.mixed_hints(mixed_entries) {
+        for (index, ranges) in self.mixed_hints(mixed_entries, flank) {
             let hints = match files.entry(index) {
                 std::collections::btree_map::Entry::Occupied(slot) => &mut slot.into_mut().1,
                 std::collections::btree_map::Entry::Vacant(slot) => {
@@ -1017,14 +1033,37 @@ impl Shard {
     /// Opens the slot packs that bases `entries` (entry coordinates) of mixed samples read, in
     /// bounded batches, and gives by sequence file the stored ranges of their own frames and of
     /// the slots of all of them that the decoded cache lacks, joined across slots.
-    fn mixed_hints(&self, entries: Vec<(u32, Vec<Range<u64>>)>) -> Vec<(usize, Vec<(u64, u64)>)> {
+    fn mixed_hints(
+        &self,
+        entries: Vec<(u32, Vec<Range<u64>>)>,
+        flank: u64,
+    ) -> Vec<(usize, Vec<(u64, u64)>)> {
         let Some(packs) = self.packs.as_ref().filter(|_| !entries.is_empty()) else {
             return Vec::new();
         };
         // The tables and maps read here are kept for the search, as `packed` keeps them.
         let view = |(entry, ranges): (u32, Vec<Range<u64>>)| {
             let (_, sequence) = self.stored_record(entry).ok()?;
-            let reads = self.mixed_view(entry).ok()??.mixed_reads(&ranges)?;
+            let packed = self.mixed_view(entry).ok()??;
+            let reads = if flank == 0 {
+                packed.mixed_reads(&ranges)?
+            } else {
+                let mut windows: Vec<Range<u64>> = Vec::new();
+                for core in &ranges {
+                    let found = packed.contigs_overlapping(core.clone(), |_, bounds| {
+                        let start = core.start.saturating_sub(flank).max(bounds.start);
+                        let end = core.end.saturating_add(flank).min(bounds.end);
+                        if start < end {
+                            match windows.last_mut() {
+                                Some(last) if start < last.end => last.end = last.end.max(end),
+                                _ => windows.push(start..end),
+                            }
+                        }
+                    });
+                    found.ok()?;
+                }
+                packed.mixed_reads(&windows)?
+            };
             Some((sequence.file, sequence.offset, reads))
         };
         let views: Vec<_> = match entries.len() {
@@ -2154,6 +2193,60 @@ mod tests {
                 .unwrap();
             assert!(out == entries[input].concat());
         }
+    }
+
+    /// Hinting a mixed sample with a flank opens only packs whose contigs touch the core range,
+    /// not neighboring contigs that lie only inside the flank.
+    #[test]
+    fn hints_clip_flank() {
+        let directory = tempfile::tempdir().unwrap();
+        let (path, _) = mixed_shard(directory.path());
+        let location = Location::File(path);
+        let options = ShardOptions {
+            tables: Some(Arc::new(ContigTables::new(64 << 20))),
+            ..ShardOptions::default()
+        };
+        let shard = Shard::open_with(&location, &options).unwrap();
+        let mut file = crate::storage::LocalFile::open(shard.sequence_path(0).unwrap()).unwrap();
+        file.simulate_ceph();
+        shard.files.set_sequence(0, Arc::new(file.for_search()));
+        let entry = shard
+            .manifest()
+            .entries
+            .iter()
+            .position(|record| record.mixed.is_some())
+            .expect("a mixed sample") as u32;
+        assert!(shard.is_mixed(entry));
+        let packed = shard.packed(entry).unwrap();
+        // The last contig is the unclustered 270 kb own contig; a core inside it must open no pack
+        // even when `flank` reaches back into the preceding clustered contigs.
+        let last = packed.contig_count() - 1;
+        let bounds = packed.contig_range(last).unwrap();
+        assert!(
+            packed
+                .mixed
+                .as_ref()
+                .unwrap()
+                .placement
+                .slot(last)
+                .is_none()
+        );
+        let core = (bounds.start + 1_000)..(bounds.start + 2_000);
+        shard.hint_windows(
+            std::iter::once((entry, std::iter::once(core))),
+            16_384,
+            false,
+        );
+        let packs = shard.packs.as_ref().unwrap();
+        let open = (shard.manifest().entries[entry as usize]
+            .mixed
+            .as_ref()
+            .unwrap()
+            .packs
+            .iter())
+        .filter(|&&c| packs.open_already(c).is_some())
+        .count();
+        assert_eq!(open, 0);
     }
 
     /// Builds `directory/shard.jam` of three variants of a genome of 20,000 bases, which one

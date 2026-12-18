@@ -568,13 +568,16 @@ pub(super) fn prefetch_batch(
     (taken.is_multiple_of(batch) && start < entries).then(|| start..(start + batch).min(entries))
 }
 
-/// Bases around each bin, up to the entry's share of the cache.
+/// Bases around each bin, up to the entry's share of the cache. Mixed samples keep un-widened
+/// bin ranges so `hint_windows` widens each bin only inside the contigs it actually touches.
 pub(super) fn entry_ranges(
     shard: &Shard,
+    entry: u32,
     locations: &[(u32, SeedLocation)],
     reach: u64,
 ) -> Vec<Range<u64>> {
     let bin_bits = u32::from(shard.manifest().parameters.bin_bits);
+    let mixed = shard.is_mixed(entry);
     let mut bins: Vec<u32> = locations.iter().map(|(_, location)| location.bin).collect();
     bins.sort_unstable();
     bins.dedup();
@@ -582,14 +585,15 @@ pub(super) fn entry_ranges(
     let (mut ranges, mut bases, mut end) = (Vec::new(), 0u64, 0u64);
     for &bin in &bins {
         let start = u64::from(bin) << bin_bits;
-        let range = start.saturating_sub(reach)..start + (1 << bin_bits) + reach;
+        let stop = start + (1 << bin_bits);
+        let range = start.saturating_sub(reach)..stop + reach;
         // Windows of close bins overlap; their bases count once. Four bases take a byte.
         bases += range.end.saturating_sub(range.start.max(end));
         end = end.max(range.end);
         if bases / 4 > most {
             break;
         }
-        ranges.push(range);
+        ranges.push(if mixed { start..stop } else { range });
     }
     ranges
 }

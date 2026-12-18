@@ -1448,14 +1448,14 @@ impl<'a> Searcher<'a> {
                             return;
                         };
                         let entries = indices.filter_map(|index| {
+                            let entry = slice[index].entry;
                             let ranges = if config.last_stage == SearchStage::Align
                                 && let Some(entries) = &locations
                             {
-                                entry_ranges(&self.shard, &entries[index], reach)
+                                entry_ranges(&self.shard, entry, &entries[index], reach)
                             } else {
                                 Vec::new()
                             };
-                            let entry = slice[index].entry;
                             match request.parts.hints {
                                 Some(hints) => hints
                                     .unhinted(&self.shard, entry, ranges)
@@ -1466,7 +1466,7 @@ impl<'a> Searcher<'a> {
                         if speculate {
                             self.shard.prefetch_network_entries(entries);
                         } else {
-                            self.shard.hint_entries(entries, with_names);
+                            self.shard.hint_windows(entries, reach, with_names);
                         }
                     };
                     let queue = EntryQueue::new(slice, request);
