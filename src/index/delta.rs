@@ -546,6 +546,22 @@ impl LiteralTable {
             _ => 0,
         }
     }
+
+    fn shrink(&mut self) {
+        self.tile_rows.shrink_to_fit();
+        self.tiles.shrink_to_fit();
+        self.span_rows.shrink_to_fit();
+        self.spans.shrink_to_fit();
+        self.starts.shrink_to_fit();
+    }
+
+    fn resident_bytes(&self) -> usize {
+        capacity_bytes(&self.tile_rows)
+            + capacity_bytes(&self.tiles)
+            + capacity_bytes(&self.span_rows)
+            + capacity_bytes(&self.spans)
+            + capacity_bytes(&self.starts)
+    }
 }
 
 /// One stored block a read needs, or the whole packed bases of a small entry. A slice is named
@@ -748,6 +764,14 @@ impl ClusterSequence {
         slices.check_required(&index, group)?;
         // A local pin of only some bytes, such as the header, leaves body reads remote.
         let local = source.read_cost_at(0, source.size()) == ReadCost::Local;
+        // The directory stays open as long as its shard: it keeps no growth room.
+        lengths.shrink_to_fit();
+        tables.shrink_to_fit();
+        names.shrink_to_fit();
+        orders.shrink_to_fit();
+        index.shrink();
+        slices.shrink();
+        literals.shrink();
         Ok(Self {
             source,
             local,
@@ -771,6 +795,29 @@ impl ClusterSequence {
     #[allow(dead_code, reason = "for the manifest check where the record is known")]
     pub(crate) fn meta_bytes(&self) -> u64 {
         self.meta_bytes
+    }
+
+    /// Bytes this open cluster holds: itself and the capacity of every vector of its decoded
+    /// directory, contig tables included. Decoded blocks live in the shared cache instead.
+    #[allow(dead_code, reason = "for a shard budget of open directories")]
+    pub(crate) fn resident_bytes(&self) -> usize {
+        // An `Arc` keeps two counts before its value.
+        let tables =
+            (self.tables.iter()).map(|table| 2 * size_of::<usize>() + table.memory_bytes());
+        let names = self.names.iter().map(capacity_bytes);
+        let orders = self.orders.iter().map(capacity_bytes);
+        size_of::<Self>()
+            + capacity_bytes(&self.lengths)
+            + capacity_bytes(&self.tables)
+            + tables.sum::<usize>()
+            + capacity_bytes(&self.names)
+            + names.sum::<usize>()
+            + capacity_bytes(&self.orders)
+            + orders.sum::<usize>()
+            + self.index.resident_bytes()
+            + capacity_bytes(&self.rep_at)
+            + self.slices.resident_bytes()
+            + self.literals.resident_bytes()
     }
 
     /// Entries of the cluster, the representative first; slots of a slot pack.
@@ -1561,6 +1608,16 @@ impl TileIndex {
         let (first, next) = (self.firsts[entry] as usize, self.firsts[entry + 1] as usize);
         &self.tiles[self.bounds[first] as usize..self.bounds[next] as usize]
     }
+
+    fn shrink(&mut self) {
+        self.firsts.shrink_to_fit();
+        self.bounds.shrink_to_fit();
+        self.tiles.shrink_to_fit();
+    }
+
+    fn resident_bytes(&self) -> usize {
+        capacity_bytes(&self.firsts) + capacity_bytes(&self.bounds) + capacity_bytes(&self.tiles)
+    }
 }
 
 /// The nonempty slices of each reference tile: tile t holds `rows[t]..rows[t + 1]`, with their
@@ -1605,6 +1662,20 @@ impl SliceTable {
 
     fn stored(&self, at: usize) -> Range<u64> {
         self.starts[at]..self.starts[at] + u64::from(self.lengths[at])
+    }
+
+    fn shrink(&mut self) {
+        self.rows.shrink_to_fit();
+        self.groups.shrink_to_fit();
+        self.starts.shrink_to_fit();
+        self.lengths.shrink_to_fit();
+    }
+
+    fn resident_bytes(&self) -> usize {
+        capacity_bytes(&self.rows)
+            + capacity_bytes(&self.groups)
+            + capacity_bytes(&self.starts)
+            + capacity_bytes(&self.lengths)
     }
 
     /// Checks that every slice a member's tile lists need is stored, and that every stored
@@ -3093,6 +3164,11 @@ fn unpack_codes(packed: &[u8], bases: usize) -> Vec<u8> {
         }
     }
     codes
+}
+
+/// Bytes that the buffer of a vector takes, its spare room included.
+fn capacity_bytes<T>(items: &Vec<T>) -> usize {
+    items.capacity() * size_of::<T>()
 }
 
 /// Whether `order` is empty or names each of `count` contigs exactly once.

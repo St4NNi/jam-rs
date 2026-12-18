@@ -933,6 +933,55 @@ fn structure_damage_refused() {
     assert!(!decodes(&|s| s.pieces.push(empty.clone()), &[]));
 }
 
+/// An open cluster counts the capacity of every vector of its decoded directory: more than the
+/// stored directory, whose varints and zstd frame are smaller, and more with more members.
+#[test]
+fn resident_directory_bytes() {
+    let rep_bases = random_bases(&mut rng(35), 64_000);
+    let rep = one_contig("rep", rep_bases.clone());
+    let open = |count: u64| {
+        let members: Vec<Entry> = (0..count)
+            .map(|index| {
+                let mut bases = rep_bases.clone();
+                substitute(&mut bases, 0.001, &mut rng(100 + index));
+                (bases.chunks(1_000).enumerate())
+                    .map(|(at, piece)| (format!("m{index}_{at}").into_bytes(), piece.to_vec()))
+                    .collect()
+            })
+            .collect();
+        let options = DeltaOptions {
+            tile_bases: 4_096,
+            ..DeltaOptions::default()
+        };
+        let encoded = encode_entries(&rep, &members, &options);
+        let meta = encoded.stats.directory_bytes;
+        (
+            ClusterSequence::open(Arc::new(encoded.bytes)).unwrap(),
+            meta,
+        )
+    };
+    let mut resident = Vec::new();
+    for count in [8, 32] {
+        let (cluster, meta) = open(count);
+        assert_eq!(cluster.meta_bytes(), meta);
+        let tables: usize = cluster.tables.iter().map(|t| t.memory_bytes()).sum();
+        let floor = size_of::<ClusterSequence>()
+            + tables
+            + 8 * cluster.lengths.len()
+            + 4 * (cluster.index.tiles.len() + cluster.index.bounds.len())
+            + 16 * (cluster.rep_at.len() + cluster.literals.spans.len())
+            + cluster.names.iter().map(Vec::len).sum::<usize>();
+        let bytes = cluster.resident_bytes();
+        eprintln!("{count} members: {bytes} B resident, {meta} B stored directory");
+        assert!(
+            bytes >= floor && bytes as u64 > meta,
+            "{bytes} {floor} {meta}"
+        );
+        resident.push(bytes);
+    }
+    assert!(resident[1] > 2 * resident[0], "{resident:?}");
+}
+
 /// A pack of 1,024 unrelated short plasmids, the largest pack of small entries, lists only its
 /// nonempty slices: directory and resident slice table grow with them, not with all pairs.
 #[test]
