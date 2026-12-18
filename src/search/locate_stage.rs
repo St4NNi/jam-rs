@@ -23,12 +23,15 @@ use std::time::Instant;
 /// Seeds whose seed locations one parallel step reads.
 const CHUNK_SEEDS: usize = 4096;
 
-/// Keys that the hints of one group of queries keep at most: hinted locator buckets, entries and
-/// their hinted ranges. Past them hints pass on unchanged.
-const HINT_KEYS: usize = 1 << 16;
-/// Bytes of the hints of one group at most: `HINT_KEYS` keys of 16 to 40 bytes in each table,
-/// with hash table slack and growth, and as many ranges of 16 bytes.
+/// Bytes that the hints of one group of queries allocate at most, counted from the capacities of
+/// both tables and of every range list. Hints that would need more pass on unchanged.
 pub(super) const HINT_BYTES: u64 = 8 << 20;
+/// A hinted locator bucket: the seed file, whether in its overflow tier, and the bucket.
+type BucketKey = (usize, bool, u32);
+/// The hinted base ranges of an entry, by shard and entry.
+type RangeItem = ((usize, u32), Vec<Range<u64>>);
+/// Bytes of one hinted range in a list.
+const RANGE_BYTES: usize = size_of::<Range<u64>>();
 
 /// Maximum distinct query k-mer index for using a dense bitset to deduplicate candidate seed hits.
 const SEED_BITSET_MAX_INDEX: usize = 1 << 23;
@@ -89,19 +92,43 @@ impl LocateWork {
 /// The read hints that the searches of one group of queries gave in each shard, so that a locator
 /// bucket or a range of bases hinted by one search is not hinted again by another. Hints never
 /// change what is read, so each search keeps its own reads, results and order.
-#[derive(Default)]
 pub struct GroupHints {
     ledger: Mutex<HintLedger>,
+    /// Bytes that the ledger may allocate.
+    budget: usize,
+}
+
+impl Default for GroupHints {
+    fn default() -> Self {
+        Self::within(HINT_BYTES)
+    }
 }
 
 /// The hints so far: locator buckets by seed file and tier, merged base ranges by shard and
-/// entry, the keys of both, and what was offered and passed on.
+/// entry, the bytes of the capacities of all range lists, and what was offered and passed on.
 #[derive(Default)]
 struct HintLedger {
-    buckets: FastSet<(usize, bool, u32)>,
+    buckets: FastSet<BucketKey>,
     ranges: FastMap<(usize, u32), Vec<Range<u64>>>,
-    keys: usize,
+    listed: usize,
     counts: HintCounts,
+}
+
+impl HintLedger {
+    /// Bytes that both tables and all range lists allocate, at most.
+    fn bytes(&self) -> usize {
+        table_bytes::<BucketKey>(self.buckets.capacity())
+            + table_bytes::<RangeItem>(self.ranges.capacity())
+            + self.listed
+    }
+
+    /// The bytes after a table of `T` items, `len` of `capacity`, takes one more item.
+    fn bytes_with<T>(&self, (len, capacity): (usize, usize)) -> usize {
+        match len < capacity {
+            true => self.bytes(),
+            false => self.bytes() - table_bytes::<T>(capacity) + table_bytes::<T>(grown(capacity)),
+        }
+    }
 }
 
 /// Locator buckets and bases that the searches of a group offered as hints, and those passed on.
@@ -124,6 +151,14 @@ impl HintCounts {
 }
 
 impl GroupHints {
+    /// Hints of a group that allocate at most `budget` bytes.
+    pub(super) fn within(budget: u64) -> Self {
+        Self {
+            ledger: Mutex::default(),
+            budget: usize::try_from(budget).unwrap_or(usize::MAX),
+        }
+    }
+
     /// What the searches offered and passed on so far.
     pub fn counts(&self) -> HintCounts {
         lock(&self.ledger).counts
@@ -142,36 +177,32 @@ impl GroupHints {
     /// Whether any hint is kept, in tests.
     #[cfg(test)]
     pub(super) fn holds_any(&self) -> bool {
-        lock(&self.ledger).keys > 0
+        let ledger = lock(&self.ledger);
+        !ledger.buckets.is_empty() || !ledger.ranges.is_empty()
     }
 
     /// Keeps of the ascending `buckets` of a tier of `file` those that no search hinted yet.
     fn keep_new(&self, file: &SeedFile, overflow: bool, buckets: &mut Vec<u32>) {
         let file = std::ptr::from_ref(file) as usize;
         let mut ledger = lock(&self.ledger);
-        let HintLedger {
-            buckets: seen,
-            keys,
-            counts,
-            ..
-        } = &mut *ledger;
-        counts.offered_buckets += buckets.len() as u64;
+        ledger.counts.offered_buckets += buckets.len() as u64;
         buckets.retain(|&bucket| {
             let key = (file, overflow, bucket);
-            if seen.contains(&key) {
+            if ledger.buckets.contains(&key) {
                 return false;
             }
-            if *keys < HINT_KEYS {
-                seen.insert(key);
-                *keys += 1;
+            let table = (ledger.buckets.len(), ledger.buckets.capacity());
+            if ledger.bytes_with::<BucketKey>(table) <= self.budget {
+                ledger.buckets.insert(key);
             }
             true
         });
-        counts.passed_buckets += buckets.len() as u64;
+        ledger.counts.passed_buckets += buckets.len() as u64;
     }
 
-    /// The parts of `ranges` (bases of `entry` in `shard`) that no search hinted yet, or `None`
-    /// when the entry and all of them were hinted before.
+    /// The parts of `ranges` (bases of `entry` in `shard`, ascending by start) that no search
+    /// hinted yet, or `None` when the entry and all of them were hinted before. When keeping
+    /// them would pass the budget, all of `ranges` pass on as they are.
     pub(super) fn unhinted(
         &self,
         shard: &Shard,
@@ -180,30 +211,82 @@ impl GroupHints {
     ) -> Option<Vec<Range<u64>>> {
         let key = (std::ptr::from_ref(shard) as usize, entry);
         let mut ledger = lock(&self.ledger);
+        let offered = union_bases(&ranges);
+        ledger.counts.offered_bases += offered;
+        let (fresh, wanted, capacity) = match ledger.ranges.get(&key) {
+            Some(hinted) => (
+                false,
+                wanted_capacity(hinted, hinted.capacity(), &ranges),
+                hinted.capacity(),
+            ),
+            None => (true, wanted_capacity(&[], 0, &ranges), 0),
+        };
+        let table = (ledger.ranges.len(), ledger.ranges.capacity());
+        let bytes = match fresh {
+            true => ledger.bytes_with::<RangeItem>(table),
+            false => ledger.bytes(),
+        };
+        if bytes + (wanted - capacity) * RANGE_BYTES > self.budget {
+            ledger.counts.passed_bases += offered;
+            return Some(ranges);
+        }
         let HintLedger {
             ranges: seen,
-            keys,
+            listed,
             counts,
             ..
         } = &mut *ledger;
-        counts.offered_bases += union_bases(&ranges);
-        let fresh = !seen.contains_key(&key);
-        if fresh && *keys >= HINT_KEYS {
-            counts.passed_bases += union_bases(&ranges);
-            return Some(ranges);
-        }
-        *keys += usize::from(fresh);
         let hinted = seen.entry(key).or_default();
+        // Room for every merge at once, so no merge allocates.
+        hinted.reserve_exact(wanted - hinted.len());
         let mut left = Vec::new();
         for range in ranges.into_iter().filter(|range| !range.is_empty()) {
             uncovered(hinted, &range, &mut left);
-            if *keys < HINT_KEYS {
-                *keys = *keys + 1 - merge_range(hinted, range);
-            }
+            merge_range(hinted, range);
         }
+        // Merges that leave most of a long list empty give its memory back.
+        if hinted.capacity() > 16 && 4 * hinted.len() <= hinted.capacity() {
+            hinted.shrink_to(2 * hinted.len());
+        }
+        *listed = *listed + hinted.capacity() * RANGE_BYTES - capacity * RANGE_BYTES;
         counts.passed_bases += union_bases(&left);
         (fresh || !left.is_empty()).then_some(left)
     }
+}
+
+/// The capacity that `hinted`, with room for `capacity`, needs to take `ranges`: a range that
+/// touches none of `hinted` may add one, one that touches any never adds, as merged ranges only
+/// grow. A list that needs more grows to at least double.
+fn wanted_capacity(hinted: &[Range<u64>], capacity: usize, ranges: &[Range<u64>]) -> usize {
+    let touches = |range: &Range<u64>| {
+        let first = hinted.partition_point(|done| done.end < range.start);
+        hinted
+            .get(first)
+            .is_some_and(|done| done.start <= range.end)
+    };
+    let added = (ranges.iter())
+        .filter(|range| !range.is_empty() && !touches(range))
+        .count();
+    match hinted.len() + added <= capacity {
+        true => capacity,
+        false => (hinted.len() + added).max(2 * capacity).max(4),
+    }
+}
+
+/// Bytes that a hashbrown table of `T` items with room for `capacity` allocates at most: eight
+/// buckets for seven items, or one more bucket than items in a small table, a control byte for
+/// each bucket, and a group of control bytes with alignment.
+fn table_bytes<T>(capacity: usize) -> usize {
+    match capacity {
+        0 => 0,
+        _ => (capacity + capacity / 7 + 1) * (size_of::<T>() + 1) + 32,
+    }
+}
+
+/// The capacity of a full hashbrown table of `capacity` items after it grows for one more,
+/// at most: it doubles its buckets, or takes four of none.
+fn grown(capacity: usize) -> usize {
+    2 * capacity + 3
 }
 
 /// Bases of the union of `ranges`, which ascend by start, as joined hints read them.
@@ -235,8 +318,8 @@ fn uncovered(hinted: &[Range<u64>], range: &Range<u64>, left: &mut Vec<Range<u64
     }
 }
 
-/// Merges `range` into the ascending, disjoint `hinted` and returns how many ranges it replaced.
-fn merge_range(hinted: &mut Vec<Range<u64>>, range: Range<u64>) -> usize {
+/// Merges `range` into the ascending, disjoint `hinted`.
+fn merge_range(hinted: &mut Vec<Range<u64>>, range: Range<u64>) {
     let first = hinted.partition_point(|done| done.end < range.start);
     let last = hinted.partition_point(|done| done.start <= range.end);
     let mut merged = range;
@@ -245,7 +328,6 @@ fn merge_range(hinted: &mut Vec<Range<u64>>, range: Range<u64>) -> usize {
         merged.end = merged.end.max(hinted[last - 1].end);
     }
     hinted.splice(first..last, [merged]);
-    last - first
 }
 
 /// The result of stage 2 for one entry.
@@ -1566,19 +1648,112 @@ mod unit_tests {
             passed_bases: 350,
         };
         assert_eq!(hints.counts(), expected);
-        // Past the key limit hints pass on and are not kept.
-        let mut many: Vec<u32> = (100..100 + HINT_KEYS as u32).collect();
-        hints.keep_new(file, false, &mut many);
-        assert_eq!(many.len(), HINT_KEYS);
-        let mut later = vec![100 + HINT_KEYS as u32];
+        // Past the budget hints pass on and are not kept: room for three buckets keeps no
+        // fourth bucket and no entry.
+        let small = GroupHints::within(table_bytes::<BucketKey>(3) as u64);
+        let mut first = vec![1, 2, 3, 4];
+        small.keep_new(file, false, &mut first);
+        assert_eq!(first, [1, 2, 3, 4]);
         for _ in 0..2 {
-            hints.keep_new(file, false, &mut later);
-            assert_eq!(later.len(), 1);
+            let mut later = vec![3, 4];
+            small.keep_new(file, false, &mut later);
+            assert_eq!(later, [4]);
+            let whole: Vec<_> = std::iter::once(0..10).collect();
+            assert_eq!(small.unhinted(&shard, 9, whole.clone()), Some(whole));
         }
-        assert_eq!(unhinted(9, &[(0, 10)]), Some(vec![(0, 10)]));
-        assert_eq!(unhinted(9, &[(0, 10)]), Some(vec![(0, 10)]));
         hints.clear();
         assert!(!hints.holds_any());
         assert_eq!(unhinted(3, &[(100, 200)]), Some(vec![(100, 200)]));
+    }
+
+    /// Bases from the start of a part of the test below.
+    const PART: u64 = 4 * 4096;
+
+    /// Which of the `PART` bases from `at` the `ranges` cover.
+    fn covered(ranges: &[Range<u64>], at: u64) -> Vec<bool> {
+        let mut bases = vec![false; PART as usize];
+        for range in ranges {
+            for base in range.start.max(at)..range.end.min(at + PART) {
+                bases[(base - at) as usize] = true;
+            }
+        }
+        bases
+    }
+
+    /// Bytes that the tables and range lists of `ledger` allocate, from their capacities:
+    /// hashbrown keeps 8 buckets for 7 items, one more bucket than items below 8, and a control
+    /// byte for each bucket with 16 more.
+    fn allocated(ledger: &HintLedger) -> usize {
+        fn table<T>(capacity: usize) -> usize {
+            let buckets = match capacity {
+                0 => return 0,
+                1..8 => capacity + 1,
+                _ => capacity / 7 * 8,
+            };
+            (buckets * size_of::<T>()).next_multiple_of(16) + buckets + 16
+        }
+        let lists: usize = (ledger.ranges.values())
+            .map(|list| list.capacity() * RANGE_BYTES)
+            .sum();
+        assert_eq!(ledger.listed, lists);
+        table::<BucketKey>(ledger.buckets.capacity())
+            + table::<RangeItem>(ledger.ranges.capacity())
+            + lists
+    }
+
+    /// 160 entries hint 4,096 ranges apart, then one across them, in a new part each round: the
+    /// hints stay within their budget, and each call passes on exactly the bases not kept before,
+    /// or all its ranges as they are. Buckets past the budget pass on too.
+    #[test]
+    fn hint_bytes_bounded() {
+        let directory = tempfile::tempdir().unwrap();
+        let entries = [vec![crate::test_support::random_bases(&mut rng(5), 3_000)]];
+        let shard = crate::test_support::test_shard(directory.path(), &entries);
+        let place = std::ptr::from_ref(&shard) as usize;
+        let hints = GroupHints::default();
+        let budget = HINT_BYTES as usize;
+        let (mut kept, mut passed) = (0, 0);
+        for round in 0..3 {
+            let at = 2 * round * PART;
+            let apart: Vec<_> = (0..4096).map(|i| at + 4 * i..at + 4 * i + 2).collect();
+            for ranges in [apart, std::iter::once(at..at + PART).collect()] {
+                for entry in 0..160 {
+                    let before = lock(&hints.ledger).ranges.get(&(place, entry)).cloned();
+                    let left = hints.unhinted(&shard, entry, ranges.clone());
+                    let ledger = lock(&hints.ledger);
+                    let bytes = allocated(&ledger);
+                    assert!(
+                        bytes <= ledger.bytes() && ledger.bytes() <= budget,
+                        "{bytes}"
+                    );
+                    let after = ledger.ranges.get(&(place, entry));
+                    if left.as_ref() == Some(&ranges) && after == before.as_ref() {
+                        passed += 1;
+                        continue;
+                    }
+                    kept += 1;
+                    let known = covered(before.as_deref().unwrap_or_default(), at);
+                    let offered = covered(&ranges, at);
+                    let left = left.unwrap_or_default();
+                    let new = covered(&left, at);
+                    let width: u64 = left.iter().map(|range| range.end - range.start).sum();
+                    assert_eq!(width, new.iter().filter(|&&base| base).count() as u64);
+                    let now = covered(after.unwrap(), at);
+                    for base in 0..PART as usize {
+                        assert_eq!(new[base], offered[base] && !known[base], "{entry} {base}");
+                        assert!(now[base] || !offered[base], "{entry} {base}");
+                    }
+                }
+            }
+        }
+        assert!(passed > 0 && kept > 4 * passed, "{kept} {passed}");
+        assert_eq!(lock(&hints.ledger).ranges.len(), 160);
+        let buckets = GroupHints::default();
+        let mut many: Vec<u32> = (0..600_000).collect();
+        buckets.keep_new(shard.seed_file(), false, &mut many);
+        assert_eq!(many.len(), 600_000);
+        let ledger = lock(&buckets.ledger);
+        assert!((1..600_000).contains(&ledger.buckets.len()));
+        assert!(allocated(&ledger) <= ledger.bytes() && ledger.bytes() <= budget);
     }
 }

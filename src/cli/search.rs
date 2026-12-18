@@ -653,7 +653,7 @@ impl<'a> LocalRun<'a> {
                     let shared = self.shared_bytes_for(sequence, together).iter().sum();
                     query_bytes(length, lookups, self.workers, shared)
                 };
-                // The read hints of a group come out of the same room.
+                // The read hints of a group allocate at most this, out of the same room.
                 let room = self.plan.together.saturating_sub(BatchParts::HINT_BYTES);
                 group_size(next.iter().map(bytes), room)
             } else {
