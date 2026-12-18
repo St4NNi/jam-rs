@@ -216,7 +216,7 @@ fn shared_contigs_grouped() {
     let directory = tempfile::tempdir().unwrap();
     let routes = route(&samples, directory.path()).unwrap();
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
-    let mut groups = routes.groups.clone();
+    let mut groups: Vec<Vec<Owner>> = routes.groups().map(<[Owner]>::to_vec).collect();
     groups.sort();
     let expected = vec![
         vec![owner(0, 0), owner(1, 1)],
@@ -226,38 +226,50 @@ fn shared_contigs_grouped() {
     ];
     assert_eq!(groups, expected);
     assert_eq!(routes.length(owner(2, 1)), 200);
-    assert_eq!(routes.lengths[0].len(), 4);
+    assert_eq!(routes.starts[1], 4);
 }
 
 /// Chains of leaders end at their first leader, and a contig never leads and follows at once.
 #[test]
 fn leader_chains_flatten() {
-    let leaders = vec![(1, 5), (2, 1), (3, 2), (4, 9), (6, 5)];
-    let groups = flattened_groups(leaders);
-    assert_eq!(groups, vec![vec![5, 1, 2, 3, 6], vec![9, 4]]);
-    let looped: Vec<(Owner, Owner)> = (0..40).map(|at| (at, at + 1)).collect();
-    let groups = flattened_groups(looped);
-    let members: Vec<Owner> = groups.iter().flatten().copied().collect();
+    let pair = |from: u64, to: u64| from << 32 | to;
+    let leaders = vec![pair(1, 5), pair(2, 1), pair(3, 2), pair(4, 9), pair(6, 5)];
+    let mut counts = RouteCounts::default();
+    let (members, bounds) = flattened_groups(leaders, &mut counts);
+    assert_eq!(
+        (members, bounds),
+        (vec![5, 1, 2, 3, 6, 9, 4], vec![0, 5, 7])
+    );
+    let looped: Vec<u64> = (0..40).map(|at| pair(at, at + 1)).collect();
+    let (members, _) = flattened_groups(looped, &mut counts);
     let mut distinct = members.clone();
     distinct.sort_unstable();
     distinct.dedup();
     assert_eq!(distinct.len(), members.len());
+    assert!(counts.deep > 0);
 }
 
 /// Groups fill packs in order up to 4,096 slots and 32,000,000 bases; a larger group is cut
-/// into parts that join the open pack when they fit, and a lone slot forms no pack.
+/// into parts that join the open pack when they fit, a lone slot forms no pack, and dropped
+/// samples leave their groups.
 #[test]
 fn packs_capped() {
-    let lengths = vec![vec![1_000; 9_000], vec![3_000_000; 20]];
-    let mut groups = vec![
-        (0..5_000)
-            .map(|contig| owner(0, contig))
-            .collect::<Vec<_>>(),
-    ];
-    groups.push((5_000..5_100).map(|contig| owner(0, contig)).collect());
-    groups.push((0..20).map(|contig| owner(1, contig)).collect());
-    groups.push(vec![owner(0, 8_000)]);
-    let routes = Routes { groups, lengths };
+    let mut members: Vec<Owner> = (0..5_000).map(|contig| owner(0, contig)).collect();
+    let mut bounds = vec![0, members.len()];
+    members.extend((5_000..5_100).map(|contig| owner(0, contig)));
+    bounds.push(members.len());
+    members.extend((0..20).map(|contig| owner(1, contig)));
+    bounds.push(members.len());
+    members.push(owner(0, 8_000));
+    bounds.push(members.len());
+    let lengths = [vec![1_000; 9_000], vec![3_000_000; 20]].concat();
+    let mut routes = Routes {
+        members,
+        bounds,
+        starts: vec![0, 9_000, 9_020],
+        lengths,
+        counts: RouteCounts::default(),
+    };
     let packs = pack_groups(&routes);
     let shapes: Vec<(usize, u64)> = (packs.iter())
         .map(|pack| (pack.len(), pack.iter().map(|&o| routes.length(o)).sum()))
@@ -268,9 +280,8 @@ fn packs_capped() {
     );
     assert_eq!(packs[1][0], owner(0, 4_096));
     assert_eq!(packs[2][..2], [owner(1, 10), owner(1, 11)]);
-    let alone = Routes {
-        groups: vec![vec![owner(0, 1)]],
-        lengths: vec![vec![1_000; 2]],
-    };
-    assert!(pack_groups(&alone).is_empty());
+    routes.drop_samples(&[true, false]);
+    let groups: Vec<&[Owner]> = routes.groups().collect();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].len(), 20);
 }

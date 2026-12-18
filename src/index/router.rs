@@ -1,5 +1,5 @@
 //! Routes contigs of multi-contig samples into slot packs of shared contigs: FracMinHash samples
-//! of canonical k-mers per contig, external sorts of key postings and votes, and leader groups.
+//! of canonical k-mers per contig, external sorts of postings and weighted votes, leader groups.
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
@@ -8,10 +8,12 @@
 
 use super::{AtPath, IndexError};
 use crate::seeds::base_code;
+use crate::storage::lock;
 use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io::{BufReader, BufWriter, Read, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -39,17 +41,21 @@ const LONG_FLOOR: usize = 8;
 const RUN_BYTES: usize = 128 << 20;
 /// Postings a thread gathers before it adds them to the shared run.
 const LOCAL_RECORDS: usize = 1 << 16;
-/// Owners of one key at most: keys of more, such as repeats, vote for nothing, so no key costs
-/// quadratic work.
-const HOT_OWNERS: usize = 1_024;
+/// Owners of one key at most: keys of more vote for nothing, so no key costs more than linear
+/// work, and the routing counts them as hot keys.
+const HOT_OWNERS: usize = 4_096;
+/// Weight of each vote of a key of two owners; keys of more owners or copies weigh less.
+const FULL_WEIGHT: u64 = 1 << 16;
+/// Weight that a leader needs: one key of `HOT_OWNERS` owners in one copy each, so a conserved
+/// single-copy key still leads, while keys repeated in samples need several.
+const MIN_SUPPORT: u64 = weight(HOT_OWNERS, 1);
 /// Runs that one merge reads at once at most, each through a 64 KiB buffer and a descriptor:
 /// more runs merge in groups into longer runs first.
 const MERGE_RUNS: usize = 64;
-/// Followers kept at most, 16 bytes each, held twice while their chains flatten.
-const MAX_FOLLOWERS: usize = 16 << 20;
 /// Steps at most from a follower up its chain of leaders.
 const MAX_HOPS: usize = 16;
-/// Slots and bases of one slot pack at most; a placement names slots below 8,192.
+/// Slots and bases of one slot pack at most; a placement names slots below 8,192. More slots
+/// would make each pack directory, which a cold read takes whole, larger.
 pub(crate) const PACK_SLOTS: usize = 4_096;
 pub(crate) const PACK_BASES: u64 = 32_000_000;
 
@@ -89,89 +95,179 @@ pub(crate) trait Samples: Sync {
     fn with_contigs(&self, sample: usize, visit: &mut ContigVisit<'_>) -> Result<(), IndexError>;
 }
 
-/// Groups of related contigs, each led by its longest member, and the bases of every contig.
+/// Exact counts of one routing, to log and to test.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RouteCounts {
+    /// Units routed apart, each of whole samples with contig numbers of 32 bits.
+    pub units: u64,
+    pub contigs: u64,
+    /// Keys of the routed contigs, and keys of more than `HOT_OWNERS` owners.
+    pub postings: u64,
+    pub hot_keys: u64,
+    /// Votes cast, and contigs whose best leader lacked `MIN_SUPPORT`.
+    pub votes: u64,
+    pub weak: u64,
+    /// Contigs that follow a leader, and those left alone as their chain was too long.
+    pub followers: u64,
+    pub deep: u64,
+    /// Groups formed.
+    pub groups: u64,
+}
+
+/// Groups of related contigs, each led by its longest member, with the bases of every contig.
 pub(crate) struct Routes {
-    pub groups: Vec<Vec<Owner>>,
-    pub lengths: Vec<Vec<u32>>,
+    /// Members of all groups in order, each group's leader first.
+    members: Vec<Owner>,
+    /// Where each group starts in `members`, then where the last ends.
+    bounds: Vec<usize>,
+    /// The place of the first contig of each sample among all contigs, then their count.
+    starts: Vec<u64>,
+    /// Bases of every contig by its place among all contigs, at most `u32::MAX`.
+    lengths: Vec<u32>,
+    pub counts: RouteCounts,
 }
 
 impl Routes {
+    /// The groups in order, each led by its leader.
+    pub(crate) fn groups(&self) -> impl Iterator<Item = &[Owner]> {
+        (self.bounds.windows(2)).map(|bound| &self.members[bound[0]..bound[1]])
+    }
+
     /// Bases of the contig of `owner`.
     pub(crate) fn length(&self, owner: Owner) -> u64 {
         let (sample, contig) = parts(owner);
-        u64::from(self.lengths[sample][contig])
+        u64::from(self.lengths[(self.starts[sample] + contig as u64) as usize])
     }
 
     /// Takes the contigs of the samples that `dropped` marks out of their groups, and drops the
     /// groups left with one contig; the next member leads a group whose leader left.
     pub(crate) fn drop_samples(&mut self, dropped: &[bool]) {
-        for group in &mut self.groups {
-            group.retain(|&owner| !dropped[parts(owner).0]);
+        let mut bounds = vec![0];
+        let mut kept = 0;
+        for group in 0..self.bounds.len() - 1 {
+            let start = kept;
+            for at in self.bounds[group]..self.bounds[group + 1] {
+                let owner = self.members[at];
+                if !dropped[parts(owner).0] {
+                    self.members[kept] = owner;
+                    kept += 1;
+                }
+            }
+            match kept - start {
+                0 | 1 => kept = start,
+                _ => bounds.push(kept),
+            }
         }
-        self.groups.retain(|group| group.len() > 1);
+        self.members.truncate(kept);
+        self.bounds = bounds;
     }
 }
 
-/// Routes the contigs of `samples`, with sorted runs in a temporary directory below `scratch`
-/// that is gone when this returns. Contigs that share a key with a longer contig of another
-/// sample vote for it as their leader; each follows the leader of most votes, flattened.
+/// Routes the contigs of `samples`, with sorted runs in temporary directories below `scratch`
+/// that are gone when this returns. Contigs that share keys with a longer contig vote for it as
+/// their leader, weighted by how specific each key is; each follows its best leader, flattened.
 pub(crate) fn route(samples: &impl Samples, scratch: &Path) -> Result<Routes, IndexError> {
-    let directory = tempfile::Builder::new()
-        .prefix("jam-route")
-        .tempdir_in(scratch)
-        .at(scratch)?;
+    route_units(samples, scratch, u64::from(u32::MAX))
+}
+
+/// As `route`, in units of consecutive whole samples of at most `unit` contigs, or one sample:
+/// each unit numbers its contigs in 32 bits and routes on its own.
+fn route_units(samples: &impl Samples, scratch: &Path, unit: u64) -> Result<Routes, IndexError> {
     let extents = (0..samples.count())
         .into_par_iter()
         .map(|sample| samples.extent(sample))
         .collect::<Result<Vec<_>, IndexError>>()?;
+    let mut starts = Vec::with_capacity(extents.len() + 1);
+    starts.push(0);
+    for extent in &extents {
+        starts.push(starts[starts.len() - 1] + extent.contigs);
+    }
     let k = match extents.iter().map(|extent| extent.bases).sum::<u64>() > WIDE_BASES {
         true => WIDE_KEY,
         false => KEY_BASES,
     };
+    let mut routes = Routes {
+        members: Vec::new(),
+        bounds: vec![0],
+        lengths: Vec::with_capacity(starts[extents.len()] as usize),
+        starts,
+        counts: RouteCounts::default(),
+    };
+    let mut first = 0;
+    while first < extents.len() {
+        let mut end = first + 1;
+        while end < extents.len() && routes.starts[end + 1] - routes.starts[first] <= unit {
+            end += 1;
+        }
+        if routes.starts[end] - routes.starts[first] > u64::from(u32::MAX) {
+            return Err(IndexError::Input(
+                "a sample has too many contigs to route".into(),
+            ));
+        }
+        route_unit(samples, (first..end, &extents), k, scratch, &mut routes)?;
+        first = end;
+    }
+    Ok(routes)
+}
+
+/// Routes the samples of `unit` with keys of `k` bases, and adds their groups and contig
+/// lengths to `routes`.
+fn route_unit(
+    samples: &impl Samples,
+    (unit, extents): (Range<usize>, &[Extent]),
+    k: u32,
+    scratch: &Path,
+    routes: &mut Routes,
+) -> Result<(), IndexError> {
+    let directory = tempfile::Builder::new()
+        .prefix("jam-route")
+        .tempdir_in(scratch)
+        .at(scratch)?;
+    let base = routes.starts[unit.start];
+    let starts: Vec<u64> = (routes.starts[unit.start..=unit.end].iter())
+        .map(|&start| start - base)
+        .collect();
     let limit = RUN_BYTES / 16;
     let keys = Runs::new(directory.path().join("keys"), limit);
-    let (postings, lengths) = sketch_samples(samples, &extents, k, keys)?;
+    let sketched = (unit.clone(), &starts[..], &extents[unit.clone()]);
+    let (postings, lengths) = sketch_samples(samples, sketched, k, keys, &mut routes.counts)?;
+    let length = |ordinal: u32| lengths[ordinal as usize];
     let mut votes = Runs::new(directory.path().join("votes"), limit);
-    let length = |owner: Owner| {
-        let (sample, contig) = parts(owner);
-        lengths[sample][contig]
-    };
-    let mut owners = Vec::with_capacity(HOT_OWNERS);
-    let mut current = None;
+    let mut owners: Vec<u32> = Vec::with_capacity(HOT_OWNERS);
+    let (mut current, mut count) = (None, 0);
     for posting in postings.merge()? {
-        let [key, owner] = posting?;
+        let [key, ordinal] = posting?;
         if current != Some(key) {
-            vote(&owners, &length, &mut votes)?;
-            (current, owners) = (Some(key), Vec::with_capacity(HOT_OWNERS));
+            let ballot = (&owners[..], count, &starts[..]);
+            vote(ballot, &length, &mut votes, &mut routes.counts)?;
+            (current, count) = (Some(key), 0);
+            owners.clear();
         }
-        if owners.len() <= HOT_OWNERS {
-            owners.push(owner);
-        }
-    }
-    vote(&owners, &length, &mut votes)?;
-    let mut leaders: Vec<(Owner, Owner)> = Vec::new();
-    let mut tally: Vec<(Owner, u32)> = Vec::new();
-    let mut follower = None;
-    for record in votes.merge()? {
-        let [from, to] = record?;
-        if follower != Some(from) {
-            elect(follower, &tally, &length, &mut leaders);
-            (follower, tally) = (Some(from), Vec::new());
-            if leaders.len() >= MAX_FOLLOWERS {
-                break;
-            }
-        }
-        match tally.last_mut() {
-            Some((leader, count)) if *leader == to => *count += 1,
-            _ => tally.push((to, 1)),
+        count += 1;
+        if owners.len() < HOT_OWNERS {
+            owners.push(ordinal as u32);
         }
     }
-    elect(follower, &tally, &length, &mut leaders);
+    vote(
+        (&owners[..], count, &starts[..]),
+        &length,
+        &mut votes,
+        &mut routes.counts,
+    )?;
+    let leaders = elect(votes, &length, &mut routes.counts)?;
     drop(directory);
-    Ok(Routes {
-        groups: flattened_groups(leaders),
-        lengths,
-    })
+    let (members, bounds) = flattened_groups(leaders, &mut routes.counts);
+    let offset = routes.members.len();
+    routes.members.extend(members.into_iter().map(|ordinal| {
+        let at = starts.partition_point(|&start| start <= u64::from(ordinal)) - 1;
+        owner(unit.start + at, (u64::from(ordinal) - starts[at]) as usize)
+    }));
+    routes
+        .bounds
+        .extend(bounds[1..].iter().map(|&end| offset + end));
+    routes.lengths.extend(lengths);
+    routes.counts.units += 1;
+    Ok(())
 }
 
 /// Packs the groups of `routes` in order into slot packs of at most `PACK_SLOTS` slots and
@@ -187,7 +283,7 @@ pub(crate) fn pack_groups(routes: &Routes) -> Vec<Vec<Owner>> {
         pack.clear();
         *bases = 0;
     };
-    for group in &routes.groups {
+    for group in routes.groups() {
         let mut part = Vec::new();
         let mut part_bases = 0;
         let mut parts = Vec::new();
@@ -213,19 +309,22 @@ pub(crate) fn pack_groups(routes: &Routes) -> Vec<Vec<Owner>> {
     packs
 }
 
-/// Sketches every contig of `samples` in parallel into the runs `postings` with keys of `k`
-/// bases, and gives these with the bases of every contig, which must match their `extents`.
+/// Sketches every contig of the samples of `unit` in parallel into the runs `postings`, each
+/// numbered from its sample's place in `starts`, and gives these with the bases of every contig.
 fn sketch_samples(
     samples: &impl Samples,
-    extents: &[Extent],
+    (unit, starts, extents): (Range<usize>, &[u64], &[Extent]),
     k: u32,
     postings: Runs,
-) -> Result<(Runs, Vec<Vec<u32>>), IndexError> {
+    counts: &mut RouteCounts,
+) -> Result<(Runs, Vec<u32>), IndexError> {
     let shared = Mutex::new(postings);
-    let lengths = (0..samples.count())
+    let first = unit.start;
+    let sketched = unit
         .into_par_iter()
         .map(|sample| {
-            let (mut lengths, mut bases) = (Vec::new(), 0u64);
+            let start = starts[sample - first];
+            let (mut lengths, mut bases, mut count) = (Vec::new(), 0u64, 0u64);
             let mut local = Vec::with_capacity(LOCAL_RECORDS);
             let mut keys = Vec::new();
             samples.with_contigs(sample, &mut |contig, sequence| {
@@ -239,25 +338,32 @@ fn sketch_samples(
                         LONG_FLOOR
                     };
                     sampled_keys(sequence, k, floor, &mut keys);
-                    let owner = owner(sample, contig);
-                    local.extend(keys.iter().map(|&key| [key, owner]));
+                    let ordinal = start + contig as u64;
+                    local.extend(keys.iter().map(|&key| [key, ordinal]));
+                    count += keys.len() as u64;
                 }
                 if local.len() >= LOCAL_RECORDS {
-                    crate::storage::lock(&shared).extend(&mut local)?;
+                    lock(&shared).extend(&mut local)?;
                 }
                 Ok(())
             })?;
-            crate::storage::lock(&shared).extend(&mut local)?;
+            lock(&shared).extend(&mut local)?;
             let extent = Extent {
                 contigs: lengths.len() as u64,
                 bases,
             };
-            match extent == extents[sample] {
-                true => Ok(lengths),
+            match extent == extents[sample - first] {
+                true => Ok((lengths, count)),
                 false => Err(IndexError::format("routed sample extent")),
             }
         })
         .collect::<Result<Vec<_>, IndexError>>()?;
+    let mut lengths = Vec::with_capacity(starts[starts.len() - 1] as usize);
+    for (sample, count) in sketched {
+        lengths.extend(sample);
+        counts.postings += count;
+    }
+    counts.contigs += lengths.len() as u64;
     let postings = shared.into_inner().unwrap_or_else(|e| e.into_inner());
     Ok((postings, lengths))
 }
@@ -312,71 +418,180 @@ fn mix(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
-/// Adds the votes of the contigs of one key, sorted: each votes for the longest of them, the
-/// lowest owner on ties, when they come from two samples at least and are not too many.
+/// The weight of each vote of a key of `owners` owners, `copies` of them at most in one sample:
+/// the full weight over one plus the log of the other owners, in sixteenths, split among the
+/// copies, so specific keys outweigh common ones and repeats weigh least.
+const fn weight(owners: usize, copies: usize) -> u64 {
+    let others = if owners > 2 { owners as u64 - 1 } else { 1 };
+    let octave = others.ilog2();
+    let depth = 16 * octave as u64 + ((others << 4) >> octave);
+    let copies = if copies > 1 { copies as u64 } else { 1 };
+    FULL_WEIGHT * 16 / (depth * copies)
+}
+
+/// Adds the votes of the `owners` of one key, sorted, of `count` owners in all: each votes for
+/// the longest of them, the lowest on ties, when they come from two samples at least of
+/// `starts`, are at most `HOT_OWNERS` and their weight is not zero.
 fn vote(
-    owners: &[Owner],
-    length: &impl Fn(Owner) -> u32,
+    (owners, count, starts): (&[u32], usize, &[u64]),
+    length: &impl Fn(u32) -> u32,
     votes: &mut Runs,
+    counts: &mut RouteCounts,
 ) -> Result<(), IndexError> {
-    let samples = owners
-        .windows(2)
-        .filter(|pair| pair[0] >> 32 != pair[1] >> 32)
-        .count()
-        + 1;
-    if owners.len() < 2 || owners.len() > HOT_OWNERS || samples < 2 {
+    if count > HOT_OWNERS {
+        counts.hot_keys += 1;
+        return Ok(());
+    }
+    let (mut samples, mut copies, mut run, mut end) = (0, 0, 0, 0);
+    for &ordinal in owners {
+        let ordinal = u64::from(ordinal);
+        if samples == 0 || ordinal >= end {
+            end = starts[starts.partition_point(|&start| start <= ordinal)];
+            (samples, run) = (samples + 1, 0);
+        }
+        run += 1;
+        copies = copies.max(run);
+    }
+    let weight = weight(count, copies);
+    if count < 2 || samples < 2 || weight == 0 {
         return Ok(());
     }
     let leader = (owners.iter().copied())
-        .max_by_key(|&owner| (length(owner), Reverse(owner)))
+        .max_by_key(|&ordinal| (length(ordinal), Reverse(ordinal)))
         .unwrap_or_default();
-    for &owner in owners.iter().filter(|&&owner| owner != leader) {
-        votes.push([owner, leader])?;
+    for &ordinal in owners.iter().filter(|&&ordinal| ordinal != leader) {
+        votes.push([u64::from(ordinal) << 32 | u64::from(leader), weight])?;
+        counts.votes += 1;
     }
     Ok(())
 }
 
-/// Keeps the leader of most votes of `follower`, the longest and then the lowest on ties.
+/// The leader of each follower with the support of `MIN_SUPPORT` at least, as the follower in
+/// the upper half of a word and the leader in the lower, sorted. Leaders rank by summed weight,
+/// then by length, then lowest first.
 fn elect(
-    follower: Option<Owner>,
-    tally: &[(Owner, u32)],
-    length: &impl Fn(Owner) -> u32,
-    leaders: &mut Vec<(Owner, Owner)>,
-) {
-    let best =
-        (tally.iter()).max_by_key(|&&(leader, count)| (count, length(leader), Reverse(leader)));
-    if let (Some(follower), Some(&(leader, _))) = (follower, best) {
-        leaders.push((follower, leader));
+    votes: Runs,
+    length: &impl Fn(u32) -> u32,
+    counts: &mut RouteCounts,
+) -> Result<Vec<u64>, IndexError> {
+    let mut leaders = Vec::new();
+    let mut tally: Option<Tally> = None;
+    for record in votes.merge()? {
+        let [pair, weight] = record?;
+        let (follower, leader) = ((pair >> 32) as u32, pair as u32);
+        if tally
+            .as_ref()
+            .is_none_or(|tally| tally.follower != follower)
+        {
+            if let Some(done) = tally.take() {
+                done.close(length, &mut leaders, counts);
+            }
+            tally = Some(Tally::new(follower));
+        }
+        if let Some(tally) = &mut tally {
+            tally.add(leader, weight, length);
+        }
+    }
+    if let Some(done) = tally {
+        done.close(length, &mut leaders, counts);
+    }
+    Ok(leaders)
+}
+
+/// The summed votes of one follower: the leader it sums now, and the best before it.
+struct Tally {
+    follower: u32,
+    run: (u32, u64),
+    best: Option<(u32, u64)>,
+}
+
+impl Tally {
+    fn new(follower: u32) -> Self {
+        Self {
+            follower,
+            run: (0, 0),
+            best: None,
+        }
+    }
+
+    /// Adds a vote of `weight` for `leader`; the votes of one leader come together.
+    fn add(&mut self, leader: u32, weight: u64, length: &impl Fn(u32) -> u32) {
+        if self.run.0 == leader && self.run.1 > 0 {
+            self.run.1 = self.run.1.saturating_add(weight);
+            return;
+        }
+        self.offer(length);
+        self.run = (leader, weight);
+    }
+
+    /// Ranks the leader summed last against the best.
+    fn offer(&mut self, length: &impl Fn(u32) -> u32) {
+        let rank = |(leader, sum): (u32, u64)| (sum, length(leader), Reverse(leader));
+        let run = self.run;
+        if run.1 > 0 && self.best.is_none_or(|best| rank(run) > rank(best)) {
+            self.best = Some(run);
+        }
+    }
+
+    fn close(
+        mut self,
+        length: &impl Fn(u32) -> u32,
+        leaders: &mut Vec<u64>,
+        counts: &mut RouteCounts,
+    ) {
+        self.offer(length);
+        match self.best {
+            Some((leader, sum)) if sum >= MIN_SUPPORT => {
+                leaders.push(u64::from(self.follower) << 32 | u64::from(leader));
+                counts.followers += 1;
+            }
+            _ => counts.weak += 1,
+        }
     }
 }
 
-/// The groups of followers sorted by follower, each led by the leader at the end of its chain:
-/// a leader is always longer, or as long and lower, so chains end. A follower whose chain is
-/// longer than `MAX_HOPS` stays alone, so no contig leads and follows at once.
-fn flattened_groups(mut leaders: Vec<(Owner, Owner)>) -> Vec<Vec<Owner>> {
+/// The groups of `leaders` (follower above, leader below), each led by the leader at the end of
+/// its chain, as members and the bounds of each group in the order of their leaders. A leader
+/// is always longer, or as long and lower, so chains end; one longer than `MAX_HOPS` stays alone.
+fn flattened_groups(mut leaders: Vec<u64>, counts: &mut RouteCounts) -> (Vec<u32>, Vec<usize>) {
+    let find = |leaders: &[u64], ordinal: u32| {
+        let at = leaders.partition_point(|&pair| (pair >> 32) < u64::from(ordinal));
+        (at < leaders.len() && (leaders[at] >> 32) as u32 == ordinal).then_some(at)
+    };
     for at in 0..leaders.len() {
-        let mut root = leaders[at].1;
+        let mut root = leaders[at] as u32;
         for _ in 0..MAX_HOPS {
-            match leaders.binary_search_by_key(&root, |&(follower, _)| follower) {
-                Ok(next) => root = leaders[next].1,
-                Err(_) => break,
+            match find(&leaders, root) {
+                Some(next) => root = leaders[next] as u32,
+                None => break,
             }
         }
-        leaders[at].1 = root;
+        leaders[at] = (leaders[at] & !u64::from(u32::MAX)) | u64::from(root);
     }
-    let follows = |owner: Owner| leaders.binary_search_by_key(&owner, |&(f, _)| f).is_ok();
-    let mut pairs: Vec<(Owner, Owner)> = (leaders.iter())
-        .filter(|&&(_, root)| !follows(root))
-        .map(|&(follower, root)| (root, follower))
+    let deep: Vec<bool> = (leaders.iter())
+        .map(|&pair| find(&leaders, pair as u32).is_some())
         .collect();
+    counts.deep += deep.iter().filter(|&&deep| deep).count() as u64;
+    let mut pairs = leaders;
+    let mut at = 0;
+    pairs.retain(|_| {
+        at += 1;
+        !deep[at - 1]
+    });
+    drop(deep);
+    for pair in &mut pairs {
+        *pair = pair.rotate_left(32);
+    }
     pairs.sort_unstable();
-    (pairs.chunk_by(|a, b| a.0 == b.0))
-        .map(|group| {
-            std::iter::once(group[0].0)
-                .chain(group.iter().map(|p| p.1))
-                .collect()
-        })
-        .collect()
+    let mut members = Vec::with_capacity(pairs.len() + pairs.len() / 2);
+    let mut bounds = vec![0];
+    for chunk in pairs.chunk_by(|a, b| a >> 32 == b >> 32) {
+        members.push((chunk[0] >> 32) as u32);
+        members.extend(chunk.iter().map(|&pair| pair as u32));
+        bounds.push(members.len());
+    }
+    counts.groups += bounds.len() as u64 - 1;
+    (members, bounds)
 }
 
 /// Records of two words sorted on disk in runs of at most `limit` records, then merged in
