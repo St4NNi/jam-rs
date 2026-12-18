@@ -62,6 +62,10 @@ const SINGLE_BASES: u64 = 4_000_000;
 /// read opens a bounded directory and an encode holds a few tens of megabases.
 const PACK_BASES: u64 = 32_000_000;
 const PACK_ENTRIES: usize = 1_024;
+/// Whether cluster members store their contigs in the order of their representative. Off: a
+/// moved contig changes which unseeded neighbours share a bin with a hit, so a search would
+/// align other contigs than in input order. Bins and sequences keep the input contig order.
+const CONTIG_LAYOUT: bool = false;
 
 /// One input file and the name of its entry.
 #[derive(Clone, Debug)]
@@ -162,9 +166,8 @@ pub fn build_shard(
     outputs.push(index.clone());
     in_partial_files(&outputs, |partial| {
         let similar = options.parameters.order == EntryOrder::Similarity;
-        // Members of clusters store their contigs in the order of their representative, so
-        // the records keep positions until that order is known.
-        let positions = similar && !options.singleton && !options.sketch_only;
+        // A contig layout keeps positions in the records until the stored order is known.
+        let positions = CONTIG_LAYOUT && similar && !options.singleton && !options.sketch_only;
         let widths = options.parameters.key_widths();
         let mut context = Context {
             seeder: Seeder::new(options.parameters.scheme)?,

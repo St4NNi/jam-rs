@@ -11,7 +11,7 @@ use crate::index::{
     IndexFile, Location, Part, Plan, ReshardOptions, Shard, ShardOptions, Split, reshard, warm,
 };
 use crate::screen::{ScreenConfig, Screener};
-use crate::search::EntryEvent;
+use crate::search::{EntryEvent, SearchConfig, SearchStage};
 use crate::seeds::reverse_complement;
 use crate::storage::SliceSource;
 use crate::test_support::{
@@ -411,23 +411,25 @@ fn shuffled_drafts(members: usize, length: usize) -> Vec<Vec<Vec<u8>>> {
     entries
 }
 
-/// The bins of every seed of each entry of `shard` in its stored contig order, by entry and key.
-fn stored_bins(shard: &Shard) -> Vec<BTreeMap<u64, Vec<u32>>> {
+/// The bins of every seed of each entry of `shard` in the input contig order of `entries`,
+/// which its name `entry{index}` gives, by entry and key. The entry stores its contigs in that
+/// order, one after another.
+fn input_bins(shard: &Shard, entries: &[Vec<Vec<u8>>]) -> Vec<BTreeMap<u64, Vec<u32>>> {
     let parameters = shard.manifest().parameters;
     let seeder = crate::seeds::Seeder::new(parameters.scheme).unwrap();
-    let mut bases = Vec::new();
-    (0..shard.manifest().entries.len() as u32)
-        .map(|entry| {
-            let packed = shard.packed(entry).unwrap();
+    (shard.manifest().entries.iter().enumerate())
+        .map(|(id, record)| {
+            let input: usize = record.name.strip_prefix("entry").unwrap().parse().unwrap();
+            let packed = shard.packed(id as u32).unwrap();
+            let named = packed.contigs(0..packed.contig_count() as u32).unwrap();
             let mut bins: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
             let mut start = 0u64;
-            for contig in 0..packed.contig_count() {
-                let range = packed.contig_range(contig).unwrap();
-                assert_eq!(range.start, start, "contigs lie one after another");
-                packed
-                    .read(contig, 0..range.end - range.start, &mut bases)
-                    .unwrap();
-                seeder.seeds(&bases, |seed| {
+            for (at, contig) in entries[input].iter().enumerate() {
+                let range = packed.contig_range(at).unwrap();
+                assert_eq!(range, start..start + contig.len() as u64, "{}", record.name);
+                let name = format!("entry{input}_contig{at}");
+                assert_eq!(named[&(at as u32)].name, name, "stored in input order");
+                seeder.seeds(contig, |seed| {
                     let bin = ((start + seed.position) >> parameters.bin_bits) as u32;
                     bins.entry(seed.hash).or_default().push(bin);
                 });
@@ -443,12 +445,12 @@ fn stored_bins(shard: &Shard) -> Vec<BTreeMap<u64, Vec<u32>>> {
 }
 
 /// Checks that the locators of `shard` hold exactly the bins of every seed in every entry as
-/// its stored contigs give them, and no other pair.
-fn assert_locators(shard: &Shard) {
+/// its input contigs `entries` give them, and no other pair.
+fn assert_locators(shard: &Shard, entries: &[Vec<Vec<u8>>]) {
     use crate::index::LocatorBucket;
     use std::collections::HashMap;
     let file = shard.seed_file();
-    let expected = stored_bins(shard);
+    let expected = input_bins(shard, entries);
     let mut stored: HashMap<(bool, u32, u32, u32), Vec<u32>> = HashMap::new();
     for overflow in [false, true] {
         let bits = match overflow {
@@ -512,8 +514,9 @@ fn named_decisions(shard: &Shard, query: &[u8]) -> BTreeMap<String, String> {
     named
 }
 
-/// Shuffled draft assemblies of clonal lineages, interleaved in the input, keep exact seeds, bins
-/// and search results in similarity order, while their locators shrink at least 2.3 times.
+/// Shuffled draft assemblies of clonal lineages, interleaved in the input, keep their input
+/// contig order, exact seeds, bins and search results in similarity order, while delta storage
+/// shrinks their sequence files at least 12 times and the color sets shrink.
 #[test]
 fn shuffled_drafts_shrink() {
     let directory = tempfile::tempdir().unwrap();
@@ -528,26 +531,35 @@ fn shuffled_drafts_shrink() {
         let output = directory.path().join(format!("{name}.jam"));
         build_shard(&inputs, &output, &options).unwrap();
         let shard = Shard::open(&output).unwrap();
-        let (stats, bytes) = (shard.stats(), std::fs::metadata(&output).unwrap().len());
-        let bits = stats.locator_bytes as f64 * 8.0 / shard.manifest().seed_locations as f64;
-        eprintln!(
-            "{name}: jam {bytes} bytes, locators {} bytes ({bits:.2} bits per seed location)",
-            stats.locator_bytes
-        );
-        (shard, stats.locator_bytes, bytes)
+        let colors =
+            (shard.seed_file().color_set_bytes()).map_or(0, |range| range.end - range.start);
+        let jam = std::fs::metadata(&output).unwrap().len();
+        let sizes = [
+            shard.stats().locator_bytes,
+            colors,
+            jam,
+            sequence_bytes(&shard),
+        ];
+        eprintln!("{name}: locators, color sets, jam and jamseq {sizes:?} bytes");
+        (shard, sizes)
     };
-    let (input, input_locators, input_bytes) = build("input", EntryOrder::Input);
-    let (similar, similar_locators, similar_bytes) = build("similar", EntryOrder::Similarity);
-    let ratio = input_locators as f64 / similar_locators as f64;
-    eprintln!(
-        "locators {ratio:.2}x smaller, jam {:.2}x smaller",
-        input_bytes as f64 / similar_bytes as f64
+    let (input, input_sizes) = build("input", EntryOrder::Input);
+    let (similar, similar_sizes) = build("similar", EntryOrder::Similarity);
+    let ratios: Vec<f64> = (input_sizes.iter().zip(similar_sizes))
+        .map(|(&input, similar)| input as f64 / similar as f64)
+        .collect();
+    eprintln!("smaller in similarity order: {ratios:.2?}");
+    // Input-order bins keep the locators; the clusters delta-code both lineages.
+    assert!(
+        ratios[0] >= 1.0 && ratios[1] > 1.0 && ratios[2] >= 1.0,
+        "{ratios:.2?}"
     );
-    assert!(ratio >= 2.3, "{ratio:.2}x");
+    assert!(ratios[3] >= 12.0, "{ratios:.2?}");
     assert_eq!(similar.manifest().clusters.len(), 2);
     assert_exact(&[&input], &entries);
     assert_exact(&[&similar], &entries);
-    assert_locators(&similar);
+    assert_locators(&input, &entries);
+    assert_locators(&similar, &entries);
     let mut random = rng(0xd4b0);
     for (lineage, contigs) in entries.iter().take(2).enumerate() {
         let long = contigs.iter().max_by_key(|contig| contig.len()).unwrap();
@@ -559,6 +571,141 @@ fn shuffled_drafts_shrink() {
             named_decisions(&similar, query) == found,
             "lineage {lineage}"
         );
+    }
+}
+
+/// A genome with one segment at two places, listed whole by its representative, and two members
+/// that list a seeded contig, a seedless tip and the rest of the genome, later part first. The
+/// tip starts 160 bases inside the first bin of 16,384 bases in the first member, at its end in
+/// the second; two unrelated genomes follow. Also the queries that end on the tip and the copy.
+fn boundary_entries() -> (Vec<Vec<Vec<u8>>>, [Vec<u8>; 3]) {
+    let mut random = rng(0xb1a5);
+    let seeder = Seeder::new(Parameters::default().scheme).unwrap();
+    let copy = random_bases(&mut random, 1_500);
+    let mut genome = random_bases(&mut random, 48_000);
+    genome.splice(36_000..36_000, copy.iter().copied());
+    genome.splice(24_000..24_000, copy.iter().copied());
+    // Runs of 23 bases between the N codes are shorter than a seed.
+    let mut tip = random_bases(&mut random, 96);
+    for at in (23..tip.len()).step_by(24) {
+        tip[at] = b'N';
+    }
+    let mut seeds = 0;
+    seeder.seeds(&tip, |_| seeds += 1);
+    assert_eq!(seeds, 0);
+    let bin = 1 << Parameters::default().bin_bits;
+    let mut entries = vec![vec![genome.clone()]];
+    let mut queries = Vec::new();
+    for cut in [bin - 160, bin] {
+        let middle = 34_000;
+        let contigs = [
+            &genome[..cut],
+            &tip,
+            &genome[middle..],
+            &genome[cut..middle],
+        ];
+        entries.push(contigs.map(<[u8]>::to_vec).to_vec());
+        queries.push([&genome[cut - 1_500..cut], &tip[..]].concat());
+    }
+    entries.extend((0..2).map(|_| vec![random_bases(&mut random, 20_000)]));
+    let tie = copy.clone();
+    (entries, [queries.remove(0), queries.remove(0), tie])
+}
+
+/// The names of the contigs of the alignment windows of each entry for a search of `query` in
+/// `shard` up to stage 2.
+fn window_contigs(shard: &Shard, query: &[u8]) -> BTreeMap<String, Vec<String>> {
+    let config = SearchConfig {
+        last_stage: SearchStage::Locate,
+        ..search_config(2)
+    };
+    let (_, events) = search_events(shard, query, false, &config, false);
+    let mut named = BTreeMap::new();
+    for (entry, events) in events {
+        for event in events {
+            if let EntryEvent::Located(_, contigs) = event {
+                let names = contigs.into_values().map(|contig| contig.name).collect();
+                named.insert(shard.manifest().entries[entry as usize].name.clone(), names);
+            }
+        }
+    }
+    named
+}
+
+/// A seedless tip next to a seeded contig is aligned exactly when it shares the hit's bin in
+/// the input, and similarity order and its reshards keep every window, fragment, alternative,
+/// CIGAR and decision of the input order, also for a segment with two equal copies.
+#[test]
+fn bin_boundary_parity() {
+    let directory = tempfile::tempdir().unwrap();
+    let (entries, queries) = boundary_entries();
+    let inputs = write_entries(directory.path(), &entries);
+    let build = |name: &str, order: EntryOrder| {
+        let mut options = build_options(directory.path(), 2);
+        options.parameters = Parameters {
+            order,
+            ..Parameters::default()
+        };
+        let output = directory.path().join(format!("{name}.jam"));
+        build_shard(&inputs, &output, &options).unwrap();
+        Shard::open(&output).unwrap()
+    };
+    let input = build("input", EntryOrder::Input);
+    let similar = build("similar", EntryOrder::Similarity);
+    let plan = similar.manifest().order.as_ref().unwrap();
+    assert!(plan.cluster_spans.iter().any(|span| span.len() == 3));
+    assert_eq!(similar.manifest().clusters.len(), 1);
+    for shard in [&input, &similar] {
+        assert_exact(&[shard], &entries);
+        assert_locators(shard, &entries);
+    }
+    let windows = window_contigs(&input, &queries[0]);
+    assert!(windows["entry1"].contains(&"entry1_contig1".to_string()));
+    let windows = window_contigs(&input, &queries[1]);
+    assert!(!windows["entry2"].contains(&"entry2_contig1".to_string()));
+    let tied = named_decisions(&input, &queries[2]);
+    assert!(
+        tied.values()
+            .all(|record| record.contains("alternatives: [FragmentRecord"))
+    );
+    let expected: Vec<_> = (queries.iter())
+        .map(|query| {
+            let events = named_events(&[&input], query);
+            assert!(!confirmed(&events).is_empty());
+            let found = (
+                named_decisions(&input, query),
+                window_contigs(&input, query),
+            );
+            assert!(named_events(&[&similar], query) == events);
+            assert!(
+                (
+                    named_decisions(&similar, query),
+                    window_contigs(&similar, query)
+                ) == found
+            );
+            events
+        })
+        .collect();
+    let source = directory.path().join("similar.jam");
+    for (parts, copy_sequences) in [(2, false), (1, true)] {
+        let output = directory.path().join(format!("split-{parts}"));
+        let options = ReshardOptions {
+            split: Split::Shards(parts),
+            copy_sequences,
+            threads: 2,
+            temporary_directory: directory.path().to_path_buf(),
+        };
+        let index = reshard(std::slice::from_ref(&source), &output, &options).unwrap();
+        let shards: Vec<Shard> = (index.shards.iter())
+            .map(|record| Shard::open(&output.join(&record.file)).unwrap())
+            .collect();
+        let shards: Vec<&Shard> = shards.iter().collect();
+        for shard in &shards {
+            assert_locators(shard, &entries);
+        }
+        for (query, events) in queries.iter().zip(&expected) {
+            assert!(named_events(&shards, query) == *events, "{parts} parts");
+        }
     }
 }
 
