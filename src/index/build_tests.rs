@@ -1787,3 +1787,245 @@ fn mixed_slots_checked() {
     let pack = slot_pack(&[contigs[0].clone(), contigs[2].clone(), contigs[5].clone()]);
     assert!(matches!(fixture.open(pack), Err(IndexError::Checksum(_))));
 }
+
+/// Substitutes about `rate` of `bases`, two in three as transitions, and puts in or leaves out
+/// 1 to 12 bases at about `indel` of the places, as strains of one species differ.
+fn mutated(bases: &[u8], (rate, indel): (f64, f64), random: &mut rand::rngs::StdRng) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bases.len() + 64);
+    let mut at = 0;
+    while at < bases.len() {
+        let base = bases[at];
+        at += 1;
+        if random.random::<f64>() < indel {
+            let length = random.random_range(1..=12);
+            match random.random::<bool>() {
+                true => out.extend(random_bases(random, length)),
+                false => at = (at + length).min(bases.len()),
+            }
+            continue;
+        }
+        if random.random::<f64>() >= rate {
+            out.push(base);
+            continue;
+        }
+        let transition = match base {
+            b'A' => b'G',
+            b'G' => b'A',
+            b'C' => b'T',
+            _ => b'C',
+        };
+        let others: Vec<u8> = (b"ACGT".iter().copied())
+            .filter(|&other| other != base && other != transition)
+            .collect();
+        out.push(match random.random_range(0..3) {
+            0 => others[random.random_range(0..2)],
+            _ => transition,
+        });
+    }
+    out
+}
+
+/// Gut metagenomes of `hosts` hosts at `points` time points: each host carries a strain of
+/// about 60% of `species` species of `genome` bases, from one of four clades 0.5 to 4% away
+/// from the species core, so strains of hosts share 93 to 99.8% identity and time points of
+/// one host about 99.97%. Clade genomes carry mobile elements at their own places and tandem
+/// repeats; assemblies cut 300 to 5,000 base contigs at their own places, with gaps, unique
+/// flanks, either strand, short N runs and unique contigs of about a fifth of the bases.
+fn strain_metagenomes(hosts: usize, points: usize, species: usize, genome: usize) -> Strains {
+    let mut random = rng(0x5e7a);
+    let elements: Vec<Vec<u8>> = (0..6)
+        .map(|_| {
+            let length = random.random_range(800..2_500);
+            random_bases(&mut random, length)
+        })
+        .collect();
+    let clades: Vec<Vec<Vec<u8>>> = (0..species)
+        .map(|_| {
+            let mut core = random_bases(&mut random, genome);
+            for _ in 0..3 {
+                let unit = random.random_range(20..150);
+                let unit = random_bases(&mut random, unit);
+                let at = random.random_range(0..core.len());
+                let copies = random.random_range(4..15);
+                core.splice(at..at, unit.repeat(copies));
+            }
+            [0.005, 0.015, 0.025, 0.04]
+                .iter()
+                .map(|&rate| {
+                    let mut clade = mutated(&core, (rate, rate / 20.0), &mut random);
+                    for _ in 0..random.random_range(2..6) {
+                        let element = &elements[random.random_range(0..elements.len())];
+                        let element = mutated(element, (0.002, 0.0), &mut random);
+                        let at = random.random_range(0..clade.len());
+                        clade.splice(at..at, element);
+                    }
+                    clade
+                })
+                .collect()
+        })
+        .collect();
+    let mut samples = Vec::with_capacity(hosts * points);
+    let mut shared = 0;
+    for _ in 0..hosts {
+        let mut strains = Vec::new();
+        for clades in &clades {
+            if random.random_bool(0.6) {
+                let clade = &clades[random.random_range(0..4)];
+                strains.push(mutated(clade, (0.001, 0.0001), &mut random));
+            }
+        }
+        for _ in 0..points {
+            let mut contigs = Vec::new();
+            for strain in &strains {
+                let strain = mutated(strain, (0.0003, 0.0), &mut random);
+                let mut at = random.random_range(0..2_000);
+                while at + 300 < strain.len() {
+                    let length = (random.random_range(300f64.ln()..5_000f64.ln())).exp() as usize;
+                    let end = (at + length).min(strain.len());
+                    let mut contig = strain[at..end].to_vec();
+                    shared += contig.len();
+                    if random.random_range(0..8) == 0 {
+                        let flank = random.random_range(100..600);
+                        let flank = random_bases(&mut random, flank);
+                        contig.extend(flank);
+                    }
+                    if random.random_range(0..50) == 0 {
+                        let start = random.random_range(0..contig.len() - 60);
+                        contig[start..start + random.random_range(10..50)].fill(b'N');
+                    }
+                    if random.random::<bool>() {
+                        contig = reverse_complement(&contig);
+                    }
+                    contigs.push(contig);
+                    at = end + random.random_range(20..1_500);
+                }
+            }
+            let unique: usize = contigs.iter().map(Vec::len).sum::<usize>() / 5;
+            let mut added = 0;
+            while added < unique {
+                let length = (random.random_range(300f64.ln()..5_000f64.ln())).exp() as usize;
+                contigs.push(random_bases(&mut random, length));
+                added += length;
+            }
+            for at in (1..contigs.len()).rev() {
+                contigs.swap(at, random.random_range(0..=at));
+            }
+            samples.push(contigs);
+        }
+    }
+    Strains { samples, shared }
+}
+
+/// Samples of `strain_metagenomes` and the bases of their strain contigs.
+struct Strains {
+    samples: Vec<Vec<Vec<u8>>>,
+    shared: usize,
+}
+
+/// Prints where the bytes of the slot packs of strain metagenomes go, the sequence bytes of the
+/// samples before and after packing, the encode time and read times of pack windows, and
+/// checks that every window reads back exactly. Sizes come from `STRAIN_HOSTS`,
+/// `STRAIN_POINTS`, `STRAIN_SPECIES` and `STRAIN_GENOME`.
+#[test]
+#[ignore = "benchmark"]
+fn slot_pack_anatomy() {
+    let knob =
+        |name: &str, default: usize| std::env::var(name).map_or(default, |n| n.parse().unwrap());
+    let started = std::time::Instant::now();
+    let strains = strain_metagenomes(
+        knob("STRAIN_HOSTS", 20),
+        knob("STRAIN_POINTS", 4),
+        knob("STRAIN_SPECIES", 24),
+        knob("STRAIN_GENOME", 120_000),
+    );
+    let samples = &strains.samples;
+    let bases: usize = samples.iter().flatten().map(Vec::len).sum();
+    let contigs: usize = samples.iter().map(Vec::len).sum();
+    eprintln!(
+        "fixture: {} samples, {contigs} contigs, {bases} bases ({} strain) in {:?}",
+        samples.len(),
+        strains.shared,
+        started.elapsed()
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let pieces = directory.path().join("pieces");
+    let output = directory.path().join("output");
+    std::fs::create_dir(&pieces).unwrap();
+    std::fs::create_dir(&output).unwrap();
+    let records = write_pieces(&pieces, samples, |sample, contig| {
+        format!("s{sample}_{contig}")
+    });
+    let before: u64 = (records.iter().flatten()).map(|r| aligned(r.bytes)).sum();
+    let piece_path = |sample: usize| pieces.join(sample.to_string());
+    let physical: Vec<usize> = (0..samples.len()).collect();
+    let dense = delta_seeder().unwrap();
+    let parts = (&piece_path as &dyn Fn(usize) -> PathBuf, output.as_path());
+    let started = std::time::Instant::now();
+    let shared = share_contigs(&physical, &records, parts, (0, &dense, PACK_CAPS)).unwrap();
+    let took = started.elapsed();
+    eprintln!("{:?}\nshare_contigs in {took:?}", shared.counts);
+    let mut mixed = vec![None; samples.len()];
+    for (sample, record, _) in &shared.samples {
+        mixed[*sample] = Some(aligned(record.sequence.bytes));
+    }
+    let own: u64 = (records.iter().zip(&mixed))
+        .map(|(record, mixed)| mixed.unwrap_or_else(|| aligned(record.as_ref().unwrap().bytes)))
+        .sum();
+    let packs: u64 = (shared.packs.iter()).map(|(r, ..)| aligned(r.bytes)).sum();
+    let records_bytes = PACK_RECORD_BYTES * shared.packs.len() as u64;
+    eprintln!(
+        "sequence bytes {before} ({:.4} B/bp) -> own {own} + packs {packs} = {} ({:.4} B/bp), \
+         {:.2}% of before; {} pack records",
+        before as f64 / bases as f64,
+        own + packs,
+        (own + packs) as f64 / bases as f64,
+        100.0 * (own + packs) as f64 / before as f64,
+        records_bytes
+    );
+    let mut anatomy = crate::index::delta::tests::Anatomy::default();
+    let mut random = rng(0x5e7b);
+    let (mut times, mut windows_read) = (Vec::new(), 0);
+    for (at, (_, path, _)) in shared.packs.iter().enumerate() {
+        let bytes = std::fs::read(path).unwrap();
+        anatomy.add(&bytes);
+        if let Ok(directory) = std::env::var("JAM_PACK_SAVE") {
+            let directory = Path::new(&directory).join("strain-metagenomes");
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join(format!("pack{at:03}")), &bytes).unwrap();
+        }
+        let cluster = ClusterSequence::open(Arc::new(bytes.clone())).unwrap();
+        let mut windows = Vec::new();
+        let mut expected = Vec::new();
+        let mut out = Vec::new();
+        for _ in 0..64 {
+            let slot = random.random_range(0..cluster.entry_count());
+            let length = cluster.slot_len(slot).unwrap();
+            let width = random.random_range(150..2_000).min(length);
+            let start = random.random_range(0..=length - width);
+            cluster
+                .read_slot(slot, start..start + width, &mut out)
+                .unwrap();
+            windows.push((slot, start..start + width));
+            expected.push(out.clone());
+        }
+        let rounds = knob("STRAIN_ROUNDS", 5);
+        times.push(crate::index::delta::tests::read_times(
+            &bytes, &windows, &expected, rounds,
+        ));
+        windows_read += windows.len();
+    }
+    anatomy.print("slot packs");
+    let mean = |pick: fn(&crate::index::delta::tests::ReadTimes) -> f64| {
+        times.iter().map(pick).sum::<f64>() / times.len().max(1) as f64
+    };
+    eprintln!(
+        "reads of {windows_read} windows: open {:.0} ns/pack, cold {:.0} ns, warm {:.0} ns, \
+         exact span {:.0} ns per window; decode {:.0} ns per slice, {:.0} ns per tile",
+        mean(|t| t.open),
+        mean(|t| t.cold),
+        mean(|t| t.warm),
+        mean(|t| t.span),
+        mean(|t| t.slice),
+        mean(|t| t.tile)
+    );
+}

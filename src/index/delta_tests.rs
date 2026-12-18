@@ -2142,3 +2142,69 @@ fn cluster_anatomy() {
         &DeltaOptions::default(),
     );
 }
+
+/// Reads windows of the cluster files in `JAM_PACK_DIR` for `JAM_READ_ROUNDS` rounds, in the
+/// mode `JAM_READ_MODE`: `open` opens from the directory, `cold` reads 64 windows of each on a
+/// fresh open, `warm` reads them again on one open, `span` asks for their exact spans. Run it
+/// under `perf stat` to count the instructions of one read path of one build.
+#[test]
+#[ignore = "benchmark"]
+fn pack_reads() {
+    let directory = std::env::var("JAM_PACK_DIR").unwrap();
+    let rounds: usize = std::env::var("JAM_READ_ROUNDS").map_or(20, |n| n.parse().unwrap());
+    let mode = std::env::var("JAM_READ_MODE").unwrap_or_else(|_| "cold".into());
+    let mut paths: Vec<_> = (std::fs::read_dir(directory).unwrap())
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort();
+    let mut out = Vec::new();
+    let started = std::time::Instant::now();
+    let mut reads = 0u64;
+    for path in paths {
+        let bytes = std::fs::read(&path).unwrap();
+        let source: Arc<dyn ReadAt> = Arc::new(bytes.clone());
+        let stored = u64::from_le_bytes(bytes[20..28].try_into().unwrap()) as usize;
+        let meta = &bytes[..32 + stored];
+        let open = || ClusterSequence::from_meta(source.clone(), meta, ClusterSequence::next_id());
+        let cluster = open().unwrap();
+        let mut random = rng(0x7ead);
+        let windows: Vec<(usize, Range<u64>)> = (0..64)
+            .map(|_| {
+                let slot = random.random_range(0..cluster.entry_count());
+                let length = cluster.slot_len(slot).unwrap();
+                let width = random.random_range(150..2_000).min(length);
+                let start = random.random_range(0..=length - width);
+                (slot, start..start + width)
+            })
+            .collect();
+        for (slot, range) in &windows {
+            cluster.read_slot(*slot, range.clone(), &mut out).unwrap();
+        }
+        for _ in 0..rounds {
+            match mode.as_str() {
+                "open" => {
+                    std::hint::black_box(open().unwrap());
+                }
+                "cold" => {
+                    let fresh = open().unwrap();
+                    for (slot, range) in &windows {
+                        fresh.read_slot(*slot, range.clone(), &mut out).unwrap();
+                    }
+                }
+                "warm" => {
+                    for (slot, range) in &windows {
+                        cluster.read_slot(*slot, range.clone(), &mut out).unwrap();
+                    }
+                }
+                _ => {
+                    for (slot, range) in &windows {
+                        let span = cluster.exact_slot_span(*slot, range.clone()).unwrap();
+                        std::hint::black_box(span);
+                    }
+                }
+            }
+            reads += windows.len() as u64;
+        }
+    }
+    eprintln!("{mode}: {reads} windows in {:?}", started.elapsed());
+}
