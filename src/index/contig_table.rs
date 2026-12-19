@@ -123,13 +123,10 @@ impl ContigTable {
         let block = contig / CONTIG_BLOCK;
         let target = contig % CONTIG_BLOCK;
         let mut cursor = self.block_cursor(block)?;
-        for index in 0..=target {
-            let range = cursor.next()?;
-            if index == target {
-                return Ok(range);
-            }
+        for _ in 0..target {
+            cursor.skip()?;
         }
-        Err(IndexError::format("contig table"))
+        cursor.next()
     }
 
     /// The contig covering entry coordinate `pos` and its entry coordinates, or `None` past the
@@ -346,13 +343,38 @@ struct BlockCursor<'a> {
 }
 
 impl BlockCursor<'_> {
-    fn next(&mut self) -> Result<Range<u64>, IndexError> {
-        let (length, used) = self
+    #[inline(always)]
+    fn next_length(&mut self) -> Result<u64, IndexError> {
+        let rest = self
             .bytes
             .get(self.at..)
-            .and_then(u64::decode_var)
             .ok_or_else(|| IndexError::format("contig table"))?;
+        let (length, used) = match *rest {
+            [b0, ..] if b0 < 0x80 => (u64::from(b0), 1),
+            [b0, b1, ..] if b1 < 0x80 => (u64::from(b0 & 0x7f) | u64::from(b1) << 7, 2),
+            [b0, b1, b2, ..] if b2 < 0x80 => (
+                u64::from(b0 & 0x7f) | u64::from(b1 & 0x7f) << 7 | u64::from(b2) << 14,
+                3,
+            ),
+            _ => u64::decode_var(rest).ok_or_else(|| IndexError::format("contig table"))?,
+        };
         self.at += used;
+        Ok(length)
+    }
+
+    #[inline(always)]
+    fn skip(&mut self) -> Result<(), IndexError> {
+        let length = self.next_length()?;
+        self.pos = self
+            .pos
+            .checked_add(length)
+            .ok_or_else(|| IndexError::format("contig table"))?;
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn next(&mut self) -> Result<Range<u64>, IndexError> {
+        let length = self.next_length()?;
         let start = self.pos;
         let end = start
             .checked_add(length)

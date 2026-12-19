@@ -969,6 +969,7 @@ impl ClusterSequence {
     }
 
     /// The contig names of an entry, in contig order.
+    #[cfg(test)]
     pub(crate) fn contig_names(&self, entry: usize) -> Result<Vec<Vec<u8>>, IndexError> {
         let mut names = Vec::new();
         self.visit_names(entry, |_, name| names.push(name.to_vec()))?;
@@ -977,10 +978,6 @@ impl ClusterSequence {
 
     /// The names of contigs `wanted` of an entry, in the order asked, each with its contig. Only
     /// these names are copied out of the names of the entry.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "`PackedSequence::read_names` takes it up next")
-    )]
     pub(crate) fn contig_names_of(
         &self,
         entry: usize,

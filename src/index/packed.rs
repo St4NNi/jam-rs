@@ -823,21 +823,32 @@ impl PackedSequence {
         parts: impl Iterator<Item = (usize, Range<u64>, Range<u64>)>,
     ) -> MixedReads {
         let mut reads = MixedReads::default();
+        let mut next_local: Option<(usize, u64)> = None;
         for (contig, absolute, bounds) in parts {
+            let inner = absolute.start - bounds.start..absolute.end - bounds.start;
             match mixed.placement.slot(contig) {
                 Some(slot) => {
+                    if let Some((expected, local)) = next_local {
+                        next_local = (expected == contig).then_some((contig + 1, local));
+                    }
                     let Some(&cluster) = mixed.packs.get(slot.pack as usize) else {
                         continue;
                     };
-                    let inner = absolute.start - bounds.start..absolute.end - bounds.start;
                     let requests = reads.slots.entry(cluster).or_default();
                     requests.push((slot.slot as usize, inner));
                 }
                 None => {
-                    let local = self.local_span(contig, absolute);
-                    reads
-                        .frames
-                        .extend(local.and_then(|local| self.stored_range(local)));
+                    let start = match next_local {
+                        Some((expected, local)) if expected == contig => Some(local),
+                        _ => mixed.placement.local_start(&self.table, contig).ok(),
+                    };
+                    if let Some(start) = start {
+                        next_local = Some((contig + 1, start + (bounds.end - bounds.start)));
+                        let local = start + inner.start..start + inner.end;
+                        reads.frames.extend(self.stored_range(local));
+                    } else {
+                        next_local = None;
+                    }
                 }
             }
         }
@@ -877,9 +888,10 @@ impl PackedSequence {
             });
         }
         self.check_header()?;
+        let base = self.local_base(contig, start);
         let ranges = spans.filter_map(|r| {
-            let local = self.local_span(contig, start + r.start..start + r.end)?;
-            self.stored_range(local)
+            let base = base?;
+            self.stored_range(base + r.start..base + r.end)
         });
         Ok(Self {
             source: self.source.clone(),
@@ -974,7 +986,7 @@ impl PackedSequence {
                 continue;
             }
             packed.check_header()?;
-            let local = packed.local_span(contig, absolute);
+            let local = packed.local_span(contig, start, range);
             let Some(stored) = local.and_then(|local| packed.stored_range(local)) else {
                 continue;
             };
@@ -1016,14 +1028,14 @@ impl PackedSequence {
         if self.table.runs_in(absolute.clone()).next().is_some() {
             return None;
         }
-        if self.mixed.is_some() && self.local_span(contig, absolute.clone()).is_none() {
-            let mut bases = Vec::new();
-            self.read_bases(absolute, &mut bases).ok()?;
-            return Some(visit(0, PackedSpan::Cached(packed_blocks(&bases))));
-        }
-        let absolute = self
-            .local_span(contig, absolute.clone())
-            .unwrap_or(absolute);
+        let absolute = match self.local_span(contig, bounds.start, range) {
+            Some(local) => local,
+            None => {
+                let mut bases = Vec::new();
+                self.read_bases(absolute, &mut bases).ok()?;
+                return Some(visit(0, PackedSpan::Cached(packed_blocks(&bases))));
+            }
+        };
         if let Some(member) = &self.cluster {
             // A small entry lends the cached blocks of its whole bases, unpacked once.
             if let Some(whole) = member.cluster.whole_blocks(member.local).ok()? {
@@ -1077,7 +1089,7 @@ impl PackedSequence {
         if self.table.runs_in(absolute.clone()).next().is_some() {
             return Ok(None);
         }
-        let Some(absolute) = self.local_span(contig, absolute) else {
+        let Some(absolute) = self.local_span(contig, bounds.start, range) else {
             return Ok(None);
         };
         self.check_header()?;
@@ -1372,18 +1384,27 @@ impl PackedSequence {
         Ok(())
     }
 
-    /// Frame coordinates of bases `absolute` (entry coordinates) of a contig: the same for a
-    /// packed entry, its own frames for a mixed sample, `None` for a contig in a slot pack.
-    fn local_span(&self, contig: usize, absolute: Range<u64>) -> Option<Range<u64>> {
+    /// Frame start of `contig` starting at `contig_start` (entry coordinates): `contig_start`
+    /// for a packed entry, its own-frame start for a mixed sample, `None` in a slot pack.
+    fn local_base(&self, contig: usize, contig_start: u64) -> Option<u64> {
         let Some(mixed) = &self.mixed else {
-            return Some(absolute);
+            return Some(contig_start);
         };
         if mixed.placement.slot(contig).is_some() {
             return None;
         }
-        let bounds = self.contig_range(contig).ok()?;
-        let start = mixed.placement.local_start(&self.table, contig).ok()?;
-        Some(start + absolute.start - bounds.start..start + absolute.end - bounds.start)
+        mixed.placement.local_start(&self.table, contig).ok()
+    }
+
+    /// Frame coordinates of bases `range` (contig coordinates) of `contig` at `contig_start`.
+    fn local_span(
+        &self,
+        contig: usize,
+        contig_start: u64,
+        range: Range<u64>,
+    ) -> Option<Range<u64>> {
+        let base = self.local_base(contig, contig_start)?;
+        Some(base + range.start..base + range.end)
     }
 
     fn bases_at(&self) -> u64 {
@@ -1427,9 +1448,8 @@ impl PackedSequence {
             self.contig_range(last as usize)?;
         }
         if let Some(member) = &self.cluster {
-            let names = member.cluster.contig_names(member.local)?;
-            let named = |contig: u32| (contig, names[contig as usize].clone());
-            return Ok(wanted.into_iter().map(named).collect());
+            let names = member.cluster.contig_names_of(member.local, &wanted)?;
+            return Ok(names.into_iter().collect());
         }
         let names = self.check_header()?;
         let ends = &names.ends;
