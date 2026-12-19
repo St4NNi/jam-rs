@@ -484,3 +484,51 @@ fn selective_reuse_parity() {
         assert_eq!(counts.busy, 0, "{counts:?}");
     }
 }
+
+/// Many distinct inputs with empty results, as a short query claims by copy keys, never hold
+/// more than the reuse budget: each kept class charges what its input, reach and result hold.
+#[test]
+fn empty_results_bounded() {
+    use super::reuse::{ClaimKind, ContigInput, CopyInput, ExactReuse, Reused};
+    use crate::align::Interval;
+    let budget = 64 << 10;
+    let reuse = ExactReuse::new(budget);
+    let keyed = |cluster: u64| {
+        ContigInput::keyed(CopyInput {
+            spans: std::iter::once(0..100).collect(),
+            at_end: vec![false],
+            key: crate::index::ExactKey {
+                cluster,
+                copies: Vec::new(),
+            },
+        })
+    };
+    let empty = || Reused {
+        prepare_work: Default::default(),
+        reach: Some(Vec::<Interval>::with_capacity(16)),
+        prepared_bytes: 0,
+        fragments: Vec::new(),
+        finish_work: Default::default(),
+        needed: 0,
+    };
+    for cluster in 0..10_000 {
+        match reuse.claim(keyed(cluster)).kind {
+            ClaimKind::Lead(lead) => lead.fill(empty()),
+            ClaimKind::Own => {}
+            _ => panic!("distinct inputs share no class"),
+        }
+        assert!(reuse.held_bytes() <= budget);
+    }
+    let kept = (0..10_000)
+        .filter(|&cluster| matches!(reuse.claim(keyed(cluster)).kind, ClaimKind::Hit(_)))
+        .count();
+    // The least that a kept class holds: its input, its spans, its result and its reach.
+    let least = size_of::<ContigInput>()
+        + size_of::<Range<u64>>()
+        + size_of::<Reused>()
+        + 16 * size_of::<Interval>();
+    assert!(
+        kept > 0 && kept * least <= budget,
+        "{kept} classes of {least} bytes"
+    );
+}

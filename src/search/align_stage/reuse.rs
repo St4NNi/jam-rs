@@ -14,10 +14,9 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-/// The complete input of one contig of an entry that its alignment depends on within one
-/// search, which fixes the query, settings and rule: the merged window spans, whether each ends
-/// at the contig end, and the window bases as read, ambiguity bytes included. A keyed input
-/// holds no bases but the cluster reference bases they copy, which fix them as well.
+/// The complete input that aligning one contig depends on within a search: merged window spans,
+/// whether each ends at the contig end, and the bases as read, ambiguity bytes included; a keyed
+/// input holds no bases but the cluster reference bases that fix them.
 #[derive(Debug, Eq, Hash, PartialEq)]
 pub(super) struct ContigInput {
     pub spans: Vec<Range<u64>>,
@@ -43,10 +42,29 @@ impl ContigInput {
         self.bases.get(at).map(Vec::as_slice)
     }
 
+    /// Bytes charged for keeping the input: the capacity of its vectors, of the bases of each
+    /// window and of its copy key.
     fn bytes(&self) -> usize {
         let copied = (self.copied.as_ref()).map_or(0, |key| capacity_bytes(&key.copies));
-        self.bases.iter().map(Vec::len).sum::<usize>() + 32 * self.spans.len() + copied
+        let bases = self.bases.iter().map(Vec::capacity).sum::<usize>();
+        let vectors = capacity_bytes(&self.spans) + capacity_bytes(&self.at_end);
+        vectors + capacity_bytes(&self.bases) + bases + copied
     }
+}
+
+/// Bytes charged for a class besides its input bytes: the shared allocation of the input, its
+/// place in a list of classes, which holds four at first, and five slots of the class map.
+const CLASS_BYTES: usize = ARC_BYTES
+    + size_of::<ContigInput>()
+    + 4 * size_of::<Class>()
+    + 5 * (size_of::<(u64, Vec<Class>)>() + 1);
+
+/// Bytes of the counts beside the value of an `Arc`.
+const ARC_BYTES: usize = 2 * size_of::<usize>();
+
+/// Bytes charged for a class of `input`.
+fn class_bytes(input: &ContigInput) -> usize {
+    CLASS_BYTES + input.bytes()
 }
 
 /// What fixes the input of a contig without its bases: its merged window spans, whether each
@@ -84,6 +102,17 @@ pub(super) struct Reused {
 }
 
 impl Reused {
+    /// Bytes charged for keeping the result: its shared allocation, the capacity of its reach
+    /// and of its list of fragments, and what each fragment holds.
+    fn bytes(&self) -> usize {
+        let reach = self.reach.as_ref().map_or(0, capacity_bytes);
+        let fragments: usize = (self.fragments.iter())
+            .map(super::place::fragment_bytes)
+            .sum();
+        let spare = self.fragments.capacity() - self.fragments.len();
+        ARC_BYTES + size_of::<Self>() + reach + fragments + spare * size_of::<Fragment>()
+    }
+
     /// The fragments on contig `contig` of the entry that takes them.
     pub fn fragments_on(&self, contig: u32) -> Vec<Fragment> {
         let mut fragments = self.fragments.clone();
@@ -178,6 +207,12 @@ impl ExactReuse {
     /// Whether contigs claim only by copy keys found without a read past local or decoded bytes.
     pub(crate) fn is_selective(&self) -> bool {
         self.selective
+    }
+
+    /// The bytes that the classes and copy keys hold.
+    #[cfg(test)]
+    pub(super) fn held_bytes(&self) -> usize {
+        self.held.load(Ordering::Relaxed)
     }
 
     pub(crate) fn counts(&self) -> ReuseCounts {
@@ -293,11 +328,11 @@ impl ExactReuse {
         let (kind, class) = match found {
             Some((class, Some(done))) => (ClaimKind::Hit(done), Some(class)),
             Some((class, None)) => (ClaimKind::Busy, Some(class)),
-            None if self.held.load(Ordering::Relaxed) + input.bytes() > self.budget => {
+            None if self.held.load(Ordering::Relaxed) + class_bytes(&input) > self.budget => {
                 (ClaimKind::Own, None)
             }
             None => {
-                self.held.fetch_add(input.bytes(), Ordering::Relaxed);
+                self.held.fetch_add(class_bytes(&input), Ordering::Relaxed);
                 let class = Class {
                     input: input.clone(),
                     done: None,
@@ -344,7 +379,7 @@ impl ExactReuse {
         if list.is_empty() {
             classes.remove(&key);
         }
-        let mut freed = input.bytes();
+        let mut freed = class_bytes(input);
         let mut copies = lock(&self.copies);
         for hash in class.copies {
             let found = copies.find_entry(hash, |learned| {
@@ -407,11 +442,7 @@ pub(super) struct Lead<'r> {
 impl Lead<'_> {
     /// Keeps the result of a closed contig for its class, within the budget.
     pub fn fill(mut self, reused: Reused) {
-        let bytes: usize = reused
-            .fragments
-            .iter()
-            .map(super::place::fragment_bytes)
-            .sum();
+        let bytes = reused.bytes();
         let reuse = self.reuse;
         let mut classes = lock(&reuse.classes);
         let fits = reuse.held.load(Ordering::Relaxed) + bytes <= reuse.budget;
@@ -565,7 +596,7 @@ mod tests {
         let busy = reuse.claim_copy(copy(8), None, || Some(input(b"ACGT")));
         assert!(matches!(busy.kind, ClaimKind::Busy));
         assert!(reuse.knows(&copy(7)) && reuse.knows(&copy(8)));
-        let bytes = input(b"ACGT").bytes() + 2 * copy(7).bytes();
+        let bytes = class_bytes(&input(b"ACGT")) + 2 * copy(7).bytes();
         assert_eq!(reuse.held.load(Ordering::Relaxed), bytes);
         drop((busy, lead));
         assert!(lock(&reuse.copies).is_empty() && lock(&reuse.classes).is_empty());
@@ -577,21 +608,21 @@ mod tests {
     /// a key not kept still claims its class by the bases.
     #[test]
     fn keys_within_budget() {
-        let budget = input(b"ACGT").bytes() + 3 * copy(0).bytes();
+        let budget = class_bytes(&input(b"ACGT")) + reused().bytes() + 3 * copy(0).bytes();
         let reuse = ExactReuse::new(budget);
         let read = || Some(input(b"ACGT"));
         let ClaimKind::Lead(lead) = reuse.claim_copy(copy(0), None, read).kind else {
             panic!("the first claim leads");
         };
+        lead.fill(reused());
         for cluster in 1..100 {
             let claim = reuse.claim_copy(copy(cluster), None, read);
-            assert!(matches!(claim.kind, ClaimKind::Busy));
+            assert!(matches!(claim.kind, ClaimKind::Hit(_)));
             assert!(reuse.held.load(Ordering::Relaxed) <= budget);
         }
         assert_eq!(lock(&reuse.copies).len(), 3);
         assert_eq!(reuse.held.load(Ordering::Relaxed), budget);
         assert!(reuse.knows(&copy(2)) && !reuse.knows(&copy(3)));
-        lead.fill(reused());
         let late = reuse.claim_copy(copy(50), None, read);
         assert!(matches!(late.kind, ClaimKind::Hit(_)));
     }
