@@ -5,7 +5,7 @@
 
 use super::IndexError;
 use super::contig_table::ContigTable;
-use super::delta::ClusterSequence;
+use super::delta::{ClusterSequence, DecodedCache};
 use super::manifest::{
     ClusterRecord, ClusterRef, EntryRecord, Manifest, MixedRecord, SequenceRecord, sha256_hex,
 };
@@ -16,8 +16,8 @@ use super::placement::Placement;
 use super::plan::Plan;
 #[cfg(test)]
 use super::seed_file::HEADER_BYTES;
-use super::seed_file::{SeedFile, check_parameters};
-use super::sequence_file::{cluster_from_meta, open_cluster, open_cluster_id};
+use super::seed_file::{POSTING_LIMIT, PostingRoom, SeedFile, WeakPostingSlot, check_parameters};
+use super::sequence_file::{cluster_meta_in, open_cluster_in};
 use super::sources::{IndexHead, Location, SeedLoad, ShardFiles, ShardOptions};
 use crate::storage::{
     Checked, ReadAt, ReadCost, S3Object, SliceSource, hint_kept_ranges, lock, will_need_ranges,
@@ -43,36 +43,65 @@ pub struct ContigTables {
     /// Raises in progress.
     raising: Arc<AtomicUsize>,
     pages: std::sync::Mutex<Vec<super::seed_file::PageCache>>,
+    /// Weak handles to each shard's posting cache so pauses and resizes drop them at once.
+    postings: std::sync::Mutex<Vec<WeakPostingSlot>>,
+    /// Shared byte room for decoded posting blocks of all shards opened with these tables.
+    postings_room: Arc<PostingRoom>,
     /// Shards opened with the tables so far, which number them.
     shards: AtomicU64,
     /// The open cluster and slot pack directories of all these shards, within `pool_bytes`.
     packs: Arc<PackPool>,
+    /// Decoded cluster blocks shared by all shards opened with these tables.
+    decoded: Arc<DecodedCache>,
 }
 
 impl ContigTables {
     /// Tables that hold at most `bytes` bytes together, beside a pool of open directories that
     /// grows with them.
     pub fn new(bytes: usize) -> Self {
-        Self::with_pool(bytes, pool_bytes(bytes))
+        Self::with_caches(
+            bytes,
+            pool_bytes(bytes),
+            super::delta::CACHE_BYTES,
+            POSTING_LIMIT,
+        )
     }
 
-    /// Tables, open directories and decoded cluster blocks within one budget of `total` bytes,
-    /// as `Shares::of` splits it.
+    /// Tables, open directories, decoded cluster blocks and posting blocks within one budget of
+    /// `total` bytes, as `Shares::of` splits it.
     pub fn joint(total: usize) -> Self {
         let shares = Shares::of(total);
-        super::delta::set_decoded_bytes(shares.decoded);
-        Self::with_pool(shares.tables, shares.packs)
+        Self::with_caches(
+            shares.tables,
+            shares.packs,
+            shares.decoded,
+            shares.postings as u64,
+        )
     }
 
-    fn with_pool(bytes: usize, pool: usize) -> Self {
+    fn with_caches(bytes: usize, pool: usize, decoded: usize, postings: u64) -> Self {
         Self {
             tables: RwLock::new(table_cache(bytes)),
             bytes: AtomicUsize::new(bytes),
             raising: Arc::default(),
             pages: std::sync::Mutex::default(),
+            postings: std::sync::Mutex::default(),
+            postings_room: Arc::new(PostingRoom::new(postings)),
             shards: AtomicU64::new(0),
             packs: Arc::new(PackPool::new(pool)),
+            decoded: DecodedCache::new(decoded),
         }
+    }
+
+    fn clear_postings(&self) {
+        let mut slots = crate::storage::lock(&self.postings);
+        slots.retain(|(weak, blocks)| match weak.upgrade() {
+            Some(slot) => {
+                SeedFile::clear_posting_slot(&slot, *blocks);
+                true
+            }
+            None => false,
+        });
     }
 
     /// The number of the next shard opened with the tables, which keys its tables.
@@ -80,7 +109,8 @@ impl ContigTables {
         self.shards.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Empties the tables and open packs, so their memory is free, and keeps none until `resume`.
+    /// Empties the tables, posting caches and open packs, so their memory is free, and keeps
+    /// none until `resume`.
     fn pause(&self) {
         self.raising.fetch_add(1, Ordering::SeqCst);
         for cache in crate::storage::lock(&self.pages).iter() {
@@ -88,6 +118,7 @@ impl ContigTables {
             let mut active = crate::storage::lock(cache);
             *active = super::seed_file::page_cache(active.capacity());
         }
+        self.clear_postings();
         let empty = table_cache(self.bytes());
         drop(std::mem::replace(&mut *write(&self.tables), empty));
         self.packs.pause();
@@ -126,7 +157,9 @@ impl ContigTables {
         let shares = Shares::of(total);
         self.resize(shares.tables);
         self.packs.resize(shares.packs);
-        super::delta::set_decoded_bytes(shares.decoded);
+        self.decoded.set_bytes(shares.decoded);
+        self.postings_room.set_limit(shares.postings as u64);
+        self.clear_postings();
     }
 
     /// The bytes that the kept tables take.
@@ -220,27 +253,31 @@ fn pool_bytes(bytes: usize) -> usize {
 /// each sample opens its packs again. A budget below twice this halves between the two.
 pub(crate) const READER_FLOOR: usize = 32 << 20;
 
-/// One budget split among contig tables, open directories and decoded cluster blocks.
+/// One budget split among contig tables, open directories, decoded blocks and posting blocks.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Shares {
     pub tables: usize,
     pub packs: usize,
     pub decoded: usize,
+    pub postings: usize,
 }
 
 impl Shares {
-    /// The shares of `total` bytes: decoded blocks a quarter, at most the default cache, open
-    /// directories a third or up to half of `PACK_BYTES`, each at least `READER_FLOOR` or half of
-    /// `total`, and the tables the rest. All shares together never pass `total`.
+    /// The shares of `total` bytes: decoded blocks a quarter up to the default cache, open
+    /// directories a third or half of `PACK_BYTES`, each at least `READER_FLOOR` or half of
+    /// `total`, postings a quarter of the rest up to `POSTING_LIMIT`, and the tables the rest.
     pub(crate) fn of(total: usize) -> Self {
         let floor = READER_FLOOR.min(total / 2);
         let decoded = (total / 4).clamp(floor, super::delta::CACHE_BYTES);
         let packs = (total / 3).max(total.min(PACK_BYTES) / 2);
         let packs = packs.max(floor);
+        let rest = total.saturating_sub(decoded + packs);
+        let postings = (rest / 4).min(POSTING_LIMIT as usize);
         Self {
-            tables: total.saturating_sub(decoded + packs),
+            tables: rest - postings,
             packs,
             decoded,
+            postings,
         }
     }
 }
@@ -404,16 +441,15 @@ impl PackSlot {
 }
 
 /// Opens the cluster of `record` in its sequence file `file` under `id`, or under a fresh id at
-/// its first open.
+/// its first open, storing decoded blocks in `decoded`.
 fn open_slot(
     file: Arc<dyn ReadAt>,
     record: &ClusterRecord,
     id: Option<u64>,
+    decoded: Arc<DecodedCache>,
 ) -> Result<ClusterSequence, IndexError> {
-    match id {
-        Some(id) => open_cluster_id(file, record, id),
-        None => open_cluster(file, record),
-    }
+    let id = id.unwrap_or_else(ClusterSequence::next_id);
+    open_cluster_in(file, record, id, decoded)
 }
 
 /// The slot packs that the mixed samples of a shard name, opened on use and kept in the pool of
@@ -422,12 +458,18 @@ pub(crate) struct SlotPacks {
     clusters: Arc<[PackSlot]>,
     sources: Vec<OnceLock<Arc<dyn ReadAt>>>,
     pool: Arc<PackPool>,
+    decoded: Arc<DecodedCache>,
 }
 
 impl SlotPacks {
     /// The packs of the mixed samples of `manifest` among its `clusters`, kept in `pool`; none
     /// without mixed samples.
-    fn new(manifest: &Manifest, clusters: &Arc<[PackSlot]>, pool: &Arc<PackPool>) -> Option<Self> {
+    fn new(
+        manifest: &Manifest,
+        clusters: &Arc<[PackSlot]>,
+        pool: &Arc<PackPool>,
+        decoded: &Arc<DecodedCache>,
+    ) -> Option<Self> {
         let named = (manifest.entries.iter()).filter_map(|entry| entry.mixed.as_deref());
         let mut packs = named.flat_map(|mixed| &mixed.packs).peekable();
         packs.peek()?;
@@ -436,6 +478,7 @@ impl SlotPacks {
             clusters: clusters.clone(),
             sources: sources.collect(),
             pool: pool.clone(),
+            decoded: decoded.clone(),
         })
     }
 
@@ -490,7 +533,7 @@ impl SlotPacks {
                     will_need_ranges(source.as_ref(), &mut ranges);
                     batch.par_iter().for_each(|slot| {
                         let _ = slot.get_or_open(&self.pool, |record, id| {
-                            open_slot_pack(source.clone(), record, id)
+                            open_slot_pack(source.clone(), record, id, self.decoded.clone())
                         });
                     });
                 }
@@ -513,7 +556,13 @@ impl SlotPacks {
                 batch.par_iter().zip(metas).for_each(|(slot, meta)| {
                     let _ = slot.get_or_open(&self.pool, |record, id| {
                         let id = id.unwrap_or_else(ClusterSequence::next_id);
-                        let pack = cluster_from_meta(source.clone(), record, &meta, id)?;
+                        let pack = cluster_meta_in(
+                            source.clone(),
+                            record,
+                            &meta,
+                            id,
+                            self.decoded.clone(),
+                        )?;
                         pack.slot_pack().then_some(pack).ok_or_else(wrong)
                     });
                 });
@@ -531,8 +580,9 @@ fn open_slot_pack(
     file: Arc<dyn ReadAt>,
     record: &ClusterRecord,
     id: Option<u64>,
+    decoded: Arc<DecodedCache>,
 ) -> Result<ClusterSequence, IndexError> {
-    let pack = open_slot(file, record, id)?;
+    let pack = open_slot(file, record, id, decoded)?;
     (pack.slot_pack().then_some(pack))
         .ok_or_else(|| IndexError::format("the manifest names no such slot pack"))
 }
@@ -542,7 +592,12 @@ impl PackOpener for SlotPacks {
         let wrong = || IndexError::format("the manifest names no such slot pack");
         self.slot(cluster)?.get_or_open(&self.pool, |record, id| {
             let source = (self.sources.get(record.file)).and_then(OnceLock::get);
-            open_slot_pack(source.ok_or_else(wrong)?.clone(), record, id)
+            open_slot_pack(
+                source.ok_or_else(wrong)?.clone(),
+                record,
+                id,
+                self.decoded.clone(),
+            )
         })
     }
 
@@ -601,8 +656,10 @@ pub struct ShardStats {
     pub seed_locations: u64,
     /// Bytes of the sketch part of the seeds file.
     pub sketch_bytes: u64,
-    /// Bytes of the locator part of the seeds file, 0 without it.
+    /// Bytes of the locator part of the seeds file, 0 without it (includes `posting_bytes`).
     pub locator_bytes: u64,
+    /// Bytes of the shared posting table (section 9), a part of `locator_bytes`.
+    pub posting_bytes: u64,
     /// Bytes of the sequences of all entries: packed sequences and clusters.
     pub packed_bytes: u64,
     /// Clusters that store entries, slot packs included, and the entries that whole clusters
@@ -649,6 +706,8 @@ pub struct Shard {
     clusters: Arc<[PackSlot]>,
     /// The open directories that this shard keeps with others.
     pool: Arc<PackPool>,
+    /// The decoded cluster blocks that this shard keeps with others.
+    decoded: Arc<DecodedCache>,
     /// The slot packs of the mixed samples, if there are any.
     packs: Option<Arc<SlotPacks>>,
 }
@@ -747,7 +806,13 @@ impl Shard {
             verified[index] = Some((0..count).map(|_| AtomicU16::new(0)).collect());
         }
         let pool = (options.tables.as_ref()).map_or_else(PackPool::shared, |t| t.packs.clone());
-        let packs = SlotPacks::new(manifest, &clusters, &pool).map(Arc::new);
+        let decoded =
+            (options.tables.as_ref()).map_or_else(DecodedCache::shared, |t| t.decoded.clone());
+        if let Some(tables) = &options.tables {
+            let slot = seeds.use_posting_room(tables.postings_room.clone(), tables.raising.clone());
+            crate::storage::lock(&tables.postings).push(slot);
+        }
+        let packs = SlotPacks::new(manifest, &clusters, &pool, &decoded).map(Arc::new);
         Ok(Self {
             verified,
             files,
@@ -759,6 +824,7 @@ impl Shard {
             number: (options.tables.as_ref()).map_or(0, |tables| tables.shard_number()),
             clusters,
             pool,
+            decoded,
             packs,
         })
     }
@@ -1378,6 +1444,7 @@ impl Shard {
             seed_locations: self.manifest().seed_locations,
             sketch_bytes: part_bytes(Some(&self.manifest().sketch_part)),
             locator_bytes: part_bytes(self.manifest().locator_part.as_ref()),
+            posting_bytes: self.seed_file().posting_section_bytes(),
             packed_bytes: (entries.iter().filter_map(EntryRecord::stored))
                 .map(|sequence| sequence.meta_bytes + sequence.bytes)
                 .sum::<u64>()
@@ -1422,7 +1489,12 @@ impl Shard {
         let slot = (self.clusters.get(index as usize))
             .ok_or_else(|| IndexError::format("the manifest names no such cluster"))?;
         slot.get_or_open(&self.pool, |record, id| {
-            open_slot(self.files.sequence(record.file)?, record, id)
+            open_slot(
+                self.files.sequence(record.file)?,
+                record,
+                id,
+                self.decoded.clone(),
+            )
         })
     }
 
@@ -1643,7 +1715,7 @@ mod tests {
             while asked.load(Ordering::SeqCst) < THREADS {
                 std::thread::yield_now();
             }
-            open_slot(flaky.clone(), record, id)
+            open_slot(flaky.clone(), record, id, DecodedCache::shared())
         };
         asked.store(THREADS, Ordering::SeqCst);
         assert!(slot.get_or_open(&pool, open).is_err());
@@ -1681,7 +1753,7 @@ mod tests {
         let opened = AtomicUsize::new(0);
         let open = |record: &ClusterRecord, id| {
             opened.fetch_add(1, Ordering::SeqCst);
-            open_slot(file.clone(), record, id)
+            open_slot(file.clone(), record, id, DecodedCache::shared())
         };
         let held = slot.get_or_open(&none, open).unwrap();
         assert_eq!(none.usage(), 0);
@@ -2063,7 +2135,12 @@ mod tests {
         let mut out = Vec::new();
         for budget in [1, PACK_BYTES] {
             shard.pool = Arc::new(PackPool::new(budget));
-            let packs = SlotPacks::new(shard.manifest(), &shard.clusters, &shard.pool);
+            let packs = SlotPacks::new(
+                shard.manifest(),
+                &shard.clusters,
+                &shard.pool,
+                &shard.decoded,
+            );
             shard.packs = packs.map(Arc::new);
             for (id, record) in shard.manifest().entries.iter().enumerate() {
                 let input: usize = record.name.strip_prefix("entry").unwrap().parse().unwrap();
@@ -2312,7 +2389,8 @@ mod tests {
             reads: AtomicUsize::new(0),
         });
         let pool = Arc::new(PackPool::new(PACK_BYTES));
-        let packs = SlotPacks::new(shard.manifest(), &shard.clusters, &pool).unwrap();
+        let packs =
+            SlotPacks::new(shard.manifest(), &shard.clusters, &pool, &shard.decoded).unwrap();
         let source: Arc<dyn ReadAt> = advised.clone();
         assert!(packs.sources[record.file].set(source).is_ok());
         std::thread::scope(|scope| {
@@ -2430,7 +2508,12 @@ mod tests {
         for (at, shard) in plain.iter().enumerate() {
             let pool = PackPool::new(PACK_BYTES);
             let cluster = shard.clusters[0].get_or_open(&pool, |record, id| {
-                open_slot(shard.files.sequence(record.file)?, record, id)
+                open_slot(
+                    shard.files.sequence(record.file)?,
+                    record,
+                    id,
+                    shard.decoded.clone(),
+                )
             });
             read_all(shard, at, &mut out);
             weights.push(pool.usage());
@@ -2529,7 +2612,7 @@ mod tests {
         for total in [64 * mib, 100 * mib, 256 * mib, gib, 1_600 * mib, 16 * gib] {
             let shares = Shares::of(total);
             assert!(
-                shares.tables + shares.packs + shares.decoded <= total,
+                shares.tables + shares.packs + shares.decoded + shares.postings <= total,
                 "{total}"
             );
             assert!(shares.packs >= READER_FLOOR && shares.decoded >= READER_FLOOR);
@@ -2537,34 +2620,45 @@ mod tests {
         let sixteen = Shares::of(1_600 * mib);
         assert!(sixteen.packs >= 2 * 1_200 * (200 << 10), "{sixteen:?}");
         assert_eq!(sixteen.decoded, crate::index::delta::CACHE_BYTES);
-        // Decoded blocks keep their default share at both sizes, so no other test sees less.
         let tables = ContigTables::joint(16 * gib);
-        let large = (tables.bytes(), tables.packs.bytes());
+        let large = (
+            tables.bytes(),
+            tables.packs.bytes(),
+            tables.postings_room.limit(),
+        );
         tables.share(gib);
         let small = Shares::of(gib);
         assert_eq!(
-            (tables.bytes(), tables.packs.bytes()),
-            (small.tables, small.packs)
+            (
+                tables.bytes(),
+                tables.packs.bytes(),
+                tables.postings_room.limit()
+            ),
+            (small.tables, small.packs, small.postings as u64)
         );
-        assert!(small.tables < large.0 && small.packs < large.1);
+        assert!(
+            small.tables < large.0 && small.packs < large.1 && (small.postings as u64) < large.2
+        );
         assert_eq!(read(&tables.tables).budget, small.tables);
     }
 
     /// A budget below both floors grants no floor beyond itself: none at zero, and below
-    /// 64 MiB the two readers halve it and the tables get nothing.
+    /// 64 MiB the two readers halve it and the tables and postings get nothing.
     #[test]
     fn small_budget_fits() {
         let zero = Shares {
             tables: 0,
             packs: 0,
             decoded: 0,
+            postings: 0,
         };
         assert_eq!(Shares::of(0), zero);
         for total in [1, 2, 3, 4_097, 1 << 20, 40 << 20, 2 * READER_FLOOR - 1] {
             let shares = Shares::of(total);
-            let sum = shares.tables + shares.packs + shares.decoded;
+            let sum = shares.tables + shares.packs + shares.decoded + shares.postings;
             assert!(sum <= total, "{total} {shares:?}");
             assert_eq!((shares.packs, shares.decoded), (total / 2, total / 2));
+            assert_eq!((shares.tables, shares.postings), (total % 2, 0));
         }
         let even = Shares::of(2 * READER_FLOOR);
         assert_eq!((even.packs, even.decoded), (READER_FLOOR, READER_FLOOR));

@@ -170,8 +170,8 @@ impl ShardStorage {
         self.budget.map_or(0, |budget| budget.memory)
     }
 
-    /// Sets the bytes that the contig tables, open pack directories and decoded cluster blocks
-    /// of all shards may hold together; below 64 MiB the two readers keep 32 MiB each.
+    /// Sets the bytes that the contig tables, open pack directories, decoded cluster blocks and
+    /// posting blocks of all shards may hold together; below 64 MiB the two readers halve it.
     pub(super) fn set_tables_bytes(&self, bytes: u64) {
         self.tables
             .share(usize::try_from(bytes).unwrap_or(usize::MAX));

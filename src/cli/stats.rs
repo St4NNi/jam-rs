@@ -68,6 +68,7 @@ fn table(record: &StatsRecord) -> String {
         ("seed locations", record.stats.seed_locations.to_string()),
         ("sketch bytes", record.stats.sketch_bytes.to_string()),
         ("locator bytes", record.stats.locator_bytes.to_string()),
+        ("posting bytes", record.stats.posting_bytes.to_string()),
         ("packed bytes", record.stats.packed_bytes.to_string()),
         ("clusters", record.stats.clusters.to_string()),
         (

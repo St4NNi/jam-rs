@@ -488,6 +488,8 @@ pub(crate) struct ClusterSequence {
     literals: LiteralTable,
     /// The key of this open cluster in the decoded cache.
     id: u64,
+    /// Decoded block cache shared by the reader that opened this cluster.
+    decoded: Arc<DecodedCache>,
     /// The blocks that some thread reads and decodes now.
     flights: Mutex<FastMap<Block, Flight>>,
 }
@@ -685,10 +687,21 @@ impl ClusterSequence {
 
     /// Opens a cluster file whose header and directory take its first `meta_bytes`, as its
     /// record says, in one read, under a caller-chosen cache key, so a reopen reuses cached tiles.
+    #[cfg(test)]
     pub(crate) fn open_with_id(
         source: Arc<dyn ReadAt>,
         meta_bytes: u64,
         id: u64,
+    ) -> Result<Self, IndexError> {
+        Self::open_in(source, meta_bytes, id, DecodedCache::shared())
+    }
+
+    /// As `open_with_id`, storing decoded blocks in `decoded`.
+    pub(crate) fn open_in(
+        source: Arc<dyn ReadAt>,
+        meta_bytes: u64,
+        id: u64,
+        decoded: Arc<DecodedCache>,
     ) -> Result<Self, IndexError> {
         let stored = meta_bytes
             .checked_sub(HEADER_BYTES)
@@ -698,15 +711,27 @@ impl ClusterSequence {
         }
         let mut meta = vec![0u8; meta_bytes as usize];
         source.read_exact_at(0, &mut meta)?;
-        Self::from_meta(source, &meta, id)
+        Self::from_meta_in(source, &meta, id, decoded)
     }
 
     /// Opens a cluster file from `meta`, its header and directory block read already: checks the
     /// header, that the block takes all of `meta`, its CRC-32, the directory and the layout.
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn from_meta(
         source: Arc<dyn ReadAt>,
         meta: &[u8],
         id: u64,
+    ) -> Result<Self, IndexError> {
+        Self::from_meta_in(source, meta, id, DecodedCache::shared())
+    }
+
+    /// As `from_meta`, storing decoded blocks in `decoded`.
+    pub(crate) fn from_meta_in(
+        source: Arc<dyn ReadAt>,
+        meta: &[u8],
+        id: u64,
+        decoded: Arc<DecodedCache>,
     ) -> Result<Self, IndexError> {
         let wrong = layout_wrong;
         let (header, block) = (meta.split_at_checked(HEADER_BYTES as usize)).ok_or_else(wrong)?;
@@ -720,7 +745,7 @@ impl ClusterSequence {
             return Err(wrong());
         }
         let directory = decode_block(block, BLOCK_LIMIT)?;
-        Self::layout(source, Values(&directory), body_at, id)
+        Self::layout(source, Values(&directory), body_at, id, decoded)
     }
 
     /// Reads the `Directory` in `values` and places every stored block after `body_at`: each
@@ -731,6 +756,7 @@ impl ClusterSequence {
         mut values: Values<'_>,
         body_at: u64,
         id: u64,
+        decoded: Arc<DecodedCache>,
     ) -> Result<Self, IndexError> {
         let wrong = layout_wrong;
         let options = DeltaOptions {
@@ -864,6 +890,7 @@ impl ClusterSequence {
             slices,
             literals,
             id,
+            decoded,
             flights: Mutex::default(),
         })
     }
@@ -1012,7 +1039,7 @@ impl ClusterSequence {
         }
         // Only entries up to `WHOLE_BASES` are ever cached whole.
         let whole = (bases <= WHOLE_BASES)
-            .then(|| decoded_cache().get(&(self.id, Block::Whole(slot))))
+            .then(|| self.decoded.get().get(&(self.id, Block::Whole(slot))))
             .flatten();
         if let Some(whole) = whole
             && let Decoded::Whole(blocks) = whole.value()
@@ -1034,7 +1061,7 @@ impl ClusterSequence {
         if bases > WHOLE_BASES {
             return Ok(None);
         }
-        let (cache, key) = (decoded_cache(), (self.id, Block::Whole(entry)));
+        let (cache, key) = (self.decoded.get(), (self.id, Block::Whole(entry)));
         if let Some(whole) = cache.get(&key)
             && let Decoded::Whole(blocks) = whole.value()
         {
@@ -1209,7 +1236,11 @@ impl ClusterSequence {
             0 => Some(range.start / self.tile),
             _ => (self.index.list(slot, range.start / INDEX_BASES).first()).map(|&t| u64::from(t)),
         };
-        let decoded = |t: u64| decoded_cache().contains(&(self.id, Block::Rep(t as usize)));
+        let decoded = |t: u64| {
+            self.decoded
+                .get()
+                .contains(&(self.id, Block::Rep(t as usize)))
+        };
         if !first.is_some_and(decoded) {
             return Ok(None);
         }
@@ -1220,7 +1251,7 @@ impl ClusterSequence {
         if span.reverse || span.end <= span.start || (span.end - 1) / self.tile != t {
             return Ok(None);
         }
-        let cached = decoded_cache().get(&(self.id, Block::Rep(t as usize)));
+        let cached = self.decoded.get().get(&(self.id, Block::Rep(t as usize)));
         let Some(Decoded::Tile(tile)) = cached.as_ref().map(|entry| entry.value()) else {
             return Ok(None);
         };
@@ -1248,7 +1279,7 @@ impl ClusterSequence {
     /// tile's slices lie together. Hints pad their windows, so ranges are cut at the entry end.
     pub(crate) fn plan_reads(&self, requests: &[(usize, Range<u64>)]) -> Vec<Range<u64>> {
         let mut blocks = Vec::new();
-        let cache = decoded_cache();
+        let cache = self.decoded.get();
         for (entry, range) in requests {
             let Some(&bases) = self.lengths.get(*entry) else {
                 continue;
@@ -1383,7 +1414,7 @@ impl ClusterSequence {
 
     /// The decoded blocks that the cache holds, `None` for the others.
     fn cached(&self, blocks: &[Block]) -> Vec<Option<Decoded>> {
-        let cache = decoded_cache();
+        let cache = self.decoded.get();
         (blocks.iter())
             .map(|block| cache.get(&(self.id, *block)).map(|e| e.value().clone()))
             .collect()
@@ -1404,7 +1435,7 @@ impl ClusterSequence {
         if missing.is_empty() {
             return Ok(());
         }
-        let cache = decoded_cache();
+        let cache = self.decoded.get();
         let mut claim = Claim {
             cluster: self,
             blocks: Vec::new(),
@@ -1595,29 +1626,46 @@ enum Part {
     Literal(usize),
 }
 
-/// The decoded blocks of all open clusters, built on first use with `DECODED_BYTES`.
-static DECODED: OnceLock<foyer::Cache<(u64, Block), Decoded>> = OnceLock::new();
-/// The one budget of `DECODED` in the process: the last joint budget set holds for every reader.
-/// It is set and applied under this lock, so the cache keeps the budget set last.
-static DECODED_BYTES: Mutex<usize> = Mutex::new(CACHE_BYTES);
-
-/// Sets the bytes that the decoded blocks of all clusters take together, the share of a joint
-/// budget; blocks past it leave the cache. A search that reads no cluster builds no cache.
-pub(crate) fn set_decoded_bytes(bytes: usize) {
-    // A capacity of zero cannot be built; resizing a built cache only fails without shards.
-    let bytes = bytes.max(1);
-    let mut held = lock(&DECODED_BYTES);
-    if *held != bytes {
-        *held = bytes;
-        if let Some(cache) = DECODED.get() {
-            let _ = cache.resize(bytes);
-        }
-    }
+/// Decoded cluster blocks within one reader budget, built on first cluster read.
+pub(crate) struct DecodedCache {
+    cache: OnceLock<foyer::Cache<(u64, Block), Decoded>>,
+    bytes: Mutex<usize>,
 }
 
-/// The decoded blocks of all open clusters, by cluster and block.
-fn decoded_cache() -> &'static foyer::Cache<(u64, Block), Decoded> {
-    DECODED.get_or_init(|| decoded_with(*lock(&DECODED_BYTES)))
+impl DecodedCache {
+    pub(crate) fn new(bytes: usize) -> Arc<Self> {
+        Arc::new(Self {
+            cache: OnceLock::new(),
+            bytes: Mutex::new(bytes.max(1)),
+        })
+    }
+
+    pub(crate) fn shared() -> Arc<Self> {
+        static SHARED: OnceLock<Arc<DecodedCache>> = OnceLock::new();
+        Arc::clone(SHARED.get_or_init(|| Self::new(CACHE_BYTES)))
+    }
+
+    /// Sets the byte cap of this cache; a search that reads no cluster builds none.
+    pub(crate) fn set_bytes(&self, bytes: usize) {
+        // A capacity of zero cannot be built; resizing a built cache only fails without shards.
+        let bytes = bytes.max(1);
+        let mut held = lock(&self.bytes);
+        if *held != bytes {
+            *held = bytes;
+            if let Some(cache) = self.cache.get() {
+                let _ = cache.resize(bytes);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        *lock(&self.bytes)
+    }
+
+    fn get(&self) -> &foyer::Cache<(u64, Block), Decoded> {
+        self.cache.get_or_init(|| decoded_with(*lock(&self.bytes)))
+    }
 }
 
 /// A cache of decoded blocks of `bytes` bytes, weighed by their decoded size.

@@ -4,7 +4,8 @@
 // SPDX-License-Identifier: MIT
 
 use super::delta::{
-    ClusterSequence, DeltaOptions, EncodedCluster, EntryContigs, Members, encode_cluster,
+    ClusterSequence, DecodedCache, DeltaOptions, EncodedCluster, EntryContigs, Members,
+    encode_cluster,
 };
 use super::manifest::{ClusterRecord, FileRecord};
 use super::packed::BLOCK_BYTES;
@@ -194,40 +195,48 @@ pub(crate) fn write_encoded(
     })
 }
 
-/// Opens the cluster of `record` in its sequence file `file`.
+/// Opens the cluster of `record` in its sequence file `file` with the shared fallback cache.
+#[cfg(test)]
 pub(crate) fn open_cluster(
     file: Arc<dyn ReadAt>,
     record: &ClusterRecord,
 ) -> Result<ClusterSequence, IndexError> {
-    open_cluster_id(file, record, ClusterSequence::next_id())
+    open_cluster_in(
+        file,
+        record,
+        ClusterSequence::next_id(),
+        DecodedCache::shared(),
+    )
 }
 
-/// Opens the cluster of `record` in its sequence file `file` under a caller-chosen cache key.
-/// The header and directory, `meta_bytes` long, come in one read.
-pub(crate) fn open_cluster_id(
+/// Opens the cluster of `record` in its sequence file `file` under a caller-chosen cache key,
+/// storing decoded cluster blocks in `decoded`. The header and directory come in one read.
+pub(crate) fn open_cluster_in(
     file: Arc<dyn ReadAt>,
     record: &ClusterRecord,
     id: u64,
+    decoded: Arc<DecodedCache>,
 ) -> Result<ClusterSequence, IndexError> {
     let slice = SliceSource::new(file, record.range())?;
-    let cluster = ClusterSequence::open_with_id(Arc::new(slice), record.meta_bytes, id)?;
+    let cluster = ClusterSequence::open_in(Arc::new(slice), record.meta_bytes, id, decoded)?;
     checked_cluster(cluster, record)
 }
 
 /// Opens the cluster of `record` in `file` from `meta`, its header and directory read already,
-/// as a batch of opens reads them together.
-pub(crate) fn cluster_from_meta(
+/// as a batch of opens reads them together, storing decoded blocks in `decoded`.
+pub(crate) fn cluster_meta_in(
     file: Arc<dyn ReadAt>,
     record: &ClusterRecord,
     meta: &[u8],
     id: u64,
+    decoded: Arc<DecodedCache>,
 ) -> Result<ClusterSequence, IndexError> {
     if meta.len() as u64 != record.meta_bytes {
         return Err(IndexError::format("the cluster differs from the manifest"));
     }
     let slice = SliceSource::new(file, record.range())?;
     checked_cluster(
-        ClusterSequence::from_meta(Arc::new(slice), meta, id)?,
+        ClusterSequence::from_meta_in(Arc::new(slice), meta, id, decoded)?,
         record,
     )
 }

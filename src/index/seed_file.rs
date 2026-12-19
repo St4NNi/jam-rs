@@ -22,8 +22,8 @@ use integer_encoding::VarInt;
 use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock, Weak};
 
 /// The seed key of the key `raw` within the overflow tier when `overflow`, else the main tier.
 #[inline]
@@ -139,7 +139,7 @@ const POSTING_WINDOW: u64 = 40 << 10;
 /// The most bytes of decoded posting blocks that the seeds files without a limit of their own
 /// keep together: an eighth of the free RAM up to this. Stage 2 reads postings in hash order,
 /// so a block must stay to be read again.
-const POSTING_LIMIT: u64 = 512 << 20;
+pub(crate) const POSTING_LIMIT: u64 = 512 << 20;
 static SHARED_ROOM: OnceLock<Arc<PostingRoom>> = OnceLock::new();
 
 fn shared_room() -> Arc<PostingRoom> {
@@ -154,41 +154,68 @@ fn shared_room() -> Arc<PostingRoom> {
 /// Bytes of decoded posting blocks that the seeds files sharing it keep, and past which a block
 /// decodes for each read.
 #[derive(Debug)]
-struct PostingRoom {
-    limit: u64,
+pub(crate) struct PostingRoom {
+    limit: AtomicU64,
     held: AtomicU64,
 }
 
 impl PostingRoom {
-    fn new(limit: u64) -> Self {
+    pub(crate) fn new(limit: u64) -> Self {
         Self {
-            limit,
+            limit: AtomicU64::new(limit),
             held: AtomicU64::new(0),
         }
     }
+
+    pub(crate) fn set_limit(&self, limit: u64) {
+        self.limit.store(limit, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn limit(&self) -> u64 {
+        self.limit.load(Ordering::Relaxed)
+    }
 }
+
+/// Shared slot holding a seeds file's active posting cache so its tables may clear it on retry.
+pub(super) type PostingSlot = Arc<RwLock<Arc<PostingCache>>>;
+/// Weak handle and block count for a shard's posting cache slot.
+pub(super) type WeakPostingSlot = (Weak<RwLock<Arc<PostingCache>>>, usize);
 
 /// The decoded posting blocks of one seeds file, by block, and their bytes in its room.
 #[derive(Debug)]
-struct PostingCache {
+pub(super) struct PostingCache {
     blocks: Box<[OnceLock<SetBlock>]>,
     held: AtomicU64,
     room: Arc<PostingRoom>,
+    pause: Option<Arc<AtomicUsize>>,
 }
 
 impl PostingCache {
-    fn new(blocks: usize, room: Arc<PostingRoom>) -> Self {
+    fn new(blocks: usize, room: Arc<PostingRoom>, pause: Option<Arc<AtomicUsize>>) -> Self {
         Self {
             blocks: (0..blocks).map(|_| OnceLock::new()).collect(),
             held: AtomicU64::new(0),
             room,
+            pause,
         }
     }
 
-    /// Takes `bytes` of the room for kept postings, unless it is full.
+    /// Takes `bytes` of the room for kept postings, unless paused or full.
     fn reserve(&self, bytes: usize) -> bool {
+        if self
+            .pause
+            .as_ref()
+            .is_some_and(|p| p.load(Ordering::Relaxed) > 0)
+        {
+            return false;
+        }
+        let limit = self.room.limit.load(Ordering::Relaxed);
+        if limit == 0 {
+            return false;
+        }
         let (size, room) = (bytes as u64, &self.room);
-        if room.held.fetch_add(size, Ordering::Relaxed) + size > room.limit {
+        if room.held.fetch_add(size, Ordering::Relaxed) + size > limit {
             room.held.fetch_sub(size, Ordering::Relaxed);
             return false;
         }
@@ -943,7 +970,7 @@ pub struct SeedFile {
     posting_blocks: SetBlocks,
     /// The kept posting blocks, replaced as a whole when cleared; reads hold the one they began
     /// with until they end.
-    posting_cache: RwLock<Arc<PostingCache>>,
+    posting_cache: PostingSlot,
     cold_locators: AtomicU64,
     locator_calls: AtomicU64,
     warm_limit: OnceLock<u64>,
@@ -1169,7 +1196,7 @@ impl SeedFile {
                 (None, None, Vec::new(), Vec::new())
             };
         let posting_blocks = SetBlocks::new(posting_rows, postings, length(POSTINGS))?;
-        let posting_cache = PostingCache::new(posting_blocks.len(), shared_room());
+        let posting_cache = PostingCache::new(posting_blocks.len(), shared_room(), None);
         let multi_color_sets = field(MULTI_SETS_AT);
         if (multi_color_sets == 0) != (color_bytes == 0)
             || color_bytes < multi_color_sets
@@ -1224,7 +1251,7 @@ impl SeedFile {
             overflow_locator_pages: VerifiedSection::new(locator_bits, overflow_locator_crcs),
             posting_pages: VerifiedSection::new(locator_bits, posting_crcs),
             posting_blocks,
-            posting_cache: RwLock::new(Arc::new(posting_cache)),
+            posting_cache: Arc::new(RwLock::new(Arc::new(posting_cache))),
             cold_locators: AtomicU64::new(0),
             locator_calls: AtomicU64::new(0),
             warm_limit: OnceLock::new(),
@@ -2195,34 +2222,68 @@ impl SeedFile {
         Arc::clone(&cache.unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Lets the posting blocks that this file keeps take `bytes` of their own, apart from the
-    /// room that files share by default, and drops those kept so far.
-    #[allow(dead_code, reason = "for the memory budget of a shard")]
-    pub(crate) fn set_posting_limit(&mut self, bytes: u64) {
-        let room = Arc::new(PostingRoom::new(bytes));
-        let cache = PostingCache::new(self.posting_blocks.len(), room);
-        let slot = self.posting_cache.get_mut();
-        *slot.unwrap_or_else(PoisonError::into_inner) = Arc::new(cache);
-    }
-
-    /// Drops the kept posting blocks, whose RAM is free once the reads that lend from them end;
-    /// later reads keep blocks again.
-    #[allow(dead_code, reason = "for the memory budget of a shard")]
-    pub(crate) fn clear_postings(&self) {
-        let room = Arc::clone(&self.postings().room);
-        let fresh = Arc::new(PostingCache::new(self.posting_blocks.len(), room));
+    /// Lets the posting blocks of this file share `room` and stop admitting while `pause` is
+    /// nonzero, returning a weak handle so its tables can drop cached postings on retry.
+    pub(super) fn use_posting_room(
+        &mut self,
+        room: Arc<PostingRoom>,
+        pause: Arc<AtomicUsize>,
+    ) -> WeakPostingSlot {
+        let blocks = self.posting_blocks.len();
+        let fresh = Arc::new(PostingCache::new(blocks, room, Some(pause)));
         let mut slot = self
             .posting_cache
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         let old = std::mem::replace(&mut *slot, fresh);
-        // Free the old blocks after the lock, so reads that begin meanwhile do not wait.
+        drop(slot);
+        drop(old);
+        (Arc::downgrade(&self.posting_cache), blocks)
+    }
+
+    /// Drops the kept posting blocks in `slot`, preserving its room and pause counter.
+    pub(super) fn clear_posting_slot(slot: &RwLock<Arc<PostingCache>>, blocks: usize) {
+        let current = Arc::clone(&slot.read().unwrap_or_else(PoisonError::into_inner));
+        let fresh = Arc::new(PostingCache::new(
+            blocks,
+            Arc::clone(&current.room),
+            current.pause.clone(),
+        ));
+        let mut guard = slot.write().unwrap_or_else(PoisonError::into_inner);
+        let old = std::mem::replace(&mut *guard, fresh);
+        drop(guard);
+        drop(old);
+    }
+
+    /// Bytes on disk of the shared posting table (section 9), a part of the locator part.
+    pub(crate) fn posting_section_bytes(&self) -> u64 {
+        self.sections[POSTINGS].end - self.sections[POSTINGS].start
+    }
+
+    /// Lets the posting blocks that this file keeps take `bytes` of their own, apart from the
+    /// room that files share by default, and drops those kept so far.
+    #[cfg(test)]
+    pub(crate) fn set_posting_limit(&mut self, bytes: u64) {
+        let room = Arc::new(PostingRoom::new(bytes));
+        let cache = PostingCache::new(self.posting_blocks.len(), room, None);
+        let mut slot = self
+            .posting_cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let old = std::mem::replace(&mut *slot, Arc::new(cache));
         drop(slot);
         drop(old);
     }
 
+    /// Drops the kept posting blocks, whose RAM is free once the reads that lend from them end;
+    /// later reads keep blocks again.
+    #[cfg(test)]
+    pub(crate) fn clear_postings(&self) {
+        Self::clear_posting_slot(&self.posting_cache, self.posting_blocks.len());
+    }
+
     /// Bytes of the posting blocks and decoded postings that this file keeps now.
-    #[allow(dead_code, reason = "for the memory budget of a shard")]
+    #[cfg(test)]
     pub(crate) fn posting_bytes(&self) -> u64 {
         self.postings().held.load(Ordering::Relaxed)
     }
