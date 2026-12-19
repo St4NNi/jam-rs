@@ -766,3 +766,60 @@ fn short_records_ranked() {
         );
     }
 }
+
+/// A plan of 1,100 shards writes its lists one after another into a staged directory; an
+/// existing output or a path that no list holds fails and leaves nothing behind.
+#[test]
+fn many_shards_written() {
+    let directory = tempfile::tempdir().unwrap();
+    let count = 1_100;
+    let paths: Vec<PathBuf> = (0..count)
+        .map(|at| directory.path().join(format!("s{at}.fa")))
+        .collect();
+    let profiles: Vec<Profile> = (0..count as u64)
+        .map(|at| Profile {
+            bases: 1_000 + at,
+            contigs: 1,
+            ..Profile::default()
+        })
+        .collect();
+    let sources = (0..count).map(|file| Source {
+        file,
+        record: 0,
+        name: String::new(),
+    });
+    let plan = ShardPlan {
+        order: (0..count as u32).rev().collect(),
+        links: vec![0; count],
+        loads: vec![[1, 1]; count],
+        shards: (0..count).map(|at| at..at + 1).collect(),
+        edges: 0,
+    };
+    let seconds = Timing {
+        profile: 0.0,
+        plan: 0.0,
+        total: 0.0,
+    };
+    let mut written = Partition::new(&paths, false, sources.collect(), &profiles, &plan, seconds);
+    let output = directory.path().join("plan");
+    written.write(&output).unwrap();
+    assert_eq!(std::fs::read_dir(&output).unwrap().count(), count + 1);
+    for shard in [0, 1, 999, 1_099] {
+        let list = output.join(format!("shard-{shard:04}.list"));
+        let text = std::fs::read_to_string(list).unwrap();
+        assert_eq!(text, format!("{}\n", paths[count - 1 - shard].display()));
+    }
+    let staged = || {
+        (std::fs::read_dir(directory.path()).unwrap())
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".jam-partition-"))
+            .count()
+    };
+    assert!(written.write(&output).is_err(), "an existing plan stays");
+    assert_eq!(std::fs::read_dir(&output).unwrap().count(), count + 1);
+    written.paths[500] = directory.path().join("line\nbreak.fa");
+    let failed = directory.path().join("failed");
+    assert!(matches!(written.write(&failed), Err(IndexError::Input(_))));
+    assert!(!failed.exists());
+    assert_eq!(staged(), 0);
+}

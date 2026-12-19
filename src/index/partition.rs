@@ -1395,53 +1395,84 @@ impl Partition {
     }
 
     /// Writes the plan into the new directory `directory`: `shard-NNN.list` of the files of each
-    /// shard, or `assignments.tsv` with the shard of every record, and `partition.json`.
+    /// shard, or `assignments.tsv` with the shard of every record, and `partition.json`. Files
+    /// are written one at a time beside it, and the directory takes its name once all are done.
     pub fn write(&self, directory: &Path) -> Result<(), IndexError> {
-        std::fs::create_dir(directory).at(directory)?;
-        let width = self
-            .summary
-            .shards
-            .saturating_sub(1)
-            .to_string()
-            .len()
-            .max(3);
-        let create = |name: &str| -> Result<(PathBuf, BufWriter<std::fs::File>), IndexError> {
-            let path = directory.join(name);
-            let file = std::fs::File::create_new(&path).at(&path)?;
-            Ok((path, BufWriter::new(file)))
-        };
-        let mut lines: Vec<(PathBuf, BufWriter<std::fs::File>)> = Vec::new();
+        if directory.exists() {
+            return Err(IndexError::Input(format!(
+                "{} already exists: remove it or choose another output",
+                directory.display()
+            )));
+        }
+        let parent = directory
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        let parent = parent.unwrap_or(Path::new("."));
+        let stage = tempfile::Builder::new()
+            .prefix(".jam-partition-")
+            .tempdir_in(parent)
+            .at(parent)?;
+        let staged = stage.path().join("plan");
+        std::fs::create_dir(&staged).at(&staged)?;
         if self.records {
-            let (path, mut out) = create("assignments.tsv")?;
-            writeln!(out, "shard\torder\tfile\trecord\tname").at(&path)?;
-            for (order, entry) in self.entries.iter().enumerate() {
-                let source = &entry.source;
-                let file = listed_text(&self.paths[source.file])?;
-                let (shard, record, name) = (entry.shard, source.record, &source.name);
-                writeln!(out, "{shard}\t{order}\t{file}\t{record}\t{name}").at(&path)?;
-            }
-            lines.push((path, out));
+            let path = staged.join("assignments.tsv");
+            write_file(&path, |out| {
+                writeln!(out, "shard\torder\tfile\trecord\tname").at(&path)?;
+                for (order, entry) in self.entries.iter().enumerate() {
+                    let source = &entry.source;
+                    let file = listed_text(&self.paths[source.file])?;
+                    let (shard, record, name) = (entry.shard, source.record, &source.name);
+                    writeln!(out, "{shard}\t{order}\t{file}\t{record}\t{name}").at(&path)?;
+                }
+                Ok(())
+            })?;
         } else {
+            let width = self
+                .summary
+                .shards
+                .saturating_sub(1)
+                .to_string()
+                .len()
+                .max(3);
+            let mut rest = &self.entries[..];
             for shard in 0..self.summary.shards {
-                lines.push(create(&format!("shard-{shard:0width$}.list"))?);
+                let held = rest.iter().take_while(|entry| entry.shard == shard).count();
+                let (listed, later) = rest.split_at(held);
+                rest = later;
+                let path = staged.join(format!("shard-{shard:0width$}.list"));
+                write_file(&path, |out| {
+                    for entry in listed {
+                        let file = listed_text(&self.paths[entry.source.file])?;
+                        writeln!(out, "{file}").at(&path)?;
+                    }
+                    Ok(())
+                })?;
             }
-            for entry in &self.entries {
-                let (path, out) = &mut lines[entry.shard];
-                let file = listed_text(&self.paths[entry.source.file])?;
-                writeln!(out, "{file}").at(path)?;
+            if !rest.is_empty() {
+                return Err(IndexError::Input(
+                    "the entries of a plan must follow the order of their shards".into(),
+                ));
             }
         }
-        let (path, mut out) = create("partition.json")?;
-        serde_json::to_writer_pretty(&mut out, &self.summary)
-            .map_err(std::io::Error::from)
-            .at(&path)?;
-        writeln!(out).at(&path)?;
-        lines.push((path, out));
-        for (path, mut out) in lines {
-            out.flush().at(&path)?;
-        }
-        Ok(())
+        let path = staged.join("partition.json");
+        write_file(&path, |out| {
+            serde_json::to_writer_pretty(&mut *out, &self.summary)
+                .map_err(std::io::Error::from)
+                .at(&path)?;
+            writeln!(out).at(&path)
+        })?;
+        std::fs::rename(&staged, directory).at(directory)
     }
+}
+
+/// Creates the new file `path`, writes it with `fill`, and flushes and closes it.
+fn write_file(
+    path: &Path,
+    fill: impl FnOnce(&mut BufWriter<std::fs::File>) -> Result<(), IndexError>,
+) -> Result<(), IndexError> {
+    let mut out = BufWriter::new(std::fs::File::create_new(path).at(path)?);
+    fill(&mut out)?;
+    out.flush().at(path)
 }
 
 /// The text of `path` as one line of a list or one field of `assignments.tsv`: UTF-8 without
