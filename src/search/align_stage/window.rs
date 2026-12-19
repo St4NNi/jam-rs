@@ -5,8 +5,8 @@
 
 use super::{AlignStageConfig, AlignStageError, AlignWork, PreparedQuery, SearchControl};
 use crate::align::{
-    AlignmentError, Anchor, Chain, DenseWalks, PackedBases, Walk, chains_with_anchors, dense_walks,
-    forward_extent, packed_empty,
+    AlignmentError, Anchor, Chain, DenseWalks, PackedBases, Walk, ascii_empty, chains_with_anchors,
+    dense_walks, forward_extent, packed_empty,
 };
 use crate::index::PackedSequence;
 use std::mem::size_of;
@@ -49,11 +49,37 @@ pub(super) fn with_and_without<T>(mut work: impl FnMut() -> T) -> (T, T) {
     (with, work())
 }
 
+/// Whether packed/tile/ASCII empty-window proofs are disabled by test parity harnesses.
+pub(super) fn proofs_disabled() -> bool {
+    #[cfg(test)]
+    {
+        PACKED_OFF.load(Ordering::Relaxed)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Largest scratch base buffer retained across entries per worker.
+const MAX_SCRATCH_BASES: usize = 64 << 10;
+
 /// Buffers of window reads, kept across rounds and entries.
 #[derive(Default)]
 pub(super) struct WindowBuffers {
     anchors: Vec<Anchor>,
+    pub(super) bases: Vec<u8>,
     lent: LendGate,
+}
+
+impl WindowBuffers {
+    /// Releases oversized scratch base buffers so one wide window never pins RAM per worker.
+    pub(super) fn trim_bases(&mut self) {
+        self.bases.clear();
+        if self.bases.capacity() > MAX_SCRATCH_BASES {
+            self.bases = Vec::new();
+        }
+    }
 }
 
 /// Proofs tried on windows that a cluster or slot pack holds, and how many held, halved now and
@@ -332,6 +358,25 @@ fn prepare_preread(
         walks,
         reverse,
     }))
+}
+
+/// The anchors of decoded ASCII `bases` when they provably give no chain and no dense walk;
+/// `None` when not proven or shorter than one anchor (so empty byte accounting matches reads).
+pub(super) fn prove_bases(
+    bases: &[u8],
+    query: &PreparedQuery,
+    config: &AlignStageConfig,
+) -> Option<usize> {
+    if proofs_disabled() || bases.len() < usize::from(config.anchors.a) {
+        return None;
+    }
+    ascii_empty(
+        &query.table,
+        query.low.as_ref(),
+        bases,
+        config.max_dense_bytes,
+        config.max_examined,
+    )
 }
 
 /// The anchors of window `range` of a contig when its clean packed bases prove it empty, as

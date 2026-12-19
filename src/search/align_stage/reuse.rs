@@ -3,8 +3,8 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::AlignWork;
-use crate::align::Interval;
+use super::{AlignStageConfig, AlignWork, PreparedQuery};
+use crate::align::{Interval, TileAnchors};
 use crate::decide::Fragment;
 use crate::index::ExactKey;
 use hashbrown::HashTable;
@@ -201,7 +201,13 @@ pub(crate) struct ExactReuse {
     has_copies: AtomicBool,
     /// Sharded negative cache: copied reference spans proven empty with their anchor counts.
     empties: Box<[RwLock<HashTable<EmptyEntry>>]>,
-    /// Bytes of inputs, fragments, copy keys and empty proofs that the tables may hold.
+    /// Sharded reference-tile anchor indices for O(log H) single-tile empty proofs.
+    tiles: Box<[RwLock<HashTable<TileEntry>>]>,
+    /// Byte cap for `tiles`, accounted inside `held <= budget`.
+    tile_budget: usize,
+    /// Bytes currently held by `tiles`.
+    tile_held: AtomicUsize,
+    /// Bytes of inputs, fragments, copy keys, empty proofs and tile indices that may be held.
     budget: usize,
     /// Bytes held across all shards, updated atomically via CAS to enforce `budget`.
     held: AtomicUsize,
@@ -237,6 +243,19 @@ struct EmptyEntry {
 /// Bytes charged per cached empty span (table slots with control bytes, matching `CopyInput`).
 const EMPTY_BYTES: usize = 5 * (size_of::<EmptyEntry>() + 1);
 
+/// Pre-scanned anchor index of one cluster reference tile `Rep(t)`.
+struct TileEntry {
+    cluster: u64,
+    tile: usize,
+    hash: u64,
+    anchors: TileAnchors,
+}
+
+/// Fixed table-slot overhead charged per cached tile index beside its anchor arrays.
+const TILE_OVERHEAD: usize = 5 * (size_of::<TileEntry>() + 1);
+/// Largest byte share of `ExactReuse` spent on cached reference-tile anchor indices.
+const MAX_TILE_BYTES: usize = 16 << 20;
+
 /// How often claims led, hit a done class, found a class being aligned, or went their own way
 /// as the budget was spent.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -265,6 +284,9 @@ impl ExactReuse {
             copies: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
             has_copies: AtomicBool::new(false),
             empties: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
+            tiles: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
+            tile_budget: (budget / 4).min(MAX_TILE_BYTES),
+            tile_held: AtomicUsize::new(0),
             budget,
             held: AtomicUsize::new(0),
             counts: Default::default(),
@@ -278,11 +300,12 @@ impl ExactReuse {
         Self::new(usize::try_from(budget).unwrap_or(256 << 20))
     }
 
-    /// As `for_search`, where contigs claim only by copy keys: see `selective`.
+    /// As `for_search`, where short queries stay within a tighter reuse cap (<= 64 MiB).
     pub(crate) fn selective(memory: u64) -> Self {
+        let budget = (memory / 32).clamp(16 << 20, 64 << 20);
         Self {
             selective: true,
-            ..Self::for_search(memory)
+            ..Self::new(usize::try_from(budget).unwrap_or(64 << 20))
         }
     }
 
@@ -312,6 +335,11 @@ impl ExactReuse {
         self.empties.iter().map(|s| read_lock(s).len()).sum()
     }
 
+    #[cfg(test)]
+    fn tiles_len(&self) -> usize {
+        self.tiles.iter().map(|s| read_lock(s).len()).sum()
+    }
+
     pub(crate) fn counts(&self) -> ReuseCounts {
         let [leads, hits, busy, own] = self.counts.each_ref().map(|c| c.load(Ordering::Relaxed));
         ReuseCounts {
@@ -335,6 +363,25 @@ impl ExactReuse {
     /// Atomically reserves `bytes` within `self.budget`, returning whether they fit.
     fn reserve(&self, bytes: usize) -> bool {
         self.reserve_within(bytes, self.budget)
+    }
+
+    /// Atomically reserves `bytes` for a tile index within both `tile_budget` and `budget`.
+    fn reserve_tile(&self, bytes: usize) -> bool {
+        let ok = self
+            .tile_held
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                let next = held.checked_add(bytes)?;
+                (next <= self.tile_budget).then_some(next)
+            })
+            .is_ok();
+        if !ok {
+            return false;
+        }
+        if !self.reserve(bytes) {
+            self.tile_held.fetch_sub(bytes, Ordering::Relaxed);
+            return false;
+        }
+        true
     }
 
     fn free(&self, bytes: usize) {
@@ -367,6 +414,72 @@ impl ExactReuse {
             let empties = std::mem::take(&mut *write_lock(shard));
             self.free(empties.len() * EMPTY_BYTES);
         }
+        for shard in &self.tiles {
+            let tiles = std::mem::take(&mut *write_lock(shard));
+            let freed: usize = tiles
+                .into_iter()
+                .map(|entry| TILE_OVERHEAD + entry.anchors.bytes())
+                .sum();
+            if freed > 0 {
+                self.tile_held.fetch_sub(freed, Ordering::Relaxed);
+                self.free(freed);
+            }
+        }
+    }
+
+    /// Proves single-tile exact copy `range` (`reverse` strand when true) of `(cluster, tile)`
+    /// empty via the cached `TileAnchors` index, lazily scanning `Rep(t)` through `load` once.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prove_tile_empty(
+        &self,
+        cluster: u64,
+        tile: usize,
+        query: &PreparedQuery,
+        config: &AlignStageConfig,
+        range: Range<usize>,
+        reverse: bool,
+        load: impl FnOnce() -> Option<(u64, u64, usize, Arc<[u8]>)>,
+    ) -> Option<usize> {
+        let hash = hash_of(&(cluster, tile));
+        let shard = &self.tiles[shard_of(hash)];
+        let has_low = query.low.is_some();
+        let (dense, examined) = (config.max_dense_bytes, config.max_examined);
+        {
+            let table = read_lock(shard);
+            if let Some(entry) = table.find(hash, |e| e.cluster == cluster && e.tile == tile) {
+                return entry.anchors.prove_empty(
+                    &query.table,
+                    has_low,
+                    range,
+                    reverse,
+                    dense,
+                    examined,
+                );
+            }
+        }
+        if self.tile_held.load(Ordering::Relaxed) >= self.tile_budget {
+            return None;
+        }
+        let (loaded_cluster, _, tile_bases, packed) = load()?;
+        debug_assert_eq!(loaded_cluster, cluster);
+        let anchors = TileAnchors::build(&query.table, query.low.as_ref(), &packed, tile_bases)?;
+        let proved = anchors.prove_empty(&query.table, has_low, range, reverse, dense, examined);
+        let bytes = TILE_OVERHEAD + anchors.bytes();
+        let mut table = write_lock(shard);
+        if table
+            .find(hash, |e| e.cluster == cluster && e.tile == tile)
+            .is_none()
+            && self.reserve_tile(bytes)
+        {
+            let entry = TileEntry {
+                cluster,
+                tile,
+                hash,
+                anchors,
+            };
+            table.insert_unique(hash, entry, |e| e.hash);
+        }
+        proved
     }
 
     /// Cached anchor count for a copied cluster span previously proven empty.
@@ -820,7 +933,7 @@ impl Lead<'_> {
         let reuse = self.reuse;
         let cap =
             if reuse.is_selective() && self.input.copied.is_none() && reused.fragments.is_empty() {
-                reuse.budget / 2
+                reuse.budget / 8
             } else {
                 reuse.budget
             };
@@ -1091,6 +1204,47 @@ mod tests {
         reuse.release();
         assert_eq!((reuse.empties_len(), reuse.held_bytes()), (0, 0));
         assert_eq!(reuse.empty_anchors(span(0)), None);
+    }
+
+    /// Reference-tile anchor cache deduplicates loads, stays within `tile_budget`, and frees on
+    /// release.
+    #[test]
+    fn tile_cache_bounded() {
+        use crate::test_support::{random_bases, rng};
+        let mut random = rng(0x711e_ca5e);
+        let query_bases = random_bases(&mut random, 1_542);
+        let config = AlignStageConfig::default();
+        let query = PreparedQuery::new(&query_bases, false, &config).unwrap();
+        let tile = vec![0u8; 256]; // 1,024 packed A bases
+        let packed: Arc<[u8]> = Arc::from(tile);
+        let one_bytes = TILE_OVERHEAD
+            + TileAnchors::build(&query.table, query.low.as_ref(), &packed, 1_024)
+                .unwrap()
+                .bytes();
+        // `tile_budget = budget / 4`, so `budget = 4 * (3 * one_bytes)` fits exactly 3 tiles.
+        let budget = 4 * 3 * one_bytes;
+        let reuse = ExactReuse::new(budget);
+        let loads = AtomicUsize::new(0);
+        for tile_idx in 0..8usize {
+            let got = reuse.prove_tile_empty(1, tile_idx, &query, &config, 10..200, false, || {
+                loads.fetch_add(1, Ordering::Relaxed);
+                Some((1, 1_024, 1_024, packed.clone()))
+            });
+            assert_eq!(got, (tile_idx < 3).then_some(0));
+            assert!(reuse.held_bytes() <= budget);
+        }
+        assert_eq!(reuse.tiles_len(), 3);
+        assert_eq!(loads.load(Ordering::Relaxed), 3);
+        // Repeated lookup of an indexed tile (both strands) hits without calling `load`.
+        for reverse in [false, true] {
+            let got = reuse.prove_tile_empty(1, 0, &query, &config, 17..311, reverse, || {
+                panic!("cached tile must not reload")
+            });
+            assert_eq!(got, Some(0));
+        }
+        reuse.release();
+        assert_eq!((reuse.tiles_len(), reuse.held_bytes()), (0, 0));
+        assert_eq!(reuse.tile_held.load(Ordering::Relaxed), 0);
     }
 
     /// Concurrent sharded claims, fills and forgets stay strictly within budget and release clean.
