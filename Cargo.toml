@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 [package]
 name = "jam-rs"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 repository = "https://github.com/St4NNi/jam-rs"
 license = "MIT"
