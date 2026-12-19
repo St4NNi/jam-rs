@@ -217,7 +217,14 @@ impl ContigTables {
 }
 
 /// Contig tables by shard number and entry, weighted by their bytes.
-type KeptTable = (Arc<ContigTable>, packed::NameBlocks);
+const META_HEADER: usize = packed::HEADER_BYTES as usize;
+
+#[derive(Clone)]
+struct KeptTable {
+    table: Arc<ContigTable>,
+    names: packed::NameBlocks,
+    header: Option<[u8; META_HEADER]>,
+}
 
 struct TableCache {
     entries: foyer::Cache<(u64, u32), KeptTable>,
@@ -226,12 +233,16 @@ struct TableCache {
     blocks: Option<Arc<packed::Blocks>>,
 }
 
-fn table_weight(table: &KeptTable) -> usize {
-    table.0.memory_bytes()
-        + std::mem::size_of_val(&*table.1.ends)
-        + table.1.inline_names.as_ref().map_or(0, |names| names.len())
-        + table
-            .1
+fn table_weight(kept: &KeptTable) -> usize {
+    kept.table.memory_bytes()
+        + std::mem::size_of_val(&*kept.names.ends)
+        + kept
+            .names
+            .inline_names
+            .as_ref()
+            .map_or(0, |names| names.len())
+        + kept
+            .names
             .placement
             .as_ref()
             .map_or(0, |map| map.memory_bytes())
@@ -507,7 +518,7 @@ impl SlotPacks {
                 (slot.record.meta_bytes.saturating_mul(OPEN_WEIGHT)).saturating_add(OPEN_FIXED);
             let weight = usize::try_from(weight);
             let Some(left) = weight.ok().and_then(|weight| room.checked_sub(weight)) else {
-                break;
+                continue;
             };
             room = left;
             files.entry(slot.record.file).or_default().push(slot);
@@ -517,10 +528,9 @@ impl SlotPacks {
             let Some(source) = self.sources.get(file).and_then(OnceLock::get) else {
                 continue;
             };
-            // On CLI CephFS (`kernel_advice`), `read_ranges_at` loops serially; advise the headers
-            // of a batch, then read each across all search threads within the open of its slot,
-            // which a demand open of the same pack waits for instead of reading it again.
-            if source.kernel_advice() {
+            // On CLI CephFS and local NVMe, advise pack headers and open directly across threads
+            // so local files stay zero-copy through their mapping and coalesce with demand opens.
+            if source.kernel_advice() || source.read_cost() == ReadCost::Local {
                 for batch in slots.chunks(OPEN_BATCH) {
                     let mut ranges: Vec<(u64, u64)> = (batch.iter())
                         .map(|slot| {
@@ -943,18 +953,24 @@ impl Shard {
         let (table, names) = match kept {
             Some(kept) => {
                 if !network && !self.is_remote() && checked.is_none() {
-                    let meta = SliceSource::new(file.clone(), sequence.meta_range())?;
-                    packed::verify_meta(&meta)?;
+                    verify_header(file.clone(), sequence, kept.header.as_ref())?;
                 }
-                kept
+                (kept.table, kept.names)
             }
             None => {
                 let (table, names) = checked_table(file.clone(), record, sequence)?;
-                let kept = (Arc::new(table), names);
+                let header = (!network && !self.is_remote() && checked.is_none())
+                    .then(|| meta_header(file.as_ref(), sequence.meta_offset))
+                    .transpose()?;
+                let kept = KeptTable {
+                    table: Arc::new(table),
+                    names,
+                    header,
+                };
                 if let Some(tables) = tables {
                     tables.keep(self.number, entry, &kept);
                 }
-                kept
+                (kept.table, kept.names)
             }
         };
         let mixed = match record.mixed.as_deref() {
@@ -1075,25 +1091,28 @@ impl Shard {
                     slot.insert((file, Vec::new()))
                 }
             };
-            if cached.is_none()
-                && file.read_cost_at(sequence.meta_offset, sequence.meta_bytes) != ReadCost::Local
-            {
+            let slow = file.read_cost_at(offset, sequence.bytes) != ReadCost::Local;
+            let meta_slow =
+                file.read_cost_at(sequence.meta_offset, sequence.meta_bytes) != ReadCost::Local;
+            let can_mix = mixed.is_some() && self.tables.is_some() && self.packs.is_some();
+            if cached.is_none() && (meta_slow || can_mix) {
                 hints.push((sequence.meta_offset, sequence.meta_range().end));
                 if let Some(mixed) = mixed {
                     let map = mixed.placement_bytes(record.contigs);
                     hints.push((sequence.range().end - map, sequence.range().end));
                 }
             }
-            // A mixed sample hints its own frames and slots once its table shows where they lie.
-            // Local packs open as fast on first use, so only slower storage opens them here.
-            let slow = file.read_cost_at(offset, sequence.bytes) != ReadCost::Local;
+            // Mixed samples hint their own frames and targeted slot packs once their table is open.
             match mixed {
                 None => {
                     let stored = packed::base_hints(record.bases, ranges);
                     hints.extend(stored.map(|r| (offset + r.start, offset + r.end)));
                 }
-                Some(_) if slow && self.tables.is_some() && self.packs.is_some() => {
-                    mixed_entries.push((entry, ranges.into_iter().collect()));
+                Some(_) if can_mix => {
+                    let ranges: Vec<_> = ranges.into_iter().collect();
+                    if slow || !ranges.is_empty() {
+                        mixed_entries.push((entry, slow, ranges));
+                    }
                 }
                 Some(_) => {}
             }
@@ -1123,7 +1142,9 @@ impl Shard {
         }
         if !mixed_entries.is_empty() {
             for (file, ranges) in files.values_mut() {
-                if file.kernel_advice() && !ranges.is_empty() {
+                if (file.kernel_advice() || file.read_cost() == ReadCost::Local)
+                    && !ranges.is_empty()
+                {
                     hint_sequences(file.as_ref(), std::mem::take(ranges), with_names);
                 }
             }
@@ -1152,14 +1173,14 @@ impl Shard {
     /// the slots of all of them that the decoded cache lacks, joined across slots.
     fn mixed_hints(
         &self,
-        entries: Vec<(u32, Vec<Range<u64>>)>,
+        entries: Vec<(u32, bool, Vec<Range<u64>>)>,
         flank: u64,
     ) -> Vec<(usize, Vec<(u64, u64)>)> {
         let Some(packs) = self.packs.as_ref().filter(|_| !entries.is_empty()) else {
             return Vec::new();
         };
         // The tables and maps read here are kept for the search, as `packed` keeps them.
-        let view = |(entry, ranges): (u32, Vec<Range<u64>>)| {
+        let view = |(entry, slow, ranges): (u32, bool, Vec<Range<u64>>)| {
             let (_, sequence) = self.stored_record(entry).ok()?;
             let packed = self.mixed_view(entry).ok()??;
             let reads = if flank == 0 {
@@ -1181,36 +1202,63 @@ impl Shard {
                 }
                 packed.mixed_reads(&windows)?
             };
-            Some((sequence.file, sequence.offset, reads))
+            Some((sequence.file, sequence.offset, slow, reads))
         };
         let views: Vec<_> = match entries.len() {
             1 => entries.into_iter().filter_map(view).collect(),
             _ => entries.into_par_iter().filter_map(view).collect(),
         };
-        let mut slots = BTreeMap::<u32, Vec<(usize, Range<u64>)>>::new();
+        type SlotHint = (bool, Vec<(usize, Range<u64>)>);
+        let mut slots = BTreeMap::<u32, SlotHint>::new();
         let mut hints = Vec::new();
-        for (file, offset, reads) in views {
+        for (file, offset, slow, reads) in views {
             let frames = reads.frames.into_iter();
             hints.push((
                 file,
                 frames.map(|r| (offset + r.start, offset + r.end)).collect(),
             ));
             for (cluster, requests) in reads.slots {
-                slots.entry(cluster).or_default().extend(requests);
+                let slot = slots.entry(cluster).or_insert_with(|| (false, Vec::new()));
+                slot.0 |= slow;
+                slot.1.extend(requests);
             }
         }
-        packs.open_batch(&slots.keys().copied().collect::<Vec<_>>());
-        let plan = |(cluster, requests): (u32, Vec<(usize, Range<u64>)>)| {
-            let (pack, record) = (
-                packs.open_already(cluster)?,
-                &packs.slot(cluster).ok()?.record,
-            );
-            let planned = pack.plan_slot_reads(&requests).into_iter();
+        // Slow storage opens all targeted packs within pool room; local NVMe bounds pre-opens
+        // per hint batch so whole-sample hints never stall opening every pack up front.
+        let mut local_opens = 0usize;
+        let to_open: Vec<u32> = slots
+            .iter()
+            .filter_map(|(&cluster, &(slow, _))| {
+                if packs.open_already(cluster).is_some() {
+                    return None;
+                }
+                if slow {
+                    return Some(cluster);
+                }
+                if local_opens < OPEN_BATCH {
+                    local_opens += 1;
+                    Some(cluster)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        packs.open_batch(&to_open);
+        let plan = |(cluster, (_, requests)): (u32, SlotHint)| {
+            let record = &packs.slot(cluster).ok()?.record;
             let at = record.offset;
-            Some((
-                record.file,
-                planned.map(|r| (at + r.start, at + r.end)).collect(),
-            ))
+            if let Some(pack) = packs.open_already(cluster) {
+                let planned = pack.plan_slot_reads(&requests).into_iter();
+                Some((
+                    record.file,
+                    planned.map(|r| (at + r.start, at + r.end)).collect(),
+                ))
+            } else {
+                Some((
+                    record.file,
+                    vec![(at, at.saturating_add(record.meta_bytes))],
+                ))
+            }
         };
         hints.extend(slots.into_par_iter().filter_map(plan).collect::<Vec<_>>());
         hints
@@ -1225,12 +1273,22 @@ impl Shard {
         };
         let file = self.files.sequence(sequence.file)?;
         let (table, names) = match tables.get(self.number, entry) {
-            Some(kept) => kept,
+            Some(kept) => (kept.table, kept.names),
             None => {
                 let (table, names) = checked_table(file.clone(), record, sequence)?;
-                let kept = (Arc::new(table), names);
+                let local = !self.is_remote()
+                    && file.read_cost_at(sequence.meta_offset, packed::HEADER_BYTES)
+                        == ReadCost::Local;
+                let header = local
+                    .then(|| meta_header(file.as_ref(), sequence.meta_offset))
+                    .transpose()?;
+                let kept = KeptTable {
+                    table: Arc::new(table),
+                    names,
+                    header,
+                };
                 tables.keep(self.number, entry, &kept);
-                kept
+                (kept.table, kept.names)
             }
         };
         let sample = self.mixed_sample(mixed, names.placement.clone())?;
@@ -1290,7 +1348,15 @@ impl Shard {
                 && table.bases() == record.bases
                 && table.encoded_bytes() == sequence.table_bytes
             {
-                tables.keep(self.number, entry, &(Arc::new(table), ends));
+                tables.keep(
+                    self.number,
+                    entry,
+                    &KeptTable {
+                        table: Arc::new(table),
+                        names: ends,
+                        header: data.get(..META_HEADER).and_then(|b| b.try_into().ok()),
+                    },
+                );
             }
         });
     }
@@ -1548,6 +1614,46 @@ fn hint_sequences(file: &dyn ReadAt, mut ranges: Vec<(u64, u64)>, with_names: bo
         hint_kept_ranges(file, &mut ranges);
     } else {
         will_need_ranges(file, &mut ranges);
+    }
+}
+
+/// Reads the fixed packed header so local cache hits verify 72 bytes instead of re-hashing all metadata.
+fn meta_header(file: &dyn ReadAt, offset: u64) -> Result<[u8; META_HEADER], IndexError> {
+    let mut header = [0u8; META_HEADER];
+    let mapped = file.with_mapped(offset, META_HEADER as u64, &mut |bytes| {
+        header.copy_from_slice(bytes);
+    });
+    if !mapped {
+        file.read_exact_at(offset, &mut header)?;
+    }
+    Ok(header)
+}
+
+/// Checks a local cached header in 72 bytes and falls back to full CRC verification on mismatch.
+fn verify_header(
+    file: Arc<dyn ReadAt>,
+    sequence: &SequenceRecord,
+    expected: Option<&[u8; META_HEADER]>,
+) -> Result<(), IndexError> {
+    if let Some(expected) = expected {
+        let mut same = false;
+        let mapped = file.with_mapped(sequence.meta_offset, META_HEADER as u64, &mut |bytes| {
+            same = bytes == expected.as_slice();
+        });
+        if !mapped {
+            let mut header = [0u8; META_HEADER];
+            file.read_exact_at(sequence.meta_offset, &mut header)?;
+            same = &header == expected;
+        }
+        if same {
+            return Ok(());
+        }
+    }
+    let meta = SliceSource::new(file, sequence.meta_range())?;
+    packed::verify_meta(&meta)?;
+    match expected {
+        Some(_) => Err(IndexError::Checksum("packed sequence metadata".into())),
+        None => Ok(()),
     }
 }
 
@@ -1906,16 +2012,16 @@ mod tests {
             .collect();
         for shard in &shards {
             shard.packed(0).unwrap();
-            let (kept, names) = tables.get(shard.number, 0).unwrap();
-            assert_eq!(kept.starts(), shard.contig_table(0).unwrap().starts());
+            let kept = tables.get(shard.number, 0).unwrap();
+            assert_eq!(kept.table.starts(), shard.contig_table(0).unwrap().starts());
             // A second open takes the kept table itself.
             let again = shard.packed(0).unwrap();
-            assert!(Arc::ptr_eq(again.table_arc(), &kept));
-            assert_eq!(names.ends.len(), 1);
+            assert!(Arc::ptr_eq(again.table_arc(), &kept.table));
+            assert_eq!(kept.names.ends.len(), 1);
             assert!(again.names_prefetched());
         }
         let [one, two] =
-            [&shards[0], &shards[1]].map(|shard| tables.get(shard.number, 0).unwrap().0);
+            [&shards[0], &shards[1]].map(|shard| tables.get(shard.number, 0).unwrap().table);
         assert_eq!((one.contig_count(), two.contig_count()), (1, 2));
         let blocks = tables.blocks().unwrap();
         shards[0].pause_tables();
@@ -2631,7 +2737,12 @@ mod tests {
         let tables = ContigTables::new(256 << 20);
         let table = Arc::new(ContigTable::new([1_000u64], Vec::new()));
         let blocks = tables.blocks().unwrap();
-        tables.keep(0, 0, &(table, packed::NameBlocks::default()));
+        let entry = KeptTable {
+            table,
+            names: packed::NameBlocks::default(),
+            header: None,
+        };
+        tables.keep(0, 0, &entry);
         assert!(blocks.ptr_eq(&tables.blocks().unwrap()));
         assert!(tables.get(0, 0).is_some());
         assert_eq!(tables.bytes() - read(&tables.tables).budget, 64 << 20);
@@ -2813,14 +2924,209 @@ mod tests {
             Vec::new(),
         ));
         assert!(huge.memory_bytes() > shard_cap && huge.memory_bytes() < budget);
-        let huge = (huge, packed::NameBlocks::default());
+        let huge = KeptTable {
+            table: huge,
+            names: packed::NameBlocks::default(),
+            header: None,
+        };
         tables.keep(1, 0, &huge);
         tables.keep(2, 0, &huge);
         assert_eq!(tables.usage(), 0);
 
         let small = Arc::new(ContigTable::new([1_000u64; 16], Vec::new()));
         assert!(small.memory_bytes() <= shard_cap);
-        tables.keep(1, 1, &(small, packed::NameBlocks::default()));
+        let small = KeptTable {
+            table: small,
+            names: packed::NameBlocks::default(),
+            header: None,
+        };
+        tables.keep(1, 1, &small);
         assert!(tables.usage() > 0 && tables.usage() <= budget);
+    }
+
+    /// Local mixed entries issue `will_need` hints for both their own frames and targeted slot
+    /// pack tiles, while clipping flanks so unrelated packs are not opened.
+    #[test]
+    fn local_mixed_hints() {
+        let directory = tempfile::tempdir().unwrap();
+        let (path, entries) = mixed_shard(directory.path());
+        let location = Location::File(path);
+        let options = ShardOptions {
+            tables: Some(Arc::new(ContigTables::new(64 << 20))),
+            ..ShardOptions::default()
+        };
+        let shard = Shard::open_with(&location, &options).unwrap();
+        struct LocalSpy {
+            file: crate::storage::LocalFile,
+            hints: Mutex<Vec<(u64, u64)>>,
+        }
+        impl ReadAt for LocalSpy {
+            fn read_cost(&self) -> ReadCost {
+                ReadCost::Local
+            }
+            fn size(&self) -> u64 {
+                self.file.size()
+            }
+            fn will_need(&self, offset: u64, length: u64) {
+                self.hints.lock().unwrap().push((offset, length));
+                self.file.will_need(offset, length);
+            }
+            fn read_exact_at(&self, at: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+                self.file.read_exact_at(at, buffer)
+            }
+            fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+                self.file.with_mapped(offset, length, visit)
+            }
+        }
+        let file = crate::storage::LocalFile::open(shard.sequence_path(0).unwrap()).unwrap();
+        let spy = Arc::new(LocalSpy {
+            file,
+            hints: Mutex::default(),
+        });
+        shard.files.set_sequence(0, spy.clone());
+        let entry = shard
+            .manifest()
+            .entries
+            .iter()
+            .position(|record| record.mixed.is_some())
+            .expect("a mixed sample") as u32;
+        let record = &shard.manifest().entries[entry as usize];
+        let sequence = record.stored().unwrap();
+        let packed = shard.packed(entry).unwrap();
+        let last = packed.contig_count() - 1;
+        let own_bounds = packed.contig_range(last).unwrap();
+        let own_core = (own_bounds.start + 1_000)..(own_bounds.start + 2_000);
+        shard.hint_windows(
+            std::iter::once((entry, std::iter::once(own_core))),
+            16_384,
+            false,
+        );
+        let packs = shard.packs.as_ref().unwrap();
+        let open_count = || {
+            record
+                .mixed
+                .as_ref()
+                .unwrap()
+                .packs
+                .iter()
+                .filter(|&&c| packs.open_already(c).is_some())
+                .count()
+        };
+        assert_eq!(open_count(), 0, "clipped flank must not open slot packs");
+        let own_hints = std::mem::take(&mut *spy.hints.lock().unwrap());
+        let own_end = sequence.offset + sequence.bytes;
+        assert!(
+            own_hints
+                .iter()
+                .any(|&(at, len)| at >= sequence.offset && at + len <= own_end && len > 0),
+            "expected local own-frame hints, got {own_hints:?}"
+        );
+        let slot_contig = (0..packed.contig_count())
+            .find(|&c| packed.mixed.as_ref().unwrap().placement.slot(c).is_some())
+            .expect("slotted contig");
+        let slot_bounds = packed.contig_range(slot_contig).unwrap();
+        let slot_core = slot_bounds.start..(slot_bounds.start + 500).min(slot_bounds.end);
+        shard.hint_windows(
+            std::iter::once((entry, std::iter::once(slot_core))),
+            0,
+            false,
+        );
+        assert!(open_count() >= 1, "targeted local slot pack should open");
+        let slot_hints = std::mem::take(&mut *spy.hints.lock().unwrap());
+        assert!(
+            !slot_hints.is_empty(),
+            "expected local slot-pack tile hints"
+        );
+        let mut out = Vec::new();
+        let input: usize = record.name.strip_prefix("entry").unwrap().parse().unwrap();
+        packed.read_bases(0..record.bases, &mut out).unwrap();
+        assert!(out == entries[input].concat());
+    }
+
+    /// A local `ContigTables` cache hit checks only the 72-byte header instead of re-reading
+    /// and re-CRCing the full metadata block, while still rejecting corrupted headers.
+    #[test]
+    fn hit_avoids_rehash() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut random = rng(0x7c11);
+        let contigs: Vec<Vec<u8>> = (0..4_000).map(|_| random_bases(&mut random, 100)).collect();
+        let built = test_shard(directory.path(), &[contigs]);
+        let seq_path = built.sequence_path(0).unwrap();
+        let bytes = std::fs::read(&seq_path).unwrap();
+        struct Counted {
+            bytes: Mutex<Vec<u8>>,
+            read_bytes: AtomicUsize,
+        }
+        impl ReadAt for Counted {
+            fn read_cost(&self) -> ReadCost {
+                ReadCost::Local
+            }
+            fn size(&self) -> u64 {
+                self.bytes.lock().unwrap().len() as u64
+            }
+            fn read_exact_at(&self, at: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+                self.read_bytes.fetch_add(buffer.len(), Ordering::Relaxed);
+                self.bytes.lock().unwrap().read_exact_at(at, buffer)
+            }
+        }
+        let spy = Arc::new(Counted {
+            bytes: Mutex::new(bytes),
+            read_bytes: AtomicUsize::new(0),
+        });
+        let tables = Arc::new(ContigTables::new(64 << 20));
+        let options = ShardOptions {
+            tables: Some(tables),
+            ..ShardOptions::default()
+        };
+        let location = Location::File(directory.path().join("shard.jam"));
+        let shard = Shard::open_with(&location, &options).unwrap();
+        let meta_bytes = shard.stored_record(0).unwrap().1.meta_bytes as usize;
+        assert!(
+            meta_bytes > 4_096,
+            "need multi-block metadata: {meta_bytes}"
+        );
+        shard.files.set_sequence(0, spy.clone());
+        shard.packed(0).unwrap();
+        spy.read_bytes.store(0, Ordering::Relaxed);
+        shard.packed(0).unwrap();
+        assert_eq!(spy.read_bytes.load(Ordering::Relaxed), META_HEADER);
+        spy.bytes.lock().unwrap()[24] ^= 0xff;
+        let err = shard.packed(0).err().expect("checksum error");
+        assert!(matches!(err, IndexError::Checksum(_)), "got {err:?}");
+    }
+
+    /// `SlotPacks::open_batch` skips an oversized pack estimate instead of breaking early so
+    /// smaller eligible packs later in the batch still open within remaining room.
+    #[test]
+    fn batch_skips_oversize() {
+        let directory = tempfile::tempdir().unwrap();
+        let (path, _) = mixed_shard(directory.path());
+        let shard = Shard::open(&path).unwrap();
+        let named = (shard.manifest().entries.iter()).filter_map(|e| e.mixed.as_deref());
+        let mut clusters: Vec<u32> = named.flat_map(|mixed| mixed.packs.clone()).collect();
+        clusters.sort_unstable();
+        clusters.dedup();
+        let small = clusters[0];
+        let small_record = shard.manifest().clusters[small as usize].clone();
+        let small_weight = (small_record.meta_bytes * OPEN_WEIGHT + OPEN_FIXED) as usize;
+        let mut big_record = small_record.clone();
+        big_record.meta_bytes = small_record.meta_bytes + 4_096;
+        let custom: Arc<[PackSlot]> =
+            vec![PackSlot::new(&big_record), PackSlot::new(&small_record)].into();
+        let pool = Arc::new(PackPool::new(small_weight));
+        let packs = SlotPacks {
+            clusters: custom,
+            sources: (0..shard.manifest().sequence_files.len())
+                .map(|_| OnceLock::new())
+                .collect(),
+            pool,
+            decoded: shard.decoded.clone(),
+        };
+        for (file, source) in packs.sources.iter().enumerate() {
+            assert!(source.set(shard.files.sequence(file).unwrap()).is_ok());
+        }
+        packs.open_batch(&[0, 1]);
+        assert!(packs.open_already(0).is_none());
+        assert!(packs.open_already(1).is_some());
     }
 }
