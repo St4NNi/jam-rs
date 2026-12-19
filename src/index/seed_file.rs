@@ -1977,7 +1977,7 @@ impl SeedFile {
     ) -> Result<(), IndexError> {
         let table = self.locators.as_ref().ok_or(IndexError::SketchOnly)?;
         let tier = (MAIN_LOCATORS, table, &self.locator_pages, "locator");
-        self.read_tier(tier, (buckets, places), hint, visit)?;
+        self.read_tier(tier, buckets, places, hint, visit)?;
         if !buckets.is_empty() {
             self.finish_locators(false);
         }
@@ -1990,7 +1990,8 @@ impl SeedFile {
     fn read_tier(
         &self,
         (index, table, check, what): (usize, &PartTable, &VerifiedSection, &str),
-        (buckets, places): (&[u32], Option<&[(u32, u32)]>),
+        buckets: &[u32],
+        places: Option<&[(u32, u32)]>,
         hint: bool,
         mut visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
@@ -2125,7 +2126,8 @@ impl SeedFile {
         let check = &self.overflow_locator_pages;
         self.read_tier(
             (OVERFLOW_LOCATORS, table, check, "overflow locator"),
-            (buckets, places),
+            buckets,
+            places,
             hint,
             visit,
         )?;
