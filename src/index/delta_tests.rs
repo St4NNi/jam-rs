@@ -854,9 +854,7 @@ fn sparse_slices_checked() {
     // A member's tile list that names a tile past the reference.
     let far = |directory: &mut Directory| {
         let tiles = directory.rep_tiles.len() as u32;
-        let list = &mut directory.entries[1].tiles;
-        let first = list.iter().position(|&count| count > 0).unwrap();
-        list[first + 1] = tiles;
+        directory.tile_steps[0] = zigzag(i64::from(tiles)) as u32;
     };
     assert!(open(rewrite(&bytes, far, 0..0)).is_some());
 }
@@ -1751,8 +1749,9 @@ pub(crate) struct Anatomy {
     pub bytes: u64,
     /// Bytes to the next 4 KiB boundary after each file, as a chunk aligns its pieces.
     pub padding: u64,
-    /// Header and stored directory, and the directory before zstd by part.
+    /// Header and stored directory, resident decoded directory, and raw directory by part.
     pub directory: u64,
+    pub resident: u64,
     pub directory_raw: u64,
     pub tile_lists: u64,
     pub placements: u64,
@@ -1801,6 +1800,7 @@ impl Anatomy {
         self.bytes += bytes.len() as u64;
         self.padding += (bytes.len() as u64).next_multiple_of(4_096) - bytes.len() as u64;
         self.directory += (32 + stored) as u64;
+        self.resident += cluster.resident_bytes() as u64;
         self.directory_raw += raw.len() as u64;
         let lists = (
             &directory.rep_tiles,
@@ -1811,7 +1811,13 @@ impl Anatomy {
             &directory.markov_model,
         );
         self.tile_lists += size(&lists);
-        self.placements += size(&directory.entries);
+        self.placements += size(&(
+            &directory.row_counts,
+            &directory.tile_steps,
+            &directory.lit_counts,
+            &directory.lit_lens,
+            &directory.lit_pos,
+        ));
         self.shapes += size(&directory.shapes);
         self.rep_tiles += cluster.rep_at.len() as u64;
         self.rep_bytes += (0..cluster.rep_at.len())
@@ -1926,9 +1932,12 @@ impl Anatomy {
             self.padding
         );
         eprintln!(
-            "  directory {} B ({:.1}%), raw {} B: tile lists {} placements {} shapes {}",
+            "  directory {} B ({:.1}%), resident {} B ({:.2}x dir), raw {} B: tile lists {} \
+             placements {} shapes {}",
             self.directory,
             share(self.directory),
+            self.resident,
+            self.resident as f64 / self.directory.max(1) as f64,
             self.directory_raw,
             self.tile_lists,
             self.placements,

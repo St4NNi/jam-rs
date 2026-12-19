@@ -419,11 +419,45 @@ fn encode<M: Members + ?Sized>(
     let (slice_counts, slice_groups, slice_bytes) = slice_lists(&listed, rep_tiles.len(), groups);
     let mut shapes = Shapes::new(form);
     shapes.push(rep_shape)?;
-    let mut entries = vec![Placement::default()];
+    let mut row_counts = Vec::new();
+    let mut tile_steps = Vec::new();
+    let mut lit_counts = Vec::with_capacity(drafts.len());
+    let mut lit_lens = Vec::new();
+    let mut lit_pos = Vec::new();
+    let mut last_first = 0u32;
     for (at, mut draft) in drafts.into_iter().enumerate() {
+        let entry_len = draft.table.bases();
         draft.shape.set_order(members.member_order(at));
         shapes.push(draft.shape)?;
-        entries.push(draft.placement);
+        let mut cursor = 0usize;
+        for count in draft.placement.row_counts {
+            row_counts.push(count);
+            let row = &draft.placement.row_tiles[cursor..cursor + count as usize];
+            cursor += count as usize;
+            if let Some((&first, rest)) = row.split_first() {
+                tile_steps.push(zigzag(i64::from(first) - i64::from(last_first)) as u32);
+                last_first = first;
+                let mut prev = first;
+                for &t in rest {
+                    tile_steps.push(t - prev);
+                    prev = t;
+                }
+            }
+        }
+        lit_counts.push(draft.placement.literals.len() as u32);
+        let mut prev_end = 0u64;
+        for (start, len) in draft.placement.literals {
+            lit_lens.push(len);
+            let pos = if start == 0 {
+                0
+            } else if start + len == entry_len {
+                1
+            } else {
+                2 + (start - prev_end)
+            };
+            lit_pos.push(pos);
+            prev_end = start + len;
+        }
     }
     let directory = Directory {
         tile_bases: tile as u32,
@@ -436,7 +470,11 @@ fn encode<M: Members + ?Sized>(
         literal_tiles,
         markov_model,
         shapes,
-        entries,
+        row_counts,
+        tile_steps,
+        lit_counts,
+        lit_lens,
+        lit_pos,
     };
     let encoded = postcard::to_allocvec(&directory).map_err(layout_error)?;
     let mut bytes = Vec::with_capacity(HEADER_BYTES as usize + encoded.len() + body.len());
@@ -784,21 +822,47 @@ enum LiteralSpans {
 }
 
 impl LiteralSpans {
-    fn push(&mut self, start: u64, length: u64) {
-        match self {
-            Self::Small(items) => match (u32::try_from(start), u32::try_from(length)) {
-                (Ok(s), Ok(l)) => items.push((s, l)),
-                _ => {
-                    let mut wide = Vec::with_capacity(items.capacity().max(items.len() + 1));
-                    wide.extend(items.iter().map(|&(s, l)| (u64::from(s), u64::from(l))));
-                    wide.push((start, length));
-                    *self = Self::Large(wide);
-                }
-            },
-            Self::Large(items) => items.push((start, length)),
+    fn with_capacity(count: usize, compact: bool) -> Self {
+        if compact {
+            Self::Small(Vec::with_capacity(count))
+        } else {
+            Self::Large(Vec::with_capacity(count))
         }
     }
 
+    #[inline]
+    fn push_checked(&mut self, start: u64, length: u64) -> Result<(), IndexError> {
+        match self {
+            Self::Small(items) => {
+                let s = u32::try_from(start).map_err(|_| layout_wrong())?;
+                let l = u32::try_from(length).map_err(|_| layout_wrong())?;
+                items.push((s, l));
+            }
+            Self::Large(items) => items.push((start, length)),
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn len_at(&self, idx: usize) -> u64 {
+        match self {
+            Self::Small(items) => u64::from(items[idx].1),
+            Self::Large(items) => items[idx].1,
+        }
+    }
+
+    #[inline]
+    fn set_start(&mut self, idx: usize, start: u64) -> Result<(), IndexError> {
+        match self {
+            Self::Small(items) => {
+                items[idx].0 = u32::try_from(start).map_err(|_| layout_wrong())?
+            }
+            Self::Large(items) => items[idx].0 = start,
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     fn len(&self) -> usize {
         match self {
             Self::Small(items) => items.len(),
@@ -867,10 +931,6 @@ impl SpanSlice<'_> {
         }
     }
 
-    fn last(self) -> Option<(u64, u64)> {
-        self.len().checked_sub(1).map(|at| self.at(at))
-    }
-
     /// Index of the first span ending strictly after `pos`.
     fn first_after(self, pos: u64) -> usize {
         match self {
@@ -893,39 +953,73 @@ struct LiteralTable {
 }
 
 impl LiteralTable {
-    fn with_entries(entries: usize) -> Self {
+    /// Decodes columnar literal counts, lengths, and positions for entries `1..lengths.len()`.
+    fn decode(values: &mut Values<'_>, lengths: &Lengths) -> Result<Self, IndexError> {
+        let wrong = layout_wrong;
+        let entries = lengths.len();
+        let lc_len = values.count()?;
+        if lc_len != entries - 1 {
+            return Err(wrong());
+        }
         let mut span_rows = CompactU32::with_capacity(entries + 1);
         span_rows.push(0);
-        Self {
+        span_rows.push(0);
+        let mut total_spans = 0u32;
+        for _ in 0..lc_len {
+            total_spans = total_spans.checked_add(values.short()?).ok_or_else(wrong)?;
+            span_rows.push(total_spans);
+        }
+        let count = total_spans as usize;
+        if values.count()? != count {
+            return Err(wrong());
+        }
+        let compact = matches!(lengths, Lengths::Small(_));
+        let mut spans = LiteralSpans::with_capacity(count, compact);
+        let mut checkpoints = Vec::with_capacity(count.div_ceil(SPAN_BLOCK));
+        let mut total_bases = 0u64;
+        for idx in 0..count {
+            let len = values.long()?;
+            if len == 0 {
+                return Err(wrong());
+            }
+            if idx.is_multiple_of(SPAN_BLOCK) {
+                checkpoints.push(total_bases);
+            }
+            spans.push_checked(0, len)?;
+            total_bases = total_bases.checked_add(len).ok_or_else(wrong)?;
+        }
+        if values.count()? != count {
+            return Err(wrong());
+        }
+        for entry in 1..entries {
+            let entry_len = lengths.at(entry);
+            let (a, b) = (
+                span_rows.at(entry) as usize,
+                span_rows.at(entry + 1) as usize,
+            );
+            let mut prev_end = 0u64;
+            for idx in a..b {
+                let len = spans.len_at(idx);
+                let start = match values.long()? {
+                    0 => 0,
+                    1 => entry_len.checked_sub(len).ok_or_else(wrong)?,
+                    gap => prev_end.checked_add(gap - 2).ok_or_else(wrong)?,
+                };
+                let end = start.checked_add(len).ok_or_else(wrong)?;
+                if start < prev_end || end > entry_len {
+                    return Err(wrong());
+                }
+                spans.set_start(idx, start)?;
+                prev_end = end;
+            }
+        }
+        Ok(Self {
             tiles: TileRanges::empty(),
-            total_bases: 0,
+            total_bases,
             span_rows,
-            spans: LiteralSpans::Small(Vec::new()),
-            checkpoints: Vec::new(),
-        }
-    }
-
-    /// Reads the literal spans of the next entry, ascending and disjoint, appending to the pool.
-    fn push(&mut self, values: &mut Values<'_>) -> Result<(), IndexError> {
-        let mut end = 0u64;
-        for _ in 0..values.count()? {
-            let (start, length) = (values.long()?, values.long()?);
-            if start < end || length == 0 {
-                return Err(layout_wrong());
-            }
-            end = start.checked_add(length).ok_or_else(layout_wrong)?;
-            if self.spans.len().is_multiple_of(SPAN_BLOCK) {
-                self.checkpoints.push(self.total_bases);
-            }
-            self.spans.push(start, length);
-            self.total_bases = self
-                .total_bases
-                .checked_add(length)
-                .ok_or_else(layout_wrong)?;
-        }
-        let s = u32::try_from(self.spans.len()).map_err(|_| layout_wrong())?;
-        self.span_rows.push(s);
-        Ok(())
+            spans,
+            checkpoints,
+        })
     }
 
     /// Validates and places the pooled literal tiles after all reference tiles and slices.
@@ -1187,55 +1281,6 @@ impl ClusterSequence {
             }
             bank.into_models()
         };
-        let entries = values.count()?;
-        if entries == 0 || reference >= u64::from(REPEATED) {
-            return Err(wrong());
-        }
-        let tiles = reference.div_ceil(tile) as usize;
-        let groups = (entries - 1).div_ceil(group);
-        // Every stored tile holds bases, so it takes bytes.
-        if rep_tiles.len() != tiles || slice_counts.len() != tiles || rep_tiles.contains(&0) {
-            return Err(wrong());
-        }
-        let body_bytes = source.size().saturating_sub(body_at);
-        let compact_body = body_bytes <= u64::from(u32::MAX);
-        let compact_slices = compact_body && groups <= usize::from(u16::MAX);
-        let mut at = body_at;
-        let mut take = |bytes: u32| {
-            let start = at;
-            at += u64::from(bytes);
-            start..at
-        };
-        let mut rep_at = RepRanges::with_capacity(tiles, body_at, compact_body);
-        let mut slices =
-            SliceTable::with_capacity(tiles, slice_bytes.len(), body_at, compact_slices);
-        let (mut steps, mut sizes) = (slice_groups.iter(), slice_bytes.iter());
-        for (t, &count) in slice_counts.iter().enumerate() {
-            rep_at.push(take(rep_tiles[t]))?;
-            let full = count as usize == groups;
-            let mut last = None;
-            for listed in 0..count {
-                let next = match full {
-                    true => Some(listed),
-                    false => ascending(last, *steps.next().ok_or_else(wrong)?),
-                };
-                let next = (next.filter(|&g| (g as usize) < groups)).ok_or_else(wrong)?;
-                let bytes = *sizes.next().filter(|&&bytes| bytes > 0).ok_or_else(wrong)?;
-                slices.push(next, take(bytes).start, bytes)?;
-                last = Some(next);
-            }
-            slices.close_tile();
-        }
-        if steps.next().is_some() || sizes.next().is_some() {
-            return Err(wrong());
-        }
-        let mut index = TileIndex::with_capacity(entries, tiles);
-        let mut literals = LiteralTable::with_entries(entries);
-        for _ in 0..entries {
-            index.push(&mut values, tiles as u64)?;
-            literals.push(&mut values)?;
-        }
-        literals.place_tiles(&literal_tiles, tile, &mut at)?;
         let (mut tables, mut names) = (Vec::new(), Vec::new());
         let mut orders = Vec::new();
         let mut lengths = match values.short()? {
@@ -1266,23 +1311,53 @@ impl ClusterSequence {
             }
             _ => return Err(wrong()),
         };
-        if !values.0.is_empty() || lengths.len() != entries || reference < lengths.at(0) {
+        let entries = lengths.len();
+        if entries == 0 || reference >= u64::from(REPEATED) || reference < lengths.at(0) {
             return Err(wrong());
         }
-        index.close()?;
-        for entry in 0..lengths.len() {
-            let bases = lengths.at(entry);
-            let rows = match entry {
-                0 => 0,
-                _ => bases.div_ceil(INDEX_BASES),
-            };
-            // Literal spans ascend, so the last one ends furthest.
-            let end =
-                (literals.spans_of(entry).last()).map_or(0, |(start, length)| start + length);
-            if index.rows(entry) != rows || end > bases || (entry == 0 && end > 0) {
-                return Err(wrong());
-            }
+        let tiles = reference.div_ceil(tile) as usize;
+        let groups = (entries - 1).div_ceil(group);
+        // Every stored tile holds bases, so it takes bytes.
+        if rep_tiles.len() != tiles || slice_counts.len() != tiles || rep_tiles.contains(&0) {
+            return Err(wrong());
         }
+        let body_bytes = source.size().saturating_sub(body_at);
+        let compact_body = body_bytes <= u64::from(u32::MAX);
+        let compact_slices = compact_body && groups <= usize::from(u16::MAX);
+        let mut at = body_at;
+        let mut rep_at = RepRanges::with_capacity(tiles, body_at, compact_body);
+        let mut slices =
+            SliceTable::with_capacity(tiles, slice_bytes.len(), body_at, compact_slices);
+        let (mut steps, mut sizes) = (slice_groups.iter(), slice_bytes.iter());
+        for (t, &count) in slice_counts.iter().enumerate() {
+            let rep_end = at.checked_add(u64::from(rep_tiles[t])).ok_or_else(wrong)?;
+            rep_at.push(at..rep_end)?;
+            at = rep_end;
+            let full = count as usize == groups;
+            let mut last = None;
+            for listed in 0..count {
+                let next = match full {
+                    true => Some(listed),
+                    false => ascending(last, *steps.next().ok_or_else(wrong)?),
+                };
+                let next = (next.filter(|&g| (g as usize) < groups)).ok_or_else(wrong)?;
+                let bytes = *sizes.next().filter(|&&bytes| bytes > 0).ok_or_else(wrong)?;
+                let slice_end = at.checked_add(u64::from(bytes)).ok_or_else(wrong)?;
+                slices.push(next, at, bytes)?;
+                at = slice_end;
+                last = Some(next);
+            }
+            slices.close_tile();
+        }
+        if steps.next().is_some() || sizes.next().is_some() {
+            return Err(wrong());
+        }
+        let mut index = TileIndex::decode(&mut values, &lengths, tiles)?;
+        let mut literals = LiteralTable::decode(&mut values, &lengths)?;
+        if !values.0.is_empty() {
+            return Err(wrong());
+        }
+        literals.place_tiles(&literal_tiles, tile, &mut at)?;
         if at != source.size() {
             return Err(wrong());
         }
@@ -2294,13 +2369,13 @@ fn exact_chain(chain: &[(Placed, u64)], range: &Range<u64>) -> Option<ExactSpan>
     })
 }
 
-/// Where the bases of one entry are stored: the reference tiles that each `INDEX_BASES` of it
-/// need and its literal spans in the pack-wide literal pool.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// Where the bases of one entry are stored while encoding: per-row reference tiles and literals.
+#[derive(Clone, Debug, Default)]
 struct Placement {
-    /// Per `INDEX_BASES` member bases, how many reference tiles their pieces use, then these
-    /// tiles ascending: the first one, then positive steps.
-    tiles: Vec<u32>,
+    /// Reference tile counts per `INDEX_BASES` row of this member.
+    row_counts: Vec<u32>,
+    /// Ascending reference tile ids concatenated across rows.
+    row_tiles: Vec<u32>,
     /// Literal spans in entry coordinates, ascending and disjoint: start and length.
     literals: Vec<(u64, u64)>,
 }
@@ -2394,9 +2469,18 @@ struct Directory {
     literal_tiles: Vec<u32>,
     /// Optional serialized shared `MarkovModel` for reference and literal tiles.
     markov_model: Vec<u8>,
-    /// The placement of each entry, then the shapes of all entries.
-    entries: Vec<Placement>,
+    /// Entry shapes first so lengths are known before decoding columnar tile and literal streams.
     shapes: Shapes,
+    /// Per `INDEX_BASES` row of entries 1..N: number of reference tiles.
+    row_counts: Vec<u32>,
+    /// Flattened reference tile ids: row firsts are zigzag-delta from previous row; rest are steps.
+    tile_steps: Vec<u32>,
+    /// Per entry 1..N: number of literal spans (entry 0 always has 0).
+    lit_counts: Vec<u32>,
+    /// Per literal span: length in bases.
+    lit_lens: Vec<u64>,
+    /// Per literal span: 0 = at 0, 1 = ends at entry length, 2+gap = gap after previous span.
+    lit_pos: Vec<u64>,
 }
 
 /// The postcard variants of `Shapes`.
@@ -2582,49 +2666,66 @@ struct TileIndex {
 }
 
 impl TileIndex {
-    fn with_capacity(entries: usize, tiles: usize) -> Self {
-        let mut bounds = CompactU32::with_capacity(entries + 1);
-        bounds.push(0);
-        Self {
-            firsts: CompactU32::with_capacity(entries + 1),
-            bounds,
-            tiles: CompactU32::with_capacity_for(0, tiles),
-        }
-    }
-
-    /// Reads the lists of the next entry, each stored as its count and steps, checking that each
-    /// list ascends strictly, names tiles below `tiles` and that all values are used.
-    fn push(&mut self, values: &mut Values<'_>, tiles: u64) -> Result<(), IndexError> {
+    /// Decodes columnar `row_counts` and `tile_steps` for entries `1..lengths.len()`.
+    fn decode(
+        values: &mut Values<'_>,
+        lengths: &Lengths,
+        tiles: usize,
+    ) -> Result<Self, IndexError> {
         let wrong = layout_wrong;
-        self.firsts
-            .push(u32::try_from(self.bounds.len() - 1).map_err(|_| wrong())?);
-        let mut left = values.count()?;
-        while left > 0 {
-            let count = values.short()? as usize;
-            left = (left - 1).checked_sub(count).ok_or_else(wrong)?;
-            let mut last = None;
-            for _ in 0..count {
-                let next = ascending(last, values.short()?);
-                let next = (next.filter(|&t| u64::from(t) < tiles)).ok_or_else(wrong)?;
-                self.tiles.push(next);
-                last = Some(next);
-            }
-            self.bounds
-                .push(u32::try_from(self.tiles.len()).map_err(|_| wrong())?);
+        let entries = lengths.len();
+        let mut firsts = CompactU32::with_capacity(entries + 1);
+        firsts.push(0);
+        let mut total_rows = 0u64;
+        for entry in 1..entries {
+            firsts.push(u32::try_from(total_rows).map_err(|_| wrong())?);
+            total_rows = total_rows
+                .checked_add(lengths.at(entry).div_ceil(INDEX_BASES))
+                .ok_or_else(wrong)?;
         }
-        Ok(())
-    }
-
-    /// Ends the lists of the last entry.
-    fn close(&mut self) -> Result<(), IndexError> {
-        let lists = u32::try_from(self.bounds.len() - 1).map_err(|_| layout_wrong())?;
-        self.firsts.push(lists);
-        Ok(())
-    }
-
-    /// The lists of `entry`.
-    fn rows(&self, entry: usize) -> u64 {
-        u64::from(self.firsts.at(entry + 1) - self.firsts.at(entry))
+        firsts.push(u32::try_from(total_rows).map_err(|_| wrong())?);
+        let rc_len = values.count()?;
+        if rc_len as u64 != total_rows {
+            return Err(wrong());
+        }
+        let mut bounds = CompactU32::with_capacity(rc_len + 1);
+        bounds.push(0);
+        let mut total_tiles = 0u32;
+        for _ in 0..rc_len {
+            total_tiles = total_tiles.checked_add(values.short()?).ok_or_else(wrong)?;
+            bounds.push(total_tiles);
+        }
+        let ts_len = values.count()?;
+        if ts_len != total_tiles as usize {
+            return Err(wrong());
+        }
+        let mut tile_ids = CompactU32::with_capacity_for(ts_len, tiles);
+        let mut last_first = 0u32;
+        for row in 0..rc_len {
+            let count = (bounds.at(row + 1) - bounds.at(row)) as usize;
+            if count == 0 {
+                continue;
+            }
+            let first = add_zigzag(u64::from(last_first), u64::from(values.short()?))
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&t| (t as usize) < tiles)
+                .ok_or_else(wrong)?;
+            tile_ids.push(first);
+            last_first = first;
+            let mut prev = first;
+            for _ in 1..count {
+                let next = ascending(Some(prev), values.short()?)
+                    .filter(|&t| (t as usize) < tiles)
+                    .ok_or_else(wrong)?;
+                tile_ids.push(next);
+                prev = next;
+            }
+        }
+        Ok(Self {
+            firsts,
+            bounds,
+            tiles: tile_ids,
+        })
     }
 
     /// The tiles of list `k` of `entry`, none past its lists.
@@ -3705,7 +3806,8 @@ impl Draft {
             literal_bases: 0,
         };
         let spans: Vec<Range<u64>> = kept.map(|piece| piece.entry_span(&self.table)).collect();
-        self.placement.tiles = member_tiles(&self.pieces, &self.table, tile);
+        (self.placement.row_counts, self.placement.row_tiles) =
+            member_tiles(&self.pieces, &self.table, tile);
         self.placement.literals = literal_spans(spans, self.table.bases());
         let total: usize = self
             .placement
@@ -4887,8 +4989,8 @@ fn cap_slice(
 }
 
 /// For each `INDEX_BASES` member bases, how many reference tiles (of `tile` bases) its kept
-/// pieces use, then these tiles ascending: the first one, then positive steps.
-fn member_tiles(pieces: &[Drafted], table: &ContigTable, tile: u64) -> Vec<u32> {
+/// pieces use and the ascending reference tile ids concatenated across rows.
+fn member_tiles(pieces: &[Drafted], table: &ContigTable, tile: u64) -> (Vec<u32>, Vec<u32>) {
     let mut cells = Vec::new();
     for piece in pieces.iter().filter(|piece| !piece.literal) {
         let span = piece.entry_span(table);
@@ -4898,19 +5000,18 @@ fn member_tiles(pieces: &[Drafted], table: &ContigTable, tile: u64) -> Vec<u32> 
     }
     cells.sort_unstable();
     cells.dedup();
-    let rows = table.bases().div_ceil(INDEX_BASES);
-    let mut lists = Vec::with_capacity(rows as usize + cells.len());
+    let rows = table.bases().div_ceil(INDEX_BASES) as usize;
+    let mut counts = Vec::with_capacity(rows);
+    let mut tiles = Vec::with_capacity(cells.len());
     let mut cells = cells.into_iter().peekable();
-    for k in 0..rows {
-        let (mark, mut last) = (lists.len(), 0);
-        lists.push(0);
+    for k in 0..rows as u64 {
+        let mark = tiles.len();
         while let Some((_, t)) = cells.next_if(|cell| cell.0 == k) {
-            lists.push(t - last);
-            last = t;
+            tiles.push(t);
         }
-        lists[mark] = (lists.len() - mark - 1) as u32;
+        counts.push((tiles.len() - mark) as u32);
     }
-    lists
+    (counts, tiles)
 }
 
 /// The parts of `0..bases` that no mapped span covers, ascending.
