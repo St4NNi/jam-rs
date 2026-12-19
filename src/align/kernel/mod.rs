@@ -26,7 +26,7 @@ use super::{Alignment, AlignmentError, EditOperation, EditRun, Interval, Strand}
 pub(super) use endpoints::{EndpointWorkspace, PathEnd, affine_path, narrow_path};
 use geometry::WaveCarry;
 use waves::WaveChunk;
-pub(super) use wfa::{WfaProbe, WfaWorkspace, wfa_global};
+pub(in crate::align) use wfa::{WfaProbe, WfaWorkspace, count_word, wfa_global};
 
 /// The default limit of resident traceback cells of one pass.
 const DEFAULT_MAX_CELLS: usize = 4_000_000;
@@ -319,11 +319,21 @@ impl AlignmentWorkspace {
         if can_trim {
             let (q0, prefix_best) = self
                 .trim_spacer(query, contig, config, probe.left, false)
-                .unwrap_or((0, 0));
+                .unwrap_or_else(|| {
+                    let lead = query.iter().take_while(|&&b| !is_known_base(b)).count();
+                    (lead, 0)
+                });
             let (q1, suffix_best) = self
                 .trim_spacer(query, contig, config, probe.right, true)
                 .filter(|&(start, _)| start > q0)
-                .unwrap_or((query.len(), 0));
+                .unwrap_or_else(|| {
+                    let tail = query[q0..]
+                        .iter()
+                        .rev()
+                        .take_while(|&&b| !is_known_base(b))
+                        .count();
+                    (query.len() - tail, 0)
+                });
 
             if (q0 > 0 || q1 < query.len())
                 && q0 < q1
@@ -406,7 +416,7 @@ impl AlignmentWorkspace {
         // DP grows runs from an empty vector. The trimmed and local WFA paths
         // instead return an exactly sized vector, charged differently by fragment limits.
         let exact = || {
-            if query.len() > contig.len() || config.max_cells <= config.band_width as usize {
+            if config.max_cells <= config.band_width as usize {
                 return None;
             }
             config.validate().ok()?;
@@ -550,12 +560,95 @@ impl AlignmentWorkspace {
             (0, start, end)
         };
         let len = hi - lo;
-        if len > 1024 || len * 2 >= query.len() {
+        if len > 8_192 || len >= query.len() {
             return None;
         }
         let deltas = crossing_deltas(end - start, config);
-        let (best, exit) = self.flank_crossing(query, contig, lo, hi, config, right, deltas)?;
-        (exit < 0).then_some((cut, best))
+        if len <= 512 {
+            let (best, exit) = self.flank_crossing(query, contig, lo, hi, config, right, deltas)?;
+            return (exit < 0).then_some((cut, best));
+        }
+        self.trim_pieces(query, contig, (lo, hi), config, right, deltas)
+            .map(|best| (cut, best))
+    }
+
+    /// Proves a flank dead piece-by-piece across internal spacers, from outer edge inward.
+    fn trim_pieces(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        (lo, hi): (usize, usize),
+        config: AlignmentConfig,
+        right: bool,
+        final_deltas: (i64, i64),
+    ) -> Option<i32> {
+        const MAX_PIECE: usize = 2_048;
+        let mut max_best = 0i32;
+        if !right {
+            let mut pos = lo;
+            while pos < hi {
+                let (p_hi, next_pos, deltas) = match edge_spacer(&query[pos..hi], false) {
+                    Some((rel_lo, rel_hi)) => (
+                        pos + rel_lo,
+                        pos + rel_hi,
+                        crossing_deltas(rel_hi - rel_lo, config),
+                    ),
+                    None => (hi, hi, final_deltas),
+                };
+                if p_hi - pos > MAX_PIECE {
+                    return None;
+                }
+                let (best, exit) =
+                    self.flank_crossing(query, contig, pos, p_hi, config, false, deltas)?;
+                if exit >= 0 {
+                    return None;
+                }
+                max_best = max_best.max(best);
+                pos = next_pos;
+            }
+        } else {
+            let mut pos = hi;
+            while pos > lo {
+                let (p_lo, next_pos, deltas) = match edge_spacer(&query[lo..pos], true) {
+                    Some((rel_lo, rel_hi)) => (
+                        lo + rel_hi,
+                        lo + rel_lo,
+                        crossing_deltas(rel_hi - rel_lo, config),
+                    ),
+                    None => (lo, lo, final_deltas),
+                };
+                if pos - p_lo > MAX_PIECE {
+                    return None;
+                }
+                let (best, exit) =
+                    self.flank_crossing(query, contig, p_lo, pos, config, true, deltas)?;
+                if exit >= 0 {
+                    return None;
+                }
+                max_best = max_best.max(best);
+                pos = next_pos;
+            }
+        }
+        Some(max_best)
+    }
+
+    /// Certifies whether `query[q_lo..q_hi]` is blocked by a `spacer_len` unknown run,
+    /// returning `Some(flank_best)` when no path can cross with positive score.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::align) fn flank_dead(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        q_lo: usize,
+        q_hi: usize,
+        config: AlignmentConfig,
+        reverse_flank: bool,
+        spacer_len: usize,
+    ) -> Option<i32> {
+        let deltas = crossing_deltas(spacer_len, config);
+        let (best, exit) =
+            self.flank_crossing(query, contig, q_lo, q_hi, config, reverse_flank, deltas)?;
+        (exit < 0).then_some(best)
     }
 
     /// Computes `(flank_best, exit_score)` for `query[q_lo..q_hi]` adjacent to an unknown run.
@@ -624,7 +717,7 @@ fn crossing_deltas(u_len: usize, config: AlignmentConfig) -> (i64, i64) {
     (delta_md, delta_i)
 }
 
-/// Certifies an exact ungapped match of the full slice at the earliest band diagonal.
+/// Certifies an exact ungapped match of the full shorter slice at the earliest band diagonal.
 fn exact_trimmed_match(
     query: &[u8],
     contig: &[u8],
@@ -634,56 +727,117 @@ fn exact_trimmed_match(
 ) -> Option<RawAlignment> {
     let (q0, c_lo) = trimmed.unwrap_or_default();
     let (m, n) = (query.len(), contig.len());
-    if m == 0 || m > n || config.mismatch_score >= 0 || config.gap_extend_score >= 0 {
+    if m == 0 || n == 0 || config.mismatch_score >= 0 || config.gap_extend_score >= 0 {
         return None;
     }
     let band = i64::from(config.band_width);
-    let d_min = config.diagonal_offset.saturating_sub(band).max(0);
-    let d_max = config
-        .diagonal_offset
-        .saturating_add(band)
-        .min((n - m) as i64);
-    if d_min > d_max {
-        return None;
-    }
-    let candidate = probe
-        .anchor
-        .and_then(|points| {
-            points.iter().find_map(|&(row, col)| {
+    let points = probe.guide_points();
+    let pick = |d_min: i64, d_max: i64| {
+        points
+            .iter()
+            .find_map(|&(row, col)| {
                 (row >= q0 && row < q0 + m && col >= c_lo && col < c_lo + n)
                     .then(|| (col - c_lo) as i64 - (row - q0) as i64)
             })
-        })
-        .filter(|&d| (d_min..=d_max).contains(&d))
-        .unwrap_or_else(|| config.diagonal_offset.clamp(d_min, d_max));
-    let d = candidate as usize;
-    if contig.get(d..d + m) != Some(query) || !crate::align::known_bases(query) {
-        return None;
-    }
-    let min_d = d_min as usize;
-    if d > min_d {
-        let earlier = &contig[min_d..d + m.min(12) - 1];
-        if let Some(word) = query.first_chunk::<12>() {
-            let clean = crate::align::known_bases(earlier);
-            if wfa::count_word(earlier, word, clean) > 0 {
-                return None;
-            }
-        } else if earlier
-            .windows(m)
-            .any(|window| window.eq_ignore_ascii_case(query))
-        {
+            .filter(|&d| (d_min..=d_max).contains(&d))
+            .unwrap_or_else(|| config.diagonal_offset.clamp(d_min, d_max))
+    };
+    let no_earlier = |haystack: &[u8], needle: &[u8]| -> bool {
+        if let Some(word) = needle.first_chunk::<12>() {
+            let clean = crate::align::known_bases(haystack);
+            wfa::count_word(haystack, word, clean) == 0
+        } else {
+            !haystack
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle))
+        }
+    };
+    if m <= n {
+        let d_min = config.diagonal_offset.saturating_sub(band).max(0);
+        let d_max = config
+            .diagonal_offset
+            .saturating_add(band)
+            .min((n - m) as i64);
+        if d_min > d_max {
             return None;
         }
+        let d = pick(d_min, d_max) as usize;
+        if contig.get(d..d + m) != Some(query) || !crate::align::known_bases(query) {
+            return None;
+        }
+        let min_d = d_min as usize;
+        if d > min_d && !no_earlier(&contig[min_d..d + m.min(12) - 1], query) {
+            return None;
+        }
+        let score = i32::try_from(m).ok()?.checked_mul(config.match_score)?;
+        let mut runs = Vec::with_capacity(usize::from(trimmed.is_some()));
+        crate::align::cigar::push_run_len(&mut runs, EditOperation::Match, m as u64);
+        return Some(RawAlignment {
+            score,
+            query_interval: (0, m),
+            contig_interval: (d, d + m),
+            runs,
+        });
     }
-    let score = i32::try_from(m).ok()?.checked_mul(config.match_score)?;
+    let d_min = config
+        .diagonal_offset
+        .saturating_sub(band)
+        .max(-((m - n) as i64));
+    let d_max = config.diagonal_offset.saturating_add(band).min(0);
+    if d_min > d_max {
+        return None;
+    }
+    let r = (-pick(d_min, d_max)) as usize;
+    if query.get(r..r + n) != Some(contig) || !crate::align::known_bases(contig) {
+        return None;
+    }
+    let min_r = (-d_max) as usize;
+    if r > min_r && !no_earlier(&query[min_r..r + n.min(12) - 1], contig) {
+        return None;
+    }
+    let score = i32::try_from(n).ok()?.checked_mul(config.match_score)?;
     let mut runs = Vec::with_capacity(usize::from(trimmed.is_some()));
-    crate::align::cigar::push_run_len(&mut runs, EditOperation::Match, m as u64);
+    crate::align::cigar::push_run_len(&mut runs, EditOperation::Match, n as u64);
     Some(RawAlignment {
         score,
-        query_interval: (0, m),
-        contig_interval: (d, d + m),
+        query_interval: (r, r + n),
+        contig_interval: (0, n),
         runs,
     })
+}
+
+/// First (when `!from_right`) or last (when `from_right`) run of >= 16 unknown bases in `slice`.
+fn edge_spacer(slice: &[u8], from_right: bool) -> Option<(usize, usize)> {
+    const MIN_RUN: usize = 16;
+    let len = slice.len();
+    if len < MIN_RUN {
+        return None;
+    }
+    let known = |at: usize| is_known_base(slice[if from_right { len - 1 - at } else { at }]);
+    let mut pos = MIN_RUN - 1;
+    while pos < len {
+        if known(pos) {
+            pos += MIN_RUN;
+            continue;
+        }
+        let mut start = pos;
+        while start > 0 && !known(start - 1) {
+            start -= 1;
+        }
+        let mut end = pos + 1;
+        while end < len && !known(end) {
+            end += 1;
+        }
+        if end - start >= MIN_RUN {
+            return Some(if from_right {
+                (len - end, len - start)
+            } else {
+                (start, end)
+            });
+        }
+        pos = end + MIN_RUN - 1;
+    }
+    None
 }
 
 #[inline(always)]
@@ -723,7 +877,7 @@ fn inner_spacer(query: &[u8], limit: usize, right: bool) -> Option<(usize, usize
 
 /// Exact contig slice `[c_lo..c_hi]` and shifted diagonal offset covering every cell in
 /// `config`'s band for query rows `q_lo..=q_hi`.
-fn band_contig_span(
+pub(in crate::align) fn band_contig_span(
     q_lo: usize,
     q_hi: usize,
     contig_len: usize,

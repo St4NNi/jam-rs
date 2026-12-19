@@ -2685,7 +2685,7 @@ impl<'a> Interior<'a> {
     }
 }
 
-pub(super) fn count_word(span: &[u8], word: &[u8; 12], clean: bool) -> usize {
+pub(in crate::align) fn count_word(span: &[u8], word: &[u8; 12], clean: bool) -> usize {
     #[cfg(target_arch = "x86_64")]
     if span.len() >= 44 && use_avx2_wfa() {
         // SAFETY: `use_avx2_wfa` verified AVX2 support and `span.len() >= 44`.

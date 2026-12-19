@@ -924,4 +924,41 @@ fn spacer_crossing_exact() {
     let q_tie = [sp, &unit, sp].concat();
     let c_tie = [&unit.to_ascii_lowercase()[..], b"AAAA", &unit, &[b'T'; 60]].concat();
     check(&q_tie, &c_tie, mk(512, 64, None), "tie");
+
+    // Multi-spacer flanks > 1024 bp and > query.len()/2, plus symmetric m > n exact match.
+    let small_core = random_bases(&mut r, 400);
+    let long_flank = [
+        &random_bases(&mut r, 400)[..],
+        sp,
+        &random_bases(&mut r, 400),
+        sp,
+        &random_bases(&mut r, 400),
+        sp,
+    ]
+    .concat();
+    let q_multi = [&long_flank[..], &small_core, &long_flank].concat();
+    let c_multi = [
+        &random_bases(&mut r, long_flank.len())[..],
+        &mutate(&mut r, &small_core, 20, true),
+        &random_bases(&mut r, long_flank.len()),
+    ]
+    .concat();
+    check(&q_multi, &c_multi, mk(160, long_flank.len(), None), "multi");
+    let q_wider = [
+        sp,
+        &random_bases(&mut r, 30),
+        &small_core,
+        &random_bases(&mut r, 30),
+        sp,
+    ]
+    .concat();
+    check(&q_wider, &small_core, mk(0, 64, None), "sym_exact");
+    assert!(
+        fast.trim_spacer(&q_multi, &c_multi, cfg, long_flank.len(), false)
+            .is_some()
+    );
+    assert!(
+        fast.trim_spacer(&q_multi, &c_multi, cfg, long_flank.len(), true)
+            .is_some()
+    );
 }
