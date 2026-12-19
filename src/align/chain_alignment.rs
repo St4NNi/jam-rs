@@ -10,7 +10,8 @@ use super::anchors::{Anchor, QueryTable};
 use super::chains::Chain;
 use super::cigar::{MAX_RUN_LENGTH, push_run_len};
 use super::kernel::{
-    AlignmentInput, RawAlignment, WfaProbe, finish, reverse_complement_into, reverse_direct,
+    AlignmentInput, RawAlignment, WfaProbe, band_contig_span, count_word, finish,
+    reverse_complement_into, reverse_direct,
 };
 use super::{
     Alignment, AlignmentConfig, AlignmentError, AlignmentWorkspace, EditOperation, EditRun,
@@ -44,13 +45,16 @@ struct CacheKey {
     /// The direct reverse kernel, which reads the forward slice and never shares with others.
     direct: bool,
     scores: AlignmentConfig,
-    query_start: u64,
+    /// Content hash for linear queries (so identical slices at different batch offsets share),
+    /// or `query_start` for circular queries.
+    query_key: u64,
     query_span: u64,
     target_hash: u64,
     target_len: usize,
 }
 
 struct CacheEntry {
+    query_start: u64,
     target: Box<[u8]>,
     probe: (i32, usize, usize),
     points: Box<[(usize, usize)]>,
@@ -122,13 +126,15 @@ impl ChainAlignCache {
     }
 
     fn shard_index(key: CacheKey) -> usize {
-        let mixed = key.target_hash ^ key.query_start.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mixed = key.target_hash ^ key.query_key.wrapping_mul(0x9e37_79b9_7f4a_7c15);
         (mixed as usize) & (CACHE_SHARDS - 1)
     }
 
     fn get(
         &self,
         key: CacheKey,
+        query_start: u64,
+        query: Option<(&[u8], &[u8])>,
         target: &[u8],
         probe: WfaProbe<'_>,
     ) -> Option<Option<RawAlignment>> {
@@ -136,8 +142,14 @@ impl ChainAlignCache {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entry = shard.entries.get(&key)?;
+        let same_query = entry.query_start == query_start
+            || query.is_some_and(|(full, slice)| {
+                let start = entry.query_start as usize;
+                full.get(start..start + slice.len()) == Some(slice)
+            });
         // Different probes may select different exact kernels with different run capacities.
-        (entry.target.as_ref() == target
+        (same_query
+            && entry.target.as_ref() == target
             && entry.probe == (probe.cap, probe.left, probe.right)
             && entry.points.as_ref() == probe.anchor.unwrap_or_default())
         .then(|| {
@@ -150,6 +162,7 @@ impl ChainAlignCache {
     fn insert(
         &self,
         key: CacheKey,
+        query_start: u64,
         target: &[u8],
         probe: WfaProbe<'_>,
         result: Option<&RawAlignment>,
@@ -194,6 +207,7 @@ impl ChainAlignCache {
         shard.entries.insert(
             key,
             CacheEntry {
+                query_start,
                 target: Box::from(target),
                 probe: (probe.cap, probe.left, probe.right),
                 points: Box::from(points),
@@ -287,6 +301,9 @@ pub(crate) fn align_chain_cached(
     reach: u64,
 ) -> Result<Option<Alignment>, AlignmentError> {
     if let Some(exact) = exact_alignment(chain, window, offset, table, config, reach)? {
+        return Ok(Some(exact));
+    }
+    if let Some(exact) = piece_exact(chain, window, offset, table, config, workspace, reach)? {
         return Ok(Some(exact));
     }
     align_kernel_cached(
@@ -496,19 +513,25 @@ fn align_chain_kernel_with_buf(
                 } else {
                     input.contig
                 };
+                let query_key = if table.circular() {
+                    query_start
+                } else {
+                    ChainAlignCache::hash_target(input.query)
+                };
                 let key = CacheKey {
                     table_id: table.table_id(),
                     direct,
                     scores,
-                    query_start,
+                    query_key,
                     query_span,
                     target_hash: ChainAlignCache::hash_target(target),
                     target_len: target.len(),
                 };
                 (cache, key, target)
             });
+        let query_check = (!table.circular()).then_some((table.query(), input.query));
         let raw = if let Some((cache, key, target)) = keyed
-            && let Some(cached) = cache.get(key, target, probe)
+            && let Some(cached) = cache.get(key, query_start, query_check, target, probe)
         {
             match cached {
                 Some(raw) => raw,
@@ -528,13 +551,13 @@ fn align_chain_kernel_with_buf(
                         if cache.compact_runs && input.contig.len() <= COMPACT_CONTIG {
                             raw.shrink_runs();
                         }
-                        cache.insert(key, target, probe, Some(&raw));
+                        cache.insert(key, query_start, target, probe, Some(&raw));
                     }
                     raw
                 }
                 Err(AlignmentError::NoAlignment) => {
                     if let Some((cache, key, target)) = keyed {
-                        cache.insert(key, target, probe, None);
+                        cache.insert(key, query_start, target, probe, None);
                     }
                     return Ok(None);
                 }
@@ -678,6 +701,249 @@ fn exact_alignment(
         runs,
     };
     Ok(Some(alignment))
+}
+
+/// Exact match bounded by query spacers (e.g. `jam screen` 64-N batch spacers). Verifies spacer
+/// isolation and earliest-diagonal ties on tiny flank slices without orienting the whole window.
+fn piece_exact(
+    chain: &Chain,
+    window: &[u8],
+    offset: u64,
+    table: &QueryTable,
+    config: BandConfig,
+    workspace: &mut AlignmentWorkspace,
+    reach: u64,
+) -> Result<Option<Alignment>, AlignmentError> {
+    let base_cfg = config.alignment;
+    if table.circular()
+        || base_cfg.validate().is_err()
+        || base_cfg.mismatch_score >= 0
+        || base_cfg.gap_extend_score >= 0
+        || chain.anchors.is_empty()
+        || chain.anchors.len() != chain.offsets.len()
+    {
+        return Ok(None);
+    }
+    let diag_of = |a: &Anchor| i64::from(a.contig) - i64::from(a.query);
+    let diag = diag_of(&chain.anchors[0]);
+    if !chain.anchors.iter().all(|a| diag_of(a) == diag) {
+        return Ok(None);
+    }
+    let a = u64::from(table.anchors().a);
+    let first_q = u64::from(chain.anchors[0].query);
+    let last_q = u64::from(chain.anchors[chain.anchors.len() - 1].query) + a;
+    let Some((piece_lo, piece_hi)) = table.piece_bounds(first_q, last_q) else {
+        return Ok(None);
+    };
+    let wlen = window.len() as u64;
+    let q_lo = piece_lo.max((-diag).max(0) as u64);
+    let q_hi = piece_hi.min((wlen as i64 - diag).max(0) as u64);
+    let paired = q_hi.saturating_sub(q_lo);
+    let full_piece = q_lo == piece_lo && q_hi == piece_hi;
+    if paired == 0 || (!full_piece && paired != wlen) {
+        return Ok(None);
+    }
+    let c_lo = (q_lo as i64 + diag) as u64;
+    let query = table.query();
+    let reverse = chain.strand.is_reverse();
+    if !exact_bases_match(
+        query,
+        window,
+        q_lo as usize,
+        c_lo as usize,
+        paired as usize,
+        reverse,
+    ) {
+        return Ok(None);
+    }
+    let geometry = ChainGeometry::new(chain, wlen, table, config, reach);
+    let widest = geometry.stretch(geometry.extension);
+    let widest_right = widest.query_span - widest.left - geometry.span.min(widest.query_span);
+    let (mut narrow, mut intermediate) = (FIRST_EXTENSION, false);
+    while narrow <= geometry.margin {
+        narrow = narrow.saturating_mul(2);
+        intermediate = !intermediate;
+    }
+    narrow = narrow.min(geometry.extension);
+    let next = narrow.saturating_mul(2).min(geometry.extension);
+    let mut stretch = geometry.stretch(narrow);
+    if intermediate && narrow < next && !geometry.covers_band(&stretch, &geometry.stretch(next)) {
+        narrow = next;
+        stretch = geometry.stretch(narrow);
+    }
+    let s_end = stretch.query_start + stretch.query_span;
+    if q_lo < stretch.query_start || q_hi > s_end {
+        return Ok(None);
+    }
+    let (a_start, a_end) = (q_lo - stretch.query_start, q_hi - stretch.query_start);
+    let right = stretch.query_span - stretch.left - geometry.span.min(stretch.query_span);
+    let (left_done, right_done) = geometry.exhausted_sides(&stretch, &widest);
+    let length = u64::from(table.query_length());
+    let needs_complete = stretch.query_span < length
+        && widest.query_span == length
+        && q_lo <= a
+        && length.saturating_sub(q_hi) <= a;
+    let runs_edge = (!left_done && stretch.left < widest.left && a_start <= geometry.margin)
+        || (!right_done && right < widest_right && stretch.query_span - a_end <= geometry.margin)
+        || needs_complete;
+    if (runs_edge && narrow < geometry.extension)
+        || (stretch.query_span == length && a_start <= a && stretch.query_span - a_end <= a)
+    {
+        return Ok(None);
+    }
+    let scores = AlignmentConfig {
+        band_width: geometry.band,
+        diagonal_offset: (geometry.first_contig - stretch.contig_low) as i64 - stretch.left as i64
+            + geometry.centre,
+        ..base_cfg
+    };
+    if scores.max_cells <= (scores.band_width as usize).saturating_add(1) {
+        return Ok(None);
+    }
+    let score = scores
+        .match_score
+        .checked_mul(i32::try_from(paired).map_err(|_| AlignmentError::LengthOverflow)?)
+        .ok_or(AlignmentError::LengthOverflow)?;
+    let q_slice = &query[stretch.query_start as usize..s_end as usize];
+    let c_len = (stretch.contig_high - stretch.contig_low) as usize;
+    let known = |b: u8| matches!(b | 0x20, b'a' | b'c' | b'g' | b't');
+    let orient_sub = |lo: usize, hi: usize, buf: &mut Vec<u8>| {
+        let (o_lo, o_hi) = (
+            stretch.contig_low as usize + lo,
+            stretch.contig_low as usize + hi,
+        );
+        if reverse {
+            let (f_lo, f_hi) = (window.len() - o_hi, window.len() - o_lo);
+            reverse_complement_into(&window[f_lo..f_hi], buf);
+        } else {
+            buf.clear();
+            buf.extend_from_slice(&window[o_lo..o_hi]);
+        }
+    };
+    let mut sub_buf = std::mem::take(&mut workspace.chain_target);
+    let check_flank = |ws: &mut AlignmentWorkspace,
+                       buf: &mut Vec<u8>,
+                       q_lo_r: usize,
+                       q_hi_r: usize,
+                       sp_len: usize,
+                       rev_flank: bool|
+     -> bool {
+        let flen = q_hi_r - q_lo_r;
+        if flen == 0 {
+            return true;
+        }
+        if flen > 512 || sp_len < 16 {
+            return false;
+        }
+        let Some((fc_lo, fc_hi, fd0)) = band_contig_span(q_lo_r, q_hi_r, c_len, scores) else {
+            return false;
+        };
+        if fc_lo >= fc_hi {
+            return true;
+        }
+        orient_sub(fc_lo, fc_hi, buf);
+        let sub_cfg = AlignmentConfig {
+            diagonal_offset: fd0,
+            ..scores
+        };
+        ws.flank_dead(
+            &q_slice[q_lo_r..q_hi_r],
+            buf,
+            0,
+            flen,
+            sub_cfg,
+            rev_flank,
+            sp_len,
+        )
+        .is_some_and(|best| best < score)
+    };
+    let (q0, q1) = (a_start as usize, a_end as usize);
+    let mut ok = true;
+    if !full_piece {
+        // Whole window matched inside `q_slice`: global max score; only reject if an earlier row ties.
+        let band = i64::from(scores.band_width);
+        let max_d = scores.diagonal_offset.saturating_add(band).min(0);
+        let min_r = (-max_d) as usize;
+        if q0 > min_r {
+            let w_usize = wlen as usize;
+            let earlier = &q_slice[min_r..q0 + w_usize.min(12) - 1];
+            orient_sub(0, w_usize.min(12), &mut sub_buf);
+            ok = if let Some(word) = sub_buf.first_chunk::<12>() {
+                super::known_bases(word)
+                    && count_word(earlier, word, super::known_bases(earlier)) == 0
+            } else {
+                orient_sub(0, w_usize, &mut sub_buf);
+                !earlier
+                    .windows(w_usize)
+                    .any(|w| w.eq_ignore_ascii_case(&sub_buf))
+            };
+        }
+    } else {
+        if q0 > 0 {
+            let mut sp_lo = q0;
+            while sp_lo > 0 && !known(q_slice[sp_lo - 1]) {
+                sp_lo -= 1;
+            }
+            ok = check_flank(workspace, &mut sub_buf, 0, sp_lo, q0 - sp_lo, false);
+        }
+        if ok && q1 < q_slice.len() {
+            let mut sp_hi = q1;
+            while sp_hi < q_slice.len() && !known(q_slice[sp_hi]) {
+                sp_hi += 1;
+            }
+            ok = check_flank(
+                workspace,
+                &mut sub_buf,
+                sp_hi,
+                q_slice.len(),
+                sp_hi - q1,
+                true,
+            );
+        }
+        if ok && let Some((sc_lo, sc_hi, sd0)) = band_contig_span(q0, q1, c_len, scores) {
+            let (m_sub, n_sub) = (q1 - q0, sc_hi - sc_lo);
+            let band = i64::from(scores.band_width);
+            let d_local = (c_lo - stretch.contig_low) as i64 - sc_lo as i64;
+            let min_d = sd0.saturating_sub(band).max(0);
+            if d_local < min_d || (d_local as usize) + m_sub > n_sub {
+                ok = false;
+            } else if d_local > min_d {
+                let (min_d, d) = (min_d as usize, d_local as usize);
+                let end = (d + m_sub.min(12) - 1).min(n_sub);
+                orient_sub(sc_lo + min_d, sc_lo + end, &mut sub_buf);
+                let needle = &q_slice[q0..q1];
+                ok = if let Some(word) = needle.first_chunk::<12>() {
+                    super::known_bases(word)
+                        && count_word(&sub_buf, word, super::known_bases(&sub_buf)) == 0
+                } else {
+                    !sub_buf
+                        .windows(m_sub)
+                        .any(|w| w.eq_ignore_ascii_case(needle))
+                };
+            }
+        } else {
+            ok = false;
+        }
+    }
+    workspace.chain_target = sub_buf;
+    if !ok {
+        return Ok(None);
+    }
+    let (low, high) = if reverse {
+        (wlen - c_lo - paired, wlen - c_lo)
+    } else {
+        (c_lo, c_lo + paired)
+    };
+    let chunks = paired.div_ceil(u64::from(MAX_RUN_LENGTH)) as usize;
+    let mut runs = Vec::with_capacity(chunks);
+    push_run_len(&mut runs, EditOperation::Match, paired);
+    Ok(Some(Alignment {
+        score,
+        strand: chain.strand,
+        query_interval: Interval::new(q_lo, q_hi)?,
+        contig_interval: Interval::new(offset + low, offset + high)?,
+        runs,
+    }))
 }
 
 /// Checks whether `paired` bases starting at `query_start` (wrapping around `query.len()`) match

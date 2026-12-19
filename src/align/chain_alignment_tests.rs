@@ -842,7 +842,7 @@ fn long_targets_admitted() {
         table_id: length as u64,
         direct: false,
         scores: AlignmentConfig::default(),
-        query_start: 0,
+        query_key: 0,
         query_span: 64,
         target_hash: ChainAlignCache::hash_target(target),
         target_len: target.len(),
@@ -855,15 +855,15 @@ fn long_targets_admitted() {
         (65_536, false),
     ] {
         let target = vec![b'A'; length];
-        cache.insert(key(length, &target), &target, probe, None);
-        let found = cache.get(key(length, &target), &target, probe);
+        cache.insert(key(length, &target), 0, &target, probe, None);
+        let found = cache.get(key(length, &target), 0, None, &target, probe);
         assert_eq!(found.is_some(), kept, "{length}");
     }
     let large = ChainAlignCache::with_budget(64 << 20);
     let target = vec![b'C'; 65_536];
-    large.insert(key(1, &target), &target, probe, None);
+    large.insert(key(1, &target), 0, &target, probe, None);
     assert!(matches!(
-        large.get(key(1, &target), &target, probe),
+        large.get(key(1, &target), 0, None, &target, probe),
         Some(None)
     ));
 }
@@ -875,7 +875,7 @@ fn cache_checks_inputs() {
         table_id: 0,
         direct: false,
         scores: AlignmentConfig::default(),
-        query_start: 4,
+        query_key: 4,
         query_span: 4,
         target_hash: ChainAlignCache::hash_target(b"ACGT"),
         target_len: 4,
@@ -889,26 +889,29 @@ fn cache_checks_inputs() {
     };
     for id in 1..128 {
         key.table_id = id;
-        assert!(cache.get(key, b"ACGT", probe).is_none());
-        cache.insert(key, b"ACGT", probe, None);
-        assert!(matches!(cache.get(key, b"ACGT", probe), Some(None)));
-        assert!(cache.get(key, b"ACGA", probe).is_none());
+        assert!(cache.get(key, 4, None, b"ACGT", probe).is_none());
+        cache.insert(key, 4, b"ACGT", probe, None);
+        assert!(matches!(
+            cache.get(key, 4, None, b"ACGT", probe),
+            Some(None)
+        ));
+        assert!(cache.get(key, 4, None, b"ACGA", probe).is_none());
         let shifted = WfaProbe {
             anchor: Some(&[(1, 1)]),
             ..probe
         };
-        assert!(cache.get(key, b"ACGT", shifted).is_none());
+        assert!(cache.get(key, 4, None, b"ACGT", shifted).is_none());
         let shard = cache.shards[ChainAlignCache::shard_index(key)]
             .read()
             .unwrap();
         assert!(shard.entries.allocation_size() + shard.bytes <= cache.shard_budget);
     }
     cache.clear();
-    assert!(cache.get(key, b"ACGT", probe).is_none());
-    cache.insert(key, b"ACGT", probe, None);
+    assert!(cache.get(key, 4, None, b"ACGT", probe).is_none());
+    cache.insert(key, 4, b"ACGT", probe, None);
     cache.release();
-    cache.insert(key, b"ACGT", probe, None);
-    assert!(cache.get(key, b"ACGT", probe).is_none());
+    cache.insert(key, 4, b"ACGT", probe, None);
+    assert!(cache.get(key, 4, None, b"ACGT", probe).is_none());
     assert!(
         cache
             .shards
@@ -916,8 +919,8 @@ fn cache_checks_inputs() {
             .all(|s| s.read().unwrap().entries.allocation_size() == 0)
     );
     let tiny = ChainAlignCache::with_budget(1);
-    tiny.insert(key, b"ACGT", probe, None);
-    assert!(tiny.get(key, b"ACGT", probe).is_none());
+    tiny.insert(key, 4, b"ACGT", probe, None);
+    assert!(tiny.get(key, 4, None, b"ACGT", probe).is_none());
 }
 
 #[test]
@@ -1125,4 +1128,109 @@ fn equal_optimum_ties() {
     }
     // Both copies score alike; the first in the oriented target is the one kept.
     assert!(forward[0].contig_interval.start < 200 + part.len() as u64);
+}
+
+#[test]
+fn piece_exact_parity() {
+    let mut r = rng(0x50ac_e2a1);
+    let sp = vec![b'N'; 64];
+    let p1 = random_bases(&mut r, 900);
+    let p2 = random_bases(&mut r, 1_400);
+    let mut mut_copy = p1.clone();
+    mut_copy[400] = if mut_copy[400] == b'A' { b'C' } else { b'A' };
+    // Batch with spacers, repeated identical cassette copies at different offsets, and flanks.
+    let pad = random_bases(&mut r, 160);
+    let cassette = [pad.as_slice(), &mut_copy, &pad].concat();
+    let batch = [
+        random_bases(&mut r, 300),
+        sp.clone(),
+        p1.clone(),
+        sp.clone(),
+        p2.clone(),
+        sp.clone(),
+        cassette.clone(),
+        sp.clone(),
+        cassette,
+        sp.clone(),
+        random_bases(&mut r, 300),
+    ]
+    .concat();
+    let table = QueryTable::new(
+        &batch,
+        false,
+        AnchorConfig::default(),
+        ChainConfig::default(),
+    )
+    .unwrap();
+    let config = BandConfig::default();
+    let mut ws = AlignmentWorkspace::default();
+    let w1 = [
+        random_bases(&mut r, 250),
+        p1.clone(),
+        random_bases(&mut r, 250),
+    ]
+    .concat();
+    let w2 = p2[200..1_100].to_vec();
+    let w_cross = [p1.clone(), p2.clone()].concat();
+    let mut piece_hits = 0usize;
+    for base in [&w1, &w2, &w_cross] {
+        for window in [base.clone(), reverse_complement(base)] {
+            let chains = window_chains(
+                &table,
+                &window,
+                &mut Vec::new(),
+                CHAINING_BYTES,
+                MAX_EXAMINED,
+                &|| false,
+            )
+            .unwrap()
+            .chains;
+            for chain in &chains {
+                for part in split_by_drift(chain, config.max_drift, 3) {
+                    if piece_exact(
+                        &part,
+                        &window,
+                        13,
+                        &table,
+                        config,
+                        &mut ws,
+                        batch.len() as u64,
+                    )
+                    .unwrap()
+                    .is_some()
+                    {
+                        piece_hits += 1;
+                    }
+                    let actual = align_chain(
+                        &part,
+                        &window,
+                        13,
+                        &table,
+                        config,
+                        &mut ws,
+                        batch.len() as u64,
+                    )
+                    .unwrap();
+                    let kernel = align_chain_kernel(
+                        &part,
+                        &window,
+                        13,
+                        &table,
+                        config,
+                        &mut ws,
+                        batch.len() as u64,
+                    )
+                    .unwrap();
+                    assert_eq!(actual, kernel);
+                }
+            }
+        }
+    }
+    assert!(piece_hits >= 4, "piece_hits={piece_hits}");
+
+    // Identical query slices at different batch offsets share a linear cache entry.
+    let cache = ChainAlignCache::with_budget(8 << 20);
+    let (plain, cached, hits) = cached_chains(&table, &p1, 0, &cache);
+    assert_eq!(cached, plain);
+    assert!(hits > 0, "expected offset-independent content cache hit");
 }

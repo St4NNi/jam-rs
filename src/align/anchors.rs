@@ -80,6 +80,7 @@ pub struct TableScratch {
     occurrences: Vec<u32>,
     left: Vec<u8>,
     scanned: Vec<u8>,
+    spacers: Vec<(u32, u32)>,
 }
 
 /// Largest slot-table capacity retained in `TableScratch` (4 Mi slots = 64 MiB).
@@ -109,6 +110,8 @@ pub struct QueryTable {
     /// For each occurrence: the code of the base before a forward occurrence, 5 for a reverse one.
     left: Vec<u8>,
     query: Vec<u8>,
+    /// Maximal runs of >= 16 unknown bases in `query`, sorted and disjoint.
+    spacers: Vec<(u32, u32)>,
     /// Set for the table of the k-mers below the entropy limit, which holds no k-mer that
     /// reaches it on either strand.
     pub(super) below: Option<EntropyLimit>,
@@ -220,6 +223,7 @@ impl QueryTable {
             scratch.occurrences = self.occurrences;
             scratch.left = self.left;
             scratch.scanned = self.query;
+            scratch.spacers = self.spacers;
         }
     }
 
@@ -441,6 +445,31 @@ impl QueryTable {
     /// Whether every base of `self.query()` is an upper-case `A`, `C`, `G`, or `T`.
     pub(in crate::align) fn query_clean(&self) -> bool {
         self.query_clean
+    }
+
+    /// Spacer-delimited piece `(piece_start, piece_end)` strictly containing `[start, end)`,
+    /// returning `None` if no spacers exist or a spacer overlaps `[start, end)`.
+    pub(in crate::align) fn piece_bounds(&self, start: u64, end: u64) -> Option<(u64, u64)> {
+        if self.spacers.is_empty() || start >= end {
+            return None;
+        }
+        let idx = self
+            .spacers
+            .partition_point(|&(_, sp_end)| u64::from(sp_end) <= start);
+        if idx < self.spacers.len() && u64::from(self.spacers[idx].0) < end {
+            return None;
+        }
+        let lo = if idx > 0 {
+            u64::from(self.spacers[idx - 1].1)
+        } else {
+            0
+        };
+        let hi = if idx < self.spacers.len() {
+            u64::from(self.spacers[idx].0)
+        } else {
+            u64::from(self.query_length)
+        };
+        Some((lo, hi))
     }
 
     /// The number of query bases.
@@ -1578,6 +1607,11 @@ impl TableShape {
             scratch.kept = Vec::new();
         }
         let query_clean = super::known_bases(&scanned[..self.query_length as usize]);
+        let mut spacers = std::mem::take(&mut scratch.spacers);
+        spacers.clear();
+        if !query_clean {
+            collect_spacers(&scanned[..self.query_length as usize], &mut spacers);
+        }
         QueryTable {
             silent_runs,
             table_id: next_table_id(),
@@ -1593,6 +1627,7 @@ impl TableShape {
             occurrences,
             left,
             query: scanned,
+            spacers,
             below,
         }
     }
@@ -1624,6 +1659,32 @@ impl TableShape {
             start = end + 1;
         }
         (silent as u64, strided as u64)
+    }
+}
+
+/// Collects maximal runs of >= 16 non-ACGT bytes (case-insensitive) in `query`.
+fn collect_spacers(query: &[u8], out: &mut Vec<(u32, u32)>) {
+    const MIN_RUN: usize = 16;
+    let known = |b: u8| matches!(b | 0x20, b'a' | b'c' | b'g' | b't');
+    let len = query.len();
+    let mut pos = MIN_RUN.saturating_sub(1);
+    while pos < len {
+        if known(query[pos]) {
+            pos += MIN_RUN;
+            continue;
+        }
+        let mut start = pos;
+        while start > 0 && !known(query[start - 1]) {
+            start -= 1;
+        }
+        let mut end = pos + 1;
+        while end < len && !known(query[end]) {
+            end += 1;
+        }
+        if end - start >= MIN_RUN {
+            out.push((start as u32, end as u32));
+        }
+        pos = end + MIN_RUN - 1;
     }
 }
 
