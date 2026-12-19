@@ -33,6 +33,8 @@ const HEADER_BYTES: u64 = 32;
 const NAME_LEVEL: i32 = 3;
 /// Mapped pieces shorter than this are literal: their record costs about as much as the bases.
 const MIN_PIECE: u64 = 48;
+/// Higher piece floor for slot packs where directory, tile-index and slice records outweigh short copies.
+const MIN_SLOT_PIECE: u64 = 80;
 /// Most member or representative bases between two anchors that one segment bridges.
 const MAX_GAP: u64 = 2_048;
 /// Most diagonal shift (one indel) between two anchors that one segment bridges.
@@ -308,6 +310,10 @@ fn encode<M: Members + ?Sized>(
     let stash_left = AtomicUsize::new(STASH_CAP);
     let mut step = BATCH;
     let least = u64::from(options.min_novel);
+    let min_piece = match form {
+        Form::Contigs => MIN_PIECE,
+        Form::Slots => MIN_SLOT_PIECE,
+    };
     let mut first = 0usize;
     while first < count {
         let end = (first + step).min(count);
@@ -315,6 +321,7 @@ fn encode<M: Members + ?Sized>(
             reference: &reference,
             seeder,
             tile,
+            min_piece,
         };
         let mapped = (first..end)
             .into_par_iter()
@@ -330,7 +337,7 @@ fn encode<M: Members + ?Sized>(
         let mut fresh = Reference::after(&reference);
         for mut draft in mapped {
             if !draft.pending_gaps.is_empty() {
-                draft.add_novel(&mut fresh, seeder, tile, least, &stash_left)?;
+                draft.add_novel(&mut fresh, seeder, tile, (least, min_piece), &stash_left)?;
             }
             drafts.push(draft);
         }
@@ -347,7 +354,7 @@ fn encode<M: Members + ?Sized>(
             };
         }
     }
-    prune_lone(&mut drafts, &mut reference, rep_bases, tile);
+    prune_lone(&mut drafts, &mut reference, rep_bases, tile, min_piece);
     // Drop mapping indices before slice and tile encoding to keep peak build RAM low.
     (reference.reverse, reference.reverse_at) = (Vec::new(), 0);
     reference.seeds.clear();
@@ -3682,7 +3689,7 @@ impl Draft {
         fresh: &mut Reference,
         seeder: &Seeder,
         tile: u64,
-        least: u64,
+        (least, min_piece): (u64, u64),
         stash_left: &AtomicUsize,
     ) -> Result<(), IndexError> {
         let mut novel = Vec::new();
@@ -3694,6 +3701,7 @@ impl Draft {
                 reference: &*fresh,
                 seeder,
                 tile,
+                min_piece,
             };
             let found = match fresh.length() {
                 0 => Vec::new(),
@@ -3725,7 +3733,7 @@ impl Draft {
             let seeds = seeds_within(&self.seeds[contig], &stretch, fresh.k);
             let at = fresh.append(codes, &seeds)?;
             added = true;
-            for mut piece in exact_pieces(at, stretch, tile, true, true) {
+            for mut piece in exact_pieces(at, stretch, tile, true, min_piece) {
                 piece.place(self.member, contig, 0, length);
                 self.pieces.push(piece);
             }
@@ -3838,7 +3846,7 @@ fn exact_pieces(
     stretch: Range<u64>,
     tile: u64,
     novel_owner: bool,
-    min_piece: bool,
+    min_piece: u64,
 ) -> Vec<Drafted> {
     let mut pieces = Vec::new();
     let (mut member, mut rep) = (stretch.start, at);
@@ -3854,7 +3862,7 @@ fn exact_pieces(
             flags: 0,
             script: 0,
         };
-        let literal = min_piece && length < MIN_PIECE;
+        let literal = length < min_piece;
         let script = Vec::new();
         pieces.push(Drafted {
             record,
@@ -3869,7 +3877,13 @@ fn exact_pieces(
 
 /// Drops novel reference stretches that no later member ever copied, demoting their owner pieces
 /// to pooled literals and compacting `reference.forward` while keeping every piece within one tile.
-fn prune_lone(drafts: &mut [Draft], reference: &mut Reference, rep_bases: u64, tile: u64) {
+fn prune_lone(
+    drafts: &mut [Draft],
+    reference: &mut Reference,
+    rep_bases: u64,
+    tile: u64,
+    min_piece: u64,
+) {
     let mut kept = Vec::new();
     if rep_bases > 0 {
         kept.push(0..rep_bases);
@@ -3934,7 +3948,7 @@ fn prune_lone(drafts: &mut [Draft], reference: &mut Reference, rep_bases: u64, t
                     let ov_start = old_start.max(r_start);
                     let ov_end = old_end.min(r_end);
                     stash_sub(&mut draft.stashed, cursor, ov_start);
-                    if ov_end - ov_start < MIN_PIECE {
+                    if ov_end - ov_start < min_piece {
                         stash_sub(&mut draft.stashed, ov_start, ov_end);
                     } else {
                         let new_rep = new_base + (ov_start - r_start);
@@ -3944,7 +3958,7 @@ fn prune_lone(drafts: &mut [Draft], reference: &mut Reference, rep_bases: u64, t
                             sub_off..sub_off + (ov_end - ov_start),
                             tile,
                             false,
-                            false,
+                            0,
                         ) {
                             sub.place(draft.member, contig, 0, contig_len);
                             rebuilt.push(sub);
@@ -4350,6 +4364,7 @@ struct Mapper<'a> {
     reference: &'a Reference,
     seeder: &'a Seeder,
     tile: u64,
+    min_piece: u64,
 }
 
 impl Mapper<'_> {
@@ -4402,8 +4417,14 @@ impl Mapper<'_> {
     fn span(&self, seeds: &[Kmer], codes: &[u8]) -> Vec<Drafted> {
         let anchors = self.anchors(seeds, codes);
         let mut pieces = Vec::new();
-        for segment in build_segments(self.reference, codes, &anchors) {
-            pieces.extend(cut_segment(self.reference, segment, self.tile, codes));
+        for segment in build_segments(self.reference, codes, &anchors, self.min_piece) {
+            pieces.extend(cut_segment(
+                self.reference,
+                segment,
+                self.tile,
+                self.min_piece,
+                codes,
+            ));
         }
         if let Some(copies) = &self.reference.copies {
             self.rescue(copies, seeds, codes, &mut pieces);
@@ -4467,12 +4488,12 @@ impl Mapper<'_> {
             for index in next..same {
                 let segment = extend_anchor(self.reference, window, &anchors, index, covered);
                 // A failed extension still scans past its end, so each costs a short piece.
-                let spent = segment.member.end - segment.member.start + MIN_PIECE;
+                let spent = segment.member.end - segment.member.start + self.min_piece;
                 budget = budget.saturating_sub(spent);
                 let exact_full = segment.changes.is_empty()
                     && segment.member.start == covered
                     && segment.member.end == window.len() as u64;
-                let cut = cut_segment(self.reference, segment, self.tile, window);
+                let cut = cut_segment(self.reference, segment, self.tile, self.min_piece, window);
                 let gain = rescue_gain(&cut, covered, tiles, self.tile);
                 if gain > best.as_ref().map_or(0, |best| best.0) {
                     best = Some((gain, cut));
@@ -4581,7 +4602,12 @@ impl Mapper<'_> {
 
 /// Mapped segments of member bases, greedily in member order: each starts at the first anchor
 /// past the last one, extends both ways without gaps and bridges to near anchors past gaps.
-fn build_segments(reference: &Reference, codes: &[u8], anchors: &[Anchor]) -> Vec<Segment> {
+fn build_segments(
+    reference: &Reference,
+    codes: &[u8],
+    anchors: &[Anchor],
+    min_piece: u64,
+) -> Vec<Segment> {
     let mut segments = Vec::new();
     let mut covered = 0u64;
     let mut next = 0usize;
@@ -4591,7 +4617,7 @@ fn build_segments(reference: &Reference, codes: &[u8], anchors: &[Anchor]) -> Ve
             continue;
         }
         let segment = extend_anchor(reference, codes, anchors, next, covered);
-        if segment.member.end - segment.member.start < MIN_PIECE {
+        if segment.member.end - segment.member.start < min_piece {
             next += 1;
             continue;
         }
@@ -4787,7 +4813,13 @@ fn bridge_gap(
 
 /// Cuts a segment at the reference tile boundaries into pieces with block-local scripts. Each
 /// piece is rebuilt and compared in debug builds; one that costs too much stays literal.
-fn cut_segment(reference: &Reference, segment: Segment, tile: u64, _codes: &[u8]) -> Vec<Drafted> {
+fn cut_segment(
+    reference: &Reference,
+    segment: Segment,
+    tile: u64,
+    min_piece: u64,
+    _codes: &[u8],
+) -> Vec<Drafted> {
     let Segment {
         member,
         rep,
@@ -4887,7 +4919,7 @@ fn cut_segment(reference: &Reference, segment: Segment, tile: u64, _codes: &[u8]
         #[cfg(not(debug_assertions))]
         let exact = true;
         let costly = drafted.weight() as u64 * 4 > member_bases;
-        drafted.literal = !exact || costly || member_bases < MIN_PIECE;
+        drafted.literal = !exact || costly || member_bases < min_piece;
         if member_bases > 0 {
             pieces.push(drafted);
         }

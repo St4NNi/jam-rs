@@ -2424,11 +2424,36 @@ fn spire_strain_bench() {
         .sum();
     let pack_bytes: u64 = shared.packs.iter().map(|(r, ..)| aligned(r.bytes)).sum();
     let total_seq = own + pack_bytes;
+    let (mut resident_total, mut meta_total, mut max_ratio) = (0u64, 0u64, 0.0f64);
+    let mut open_ns = 0.0f64;
+    for (_, path, _) in &shared.packs {
+        let bytes = std::fs::read(path).unwrap();
+        let source: Arc<dyn ReadAt> = Arc::new(bytes.clone());
+        let stored = u64::from_le_bytes(bytes[20..28].try_into().unwrap()) as usize;
+        let meta = &bytes[..32 + stored];
+        let mut best_ns = f64::MAX;
+        let mut pack = None;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let opened =
+                ClusterSequence::from_meta(source.clone(), meta, ClusterSequence::next_id())
+                    .unwrap();
+            best_ns = best_ns.min(t.elapsed().as_nanos() as f64);
+            pack = Some(opened);
+        }
+        let pack = pack.unwrap();
+        let res = pack.resident_bytes() as u64;
+        let mb = pack.meta_bytes();
+        resident_total += res;
+        meta_total += mb;
+        max_ratio = max_ratio.max(res as f64 / mb.max(1) as f64);
+        open_ns += best_ns;
+    }
     eprintln!(
         "share_contigs: wall {pack_wall:.3}s cpu {pack_cpu:.3}s | packs {} kept {} \
          guard_declined {} (guard {} B / {} raw) | packed_bases {} literal_bases {} \
-         novel_bases {} | dir {} rep {} slice {} lit {} B | total {total_seq} B ({:.4} B/bp, \
-         {:.2}% of raw {before} B)",
+         novel_bases {} | dir {} rep {} slice {} lit {} B | resident {} B ({:.2}x dir, max \
+         {:.2}x) open {:.0} ns/pack | total {total_seq} B ({:.4} B/bp, {:.2}% of raw {before} B)",
         c.packs,
         c.kept,
         c.guard_packs,
@@ -2441,6 +2466,10 @@ fn spire_strain_bench() {
         c.packed.rep_bytes,
         c.packed.slice_bytes,
         c.packed.literal_bytes,
+        resident_total,
+        resident_total as f64 / meta_total.max(1) as f64,
+        max_ratio,
+        open_ns / shared.packs.len().max(1) as f64,
         total_seq as f64 / total_bases as f64,
         100.0 * total_seq as f64 / before as f64,
     );

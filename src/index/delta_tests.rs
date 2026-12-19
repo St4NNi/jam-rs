@@ -2708,3 +2708,135 @@ fn divergent_strains_packed() {
         assert_eq!(out, *expected, "slot {}", idx + 1);
     }
 }
+
+/// Compact directory tables handle both small (`u16`/`u32`) and large (`u32`/`u64`) modes,
+/// including `LiteralTable` pool-offset checkpoints across multiple `SPAN_BLOCK` boundaries.
+#[test]
+fn compact_tables_fallback() {
+    let big = u64::from(u32::MAX) + 77;
+    let mut lengths = Lengths::with_capacity(2);
+    lengths.push(1_000);
+    assert!(matches!(lengths, Lengths::Small(_)));
+    lengths.push(big);
+    assert!(matches!(lengths, Lengths::Large(_)));
+    assert_eq!(
+        (lengths.get(0), lengths.get(1), lengths.len()),
+        (Some(1_000), Some(big), 2)
+    );
+
+    let mut ids = CompactU32::with_capacity(2);
+    ids.push(12);
+    assert!(matches!(ids, CompactU32::Small(_)));
+    ids.push(u32::from(u16::MAX) + 5);
+    assert!(matches!(ids, CompactU32::Large(_)));
+    assert_eq!((ids.at(0), ids.at(1)), (12, u32::from(u16::MAX) + 5));
+
+    let base = 1_024u64;
+    for compact in [true, false] {
+        let mut reps = RepRanges::with_capacity(2, base, compact);
+        reps.push(base..base + 500).unwrap();
+        reps.push(base + 900..base + 1_400).unwrap();
+        assert_eq!(reps.get(0), base..base + 500);
+        assert_eq!(reps.get(1), base + 900..base + 1_400);
+
+        let mut slices = SliceTable::with_capacity(1, 2, base, compact);
+        slices.push(3, base + 500, 120).unwrap();
+        slices.push(17, base + 620, 280).unwrap();
+        slices.close_tile();
+        assert_eq!(slices.find(0, 3), Some(0));
+        assert_eq!(slices.find(0, 17), Some(1));
+        assert_eq!(slices.find(0, 5), None);
+        assert_eq!(slices.stored(1), base + 620..base + 900);
+    }
+
+    // LiteralTable checkpoints across 40 spans (> 2 * SPAN_BLOCK) in both Small and Large modes.
+    for extra in [0u64, u64::from(u32::MAX) + 1_000] {
+        let mut lens = Lengths::with_capacity(2);
+        lens.push(100);
+        lens.push(extra + 10_000);
+        let mut raw = Vec::new();
+        put(&mut raw, 1); // lit_counts: 1 member
+        put(&mut raw, 40); // 40 spans for member 1
+        put(&mut raw, 40); // lit_lens count
+        for i in 0..40u64 {
+            put(&mut raw, 10 + i);
+        }
+        put(&mut raw, 40); // lit_pos count
+        put(&mut raw, 0); // first span at 0
+        for _ in 1..39 {
+            put(&mut raw, 2 + 5); // gap of 5 after previous span
+        }
+        put(&mut raw, 1); // last span anchored at entry end
+        let mut values = Values(&raw);
+        let mut table = LiteralTable::decode(&mut values, &lens).unwrap();
+        assert!(values.0.is_empty());
+        let expected_small = extra == 0;
+        assert_eq!(
+            matches!(table.spans, LiteralSpans::Small(_)),
+            expected_small
+        );
+        let mut acc = 0u64;
+        for i in 0..40usize {
+            assert_eq!(table.pool_start(1, i), acc, "extra={extra} span={i}");
+            acc += 10 + i as u64;
+        }
+        let last = table.spans_of(1).at(39);
+        assert_eq!(last.0 + last.1, extra + 10_000);
+        let mut at = 2_000u64;
+        table.place_tiles(&[500], 4_096, &mut at).unwrap();
+        assert_eq!(table.tile_range(0), 2_000..2_500);
+    }
+}
+
+/// Real-scale 8,192-slot / ~16 Mbp strain slot pack stays well below 6x `resident_bytes/meta_bytes`
+/// and reconstructs sampled slots identically.
+#[test]
+fn slot_resident_ratio() {
+    let mut random = rng(0x8192_5107);
+    let cores: Vec<Vec<u8>> = (0..64).map(|_| random_bases(&mut random, 12_000)).collect();
+    let rep = cores[0][..2_400].to_vec();
+    let mut slots: Vec<Vec<u8>> = Vec::with_capacity(8_191);
+    for (c, core) in cores.iter().enumerate() {
+        let count = 8_191 / cores.len() + usize::from(c < 8_191 % cores.len());
+        for _ in 0..count {
+            let len = random.random_range(700..3_300);
+            let start = random.random_range(0..=core.len() - len);
+            let mut copy = core[start..start + len].to_vec();
+            let rate = random.random_range(0.005..0.04);
+            substitute(&mut copy, rate, &mut random);
+            if random.random_bool(0.5) {
+                copy = reverse_complement(&copy);
+            }
+            slots.push(copy);
+        }
+    }
+    let slot_refs: Vec<&[u8]> = slots.iter().map(Vec::as_slice).collect();
+    let dense = Seeder::new(crate::seeds::SeedScheme {
+        min_entropy: 0.0,
+        ..crate::seeds::SeedScheme::for_window(17, 8)
+    })
+    .unwrap();
+    let options = DeltaOptions {
+        repeat_rescue: true,
+        group: 48,
+        ..DeltaOptions::default()
+    };
+    let encoded = encode_slots(&rep, slot_refs.as_slice(), &dense, &options).unwrap();
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    let meta = cluster.meta_bytes();
+    let resident = cluster.resident_bytes() as u64;
+    let ratio = resident as f64 / meta.max(1) as f64;
+    eprintln!("8,192-slot pack (~16 Mbp): meta {meta} B, resident {resident} B, ratio {ratio:.2}x");
+    assert!(
+        ratio < 6.0,
+        "compact 8,192-slot pack ratio must stay below 6x: {resident} / {meta} = {ratio:.2}x"
+    );
+    let mut out = Vec::new();
+    for slot in [0usize, 1, 1_000, 4_096, 8_191] {
+        let expected = if slot == 0 { &rep } else { &slots[slot - 1] };
+        cluster
+            .read_slot(slot, 0..expected.len() as u64, &mut out)
+            .unwrap();
+        assert_eq!(out, *expected, "slot {slot}");
+    }
+}
