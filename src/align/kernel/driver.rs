@@ -6,7 +6,9 @@
 // filled again from checkpoints.
 
 use super::fill::{Pass, RebaseViolation, ScoreWidth};
-use super::geometry::{BestCell, WaveCarry, WaveRange, band_shape, wave_bounds, wave_range};
+use super::geometry::{
+    BestCell, WaveCarry, WaveRange, band_shape, narrow_band, wave_bounds, wave_range,
+};
 use super::rebased::rebased_local_scores;
 #[cfg(test)]
 use super::rebased::{TEST_HOOKS, update_hooks};
@@ -119,17 +121,7 @@ impl AlignmentWorkspace {
         config: AlignmentConfig,
         query_clean: bool,
     ) -> Result<RawAlignment, AlignmentError> {
-        let mut folded = std::mem::take(&mut self.folded);
-        let (query, contig) = fold_reversed(
-            query,
-            contig,
-            &mut folded,
-            self.backend.vector(),
-            query_clean,
-        );
-        let result = self.align_prepared(query, contig, config);
-        self.folded = folded;
-        result
+        self.fold_align(query, contig, config, query_clean, false, None)
     }
 
     /// Reverse-strand DP without double-reversing `contig`: complements in forward order directly.
@@ -140,17 +132,80 @@ impl AlignmentWorkspace {
         config: AlignmentConfig,
         query_clean: bool,
     ) -> Result<RawAlignment, AlignmentError> {
+        self.fold_align(query, contig, config, query_clean, true, None)
+    }
+
+    /// Exact narrow-band DP using a fast constructive lower bound inside `config`'s band.
+    pub(super) fn align_narrow(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+        query_clean: bool,
+        reverse: bool,
+        guide: &[(usize, usize)],
+    ) -> Result<RawAlignment, AlignmentError> {
+        self.fold_align(query, contig, config, query_clean, reverse, Some(guide))
+    }
+
+    fn fold_align(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+        query_clean: bool,
+        reverse: bool,
+        guide: Option<&[(usize, usize)]>,
+    ) -> Result<RawAlignment, AlignmentError> {
         let mut folded = std::mem::take(&mut self.folded);
-        let (query, contig) = fold_complement(
-            query,
-            contig,
-            &mut folded,
-            self.backend.vector(),
-            query_clean,
-        );
-        let result = self.align_prepared(query, contig, config);
+        let vector = self.backend.vector();
+        let (query, contig) = if reverse {
+            fold_complement(query, contig, &mut folded, vector, query_clean)
+        } else {
+            fold_reversed(query, contig, &mut folded, vector, query_clean)
+        };
+        let result = match guide {
+            Some(guide) => self.align_narrow_prepared(query, contig, config, guide),
+            None => self.align_prepared(query, contig, config),
+        };
         self.folded = folded;
         result
+    }
+
+    /// Exact narrow-band DP on folded inputs with reversed `contig`.
+    pub(super) fn align_narrow_prepared(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+        guide: &[(usize, usize)],
+    ) -> Result<RawAlignment, AlignmentError> {
+        // Validate original geometry first so all error returns match un-narrowed DP.
+        config.validate()?;
+        if query.is_empty() {
+            return Err(AlignmentError::EmptyQuery);
+        }
+        if contig.is_empty() {
+            return Err(AlignmentError::EmptyContig);
+        }
+        let (cells, max_wave) =
+            band_shape(query.len(), contig.len(), config).ok_or(AlignmentError::LengthOverflow)?;
+        if cells == 0 {
+            return Err(AlignmentError::BandExcludesInput);
+        }
+        if cells > config.max_cells && max_wave > config.max_cells {
+            return Err(AlignmentError::MatrixTooLarge {
+                cells: max_wave,
+                max_cells: config.max_cells,
+            });
+        }
+        let narrowed = if config.band_width > 8 && cells >= 4_096 {
+            let bound = witness_score(query, contig, config, guide, self.backend.vector());
+            narrow_band(query.len(), contig.len(), config, bound)
+        } else {
+            config
+        };
+        self.align_prepared(query, contig, narrowed)
     }
 
     /// The inputs compare by byte equality and the contig is reversed.
@@ -457,6 +512,180 @@ pub(super) unsafe fn striped_u8_score(
     // SAFETY: `out` has 32 writable bytes.
     unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), vmax) };
     out.into_iter().max().unwrap_or(0)
+}
+
+/// Constructive local alignment lower bound inside `config`'s band on folded `(query, contig_rev)`.
+/// Walks monotone `guide` anchor points (with single gaps on diagonal shifts), or center diagonal.
+pub(super) fn witness_score(
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+    guide: &[(usize, usize)],
+    vector: bool,
+) -> i32 {
+    let (m, n) = (query.len(), contig.len());
+    let b = i64::from(config.band_width);
+    let (Some(band_lo), Some(band_hi)) = (
+        config.diagonal_offset.checked_sub(b),
+        config.diagonal_offset.checked_add(b),
+    ) else {
+        return 0;
+    };
+    let in_band = |row: usize, col: usize| -> bool {
+        row < m && col < n && (band_lo..=band_hi).contains(&(col as i64 - row as i64))
+    };
+    let (match_s, mismatch_s) = (
+        i64::from(config.match_score),
+        i64::from(config.mismatch_score),
+    );
+    let (open_s, ext_s) = (
+        i64::from(config.gap_open_score),
+        i64::from(config.gap_extend_score),
+    );
+    let mut cur = 0i64;
+    let mut best = 0i64;
+    let mut prev: Option<(usize, usize)> = None;
+    let scan = |q0: usize, c0: usize, len: usize, cur: &mut i64, best: &mut i64| {
+        if len > 0 {
+            scan_segment(
+                query,
+                contig,
+                (q0, c0, len),
+                (match_s, mismatch_s),
+                (cur, best),
+                vector,
+            );
+        }
+    };
+    for &(row, col) in guide {
+        if !in_band(row, col) {
+            continue;
+        }
+        match prev {
+            None => {
+                let pre = row.min(col);
+                scan(row - pre, col - pre, pre, &mut cur, &mut best);
+                prev = Some((row, col));
+            }
+            Some((pr, pc)) if row >= pr && col >= pc => {
+                let (dq, dc) = (row - pr, col - pc);
+                scan(pr, pc, dq.min(dc), &mut cur, &mut best);
+                let gap = dq.abs_diff(dc);
+                if gap > 0 && cur > 0 {
+                    cur = cur
+                        .saturating_add(open_s.saturating_add((gap as i64).saturating_mul(ext_s)))
+                        .max(0);
+                }
+                prev = Some((row, col));
+            }
+            _ => {}
+        }
+    }
+    if let Some((pr, pc)) = prev {
+        scan(pr, pc, (m - pr).min(n - pc), &mut cur, &mut best);
+    } else {
+        let (d_lo, d_hi) = (band_lo.max(-(m as i64)), band_hi.min(n as i64));
+        if d_lo <= d_hi {
+            let d = config.diagonal_offset.clamp(d_lo, d_hi);
+            let (q0, c0) = ((-d).max(0) as usize, d.max(0) as usize);
+            scan(q0, c0, (m - q0).min(n - c0), &mut cur, &mut best);
+        }
+    }
+    best.min(i64::from(i32::MAX)) as i32
+}
+
+#[inline]
+fn scan_segment(
+    query: &[u8],
+    contig: &[u8],
+    (q0, c0, len): (usize, usize, usize),
+    scores: (i64, i64),
+    state: (&mut i64, &mut i64),
+    vector: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if vector && len >= 32 {
+        // SAFETY: `vector` verified AVX2 support at runtime.
+        unsafe { scan_avx2(query, contig, (q0, c0, len), scores, state) };
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = vector;
+    scan_scalar(query, contig, (q0, c0, len), scores, state);
+}
+
+#[inline]
+fn scan_scalar(
+    query: &[u8],
+    contig: &[u8],
+    (q0, c0, len): (usize, usize, usize),
+    (match_s, mismatch_s): (i64, i64),
+    (cur, best): (&mut i64, &mut i64),
+) {
+    let n = contig.len();
+    for t in 0..len {
+        if query[q0 + t] == contig[n - 1 - (c0 + t)] {
+            *cur = cur.saturating_add(match_s);
+            *best = (*best).max(*cur);
+        } else {
+            *cur = cur.saturating_add(mismatch_s).max(0);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scan_avx2(
+    query: &[u8],
+    contig: &[u8],
+    (q0, c0, len): (usize, usize, usize),
+    (match_s, mismatch_s): (i64, i64),
+    (cur, best): (&mut i64, &mut i64),
+) {
+    use std::arch::x86_64::*;
+    let n = contig.len();
+    let qp = query.as_ptr();
+    let cp = contig.as_ptr();
+    let mut t = 0usize;
+    let mut c = *cur;
+    let mut b = *best;
+    while t + 32 <= len {
+        // SAFETY: `q0 + t + 32 <= query.len()` and `c0 + t + 32 <= n == contig.len()`.
+        let (qv, cv) = unsafe {
+            (
+                _mm256_loadu_si256(qp.add(q0 + t).cast()),
+                super::reverse_block(_mm256_loadu_si256(cp.add(n - c0 - t - 32).cast())),
+            )
+        };
+        let eq = _mm256_movemask_epi8(_mm256_cmpeq_epi8(qv, cv)) as u32;
+        let (mut diff, mut prev) = (!eq, 0u32);
+        while diff != 0 {
+            let pos = diff.trailing_zeros();
+            diff &= diff - 1;
+            if pos > prev {
+                c = c.saturating_add(match_s.saturating_mul(i64::from(pos - prev)));
+                b = b.max(c);
+            }
+            c = c.saturating_add(mismatch_s).max(0);
+            prev = pos + 1;
+        }
+        if prev < 32 {
+            c = c.saturating_add(match_s.saturating_mul(i64::from(32 - prev)));
+            b = b.max(c);
+        }
+        t += 32;
+    }
+    *cur = c;
+    *best = b;
+    if t < len {
+        scan_scalar(
+            query,
+            contig,
+            (q0 + t, c0 + t, len - t),
+            (match_s, mismatch_s),
+            (cur, best),
+        );
+    }
 }
 
 impl AlignmentWorkspace {

@@ -2257,14 +2257,24 @@ pub(in crate::align) struct WfaProbe<'a> {
     pub(in crate::align) left: usize,
     pub(in crate::align) right: usize,
     pub(in crate::align) anchor: Option<&'a [(usize, usize)]>,
+    pub(in crate::align) guide: &'a [(usize, usize)],
 }
 
-impl WfaProbe<'_> {
+impl<'a> WfaProbe<'a> {
+    pub(super) fn guide_points(self) -> &'a [(usize, usize)] {
+        if !self.guide.is_empty() {
+            self.guide
+        } else {
+            self.anchor.unwrap_or_default()
+        }
+    }
+
     pub(super) fn trimmed(self, prefix: usize, suffix: usize) -> Self {
         Self {
             left: self.left.saturating_sub(prefix),
             right: self.right.saturating_sub(suffix),
             anchor: None,
+            guide: &[],
             ..self
         }
     }
@@ -2428,7 +2438,14 @@ impl AlignmentWorkspace {
         let (low, high, diagonal) = band_contig_span(start, end, contig.len(), config)?;
         config.diagonal_offset = diagonal;
         let mut raw = self
-            .align_raw(&query[start..end], &contig[low..high], config)
+            .align_narrow(
+                &query[start..end],
+                &contig[low..high],
+                config,
+                false,
+                false,
+                &[],
+            )
             .ok()?;
         raw.query_interval = (raw.query_interval.0 + start, raw.query_interval.1 + start);
         raw.contig_interval = (raw.contig_interval.0 + low, raw.contig_interval.1 + low);

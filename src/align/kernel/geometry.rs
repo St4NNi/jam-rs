@@ -95,6 +95,62 @@ pub(super) fn band_shape(
     Some((usize::try_from(total).ok()?, width as usize))
 }
 
+/// Exact narrowed band from any legal alignment score `score` inside `config`'s band.
+/// Every path scoring `>= score` pairs at least `ceil(score / match_score)` bases, so it stays
+/// inside `[p - m, n - p]`. Preserves even span inside the original band to exclude outer cells.
+pub(super) fn narrow_band(
+    query_len: usize,
+    contig_len: usize,
+    config: AlignmentConfig,
+    score: i32,
+) -> AlignmentConfig {
+    if score <= 0
+        || config.match_score <= 0
+        || config.mismatch_score > 0
+        || config.gap_open_score > 0
+        || config.gap_extend_score > 0
+        || (query_len as u64) >= SMALL
+        || (contig_len as u64) >= SMALL
+    {
+        return config;
+    }
+    let m = query_len as i64;
+    let n = contig_len as i64;
+    let b = i64::from(config.band_width);
+    let (Some(band_lo), Some(band_hi)) = (
+        config.diagonal_offset.checked_sub(b),
+        config.diagonal_offset.checked_add(b),
+    ) else {
+        return config;
+    };
+    let reward = i64::from(config.match_score);
+    let paired = (i64::from(score) + reward - 1) / reward;
+    let mut lo = band_lo.max(-m).max(paired - m);
+    let mut hi = band_hi.min(n).min(n - paired);
+    if lo > hi {
+        return config;
+    }
+    if ((hi - lo) & 1) != 0 {
+        if hi < band_hi {
+            hi += 1;
+        } else if lo > band_lo {
+            lo -= 1;
+        } else {
+            return config;
+        }
+    }
+    let half = (hi - lo) / 2;
+    if half < b {
+        AlignmentConfig {
+            band_width: half as u32,
+            diagonal_offset: lo + half,
+            ..config
+        }
+    } else {
+        config
+    }
+}
+
 /// The rows of `wave` inside the band, if any.
 #[inline]
 pub(super) fn wave_range(

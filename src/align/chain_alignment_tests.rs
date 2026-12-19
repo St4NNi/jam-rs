@@ -836,6 +836,7 @@ fn long_targets_admitted() {
         left: 0,
         right: 0,
         anchor: None,
+        guide: &[],
     };
     let key = |length: usize, target: &[u8]| CacheKey {
         table_id: length as u64,
@@ -884,6 +885,7 @@ fn cache_checks_inputs() {
         left: 0,
         right: 0,
         anchor: Some(&[(0, 0)]),
+        guide: &[],
     };
     for id in 1..128 {
         key.table_id = id;

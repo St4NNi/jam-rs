@@ -18,6 +18,7 @@ fn split_matches_band() {
         right: 128,
         cap: 512,
         anchor: Some(&points),
+        guide: &[],
     };
     let mut query = vec![b'N'; 10_256];
     query[128..10_128].copy_from_slice(&random_bases(&mut rng(564), 10_000));
@@ -82,6 +83,7 @@ fn pinned_edits_agree() {
                 right: flank,
                 cap: 0,
                 anchor: Some(&points),
+                guide: &[],
             };
             let actual = workspace
                 .split_alignment(&query, &contig, config, probe)
@@ -112,6 +114,7 @@ fn all_pair_edits() {
                     right: 0,
                     cap: 0,
                     anchor: Some(&points),
+                    guide: &[],
                 };
                 let actual = workspace
                     .split_alignment(query, target, config, probe)
@@ -137,6 +140,7 @@ fn split_rejects_uncertainty() {
         right: 0,
         cap: 0,
         anchor: Some(&[(128, 128), (1000, 1000)]),
+        guide: &[],
     };
     let config = AlignmentConfig::default();
     assert!(
@@ -181,6 +185,7 @@ fn dense_probe_finishes() {
         left: 0,
         right: 0,
         anchor: None,
+        guide: &[],
     };
     let mut workspace = AlignmentWorkspace::default();
     for changes in [4, 8, 12] {

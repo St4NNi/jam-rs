@@ -38,6 +38,7 @@ fn embedded_identities_agree() {
                     right: flank,
                     cap: 0,
                     anchor: Some(&points),
+                    guide: &[],
                 };
                 let input = AlignmentInput {
                     query: &query,
@@ -91,6 +92,7 @@ fn anchored_trace_agreement() {
             right: 128,
             cap: 512,
             anchor: Some(&[(628, 628)]),
+            guide: &[],
         };
         for strand in [Strand::Forward, Strand::Reverse] {
             let actual = workspace.align_probed(pair, strand, config, probe);
@@ -296,6 +298,7 @@ fn exact_path_capacity() {
         left: 0,
         right: 0,
         anchor: None,
+        guide: &[],
     };
     for edits in 0..=1 {
         if edits == 1 {
@@ -716,4 +719,102 @@ fn interior_scores_agree() {
     }
     let hooks = TEST_HOOKS.replace(TestHooks::NONE);
     assert!(chunked > 50 && hooks.shifts_up > 100, "{chunked} {hooks:?}");
+}
+
+#[test]
+fn narrow_band_exact() {
+    use super::driver::witness_score;
+    use super::geometry::narrow_band;
+
+    let mut random = rng(0x4a22_0b4d);
+    let (mut fast, mut scalar) = (AlignmentWorkspace::default(), AlignmentWorkspace::scalar());
+    let (mut narrowed_hits, mut guide_hits) = (0usize, 0usize);
+    let scores = [
+        (2, -3, -5, -1),
+        (1, 0, 0, -1),
+        (3, -2, 0, 0),
+        (4, -6, -8, -2),
+        (1, -4, -2, -1),
+    ];
+
+    for case in 0..480usize {
+        let len = 80 + (case * 19) % 720;
+        let mut query = match case % 9 {
+            0 => vec![b'A'; len],
+            1 => b"AC".repeat(len / 2),
+            2 => b"CGT".repeat(len / 3),
+            _ => random_bases(&mut random, len),
+        };
+        let rate = [0u64, 5, 12, 25, 45, 90, 180][case % 7];
+        let mut contig = mutate(&mut random, &query, rate, case % 3 == 0);
+        let mut guide = Vec::new();
+        if case % 5 == 0 && len > 120 {
+            let (cut, shift) = (len / 2, 1 + (case % 9));
+            if case % 10 == 0 {
+                contig.splice(cut..cut, random_bases(&mut random, shift));
+                guide.extend([(10, 10), (cut + 10, cut + shift + 10)]);
+            } else if cut + shift < contig.len() {
+                contig.drain(cut..cut + shift);
+                guide.extend([(10, 10), (cut + shift + 10, cut + 10)]);
+            }
+        } else if case % 4 == 0 {
+            // Adversarial non-monotone and out-of-band guide entries must stay exact.
+            guide.extend([(len + 5, 0), (len / 2, len / 2), (2, 5)]);
+        }
+        if case % 11 == 0 && query.len() > 30 {
+            query[10..26].fill(b'N');
+        }
+        if case % 13 == 0 {
+            contig.make_ascii_lowercase();
+        }
+        let (match_score, mismatch_score, gap_open_score, gap_extend_score) =
+            scores[case % scores.len()];
+        let config = AlignmentConfig {
+            match_score,
+            mismatch_score,
+            gap_open_score,
+            gap_extend_score,
+            band_width: [16, 48, 96, 128, 256][case % 5],
+            diagonal_offset: (case % 25) as i64 - 12,
+            max_cells: if case % 29 == 0 {
+                20
+            } else {
+                AlignmentConfig::default().max_cells
+            },
+        };
+        let strand = if case.is_multiple_of(2) {
+            Strand::Forward
+        } else {
+            contig = crate::seeds::reverse_complement(&contig);
+            Strand::Reverse
+        };
+        let input = AlignmentInput {
+            query: &query,
+            query_offset: 7,
+            contig: &contig,
+            contig_offset: 13,
+        };
+        let expected = scalar.align(input, strand, config);
+        let actual = fast
+            .align_narrow(&query, &contig, config, false, strand.is_reverse(), &guide)
+            .and_then(|raw| finish(raw, input, strand));
+        assert_eq!(actual, expected, "case {case} {strand:?} {config:?}");
+        if let (Ok(a), Ok(e)) = (&actual, &expected) {
+            assert_eq!(a.runs.capacity(), e.runs.capacity(), "cap case {case}");
+        }
+        if strand == Strand::Forward && config.band_width >= 96 && rate <= 25 && len >= 300 {
+            let mut rev = contig.clone();
+            rev.reverse();
+            let w = witness_score(&query, &rev, config, &guide, true);
+            let nb = narrow_band(query.len(), contig.len(), config, w);
+            if nb.band_width < config.band_width / 2 {
+                narrowed_hits += 1;
+                guide_hits += usize::from(!guide.is_empty());
+            }
+        }
+    }
+    assert!(
+        narrowed_hits > 20 && guide_hits > 3,
+        "{narrowed_hits} {guide_hits}"
+    );
 }

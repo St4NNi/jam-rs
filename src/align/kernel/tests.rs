@@ -153,6 +153,7 @@ fn long_probe_agreement() {
         left: 200,
         right: 200,
         anchor: None,
+        guide: &[],
     };
     assert_eq!(probe.penalty(query.len(), config), 313);
     assert_eq!(probe.penalty(10_000, config), 512);
@@ -216,6 +217,7 @@ fn probe_floor_exact() {
                     left: flank,
                     right: flank,
                     anchor: None,
+                    guide: &[],
                 };
                 let actual = gated.align_core_fast(&query, &contig, config, probe, false);
                 let penalty = probe.penalty(query.len(), config);
@@ -874,6 +876,7 @@ fn spacer_crossing_exact() {
             left: side,
             right: side,
             anchor,
+            guide: &[],
         }
     }
 

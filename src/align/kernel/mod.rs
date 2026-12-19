@@ -237,6 +237,7 @@ impl AlignmentWorkspace {
                 left: 0,
                 right: 0,
                 anchor: None,
+                guide: &[],
             },
         )
     }
@@ -267,7 +268,14 @@ impl AlignmentWorkspace {
             }
             Strand::Reverse => {
                 if reverse_direct(input, config, probe, query_clean) {
-                    return self.align_raw_reverse(input.query, input.contig, config, query_clean);
+                    return self.align_narrow(
+                        input.query,
+                        input.contig,
+                        config,
+                        query_clean,
+                        true,
+                        probe.guide_points(),
+                    );
                 }
                 let mut reverse = std::mem::take(&mut self.reverse);
                 reverse_complement_into(input.contig, &mut reverse);
@@ -341,8 +349,17 @@ impl AlignmentWorkspace {
                             }
                         }
                     }
+                    let mut guide_buf = [(0usize, 0usize); 32];
+                    let mut guide_len = 0usize;
+                    for &(row, col) in probe.guide_points() {
+                        if row >= q0 && row < q1 && col >= c_lo && col < c_hi && guide_len < 32 {
+                            guide_buf[guide_len] = (row - q0, col - c_lo);
+                            guide_len += 1;
+                        }
+                    }
                     let trimmed_probe = WfaProbe {
                         anchor: (!shifted.is_empty()).then_some(shifted.as_slice()),
+                        guide: &guide_buf[..guide_len],
                         ..probe.trimmed(q0, query.len() - q1)
                     };
                     if let Some(raw) = self.split_alignment(sub_q, sub_c, sub_cfg, trimmed_probe) {
@@ -360,7 +377,14 @@ impl AlignmentWorkspace {
                         (raw.contig_interval.0 + c_lo, raw.contig_interval.1 + c_lo);
                     return Ok(raw);
                 }
-                return self.align_raw_clean(query, contig, config, query_clean);
+                return self.align_narrow(
+                    query,
+                    contig,
+                    config,
+                    query_clean,
+                    false,
+                    probe.guide_points(),
+                );
             }
         }
 
@@ -392,7 +416,14 @@ impl AlignmentWorkspace {
             if let Some(raw) = exact() {
                 return Ok(raw);
             }
-            return self.align_raw_clean(query, contig, config, query_clean);
+            return self.align_narrow(
+                query,
+                contig,
+                config,
+                query_clean,
+                false,
+                probe.guide_points(),
+            );
         }
         let diagonals = (config.band_width as usize)
             .saturating_mul(2)
@@ -407,7 +438,14 @@ impl AlignmentWorkspace {
         if probe.anchor.is_none()
             && let Some(floor) = wfa::local_floor(query.len(), contig.len(), config, max_penalty)
         {
-            let raw = self.align_raw_clean(query, contig, config, query_clean);
+            let raw = self.align_narrow(
+                query,
+                contig,
+                config,
+                query_clean,
+                false,
+                probe.guide_points(),
+            );
             if raw.as_ref().is_ok_and(|raw| i64::from(raw.score) < floor) {
                 return raw;
             }
@@ -450,7 +488,7 @@ impl AlignmentWorkspace {
                     folded[query.len()..].reverse();
                     folded.split_at(query.len())
                 };
-                self.align_prepared(query, contig, config)
+                self.align_narrow_prepared(query, contig, config, probe.guide_points())
             }
         };
         self.folded = folded;

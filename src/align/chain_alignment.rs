@@ -458,11 +458,30 @@ fn align_chain_kernel_with_buf(
                 }
             }
         }
+        let mut guide_buf = [(0usize, 0usize); 32];
+        let mut guide_len = 0usize;
+        let mut last_diag = i64::MIN;
+        for (idx, (anchor, &off)) in chain.anchors.iter().zip(&chain.offsets).enumerate() {
+            let row = left as usize + off as usize;
+            let col = (u64::from(anchor.contig) - contig_low) as usize;
+            let diag = col as i64 - row as i64;
+            let is_last = idx + 1 == chain.anchors.len();
+            if guide_len == 0 || (diag != last_diag && guide_len < 31) || is_last {
+                if guide_len < 32 {
+                    guide_buf[guide_len] = (row, col);
+                    guide_len += 1;
+                } else {
+                    guide_buf[31] = (row, col);
+                }
+                last_diag = diag;
+            }
+        }
         let probe = WfaProbe {
             cap,
             left: left as usize,
             right: right as usize,
             anchor: (!points.is_empty()).then_some(points.as_slice()),
+            guide: &guide_buf[..guide_len],
         };
         let query_clean = table.query_clean();
         let keyed = cache
