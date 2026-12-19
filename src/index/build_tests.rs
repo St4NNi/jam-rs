@@ -1375,7 +1375,7 @@ fn write_pieces(
                 .add_contig(name(sample, at).as_bytes(), contig)
                 .unwrap();
         }
-        Some(write_packed(writer, &directory.join(sample.to_string())).unwrap())
+        Some(write_packed(writer, &directory.join(sample.to_string()), false).unwrap())
     });
     pieces.collect()
 }
@@ -1592,7 +1592,7 @@ impl MixedFixture {
                 .unwrap();
         }
         let shortest_contig = writer.shortest_contig();
-        let sequence = write_packed(writer, &piece).unwrap();
+        let sequence = write_packed(writer, &piece, false).unwrap();
         let slots: Vec<Vec<u8>> = clustered
             .iter()
             .map(|&contig| contigs[contig].to_ascii_uppercase())
@@ -2262,5 +2262,325 @@ fn spire_bench() {
         (p_bases as f64 / 4.0) / p_jamseq as f64,
         p_build,
         (p_bases as f64 / 1e6) / p_read,
+    );
+}
+
+/// Process user+sys CPU seconds on Linux from `/proc/self/stat` (0.0 elsewhere).
+fn cpu_secs() -> f64 {
+    let Ok(stat) = std::fs::read_to_string("/proc/self/stat") else {
+        return 0.0;
+    };
+    let Some((_, rest)) = stat.rsplit_once(')') else {
+        return 0.0;
+    };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let utime: f64 = fields.get(11).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let stime: f64 = fields.get(12).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    (utime + stime) / 100.0
+}
+
+/// Realistic prokaryotic DNA with target `gc_pct` (32..=68) and moderate dinucleotide/codon
+/// structure (~1.84-1.95 b/bp per species, ~1.92-1.95 b/bp globally across mixed GC).
+fn spire_dna(random: &mut rand::rngs::StdRng, len: usize, gc_pct: usize) -> Vec<u8> {
+    let gc = gc_pct.clamp(32, 68);
+    let at = 100 - gc;
+    let mut cdf = [[0u32; 4]; 4];
+    for (prev, row) in cdf.iter_mut().enumerate() {
+        let mut sum = 0u32;
+        for (next, slot) in row.iter_mut().enumerate() {
+            let base = if matches!(next, 1 | 2) { gc } else { at };
+            // Mild CpG / homopolymer / purine-pyrimidine correlation seen in real genomes.
+            let pair = match (prev, next) {
+                (1, 2) => 85,
+                (0, 0) | (3, 3) => 115,
+                (1, 1) | (2, 2) => 108,
+                (0, 3) | (3, 0) => 92,
+                _ => 100,
+            };
+            sum += (base * pair) as u32;
+            *slot = sum;
+        }
+    }
+    let mut out = Vec::with_capacity(len);
+    let mut prev = random.random_range(0..4usize);
+    for _ in 0..len {
+        let row = &cdf[prev];
+        let pick = random.random_range(0..row[3]);
+        let next = row.partition_point(|&c| c <= pick);
+        out.push(b"ACGT"[next]);
+        prev = next;
+    }
+    out
+}
+
+/// Builds a mixed-GC (32-68%) 88-96% ANI cross-host strain metagenome fixture with dense
+/// multi-strain groups, 2-contig pairs, and unique contigs matching real SPIRE `n25` regimes.
+fn spire_strains() -> Vec<Vec<Vec<u8>>> {
+    let mut random = rng(0x5a1e);
+    let hosts = 32usize;
+    let gcs = [32, 36, 40, 44, 48, 52, 56, 60, 64, 68];
+    let mut samples: Vec<Vec<Vec<u8>>> = (0..hosts).map(|_| Vec::new()).collect();
+    // 20 abundant species present across 6-16 distinct hosts at 90-96% pairwise ANI.
+    for sp in 0..20 {
+        let gc = gcs[sp % gcs.len()];
+        let core = spire_dna(&mut random, 120_000, gc);
+        let carriers: Vec<usize> = (0..hosts).filter(|_| random.random_bool(0.35)).collect();
+        for host in carriers {
+            // Half close (~94-96% ANI to core), half divergent (~91-94% ANI).
+            let rate = random.random_range(0.025..0.055);
+            let strain = mutated(&core, (rate, rate / 25.0), &mut random);
+            let mut at = random.random_range(0..1_200);
+            while at + 400 < strain.len() {
+                let len = (random.random_range(400f64.ln()..6_000f64.ln())).exp() as usize;
+                let end = (at + len).min(strain.len());
+                let mut contig = strain[at..end].to_vec();
+                if random.random_range(0..40) == 0 && contig.len() > 80 {
+                    let s = random.random_range(10..contig.len() - 50);
+                    contig[s..s + random.random_range(8..32)].fill(b'N');
+                }
+                if random.random::<bool>() {
+                    contig = reverse_complement(&contig);
+                }
+                samples[host].push(contig);
+                at = end + random.random_range(20..800);
+            }
+        }
+    }
+    // 80 rare species present in exactly 2 hosts each (2-contig pairs at 92-96.5% ANI).
+    for sp in 0..80 {
+        let gc = gcs[sp % gcs.len()];
+        let core = spire_dna(&mut random, 45_000, gc);
+        let h1 = random.random_range(0..hosts);
+        let h2 = (h1 + random.random_range(1..hosts)) % hosts;
+        for host in [h1, h2] {
+            let rate = random.random_range(0.020..0.045);
+            let strain = mutated(&core, (rate, rate / 25.0), &mut random);
+            let mut at = random.random_range(0..800);
+            while at + 400 < strain.len() {
+                let len = (random.random_range(400f64.ln()..4_000f64.ln())).exp() as usize;
+                let end = (at + len).min(strain.len());
+                let mut contig = strain[at..end].to_vec();
+                if random.random::<bool>() {
+                    contig = reverse_complement(&contig);
+                }
+                samples[host].push(contig);
+                at = end + random.random_range(20..600);
+            }
+        }
+    }
+    // Add ~35% unique mixed-GC contigs per host and shuffle contig order.
+    for contigs in &mut samples {
+        let target: usize = contigs.iter().map(Vec::len).sum::<usize>() / 2;
+        let mut added = 0;
+        while added < target {
+            let len = (random.random_range(400f64.ln()..5_000f64.ln())).exp() as usize;
+            let gc = gcs[random.random_range(0..gcs.len())];
+            contigs.push(spire_dna(&mut random, len, gc));
+            added += len;
+        }
+        for at in (1..contigs.len()).rev() {
+            contigs.swap(at, random.random_range(0..=at));
+        }
+    }
+    samples
+}
+
+/// Benchmarks mixed-GC 88-96% ANI cross-host strain metagenomes (dense groups + 2-contig pairs +
+/// unique contigs): reports pack bytes, kept-pack rate, literal bases, wall/CPU build time, cold
+/// read latency, and verifies 100% lossless round-trip.
+#[test]
+#[ignore = "benchmark"]
+fn spire_strain_bench() {
+    let samples = spire_strains();
+    let total_bases: u64 = samples.iter().flatten().map(|c| c.len() as u64).sum();
+    let total_contigs: usize = samples.iter().map(Vec::len).sum();
+    eprintln!(
+        "spire_strain fixture: {} samples, {total_contigs} contigs, {total_bases} bp",
+        samples.len()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let pieces = dir.path().join("pieces");
+    let output = dir.path().join("output");
+    std::fs::create_dir(&pieces).unwrap();
+    std::fs::create_dir(&output).unwrap();
+    let records = write_pieces(&pieces, &samples, |s, c| format!("s{s}_{c}"));
+    let before: u64 = records.iter().flatten().map(|r| aligned(r.bytes)).sum();
+    let piece_path = |s: usize| pieces.join(s.to_string());
+    let physical: Vec<usize> = (0..samples.len()).collect();
+    let dense = delta_seeder().unwrap();
+    let parts = (&piece_path as &dyn Fn(usize) -> PathBuf, output.as_path());
+    let t0 = std::time::Instant::now();
+    let c0 = cpu_secs();
+    let shared = share_contigs(&physical, &records, parts, (0, &dense, PACK_CAPS)).unwrap();
+    let pack_wall = t0.elapsed().as_secs_f64();
+    let pack_cpu = cpu_secs() - c0;
+    let c = shared.counts;
+    let mut mixed = vec![None; samples.len()];
+    for (s, rec, _) in &shared.samples {
+        mixed[*s] = Some(aligned(rec.sequence.bytes));
+    }
+    let own: u64 = (records.iter().zip(&mixed))
+        .map(|(r, m)| m.unwrap_or_else(|| aligned(r.as_ref().unwrap().bytes)))
+        .sum();
+    let pack_bytes: u64 = shared.packs.iter().map(|(r, ..)| aligned(r.bytes)).sum();
+    let total_seq = own + pack_bytes;
+    eprintln!(
+        "share_contigs: wall {pack_wall:.3}s cpu {pack_cpu:.3}s | packs {} kept {} \
+         guard_declined {} (guard {} B / {} raw) | packed_bases {} literal_bases {} \
+         novel_bases {} | dir {} rep {} slice {} lit {} B | total {total_seq} B ({:.4} B/bp, \
+         {:.2}% of raw {before} B)",
+        c.packs,
+        c.kept,
+        c.guard_packs,
+        c.guard_bytes,
+        c.guard_raw,
+        c.packed_bases,
+        c.packed.literal_bases,
+        c.packed.novel_bases,
+        c.packed.directory_bytes,
+        c.packed.rep_bytes,
+        c.packed.slice_bytes,
+        c.packed.literal_bytes,
+        total_seq as f64 / total_bases as f64,
+        100.0 * total_seq as f64 / before as f64,
+    );
+    // Full end-to-end build_shard timing and lossless verification.
+    let fdir = dir.path().join("full");
+    std::fs::create_dir(&fdir).unwrap();
+    let inputs = write_entries(&fdir, &samples);
+    let mut opts = build_options(&fdir, 8);
+    opts.parameters.order = EntryOrder::Similarity;
+    let out = fdir.join("spire.jam");
+    let bt0 = std::time::Instant::now();
+    let bc0 = cpu_secs();
+    build_shard(&inputs, &out, &opts).unwrap();
+    let build_wall = bt0.elapsed().as_secs_f64();
+    let build_cpu = cpu_secs() - bc0;
+    let shard = Shard::open(&out).unwrap();
+    shard.verify().unwrap();
+    assert_exact(&[&shard], &samples);
+    let jamseq = sequence_bytes(&shard);
+    eprintln!(
+        "build_shard: wall {build_wall:.3}s cpu {build_cpu:.3}s | .jamseq {jamseq} B \
+         ({:.4} B/bp, {:.2}x vs 2-bit)",
+        jamseq as f64 / total_bases as f64,
+        (total_bases as f64 / 4.0) / jamseq as f64,
+    );
+}
+
+/// Generates AT-rich prokaryotic coding DNA (~1.65 b/bp) for standalone superblock tests.
+fn at_coding_dna(random: &mut rand::rngs::StdRng, len: usize) -> Vec<u8> {
+    const CODONS: &[(&[u8; 3], u32)] = &[
+        (b"AAA", 48),
+        (b"AAT", 42),
+        (b"ATA", 38),
+        (b"ATT", 36),
+        (b"TTT", 35),
+        (b"TTA", 32),
+        (b"TAT", 30),
+        (b"GAA", 28),
+        (b"GAT", 26),
+        (b"AAG", 22),
+        (b"ACA", 20),
+        (b"CAA", 18),
+        (b"GTT", 16),
+        (b"GTA", 14),
+        (b"ACT", 12),
+        (b"CAT", 10),
+        (b"GCT", 8),
+        (b"CCT", 6),
+        (b"GGT", 6),
+        (b"CGT", 4),
+    ];
+    let total: u32 = CODONS.iter().map(|(_, w)| *w).sum();
+    let mut out = Vec::with_capacity(len + 3);
+    while out.len() < len {
+        let mut pick = random.random_range(0..total);
+        for &(codon, weight) in CODONS {
+            if pick < weight {
+                out.extend_from_slice(codon);
+                break;
+            }
+            pick -= weight;
+        }
+    }
+    out.truncate(len);
+    out
+}
+
+/// `compress_piece` compresses final standalone raw Pass-1 pieces with inline or trailing names,
+/// skips incompressible random pieces without rewriting them, and round-trips through `build_shard`.
+#[test]
+fn compress_piece_standalone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut random = rng(0xc0a1);
+    // Inline-names skewed bacterial piece (both <256 kb Order-4 and >256 kb Order-5) compresses.
+    let inline_path = dir.path().join("inline");
+    let seq_a = at_coding_dna(&mut random, 300_000);
+    let mut w = PackedWriter::new();
+    w.add_contig(b"ctg0", &seq_a).unwrap();
+    let raw_rec = write_packed(w, &inline_path, false).unwrap();
+    let comp_rec = compress_piece(&inline_path, &raw_rec).unwrap().unwrap();
+    assert!(comp_rec.bytes < raw_rec.bytes);
+    let file = Arc::new(LocalFile::open(&inline_path).unwrap());
+    let (table, names) = read_table_header(file.as_ref()).unwrap();
+    assert!(names.base_bytes.is_some());
+    let packed = PackedSequence::open(file, Arc::new(table));
+    let mut out = Vec::new();
+    packed.read(0, 0..seq_a.len() as u64, &mut out).unwrap();
+    assert_eq!(out, seq_a);
+
+    // Trailing-names (>64 KiB compressed names) piece preserves all names and bases.
+    let trail_path = dir.path().join("trailing");
+    let mut w = PackedWriter::new();
+    let mut expected_names = Vec::new();
+    for i in 0..6_000usize {
+        let name = format!(
+            "c{i:05}_{:016x}{:016x}",
+            random.random::<u64>(),
+            random.random::<u64>()
+        )
+        .into_bytes();
+        let bases = at_coding_dna(&mut random, 32);
+        w.add_contig(&name, &bases).unwrap();
+        expected_names.push((name, bases));
+    }
+    let raw_trail = write_packed(w, &trail_path, false).unwrap();
+    let comp_trail = compress_piece(&trail_path, &raw_trail).unwrap().unwrap();
+    assert!(comp_trail.bytes < raw_trail.bytes);
+    let file = Arc::new(LocalFile::open(&trail_path).unwrap());
+    let (table, names) = read_table_header(file.as_ref()).unwrap();
+    assert!(names.inline_names.is_none() && names.base_bytes.is_some());
+    let packed = PackedSequence::open(file, Arc::new(table));
+    for idx in [0, 2_345, 5_999] {
+        assert_eq!(packed.contig_name(idx).unwrap(), expected_names[idx].0);
+        packed
+            .read(idx, 0..expected_names[idx].1.len() as u64, &mut out)
+            .unwrap();
+        assert_eq!(out, expected_names[idx].1);
+    }
+
+    // Incompressible uniform random piece returns None and leaves file untouched.
+    let rand_path = dir.path().join("rand");
+    let rand_seq = random_bases(&mut random, 80_000);
+    let mut w = PackedWriter::new();
+    w.add_contig(b"r0", &rand_seq).unwrap();
+    let raw_rand = write_packed(w, &rand_path, false).unwrap();
+    assert!(compress_piece(&rand_path, &raw_rand).unwrap().is_none());
+
+    // End-to-end build_shard in Similarity order with two unrelated standalone bacterial entries.
+    let entries = vec![
+        vec![at_coding_dna(&mut random, 120_000)],
+        vec![at_coding_dna(&mut random, 120_000)],
+    ];
+    let inputs = write_entries(dir.path(), &entries);
+    let shard = built(dir.path(), "alone", &inputs, EntryOrder::Similarity);
+    shard.verify().unwrap();
+    assert_exact(&[&shard], &entries);
+    let bases = 240_000u64;
+    let jamseq = sequence_bytes(&shard);
+    assert!(
+        jamseq * 100 < bases * 23,
+        "standalone bacterial entries should compress below 0.23 B/bp: {jamseq} / {bases}"
     );
 }

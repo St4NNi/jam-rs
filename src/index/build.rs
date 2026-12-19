@@ -16,7 +16,8 @@ use super::order::{
     ContigMaps, EntryOrder, OrderPlan, Profile, contig_n50, plan_layouts, plan_order,
 };
 use super::packed::{
-    BLOCK_BYTES, PackedSequence, PackedWriter, frame_bytes, patch_meta_frames, read_table_header,
+    BLOCK_BYTES, PackedSequence, PackedWriter, encode_superblocks, frame_bytes, patch_meta_frames,
+    read_table_header, train_raw_frames, unpack_raw_frames,
 };
 use super::placement::{MAX_PACKS, MAX_SLOTS, Placement, Slot};
 use super::router::{
@@ -171,6 +172,8 @@ pub fn build_shard(
     outputs.push(index.clone());
     in_partial_files(&outputs, |partial| {
         let similar = options.parameters.order == EntryOrder::Similarity;
+        // Pass-1 pieces stay raw when clustering or slot packing will read and rewrite them.
+        let compress_pass1 = !similar || (!options.singleton && inputs.len() <= 1);
         // A contig layout keeps positions in the records until the stored order is known.
         let positions = CONTIG_LAYOUT && similar && !options.singleton && !options.sketch_only;
         let widths = options.parameters.key_widths();
@@ -180,6 +183,7 @@ pub fn build_shard(
             packed: pieces.as_ref().map(|pieces| pieces.path().to_path_buf()),
             spill: SeedSpill::create(temporary, widths, similar, positions)?,
             positions,
+            compress_pass1,
             waiting: AtomicU64::new(0),
         };
         pool.install(|| {
@@ -234,8 +238,13 @@ pub fn build_shard(
                         write_seeds(index, parameters, &entries, spill, bucket_bits, kind)
                     },
                     || {
-                        let stored =
-                            store_sequences(&entries, plan.as_ref(), &output, &context.seeder)?;
+                        let stored = store_sequences(
+                            &entries,
+                            plan.as_ref(),
+                            &output,
+                            &context.seeder,
+                            !context.compress_pass1,
+                        )?;
                         let (paths, names) = (output.paths, output.names);
                         Ok::<_, IndexError>(scope.spawn(move || {
                             let (pieces, places) = (&stored.pieces, &stored.places);
@@ -310,6 +319,7 @@ fn store_sequences(
     plan: Option<&OrderPlan>,
     output: &Output<'_>,
     seeder: &Seeder,
+    raw_pieces: bool,
 ) -> Result<Stored, IndexError> {
     let mut sequences: Vec<_> = entries.iter().map(|entry| entry.sequence.clone()).collect();
     let mut refs = vec![None; entries.len()];
@@ -387,6 +397,22 @@ fn store_sequences(
             (mixed[physical], mixed_paths[physical]) = (Some(record), Some(path));
         }
         clusters.extend(shared.packs);
+    }
+    // Compress remaining final standalone raw pieces only when Markov-rANS passes the 1/16 gate.
+    if raw_pieces && !output.paths.is_empty() {
+        let updated = (0..entries.len())
+            .into_par_iter()
+            .filter(|&e| refs[e].is_none() && mixed[e].is_none() && sequences[e].is_some())
+            .map(|e| {
+                let record = sequences[e].as_ref().ok_or(IndexError::SketchOnly)?;
+                compress_piece(&piece_path(e), record).map(|next| (e, next))
+            })
+            .collect::<Result<Vec<_>, IndexError>>()?;
+        for (e, next) in updated {
+            if let Some(record) = next {
+                sequences[e] = Some(record);
+            }
+        }
     }
     // Each cluster lies where its first entry does, and each slot pack after the first sample
     // that names it.
@@ -1722,6 +1748,8 @@ struct Context {
     spill: SeedSpill,
     /// Whether seed records hold positions in the entry instead of bins.
     positions: bool,
+    /// Whether Pass 1 writes compressed superblocks directly (true when Pass 1 is final).
+    compress_pass1: bool,
     /// Bases in batches handed to other threads and not seeded yet.
     waiting: AtomicU64,
 }
@@ -2063,7 +2091,11 @@ impl<'a> EntryBuilder<'a> {
         let sequence = match &self.context.packed {
             Some(pieces) => {
                 let path = pieces.join(self.entry.to_string());
-                Some(write_packed(self.packed, &path)?)
+                Some(write_packed(
+                    self.packed,
+                    &path,
+                    self.context.compress_pass1,
+                )?)
             }
             None => None,
         };
@@ -2120,8 +2152,16 @@ fn seed_contig(
 
 /// Writes the packed sequence of an entry to `path`; its record has its size and digest, and
 /// gets its place when the chunks are written.
-fn write_packed(writer: PackedWriter, path: &Path) -> Result<SequenceRecord, IndexError> {
-    let packed = writer.finish()?;
+fn write_packed(
+    writer: PackedWriter,
+    path: &Path,
+    compress: bool,
+) -> Result<SequenceRecord, IndexError> {
+    let packed = if compress {
+        writer.finish()?
+    } else {
+        writer.finish_raw()?
+    };
     let table_bytes = packed.table_bytes();
     let meta_bytes = packed.meta.len() as u64;
     let file = std::fs::File::create_new(path).at(path)?;
@@ -2143,6 +2183,55 @@ fn write_packed(writer: PackedWriter, path: &Path) -> Result<SequenceRecord, Ind
         table_bytes,
         sha256: hex::encode(digest.finalize()),
     })
+}
+
+/// Compresses a final standalone raw piece at `path` in place when Markov-rANS saves at least
+/// `1/16`; fast-samples at most 1 Mbp first so incompressible entries return without a rewrite.
+fn compress_piece(
+    path: &Path,
+    record: &SequenceRecord,
+) -> Result<Option<SequenceRecord>, IndexError> {
+    let source = LocalFile::open(path)?;
+    let (table, header_names) = read_table_header(&source)?;
+    if header_names.base_bytes.is_some() {
+        return Ok(None);
+    }
+    let bases = table.bases();
+    let Some(model) = train_raw_frames(&source, record.meta_bytes, bases)? else {
+        return Ok(None);
+    };
+    let packed = unpack_raw_frames(&source, record.meta_bytes, bases)?;
+    let Some(comp_bytes) = encode_superblocks(&packed, bases, &model)? else {
+        return Ok(None);
+    };
+    let mut meta = vec![0; record.meta_bytes as usize];
+    source.read_exact_at(0, &mut meta).at(path)?;
+    let meta = patch_meta_frames(&meta, true, comp_bytes.len() as u64)?;
+    let names_at = record.meta_bytes + frame_bytes(bases);
+    let mut names = vec![0; (source.size() - names_at) as usize];
+    if !names.is_empty() {
+        source.read_exact_at(names_at, &mut names).at(path)?;
+    }
+    drop(source);
+    let temp = path.with_extension("comp");
+    let mut digest = Sha256::new();
+    let file = std::fs::File::create_new(&temp).at(&temp)?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+    for part in [&meta[..], &comp_bytes[..], &names[..]] {
+        out.write_all(part).at(&temp)?;
+        digest.update(part);
+    }
+    out.flush().at(&temp)?;
+    drop(out);
+    std::fs::rename(&temp, path).at(path)?;
+    let meta_bytes = meta.len() as u64;
+    Ok(Some(SequenceRecord {
+        meta_bytes,
+        offset: meta_bytes,
+        bytes: (comp_bytes.len() + names.len()) as u64,
+        sha256: hex::encode(digest.finalize()),
+        ..record.clone()
+    }))
 }
 
 /// Calls `visit(name, sequence)` for every record of a FASTA or FASTQ file.
