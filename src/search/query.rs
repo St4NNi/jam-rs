@@ -530,6 +530,42 @@ const SCAN_CHUNK: usize = 65_536;
 /// Entries per parallel chunk when finding deduplicated window boundaries.
 const GROUP_CHUNK: usize = 65_536;
 
+/// Compact 16-bit-per-key pre-filter over held batch keys for sparse Pass 2 prefetching.
+struct KeyBits {
+    words: Vec<u64>,
+    shift: u32,
+}
+
+impl KeyBits {
+    fn new(batches: &[BatchLookups]) -> Self {
+        let count: u64 = batches.iter().map(|b| b.held.len() as u64).sum();
+        let slots = count.saturating_mul(16).next_power_of_two();
+        let bits = slots.trailing_zeros().clamp(6, 64);
+        let shift = 64 - bits;
+        let mut words = vec![0u64; 1 << (bits - 6)];
+        for batch in batches {
+            for &(key, _) in &batch.held {
+                let slot = held_slot(key, shift);
+                words[(slot / 64) as usize] |= 1 << (slot % 64);
+            }
+        }
+        Self { words, shift }
+    }
+
+    #[inline(always)]
+    fn prefetch(&self, key: u64) -> (&u64, u64) {
+        let slot = held_slot(key, self.shift);
+        let word = &self.words[(slot / 64) as usize];
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            // SAFETY: SSE is available on x86_64 and `word` stays live during ring probing.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(word).cast()) };
+        }
+        (word, 1u64 << (slot % 64))
+    }
+}
+
 /// Extracts `(WindowEntry)` items and exact k-mer count for one slice of a query.
 fn extract_slice(
     seeder: &Seeder,
@@ -704,7 +740,15 @@ pub(super) fn batch_lookups(
             |(u1, f1, l1), (u2, f2, l2)| (u1 + u2, f1 + f2, l1.max(l2)),
         );
     let filters = SeedFile::overflow_group(files);
-    let workers = rayon::current_num_threads();
+    let count = offsets.len() - 1;
+    let workers = rayon::current_num_threads().max(1);
+    let per_worker = (32_768 / largest as usize).clamp(1, 16_384);
+    let item_bytes = size_of::<(u64, u32)>() as u64;
+    let per_window = largest * item_bytes + size_of::<MadeLookups>() as u64;
+    let budget_wave = (bytes.saturating_sub(fixed) / 4 / per_window.max(1)) as usize;
+    let wave_size = (workers * per_worker)
+        .min(budget_wave.max(1))
+        .min(count.max(1));
     let windows = Windows {
         queries,
         seeder,
@@ -714,10 +758,10 @@ pub(super) fn batch_lookups(
         use_avx2: filters.uses_avx2(),
         offsets,
         occurrences,
-        wave: workers * (32768 / largest as usize).clamp(1, 512),
+        wave: wave_size,
     };
-    let wave = windows.wave.min(windows.offsets.len() - 1) as u64;
-    let scratch = wave * (largest * 8 + size_of::<(Vec<u64>, MadeLookups)>() as u64);
+    let wave = windows.wave.min(count) as u64;
+    let scratch = wave * per_window;
     let room = bytes.saturating_sub(fixed).saturating_sub(scratch);
     if room <= 8 {
         return Ok(None);
@@ -734,62 +778,304 @@ impl Windows<'_> {
         &self.occurrences[start..self.offsets[index + 1].0 as usize]
     }
 
-    fn emit(&self, index: usize, held: Option<&[BatchLookups]>) -> (Vec<u64>, MadeLookups) {
-        let (id, position) = self.starts(index)[0];
-        let (bases, circular) = self.queries[id as usize];
-        let k = self.seeder.scheme().k;
-        let tail = &bases[position as usize..];
-        let mut wrapped = [0; 33];
-        let source = if circular && tail.len() <= k as usize {
-            let end = k as usize + 1;
-            wrapped[..tail.len()].copy_from_slice(tail);
-            wrapped[tail.len()..end].copy_from_slice(&bases[..end - tail.len()]);
-            &wrapped[..end]
-        } else {
-            tail
-        };
-        let mode = self.offsets[index].1 as usize;
-        let chunk = LookupChunk {
-            seeder: self.seeder,
-            scanned: source,
-            positions: 0..1,
-            plan: &LookupPlan::full(mode),
-            filter: LookupFilter::AnyOverflow(self.files),
-        };
-        let mut sink = LookupSink::<u64> {
-            kept: Vec::with_capacity(lookups_per_position(k)[mode] as usize),
-            ..Default::default()
-        };
-        if self.blocks.is_empty() {
-            chunk.direct(&mut sink, false);
-        } else {
-            chunk.overflow(
-                &mut sink,
-                self.blocks,
-                #[cfg(target_arch = "x86_64")]
-                self.use_avx2,
+    /// Streams all lookups for `range` into `on_lookup`, recording exact per-window `MadeLookups`.
+    #[inline(always)]
+    fn stream_windows(
+        &self,
+        range: Range<usize>,
+        main_only: bool,
+        mut made: Option<&mut Vec<MadeLookups>>,
+        mut on_lookup: impl FnMut(u64, bool, u32),
+    ) {
+        let filter = LookupFilter::AnyOverflow(self.files);
+        let k = self.seeder.scheme().k as usize;
+        let mut wrapped = [0u8; 33];
+        for index in range {
+            let (id, position) = self.starts(index)[0];
+            let (bases, circular) = self.queries[id as usize];
+            let tail = &bases[position as usize..];
+            let source = if circular && tail.len() <= k {
+                let end = k + 1;
+                wrapped[..tail.len()].copy_from_slice(tail);
+                wrapped[tail.len()..end].copy_from_slice(&bases[..end - tail.len()]);
+                &wrapped[..end]
+            } else {
+                tail
+            };
+            let mode = self.offsets[index].1 as usize;
+            let level = mode.min(2);
+            let indels = mode == 3;
+            let mut main = 0u64;
+            let all = self.seeder.emit_lookups(
+                source,
+                level,
+                indels,
+                |window| main_only || filter.rejects_window(window, mode),
+                #[inline(always)]
+                |raw, overflow| {
+                    main += u64::from(!overflow);
+                    on_lookup(raw, overflow, index as u32);
+                },
             );
+            if let Some(counts) = made.as_deref_mut() {
+                counts.push(MadeLookups { all, main });
+            }
         }
-        if let Some(held) = held {
-            sink.kept
-                .retain(|&key| held.iter().any(|batch| batch.contains(key)));
-        }
-        (sink.kept, sink.made)
     }
 
-    fn visit(
+    /// Runs a continuous `FILTER_AHEAD` prefetch ring across all windows in `range`.
+    #[inline(always)]
+    fn ring_windows<const OVERFLOW: bool, T: Copy, I: LookupItem>(
         &self,
-        held: Option<&[BatchLookups]>,
-        mut visit: impl FnMut(usize, Vec<u64>, MadeLookups) -> bool,
+        range: Range<usize>,
+        kept: &mut Vec<I>,
+        made: Option<&mut Vec<MadeLookups>>,
+        initial: T,
+        prefetch: impl Fn(u64) -> (T, u32),
+        allows: impl Fn(T, u32, u64) -> bool,
+    ) {
+        let mut keys = [0u64; FILTER_AHEAD];
+        let mut indices = [0u32; FILTER_AHEAD];
+        let mut probes = [initial; FILTER_AHEAD];
+        let mut lows = [0u32; FILTER_AHEAD];
+        let mut count = 0usize;
+        self.stream_windows(
+            range,
+            false,
+            made,
+            #[inline(always)]
+            |raw, overflow, index| {
+                let key = tagged_key(overflow, raw);
+                let (probe, low) = if OVERFLOW && !overflow {
+                    (initial, 0)
+                } else {
+                    prefetch(if OVERFLOW { raw } else { key })
+                };
+                let slot = count % FILTER_AHEAD;
+                if count >= FILTER_AHEAD
+                    && (OVERFLOW && keys[slot] >> 63 == 0
+                        || allows(probes[slot], lows[slot], keys[slot]))
+                {
+                    kept.push(I::from_lookup((keys[slot], indices[slot])));
+                }
+                keys[slot] = key;
+                indices[slot] = index;
+                probes[slot] = probe;
+                lows[slot] = low;
+                count += 1;
+            },
+        );
+        for at in count.saturating_sub(FILTER_AHEAD)..count {
+            let slot = at % FILTER_AHEAD;
+            if OVERFLOW && keys[slot] >> 63 == 0 || allows(probes[slot], lows[slot], keys[slot]) {
+                kept.push(I::from_lookup((keys[slot], indices[slot])));
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn probe_windows<M: Copy, I: LookupItem>(
+        &self,
+        range: Range<usize>,
+        kept: &mut Vec<I>,
+        made: &mut Vec<MadeLookups>,
+        mask: impl Fn(u32) -> M,
+        test: impl Fn(&BloomBlock, M) -> bool,
+    ) {
+        const STORED: usize = 8;
+        let blocks = self.blocks;
+        let first = &blocks[0][0];
+        if let [single] = blocks {
+            self.ring_windows::<true, _, _>(
+                range,
+                kept,
+                Some(made),
+                first,
+                #[inline(always)]
+                |key| {
+                    let (mixed, low) = bloom_mix(key);
+                    (bloom_block(single, mixed).prefetch(), low)
+                },
+                #[inline(always)]
+                |block, low, _| test(block, mask(low)),
+            );
+        } else if blocks.len() <= STORED {
+            self.ring_windows::<true, _, _>(
+                range,
+                kept,
+                Some(made),
+                [first; STORED],
+                #[inline(always)]
+                |key| {
+                    let (mixed, low) = bloom_mix(key);
+                    let mut pending = [first; STORED];
+                    for (place, shard) in pending.iter_mut().zip(blocks) {
+                        *place = bloom_block(shard, mixed).prefetch();
+                    }
+                    (pending, low)
+                },
+                #[inline(always)]
+                |pending, low, _| {
+                    let bits = mask(low);
+                    for block in &pending[..blocks.len()] {
+                        if test(block, bits) {
+                            return true;
+                        }
+                    }
+                    false
+                },
+            );
+        } else {
+            self.ring_windows::<true, _, _>(
+                range,
+                kept,
+                Some(made),
+                0u64,
+                #[inline(always)]
+                |key| {
+                    let (mixed, low) = bloom_mix(key);
+                    for shard in blocks {
+                        bloom_block(shard, mixed).prefetch();
+                    }
+                    (mixed, low)
+                },
+                #[inline(always)]
+                |mixed, low, _| {
+                    let bits = mask(low);
+                    for shard in blocks {
+                        if test(bloom_block(shard, mixed), bits) {
+                            return true;
+                        }
+                    }
+                    false
+                },
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn overflow_avx2<I: LookupItem>(
+        &self,
+        range: Range<usize>,
+        kept: &mut Vec<I>,
+        made: &mut Vec<MadeLookups>,
+    ) {
+        use crate::index::{bloom_mask, bloom_ones_avx2, bloom_salts_avx2, test_block_avx2};
+        let salts = bloom_salts_avx2();
+        let ones = bloom_ones_avx2();
+        self.probe_windows(
+            range,
+            kept,
+            made,
+            |low| bloom_mask(low, salts, ones),
+            |block, mask| test_block_avx2(block, mask),
+        );
+    }
+
+    fn emit_range<I: LookupItem>(&self, range: Range<usize>) -> (Vec<I>, Vec<MadeLookups>) {
+        let len = range.len();
+        let mut kept = Vec::with_capacity(len);
+        let mut made = Vec::with_capacity(len);
+        if self.blocks.is_empty() {
+            self.stream_windows(
+                range,
+                true,
+                Some(&mut made),
+                #[inline(always)]
+                |raw, overflow, index| {
+                    if !overflow {
+                        kept.push(I::from_lookup((tagged_key(false, raw), index)));
+                    }
+                },
+            );
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            if self.use_avx2 {
+                // SAFETY: All participating overflow filters detected AVX2 at construction.
+                unsafe { self.overflow_avx2(range, &mut kept, &mut made) };
+                return (kept, made);
+            }
+            self.probe_windows(range, &mut kept, &mut made, bloom_bits, test_block);
+        }
+        (kept, made)
+    }
+
+    /// Pass 2 for sparse batches: prefetches `KeyBits` 32 lookups ahead before binary search.
+    fn emit_held(
+        &self,
+        range: Range<usize>,
+        batches: &[BatchLookups],
+        bits: &KeyBits,
+    ) -> Vec<(u64, u32)> {
+        let mut kept = Vec::new();
+        let initial = bits.prefetch(0);
+        self.ring_windows::<false, _, _>(
+            range,
+            &mut kept,
+            None,
+            initial,
+            #[inline(always)]
+            |key| (bits.prefetch(key), 0),
+            #[inline(always)]
+            |(word, mask), _, key| {
+                (word & mask != 0) && batches.iter().any(|batch| batch.contains(key))
+            },
+        );
+        kept
+    }
+
+    fn visit_ranges<I: LookupItem + Send>(
+        &self,
+        mut visit: impl FnMut(usize, Vec<I>, Vec<MadeLookups>) -> bool,
     ) -> bool {
         let count = self.offsets.len() - 1;
+        let parts = (rayon::current_num_threads().max(1) * 2).max(1);
         for start in (0..count).step_by(self.wave) {
-            let pieces: Vec<_> = (start..count.min(start + self.wave))
-                .into_par_iter()
-                .map(|index| self.emit(index, held))
+            let end = count.min(start + self.wave);
+            let step = (end - start).div_ceil(parts).max(1);
+            let ranges: Vec<Range<usize>> = (start..end)
+                .step_by(step)
+                .map(|lo| lo..end.min(lo + step))
                 .collect();
-            for (offset, (keys, made)) in pieces.into_iter().enumerate() {
-                if !visit(start + offset, keys, made) {
+            let pieces: Vec<(usize, Vec<I>, Vec<MadeLookups>)> = ranges
+                .into_par_iter()
+                .map(|range| {
+                    let lo = range.start;
+                    let (kept, made) = self.emit_range(range);
+                    (lo, kept, made)
+                })
+                .collect();
+            for (lo, kept, made) in pieces {
+                if !visit(lo, kept, made) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn visit_held(
+        &self,
+        batches: &[BatchLookups],
+        bits: &KeyBits,
+        mut visit: impl FnMut(Vec<(u64, u32)>) -> bool,
+    ) -> bool {
+        let count = self.offsets.len() - 1;
+        let parts = (rayon::current_num_threads().max(1) * 2).max(1);
+        for start in (0..count).step_by(self.wave) {
+            let end = count.min(start + self.wave);
+            let step = (end - start).div_ceil(parts).max(1);
+            let ranges: Vec<Range<usize>> = (start..end)
+                .step_by(step)
+                .map(|lo| lo..end.min(lo + step))
+                .collect();
+            let pieces: Vec<Vec<(u64, u32)>> = ranges
+                .into_par_iter()
+                .map(|range| self.emit_held(range, batches, bits))
+                .collect();
+            for kept in pieces {
+                if !visit(kept) {
                     return false;
                 }
             }
@@ -814,7 +1100,7 @@ impl Windows<'_> {
             return Ok(None);
         }
         let retained = (unique + fanout) * 3 * pair < available;
-        let mut pairs = Vec::new();
+        let mut pairs = Vec::<(u64, u32)>::new();
         // Sparse passes only need keys. Reserve once and sort in place when radix scratch
         // would exceed the limit. Leave at least a ninth of the space for matching records.
         let capacity = if retained {
@@ -822,7 +1108,7 @@ impl Windows<'_> {
         } else {
             unique.min(available / 9)
         };
-        let mut keys = Vec::new();
+        let mut keys = Vec::<u64>::new();
         if keys.try_reserve_exact(capacity as usize).is_err() {
             return Ok(None);
         }
@@ -834,15 +1120,25 @@ impl Windows<'_> {
             }
             keys.dedup();
         };
-        if !self.visit(None, |index, piece, made| {
-            for &(id, _) in self.starts(index) {
-                if let Some(query) = &mut queries[id as usize] {
-                    query.made.add(made);
+        let add_made = |queries: &mut [Option<SharedBatch>], lo: usize, made: Vec<MadeLookups>| {
+            for (offset, counts) in made.into_iter().enumerate() {
+                for &(id, _) in self.starts(lo + offset) {
+                    if let Some(query) = &mut queries[id as usize] {
+                        query.made.add(counts);
+                    }
                 }
             }
-            if retained {
-                pairs.extend(piece.into_iter().map(|key| (key, index as u32)));
-            } else {
+        };
+        if retained {
+            self.visit_ranges::<(u64, u32)>(|lo, piece, made| {
+                add_made(&mut queries, lo, made);
+                pairs.extend(piece);
+                true
+            });
+            crate::radix::sort_pairs(&mut pairs);
+        } else {
+            if !self.visit_ranges::<u64>(|lo, piece, made| {
+                add_made(&mut queries, lo, made);
                 let fits = |count: usize| count + piece.len() <= capacity as usize;
                 if !fits(keys.len()) {
                     compact(&mut keys);
@@ -851,14 +1147,10 @@ impl Windows<'_> {
                     }
                 }
                 keys.extend(piece);
+                true
+            }) {
+                return Ok(None);
             }
-            true
-        }) {
-            return Ok(None);
-        }
-        if retained {
-            crate::radix::sort_pairs(&mut pairs);
-        } else {
             compact(&mut keys);
             if keys.len() <= keys.capacity() / 8 {
                 keys.shrink_to_fit();
@@ -897,7 +1189,8 @@ impl Windows<'_> {
                     return Ok(None);
                 }
             }
-        } else {
+        } else if batches.iter().any(|b| !b.held.is_empty()) {
+            let bits = KeyBits::new(&batches);
             let mut outputs: Vec<_> = batches
                 .iter_mut()
                 .map(|b| std::mem::take(&mut b.queries))
@@ -921,10 +1214,11 @@ impl Windows<'_> {
                 }
                 true
             };
-            if !self.visit(Some(&batches), |index, piece, _| {
-                piece.into_iter().all(|key| {
+            if !self.visit_held(&batches, &bits, |piece| {
+                piece.into_iter().all(|(key, index)| {
                     batches.iter().zip(&mut outputs).all(|(batch, output)| {
-                        batches.len() > 1 && !batch.contains(key) || scatter(output, index, key)
+                        batches.len() > 1 && !batch.contains(key)
+                            || scatter(output, index as usize, key)
                     })
                 })
             }) {
