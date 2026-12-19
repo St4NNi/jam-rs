@@ -74,6 +74,8 @@ fn table(record: &StatsRecord) -> String {
             "clustered entries",
             record.stats.clustered_entries.to_string(),
         ),
+        ("slot packs", record.stats.slot_packs.to_string()),
+        ("mixed entries", record.stats.mixed_entries.to_string()),
         ("delta bytes", record.stats.delta_bytes.to_string()),
         ("table RAM bytes", record.stats.table_bytes.to_string()),
         ("filter RAM bytes", record.stats.filter_bytes.to_string()),

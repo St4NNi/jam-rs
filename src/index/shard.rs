@@ -605,9 +605,14 @@ pub struct ShardStats {
     pub locator_bytes: u64,
     /// Bytes of the sequences of all entries: packed sequences and clusters.
     pub packed_bytes: u64,
-    /// Clusters that store entries, and the entries they store.
+    /// Clusters that store entries, slot packs included, and the entries that whole clusters
+    /// store.
     pub clusters: u64,
     pub clustered_entries: u64,
+    /// Slot packs among the clusters, which store contigs that mixed samples share.
+    pub slot_packs: u64,
+    /// Mixed samples: entries that store some of their contigs in slot packs.
+    pub mixed_entries: u64,
     /// Bytes of the clusters, a part of `packed_bytes`.
     pub delta_bytes: u64,
     /// Bytes in RAM of the page tables of the seeds file.
@@ -1359,6 +1364,9 @@ impl Shard {
     pub fn stats(&self) -> ShardStats {
         let entries = &self.manifest().entries;
         let delta_bytes = self.manifest().clusters.iter().map(|c| c.bytes).sum();
+        let mixed: Vec<&MixedRecord> = entries.iter().filter_map(|e| e.mixed.as_deref()).collect();
+        let packs = mixed.iter().flat_map(|mixed| &mixed.packs);
+        let slot_packs = packs.collect::<std::collections::BTreeSet<_>>().len() as u64;
         ShardStats {
             entries: entries.len() as u64,
             contigs: entries.iter().map(|entry| entry.contigs).sum(),
@@ -1379,6 +1387,8 @@ impl Shard {
                 .iter()
                 .filter(|entry| entry.cluster.is_some())
                 .count() as u64,
+            slot_packs,
+            mixed_entries: mixed.len() as u64,
             delta_bytes,
             table_bytes: self.seed_file().table_bytes(),
             filter_bytes: self.seed_file().filter_bytes(),
@@ -2064,6 +2074,28 @@ mod tests {
             let open = shard.packs.as_ref().unwrap().open_already(cluster);
             assert_eq!(open.is_some(), budget == PACK_BYTES);
         }
+    }
+
+    /// The stats of a metagenome shard count its mixed samples and the slot packs they name
+    /// among the clusters, apart from the entries that whole clusters store.
+    #[test]
+    fn stats_count_mixed() {
+        let directory = tempfile::tempdir().unwrap();
+        let (path, _) = mixed_shard(directory.path());
+        let stats = Shard::open(&path).unwrap().stats();
+        assert_eq!((stats.entries, stats.mixed_entries), (3, 3));
+        assert!(
+            stats.slot_packs > 0 && stats.slot_packs <= stats.clusters,
+            "{stats:?}"
+        );
+        assert_eq!(stats.clustered_entries, 0);
+        let other = tempfile::tempdir().unwrap();
+        clustered_shard(other.path(), 0x5a4);
+        let whole = Shard::open(&other.path().join("shard.jam"))
+            .unwrap()
+            .stats();
+        assert_eq!((whole.slot_packs, whole.mixed_entries), (0, 0));
+        assert_eq!((whole.clusters, whole.clustered_entries), (1, 3));
     }
 
     /// A hint of the windows of mixed samples on CephFS opens the slot packs they read in
