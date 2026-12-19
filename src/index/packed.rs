@@ -1957,6 +1957,47 @@ impl PackedSequence {
         Some(ExactKey { cluster, copies })
     }
 
+    /// Reference tile geometry and packed 2-bit bytes for an already-open cluster or slot pack
+    /// holding `contig`: `(cluster_id, tile_width, tile_bases, packed_bytes)`.
+    #[allow(dead_code)]
+    pub(crate) fn rep_tile_of(
+        &self,
+        contig: usize,
+        tile: usize,
+    ) -> Option<(u64, u64, usize, Arc<[u8]>)> {
+        let pack = match (&self.cluster, &self.mixed) {
+            (Some(member), _) => member.cluster.clone(),
+            (None, Some(mixed)) => {
+                let bounds = self.contig_range(contig).ok()?;
+                mixed.open_slot(contig, bounds.end - bounds.start)?.0
+            }
+            (None, None) => return None,
+        };
+        let width = pack.tile_bases_const();
+        let total = pack.reference_bases();
+        let start = (tile as u64).checked_mul(width)?;
+        if start >= total {
+            return None;
+        }
+        let bases = (total - start).min(width) as usize;
+        let bytes = pack.rep_tile_packed(tile).ok()?;
+        Some((pack.id(), width, bases, bytes))
+    }
+
+    /// Configured reference tile width for an already-open cluster or slot pack holding `contig`.
+    #[allow(dead_code)]
+    pub(crate) fn rep_tile_width(&self, contig: usize) -> Option<(u64, u64)> {
+        let pack = match (&self.cluster, &self.mixed) {
+            (Some(member), _) => member.cluster.clone(),
+            (None, Some(mixed)) => {
+                let bounds = self.contig_range(contig).ok()?;
+                mixed.open_slot(contig, bounds.end - bounds.start)?.0
+            }
+            (None, None) => return None,
+        };
+        Some((pack.id(), pack.tile_bases_const()))
+    }
+
     /// The exact key of windows of a clustered contig of a mixed sample: each window must copy
     /// the pack reference without a change and hold no ambiguity run of the sample.
     fn exact_slot_key(

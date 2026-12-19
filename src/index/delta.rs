@@ -1435,6 +1435,12 @@ impl ClusterSequence {
         self.tile
     }
 
+    /// Total bases in the shared reference of this cluster.
+    #[allow(dead_code)]
+    pub(crate) fn reference_bases(&self) -> u64 {
+        self.reference
+    }
+
     /// The stored byte ranges that reads of these entry ranges need and the decoded cache lacks,
     /// in file order with adjacent blocks joined: members of one group share slices, and one
     /// tile's slices lie together. Hints pad their windows, so ranges are cut at the entry end.
