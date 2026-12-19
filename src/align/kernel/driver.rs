@@ -202,13 +202,24 @@ impl AlignmentWorkspace {
                 max_cells: config.max_cells,
             });
         }
-        let narrowed = if config.band_width > 8 && cells >= 4_096 {
+        let (narrowed, floor) = if config.band_width > 8 && cells >= 4_096 {
             let bound = witness_score(query, contig, config, guide, self.backend.vector());
-            narrow_band(query.len(), contig.len(), config, bound)
+            let nb = narrow_band(query.len(), contig.len(), config, bound);
+            let max_s = i64::from(config.match_score) * query.len().min(contig.len()) as i64;
+            let deficit = max_s.saturating_sub(i64::from(bound));
+            let step = i64::from(config.match_score) - i64::from(config.gap_extend_score);
+            // Dynamic pruning pays off only when deficit is small enough to trim early waves.
+            let prune_floor =
+                if nb.band_width >= 16 && deficit <= step * 4 * i64::from(nb.band_width) {
+                    bound
+                } else {
+                    0
+                };
+            (nb, prune_floor)
         } else {
-            config
+            (config, 0)
         };
-        self.align_prepared(query, contig, narrowed)
+        self.align_prepared_floor(query, contig, narrowed, floor)
     }
 
     /// The inputs compare by byte equality and the contig is reversed.
@@ -218,13 +229,23 @@ impl AlignmentWorkspace {
         contig: &[u8],
         config: AlignmentConfig,
     ) -> Result<RawAlignment, AlignmentError> {
+        self.align_prepared_floor(query, contig, config, 0)
+    }
+
+    fn align_prepared_floor(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+        floor_score: i32,
+    ) -> Result<RawAlignment, AlignmentError> {
         #[cfg(target_arch = "x86_64")]
         if self.backend.vector() {
             // SAFETY: `vector` is true only on hosts with AVX2.
-            return unsafe { self.align_raw_avx2(query, contig, config) };
+            return unsafe { self.align_raw_avx2(query, contig, config, floor_score) };
         }
         // SAFETY: the scalar instantiation never calls AVX2 code.
-        unsafe { self.align_waves::<false>(query, contig, config) }
+        unsafe { self.align_waves::<false>(query, contig, config, floor_score) }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -234,9 +255,10 @@ impl AlignmentWorkspace {
         query: &[u8],
         contig: &[u8],
         config: AlignmentConfig,
+        floor_score: i32,
     ) -> Result<RawAlignment, AlignmentError> {
         // SAFETY: this function enables AVX2 for the inlined wave driver.
-        unsafe { self.align_waves::<true>(query, contig, config) }
+        unsafe { self.align_waves::<true>(query, contig, config, floor_score) }
     }
 
     /// Fast upper bound (or exact banded max score + exit row) within `config`'s band.
@@ -347,6 +369,7 @@ impl AlignmentWorkspace {
             config,
             stride,
             plain_end: false,
+            floor_score: 0,
         };
         let last_wave = query.len() + contig.len();
         let mut best = BestCell::default();

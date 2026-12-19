@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::AlignmentConfig;
-use super::geometry::{BestCell, GOTOH_D_WIN, GOTOH_I_WIN, START, WaveRange};
+use super::geometry::{BestCell, GOTOH_D_WIN, GOTOH_I_WIN, START, WaveRange, wave_range};
 use super::rebased::{Offset16, RebaseState, zero_offset};
 use super::waves::{ScoreWave, WAVE_PAD, WaveScore};
 use std::arch::x86_64::*;
@@ -640,6 +640,264 @@ unsafe fn store_narrow_wave(
             *plane.add(width) = zero;
         }
     }
+}
+
+/// Computes the required row range of `wave` under exact dynamic alive-cell pruning.
+/// Pads narrow active windows to 16 cells inside the vectorizable envelope when possible.
+#[inline(always)]
+pub(super) fn prune_req(
+    band: WaveRange,
+    older_alive: Option<WaveRange>,
+    prev_alive: Option<WaveRange>,
+    older_range: Option<WaveRange>,
+    prev_range: Option<WaveRange>,
+    wave: usize,
+    (m, n, min_pairs): (usize, usize, i64),
+) -> Option<WaveRange> {
+    let mut lo = usize::MAX;
+    let mut hi = 0usize;
+    let mut any = false;
+    let mut include = |a: usize, b: usize| {
+        if a <= b {
+            lo = lo.min(a);
+            hi = hi.max(b);
+            any = true;
+        }
+    };
+    if let Some(o) = older_alive {
+        include(o.start.saturating_add(1), o.end.saturating_add(1));
+    }
+    if let Some(p) = prev_alive {
+        include(p.start, p.end.saturating_add(1));
+    }
+    let fresh_lo = (wave as i64 + min_pairs - 1 - n as i64).max(0);
+    let fresh_hi = m as i64 + 1 - min_pairs;
+    if fresh_lo <= fresh_hi {
+        include(fresh_lo as usize, fresh_hi as usize);
+    }
+    if !any {
+        return None;
+    }
+    let need_lo = lo.max(band.start);
+    let need_hi = hi.min(band.end);
+    if need_lo > need_hi {
+        return None;
+    }
+    if need_hi - need_lo + 1 >= 16 || band.width() < 16 {
+        return Some(WaveRange {
+            start: need_lo,
+            end: need_hi,
+        });
+    }
+    let (mut lim_lo, mut lim_hi) = (band.start, band.end);
+    if let (Some(o), Some(p)) = (older_range, prev_range) {
+        let vlo = o
+            .start
+            .saturating_add(1)
+            .max(p.start)
+            .max(band.start)
+            .max(1);
+        let vhi = o
+            .end
+            .saturating_add(1)
+            .min(p.end.saturating_add(1))
+            .min(band.end)
+            .min(wave.saturating_sub(1));
+        if vlo <= need_lo && need_hi <= vhi && vhi - vlo + 1 >= 16 {
+            (lim_lo, lim_hi) = (vlo, vhi);
+        }
+    }
+    let slack = 16 - (need_hi - need_lo + 1);
+    let mut rlo = need_lo.saturating_sub(slack / 2).max(lim_lo);
+    let rhi = (rlo + 15).min(lim_hi);
+    rlo = rhi.saturating_sub(15).max(lim_lo);
+    Some(WaveRange {
+        start: rlo,
+        end: rhi,
+    })
+}
+
+/// Trims dead outer cells (`H + a * min(m - i, n - j) < target`) from a computed Gotoh-H wave.
+#[inline(always)]
+pub(super) fn trim_alive(
+    range: WaveRange,
+    h_plane: *const i16,
+    wave: usize,
+    base: i32,
+    (m, n, match_s, target): (usize, usize, i64, i64),
+) -> Option<WaveRange> {
+    let alive = |row: usize| -> bool {
+        let rem = (m - row).min(n - (wave - row)) as i64;
+        // SAFETY: `row` lies in `range.start..=range.end`, within the plane's wave cells.
+        let val = unsafe { *h_plane.add(row - range.start) };
+        i64::from(base + i32::from(val)) + rem.saturating_mul(match_s) >= target
+    };
+    let mut lo = range.start;
+    while lo <= range.end && !alive(lo) {
+        lo += 1;
+    }
+    if lo > range.end {
+        return None;
+    }
+    let mut hi = range.end;
+    while hi > lo && !alive(hi) {
+        hi -= 1;
+    }
+    Some(WaveRange { start: lo, end: hi })
+}
+
+/// Hoisted AVX2 Gotoh-H traced loop with exact dynamic alive-range pruning and early exit.
+/// Runs while waves stay vectorizable within `safe` rebase-free waves; returns `(filled, done)`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) unsafe fn fill_pruned(
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+    stride: usize,
+    (first, last): (usize, usize),
+    ranges: (&mut Option<WaveRange>, &mut Option<WaveRange>),
+    alives: (&mut Option<WaveRange>, &mut Option<WaveRange>),
+    traced: TracedWaves<'_>,
+    starts: &mut Vec<u32>,
+    best: &mut BestCell,
+    base: i32,
+    floor_score: i32,
+) -> (usize, bool) {
+    let (m, n, match_s) = (query.len(), contig.len(), i64::from(config.match_score));
+    let TracedWaves {
+        buffers: [mut older, mut previous, mut current],
+        cells,
+        offsets,
+        traced: used,
+        ..
+    } = traced;
+    let (mut o_range, mut p_range) = (*ranges.0, *ranges.1);
+    let (mut o_alive, mut p_alive) = (*alives.0, *alives.1);
+    let zero = zero_offset(base);
+    let gap_open_score = config.gap_open();
+    let mut wave = first;
+    let mut done = false;
+    unsafe {
+        let span_vectors = ScoreVectors {
+            floor: _mm256_set1_epi16(zero),
+            gap_open: _mm256_set1_epi16(gap_open_score as i16),
+            gap_extend: _mm256_set1_epi16(config.gap_extend_score as i16),
+            match_score: _mm256_set1_epi16(config.match_score as i16),
+            mismatch_score: _mm256_set1_epi16(config.mismatch_score as i16),
+        };
+        let mut target = i64::from(floor_score.max(best.score));
+        let mut min_pairs = if match_s == 2 {
+            (target + 1) >> 1
+        } else {
+            (target + match_s - 1) / match_s
+        };
+        while wave <= last {
+            let Some(band) = wave_range(m, n, config, wave) else {
+                break;
+            };
+            let Some(req) = prune_req(
+                band,
+                o_alive,
+                p_alive,
+                o_range,
+                p_range,
+                wave,
+                (m, n, min_pairs),
+            ) else {
+                let fresh_lo = (wave as i64 + min_pairs - 1 - n as i64).max(0);
+                let fresh_hi = m as i64 + 1 - min_pairs;
+                if o_alive.is_none() && p_alive.is_none() && fresh_lo > fresh_hi {
+                    done = true;
+                }
+                break;
+            };
+            let (Some(or), Some(pr)) = (o_range, p_range) else {
+                break;
+            };
+            let (start, end) = (req.start, req.end);
+            let width = end - start + 1;
+            if width < 16
+                || start < 1
+                || end >= wave
+                || start <= or.start
+                || end > or.end + 1
+                || start < pr.start
+                || end > pr.end + 1
+                || WAVE_PAD + width >= stride
+            {
+                break;
+            }
+            for state in 0..3 {
+                let plane = current.add(state * stride + WAVE_PAD);
+                *plane.sub(1) = zero;
+                *plane.add(width) = zero;
+            }
+            let wave_base = *used;
+            offsets.push(wave_base);
+            starts.push(start as u32);
+            *used += width;
+            let planes = |first: *mut i16, row: usize| {
+                [0, 1, 2].map(|state| {
+                    first
+                        .wrapping_add(state * stride + WAVE_PAD)
+                        .wrapping_sub(row)
+                        .cast_const()
+                })
+            };
+            let span = SpanPlanes {
+                query: query.as_ptr().wrapping_sub(1),
+                contig: contig.as_ptr().wrapping_add(n).wrapping_sub(wave),
+                older: planes(older, or.start + 1),
+                previous: planes(previous, pr.start),
+                current: planes(current, start).map(<*const i16>::cast_mut),
+                trace: cells.wrapping_add(wave_base).wrapping_sub(start),
+                floor: span_vectors.floor,
+                gap_open: span_vectors.gap_open,
+                gap_extend: span_vectors.gap_extend,
+                match_score: span_vectors.match_score,
+                mismatch_score: span_vectors.mismatch_score,
+            };
+            let mut stats = SpanStats {
+                wave_max: _mm256_set1_epi16(i16::MIN),
+                wave_low: _mm256_set1_epi16(i16::MAX),
+                wave_best: _mm256_set1_epi16(i16::MIN),
+                threshold: 0,
+                match_row: None,
+            };
+            fill_span_blocks::<true, true, true, true, false, false>(&span, start, end, &mut stats);
+            let threshold = (best.score.max(1) - 1 - base)
+                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            let reached = _mm256_cmpgt_epi16(stats.wave_best, _mm256_set1_epi16(threshold));
+            if _mm256_movemask_epi8(reached) != 0 {
+                let best_offset = horizontal_max(stats.wave_best);
+                scan_wave_best(span.current[0], start, end, wave, base, best_offset, best);
+                let new_target = i64::from(floor_score.max(best.score));
+                if new_target != target {
+                    target = new_target;
+                    min_pairs = if match_s == 2 {
+                        (target + 1) >> 1
+                    } else {
+                        (target + match_s - 1) / match_s
+                    };
+                }
+            }
+            let cur_alive = trim_alive(
+                req,
+                current.add(WAVE_PAD),
+                wave,
+                base,
+                (m, n, match_s, target),
+            );
+            (older, previous, current) = (previous, current, older);
+            (o_range, p_range) = (p_range, Some(req));
+            (o_alive, p_alive) = (p_alive, cur_alive);
+            wave += 1;
+        }
+    }
+    (*ranges.0, *ranges.1) = (o_range, p_range);
+    (*alives.0, *alives.1) = (o_alive, p_alive);
+    (wave - first, done)
 }
 
 #[inline(always)]

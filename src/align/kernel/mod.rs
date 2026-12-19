@@ -142,6 +142,9 @@ pub struct AlignmentWorkspace {
     /// Traceback offset of each laid-out wave, relative to the layout's first wave, plus the
     /// total; one wave's cells are stored contiguously in query-row order.
     wave_offsets: Vec<usize>,
+    /// Start row of each dynamically pruned wave from `prune_from` onward.
+    wave_starts: Vec<u32>,
+    prune_from: usize,
     operations: Vec<EditOperation>,
     /// The reverse complement of the contig window for the reverse strand.
     reverse: Vec<u8>,

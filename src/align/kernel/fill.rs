@@ -40,6 +40,8 @@ pub(super) struct Pass<'a> {
     pub(super) stride: usize,
     /// When true, the final two waves of a score-only pass store `[M, D, I]` for checkpoints.
     pub(super) plain_end: bool,
+    /// Valid constructive score inside the band for exact dynamic alive-cell pruning (0 = off).
+    pub(super) floor_score: i32,
 }
 
 impl AlignmentWorkspace {
@@ -126,8 +128,10 @@ impl AlignmentWorkspace {
         best: &mut BestCell,
     ) -> Result<(), RebaseViolation> {
         // A traceback fill lays out the traceback offsets of its waves as `layout_chunk` does.
+        self.prune_from = usize::MAX;
         if TRACEBACK {
             self.wave_offsets.clear();
+            self.wave_starts.clear();
         }
         if first_wave > last_wave {
             if TRACEBACK {
@@ -160,6 +164,27 @@ impl AlignmentWorkspace {
             && S::REBASED
             && gap_open_score <= pass.config.gap_extend_score
             && pass.config.gap_extend_score < 0;
+        let pruning = TRACEBACK
+            && BEST
+            && gotoh
+            && pass.floor_score > 0
+            && pass.config.band_width >= 16
+            && pass.config.match_score > 0
+            && pass.config.mismatch_score <= 0
+            && pass.config.gap_open_score <= 0
+            && first_wave == 0
+            && last_wave == query_len + contig_len;
+        let match_s = i64::from(pass.config.match_score);
+        let w_edge = if pruning {
+            let min_pairs = (i64::from(pass.floor_score) + match_s - 1) / match_s;
+            let d = pass.config.diagonal_offset;
+            let b = i64::from(pass.config.band_width);
+            let e1 = 2 * (contig_len as i64 - min_pairs) - (d + b) - 2;
+            let e2 = 2 * (query_len as i64 - min_pairs) + (d - b) - 2;
+            e1.min(e2).max(0) as usize
+        } else {
+            usize::MAX
+        };
         #[cfg(test)]
         let forced_violation = TEST_HOOKS.get().violation_wave;
         let [first_buffer, second_buffer, third_buffer] = &mut self.waves;
@@ -167,10 +192,16 @@ impl AlignmentWorkspace {
             (first_buffer, second_buffer, third_buffer);
         let mut older_range = carry.older;
         let mut previous_range = carry.previous;
+        let mut older_alive = older_range;
+        let mut prev_alive = previous_range;
         let mut older_h = gotoh && (older_range.is_none() || carry.older_h);
         let mut prev_h = gotoh && (previous_range.is_none() || carry.prev_h);
         let mut wave = active_first;
         while wave <= active_last {
+            if pruning && wave >= w_edge && self.prune_from == usize::MAX {
+                self.prune_from = wave;
+                self.wave_starts.reserve(active_last + 1 - wave);
+            }
             // Interior waves skip the generic edge and rebase handling of each wave.
             #[cfg(target_arch = "x86_64")]
             if S::REBASED
@@ -179,6 +210,9 @@ impl AlignmentWorkspace {
                 && ((gotoh && older_h && prev_h) || (TRACEBACK && !gotoh))
             {
                 let mut safe = rebase.safe_waves().min(active_last + 1 - wave);
+                if pruning && self.prune_from == usize::MAX {
+                    safe = safe.min(w_edge - wave);
+                }
                 // Score-only interior waves store H, which the final two waves of a `plain_end`
                 // pass must not.
                 if !TRACEBACK && pass.plain_end {
@@ -202,37 +236,114 @@ impl AlignmentWorkspace {
                         offsets: &mut self.wave_offsets,
                         traced: &mut traced,
                     };
-                    // SAFETY: forwarded from this function's contract; the run checks its rows.
-                    let filled = unsafe {
-                        super::rebased_avx2::fill_interior::<TRACEBACK, BEST>(
-                            pass.query,
-                            pass.contig,
-                            pass.config,
-                            stride,
-                            (wave, wave + safe - 1),
-                            (&mut older_range, &mut previous_range),
-                            traced,
-                            best,
-                            rebase.base,
-                            gotoh,
-                        )
-                    };
-                    if filled > 0 {
-                        rebase.take_safe(filled);
-                        for _ in 0..filled % 3 {
-                            (older_buffer, previous_buffer, current_buffer) =
-                                (previous_buffer, current_buffer, older_buffer);
+                    if self.prune_from != usize::MAX && TRACEBACK && BEST {
+                        // SAFETY: forwarded from this function's contract; `fill_pruned` validates bounds.
+                        let (filled, done) = unsafe {
+                            super::rebased_avx2::fill_pruned(
+                                pass.query,
+                                pass.contig,
+                                pass.config,
+                                stride,
+                                (wave, wave + safe - 1),
+                                (&mut older_range, &mut previous_range),
+                                (&mut older_alive, &mut prev_alive),
+                                traced,
+                                &mut self.wave_starts,
+                                best,
+                                rebase.base,
+                                pass.floor_score,
+                            )
+                        };
+                        if filled > 0 {
+                            rebase.take_safe(filled);
+                            for _ in 0..filled % 3 {
+                                (older_buffer, previous_buffer, current_buffer) =
+                                    (previous_buffer, current_buffer, older_buffer);
+                            }
+                            wave += filled;
                         }
-                        wave += filled;
-                        continue;
+                        if done {
+                            break;
+                        }
+                        if filled > 0 {
+                            continue;
+                        }
+                    } else {
+                        // SAFETY: forwarded from this function's contract; the run checks its rows.
+                        let filled = unsafe {
+                            super::rebased_avx2::fill_interior::<TRACEBACK, BEST>(
+                                pass.query,
+                                pass.contig,
+                                pass.config,
+                                stride,
+                                (wave, wave + safe - 1),
+                                (&mut older_range, &mut previous_range),
+                                traced,
+                                best,
+                                rebase.base,
+                                gotoh,
+                            )
+                        };
+                        if filled > 0 {
+                            rebase.take_safe(filled);
+                            older_alive = older_range;
+                            prev_alive = previous_range;
+                            for _ in 0..filled % 3 {
+                                (older_buffer, previous_buffer, current_buffer) =
+                                    (previous_buffer, current_buffer, older_buffer);
+                            }
+                            wave += filled;
+                            continue;
+                        }
                     }
                 }
             }
-            let current_range = wave_range(query_len, contig_len, pass.config, wave);
+            let band = wave_range(query_len, contig_len, pass.config, wave);
+            let current_range = if self.prune_from != usize::MAX {
+                let target = i64::from(pass.floor_score.max(best.score));
+                let min_pairs = if match_s == 2 {
+                    (target + 1) >> 1
+                } else {
+                    (target + match_s - 1) / match_s
+                };
+                let req = band.and_then(|b| {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        super::rebased_avx2::prune_req(
+                            b,
+                            older_alive,
+                            prev_alive,
+                            older_range,
+                            previous_range,
+                            wave,
+                            (query_len, contig_len, min_pairs),
+                        )
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        Some(b)
+                    }
+                });
+                if req.is_none() {
+                    let fresh_lo = (wave as i64 + min_pairs - 1 - contig_len as i64).max(0);
+                    let fresh_hi = query_len as i64 + 1 - min_pairs;
+                    if older_alive.is_none() && prev_alive.is_none() && fresh_lo > fresh_hi {
+                        break;
+                    }
+                }
+                req
+            } else {
+                band
+            };
             if TRACEBACK {
                 self.wave_offsets.push(traced);
+                if self.prune_from != usize::MAX {
+                    self.wave_starts
+                        .push(current_range.map_or(0, |r| r.start as u32));
+                }
             }
             let mut current_h = gotoh && current_range.is_none();
+            let mut current_alive = current_range;
             if let Some(current_range) = current_range {
                 let store_h = gotoh && (TRACEBACK || !pass.plain_end || wave + 2 <= last_wave);
                 let read_h = gotoh && older_h && prev_h;
@@ -308,6 +419,19 @@ impl AlignmentWorkspace {
                         carry.base = rebase.base;
                         return Err(RebaseViolation);
                     }
+                    #[cfg(target_arch = "x86_64")]
+                    if self.prune_from != usize::MAX {
+                        let h_buf: &[i16] = bytemuck::cast_slice(&current_buffer[..]);
+                        let target = i64::from(pass.floor_score.max(best.score));
+                        // SAFETY: `h_buf` holds `>= 3 * stride` elements and `current_range` fits.
+                        current_alive = super::rebased_avx2::trim_alive(
+                            current_range,
+                            unsafe { h_buf.as_ptr().add(super::waves::WAVE_PAD) },
+                            wave,
+                            rebase.base,
+                            (query_len, contig_len, match_s, target),
+                        );
+                    }
                 }
             } else if S::REBASED {
                 rebase.reset_horizon();
@@ -316,6 +440,8 @@ impl AlignmentWorkspace {
                 (previous_buffer, current_buffer, older_buffer);
             older_range = previous_range;
             previous_range = current_range;
+            older_alive = prev_alive;
+            prev_alive = current_alive;
             (older_h, prev_h) = (prev_h, current_h);
             wave += 1;
         }
@@ -326,7 +452,7 @@ impl AlignmentWorkspace {
         carry.previous = previous_range;
         carry.older_h = older_h;
         carry.prev_h = prev_h;
-        self.waves.rotate_left((active_last - active_first + 1) % 3);
+        self.waves.rotate_left((wave - active_first) % 3);
         carry.base = rebase.base;
         self.skip_empty_waves(last_wave - active_last, carry);
         Ok(())

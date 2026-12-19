@@ -121,14 +121,34 @@ impl AlignmentWorkspace {
             }
             let wave = qi + ci;
             let rel = wave - first_wave;
-            let index = wave_range(query.len(), contig.len(), config, wave)
-                .filter(|range| range.contains(qi))
-                .and_then(|range| {
-                    let base = *self.wave_offsets.get(rel)?;
-                    (base + qi - range.start < *self.wave_offsets.last()?)
-                        .then_some(base + qi - range.start)
-                })
-                .ok_or(AlignmentError::TracebackOutsideBand)?;
+            let index = if wave >= self.prune_from && !self.wave_starts.is_empty() {
+                let start = *self
+                    .wave_starts
+                    .get(wave - self.prune_from)
+                    .ok_or(AlignmentError::TracebackOutsideBand)?
+                    as usize;
+                let base = *self
+                    .wave_offsets
+                    .get(rel)
+                    .ok_or(AlignmentError::TracebackOutsideBand)?;
+                let next = *self
+                    .wave_offsets
+                    .get(rel + 1)
+                    .ok_or(AlignmentError::TracebackOutsideBand)?;
+                qi.checked_sub(start)
+                    .map(|off| base + off)
+                    .filter(|&idx| idx < next)
+                    .ok_or(AlignmentError::TracebackOutsideBand)?
+            } else {
+                wave_range(query.len(), contig.len(), config, wave)
+                    .filter(|range| range.contains(qi))
+                    .and_then(|range| {
+                        let base = *self.wave_offsets.get(rel)?;
+                        (base + qi - range.start < *self.wave_offsets.last()?)
+                            .then_some(base + qi - range.start)
+                    })
+                    .ok_or(AlignmentError::TracebackOutsideBand)?
+            };
             let flags = self.compact_cells[index];
             if state == RESOLVE_H {
                 state = gotoh_h_state(flags);
