@@ -21,7 +21,7 @@ use super::packed::{
 use super::placement::{MAX_PACKS, MAX_SLOTS, Placement, Slot};
 use super::router::{
     ContigVisit, Extent, Owner, PACK_CAPS, PackCaps, RouteCounts, Routes, Samples, owner,
-    pack_groups, parts, route,
+    pack_group_lists, parts, route,
 };
 use super::seed_writer::WrittenSeeds;
 use super::sequence_file::{
@@ -569,9 +569,8 @@ const MIXED_RECORD_BYTES: u64 = 32;
 const PACK_SHARE: (u64, u64) = (19, 20);
 /// Bytes of the contig tables of pieces that the encodes keep in memory at most.
 const TABLE_BYTES: u64 = 256 << 20;
-/// Slots whose pieces share one delta slice. Larger groups on 32k-slot packs cut slice count
-/// and let zstd share recurring edits while keeping decoded slices small and fast.
-const SLOT_GROUP: u32 = 48;
+/// Slots whose pieces share one delta slice; keeps slices lean and fast on 8k-slot packs.
+const SLOT_GROUP: u32 = 24;
 
 /// A slot pack that its encode kept: its record, its file, and its contigs, the leader first.
 struct KeptPack {
@@ -608,11 +607,15 @@ fn share_contigs(
     };
     let mut out = vec![false; samples.len()];
     counts.hopeless = drop_hopeless(&mut routes, &pieces, &records, &mut out)?;
-    let groups = pack_groups(&routes, caps);
+    let groups = pack_group_lists(&routes, caps);
     counts.packs = groups.len() as u64;
     let sources = (&routes, &pieces, dense);
     let mut packs: Vec<Option<KeptPack>> = (0..groups.len()).map(|_| None).collect();
-    let all = groups.into_iter().enumerate().collect();
+    let all = groups
+        .into_iter()
+        .enumerate()
+        .map(|(at, g)| (at, PackInput::Grouped(g)))
+        .collect();
     for (at, pack) in encode_packs(all, sources, (directory, 0), &mut counts)? {
         packs[at] = pack;
     }
@@ -718,7 +721,7 @@ fn settle_samples(
             if owners[0] != leader {
                 lead_longest(&mut owners, routes);
             }
-            again.push((at, owners));
+            again.push((at, PackInput::Ordered(owners)));
         }
         counts.repairs += again.len() as u64;
         for (at, pack) in encode_packs(again, sources, (directory, round), counts)? {
@@ -828,11 +831,105 @@ fn remove_packs(kept: &[KeptPack]) -> Result<(), IndexError> {
     Ok(())
 }
 
+/// One pack queued for encoding: constituent leader groups on round 0 or an ordered slot list
+/// on repair rounds.
+enum PackInput {
+    Grouped(Vec<Vec<Owner>>),
+    Ordered(Vec<Owner>),
+}
+
+impl PackInput {
+    fn bases(&self, routes: &Routes) -> u64 {
+        match self {
+            Self::Grouped(groups) => groups.iter().flatten().map(|&o| routes.length(o)).sum(),
+            Self::Ordered(owners) => owners.iter().map(|&o| routes.length(o)).sum(),
+        }
+    }
+
+    fn extend_owners(&self, out: &mut Vec<Owner>) {
+        match self {
+            Self::Grouped(groups) => out.extend(groups.iter().flatten().copied()),
+            Self::Ordered(owners) => out.extend_from_slice(owners),
+        }
+    }
+}
+
+/// Orders `groups` leader-first and follower-grouped, clustering leaders and followers into four
+/// pure-GC bands when leader GC varies by at least 4% so 32 KiB tiles stay GC-pure.
+fn order_gc_pack(groups: &[Vec<Owner>], held: &[(Owner, Vec<u8>)], routes: &Routes) -> Vec<Owner> {
+    if groups.len() <= 1 {
+        return groups.first().cloned().unwrap_or_default();
+    }
+    let total: usize = groups.iter().map(Vec::len).sum();
+    let top_group = (0..groups.len())
+        .max_by_key(|&i| (routes.length(groups[i][0]), std::cmp::Reverse(groups[i][0])))
+        .unwrap_or(0);
+    let mut bins = vec![0u8; groups.len()];
+    if groups.len() >= 8 {
+        let mut gcs: Vec<(u16, usize)> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, group)| {
+                let gc = held
+                    .binary_search_by_key(&group[0], |(o, _)| *o)
+                    .map_or(500, |at| bases_gc(&held[at].1));
+                (gc, i)
+            })
+            .collect();
+        gcs.sort_unstable();
+        let n = gcs.len();
+        let spread = gcs[(n * 9) / 10].0.saturating_sub(gcs[n / 10].0);
+        if spread >= 40 {
+            for (rank, &(_, idx)) in gcs.iter().enumerate() {
+                bins[idx] = ((rank * 4) / n) as u8;
+            }
+            let shift = 4 - bins[top_group];
+            for bin in &mut bins {
+                *bin = (*bin + shift) & 3;
+            }
+        }
+    }
+    let mut leaders: Vec<(u8, std::cmp::Reverse<u64>, Owner)> = groups
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != top_group)
+        .map(|(i, group)| {
+            (
+                bins[i],
+                std::cmp::Reverse(routes.length(group[0])),
+                group[0],
+            )
+        })
+        .collect();
+    leaders.sort_unstable();
+    let mut group_order: Vec<(u8, usize)> = (0..groups.len()).map(|i| (bins[i], i)).collect();
+    group_order.sort_unstable();
+    let mut pack = Vec::with_capacity(total);
+    pack.push(groups[top_group][0]);
+    pack.extend(leaders.into_iter().map(|(_, _, owner)| owner));
+    for (_, i) in group_order {
+        pack.extend_from_slice(&groups[i][1..]);
+    }
+    pack
+}
+
+/// GC content of ASCII DNA `bases` in permille (`0..=1000`).
+fn bases_gc(bases: &[u8]) -> u16 {
+    if bases.is_empty() {
+        return 500;
+    }
+    let gc = bases
+        .iter()
+        .filter(|&&b| matches!(b, b'C' | b'c' | b'G' | b'g'))
+        .count();
+    ((gc * 1_000) / bases.len()) as u16
+}
+
 /// Encodes the slot packs `packs` (place, contigs) in batches of about `CLUSTER_BASES` bases
 /// from the pieces of `sources`, into files in `directory` named by their place and `round`, and
 /// gives each the pack that the guard of `encode_pack` keeps.
 fn encode_packs(
-    packs: Vec<(usize, Vec<Owner>)>,
+    packs: Vec<(usize, PackInput)>,
     sources: Sources<'_>,
     (directory, round): (&Path, usize),
     counts: &mut ShareCounts,
@@ -844,25 +941,28 @@ fn encode_packs(
         let mut bases = 0;
         batch = batch.end..batch.end;
         while batch.end < packs.len() && (batch.is_empty() || bases < CLUSTER_BASES) {
-            bases += (packs[batch.end].1.iter())
-                .map(|&o| routes.length(o))
-                .sum::<u64>();
+            bases += packs[batch.end].1.bases(routes);
             batch.end += 1;
         }
         let held = gather_contigs(&packs[batch.clone()], pieces)?;
         let records = (packs[batch.clone()].par_iter())
-            .map(|(at, owners)| {
+            .map(|(at, input)| {
                 let path = match round {
                     0 => directory.join(format!("slots{at}")),
                     _ => directory.join(format!("slots{at}-{round}")),
                 };
-                encode_pack(owners, &held, (routes, &path), dense).map(|guard| (guard, path))
+                let owners = match input {
+                    PackInput::Grouped(groups) => order_gc_pack(groups, &held, routes),
+                    PackInput::Ordered(owners) => owners.clone(),
+                };
+                encode_pack(&owners, &held, (routes, &path), dense)
+                    .map(|guard| (guard, path, owners))
             })
             .collect::<Result<Vec<_>, IndexError>>()?;
         encoded.extend(records);
     }
     counts.encodes += packs.len() as u64;
-    for (guard, _) in encoded.iter().filter(|(guard, _)| guard.kept.is_none()) {
+    for (guard, _, _) in encoded.iter().filter(|(guard, _, _)| guard.kept.is_none()) {
         counts.declined_packs += 1;
         counts.guard_packs += 1;
         (counts.guard_bytes, counts.guard_raw) = (
@@ -870,7 +970,7 @@ fn encode_packs(
             counts.guard_raw + guard.raw,
         );
     }
-    let kept = (packs.into_iter().zip(encoded)).map(|((at, owners), (guard, path))| {
+    let kept = (packs.into_iter().zip(encoded)).map(|((at, _), (guard, path, owners))| {
         let pack = guard.kept.map(|(record, stats)| KeptPack {
             record,
             stats,
@@ -1010,14 +1110,13 @@ fn own_size(
 /// The bases of every contig of `packs` (place, contigs), read from `pieces` one sample at a
 /// time in contig order, sorted by owner.
 fn gather_contigs(
-    packs: &[(usize, Vec<Owner>)],
+    packs: &[(usize, PackInput)],
     pieces: &Pieces<'_>,
 ) -> Result<Vec<(Owner, Vec<u8>)>, IndexError> {
-    let mut owners: Vec<Owner> = packs
-        .iter()
-        .flat_map(|(_, owners)| owners)
-        .copied()
-        .collect();
+    let mut owners = Vec::new();
+    for (_, input) in packs {
+        input.extend_owners(&mut owners);
+    }
     owners.sort_unstable();
     let samples: Vec<&[Owner]> = owners.chunk_by(|a, b| parts(*a).0 == parts(*b).0).collect();
     let read = (samples.into_par_iter())

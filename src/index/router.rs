@@ -62,9 +62,9 @@ const KEY_MAX: u64 = (1u64 << (64 - COUNT_SHIFT)) - 1;
 const MERGE_RUNS: usize = 64;
 /// Steps at most from a follower up its chain of leaders.
 const MAX_HOPS: usize = 16;
-/// Slots and bases of one slot pack at most; a placement names up to 32,768 slots.
-pub(crate) const PACK_SLOTS: usize = 32_768;
-pub(crate) const PACK_BASES: u64 = 128_000_000;
+/// Slots and bases of one slot pack at most; bounded packs keep directories small and builds parallel.
+pub(crate) const PACK_SLOTS: usize = 8_192;
+pub(crate) const PACK_BASES: u64 = 16_000_000;
 /// The caps of every slot pack of a build.
 pub(crate) const PACK_CAPS: PackCaps = PackCaps {
     slots: PACK_SLOTS,
@@ -321,42 +321,81 @@ fn route_unit(
     Ok(())
 }
 
-/// Packs the groups of `routes` in order into slot packs within `caps`, each led by the leader
-/// of its first group; a group past either cap is cut into parts, each led by its first member.
+/// Packs the groups of `routes` into slot packs within `caps`, keeping dense groups
+/// (`len >= 3`) separate from 2-contig pairs (`len == 2`). Inside each pack, all group leaders
+/// come first (longest first) followed by all followers in group order.
+#[cfg(test)]
 pub(crate) fn pack_groups(routes: &Routes, caps: PackCaps) -> Vec<Vec<Owner>> {
+    pack_group_lists(routes, caps)
+        .into_iter()
+        .map(|groups| order_pack(&groups, routes))
+        .collect()
+}
+
+/// Groups the routes into tier-separated packs (dense `len >= 3`, then pairs `len == 2`)
+/// within `caps`, preserving each pack's constituent groups for leader-first GC ordering.
+pub(crate) fn pack_group_lists(routes: &Routes, caps: PackCaps) -> Vec<Vec<Vec<Owner>>> {
     let mut packs = Vec::new();
-    let (mut pack, mut bases) = (Vec::new(), 0u64);
-    let mut close = |pack: &mut Vec<Owner>, bases: &mut u64| {
-        if pack.len() > 1 {
-            packs.push(std::mem::take(pack));
-        }
-        pack.clear();
-        *bases = 0;
-    };
-    for group in routes.groups() {
-        let mut part = Vec::new();
-        let mut part_bases = 0;
-        let mut parts = Vec::new();
-        for &member in group {
-            let length = routes.length(member);
-            if !part.is_empty() && (part.len() == caps.slots || part_bases + length > caps.bases) {
-                parts.push((std::mem::take(&mut part), part_bases));
-                part_bases = 0;
+    for dense in [true, false] {
+        let mut pending: Vec<Vec<Owner>> = Vec::new();
+        let (mut slots, mut bases) = (0usize, 0u64);
+        let mut close = |pending: &mut Vec<Vec<Owner>>, slots: &mut usize, bases: &mut u64| {
+            if *slots > 1 {
+                packs.push(std::mem::take(pending));
             }
-            part.push(member);
-            part_bases += length;
-        }
-        parts.push((part, part_bases));
-        for (part, part_bases) in parts {
-            if pack.len() + part.len() > caps.slots || bases + part_bases > caps.bases {
-                close(&mut pack, &mut bases);
+            pending.clear();
+            *slots = 0;
+            *bases = 0;
+        };
+        for group in routes.groups() {
+            if group.len() < 2 || (group.len() >= 3) != dense {
+                continue;
             }
-            pack.extend(part);
-            bases += part_bases;
+            let mut part = Vec::new();
+            let mut part_bases = 0u64;
+            let mut parts = Vec::new();
+            for &member in group {
+                let length = routes.length(member);
+                if !part.is_empty()
+                    && (part.len() == caps.slots || part_bases + length > caps.bases)
+                {
+                    parts.push((std::mem::take(&mut part), part_bases));
+                    part_bases = 0;
+                }
+                part.push(member);
+                part_bases += length;
+            }
+            parts.push((part, part_bases));
+            for (part, part_bases) in parts {
+                if part.len() < 2 {
+                    continue;
+                }
+                if slots + part.len() > caps.slots || bases + part_bases > caps.bases {
+                    close(&mut pending, &mut slots, &mut bases);
+                }
+                slots += part.len();
+                bases += part_bases;
+                pending.push(part);
+            }
         }
+        close(&mut pending, &mut slots, &mut bases);
     }
-    close(&mut pack, &mut bases);
     packs
+}
+
+/// Emits all group leaders first (longest first, lowest owner on ties), followed by all
+/// followers in group order so same-group followers stay adjacent for delta slices.
+#[cfg(test)]
+fn order_pack(groups: &[Vec<Owner>], routes: &Routes) -> Vec<Owner> {
+    let total: usize = groups.iter().map(Vec::len).sum();
+    let mut leaders: Vec<Owner> = groups.iter().map(|group| group[0]).collect();
+    leaders.sort_unstable_by_key(|&owner| (Reverse(routes.length(owner)), owner));
+    let mut pack = Vec::with_capacity(total);
+    pack.extend(leaders);
+    for group in groups {
+        pack.extend_from_slice(&group[1..]);
+    }
+    pack
 }
 
 /// Merges one posting bucket and pushes its votes into follower-partitioned vote buckets.

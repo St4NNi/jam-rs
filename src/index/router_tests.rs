@@ -513,18 +513,13 @@ fn packs_capped() {
     let shapes: Vec<(usize, u64)> = (packs.iter())
         .map(|pack| (pack.len(), pack.iter().map(|&o| routes.length(o)).sum()))
         .collect();
-    assert_eq!(
-        shapes,
-        [
-            (32_768, 32_768_000),
-            (2_332, 2_332_000),
-            (42, 126_000_000),
-            (9, 24_001_000)
-        ]
-    );
-    assert_eq!(packs[1][0], owner(0, 32_768));
-    assert_eq!(packs[2][..2], [owner(1, 0), owner(1, 1)]);
-    assert_eq!(packs[3][..2], [owner(1, 42), owner(1, 43)]);
+    let mut expected = vec![(8_192, 8_192_000); 4];
+    expected.push((2_332, 2_332_000));
+    expected.extend(vec![(5, 15_000_000); 10]);
+    assert_eq!(shapes, expected);
+    assert_eq!(packs[4][..2], [owner(0, 32_768), owner(0, 35_000)]);
+    assert_eq!(packs[5][..2], [owner(1, 0), owner(1, 1)]);
+    assert_eq!(packs[6][..2], [owner(1, 5), owner(1, 6)]);
     let caps = PackCaps {
         slots: 8,
         bases: u64::MAX,
@@ -535,4 +530,58 @@ fn packs_capped() {
     let groups: Vec<&[Owner]> = routes.groups().collect();
     assert_eq!(groups.len(), 1);
     assert_eq!(groups[0].len(), 50);
+}
+
+/// Dense groups (`len >= 3`) never mix with 2-contig pairs (`len == 2`) in the same pack, even
+/// when interleaved after sample drops, and each pack emits leaders longest-first then followers
+/// grouped by their original group order.
+#[test]
+fn packs_tiers_ordered() {
+    // Interleaved groups: pair (0,1), dense (2,3,4), pair (5,6), dense (7,8,9,10).
+    let members = vec![
+        owner(0, 0),
+        owner(0, 1),
+        owner(0, 2),
+        owner(0, 3),
+        owner(0, 4),
+        owner(0, 5),
+        owner(0, 6),
+        owner(0, 7),
+        owner(0, 8),
+        owner(0, 9),
+        owner(0, 10),
+    ];
+    let bounds = vec![0, 2, 5, 7, 11];
+    // Dense leaders: contig 2 (len 2000), contig 7 (len 5000); pair leaders: 0 (3000), 5 (6000).
+    let lengths = vec![
+        3_000, 1_000, 2_000, 1_500, 1_200, 6_000, 4_000, 5_000, 3_500, 2_500, 1_800,
+    ];
+    let routes = Routes {
+        members,
+        bounds,
+        starts: vec![0, 11],
+        lengths,
+        bases: vec![31_500],
+        counts: RouteCounts::default(),
+    };
+    let packs = pack_groups(&routes, PACK_CAPS);
+    assert_eq!(packs.len(), 2);
+    // Pack 0: dense tier only, leaders longest-first [7, 2], then followers [3, 4, 8, 9, 10].
+    assert_eq!(
+        packs[0],
+        vec![
+            owner(0, 7),
+            owner(0, 2),
+            owner(0, 3),
+            owner(0, 4),
+            owner(0, 8),
+            owner(0, 9),
+            owner(0, 10),
+        ]
+    );
+    // Pack 1: pair tier only, leaders longest-first [5, 0], then followers [1, 6].
+    assert_eq!(
+        packs[1],
+        vec![owner(0, 5), owner(0, 0), owner(0, 1), owner(0, 6)]
+    );
 }
