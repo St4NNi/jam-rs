@@ -1053,7 +1053,7 @@ impl ClusterSequence {
         if steps.next().is_some() || sizes.next().is_some() {
             return Err(wrong());
         }
-        let mut index = TileIndex::default();
+        let mut index = TileIndex::with_capacity(entries, tiles);
         let mut literals = LiteralTable::with_entries(entries);
         for _ in 0..entries {
             index.push(&mut values, tiles as u64)?;
@@ -1533,7 +1533,11 @@ impl ClusterSequence {
         // Few tiles of a pack read cold are decoded: one lookup spares most windows their slices.
         let first = match slot {
             0 => Some(range.start / self.tile),
-            _ => (self.index.list(slot, range.start / INDEX_BASES).first()).map(|&t| u64::from(t)),
+            _ => self
+                .index
+                .list(slot, range.start / INDEX_BASES)
+                .first()
+                .map(u64::from),
         };
         let decoded = |t: u64| {
             self.decoded
@@ -1642,7 +1646,7 @@ impl ClusterSequence {
             if self.literal_holds(entry, &part) {
                 continue;
             }
-            for &t in self.index.list(entry, k) {
+            for t in self.index.list(entry, k).iter() {
                 blocks.push(Block::Rep(t as usize));
                 blocks.push(Block::Slice(t as usize, group));
             }
@@ -1662,7 +1666,7 @@ impl ClusterSequence {
             let part = range.start.max(k * INDEX_BASES)..range.end.min((k + 1) * INDEX_BASES);
             if !self.literal_holds(entry, &part) {
                 let tiles = self.index.list(entry, k).iter();
-                blocks.extend(tiles.map(|&t| Block::Slice(t as usize, group)));
+                blocks.extend(tiles.map(|t| Block::Slice(t as usize, group)));
             }
         }
         blocks.sort_unstable();
@@ -2268,26 +2272,143 @@ impl<'a> Values<'a> {
     }
 }
 
-/// Flat lists of the reference tiles that the pieces of members use: list `firsts[e] + k` holds
-/// those of bases `k * INDEX_BASES..` of entry e, as `tiles[bounds[list]..bounds[list + 1]]`.
-struct TileIndex {
-    firsts: Vec<u32>,
-    bounds: Vec<u32>,
-    tiles: Vec<u32>,
+/// Compact `u32` sequence stored as `u16` while all values fit, promoting to `u32` on demand.
+enum CompactU32 {
+    Small(Vec<u16>),
+    Large(Vec<u32>),
 }
 
-impl Default for TileIndex {
-    fn default() -> Self {
-        let (firsts, tiles) = (Vec::new(), Vec::new());
-        Self {
-            firsts,
-            bounds: vec![0],
-            tiles,
+impl CompactU32 {
+    fn with_capacity(count: usize) -> Self {
+        Self::Small(Vec::with_capacity(count))
+    }
+
+    fn with_capacity_for(count: usize, max_val: usize) -> Self {
+        if max_val <= usize::from(u16::MAX) {
+            Self::Small(Vec::with_capacity(count))
+        } else {
+            Self::Large(Vec::with_capacity(count))
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: u32) {
+        match self {
+            Self::Small(items) => match u16::try_from(value) {
+                Ok(short) => items.push(short),
+                Err(_) => {
+                    let mut wide = Vec::with_capacity(items.capacity().max(items.len() + 1));
+                    wide.extend(items.iter().map(|&n| u32::from(n)));
+                    wide.push(value);
+                    *self = Self::Large(wide);
+                }
+            },
+            Self::Large(items) => items.push(value),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(items) => items.len(),
+            Self::Large(items) => items.len(),
+        }
+    }
+
+    fn at(&self, at: usize) -> u32 {
+        match self {
+            Self::Small(items) => u32::from(items[at]),
+            Self::Large(items) => items[at],
+        }
+    }
+
+    fn get(&self, at: usize) -> Option<u32> {
+        match self {
+            Self::Small(items) => items.get(at).map(|&n| u32::from(n)),
+            Self::Large(items) => items.get(at).copied(),
+        }
+    }
+
+    fn slice(&self, range: Range<usize>) -> TileSlice<'_> {
+        match self {
+            Self::Small(items) => TileSlice::Small(&items[range]),
+            Self::Large(items) => TileSlice::Large(&items[range]),
+        }
+    }
+
+    fn shrink(&mut self) {
+        match self {
+            Self::Small(items) => items.shrink_to_fit(),
+            Self::Large(items) => items.shrink_to_fit(),
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Small(items) => capacity_bytes(items),
+            Self::Large(items) => capacity_bytes(items),
         }
     }
 }
 
+/// Borrowed slice of reference tile ids from `TileIndex`.
+#[derive(Clone, Copy)]
+enum TileSlice<'a> {
+    Small(&'a [u16]),
+    Large(&'a [u32]),
+}
+
+impl<'a> TileSlice<'a> {
+    fn first(self) -> Option<u32> {
+        match self {
+            Self::Small(items) => items.first().copied().map(u32::from),
+            Self::Large(items) => items.first().copied(),
+        }
+    }
+
+    fn iter(self) -> TileIter<'a> {
+        match self {
+            Self::Small(items) => TileIter::Small(items.iter()),
+            Self::Large(items) => TileIter::Large(items.iter()),
+        }
+    }
+}
+
+/// Iterator over a `TileSlice` yielding tile ids as `u32`.
+enum TileIter<'a> {
+    Small(std::slice::Iter<'a, u16>),
+    Large(std::slice::Iter<'a, u32>),
+}
+
+impl Iterator for TileIter<'_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<u32> {
+        match self {
+            Self::Small(iter) => iter.next().copied().map(u32::from),
+            Self::Large(iter) => iter.next().copied(),
+        }
+    }
+}
+
+/// Flat lists of the reference tiles that the pieces of members use: list `firsts[e] + k` holds
+/// those of bases `k * INDEX_BASES..` of entry e, as `tiles[bounds[list]..bounds[list + 1]]`.
+struct TileIndex {
+    firsts: CompactU32,
+    bounds: CompactU32,
+    tiles: CompactU32,
+}
+
 impl TileIndex {
+    fn with_capacity(entries: usize, tiles: usize) -> Self {
+        let mut bounds = CompactU32::with_capacity(entries + 1);
+        bounds.push(0);
+        Self {
+            firsts: CompactU32::with_capacity(entries + 1),
+            bounds,
+            tiles: CompactU32::with_capacity_for(0, tiles),
+        }
+    }
+
     /// Reads the lists of the next entry, each stored as its count and steps, checking that each
     /// list ascends strictly, names tiles below `tiles` and that all values are used.
     fn push(&mut self, values: &mut Values<'_>, tiles: u64) -> Result<(), IndexError> {
@@ -2320,38 +2441,42 @@ impl TileIndex {
 
     /// The lists of `entry`.
     fn rows(&self, entry: usize) -> u64 {
-        u64::from(self.firsts[entry + 1] - self.firsts[entry])
+        u64::from(self.firsts.at(entry + 1) - self.firsts.at(entry))
     }
 
     /// The tiles of list `k` of `entry`, none past its lists.
-    fn list(&self, entry: usize, k: u64) -> &[u32] {
-        let (Some(&first), Some(&next)) = (self.firsts.get(entry), self.firsts.get(entry + 1))
-        else {
-            return &[];
+    fn list(&self, entry: usize, k: u64) -> TileSlice<'_> {
+        let (Some(first), Some(next)) = (self.firsts.get(entry), self.firsts.get(entry + 1)) else {
+            return TileSlice::Small(&[]);
         };
         match u64::from(first) + k < u64::from(next) {
             true => {
                 let list = (u64::from(first) + k) as usize;
-                &self.tiles[self.bounds[list] as usize..self.bounds[list + 1] as usize]
+                self.tiles
+                    .slice(self.bounds.at(list) as usize..self.bounds.at(list + 1) as usize)
             }
-            false => &[],
+            false => TileSlice::Small(&[]),
         }
     }
 
     /// The tiles of all lists of `entry`.
-    fn all(&self, entry: usize) -> &[u32] {
-        let (first, next) = (self.firsts[entry] as usize, self.firsts[entry + 1] as usize);
-        &self.tiles[self.bounds[first] as usize..self.bounds[next] as usize]
+    fn all(&self, entry: usize) -> TileSlice<'_> {
+        let (first, next) = (
+            self.firsts.at(entry) as usize,
+            self.firsts.at(entry + 1) as usize,
+        );
+        self.tiles
+            .slice(self.bounds.at(first) as usize..self.bounds.at(next) as usize)
     }
 
     fn shrink(&mut self) {
-        self.firsts.shrink_to_fit();
-        self.bounds.shrink_to_fit();
-        self.tiles.shrink_to_fit();
+        self.firsts.shrink();
+        self.bounds.shrink();
+        self.tiles.shrink();
     }
 
     fn resident_bytes(&self) -> usize {
-        capacity_bytes(&self.firsts) + capacity_bytes(&self.bounds) + capacity_bytes(&self.tiles)
+        self.firsts.resident_bytes() + self.bounds.resident_bytes() + self.tiles.resident_bytes()
     }
 }
 
@@ -2538,7 +2663,7 @@ impl SliceTable {
         let mut next = self.rows.clone();
         for entry in 1..index.firsts.len().saturating_sub(1) {
             let group = ((entry - 1) / group) as u32;
-            for &t in index.all(entry) {
+            for t in index.all(entry).iter() {
                 let (at, end) = (&mut next[t as usize], self.rows[t as usize + 1]);
                 while *at < end && self.group_at(*at as usize) < group {
                     *at += 1;

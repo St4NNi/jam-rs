@@ -1014,7 +1014,7 @@ fn resident_directory_bytes() {
         let floor = size_of::<ClusterSequence>()
             + tables
             + 4 * cluster.lengths.len()
-            + 4 * (cluster.index.tiles.len() + cluster.index.bounds.len())
+            + 2 * (cluster.index.tiles.len() + cluster.index.bounds.len())
             + 8 * cluster.rep_at.len()
             + 16 * cluster.literals.spans.len()
             + cluster.names.iter().map(Vec::len).sum::<usize>();
