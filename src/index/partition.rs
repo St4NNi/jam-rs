@@ -535,6 +535,8 @@ pub(crate) const GROUP_BASES: u64 = 32_000_000;
 pub(crate) const GROUP_ENTRIES: u64 = 1_024;
 /// Bytes of records that are profiled at once.
 const ROUND_BYTES: usize = 64 << 20;
+/// Odd multiplier of the polynomial content hash of a record.
+const CONTENT_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// What a plan knows of one entry, from its sequence alone.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -543,7 +545,7 @@ pub(crate) struct Profile {
     pub(crate) contigs: u64,
     /// Canonical k-mers of A, C, G and T only.
     pub(crate) kmers: u64,
-    /// Digest of the content, the same under any names and record order.
+    /// Digest of the content, the same under any names, strands and record order.
     pub(crate) digest: u64,
     /// Bottom sketch of the k-mer hashes, ascending.
     pub(crate) sketch: Vec<u64>,
@@ -588,10 +590,20 @@ impl Profiler {
         let mask = (1u64 << (2 * KEY_BASES)) - 1;
         let (mut forward, mut reverse, mut valid) = (0u64, 0u64, 0u32);
         let (mut sum, mut other) = (0u64, 0u64);
+        // Hashes of all bases on each strand, any other byte as N, so records without k-mers
+        // still differ by content.
+        let (mut ahead, mut behind, mut power) = (0u64, 0u64, 1u64);
         let offset = self.profile.bases;
         let mut limit = self.threshold();
         for (at, &byte) in sequence.iter().enumerate() {
-            let Some(code) = base_code(byte) else {
+            let code = base_code(byte);
+            let (symbol, flipped) = code.map_or((5, 5), |code| (1 + code, 4 - code));
+            ahead = ahead
+                .wrapping_mul(CONTENT_MULTIPLIER)
+                .wrapping_add(u64::from(symbol));
+            behind = behind.wrapping_add(u64::from(flipped).wrapping_mul(power));
+            power = power.wrapping_mul(CONTENT_MULTIPLIER);
+            let Some(code) = code else {
                 (valid, other) = (0, other + 1);
                 continue;
             };
@@ -621,7 +633,9 @@ impl Profiler {
             }
         }
         let length = sequence.len() as u64;
-        let record = mix_key(sum ^ mix_key(length) ^ mix_key(other).rotate_left(17));
+        let content = mix_key(ahead).min(mix_key(behind));
+        let record = mix_key(sum ^ mix_key(length) ^ mix_key(other).rotate_left(17))
+            ^ content.rotate_left(31);
         self.profile.digest = self.profile.digest.wrapping_add(mix_key(record));
         self.profile.bases += length;
         self.profile.contigs += 1;

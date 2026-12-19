@@ -677,3 +677,92 @@ fn postings_preflight() {
     let hints = link_owners(owners, |_| &keys[..], |_| None, |_, _| 1);
     assert_eq!((hints.edges.len(), hints.starts.len()), (0, owners + 1));
 }
+
+/// Distinct records shorter than a key hold no k-mer and still rank by content: shuffled
+/// records, files and saved batches with repeated copies plan alike on 1 and 4 threads.
+#[test]
+fn short_records_ranked() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x9a0a);
+    let mut distinct: Vec<Vec<u8>> = (0..12).map(|_| random_bases(&mut random, 20)).collect();
+    distinct[3][7] = b'N';
+    distinct[9] = random_bases(&mut random, 14);
+    let copies: Vec<usize> = (0..12).chain([2, 5, 5, 11]).collect();
+    let samples = [
+        [0, 1],
+        [2, 3],
+        [4, 5],
+        [6, 7],
+        [8, 9],
+        [10, 11],
+        [2, 5],
+        [2, 3],
+    ];
+    for records in [true, false] {
+        let mut planned = Vec::new();
+        for (run, threads) in [1, 4, 1, 4].into_iter().enumerate() {
+            let count = if records { copies.len() } else { samples.len() };
+            let place = match run {
+                0 => (0..count).collect(),
+                _ => shuffled(&mut random, count),
+            };
+            // Records lie in one file or files of 4, samples reverse their records when shuffled.
+            let chunks: Vec<Vec<usize>> = match records {
+                true => {
+                    let order: Vec<usize> = place.iter().map(|&at| copies[at]).collect();
+                    let size = if run < 2 { order.len() } else { 4 };
+                    order.chunks(size).map(<[_]>::to_vec).collect()
+                }
+                false => (place.iter())
+                    .map(|&at| match run {
+                        0 => samples[at].to_vec(),
+                        _ => samples[at].iter().rev().copied().collect(),
+                    })
+                    .collect(),
+            };
+            let entries: Vec<FastaFile> = (chunks.iter().enumerate())
+                .map(|(at, chunk)| {
+                    let named = (chunk.iter().enumerate())
+                        .map(|(spot, &id)| (format!("n{run}_{spot}"), distinct[id].clone()))
+                        .collect();
+                    (format!("{records}-{run}-{at}.fa"), named)
+                })
+                .collect();
+            let paths = write_files(directory.path(), &entries);
+            let options = PartitionOptions {
+                records,
+                split: PartitionSplit::Shards(4),
+                threads,
+            };
+            let plan = match run {
+                0 | 1 => partition(&paths, &options).unwrap(),
+                _ => {
+                    let saved: Vec<PathBuf> = (shuffled(&mut random, paths.len()).into_iter())
+                        .map(|at| {
+                            let output = directory.path().join(format!("{records}-{run}-{at}.p"));
+                            save_profiles(directory.path(), &paths[at..=at], records, 2, &output)
+                                .unwrap();
+                            output
+                        })
+                        .collect();
+                    partition_profiles(&saved, &options).unwrap()
+                }
+            };
+            let content = |source: &Source| {
+                let file = paths
+                    .iter()
+                    .position(|path| *path == plan.paths[source.file]);
+                let chunk = &chunks[file.unwrap()];
+                match records {
+                    true => chunk[source.record],
+                    false => chunk.iter().map(|&id| 1 << (2 * id)).sum(),
+                }
+            };
+            planned.push(shard_contents(&plan, content));
+        }
+        assert!(
+            planned.iter().all(|plan| *plan == planned[0]),
+            "{planned:?}"
+        );
+    }
+}
