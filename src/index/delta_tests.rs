@@ -2280,3 +2280,38 @@ fn decoded_cache_resized() {
     let usage = cache.usage();
     assert!(usage > 1 << 20 && usage <= 4 << 20, "{usage}");
 }
+
+/// A zero-cap decoded cache retains no blocks after reading a cluster, and shrinking a normal
+/// cache bounds its resident bytes.
+#[test]
+fn decoded_zero_empty() {
+    let mut random = rng(0xdec0);
+    let rep = random_bases(&mut random, 40_000);
+    let member = crate::test_support::with_substitutions(&mut random, &rep, 0.99);
+    let rep_entry: Entry = vec![(b"r".to_vec(), rep)];
+    let mem_entry: Entry = vec![(b"m".to_vec(), member.clone())];
+    let rep_view = borrowed(&rep_entry);
+    let mem_view = borrowed(&mem_entry);
+    let encoded = encode_cluster(
+        &rep_view,
+        &[mem_view.as_slice()][..],
+        &seeder(),
+        &DeltaOptions::default(),
+    )
+    .unwrap();
+    let zero = DecodedCache::new(0);
+    let source: Arc<dyn ReadAt> = Arc::new(encoded.bytes);
+    let cluster = ClusterSequence::open_in(
+        source,
+        encoded.stats.directory_bytes,
+        ClusterSequence::next_id(),
+        zero.clone(),
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    cluster
+        .read_bases(1, 0..member.len() as u64, &mut out)
+        .unwrap();
+    assert!(out == member);
+    assert_eq!(zero.usage(), 0);
+}

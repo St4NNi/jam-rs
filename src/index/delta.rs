@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const MAGIC: [u8; 16] = *b"jam-rs delta seq";
@@ -1070,7 +1070,7 @@ impl ClusterSequence {
         let mut bases_read = Vec::with_capacity(bases as usize);
         self.rebuild(entry, &(0..bases), &mut bases_read)?;
         let blocks: WholeBlocks = packed_blocks(&bases_read).into();
-        cache.insert(key, Decoded::Whole(blocks.clone()));
+        self.decoded.insert(key, Decoded::Whole(blocks.clone()));
         Ok(Some(blocks))
     }
 
@@ -1461,7 +1461,7 @@ impl ClusterSequence {
             for (at, (slot, flight)) in own.into_iter().enumerate() {
                 let block = claim.blocks[at];
                 let data = self.decode_block(block, fetched.bytes(at))?;
-                cache.insert((self.id, block), data.clone());
+                self.decoded.insert((self.id, block), data.clone());
                 let _ = flight.set(Some(data.clone()));
                 *slot = Some(data);
             }
@@ -1626,10 +1626,15 @@ enum Part {
     Literal(usize),
 }
 
+/// Shards of a decoded block cache; inserts past one shard cap are skipped.
+const DECODED_SHARDS: usize = 16;
+
 /// Decoded cluster blocks within one reader budget, built on first cluster read.
 pub(crate) struct DecodedCache {
     cache: OnceLock<foyer::Cache<(u64, Block), Decoded>>,
     bytes: Mutex<usize>,
+    /// True logical byte cap (may be zero; `bytes` holds at least 1 for foyer construction).
+    limit: AtomicUsize,
 }
 
 impl DecodedCache {
@@ -1637,6 +1642,7 @@ impl DecodedCache {
         Arc::new(Self {
             cache: OnceLock::new(),
             bytes: Mutex::new(bytes.max(1)),
+            limit: AtomicUsize::new(bytes),
         })
     }
 
@@ -1647,20 +1653,34 @@ impl DecodedCache {
 
     /// Sets the byte cap of this cache; a search that reads no cluster builds none.
     pub(crate) fn set_bytes(&self, bytes: usize) {
+        self.limit.store(bytes, Ordering::Relaxed);
         // A capacity of zero cannot be built; resizing a built cache only fails without shards.
-        let bytes = bytes.max(1);
+        let built = bytes.max(1);
         let mut held = lock(&self.bytes);
-        if *held != bytes {
-            *held = bytes;
+        if *held != built {
+            *held = built;
             if let Some(cache) = self.cache.get() {
-                let _ = cache.resize(bytes);
+                let _ = cache.resize(built);
             }
         }
     }
 
+    fn insert(&self, key: (u64, Block), data: Decoded) {
+        let limit = self.limit.load(Ordering::Relaxed);
+        if limit == 0 || decoded_weight(&data) > limit / DECODED_SHARDS {
+            return;
+        }
+        self.get().insert(key, data);
+    }
+
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> usize {
-        *lock(&self.bytes)
+        self.limit.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn usage(&self) -> usize {
+        self.cache.get().map_or(0, foyer::Cache::usage)
     }
 
     fn get(&self) -> &foyer::Cache<(u64, Block), Decoded> {
@@ -1668,15 +1688,19 @@ impl DecodedCache {
     }
 }
 
+fn decoded_weight(data: &Decoded) -> usize {
+    match data {
+        Decoded::Tile(packed) => packed.len() + 64,
+        Decoded::Slice(slice) => slice.bytes,
+        Decoded::Whole(blocks) => 64 + blocks.iter().map(|b| b.len() + 64).sum::<usize>(),
+    }
+}
+
 /// A cache of decoded blocks of `bytes` bytes, weighed by their decoded size.
 fn decoded_with(bytes: usize) -> foyer::Cache<(u64, Block), Decoded> {
     foyer::CacheBuilder::new(bytes)
-        .with_shards(16)
-        .with_weighter(|_: &(u64, Block), data: &Decoded| match data {
-            Decoded::Tile(packed) => packed.len() + 64,
-            Decoded::Slice(slice) => slice.bytes,
-            Decoded::Whole(blocks) => 64 + blocks.iter().map(|b| b.len() + 64).sum::<usize>(),
-        })
+        .with_shards(DECODED_SHARDS)
+        .with_weighter(|_: &(u64, Block), data: &Decoded| decoded_weight(data))
         .build()
 }
 

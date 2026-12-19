@@ -388,7 +388,7 @@ fn run_build(args: &BuildArgs) -> Result<(), CliError> {
 fn run_partition(args: &PartitionArgs) -> Result<(), CliError> {
     let mut inputs = args.inputs.clone();
     if let Some(list) = &args.list {
-        inputs.extend(read_list(list)?);
+        inputs.extend(read_partition_list(list)?);
     }
     if inputs.is_empty() {
         return Err(CliError::Usage(
@@ -442,6 +442,21 @@ fn run_partition(args: &PartitionArgs) -> Result<(), CliError> {
         summary.seconds.total
     );
     Ok(())
+}
+
+/// Reads raw input paths for `jam index partition`, stripping only a trailing CR on CRLF lines
+/// so edge spaces or tabs fail path validation instead of silently selecting a neighboring file.
+fn read_partition_list(path: &Path) -> Result<Vec<PathBuf>, CliError> {
+    let text = std::fs::read_to_string(path).map_err(|source| CliError::File {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(text
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect())
 }
 
 /// Writes the filter file of the index `index`, which `jam screen` maps instead of building its
@@ -855,5 +870,35 @@ mod tests {
         assert!(merged.from_profiles && merged.shards == Some(4));
         assert!(parse(&["--save-profiles", "--shards", "2"]).is_err());
         assert!(parse(&["--save-profiles", "--from-profiles"]).is_err());
+    }
+
+    /// Raw partition list reading keeps trailing spaces and tabs so they are rejected rather
+    /// than silently selecting a neighboring file whose name omits them.
+    #[test]
+    fn partition_list_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        let clean = dir.path().join("sample.fa");
+        let spaced = dir.path().join("sample.fa ");
+        std::fs::write(&clean, b">a\nACGTACGTACGTACGTACGTACGTACGT\n").unwrap();
+        std::fs::write(&spaced, b">b\nTTTTTTTTTTTTTTTTTTTTTTTTTTTT\n").unwrap();
+        let list = dir.path().join("inputs.list");
+        std::fs::write(
+            &list,
+            format!(
+                "{}\r\n{} \n{}\t\n",
+                clean.display(),
+                clean.display(),
+                clean.display()
+            ),
+        )
+        .unwrap();
+        let read = read_partition_list(&list).unwrap();
+        assert_eq!(read.len(), 3);
+        assert_eq!(read[0], clean);
+        assert_eq!(read[1], spaced);
+        assert!(read[2].to_string_lossy().ends_with('\t'));
+        let out = dir.path().join("prof.jamp");
+        assert!(write_profiles(&read[1..2], false, 1, &out).is_err());
+        assert!(write_profiles(&read[2..3], false, 1, &out).is_err());
     }
 }

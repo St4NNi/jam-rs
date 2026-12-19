@@ -763,11 +763,12 @@ fn count_color_sets(
             scratch.entry_counts.resize(entries as usize, 0);
         }
         let mut counts = [0u64; 2];
+        let unit_budget = (budget / 2) / COUNT_WINDOW;
         while let Some(unit) = OrderedPostings::claim(&postings, units) {
             let tier = usize::from(unit >= main_units);
             let seeds = &mut counts[tier];
             tiers[tier].read_into(unit - tier * main_units, &mut scratch.read)?;
-            let mut counted = SetCounter::new(usize::MAX);
+            let mut counted = SetCounter::new(unit_budget);
             for_each_key(
                 &scratch.read.records,
                 &mut scratch.entries,

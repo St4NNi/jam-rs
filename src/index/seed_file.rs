@@ -2073,16 +2073,26 @@ impl SeedFile {
             copies.push((at, bytes.to_vec(), named));
             Ok(())
         })?;
-        // Runs of buckets whose blocks that no read keeps fit one window are read together.
+        // Runs of buckets whose blocks that no read keeps fit one window are read together; a
+        // single bucket past the window fetches up to the cap and demand-reads any remainder.
         let (mut window, mut first, mut pending) = (crate::FastSet::default(), 0, 0);
         for next in 0..=copies.len() {
-            let named = copies.get(next).map_or(&[][..], |copy| &copy.2);
-            let fresh = |window: &crate::FastSet<usize>| -> u64 {
-                let fresh = named.iter().filter(|&&block| !window.contains(&block));
-                let fresh = fresh.filter(|&&block| cache.blocks[block].get().is_none());
-                fresh.map(|&block| blocks.logical(block)).sum()
+            let need_flush = match copies.get(next) {
+                None => true,
+                Some(copy) if next > first => {
+                    let fresh: u64 = copy
+                        .2
+                        .iter()
+                        .filter(|&&block| {
+                            !window.contains(&block) && cache.blocks[block].get().is_none()
+                        })
+                        .map(|&block| blocks.logical(block))
+                        .sum();
+                    pending + fresh > POSTING_WINDOW
+                }
+                Some(_) => false,
             };
-            if next == copies.len() || (next > first && pending + fresh(&window) > POSTING_WINDOW) {
+            if need_flush {
                 let mut wanted: Vec<usize> = window.drain().collect();
                 wanted.sort_unstable();
                 let postings = FilePostings {
@@ -2090,14 +2100,25 @@ impl SeedFile {
                     held: self.fetch_postings(&cache, &wanted)?,
                     cache: Arc::clone(&cache),
                 };
-                for (at, bytes, _) in &copies[first..next] {
+                for (at, bytes, _) in &mut copies[first..next] {
                     let source = Some(&postings as &dyn PostingSource);
                     LocatorBucket::lend_with(bytes, source, |bucket| visit(buckets[*at], bucket))?;
+                    *bytes = Vec::new();
                 }
                 (first, pending) = (next, 0);
             }
-            pending += fresh(&window);
-            window.extend(named);
+            if let Some((_, _, named)) = copies.get(next) {
+                for &block in named {
+                    if window.contains(&block) || cache.blocks[block].get().is_some() {
+                        continue;
+                    }
+                    let size = blocks.logical(block);
+                    if pending + size <= POSTING_WINDOW || window.is_empty() {
+                        pending += size;
+                        window.insert(block);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -4578,6 +4599,18 @@ mod tests {
             }
             file.clear_postings();
             file.read_locator_buckets(&[0], |_, _| Ok(())).unwrap();
+            // Eager prefetch of a single bucket stays capped by `POSTING_WINDOW` (40 KiB in tests).
+            let prefetched = file.posting_reads();
+            assert!((1..=3).contains(&prefetched), "prefetched={prefetched}");
+            file.clear_postings();
+            file.read_locator_buckets(&[0], |_, part| {
+                for place in 0..buckets[0].len() {
+                    let ranks = 0..entries(0, place) as u32;
+                    part.seed_locations(place as u32, ranks, &mut Vec::new(), |_, _| {})?;
+                }
+                Ok(())
+            })
+            .unwrap();
             assert!(file.posting_reads() >= 4);
             file.set_posting_limit(0);
             let mut read = Vec::new();

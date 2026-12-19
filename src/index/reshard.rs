@@ -43,8 +43,18 @@ const S3_MAX_WINDOW: usize = 28;
 /// Fixed aligned chunk size for [`PrefetchReader`] (4 MiB). Aligning requests eliminates
 /// overlapping duplicate fetches across concurrent slices (`1.00x` per-pass S3 reads).
 const PREFETCH_CHUNK_BYTES: usize = 4 << 20;
-/// Cached chunks per active S3 input in Passes 1 and 2A (1 active section x <= 4 live chunks +
-/// lookahead -> ~2.0 GiB across 84 inputs).
+/// Cached chunks per active S3 input bounded so all active inputs together stay within one
+/// eighth of free RAM (at least 2 chunks per input, at most `cap`).
+fn prefetch_chunks(active: usize, cap: usize) -> usize {
+    let inputs = active.max(1);
+    let Some(free) = crate::cli::memory::free_room() else {
+        return cap;
+    };
+    let room = usize::try_from((free / 8) / PREFETCH_CHUNK_BYTES as u64).unwrap_or(usize::MAX);
+    (room / inputs).clamp(2, cap)
+}
+
+/// Cached chunks per active S3 input in Passes 1 and 2A.
 const PREFETCH_MAX_CHUNKS: usize = 6;
 /// Cached chunks per active S3 input in Pass 2B once `ColorTable` and pinned colors are dropped
 /// (2 active sections x <= 4 live chunks + 2 lookahead -> ~4.0 GiB across 84 inputs).
@@ -1475,8 +1485,9 @@ fn write_shard(
     }
     let mut active = build_active_inputs(shards, part);
     let entry_count = entries.len() as u64;
+    let chunks = prefetch_chunks(active.len(), PREFETCH_MAX_CHUNKS);
     for input in &active {
-        input.set_prefetch_chunks(PREFETCH_MAX_CHUNKS);
+        input.set_prefetch_chunks(chunks);
     }
     let parameters = shards[0].manifest.parameters;
     let widths = parameters.key_widths();
@@ -1552,9 +1563,10 @@ fn write_shard(
         // Half the budget for the table, half for the slices that wait to merge.
         let budget = count_budget() / 2;
         let mut counter = SetCounter::new(budget);
+        let loc_chunks = prefetch_chunks(active.len(), LOCATOR_PREFETCH_CHUNKS);
         for tier in tiers.clone() {
             for input in &active {
-                input.set_prefetch_chunks(LOCATOR_PREFETCH_CHUNKS);
+                input.set_prefetch_chunks(loc_chunks);
             }
             count_postings(&active, tier, (&mut counter, budget), pool)?;
             for input in &active {
@@ -1564,7 +1576,7 @@ fn write_shard(
         let postings = counter.finish();
         writer.write_postings(&postings)?;
         for input in &active {
-            input.set_prefetch_chunks(LOCATOR_PREFETCH_CHUNKS);
+            input.set_prefetch_chunks(loc_chunks);
         }
         for tier in tiers {
             stream_locators(&active, tier, &postings, &mut writer, pool)?;

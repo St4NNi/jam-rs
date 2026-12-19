@@ -629,22 +629,46 @@ fn profile_files_bounded() {
         4
     );
     let mut full = Loaded::default();
-    full.read(&saved, false, MAX_PROFILE_BYTES).unwrap();
+    let mut left = MAX_PROFILE_BYTES;
+    full.read(&saved, false, &mut left).unwrap();
     assert_eq!((&full.paths, full.sources.len()), (&paths, 4));
     let bytes = std::fs::read(&saved).unwrap();
     let decoded = zstd::stream::decode_all(&bytes[4..]).unwrap().len() as u64;
-    Loaded::default().read(&saved, false, decoded).unwrap();
-    let over = Loaded::default().read(&saved, false, decoded - 1);
+    let mut exact = decoded;
+    Loaded::default().read(&saved, false, &mut exact).unwrap();
+    assert_eq!(exact, 0);
+    // Cumulative limit across two files: one fits, a second pushes past `2 * decoded - 1`.
+    let mut both = Loaded::default();
+    let mut cum = decoded * 2 - 1;
+    both.read(&saved, false, &mut cum).unwrap();
+    let second = both.read(&saved, false, &mut cum);
+    assert!(matches!(second, Err(IndexError::Format(_))), "{second:?}");
+    let mut short = decoded - 1;
+    let over = Loaded::default().read(&saved, false, &mut short);
     assert!(matches!(over, Err(IndexError::Format(_))), "{over:?}");
     let cut = directory.path().join("cut.jamp");
     std::fs::write(&cut, &bytes[..bytes.len() - 8]).unwrap();
-    assert!(
-        Loaded::default()
-            .read(&cut, false, MAX_PROFILE_BYTES)
-            .is_err()
-    );
-    let other = Loaded::default().read(&saved, true, MAX_PROFILE_BYTES);
+    let mut left = MAX_PROFILE_BYTES;
+    assert!(Loaded::default().read(&cut, false, &mut left).is_err());
+    let mut left = MAX_PROFILE_BYTES;
+    let other = Loaded::default().read(&saved, true, &mut left);
     assert!(matches!(other, Err(IndexError::Input(_))));
+    // Relative paths inside a profile file are refused on import.
+    let rel_head = ProfileHead {
+        records: false,
+        paths: vec![PathBuf::from("relative.fa")],
+        entries: 0,
+    };
+    let mut rel_bytes = PROFILE_MAGIC.to_vec();
+    let mut rel_stream = zstd::stream::Encoder::new(&mut rel_bytes, 3).unwrap();
+    let mut save_left = MAX_PROFILE_BYTES;
+    write_frame(&mut rel_stream, &rel_head, &saved, &mut save_left).unwrap();
+    rel_stream.finish().unwrap();
+    let rel_file = directory.path().join("rel.jamp");
+    std::fs::write(&rel_file, &rel_bytes).unwrap();
+    let mut left = MAX_PROFILE_BYTES;
+    let rel_err = Loaded::default().read(&rel_file, false, &mut left);
+    assert!(matches!(rel_err, Err(IndexError::Input(_))), "{rel_err:?}");
     let head = ProfileHead {
         records: false,
         paths: paths.clone(),
@@ -652,11 +676,13 @@ fn profile_files_bounded() {
     };
     let mut crafted = PROFILE_MAGIC.to_vec();
     let mut stream = zstd::stream::Encoder::new(&mut crafted, 3).unwrap();
-    write_frame(&mut stream, &head, &saved).unwrap();
+    let mut save_left = MAX_PROFILE_BYTES;
+    write_frame(&mut stream, &head, &saved, &mut save_left).unwrap();
     stream.finish().unwrap();
     let many = directory.path().join("many.jamp");
     std::fs::write(&many, &crafted).unwrap();
-    let refused = Loaded::default().read(&many, false, MAX_PROFILE_BYTES);
+    let mut left = MAX_PROFILE_BYTES;
+    let refused = Loaded::default().read(&many, false, &mut left);
     assert!(matches!(refused, Err(IndexError::Input(_))), "{refused:?}");
     assert!(save_profiles(directory.path(), &paths[..1], false, 1, &saved).is_err());
     assert_eq!(

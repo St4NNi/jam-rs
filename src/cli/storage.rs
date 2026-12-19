@@ -105,6 +105,8 @@ pub(super) struct ShardStorage {
     reserved: RandomMap<PathBuf, u64>,
     /// The decoded contig tables that all shards opened here keep together.
     tables: Arc<ContigTables>,
+    /// Last joint cache total configured on `tables`.
+    tables_total: usize,
     /// Dropped last so S3 clients and block cache close before the Tokio runtime shuts down.
     runtime: OnceLock<Runtime>,
 }
@@ -132,6 +134,7 @@ impl ShardStorage {
             // The share of the RAM free now for tables, open pack directories and decoded blocks
             // together; a search sets it again by its plan once its shards are open. The stage 3
             // budget does not count them again: they are in use when it reads the free RAM.
+            tables_total: MemoryPlan::now(0, 1).tables as usize,
             tables: Arc::new(ContigTables::joint(MemoryPlan::now(0, 1).tables as usize)),
         })
     }
@@ -170,11 +173,17 @@ impl ShardStorage {
         self.budget.map_or(0, |budget| budget.memory)
     }
 
+    /// Non-reclaimable share of the joint reader caches that stays resident across retries.
+    pub(super) fn held_bytes(&self) -> u64 {
+        ContigTables::held_share(self.tables_total) as u64
+    }
+
     /// Sets the bytes that the contig tables, open pack directories, decoded cluster blocks and
     /// posting blocks of all shards may hold together; below 64 MiB the two readers halve it.
-    pub(super) fn set_tables_bytes(&self, bytes: u64) {
-        self.tables
-            .share(usize::try_from(bytes).unwrap_or(usize::MAX));
+    pub(super) fn set_tables_bytes(&mut self, bytes: u64) {
+        let total = usize::try_from(bytes).unwrap_or(usize::MAX);
+        self.tables_total = total;
+        self.tables.share(total);
     }
 
     /// The bytes that the contig tables of the shards hold, which a raise of a limit empties.

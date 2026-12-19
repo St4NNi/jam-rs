@@ -1115,6 +1115,11 @@ fn save_profiles(
         .num_threads(threads)
         .build()?;
     let entries = pool.install(|| profile_inputs(&paths, records))?;
+    if entries.len() > MAX_OWNERS {
+        return Err(IndexError::Input(format!(
+            "the profiles pass {MAX_OWNERS} entries, the most one plan holds"
+        )));
+    }
     let head = ProfileHead {
         records,
         paths,
@@ -1133,9 +1138,10 @@ fn save_profiles(
     let mut out = BufWriter::with_capacity(1 << 20, staged);
     out.write_all(PROFILE_MAGIC).at(output)?;
     let mut stream = zstd::stream::Encoder::new(out, 3).at(output)?;
-    write_frame(&mut stream, &head, output)?;
+    let mut left = MAX_PROFILE_BYTES;
+    write_frame(&mut stream, &head, output, &mut left)?;
     for entry in &entries {
-        write_frame(&mut stream, entry, output)?;
+        write_frame(&mut stream, entry, output, &mut left)?;
     }
     let out = stream.finish().at(output)?;
     let staged = out
@@ -1150,16 +1156,26 @@ fn save_profiles(
     Ok(entries.len())
 }
 
-/// Writes `value` as one frame: the length of its postcard bytes, then the bytes.
+/// Writes `value` as one frame: the length of its postcard bytes, then the bytes, charging
+/// `left` so saved batches never exceed what the reader accepts.
 fn write_frame(
     out: &mut impl Write,
     value: &impl Serialize,
     output: &Path,
+    left: &mut u64,
 ) -> Result<(), IndexError> {
     let bytes = postcard::to_allocvec(value)
         .map_err(|error| IndexError::format(format!("profile encode: {error}")))?;
     let length = u32::try_from(bytes.len())
         .map_err(|_| IndexError::format("a profile frame passes 4 GiB"))?;
+    let total = 4u64 + u64::from(length);
+    if total > *left {
+        return Err(IndexError::Input(format!(
+            "{}: the profiles pass {MAX_PROFILE_BYTES} decoded bytes: save smaller batches",
+            output.display()
+        )));
+    }
+    *left -= total;
     out.write_all(&length.to_le_bytes()).at(output)?;
     out.write_all(&bytes).at(output)
 }
@@ -1173,9 +1189,9 @@ struct Loaded {
 }
 
 impl Loaded {
-    /// Adds the entries of the profile file `file` of mode `records`, decoding at most `limit`
-    /// bytes. Entries past `MAX_OWNERS` fail before they are read.
-    fn read(&mut self, file: &Path, records: bool, limit: u64) -> Result<(), IndexError> {
+    /// Adds the entries of the profile file `file` of mode `records`, charging decoded bytes to
+    /// the cumulative `left` budget. Entries past `MAX_OWNERS` fail before they are read.
+    fn read(&mut self, file: &Path, records: bool, left: &mut u64) -> Result<(), IndexError> {
         let damaged = |what: &str| IndexError::format(format!("{}: {what}", file.display()));
         let mut reader = BufReader::with_capacity(1 << 20, std::fs::File::open(file).at(file)?);
         let mut magic = [0u8; 4];
@@ -1189,7 +1205,7 @@ impl Loaded {
         let stream = zstd::stream::Decoder::with_buffer(reader).at(file)?;
         let mut frames = Frames {
             stream,
-            left: limit,
+            left: *left,
             buffer: Vec::new(),
         };
         let head: ProfileHead = frames.next(file)?;
@@ -1208,6 +1224,13 @@ impl Loaded {
         };
         for path in &head.paths {
             listed_text(path)?;
+            if !path.is_absolute() {
+                return Err(IndexError::Input(format!(
+                    "{}: saved profile paths must be absolute: {:?}",
+                    file.display(),
+                    path
+                )));
+            }
         }
         let (base, files) = (self.paths.len(), head.paths.len());
         self.paths.extend(head.paths);
@@ -1225,7 +1248,10 @@ impl Loaded {
         }
         let mut byte = [0u8; 1];
         match frames.stream.read(&mut byte).at(file)? {
-            0 => Ok(()),
+            0 => {
+                *left = frames.left;
+                Ok(())
+            }
             _ => Err(damaged("bytes after the last profile")),
         }
     }
@@ -1290,8 +1316,9 @@ pub fn partition_profiles(
         .build()?;
     pool.install(|| {
         let mut loaded = Loaded::default();
+        let mut left = MAX_PROFILE_BYTES;
         for file in files {
-            loaded.read(file, options.records, MAX_PROFILE_BYTES)?;
+            loaded.read(file, options.records, &mut left)?;
         }
         let Loaded {
             paths,

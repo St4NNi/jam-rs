@@ -190,7 +190,8 @@ pub fn run(args: &ScreenArgs) -> Result<(), CliError> {
     };
     // Process-wide stage-3 memory budget; `Screener`'s memory admission coordinates concurrent
     // limit-raising retries across open assemblies so one raise can use full room without OOM.
-    config.align.memory_budget = align_budget(storage.ram_budget(), 1);
+    let taken = storage.ram_budget().saturating_add(storage.held_bytes());
+    config.align.memory_budget = align_budget(taken, 1);
     // The key filter of the shard is built on all threads and shared by all pools.
     let screener = match &pools[..] {
         [pool] => pool.install(|| Screener::new_with(&shard, config, filter))?,
