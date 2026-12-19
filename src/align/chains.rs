@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: MIT
 
 use super::anchors::{
-    Anchor, PackedBases, QueryTable, count_anchors, find_anchors, occurrence_counts, packed_count,
-    packed_low_free,
+    Anchor, PackedBases, QueryTable, clean_base_code, count_anchors, find_anchors,
+    occurrence_counts, packed_count, packed_low_free,
 };
 use super::{AlignmentError, Budgeted, Strand};
+use std::ops::Range;
 
 /// Colinear anchors of one strand, in increasing oriented contig position.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -169,6 +170,17 @@ pub(crate) fn chains_with_anchors(
     ))
 }
 
+/// Whether `count` anchors cannot form a chain, stay within `CHAINING_BYTES`, and examine fewer
+/// predecessors than both `max_examined` and `STOP_CHECK`.
+fn empty_fits(table: &QueryTable, max_examined: u64, count: usize) -> bool {
+    let fewest = table.fewest_anchors() as usize;
+    let pairs = (count as u64).saturating_mul(count.saturating_sub(1) as u64) / 2;
+    count < fewest
+        && anchor_bytes(count, table) <= CHAINING_BYTES
+        && pairs <= max_examined
+        && pairs < STOP_CHECK
+}
+
 /// The anchors of a window whose clean packed `bases` provably give no chain in
 /// `chains_with_anchors` and no dense walk of `table` or `low`; `None` when not proven.
 pub(crate) fn packed_empty(
@@ -187,19 +199,452 @@ pub(crate) fn packed_empty(
     {
         return None;
     }
-    // Below the fewest anchors no strand chains. Within the anchor bytes no k-mer is left to
-    // dense walks, and so few predecessors neither pass the work limit nor ask to stop.
-    let fewest = table.fewest_anchors() as usize;
-    let fits = |count: usize| {
-        let pairs = (count as u64).saturating_mul(count.saturating_sub(1) as u64) / 2;
-        count < fewest
-            && anchor_bytes(count, table) <= CHAINING_BYTES
-            && pairs <= max_examined
-            && pairs < STOP_CHECK
-    };
-    let count = packed_count(table, bases, fits)?;
+    let count = packed_count(table, bases, |count| empty_fits(table, max_examined, count))?;
     low.is_none_or(|low| packed_low_free(low, bases))
         .then_some(count)
+}
+
+/// Rolling base-count step table: adds incoming 2-bit base (high 2 bits) and removes leaving
+/// base (low 2 bits) in one packed `u32` (byte lanes A, C, G, T).
+const BASE_STEP: [u32; 16] = {
+    let mut step = [0u32; 16];
+    let mut at = 0;
+    while at < 16 {
+        step[at] = (1u32 << (8 * (at >> 2))).wrapping_sub(1 << (8 * (at & 3)));
+        at += 1;
+    }
+    step
+};
+
+/// Pre-scanned query anchor positions of one cluster reference tile `Rep(t)`. Proves emptiness
+/// of any single-tile exact copy (forward or reverse) in O(log H) without touching tile bases.
+pub(crate) struct TileAnchors {
+    hits: Box<[(u32, u32)]>,
+    low_hits: Box<[u32]>,
+    len: usize,
+    k: u8,
+    low_k: u8,
+    stride: u8,
+    has_low: bool,
+}
+
+impl TileAnchors {
+    /// Scans all k-mer positions of clean 2-bit `packed` (`len` bases) once against `table` and
+    /// optional `low`. Returns `None` for circular/periodic queries or truncated tile bytes.
+    pub(crate) fn build(
+        table: &QueryTable,
+        low: Option<&QueryTable>,
+        packed: &[u8],
+        len: usize,
+    ) -> Option<Self> {
+        if table.circular()
+            || table.is_periodic()
+            || u32::try_from(len).is_err()
+            || len.div_ceil(4) > packed.len()
+        {
+            return None;
+        }
+        let k = table.anchors().a;
+        let stride = table.anchors().stride;
+        let (hits, low_hits, low_k, has_low) = match low {
+            None => (
+                scan_tile_main(table, packed, len, usize::from(k)),
+                Vec::new(),
+                0,
+                false,
+            ),
+            Some(low) if low.anchors().a == k => {
+                let (hits, low_hits) = scan_tile_both(table, low, packed, len, usize::from(k));
+                (hits, low_hits, k, true)
+            }
+            Some(low) => {
+                let low_k = low.anchors().a;
+                let hits = scan_tile_main(table, packed, len, usize::from(k));
+                let low_hits = scan_tile_low(low, packed, len, usize::from(low_k));
+                (hits, low_hits, low_k, true)
+            }
+        };
+        Some(Self {
+            hits: hits.into_boxed_slice(),
+            low_hits: low_hits.into_boxed_slice(),
+            len,
+            k,
+            low_k,
+            stride,
+            has_low,
+        })
+    }
+
+    /// Exact anchor count for an exact-copy window `range` (tile coordinates, on `reverse`
+    /// strand when true) when it provably matches `packed_empty`; `None` otherwise.
+    pub(crate) fn prove_empty(
+        &self,
+        table: &QueryTable,
+        has_low: bool,
+        range: Range<usize>,
+        reverse: bool,
+        dense_bytes: usize,
+        max_examined: u64,
+    ) -> Option<usize> {
+        let len = range.end.checked_sub(range.start)?;
+        let k = usize::from(self.k);
+        if range.end > self.len
+            || len < k
+            || table.circular()
+            || table.is_periodic()
+            || table.anchors().a != self.k
+            || table.anchors().stride != self.stride
+            || has_low != self.has_low
+            || u32::try_from(len).is_err()
+            || (has_low && len > dense_bytes)
+        {
+            return None;
+        }
+        if has_low && !self.low_hits.is_empty() {
+            let low_k = usize::from(self.low_k);
+            if len >= low_k {
+                let max_pos = (range.end - low_k) as u32;
+                let at = self
+                    .low_hits
+                    .partition_point(|&pos| pos < range.start as u32);
+                if self.low_hits.get(at).is_some_and(|&pos| pos <= max_pos) {
+                    return None;
+                }
+            }
+        }
+        if !empty_fits(table, max_examined, 0) {
+            return None;
+        }
+        let mut count = 0usize;
+        if !self.hits.is_empty() {
+            let max_pos = (range.end - k) as u32;
+            let mask = u32::from(self.stride) - 1;
+            // Forward samples tile positions congruent to `start`; reverse samples `end - k`.
+            let phase = if reverse {
+                max_pos & mask
+            } else {
+                (range.start as u32) & mask
+            };
+            let at = self
+                .hits
+                .partition_point(|&(pos, _)| pos < range.start as u32);
+            for &(pos, mult) in &self.hits[at..] {
+                if pos > max_pos {
+                    break;
+                }
+                if (pos & mask) == phase {
+                    count = count.saturating_add(mult as usize);
+                    if !empty_fits(table, max_examined, count) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(count)
+    }
+
+    /// Approximate heap and inline bytes held by this tile anchor index.
+    pub(crate) fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.hits.len() * std::mem::size_of::<(u32, u32)>()
+            + self.low_hits.len() * std::mem::size_of::<u32>()
+    }
+}
+
+fn scan_tile_main(table: &QueryTable, packed: &[u8], len: usize, k: usize) -> Vec<(u32, u32)> {
+    let mut hits = Vec::new();
+    if len < k {
+        return hits;
+    }
+    let mask = (1u64 << (2 * k)) - 1;
+    let mut kmer = 0u64;
+    let mut seen = 0usize;
+    let full = len / 4;
+    let mut byte_idx = 0usize;
+    while seen < k {
+        let byte = packed[byte_idx];
+        let mut lane = 0usize;
+        while lane < 4 && seen < k {
+            let code = u64::from((byte >> (2 * lane)) & 3);
+            kmer = ((kmer << 2) | code) & mask;
+            seen += 1;
+            lane += 1;
+        }
+        if seen == k {
+            let mult = table.multiplicity(kmer);
+            if mult > 0 {
+                hits.push((0, mult as u32));
+            }
+            while lane < 4 && seen < len {
+                let code = u64::from((byte >> (2 * lane)) & 3);
+                kmer = ((kmer << 2) | code) & mask;
+                seen += 1;
+                let mult = table.multiplicity(kmer);
+                if mult > 0 {
+                    hits.push(((seen - k) as u32, mult as u32));
+                }
+                lane += 1;
+            }
+        }
+        byte_idx += 1;
+    }
+    if byte_idx < full {
+        for &byte in &packed[byte_idx..full] {
+            for shift in [0u8, 2, 4, 6] {
+                let code = u64::from((byte >> shift) & 3);
+                kmer = ((kmer << 2) | code) & mask;
+                seen += 1;
+                let mult = table.multiplicity(kmer);
+                if mult > 0 {
+                    hits.push(((seen - k) as u32, mult as u32));
+                }
+            }
+        }
+    }
+    if seen < len {
+        let byte = packed[full];
+        for lane in 0..(len - seen) {
+            let code = u64::from((byte >> (2 * lane)) & 3);
+            kmer = ((kmer << 2) | code) & mask;
+            seen += 1;
+            let mult = table.multiplicity(kmer);
+            if mult > 0 {
+                hits.push(((seen - k) as u32, mult as u32));
+            }
+        }
+    }
+    hits
+}
+
+#[inline(always)]
+fn tile_low_hit(low: &QueryTable, counts: u32, kmer: u64, k: usize) -> bool {
+    let held = || low.has_kmer(kmer) || low.has_kmer(crate::seeds::reverse_code(kmer, k));
+    match low.below.as_ref() {
+        // Check both strand count orders to stay sound across 1-ULP entropy boundary rounding.
+        Some(limit) => {
+            (limit.below_limit(counts) || limit.below_limit(counts.swap_bytes())) && held()
+        }
+        None => held(),
+    }
+}
+
+#[inline(always)]
+fn visit_packed_tile(packed: &[u8], len: usize, mut visit: impl FnMut(u64)) {
+    let full = len / 4;
+    for &byte in &packed[..full] {
+        visit(u64::from(byte & 3));
+        visit(u64::from((byte >> 2) & 3));
+        visit(u64::from((byte >> 4) & 3));
+        visit(u64::from((byte >> 6) & 3));
+    }
+    let tail = len % 4;
+    if tail > 0 {
+        let byte = packed[full];
+        for lane in 0..tail {
+            visit(u64::from((byte >> (2 * lane)) & 3));
+        }
+    }
+}
+
+fn scan_tile_both(
+    table: &QueryTable,
+    low: &QueryTable,
+    packed: &[u8],
+    len: usize,
+    k: usize,
+) -> (Vec<(u32, u32)>, Vec<u32>) {
+    let (mut hits, mut low_hits) = (Vec::new(), Vec::new());
+    if len < k {
+        return (hits, low_hits);
+    }
+    let (mask, shift) = ((1u64 << (2 * k)) - 1, 2 * (k - 1));
+    let (mut kmer, mut counts, mut seen) = (0u64, k as u32, 0usize);
+    visit_packed_tile(packed, len, |code| {
+        counts = counts.wrapping_add(BASE_STEP[((code << 2) | (kmer >> shift)) as usize]);
+        kmer = ((kmer << 2) | code) & mask;
+        seen += 1;
+        if seen >= k {
+            let pos = (seen - k) as u32;
+            let mult = table.multiplicity(kmer);
+            if mult > 0 {
+                hits.push((pos, mult as u32));
+            }
+            if tile_low_hit(low, counts, kmer, k) {
+                low_hits.push(pos);
+            }
+        }
+    });
+    (hits, low_hits)
+}
+
+fn scan_tile_low(low: &QueryTable, packed: &[u8], len: usize, k: usize) -> Vec<u32> {
+    let mut low_hits = Vec::new();
+    if len < k {
+        return low_hits;
+    }
+    let (mask, shift) = ((1u64 << (2 * k)) - 1, 2 * (k - 1));
+    let (mut kmer, mut counts, mut seen) = (0u64, k as u32, 0usize);
+    visit_packed_tile(packed, len, |code| {
+        counts = counts.wrapping_add(BASE_STEP[((code << 2) | (kmer >> shift)) as usize]);
+        kmer = ((kmer << 2) | code) & mask;
+        seen += 1;
+        if seen >= k && tile_low_hit(low, counts, kmer, k) {
+            low_hits.push((seen - k) as u32);
+        }
+    });
+    low_hits
+}
+
+/// The anchors of an ASCII `window` that provably gives no chain in `chains_with_anchors` and no
+/// dense walk of `table` or `low`; `None` when not proven.
+pub(crate) fn ascii_empty(
+    table: &QueryTable,
+    low: Option<&QueryTable>,
+    window: &[u8],
+    dense_bytes: usize,
+    max_examined: u64,
+) -> Option<usize> {
+    if table.circular()
+        || table.is_periodic()
+        || u32::try_from(window.len()).is_err()
+        || (low.is_some() && window.len() > dense_bytes)
+        || !empty_fits(table, max_examined, 0)
+    {
+        return None;
+    }
+    let a = usize::from(table.anchors().a);
+    let stride = usize::from(table.anchors().stride);
+    let mask = (1u64 << (2 * a)) - 1;
+    let mut count = 0usize;
+    let mut run_start = 0usize;
+    while run_start < window.len() {
+        let rel_end = crate::seeds::find_non_acgt(&window[run_start..]);
+        let run_end = run_start + rel_end;
+        if rel_end >= a {
+            let first = (run_start + stride - 1) & !(stride - 1);
+            let last = run_end - a;
+            if first <= last {
+                let mut kmer = 0u64;
+                for &base in &window[first..first + a] {
+                    kmer = (kmer << 2) | clean_base_code(base);
+                }
+                let more = table.multiplicity(kmer);
+                if more > 0 {
+                    count = count.saturating_add(more);
+                    if !empty_fits(table, max_examined, count) {
+                        return None;
+                    }
+                }
+                let mut pos = first;
+                if stride == 4 {
+                    let tail = &window[first + a..last + a];
+                    let (pairs, rest) = tail.as_chunks::<8>();
+                    for &pair in pairs {
+                        let shifted = (u64::from_le_bytes(pair) >> 1) & 0x0303_0303_0303_0303;
+                        let codes = shifted ^ ((shifted >> 1) & 0x0101_0101_0101_0101);
+                        let packed = codes.wrapping_mul(0x4010_0401);
+                        kmer = ((kmer << 8) | ((packed >> 24) & 255)) & mask;
+                        let m0 = table.multiplicity(kmer);
+                        if m0 > 0 {
+                            count = count.saturating_add(m0);
+                            if !empty_fits(table, max_examined, count) {
+                                return None;
+                            }
+                        }
+                        kmer = ((kmer << 8) | (packed >> 56)) & mask;
+                        let m1 = table.multiplicity(kmer);
+                        if m1 > 0 {
+                            count = count.saturating_add(m1);
+                            if !empty_fits(table, max_examined, count) {
+                                return None;
+                            }
+                        }
+                    }
+                    if let Some(&chunk) = rest.first_chunk::<4>() {
+                        let shifted = (u32::from_le_bytes(chunk) >> 1) & 0x0303_0303;
+                        let codes = shifted ^ ((shifted >> 1) & 0x0101_0101);
+                        let packed = u64::from(codes.wrapping_mul(0x4010_0401) >> 24);
+                        kmer = ((kmer << 8) | packed) & mask;
+                        let more = table.multiplicity(kmer);
+                        if more > 0 {
+                            count = count.saturating_add(more);
+                            if !empty_fits(table, max_examined, count) {
+                                return None;
+                            }
+                        }
+                    }
+                } else if stride < a {
+                    while pos + stride <= last {
+                        for &base in &window[pos + a..pos + a + stride] {
+                            kmer = (kmer << 2) | clean_base_code(base);
+                        }
+                        kmer &= mask;
+                        pos += stride;
+                        let more = table.multiplicity(kmer);
+                        if more > 0 {
+                            count = count.saturating_add(more);
+                            if !empty_fits(table, max_examined, count) {
+                                return None;
+                            }
+                        }
+                    }
+                } else {
+                    pos += stride;
+                    while pos <= last {
+                        kmer = 0;
+                        for &base in &window[pos..pos + a] {
+                            kmer = (kmer << 2) | clean_base_code(base);
+                        }
+                        let more = table.multiplicity(kmer);
+                        if more > 0 {
+                            count = count.saturating_add(more);
+                            if !empty_fits(table, max_examined, count) {
+                                return None;
+                            }
+                        }
+                        pos += stride;
+                    }
+                }
+            }
+        }
+        run_start = run_end + 1;
+    }
+    low.is_none_or(|low| ascii_low_free(low, window))
+        .then_some(count)
+}
+
+/// Whether no valid k-mer of ASCII `window` can start a dense walk in `low`.
+fn ascii_low_free(low: &QueryTable, window: &[u8]) -> bool {
+    let a = usize::from(low.anchors().a);
+    if window.len() < a {
+        return true;
+    }
+    let (mask, shift) = ((1u64 << (2 * a)) - 1, 2 * (a - 1));
+    let held = |kmer: u64| low.has_kmer(kmer) || low.has_kmer(crate::seeds::reverse_code(kmer, a));
+    let mut run_start = 0usize;
+    while run_start < window.len() {
+        let rel_end = crate::seeds::find_non_acgt(&window[run_start..]);
+        let run_end = run_start + rel_end;
+        if rel_end >= a {
+            let (mut kmer, mut counts) = (0u64, a as u32);
+            for (idx, &base) in window[run_start..run_end].iter().enumerate() {
+                let code = clean_base_code(base);
+                counts = counts.wrapping_add(BASE_STEP[((code << 2) | (kmer >> shift)) as usize]);
+                kmer = ((kmer << 2) | code) & mask;
+                if idx + 1 >= a {
+                    let hit = match low.below.as_ref() {
+                        Some(limit) => limit.below_limit(counts) && held(kmer),
+                        None => held(kmer),
+                    };
+                    if hit {
+                        return false;
+                    }
+                }
+            }
+        }
+        run_start = run_end + 1;
+    }
+    true
 }
 
 /// Forward window positions `start..end` covered by the anchors of a chain.
