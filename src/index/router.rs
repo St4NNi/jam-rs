@@ -11,8 +11,8 @@ use crate::seeds::base_code;
 use crate::storage::lock;
 use rayon::prelude::*;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
-use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::collections::{BinaryHeap, VecDeque};
+use std::io::{BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -22,31 +22,37 @@ use std::sync::Mutex;
 pub(crate) const MIN_CONTIG: u64 = 256;
 /// Contigs longer than this stay in their sample, so a pack holds many of them.
 pub(crate) const MAX_CONTIG: u64 = 4_000_000;
-/// Bases of one key, a canonical 25-mer: large enough to avoid chance collisions across tens
-/// of gigabases of metagenome contigs while keeping short-contig containment recall high.
-const KEY_BASES: u32 = 25;
-/// Mixed values below this, one in 256, are the keys of a contig (FracMinHash): a short contig
-/// and a long one that holds it keep the same keys of their shared stretch.
-const KEY_LIMIT: u64 = 1 << 56;
+/// Bases of one key, a canonical 21-mer: keeps chance collisions negligible while raising 95%
+/// ANI containment recall on 300-600 bp metagenome contigs.
+const KEY_BASES: u32 = 21;
+/// Mixed values below this, one in 128, are the FracMinHash keys of a contig.
+const KEY_LIMIT: u64 = 1 << 57;
+/// Window of consecutive k-mers whose minimum bridges dry gaps with no key below `KEY_LIMIT`,
+/// ensuring any clean contig >= 256 bp shares a key with every longer contig containing it.
+const DRY_WINDOW: usize = 224;
 /// Contigs shorter than this keep three keys at least, longer ones eight, topped up with their
-/// smallest values past `KEY_LIMIT`: each contig keeps its former bottom sketch, so two copies
-/// of one span share a key as often as before.
+/// smallest values past `KEY_LIMIT` when a contig is shorter than `DRY_WINDOW` due to N runs.
 const SHORT_CONTIG: u64 = 1_024;
 const SHORT_FLOOR: usize = 3;
 const LONG_FLOOR: usize = 8;
-/// Bytes of postings or votes sorted in memory before they go to disk as one run: two buffers
-/// with the sort scratch keep routing within 512 MiB.
+/// Bytes of postings or votes sorted in memory across all buckets before spilling to disk.
 const RUN_BYTES: usize = 128 << 20;
-/// Postings a thread gathers before it adds them to the shared run.
-const LOCAL_RECORDS: usize = 1 << 16;
-/// Owners of one key at most: keys of more vote for nothing, so no key costs more than linear
-/// work, and the routing counts them as hot keys.
+/// Fixed hash buckets for parallel posting merge, voting, and election; deterministic across
+/// thread counts.
+const BUCKETS: usize = 16;
+/// Postings a thread gathers per bucket before handing them to the shared bucket run.
+const LOCAL_RECORDS: usize = 4_096;
+/// Telemetry threshold for hot keys; keys past this are partitioned into strata instead of
+/// dropped so abundant gut species and mobile elements still co-pack.
 const HOT_OWNERS: usize = 4_096;
+/// Owners kept per key at most to bound single-key memory while covering ubiquitous species.
+const MAX_KEY_OWNERS: usize = 262_144;
+/// Strata at most that a hot key partitions its followers across.
+const MAX_STRATA: usize = 32;
 /// Weight of each vote of a key of two owners; keys of more owners or copies weigh less.
 const FULL_WEIGHT: u64 = 1 << 16;
-/// Weight that a leader needs: one key of `HOT_OWNERS` owners in one copy each, so a conserved
-/// single-copy key still leads, while keys repeated in samples need several.
-const MIN_SUPPORT: u64 = weight(HOT_OWNERS, 1);
+/// Weight that a leader needs: one conserved single-copy key of `PACK_SLOTS` owners still leads.
+const MIN_SUPPORT: u64 = weight(PACK_SLOTS, 1);
 /// Bit layout of a vote record's second word: 24-bit shared-key count above 40-bit IDF weight.
 const COUNT_SHIFT: u32 = 40;
 const WEIGHT_MASK: u64 = (1u64 << COUNT_SHIFT) - 1;
@@ -56,10 +62,9 @@ const KEY_MAX: u64 = (1u64 << (64 - COUNT_SHIFT)) - 1;
 const MERGE_RUNS: usize = 64;
 /// Steps at most from a follower up its chain of leaders.
 const MAX_HOPS: usize = 16;
-/// Slots and bases of one slot pack at most; a placement names slots below 8,192. More slots
-/// would make each pack directory, which a cold read takes whole, larger.
-pub(crate) const PACK_SLOTS: usize = 4_096;
-pub(crate) const PACK_BASES: u64 = 32_000_000;
+/// Slots and bases of one slot pack at most; a placement names up to 32,768 slots.
+pub(crate) const PACK_SLOTS: usize = 32_768;
+pub(crate) const PACK_BASES: u64 = 128_000_000;
 /// The caps of every slot pack of a build.
 pub(crate) const PACK_CAPS: PackCaps = PackCaps {
     slots: PACK_SLOTS,
@@ -249,34 +254,58 @@ fn route_unit(
     let starts: Vec<u64> = (routes.starts[unit.start..=unit.end].iter())
         .map(|&start| start - base)
         .collect();
-    let limit = RUN_BYTES / 16;
-    let keys = Runs::new(directory.path().join("keys"), limit, false);
+    let limit = (RUN_BYTES / 16 / BUCKETS).max(1_024);
+    let key_buckets: Vec<Mutex<Runs>> = (0..BUCKETS)
+        .map(|b| {
+            Mutex::new(Runs::new(
+                directory.path().join(format!("keys_{b}")),
+                limit,
+                false,
+            ))
+        })
+        .collect();
     let sketched = (unit.clone(), &starts[..], &extents[unit.clone()]);
-    let (postings, lengths) = sketch_samples(samples, sketched, k, keys, &mut routes.counts)?;
+    let (postings, lengths) =
+        sketch_samples(samples, sketched, k, key_buckets, &mut routes.counts)?;
     let length = |ordinal: u32| lengths[ordinal as usize];
-    let mut votes = Runs::new(directory.path().join("votes"), limit, true);
-    let mut owners: Vec<u32> = Vec::with_capacity(HOT_OWNERS);
-    let (mut current, mut count) = (None, 0);
-    for posting in postings.merge()? {
-        let [key, ordinal] = posting?;
-        if current != Some(key) {
-            let ballot = (&owners[..], count, &starts[..]);
-            vote(ballot, &length, &mut votes, &mut routes.counts)?;
-            (current, count) = (Some(key), 0);
-            owners.clear();
-        }
-        count += 1;
-        if owners.len() < HOT_OWNERS {
-            owners.push(ordinal as u32);
-        }
+    let vote_buckets: Vec<Mutex<Runs>> = (0..BUCKETS)
+        .map(|b| {
+            Mutex::new(Runs::new(
+                directory.path().join(format!("votes_{b}")),
+                limit,
+                true,
+            ))
+        })
+        .collect();
+    let vote_counts = postings
+        .into_par_iter()
+        .map(|bucket| vote_bucket(bucket, &starts, &length, &vote_buckets))
+        .collect::<Result<Vec<_>, IndexError>>()?;
+    for count in vote_counts {
+        routes.counts.hot_keys += count.hot_keys;
+        routes.counts.votes += count.votes;
     }
-    vote(
-        (&owners[..], count, &starts[..]),
-        &length,
-        &mut votes,
-        &mut routes.counts,
-    )?;
-    let (leaders, links) = elect(votes, &length, &mut routes.counts)?;
+    let vote_runs: Vec<Runs> = vote_buckets
+        .into_iter()
+        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+        .collect();
+    let elected = vote_runs
+        .into_par_iter()
+        .map(|bucket| {
+            let mut local = RouteCounts::default();
+            let pair = elect(bucket, &length, &mut local)?;
+            Ok((pair, local))
+        })
+        .collect::<Result<Vec<_>, IndexError>>()?;
+    let (mut leaders, mut links) = (Vec::new(), Vec::new());
+    for ((part_leaders, part_links), local) in elected {
+        leaders.extend(part_leaders);
+        links.extend(part_links);
+        routes.counts.followers += local.followers;
+        routes.counts.weak += local.weak;
+    }
+    leaders.sort_unstable();
+    links.sort_unstable();
     drop(directory);
     let (members, bounds) = flattened_groups(leaders, links, &length, &mut routes.counts);
     let offset = routes.members.len();
@@ -330,24 +359,91 @@ pub(crate) fn pack_groups(routes: &Routes, caps: PackCaps) -> Vec<Vec<Owner>> {
     packs
 }
 
-/// Sketches every contig of the samples of `unit` in parallel into the runs `postings`, each
+/// Merges one posting bucket and pushes its votes into follower-partitioned vote buckets.
+fn vote_bucket(
+    postings: Runs,
+    starts: &[u64],
+    length: &(impl Fn(u32) -> u32 + Sync),
+    vote_buckets: &[Mutex<Runs>],
+) -> Result<RouteCounts, IndexError> {
+    let mut counts = RouteCounts::default();
+    let mut owners: Vec<u32> = Vec::with_capacity(HOT_OWNERS);
+    let mut local: [Vec<[u64; 2]>; BUCKETS] = std::array::from_fn(|_| Vec::new());
+    let (mut current, mut count) = (None, 0usize);
+    let flush_local =
+        |local: &mut [Vec<[u64; 2]>; BUCKETS], force: bool| -> Result<(), IndexError> {
+            for (b, buf) in local.iter_mut().enumerate() {
+                if !buf.is_empty() && (force || buf.len() >= LOCAL_RECORDS) {
+                    extend_unlocked(&vote_buckets[b], buf)?;
+                }
+            }
+            Ok(())
+        };
+    for posting in postings.merge()? {
+        let [key, ordinal] = posting?;
+        if current != Some(key) {
+            emit_votes(
+                (&owners[..], count, starts),
+                length,
+                &mut local,
+                &mut counts,
+            );
+            flush_local(&mut local, false)?;
+            (current, count) = (Some(key), 0);
+            owners.clear();
+        }
+        count += 1;
+        if owners.len() < MAX_KEY_OWNERS {
+            owners.push(ordinal as u32);
+        }
+    }
+    emit_votes(
+        (&owners[..], count, starts),
+        length,
+        &mut local,
+        &mut counts,
+    );
+    flush_local(&mut local, true)?;
+    Ok(counts)
+}
+
+/// Appends `records` into `shared`, sorting and writing any full run outside the mutex.
+fn extend_unlocked(shared: &Mutex<Runs>, records: &mut Vec<[u64; 2]>) -> Result<(), IndexError> {
+    let spilled = {
+        let mut runs = lock(shared);
+        runs.buffer.append(records);
+        runs.take_full()
+    };
+    if let Some((path, buf, coalesce)) = spilled {
+        let kept = write_run(&path, buf, coalesce)?;
+        let mut runs = lock(shared);
+        if let Some(remaining) = kept {
+            runs.buffer.extend(remaining);
+        } else {
+            runs.files.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// Sketches every contig of the samples of `unit` in parallel into `BUCKETS` posting runs, each
 /// numbered from its sample's place in `starts`, and gives these with the bases of every contig.
 fn sketch_samples(
     samples: &impl Samples,
     (unit, starts, extents): (Range<usize>, &[u64], &[Extent]),
     k: u32,
-    postings: Runs,
+    buckets: Vec<Mutex<Runs>>,
     counts: &mut RouteCounts,
-) -> Result<(Runs, Vec<u32>), IndexError> {
-    let shared = Mutex::new(postings);
+) -> Result<(Vec<Runs>, Vec<u32>), IndexError> {
     let first = unit.start;
     let sketched = unit
         .into_par_iter()
         .map(|sample| {
             let start = starts[sample - first];
             let (mut lengths, mut bases, mut count) = (Vec::new(), 0u64, 0u64);
-            let mut local = Vec::with_capacity(LOCAL_RECORDS);
+            let mut local: [Vec<[u64; 2]>; BUCKETS] = std::array::from_fn(|_| Vec::new());
             let mut keys = Vec::new();
+            let mut deque = VecDeque::with_capacity(DRY_WINDOW + 1);
             samples.with_contigs(sample, &mut |contig, sequence| {
                 lengths.push(u32::try_from(sequence.len()).unwrap_or(u32::MAX));
                 let length = sequence.len() as u64;
@@ -358,17 +454,24 @@ fn sketch_samples(
                     } else {
                         LONG_FLOOR
                     };
-                    sampled_keys(sequence, k, floor, &mut keys);
+                    fill_keys(sequence, k, floor, &mut keys, &mut deque);
                     let ordinal = start + contig as u64;
-                    local.extend(keys.iter().map(|&key| [key, ordinal]));
+                    for &key in &keys {
+                        let b = (key as usize) & (BUCKETS - 1);
+                        local[b].push([key, ordinal]);
+                        if local[b].len() >= LOCAL_RECORDS {
+                            extend_unlocked(&buckets[b], &mut local[b])?;
+                        }
+                    }
                     count += keys.len() as u64;
-                }
-                if local.len() >= LOCAL_RECORDS {
-                    lock(&shared).extend(&mut local)?;
                 }
                 Ok(())
             })?;
-            lock(&shared).extend(&mut local)?;
+            for (b, buf) in local.iter_mut().enumerate() {
+                if !buf.is_empty() {
+                    extend_unlocked(&buckets[b], buf)?;
+                }
+            }
             let extent = Extent {
                 contigs: lengths.len() as u64,
                 bases,
@@ -385,22 +488,41 @@ fn sketch_samples(
         counts.postings += count;
     }
     counts.contigs += lengths.len() as u64;
-    let postings = shared.into_inner().unwrap_or_else(|e| e.into_inner());
+    let postings = buckets
+        .into_iter()
+        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+        .collect();
     Ok((postings, lengths))
 }
 
-/// Fills `keys` with the distinct mixed values below `KEY_LIMIT` of the canonical `k`-mers of
-/// `bases`, sorted, then with their smallest other values until it holds `floor`. K-mers with a
-/// byte other than A, C, G or T have no value; a sequence without a clean k-mer has no key.
+/// Fills `keys` with the distinct canonical `k`-mer FracMinHash keys below `KEY_LIMIT` plus dry
+/// `DRY_WINDOW`-minimizers, sorted, topping up to `floor` only for shorter N-fragmented contigs.
+#[cfg(test)]
 fn sampled_keys(bases: &[u8], k: u32, floor: usize, keys: &mut Vec<u64>) {
+    let mut deque = VecDeque::with_capacity(DRY_WINDOW + 1);
+    fill_keys(bases, k, floor, keys, &mut deque);
+}
+
+fn fill_keys(
+    bases: &[u8],
+    k: u32,
+    floor: usize,
+    keys: &mut Vec<u64>,
+    deque: &mut VecDeque<(usize, u64)>,
+) {
     keys.clear();
+    deque.clear();
     let mask = (1u64 << (2 * k)) - 1;
     let mut spare = [u64::MAX; LONG_FLOOR];
     let floor = floor.clamp(1, LONG_FLOOR);
     let (mut forward, mut reverse, mut valid) = (0u64, 0u64, 0u32);
+    let (mut run_pos, mut last_dry) = (0usize, u64::MAX);
     for &byte in bases {
         let Some(code) = base_code(byte) else {
             valid = 0;
+            run_pos = 0;
+            last_dry = u64::MAX;
+            deque.clear();
             continue;
         };
         let code = u64::from(code);
@@ -411,23 +533,47 @@ fn sampled_keys(bases: &[u8], k: u32, floor: usize, keys: &mut Vec<u64>) {
             continue;
         }
         let key = mix(forward.min(reverse));
+        while deque.back().is_some_and(|&(_, h)| h >= key) {
+            deque.pop_back();
+        }
+        deque.push_back((run_pos, key));
+        while deque
+            .front()
+            .is_some_and(|&(p, _)| p + DRY_WINDOW <= run_pos)
+        {
+            deque.pop_front();
+        }
         if key < KEY_LIMIT {
             keys.push(key);
-        } else if key < spare[floor - 1] && !spare[..floor].contains(&key) {
-            let at = spare[..floor].partition_point(|&k| k < key);
-            spare.copy_within(at..floor - 1, at + 1);
-            spare[at] = key;
+        } else {
+            if key < spare[floor - 1] && !spare[..floor].contains(&key) {
+                let at = spare[..floor].partition_point(|&k| k < key);
+                spare.copy_within(at..floor - 1, at + 1);
+                spare[at] = key;
+            }
+            if run_pos + 1 >= DRY_WINDOW
+                && let Some(&(_, min_h)) = deque.front()
+                && min_h >= KEY_LIMIT
+                && min_h != last_dry
+            {
+                keys.push(min_h);
+                last_dry = min_h;
+            }
         }
+        run_pos += 1;
     }
     keys.sort_unstable();
     keys.dedup();
-    let wanted = floor.saturating_sub(keys.len());
-    keys.extend(
-        spare
-            .into_iter()
-            .take(wanted)
-            .filter(|&key| key != u64::MAX),
-    );
+    let existing = keys.len();
+    for key in spare.into_iter().filter(|&key| key != u64::MAX) {
+        if keys.len() >= floor {
+            break;
+        }
+        if keys[..existing].binary_search(&key).is_err() {
+            keys.push(key);
+        }
+    }
+    keys.sort_unstable();
 }
 
 /// A strong 64-bit mix of a k-mer, so the keys are a fair sample.
@@ -479,20 +625,52 @@ const fn add_votes(one: u64, other: u64) -> u64 {
     )
 }
 
-/// Adds the votes of the `owners` of one key, sorted, of `count` owners in all: each votes for
-/// the longest of them, the lowest on ties, when they come from two samples at least of
-/// `starts`, are at most `HOT_OWNERS` and their weight is not zero.
+/// Emits votes for one key's `owners` (sorted, `count` total) into `emit`. Hot keys past
+/// `PACK_SLOTS` partition followers deterministically across top longest leaders instead of
+/// dropping; intra-sample duplicates vote with copy downweighting.
+fn emit_votes(
+    (owners, count, starts): (&[u32], usize, &[u64]),
+    length: &impl Fn(u32) -> u32,
+    local: &mut [Vec<[u64; 2]>; BUCKETS],
+    counts: &mut RouteCounts,
+) {
+    vote_each((owners, count, starts), length, counts, |pair, word| {
+        let b = ((pair >> 32) as usize) & (BUCKETS - 1);
+        local[b].push([pair, word]);
+    });
+}
+
+#[cfg(test)]
 fn vote(
     (owners, count, starts): (&[u32], usize, &[u64]),
     length: &impl Fn(u32) -> u32,
     votes: &mut Runs,
     counts: &mut RouteCounts,
 ) -> Result<(), IndexError> {
+    let mut err = None;
+    vote_each((owners, count, starts), length, counts, |pair, word| {
+        if err.is_none()
+            && let Err(e) = votes.push([pair, word])
+        {
+            err = Some(e);
+        }
+    });
+    err.map_or(Ok(()), Err)
+}
+
+fn vote_each(
+    (owners, count, starts): (&[u32], usize, &[u64]),
+    length: &impl Fn(u32) -> u32,
+    counts: &mut RouteCounts,
+    mut emit: impl FnMut(u64, u64),
+) {
     if count > HOT_OWNERS {
         counts.hot_keys += 1;
-        return Ok(());
     }
-    let (mut samples, mut copies, mut run, mut end) = (0, 0, 0, 0);
+    if count < 2 || owners.len() < 2 {
+        return;
+    }
+    let (mut samples, mut copies, mut run, mut end) = (0usize, 0usize, 0usize, 0u64);
     for &ordinal in owners {
         let ordinal = u64::from(ordinal);
         if samples == 0 || ordinal >= end {
@@ -503,18 +681,40 @@ fn vote(
         copies = copies.max(run);
     }
     let weight = weight(count, copies);
-    if count < 2 || samples < 2 || weight == 0 {
-        return Ok(());
+    if weight == 0 {
+        return;
     }
-    let leader = (owners.iter().copied())
-        .max_by_key(|&ordinal| (length(ordinal), Reverse(ordinal)))
-        .unwrap_or_default();
     let encoded = vote_word(1, weight);
-    for &ordinal in owners.iter().filter(|&&ordinal| ordinal != leader) {
-        votes.push([u64::from(ordinal) << 32 | u64::from(leader), encoded])?;
+    if owners.len() <= PACK_SLOTS {
+        let leader = (owners.iter().copied())
+            .max_by_key(|&ordinal| (length(ordinal), Reverse(ordinal)))
+            .unwrap_or_default();
+        for &ordinal in owners.iter().filter(|&&ordinal| ordinal != leader) {
+            emit(u64::from(ordinal) << 32 | u64::from(leader), encoded);
+            counts.votes += 1;
+        }
+        return;
+    }
+    // Hot key past PACK_SLOTS: pick top `strata` longest leaders and route each sample's
+    // followers to a consistent stratum, preserving strict DAG ordering by (length, Reverse(id)).
+    let strata = owners.len().div_ceil(PACK_SLOTS).min(MAX_STRATA);
+    let mut ranked = owners.to_vec();
+    ranked.select_nth_unstable_by_key(strata - 1, |&o| (Reverse(length(o)), o));
+    let mut top = ranked[..strata].to_vec();
+    top.sort_unstable_by_key(|&o| (Reverse(length(o)), o));
+    let mut sample_idx = 0usize;
+    for &ordinal in owners {
+        let ord_u64 = u64::from(ordinal);
+        while sample_idx + 1 < starts.len() && starts[sample_idx + 1] <= ord_u64 {
+            sample_idx += 1;
+        }
+        if top.contains(&ordinal) {
+            continue;
+        }
+        let leader = top[sample_idx % strata];
+        emit(ord_u64 << 32 | u64::from(leader), encoded);
         counts.votes += 1;
     }
-    Ok(())
 }
 
 /// The leader of each follower with the support of `MIN_SUPPORT` at least, and its second-best
@@ -761,6 +961,7 @@ struct Runs {
     stem: PathBuf,
     limit: usize,
     coalesce: bool,
+    next_id: usize,
     files: Vec<PathBuf>,
     buffer: Vec<[u64; 2]>,
 }
@@ -771,54 +972,50 @@ impl Runs {
             stem,
             limit,
             coalesce,
+            next_id: 0,
             files: Vec::new(),
             buffer: Vec::new(),
         }
     }
 
+    #[cfg(test)]
     fn push(&mut self, record: [u64; 2]) -> Result<(), IndexError> {
         self.buffer.push(record);
         self.flush_full()
     }
 
-    /// Takes the records of `records`, which is left empty.
-    fn extend(&mut self, records: &mut Vec<[u64; 2]>) -> Result<(), IndexError> {
-        self.buffer.append(records);
-        self.flush_full()
+    fn next_path(&mut self) -> PathBuf {
+        let id = self.next_id;
+        self.next_id += 1;
+        PathBuf::from(format!("{}.{id}", self.stem.display()))
+    }
+
+    /// Takes the full buffer and a fresh path so sorting and disk I/O run outside any mutex.
+    fn take_full(&mut self) -> Option<(PathBuf, Vec<[u64; 2]>, bool)> {
+        if self.buffer.len() < self.limit {
+            return None;
+        }
+        let path = self.next_path();
+        let buf = std::mem::take(&mut self.buffer);
+        Some((path, buf, self.coalesce))
     }
 
     /// Sorts the buffer, summing vote words of one first word when the runs coalesce.
     fn settle(&mut self) {
-        self.buffer.sort_unstable();
-        if self.coalesce {
-            self.buffer.dedup_by(|next, kept| {
-                let same = next[0] == kept[0];
-                if same {
-                    kept[1] = add_votes(kept[1], next[1]);
-                }
-                same
-            });
-        }
+        settle_records(&mut self.buffer, self.coalesce);
     }
 
     /// Writes a full buffer as one run; a coalesced buffer that shrank to half stays in memory.
+    #[cfg(test)]
     fn flush_full(&mut self) -> Result<(), IndexError> {
-        if self.buffer.len() < self.limit {
+        let Some((path, buf, coalesce)) = self.take_full() else {
             return Ok(());
+        };
+        if let Some(remaining) = write_run(&path, buf, coalesce)? {
+            self.buffer = remaining;
+        } else {
+            self.files.push(path);
         }
-        self.settle();
-        if self.coalesce && self.buffer.len() <= self.limit / 2 {
-            return Ok(());
-        }
-        let path = PathBuf::from(format!("{}.{}", self.stem.display(), self.files.len()));
-        let mut out =
-            BufWriter::with_capacity(1 << 20, std::fs::File::create_new(&path).at(&path)?);
-        for record in self.buffer.drain(..) {
-            out.write_all(&record[0].to_le_bytes()).at(&path)?;
-            out.write_all(&record[1].to_le_bytes()).at(&path)?;
-        }
-        out.flush().at(&path)?;
-        self.files.push(path);
         Ok(())
     }
 
@@ -833,6 +1030,7 @@ impl Runs {
         let (width, mut pass) = (width.max(2), 0);
         while self.files.len() > width {
             let mut longer = Vec::with_capacity(self.files.len().div_ceil(width));
+            let mut chunk = Vec::with_capacity(64 << 10);
             for (at, group) in self.files.chunks(width).enumerate() {
                 if let [single] = group {
                     longer.push(single.clone());
@@ -841,10 +1039,18 @@ impl Runs {
                 let path = PathBuf::from(format!("{}.{pass}-{at}", self.stem.display()));
                 let file = std::fs::File::create_new(&path).at(&path)?;
                 let mut out = BufWriter::with_capacity(1 << 20, file);
+                chunk.clear();
                 for record in Merged::open(group, Vec::new())? {
                     let record = record?;
-                    out.write_all(&record[0].to_le_bytes()).at(&path)?;
-                    out.write_all(&record[1].to_le_bytes()).at(&path)?;
+                    chunk.extend_from_slice(&record[0].to_le_bytes());
+                    chunk.extend_from_slice(&record[1].to_le_bytes());
+                    if chunk.len() >= 64 << 10 {
+                        out.write_all(&chunk).at(&path)?;
+                        chunk.clear();
+                    }
+                }
+                if !chunk.is_empty() {
+                    out.write_all(&chunk).at(&path)?;
                 }
                 out.flush().at(&path)?;
                 for read in group {
@@ -859,9 +1065,101 @@ impl Runs {
     }
 }
 
+fn settle_records(records: &mut Vec<[u64; 2]>, coalesce: bool) {
+    records.sort_unstable();
+    if coalesce {
+        records.dedup_by(|next, kept| {
+            let same = next[0] == kept[0];
+            if same {
+                kept[1] = add_votes(kept[1], next[1]);
+            }
+            same
+        });
+    }
+}
+
+/// Sorts `records` and writes them to `path` in 64 KiB chunks; returns `Some(records)` without
+/// creating a file when a coalesced run shrank by at least half.
+fn write_run(
+    path: &Path,
+    mut records: Vec<[u64; 2]>,
+    coalesce: bool,
+) -> Result<Option<Vec<[u64; 2]>>, IndexError> {
+    let before = records.len();
+    settle_records(&mut records, coalesce);
+    if coalesce && records.len() <= before / 2 {
+        return Ok(Some(records));
+    }
+    let mut out = BufWriter::with_capacity(1 << 20, std::fs::File::create_new(path).at(path)?);
+    let mut chunk = Vec::with_capacity(64 << 10);
+    for record in records {
+        chunk.extend_from_slice(&record[0].to_le_bytes());
+        chunk.extend_from_slice(&record[1].to_le_bytes());
+        if chunk.len() >= 64 << 10 {
+            out.write_all(&chunk).at(path)?;
+            chunk.clear();
+        }
+    }
+    if !chunk.is_empty() {
+        out.write_all(&chunk).at(path)?;
+    }
+    out.flush().at(path)?;
+    Ok(None)
+}
+
+/// Buffered 64 KiB record reader for one sorted run file.
+struct RunReader {
+    file: std::fs::File,
+    path: PathBuf,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+}
+
+impl RunReader {
+    fn open(path: &Path) -> Result<Self, IndexError> {
+        Ok(Self {
+            file: std::fs::File::open(path).at(path)?,
+            path: path.to_path_buf(),
+            buf: vec![0u8; 64 << 10],
+            pos: 0,
+            len: 0,
+        })
+    }
+
+    fn next_record(&mut self) -> Result<Option<[u64; 2]>, IndexError> {
+        if self.pos + 16 > self.len {
+            let rem = self.len - self.pos;
+            if rem > 0 {
+                self.buf.copy_within(self.pos..self.len, 0);
+            }
+            self.pos = 0;
+            self.len = rem;
+            while self.len < 16 {
+                let n = self.file.read(&mut self.buf[self.len..]).at(&self.path)?;
+                if n == 0 {
+                    return match self.len {
+                        0 => Ok(None),
+                        _ => Err(IndexError::format(format!(
+                            "{}: a run ends inside a record",
+                            self.path.display()
+                        ))),
+                    };
+                }
+                self.len += n;
+            }
+        }
+        let s = &self.buf[self.pos..self.pos + 16];
+        self.pos += 16;
+        let a = u64::from_le_bytes(s[0..8].try_into().unwrap_or_default());
+        let b = u64::from_le_bytes(s[8..16].try_into().unwrap_or_default());
+        Ok(Some([a, b]))
+    }
+}
+
 /// A k-way merge of sorted runs; the source past the files is the run in memory.
 struct Merged {
-    readers: Vec<(BufReader<std::fs::File>, PathBuf)>,
+    readers: Vec<RunReader>,
     memory: std::vec::IntoIter<[u64; 2]>,
     heap: BinaryHeap<Reverse<([u64; 2], usize)>>,
 }
@@ -871,8 +1169,7 @@ impl Merged {
     fn open(files: &[PathBuf], memory: Vec<[u64; 2]>) -> Result<Self, IndexError> {
         let mut readers = Vec::with_capacity(files.len());
         for path in files {
-            let file = std::fs::File::open(path).at(path)?;
-            readers.push((BufReader::with_capacity(64 << 10, file), path.clone()));
+            readers.push(RunReader::open(path)?);
         }
         let mut merged = Self {
             readers,
@@ -888,25 +1185,9 @@ impl Merged {
     }
 
     fn next_of(&mut self, source: usize) -> Result<Option<[u64; 2]>, IndexError> {
-        let Some((reader, path)) = self.readers.get_mut(source) else {
-            return Ok(self.memory.next());
-        };
-        // Only a run that ends between records ends cleanly.
-        if reader.fill_buf().at(path)?.is_empty() {
-            return Ok(None);
-        }
-        let mut bytes = [0u8; 16];
-        match reader.read_exact(&mut bytes) {
-            Ok(()) => {
-                let word = |at: usize| {
-                    u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or_default())
-                };
-                Ok(Some([word(0), word(8)]))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Err(
-                IndexError::format(format!("{}: a run ends inside a record", path.display())),
-            ),
-            Err(error) => Err(error).at(path),
+        match self.readers.get_mut(source) {
+            Some(reader) => reader.next_record(),
+            None => Ok(self.memory.next()),
         }
     }
 }
