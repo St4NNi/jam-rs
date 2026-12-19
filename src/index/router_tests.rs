@@ -190,6 +190,25 @@ fn runs_merge_sorted() {
     assert_eq!(merged, expected);
 }
 
+/// A run that ends inside a record fails the merge instead of ending it early.
+#[test]
+fn cut_runs_fail() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("run");
+    let mut bytes: Vec<u8> = ([1u64, 2, 3, 4].iter())
+        .flat_map(|word| word.to_le_bytes())
+        .collect();
+    std::fs::write(&path, &bytes).unwrap();
+    let merged = Merged::open(std::slice::from_ref(&path), vec![[2, 0]]).unwrap();
+    let whole: Vec<[u64; 2]> = merged.map(Result::unwrap).collect();
+    assert_eq!(whole, [[1, 2], [2, 0], [3, 4]]);
+    bytes.extend_from_slice(&[9; 5]);
+    std::fs::write(&path, &bytes).unwrap();
+    let cut: Vec<_> = Merged::open(&[path], Vec::new()).unwrap().collect();
+    assert!(matches!(cut[0], Ok([1, 2])));
+    assert!(matches!(cut[1..], [Err(IndexError::Format(_))]), "{cut:?}");
+}
+
 /// Shared contigs of three samples group under their longest copy; unique and short contigs,
 /// and copies within one sample alone, stay out.
 #[test]

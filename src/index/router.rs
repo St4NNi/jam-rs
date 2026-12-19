@@ -12,7 +12,7 @@ use crate::storage::lock;
 use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -891,6 +891,10 @@ impl Merged {
         let Some((reader, path)) = self.readers.get_mut(source) else {
             return Ok(self.memory.next());
         };
+        // Only a run that ends between records ends cleanly.
+        if reader.fill_buf().at(path)?.is_empty() {
+            return Ok(None);
+        }
         let mut bytes = [0u8; 16];
         match reader.read_exact(&mut bytes) {
             Ok(()) => {
@@ -899,7 +903,9 @@ impl Merged {
                 };
                 Ok(Some([word(0), word(8)]))
             }
-            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Err(
+                IndexError::format(format!("{}: a run ends inside a record", path.display())),
+            ),
             Err(error) => Err(error).at(path),
         }
     }
