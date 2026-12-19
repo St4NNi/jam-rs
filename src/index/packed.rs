@@ -233,9 +233,12 @@ impl PackedWriter {
         })
     }
 
-    /// Only the base frames of the contigs added, each block with its CRC-32, as a mixed sample
-    /// stores its own contigs after the metadata of all of them.
-    pub(crate) fn into_frames(mut self) -> Vec<u8> {
+    /// Base frames of the contigs added, either Markov-rANS compressed superblocks or raw 4 KiB
+    /// CRC-checked frames; returns `(bytes, compressed)`.
+    pub(crate) fn into_frames(mut self) -> Result<(Vec<u8>, bool), IndexError> {
+        if let Some(comp_bytes) = self.build_compressed()? {
+            return Ok((comp_bytes, true));
+        }
         let data = BLOCK_DATA as usize;
         self.packed
             .resize(self.packed.len().next_multiple_of(data), 0);
@@ -244,7 +247,7 @@ impl PackedWriter {
             frames.extend_from_slice(block);
             frames.extend_from_slice(&crc32fast::hash(block).to_le_bytes());
         }
-        frames
+        Ok((frames, false))
     }
 
     /// Tries Markov-rANS superblock compression on `self.packed`; returns `None` when the entry
@@ -366,6 +369,37 @@ fn unpack_codes_into(packed: &[u8], bases: usize, out: &mut Vec<u8>) {
             out.push((last >> (2 * pos)) & 3);
         }
     }
+}
+
+/// Updates `meta`'s compressed-frame flag, trailing `base_bytes` (when compressed), and CRC-32.
+pub(crate) fn patch_meta_frames(
+    meta: &[u8],
+    compressed: bool,
+    base_bytes: u64,
+) -> Result<Vec<u8>, IndexError> {
+    if meta.len() < HEADER_BYTES as usize {
+        return Err(IndexError::format("packed sequence layout"));
+    }
+    let raw_inline = u32_at(meta, 52).unwrap_or(0);
+    let was_comp = (raw_inline & COMP_FLAG) != 0;
+    let inline_len = raw_inline & !COMP_FLAG;
+    let base_len = if was_comp {
+        meta.len()
+            .checked_sub(8)
+            .ok_or_else(|| IndexError::format("packed sequence layout"))?
+    } else {
+        meta.len()
+    };
+    let mut out = meta[..base_len].to_vec();
+    if compressed {
+        out[52..56].copy_from_slice(&(inline_len | COMP_FLAG).to_le_bytes());
+        out.extend_from_slice(&base_bytes.to_le_bytes());
+    } else {
+        out[52..56].copy_from_slice(&inline_len.to_le_bytes());
+    }
+    let crc = meta_crc(&out);
+    out[48..52].copy_from_slice(&crc.to_le_bytes());
+    Ok(out)
 }
 
 thread_local! {

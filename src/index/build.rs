@@ -15,7 +15,9 @@ use super::manifest::{
 use super::order::{
     ContigMaps, EntryOrder, OrderPlan, Profile, contig_n50, plan_layouts, plan_order,
 };
-use super::packed::{BLOCK_BYTES, PackedSequence, PackedWriter, frame_bytes};
+use super::packed::{
+    BLOCK_BYTES, PackedSequence, PackedWriter, frame_bytes, patch_meta_frames, read_table_header,
+};
 use super::placement::{MAX_PACKS, MAX_SLOTS, Placement, Slot};
 use super::router::{
     ContigVisit, Extent, Owner, PACK_CAPS, PackCaps, RouteCounts, Routes, Samples, owner,
@@ -606,7 +608,7 @@ fn share_contigs(
         ..ShareCounts::default()
     };
     let mut out = vec![false; samples.len()];
-    counts.hopeless = drop_hopeless(&mut routes, &records, &mut out)?;
+    counts.hopeless = drop_hopeless(&mut routes, &pieces, &records, &mut out)?;
     let groups = pack_groups(&routes, caps);
     counts.packs = groups.len() as u64;
     let sources = (&routes, &pieces, dense);
@@ -631,6 +633,7 @@ fn share_contigs(
 /// none is left. Marks them `out` and gives their number.
 fn drop_hopeless(
     routes: &mut Routes,
+    pieces: &Pieces<'_>,
     records: &[&SequenceRecord],
     out: &mut [bool],
 ) -> Result<u64, IndexError> {
@@ -645,7 +648,7 @@ fn drop_hopeless(
             if routed == 0 {
                 continue;
             }
-            let best = own_size(sample, (routed, 1, 1), routes, records[sample])?;
+            let best = own_size(sample, (routed, 1, 1), routes, pieces, records[sample])?;
             if !shrinks(&best, records[sample]) {
                 (out[sample], hopeless, dropped) = (true, true, dropped + 1);
             }
@@ -678,7 +681,7 @@ fn settle_samples(
                 sizes.push(None);
                 continue;
             }
-            let size = mixed_size(sample, placed, routes, records[sample])?;
+            let size = mixed_size(sample, placed, routes, sources.1, records[sample])?;
             if !size
                 .as_ref()
                 .is_some_and(|size| shrinks(size, records[sample]))
@@ -960,6 +963,7 @@ fn mixed_size(
     sample: usize,
     placed: &[(usize, u32, u32)],
     routes: &Routes,
+    pieces: &Pieces<'_>,
     record: &SequenceRecord,
 ) -> Result<Option<MixedSize>, IndexError> {
     let mut packs: Vec<u32> = placed.iter().map(|&(_, pack, _)| pack).collect();
@@ -972,7 +976,7 @@ fn mixed_size(
         .map(|&(contig, ..)| routes.length(owner(sample, contig)))
         .sum();
     let placements = (clustered, placed.len(), packs.len());
-    own_size(sample, placements, routes, record).map(Some)
+    own_size(sample, placements, routes, pieces, record).map(Some)
 }
 
 /// The size of the own region of `sample` with `clustered` bases in `placements` slots of
@@ -981,14 +985,26 @@ fn own_size(
     sample: usize,
     (clustered, placements, packs): (u64, usize, usize),
     routes: &Routes,
+    pieces: &Pieces<'_>,
     record: &SequenceRecord,
 ) -> Result<MixedSize, IndexError> {
     let bases = routes.bases[sample];
     let layout = || IndexError::format("piece layout");
-    let names = (record.bytes.checked_sub(frame_bytes(bases))).ok_or_else(layout)?;
+    let raw = frame_bytes(bases);
+    let stored_bases = pieces.base_bytes(sample)?;
+    let names = (record.bytes.checked_sub(stored_bases)).ok_or_else(layout)?;
     let local = bases.checked_sub(clustered).ok_or_else(layout)?;
+    let local_frames = if stored_bases == raw || bases == 0 {
+        frame_bytes(local)
+    } else if local == 0 {
+        0
+    } else {
+        (stored_bases * local)
+            .div_ceil(bases)
+            .min(frame_bytes(local))
+    };
     let map = Placement::encoded_size(routes.contigs(sample) as usize, placements) as u64;
-    let bytes = frame_bytes(local) + names + map;
+    let bytes = local_frames + names + map;
     Ok(MixedSize { bytes, packs })
 }
 
@@ -1080,7 +1096,8 @@ fn write_mixed(
     packs.sort_unstable();
     packs.dedup();
     let source: Arc<dyn ReadAt> = Arc::new(LocalFile::open(input)?);
-    let table = Arc::new(PackedSequence::read_contig_table(source.as_ref())?);
+    let (table, header_names) = read_table_header(source.as_ref())?;
+    let table = Arc::new(table);
     let mut slots = vec![None; table.contig_count()];
     for &(contig, cluster, slot) in placed {
         let pack = packs.partition_point(|&p| p < cluster) as u32;
@@ -1093,14 +1110,15 @@ fn write_mixed(
     let map = Placement::encode(&lengths, &slots)?;
     let own: Vec<usize> = (0..slots.len()).filter(|&c| slots[c].is_none()).collect();
     let mut writer = PackedWriter::new();
-    let bases_at = record.meta_bytes + frame_bytes(table.bases());
+    let bases_at = record.meta_bytes + header_names.stored_base_bytes(table.bases());
     read_contigs(source.clone(), table, Some(&own), &mut |_, bases| {
         writer.add_contig(b"own", bases)
     })?;
     let local_bases = writer.bases();
-    let frames = writer.into_frames();
+    let (frames, compressed) = writer.into_frames()?;
     let mut meta = vec![0; record.meta_bytes as usize];
     source.read_exact_at(0, &mut meta).at(input)?;
+    let meta = patch_meta_frames(&meta, compressed, frames.len() as u64)?;
     let mut names = vec![0; (source.size() - bases_at) as usize];
     source.read_exact_at(bases_at, &mut names).at(input)?;
     let mut digest = Sha256::new();
@@ -1110,7 +1128,10 @@ fn write_mixed(
         digest.update(part);
     }
     out.flush().at(output)?;
+    let meta_bytes = meta.len() as u64;
     let sequence = SequenceRecord {
+        meta_bytes,
+        offset: meta_bytes,
         bytes: (frames.len() + names.len() + map.len()) as u64,
         sha256: hex::encode(digest.finalize()),
         ..record.clone()
@@ -1129,6 +1150,7 @@ fn write_mixed(
 struct Pieces<'a> {
     paths: &'a [PathBuf],
     tables: Vec<OnceLock<Arc<ContigTable>>>,
+    base_bytes: Vec<AtomicU64>,
     held: AtomicU64,
 }
 
@@ -1137,6 +1159,7 @@ impl<'a> Pieces<'a> {
         Self {
             paths,
             tables: (0..paths.len()).map(|_| OnceLock::new()).collect(),
+            base_bytes: (0..paths.len()).map(|_| AtomicU64::new(u64::MAX)).collect(),
             held: AtomicU64::new(0),
         }
     }
@@ -1147,13 +1170,26 @@ impl<'a> Pieces<'a> {
         if let Some(table) = self.tables[sample].get() {
             return Ok((source, table.clone()));
         }
-        let table = Arc::new(PackedSequence::read_contig_table(source.as_ref())?);
+        let (table, header_names) = read_table_header(source.as_ref())?;
+        let stored = header_names.stored_base_bytes(table.bases());
+        self.base_bytes[sample].store(stored, Ordering::Relaxed);
+        let table = Arc::new(table);
         let bytes = table.memory_bytes() as u64;
         let fits = self.held.fetch_add(bytes, Ordering::Relaxed) + bytes <= TABLE_BYTES;
         if !(fits && self.tables[sample].set(table.clone()).is_ok()) {
             self.held.fetch_sub(bytes, Ordering::Relaxed);
         }
         Ok((source, table))
+    }
+
+    /// Stored base-frame bytes of the Pass 1 piece of `sample`.
+    fn base_bytes(&self, sample: usize) -> Result<u64, IndexError> {
+        let cached = self.base_bytes[sample].load(Ordering::Relaxed);
+        if cached != u64::MAX {
+            return Ok(cached);
+        }
+        self.open(sample)?;
+        Ok(self.base_bytes[sample].load(Ordering::Relaxed))
     }
 
     /// Calls `visit(contig, bases)` for the contigs `wanted`, sorted, of the piece of `sample`,

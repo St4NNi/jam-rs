@@ -883,13 +883,26 @@ fn tile_codecs_smallest() {
 
 /// The bases of a borrowed view as ASCII.
 fn view_bases(view: &CleanPackedView<'_>) -> Vec<u8> {
-    let frame = 4 * BLOCK_DATA as usize;
-    (view.first_base_offset..view.first_base_offset + view.len)
-        .map(|at| {
-            let byte = view.chunks[at / frame][(at % frame) / 4];
-            b"ACGT"[usize::from((byte >> (2 * (at % 4))) & 3)]
-        })
-        .collect()
+    let mut out = Vec::with_capacity(view.len);
+    let (mut skip, mut left) = (view.first_base_offset, view.len);
+    for chunk in view.chunks {
+        let held = chunk.len() * 4;
+        if skip >= held {
+            skip -= held;
+            continue;
+        }
+        let take = (held - skip).min(left);
+        for at in skip..skip + take {
+            let byte = chunk[at / 4];
+            out.push(b"ACGT"[usize::from((byte >> (2 * (at % 4))) & 3)]);
+        }
+        skip = 0;
+        left -= take;
+        if left == 0 {
+            break;
+        }
+    }
+    out
 }
 
 /// Windows of every start lane, within one frame, across frames and past the stack limit lend
@@ -1316,4 +1329,93 @@ fn markov_rans_round_trip() {
         "markov rANS: inline {inline_bpb:.3} bits/bp, shared-O5 {shared_bpb:.3} bits/bp, \
          decode {mbps:.1} Mbp/s"
     );
+}
+
+/// Realistic prokaryotic entries use Markov-rANS superblocks in `PackedWriter`, shrink below
+/// 1.75 bits/bp, round-trip across superblock boundaries/runs/cache/batch/names, and catch
+/// damage in metadata, superblock header, or superblock payload.
+#[test]
+fn compressed_frames_round_trip() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("bacteria.packed");
+    let to_ascii =
+        |codes: &[u8]| -> Vec<u8> { codes.iter().map(|&c| b"ACGT"[usize::from(c)]).collect() };
+    let mut c0 = to_ascii(&bacterial_codes(0x101, 70_000));
+    c0[500..540].fill(b'N');
+    c0[65_530..65_542].make_ascii_lowercase();
+    let mut c1 = to_ascii(&bacterial_codes(0x102, 80_000));
+    c1[12_345] = b'r';
+    let c2 = to_ascii(&bacterial_codes(0x103, 1_234));
+    let entries = vec![
+        (b"ctg0".to_vec(), c0),
+        (b"ctg1".to_vec(), c1),
+        (b"ctg2".to_vec(), c2),
+    ];
+    let total_bases: usize = entries.iter().map(|(_, s)| s.len()).sum();
+    let table = write(&path, &entries);
+    let file_bytes = std::fs::read(&path).unwrap();
+    let bpb = file_bytes.len() as f64 * 8.0 / total_bases as f64;
+    assert!(bpb < 1.75, "compressed packed bpb={bpb:.3}");
+
+    // Mapped, unmapped, cached, and batched reads all match exact upper-cased input.
+    let expected: Vec<u8> = entries
+        .iter()
+        .flat_map(|(_, s)| s.to_ascii_uppercase())
+        .collect();
+    let mapped = open(&path, &table);
+    assert!(mapped.check_header().unwrap().base_bytes.is_some());
+    let mut cached = PackedSequence::open(spy(&path), table.clone());
+    let cache = Arc::new(Blocks::new(4 << 20));
+    cached.cache = Some((Arc::downgrade(&cache), 7, 1));
+    let spans = [
+        0..total_bases as u64,
+        0..100,
+        490..560,
+        65_500..65_600,
+        70_000..150_000,
+        131_000..total_bases as u64,
+    ];
+    let mut out = Vec::new();
+    for range in &spans {
+        mapped.read_bases(range.clone(), &mut out).unwrap();
+        assert_eq!(out, expected[range.start as usize..range.end as usize]);
+        cached.read_bases(range.clone(), &mut out).unwrap();
+        assert_eq!(out, expected[range.start as usize..range.end as usize]);
+    }
+    for (idx, (name, seq)) in entries.iter().enumerate() {
+        assert_eq!(mapped.contig_name(idx).unwrap(), *name);
+        mapped.read(idx, 0..seq.len() as u64, &mut out).unwrap();
+        assert_eq!(out, seq.to_ascii_uppercase());
+    }
+    let span = 65_400..65_700;
+    let batch = cached.batch(0, std::iter::once(&span)).unwrap();
+    batch.read(0, span.clone(), &mut out).unwrap();
+    assert_eq!(out, entries[0].1[65_400..65_700].to_ascii_uppercase());
+    // Cached superblocks lend clean views; uncached compressed entries return None.
+    assert!(
+        mapped
+            .visit_clean_packed(1, 0..100, |_| ())
+            .unwrap()
+            .is_none()
+    );
+    let lent = batch
+        .visit_clean_packed(0, 65_400..65_700, |v| view_bases(&v))
+        .unwrap()
+        .unwrap();
+    assert_eq!(lent, entries[0].1[65_400..65_700].to_ascii_uppercase());
+
+    // Damage in superblock header and payload is detected by CRC-32.
+    let bases_at = mapped.check_header().unwrap().frames_at as usize;
+    let mut bad_hdr = file_bytes.clone();
+    bad_hdr[bases_at + 10] ^= 1;
+    assert!(matches!(
+        PackedSequence::open(Arc::new(bad_hdr), table.clone()).read_bases(0..10, &mut out),
+        Err(IndexError::Checksum(_))
+    ));
+    let mut bad_body = file_bytes.clone();
+    *bad_body.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        PackedSequence::open(Arc::new(bad_body), table).read_bases(0..total_bases as u64, &mut out),
+        Err(IndexError::Checksum(_))
+    ));
 }
