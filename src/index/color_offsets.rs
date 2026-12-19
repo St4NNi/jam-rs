@@ -5,6 +5,7 @@
 
 use super::IndexError;
 use super::bits::{BitWriter, bits_needed, read_bits, u64_at};
+use rayon::prelude::*;
 use std::cell::RefCell;
 use std::ops::Range;
 
@@ -12,6 +13,8 @@ use std::ops::Range;
 pub(crate) const COLOR_BLOCK: u64 = 16 << 10;
 /// The zstd level of color set blocks.
 const BLOCK_LEVEL: i32 = 3;
+/// Blocks compressed in parallel per batch (64 x 16 KiB = 1 MiB staging RAM).
+const PACK_BATCH: usize = 64;
 
 thread_local! {
     static INFLATER: RefCell<Option<zstd::bulk::Decompressor<'static>>> = const {
@@ -23,6 +26,8 @@ thread_local! {
 /// as a zstd frame when that saves at least a sixteenth of it, else raw.
 pub(crate) struct BlockPacker {
     block: Vec<u8>,
+    pending: Vec<Vec<u8>>,
+    pool: Vec<Vec<u8>>,
     frame: Vec<u8>,
     compressor: zstd::bulk::Compressor<'static>,
     /// The stored end of each finished block.
@@ -33,6 +38,8 @@ impl BlockPacker {
     pub(crate) fn new() -> Result<Self, IndexError> {
         Ok(Self {
             block: Vec::with_capacity(COLOR_BLOCK as usize),
+            pending: Vec::with_capacity(PACK_BATCH),
+            pool: Vec::with_capacity(PACK_BATCH),
             frame: Vec::with_capacity(COLOR_BLOCK as usize),
             compressor: zstd::bulk::Compressor::new(BLOCK_LEVEL)?,
             ends: Vec::new(),
@@ -50,7 +57,15 @@ impl BlockPacker {
             self.block.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
             if self.block.len() == COLOR_BLOCK as usize {
-                self.flush(&mut emit)?;
+                let next = self
+                    .pool
+                    .pop()
+                    .unwrap_or_else(|| Vec::with_capacity(COLOR_BLOCK as usize));
+                let full = std::mem::replace(&mut self.block, next);
+                self.pending.push(full);
+                if self.pending.len() == PACK_BATCH {
+                    self.flush_batch(&mut emit)?;
+                }
             }
         }
         Ok(())
@@ -62,29 +77,78 @@ impl BlockPacker {
         mut emit: impl FnMut(&[u8]) -> Result<(), IndexError>,
     ) -> Result<Vec<u64>, IndexError> {
         if !self.block.is_empty() {
-            self.flush(&mut emit)?;
+            let tail = std::mem::take(&mut self.block);
+            self.pending.push(tail);
+        }
+        if !self.pending.is_empty() {
+            self.flush_batch(&mut emit)?;
         }
         Ok(self.ends)
     }
 
-    fn flush(
+    fn flush_batch(
         &mut self,
-        mut emit: impl FnMut(&[u8]) -> Result<(), IndexError>,
+        emit: &mut impl FnMut(&[u8]) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
-        let room = self.block.len() * 15 / 16;
-        let packed = self
-            .compressor
-            .compress_to_buffer(&self.block, &mut self.frame)
-            .ok()
-            .filter(|&bytes| bytes <= room);
-        let stored = match packed {
-            Some(bytes) => &self.frame[..bytes],
-            None => &self.block[..],
-        };
-        emit(stored)?;
-        let start = self.ends.last().copied().unwrap_or(0);
-        self.ends.push(start + stored.len() as u64);
-        self.block.clear();
+        if self.pending.len() == 1 {
+            let mut block = self.pending.pop().expect("one pending block");
+            let room = block.len() * 15 / 16;
+            self.frame.clear();
+            self.frame.reserve(block.len());
+            let packed = self
+                .compressor
+                .compress_to_buffer(&block, &mut self.frame)
+                .ok()
+                .filter(|&bytes| bytes <= room);
+            let stored = match packed {
+                Some(bytes) => &self.frame[..bytes],
+                None => &block[..],
+            };
+            emit(stored)?;
+            let start = self.ends.last().copied().unwrap_or(0);
+            self.ends.push(start + stored.len() as u64);
+            block.clear();
+            self.pool.push(block);
+            return Ok(());
+        }
+        // Compress queued blocks in parallel and emit in exact deterministic order.
+        let packed: Vec<Result<Option<Vec<u8>>, IndexError>> = self
+            .pending
+            .par_iter()
+            .map_init(
+                || {
+                    (
+                        zstd::bulk::Compressor::new(BLOCK_LEVEL),
+                        Vec::with_capacity(COLOR_BLOCK as usize),
+                    )
+                },
+                |(comp, frame), block| {
+                    let comp = comp.as_mut().map_err(|err| {
+                        IndexError::Io(std::io::Error::new(err.kind(), err.to_string()))
+                    })?;
+                    let room = block.len() * 15 / 16;
+                    frame.clear();
+                    frame.reserve(block.len());
+                    let kept = comp
+                        .compress_to_buffer(block, frame)
+                        .ok()
+                        .filter(|&bytes| bytes <= room);
+                    Ok(kept.map(|bytes| frame[..bytes].to_vec()))
+                },
+            )
+            .collect();
+        for (mut block, maybe_frame) in self.pending.drain(..).zip(packed) {
+            let maybe_frame = maybe_frame?;
+            let stored = match &maybe_frame {
+                Some(frame) => frame.as_slice(),
+                None => block.as_slice(),
+            };
+            emit(stored)?;
+            let start = self.ends.last().copied().unwrap_or(0);
+            self.ends.push(start + stored.len() as u64);
+            block.clear();
+            self.pool.push(block);
+        }
         Ok(())
     }
 }
