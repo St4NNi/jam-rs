@@ -613,6 +613,7 @@ impl DiagonalIndex {
         let min_contig = i64::from(anchor.contig) - max_gap;
         let mut near = Near {
             heads: [&[]; NEAR_GROUPS],
+            ranges: [(0, 0); NEAR_GROUPS],
             count: 0,
         };
         let mut previous = -1;
@@ -640,6 +641,7 @@ impl DiagonalIndex {
                     let highest_idx = self.order[cut - 1] as usize;
                     if i64::from(anchors[highest_idx].contig) >= min_contig {
                         near.heads[near.count] = &self.order[group_start..cut];
+                        near.ranges[near.count] = (group_start, cut);
                         near.count += 1;
                     }
                 }
@@ -663,6 +665,7 @@ const NEAR_GROUPS: usize = 8;
 /// yielded highest index first.
 struct Near<'a> {
     heads: [&'a [u32]; NEAR_GROUPS],
+    ranges: [(usize, usize); NEAR_GROUPS],
     count: usize,
 }
 
@@ -672,6 +675,15 @@ impl<'a> Near<'a> {
         match self.count {
             0 => Some(&[]),
             1 => Some(self.heads[0]),
+            _ => None,
+        }
+    }
+
+    /// The `(start, end)` range in `DiagonalIndex::order` when at most one group is active.
+    fn single_range(&self) -> Option<(usize, usize)> {
+        match self.count {
+            0 => Some((0, 0)),
+            1 => Some(self.ranges[0]),
             _ => None,
         }
     }
@@ -771,9 +783,16 @@ const DRIFT_COST: i64 = 10;
 #[derive(Clone, Copy)]
 struct Link {
     previous: usize,
+    // Each gain is at most the query step. Both span and score fit the query length.
+    score: u32,
+    span: u32,
+}
+
+/// Compact 16-byte hot fields read on every predecessor check during chaining.
+#[derive(Clone, Copy)]
+struct HotLink {
     contig: u32,
     query: u32,
-    // Each gain is at most the query step. Both span and score fit the query length.
     score: u32,
     span: u32,
 }
@@ -784,15 +803,223 @@ fn chain_links(
     anchors: &[Anchor],
     examined: &mut Examined<'_>,
 ) -> Result<Vec<Link>, AlignmentError> {
+    if table.circular() {
+        chain_links_mode::<true>(table, anchors, examined)
+    } else {
+        chain_links_mode::<false>(table, anchors, examined)
+    }
+}
+
+/// Contiguous SoA arrays aligned to `DiagonalIndex::order` for 8-wide AVX2 predecessor scans.
+#[cfg(target_arch = "x86_64")]
+struct GroupSoa {
+    contigs: Vec<i32>,
+    queries: Vec<i32>,
+    scores: Vec<i32>,
+    slots: Vec<u32>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl GroupSoa {
+    fn new(order: &[u32], anchors: &[Anchor], hot: &[HotLink]) -> Self {
+        let len = anchors.len();
+        let mut contigs = vec![0i32; len];
+        let mut queries = vec![0i32; len];
+        let mut scores = vec![0i32; len];
+        let mut slots = vec![0u32; len];
+        for (slot, &aid) in order.iter().enumerate() {
+            let i = aid as usize;
+            contigs[slot] = anchors[i].contig as i32;
+            queries[slot] = anchors[i].query as i32;
+            if i < hot.len() {
+                scores[slot] = hot[i].score as i32;
+            }
+            slots[i] = slot as u32;
+        }
+        Self {
+            contigs,
+            queries,
+            scores,
+            slots,
+        }
+    }
+}
+
+/// 8-wide AVX2 backward predecessor scan for non-circular chains, exact on score, ties, and count.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn scan_chain_avx2(
+    contigs: &[i32],
+    queries: &[i32],
+    scores: &[i32],
+    order: Option<&[u32]>,
+    (lo, hi): (usize, usize),
+    (contig, query, a, max_gap): (i32, i32, i32, i32),
+) -> (i64, usize, u64) {
+    use std::arch::x86_64::*;
+
+    let (mut best, mut from) = (a, usize::MAX);
+    let (mut eligible, mut scanned) = (0usize, 0u64);
+    let mut pos = hi;
+
+    let v_contig = _mm256_set1_epi32(contig);
+    let v_query = _mm256_set1_epi32(query);
+    let v_max_p1 = _mm256_set1_epi32(max_gap + 1);
+    let v_zero = _mm256_setzero_si256();
+    let v_a = _mm256_set1_epi32(a);
+    let v_251 = _mm256_set1_epi32((DRIFT_BASES * DRIFT_SHARE + 1) as i32);
+    let mut v_best = _mm256_set1_epi32(best);
+    let c_ptr = contigs.as_ptr();
+    let q_ptr = queries.as_ptr();
+    let s_ptr = scores.as_ptr();
+
+    while pos >= lo + 8 {
+        let base = pos - 8;
+        // SAFETY: `lo <= base` and `base + 8 <= hi <= contigs.len() == queries.len() == scores.len()`.
+        let (vc, vq) = unsafe {
+            (
+                _mm256_loadu_si256(c_ptr.add(base).cast()),
+                _mm256_loadu_si256(q_ptr.add(base).cast()),
+            )
+        };
+        let cs = _mm256_sub_epi32(v_contig, vc);
+        let in_gap = _mm256_cmpgt_epi32(v_max_p1, cs);
+        let gap_mask = _mm256_movemask_ps(_mm256_castsi256_ps(in_gap)) as u32;
+        if gap_mask != 0xFF {
+            break;
+        }
+        let qs = _mm256_sub_epi32(v_query, vq);
+        let q_ok = _mm256_and_si256(
+            _mm256_cmpgt_epi32(qs, v_zero),
+            _mm256_cmpgt_epi32(v_max_p1, qs),
+        );
+        let step = _mm256_min_epi32(cs, qs);
+        let drift = _mm256_abs_epi32(_mm256_sub_epi32(cs, qs));
+        let five_d = _mm256_add_epi32(_mm256_slli_epi32::<2>(drift), drift);
+        let drift_ok = _mm256_cmpgt_epi32(_mm256_add_epi32(v_251, step), five_d);
+        let elig_v = _mm256_and_si256(q_ok, drift_ok);
+        let elig_mask = _mm256_movemask_ps(_mm256_castsi256_ps(elig_v)) as u32;
+        let elig_cnt = elig_mask.count_ones() as usize;
+        if eligible + elig_cnt >= LOOKBACK {
+            break;
+        }
+        scanned += 8;
+        eligible += elig_cnt;
+        // SAFETY: same bounds as `vc` and `vq`.
+        let vs = unsafe { _mm256_loadu_si256(s_ptr.add(base).cast()) };
+        let gain = _mm256_add_epi32(vs, _mm256_min_epi32(step, v_a));
+        let beat_v = _mm256_and_si256(elig_v, _mm256_cmpgt_epi32(gain, v_best));
+        let mut beat_mask = _mm256_movemask_ps(_mm256_castsi256_ps(beat_v)) as u32;
+        while beat_mask != 0 {
+            let lane = (31 - beat_mask.leading_zeros()) as usize;
+            beat_mask &= !(1u32 << lane);
+            let at = base + lane;
+            let l_cs = contig - contigs[at];
+            let l_qs = query - queries[at];
+            let l_step = l_cs.min(l_qs);
+            let l_drift = (l_cs - l_qs).abs();
+            let l_gain = scores[at] + l_step.min(a);
+            if l_gain > best {
+                let cost = if l_drift == 0 {
+                    0
+                } else {
+                    l_drift / (DRIFT_COST as i32)
+                        + 1
+                        + (32 - (l_drift as u32).leading_zeros() as i32) / 2
+                };
+                if l_gain - cost > best {
+                    best = l_gain - cost;
+                    from = match order {
+                        Some(ord) => ord[at] as usize,
+                        None => at,
+                    };
+                    v_best = _mm256_set1_epi32(best);
+                }
+            }
+        }
+        pos = base;
+    }
+
+    while pos > lo {
+        pos -= 1;
+        scanned += 1;
+        let l_cs = contig - contigs[pos];
+        if l_cs > max_gap {
+            break;
+        }
+        let l_qs = query - queries[pos];
+        if l_qs <= 0 || l_qs > max_gap {
+            continue;
+        }
+        let l_step = l_cs.min(l_qs);
+        let l_drift = (l_cs - l_qs).abs();
+        if l_drift * (DRIFT_SHARE as i32) > (DRIFT_BASES * DRIFT_SHARE) as i32 + l_step {
+            continue;
+        }
+        eligible += 1;
+        let l_gain = scores[pos] + l_step.min(a);
+        if l_gain > best {
+            let cost = if l_drift == 0 {
+                0
+            } else {
+                l_drift / (DRIFT_COST as i32)
+                    + 1
+                    + (32 - (l_drift as u32).leading_zeros() as i32) / 2
+            };
+            if l_gain - cost > best {
+                best = l_gain - cost;
+                from = match order {
+                    Some(ord) => ord[pos] as usize,
+                    None => pos,
+                };
+            }
+        }
+        if eligible >= LOOKBACK {
+            break;
+        }
+    }
+    (i64::from(best), from, scanned)
+}
+
+fn chain_links_mode<const CIRCULAR: bool>(
+    table: &QueryTable,
+    anchors: &[Anchor],
+    examined: &mut Examined<'_>,
+) -> Result<Vec<Link>, AlignmentError> {
     let a = i64::from(table.anchors().a);
     let max_gap = i64::from(table.chains().max_gap);
     let length = i64::from(table.query_length());
     // A link drifts at most this far from the diagonal, as its query step is at most the gap.
     let band = DRIFT_BASES + max_gap / DRIFT_SHARE;
-    let circular = table.circular();
     let max_span = length - a;
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = !CIRCULAR
+        && is_x86_feature_detected!("avx2")
+        && max_gap <= 100_000_000
+        && a <= 100_000
+        && length <= i64::from(i32::MAX) - 64
+        && anchors.last().is_some_and(|x| x.contig <= i32::MAX as u32)
+        && anchors.iter().all(|x| i64::from(x.query) <= max_span);
     let (mut index, mut tried, mut total) = (None, false, 0u64);
-    let mut links: Vec<Link> = Vec::with_capacity(anchors.len());
+    let mut hot: Vec<HotLink> = Vec::with_capacity(anchors.len());
+    let mut prevs: Vec<usize> = Vec::with_capacity(anchors.len());
+    #[cfg(target_arch = "x86_64")]
+    let (mut s_contigs, mut s_queries, mut s_scores, mut soa): (
+        Vec<i32>,
+        Vec<i32>,
+        Vec<i32>,
+        Option<GroupSoa>,
+    ) = if use_avx2 {
+        (
+            Vec::with_capacity(anchors.len()),
+            Vec::with_capacity(anchors.len()),
+            Vec::with_capacity(anchors.len()),
+            None,
+        )
+    } else {
+        (Vec::new(), Vec::new(), Vec::new(), None)
+    };
     let mut end = 0usize;
     for (current, anchor) in anchors.iter().enumerate() {
         let (mut best, mut from, mut best_span) = (a, usize::MAX, 0);
@@ -809,18 +1036,26 @@ fn chain_links(
         if !tried && index_from(total, anchors.len()) {
             tried = true;
             index = DiagonalIndex::new(table, anchors, examined.window_anchors, band);
+            #[cfg(target_arch = "x86_64")]
+            if use_avx2
+                && let Some(ref idx) = index
+                && anchors.len().saturating_mul(16) <= CHAINING_BYTES / 4
+            {
+                soa = Some(GroupSoa::new(&idx.order, anchors, &hot));
+            }
         }
         let contig = i64::from(anchor.contig);
         let query = i64::from(anchor.query);
+        let hot_slice = hot.as_slice();
         let mut consider = |earlier: usize| {
             scanned += 1;
-            let prior = &links[earlier];
+            let prior = hot_slice[earlier];
             let contig_step = contig - i64::from(prior.contig);
             if contig_step > max_gap {
                 return false;
             }
             let mut query_step = query - i64::from(prior.query);
-            if circular && query_step <= 0 {
+            if CIRCULAR && query_step <= 0 {
                 query_step += length;
             }
             let span = i64::from(prior.span) + query_step;
@@ -850,28 +1085,96 @@ fn chain_links(
         match &mut index {
             Some(index) => {
                 let mut near = index.near(table, anchors, anchor, end, band, max_gap);
-                // One group yields its indices from the last, as a reversed slice does.
+                #[cfg(target_arch = "x86_64")]
+                if let (Some((lo, hi)), Some(soa_ref)) = (near.single_range(), soa.as_ref()) {
+                    // SAFETY: `use_avx2` verified AVX2 support and i32 range bounds.
+                    let (b, f, s) = unsafe {
+                        scan_chain_avx2(
+                            &soa_ref.contigs,
+                            &soa_ref.queries,
+                            &soa_ref.scores,
+                            Some(&index.order),
+                            (lo, hi),
+                            (contig as i32, query as i32, a as i32, max_gap as i32),
+                        )
+                    };
+                    (best, from, scanned) = (b, f, s);
+                    if from != usize::MAX {
+                        best_span =
+                            i64::from(hot[from].span) + (query - i64::from(hot[from].query));
+                    }
+                } else {
+                    match near.single() {
+                        Some(group) => group
+                            .iter()
+                            .rev()
+                            .all(|&earlier| consider(earlier as usize)),
+                        None => near.all(consider),
+                    };
+                }
+                #[cfg(not(target_arch = "x86_64"))]
                 match near.single() {
                     Some(group) => group
                         .iter()
                         .rev()
                         .all(|&earlier| consider(earlier as usize)),
                     None => near.all(consider),
-                }
+                };
             }
-            None => (0..end).rev().all(consider),
-        };
+            None => {
+                #[cfg(target_arch = "x86_64")]
+                if use_avx2 {
+                    // SAFETY: `use_avx2` verified AVX2 support and i32 range bounds.
+                    let (b, f, s) = unsafe {
+                        scan_chain_avx2(
+                            &s_contigs,
+                            &s_queries,
+                            &s_scores,
+                            None,
+                            (0, end),
+                            (contig as i32, query as i32, a as i32, max_gap as i32),
+                        )
+                    };
+                    (best, from, scanned) = (b, f, s);
+                    if from != usize::MAX {
+                        best_span =
+                            i64::from(hot[from].span) + (query - i64::from(hot[from].query));
+                    }
+                } else {
+                    (0..end).rev().all(consider);
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                (0..end).rev().all(consider);
+            }
+        }
         total += scanned;
         examined.add(scanned)?;
-        links.push(Link {
-            previous: from,
+        hot.push(HotLink {
             contig: anchor.contig,
             query: anchor.query,
             score: best as u32,
             span: best_span as u32,
         });
+        prevs.push(from);
+        #[cfg(target_arch = "x86_64")]
+        if use_avx2 {
+            s_contigs.push(anchor.contig as i32);
+            s_queries.push(anchor.query as i32);
+            s_scores.push(best as i32);
+            if let Some(soa_mut) = &mut soa {
+                soa_mut.scores[soa_mut.slots[current] as usize] = best as i32;
+            }
+        }
     }
-    Ok(links)
+    Ok(hot
+        .into_iter()
+        .zip(prevs)
+        .map(|(h, previous)| Link {
+            previous,
+            score: h.score,
+            span: h.span,
+        })
+        .collect())
 }
 
 #[cfg(test)]

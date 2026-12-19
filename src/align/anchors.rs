@@ -1720,17 +1720,21 @@ fn index_pairs(
     let mut links: Vec<(u32, u8, u32)> = Vec::new();
     let mut maximum = 0;
     for chunk in pairs.chunks(32) {
-        let mut hashes = [0; 32];
-        for (hash, pair) in hashes.iter_mut().zip(chunk) {
-            *hash = jamhash_u64(pair.0);
-            prefetch_read(&raw const slots[home_slot(*hash, slots.len())]);
+        let mut hashes = [(0u64, 0u64); 32];
+        for (entry, pair) in hashes.iter_mut().zip(chunk) {
+            let h1 = jamhash_u64(pair.0);
+            let h2 = jamhash_u64(reverse_code(pair.0, usize::from(a)));
+            *entry = (h1, h2);
+            prefetch_read(&raw const slots[home_slot(h1, slots.len())]);
+            prefetch_read(&raw const filter[filter_bit(h1, words) / 64]);
+            prefetch_read(&raw const filter[filter_bit(h2, words) / 64]);
         }
-        for (&hash, &(key, code, position)) in hashes.iter().zip(chunk) {
+        for (&(hash, rev_hash), &(key, code, position)) in hashes.iter().zip(chunk) {
             let at = key_slot(slots, key, hash);
             let slot = &mut slots[at];
             if slot.key == EMPTY {
-                for hash in [hash, jamhash_u64(reverse_code(key, usize::from(a)))] {
-                    let bit = filter_bit(hash, words);
+                for h in [hash, rev_hash] {
+                    let bit = filter_bit(h, words);
                     filter[bit / 64] |= 1 << (bit % 64);
                 }
                 if !palindrome(key) {
