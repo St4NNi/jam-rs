@@ -1625,3 +1625,201 @@ fn chain_links_mode<const CIRCULAR: bool>(
 #[cfg(test)]
 #[path = "chains_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod tile_tests {
+    use super::*;
+    use crate::align::{AnchorConfig, BandConfig};
+    use crate::seeds::reverse_complement;
+    use crate::test_support::{random_bases, rng};
+    use rand::RngExt;
+
+    fn pack_tile(bases: &[u8]) -> Vec<u8> {
+        let mut packed = vec![0u8; bases.len().div_ceil(4)];
+        for (at, &base) in bases.iter().enumerate() {
+            packed[at / 4] |= (clean_base_code(base) as u8) << (2 * (at % 4));
+        }
+        packed
+    }
+
+    fn read_empty(
+        table: &QueryTable,
+        low: Option<&QueryTable>,
+        window: &[u8],
+        (dense, examined): (usize, u64),
+    ) -> Option<usize> {
+        let band = BandConfig::default();
+        let mut scratch = Vec::new();
+        let (found, count) =
+            chains_with_anchors(table, window, &mut scratch, None, dense, examined, &|| {
+                false
+            })
+            .ok()?;
+        let main = found.dense_above.map(|above| (table, above));
+        for (tbl, above) in main.into_iter().chain(low.map(|low| (low, 0))) {
+            let walks = crate::align::dense_walks(tbl, window, above, band, dense).ok()?;
+            if !walks.walks.is_empty() {
+                return None;
+            }
+        }
+        found.chains.is_empty().then_some(count)
+    }
+
+    #[test]
+    fn tile_anchors_exact() {
+        let mut random = rng(0x711e_a4c4);
+        let long = random_bases(&mut random, 1_542);
+        let short = random_bases(&mut random, 300);
+        let runs = [
+            random_bases(&mut random, 600),
+            vec![b'A'; 64],
+            b"AT".repeat(32),
+            random_bases(&mut random, 600),
+        ]
+        .concat();
+        // Odd tile length (not multiple of 4) verifies tail-lane handling too.
+        let mut tile = random_bases(&mut random, 12_003);
+        let planted: [(usize, Vec<u8>); 9] = [
+            (200, long[..300].to_vec()),
+            (2_000, reverse_complement(&long[400..700])),
+            (4_000, long[800..821].to_vec()),
+            (5_000, reverse_complement(&long[900..921])),
+            (6_000, short[50..180].to_vec()),
+            (7_500, vec![b'T'; 80]),
+            (8_500, vec![b'A'; 80]),
+            (9_500, b"TA".repeat(40)),
+            (11_000, runs[580..720].to_vec()),
+        ];
+        for (at, seq) in &planted {
+            tile[*at..*at + seq.len()].copy_from_slice(seq);
+        }
+        let packed = pack_tile(&tile);
+        let mut ranges = Vec::new();
+        for &(point, _) in &planted {
+            for lane in 0..4usize {
+                for length in [15usize, 31, 64, 250, 900] {
+                    let start = point.saturating_sub(lane + 23);
+                    let end = (start + length).min(tile.len());
+                    ranges.push(start..end);
+                }
+            }
+        }
+        for _ in 0..120 {
+            let start = random.random_range(0..tile.len() - 32);
+            let length = random.random_range(16..1_500).min(tile.len() - start);
+            ranges.push(start..start + length);
+        }
+        ranges.push(tile.len() - 31..tile.len());
+        let (dense, examined) = (CHAINING_BYTES, MAX_EXAMINED);
+        let (mut fwd_ok, mut rev_ok) = (0usize, 0usize);
+        for (a, stride) in [(8u8, 1u8), (15, 4), (15, 8), (31, 4), (15, 32)] {
+            let anchors = AnchorConfig {
+                a,
+                stride,
+                ..AnchorConfig::default()
+            };
+            for query in [&long, &short, &runs] {
+                let (table, low_all) =
+                    QueryTable::split(query, false, anchors, ChainConfig::default()).unwrap();
+                let low_opt = (low_all.max_occurrences() > 0).then_some(&low_all);
+                for low in [low_opt, None] {
+                    let index = TileAnchors::build(&table, low, &packed, tile.len()).unwrap();
+                    for range in &ranges {
+                        for reverse in [false, true] {
+                            let window = if reverse {
+                                reverse_complement(&tile[range.clone()])
+                            } else {
+                                tile[range.clone()].to_vec()
+                            };
+                            let w_packed = pack_tile(&window);
+                            let w_chunks = [w_packed.as_slice()];
+                            let w_bases = PackedBases {
+                                chunks: &w_chunks,
+                                first: 0,
+                                len: window.len(),
+                            };
+                            let via_packed = packed_empty(&table, low, w_bases, dense, examined);
+                            let via_tile = index.prove_empty(
+                                &table,
+                                low.is_some(),
+                                range.clone(),
+                                reverse,
+                                dense,
+                                examined,
+                            );
+                            if let Some(count) = via_tile {
+                                assert_eq!(
+                                    via_packed,
+                                    Some(count),
+                                    "tile vs packed a={a} stride={stride} rev={reverse} {range:?}"
+                                );
+                                assert_eq!(
+                                    read_empty(&table, low, &window, (dense, examined)),
+                                    Some(count),
+                                    "tile vs read a={a} stride={stride} rev={reverse} {range:?}"
+                                );
+                                if reverse {
+                                    rev_ok += 1;
+                                } else {
+                                    fwd_ok += 1;
+                                }
+                            } else if low.is_none() && range.len() >= usize::from(a) {
+                                // Without low-complexity rounding edge cases, TileAnchors is exact.
+                                assert_eq!(
+                                    via_packed, None,
+                                    "missed proof a={a} stride={stride} rev={reverse} {range:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(fwd_ok > 1_000 && rev_ok > 1_000, "{fwd_ok} {rev_ok}");
+    }
+
+    #[test]
+    fn ascii_empty_exact() {
+        let mut random = rng(0xa5c1_1e00);
+        let query = [
+            random_bases(&mut random, 800),
+            vec![b'A'; 60],
+            random_bases(&mut random, 700),
+        ]
+        .concat();
+        let mut contig = random_bases(&mut random, 6_000);
+        contig[400..421].copy_from_slice(&query[100..121]);
+        contig[1_200..1_500].copy_from_slice(&query[200..500]);
+        contig[2_200..2_240].fill(b'N');
+        contig[2_240..2_261].copy_from_slice(&query[300..321]);
+        contig[3_000..3_080].fill(b'T');
+        contig[4_000..4_200].make_ascii_lowercase();
+        contig[4_100] = b'R';
+        let (dense, examined) = (CHAINING_BYTES, MAX_EXAMINED);
+        for (a, stride) in [(8u8, 1u8), (15, 2), (15, 4), (15, 16), (31, 4)] {
+            let anchors = AnchorConfig {
+                a,
+                stride,
+                ..AnchorConfig::default()
+            };
+            let (table, low_all) =
+                QueryTable::split(&query, false, anchors, ChainConfig::default()).unwrap();
+            let low_opt = (low_all.max_occurrences() > 0).then_some(&low_all);
+            for low in [low_opt, None] {
+                for start in (0..contig.len() - 600).step_by(173) {
+                    for len in [15usize, 100, 500, 900] {
+                        let slice = &contig[start..(start + len).min(contig.len())];
+                        let got = ascii_empty(&table, low, slice, dense, examined);
+                        if let Some(count) = got {
+                            assert_eq!(
+                                read_empty(&table, low, slice, (dense, examined)),
+                                Some(count),
+                                "a={a} stride={stride} start={start} len={len}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
