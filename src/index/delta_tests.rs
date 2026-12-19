@@ -2157,10 +2157,9 @@ fn cluster_anatomy() {
     );
 }
 
-/// Reads windows of the cluster files in `JAM_PACK_DIR` for `JAM_READ_ROUNDS` rounds, in the
-/// mode `JAM_READ_MODE`: `open` opens from the directory, `cold` reads 64 windows of each on a
-/// fresh open, `warm` reads them again on one open, `span` asks for their exact spans. Run it
-/// under `perf stat` to count the instructions of one read path of one build.
+/// Reads windows of the cluster files in `JAM_PACK_DIR` for `JAM_READ_ROUNDS` rounds under
+/// `perf stat`, in mode `JAM_READ_MODE`: `open` opens only, `cold` reads 64 windows per fresh
+/// open, `warm` rereads them on one open, `span` asks for their exact spans.
 #[test]
 #[ignore = "benchmark"]
 fn pack_reads() {

@@ -1830,12 +1830,9 @@ fn mutated(bases: &[u8], (rate, indel): (f64, f64), random: &mut rand::rngs::Std
     out
 }
 
-/// Gut metagenomes of `hosts` hosts at `points` time points: each host carries a strain of
-/// about 60% of `species` species of `genome` bases, from one of four clades 0.5 to 4% away
-/// from the species core, so strains of hosts share 93 to 99.8% identity and time points of
-/// one host about 99.97%. Clade genomes carry mobile elements at their own places and tandem
-/// repeats; assemblies cut 300 to 5,000 base contigs at their own places, with gaps, unique
-/// flanks, either strand, short N runs and unique contigs of about a fifth of the bases.
+/// Gut metagenomes of `hosts` hosts at `points` time points: strains of 60% of `species` species
+/// from four clades 0.5 to 4% off the core (93-99.8% between hosts, 99.97% within one), with
+/// mobile elements, repeats, N runs and unique contigs, cut into 300 to 5,000 base contigs.
 fn strain_metagenomes(hosts: usize, points: usize, species: usize, genome: usize) -> Strains {
     let mut random = rng(0x5e7a);
     let elements: Vec<Vec<u8>> = (0..6)
@@ -1927,10 +1924,9 @@ struct Strains {
     shared: usize,
 }
 
-/// Prints where the bytes of the slot packs of strain metagenomes go, the sequence bytes of the
-/// samples before and after packing, the encode time and read times of pack windows, and
-/// checks that every window reads back exactly. Sizes come from `STRAIN_HOSTS`,
-/// `STRAIN_POINTS`, `STRAIN_SPECIES` and `STRAIN_GENOME`.
+/// Prints where slot pack bytes of strain metagenomes go, sample bytes before and after packing,
+/// encode and window read times, and checks every window reads back exactly. Sizes come from
+/// `STRAIN_HOSTS`, `STRAIN_POINTS`, `STRAIN_SPECIES` and `STRAIN_GENOME`.
 #[test]
 #[ignore = "benchmark"]
 fn slot_pack_anatomy() {
