@@ -2340,9 +2340,10 @@ impl AlignmentWorkspace {
             };
             contig.get(offset..offset + length) == Some(word)
         };
-        let start = (probe.left + 24..probe.left + 80).find(|&at| matches(at - 8, 26, before))?;
+        let start = (probe.left + 24..(probe.left + 200).min(query.len()))
+            .find(|&at| matches(at - 8, 26, before))?;
         let limit = query.len().checked_sub(probe.right + 24)?;
-        let end = (limit.saturating_sub(56).max(10)..=limit)
+        let end = (limit.saturating_sub(180).max(10)..=limit)
             .rev()
             .find(|&at| matches(at - 10, 18, after))?;
         if start + 32 > end {
@@ -2355,11 +2356,10 @@ impl AlignmentWorkspace {
         if !known_bases(middle) || !known_bases(target) {
             return None;
         }
-        let mut interior = Interior::new(query, contig, config, (start, end), (first, last))?;
+        let interior = Interior::new(query, contig, config, (start, end), (first, last))?;
+        let mut cand_runs = Vec::new();
         if before == after && middle == target {
-            let mut single = Vec::with_capacity(1);
-            push_run_len(&mut single, EditOperation::Match, middle.len() as u64);
-            interior.push_segment(&mut self.endpoint, single, true)?;
+            push_run_len(&mut cand_runs, EditOperation::Match, middle.len() as u64);
         } else {
             let mut previous = (start, first);
             let mut segment = Vec::new();
@@ -2367,24 +2367,31 @@ impl AlignmentWorkspace {
                 .iter()
                 .copied()
                 .filter(|&(at, _)| start < at && at < end);
+            let mut seen_edit = false;
             for (at, offset) in points.chain([(end, last)]) {
                 let part = query.get(previous.0..at)?;
                 let bases = contig.get(previous.1..offset)?;
                 if part.len().max(bases.len()) > 1536 {
                     return None;
                 }
+                let leading = if !seen_edit {
+                    usize::MAX
+                } else {
+                    cand_runs
+                        .last()
+                        .filter(|r| r.operation() == EditOperation::Match)
+                        .map_or(0, |r| r.length() as usize)
+                };
                 segment.clear();
                 let scanned = part.len() == bases.len()
-                    && scan_isolated_mismatches(
-                        part,
-                        bases,
-                        interior.leading_matches(),
-                        &mut segment,
-                    );
+                    && scan_isolated_mismatches(part, bases, leading, &mut segment);
                 if scanned {
-                    interior.push_segment(&mut self.endpoint, segment.drain(..), false)?;
+                    seen_edit |= segment
+                        .iter()
+                        .any(|r| r.operation() != EditOperation::Match);
+                    append_runs(&mut cand_runs, segment.drain(..)).ok()?;
                 } else {
-                    let limit = ((part.len() / 25) * 5).clamp(20, 80) as i32;
+                    let limit = ((part.len() / 20) * 5).clamp(20, 85) as i32;
                     let path = global_path::<true, true>(
                         &mut self.wfa,
                         part,
@@ -2393,14 +2400,18 @@ impl AlignmentWorkspace {
                         (limit, 196_608),
                     )
                     .ok()??;
-                    interior.push_segment(&mut self.endpoint, path.runs, false)?;
+                    seen_edit |= path
+                        .runs
+                        .iter()
+                        .any(|r| r.operation() != EditOperation::Match);
+                    append_runs(&mut cand_runs, path.runs).ok()?;
                 }
                 previous = (at, offset);
             }
         }
-        let (score, runs) = interior.finish(&mut self.endpoint)?;
-        let mut left = self.flank_trace(query, contig, 0, start, config)?;
-        let right = self.flank_trace(query, contig, end, query.len(), config)?;
+        let (score, runs) = interior.certify_runs(&mut self.endpoint, &cand_runs)?;
+        let mut left = self.flank_trace(query, contig, 0, start, config, before)?;
+        let right = self.flank_trace(query, contig, end, query.len(), config, after)?;
         if (left.query_interval.1, left.contig_interval.1) != (start, first)
             || (right.query_interval.0, right.contig_interval.0) != (end, last)
         {
@@ -2434,9 +2445,29 @@ impl AlignmentWorkspace {
         start: usize,
         end: usize,
         mut config: AlignmentConfig,
+        diag: isize,
     ) -> Option<RawAlignment> {
         let (low, high, diagonal) = band_contig_span(start, end, contig.len(), config)?;
         config.diagonal_offset = diagonal;
+        let mut g_buf = [(0usize, 0usize); 1];
+        let guide = if start == 0 {
+            end.checked_sub(1)
+                .and_then(|r| r.checked_add_signed(diag)?.checked_sub(low).map(|c| (r, c)))
+                .filter(|&(r, c)| r < end && c < high - low)
+                .map_or(&[][..], |pt| {
+                    g_buf[0] = pt;
+                    &g_buf[..]
+                })
+        } else {
+            start
+                .checked_add_signed(diag)
+                .and_then(|c| c.checked_sub(low))
+                .filter(|&c| c < high - low)
+                .map_or(&[][..], |c| {
+                    g_buf[0] = (0, c);
+                    &g_buf[..]
+                })
+        };
         let mut raw = self
             .align_narrow(
                 &query[start..end],
@@ -2444,13 +2475,34 @@ impl AlignmentWorkspace {
                 config,
                 false,
                 false,
-                &[],
+                guide,
             )
             .ok()?;
         raw.query_interval = (raw.query_interval.0 + start, raw.query_interval.1 + start);
         raw.contig_interval = (raw.contig_interval.0 + low, raw.contig_interval.1 + low);
         Some(raw)
     }
+}
+
+#[derive(Clone, Copy)]
+struct CommitMark {
+    is_box: bool,
+    q0: usize,
+    c_lo: usize,
+    out_len: usize,
+    copied: usize,
+    score: i32,
+    reserved: usize,
+    floor: usize,
+}
+
+#[derive(Clone, Copy)]
+struct RunPos {
+    op: EditOperation,
+    len: usize,
+    q0: usize,
+    c0: usize,
+    def: usize,
 }
 
 struct Interior<'a> {
@@ -2461,12 +2513,6 @@ struct Interior<'a> {
     last: usize,
     start: usize,
     end: usize,
-    cursor: (usize, usize),
-    marks: (usize, usize),
-    score: i32,
-    output: Vec<EditRun>,
-    pending: Vec<EditRun>,
-    seen_edit: bool,
 }
 
 impl<'a> Interior<'a> {
@@ -2485,194 +2531,354 @@ impl<'a> Interior<'a> {
             last,
             start,
             end,
-            cursor: (start, first),
-            marks: (start, start),
-            score: 2 * (end - start) as i32,
-            output: Vec::new(),
-            pending: Vec::new(),
-            seen_edit: false,
         };
         (interior.occurrences(start)? == 1).then_some(interior)
     }
 
-    fn leading_matches(&self) -> usize {
-        if !self.seen_edit {
-            return usize::MAX;
-        }
-        self.pending
-            .last()
-            .filter(|run| run.operation() == EditOperation::Match)
-            .map_or(0, |run| run.length() as usize)
-    }
-
-    /// Each cluster owns a disjoint query interval including its two sets of pins. Deficits
-    /// outside those intervals are nonnegative, and can tie only on perfect matches.
-    fn push_segment(
-        &mut self,
+    /// Certifies all candidate runs using disjoint isolated-SNP checks and surplus-pin boxes.
+    /// Every box guarantees strict deficit dominance over any path missing its outer pins.
+    fn certify_runs(
+        self,
         workspace: &mut EndpointWorkspace,
-        runs: impl IntoIterator<Item = EditRun>,
-        is_final: bool,
-    ) -> Option<()> {
-        append_runs(&mut self.pending, runs).ok()?;
-        self.seen_edit |= self
-            .pending
-            .iter()
-            .any(|run| run.operation() != EditOperation::Match);
-        let mut head = 0usize;
-        while let Some((&matched, rest)) = self.pending[head..].split_first() {
-            let length = matched.length() as usize;
-            if matched.operation() != EditOperation::Match {
-                return None;
-            }
-            if rest.is_empty() {
-                if is_final {
-                    let (row, column) = self.cursor;
-                    if (column as i64 - row as i64).abs_diff(self.config.diagonal_offset)
+        runs: &[EditRun],
+    ) -> Option<(i32, Vec<EditRun>)> {
+        let mut entries = Vec::with_capacity(runs.len());
+        let (mut q, mut c) = (self.start, self.first);
+        for &run in runs {
+            let op = run.operation();
+            let len = run.length() as usize;
+            let def = match op {
+                EditOperation::Match => {
+                    if (c as i64 - q as i64).abs_diff(self.config.diagonal_offset)
                         > u64::from(self.config.band_width)
-                        || self.query.get(row..row + length)?
-                            != self.contig.get(column..column + length)?
+                        || self.query.get(q..q + len)? != self.contig.get(c..c + len)?
                     {
                         return None;
                     }
-                    self.cursor = (row + length, column + length);
-                    head += 1;
+                    0
                 }
-                break;
-            }
-            let stop = rest
-                .iter()
-                .position(|run| run.operation() == EditOperation::Match && run.length() >= 15);
-            let cluster = match stop {
-                Some(stop) => &rest[..stop],
-                None if is_final => return None,
-                None => rest,
+                EditOperation::Substitution => 5 * len,
+                EditOperation::Insertion => 5 + 3 * len,
+                EditOperation::Deletion => 5 + len,
             };
-            let (mut deficit, mut query_span, mut contig_span) = (0, 0, 0);
-            for run in cluster {
-                let length = run.length() as usize;
-                if run.operation() != EditOperation::Deletion {
-                    query_span += length;
-                }
-                if run.operation() != EditOperation::Insertion {
-                    contig_span += length;
-                }
-                deficit += match run.operation() {
-                    EditOperation::Match => 0,
-                    EditOperation::Substitution => 5 * length,
-                    EditOperation::Insertion => 5 + 3 * length,
-                    EditOperation::Deletion => 5 + length,
-                };
-                // Nine pins on each side alone exceed the 256-base corner matrix.
-                if deficit >= 40 {
-                    return None;
-                }
+            entries.push(RunPos {
+                op,
+                len,
+                q0: q,
+                c0: c,
+                def,
+            });
+            if op != EditOperation::Deletion {
+                q += len;
             }
-            let Some(stop) = stop else {
-                break;
-            };
-            let after_len = rest[stop].length() as usize;
-            // Wait until the trailing match cannot grow or already reaches the 256-base pin cap.
-            if !(is_final || stop + 1 < rest.len() || deficit == 5 || after_len >= 256) {
-                break;
+            if op != EditOperation::Insertion {
+                c += len;
             }
-            let (mut row, mut column) = self.cursor;
-            if (column as i64 - row as i64).abs_diff(self.config.diagonal_offset)
-                > u64::from(self.config.band_width)
-                || self.query.get(row..row + length)? != self.contig.get(column..column + length)?
-            {
-                return None;
-            }
-            (row, column) = (row + length, column + length);
-            let (left, first) = (row, column);
-            (row, column) = (row + query_span, column + contig_span);
-            self.cursor = (row, column);
-            self.score -= deficit as i32;
-            let (copied, reserved) = self.marks;
-            // An absent word costs five even without pins. Equality forces one substitution,
-            // so the diagonal fixed by the first word or the previous box cannot change.
-            if deficit == 5 {
-                if left < self.start + 18 || left < reserved + 8 || self.occurrences(left - 6)? != 0
-                {
-                    return None;
-                }
-                push_run_len(
-                    &mut self.output,
-                    EditOperation::Match,
-                    (left - copied) as u64,
-                );
-                push_run_len(&mut self.output, EditOperation::Substitution, 1);
-                self.marks = (row, left + 8);
-            } else {
-                let required = deficit / 5 + 1;
-                let before = self.pins(left, left.checked_sub(reserved)?, required, true)?;
-                let after = self.pins(row, after_len, required, false)?;
-                let (begin, finish) = (left - before, row + after);
-                let part = self.query.get(begin..finish)?;
-                let bases = self
-                    .contig
-                    .get(first.checked_sub(before)?..column + after)?;
-                if part.len().max(bases.len()) > 256 {
-                    return None;
-                }
-                // Solve the pinned box in exact kernel order, preferring the narrow 16-lane pass.
-                let path = narrow_path(workspace, part, bases, self.config).map_or_else(
-                    || affine_path(workspace, part, bases, self.config, PathEnd::Corner).ok(),
-                    Some,
-                )?;
-                if 2 * part.len() as i32 - path.score != deficit as i32 {
-                    return None;
-                }
-                push_run_len(
-                    &mut self.output,
-                    EditOperation::Match,
-                    (begin - copied) as u64,
-                );
-                append_runs(&mut self.output, path.runs).ok()?;
-                self.marks = (finish, finish);
-            }
-            head += 1 + stop;
         }
-        if head > 0 {
-            self.pending.drain(..head);
-        }
-        Some(())
-    }
-
-    fn finish(mut self, workspace: &mut EndpointWorkspace) -> Option<(i32, Vec<EditRun>)> {
-        self.push_segment(workspace, [], true)?;
-        if self.cursor != (self.end, self.last) {
+        if (q, c) != (self.end, self.last) || entries.first()?.op != EditOperation::Match {
             return None;
         }
-        push_run_len(
-            &mut self.output,
-            EditOperation::Match,
-            (self.end - self.marks.0) as u64,
-        );
-        Some((self.score, self.output))
-    }
-
-    /// Each 12-base word owns two more bases on either side. Clipping into it costs at
-    /// least six, a continuing insertion at least six, and a deletion between its bases
-    /// must open there. Thus missing all the pins costs at least five per word.
-    fn pins(&self, edge: usize, room: usize, mut required: usize, before: bool) -> Option<usize> {
-        let mut span = 0;
-        while required > 0 {
-            if span + 16 > room.min(256) {
+        let mut output = Vec::new();
+        let mut score = 2 * (self.end - self.start) as i32;
+        let (mut copied, mut reserved, mut box_floor) = (self.start, self.start, self.start);
+        // Undo stack for committed isolated SNPs and pinned boxes so adjacent edits can merge.
+        let mut marks: Vec<CommitMark> = Vec::new();
+        let mut idx = 0usize;
+        while idx < entries.len() {
+            if entries[idx].op == EditOperation::Match {
+                idx += 1;
+                continue;
+            }
+            let e = entries[idx];
+            if e.op == EditOperation::Substitution
+                && e.len == 1
+                && e.q0 >= self.start + 18
+                && e.q0 >= reserved + 8
+                && entries
+                    .get(idx + 1)
+                    .is_some_and(|r| r.op == EditOperation::Match && r.len >= 15)
+                && self.occurrences(e.q0 - 6)? == 0
+            {
+                marks.push(CommitMark {
+                    is_box: false,
+                    q0: e.q0,
+                    c_lo: idx,
+                    out_len: output.len(),
+                    copied,
+                    score,
+                    reserved,
+                    floor: box_floor,
+                });
+                push_run_len(&mut output, EditOperation::Match, (e.q0 - copied) as u64);
+                push_run_len(&mut output, EditOperation::Substitution, 1);
+                score -= 5;
+                copied = e.q0 + 1;
+                reserved = e.q0 + 8;
+                idx += 1;
+                continue;
+            }
+            let mut c_lo = idx;
+            let mut c_hi = idx;
+            let mut core_def = e.def;
+            while c_hi + 1 < entries.len() {
+                let next = entries[c_hi + 1];
+                if next.op == EditOperation::Match && next.len >= 15 {
+                    break;
+                }
+                c_hi += 1;
+                core_def += next.def;
+                if core_def >= 70 {
+                    return None;
+                }
+            }
+            if c_hi + 1 >= entries.len() {
                 return None;
             }
-            let start = if before {
-                edge - span - 16
-            } else {
-                edge + span
+            let (begin_q, begin_c, finish_q, finish_c, total_def, r_idx) = {
+                let mut merged = None;
+                for _ in 0..3 {
+                    let mut target_def = core_def;
+                    let mut left_blocked = false;
+                    let mut solved = None;
+                    for _ in 0..4 {
+                        let Some((bq, bc, pins_l, d_l)) =
+                            self.left_zone(&entries, c_lo, box_floor, target_def)
+                        else {
+                            left_blocked = true;
+                            break;
+                        };
+                        let max_q = (bq + 640).min(self.end);
+                        let (ri, fq, fc, pins_r, d_r) =
+                            self.right_zone(&entries, c_hi, max_q, core_def + d_l)?;
+                        let total = d_l + core_def + d_r;
+                        if total >= 70 || fq - bq > 640 {
+                            return None;
+                        }
+                        if 5 * pins_l > total && 5 * pins_r > total {
+                            solved = Some((bq, bc, fq, fc, total, ri));
+                            break;
+                        }
+                        target_def = core_def + d_r;
+                    }
+                    if let Some(s) = solved {
+                        merged = Some(s);
+                        break;
+                    }
+                    if !left_blocked {
+                        return None;
+                    }
+                    // Roll back the previous box and merge both clusters into one pinned box.
+                    let pos = marks.iter().rposition(|m| m.is_box)?;
+                    let prev = marks[pos];
+                    let next_def: usize = entries[prev.c_lo..=c_hi].iter().map(|r| r.def).sum();
+                    if next_def >= 70 || entries[c_hi].q0 - entries[prev.c_lo].q0 > 500 {
+                        return None;
+                    }
+                    marks.truncate(pos);
+                    output.truncate(prev.out_len);
+                    copied = prev.copied;
+                    score = prev.score;
+                    reserved = prev.reserved;
+                    box_floor = prev.floor;
+                    c_lo = prev.c_lo;
+                    core_def = next_def;
+                }
+                merged?
             };
-            if self.occurrences(start + 2)? == 1 {
-                required -= 1;
+            let mut box_c_lo = c_lo;
+            if let Some(pos) = marks.iter().position(|m| !m.is_box && m.q0 >= begin_q) {
+                let prev = marks[pos];
+                box_c_lo = prev.c_lo.min(box_c_lo);
+                marks.truncate(pos);
+                output.truncate(prev.out_len);
+                copied = prev.copied;
+                score = prev.score;
+                reserved = prev.reserved;
+            }
+            let part = self.query.get(begin_q..finish_q)?;
+            let bases = self.contig.get(begin_c..finish_c)?;
+            let path = narrow_path(workspace, part, bases, self.config).or_else(|| {
+                (part.len().max(bases.len()) <= 256)
+                    .then(|| affine_path(workspace, part, bases, self.config, PathEnd::Corner).ok())
+                    .flatten()
+            })?;
+            if 2 * part.len() as i32 - path.score != total_def as i32 {
+                return None;
+            }
+            marks.push(CommitMark {
+                is_box: true,
+                q0: finish_q,
+                c_lo: box_c_lo,
+                out_len: output.len(),
+                copied,
+                score,
+                reserved,
+                floor: box_floor,
+            });
+            push_run_len(&mut output, EditOperation::Match, (begin_q - copied) as u64);
+            append_runs(&mut output, path.runs).ok()?;
+            score -= total_def as i32;
+            copied = finish_q;
+            reserved = finish_q;
+            box_floor = finish_q;
+            idx = r_idx + 1;
+        }
+        push_run_len(
+            &mut output,
+            EditOperation::Match,
+            (self.end - copied) as u64,
+        );
+        Some((score, output))
+    }
+
+    /// Finds the tightest surplus-pin left zone ending at `entries[c_lo].q0`.
+    fn left_zone(
+        &self,
+        entries: &[RunPos],
+        c_lo: usize,
+        floor_q: usize,
+        need_def: usize,
+    ) -> Option<(usize, usize, usize, usize)> {
+        let edge_q = entries[c_lo].q0;
+        let min_q = floor_q.max(edge_q.saturating_sub(320));
+        let mut d_between = 0usize;
+        let mut cached_pins = [0usize; 32];
+        let mut l_idx = c_lo;
+        while l_idx > 0 {
+            l_idx -= 1;
+            let run = entries[l_idx];
+            if run.op != EditOperation::Match {
+                if run.q0 < min_q {
+                    break;
+                }
+                d_between += run.def;
+                if need_def + d_between >= 70 {
+                    return None;
+                }
+                continue;
+            }
+            let run_end = run.q0 + run.len;
+            if run_end <= min_q {
+                break;
+            }
+            // Keep disjoint from any earlier committed isolated SNP's absent-word window.
+            let snp_guard = if l_idx > 0
+                && entries[l_idx - 1].op == EditOperation::Substitution
+                && entries[l_idx - 1].len == 1
+            {
+                run.q0 + 7
+            } else {
+                run.q0
+            };
+            let q_lo = snp_guard.max(min_q);
+            // Compute exact minimum pins needed here to satisfy all forward surplus checks.
+            let (mut min_first, mut inner, mut d_so_far) = (1usize, 0usize, 0usize);
+            for t in (l_idx + 1)..c_lo {
+                let r = entries[t];
+                if r.op != EditOperation::Match {
+                    d_so_far += r.def;
+                    min_first = min_first.max((d_so_far / 5 + 1).saturating_sub(inner));
+                } else {
+                    inner += cached_pins[c_lo - 1 - t];
+                }
+            }
+            min_first = min_first.max(((need_def + d_between) / 5 + 1).saturating_sub(inner));
+            let (p_first, begin_q) = self.scan_pins(q_lo, run_end, min_first, true)?;
+            if p_first >= min_first {
+                let begin_c = run.c0 + (begin_q - run.q0);
+                return Some((begin_q, begin_c, p_first + inner, d_between));
+            }
+            let slot = c_lo - 1 - l_idx;
+            if run.q0 < min_q || slot >= cached_pins.len() {
+                break;
+            }
+            cached_pins[slot] = if q_lo == run.q0 {
+                p_first
+            } else {
+                self.scan_pins(run.q0, run_end, 16, true)?.0
+            };
+        }
+        None
+    }
+
+    /// Finds the tightest surplus-pin right zone starting after `entries[c_hi]`.
+    fn right_zone(
+        &self,
+        entries: &[RunPos],
+        c_hi: usize,
+        max_q: usize,
+        need_def: usize,
+    ) -> Option<(usize, usize, usize, usize, usize)> {
+        let mut d_between = 0usize;
+        let mut cached_pins = [0usize; 32];
+        let mut r_idx = c_hi + 1;
+        while r_idx < entries.len() {
+            let run = entries[r_idx];
+            if run.q0 >= max_q {
+                break;
+            }
+            if run.op != EditOperation::Match {
+                d_between += run.def;
+                if need_def + d_between >= 70 {
+                    return None;
+                }
+                r_idx += 1;
+                continue;
+            }
+            let q_hi = (run.q0 + run.len).min(max_q);
+            // Compute exact minimum pins needed here to satisfy all backward surplus checks.
+            let (mut min_last, mut inner, mut d_so_far) = (1usize, 0usize, 0usize);
+            for t in ((c_hi + 1)..r_idx).rev() {
+                let r = entries[t];
+                if r.op != EditOperation::Match {
+                    d_so_far += r.def;
+                    min_last = min_last.max((d_so_far / 5 + 1).saturating_sub(inner));
+                } else {
+                    inner += cached_pins[t - (c_hi + 1)];
+                }
+            }
+            min_last = min_last.max(((need_def + d_between) / 5 + 1).saturating_sub(inner));
+            let (p_last, finish_q) = self.scan_pins(run.q0, q_hi, min_last, false)?;
+            if p_last >= min_last {
+                let finish_c = run.c0 + (finish_q - run.q0);
+                return Some((r_idx, finish_q, finish_c, p_last + inner, d_between));
+            }
+            let slot = r_idx - (c_hi + 1);
+            if q_hi >= max_q || slot >= cached_pins.len() {
+                break;
+            }
+            cached_pins[slot] = p_last;
+            r_idx += 1;
+        }
+        None
+    }
+
+    /// Scans up to `limit` disjoint unique 12-mer pins in `[q_lo .. q_hi)`.
+    /// Returns `(count, outer_edge)`: leftmost pin start when `from_right`, else rightmost pin end.
+    fn scan_pins(
+        &self,
+        q_lo: usize,
+        q_hi: usize,
+        limit: usize,
+        from_right: bool,
+    ) -> Option<(usize, usize)> {
+        let room = q_hi.saturating_sub(q_lo);
+        let (mut span, mut found, mut edge) = (0usize, 0usize, 0usize);
+        while found < limit && span + 16 <= room {
+            let at = if from_right {
+                q_hi - span - 16
+            } else {
+                q_lo + span
+            };
+            if self.occurrences(at + 2)? == 1 {
+                found += 1;
+                edge = if from_right { at } else { at + 16 };
                 span += 16;
             } else {
                 span += 4;
             }
         }
-        Some(span)
+        Some((found, edge))
     }
 
     fn occurrences(&self, start: usize) -> Option<usize> {
