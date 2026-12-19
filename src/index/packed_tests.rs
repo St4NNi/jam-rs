@@ -1419,3 +1419,55 @@ fn compressed_frames_exact() {
         Err(IndexError::Checksum(_))
     ));
 }
+
+/// Fast-sampled Markov training on inputs past 1 Mbp matches full-scan quality within 0.01 b/bp
+/// and amortizes real entry overhead cleanly across the full entry length.
+#[test]
+fn fast_sampled_training() {
+    let big = bacterial_codes(0x5a39, 2_400_000);
+    let packed = pack_codes(&big);
+    let m_packed = MarkovModel::train_packed(&packed, big.len(), 5, 2_000).unwrap();
+    let m_codes = MarkovModel::train_codes([big.as_slice()], 5, 2_000).unwrap();
+    let probe = &big[1_000_000..1_032_768];
+    let (mut e1, mut e2) = (Vec::new(), Vec::new());
+    m_packed.encode_codes(probe, &mut e1);
+    m_codes.encode_codes(probe, &mut e2);
+    let bpb1 = e1.len() as f64 * 8.0 / probe.len() as f64;
+    let bpb2 = e2.len() as f64 * 8.0 / probe.len() as f64;
+    assert!(bpb1 < 1.72 && bpb2 < 1.72, "bpb1={bpb1:.3} bpb2={bpb2:.3}");
+    assert!((bpb1 - bpb2).abs() < 0.01, "bpb1={bpb1:.3} bpb2={bpb2:.3}");
+    assert_eq!(
+        m_packed.decode_packed(&e1, probe.len()).unwrap(),
+        pack_codes(probe)
+    );
+    assert_eq!(
+        m_codes.decode_packed(&e2, probe.len()).unwrap(),
+        pack_codes(probe)
+    );
+}
+
+/// `PackedWriter::finish_raw` writes uncompressed 4 KiB frames that round-trip losslessly and
+/// can later be sampled and superblock-compressed cleanly via `train_raw_frames`.
+#[test]
+fn finish_raw_roundtrip() {
+    let codes = bacterial_codes(0xfa57, 1_200_000);
+    let seq: Vec<u8> = codes.iter().map(|&c| b"ACGT"[usize::from(c)]).collect();
+    let mut writer = PackedWriter::new();
+    writer.add_contig(b"big", &seq).unwrap();
+    let raw_file = writer.finish_raw().unwrap();
+    let bytes = raw_file.parts().concat();
+    let (table, names) = read_table_header(&bytes).unwrap();
+    assert!(names.base_bytes.is_none());
+    let packed = PackedSequence::open(Arc::new(bytes.clone()), Arc::new(table));
+    let mut out = Vec::new();
+    packed.read(0, 0..seq.len() as u64, &mut out).unwrap();
+    assert_eq!(out, seq);
+    let model = train_raw_frames(&bytes, names.frames_at, seq.len() as u64)
+        .unwrap()
+        .unwrap();
+    let unpacked = unpack_raw_frames(&bytes, names.frames_at, seq.len() as u64).unwrap();
+    let comp = encode_superblocks(&unpacked, seq.len() as u64, &model)
+        .unwrap()
+        .unwrap();
+    assert!(comp.len() < frame_bytes(seq.len() as u64) as usize);
+}

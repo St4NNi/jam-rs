@@ -31,8 +31,8 @@ const NAME_BLOCK: u64 = 256;
 const INLINE_NAMES_MAX: u64 = 64 << 10;
 /// Flag in header[52..56] marking Markov-rANS compressed superblocks with trailing `base_bytes`.
 const COMP_FLAG: u32 = 1 << 31;
-/// Bases per compressed superblock in a packed sequence (`16 KiB` raw 2-bit).
-const SUPER_BASES: u64 = 65_536;
+/// Bases per compressed superblock in a packed sequence (`8 KiB` raw 2-bit).
+const SUPER_BASES: u64 = 32_768;
 /// Cache key bit distinguishing decoded compressed superblocks from raw 4 KiB frame offsets.
 const SUPER_KEY: u64 = 1 << 63;
 /// Keep the fixed fields and name-block directory within 4 KiB.
@@ -160,7 +160,16 @@ impl PackedWriter {
     }
 
     /// The file in parts, so a caller can write them without copying the bases.
-    pub fn finish(mut self) -> Result<PackedFile, IndexError> {
+    pub fn finish(self) -> Result<PackedFile, IndexError> {
+        self.finish_with(true)
+    }
+
+    /// The file in parts with raw 4 KiB 2-bit frames, skipping Markov-rANS compression.
+    pub(crate) fn finish_raw(self) -> Result<PackedFile, IndexError> {
+        self.finish_with(false)
+    }
+
+    fn finish_with(mut self, compress: bool) -> Result<PackedFile, IndexError> {
         let mut index = Vec::new();
         let mut names = Vec::new();
         let lines: Vec<&[u8]> = self.names.split_inclusive(|b| *b == b'\n').collect();
@@ -190,7 +199,11 @@ impl PackedWriter {
         }
         header[56..64].copy_from_slice(&table_bytes.to_le_bytes());
         header[64..72].copy_from_slice(&runs_offset.to_le_bytes());
-        let compressed = self.build_compressed()?;
+        let compressed = if compress {
+            self.build_compressed()?
+        } else {
+            None
+        };
         let inline_len = if names.len() as u64 <= INLINE_NAMES_MAX {
             let len = names.len() as u32;
             header.append(&mut names);
@@ -251,7 +264,7 @@ impl PackedWriter {
         if self.bases < 16_384 {
             return Ok(None);
         }
-        let order = if self.bases >= SUPER_BASES { 5 } else { 4 };
+        let order = if self.bases >= 262_144 { 5 } else { 4 };
         let blocks = self.bases.div_ceil(SUPER_BASES) as usize;
         let overhead = (if order == 5 { 1_400 } else { 450 }) + 16 + 4 * blocks;
         let Some(model) =
@@ -259,43 +272,7 @@ impl PackedWriter {
         else {
             return Ok(None);
         };
-        let super_packed = (SUPER_BASES / 4) as usize;
-        let encoded: Vec<Vec<u8>> = (0..blocks)
-            .into_par_iter()
-            .map(|sb| {
-                let first = sb as u64 * SUPER_BASES;
-                let sb_bases = (self.bases - first).min(SUPER_BASES) as usize;
-                let byte_start = sb * super_packed;
-                let byte_end = (byte_start + sb_bases.div_ceil(4)).min(self.packed.len());
-                let mut codes = Vec::with_capacity(sb_bases);
-                unpack_codes_into(&self.packed[byte_start..byte_end], sb_bases, &mut codes);
-                let mut out = Vec::new();
-                encode_tile_model(&codes, Some(&model), &mut out)?;
-                Ok(out)
-            })
-            .collect::<Result<Vec<_>, IndexError>>()?;
-        let model_zstd = zstd_compress(&model.to_bytes(), BLOCK_LEVEL)?;
-        let hdr_len = 12 + model_zstd.len() + 4 * blocks + 4;
-        let body_len: usize = encoded.iter().map(Vec::len).sum();
-        let total = hdr_len + body_len;
-        let raw_len = frame_bytes(self.bases) as usize;
-        if total + raw_len / BLOCK_SAVING >= raw_len {
-            return Ok(None);
-        }
-        let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(&(hdr_len as u32).to_le_bytes());
-        out.extend_from_slice(&(blocks as u32).to_le_bytes());
-        out.extend_from_slice(&(model_zstd.len() as u32).to_le_bytes());
-        out.extend_from_slice(&model_zstd);
-        for block in &encoded {
-            out.extend_from_slice(&(block.len() as u32).to_le_bytes());
-        }
-        let crc = crc32fast::hash(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
-        for block in encoded {
-            out.extend_from_slice(&block);
-        }
-        Ok(Some(out))
+        encode_superblocks(&self.packed, self.bases, &model)
     }
 
     /// Adds one byte other than A, C, G or T, extending the last run when it continues it.
@@ -346,6 +323,130 @@ impl PackedFile {
         parts.push(&self.names);
         parts
     }
+}
+
+/// Encodes `bases` packed 2-bit bases into Markov-rANS superblocks with `model`, returning
+/// `None` if total size fails the `1/16` saving gate against raw 4 KiB frames.
+pub(crate) fn encode_superblocks(
+    packed: &[u8],
+    bases: u64,
+    model: &MarkovModel,
+) -> Result<Option<Vec<u8>>, IndexError> {
+    let blocks = bases.div_ceil(SUPER_BASES) as usize;
+    let super_packed = (SUPER_BASES / 4) as usize;
+    let encoded: Vec<Vec<u8>> = (0..blocks)
+        .into_par_iter()
+        .map(|sb| {
+            let first = sb as u64 * SUPER_BASES;
+            let sb_bases = (bases - first).min(SUPER_BASES) as usize;
+            let byte_start = sb * super_packed;
+            let byte_end = (byte_start + sb_bases.div_ceil(4)).min(packed.len());
+            let mut codes = Vec::with_capacity(sb_bases);
+            unpack_codes_into(&packed[byte_start..byte_end], sb_bases, &mut codes);
+            let mut out = Vec::new();
+            encode_tile_model(&codes, Some(model), &mut out)?;
+            Ok(out)
+        })
+        .collect::<Result<Vec<_>, IndexError>>()?;
+    let model_zstd = zstd_compress(&model.to_bytes(), BLOCK_LEVEL)?;
+    let hdr_len = 12 + model_zstd.len() + 4 * blocks + 4;
+    let body_len: usize = encoded.iter().map(Vec::len).sum();
+    let total = hdr_len + body_len;
+    let raw_len = frame_bytes(bases) as usize;
+    if total + raw_len / BLOCK_SAVING >= raw_len {
+        return Ok(None);
+    }
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&(hdr_len as u32).to_le_bytes());
+    out.extend_from_slice(&(blocks as u32).to_le_bytes());
+    out.extend_from_slice(&(model_zstd.len() as u32).to_le_bytes());
+    out.extend_from_slice(&model_zstd);
+    for block in &encoded {
+        out.extend_from_slice(&(block.len() as u32).to_le_bytes());
+    }
+    let crc = crc32fast::hash(&out);
+    out.extend_from_slice(&crc.to_le_bytes());
+    for block in encoded {
+        out.extend_from_slice(&block);
+    }
+    Ok(Some(out))
+}
+
+/// Fast-samples up to 1 Mbp from raw 4 KiB frames at `frames_at` and trains a `MarkovModel`;
+/// returns `None` without reading the full file when the entry cannot pass the `1/16` gate.
+pub(crate) fn train_raw_frames(
+    source: &dyn ReadAt,
+    frames_at: u64,
+    bases: u64,
+) -> Result<Option<MarkovModel>, IndexError> {
+    if bases < 16_384 {
+        return Ok(None);
+    }
+    let order = if bases >= 262_144 { 5 } else { 4 };
+    let blocks = bases.div_ceil(SUPER_BASES) as usize;
+    let overhead = (if order == 5 { 1_400 } else { 450 }) + 16 + 4 * blocks;
+    if bases <= TRAIN_SAMPLE as u64 {
+        let packed = unpack_raw_frames(source, frames_at, bases)?;
+        return Ok(MarkovModel::train_packed(
+            &packed,
+            bases as usize,
+            order,
+            overhead,
+        ));
+    }
+    let raw_blocks = bases.div_ceil(4 * BLOCK_DATA) as usize;
+    let sample_blocks = 64usize;
+    let max_idx = raw_blocks - 2;
+    let mut bufs: Vec<Vec<u8>> = (0..sample_blocks)
+        .map(|_| vec![0u8; BLOCK_BYTES as usize])
+        .collect();
+    {
+        let mut reads: Vec<(u64, &mut [u8])> = bufs
+            .iter_mut()
+            .enumerate()
+            .map(|(w, buf)| {
+                let idx = (w * max_idx) / (sample_blocks - 1);
+                (frames_at + idx as u64 * BLOCK_BYTES, buf.as_mut_slice())
+            })
+            .collect();
+        source.read_ranges_at(&mut reads)?;
+    }
+    let mask = (1usize << (2 * usize::from(order))) - 1;
+    let mut counts = vec![[0u32; 4]; mask + 1];
+    let block_bases = (4 * BLOCK_DATA) as usize;
+    for block in &bufs {
+        verify_blocks(block)?;
+        count_packed(
+            &block[..BLOCK_DATA as usize],
+            block_bases,
+            mask,
+            &mut counts,
+        );
+    }
+    let sampled = (sample_blocks * block_bases) as u64;
+    Ok(
+        MarkovModel::from_counts(&counts, sampled, bases, order, overhead, BLOCK_SAVING)
+            .map(|(model, _)| model),
+    )
+}
+
+/// Reads and CRC-checks raw 4 KiB frames at `frames_at` into contiguous 2-bit packed bytes.
+pub(crate) fn unpack_raw_frames(
+    source: &dyn ReadAt,
+    frames_at: u64,
+    bases: u64,
+) -> Result<Vec<u8>, IndexError> {
+    let raw_len = frame_bytes(bases) as usize;
+    let mut raw = vec![0u8; raw_len];
+    source.read_exact_at(frames_at, &mut raw)?;
+    verify_blocks(&raw)?;
+    let need = bases.div_ceil(4) as usize;
+    let mut packed = Vec::with_capacity(need);
+    for block in raw.chunks(BLOCK_BYTES as usize) {
+        let take = (BLOCK_DATA as usize).min(need - packed.len());
+        packed.extend_from_slice(&block[..take]);
+    }
+    Ok(packed)
 }
 
 /// Unpacks `bases` 2-bit codes from LSB-first `packed` bytes into `out`.
@@ -436,6 +537,10 @@ const BLOCK_ZSTD: u8 = 1;
 const BLOCK_LEVEL: i32 = 3;
 /// Zstd must save at least 1/16 of a block, as random bases do not compress and decoding costs.
 const BLOCK_SAVING: usize = 16;
+/// Maximum bases scanned when training a Markov model; longer inputs sample 8 KiB windows.
+const TRAIN_SAMPLE: usize = 1 << 20;
+const TRAIN_WINDOW: usize = 8_192;
+const TRAIN_WINDOWS: usize = TRAIN_SAMPLE / TRAIN_WINDOW;
 
 /// Tag of a stored tile that holds the zstd frame of one code per base. It sees repeats at every
 /// offset, where packed bytes show one in four, but costs more on unique bases.
@@ -459,6 +564,27 @@ const RANS_RECIP: [u64; 256] = {
     table
 };
 
+/// Accumulates order-k transitions from `bases` 2-bit packed bases into `counts`.
+fn count_packed(packed: &[u8], bases: usize, mask: usize, counts: &mut [[u32; 4]]) {
+    let mut ctx = 0usize;
+    let full = bases / 4;
+    for &byte in &packed[..full] {
+        for shift in [0u8, 2, 4, 6] {
+            let sym = usize::from((byte >> shift) & 3);
+            counts[ctx][sym] += 1;
+            ctx = ((ctx << 2) | sym) & mask;
+        }
+    }
+    if !bases.is_multiple_of(4) {
+        let last = packed[full];
+        for pos in 0..(bases % 4) {
+            let sym = usize::from((last >> (2 * pos)) & 3);
+            counts[ctx][sym] += 1;
+            ctx = ((ctx << 2) | sym) & mask;
+        }
+    }
+}
+
 /// Order-3, 4, or 5 Markov probability table (`M = 256`) for 4-way interleaved DNA rANS coding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MarkovModel {
@@ -469,30 +595,80 @@ pub(crate) struct MarkovModel {
 }
 
 impl MarkovModel {
-    /// Trains an order `order` (`3..=5`) model from 1-byte DNA code slices (`0..4`). Returns
-    /// `None` when the sequence is too short or does not save at least `1/16` after overhead.
+    /// Trains an order `order` (`3..=5`) model from 1-byte DNA code slices (`0..4`). Samples
+    /// evenly spaced 8 KiB windows when total bases exceed 1 Mbp.
     pub(crate) fn train_codes<'a>(
         chunks: impl IntoIterator<Item = &'a [u8]>,
         order: u8,
         overhead: usize,
     ) -> Option<Self> {
+        let chunks: Vec<&'a [u8]> = chunks.into_iter().collect();
+        let total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+        Self::train_codes_with(&chunks, order, overhead, BLOCK_SAVING, total, TRAIN_SAMPLE)
+            .map(|(model, _)| model)
+    }
+
+    fn train_codes_with(
+        chunks: &[&[u8]],
+        order: u8,
+        overhead: usize,
+        saving: usize,
+        real_bases: u64,
+        sample_cap: usize,
+    ) -> Option<(Self, f64)> {
         debug_assert!((3..=5).contains(&order));
         let mask = (1usize << (2 * usize::from(order))) - 1;
         let mut counts = vec![[0u32; 4]; mask + 1];
-        let mut total = 0u64;
-        for chunk in chunks {
-            let mut ctx = 0usize;
-            for &code in chunk {
-                let sym = usize::from(code & 3);
-                counts[ctx][sym] += 1;
-                ctx = ((ctx << 2) | sym) & mask;
+        let chunk_total: u64 = chunks.iter().map(|c| c.len() as u64).sum();
+        let sampled = if chunk_total <= sample_cap as u64 {
+            for chunk in chunks {
+                let mut ctx = 0usize;
+                for &code in *chunk {
+                    let sym = usize::from(code & 3);
+                    counts[ctx][sym] += 1;
+                    ctx = ((ctx << 2) | sym) & mask;
+                }
             }
-            total += chunk.len() as u64;
-        }
-        Self::from_counts(&counts, total, order, overhead)
+            chunk_total
+        } else {
+            let windows = (sample_cap / TRAIN_WINDOW).max(1);
+            let mut ends = Vec::with_capacity(chunks.len());
+            let mut acc = 0u64;
+            for chunk in chunks {
+                acc += chunk.len() as u64;
+                ends.push(acc);
+            }
+            let max_start = chunk_total - TRAIN_WINDOW as u64;
+            for w in 0..windows {
+                let mut pos = if windows == 1 {
+                    0
+                } else {
+                    w as u64 * max_start / (windows as u64 - 1)
+                };
+                let mut left = TRAIN_WINDOW;
+                let mut ctx = 0usize;
+                let mut ci = ends.partition_point(|&end| end <= pos);
+                while left > 0 && ci < chunks.len() {
+                    let start = if ci == 0 { 0 } else { ends[ci - 1] };
+                    let off = (pos - start) as usize;
+                    let take = left.min(chunks[ci].len() - off);
+                    for &code in &chunks[ci][off..off + take] {
+                        let sym = usize::from(code & 3);
+                        counts[ctx][sym] += 1;
+                        ctx = ((ctx << 2) | sym) & mask;
+                    }
+                    pos += take as u64;
+                    left -= take;
+                    ci += 1;
+                }
+            }
+            (windows * TRAIN_WINDOW) as u64
+        };
+        Self::from_counts(&counts, sampled, real_bases, order, overhead, saving)
     }
 
-    /// Trains an order `order` (`3..=5`) model directly from 2-bit packed bytes of `bases` bases.
+    /// Trains an order `order` (`3..=5`) model directly from 2-bit packed bytes of `bases` bases,
+    /// sampling evenly spaced 8 KiB windows totaling 1 Mbp for longer inputs.
     pub(crate) fn train_packed(
         packed: &[u8],
         bases: usize,
@@ -502,29 +678,41 @@ impl MarkovModel {
         debug_assert!((3..=5).contains(&order));
         let mask = (1usize << (2 * usize::from(order))) - 1;
         let mut counts = vec![[0u32; 4]; mask + 1];
-        let mut ctx = 0usize;
-        let full = bases / 4;
-        for &byte in &packed[..full] {
-            for shift in [0u8, 2, 4, 6] {
-                let sym = usize::from((byte >> shift) & 3);
-                counts[ctx][sym] += 1;
-                ctx = ((ctx << 2) | sym) & mask;
+        let sampled = if bases <= TRAIN_SAMPLE {
+            count_packed(packed, bases, mask, &mut counts);
+            bases as u64
+        } else {
+            let max_start = bases - TRAIN_WINDOW;
+            let win_bytes = TRAIN_WINDOW / 4;
+            for w in 0..TRAIN_WINDOWS {
+                let start = (w * max_start / (TRAIN_WINDOWS - 1)) & !3;
+                let at = start / 4;
+                count_packed(&packed[at..at + win_bytes], TRAIN_WINDOW, mask, &mut counts);
             }
-        }
-        if !bases.is_multiple_of(4) {
-            let last = packed[full];
-            for pos in 0..(bases % 4) {
-                let sym = usize::from((last >> (2 * pos)) & 3);
-                counts[ctx][sym] += 1;
-                ctx = ((ctx << 2) | sym) & mask;
-            }
-        }
-        Self::from_counts(&counts, bases as u64, order, overhead)
+            (TRAIN_WINDOWS * TRAIN_WINDOW) as u64
+        };
+        Self::from_counts(
+            &counts,
+            sampled,
+            bases as u64,
+            order,
+            overhead,
+            BLOCK_SAVING,
+        )
+        .map(|(model, _)| model)
     }
 
-    /// Smooths empirical context counts with hierarchical backoff and quantizes to `M = 256`.
-    fn from_counts(counts: &[[u32; 4]], total: u64, order: u8, overhead: usize) -> Option<Self> {
-        if total < 256 {
+    /// Smooths empirical context counts with hierarchical backoff, quantizes to `M = 256`, and
+    /// checks the `1/saving` gate scaled from `sampled` to `real_bases` for `overhead`.
+    fn from_counts(
+        counts: &[[u32; 4]],
+        sampled: u64,
+        real_bases: u64,
+        order: u8,
+        overhead: usize,
+        saving: usize,
+    ) -> Option<(Self, f64)> {
+        if sampled < 256 || real_bases < 256 {
             return None;
         }
         let n = counts.len();
@@ -541,7 +729,7 @@ impl MarkovModel {
                 suf_cnt[suf][s] += v;
             }
         }
-        let inv_tot = 1.0 / (total as f64);
+        let inv_tot = 1.0 / (sampled as f64);
         let p0 = base_cnt.map(|v| v as f64 * inv_tot);
         let mut p_suf = vec![[0.0f64; 4]; suf_n];
         for suf in 0..suf_n {
@@ -589,16 +777,20 @@ impl MarkovModel {
                 }
             }
         }
-        let raw_bytes = total.div_ceil(4) as f64;
-        let est_bytes = est_bits / 8.0 + overhead as f64 + 24.0;
-        if est_bytes + raw_bytes / (BLOCK_SAVING as f64) >= raw_bytes {
+        let scale = real_bases as f64 / sampled as f64;
+        let raw_bytes = real_bases.div_ceil(4) as f64;
+        let est_bytes = (est_bits / 8.0) * scale + overhead as f64 + 24.0;
+        if est_bytes + raw_bytes / (saving as f64) >= raw_bytes {
             return None;
         }
-        Some(Self {
-            order,
-            mask: n - 1,
-            lut,
-        })
+        Some((
+            Self {
+                order,
+                mask: n - 1,
+                lut,
+            },
+            est_bytes,
+        ))
     }
 
     /// Heap bytes held by this model's lookup table.
