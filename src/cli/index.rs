@@ -177,7 +177,7 @@ struct PartitionArgs {
     #[arg(long, group = "split")]
     shard_bytes: Option<ByteSize>,
     /// Save sequence profiles to -o FILE instead of writing a shard plan
-    #[arg(long, conflicts_with_all = ["from_profiles", "shards", "shard_bytes"])]
+    #[arg(long, group = "split", conflicts_with = "from_profiles")]
     save_profiles: bool,
     /// Read saved profile files from --save-profiles instead of FASTA inputs
     #[arg(long)]
@@ -847,5 +847,11 @@ mod tests {
         assert!(!by_bytes.singleton);
         assert!(parse(&[]).is_err());
         assert!(parse(&["--shards", "2", "--shard-bytes", "1GB"]).is_err());
+        let saved = parse(&["--save-profiles"]).unwrap();
+        assert!(saved.save_profiles && !saved.from_profiles);
+        let merged = parse(&["--from-profiles", "--shards", "4"]).unwrap();
+        assert!(merged.from_profiles && merged.shards == Some(4));
+        assert!(parse(&["--save-profiles", "--shards", "2"]).is_err());
+        assert!(parse(&["--save-profiles", "--from-profiles"]).is_err());
     }
 }
