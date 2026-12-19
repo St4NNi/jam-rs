@@ -552,7 +552,7 @@ impl ShareCounts {
 fn delta_seeder() -> Result<Seeder, IndexError> {
     Ok(Seeder::new(SeedScheme {
         min_entropy: 0.0,
-        ..SeedScheme::for_window(19, 8)
+        ..SeedScheme::for_window(17, 8)
     })?)
 }
 

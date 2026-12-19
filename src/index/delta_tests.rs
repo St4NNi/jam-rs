@@ -2639,3 +2639,56 @@ fn prune_lone_split() {
         assert_eq!(rebuild_from(&new_fwd, &del_parts[0]).unwrap(), exp_del);
     }
 }
+
+/// Slot packs with >= 64 divergent 90-95% ANI strain contigs keep their mapped delta pieces
+/// instead of dumping them into literals, shrink far below 2-bit raw, and round-trip losslessly.
+#[test]
+fn divergent_strains_packed() {
+    let mut random = rng(0x9095);
+    let rep = random_bases(&mut random, 12_000);
+    let slots: Vec<Vec<u8>> = (0..64)
+        .map(|i| {
+            let mut copy = rep.clone();
+            let rate = 0.05 + 0.05 * (i % 5) as f64 / 4.0;
+            substitute(&mut copy, rate, &mut random);
+            if i % 2 == 1 {
+                copy = reverse_complement(&copy);
+            }
+            copy
+        })
+        .collect();
+    let slot_refs: Vec<&[u8]> = slots.iter().map(Vec::as_slice).collect();
+    let dense = Seeder::new(crate::seeds::SeedScheme {
+        min_entropy: 0.0,
+        ..crate::seeds::SeedScheme::for_window(17, 8)
+    })
+    .unwrap();
+    let options = DeltaOptions {
+        repeat_rescue: true,
+        group: 24,
+        ..DeltaOptions::default()
+    };
+    let encoded = encode_slots(&rep, slot_refs.as_slice(), &dense, &options).unwrap();
+    let total_bases: u64 = rep.len() as u64 + slots.iter().map(|s| s.len() as u64).sum::<u64>();
+    let raw_bytes = total_bases.div_ceil(4);
+    assert!(
+        encoded.stats.literal_bases * 5 < total_bases,
+        "divergent strains dumped to literals: {} / {total_bases}",
+        encoded.stats.literal_bases
+    );
+    assert!(
+        (encoded.bytes.len() as u64) * 2 < raw_bytes,
+        "divergent slot pack failed to shrink 2x: {} vs {raw_bytes}",
+        encoded.bytes.len()
+    );
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    let mut out = Vec::new();
+    cluster.read_slot(0, 0..rep.len() as u64, &mut out).unwrap();
+    assert_eq!(out, rep);
+    for (idx, expected) in slots.iter().enumerate() {
+        cluster
+            .read_slot(idx + 1, 0..expected.len() as u64, &mut out)
+            .unwrap();
+        assert_eq!(out, *expected, "slot {}", idx + 1);
+    }
+}

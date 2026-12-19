@@ -52,8 +52,8 @@ const FLAGS: u8 = REVERSE | LEFT_EDGE | RIGHT_EDGE;
 /// Members mapped at once on all threads against one state of the shared reference. A fixed
 /// count keeps the output independent of the thread count.
 pub(crate) const BATCH: usize = 32;
-/// Larger fixed batch for small-contig slot packs so Rayon stays saturated on 32k-slot packs.
-const SLOT_BATCH: usize = 256;
+/// Larger fixed batch for small-contig slot packs so Rayon stays saturated without bloating RAM.
+const SLOT_BATCH: usize = 64;
 /// The smallest tile of a short representative, in bases.
 const MIN_TILE: u32 = 4_096;
 /// Bytes of decoded tiles and slices that all clusters of a process keep: hot reads of a cluster
@@ -65,7 +65,7 @@ const WHOLE_BASES: u64 = 256_000;
 /// Unmapped member stretches at least this long try the copies of repeated seeds.
 const RESCUE_GAP: u64 = 256;
 /// Places that a repeated seed keeps for repeat rescue: the first ones in reference order.
-const MAX_COPIES: usize = 32;
+const MAX_COPIES: usize = 16;
 /// Member bases that repeat rescue may extend over per gap base, which bounds its work.
 const RESCUE_WORK: u64 = 16;
 /// Stored bytes of one more piece or literal stretch, and what one more reference tile of a
@@ -308,11 +308,6 @@ fn encode<M: Members + ?Sized>(
     let stash_left = AtomicUsize::new(STASH_CAP);
     let mut step = BATCH;
     let least = u64::from(options.min_novel);
-    let edit_factor = if form == Form::Slots && options.min_novel < u32::MAX && count >= 32 {
-        20u64
-    } else {
-        8u64
-    };
     let mut first = 0usize;
     while first < count {
         let end = (first + step).min(count);
@@ -320,7 +315,6 @@ fn encode<M: Members + ?Sized>(
             reference: &reference,
             seeder,
             tile,
-            edit_factor,
         };
         let mapped = (first..end)
             .into_par_iter()
@@ -336,7 +330,7 @@ fn encode<M: Members + ?Sized>(
         let mut fresh = Reference::after(&reference);
         for mut draft in mapped {
             if !draft.pending_gaps.is_empty() {
-                draft.add_novel(&mut fresh, seeder, tile, least, edit_factor, &stash_left)?;
+                draft.add_novel(&mut fresh, seeder, tile, least, &stash_left)?;
             }
             drafts.push(draft);
         }
@@ -3002,7 +2996,6 @@ impl Draft {
         seeder: &Seeder,
         tile: u64,
         least: u64,
-        edit_factor: u64,
         stash_left: &AtomicUsize,
     ) -> Result<(), IndexError> {
         let mut novel = Vec::new();
@@ -3014,7 +3007,6 @@ impl Draft {
                 reference: &*fresh,
                 seeder,
                 tile,
-                edit_factor,
             };
             let found = match fresh.length() {
                 0 => Vec::new(),
@@ -3670,7 +3662,6 @@ struct Mapper<'a> {
     reference: &'a Reference,
     seeder: &'a Seeder,
     tile: u64,
-    edit_factor: u64,
 }
 
 impl Mapper<'_> {
@@ -3724,13 +3715,7 @@ impl Mapper<'_> {
         let anchors = self.anchors(seeds, codes);
         let mut pieces = Vec::new();
         for segment in build_segments(self.reference, codes, &anchors) {
-            pieces.extend(cut_segment(
-                self.reference,
-                segment,
-                self.tile,
-                self.edit_factor,
-                codes,
-            ));
+            pieces.extend(cut_segment(self.reference, segment, self.tile, codes));
         }
         if let Some(copies) = &self.reference.copies {
             self.rescue(copies, seeds, codes, &mut pieces);
@@ -3799,7 +3784,7 @@ impl Mapper<'_> {
                 let exact_full = segment.changes.is_empty()
                     && segment.member.start == covered
                     && segment.member.end == window.len() as u64;
-                let cut = cut_segment(self.reference, segment, self.tile, self.edit_factor, window);
+                let cut = cut_segment(self.reference, segment, self.tile, window);
                 let gain = rescue_gain(&cut, covered, tiles, self.tile);
                 if gain > best.as_ref().map_or(0, |best| best.0) {
                     best = Some((gain, cut));
@@ -4114,13 +4099,7 @@ fn bridge_gap(
 
 /// Cuts a segment at the reference tile boundaries into pieces with block-local scripts. Each
 /// piece is rebuilt and compared in debug builds; one that costs too much stays literal.
-fn cut_segment(
-    reference: &Reference,
-    segment: Segment,
-    tile: u64,
-    edit_factor: u64,
-    _codes: &[u8],
-) -> Vec<Drafted> {
+fn cut_segment(reference: &Reference, segment: Segment, tile: u64, _codes: &[u8]) -> Vec<Drafted> {
     let Segment {
         member,
         rep,
@@ -4219,9 +4198,7 @@ fn cut_segment(
         };
         #[cfg(not(debug_assertions))]
         let exact = true;
-        let edit_bytes = drafted.weight().saturating_sub(8) as u64;
-        let costly =
-            drafted.weight() as u64 * 4 > member_bases || edit_bytes * edit_factor > member_bases;
+        let costly = drafted.weight() as u64 * 4 > member_bases;
         drafted.literal = !exact || costly || member_bases < MIN_PIECE;
         if member_bases > 0 {
             pieces.push(drafted);
