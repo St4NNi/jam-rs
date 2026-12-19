@@ -84,8 +84,8 @@ impl LendGate {
 /// its packed bases prove that it has neither.
 pub(super) enum RoundWindow {
     Read(PreparedWindow),
-    /// The contig positions of a window without chains and walks.
-    Empty(Range<u64>),
+    /// The contig positions and anchor count of a window without chains and walks.
+    Empty(Range<u64>, usize),
 }
 
 impl RoundWindow {
@@ -93,7 +93,7 @@ impl RoundWindow {
     pub fn range(&self) -> Range<u64> {
         match self {
             Self::Read(window) => window.range(),
-            Self::Empty(range) => range.clone(),
+            Self::Empty(range, _) => range.clone(),
         }
     }
 
@@ -101,7 +101,7 @@ impl RoundWindow {
     pub fn read(&self) -> Option<&PreparedWindow> {
         match self {
             Self::Read(window) => Some(window),
-            Self::Empty(_) => None,
+            Self::Empty(_, _) => None,
         }
     }
 
@@ -110,7 +110,7 @@ impl RoundWindow {
     pub fn bytes(&self) -> usize {
         match self {
             Self::Read(window) => window.bytes(),
-            Self::Empty(range) => (range.end - range.start) as usize,
+            Self::Empty(range, _) => (range.end - range.start) as usize,
         }
     }
 
@@ -118,7 +118,15 @@ impl RoundWindow {
     pub fn near_edges(&self, k: u64, reach: u64) -> (bool, bool) {
         match self {
             Self::Read(window) => window.near_edges(k, reach),
-            Self::Empty(_) => (false, false),
+            Self::Empty(_, _) => (false, false),
+        }
+    }
+
+    /// Whether the window has neither chains nor dense walks.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty(_, _) => true,
+            Self::Read(window) => window.chains.is_empty() && window.walks.is_empty(),
         }
     }
 }
@@ -271,7 +279,7 @@ pub(super) fn empty_window(
     work.windows += 1;
     work.bases_read += range.end - range.start;
     work.anchors += anchors as u64;
-    RoundWindow::Empty(range)
+    RoundWindow::Empty(range, anchors)
 }
 
 /// The anchors of window `range` when its clean packed bases prove that it gives no chain and no
@@ -486,7 +494,7 @@ mod tests {
     fn read_of(window: RoundWindow) -> PreparedWindow {
         match window {
             RoundWindow::Read(window) => window,
-            RoundWindow::Empty(range) => panic!("{range:?} was proven empty"),
+            RoundWindow::Empty(range, _) => panic!("{range:?} was proven empty"),
         }
     }
 
@@ -690,7 +698,7 @@ mod tests {
                     assert_eq!(work, expected_work, "{range:?}");
                     assert_eq!(found(&window), found(&expected), "{range:?}");
                     match window {
-                        RoundWindow::Empty(_) => empty += 1,
+                        RoundWindow::Empty(_, _) => empty += 1,
                         RoundWindow::Read(_) => read += 1,
                     }
                 }
@@ -738,7 +746,7 @@ mod tests {
             )
         };
         let intact = prepare(100..900).unwrap();
-        assert!(matches!(intact, RoundWindow::Empty(_)));
+        assert!(matches!(intact, RoundWindow::Empty(_, _)));
         let (with, without) = with_and_without(|| prepare(17_000..17_800).err());
         for error in [with, without] {
             assert!(

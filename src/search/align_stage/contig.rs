@@ -5,7 +5,7 @@
 
 use super::paths::PathIndex;
 use super::place::Collected;
-use super::reuse::ContigInput;
+use super::reuse::{ContigInput, CopySpan, ExactReuse};
 use super::window::{
     PreparedWindow, RoundWindow, empty_window, merge_spans, prepare_window, widen,
 };
@@ -72,6 +72,8 @@ pub(super) struct ContigJob<'a> {
     pub preread: Option<(&'a ContigInput, u64)>,
     /// Windows proven empty before the reuse claim, with their anchors, not proven again.
     pub proven: Option<&'a [(Range<u64>, usize)]>,
+    /// Reuse table and per-window copy spans for caching newly proven empty windows on round 1.
+    pub empty_cache: Option<(&'a ExactReuse, &'a [Option<CopySpan>])>,
 }
 
 /// What aligning one window of a round gives: the window's span (grown when an alignment reaches
@@ -135,6 +137,7 @@ impl<'a> ContigJob<'a> {
             control,
             preread: None,
             proven: None,
+            empty_cache: None,
         }
     }
 
@@ -396,13 +399,25 @@ impl<'a> ContigJob<'a> {
                 .collect()
         };
         let (k, reach) = (u64::from(config.anchors.a), edge_reach(config));
+        let initial_step = config.widening.max(reach);
+        let cache = (known.is_empty() && step == initial_step)
+            .then_some(self.empty_cache)
+            .flatten()
+            .filter(|(_, copies)| copies.len() == spans.len());
         let mut prepared = Vec::with_capacity(spans.len());
         let (mut bytes, mut grown) = (0usize, false);
         // In window order, so the first failure and the byte limit act as one thread would.
         let mut read = read.into_iter();
-        for (span, result) in spans.iter_mut().zip(read.by_ref()) {
+        for (at, (span, result)) in spans.iter_mut().zip(read.by_ref()).enumerate() {
             let (window, read_work) = result?;
             work.add(&read_work);
+            if let Some((reuse, copies)) = cache
+                && let Some(copy_span) = copies[at]
+                && proven(span).is_none()
+                && empty_cacheable(&window, span, k)
+            {
+                reuse.cache_empty(copy_span, read_work.anchors as usize);
+            }
             bytes += window.bytes();
             if bytes > config.max_prepared_bytes {
                 // The windows after it count too, so the error names what the round needs.
@@ -594,6 +609,21 @@ struct PreservedWindow {
 enum AlignedWindow {
     Fresh(WindowOutput),
     Preserved(PreservedWindow),
+}
+
+/// Whether a prepared window matches `RoundWindow::Empty` in work, bytes and reach, so its
+/// copied reference span can be cached in `ExactReuse::empties`.
+fn empty_cacheable(window: &RoundWindow, span: &Range<u64>, k: u64) -> bool {
+    let len = span.end - span.start;
+    if len < k {
+        return false;
+    }
+    match window {
+        RoundWindow::Empty(_, _) => true,
+        RoundWindow::Read(read) => {
+            read.chains.is_empty() && read.walks.is_empty() && read.bytes() == len as usize
+        }
+    }
 }
 
 /// The windows of `prepared` whose span in `spans` (in the same order) did not grow.

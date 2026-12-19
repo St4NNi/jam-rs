@@ -29,6 +29,28 @@ fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
     lock.write().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// One exact copy of a cluster or pack reference span, identifying identical bases across members.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct CopySpan {
+    pub cluster: u64,
+    pub reverse: bool,
+    pub start: u64,
+    pub end: u64,
+}
+
+impl CopySpan {
+    /// Extracts the `at`-th copied window span from `key`.
+    pub fn from_key(key: &ExactKey, at: usize) -> Option<Self> {
+        let span = key.copies.get(at)?;
+        Some(Self {
+            cluster: key.cluster,
+            reverse: span.reverse,
+            start: span.start,
+            end: span.end,
+        })
+    }
+}
+
 /// The complete input that aligning one contig depends on within a search: merged window spans
 /// shifted to start at zero, whether the first starts at zero, whether each ends at the contig
 /// end, and the bases as read; a keyed input holds no bases but the reference copies instead.
@@ -38,6 +60,8 @@ pub(super) struct ContigInput {
     pub spans: Vec<Range<u64>>,
     pub at_end: Vec<bool>,
     pub copied: Option<ExactKey>,
+    /// Window indices proven empty with their anchor counts; their `bases` slots stay empty.
+    pub proven: Vec<(u32, usize)>,
     pub bases: Vec<Vec<u8>>,
 }
 
@@ -49,6 +73,7 @@ impl ContigInput {
             spans: copy.spans,
             at_end: copy.at_end,
             copied: Some(copy.key),
+            proven: Vec::new(),
             bases: Vec::new(),
         }
     }
@@ -71,9 +96,10 @@ impl ContigInput {
     /// window and of its copy key.
     fn bytes(&self) -> usize {
         let copied = (self.copied.as_ref()).map_or(0, |key| capacity_bytes(&key.copies));
+        let proven = capacity_bytes(&self.proven);
         let bases = self.bases.iter().map(Vec::capacity).sum::<usize>();
         let vectors = capacity_bytes(&self.spans) + capacity_bytes(&self.at_end);
-        vectors + capacity_bytes(&self.bases) + bases + copied
+        vectors + capacity_bytes(&self.bases) + bases + copied + proven
     }
 }
 
@@ -168,7 +194,9 @@ pub(crate) struct ExactReuse {
     classes: Box<[RwLock<crate::FastMap<u64, Vec<Class>>>]>,
     /// Sharded copy-key tables: equal keys hold equal bases, finding a class without reading.
     copies: Box<[RwLock<HashTable<Learned>>]>,
-    /// Bytes of inputs, fragments and copy keys that the classes may hold.
+    /// Sharded negative cache: copied reference spans proven empty with their anchor counts.
+    empties: Box<[RwLock<HashTable<EmptyEntry>>]>,
+    /// Bytes of inputs, fragments, copy keys and empty proofs that the tables may hold.
     budget: usize,
     /// Bytes held across all shards, updated atomically via CAS to enforce `budget`.
     held: AtomicUsize,
@@ -193,6 +221,16 @@ struct Learned {
     key: u64,
     input: Weak<ContigInput>,
 }
+
+/// A copied cluster reference span proven empty (zero chains and walks) with its anchor count.
+struct EmptyEntry {
+    span: CopySpan,
+    hash: u64,
+    anchors: usize,
+}
+
+/// Bytes charged per cached empty span (table slots with control bytes, matching `CopyInput`).
+const EMPTY_BYTES: usize = 5 * (size_of::<EmptyEntry>() + 1);
 
 /// How often claims led, hit a done class, found a class being aligned, or went their own way
 /// as the budget was spent.
@@ -220,6 +258,7 @@ impl ExactReuse {
         Self {
             classes: (0..SHARDS).map(|_| RwLock::default()).collect(),
             copies: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
+            empties: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
             budget,
             held: AtomicUsize::new(0),
             counts: Default::default(),
@@ -262,6 +301,11 @@ impl ExactReuse {
         self.copies.iter().map(|s| read_lock(s).len()).sum()
     }
 
+    #[cfg(test)]
+    fn empties_len(&self) -> usize {
+        self.empties.iter().map(|s| read_lock(s).len()).sum()
+    }
+
     pub(crate) fn counts(&self) -> ReuseCounts {
         let [leads, hits, busy, own] = self.counts.each_ref().map(|c| c.load(Ordering::Relaxed));
         ReuseCounts {
@@ -288,8 +332,8 @@ impl ExactReuse {
         }
     }
 
-    /// Lets go of every class and copy key so their memory goes before a retry raises its limits;
-    /// counts stay. Leads and claims still held find no class later.
+    /// Lets go of every class, copy key and empty proof so their memory goes before a retry
+    /// raises its limits; counts stay. Leads and claims still held find no class later.
     pub(crate) fn release(&self) {
         for shard in &self.classes {
             let released = std::mem::take(&mut *write_lock(shard));
@@ -307,6 +351,45 @@ impl ExactReuse {
             let freed: usize = copies.into_iter().map(|item| item.copy.bytes()).sum();
             self.free(freed);
         }
+        for shard in &self.empties {
+            let empties = std::mem::take(&mut *write_lock(shard));
+            self.free(empties.len() * EMPTY_BYTES);
+        }
+    }
+
+    /// Cached anchor count for a copied cluster span previously proven empty.
+    pub(super) fn empty_anchors(&self, span: CopySpan) -> Option<usize> {
+        let hash = hash_of(&span);
+        let table = read_lock(&self.empties[shard_of(hash)]);
+        table
+            .find(hash, |entry| entry.span == span)
+            .map(|entry| entry.anchors)
+    }
+
+    /// Records that a copied cluster span is empty with `anchors` anchors, within budget.
+    pub(super) fn cache_empty(&self, span: CopySpan, anchors: usize) -> bool {
+        let hash = hash_of(&span);
+        let shard = &self.empties[shard_of(hash)];
+        if read_lock(shard)
+            .find(hash, |entry| entry.span == span)
+            .is_some()
+        {
+            return true;
+        }
+        let mut table = write_lock(shard);
+        if table.find(hash, |entry| entry.span == span).is_some() {
+            return true;
+        }
+        if !self.reserve(EMPTY_BYTES) {
+            return false;
+        }
+        let entry = EmptyEntry {
+            span,
+            hash,
+            anchors,
+        };
+        table.insert_unique(hash, entry, |entry| entry.hash);
+        true
     }
 
     /// Claims the class of `input`: its result when done, the lead when new, else nothing.
@@ -326,6 +409,13 @@ impl ExactReuse {
     /// Whether a claim of `copy` finds its class by the key alone.
     pub(super) fn knows(&self, copy: &CopyInput) -> bool {
         self.known(copy).is_some()
+    }
+
+    /// Claims by `copy` if its class is already known, returning `None` without touching `classes`
+    /// when `copy` has not been learned yet.
+    pub(super) fn claim_known(&self, copy: &CopyInput) -> Option<Claim<'_>> {
+        let (key, input) = self.known(copy)?;
+        Some(self.claim_hashed(key, input).0)
     }
 
     /// Claims as `claim` does for a contig whose windows copy a cluster reference: by its key
@@ -413,6 +503,8 @@ impl ExactReuse {
             base: 0,
             empty: None,
             length: None,
+            copied: Vec::new(),
+            lazy: false,
         };
         (claim, class)
     }
@@ -569,6 +661,10 @@ pub(super) struct Claim<'r> {
     pub base: u64,
     pub empty: Option<Vec<(Range<u64>, usize)>>,
     pub length: Option<u64>,
+    /// Per-window copied reference spans for populating `ExactReuse::empties` on round 1.
+    pub copied: Vec<Option<CopySpan>>,
+    /// Short-query edited cluster contig: claim by bases after `prepare` only if non-empty.
+    pub lazy: bool,
 }
 
 impl Claim<'_> {
@@ -580,6 +676,8 @@ impl Claim<'_> {
             base: 0,
             empty: None,
             length: None,
+            copied: Vec::new(),
+            lazy: false,
         }
     }
 
@@ -650,6 +748,7 @@ mod tests {
             spans: vec![span],
             at_end: vec![false],
             copied: None,
+            proven: Vec::new(),
             bases: vec![bases.to_vec()],
         }
     }
@@ -837,7 +936,7 @@ mod tests {
         ));
     }
 
-    /// Binary search in `ContigInput::bases_of` finds kept windows and skips empty slots.
+    /// Binary search in `ContigInput::bases_of` finds kept windows and skips empty proven slots.
     #[test]
     fn bases_binary_search() {
         let ci = ContigInput {
@@ -845,6 +944,7 @@ mod tests {
             spans: vec![0..4, 10..14, 30..34],
             at_end: vec![false, false, true],
             copied: None,
+            proven: vec![(1, 5)],
             bases: vec![b"ACGT".to_vec(), Vec::new(), b"TTTT".to_vec()],
         };
         assert_eq!(ci.bases_of(&(100..104), 100), Some(b"ACGT".as_slice()));
@@ -852,6 +952,36 @@ mod tests {
         assert_eq!(ci.bases_of(&(130..134), 100), Some(b"TTTT".as_slice()));
         assert_eq!(ci.bases_of(&(100..105), 100), None);
         assert_eq!(ci.bases_of(&(50..54), 100), None);
+    }
+
+    /// Cached empty spans respect the budget, deduplicate and free every byte on release.
+    #[test]
+    fn empty_cache_bounded() {
+        let budget = 4 * EMPTY_BYTES;
+        let reuse = ExactReuse::new(budget);
+        let span = |start: u64| CopySpan {
+            cluster: 3,
+            reverse: false,
+            start,
+            end: start + 1_000,
+        };
+        for i in 0..10u64 {
+            let kept = reuse.cache_empty(span(i * 1_000), i as usize);
+            assert_eq!(kept, i < 4);
+            assert!(reuse.held_bytes() <= budget);
+        }
+        assert_eq!(reuse.empties_len(), 4);
+        assert!(reuse.cache_empty(span(0), 0));
+        assert_eq!(reuse.held_bytes(), budget);
+        for i in 0..10u64 {
+            assert_eq!(
+                reuse.empty_anchors(span(i * 1_000)),
+                (i < 4).then_some(i as usize)
+            );
+        }
+        reuse.release();
+        assert_eq!((reuse.empties_len(), reuse.held_bytes()), (0, 0));
+        assert_eq!(reuse.empty_anchors(span(0)), None);
     }
 
     /// Concurrent sharded claims, fills and forgets stay strictly within budget and release clean.

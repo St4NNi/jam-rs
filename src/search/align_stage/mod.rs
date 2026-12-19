@@ -36,11 +36,11 @@ use crate::align::{
     AlignmentError, AlignmentWorkspace, Anchor, Budgeted, ChainAlignCache, Interval, JoinScratch,
 };
 use crate::decide::{DecideError, Decision, DecisionRule, Fragment};
-use crate::index::{IndexError, PackedSequence};
+use crate::index::{ExactKey, IndexError, PackedSequence};
 use crate::storage::lock;
 use place::Collected;
 use rayon::prelude::*;
-use reuse::{Claim, ClaimKind, ContigInput, CopyInput, Reused};
+use reuse::{Claim, ClaimKind, ContigInput, CopyInput, CopySpan, Reused};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::sync::{Mutex, OnceLock};
@@ -256,7 +256,7 @@ pub(super) fn align_packed_entry(
     kept: Option<&mut KeptContigs>,
     cache: Option<&ChainAlignCache>,
 ) -> Result<AlignedEntry, AlignStageError> {
-    decide_entry(request, kept, cache, Vec::new())
+    decide_entry(request, kept, cache, None, Vec::new())
 }
 
 /// As `align_packed_entry`, where a contig whose complete input another contig of the search
@@ -269,22 +269,23 @@ pub(super) fn align_shared_entry(
     (defer, bases): (bool, bool),
 ) -> Result<Option<AlignedEntry>, AlignStageError> {
     // A circular query reads its windows only when it aligns them, so it takes no part.
-    let claims = match request.query.circular() {
-        true => Vec::new(),
+    let (reuse, claims) = match request.query.circular() {
+        true => (None, Vec::new()),
         false => match request.claim_contigs(reuse, defer, bases) {
-            Some(claims) => claims,
+            Some(claims) => (Some(reuse), claims),
             None => return Ok(None),
         },
     };
-    decide_entry(request, None, cache, claims).map(Some)
+    decide_entry(request, None, cache, reuse, claims).map(Some)
 }
 
 /// Aligns and decides one entry with the reuse claims of its contigs, if any.
-fn decide_entry(
+fn decide_entry<'r>(
     request: &EntryRequest<'_>,
     kept: Option<&mut KeptContigs>,
     cache: Option<&ChainAlignCache>,
-    claims: Vec<Claim<'_>>,
+    reuse: Option<&'r ExactReuse>,
+    claims: Vec<Claim<'r>>,
 ) -> Result<AlignedEntry, AlignStageError> {
     let EntryRequest {
         packed,
@@ -297,7 +298,7 @@ fn decide_entry(
     let required = rule.min_query_coverage.required_bases(query.length());
     // An entry whose fragments cannot reach the coverage is decided without them.
     let (fragments, work, limited) =
-        request.fragments(Some(required), kept, None, cache, claims)?;
+        request.fragments(Some(required), kept, None, cache, reuse, claims)?;
     let mut fragments = fragments.unwrap_or_default();
     control.check()?;
     // Clusters may reorder contigs for compression; map them back to input order before deciding
@@ -406,7 +407,7 @@ pub(crate) fn fragments_with_anchors(
     cache: Option<&ChainAlignCache>,
 ) -> Result<(Vec<Fragment>, AlignWork, Option<Limited>), AlignStageError> {
     let (fragments, work, limited) =
-        request.fragments(None, None, precomputed, cache, Vec::new())?;
+        request.fragments(None, None, precomputed, cache, None, Vec::new())?;
     Ok((fragments.unwrap_or_default(), work, limited))
 }
 
@@ -463,14 +464,35 @@ struct Prepared {
 /// The reuse claim of one contig, with its preparation once it leads.
 type ContigClaim<'r> = (Claim<'r>, Option<Prepared>);
 
-/// How a contig claims its reuse class: not at all once its windows are proven empty, by its
-/// complete input, by the cluster reference bases its windows copy, with its complete input when
-/// the key may be new, or by that key alone.
+/// How a contig enters reuse: fully proven empty, by bases, by reference copy with optional bases,
+/// by copy key alone, or lazily after `prepare` (short-query edited cluster contig).
 enum ContigKey {
     Empty(Vec<(Range<u64>, usize)>),
     Bases(ContigInput),
     Copy(CopyInput, Option<ContigInput>),
     Keyed(CopyInput),
+    Lazy,
+}
+
+/// Pre-claim plan for one contig, preserving partial empty proofs and per-window copy spans.
+struct ContigPlan {
+    key: Option<ContigKey>,
+    base: u64,
+    length: Option<u64>,
+    proofs: Vec<(Range<u64>, usize)>,
+    copied: Vec<Option<CopySpan>>,
+}
+
+impl ContigPlan {
+    fn own(length: Option<u64>) -> Self {
+        Self {
+            key: None,
+            base: 0,
+            length,
+            proofs: Vec::new(),
+            copied: Vec::new(),
+        }
+    }
 }
 
 impl EntryRequest<'_> {
@@ -517,13 +539,14 @@ impl EntryRequest<'_> {
     /// reach, and the entry stops once aligned and unaligned contigs together fall short. Within
     /// limits, the fragments of the highest scores are kept and contigs that pass another limit
     /// are left out. `kept` is as for `align_packed_entry`.
-    fn fragments(
+    fn fragments<'r>(
         &self,
         required: Option<u64>,
         mut kept: Option<&mut KeptContigs>,
         precomputed: Option<EntryAnchors<'_>>,
         cache: Option<&ChainAlignCache>,
-        claims: Vec<Claim<'_>>,
+        reuse: Option<&'r ExactReuse>,
+        claims: Vec<Claim<'r>>,
     ) -> Result<EntryFragments, AlignStageError> {
         let config = self.config;
         config.validate()?;
@@ -549,7 +572,7 @@ impl EntryRequest<'_> {
             }
         }
         let (mut rounds, mut results, mut work, mut claims) =
-            self.prepare(required, reused, precomputed, claims);
+            self.prepare(required, reused, precomputed, reuse, claims);
         let reached = self.align_batches(
             &mut rounds,
             &mut results,
@@ -593,6 +616,7 @@ impl EntryRequest<'_> {
         required: Option<u64>,
         reused: KeptContigs,
         precomputed: Option<EntryAnchors<'_>>,
+        reuse: Option<&'r ExactReuse>,
         claims: Vec<Claim<'r>>,
     ) -> (
         Vec<Option<PreparedContig>>,
@@ -607,7 +631,7 @@ impl EntryRequest<'_> {
         // Contigs are prepared and aligned on all threads, as an entry may hold thousands of
         // contigs with one window each. A kept list is moved, so its fragments keep the bytes
         // they hold and are charged as when aligned.
-        let prepare = |((windows, reused), claim): (
+        let prepare = |((windows, reused), mut claim): (
             (&super::ContigWindows, Option<(Vec<Fragment>, usize)>),
             Claim<'r>,
         )| {
@@ -639,6 +663,9 @@ impl EntryRequest<'_> {
                     let mut job = self.job(windows.contig, precomputed, claim.length)?;
                     job.preread = claim.input.as_deref().map(|input| (input, claim.base));
                     job.proven = claim.empty.as_deref();
+                    job.empty_cache = reuse
+                        .filter(|_| !claim.copied.is_empty())
+                        .map(|r| (r, &claim.copied[..]));
                     // Without a coverage to reach the windows are read once, when aligned.
                     if required.is_none() {
                         return Ok((job.unread(&windows.ranges)?, None));
@@ -651,9 +678,40 @@ impl EntryRequest<'_> {
                         .flatten()
                         .map(RoundWindow::bytes)
                         .sum();
-                    if prepared_bytes.fetch_add(bytes, order) + bytes > KEPT_PREPARED_BYTES {
-                        round.prepared = None;
+                    let keep =
+                        prepared_bytes.fetch_add(bytes, order) + bytes <= KEPT_PREPARED_BYTES;
+                    if !keep {
                         prepared_bytes.fetch_sub(bytes, order);
+                    }
+                    if let (Some(reuse), Some(prepared)) = (reuse, round.prepared.as_deref())
+                        && work.widenings == 0
+                    {
+                        let all_empty =
+                            !prepared.is_empty() && prepared.iter().all(RoundWindow::is_empty);
+                        // Empty short-query keyed leads cached in `empties` need no `classes` slot.
+                        if matches!(claim.kind, ClaimKind::Lead(_))
+                            && reuse.is_selective()
+                            && all_empty
+                            && !claim.copied.is_empty()
+                            && claim
+                                .copied
+                                .iter()
+                                .all(|c| c.is_some_and(|span| reuse.empty_anchors(span).is_some()))
+                        {
+                            claim.kind = ClaimKind::Own;
+                        } else if claim.lazy && !all_empty {
+                            // Claim edited cluster contigs by bases only once proven non-empty.
+                            let input = prepared_input(prepared, job.contig_length);
+                            let lazy_claim = reuse.claim(input);
+                            claim.kind = lazy_claim.kind;
+                            claim.input = lazy_claim.input;
+                            if matches!(claim.kind, ClaimKind::Hit(_)) {
+                                round.prepared = None;
+                            }
+                        }
+                    }
+                    if !keep {
+                        round.prepared = None;
                     }
                     if matches!(claim.kind, ClaimKind::Lead(_)) {
                         let reach = reach.clone();
@@ -816,37 +874,55 @@ impl EntryRequest<'_> {
             .collect();
         let selective = reuse.is_selective();
         let lengths = self.contig_lengths();
-        let key = |((windows, wanted), length): ((&super::ContigWindows, &bool), &Option<u64>)| {
-            let input = wanted.then(|| self.input_spans(windows, *length)).flatten();
-            let Some((spans, at_end, length)) = input else {
-                return (None, 0, *length);
+        let plan_one =
+            |((windows, wanted), length): ((&super::ContigWindows, &bool), &Option<u64>)| {
+                let input = wanted.then(|| self.input_spans(windows, *length)).flatten();
+                match input {
+                    Some((spans, at_end, length)) => self.plan_contig(
+                        windows.contig,
+                        (&spans, at_end),
+                        length,
+                        reuse,
+                        (selective, bases),
+                    ),
+                    None => ContigPlan::own(*length),
+                }
             };
-            let base = spans.first().map_or(0, |s| s.start);
-            let key = match bases {
-                false => self.resident_key(windows.contig, &spans, at_end),
-                true => self.contig_key(windows.contig, (&spans, at_end), reuse, selective),
-            };
-            (key, base, Some(length))
-        };
-        let keys: Vec<(Option<ContigKey>, u64, Option<u64>)> = if windows.len() <= 1 {
-            windows.iter().zip(&wanted).zip(&lengths).map(key).collect()
+        let plans: Vec<ContigPlan> = if windows.len() <= 1 {
+            windows
+                .iter()
+                .zip(&wanted)
+                .zip(&lengths)
+                .map(plan_one)
+                .collect()
         } else {
             let pairs = windows.par_iter().zip(&wanted);
-            pairs.zip(&lengths).map(key).collect()
+            pairs.zip(&lengths).map(plan_one).collect()
         };
-        let claims: Vec<Claim<'r>> = (keys.into_iter().zip(windows))
-            .map(|((key, base, length), windows)| {
-                let mut claim = match key {
+        let claims: Vec<Claim<'r>> = (plans.into_iter().zip(windows))
+            .map(|(plan, windows)| {
+                let mut claim = match plan.key {
                     None => Claim::own(),
                     Some(ContigKey::Empty(proofs)) => Claim::proven(proofs),
                     Some(ContigKey::Bases(input)) => reuse.claim(input),
                     Some(ContigKey::Copy(copy, input)) => {
                         reuse.claim_copy(copy, input, || self.contig_input(windows))
                     }
-                    Some(ContigKey::Keyed(copy)) => reuse.claim_key(copy),
+                    Some(ContigKey::Keyed(copy)) => reuse
+                        .claim_known(&copy)
+                        .unwrap_or_else(|| reuse.claim_key(copy)),
+                    Some(ContigKey::Lazy) => {
+                        let mut claim = Claim::own();
+                        claim.lazy = true;
+                        claim
+                    }
                 };
-                claim.base = base;
-                claim.length = length;
+                claim.base = plan.base;
+                claim.length = plan.length;
+                claim.copied = plan.copied;
+                if claim.empty.is_none() && !plan.proofs.is_empty() {
+                    claim.empty = Some(plan.proofs);
+                }
                 claim
             })
             .collect();
@@ -855,83 +931,151 @@ impl EntryRequest<'_> {
         (!(busy && defer)).then_some(claims)
     }
 
-    /// The reuse key of a contig: none once its packed bases prove every window empty, else the
-    /// reference bases its windows copy (from local or decoded bytes when `resident`) with its
-    /// input unless the reuse knows them, else its input. `None` when its windows fail to read.
-    fn contig_key(
+    /// Plans how one contig enters reuse: checks each window's reference copy at most once, hits
+    /// cached empty proofs in O(1), retains partial empty proofs, and defers base claims on short
+    /// queries until `prepare` proves a contig non-empty.
+    fn plan_contig(
         &self,
         contig: u32,
         (spans, at_end): (&[Range<u64>], Vec<bool>),
+        length: u64,
         reuse: &ExactReuse,
-        resident: bool,
-    ) -> Option<ContigKey> {
-        if let Some(proofs) = self.proven_empty(contig, spans) {
-            return Some(ContigKey::Empty(proofs));
+        (selective, bases): (bool, bool),
+    ) -> ContigPlan {
+        let base = spans.first().map_or(0, |s| s.start);
+        let in_pack = self.packed.in_pack(contig as usize);
+        let (full_key, copied) = match in_pack {
+            true => self.window_copies(contig as usize, spans, selective || !bases),
+            false => (None, Vec::new()),
+        };
+        let mut proven: Vec<Option<usize>> = if copied.is_empty() {
+            vec![None; spans.len()]
+        } else {
+            copied
+                .iter()
+                .map(|copy| copy.and_then(|span| reuse.empty_anchors(span)))
+                .collect()
+        };
+        let make_empty = |proven: &[Option<usize>], copied| ContigPlan {
+            key: Some(ContigKey::Empty(collect_proofs(spans, proven))),
+            base,
+            length: Some(length),
+            proofs: Vec::new(),
+            copied,
+        };
+        if proven.iter().all(Option::is_some) {
+            return make_empty(&proven, copied);
         }
-        let contig = contig as usize;
-        let key = match resident {
-            true => self.packed.resident_key(contig, spans),
-            false => self.packed.exact_key(contig, spans),
+        // Standalone contigs prove empty windows via mapped 2-bit frames without touching clusters.
+        if !in_pack && bases {
+            self.prove_unproven(contig, spans, &mut proven);
+            if proven.iter().all(Option::is_some) {
+                return make_empty(&proven, copied);
+            }
+        }
+        let proofs = collect_proofs(spans, &proven);
+        let to_copy = |key, at_end| {
+            let (at_start, shifted) = shift_spans(spans);
+            CopyInput {
+                at_start,
+                spans: shifted,
+                at_end,
+                key,
+            }
         };
-        let Some(key) = key else {
-            return self.read_input(contig, spans, at_end).map(ContigKey::Bases);
+        let key = match (selective, bases, full_key) {
+            (true, _, Some(key)) | (false, false, Some(key)) => {
+                Some(ContigKey::Keyed(to_copy(key, at_end)))
+            }
+            (true, true, None) => Some(ContigKey::Lazy),
+            (_, false, None) => None,
+            (false, true, Some(key)) => {
+                let copy = to_copy(key, at_end);
+                let input = match reuse.knows(&copy) {
+                    true => Some(None),
+                    false => self
+                        .read_partial(contig as usize, spans, &proven, copy.at_end.clone())
+                        .map(Some),
+                };
+                input.map(|input| ContigKey::Copy(copy, input))
+            }
+            (false, true, None) => self
+                .read_partial(contig as usize, spans, &proven, at_end)
+                .map(ContigKey::Bases),
         };
-        let (at_start, shifted) = shift_spans(spans);
-        let copy = CopyInput {
-            at_start,
-            spans: shifted,
-            at_end,
+        ContigPlan {
             key,
-        };
-        let input = match reuse.knows(&copy) {
-            true => None,
-            false => Some(self.read_input(contig, spans, copy.at_end.clone())?),
-        };
-        Some(ContigKey::Copy(copy, input))
+            base,
+            length: Some(length),
+            proofs,
+            copied,
+        }
     }
 
-    /// The anchors of each of `spans` of a contig when its clean packed bases prove all of them
-    /// empty, as its windows would be before they are read; `None` at the first one not proven.
-    fn proven_empty(&self, contig: u32, spans: &[Range<u64>]) -> Option<Vec<(Range<u64>, usize)>> {
+    /// Looks up per-window copied reference spans at most once per window, returning the full
+    /// contig `ExactKey` when every window copies the same cluster or pack reference.
+    fn window_copies(
+        &self,
+        contig: usize,
+        spans: &[Range<u64>],
+        resident: bool,
+    ) -> (Option<ExactKey>, Vec<Option<CopySpan>>) {
+        let mut all_copies = Vec::with_capacity(spans.len());
+        let mut cluster = None;
+        let mut per_window = Vec::with_capacity(spans.len());
+        let mut complete = true;
+        for span in spans {
+            let slice = std::slice::from_ref(span);
+            let found = match resident {
+                true => self.packed.resident_key(contig, slice),
+                false => self.packed.exact_key(contig, slice),
+            };
+            match found {
+                Some(mut key) if key.copies.len() == 1 => {
+                    per_window.push(CopySpan::from_key(&key, 0));
+                    if complete && *cluster.get_or_insert(key.cluster) == key.cluster {
+                        all_copies.push(key.copies.remove(0));
+                    } else {
+                        complete = false;
+                    }
+                }
+                _ => {
+                    per_window.push(None);
+                    complete = false;
+                }
+            }
+        }
+        let full = (complete && all_copies.len() == spans.len())
+            .then(|| {
+                cluster.map(|cluster| ExactKey {
+                    cluster,
+                    copies: all_copies,
+                })
+            })
+            .flatten();
+        (full, per_window)
+    }
+
+    /// Tries to prove each unproven window empty from clean 2-bit frames, keeping every proof
+    /// that succeeds even when another window on the same contig is non-empty.
+    fn prove_unproven(&self, contig: u32, spans: &[Range<u64>], proven: &mut [Option<usize>]) {
         let (packed, query, config) = (self.packed, self.query, self.config);
         self.workspace.lend(|buffers| {
             let buffers = &mut buffers.windows;
-            (spans.iter())
-                .map(|span| {
-                    let anchors = window::prove_empty(packed, contig, span, query, config, buffers);
-                    Some((span.clone(), anchors?))
-                })
-                .collect()
-        })
-    }
-
-    /// The copy key of a contig whose windows copy a cluster reference, from local or decoded
-    /// bytes alone; `None` otherwise, without a lookup for a contig in no cluster or slot pack,
-    /// and the contig aligns on its own.
-    fn resident_key(
-        &self,
-        contig: u32,
-        spans: &[Range<u64>],
-        at_end: Vec<bool>,
-    ) -> Option<ContigKey> {
-        if !self.packed.in_pack(contig as usize) {
-            return None;
-        }
-        let key = self.packed.resident_key(contig as usize, spans)?;
-        let (at_start, shifted) = shift_spans(spans);
-        Some(ContigKey::Keyed(CopyInput {
-            at_start,
-            spans: shifted,
-            at_end,
-            key,
-        }))
+            for (span, slot) in spans.iter().zip(proven.iter_mut()) {
+                if slot.is_none() {
+                    *slot = window::prove_empty(packed, contig, span, query, config, buffers);
+                }
+            }
+        });
     }
 
     /// The complete input of a contig: its merged windows, whether each ends at the contig
     /// end, and their bases. `None` when they cannot be read, so the contig fails as before.
     fn contig_input(&self, windows: &super::ContigWindows) -> Option<ContigInput> {
         let (spans, at_end, _) = self.input_spans(windows, None)?;
-        self.read_input(windows.contig as usize, &spans, at_end)
+        let unproven = vec![None; spans.len()];
+        self.read_partial(windows.contig as usize, &spans, &unproven, at_end)
     }
 
     /// The merged windows of a contig, whether each ends at the contig end, within the window
@@ -981,25 +1125,34 @@ impl EntryRequest<'_> {
         lengths
     }
 
-    fn read_input(
+    /// Reads only unproven windows of `contig`, keeping proven-empty anchor counts in `proven`.
+    fn read_partial(
         &self,
         contig: usize,
         spans: &[Range<u64>],
+        proven: &[Option<usize>],
         at_end: Vec<bool>,
     ) -> Option<ContigInput> {
         let mut bases = Vec::with_capacity(spans.len());
-        for span in spans {
-            let mut read = Vec::new();
-            self.packed.read(contig, span.clone(), &mut read).ok()?;
-            bases.push(read);
+        let mut kept_proven = Vec::new();
+        for (at, (span, anchors)) in spans.iter().zip(proven).enumerate() {
+            if let Some(anchors) = anchors {
+                kept_proven.push((at as u32, *anchors));
+                bases.push(Vec::new());
+            } else {
+                let mut read = Vec::new();
+                self.packed.read(contig, span.clone(), &mut read).ok()?;
+                bases.push(read);
+            }
         }
         let (at_start, shifted) = shift_spans(spans);
         Some(ContigInput {
             at_start,
             spans: shifted,
             at_end,
-            bases,
             copied: None,
+            proven: kept_proven,
+            bases,
         })
     }
 
@@ -1113,6 +1266,43 @@ fn collect_ordered(
         }
     });
     Ok((list, limited))
+}
+
+/// Collects the `(span, anchors)` pairs of every window proven empty.
+fn collect_proofs(spans: &[Range<u64>], proven: &[Option<usize>]) -> Vec<(Range<u64>, usize)> {
+    spans
+        .iter()
+        .zip(proven)
+        .filter_map(|(span, anchors)| anchors.map(|count| (span.clone(), count)))
+        .collect()
+}
+
+/// Builds a `ContigInput` from an already-prepared round, avoiding re-reading window bases.
+fn prepared_input(prepared: &[RoundWindow], contig_length: u64) -> ContigInput {
+    let spans: Vec<Range<u64>> = prepared.iter().map(RoundWindow::range).collect();
+    let at_end: Vec<bool> = spans.iter().map(|s| s.end == contig_length).collect();
+    let mut proven = Vec::new();
+    let mut bases = Vec::with_capacity(prepared.len());
+    for (at, window) in prepared.iter().enumerate() {
+        match window {
+            RoundWindow::Empty(_, anchors) => {
+                proven.push((at as u32, *anchors));
+                bases.push(Vec::new());
+            }
+            RoundWindow::Read(read) => {
+                bases.push(read.bases.clone());
+            }
+        }
+    }
+    let (at_start, shifted) = shift_spans(&spans);
+    ContigInput {
+        at_start,
+        spans: shifted,
+        at_end,
+        copied: None,
+        proven,
+        bases,
+    }
 }
 
 /// Shifts `spans` to start at zero and reports whether the first starts at contig base zero.
