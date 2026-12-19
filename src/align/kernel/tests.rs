@@ -427,7 +427,7 @@ fn skip_preserves_carries() {
                 let mut carry = WaveCarry {
                     older,
                     previous,
-                    base: 0,
+                    ..WaveCarry::default()
                 };
                 let mut expected_carry = carry;
                 for _ in 0..count {

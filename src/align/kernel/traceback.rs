@@ -2,12 +2,17 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
-use super::fill::{Pass, ScoreWidth};
+use super::fill::{Pass, ScoreWidth, gotoh_trace};
 use super::geometry::{
-    BestCell, DELETION, INSERTION, MATCH, START, WaveCarry, traceback_previous, wave_range,
+    BestCell, DELETION, GOTOH_D_EXT, GOTOH_D_OPEN, GOTOH_I_EXT, INSERTION, MATCH, START, WaveCarry,
+    gotoh_h_state, traceback_previous, wave_range,
 };
 use super::{AlignmentConfig, AlignmentWorkspace};
 use crate::align::{AlignmentError, EditOperation};
+
+/// Deferred Gotoh-H traceback states resolved at the predecessor cell (even across chunks).
+const RESOLVE_H: u8 = 4;
+const RESOLVE_D_TIE: u8 = 5;
 
 impl AlignmentWorkspace {
     /// Traces back over a pass whose traceback cells are all resident. Returns the start cell.
@@ -17,10 +22,15 @@ impl AlignmentWorkspace {
         contig: &[u8],
         config: AlignmentConfig,
         best: BestCell,
+        gotoh: bool,
     ) -> Result<(usize, usize), AlignmentError> {
         self.operations.clear();
         let mut position = (best.query_index, best.contig_index, best.state);
-        self.trace_operations(query, contig, config, &mut position, 0)?;
+        if gotoh {
+            self.trace_gotoh(query, contig, config, &mut position, 0)?;
+        } else {
+            self.trace_operations(query, contig, config, &mut position, 0)?;
+        }
         self.operations.reverse();
         Ok((position.0, position.1))
     }
@@ -35,6 +45,7 @@ impl AlignmentWorkspace {
         best: BestCell,
     ) -> Result<(usize, usize), AlignmentError> {
         let (query, contig, config, stride) = (pass.query, pass.contig, pass.config, pass.stride);
+        let gotoh = gotoh_trace(VECTOR, width, config);
         self.operations.clear();
         let mut position = (best.query_index, best.contig_index, best.state);
         let mut chunk = self
@@ -68,7 +79,12 @@ impl AlignmentWorkspace {
                 )
             }
             .map_err(|_| AlignmentError::InvalidTraceback)?;
-            if self.trace_operations(query, contig, config, &mut position, first)? {
+            let done = if gotoh {
+                self.trace_gotoh(query, contig, config, &mut position, first)?
+            } else {
+                self.trace_operations(query, contig, config, &mut position, first)?
+            };
+            if done {
                 break;
             }
             chunk = chunk
@@ -77,6 +93,87 @@ impl AlignmentWorkspace {
         }
         self.operations.reverse();
         Ok((position.0, position.1))
+    }
+
+    /// Traces Gotoh-H 6-bit cells back to the local start, pausing cleanly at chunk borders.
+    fn trace_gotoh(
+        &mut self,
+        query: &[u8],
+        contig: &[u8],
+        config: AlignmentConfig,
+        position: &mut (usize, usize, u8),
+        first_wave: usize,
+    ) -> Result<bool, AlignmentError> {
+        let (mut qi, mut ci, mut state) = *position;
+        let complete = loop {
+            if qi == 0 && ci == 0 {
+                break true;
+            }
+            if state == RESOLVE_H && (qi == 0 || ci == 0) {
+                break true;
+            }
+            if qi + ci < first_wave {
+                break false;
+            }
+            let wave = qi + ci;
+            let index = wave_range(query.len(), contig.len(), config, wave)
+                .filter(|range| range.contains(qi))
+                .and_then(|range| {
+                    let base = *self.wave_offsets.get(wave - first_wave)?;
+                    (base + qi - range.start < *self.wave_offsets.last()?)
+                        .then_some(base + qi - range.start)
+                })
+                .ok_or(AlignmentError::TracebackOutsideBand)?;
+            let flags = self.compact_cells[index];
+            if state == RESOLVE_H {
+                state = gotoh_h_state(flags);
+                if state == START {
+                    break true;
+                }
+            } else if state == RESOLVE_D_TIE {
+                state = if gotoh_h_state(flags) == MATCH {
+                    MATCH
+                } else {
+                    DELETION
+                };
+            }
+            match state {
+                MATCH if qi > 0 && ci > 0 => {
+                    self.operations
+                        .push(if query[qi - 1] == contig[contig.len() - ci] {
+                            EditOperation::Match
+                        } else {
+                            EditOperation::Substitution
+                        });
+                    qi -= 1;
+                    ci -= 1;
+                    state = RESOLVE_H;
+                }
+                DELETION if ci > 0 => {
+                    self.operations.push(EditOperation::Deletion);
+                    ci -= 1;
+                    state = if flags & GOTOH_D_EXT != 0 {
+                        DELETION
+                    } else if flags & GOTOH_D_OPEN != 0 {
+                        RESOLVE_H
+                    } else {
+                        RESOLVE_D_TIE
+                    };
+                }
+                INSERTION if qi > 0 => {
+                    self.operations.push(EditOperation::Insertion);
+                    qi -= 1;
+                    state = if flags & GOTOH_I_EXT != 0 {
+                        INSERTION
+                    } else {
+                        RESOLVE_H
+                    };
+                }
+                _ => return Err(AlignmentError::InvalidTraceback),
+            }
+        };
+        *position = (qi, ci, state);
+        Ok(complete)
     }
 
     /// Appends reversed operations until the local start, or returns false before a wave

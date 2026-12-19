@@ -164,28 +164,30 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
             match_score: vectors.match_score,
             mismatch_score: vectors.mismatch_score,
         };
+        let threshold =
+            (best.score.max(1) - 1 - base).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
         let mut stats = SpanStats {
             wave_max: _mm256_set1_epi16(i16::MIN),
             wave_low: _mm256_set1_epi16(i16::MAX),
             wave_best: _mm256_set1_epi16(i16::MIN),
-            threshold: (best.score.max(1) - 1 - base)
-                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
+            threshold,
+            v_threshold: _mm256_set1_epi16(threshold),
             match_row: None,
         };
-        if !TRACEBACK && read_h && store_h {
-            dispatch_blocks::<false, BEST, true, true>(&span, start, end, &mut stats, rebase);
-        } else if !TRACEBACK && store_h {
-            dispatch_blocks::<false, BEST, false, true>(&span, start, end, &mut stats, rebase);
+        if read_h && store_h {
+            dispatch_blocks::<TRACEBACK, BEST, true, true>(&span, start, end, &mut stats, rebase);
+        } else if store_h {
+            dispatch_blocks::<TRACEBACK, BEST, false, true>(&span, start, end, &mut stats, rebase);
         } else {
             dispatch_blocks::<TRACEBACK, BEST, false, false>(&span, start, end, &mut stats, rebase);
         }
-        if BEST && !TRACEBACK && store_h {
+        if BEST && store_h {
             if let Some(row) = stats.match_row {
                 best.consider_match(row, wave - row, base + i32::from(stats.threshold));
             }
         } else if BEST {
             // A lane above the threshold reaches a positive score of at least `best.score`.
-            let reached = _mm256_cmpgt_epi16(stats.wave_best, _mm256_set1_epi16(stats.threshold));
+            let reached = _mm256_cmpgt_epi16(stats.wave_best, stats.v_threshold);
             if _mm256_movemask_epi8(reached) != 0 {
                 let best_offset = horizontal_max(stats.wave_best);
                 scan_wave_best(span.current[0], start, end, wave, base, best_offset, best);
@@ -206,7 +208,7 @@ pub(super) struct TracedWaves<'a> {
 
 /// Fills waves `first..=last` as `fill_span16_rebased` does, while each is interior: no matrix
 /// edge clips its rows or those of the two waves before. Returns the waves filled; the caller
-/// vouches that none needs rebase checks and that score-only waves read and store H.
+/// vouches that none needs rebase checks and that Gotoh-H waves read and store H.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) unsafe fn fill_interior<const TRACEBACK: bool, const BEST: bool>(
@@ -219,6 +221,7 @@ pub(super) unsafe fn fill_interior<const TRACEBACK: bool, const BEST: bool>(
     traced: TracedWaves<'_>,
     best: &mut BestCell,
     base: i32,
+    gotoh: bool,
 ) -> usize {
     let (diagonal, band) = (config.diagonal_offset, i64::from(config.band_width));
     // The rows of a wave when no edge clips them, as `wave_range` computes them.
@@ -308,29 +311,30 @@ pub(super) unsafe fn fill_interior<const TRACEBACK: bool, const BEST: bool>(
                 match_score: span_vectors.match_score,
                 mismatch_score: span_vectors.mismatch_score,
             };
+            let threshold = (best.score.max(1) - 1 - base)
+                .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
             let mut stats = SpanStats {
                 wave_max: _mm256_set1_epi16(i16::MIN),
                 wave_low: _mm256_set1_epi16(i16::MAX),
                 wave_best: _mm256_set1_epi16(i16::MIN),
-                threshold: (best.score.max(1) - 1 - base)
-                    .clamp(i32::from(i16::MIN), i32::from(i16::MAX))
-                    as i16,
+                threshold,
+                v_threshold: _mm256_set1_epi16(threshold),
                 match_row: None,
             };
-            if TRACEBACK {
-                fill_span_blocks::<true, BEST, false, false, false, false>(
+            if gotoh {
+                fill_span_blocks::<TRACEBACK, BEST, true, true, false, false>(
                     &span, start, end, &mut stats,
                 );
             } else {
-                fill_span_blocks::<false, BEST, true, true, false, false>(
+                fill_span_blocks::<TRACEBACK, BEST, false, false, false, false>(
                     &span, start, end, &mut stats,
                 );
             }
-            if BEST && !TRACEBACK {
+            if BEST && gotoh {
                 if let Some(row) = stats.match_row {
                     best.consider_match(row, wave - row, base + i32::from(stats.threshold));
                 }
-                if upper == query_len {
+                if !TRACEBACK && upper == query_len {
                     for state in 0..3 {
                         let cell = *span.current[state].wrapping_add(end);
                         let score = Offset16(cell).read(base);
@@ -338,8 +342,7 @@ pub(super) unsafe fn fill_interior<const TRACEBACK: bool, const BEST: bool>(
                     }
                 }
             } else if BEST {
-                let reached =
-                    _mm256_cmpgt_epi16(stats.wave_best, _mm256_set1_epi16(stats.threshold));
+                let reached = _mm256_cmpgt_epi16(stats.wave_best, stats.v_threshold);
                 if _mm256_movemask_epi8(reached) != 0 {
                     let best_offset = horizontal_max(stats.wave_best);
                     scan_wave_best(span.current[0], start, end, wave, base, best_offset, best);
@@ -417,8 +420,14 @@ unsafe fn fill_span_blocks<
         // Lane 15 of the block before a row is the cell above it. Before `start` that block
         // lies in the padding of the plane, whose last element is the spare cell.
         let before = |row: usize| {
-            span.previous
-                .map(|plane| _mm256_loadu_si256(plane.wrapping_add(row).wrapping_sub(16).cast()))
+            let p0 = _mm256_loadu_si256(span.previous[0].wrapping_add(row).wrapping_sub(16).cast());
+            let p1 = if READ_H {
+                p0
+            } else {
+                _mm256_loadu_si256(span.previous[1].wrapping_add(row).wrapping_sub(16).cast())
+            };
+            let p2 = _mm256_loadu_si256(span.previous[2].wrapping_add(row).wrapping_sub(16).cast());
+            [p0, p1, p2]
         };
         let mut previous_left = before(start);
         let mut row = start;
@@ -474,6 +483,7 @@ struct SpanStats {
     wave_low: __m256i,
     wave_best: __m256i,
     threshold: i16,
+    v_threshold: __m256i,
     match_row: Option<usize>,
 }
 
@@ -508,7 +518,14 @@ unsafe fn fill_block<
         let equal = _mm256_cvtepi8_epi16(_mm_cmpeq_epi8(query_bytes, contig_bytes));
         let substitution = _mm256_blendv_epi8(span.mismatch_score, span.match_score, equal);
         let load = |plane: *const i16| _mm256_loadu_si256(plane.wrapping_add(row).cast());
-        let (states, matched_best) = if TRACEBACK {
+        let (states, matched_best) = if TRACEBACK && STORE_H {
+            let older = if READ_H {
+                [load(span.older[0]), left[0], left[0]]
+            } else {
+                span.older.map(load)
+            };
+            gotoh_states::<READ_H>(span, substitution, older, left, above)
+        } else if TRACEBACK {
             let s = traced_states(span, substitution, span.older.map(load), left, above);
             let m = s.scores[0];
             (s, m)
@@ -549,16 +566,95 @@ unsafe fn fill_block<
         if BEST && STORE_H {
             // H can tie the best match with a gap. Keep the first winning match in row order,
             // accepting ties with earlier waves but only strict improvements within this span.
-            let higher = _mm256_cmpgt_epi16(matched_best, _mm256_set1_epi16(stats.threshold));
+            let higher = _mm256_cmpgt_epi16(matched_best, stats.v_threshold);
             if _mm256_movemask_epi8(higher) != 0 {
                 stats.threshold = horizontal_max(matched_best) as i16;
-                let winners = _mm256_cmpeq_epi16(matched_best, _mm256_set1_epi16(stats.threshold));
+                stats.v_threshold = _mm256_set1_epi16(stats.threshold);
+                let winners = _mm256_cmpeq_epi16(matched_best, stats.v_threshold);
                 let lane = _mm256_movemask_epi8(winners).trailing_zeros() / 2;
                 stats.match_row = Some(row + lane as usize);
             }
         } else if BEST {
             stats.wave_best = _mm256_max_epi16(stats.wave_best, matched_best);
         }
+    }
+}
+
+/// Packs 6 independent Gotoh-H traceback flag bits per lane without `blendv`.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn pack_gotoh_flags(
+    matched: __m256i,
+    deleted: __m256i,
+    inserted: __m256i,
+    md: __m256i,
+    h: __m256i,
+    floor: __m256i,
+    d_open: __m256i,
+    d_ext: __m256i,
+    i_open: __m256i,
+    i_ext: __m256i,
+) -> __m256i {
+    let f0 = _mm256_and_si256(_mm256_cmpgt_epi16(deleted, matched), _mm256_set1_epi16(1));
+    let f1 = _mm256_and_si256(_mm256_cmpgt_epi16(inserted, md), _mm256_set1_epi16(2));
+    let f2 = _mm256_and_si256(_mm256_cmpeq_epi16(h, floor), _mm256_set1_epi16(4));
+    let f3 = _mm256_and_si256(_mm256_cmpgt_epi16(d_ext, d_open), _mm256_set1_epi16(8));
+    let f4 = _mm256_and_si256(_mm256_cmpgt_epi16(d_open, d_ext), _mm256_set1_epi16(16));
+    let f5 = _mm256_and_si256(_mm256_cmpgt_epi16(i_ext, i_open), _mm256_set1_epi16(32));
+    _mm256_or_si256(
+        _mm256_or_si256(_mm256_or_si256(f0, f1), _mm256_or_si256(f2, f3)),
+        _mm256_or_si256(f4, f5),
+    )
+}
+
+/// Gotoh-H traced recurrence: stores `[H, D, I]` and 6 bitflags for bit-identical traceback.
+#[inline(always)]
+unsafe fn gotoh_states<const READ_H: bool>(
+    span: &SpanPlanes,
+    substitution: __m256i,
+    [older_m, older_d, older_i]: [__m256i; 3],
+    [left_m, left_d, left_i]: [__m256i; 3],
+    [above_m, above_d, above_i]: [__m256i; 3],
+) -> (BlockStates, __m256i) {
+    unsafe {
+        let (floor, open, extend) = (span.floor, span.gap_open, span.gap_extend);
+        let diagonal = if READ_H {
+            older_m
+        } else {
+            _mm256_max_epi16(_mm256_max_epi16(older_m, older_d), older_i)
+        };
+        let m_raw = _mm256_adds_epi16(diagonal, substitution);
+        let matched = _mm256_max_epi16(m_raw, floor);
+        let (left_h, above_h) = if READ_H {
+            (left_m, above_m)
+        } else {
+            (
+                _mm256_max_epi16(_mm256_max_epi16(left_m, left_d), left_i),
+                _mm256_max_epi16(_mm256_max_epi16(above_m, above_d), above_i),
+            )
+        };
+        let d_open = _mm256_adds_epi16(left_h, open);
+        let d_ext = _mm256_adds_epi16(left_d, extend);
+        let d_raw = _mm256_max_epi16(d_open, d_ext);
+        let deleted = _mm256_max_epi16(d_raw, floor);
+        let i_open = _mm256_adds_epi16(above_h, open);
+        let i_ext = _mm256_adds_epi16(above_i, extend);
+        let i_raw = _mm256_max_epi16(i_open, i_ext);
+        let inserted = _mm256_max_epi16(i_raw, floor);
+        let md = _mm256_max_epi16(matched, deleted);
+        let h = _mm256_max_epi16(md, inserted);
+        let trace = pack_gotoh_flags(
+            matched, deleted, inserted, md, h, floor, d_open, d_ext, i_open, i_ext,
+        );
+        (
+            BlockStates {
+                raw: [m_raw, d_raw, i_raw],
+                scores: [h, deleted, inserted],
+                trace,
+            },
+            matched,
+        )
     }
 }
 

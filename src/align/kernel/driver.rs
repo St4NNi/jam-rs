@@ -5,7 +5,7 @@
 // A pass keeps its traceback resident, or in chunks of at most `max_cells` cells that are
 // filled again from checkpoints.
 
-use super::fill::{Pass, RebaseViolation, ScoreWidth};
+use super::fill::{Pass, RebaseViolation, ScoreWidth, gotoh_trace};
 use super::geometry::{
     BestCell, WaveCarry, WaveRange, band_shape, narrow_band, wave_bounds, wave_range,
 };
@@ -835,7 +835,8 @@ impl AlignmentWorkspace {
             // SAFETY: forwarded from this function's contract.
             unsafe { self.traceback_chunked::<VECTOR>(pass, width, best)? }
         } else {
-            self.traceback_compact(query, contig, config, best)?
+            let gotoh = gotoh_trace(VECTOR, width, config);
+            self.traceback_compact(query, contig, config, best, gotoh)?
         };
         Ok(RawAlignment {
             score: best.score,
@@ -887,7 +888,7 @@ impl AlignmentWorkspace {
             unsafe {
                 if layout.score_first {
                     let chunk_pass = Pass {
-                        plain_end: last < last_wave,
+                        plain_end: last < last_wave && !gotoh_trace(VECTOR, width, config),
                         ..pass
                     };
                     self.fill_waves_selected::<VECTOR, false, true>(

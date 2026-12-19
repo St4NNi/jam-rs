@@ -22,6 +22,15 @@ pub(super) enum ScoreWidth {
 #[derive(Debug)]
 pub(super) struct RebaseViolation;
 
+/// Whether a traced pass uses Gotoh-H planes (`[H, D, I]`) and 6-bit Gotoh-H traceback flags.
+#[inline(always)]
+pub(super) fn gotoh_trace(vector: bool, width: ScoreWidth, config: AlignmentConfig) -> bool {
+    vector
+        && width == ScoreWidth::I16
+        && config.gap_open() <= config.gap_extend_score
+        && config.gap_extend_score < 0
+}
+
 /// The constants of one pass over the band.
 #[derive(Clone, Copy)]
 pub(super) struct Pass<'a> {
@@ -147,7 +156,7 @@ impl AlignmentWorkspace {
         self.skip_empty_waves(active_first - first_wave, carry);
         let mut rebase = RebaseState::new(carry.base, pass.config, query_len);
         let gap_open_score = pass.config.gap_open();
-        let gotoh = !TRACEBACK
+        let gotoh = VECTOR
             && S::REBASED
             && gap_open_score <= pass.config.gap_extend_score
             && pass.config.gap_extend_score < 0;
@@ -158,7 +167,8 @@ impl AlignmentWorkspace {
             (first_buffer, second_buffer, third_buffer);
         let mut older_range = carry.older;
         let mut previous_range = carry.previous;
-        let (mut older_h, mut prev_h) = (false, false);
+        let mut older_h = gotoh && (older_range.is_none() || carry.older_h);
+        let mut prev_h = gotoh && (previous_range.is_none() || carry.prev_h);
         let mut wave = active_first;
         while wave <= active_last {
             // Interior waves skip the generic edge and rebase handling of each wave.
@@ -166,7 +176,7 @@ impl AlignmentWorkspace {
             if S::REBASED
                 && VECTOR
                 && rebase.base <= SENTINEL_BASE
-                && (TRACEBACK || (gotoh && older_h && prev_h))
+                && ((gotoh && older_h && prev_h) || (TRACEBACK && !gotoh))
             {
                 let mut safe = rebase.safe_waves().min(active_last + 1 - wave);
                 // Score-only interior waves store H, which the final two waves of a `plain_end`
@@ -203,6 +213,7 @@ impl AlignmentWorkspace {
                             traced,
                             best,
                             rebase.base,
+                            gotoh,
                         )
                     };
                     if filled > 0 {
@@ -220,9 +231,9 @@ impl AlignmentWorkspace {
             if TRACEBACK {
                 self.wave_offsets.push(traced);
             }
-            let mut current_h = false;
+            let mut current_h = gotoh && current_range.is_none();
             if let Some(current_range) = current_range {
-                let store_h = gotoh && (!pass.plain_end || wave + 2 <= last_wave);
+                let store_h = gotoh && (TRACEBACK || !pass.plain_end || wave + 2 <= last_wave);
                 let read_h = gotoh && older_h && prev_h;
                 current_h = store_h;
                 if S::REBASED {
@@ -312,6 +323,8 @@ impl AlignmentWorkspace {
         }
         carry.older = older_range;
         carry.previous = previous_range;
+        carry.older_h = older_h;
+        carry.prev_h = prev_h;
         self.waves.rotate_left((active_last - active_first + 1) % 3);
         carry.base = rebase.base;
         self.skip_empty_waves(last_wave - active_last, carry);
@@ -323,7 +336,9 @@ impl AlignmentWorkspace {
         if count > 0 {
             self.waves.rotate_left(count % 3);
             carry.older = if count == 1 { carry.previous } else { None };
+            carry.older_h = if count == 1 { carry.prev_h } else { false };
             carry.previous = None;
+            carry.prev_h = false;
         }
     }
 
@@ -433,7 +448,7 @@ unsafe fn fill_wave<S: WaveScore, const VECTOR: bool, const TRACEBACK: bool, con
             wave_base,
             best,
             rebase,
-            gotoh.1,
+            gotoh,
         );
     };
     let mut row = current_range.start;

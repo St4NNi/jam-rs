@@ -7,8 +7,8 @@
 
 use super::AlignmentConfig;
 use super::geometry::{
-    BestCell, Cell, DELETION, INSERTION, MATCH, START, WaveRange, best_score, choose,
-    encode_traceback,
+    BestCell, Cell, DELETION, GOTOH_D_EXT, GOTOH_D_OPEN, GOTOH_D_WIN, GOTOH_I_EXT, GOTOH_I_WIN,
+    GOTOH_ZERO, INSERTION, MATCH, START, WaveRange, best_score, choose, encode_traceback,
 };
 use super::rebased::RebaseState;
 
@@ -189,8 +189,9 @@ pub(super) fn fill_wave_scalar<S: WaveScore, const TRACEBACK: bool, const BEST: 
     wave_base: usize,
     best: &mut BestCell,
     rebase: &mut RebaseState,
-    store_h: bool,
+    gotoh: (bool, bool),
 ) {
+    let (read_h, store_h) = gotoh;
     let base = rebase.base;
     let contig_index = wave - row;
     let wave_offset = WAVE_PAD + row - current_range.start;
@@ -202,10 +203,88 @@ pub(super) fn fill_wave_scalar<S: WaveScore, const TRACEBACK: bool, const BEST: 
         current[stride + wave_offset] = zero;
         current[2 * stride + wave_offset] = zero;
         if TRACEBACK {
-            traceback[trace_index] = 0;
+            traceback[trace_index] = if store_h { GOTOH_ZERO } else { 0 };
         }
         if S::REBASED && wave > 0 {
             rebase.scalar_cell(&Cell::default());
+        }
+        return;
+    }
+    if TRACEBACK && store_h {
+        let diag = older
+            .and_then(|wave| wave.cell(row - 1, base))
+            .map_or(0, |scores| {
+                if read_h {
+                    scores[0]
+                } else {
+                    scores[0].max(scores[1]).max(scores[2])
+                }
+            });
+        let sub = if query[row - 1] == contig[contig.len() - contig_index] {
+            config.match_score
+        } else {
+            config.mismatch_score
+        };
+        let matched = diag.saturating_add(sub).max(0);
+        let (deleted, d_ext_gt, d_open_gt) =
+            previous
+                .and_then(|wave| wave.cell(row, base))
+                .map_or((0, false, false), |prev| {
+                    let left_h = if read_h {
+                        prev[0]
+                    } else {
+                        prev[0].max(prev[1]).max(prev[2])
+                    };
+                    let d_open = left_h + gap_open_score;
+                    let d_ext = prev[DELETION as usize] + config.gap_extend_score;
+                    (d_open.max(d_ext).max(0), d_ext > d_open, d_open > d_ext)
+                });
+        let (inserted, i_ext_gt) =
+            previous
+                .and_then(|wave| wave.cell(row - 1, base))
+                .map_or((0, false), |prev| {
+                    let above_h = if read_h {
+                        prev[0]
+                    } else {
+                        prev[0].max(prev[1]).max(prev[2])
+                    };
+                    let i_open = above_h + gap_open_score;
+                    let i_ext = prev[INSERTION as usize] + config.gap_extend_score;
+                    (i_open.max(i_ext).max(0), i_ext > i_open)
+                });
+        let md = matched.max(deleted);
+        let h = md.max(inserted);
+        current[wave_offset] = S::write(h, base);
+        current[stride + wave_offset] = S::write(deleted, base);
+        current[2 * stride + wave_offset] = S::write(inserted, base);
+        if S::REBASED {
+            rebase.scalar_cell(&Cell {
+                scores: [matched, deleted, inserted],
+                previous: [0; 3],
+            });
+        }
+        let mut flags = 0u8;
+        if deleted > matched {
+            flags |= GOTOH_D_WIN;
+        }
+        if inserted > md {
+            flags |= GOTOH_I_WIN;
+        }
+        if h == 0 {
+            flags |= GOTOH_ZERO;
+        }
+        if d_ext_gt {
+            flags |= GOTOH_D_EXT;
+        }
+        if d_open_gt {
+            flags |= GOTOH_D_OPEN;
+        }
+        if i_ext_gt {
+            flags |= GOTOH_I_EXT;
+        }
+        traceback[trace_index] = flags;
+        if BEST {
+            best.consider_match(row, contig_index, matched);
         }
         return;
     }
