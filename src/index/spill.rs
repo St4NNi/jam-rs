@@ -6,7 +6,7 @@
 use super::bits::BitWriter;
 use super::buckets::{NO_POSTING, encode_locator_bucket, encode_posting, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
-use super::locator_sets::{COUNT_BYTES, SetCounter, SetTable};
+use super::locator_sets::{SetCounter, SetTable, count_budget};
 use super::manifest::{Parameters, choose_bucket_bits};
 use super::order::{AnchorStore, ContigMap, ContigMaps, SketchStore, anchor_of};
 use super::seed_file::OverflowFilter;
@@ -21,11 +21,14 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, PoisonError};
 
 /// Main tier spill partitions: 2^12 = 4,096 files (top 12 bits of a main-tier key).
 const PARTITION_BITS: u32 = 12;
+/// Units that the counting pass may claim past the first unit whose postings are not merged.
+/// It keeps a slow early unit from holding the counters of thousands behind it.
+const COUNT_WINDOW: usize = 64;
 /// Overflow tier spill partitions: 2^8 = 256 files (top 8 bits; next 4 bits live in run headers).
 const OVERFLOW_PARTITION_BITS: u32 = 8;
 /// Maximum records per overflow run header (28-bit count; top 4 bits carry the sub-partition).
@@ -327,7 +330,12 @@ impl SeedSpill {
             postings,
             seeds: (main_seeds, overflow_seeds),
             entry_locations: entry_seed_locations,
-        } = count_color_sets(tiers, self.splits, (entries, locators), (remap, positions))?;
+        } = count_color_sets(
+            (tiers, self.splits),
+            (entries, locators),
+            (remap, positions),
+            count_budget(),
+        )?;
         let widths = self.widths;
         let bucket_bits = match forced_bucket_bits {
             Some(bits) => u32::from(bits),
@@ -598,19 +606,62 @@ fn for_each_key(
 }
 
 /// The postings that the units of both tiers counted, merged in unit order whichever worker
-/// finishes first, so a budget keeps the same postings for every thread count.
+/// finishes first, so a budget keeps the same postings for every thread count. Units are
+/// claimed in order, up to `COUNT_WINDOW` past `next`, and only while few bytes wait.
 struct OrderedPostings {
+    /// The next unit to merge and the next to claim.
     next: usize,
+    claimed: usize,
     waiting: BTreeMap<usize, SetCounter>,
+    /// Bytes of the waiting counters, and the most past which no unit but `next` is claimed.
+    queued: usize,
+    queue: usize,
     total: SetCounter,
+    stopped: bool,
 }
 
 impl OrderedPostings {
+    /// Claims the next of `units` units once the window allows; `None` when all are claimed or
+    /// the count stopped.
+    fn claim(state: &(Mutex<Self>, Condvar), units: usize) -> Option<usize> {
+        let mut ordered = lock(&state.0);
+        loop {
+            if ordered.stopped || ordered.claimed >= units {
+                return None;
+            }
+            let ahead = ordered.claimed < ordered.next + COUNT_WINDOW;
+            if ordered.claimed == ordered.next || (ahead && ordered.queued <= ordered.queue) {
+                ordered.claimed += 1;
+                return Some(ordered.claimed - 1);
+            }
+            ordered = (state.1.wait(ordered)).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
     fn deposit(&mut self, unit: usize, counted: SetCounter) {
+        self.queued += counted.held_bytes();
         self.waiting.insert(unit, counted);
         while let Some(counted) = self.waiting.remove(&self.next) {
+            self.queued -= counted.held_bytes();
             self.total.merge(&counted);
             self.next += 1;
+        }
+    }
+
+    /// Stops the claims of all workers.
+    fn stop(state: &(Mutex<Self>, Condvar)) {
+        lock(&state.0).stopped = true;
+        state.1.notify_all();
+    }
+}
+
+/// Stops the claims of all workers when the worker that holds it unwinds, so none waits on it.
+struct ClaimGuard<'a>(&'a (Mutex<OrderedPostings>, Condvar));
+
+impl Drop for ClaimGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            OrderedPostings::stop(self.0);
         }
     }
 }
@@ -661,19 +712,27 @@ struct Counted {
 
 /// Counts distinct multi-entry color sets across main and overflow partitions, exact distinct
 /// seed counts per tier, globally deduplicated seed location counts per entry, and, when the
-/// shard has `locators`, the postings of the seeds that are not simple.
+/// shard has `locators`, the postings of the seeds that are not simple within `budget` bytes.
 fn count_color_sets(
-    [main_paths, overflow_paths]: [&[PathBuf]; 2],
-    [main_split, overflow_split]: [KeySplit; 2],
+    ([main_paths, overflow_paths], [main_split, overflow_split]): ([&[PathBuf]; 2], [KeySplit; 2]),
     (entries, locators): (u64, bool),
     (remap, positions): (Option<&[u32]>, Option<Positions<'_>>),
+    budget: usize,
 ) -> Result<Counted, IndexError> {
     let counter = ColorCounter::new();
-    let postings = Mutex::new(OrderedPostings {
-        next: 0,
-        waiting: BTreeMap::new(),
-        total: SetCounter::new(COUNT_BYTES),
-    });
+    // Half the budget for the table, half for the counters that wait to merge.
+    let postings = (
+        Mutex::new(OrderedPostings {
+            next: 0,
+            claimed: 0,
+            waiting: BTreeMap::new(),
+            queued: 0,
+            queue: budget / 2,
+            total: SetCounter::new(budget / 2),
+            stopped: false,
+        }),
+        Condvar::new(),
+    );
     let entry_locations: Vec<AtomicU64> =
         (0..entries as usize).map(|_| AtomicU64::new(0)).collect();
     #[derive(Default)]
@@ -687,63 +746,54 @@ fn count_color_sets(
         posting: PostingScratch,
     }
     let tiers =
-        [(main_paths, main_split), (overflow_paths, overflow_split)].map(|(paths, split)| {
-            let units = Units {
-                paths,
-                split,
-                bucket_bits: split.file_bits,
-                remap,
-                positions,
-            };
-            (units, AtomicUsize::new(0))
+        [(main_paths, main_split), (overflow_paths, overflow_split)].map(|(paths, split)| Units {
+            paths,
+            split,
+            bucket_bits: split.file_bits,
+            remap,
+            positions,
         });
-    let cancelled = AtomicBool::new(false);
-    // Claim partitions dynamically while keeping one counter per worker across both tiers.
+    let main_units = tiers[0].count();
+    let units = main_units + tiers[1].count();
+    // Claim units in order of both tiers while keeping one counter per worker across them.
     let count = || {
+        let _guard = ClaimGuard(&postings);
         let mut scratch = Pass1Scratch::default();
         if entries <= DENSE_ENTRIES {
             scratch.entry_counts.resize(entries as usize, 0);
         }
         let mut counts = [0u64; 2];
-        let first_units = [0, tiers[0].0.count()];
-        for ((seeds, (units, next)), first) in counts.iter_mut().zip(&tiers).zip(first_units) {
-            loop {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Ok(counts);
-                }
-                let unit = next.fetch_add(1, Ordering::Relaxed);
-                if unit >= units.count() {
-                    break;
-                }
-                units.read_into(unit, &mut scratch.read)?;
-                let mut counted = SetCounter::new(usize::MAX);
-                for_each_key(
-                    &scratch.read.records,
-                    &mut scratch.entries,
-                    |_, members, group| {
-                        *seeds += 1;
-                        if locators && let Some(posting) = posting_of(group, &mut scratch.posting) {
-                            counted.add(posting, 1);
+        while let Some(unit) = OrderedPostings::claim(&postings, units) {
+            let tier = usize::from(unit >= main_units);
+            let seeds = &mut counts[tier];
+            tiers[tier].read_into(unit - tier * main_units, &mut scratch.read)?;
+            let mut counted = SetCounter::new(usize::MAX);
+            for_each_key(
+                &scratch.read.records,
+                &mut scratch.entries,
+                |_, members, group| {
+                    *seeds += 1;
+                    if locators && let Some(posting) = posting_of(group, &mut scratch.posting) {
+                        counted.add(posting, 1);
+                    }
+                    scratch
+                        .local
+                        .count(members, entries as u32, &mut scratch.encoded)?;
+                    if scratch.local.arena_bytes() >= LOCAL_FLUSH_BYTES {
+                        counter.merge_local(std::mem::take(&mut scratch.local));
+                    }
+                    for record in group {
+                        if let Some(count) = scratch.entry_counts.get_mut(record.entry as usize) {
+                            *count += 1;
+                        } else {
+                            *scratch.sparse.entry(record.entry).or_default() += 1;
                         }
-                        scratch
-                            .local
-                            .count(members, entries as u32, &mut scratch.encoded)?;
-                        if scratch.local.arena_bytes() >= LOCAL_FLUSH_BYTES {
-                            counter.merge_local(std::mem::take(&mut scratch.local));
-                        }
-                        for record in group {
-                            if let Some(count) = scratch.entry_counts.get_mut(record.entry as usize)
-                            {
-                                *count += 1;
-                            } else {
-                                *scratch.sparse.entry(record.entry).or_default() += 1;
-                            }
-                        }
-                        Ok(())
-                    },
-                )?;
-                lock(&postings).deposit(first + unit, counted);
-            }
+                    }
+                    Ok(())
+                },
+            )?;
+            lock(&postings.0).deposit(unit, counted);
+            postings.1.notify_all();
         }
         counter.merge_local(scratch.local);
         for (slot, count) in entry_locations.iter().zip(scratch.entry_counts) {
@@ -758,8 +808,7 @@ fn count_color_sets(
         }
         Ok::<_, IndexError>(counts)
     };
-    let totals =
-        rayon::broadcast(|_| count().inspect_err(|_| cancelled.store(true, Ordering::Relaxed)));
+    let totals = rayon::broadcast(|_| count().inspect_err(|_| OrderedPostings::stop(&postings)));
     let (mut main_seeds, mut overflow_seeds) = (0, 0);
     for total in totals {
         let [main, overflow] = total?;
@@ -770,7 +819,7 @@ fn count_color_sets(
         .into_iter()
         .map(AtomicU64::into_inner)
         .collect();
-    let postings = postings
+    let postings = (postings.0)
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
     Ok(Counted {
@@ -1174,6 +1223,59 @@ mod tests {
         let mut damaged = bytes;
         damaged[rows.end as usize - 3] ^= 1;
         assert!(open(damaged).is_err());
+    }
+
+    /// The posting table that a budget keeps is the same for every thread count, though each
+    /// worker claims units as it finishes, and smaller than the table of an open budget.
+    #[test]
+    fn postings_thread_exact() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut random = rng(0x5a11_0008);
+        let widths = KeyWidths {
+            main: 41,
+            overflow: 0,
+        };
+        let spill = SeedSpill::create(directory.path(), widths, false, false).unwrap();
+        let lists: Vec<Vec<u32>> = (0..400)
+            .map(|_| {
+                (0..random.random_range(2..9))
+                    .map(|_| random.random())
+                    .collect()
+            })
+            .collect();
+        for entry in 0..3u32 {
+            let mut records: Vec<(u64, u32)> = (0..12_000u64)
+                .flat_map(|seed| {
+                    let key = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 23;
+                    let list = &lists[(seed as usize * 7 + entry as usize) % lists.len()];
+                    list.iter().map(move |&bin| (key, bin >> (entry * 3)))
+                })
+                .collect();
+            spill.push_entry(entry, &mut records).unwrap();
+        }
+        for writer in spill.writers.iter().flatten() {
+            lock(writer).flush().unwrap();
+        }
+        let tiers = spill.paths.each_ref().map(Vec::as_slice);
+        let table = |threads: usize, budget: usize| -> Vec<Vec<u8>> {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            let counted = pool.build().unwrap().install(|| {
+                let parts = ((tiers, spill.splits), (3, true), (None, None));
+                count_color_sets(parts.0, parts.1, parts.2, budget).unwrap()
+            });
+            counted.postings.postings().map(<[u8]>::to_vec).collect()
+        };
+        let open = table(1, usize::MAX);
+        let small = table(1, 40 << 10);
+        assert!(
+            !small.is_empty() && small.len() < open.len(),
+            "{}",
+            small.len()
+        );
+        for threads in [2, 3, 8] {
+            assert!(table(threads, 40 << 10) == small, "{threads} threads");
+            assert!(table(threads, usize::MAX) == open, "{threads} threads");
+        }
     }
 
     /// A spill of positions turns them into bins in the stored contig order of each entry's map,

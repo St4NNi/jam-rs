@@ -6,7 +6,7 @@
 use super::buckets::{NO_POSTING, encode_locator_bucket, encode_posting, encode_sketch_bucket};
 use super::color_table::{ColorCounter, ColorTable, LocalColorCounter};
 use super::index_file::{INDEX_FILE, INDEX_FORMAT_VERSION, IndexFile, ShardRecord};
-use super::locator_sets::{COUNT_BYTES, SetCounter, SetTable};
+use super::locator_sets::{SetCounter, SetTable, count_budget};
 use super::manifest::{
     ClusterRecord, FORMAT_VERSION, FileRecord, Manifest, Parameters, check_names,
     choose_bucket_bits, sha256_hex,
@@ -1563,7 +1563,7 @@ fn write_shard(
     // then stream Sections 6..8 (locators + locator directory) directly with zero PartFile.
     if locators {
         let tiers = std::iter::once(main).chain((overflow_bucket_bits > 0).then_some(overflow));
-        let mut counter = SetCounter::new(COUNT_BYTES);
+        let mut counter = SetCounter::new(count_budget());
         for tier in tiers.clone() {
             for input in &active {
                 input.set_prefetch_chunks(LOCATOR_PREFETCH_CHUNKS);

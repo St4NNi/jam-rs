@@ -16,16 +16,15 @@ pub(crate) const SET_BLOCK: usize = 16 << 10;
 /// A posting of at least this many bytes enters the table even when it occurs once: next to
 /// similar postings in content order it compresses well. Shorter ones enter when they repeat.
 pub(crate) const LARGE_POSTING: usize = 32;
-/// Bytes of distinct postings, with their slots, that a shard counts. Postings first seen past
-/// it keep their lists in their buckets, so the table never outgrows this in RAM.
-pub(crate) const COUNT_BYTES: usize = 8 << 30;
+/// The least and most bytes that the posting counters of a shard take, a quarter of the free
+/// RAM between them. Postings first seen past it keep their lists in their buckets.
+const COUNT_FLOOR: u64 = 64 << 20;
+const COUNT_CEILING: u64 = 2 << 30;
 /// Bytes of one directory row: the first posting id and the logical bytes of a block (u32
 /// each), then its stored end (u64).
 pub(crate) const ROW_BYTES: usize = 16;
 /// The zstd level of posting blocks.
 const BLOCK_LEVEL: i32 = 3;
-/// Bytes that a counted posting holds besides its own: its slot and its index entry.
-const SLOT_BYTES: usize = size_of::<Slot>() + size_of::<u32>() + 1;
 /// Ids per entry of the index from ids to blocks: the block found there is the one of the id
 /// or lies a few blocks before it.
 const INDEX_SHIFT: u32 = 6;
@@ -44,6 +43,25 @@ thread_local! {
 
 fn hash_of(bytes: &[u8]) -> u64 {
     foldhash::fast::FixedState::default().hash_one(bytes)
+}
+
+/// The bytes that the posting counters of a shard may take, from the free RAM.
+pub(crate) fn count_budget() -> usize {
+    budget_of(crate::cli::memory::free_room())
+}
+
+/// A quarter of `free` bytes, from `COUNT_FLOOR` to `COUNT_CEILING`; the ceiling when unknown.
+fn budget_of(free: Option<u64>) -> usize {
+    let budget = free.map_or(COUNT_CEILING, |free| free / 4);
+    budget.clamp(COUNT_FLOOR, COUNT_CEILING) as usize
+}
+
+/// The capacity of a vector of `length` items in `capacity` once `more` are pushed.
+fn grown(length: usize, capacity: usize, more: usize) -> usize {
+    match length + more <= capacity {
+        true => capacity,
+        false => (2 * capacity).max(length + more).max(8),
+    }
 }
 
 /// One distinct posting of a counter: where its bytes lie in the arena and how often it occurs.
@@ -74,9 +92,22 @@ impl SetCounter {
         }
     }
 
-    /// Bytes that the postings and their slots take.
+    /// Bytes that the counter allocated: its arena, slots and index with their spare room.
     pub(crate) fn held_bytes(&self) -> usize {
-        self.arena.len() + self.slots.len() * SLOT_BYTES
+        let slots = self.slots.capacity() * size_of::<Slot>();
+        self.arena.capacity() + slots + self.index.allocation_size()
+    }
+
+    /// Whether a new posting of `bytes` keeps the counter within its budget, with each of its
+    /// allocations grown as the push grows it.
+    fn fits(&self, bytes: usize) -> bool {
+        let arena = grown(self.arena.len(), self.arena.capacity(), bytes);
+        let slots = grown(self.slots.len(), self.slots.capacity(), 1) * size_of::<Slot>();
+        let index = match self.index.len() < self.index.capacity() {
+            true => self.index.allocation_size(),
+            false => (2 * self.index.allocation_size()).max(64),
+        };
+        arena + slots + index <= self.budget
     }
 
     fn bytes(&self, slot: &Slot) -> &[u8] {
@@ -97,8 +128,7 @@ impl SetCounter {
             slot.count = slot.count.saturating_add(count);
             return;
         }
-        let room = self.held_bytes() + posting.len() + SLOT_BYTES <= self.budget;
-        if !room || self.slots.len() >= NO_POSTING as usize - 1 {
+        if !self.fits(posting.len()) || self.slots.len() >= NO_POSTING as usize - 1 {
             return;
         }
         let slot = self.slots.len() as u32;
@@ -124,23 +154,39 @@ impl SetCounter {
         }
     }
 
-    /// The table of the postings that repeat or are large, in ascending byte order.
+    /// The table of the postings that repeat or are large, in ascending byte order. It drops
+    /// the counting index and the other postings first and keeps its own in place, so that it
+    /// never holds two indexes or two arenas.
     pub(crate) fn finish(self) -> SetTable {
-        let mut kept: Vec<Slot> = (self.slots.iter())
-            .filter(|slot| slot.count >= 2 || slot.length as usize >= LARGE_POSTING)
-            .copied()
-            .collect();
-        let arena = self.arena;
+        let Self {
+            mut arena,
+            mut slots,
+            index,
+            ..
+        } = self;
+        drop(index);
+        slots.retain(|slot| slot.count >= 2 || slot.length as usize >= LARGE_POSTING);
+        // Slots ascend by start, so each kept posting moves down to its new start.
+        let mut end = 0usize;
+        for slot in &mut slots {
+            let (start, length) = (slot.start as usize, slot.length as usize);
+            arena.copy_within(start..start + length, end);
+            slot.start = end as u64;
+            end += length;
+        }
+        arena.truncate(end);
+        arena.shrink_to_fit();
+        slots.shrink_to_fit();
         let bytes = |slot: &Slot| &arena[slot.start as usize..][..slot.length as usize];
-        kept.sort_unstable_by(|a, b| bytes(a).cmp(bytes(b)));
-        let mut index = HashTable::with_capacity(kept.len());
-        for (id, slot) in kept.iter().enumerate() {
-            let rehash = |&id: &u32| hash_of(bytes(&kept[id as usize]));
+        slots.sort_unstable_by(|a, b| bytes(a).cmp(bytes(b)));
+        let mut index = HashTable::with_capacity(slots.len());
+        for (id, slot) in slots.iter().enumerate() {
+            let rehash = |&id: &u32| hash_of(bytes(&slots[id as usize]));
             index.insert_unique(hash_of(bytes(slot)), id as u32, rehash);
         }
         SetTable {
             arena,
-            postings: kept.iter().map(|slot| (slot.start, slot.length)).collect(),
+            slots,
             index,
         }
     }
@@ -150,24 +196,24 @@ impl SetCounter {
 #[derive(Debug, Default)]
 pub(crate) struct SetTable {
     arena: Vec<u8>,
-    /// Start and length of each posting in the arena, by id.
-    postings: Vec<(u64, u32)>,
+    /// Where each posting lies in the arena, by id.
+    slots: Vec<Slot>,
     index: HashTable<u32>,
 }
 
 impl SetTable {
     /// Number of postings.
     pub(crate) fn len(&self) -> usize {
-        self.postings.len()
+        self.slots.len()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.postings.is_empty()
+        self.slots.is_empty()
     }
 
     fn get(&self, id: usize) -> &[u8] {
-        let (start, length) = self.postings[id];
-        &self.arena[start as usize..][..length as usize]
+        let slot = self.slots[id];
+        &self.arena[slot.start as usize..][..slot.length as usize]
     }
 
     /// The id of `posting`, or `NO_POSTING` when the table lacks it.
@@ -179,7 +225,7 @@ impl SetTable {
 
     /// The postings in id order.
     pub(crate) fn postings(&self) -> impl ExactSizeIterator<Item = &[u8]> + Clone {
-        (0..self.postings.len()).map(|id| self.get(id))
+        (0..self.slots.len()).map(|id| self.get(id))
     }
 }
 
@@ -572,6 +618,7 @@ mod tests {
         let full = table(usize::MAX);
         let read: Vec<Vec<u8>> = full.postings().map(<[u8]>::to_vec).collect();
         assert_eq!(read, wanted);
+        assert_eq!(full.arena.len(), wanted.iter().map(Vec::len).sum::<usize>());
         for (id, posting) in wanted.iter().enumerate() {
             assert_eq!(full.id_of(posting), id as u32);
         }
@@ -586,6 +633,16 @@ mod tests {
             counter.add(posting, 1);
             assert!(counter.held_bytes() <= budget);
         }
+    }
+
+    /// Counters take a quarter of the free RAM within their floor and ceiling.
+    #[test]
+    fn budgets_follow_ram() {
+        let gib = 1u64 << 30;
+        assert_eq!(budget_of(None), 2 << 30);
+        assert_eq!(budget_of(Some(16 * gib)), 2 << 30);
+        assert_eq!(budget_of(Some(gib)), 256 << 20);
+        assert_eq!(budget_of(Some(100 << 20)), 64 << 20);
     }
 
     /// Postings packed into blocks decode back by id, a long one alone in its block; damaged
