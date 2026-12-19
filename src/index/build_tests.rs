@@ -2030,3 +2030,237 @@ fn slot_pack_anatomy() {
         mean(|t| t.tile)
     );
 }
+
+/// Generates realistic prokaryotic coding DNA of `len` bases with target `gc_pct` (30..=70)
+/// and species-specific synonymous codon usage plus short AT-rich intergenic spacers.
+fn bacterial_dna(random: &mut rand::rngs::StdRng, len: usize, gc_pct: usize) -> Vec<u8> {
+    let gc = gc_pct.clamp(30, 70);
+    let gc3 = (gc * 2).saturating_sub(50).clamp(15, 88);
+    let mut cdf = [0u32; 64];
+    let mut total = 0u32;
+    for (codon, slot) in cdf.iter_mut().enumerate() {
+        // Stop codons TAA (48), TAG (50), TGA (56) stay out of coding frames.
+        let w = if matches!(codon, 48 | 50 | 56) {
+            0
+        } else {
+            let (b0, b1, b2) = ((codon >> 4) & 3, (codon >> 2) & 3, codon & 3);
+            let w0 = if matches!(b0, 1 | 2) { gc } else { 100 - gc };
+            let w1 = if matches!(b1, 1 | 2) { 42 } else { 58 };
+            let w2 = if matches!(b2, 1 | 2) { gc3 } else { 100 - gc3 };
+            let bias = if (codon ^ gc).is_multiple_of(3) { 3 } else { 1 };
+            ((w0 * w1 * w2 * bias) / 1_000).max(1) as u32
+        };
+        total += w;
+        *slot = total;
+    }
+    let mut out = Vec::with_capacity(len + 3);
+    let mut orf_left: usize = random.random_range(600..1_400);
+    while out.len() < len {
+        if orf_left == 0 {
+            let gap = random.random_range(60..140).min(len - out.len());
+            for _ in 0..gap {
+                let p = random.random_range(0..100);
+                out.push(if p < 34 {
+                    b'A'
+                } else if p < 68 {
+                    b'T'
+                } else if p < 84 {
+                    b'C'
+                } else {
+                    b'G'
+                });
+            }
+            orf_left = random.random_range(600..1_400);
+            continue;
+        }
+        let pick = random.random_range(0..total);
+        let codon = cdf.partition_point(|&c| c <= pick);
+        out.push(b"ACGT"[(codon >> 4) & 3]);
+        out.push(b"ACGT"[(codon >> 2) & 3]);
+        out.push(b"ACGT"[codon & 3]);
+        orf_left = orf_left.saturating_sub(3);
+    }
+    out.truncate(len);
+    out
+}
+
+/// Builds realistic bacterial metagenomes with skewed GC (32-68%), codon bias, shared strain
+/// contigs (3 clades per species at 94-99.8% ANI), short contigs (350-1500 bp), and N runs.
+fn bacterial_strains(
+    hosts: usize,
+    points: usize,
+    species: usize,
+    genome: usize,
+) -> Vec<Vec<Vec<u8>>> {
+    let mut random = rng(0xbac7);
+    let gcs = [32, 36, 40, 44, 48, 51, 56, 60, 64, 68];
+    let clades: Vec<Vec<(usize, Vec<u8>)>> = (0..species)
+        .map(|sp| {
+            let gc = gcs[sp % gcs.len()];
+            let core = bacterial_dna(&mut random, genome, gc);
+            [0.005, 0.015, 0.03]
+                .iter()
+                .map(|&rate| (gc, mutated(&core, (rate, rate / 25.0), &mut random)))
+                .collect()
+        })
+        .collect();
+    let mut samples = Vec::with_capacity(hosts * points);
+    for _ in 0..hosts {
+        let mut strains = Vec::new();
+        for sp in &clades {
+            if random.random_bool(0.6) {
+                let (gc, clade) = &sp[random.random_range(0..sp.len())];
+                strains.push((*gc, mutated(clade, (0.001, 0.0001), &mut random)));
+            }
+        }
+        for _ in 0..points {
+            let mut contigs = Vec::new();
+            for (_, strain) in &strains {
+                let strain = mutated(strain, (0.0003, 0.0), &mut random);
+                let mut at = random.random_range(0..1_200);
+                while at + 350 < strain.len() {
+                    let len = (random.random_range(350f64.ln()..2_400f64.ln())).exp() as usize;
+                    let end = (at + len).min(strain.len());
+                    let mut contig = strain[at..end].to_vec();
+                    if random.random_range(0..40) == 0 && contig.len() > 80 {
+                        let s = random.random_range(10..contig.len() - 50);
+                        contig[s..s + random.random_range(8..32)].fill(b'N');
+                    }
+                    if random.random::<bool>() {
+                        contig = reverse_complement(&contig);
+                    }
+                    contigs.push(contig);
+                    at = end + random.random_range(10..600);
+                }
+            }
+            let unique_target: usize = contigs.iter().map(Vec::len).sum::<usize>() / 4;
+            let mut added = 0;
+            while added < unique_target {
+                let len = (random.random_range(350f64.ln()..2_400f64.ln())).exp() as usize;
+                let gc = gcs[random.random_range(0..gcs.len())];
+                contigs.push(bacterial_dna(&mut random, len, gc));
+                added += len;
+            }
+            samples.push(contigs);
+        }
+    }
+    samples
+}
+
+/// End-to-end build and 100% lossless roundtrip on realistic skewed-GC bacterial metagenomes,
+/// checking Markov-rANS compression on own frames and slot-pack dedup together.
+#[test]
+fn bacterial_round_trip() {
+    let entries = bacterial_strains(5, 2, 6, 40_000);
+    let bases: u64 = entries.iter().flatten().map(|c| c.len() as u64).sum();
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = write_entries(dir.path(), &entries);
+    let shard = built(dir.path(), "bac", &inputs, EntryOrder::Similarity);
+    shard.verify().unwrap();
+    assert_exact(&[&shard], &entries);
+    let jamseq_bytes = sequence_bytes(&shard);
+    assert!(
+        jamseq_bytes * 100 < bases * 16,
+        "bacterial metagenome .jamseq should shrink well below 0.16 B/bp: \
+         {jamseq_bytes} B / {bases} bp = {:.4} B/bp",
+        jamseq_bytes as f64 / bases as f64
+    );
+}
+
+/// Benchmarks realistic bacterial metagenomes (skewed GC, codon bias, shared strains, 10k+ short
+/// contigs) and mosaic bacterial plasmids: reports .jamseq B/bp, build time, decode Mbp/s, and
+/// verifies 100% lossless reconstruction of every base, contig name, and ambiguity run.
+#[test]
+#[ignore = "benchmark"]
+fn spire_bench() {
+    // Fixture A: 40 bacterial metagenomes, 16 species (32-68% GC), >10k short contigs.
+    let entries = bacterial_strains(10, 4, 16, 100_000);
+    let total_bases: u64 = entries.iter().flatten().map(|c| c.len() as u64).sum();
+    let total_contigs: usize = entries.iter().map(Vec::len).sum();
+    let short_contigs: usize = entries
+        .iter()
+        .flatten()
+        .filter(|c| c.len() <= 1_500)
+        .count();
+    let dir = tempfile::tempdir().unwrap();
+    let inputs = write_entries(dir.path(), &entries);
+    let mut options = build_options(dir.path(), 8);
+    options.parameters.order = EntryOrder::Similarity;
+    let out = dir.path().join("meta.jam");
+    let t0 = std::time::Instant::now();
+    build_shard(&inputs, &out, &options).unwrap();
+    let build_secs = t0.elapsed().as_secs_f64();
+    let shard = Shard::open(&out).unwrap();
+    shard.verify().unwrap();
+    let jamseq_bytes = sequence_bytes(&shard);
+    let t_read = std::time::Instant::now();
+    assert_exact(&[&shard], &entries);
+    let read_secs = t_read.elapsed().as_secs_f64();
+    eprintln!(
+        "SPIRE bacterial metagenomes: {} samples, {total_contigs} contigs ({short_contigs} <=1.5kb), \
+         {total_bases} bp -> .jamseq {jamseq_bytes} B ({:.4} B/bp, {:.2}x vs 2-bit), \
+         build {:.3}s, full lossless verify+decode {:.1} Mbp/s",
+        entries.len(),
+        jamseq_bytes as f64 / total_bases as f64,
+        (total_bases as f64 / 4.0) / jamseq_bytes as f64,
+        build_secs,
+        (total_bases as f64 / 1e6) / read_secs,
+    );
+
+    // Fixture B: 256 mosaic bacterial plasmids with skewed GC + codon bias + shared IS elements.
+    let mut random = rng(0x91a5);
+    let gcs = [38, 45, 52, 60];
+    let backbones: Vec<Vec<u8>> = gcs
+        .iter()
+        .map(|&gc| bacterial_dna(&mut random, 18_000, gc))
+        .collect();
+    let elements: Vec<Vec<u8>> = (0..6)
+        .map(|i| bacterial_dna(&mut random, 1_400 + i * 250, 50))
+        .collect();
+    let plasmids: Vec<Vec<Vec<u8>>> = (0..256)
+        .map(|i| {
+            let mut seq = mutated(
+                &backbones[i % backbones.len()],
+                (0.008, 0.0005),
+                &mut random,
+            );
+            for _ in 0..random.random_range(1..4) {
+                let el = mutated(
+                    &elements[random.random_range(0..elements.len())],
+                    (0.002, 0.0),
+                    &mut random,
+                );
+                let at = random.random_range(200..seq.len() - 200);
+                seq.splice(at..at, el);
+            }
+            if random.random_bool(0.25) {
+                seq.extend(bacterial_dna(&mut random, 2_500, gcs[i % gcs.len()]));
+            }
+            vec![seq]
+        })
+        .collect();
+    let p_bases: u64 = plasmids.iter().flatten().map(|c| c.len() as u64).sum();
+    let p_dir = dir.path().join("plas");
+    std::fs::create_dir(&p_dir).unwrap();
+    let p_inputs = write_entries(&p_dir, &plasmids);
+    let mut p_opts = build_options(&p_dir, 8);
+    p_opts.parameters.order = EntryOrder::Similarity;
+    let p_out = p_dir.join("plas.jam");
+    let t1 = std::time::Instant::now();
+    build_shard(&p_inputs, &p_out, &p_opts).unwrap();
+    let p_build = t1.elapsed().as_secs_f64();
+    let p_shard = Shard::open(&p_out).unwrap();
+    p_shard.verify().unwrap();
+    let p_jamseq = sequence_bytes(&p_shard);
+    let t_pread = std::time::Instant::now();
+    assert_exact(&[&p_shard], &plasmids);
+    let p_read = t_pread.elapsed().as_secs_f64();
+    eprintln!(
+        "Bacterial plasmids: 256 entries, {p_bases} bp -> .jamseq {p_jamseq} B ({:.4} B/bp, \
+         {:.2}x vs 2-bit), build {:.3}s, full lossless verify+decode {:.1} Mbp/s",
+        p_jamseq as f64 / p_bases as f64,
+        (p_bases as f64 / 4.0) / p_jamseq as f64,
+        p_build,
+        (p_bases as f64 / 1e6) / p_read,
+    );
+}

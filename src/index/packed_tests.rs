@@ -1254,7 +1254,7 @@ fn rans_recip_exact() {
 /// shrinks prokaryotic coding DNA well below 1.75 bits/bp, skips uniform random DNA with zero
 /// bloat, and rejects damaged streams or headers.
 #[test]
-fn markov_rans_round_trip() {
+fn markov_rans_exact() {
     let sample = bacterial_codes(0xba17, 100_000);
     let mut lengths: Vec<usize> = (0..=64).collect();
     lengths.extend([
@@ -1335,7 +1335,7 @@ fn markov_rans_round_trip() {
 /// 1.75 bits/bp, round-trip across superblock boundaries/runs/cache/batch/names, and catch
 /// damage in metadata, superblock header, or superblock payload.
 #[test]
-fn compressed_frames_round_trip() {
+fn compressed_frames_exact() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("bacteria.packed");
     let to_ascii =

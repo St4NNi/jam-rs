@@ -358,7 +358,7 @@ fn unpack_codes_into(packed: &[u8], bases: usize, out: &mut Vec<u8>) {
         out.push((byte >> 4) & 3);
         out.push((byte >> 6) & 3);
     }
-    if bases % 4 != 0 {
+    if !bases.is_multiple_of(4) {
         let last = packed[full];
         for pos in 0..(bases % 4) {
             out.push((last >> (2 * pos)) & 3);
@@ -511,7 +511,7 @@ impl MarkovModel {
                 ctx = ((ctx << 2) | sym) & mask;
             }
         }
-        if bases % 4 != 0 {
+        if !bases.is_multiple_of(4) {
             let last = packed[full];
             for pos in 0..(bases % 4) {
                 let sym = usize::from((last >> (2 * pos)) & 3);
@@ -843,7 +843,7 @@ impl MarkovModel {
             return Err(wrong());
         }
         let tail = &src[src.len() - tail_bytes..];
-        if tail_bases % 4 != 0 {
+        if !tail_bases.is_multiple_of(4) {
             let used = 2 * (tail_bases % 4);
             if tail[tail_bytes - 1] >> used != 0 {
                 return Err(wrong());
@@ -886,6 +886,7 @@ fn has_repeats(codes: &[u8]) -> bool {
 
 /// Appends one stored tile of `codes`, picking the smallest of raw 2-bit, zstd codes (when
 /// repeats exist), and Markov rANS (when it saves at least 1/16).
+#[cfg(test)]
 pub(crate) fn encode_tile(codes: &[u8], out: &mut Vec<u8>) -> Result<(), IndexError> {
     encode_tile_model(codes, None, out)
 }
@@ -951,6 +952,7 @@ pub(crate) fn uses_model(stored: &[u8]) -> bool {
 }
 
 /// The packed bytes of a stored tile of `bases` bases after checking its CRC-32.
+#[cfg(test)]
 pub(crate) fn decode_tile(stored: &[u8], bases: usize) -> Result<Cow<'_, [u8]>, IndexError> {
     decode_tile_model(stored, bases, None)
 }

@@ -828,6 +828,7 @@ fn sparse_slices_checked() {
         if slices.iter().any(|s| (s.0, s.1) == (t, wrong)) {
             continue;
         }
+        moved.sort_unstable();
         assert!(
             open(rewrite(&bytes, relist(moved, groups), 0..0)).is_some(),
             "{wrong}"
@@ -2532,7 +2533,7 @@ fn rep_tile_helper() {
 /// Pruning lone novel stretches compacts the reference to zero lone runs and splits pieces
 /// cleanly across tile boundaries on both strands, including straddling deletions and inserts.
 #[test]
-fn prune_lone_and_split() {
+fn prune_lone_split() {
     let mut random = rng(99);
     let rep_bases = random_bases(&mut random, 4_000);
     let lone_a = random_bases(&mut random, 3_500);
