@@ -970,6 +970,48 @@ impl ClusterSequence {
 
     /// The contig names of an entry, in contig order.
     pub(crate) fn contig_names(&self, entry: usize) -> Result<Vec<Vec<u8>>, IndexError> {
+        let mut names = Vec::new();
+        self.visit_names(entry, |_, name| names.push(name.to_vec()))?;
+        Ok(names)
+    }
+
+    /// The names of contigs `wanted` of an entry, in the order asked, each with its contig. Only
+    /// these names are copied out of the names of the entry.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "`PackedSequence::read_names` takes it up next")
+    )]
+    pub(crate) fn contig_names_of(
+        &self,
+        entry: usize,
+        wanted: &[u32],
+    ) -> Result<Vec<(u32, Vec<u8>)>, IndexError> {
+        let mut order: Vec<usize> = (0..wanted.len()).collect();
+        order.sort_unstable_by_key(|&at| wanted[at]);
+        let mut names = vec![Vec::new(); wanted.len()];
+        let mut next = order.iter().peekable();
+        self.visit_names(entry, |contig, name| {
+            while let Some(&&at) = next.peek().filter(|&&&at| wanted[at] as usize == contig) {
+                names[at] = name.to_vec();
+                next.next();
+            }
+        })?;
+        if let Some(&at) = next.next() {
+            let contig = wanted[at];
+            return Err(IndexError::Input(format!(
+                "contig {contig} is not in this entry"
+            )));
+        }
+        Ok(wanted.iter().copied().zip(names).collect())
+    }
+
+    /// Calls `visit` with each contig of an entry and its name, in contig order, from its zstd
+    /// names, and checks that every contig has one.
+    fn visit_names(
+        &self,
+        entry: usize,
+        mut visit: impl FnMut(usize, &[u8]),
+    ) -> Result<(), IndexError> {
         let table = self.table(entry)?;
         let wrong = || IndexError::format("cluster sequence names");
         let lines = zstd::bulk::decompress(&self.names[entry], BLOCK_LIMIT).map_err(|_| wrong())?;
@@ -977,13 +1019,14 @@ impl ClusterSequence {
         if lines.last().is_some_and(|&byte| byte != b'\n') {
             return Err(wrong());
         }
-        let names: Vec<Vec<u8>> = (lines.split_inclusive(|b| *b == b'\n'))
-            .map(|line| line[..line.len() - 1].to_vec())
-            .collect();
-        if names.len() != table.contig_count() {
+        let lines = lines.split_inclusive(|b| *b == b'\n');
+        if lines.clone().count() != table.contig_count() {
             return Err(wrong());
         }
-        Ok(names)
+        for (contig, line) in lines.enumerate() {
+            visit(contig, &line[..line.len() - 1]);
+        }
+        Ok(())
     }
 
     /// Replaces `out` with bases `range` of a contig of an entry (contig coordinates) as upper

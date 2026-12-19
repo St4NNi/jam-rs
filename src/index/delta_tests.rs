@@ -2418,3 +2418,31 @@ fn mapped_blocks_lent() {
     assert_eq!(mapped.reads.load(Ordering::Relaxed), 0);
     assert!(read.reads.lock().unwrap().len() > 1);
 }
+
+/// The names of some contigs of an entry, asked in any order and more than once, are those that
+/// all its names list; a contig past the entry is refused.
+#[test]
+fn names_of_wanted() {
+    let mut random = rng(0x4a1);
+    let rep = random_bases(&mut random, 20_000);
+    let member: Entry = (0..5)
+        .map(|at| {
+            let name = format!("piece_{at}").into_bytes();
+            (name, rep[at * 4_000..(at + 1) * 4_000].to_vec())
+        })
+        .collect();
+    let encoded = encode_entries(&one_contig("rep", rep), &[member], &DeltaOptions::default());
+    let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
+    let all = cluster.contig_names(1).unwrap();
+    let picked = cluster.contig_names_of(1, &[3, 0, 3]).unwrap();
+    let expected = [(3, &all[3]), (0, &all[0]), (3, &all[3])];
+    assert!(
+        picked
+            .iter()
+            .map(|(contig, name)| (*contig, name))
+            .eq(expected)
+    );
+    assert!(cluster.contig_names_of(1, &[]).unwrap().is_empty());
+    assert!(cluster.contig_names_of(1, &[5]).is_err());
+    assert!(cluster.contig_names_of(9, &[0]).is_err());
+}
