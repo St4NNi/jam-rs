@@ -27,7 +27,8 @@ impl AlignmentWorkspace {
         self.operations.clear();
         let mut position = (best.query_index, best.contig_index, best.state);
         if gotoh {
-            self.trace_gotoh(query, contig, config, &mut position, 0)?;
+            let mut rem = best.score;
+            self.trace_gotoh(query, contig, config, &mut position, &mut rem, 0)?;
         } else {
             self.trace_operations(query, contig, config, &mut position, 0)?;
         }
@@ -48,6 +49,7 @@ impl AlignmentWorkspace {
         let gotoh = gotoh_trace(VECTOR, width, config);
         self.operations.clear();
         let mut position = (best.query_index, best.contig_index, best.state);
+        let mut rem = best.score;
         let mut chunk = self
             .chunk_waves
             .partition_point(|&(first, _)| first <= position.0 + position.1)
@@ -80,7 +82,7 @@ impl AlignmentWorkspace {
             }
             .map_err(|_| AlignmentError::InvalidTraceback)?;
             let done = if gotoh {
-                self.trace_gotoh(query, contig, config, &mut position, first)?
+                self.trace_gotoh(query, contig, config, &mut position, &mut rem, first)?
             } else {
                 self.trace_operations(query, contig, config, &mut position, first)?
             };
@@ -95,31 +97,34 @@ impl AlignmentWorkspace {
         Ok((position.0, position.1))
     }
 
-    /// Traces Gotoh-H 6-bit cells back to the local start, pausing cleanly at chunk borders.
+    /// Traces Gotoh-H 5-bit cells back to the local start using remaining score `rem == 0`.
     fn trace_gotoh(
         &mut self,
         query: &[u8],
         contig: &[u8],
         config: AlignmentConfig,
         position: &mut (usize, usize, u8),
+        rem_score: &mut i32,
         first_wave: usize,
     ) -> Result<bool, AlignmentError> {
         let (mut qi, mut ci, mut state) = *position;
+        let mut rem = *rem_score;
         let complete = loop {
-            if qi == 0 && ci == 0 {
+            if state == RESOLVE_H && (rem == 0 || qi == 0 || ci == 0) {
                 break true;
             }
-            if state == RESOLVE_H && (qi == 0 || ci == 0) {
+            if qi == 0 && ci == 0 {
                 break true;
             }
             if qi + ci < first_wave {
                 break false;
             }
             let wave = qi + ci;
+            let rel = wave - first_wave;
             let index = wave_range(query.len(), contig.len(), config, wave)
                 .filter(|range| range.contains(qi))
                 .and_then(|range| {
-                    let base = *self.wave_offsets.get(wave - first_wave)?;
+                    let base = *self.wave_offsets.get(rel)?;
                     (base + qi - range.start < *self.wave_offsets.last()?)
                         .then_some(base + qi - range.start)
                 })
@@ -127,24 +132,24 @@ impl AlignmentWorkspace {
             let flags = self.compact_cells[index];
             if state == RESOLVE_H {
                 state = gotoh_h_state(flags);
-                if state == START {
-                    break true;
-                }
             } else if state == RESOLVE_D_TIE {
-                state = if gotoh_h_state(flags) == MATCH {
-                    MATCH
+                if gotoh_h_state(flags) == MATCH {
+                    rem -= config.gap_open_score;
+                    state = MATCH;
                 } else {
-                    DELETION
-                };
+                    state = DELETION;
+                }
             }
             match state {
                 MATCH if qi > 0 && ci > 0 => {
-                    self.operations
-                        .push(if query[qi - 1] == contig[contig.len() - ci] {
-                            EditOperation::Match
-                        } else {
-                            EditOperation::Substitution
-                        });
+                    let is_match = query[qi - 1] == contig[contig.len() - ci];
+                    self.operations.push(if is_match {
+                        rem -= config.match_score;
+                        EditOperation::Match
+                    } else {
+                        rem -= config.mismatch_score;
+                        EditOperation::Substitution
+                    });
                     qi -= 1;
                     ci -= 1;
                     state = RESOLVE_H;
@@ -152,9 +157,11 @@ impl AlignmentWorkspace {
                 DELETION if ci > 0 => {
                     self.operations.push(EditOperation::Deletion);
                     ci -= 1;
+                    rem -= config.gap_extend_score;
                     state = if flags & GOTOH_D_EXT != 0 {
                         DELETION
                     } else if flags & GOTOH_D_OPEN != 0 {
+                        rem -= config.gap_open_score;
                         RESOLVE_H
                     } else {
                         RESOLVE_D_TIE
@@ -163,9 +170,11 @@ impl AlignmentWorkspace {
                 INSERTION if qi > 0 => {
                     self.operations.push(EditOperation::Insertion);
                     qi -= 1;
+                    rem -= config.gap_extend_score;
                     state = if flags & GOTOH_I_EXT != 0 {
                         INSERTION
                     } else {
+                        rem -= config.gap_open_score;
                         RESOLVE_H
                     };
                 }
@@ -173,6 +182,7 @@ impl AlignmentWorkspace {
             }
         };
         *position = (qi, ci, state);
+        *rem_score = rem;
         Ok(complete)
     }
 

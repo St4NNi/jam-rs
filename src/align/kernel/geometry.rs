@@ -18,13 +18,12 @@ pub(super) const START: u8 = 3;
 /// The state of no candidate; it loses every tie.
 pub(super) const UNREACHABLE: u8 = 4;
 
-/// Gotoh-H traceback bitflags: H winning state and gap extension/opening comparisons.
-pub(super) const GOTOH_D_WIN: u8 = 1 << 0;
-pub(super) const GOTOH_I_WIN: u8 = 1 << 1;
-pub(super) const GOTOH_ZERO: u8 = 1 << 2;
+/// Gotoh-H 5-bit traceback flags, ordered MSB-to-LSB for zero-constant negative-sum packing.
+pub(super) const GOTOH_I_WIN: u8 = 1 << 0;
+pub(super) const GOTOH_D_WIN: u8 = 1 << 1;
+pub(super) const GOTOH_I_EXT: u8 = 1 << 2;
 pub(super) const GOTOH_D_EXT: u8 = 1 << 3;
 pub(super) const GOTOH_D_OPEN: u8 = 1 << 4;
-pub(super) const GOTOH_I_EXT: u8 = 1 << 5;
 
 /// Score wave ranges carried into the next wave, saved at each resident chunk start.
 #[derive(Clone, Copy, Debug, Default)]
@@ -262,12 +261,10 @@ pub(super) fn traceback_previous(traceback: u8, state: u8) -> u8 {
     (traceback >> (2 * state)) & 3
 }
 
-/// Decodes the winning state of `H = max(M, D, I)` (or `START` when `H == 0`) from Gotoh-H flags.
+/// Decodes the winning state of `H = max(M, D, I)` from 5-bit Gotoh-H flags.
 #[inline(always)]
 pub(super) fn gotoh_h_state(flags: u8) -> u8 {
-    if flags & GOTOH_ZERO != 0 {
-        START
-    } else if flags & GOTOH_I_WIN != 0 {
+    if flags & GOTOH_I_WIN != 0 {
         INSERTION
     } else if flags & GOTOH_D_WIN != 0 {
         DELETION

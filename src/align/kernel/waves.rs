@@ -8,7 +8,7 @@
 use super::AlignmentConfig;
 use super::geometry::{
     BestCell, Cell, DELETION, GOTOH_D_EXT, GOTOH_D_OPEN, GOTOH_D_WIN, GOTOH_I_EXT, GOTOH_I_WIN,
-    GOTOH_ZERO, INSERTION, MATCH, START, WaveRange, best_score, choose, encode_traceback,
+    INSERTION, MATCH, START, WaveRange, best_score, choose, encode_traceback,
 };
 use super::rebased::RebaseState;
 
@@ -203,7 +203,7 @@ pub(super) fn fill_wave_scalar<S: WaveScore, const TRACEBACK: bool, const BEST: 
         current[stride + wave_offset] = zero;
         current[2 * stride + wave_offset] = zero;
         if TRACEBACK {
-            traceback[trace_index] = if store_h { GOTOH_ZERO } else { 0 };
+            traceback[trace_index] = 0;
         }
         if S::REBASED && wave > 0 {
             rebase.scalar_cell(&Cell::default());
@@ -269,9 +269,6 @@ pub(super) fn fill_wave_scalar<S: WaveScore, const TRACEBACK: bool, const BEST: 
         }
         if inserted > md {
             flags |= GOTOH_I_WIN;
-        }
-        if h == 0 {
-            flags |= GOTOH_ZERO;
         }
         if d_ext_gt {
             flags |= GOTOH_D_EXT;
