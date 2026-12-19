@@ -13,8 +13,8 @@ const HEAD_BYTES: usize = 20;
 /// before it, then the mask of its clustered contigs.
 const RECORD_BYTES: usize = 44;
 const MASK_BYTES: usize = CONTIG_BLOCK / 8;
-/// Bits of the slot in one placement; the pack takes the 19 bits above them.
-const SLOT_BITS: u32 = 13;
+/// Bits of the slot in one placement; the pack takes the 17 bits above them.
+const SLOT_BITS: u32 = 15;
 /// Packs of one sample and slots of one pack that a placement can name.
 pub(crate) const MAX_PACKS: usize = 1 << (32 - SLOT_BITS);
 pub(crate) const MAX_SLOTS: usize = 1 << SLOT_BITS;
@@ -216,7 +216,7 @@ mod tests {
         let table = ContigTable::new(lengths.iter().copied(), vec![run]);
         let slots = (0..lengths.len())
             .map(|at| {
-                let slot = at as u32 % 8_192;
+                let slot = at as u32 % MAX_SLOTS as u32;
                 (at % 3 == 1).then_some(Slot {
                     pack: at as u32 % 5,
                     slot,
@@ -302,14 +302,22 @@ mod tests {
             Placement::decode(damaged, &table, local, 5),
             Err(IndexError::Checksum(_))
         ));
+        let max_slot = [Some(Slot {
+            pack: MAX_PACKS as u32 - 1,
+            slot: MAX_SLOTS as u32 - 1,
+        })];
+        let edge_table = ContigTable::new([5], Vec::new());
+        let edge = Placement::encode(&[5], &max_slot).unwrap();
+        let edge_map = Placement::decode(edge, &edge_table, 0, MAX_PACKS).unwrap();
+        assert_eq!(edge_map.slot(0), max_slot[0]);
         let too_far = [Some(Slot {
-            pack: 1 << 19,
+            pack: MAX_PACKS as u32,
             slot: 0,
         })];
         assert!(Placement::encode(&[5], &too_far).is_err());
         let too_many = [Some(Slot {
             pack: 0,
-            slot: 8_192,
+            slot: MAX_SLOTS as u32,
         })];
         assert!(Placement::encode(&[5], &too_many).is_err());
     }
