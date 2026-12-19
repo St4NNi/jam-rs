@@ -372,6 +372,11 @@ impl PackSlot {
         pool.get(*self.id.get()?)
     }
 
+    /// Whether the pack is open: kept in `pool` or held by a reader.
+    fn is_open(&self, pool: &PackPool) -> bool {
+        self.kept(pool).is_some() || lock(&self.live).strong_count() > 0
+    }
+
     /// The open pack: kept in `pool`, still held by a reader, or else opened by `open` with the
     /// id of the slot, none at first, by the first thread that asks while the others wait for
     /// it. A failed open keeps nothing, so the next ask tries again.
@@ -441,8 +446,8 @@ impl SlotPacks {
     }
 
     /// Opens those of `clusters` that are not open, reading the header and directory of each,
-    /// `OPEN_BATCH` at a time, in one batch of reads per file and checking them on all threads.
-    /// A failed read or open leaves the pack to its first use, which fails as before.
+    /// `OPEN_BATCH` at a time per file and checking them on all threads. A failed read or open
+    /// leaves the pack to its first use, which fails as before.
     fn open_batch(&self, clusters: &[u32]) {
         // A paused pool keeps nothing, so the packs opened here would close at once.
         if self.pool.is_paused() {
@@ -456,7 +461,7 @@ impl SlotPacks {
             let Ok(slot) = self.slot(cluster) else {
                 continue;
             };
-            if slot.kept(&self.pool).is_some() || lock(&slot.live).strong_count() > 0 {
+            if slot.is_open(&self.pool) {
                 continue;
             }
             let weight = usize::try_from(slot.record.meta_bytes.saturating_mul(16));
@@ -471,32 +476,31 @@ impl SlotPacks {
             let Some(source) = self.sources.get(file).and_then(OnceLock::get) else {
                 continue;
             };
-            // On CLI CephFS (`kernel_advice`), `read_ranges_at` loops serially; advise the
-            // headers first and read them across all search threads instead.
+            // On CLI CephFS (`kernel_advice`), `read_ranges_at` loops serially; advise the headers
+            // of a batch, then read each across all search threads within the open of its slot,
+            // which a demand open of the same pack waits for instead of reading it again.
             if source.kernel_advice() {
-                let mut ranges: Vec<(u64, u64)> = (slots.iter())
-                    .map(|slot| {
-                        (
-                            slot.record.offset,
-                            slot.record.offset.saturating_add(slot.record.meta_bytes),
-                        )
-                    })
-                    .collect();
-                will_need_ranges(source.as_ref(), &mut ranges);
-                slots.par_iter().for_each(|slot| {
-                    let mut meta = vec![0; slot.record.meta_bytes as usize];
-                    if source.read_exact_at(slot.record.offset, &mut meta).is_err() {
-                        return;
-                    }
-                    let _ = slot.get_or_open(&self.pool, |record, id| {
-                        let id = id.unwrap_or_else(ClusterSequence::next_id);
-                        let pack = cluster_from_meta(source.clone(), record, &meta, id)?;
-                        pack.slot_pack().then_some(pack).ok_or_else(wrong)
+                for batch in slots.chunks(OPEN_BATCH) {
+                    let mut ranges: Vec<(u64, u64)> = (batch.iter())
+                        .map(|slot| {
+                            let start = slot.record.offset;
+                            (start, start.saturating_add(slot.record.meta_bytes))
+                        })
+                        .collect();
+                    will_need_ranges(source.as_ref(), &mut ranges);
+                    batch.par_iter().for_each(|slot| {
+                        let _ = slot.get_or_open(&self.pool, |record, id| {
+                            open_slot_pack(source.clone(), record, id)
+                        });
                     });
-                });
+                }
                 continue;
             }
             for batch in slots.chunks(OPEN_BATCH) {
+                // A pack that a demand open read meanwhile is not read again.
+                let batch: Vec<&PackSlot> = (batch.iter().copied())
+                    .filter(|slot| !slot.is_open(&self.pool))
+                    .collect();
                 let mut metas: Vec<Vec<u8>> = (batch.iter())
                     .map(|slot| vec![0; slot.record.meta_bytes as usize])
                     .collect();
@@ -521,13 +525,24 @@ impl SlotPacks {
 /// Slot packs whose headers and directories one batch of reads asks for at once.
 const OPEN_BATCH: usize = 64;
 
+/// Opens the slot pack of `record` in its sequence file `file` as `open_slot` does; an error
+/// when the manifest names a cluster that is no slot pack.
+fn open_slot_pack(
+    file: Arc<dyn ReadAt>,
+    record: &ClusterRecord,
+    id: Option<u64>,
+) -> Result<ClusterSequence, IndexError> {
+    let pack = open_slot(file, record, id)?;
+    (pack.slot_pack().then_some(pack))
+        .ok_or_else(|| IndexError::format("the manifest names no such slot pack"))
+}
+
 impl PackOpener for SlotPacks {
     fn open_pack(&self, cluster: u32) -> Result<Arc<ClusterSequence>, IndexError> {
         let wrong = || IndexError::format("the manifest names no such slot pack");
         self.slot(cluster)?.get_or_open(&self.pool, |record, id| {
             let source = (self.sources.get(record.file)).and_then(OnceLock::get);
-            let pack = open_slot(source.ok_or_else(wrong)?.clone(), record, id)?;
-            pack.slot_pack().then_some(pack).ok_or_else(wrong)
+            open_slot_pack(source.ok_or_else(wrong)?.clone(), record, id)
         })
     }
 
@@ -2221,6 +2236,67 @@ mod tests {
                 .unwrap();
             assert!(out == entries[input].concat());
         }
+    }
+
+    /// Advised batch opens and demand opens of one slot pack at once read its header once: each
+    /// read happens within the open of its slot, for which the others wait.
+    #[test]
+    fn advised_opens_coalesce() {
+        const THREADS: usize = 8;
+        // The sequence file as advised CephFS, whose header reads wait until all threads asked.
+        struct Advised {
+            file: Arc<dyn ReadAt>,
+            header: u64,
+            asked: AtomicUsize,
+            reads: AtomicUsize,
+        }
+        impl ReadAt for Advised {
+            fn read_exact_at(&self, at: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+                if at == self.header {
+                    self.reads.fetch_add(1, Ordering::SeqCst);
+                    while self.asked.load(Ordering::SeqCst) < THREADS {
+                        std::thread::yield_now();
+                    }
+                }
+                self.file.read_exact_at(at, buffer)
+            }
+            fn size(&self) -> u64 {
+                self.file.size()
+            }
+            fn kernel_advice(&self) -> bool {
+                true
+            }
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let (path, _) = mixed_shard(directory.path());
+        let shard = Shard::open(&path).unwrap();
+        let mixed = (shard.manifest().entries.iter()).find_map(|e| e.mixed.clone());
+        let cluster = mixed.expect("a mixed sample").packs[0];
+        let record = shard.manifest().clusters[cluster as usize].clone();
+        let advised = Arc::new(Advised {
+            file: shard.files.sequence(record.file).unwrap(),
+            header: record.offset,
+            asked: AtomicUsize::new(0),
+            reads: AtomicUsize::new(0),
+        });
+        let pool = Arc::new(PackPool::new(PACK_BYTES));
+        let packs = SlotPacks::new(shard.manifest(), &shard.clusters, &pool).unwrap();
+        let source: Arc<dyn ReadAt> = advised.clone();
+        assert!(packs.sources[record.file].set(source).is_ok());
+        std::thread::scope(|scope| {
+            for at in 0..THREADS {
+                let (packs, advised) = (&packs, &advised);
+                scope.spawn(move || {
+                    advised.asked.fetch_add(1, Ordering::SeqCst);
+                    match at % 2 {
+                        0 => packs.open_batch(&[cluster]),
+                        _ => drop(packs.open_pack(cluster).unwrap()),
+                    }
+                });
+            }
+        });
+        assert_eq!(advised.reads.load(Ordering::SeqCst), 1);
+        assert!(packs.open_already(cluster).is_some());
     }
 
     /// Hinting a mixed sample with a flank opens only packs whose contigs touch the core range,
