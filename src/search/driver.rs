@@ -1257,9 +1257,12 @@ impl<'a> Searcher<'a> {
             lazy.prepare();
         }
         if control.deadline.is_none() && request.stealer.is_none() && sketch.candidates.len() >= 2 {
-            sketch
-                .candidates
-                .par_sort_unstable_by_key(|candidate| self.shard.sequence_order(candidate.entry));
+            order_candidates(
+                &self.shard,
+                &mut sketch.candidates,
+                rayon::current_num_threads(),
+                reuse.is_some(),
+            );
         }
         let remote = self.shard.is_remote();
         let with_names = remote && config.last_stage == SearchStage::Align;
@@ -1469,8 +1472,12 @@ impl<'a> Searcher<'a> {
                             self.shard.hint_windows(entries, reach, with_names);
                         }
                     };
+                    let warmup = reuse
+                        .is_some()
+                        .then(|| rep_split(&self.shard, slice, rayon::current_num_threads()))
+                        .flatten();
                     let queue = EntryQueue::new(slice, request);
-                    stolen_resource_incomplete |= queue.run(finish, prefetch, &mut summary);
+                    stolen_resource_incomplete |= queue.run(finish, prefetch, warmup, &mut summary);
                     let waiting = std::mem::take(&mut *lock(&deferred));
                     if !waiting.is_empty() {
                         self.align_deferred(waiting, request, &mut summary);
@@ -1915,10 +1922,9 @@ impl<'a> Searcher<'a> {
         let started = Instant::now();
         let last = match request.reuse {
             Some(reuse) => {
-                // A contig that claims by copy keys alone and is busy elsewhere aligns at once,
-                // as without reuse.
+                // Short queries align a busy contig outright instead of deferring whole entries.
                 let bases = self.claims_bases(located.entry, reuse);
-                let defer = request.deferred.is_some() && bases;
+                let defer = request.deferred.is_some() && bases && !reuse.is_selective();
                 self.align_reused(prepared, &packed, &located, request, worker, reuse, defer)
             }
             None => self
@@ -2380,17 +2386,50 @@ impl<'a> EntryQueue<'a> {
 
     /// Accumulates worker results and the first worker error. Defer a stolen entry's
     /// `ResourceIncomplete` until all slices and retries finish, so a later stop or failure
-    /// takes precedence. Taking an entry advances the bounded prefetch window.
-    fn run<F, P>(&self, finish: F, prefetch: P, summary: &mut SearchSummary) -> bool
+    /// takes precedence. When `warmup` is set, run leading cluster representatives first.
+    fn run<F, P>(
+        &self,
+        finish: F,
+        prefetch: P,
+        warmup: Option<usize>,
+        summary: &mut SearchSummary,
+    ) -> bool
     where
         F: Fn(usize, usize, &PossibleEntry, &mut Worker) -> Result<(), Halt> + Sync,
         P: Fn(usize) + Sync,
     {
-        let workers = rayon::current_num_threads().min(self.candidates.len());
         prefetch(0);
+        if let Some(split) = warmup.filter(|&split| split > 0 && split < self.candidates.len()) {
+            let mut incomplete = self.run_part(0, split, &finish, &prefetch, summary);
+            if self.halted.load(Ordering::Relaxed) {
+                for rest in &self.candidates[split..] {
+                    self.unfinished(rest.entry, SearchStage::Locate);
+                }
+                return incomplete;
+            }
+            incomplete |= self.run_part(split, self.candidates.len(), &finish, &prefetch, summary);
+            return incomplete;
+        }
+        self.run_part(0, self.candidates.len(), &finish, &prefetch, summary)
+    }
+
+    fn run_part<F, P>(
+        &self,
+        start: usize,
+        end: usize,
+        finish: &F,
+        prefetch: &P,
+        summary: &mut SearchSummary,
+    ) -> bool
+    where
+        F: Fn(usize, usize, &PossibleEntry, &mut Worker) -> Result<(), Halt> + Sync,
+        P: Fn(usize) + Sync,
+    {
+        self.next.store(start, Ordering::Relaxed);
+        let workers = rayon::current_num_threads().min(end.saturating_sub(start));
         let ends: Vec<WorkerEnd> = (0..workers)
             .into_par_iter()
-            .map(|_| self.work_on(&finish, &prefetch))
+            .map(|_| self.work_on(end, finish, prefetch))
             .collect();
         let mut resource_incomplete = false;
         for end in ends {
@@ -2406,13 +2445,13 @@ impl<'a> EntryQueue<'a> {
         resource_incomplete
     }
 
-    fn work_on<F, P>(&self, finish: &F, prefetch: &P) -> WorkerEnd
+    fn work_on<F, P>(&self, end: usize, finish: &F, prefetch: &P) -> WorkerEnd
     where
         F: Fn(usize, usize, &PossibleEntry, &mut Worker) -> Result<(), Halt>,
         P: Fn(usize),
     {
         let mut worker = Worker::default();
-        while let Some((index, possible)) = self.take_indexed() {
+        while let Some((index, possible)) = self.take_until(end) {
             if self.halted.load(Ordering::Relaxed) {
                 self.unfinished(possible.entry, SearchStage::Locate);
                 continue;
@@ -2429,7 +2468,7 @@ impl<'a> EntryQueue<'a> {
             if let Err(Halt { stage, error }) = result {
                 self.halted.store(true, Ordering::Relaxed);
                 self.unfinished(possible.entry, stage);
-                while let Some(rest) = self.take() {
+                while let Some((_, rest)) = self.take_until(end) {
                     self.unfinished(rest.entry, SearchStage::Locate);
                 }
                 return WorkerEnd {
@@ -2447,19 +2486,18 @@ impl<'a> EntryQueue<'a> {
     /// Reports every entry of the queue as unfinished in `stage`, when the search ends before
     /// any entry is taken.
     fn give_up(&self, stage: SearchStage) {
-        while let Some(rest) = self.take() {
+        let end = self.candidates.len();
+        while let Some((_, rest)) = self.take_until(end) {
             self.unfinished(rest.entry, stage);
         }
     }
 
-    fn take(&self) -> Option<&'a PossibleEntry> {
-        self.take_indexed().map(|(_, possible)| possible)
-    }
-
-    /// The next entry and its place in the queue.
-    fn take_indexed(&self) -> Option<(usize, &'a PossibleEntry)> {
+    /// The next entry before `end` and its place in the queue.
+    fn take_until(&self, end: usize) -> Option<(usize, &'a PossibleEntry)> {
         let index = self.next.fetch_add(1, Ordering::Relaxed);
-        self.candidates.get(index).map(|possible| (index, possible))
+        (index < end)
+            .then(|| self.candidates.get(index).map(|possible| (index, possible)))
+            .flatten()
     }
 
     fn unfinished(&self, entry: u32, stage: SearchStage) {
@@ -2658,6 +2696,109 @@ impl PendingEvent {
         }
         (self.event, None)
     }
+}
+
+/// Sorts candidates in storage order with cluster representatives (`local == 0`) first. When
+/// multi-threaded `ExactReuse` is active, interleaves clusters in bounded locality batches so
+/// sibling threads work on distinct clusters instead of colliding on `Busy`.
+fn order_candidates(shard: &Shard, candidates: &mut [PossibleEntry], threads: usize, spread: bool) {
+    let entries = &shard.manifest().entries;
+    candidates.par_sort_unstable_by_key(|candidate| {
+        let (file, offset, entry) = shard.sequence_order(candidate.entry);
+        let local = entries
+            .get(candidate.entry as usize)
+            .and_then(|record| record.cluster)
+            .map_or(0, |at| at.local);
+        (file, offset, local, entry)
+    });
+    if !spread || threads <= 1 {
+        return;
+    }
+    let cluster_of = |entry: u32| {
+        entries
+            .get(entry as usize)
+            .and_then(|record| record.cluster)
+            .map(|at| at.cluster)
+    };
+    let mut at = 0;
+    while at < candidates.len() {
+        if cluster_of(candidates[at].entry).is_none() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < candidates.len() && cluster_of(candidates[at].entry).is_some() {
+            at += 1;
+        }
+        interleave_run(&mut candidates[start..at], cluster_of, threads);
+    }
+}
+
+/// Round-robin interleaves clustered candidates in balanced batches of up to `3 * threads`
+/// (clamped to 16..=32) adjacent clusters so page-cache locality and reuse parallelism both hold.
+fn interleave_run(
+    run: &mut [PossibleEntry],
+    cluster_of: impl Fn(u32) -> Option<u32>,
+    threads: usize,
+) {
+    let mut groups: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0;
+    while pos < run.len() {
+        let cid = cluster_of(run[pos].entry);
+        let start = pos;
+        pos += 1;
+        while pos < run.len() && cluster_of(run[pos].entry) == cid {
+            pos += 1;
+        }
+        groups.push((start, pos));
+    }
+    if groups.len() <= 1 {
+        return;
+    }
+    let max_width = (threads * 3).clamp(16, 32);
+    let chunks = groups.len().div_ceil(max_width).max(1);
+    let base_size = groups.len() / chunks;
+    let extra = groups.len() % chunks;
+    let mut out = Vec::with_capacity(run.len());
+    let mut group_idx = 0;
+    for chunk in 0..chunks {
+        let width = base_size + usize::from(chunk < extra);
+        let mut active: Vec<(usize, usize)> = groups[group_idx..group_idx + width].to_vec();
+        group_idx += width;
+        while !active.is_empty() {
+            active.retain_mut(|(cur, end)| {
+                out.push(run[*cur].clone());
+                *cur += 1;
+                *cur < *end
+            });
+        }
+    }
+    run.clone_from_slice(&out);
+}
+
+/// Index of the first follower repeating a cluster within the leading `threads` entries of
+/// `slice`: running `slice[..split]` first finishes cluster reps before sibling followers start.
+fn rep_split(shard: &Shard, slice: &[PossibleEntry], threads: usize) -> Option<usize> {
+    if threads <= 1 || slice.len() <= 1 {
+        return None;
+    }
+    let entries = &shard.manifest().entries;
+    let limit = slice.len().min(threads);
+    let mut seen = Vec::with_capacity(limit);
+    for (at, candidate) in slice[..limit].iter().enumerate() {
+        let Some(cluster) = entries
+            .get(candidate.entry as usize)
+            .and_then(|record| record.cluster)
+            .map(|at| at.cluster)
+        else {
+            continue;
+        };
+        if seen.contains(&cluster) {
+            return Some(at);
+        }
+        seen.push(cluster);
+    }
+    None
 }
 
 fn entries_ahead(cache_ram: Option<u64>) -> usize {

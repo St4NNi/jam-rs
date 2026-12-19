@@ -728,7 +728,7 @@ fn limited_tie_order() {
     let windows: Vec<ContigWindows> = (0..3u32)
         .map(|contig| ContigWindows {
             contig,
-            ranges: vec![0..500],
+            ranges: std::iter::once(0..500).collect(),
         })
         .collect();
     let results = |charges: bool| {
@@ -776,4 +776,179 @@ fn limited_tie_order() {
     assert_eq!(map, [1, 2]);
     let ranks: Vec<u32> = kept.iter().map(|f| f.contig_index).collect();
     assert_eq!(ranks, [0, 1]);
+}
+
+/// Multi-window contigs with both empty and hit windows keep per-window empty proofs, cache
+/// copied empty spans across cluster members, and match reuse-off results across 4 threads.
+#[test]
+fn partial_proofs_parity() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x9a47);
+    let query = random_bases(&mut random, 1_542);
+    // One long contig with a query copy near the end and an isolated 21-mer far upstream so the
+    // contig gets two windows (one empty, one hit), plus empty bystander contigs beside it.
+    let mut entries: Vec<Vec<Vec<u8>>> = Vec::new();
+    for cluster in 0..3usize {
+        let mut main = random_bases(&mut random, 50_000);
+        main[4_000..4_021].copy_from_slice(&query[200..221]);
+        main[42_000..42_000 + query.len()].copy_from_slice(&query);
+        let mut ancestor = vec![main];
+        for _ in 0..8 {
+            ancestor.push(random_bases(&mut random, 900));
+        }
+        for member in 0..10usize {
+            let mut contigs = ancestor.clone();
+            if member >= 7 {
+                let flip = |b: u8| if b == b'A' { b'C' } else { b'A' };
+                let pos = 42_500 + cluster * 31;
+                contigs[0][pos] = flip(contigs[0][pos]);
+            }
+            entries.push(contigs);
+        }
+    }
+    let shard = clustered(directory.path(), &entries);
+    for threads in [1, 4] {
+        let cfg = SearchConfig {
+            last_stage: SearchStage::Align,
+            ..search_config(threads)
+        };
+        let default = Searcher::new(&shard).unwrap();
+        let (sum_def, ev_def) = search_with(&default, &query, false, &cfg, false);
+        let plain = Searcher::new(&shard).unwrap().with_reuse(false);
+        let (sum_off, ev_off) = search_with(&plain, &query, false, &cfg, false);
+        assert_eq!(ev_def, ev_off, "threads={threads}");
+        assert_eq!(without_times(sum_def), without_times(sum_off));
+        assert_eq!(confirmed(&ev_def), entries.len());
+        let counts = default.reuse_counts();
+        assert!(counts.hits >= 18, "threads={threads} {counts:?}");
+        if threads == 1 {
+            assert_eq!(counts.busy, 0, "{counts:?}");
+            assert!(counts.hits >= 24, "{counts:?}");
+        } else {
+            assert!(counts.busy <= 6, "threads={threads} {counts:?}");
+        }
+    }
+}
+
+/// Synthetic ATB-like clonal benchmark: 400 entries of 200 contigs in 4 delta clusters with a
+/// 1,542-bp query and ~92% empty windows, measuring `-t 1` and `-t 8` wall, CPU, ctxsw and parity.
+#[test]
+#[ignore = "synthetic clonal ATB benchmark"]
+fn clonal_atb_benchmark() {
+    let bench_dir = std::path::PathBuf::from("/tmp/jam-n1-tmp/atb_bench_v4");
+    std::fs::create_dir_all(&bench_dir).unwrap();
+    let shard_path = bench_dir.join("atb_4x100.jam");
+    let mut random = rng(0xa7b0);
+    let query = random_bases(&mut random, 1_542);
+    if !shard_path.exists() {
+        let mut entries = Vec::with_capacity(400);
+        for cluster_idx in 0..4usize {
+            let mut ancestor: Vec<Vec<u8>> = Vec::with_capacity(200);
+            for _ in 0..100usize {
+                ancestor.push(random_bases(&mut random, 6_000));
+            }
+            for block in 0..6usize {
+                for b in 0..6usize {
+                    let len = 600 + ((cluster_idx * 131 + block * 53 + b * 277) % 1_200);
+                    ancestor.push(random_bases(&mut random, len));
+                }
+                let mut hit = random_bases(&mut random, 2_400);
+                let copy = match block % 2 {
+                    0 => query.clone(),
+                    _ => reverse_complement(&query),
+                };
+                hit[400..400 + query.len()].copy_from_slice(&copy);
+                ancestor.push(hit);
+                for b in 0..6usize {
+                    let len = 600 + ((cluster_idx * 197 + block * 71 + b * 311) % 1_200);
+                    ancestor.push(random_bases(&mut random, len));
+                }
+            }
+            while ancestor.len() < 200 {
+                let len = 500 + (ancestor.len() * 173) % 1_000;
+                ancestor.push(random_bases(&mut random, len));
+            }
+            let flip = |base: u8| if base == b'A' { b'C' } else { b'A' };
+            for member in 0..100usize {
+                let mut contigs = ancestor.clone();
+                if member > 0 {
+                    let clade = member % 4;
+                    for (idx, contig) in contigs.iter_mut().enumerate().skip(100) {
+                        let roll = (member * 31 + idx * 17 + cluster_idx * 13) % 100;
+                        if roll < 25 {
+                            let pos = 100 + (clade * 137 + idx * 29) % (contig.len() - 200);
+                            contig[pos] = flip(contig[pos]);
+                        } else if roll < 40 {
+                            let pos = 100 + (member * 97 + idx * 53) % (contig.len() - 200);
+                            contig[pos] = flip(contig[pos]);
+                        }
+                    }
+                }
+                entries.push(contigs);
+            }
+        }
+        let inputs = write_entries(&bench_dir, &entries);
+        let mut options = build_options(&bench_dir, 8);
+        options.parameters = crate::index::Parameters {
+            order: EntryOrder::Similarity,
+            ..Default::default()
+        };
+        build_shard(&inputs, &shard_path, &options).unwrap();
+    }
+    let usage = || {
+        let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+        // SAFETY: getrusage writes into the provided rusage struct.
+        let ru = unsafe {
+            libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr());
+            ru.assume_init()
+        };
+        let sec = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1_000_000.0;
+        (
+            sec(ru.ru_utime),
+            sec(ru.ru_stime),
+            ru.ru_nvcsw,
+            ru.ru_nivcsw,
+        )
+    };
+    let run_once = |threads: usize, reuse_on: Option<bool>| {
+        let shard = Shard::open(&shard_path).unwrap();
+        let searcher = match reuse_on {
+            Some(on) => Searcher::new(&shard).unwrap().with_reuse(on),
+            None => Searcher::new(&shard).unwrap(),
+        };
+        let cfg = SearchConfig {
+            last_stage: SearchStage::Align,
+            ..search_config(threads)
+        };
+        let before = usage();
+        let started = std::time::Instant::now();
+        let (summary, events) = search_with(&searcher, &query, false, &cfg, false);
+        let wall = started.elapsed().as_secs_f64();
+        let after = usage();
+        let (user, sys) = (after.0 - before.0, after.1 - before.1);
+        let (vcsw, ivcsw) = (after.2 - before.2, after.3 - before.3);
+        let counts = searcher.reuse_counts();
+        let label = match reuse_on {
+            Some(false) => "reuse=OFF",
+            Some(true) => "reuse=ALL",
+            None => "reuse=DEF",
+        };
+        eprintln!(
+            "ATB-4x100 t={threads} {label}: wall={wall:.3}s user={user:.3}s sys={sys:.3}s \
+             vcsw={vcsw} ivcsw={ivcsw} windows={} chains={} alns={} confirmed={} {counts:?}",
+            summary.align.counts.windows,
+            summary.align.counts.chains,
+            summary.align.counts.alignments,
+            confirmed(&events),
+        );
+        (without_times(summary), events)
+    };
+    let (plain1_sum, plain1_ev) = run_once(1, Some(false));
+    let (def1_sum, def1_ev) = run_once(1, None);
+    assert_eq!(def1_ev, plain1_ev, "t=1 events parity");
+    assert_eq!(def1_sum, plain1_sum, "t=1 summary parity");
+    let (plain8_sum, plain8_ev) = run_once(8, Some(false));
+    let (def8_sum, def8_ev) = run_once(8, None);
+    assert_eq!(def8_ev, plain8_ev, "t=8 events parity");
+    assert_eq!(def8_sum, plain8_sum, "t=8 summary parity");
 }

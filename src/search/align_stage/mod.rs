@@ -888,47 +888,75 @@ impl EntryRequest<'_> {
                     None => ContigPlan::own(*length),
                 }
             };
-        let plans: Vec<ContigPlan> = if windows.len() <= 1 {
-            windows
+        let claim_one = |plan: ContigPlan, window: &super::ContigWindows| {
+            let mut claim = match plan.key {
+                None => Claim::own(),
+                Some(ContigKey::Empty(proofs)) => Claim::proven(proofs),
+                Some(ContigKey::Bases(input)) => reuse.claim(input),
+                Some(ContigKey::Copy(copy, input)) => {
+                    reuse.claim_copy(copy, input, || self.contig_input(window))
+                }
+                Some(ContigKey::Keyed(copy)) => reuse
+                    .claim_known(&copy)
+                    .unwrap_or_else(|| reuse.claim_key(copy)),
+                Some(ContigKey::Lazy) => {
+                    let mut claim = Claim::own();
+                    claim.lazy = true;
+                    claim
+                }
+            };
+            claim.base = plan.base;
+            claim.length = plan.length;
+            claim.copied = plan.copied;
+            if claim.empty.is_none() && !plan.proofs.is_empty() {
+                claim.empty = Some(plan.proofs);
+            }
+            claim
+        };
+        if windows.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut claims = Vec::with_capacity(windows.len());
+        let mut leads = 0usize;
+        // Probe the first contig before planning the rest so an immediate `Busy` defers cheaply.
+        let rest_from = if defer && windows.len() > 1 {
+            let first = claim_one(
+                plan_one(((&windows[0], &wanted[0]), &lengths[0])),
+                &windows[0],
+            );
+            if matches!(first.kind, ClaimKind::Busy) {
+                return None;
+            }
+            leads += usize::from(matches!(first.kind, ClaimKind::Lead(_)));
+            claims.push(first);
+            1
+        } else {
+            0
+        };
+        let rest_windows = &windows[rest_from..];
+        let rest_wanted = &wanted[rest_from..];
+        let rest_lengths = &lengths[rest_from..];
+        let plans: Vec<ContigPlan> = if rest_windows.len() <= 1 {
+            rest_windows
                 .iter()
-                .zip(&wanted)
-                .zip(&lengths)
+                .zip(rest_wanted)
+                .zip(rest_lengths)
                 .map(plan_one)
                 .collect()
         } else {
-            let pairs = windows.par_iter().zip(&wanted);
-            pairs.zip(&lengths).map(plan_one).collect()
+            let pairs = rest_windows.par_iter().zip(rest_wanted);
+            pairs.zip(rest_lengths).map(plan_one).collect()
         };
-        let claims: Vec<Claim<'r>> = (plans.into_iter().zip(windows))
-            .map(|(plan, windows)| {
-                let mut claim = match plan.key {
-                    None => Claim::own(),
-                    Some(ContigKey::Empty(proofs)) => Claim::proven(proofs),
-                    Some(ContigKey::Bases(input)) => reuse.claim(input),
-                    Some(ContigKey::Copy(copy, input)) => {
-                        reuse.claim_copy(copy, input, || self.contig_input(windows))
-                    }
-                    Some(ContigKey::Keyed(copy)) => reuse
-                        .claim_known(&copy)
-                        .unwrap_or_else(|| reuse.claim_key(copy)),
-                    Some(ContigKey::Lazy) => {
-                        let mut claim = Claim::own();
-                        claim.lazy = true;
-                        claim
-                    }
-                };
-                claim.base = plan.base;
-                claim.length = plan.length;
-                claim.copied = plan.copied;
-                if claim.empty.is_none() && !plan.proofs.is_empty() {
-                    claim.empty = Some(plan.proofs);
-                }
-                claim
-            })
-            .collect();
-        let busy = (claims.iter()).any(|claim| matches!(claim.kind, ClaimKind::Busy));
-        // Dropping the claims frees the classes this entry led.
-        (!(busy && defer)).then_some(claims)
+        for (plan, window) in plans.into_iter().zip(rest_windows) {
+            let claim = claim_one(plan, window);
+            // Only defer while holding zero leads so already-claimed contigs are never discarded.
+            if defer && leads == 0 && matches!(claim.kind, ClaimKind::Busy) {
+                return None;
+            }
+            leads += usize::from(matches!(claim.kind, ClaimKind::Lead(_)));
+            claims.push(claim);
+        }
+        Some(claims)
     }
 
     /// Plans how one contig enters reuse: checks each window's reference copy at most once, hits

@@ -186,12 +186,15 @@ impl Reused {
     }
 }
 
+/// One shard of the reuse class table, keyed by the 64-bit hash of `ContigInput`.
+type ClassMap = crate::FastMap<u64, Vec<Class>>;
+
 /// The results of contigs aligned in one search by their complete input. A hash only nominates
 /// a class: every claim compares the input itself. Only closed contigs, which neither grew a
 /// window nor failed, are kept, as their alignment examined nothing beyond the input.
 pub(crate) struct ExactReuse {
     /// Sharded class tables; lock order is strictly `classes` before `copies`.
-    classes: Box<[RwLock<crate::FastMap<u64, Vec<Class>>>]>,
+    classes: Box<[RwLock<ClassMap>]>,
     /// Sharded copy-key tables: equal keys hold equal bases, finding a class without reading.
     copies: Box<[RwLock<HashTable<Learned>>]>,
     /// Sharded negative cache: copied reference spans proven empty with their anchor counts.
