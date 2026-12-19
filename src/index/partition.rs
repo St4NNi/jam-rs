@@ -323,20 +323,37 @@ pub(crate) struct GroupCaps {
     pub(crate) entries: u64,
 }
 
-/// Orders owners as grown groups: a group starts at the best neighbour of the group before, else
-/// at the first unplaced owner of `seeds`, and takes the unplaced owner with the best score to any
-/// member while `caps` hold. Returns each owner with that score, zero for a fresh start.
+/// The order of [`grow_counted`] alone.
 pub(crate) fn grow_groups(
     links: &Links,
     sizes: &[(u64, u64)],
     seeds: impl IntoIterator<Item = u32>,
     caps: GroupCaps,
 ) -> Vec<(u32, u64)> {
+    grow_counted(links, sizes, seeds, caps).order
+}
+
+/// Owners in grown order with the score that placed each, and the number of groups: a group
+/// that starts past a full one keeps its positive score, so zero scores undercount them.
+pub(crate) struct Grown {
+    pub(crate) order: Vec<(u32, u64)>,
+    pub(crate) groups: usize,
+}
+
+/// Orders owners as grown groups: a group starts at the best neighbour of the group before, else
+/// at the first unplaced owner of `seeds`, and takes the unplaced owner with the best score to any
+/// member while `caps` hold. Returns each owner with that score, zero for a fresh start.
+pub(crate) fn grow_counted(
+    links: &Links,
+    sizes: &[(u64, u64)],
+    seeds: impl IntoIterator<Item = u32>,
+    caps: GroupCaps,
+) -> Grown {
     let owners = sizes.len();
     let mut seeds = seeds.into_iter();
     let (mut placed, mut gain) = (vec![false; owners], vec![0u64; owners]);
     let (mut touched, mut frontier) = (Vec::new(), BinaryHeap::new());
-    let mut order = Vec::with_capacity(owners);
+    let (mut order, mut groups) = (Vec::with_capacity(owners), 0);
     let mut carry: Option<(u32, u64)> = None;
     while order.len() < owners {
         let start = match carry.take() {
@@ -346,6 +363,7 @@ pub(crate) fn grow_groups(
                 None => break,
             },
         };
+        groups += 1;
         for &owner in &touched {
             gain[owner as usize] = 0;
         }
@@ -383,7 +401,7 @@ pub(crate) fn grow_groups(
             }
         }
     }
-    order
+    Grown { order, groups }
 }
 
 /// The loads that a shard sums for each of its entries: predicted bytes and seed locations.
@@ -763,12 +781,13 @@ pub enum PartitionSplit {
 pub(crate) struct ShardPlan {
     /// Entries, by their place in the input, in planned order.
     pub(crate) order: Vec<u32>,
-    /// Score that placed each entry after the ones before it; zero starts a group.
+    /// Score that placed each entry after the ones before it; zero starts a fresh group.
     pub(crate) links: Vec<u64>,
     pub(crate) loads: Vec<Load>,
     pub(crate) shards: Vec<Range<usize>>,
-    /// Pairs of related entries that the plan found.
+    /// Pairs of related entries that the plan found, and the groups grown from them.
     pub(crate) edges: usize,
+    pub(crate) groups: usize,
 }
 
 /// Plans `profiles`, of records or whole samples: entries rank by content digest, related ones
@@ -846,7 +865,10 @@ pub(crate) fn plan_profiles(
         entries: GROUP_ENTRIES,
     };
     let sizes: Vec<(u64, u64)> = (0..entries).map(|rank| (ranked(rank).bases, 1)).collect();
-    let grown = grow_groups(&links, &sizes, 0..entries as u32, caps_of);
+    let Grown {
+        order: grown,
+        groups,
+    } = grow_counted(&links, &sizes, 0..entries as u32, caps_of);
     let order: Vec<u32> = grown
         .iter()
         .map(|&(rank, _)| by_rank[rank as usize])
@@ -866,6 +888,7 @@ pub(crate) fn plan_profiles(
         loads,
         shards,
         edges: links.edges.len() / 2,
+        groups,
     })
 }
 
@@ -1374,7 +1397,7 @@ impl Partition {
             mode: if records { "records" } else { "samples" },
             entries: entries.len(),
             shards: per_shard.len(),
-            groups: plan.links.iter().filter(|&&link| link == 0).count(),
+            groups: plan.groups,
             edges: plan.edges,
             balance_ratio: bytes.ratio.max(seed_locations.ratio),
             bytes,

@@ -475,11 +475,17 @@ fn groups_grow_capped() {
         bases: 20,
         entries: 100,
     };
-    let order = grow_groups(&links, &sizes, 0..7, narrow);
+    let Grown { order, groups } = grow_counted(&links, &sizes, 0..7, narrow);
     assert_eq!(
         order,
         [(0, 0), (1, 50), (2, 40), (3, 30), (4, 20), (5, 0), (6, 0)]
     );
+    assert_eq!(
+        groups, 5,
+        "two groups start past full ones, on links 40 and 20"
+    );
+    let wide_groups = grow_counted(&links, &sizes, [6, 5, 4, 3, 2, 1, 0], wide).groups;
+    assert_eq!(wide_groups, 3);
     let placed: BTreeSet<u32> = order.iter().map(|&(owner, _)| owner).collect();
     assert_eq!(placed.len(), 7);
 }
@@ -794,6 +800,7 @@ fn many_shards_written() {
         loads: vec![[1, 1]; count],
         shards: (0..count).map(|at| at..at + 1).collect(),
         edges: 0,
+        groups: count,
     };
     let seconds = Timing {
         profile: 0.0,
@@ -803,6 +810,7 @@ fn many_shards_written() {
     let mut written = Partition::new(&paths, false, sources.collect(), &profiles, &plan, seconds);
     let output = directory.path().join("plan");
     written.write(&output).unwrap();
+    assert_eq!(written.summary.groups, count);
     assert_eq!(std::fs::read_dir(&output).unwrap().count(), count + 1);
     for shard in [0, 1, 999, 1_099] {
         let list = output.join(format!("shard-{shard:04}.list"));
