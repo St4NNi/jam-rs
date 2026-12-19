@@ -6,8 +6,9 @@
 use super::IndexError;
 use super::contig_table::{CONTIG_BLOCK, ContigTable, Run};
 use super::packed::{
-    CleanPackedView, decode_block, decode_tile, encode_block, encode_tile, pack_codes,
-    packed_blocks, unpack_2bit_slice, unpack_blocks, zstd_compress, zstd_decompress,
+    CleanPackedView, MarkovModel, decode_block, decode_tile_model, encode_block, encode_tile_model,
+    pack_codes, packed_blocks, unpack_2bit_slice, unpack_blocks, uses_model, zstd_compress,
+    zstd_decompress,
 };
 use crate::FastMap;
 use crate::seeds::{Kmer, SeedScratch, Seeder, base_code};
@@ -64,7 +65,7 @@ const WHOLE_BASES: u64 = 256_000;
 /// Unmapped member stretches at least this long try the copies of repeated seeds.
 const RESCUE_GAP: u64 = 256;
 /// Places that a repeated seed keeps for repeat rescue: the first ones in reference order.
-const MAX_COPIES: usize = 8;
+const MAX_COPIES: usize = 32;
 /// Member bases that repeat rescue may extend over per gap base, which bounds its work.
 const RESCUE_WORK: u64 = 16;
 /// Stored bytes of one more piece or literal stretch, and what one more reference tile of a
@@ -340,27 +341,48 @@ fn encode<M: Members + ?Sized>(
         }
         reference.absorb(fresh)?;
     }
-    let slices = slice_drafts(&mut drafts, &reference, tile, options)?;
-    let rep_blocks = (reference.forward.par_chunks(tile as usize))
-        .map(|codes| {
-            let mut block = Vec::new();
-            encode_tile(codes, &mut block).map(|()| block)
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let finished = (drafts.par_iter_mut().enumerate())
+    let slot_pack = form == Form::Slots;
+    let slices = slice_drafts(&mut drafts, &reference, tile, options, slot_pack)?;
+    let collected = (drafts.par_iter_mut().enumerate())
         .map(|(at, draft)| {
             if draft.stashed.is_some() {
-                draft.finish_stashed(tile)
+                Ok(draft.take_stashed(tile))
             } else {
-                members.with_member(at, |contigs| draft.finish(contigs, tile))
+                members.with_member(at, |contigs| Ok(draft.take_codes(contigs, tile)))
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let lit_total: usize = collected.iter().map(|(codes, _)| codes.len()).sum();
+    let mut pooled_lit = Vec::with_capacity(lit_total);
     let mut stats = ClusterStats {
         novel_bases: reference.length() - rep_bases,
-        tiles: rep_blocks.len() as u64,
         slices: slices.len() as u64,
         ..ClusterStats::default()
+    };
+    for (codes, member_stats) in collected {
+        pooled_lit.extend_from_slice(&codes);
+        stats.pieces += member_stats.pieces;
+        stats.exact_pieces += member_stats.exact_pieces;
+        stats.literal_bases += member_stats.literal_bases;
+    }
+    let model = train_pack_model(&reference.forward, &pooled_lit);
+    let rep_blocks = (reference.forward.par_chunks(tile as usize))
+        .map(|codes| {
+            let mut block = Vec::new();
+            encode_tile_model(codes, model.as_ref(), &mut block).map(|()| block)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let lit_blocks = (pooled_lit.par_chunks(tile as usize))
+        .map(|codes| {
+            let mut block = Vec::new();
+            encode_tile_model(codes, model.as_ref(), &mut block).map(|()| block)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    stats.tiles = rep_blocks.len() as u64;
+    let used_model = rep_blocks.iter().chain(&lit_blocks).any(|b| uses_model(b));
+    let markov_model = match (used_model, &model) {
+        (true, Some(model)) => model.to_bytes(),
+        _ => Vec::new(),
     };
     let mut body = Vec::new();
     let mut rep_tiles = Vec::with_capacity(rep_blocks.len());
@@ -376,17 +398,18 @@ fn encode<M: Members + ?Sized>(
             listed.push((t, slice.group, slice.stored.len() as u32));
         }
     }
+    let mut literal_tiles = Vec::with_capacity(lit_blocks.len());
+    for block in &lit_blocks {
+        body.extend_from_slice(block);
+        literal_tiles.push(block.len() as u32);
+        stats.literal_bytes += block.len() as u64;
+    }
     let groups = count.div_ceil(options.group as usize);
     let (slice_counts, slice_groups, slice_bytes) = slice_lists(&listed, rep_tiles.len(), groups);
     let mut shapes = Shapes::new(form);
     shapes.push(rep_shape)?;
     let mut entries = vec![Placement::default()];
-    for (at, (mut draft, (literal, member_stats))) in drafts.into_iter().zip(finished).enumerate() {
-        body.extend_from_slice(&literal);
-        stats.literal_bytes += literal.len() as u64;
-        stats.pieces += member_stats.pieces;
-        stats.exact_pieces += member_stats.exact_pieces;
-        stats.literal_bases += member_stats.literal_bases;
+    for (at, mut draft) in drafts.into_iter().enumerate() {
         draft.shape.set_order(members.member_order(at));
         shapes.push(draft.shape)?;
         entries.push(draft.placement);
@@ -399,6 +422,8 @@ fn encode<M: Members + ?Sized>(
         slice_counts,
         slice_groups,
         slice_bytes,
+        literal_tiles,
+        markov_model,
         shapes,
         entries,
     };
@@ -446,6 +471,19 @@ struct StoredSlice {
     stored: Vec<u8>,
 }
 
+/// Trains a pack-wide Markov model on all reference and literal DNA when large enough to pay
+/// for its compressed directory bytes.
+fn train_pack_model(reference: &[u8], pooled_lit: &[u8]) -> Option<MarkovModel> {
+    let total = reference.len() + pooled_lit.len();
+    let (order, overhead) = match total {
+        64_000.. => (5u8, 1_200usize),
+        8_192.. => (4u8, 350usize),
+        4_096.. => (3u8, 120usize),
+        _ => return None,
+    };
+    MarkovModel::train_codes([reference, pooled_lit], order, overhead)
+}
+
 /// The nonempty slices of all drafts in tile and group order, each capped: pieces that do not
 /// fit turn literal. Only pairs of tile and group that hold a piece are visited.
 fn slice_drafts(
@@ -453,6 +491,7 @@ fn slice_drafts(
     reference: &Reference,
     tile: u64,
     options: &DeltaOptions,
+    slot_pack: bool,
 ) -> Result<Vec<StoredSlice>, IndexError> {
     let group = options.group as usize;
     let mut cells = Vec::new();
@@ -470,7 +509,7 @@ fn slice_drafts(
     let capped = (runs.par_iter())
         .map(|run| {
             let pieces: Vec<(usize, usize)> = run.iter().map(|cell| (cell.2, cell.3)).collect();
-            cap_slice(&pieces, view, tile, options.slice_cap)
+            cap_slice(&pieces, view, tile, options.slice_cap, slot_pack)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut slices = Vec::with_capacity(capped.len());
@@ -516,10 +555,12 @@ pub(crate) struct ClusterSequence {
     orders: Vec<Vec<u32>>,
     /// The reference tiles that each `INDEX_BASES` of each member need.
     index: TileIndex,
-    /// Stored ranges of the reference tiles, nonempty slices, and flat literal tables.
+    /// Stored ranges of the reference tiles, nonempty slices, and pooled literal tiles.
     rep_at: Vec<Range<u64>>,
     slices: SliceTable,
     literals: LiteralTable,
+    /// Optional pack-wide Markov model shared by reference and literal tiles.
+    model: Option<MarkovModel>,
     /// The key of this open cluster in the decoded cache.
     id: u64,
     /// Decoded block cache shared by the reader that opened this cluster.
@@ -528,10 +569,10 @@ pub(crate) struct ClusterSequence {
     flights: Mutex<FastMap<Block, Flight>>,
 }
 
-/// Flat CSR storage of every entry's literal tiles and literal spans, avoiding per-entry Vecs.
+/// Flat CSR storage of every entry's literal spans backed by pack-wide pooled literal tiles.
 struct LiteralTable {
-    tile_rows: Vec<u32>,
     tiles: Vec<Range<u64>>,
+    total_bases: u64,
     span_rows: Vec<u32>,
     spans: Vec<(u64, u64)>,
     starts: Vec<u64>,
@@ -539,28 +580,20 @@ struct LiteralTable {
 
 impl LiteralTable {
     fn with_entries(entries: usize) -> Self {
-        let mut tile_rows = Vec::with_capacity(entries + 1);
         let mut span_rows = Vec::with_capacity(entries + 1);
-        tile_rows.push(0);
         span_rows.push(0);
         Self {
-            tile_rows,
             tiles: Vec::new(),
+            total_bases: 0,
             span_rows,
             spans: Vec::new(),
             starts: Vec::new(),
         }
     }
 
-    /// Reads the literal spans of the next entry, ascending and disjoint, and the stored bytes of
-    /// the tiles that hold them, which `take` places in the file.
-    fn push(
-        &mut self,
-        values: &mut Values<'_>,
-        tile: u64,
-        take: &mut impl FnMut(u32) -> Range<u64>,
-    ) -> Result<(), IndexError> {
-        let (mut total, mut end) = (0u64, 0u64);
+    /// Reads the literal spans of the next entry, ascending and disjoint, appending to the pool.
+    fn push(&mut self, values: &mut Values<'_>) -> Result<(), IndexError> {
+        let mut end = 0u64;
         for _ in 0..values.count()? {
             let (start, length) = (values.long()?, values.long()?);
             if start < end || length == 0 {
@@ -568,32 +601,32 @@ impl LiteralTable {
             }
             end = start.checked_add(length).ok_or_else(layout_wrong)?;
             self.spans.push((start, length));
-            self.starts.push(total);
-            total += length;
+            self.starts.push(self.total_bases);
+            self.total_bases = self
+                .total_bases
+                .checked_add(length)
+                .ok_or_else(layout_wrong)?;
         }
-        let tiles = values.count()?;
-        if tiles as u64 != total.div_ceil(tile) {
-            return Err(layout_wrong());
-        }
-        for _ in 0..tiles {
-            match values.short()? {
-                0 => return Err(layout_wrong()),
-                bytes => self.tiles.push(take(bytes)),
-            }
-        }
-        let t = u32::try_from(self.tiles.len()).map_err(|_| layout_wrong())?;
         let s = u32::try_from(self.spans.len()).map_err(|_| layout_wrong())?;
-        self.tile_rows.push(t);
         self.span_rows.push(s);
         Ok(())
     }
 
-    fn tiles_of(&self, entry: usize) -> &[Range<u64>] {
-        let (a, b) = (
-            self.tile_rows[entry] as usize,
-            self.tile_rows[entry + 1] as usize,
-        );
-        &self.tiles[a..b]
+    /// Validates and places the pooled literal tiles after all reference tiles and slices.
+    fn place_tiles(
+        &mut self,
+        sizes: &[u32],
+        tile: u64,
+        take: &mut impl FnMut(u32) -> Range<u64>,
+    ) -> Result<(), IndexError> {
+        if sizes.len() as u64 != self.total_bases.div_ceil(tile) || sizes.contains(&0) {
+            return Err(layout_wrong());
+        }
+        self.tiles.reserve_exact(sizes.len());
+        for &bytes in sizes {
+            self.tiles.push(take(bytes));
+        }
+        Ok(())
     }
 
     fn spans_of(&self, entry: usize) -> &[(u64, u64)] {
@@ -612,17 +645,7 @@ impl LiteralTable {
         &self.starts[a..b]
     }
 
-    fn total_of(&self, entry: usize) -> u64 {
-        let spans = self.spans_of(entry);
-        let starts = self.starts_of(entry);
-        match (spans.last(), starts.last()) {
-            (Some(&(_, length)), Some(&start)) => start + length,
-            _ => 0,
-        }
-    }
-
     fn shrink(&mut self) {
-        self.tile_rows.shrink_to_fit();
         self.tiles.shrink_to_fit();
         self.span_rows.shrink_to_fit();
         self.spans.shrink_to_fit();
@@ -630,8 +653,7 @@ impl LiteralTable {
     }
 
     fn resident_bytes(&self) -> usize {
-        capacity_bytes(&self.tile_rows)
-            + capacity_bytes(&self.tiles)
+        capacity_bytes(&self.tiles)
             + capacity_bytes(&self.span_rows)
             + capacity_bytes(&self.spans)
             + capacity_bytes(&self.starts)
@@ -644,7 +666,7 @@ impl LiteralTable {
 enum Block {
     Rep(usize),
     Slice(usize, usize),
-    Literal(usize, usize),
+    Literal(usize),
     Whole(usize),
 }
 
@@ -820,6 +842,17 @@ impl ClusterSequence {
         let reference = values.long()?;
         let (rep_tiles, slice_counts) = (values.list()?, values.list()?);
         let (slice_groups, slice_bytes) = (values.list()?, values.list()?);
+        let literal_tiles = values.list()?;
+        let model_bytes = values.bytes()?;
+        let model = if model_bytes.is_empty() {
+            None
+        } else {
+            let (parsed, used) = MarkovModel::from_bytes(model_bytes).map_err(|_| wrong())?;
+            if used != model_bytes.len() {
+                return Err(wrong());
+            }
+            Some(parsed)
+        };
         let entries = values.count()?;
         if entries == 0 || reference >= u64::from(REPEATED) {
             return Err(wrong());
@@ -862,8 +895,9 @@ impl ClusterSequence {
         let mut literals = LiteralTable::with_entries(entries);
         for _ in 0..entries {
             index.push(&mut values, tiles as u64)?;
-            literals.push(&mut values, tile, &mut take)?;
+            literals.push(&mut values)?;
         }
+        literals.place_tiles(&literal_tiles, tile, &mut take)?;
         let (mut tables, mut names) = (Vec::new(), Vec::new());
         let mut orders = Vec::new();
         let lengths = match values.short()? {
@@ -938,6 +972,7 @@ impl ClusterSequence {
             rep_at,
             slices,
             literals,
+            model,
             id,
             decoded,
             flights: Mutex::default(),
@@ -969,6 +1004,7 @@ impl ClusterSequence {
             + capacity_bytes(&self.rep_at)
             + self.slices.resident_bytes()
             + self.literals.resident_bytes()
+            + self.model.as_ref().map_or(0, MarkovModel::memory_bytes)
     }
 
     /// Entries of the cluster, the representative first; slots of a slot pack.
@@ -1432,7 +1468,7 @@ impl ClusterSequence {
             }
         }
         let literals = self.literal_tiles(entry, range);
-        blocks.extend(literals.into_iter().map(|at| Block::Literal(entry, at)));
+        blocks.extend(literals.into_iter().map(Block::Literal));
         blocks.sort_unstable();
         blocks.dedup();
         blocks
@@ -1491,7 +1527,7 @@ impl ClusterSequence {
             Block::Slice(t, group) => {
                 (self.slices.find(t, group)).map_or(0..0, |at| self.slices.stored(at))
             }
-            Block::Literal(entry, at) => self.literals.tiles_of(entry)[at].clone(),
+            Block::Literal(at) => self.literals.tiles[at].clone(),
             Block::Whole(_) => 0..0,
         }
     }
@@ -1624,12 +1660,11 @@ impl ClusterSequence {
             }
             Block::Whole(_) => return Err(layout_wrong()),
             Block::Rep(t) => self.tile_bases(t),
-            Block::Literal(entry, at) => {
-                let total = self.literals.total_of(entry);
-                (total - at as u64 * self.tile).min(self.tile)
+            Block::Literal(at) => {
+                (self.literals.total_bases - at as u64 * self.tile).min(self.tile)
             }
         };
-        let packed = decode_tile(stored, bases as usize)?;
+        let packed = decode_tile_model(stored, bases as usize, self.model.as_ref())?;
         if packed.len() as u64 != bases.div_ceil(4) {
             return Err(layout_wrong());
         }
@@ -1721,12 +1756,13 @@ impl ClusterSequence {
         let mut position = self.literals.starts_of(entry)[at] + base - start;
         while base < to {
             let tile = (position / self.tile) as usize;
-            let found = blocks.binary_search(&Block::Literal(entry, tile));
+            let found = blocks.binary_search(&Block::Literal(tile));
             let Some(Decoded::Tile(packed)) = found.ok().map(|index| &decoded[index]) else {
                 return Err(layout_wrong());
             };
             let offset = position % self.tile;
-            let count = (to - base).min((packed.len() as u64 * 4).saturating_sub(offset));
+            let tile_bases = (self.literals.total_bases - tile as u64 * self.tile).min(self.tile);
+            let count = (to - base).min(tile_bases.saturating_sub(offset));
             if count == 0 {
                 return Err(layout_wrong());
             }
@@ -1892,7 +1928,7 @@ fn exact_chain(chain: &[(Placed, u64)], range: &Range<u64>) -> Option<ExactSpan>
 }
 
 /// Where the bases of one entry are stored: the reference tiles that each `INDEX_BASES` of it
-/// need, its literal spans and the stored bytes of its literal tiles.
+/// need and its literal spans in the pack-wide literal pool.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct Placement {
     /// Per `INDEX_BASES` member bases, how many reference tiles their pieces use, then these
@@ -1900,7 +1936,6 @@ struct Placement {
     tiles: Vec<u32>,
     /// Literal spans in entry coordinates, ascending and disjoint: start and length.
     literals: Vec<(u64, u64)>,
-    literal_tiles: Vec<u32>,
 }
 
 /// The contig table, zstd names and input contig order (empty in input order) of a whole entry.
@@ -1988,6 +2023,10 @@ struct Directory {
     /// absolute, then positive steps. Then the stored bytes of every slice, never zero.
     slice_groups: Vec<u32>,
     slice_bytes: Vec<u32>,
+    /// Stored bytes of every pooled literal tile after all reference tiles and slices.
+    literal_tiles: Vec<u32>,
+    /// Optional serialized shared `MarkovModel` for reference and literal tiles.
+    markov_model: Vec<u8>,
     /// The placement of each entry, then the shapes of all entries.
     entries: Vec<Placement>,
     shapes: Shapes,
@@ -2245,9 +2284,9 @@ const TAG_INLINE: u64 = 1;
 
 impl Slice {
     /// The stored form before the block codec: the piece count, then per piece the steps of
-    /// its member and contig, its offset, length, reference start step, reference length less
-    /// length and a tag of flags and script, each script after the first piece that uses it.
-    fn encode(&self) -> Vec<u8> {
+    /// its member and contig (omitted for slot packs), its offset, length, reference start step,
+    /// reference length less length and a tag of flags and script.
+    fn encode(&self, slot_pack: bool) -> Vec<u8> {
         let mut out = Vec::with_capacity(16 * self.pieces.len());
         put(&mut out, self.pieces.len() as u64);
         let mut stored = vec![0u64; self.scripts.len()];
@@ -2257,7 +2296,16 @@ impl Slice {
                 &mut out,
                 zigzag(i64::from(piece.member) - i64::from(last.member)),
             );
-            put(&mut out, u64::from(piece.contig));
+            if !slot_pack {
+                if piece.member == last.member {
+                    put(
+                        &mut out,
+                        zigzag(i64::from(piece.contig) - i64::from(last.contig)),
+                    );
+                } else {
+                    put(&mut out, u64::from(piece.contig));
+                }
+            }
             let same = (piece.member, piece.contig) == (last.member, last.contig);
             let end = last.offset + u64::from(last.length);
             match same {
@@ -2294,10 +2342,12 @@ impl Slice {
     }
 }
 
-/// Edit heads: a substitution keeps its code above this bit clear, a deletion or insertion
-/// sets it and tells them apart by the next bit; the skip lies above.
-const HEAD_OTHER: u64 = 1;
-const HEAD_INSERT: u64 = 2;
+/// Edit heads: transitions (`xor == 2`) use bit 0 clear (`skip << 1`, 1 byte for skip 0..64);
+/// other edits set bit 0 and use bits 1..3 for transversion xor (1/5), Del (3), and Ins (7).
+const HEAD_TV1: u64 = 1;
+const HEAD_DEL: u64 = 3;
+const HEAD_TV3: u64 = 5;
+const HEAD_INS: u64 = 7;
 
 /// Appends the edit count of a script, then each edit as one head and, for a deletion or an
 /// insertion, its length and inserted bases at two bits each.
@@ -2305,9 +2355,15 @@ fn put_script(out: &mut Vec<u8>, script: &[Edit]) {
     put(out, script.len() as u64);
     for edit in script {
         match edit {
-            Edit::Snp { skip, code } => put(out, u64::from(*skip) << 3 | u64::from(*code) << 1),
+            Edit::Snp { skip, xor: 2 } => put(out, u64::from(*skip) << 1),
+            Edit::Snp { skip, xor: 1 } => put(out, u64::from(*skip) << 3 | HEAD_TV1),
+            Edit::Snp { skip, xor: 3 } => put(out, u64::from(*skip) << 3 | HEAD_TV3),
+            Edit::Snp { skip, xor } => {
+                debug_assert!((1..=3).contains(xor), "invalid snp xor {xor}");
+                put(out, u64::from(*skip) << 1);
+            }
             Edit::Del { skip, length } => {
-                put(out, u64::from(*skip) << 2 | HEAD_OTHER);
+                put(out, u64::from(*skip) << 3 | HEAD_DEL);
                 put(out, u64::from(*length));
             }
             Edit::Ins {
@@ -2315,7 +2371,7 @@ fn put_script(out: &mut Vec<u8>, script: &[Edit]) {
                 length,
                 packed,
             } => {
-                put(out, u64::from(*skip) << 2 | HEAD_INSERT | HEAD_OTHER);
+                put(out, u64::from(*skip) << 3 | HEAD_INS);
                 put(out, u64::from(*length));
                 out.extend_from_slice(packed);
             }
@@ -2354,9 +2410,9 @@ enum StepKind {
 
 /// Reads the stored form of `Slice::encode`, all of its bytes, into its pieces and flat parts.
 #[cfg(test)]
-fn parse_slice(bytes: &[u8]) -> Result<Parsed, IndexError> {
+fn parse_slice(bytes: &[u8], slot_pack: bool) -> Result<Parsed, IndexError> {
     let mut pieces = Vec::new();
-    let mut parsed = read_slice(bytes, |piece, _| {
+    let mut parsed = read_slice(bytes, slot_pack, |piece, _| {
         pieces.push(piece.clone());
         Ok(())
     })?;
@@ -2369,6 +2425,7 @@ fn parse_slice(bytes: &[u8]) -> Result<Parsed, IndexError> {
 /// buffer each.
 fn read_slice(
     bytes: &[u8],
+    slot_pack: bool,
     mut take: impl FnMut(&Piece, usize) -> Result<(), IndexError>,
 ) -> Result<Parsed, IndexError> {
     let wrong = layout_wrong;
@@ -2381,7 +2438,15 @@ fn read_slice(
         let member = member
             .and_then(|m| u32::try_from(m).ok())
             .ok_or_else(wrong)?;
-        let contig = values.short()?;
+        let contig = if slot_pack {
+            0
+        } else if member == last.member {
+            add_zigzag(u64::from(last.contig), values.long()?)
+                .and_then(|c| u32::try_from(c).ok())
+                .ok_or_else(wrong)?
+        } else {
+            values.short()?
+        };
         let offset = match (member, contig) == (last.member, last.contig) {
             true => add_zigzag(last.offset + u64::from(last.length), values.long()?),
             false => Some(values.long()?),
@@ -2426,13 +2491,18 @@ fn read_steps(values: &mut Values<'_>, parsed: &mut Parsed) -> Result<(), IndexE
     let short = |value: u64| u32::try_from(value).map_err(|_| layout_wrong());
     for _ in 0..count {
         let head = values.long()?;
-        let (kind, skip) = match head & (HEAD_INSERT | HEAD_OTHER) {
-            0 | HEAD_INSERT => (StepKind::Snp, head >> 3),
-            HEAD_OTHER => (StepKind::Del, head >> 2),
-            _ => (StepKind::Ins, head >> 2),
+        let (kind, skip, value) = if head & 1 == 0 {
+            (StepKind::Snp, head >> 1, 2u32)
+        } else {
+            match head & 7 {
+                HEAD_TV1 => (StepKind::Snp, head >> 3, 1u32),
+                HEAD_TV3 => (StepKind::Snp, head >> 3, 3u32),
+                HEAD_DEL => (StepKind::Del, head >> 3, 0u32),
+                _ => (StepKind::Ins, head >> 3, 0u32),
+            }
         };
         let (length, value) = match kind {
-            StepKind::Snp => (0, ((head >> 1) & 3) as u32),
+            StepKind::Snp => (0, value),
             StepKind::Del => (values.short()?, 0),
             StepKind::Ins => {
                 let length = values.short()?;
@@ -2546,7 +2616,11 @@ impl SliceIndex {
             });
             Ok(())
         };
-        let slice = read_slice(&decode_block(stored, BLOCK_LIMIT)?, place)?;
+        let slice = read_slice(
+            &decode_block(stored, BLOCK_LIMIT)?,
+            cluster.slot_pack(),
+            place,
+        )?;
         // Each script must rebuild the length of every piece that names it.
         let sums = script_sums(&slice.steps, &slice.ends);
         let rebuilt = |piece: &Placed| {
@@ -2696,7 +2770,20 @@ fn append_piece(
         match step.kind {
             StepKind::Snp => {
                 if window.contains(&member) {
-                    out.push(b"ACGT"[step.value as usize & 3]);
+                    let rep_start = u64::from(piece.rep_start);
+                    let pos = if piece.flags & REVERSE == 0 {
+                        rep_start + oriented
+                    } else {
+                        rep_start + u64::from(piece.rep_length) - 1 - oriented
+                    };
+                    let raw = (tile[(pos / 4) as usize] >> (2 * (pos % 4))) & 3;
+                    let ref_code = if piece.flags & REVERSE == 0 {
+                        raw
+                    } else {
+                        3 - raw
+                    };
+                    let alt_code = ref_code ^ (step.value as u8);
+                    out.push(b"ACGT"[alt_code as usize]);
                 }
                 (member, oriented) = (member + 1, oriented + 1);
             }
@@ -2752,8 +2839,8 @@ fn append_oriented(
 /// previous one.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum Edit {
-    /// One base replaced by `code`.
-    Snp { skip: u32, code: u8 },
+    /// One base replaced by `oriented ^ xor` (`xor` in `1..=3`; `2` is a transition).
+    Snp { skip: u32, xor: u8 },
     /// Reference bases left out.
     Del { skip: u32, length: u32 },
     /// Member bases (two bits each) put in before the next reference base.
@@ -2799,10 +2886,14 @@ impl Drafted {
 
     /// Bytes the script adds to its slice, roughly, to choose which pieces turn literal.
     fn weight(&self) -> usize {
-        12 + (self.script.iter())
+        8 + (self.script.iter())
             .map(|edit| match edit {
-                Edit::Ins { packed, .. } => 4 + packed.len(),
-                _ => 3,
+                Edit::Snp { skip, xor } => {
+                    let one_byte = (*xor == 2 && *skip < 64) || (*xor != 2 && *skip < 16);
+                    if one_byte { 1 } else { 2 }
+                }
+                Edit::Del { .. } => 2,
+                Edit::Ins { packed, .. } => 2 + packed.len(),
             })
             .sum::<usize>()
     }
@@ -2955,23 +3046,20 @@ impl Draft {
         gaps
     }
 
-    /// Sets the tiles and literal spans of the member and gives its literal tiles and stats.
-    fn finish(
-        &mut self,
-        contigs: EntryContigs<'_>,
-        tile: u64,
-    ) -> Result<(Vec<u8>, MemberStats), IndexError> {
+    /// Sets the tiles and literal spans of the member and returns its literal base codes and stats.
+    fn take_codes(&mut self, contigs: EntryContigs<'_>, tile: u64) -> (Vec<u8>, MemberStats) {
         let codes = codes_of(contigs);
-        let (stats, mut literal) = self.collect_meta(tile);
+        let (mut stats, mut literal) = self.collect_meta(tile);
         for &(start, length) in &self.placement.literals {
             literal.extend_from_slice(&codes[start as usize..(start + length) as usize]);
         }
-        self.encode_literals(literal, stats, tile)
+        stats.literal_bases = literal.len() as u64;
+        (literal, stats)
     }
 
-    /// As `finish`, using codes stashed in Pass A instead of rereading the member from disk.
-    fn finish_stashed(&mut self, tile: u64) -> Result<(Vec<u8>, MemberStats), IndexError> {
-        let (stats, mut literal) = self.collect_meta(tile);
+    /// As `take_codes`, using codes stashed in Pass A instead of rereading the member from disk.
+    fn take_stashed(&mut self, tile: u64) -> (Vec<u8>, MemberStats) {
+        let (mut stats, mut literal) = self.collect_meta(tile);
         let mut stashed = self.stashed.take().unwrap_or_default();
         stashed.sort_unstable_by_key(|(span, _)| span.start);
         for (_, chunk) in stashed {
@@ -2981,7 +3069,8 @@ impl Draft {
             literal.len() as u64,
             self.placement.literals.iter().map(|&(_, l)| l).sum::<u64>()
         );
-        self.encode_literals(literal, stats, tile)
+        stats.literal_bases = literal.len() as u64;
+        (literal, stats)
     }
 
     fn collect_meta(&mut self, tile: u64) -> (MemberStats, Vec<u8>) {
@@ -3001,24 +3090,6 @@ impl Draft {
             .map(|&(_, l)| l as usize)
             .sum();
         (stats, Vec::with_capacity(total))
-    }
-
-    fn encode_literals(
-        &mut self,
-        literal: Vec<u8>,
-        mut stats: MemberStats,
-        tile: u64,
-    ) -> Result<(Vec<u8>, MemberStats), IndexError> {
-        stats.literal_bases = literal.len() as u64;
-        let mut body = Vec::new();
-        for chunk in literal.chunks(tile as usize) {
-            let start = body.len();
-            encode_tile(chunk, &mut body)?;
-            self.placement
-                .literal_tiles
-                .push((body.len() - start) as u32);
-        }
-        Ok((body, stats))
     }
 }
 
@@ -3695,7 +3766,6 @@ fn cut_segment(reference: &Reference, segment: Segment, tile: u64, _codes: &[u8]
         mut changes,
     } = segment;
     let (length, offset) = (reference.length(), reference.offset);
-    #[cfg(debug_assertions)]
     let oriented = reference.strand(reverse);
     let mut pieces = Vec::new();
     let (mut cursor, mut next) = (member.start, 0usize);
@@ -3725,7 +3795,8 @@ fn cut_segment(reference: &Reference, segment: Segment, tile: u64, _codes: &[u8]
             cursor += change.at - last;
             match &change.kind {
                 ChangeKind::Snp(code) => {
-                    script.push(Edit::Snp { skip, code: *code });
+                    let xor = *code ^ oriented[change.at as usize];
+                    script.push(Edit::Snp { skip, xor });
                     (last, cursor) = (change.at + 1, cursor + 1);
                 }
                 ChangeKind::Del(deleted) => {
@@ -3831,6 +3902,7 @@ fn cap_slice(
     drafts: &[Draft],
     tile: u64,
     cap: u32,
+    slot_pack: bool,
 ) -> Result<Capped, IndexError> {
     let mut order = pieces.to_vec();
     order.sort_unstable_by_key(|&(index, at)| {
@@ -3857,7 +3929,7 @@ fn cap_slice(
         if slice.pieces.is_empty() {
             return Ok(Vec::new());
         }
-        let encoded = slice.encode();
+        let encoded = slice.encode(slot_pack);
         let mut stored = Vec::new();
         encode_block(&encoded, &mut stored)?;
         Ok(stored)
@@ -3942,13 +4014,13 @@ fn rebuild(oriented: &[u8], script: &[Edit], out: &mut Vec<u8>) -> Result<(), In
     };
     for edit in script {
         match edit {
-            Edit::Snp { skip, code } => {
+            Edit::Snp { skip, xor } => {
                 let end = take(at, *skip)?;
                 out.extend_from_slice(&oriented[at..end]);
-                if end >= oriented.len() || *code > 3 {
+                if end >= oriented.len() || !(1..=3).contains(xor) {
                     return Err(layout_wrong());
                 }
-                out.push(*code);
+                out.push(oriented[end] ^ *xor);
                 at = end + 1;
             }
             Edit::Del { skip, length } => {

@@ -441,7 +441,7 @@ fn sparse_dense_reads() {
 fn edits_rebuild_exactly() {
     let oriented = [0u8, 1, 2, 3, 0, 1, 2, 3];
     let script = [
-        Edit::Snp { skip: 1, code: 3 },
+        Edit::Snp { skip: 1, xor: 2 },
         Edit::Del { skip: 1, length: 2 },
         Edit::Ins {
             skip: 1,
@@ -452,6 +452,12 @@ fn edits_rebuild_exactly() {
     let mut out = Vec::new();
     rebuild(&oriented, &script, &mut out).unwrap();
     assert_eq!(out, [0, 3, 2, 1, 2, 2, 1, 0, 3, 2, 3]);
+    // Transversions (xor 1 and 3) and invalid xor 0/4.
+    let tv = [Edit::Snp { skip: 0, xor: 1 }, Edit::Snp { skip: 0, xor: 3 }];
+    rebuild(&[0, 1, 2], &tv, &mut out).unwrap();
+    assert_eq!(out, [1, 2, 2]);
+    assert!(rebuild(&oriented, &[Edit::Snp { skip: 0, xor: 0 }], &mut out).is_err());
+    assert!(rebuild(&oriented, &[Edit::Snp { skip: 0, xor: 4 }], &mut out).is_err());
     let past = [Edit::Del { skip: 7, length: 2 }];
     assert!(rebuild(&oriented, &past, &mut out).is_err());
     assert_eq!(
@@ -862,9 +868,11 @@ fn structure_damage_refused() {
     // Extents of a reference tile and a literal tile of zero bytes, their bytes cut.
     let tile = cluster.rep_at[1].clone();
     assert!(open(rewrite(&bytes, |d| d.rep_tiles[1] = 0, tile)).is_err());
-    let literal = cluster.literals.tiles_of(1)[0].clone();
-    let empty = |d: &mut Directory| d.entries[1].literal_tiles[0] = 0;
+    let literal = cluster.literals.tiles[0].clone();
+    let empty = |d: &mut Directory| d.literal_tiles[0] = 0;
     assert!(open(rewrite(&bytes, empty, literal)).is_err());
+    // A corrupt shared Markov model is refused on open.
+    assert!(open(rewrite(&bytes, |d| d.markov_model = vec![9], 0..0)).is_err());
     // A contig order must name each contig once.
     let order = |order: Vec<u32>| {
         move |d: &mut Directory| {
@@ -905,8 +913,11 @@ fn structure_damage_refused() {
         BLOCK_LIMIT,
     )
     .unwrap();
-    let slice = Slice::decode(&raw).unwrap();
-    assert!(slice.encode() == *raw, "a slice stores the bytes it read");
+    let slice = Slice::decode(&raw, cluster.slot_pack()).unwrap();
+    assert!(
+        slice.encode(cluster.slot_pack()) == *raw,
+        "a slice stores the bytes it read"
+    );
     let restored = |encoded: &[u8]| {
         let mut block = Vec::new();
         encode_block(encoded, &mut block).unwrap();
@@ -918,7 +929,7 @@ fn structure_damage_refused() {
             pieces: slice.pieces.clone(),
         };
         edit(&mut changed);
-        let mut encoded = changed.encode();
+        let mut encoded = changed.encode(cluster.slot_pack());
         encoded.extend_from_slice(extra);
         restored(&encoded)
     };
@@ -932,7 +943,7 @@ fn structure_damage_refused() {
     for value in [1, 2, 0, 0, 100, 0, 0, (TAG_INLINE + 2) << TAG_SHIFT] {
         put(&mut ahead, value);
     }
-    assert!(Slice::decode(&ahead).is_err());
+    assert!(Slice::decode(&ahead, false).is_err());
     let first = slice.pieces[0].clone();
     assert!(!decodes(&|s| s.pieces.push(first.clone()), &[]));
     let empty = Piece {
@@ -1245,7 +1256,7 @@ fn repeat_copies_kept() {
     let mut unit_seeds = Vec::new();
     seeder.seeds(&unit, |kmer| unit_seeds.push(kmer));
     let codes: Vec<u8> = unit.iter().map(|&b| base_code(b).unwrap()).collect();
-    for _ in 0..8 {
+    for _ in 0..MAX_COPIES {
         fresh.append(&codes, &unit_seeds).unwrap();
     }
     fresh.orient();
@@ -1273,7 +1284,10 @@ fn repeat_copies_kept() {
         }
     }
     let last = u64::from(copies[MAX_COPIES - 1].0);
-    assert!(last < rep_length + 7 * 600, "{copies:?}");
+    assert!(
+        last < rep_length + (MAX_COPIES as u64 - 1) * 600,
+        "{copies:?}"
+    );
 }
 
 /// Counts the rounds of reads of a source and the ranges each reads.
@@ -1759,6 +1773,8 @@ impl Anatomy {
             &directory.slice_counts,
             &directory.slice_groups,
             &directory.slice_bytes,
+            &directory.literal_tiles,
+            &directory.markov_model,
         );
         self.tile_lists += size(&lists);
         self.placements += size(&directory.entries);
@@ -1776,7 +1792,7 @@ impl Anatomy {
                 let range = table.stored(at);
                 let block = &bytes[range.start as usize..range.end as usize];
                 let decoded = decode_block(block, BLOCK_LIMIT).unwrap();
-                let slice = Slice::decode(&decoded).unwrap();
+                let slice = Slice::decode(&decoded, cluster.slot_pack()).unwrap();
                 let mut scripts = Vec::new();
                 for script in &slice.scripts {
                     put_script(&mut scripts, script);
@@ -1814,12 +1830,16 @@ impl Anatomy {
                 }
             }
         }
+        self.literal_tiles += cluster.literals.tiles.len() as u64;
+        self.literal_bytes += cluster
+            .literals
+            .tiles
+            .iter()
+            .map(|r| r.end - r.start)
+            .sum::<u64>();
         for (entry, &length) in cluster.lengths.iter().enumerate() {
             self.entries += 1;
             self.bases += length;
-            let tiles = cluster.literals.tiles_of(entry);
-            self.literal_tiles += tiles.len() as u64;
-            self.literal_bytes += tiles.iter().map(|r| r.end - r.start).sum::<u64>();
             let spans = cluster.literals.spans_of(entry);
             self.literal_spans += spans.len() as u64;
             self.literal_bases += spans.iter().map(|span| span.1).sum::<u64>();
@@ -2224,12 +2244,12 @@ fn pack_reads() {
 
 impl Slice {
     /// The slice that `parse_slice` reads, its scripts as edits again.
-    fn decode(bytes: &[u8]) -> Result<Self, IndexError> {
-        let parsed = parse_slice(bytes)?;
+    fn decode(bytes: &[u8], slot_pack: bool) -> Result<Self, IndexError> {
+        let parsed = parse_slice(bytes, slot_pack)?;
         let edit = |step: &Step| match step.kind {
             StepKind::Snp => Edit::Snp {
                 skip: step.skip,
-                code: step.value as u8,
+                xor: step.value as u8,
             },
             StepKind::Del => Edit::Del {
                 skip: step.skip,

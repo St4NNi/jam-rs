@@ -601,6 +601,11 @@ impl MarkovModel {
         })
     }
 
+    /// Heap bytes held by this model's lookup table.
+    pub(crate) fn memory_bytes(&self) -> usize {
+        self.lut.capacity() * size_of::<[u8; 4]>()
+    }
+
     /// Serializes the model as `order` followed by three suffix-major frequency planes.
     pub(crate) fn to_bytes(&self) -> Vec<u8> {
         let n = self.lut.len();
@@ -938,6 +943,11 @@ pub(crate) fn encode_tile_model(
     let crc = crc32fast::hash(&out[start..]);
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(())
+}
+
+/// Whether a stored tile uses the enclosing pack's shared `MarkovModel`.
+pub(crate) fn uses_model(stored: &[u8]) -> bool {
+    stored.len() >= 5 && stored[stored.len() - 5] == BLOCK_MODEL
 }
 
 /// The packed bytes of a stored tile of `bases` bases after checking its CRC-32.
