@@ -523,3 +523,83 @@ fn profiles_match_direct() {
         assert_eq!(merged.summary.cut_links, direct.summary.cut_links);
     }
 }
+
+/// Batches saved in two directories that each hold their own `sample.fa` keep both files apart
+/// when a third directory merges them, in sample and record plans alike.
+#[test]
+fn profile_paths_absolute() {
+    let root = tempfile::tempdir().unwrap();
+    let mut random = rng(0x9a08);
+    let sides = [root.path().join("a"), root.path().join("b")];
+    let merge = root.path().join("c");
+    let mut contents = Vec::new();
+    for side in &sides {
+        std::fs::create_dir(side).unwrap();
+        let records: Records = (0..3)
+            .map(|at| (format!("r{at}"), random_bases(&mut random, 3_000)))
+            .collect();
+        write_files(side, &[("sample.fa".into(), records.clone())]);
+        contents.push(records);
+    }
+    std::fs::create_dir(&merge).unwrap();
+    let relative = [PathBuf::from("sample.fa")];
+    for records in [false, true] {
+        let saved: Vec<PathBuf> = (sides.iter().enumerate())
+            .map(|(at, side)| {
+                let output = merge.join(format!("{at}-{records}.jamp"));
+                save_profiles(side, &relative, records, 2, &output).unwrap();
+                output
+            })
+            .collect();
+        let options = PartitionOptions {
+            records,
+            split: PartitionSplit::Shards(2),
+            threads: 2,
+        };
+        let plan = partition_profiles(&saved, &options).unwrap();
+        let absolute: Vec<PathBuf> = sides.iter().map(|side| side.join("sample.fa")).collect();
+        assert_eq!(plan.paths, absolute);
+        let output = merge.join(format!("plan-{records}"));
+        plan.write(&output).unwrap();
+        let mut listed: Vec<(PathBuf, usize)> = Vec::new();
+        if records {
+            let text = std::fs::read_to_string(output.join("assignments.tsv")).unwrap();
+            for line in text.lines().skip(1) {
+                let fields: Vec<&str> = line.split('\t').collect();
+                let (file, record) = (
+                    PathBuf::from(fields[2]),
+                    fields[3].parse::<usize>().unwrap(),
+                );
+                let side = absolute.iter().position(|path| *path == file).unwrap();
+                assert_eq!(fields[4], contents[side][record].0);
+                listed.push((file, record));
+            }
+        } else {
+            for shard in 0..plan.summary.shards {
+                let list = output.join(format!("shard-{shard:03}.list"));
+                let text = std::fs::read_to_string(list).unwrap();
+                listed.extend(text.lines().map(|line| (PathBuf::from(line), 0)));
+            }
+        }
+        listed.sort_unstable();
+        let per_file = if records { 3 } else { 1 };
+        let expected: Vec<(PathBuf, usize)> = (absolute.iter())
+            .flat_map(|path| (0..per_file).map(move |record| (path.clone(), record)))
+            .collect();
+        assert_eq!(listed, expected, "each source once, records {records}");
+    }
+    let tabbed = [PathBuf::from("bad\tname.fa")];
+    let refused = save_profiles(&sides[0], &tabbed, false, 1, &merge.join("bad.jamp"));
+    assert!(matches!(refused, Err(IndexError::Input(_))));
+    assert!(!merge.join("bad.jamp").exists());
+    let options = PartitionOptions {
+        records: false,
+        split: PartitionSplit::Shards(1),
+        threads: 1,
+    };
+    let broken = [root.path().join("line\nbreak.fa")];
+    assert!(matches!(
+        partition(&broken, &options),
+        Err(IndexError::Input(_))
+    ));
+}

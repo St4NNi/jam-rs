@@ -1021,21 +1021,39 @@ struct ProfileBatch {
     entries: Vec<(Source, Profile)>,
 }
 
-/// Profiles the inputs `paths` and saves them as one compressed file at `output`.
+/// Profiles the inputs `paths` and saves them as one compressed file at `output`. Relative
+/// paths are saved against the working directory, so batches of other directories stay apart.
 pub fn write_profiles(
     paths: &[PathBuf],
     records: bool,
     threads: usize,
     output: &Path,
 ) -> Result<usize, IndexError> {
+    let base = std::env::current_dir().at(Path::new("."))?;
+    save_profiles(&base, paths, records, threads, output)
+}
+
+/// As [`write_profiles`], with relative paths joined to `base`. Only the spelling is joined, so
+/// links and file names stay as given, and paths never inform the profiles.
+fn save_profiles(
+    base: &Path,
+    paths: &[PathBuf],
+    records: bool,
+    threads: usize,
+    output: &Path,
+) -> Result<usize, IndexError> {
+    let paths: Vec<PathBuf> = paths.iter().map(|path| base.join(path)).collect();
+    for path in &paths {
+        listed_text(path)?;
+    }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
         .build()?;
-    let entries = pool.install(|| profile_inputs(paths, records))?;
+    let entries = pool.install(|| profile_inputs(&paths, records))?;
     let count = entries.len();
     let batch = ProfileBatch {
         records,
-        paths: paths.to_vec(),
+        paths,
         entries,
     };
     let raw = postcard::to_allocvec(&batch)
@@ -1080,6 +1098,9 @@ pub fn partition_profiles(
                     file.display()
                 )));
             }
+            for path in &batch.paths {
+                listed_text(path)?;
+            }
             let base = paths.len();
             paths.extend(batch.paths);
             for (mut source, profile) in batch.entries {
@@ -1118,6 +1139,9 @@ pub fn partition_profiles(
 
 /// Plans shards of the inputs `paths` from their sequences alone, on the threads of `options`.
 pub fn partition(paths: &[PathBuf], options: &PartitionOptions) -> Result<Partition, IndexError> {
+    for path in paths {
+        listed_text(path)?;
+    }
     let started = Instant::now();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(options.threads)
@@ -1235,7 +1259,7 @@ impl Partition {
             writeln!(out, "shard\torder\tfile\trecord\tname").at(&path)?;
             for (order, entry) in self.entries.iter().enumerate() {
                 let source = &entry.source;
-                let file = self.paths[source.file].display();
+                let file = listed_text(&self.paths[source.file])?;
                 let (shard, record, name) = (entry.shard, source.record, &source.name);
                 writeln!(out, "{shard}\t{order}\t{file}\t{record}\t{name}").at(&path)?;
             }
@@ -1246,7 +1270,8 @@ impl Partition {
             }
             for entry in &self.entries {
                 let (path, out) = &mut lines[entry.shard];
-                writeln!(out, "{}", self.paths[entry.source.file].display()).at(path)?;
+                let file = listed_text(&self.paths[entry.source.file])?;
+                writeln!(out, "{file}").at(path)?;
             }
         }
         let (path, mut out) = create("partition.json")?;
@@ -1260,6 +1285,20 @@ impl Partition {
         }
         Ok(())
     }
+}
+
+/// The text of `path` as one line of a list or one field of `assignments.tsv`: UTF-8 without
+/// control characters or surrounding blanks, which `--list` would read back otherwise.
+fn listed_text(path: &Path) -> Result<&str, IndexError> {
+    let fits = |text: &&str| {
+        !text.is_empty() && text.trim() == *text && !text.chars().any(char::is_control)
+    };
+    path.to_str().filter(fits).ok_or_else(|| {
+        IndexError::Input(format!(
+            "{path:?} cannot be one line of a shard list: rename it without tabs, line breaks, \
+             other control characters, surrounding blanks or bytes that are not UTF-8"
+        ))
+    })
 }
 
 /// The balance of shards with these loads, whose largest entry has `largest`.

@@ -158,11 +158,11 @@ struct ReshardArgs {
 #[derive(Debug, Args)]
 #[command(group = clap::ArgGroup::new("split").required(true))]
 struct PartitionArgs {
-    /// The directory to create for the plan: shard-NNN.list with the files of each shard, or
-    /// assignments.tsv with the shard of each record with --singleton, and partition.json
+    /// The plan directory to create (shard-NNN.list per shard, or assignments.tsv with
+    /// --singleton, and partition.json); with --save-profiles, the profile file to create
     #[arg(short, long)]
     output: PathBuf,
-    /// FASTA files (plain or compressed), one entry per file
+    /// FASTA files (plain or compressed), one entry per file; with --from-profiles, profile files
     inputs: Vec<PathBuf>,
     /// A file with one FASTA path per line, added to the paths
     #[arg(short, long)]
@@ -176,10 +176,12 @@ struct PartitionArgs {
     /// Most predicted bytes per shard, for example 64GB
     #[arg(long, group = "split")]
     shard_bytes: Option<ByteSize>,
-    /// Save sequence profiles to -o FILE instead of writing a shard plan
+    /// Save sequence profiles to the file -o instead of writing a plan; relative input paths
+    /// are saved as absolute paths of the working directory
     #[arg(long, group = "split", conflicts_with = "from_profiles")]
     save_profiles: bool,
-    /// Read saved profile files from --save-profiles instead of FASTA inputs
+    /// Plan from profile files of --save-profiles; their paths must name the same files where
+    /// the shard lists are built
     #[arg(long)]
     from_profiles: bool,
     /// Threads to use [default: all cores]
