@@ -636,10 +636,9 @@ pub(crate) fn posting_end(bytes: &[u8], at: usize) -> Option<usize> {
     skip_varints(bytes, values_at, usize::try_from(values).ok()?)
 }
 
-/// Appends the locator bucket of the seeds of one sketch bucket, in its order: the plain bucket,
-/// or a layered one when strictly smaller. `seed_pairs` holds the entries of each seed's color
-/// set, `pair_locations` the bins of each pair, and `locations` the values of all. `postings`
-/// is empty or names, per seed, the posting of the table with its lists, else `NO_POSTING`.
+/// Appends the locator bucket of one sketch bucket's seeds in order: plain, or layered or named
+/// when strictly smaller. `seed_pairs` holds each seed's entries, `pair_locations` each pair's
+/// bins, `locations` all values, `postings` nothing or each seed's posting id or `NO_POSTING`.
 pub(crate) fn encode_locator_bucket(
     seed_pairs: &[u32],
     pair_locations: &[u32],
@@ -751,10 +750,9 @@ fn encode_layered(
     }
 }
 
-/// Appends the layered bucket of these seeds whose other seeds name postings of the table where
-/// `postings` has an id: a flag per seed, set for a simple one, the bins of the simple seeds at
-/// one width, a flag per other seed, set when it names a posting, the ids at one width, then
-/// the plain bucket of the rest. A zstd frame wraps it like a layered bucket.
+/// Appends the layered bucket of these seeds, whose other seeds name the postings of `postings`:
+/// a flag per seed for the simple ones, their bins at one width, a flag per other seed for those
+/// that name one, their ids at one width, then the plain rest; zstd wraps it as a layered one.
 fn encode_named(
     (seed_pairs, pair_locations, locations): (&[u32], &[u32], &[u32]),
     postings: &[u32],

@@ -735,7 +735,7 @@ impl StreamingSeedWriter {
         Ok(())
     }
 
-    /// Writes Section 6, the posting table that locator buckets name, at the start of the locator
+    /// Writes Section 9, the posting table that locator buckets name, at the start of the locator
     /// part, and starts the locator buckets on the next locator page. Call it after
     /// `finish_sketch_part` and before any locator bucket; without it the table is empty.
     pub(crate) fn write_postings(&mut self, table: &SetTable) -> Result<(), IndexError> {

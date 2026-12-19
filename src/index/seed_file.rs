@@ -1093,7 +1093,7 @@ impl SeedFile {
             .ok()
             .filter(|&blocks| blocks as u64 <= length(POSTINGS))
             .ok_or_else(|| IndexError::format("seeds locator postings"))?;
-        // Read Section 9 (locator directory) when locators are present.
+        // Read Section 8 (locator directory) when locators are present.
         let (locators, overflow_locators, locator_page_crcs, overflow_locator_crcs) =
             if locator_pages > 0 {
                 let mut loc_hasher = crc32fast::Hasher::new();
@@ -3823,7 +3823,9 @@ pub(crate) fn header_sections(
     header: &[u8; SEED_HEADER_BYTES],
 ) -> Result<([Range<u64>; SECTIONS], [u32; SECTIONS]), IndexError> {
     if header[..16] != MAGIC || u32_at(header, VERSION_AT) != Some(VERSION) {
-        return Err(IndexError::format("not a seeds file of this version"));
+        return Err(IndexError::format(
+            "not a seeds file of this jam version; rebuild the index with it",
+        ));
     }
     if u32_at(header, HEADER_CRC_AT) != Some(crc32fast::hash(&header[..HEADER_CRC_AT])) {
         return Err(IndexError::Checksum("seeds header".into()));
@@ -3841,7 +3843,9 @@ pub(crate) fn header_sections(
         _ => KEY_WIDTHS.contains(&widths.overflow),
     };
     if !encoded || !tiers {
-        return Err(IndexError::format("seeds file encoding"));
+        return Err(IndexError::format(
+            "seeds file encoding of another jam version; rebuild the index with it",
+        ));
     }
     let sections = std::array::from_fn(|index| {
         let start = field(SECTIONS_AT + 16 * index);
