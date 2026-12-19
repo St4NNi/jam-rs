@@ -520,11 +520,13 @@ fn push_deltas(list: &[u32], base: Option<&[u32]>, values: &mut Vec<u32>) {
 
 /// The posting table of a seeds file, as the layered buckets that name its postings read it.
 pub(crate) trait PostingSource: std::fmt::Debug + Sync {
-    /// The posting `id` when the table keeps it decoded, lent without a copy or a read.
-    fn lend(&self, id: u32) -> Option<Posting<'_>>;
-
-    /// Calls `visit` with the decoded posting `id`; fails when there is no such posting.
-    fn with_posting(&self, id: u32, visit: &mut dyn FnMut(Posting<'_>)) -> Result<(), IndexError>;
+    /// Lends the decoded posting `id` when the table keeps it, else hands `visit` a copy decoded
+    /// once and gives `None`; fails when there is no such posting.
+    fn posting(
+        &self,
+        id: u32,
+        visit: &mut dyn FnMut(Posting<'_>),
+    ) -> Result<Option<Posting<'_>>, IndexError>;
 }
 
 /// A decoded posting: the first value of each of its lists and the end, as indices of `values`.
@@ -2055,20 +2057,21 @@ impl<'a> LocatorBucket<'a> {
         named.id = None;
         let damaged = || IndexError::format("seeds locator postings");
         let source = self.source.ok_or_else(damaged)?;
-        named.lent = source.lend(id);
-        if named.lent.is_none() {
-            let NamedPosting { bounds, values, .. } = &mut *named;
-            bounds.clear();
-            values.clear();
-            source.with_posting(id, &mut |posting| {
-                let (Some(&first), Some(&end)) = (posting.bounds.first(), posting.bounds.last())
-                else {
-                    return;
-                };
-                bounds.extend(posting.bounds.iter().map(|&bound| bound - first));
-                values.extend_from_slice(&posting.values[first as usize..end as usize]);
-            })?;
-        }
+        let NamedPosting {
+            lent,
+            bounds,
+            values,
+            ..
+        } = &mut *named;
+        bounds.clear();
+        values.clear();
+        *lent = source.posting(id, &mut |posting| {
+            let (Some(&first), Some(&end)) = (posting.bounds.first(), posting.bounds.last()) else {
+                return;
+            };
+            bounds.extend(posting.bounds.iter().map(|&bound| bound - first));
+            values.extend_from_slice(&posting.values[first as usize..end as usize]);
+        })?;
         let posting = named.posting();
         let sound = posting.bounds.len() >= 2 && posting.bounds[0] == 0;
         if !sound || posting.values.len() < posting.bounds[posting.bounds.len() - 1] as usize {
@@ -4357,15 +4360,11 @@ mod tests {
     struct Table(Vec<Vec<u8>>);
 
     impl PostingSource for Table {
-        fn lend(&self, _: u32) -> Option<Posting<'_>> {
-            None
-        }
-
-        fn with_posting(
+        fn posting(
             &self,
             id: u32,
             visit: &mut dyn FnMut(Posting<'_>),
-        ) -> Result<(), IndexError> {
+        ) -> Result<Option<Posting<'_>>, IndexError> {
             let damaged = || IndexError::format("posting");
             let bytes = self.0.get(id as usize).ok_or_else(damaged)?;
             let (mut bounds, mut values) = (Vec::new(), Vec::new());
@@ -4374,7 +4373,7 @@ mod tests {
                 bounds: &bounds,
                 values: &values,
             });
-            Ok(())
+            Ok(None)
         }
     }
 

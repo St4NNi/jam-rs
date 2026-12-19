@@ -36,6 +36,12 @@ thread_local! {
     };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Postings that this thread decoded, for tests.
+    pub(crate) static DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn hash_of(bytes: &[u8]) -> u64 {
     foldhash::fast::FixedState::default().hash_one(bytes)
 }
@@ -455,37 +461,38 @@ impl SetBlock {
         })
     }
 
-    /// Decodes posting `id`, keeps it when `keep` grants its bytes and lends it to `visit`, else
-    /// hands `visit` a copy; `None` when this block lacks it or it is damaged.
+    /// Lends posting `id` decoded, once decoded before or kept now that `keep` grants its bytes;
+    /// else hands `visit` a copy and gives `None`. A thread that loses the race to keep it gives
+    /// its bytes back to `release`. Fails when this block lacks the posting or it is damaged.
     pub(crate) fn decode(
         &self,
         id: u32,
         keep: impl FnOnce(usize) -> bool,
+        release: impl FnOnce(usize),
         visit: &mut dyn FnMut(Posting<'_>),
-    ) -> Option<()> {
+    ) -> Result<Option<Posting<'_>>, IndexError> {
         if let Some(posting) = self.decoded(id) {
-            visit(posting);
-            return Some(());
+            return Ok(Some(posting));
         }
+        let damaged = || IndexError::format(format!("seeds locator posting {id}"));
+        #[cfg(test)]
+        DECODES.with(|decodes| decodes.set(decodes.get() + 1));
         let mut joined = Vec::new();
-        decode_joined(self.bytes(id)?, &mut joined)?;
-        let lists = joined[0] as usize;
-        let index = (id - self.first) as usize;
-        if keep(4 * joined.len()) {
-            match self.decoded[index].set(joined.into_boxed_slice()) {
-                Ok(()) => visit(self.decoded(id)?),
-                Err(joined) => visit(Posting {
-                    bounds: &joined[1..lists + 2],
-                    values: &joined[lists + 2..],
-                }),
+        decode_joined(self.bytes(id).ok_or_else(damaged)?, &mut joined).ok_or_else(damaged)?;
+        let bytes = 4 * joined.len();
+        if keep(bytes) {
+            let index = (id - self.first) as usize;
+            if self.decoded[index].set(joined.into_boxed_slice()).is_err() {
+                release(bytes);
             }
-            return Some(());
+            return Ok(self.decoded(id));
         }
+        let lists = joined[0] as usize;
         visit(Posting {
             bounds: &joined[1..lists + 2],
             values: &joined[lists + 2..],
         });
-        Some(())
+        Ok(None)
     }
 
     /// Bytes this block holds in RAM besides its decoded postings.
@@ -617,15 +624,19 @@ mod tests {
                 decode_posting(&items[id as usize], &mut bounds, &mut values).unwrap();
                 for _ in 0..2 {
                     let mut read = None;
-                    decoded.decode(id, |_| keep, &mut |posting| {
+                    let mut visit = |posting: Posting<'_>| {
                         read = Some((posting.bounds.to_vec(), posting.values.to_vec()));
-                    });
-                    assert_eq!(read, Some((bounds.clone(), values.clone())));
+                    };
+                    let lent = decoded.decode(id, |_| keep, |_| {}, &mut visit).unwrap();
+                    let lent =
+                        lent.map(|posting| (posting.bounds.to_vec(), posting.values.to_vec()));
+                    assert_eq!(lent.is_some(), keep);
+                    assert_eq!(lent.or(read), Some((bounds.clone(), values.clone())));
                 }
                 assert_eq!(decoded.decoded(id).is_some(), keep);
             }
             let past = blocks.ids(block).end;
-            assert!(decoded.decode(past, |_| true, &mut |_| {}).is_none());
+            assert!(decoded.decode(past, |_| true, |_| {}, &mut |_| {}).is_err());
             let mut cut = bytes.to_vec();
             cut.pop();
             assert!(blocks.decode(block, &cut).is_err());
@@ -646,5 +657,47 @@ mod tests {
         assert!(SetBlocks::new(swapped, count, stored.len() as u64).is_err());
         assert!(SetBlocks::new(Vec::new(), 0, 0).is_ok());
         assert!(SetBlocks::new(Vec::new(), 1, 0).is_err());
+    }
+
+    /// Threads that decode the postings of one block at once keep each once and give back the
+    /// bytes of the copies that lost.
+    #[test]
+    fn racing_keeps_release() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let mut draws = rng(0x5e77);
+        let items = postings(&mut draws, 60, 20);
+        let mut stored = Vec::new();
+        let mut packer = SetPacker::new().unwrap();
+        let mut emit = |bytes: &[u8]| {
+            stored.extend_from_slice(bytes);
+            Ok(())
+        };
+        for posting in &items {
+            packer.push(posting, &mut emit).unwrap();
+        }
+        let rows = packer.finish(&mut emit).unwrap();
+        let blocks = SetBlocks::new(rows, items.len() as u64, stored.len() as u64).unwrap();
+        let range = blocks.stored(0);
+        let block = (blocks.decode(0, &stored[range.start as usize..range.end as usize])).unwrap();
+        let (held, barrier) = (AtomicUsize::new(0), Barrier::new(8));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    for id in blocks.ids(0) {
+                        let keep = |bytes| held.fetch_add(bytes, Ordering::Relaxed) < usize::MAX;
+                        let release = |bytes| _ = held.fetch_sub(bytes, Ordering::Relaxed);
+                        let lent = block.decode(id, keep, release, &mut |_| {}).unwrap();
+                        assert!(lent.is_some());
+                    }
+                });
+            }
+        });
+        let kept: usize = (blocks.ids(0))
+            .map(|id| block.decoded(id).unwrap())
+            .map(|posting| 4 * (1 + posting.bounds.len() + posting.values.len()))
+            .sum();
+        assert_eq!(held.into_inner(), kept);
     }
 }

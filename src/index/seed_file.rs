@@ -23,7 +23,7 @@ use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 /// The seed key of the key `raw` within the overflow tier when `overflow`, else the main tier.
 #[inline]
@@ -130,25 +130,90 @@ thread_local! {
 
 /// Decoded zstd color blocks a thread keeps for its next color set reads.
 const CACHED_BLOCKS: usize = 16;
-/// Bytes of decoded posting blocks that all open seeds files keep, past which a block decodes
-/// for each read. Stage 2 reads postings in hash order, so a block must stay to be read again.
-static POSTING_ROOM: OnceLock<u64> = OnceLock::new();
-static POSTING_HELD: AtomicU64 = AtomicU64::new(0);
+/// The most bytes of decoded posting blocks that the seeds files without a limit of their own
+/// keep together: an eighth of the free RAM up to this. Stage 2 reads postings in hash order,
+/// so a block must stay to be read again.
+const POSTING_LIMIT: u64 = 512 << 20;
+static SHARED_ROOM: OnceLock<Arc<PostingRoom>> = OnceLock::new();
 
-fn posting_room() -> u64 {
-    *POSTING_ROOM.get_or_init(|| crate::cli::memory::free_room().map_or(4 << 30, |free| free / 8))
+fn shared_room() -> Arc<PostingRoom> {
+    let room = SHARED_ROOM.get_or_init(|| {
+        let free = crate::cli::memory::free_room();
+        let limit = free.map_or(POSTING_LIMIT, |free| (free / 8).min(POSTING_LIMIT));
+        Arc::new(PostingRoom::new(limit))
+    });
+    Arc::clone(room)
 }
 
-/// The decoded posting blocks of one seeds file, by block, and their bytes in the shared room.
-#[derive(Debug, Default)]
-struct PostingCache {
-    blocks: Vec<OnceLock<SetBlock>>,
+/// Bytes of decoded posting blocks that the seeds files sharing it keep, and past which a block
+/// decodes for each read.
+#[derive(Debug)]
+struct PostingRoom {
+    limit: u64,
     held: AtomicU64,
+}
+
+impl PostingRoom {
+    fn new(limit: u64) -> Self {
+        Self {
+            limit,
+            held: AtomicU64::new(0),
+        }
+    }
+}
+
+/// The decoded posting blocks of one seeds file, by block, and their bytes in its room.
+#[derive(Debug)]
+struct PostingCache {
+    blocks: Box<[OnceLock<SetBlock>]>,
+    held: AtomicU64,
+    room: Arc<PostingRoom>,
+}
+
+impl PostingCache {
+    fn new(blocks: usize, room: Arc<PostingRoom>) -> Self {
+        Self {
+            blocks: (0..blocks).map(|_| OnceLock::new()).collect(),
+            held: AtomicU64::new(0),
+            room,
+        }
+    }
+
+    /// Takes `bytes` of the room for kept postings, unless it is full.
+    fn reserve(&self, bytes: usize) -> bool {
+        let (size, room) = (bytes as u64, &self.room);
+        if room.held.fetch_add(size, Ordering::Relaxed) + size > room.limit {
+            room.held.fetch_sub(size, Ordering::Relaxed);
+            return false;
+        }
+        self.held.fetch_add(size, Ordering::Relaxed);
+        true
+    }
+
+    /// Gives back `bytes` that `reserve` took.
+    fn release(&self, bytes: usize) {
+        self.room.held.fetch_sub(bytes as u64, Ordering::Relaxed);
+        self.held.fetch_sub(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Keeps the decoded posting block `block` for later reads while the room allows, else
+    /// gives it back.
+    fn keep(&self, block: usize, decoded: SetBlock) -> Option<SetBlock> {
+        let size = decoded.heap_bytes();
+        if !self.reserve(size) {
+            return Some(decoded);
+        }
+        if self.blocks[block].set(decoded).is_err() {
+            self.release(size);
+        }
+        None
+    }
 }
 
 impl Drop for PostingCache {
     fn drop(&mut self) {
-        POSTING_HELD.fetch_sub(*self.held.get_mut(), Ordering::Relaxed);
+        let held = *self.held.get_mut();
+        self.room.held.fetch_sub(held, Ordering::Relaxed);
     }
 }
 /// Gives each open seeds file its own key in the color block caches.
@@ -870,7 +935,9 @@ pub struct SeedFile {
     overflow_locator_pages: VerifiedSection,
     posting_pages: VerifiedSection,
     posting_blocks: SetBlocks,
-    posting_cache: PostingCache,
+    /// The kept posting blocks, replaced as a whole when cleared; reads hold the one they began
+    /// with until they end.
+    posting_cache: RwLock<Arc<PostingCache>>,
     cold_locators: AtomicU64,
     locator_calls: AtomicU64,
     warm_limit: OnceLock<u64>,
@@ -884,6 +951,9 @@ pub struct SeedFile {
     /// `read_overflow_locator_buckets` (for tests).
     #[cfg(test)]
     locator_bucket_reads: AtomicU64,
+    /// Number of posting blocks read (for tests).
+    #[cfg(test)]
+    posting_reads: AtomicU64,
 }
 
 impl SeedFile {
@@ -1093,10 +1163,7 @@ impl SeedFile {
                 (None, None, Vec::new(), Vec::new())
             };
         let posting_blocks = SetBlocks::new(posting_rows, postings, length(POSTINGS))?;
-        let posting_cache = PostingCache {
-            blocks: (0..posting_blocks.len()).map(|_| OnceLock::new()).collect(),
-            held: AtomicU64::new(0),
-        };
+        let posting_cache = PostingCache::new(posting_blocks.len(), shared_room());
         let multi_color_sets = field(MULTI_SETS_AT);
         if (multi_color_sets == 0) != (color_bytes == 0)
             || color_bytes < multi_color_sets
@@ -1151,7 +1218,7 @@ impl SeedFile {
             overflow_locator_pages: VerifiedSection::new(locator_bits, overflow_locator_crcs),
             posting_pages: VerifiedSection::new(locator_bits, posting_crcs),
             posting_blocks,
-            posting_cache,
+            posting_cache: RwLock::new(Arc::new(posting_cache)),
             cold_locators: AtomicU64::new(0),
             locator_calls: AtomicU64::new(0),
             warm_limit: OnceLock::new(),
@@ -1161,6 +1228,8 @@ impl SeedFile {
             page_crc_checks: AtomicU64::new(0),
             #[cfg(test)]
             locator_bucket_reads: AtomicU64::new(0),
+            #[cfg(test)]
+            posting_reads: AtomicU64::new(0),
         })
     }
 
@@ -1267,7 +1336,7 @@ impl SeedFile {
         ];
         let optional = tables.into_iter().flatten().map(PartTable::resident_bytes);
         let colors = self.color_blocks.resident_bytes();
-        let cache = size_of::<OnceLock<SetBlock>>() * self.posting_cache.blocks.capacity();
+        let cache = size_of::<OnceLock<SetBlock>>() * self.posting_blocks.len();
         let postings = self.posting_blocks.resident_bytes() + cache as u64;
         self.sketch.resident_bytes() + optional.sum::<u64>() + colors + postings
     }
@@ -1900,9 +1969,11 @@ impl SeedFile {
         let view = Some(BucketView::new(table, &slots));
         let postings = &self.sections[POSTINGS];
         let cost = (self.source).read_cost_at(postings.start, postings.end - postings.start);
+        let cache = self.postings();
         if self.posting_blocks.len() == 0 || cost == ReadCost::Local {
             let postings = FilePostings {
                 file: self,
+                cache,
                 held: Vec::new(),
             };
             let source = self.posting_source(&postings);
@@ -1929,7 +2000,8 @@ impl SeedFile {
         })?;
         let postings = FilePostings {
             file: self,
-            held: self.fetch_postings(&ids)?,
+            held: self.fetch_postings(&cache, &ids)?,
+            cache,
         };
         for (at, bytes) in copies {
             LocatorBucket::lend_with(&bytes, Some(&postings), |bucket| visit(buckets[at], bucket))?;
@@ -1992,15 +2064,18 @@ impl SeedFile {
         (self.posting_blocks.len() > 0).then_some(postings as &dyn PostingSource)
     }
 
-    /// Reads the posting blocks of `ids` that no read kept yet, in one batch, and returns those
-    /// that the shared room cannot keep, by block.
-    fn fetch_postings(&self, ids: &[u32]) -> Result<Vec<(usize, SetBlock)>, IndexError> {
+    /// Reads the posting blocks of `ids` that `cache` lacks, in one batch, and returns those
+    /// that its room cannot keep, by block.
+    fn fetch_postings(
+        &self,
+        cache: &PostingCache,
+        ids: &[u32],
+    ) -> Result<Vec<(usize, SetBlock)>, IndexError> {
         let blocks = &self.posting_blocks;
-        let cache = &self.posting_cache.blocks;
         let mut wanted: Vec<usize> = ids.iter().filter_map(|&id| blocks.block_of(id)).collect();
         wanted.sort_unstable();
         wanted.dedup();
-        wanted.retain(|&block| cache[block].get().is_none());
+        wanted.retain(|&block| cache.blocks[block].get().is_none());
         let section = &self.sections[POSTINGS];
         let ranges: Vec<Range<u64>> = (wanted.iter())
             .map(|&block| {
@@ -2008,12 +2083,15 @@ impl SeedFile {
                 section.start + stored.start..section.start + stored.end
             })
             .collect();
+        #[cfg(test)]
+        self.posting_reads
+            .fetch_add(wanted.len() as u64, Ordering::Relaxed);
         let mut held = Vec::new();
         let what = "locator posting";
         let check = &self.posting_pages;
         self.read_checked_ranges(section, check, &ranges, None, what, true, |at, bytes| {
             let block = wanted[at];
-            if let Some(decoded) = self.keep_postings(block, blocks.decode(block, bytes)?) {
+            if let Some(decoded) = cache.keep(block, blocks.decode(block, bytes)?) {
                 held.push((block, decoded));
             }
             Ok(())
@@ -2023,6 +2101,8 @@ impl SeedFile {
 
     /// Reads and decodes the posting block `block` through the page checks of its section.
     fn read_postings(&self, block: usize) -> Result<SetBlock, IndexError> {
+        #[cfg(test)]
+        self.posting_reads.fetch_add(1, Ordering::Relaxed);
         let section = &self.sections[POSTINGS];
         let stored = self.posting_blocks.stored(block);
         let range = section.start + stored.start..section.start + stored.end;
@@ -2042,32 +2122,42 @@ impl SeedFile {
         decoded.ok_or_else(|| IndexError::format("seeds locator posting block"))
     }
 
-    /// Keeps the decoded posting block `block` for later reads while the shared room allows,
-    /// else gives it back.
-    fn keep_postings(&self, block: usize, decoded: SetBlock) -> Option<SetBlock> {
-        let size = decoded.heap_bytes();
-        if !self.reserve_postings(size) {
-            return Some(decoded);
-        }
-        if self.posting_cache.blocks[block].set(decoded).is_err() {
-            self.posting_cache
-                .held
-                .fetch_sub(size as u64, Ordering::Relaxed);
-            POSTING_HELD.fetch_sub(size as u64, Ordering::Relaxed);
-        }
-        None
+    /// The kept posting blocks of this file, which a read lends from until it ends.
+    fn postings(&self) -> Arc<PostingCache> {
+        let cache = self.posting_cache.read();
+        Arc::clone(&cache.unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// Takes `bytes` of the shared room for kept postings of this file, unless it is full. Two
-    /// threads that decode one posting at once may both take its bytes; one copy stays.
-    fn reserve_postings(&self, bytes: usize) -> bool {
-        let size = bytes as u64;
-        if POSTING_HELD.fetch_add(size, Ordering::Relaxed) + size > posting_room() {
-            POSTING_HELD.fetch_sub(size, Ordering::Relaxed);
-            return false;
-        }
-        self.posting_cache.held.fetch_add(size, Ordering::Relaxed);
-        true
+    /// Lets the posting blocks that this file keeps take `bytes` of their own, apart from the
+    /// room that files share by default, and drops those kept so far.
+    #[allow(dead_code, reason = "for the memory budget of a shard")]
+    pub(crate) fn set_posting_limit(&mut self, bytes: u64) {
+        let room = Arc::new(PostingRoom::new(bytes));
+        let cache = PostingCache::new(self.posting_blocks.len(), room);
+        let slot = self.posting_cache.get_mut();
+        *slot.unwrap_or_else(PoisonError::into_inner) = Arc::new(cache);
+    }
+
+    /// Drops the kept posting blocks, whose RAM is free once the reads that lend from them end;
+    /// later reads keep blocks again.
+    #[allow(dead_code, reason = "for the memory budget of a shard")]
+    pub(crate) fn clear_postings(&self) {
+        let room = Arc::clone(&self.postings().room);
+        let fresh = Arc::new(PostingCache::new(self.posting_blocks.len(), room));
+        let mut slot = self
+            .posting_cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let old = std::mem::replace(&mut *slot, fresh);
+        // Free the old blocks after the lock, so reads that begin meanwhile do not wait.
+        drop(slot);
+        drop(old);
+    }
+
+    /// Bytes of the posting blocks and decoded postings that this file keeps now.
+    #[allow(dead_code, reason = "for the memory budget of a shard")]
+    pub(crate) fn posting_bytes(&self) -> u64 {
+        self.postings().held.load(Ordering::Relaxed)
     }
 
     /// The bytes of the multi-entry color sets and their offsets (sections 3 and 4), or `None`
@@ -3374,6 +3464,11 @@ impl SeedFile {
         self.locator_bucket_reads.store(0, Ordering::Relaxed);
     }
 
+    /// Number of posting blocks read since the last call (for tests).
+    pub(crate) fn posting_reads(&self) -> u64 {
+        self.posting_reads.swap(0, Ordering::Relaxed)
+    }
+
     /// The seed locations that the header counts, and that a walk over every locator bucket of
     /// both tiers finds, or `None` without locators.
     pub(crate) fn location_totals(&self) -> Result<(u64, Option<u64>), IndexError> {
@@ -3549,9 +3644,10 @@ impl ReadAt for Metadata {
 }
 
 /// The posting table of a seeds file, read through the page checks of its section and kept
-/// decoded by block while the shared room allows; `held` has blocks of one read beyond it.
+/// decoded by block in `cache` while its room allows; `held` has blocks of one read beyond it.
 struct FilePostings<'a> {
     file: &'a SeedFile,
+    cache: Arc<PostingCache>,
     held: Vec<(usize, SetBlock)>,
 }
 
@@ -3562,35 +3658,29 @@ impl std::fmt::Debug for FilePostings<'_> {
 }
 
 impl PostingSource for FilePostings<'_> {
-    #[inline]
-    fn lend(&self, id: u32) -> Option<Posting<'_>> {
-        let file = self.file;
-        let block = file.posting_blocks.block_of(id)?;
-        let cached = file.posting_cache.blocks[block].get()?;
-        if let Some(posting) = cached.decoded(id) {
-            return Some(posting);
-        }
-        cached.decode(id, |bytes| file.reserve_postings(bytes), &mut |_| {})?;
-        cached.decoded(id)
-    }
-
-    fn with_posting(&self, id: u32, visit: &mut dyn FnMut(Posting<'_>)) -> Result<(), IndexError> {
-        let file = self.file;
+    fn posting(
+        &self,
+        id: u32,
+        visit: &mut dyn FnMut(Posting<'_>),
+    ) -> Result<Option<Posting<'_>>, IndexError> {
+        let (file, cache) = (self.file, &*self.cache);
         let damaged = || IndexError::format("seeds locator posting");
         let block = file.posting_blocks.block_of(id).ok_or_else(damaged)?;
-        if let Some(cached) = file.posting_cache.blocks[block].get() {
-            let keep = |bytes| file.reserve_postings(bytes);
-            return cached.decode(id, keep, visit).ok_or_else(damaged);
+        let (keep, release) = (|bytes| cache.reserve(bytes), |bytes| cache.release(bytes));
+        if let Some(cached) = cache.blocks[block].get() {
+            return cached.decode(id, keep, release, visit);
         }
         let held =
             (self.held.binary_search_by_key(&block, |(at, _)| *at).ok()).map(|at| &self.held[at].1);
         if let Some(held) = held {
-            return held.decode(id, |_| false, visit).ok_or_else(damaged);
+            return held.decode(id, |_| false, |_| {}, visit);
         }
-        let decoded = file.read_postings(block)?;
-        decoded.decode(id, |_| false, visit).ok_or_else(damaged)?;
-        file.keep_postings(block, decoded);
-        Ok(())
+        if let Some(decoded) = cache.keep(block, file.read_postings(block)?) {
+            decoded.decode(id, |_| false, |_| {}, visit)?;
+            return Ok(None);
+        }
+        let kept = cache.blocks[block].get().ok_or_else(damaged)?;
+        kept.decode(id, keep, release, visit)
     }
 }
 
@@ -4164,6 +4254,156 @@ mod tests {
         fn read_cost(&self) -> ReadCost {
             self.1
         }
+    }
+
+    type BucketLists = Vec<Vec<Vec<u32>>>;
+
+    /// The lists of `seeds` seeds of one bucket: the first and last simple, the others of two to
+    /// four lists of 30 to 60 bins, so that their postings fill several blocks.
+    fn named_lists(draws: &mut rand::rngs::StdRng, seeds: usize) -> BucketLists {
+        use rand::RngExt;
+        (0..seeds)
+            .map(|seed| {
+                if seed == 0 || seed == seeds - 1 {
+                    return vec![vec![draws.random_range(0..1 << 20)]];
+                }
+                (0..draws.random_range(2..5))
+                    .map(|_| {
+                        let bins = (0..draws.random_range(30..60))
+                            .map(|_| draws.random_range(0..1 << 20))
+                            .collect();
+                        let mut bins: Vec<u32> = bins;
+                        bins.sort_unstable();
+                        bins.dedup();
+                        bins
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// The seeds file of these buckets from bucket 0 on, read at `cost`, whose seeds that are not
+    /// simple name the postings of its table.
+    fn named_file(buckets: &[BucketLists], cost: ReadCost) -> SeedFile {
+        use super::super::buckets::{encode_locator_bucket, encode_posting, encode_sketch_bucket};
+        use super::super::locator_sets::SetCounter;
+        use super::super::seed_writer::{SeedFileShape, SeedWriter};
+        let directory = tempfile::tempdir().unwrap();
+        let posting = |pairs: &[Vec<u32>]| {
+            let lengths: Vec<u32> = pairs.iter().map(|list| list.len() as u32).collect();
+            let values: Vec<u32> = pairs.iter().flatten().copied().collect();
+            let mut bytes = Vec::new();
+            encode_posting(&lengths, &values, &mut Vec::new(), &mut bytes);
+            bytes
+        };
+        let mut counter = SetCounter::new(usize::MAX);
+        for pairs in buckets.iter().flatten().filter(|pairs| pairs.len() > 1) {
+            counter.add(&posting(pairs), 2);
+        }
+        let table = counter.finish();
+        let shape = SeedFileShape {
+            bucket_bits: 8,
+            overflow_bucket_bits: 0,
+            widths: KeyWidths {
+                main: 44,
+                overflow: 44,
+            },
+            page_bits: 12,
+            locator_page_bits: 12,
+            gate_ranks: crate::seeds::DEFAULT_GATE,
+            entries: 8,
+            locators: true,
+        };
+        let path = directory.path().join("seeds");
+        let mut writer = SeedWriter::create(&path, directory.path(), shape).unwrap();
+        let mut widths = Vec::new();
+        for (bucket, seeds) in buckets.iter().enumerate() {
+            let checks: Vec<(u64, u32)> = (0..seeds.len() as u64).map(|at| (at, 0)).collect();
+            let (mut sketch, mut locators) = (Vec::new(), Vec::new());
+            encode_sketch_bucket(&checks, 36, &mut sketch, &mut widths);
+            let pairs: Vec<u32> = seeds.iter().map(|pairs| pairs.len() as u32).collect();
+            let lengths: Vec<u32> = seeds.iter().flatten().map(|l| l.len() as u32).collect();
+            let values: Vec<u32> = seeds.iter().flatten().flatten().copied().collect();
+            let ids: Vec<u32> = seeds
+                .iter()
+                .map(|pairs| table.id_of(&posting(pairs)))
+                .collect();
+            encode_locator_bucket(&pairs, &lengths, &values, &ids, &mut locators, &mut widths);
+            let locations = values.len() as u64;
+            (writer.push_bucket(bucket, &sketch, &locators, locations)).unwrap();
+        }
+        let filter = OverflowFilter::new(0);
+        let written = writer.finish(&filter, std::iter::empty(), &table).unwrap();
+        written.append_manifest(b"{}").unwrap();
+        let bytes: Arc<dyn ReadAt> = Arc::new(std::fs::read(&path).unwrap());
+        SeedFile::open(Arc::new(NetworkFile(bytes, cost))).unwrap()
+    }
+
+    /// The bins of the seed at `place` of `bucket` in each of its entries, read from `file`.
+    fn read_bins(file: &SeedFile, bucket: u32, place: u32, entries: usize) -> BucketLists {
+        let mut bins = Vec::new();
+        file.read_locator_buckets(&[bucket], |_, part| {
+            let mut values = Vec::new();
+            part.seed_locations(place, 0..entries as u32, &mut values, |_, values| {
+                bins.push(values.to_vec());
+            })
+        })
+        .unwrap();
+        vec![bins]
+    }
+
+    /// Kept posting blocks stay within the limit of their file, clear to none and fill again;
+    /// a posting that the room cannot keep decodes once per read.
+    #[test]
+    fn posting_limits_hold() {
+        use super::super::locator_sets::DECODES;
+        let mut draws = crate::test_support::rng(0x9057_cac4);
+        let buckets = [named_lists(&mut draws, 150), named_lists(&mut draws, 40)];
+        let mut file = named_file(&buckets, ReadCost::Local);
+        assert!(
+            file.posting_blocks.len() >= 3,
+            "{}",
+            file.posting_blocks.len()
+        );
+        let all = |file: &SeedFile| {
+            for (bucket, seeds) in buckets.iter().enumerate() {
+                for (place, lists) in seeds.iter().enumerate() {
+                    let read = read_bins(file, bucket as u32, place as u32, lists.len());
+                    assert_eq!(read[0], *lists, "seed {place} of bucket {bucket}");
+                }
+            }
+        };
+        all(&file);
+        let full = file.posting_bytes();
+        assert!(full > 0);
+        file.clear_postings();
+        assert_eq!(file.posting_bytes(), 0);
+        all(&file);
+        assert_eq!(file.posting_bytes(), full);
+        file.set_posting_limit(full / 2);
+        assert_eq!(file.posting_bytes(), 0);
+        all(&file);
+        assert!((1..=full / 2).contains(&file.posting_bytes()));
+        let mut ids = Vec::new();
+        file.read_locator_buckets(&[0], |_, part| {
+            part.named_ids(&mut ids);
+            Ok(())
+        })
+        .unwrap();
+        let block = file.posting_blocks.block_of(ids[0]).unwrap();
+        let bytes = file.read_postings(block).unwrap().heap_bytes() as u64;
+        file.set_posting_limit(bytes);
+        file.posting_reads();
+        for _ in 0..3 {
+            DECODES.with(|decodes| decodes.set(0));
+            assert_eq!(
+                read_bins(&file, 0, 1, buckets[0][1].len())[0],
+                buckets[0][1]
+            );
+            assert_eq!(DECODES.with(std::cell::Cell::get), 1);
+            assert_eq!(file.posting_bytes(), bytes);
+        }
+        assert_eq!(file.posting_reads(), 1);
     }
 
     #[test]
