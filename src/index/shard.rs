@@ -2642,6 +2642,93 @@ mod tests {
         assert_eq!(read(&tables.tables).budget, small.tables);
     }
 
+    /// Two independent joint readers keep their own decoded and posting budgets: resizing one
+    /// never overrides the other.
+    #[test]
+    fn independent_readers_isolate() {
+        let (mib, gib) = (1usize << 20, 1usize << 30);
+        let first = ContigTables::joint(4 * gib);
+        let second = ContigTables::joint(128 * mib);
+        assert_eq!(first.decoded.bytes(), Shares::of(4 * gib).decoded);
+        assert_eq!(second.decoded.bytes(), Shares::of(128 * mib).decoded);
+        assert_eq!(
+            first.postings_room.limit(),
+            Shares::of(4 * gib).postings as u64
+        );
+        assert_eq!(
+            second.postings_room.limit(),
+            Shares::of(128 * mib).postings as u64
+        );
+        second.share(32 * mib);
+        assert_eq!(first.decoded.bytes(), Shares::of(4 * gib).decoded);
+        assert_eq!(second.decoded.bytes(), Shares::of(32 * mib).decoded);
+        assert_eq!(
+            first.postings_room.limit(),
+            Shares::of(4 * gib).postings as u64
+        );
+        assert_eq!(second.postings_room.limit(), 0);
+    }
+
+    /// Pausing tables drops cached posting blocks immediately, refuses new admissions during
+    /// the pause, and resumes caching once the guard drops.
+    #[test]
+    fn pause_clears_postings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut draws = crate::test_support::rng(0x9057_0016);
+        let base = crate::test_support::random_bases(&mut draws, 12_000);
+        let entries: Vec<Vec<Vec<u8>>> = (0..12)
+            .map(|i| {
+                let mut seq = base.clone();
+                seq[i * 100] = match seq[i * 100] {
+                    b'A' => b'C',
+                    _ => b'A',
+                };
+                vec![seq]
+            })
+            .collect();
+        let inputs = crate::test_support::write_entries(dir.path(), &entries);
+        let path = dir.path().join("shard.jam");
+        let options = crate::test_support::build_options(dir.path(), 2);
+        super::super::build_shard(&inputs, &path, &options).unwrap();
+        let tables = Arc::new(ContigTables::joint(1 << 30));
+        let shard = Shard::open_with(
+            &Location::File(path),
+            &ShardOptions {
+                tables: Some(tables),
+                ..ShardOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(shard.stats().posting_bytes > 0);
+        let cfg = crate::search::SearchConfig::default();
+        let searcher = crate::search::Searcher::new(&shard).unwrap();
+        let run = || {
+            let stop = AtomicBool::new(false);
+            let control = crate::search::SearchControl {
+                deadline: None,
+                stop: &stop,
+            };
+            let (tx, rx) = std::sync::mpsc::sync_channel(1024);
+            let done = std::thread::scope(|scope| {
+                scope.spawn(move || while rx.recv().is_ok() {});
+                let res = searcher.search(&base, false, &cfg, control, &tx);
+                drop(tx);
+                res
+            });
+            done.unwrap();
+        };
+        run();
+        assert!(shard.seed_file().posting_bytes() > 0);
+        {
+            let _pause = shard.paused_tables();
+            assert_eq!(shard.seed_file().posting_bytes(), 0);
+            run();
+            assert_eq!(shard.seed_file().posting_bytes(), 0);
+        }
+        run();
+        assert!(shard.seed_file().posting_bytes() > 0);
+    }
+
     /// A budget below both floors grants no floor beyond itself: none at zero, and below
     /// 64 MiB the two readers halve it and the tables and postings get nothing.
     #[test]
