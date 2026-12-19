@@ -263,12 +263,14 @@ pub(crate) struct Shares {
 }
 
 impl Shares {
-    /// The shares of `total` bytes: decoded blocks a quarter up to the default cache, open
-    /// directories a third or half of `PACK_BYTES`, each at least `READER_FLOOR` or half of
-    /// `total`, postings a quarter of the rest up to `POSTING_LIMIT`, and the tables the rest.
+    /// The shares of `total` bytes: decoded blocks a quarter, open directories a third or half
+    /// of `PACK_BYTES`, each at least `READER_FLOOR` or half of `total`, postings a quarter of
+    /// the rest up to `POSTING_LIMIT`, and the tables the rest.
     pub(crate) fn of(total: usize) -> Self {
         let floor = READER_FLOOR.min(total / 2);
-        let decoded = (total / 4).clamp(floor, super::delta::CACHE_BYTES);
+        // No cap: queries decode again the pack tiles that left the cache, while a table and
+        // map of a metagenome of 300,000 contigs take about 1 MB of the rest.
+        let decoded = (total / 4).max(floor);
         let packs = (total / 3).max(total.min(PACK_BYTES) / 2);
         let packs = packs.max(floor);
         let rest = total.saturating_sub(decoded + packs);
@@ -2664,7 +2666,10 @@ mod tests {
         }
         let sixteen = Shares::of(1_600 * mib);
         assert!(sixteen.packs >= 2 * 1_200 * (200 << 10), "{sixteen:?}");
-        assert_eq!(sixteen.decoded, crate::index::delta::CACHE_BYTES);
+        assert_eq!(sixteen.decoded, 400 * mib);
+        assert!(sixteen.decoded > crate::index::delta::CACHE_BYTES && sixteen.tables >= 500 * mib);
+        let held = ContigTables::held_share(1_600 * mib);
+        assert_eq!(held, sixteen.decoded + sixteen.packs);
         let tables = ContigTables::joint(16 * gib);
         let large = (
             tables.bytes(),
