@@ -2359,3 +2359,62 @@ fn script_sums_rebuild() {
         }
     }
 }
+
+/// A source that lends every range mapped and counts the reads it serves besides.
+struct Mapped {
+    bytes: Vec<u8>,
+    reads: AtomicUsize,
+}
+
+impl ReadAt for Mapped {
+    fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> std::io::Result<()> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.bytes.read_exact_at(offset, buffer)
+    }
+
+    fn size(&self) -> u64 {
+        self.bytes.len() as u64
+    }
+
+    fn with_mapped(&self, offset: u64, length: u64, visit: &mut dyn FnMut(&[u8])) -> bool {
+        self.bytes.with_mapped(offset, length, visit)
+    }
+}
+
+/// A mapped source lends the directory and every block without a read, and gives the bases and
+/// names that a source which only reads gives.
+#[test]
+fn mapped_blocks_lent() {
+    let mut random = rng(0x3a9);
+    let rep = random_bases(&mut random, 70_000);
+    let members = clonal_strains(&rep, 6, &mut random);
+    let encoded = encode_entries(&one_contig("rep", rep), &members, &DeltaOptions::default());
+    let meta = encoded.stats.directory_bytes;
+    let mapped = Arc::new(Mapped {
+        bytes: encoded.bytes.clone(),
+        reads: AtomicUsize::new(0),
+    });
+    let read = Arc::new(Reads {
+        bytes: encoded.bytes.clone(),
+        reads: Default::default(),
+    });
+    let open = |source: Arc<dyn ReadAt>| {
+        let id = ClusterSequence::next_id();
+        ClusterSequence::open_in(source, meta, id, DecodedCache::new(CACHE_BYTES)).unwrap()
+    };
+    let (lent, copied) = (open(mapped.clone()), open(read.clone()));
+    let (mut from_map, mut from_reads) = (Vec::new(), Vec::new());
+    for entry in 0..lent.entry_count() {
+        let bases = lent.slot_len(entry).unwrap();
+        for range in [0..bases, bases / 3..bases / 2] {
+            lent.read_bases(entry, range.clone(), &mut from_map)
+                .unwrap();
+            copied.read_bases(entry, range, &mut from_reads).unwrap();
+            assert!(from_map == from_reads, "entry {entry}");
+        }
+        let names = lent.contig_names(entry).unwrap();
+        assert_eq!(names, copied.contig_names(entry).unwrap());
+    }
+    assert_eq!(mapped.reads.load(Ordering::Relaxed), 0);
+    assert!(read.reads.lock().unwrap().len() > 1);
+}

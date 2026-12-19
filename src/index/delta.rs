@@ -709,6 +709,21 @@ impl ClusterSequence {
         if meta_bytes > source.size() || stored > BLOCK_LIMIT as u64 {
             return Err(layout_wrong());
         }
+        // A mapped source lends the header and directory without a read or a copy.
+        let (mut opened, mapped) = (None, source.clone());
+        let lend = &mut |meta: &[u8]| {
+            opened = Some(Self::from_meta_in(
+                mapped.clone(),
+                meta,
+                id,
+                decoded.clone(),
+            ));
+        };
+        if source.with_mapped(0, meta_bytes, lend)
+            && let Some(opened) = opened
+        {
+            return opened;
+        }
         let mut meta = vec![0u8; meta_bytes as usize];
         source.read_exact_at(0, &mut meta)?;
         Self::from_meta_in(source, &meta, id, decoded)
@@ -1456,23 +1471,55 @@ impl ClusterSequence {
             }
         }
         drop(flights);
-        if !own.is_empty() {
-            let fetched = self.fetch(&claim.blocks)?;
-            for (at, (slot, flight)) in own.into_iter().enumerate() {
-                let block = claim.blocks[at];
-                let data = self.decode_block(block, fetched.bytes(at))?;
+        let mut own = own.into_iter();
+        self.read_each(&claim.blocks, |block, data| {
+            if let Some((slot, flight)) = own.next() {
                 self.decoded.insert((self.id, block), data.clone());
                 let _ = flight.set(Some(data.clone()));
                 *slot = Some(data);
             }
-        }
+        })?;
         // Own flights end before any wait, so no two threads wait for each other.
         drop(claim);
         for (slot, block, flight) in waits {
-            *slot = Some(match flight.wait() {
-                Some(data) => data.clone(),
-                None => self.decode_block(block, self.fetch(&[block])?.bytes(0))?,
-            });
+            *slot = match flight.wait() {
+                Some(data) => Some(data.clone()),
+                None => {
+                    let mut read = None;
+                    self.read_each(&[block], |_, data| read = Some(data))?;
+                    read
+                }
+            };
+        }
+        Ok(())
+    }
+
+    /// Decodes `blocks` in order and gives each to `put`: from the bytes a mapped source lends,
+    /// without a read or a copy, else from one request of joined ranges for those left.
+    fn read_each(
+        &self,
+        blocks: &[Block],
+        mut put: impl FnMut(Block, Decoded),
+    ) -> Result<(), IndexError> {
+        let mut lent = 0;
+        for &block in blocks {
+            let range = self.stored(block);
+            let mut data = None;
+            let mut decode = |bytes: &[u8]| data = Some(self.decode_block(block, bytes));
+            let length = range.end - range.start;
+            if length == 0 || !self.source.with_mapped(range.start, length, &mut decode) {
+                break;
+            }
+            put(block, data.ok_or_else(layout_wrong)??);
+            lent += 1;
+        }
+        let left = &blocks[lent..];
+        if left.is_empty() {
+            return Ok(());
+        }
+        let fetched = self.fetch(left)?;
+        for (at, &block) in left.iter().enumerate() {
+            put(block, self.decode_block(block, fetched.bytes(at))?);
         }
         Ok(())
     }
