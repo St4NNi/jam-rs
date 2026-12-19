@@ -48,22 +48,32 @@ struct Inverted {
 }
 
 impl Inverted {
-    /// The index of the keys of `owners` owners; an owner's repeated key counts once. None when
-    /// the owners or postings do not fit the packed words.
-    fn new<'a>(owners: usize, keys_of: impl Fn(usize) -> &'a [u64] + Sync) -> Option<Self> {
+    /// The index of the keys of `owners` owners; an owner's repeated key counts once. Fails
+    /// before it holds a posting when the owners or postings do not fit the packed words.
+    fn new<'a>(
+        owners: usize,
+        keys_of: impl Fn(usize) -> &'a [u64] + Sync,
+    ) -> Result<Self, IndexError> {
         if owners > MAX_OWNERS {
-            return None;
+            return Err(IndexError::Input(format!(
+                "{owners} entries pass the {MAX_OWNERS} of one inverted index"
+            )));
         }
-        let mut postings: Vec<u64> = (0..owners)
+        let total: usize = (0..owners)
             .into_par_iter()
-            .flat_map_iter(|owner| {
-                let keys = keys_of(owner).iter();
-                keys.map(move |&hash| packed_key(hash) << OWNER_BITS | owner as u64)
-            })
-            .collect();
-        if postings.len() >= u32::MAX as usize {
-            return None;
+            .map(|owner| keys_of(owner).len())
+            .sum();
+        if total >= u32::MAX as usize {
+            return Err(IndexError::Input(format!(
+                "{total} keys pass the {} postings of one inverted index",
+                u32::MAX
+            )));
         }
+        let mut postings: Vec<u64> = Vec::with_capacity(total);
+        postings.par_extend((0..owners).into_par_iter().flat_map_iter(|owner| {
+            let keys = keys_of(owner).iter();
+            keys.map(move |&hash| packed_key(hash) << OWNER_BITS | owner as u64)
+        }));
         sort_u64(&mut postings);
         postings.dedup();
         // About four postings per directory slot.
@@ -78,7 +88,7 @@ impl Inverted {
             }
             *start = at as u32;
         }
-        Some(Self {
+        Ok(Self {
             postings,
             directory,
             shift,
@@ -241,33 +251,46 @@ impl Links {
     }
 }
 
-/// The edges of `owners` owners: each looks up candidates by its keys (and their windows) in
-/// one inverted index, and `score` scores each pair, the lower owner first; zero is no edge.
+/// As [`try_link_owners`], with no edges when the keys do not fit one inverted index: build
+/// orders then lose only their hints.
 pub(crate) fn link_owners<'a>(
     owners: usize,
     keys_of: impl Fn(usize) -> &'a [u64] + Sync,
     windows_of: impl Fn(usize) -> Option<&'a [u32]> + Sync,
     score: impl Fn(u32, u32) -> u64 + Sync,
 ) -> Links {
-    let mut pairs: Vec<(u32, u32, u64)> = match Inverted::new(owners, &keys_of) {
-        Some(index) => (0..owners as u32)
-            .into_par_iter()
-            .map_init(
-                || (Lookup::new(owners), Vec::new()),
-                |(lookup, found), owner| {
-                    let (keys, windows) = (keys_of(owner as usize), windows_of(owner as usize));
-                    lookup.nearest(&index, owner, keys, windows, found);
-                    (found.iter())
-                        .map(|&other| (owner.min(other), owner.max(other)))
-                        .map(|(low, high)| (low, high, score(low, high)))
-                        .filter(|&(.., score)| score > 0)
-                        .collect::<Vec<_>>()
-                },
-            )
-            .flatten_iter()
-            .collect(),
-        None => Vec::new(),
-    };
+    try_link_owners(owners, keys_of, windows_of, score).unwrap_or_else(|_| Links {
+        starts: vec![0; owners + 1],
+        edges: Vec::new(),
+    })
+}
+
+/// The edges of `owners` owners: each looks up candidates by its keys (and their windows) in
+/// one inverted index, and `score` scores each pair, the lower owner first; zero is no edge.
+/// Fails when the keys do not fit one inverted index.
+pub(crate) fn try_link_owners<'a>(
+    owners: usize,
+    keys_of: impl Fn(usize) -> &'a [u64] + Sync,
+    windows_of: impl Fn(usize) -> Option<&'a [u32]> + Sync,
+    score: impl Fn(u32, u32) -> u64 + Sync,
+) -> Result<Links, IndexError> {
+    let index = Inverted::new(owners, &keys_of)?;
+    let mut pairs: Vec<(u32, u32, u64)> = (0..owners as u32)
+        .into_par_iter()
+        .map_init(
+            || (Lookup::new(owners), Vec::new()),
+            |(lookup, found), owner| {
+                let (keys, windows) = (keys_of(owner as usize), windows_of(owner as usize));
+                lookup.nearest(&index, owner, keys, windows, found);
+                (found.iter())
+                    .map(|&other| (owner.min(other), owner.max(other)))
+                    .map(|(low, high)| (low, high, score(low, high)))
+                    .filter(|&(.., score)| score > 0)
+                    .collect::<Vec<_>>()
+            },
+        )
+        .flatten_iter()
+        .collect();
     pairs.par_sort_unstable();
     pairs.dedup();
     let mut starts = vec![0usize; owners + 1];
@@ -290,7 +313,7 @@ pub(crate) fn link_owners<'a>(
         let list = &mut edges[starts[owner]..starts[owner + 1]];
         list.sort_unstable_by_key(|&(other, score)| (Reverse(score), other));
     }
-    Links { starts, edges }
+    Ok(Links { starts, edges })
 }
 
 /// Bases and entries of one grown group at most.
@@ -774,7 +797,7 @@ pub(crate) fn plan_profiles(
             capacity,
         )
     };
-    let links = link_owners(entries, keys_of, windows_of, score);
+    let links = try_link_owners(entries, keys_of, windows_of, score)?;
     let window = if records {
         RECORD_WINDOW
     } else {

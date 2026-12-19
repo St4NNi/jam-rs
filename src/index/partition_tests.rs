@@ -664,3 +664,16 @@ fn profile_files_bounded() {
         .count();
     assert_eq!(staged, 0);
 }
+
+/// Keys past the postings of one inverted index fail before a posting is held: a plan reports
+/// it, and only build orders fall back to no links.
+#[test]
+fn postings_preflight() {
+    let (keys, owners) = (vec![7u64; (1 << 16) + 1], 1 << 16);
+    let refused = Inverted::new(owners, |_| &keys[..]);
+    assert!(matches!(refused, Err(IndexError::Input(_))));
+    let linked = try_link_owners(owners, |_| &keys[..], |_| None, |_, _| 1);
+    assert!(matches!(linked, Err(IndexError::Input(_))));
+    let hints = link_owners(owners, |_| &keys[..], |_| None, |_, _| 1);
+    assert_eq!((hints.edges.len(), hints.starts.len()), (0, owners + 1));
+}
