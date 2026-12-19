@@ -243,8 +243,25 @@ fn planned(
             None => plan(2, 0, false),
         }
     };
-    let proved = |budget| (0..3).find(|&r| proves(budget, r));
-    let normal = |budget| proved(budget).map_or_else(by_hits, |r| plan(r, 0, true));
+    let proved = |budget: MaxMiss| -> Option<LookupPlan> {
+        if proves(budget, 0) {
+            return Some(plan(0, 0, true));
+        }
+        if proves(budget, 1) {
+            return Some(plan(1, 0, true));
+        }
+        if proves(budget, 2) {
+            // Test sampled level 2 before escalating to full level 2.
+            if let Some(sampled) = mixed_sampled(models, rule, length, starts, budget.chance())
+                && sampled < starts
+            {
+                return Some(plan(1, sampled, true));
+            }
+            return Some(plan(2, 0, true));
+        }
+        None
+    };
+    let normal = |budget| proved(budget).unwrap_or_else(by_hits);
     let default = MaxMiss::default();
     if !two_hits_allowed || budget == default {
         return normal(budget);
@@ -266,15 +283,33 @@ fn planned(
         }
     };
     let one_hit = one_hit_budget(budget).chance();
-    let levels = 0..=highest.min(ceiling.full);
-    let level = levels
-        .into_iter()
-        .find(|&r| level_bound(models, rule, length, r) <= one_hit);
-    let chosen = level.map_or(ceiling, |r| plan(r, 0, false));
-    LookupPlan {
-        proven: proves(budget, chosen.full),
-        ..chosen
-    }
+    let within = |full: usize, sampled: u64| (full, sampled) <= (ceiling.full, ceiling.sampled);
+    let chosen = if level_bound(models, rule, length, 0) <= one_hit && within(0, 0) {
+        plan(0, 0, false)
+    } else if level_bound(models, rule, length, 1) <= one_hit && within(1, 0) {
+        plan(1, 0, false)
+    } else if highest == 2
+        && let Some(sampled) = mixed_sampled(models, rule, length, starts, one_hit)
+        && sampled < starts
+        && within(1, sampled)
+    {
+        plan(1, sampled, false)
+    } else if highest == 2 && level_bound(models, rule, length, 2) <= one_hit && within(2, 0) {
+        plan(2, 0, false)
+    } else {
+        ceiling
+    };
+    let proven = if chosen.full == 1 && chosen.sampled > 0 {
+        cheap(2) && mixed_bound(models, rule, length, chosen.sampled, starts) <= budget.chance()
+    } else if chosen.full == 1
+        && cheap(2)
+        && level_bound(models, rule, length, 1) <= budget.chance()
+    {
+        proves(budget, 1) || proves(budget, 2)
+    } else {
+        proves(budget, chosen.full)
+    };
+    LookupPlan { proven, ..chosen }
 }
 
 /// The coverage bound of a search by `plan`. Every candidate entry needs two distinct hit starts
@@ -288,6 +323,11 @@ pub fn search_bound<'a>(
     circular: bool,
     plan: &LookupPlan,
 ) -> CoverageBound<'a> {
+    if plan.proven && plan.full == 1 && plan.sampled > 0 {
+        let miss = mixed_bound(models, rule, length, plan.sampled, plan.starts);
+        return one_hit_bound(models, rule, budget, length, circular, 1)
+            .with_min_hits(1, miss, budget);
+    }
     let two = plan
         .proven
         .then(|| two_hit_bound(models, rule, budget, length, circular, plan.full));
@@ -337,6 +377,80 @@ fn level_bound(models: &[MissModel; 3], rule: &DecisionRule, length: u64, level:
     let required = rule.min_query_coverage.required_bases(length).min(length);
     let bounded = models[0].qualifying_identity(rule.min_identity, required);
     models[level.min(2)].miss_upper_bound(required, bounded)
+}
+
+/// Conservative miss bound for full level 1 plus `sampled` of `starts` at level 2.
+/// Stratified sampling without replacement is negatively correlated within each 32-base
+/// stratum, so independent block failure `((1 - s) q1 + s q2)^blocks` is an upper bound.
+fn mixed_bound(
+    models: &[MissModel; 3],
+    rule: &DecisionRule,
+    length: u64,
+    sampled: u64,
+    starts: u64,
+) -> f64 {
+    let required = rule.min_query_coverage.required_bases(length).min(length);
+    let span = (models[0].w() + models[0].k() - 1) as u64;
+    let blocks = required / span;
+    if blocks == 0 {
+        return 1.0;
+    }
+    let bounded = models[0].qualifying_identity(rule.min_identity, required);
+    if bounded <= 0.0 || bounded.is_nan() {
+        return 1.0;
+    }
+    let share = if starts == 0 {
+        0.0
+    } else {
+        (sampled as f64 / starts as f64).clamp(0.0, 1.0)
+    };
+    let k = models[0].k();
+    let q1 = (1.0 - at_most(k, 1, bounded)).clamp(0.0, 1.0);
+    let q2 = (1.0 - at_most(k, 2, bounded)).clamp(0.0, 1.0);
+    let q_mix = (q1 - share * (q1 - q2)).clamp(0.0, 1.0);
+    q_mix.powf(blocks as f64)
+}
+
+/// Least `sampled` in `0..=starts` at full level 1 whose `mixed_bound` meets `target`.
+fn mixed_sampled(
+    models: &[MissModel; 3],
+    rule: &DecisionRule,
+    length: u64,
+    starts: u64,
+    target: f64,
+) -> Option<u64> {
+    if starts == 0 {
+        return None;
+    }
+    let required = rule.min_query_coverage.required_bases(length).min(length);
+    let span = (models[0].w() + models[0].k() - 1) as u64;
+    let blocks = required / span;
+    if blocks == 0 {
+        return None;
+    }
+    let bounded = models[0].qualifying_identity(rule.min_identity, required);
+    if bounded <= 0.0 || bounded.is_nan() {
+        return None;
+    }
+    let k = models[0].k();
+    let q1 = (1.0 - at_most(k, 1, bounded)).clamp(0.0, 1.0);
+    let q2 = (1.0 - at_most(k, 2, bounded)).clamp(0.0, 1.0);
+    if q2.powf(blocks as f64) > target {
+        return None;
+    }
+    if q1.powf(blocks as f64) <= target {
+        return Some(0);
+    }
+    let needed = target.powf(1.0 / blocks as f64);
+    let share = ((q1 - needed) / (q1 - q2)).clamp(0.0, 1.0);
+    let mut sampled = ((share * starts as f64).ceil() as u64).min(starts);
+    while sampled < starts && mixed_bound(models, rule, length, sampled, starts) > target {
+        sampled += 1;
+    }
+    while sampled > 0 && mixed_bound(models, rule, length, sampled - 1, starts) <= target {
+        sampled -= 1;
+    }
+    Some(sampled)
 }
 
 /// The longest query length checked by `target_length`.
@@ -408,13 +522,15 @@ mod tests {
         for (identity, length, full, share, indels, proven) in [
             (0.95, 250, 2, 0, true, false),
             (0.95, 1_000, 1, 0, false, false),
-            (0.95, 1_300, 2, 0, false, true),
+            (0.95, 1_300, 1, 52, false, true),
+            (0.95, 1_542, 1, 24, false, true),
+            (0.95, 2_000, 1, 0, false, true),
             (0.95, 3_000, 1, 0, false, true),
             (0.95, 10_000, 0, 0, false, true),
             (0.9, 1_000, 1, 47, true, false),
             (0.9, 2_000, 1, 0, false, false),
-            (0.9, 3_000, 2, 0, false, true),
-            (0.9, 5_000, 2, 0, false, true),
+            (0.9, 3_000, 1, 57, false, true),
+            (0.9, 5_000, 1, 5, false, true),
             (0.9, 50_000, 0, 0, false, true),
             (0.85, 10_000, 1, 0, false, false),
             (0.85, 30_000, 1, 0, false, true),
@@ -452,7 +568,7 @@ mod tests {
             let budget = MaxMiss::default();
             planned(&models(), &rule(0.85), budget, kmers + 24, false, false)
         };
-        assert!(one_hit(limit).proven && one_hit(limit).full == 2);
+        assert!(one_hit(limit).proven && one_hit(limit).level() == 2);
         assert!(!one_hit(limit + 1).proven);
         assert!(!plan(0.85, 7_522).proven && plan(0.85, 7_523).proven);
         assert!(at(0.85, limit).proven && !at(0.85, limit + 1).proven);
@@ -516,9 +632,23 @@ mod tests {
         };
         let close = |got: f64, want: f64| (got / want - 1.0).abs() < 1e-5;
         let (full, sampled, proven, hits, bound) = at(0.95, 0.001, 1_299);
-        assert_eq!((full, sampled, proven, hits), (2, false, true, 2));
-        assert!(close(bound.seed_miss_bound(), 0.000_454_314));
-        assert!(close(bound.total_miss(), 0.000_865_524));
+        assert_eq!((full, sampled, proven, hits), (1, true, true, 1));
+        assert!(bound.seed_miss_bound() <= 0.001 && bound.total_miss() <= 0.001);
+        let full_two = LookupPlan {
+            proven: true,
+            ..LookupPlan::full(2)
+        };
+        let two_bound = search_bound(
+            &models,
+            &rule(0.95),
+            MaxMiss::new(0.001).unwrap(),
+            1_299,
+            false,
+            &full_two,
+        );
+        assert_eq!(two_bound.min_hits(), 2);
+        assert!(close(two_bound.seed_miss_bound(), 0.000_454_314));
+        assert!(close(two_bound.total_miss(), 0.000_865_524));
         let summary =
             |(full, sampled, proven, hits, _): (usize, bool, bool, u64, CoverageBound)| {
                 (full, sampled, proven, hits)
@@ -526,8 +656,8 @@ mod tests {
         let tight = at(0.95, 0.0001, 1_299);
         assert!(!tight.4.prunes() && tight.4.total_miss() <= 0.0001);
         assert_eq!(summary(tight), (2, false, false, 1));
-        // One hit start at level 1 must meet 0.001 here; two at level 2 meet 0.01.
-        assert_eq!(summary(at(0.95, 0.01, 1_299)), (2, false, true, 2));
+        assert_eq!(summary(at(0.95, 0.01, 1_299)), (1, true, true, 1));
+        assert_eq!(summary(at(0.95, 0.001, 3_000)), (1, false, true, 2));
         assert_eq!(summary(at(0.95, 0.001, 1_000)), (1, false, false, 1));
         assert_eq!(summary(at(0.95, 0.001, 250)), (2, false, false, 1));
         assert_eq!(summary(at(0.8, 0.001, 1_000_000)), (0, false, true, 1));
@@ -559,14 +689,12 @@ mod tests {
                 );
                 assert!(level_two(&new) <= level_two(&old), "{at}");
                 assert!(!new.indels || old.indels, "{at}");
-                // With one hit start, the lookups are those of the release.
                 let bound = search_bound(&models, &rule, MaxMiss::default(), length, false, &new);
+                if new.proven {
+                    assert!(bound.total_miss() <= MaxMiss::default().chance(), "{at}");
+                }
                 if bound.min_hits() == 1 {
-                    assert_eq!(
-                        (new.full, new.sampled, new.indels),
-                        (old.full, old.sampled, old.indels),
-                        "{at}"
-                    );
+                    assert!((new.full, new.sampled) <= (old.full, old.sampled), "{at}");
                 }
             }
         }
@@ -588,6 +716,8 @@ mod tests {
             1_125,
             1_139,
             1_299,
+            1_542,
+            2_000,
             3_000,
             2_963,
             limit + 24,
@@ -636,6 +766,44 @@ mod tests {
         assert_eq!(from(0.9), Some(2_963));
         assert_eq!(from(0.85), Some(21_887));
         assert_eq!(from(0.8), Some(75_923));
+    }
+
+    /// 16S length (1,542 bp) at 95% identity proves `miss <= 0.001` via sampled level 2 with
+    /// ~3.9x fewer lookups than full level 2, and 1,700-2,200 bp stay on full level 1.
+    #[test]
+    fn sampled_cliff_bounded() {
+        use crate::search::query::lookup_bound;
+        let models = models();
+        let k = models[0].k() as u8;
+        let budget = MaxMiss::default();
+        let rule = rule(0.95);
+        let plan = lookup_plan(&models, &rule, budget, 1_542, false);
+        assert!(plan.proven && plan.full == 1 && plan.sampled > 0);
+        assert!(plan.sampled < plan.starts / 3);
+        let bound = search_bound(&models, &rule, budget, 1_542, false, &plan);
+        assert!(bound.seed_miss_bound() <= budget.chance());
+        assert!(bound.total_miss() <= budget.chance());
+        let full_two = lookup_bound(&LookupPlan::full(2), 1_542, k);
+        let got = lookup_bound(&plan, 1_542, k);
+        assert!(got * 3 < full_two, "got {got} vs full_two {full_two}");
+        let exact_zero = mixed_bound(&models, &rule, 1_542, 0, plan.starts);
+        let exact_full = mixed_bound(&models, &rule, 1_542, plan.starts, plan.starts);
+        assert!((exact_zero - level_bound(&models, &rule, 1_542, 1)).abs() < 1e-12);
+        assert!((exact_full - level_bound(&models, &rule, 1_542, 2)).abs() < 1e-12);
+        assert!(
+            mixed_bound(&models, &rule, 1_542, plan.sampled - 1, plan.starts) > budget.chance()
+        );
+        assert!(mixed_bound(&models, &rule, 1_542, plan.sampled, plan.starts) <= budget.chance());
+        for length in [1_700, 1_800, 2_000, 2_200] {
+            let plan = lookup_plan(&models, &rule, budget, length, false);
+            let bound = search_bound(&models, &rule, budget, length, false, &plan);
+            assert_eq!(
+                (plan.full, plan.sampled, plan.proven),
+                (1, 0, true),
+                "{length}"
+            );
+            assert!(bound.total_miss() <= budget.chance(), "{length}");
+        }
     }
 
     fn sampled(plan: &LookupPlan, positions: u64) -> Vec<u64> {
