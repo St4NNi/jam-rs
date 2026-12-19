@@ -46,22 +46,29 @@ fn sampled_keys_canonical() {
     let forward = keys_of(&bases, k, 1);
     assert_eq!(forward, keys_of(&reverse_complement(&bases), k, 1));
     assert!(forward.windows(2).all(|pair| pair[0] < pair[1]));
-    assert!(forward.iter().all(|&key| key < KEY_LIMIT));
-    let expected = (20_000 - k as usize + 1) / 256;
+    let under_limit = forward.iter().filter(|&&key| key < KEY_LIMIT).count();
+    let expected = (20_000 - k as usize + 1) / 128;
     assert!(
-        forward.len().abs_diff(expected) < 30,
-        "{k}: {}",
-        forward.len()
+        under_limit.abs_diff(expected) < 40,
+        "{k}: {under_limit} vs {expected}"
     );
     let short = &bases[..300];
     let topped = keys_of(short, KEY_BASES, SHORT_FLOOR);
     let plain = keys_of(short, KEY_BASES, 1);
-    assert!(topped.len() >= SHORT_FLOOR && topped.starts_with(&plain));
-    assert!(topped[plain.len()..].iter().all(|&key| key >= KEY_LIMIT));
+    assert!(topped.len() >= SHORT_FLOOR && plain.iter().all(|k| topped.contains(k)));
     assert_eq!(
         topped,
         keys_of(&reverse_complement(short), KEY_BASES, SHORT_FLOOR)
     );
+    // Exact containment: any clean 256-bp slice shares a key with the long contig containing it.
+    for start in (0..18_000).step_by(317) {
+        let slice = &bases[start..start + 256];
+        let sk = keys_of(slice, k, SHORT_FLOOR);
+        assert!(
+            sk.iter().any(|key| forward.binary_search(key).is_ok()),
+            "missing containment at {start}"
+        );
+    }
     let mut gapped = bases.clone();
     for at in (10..gapped.len()).step_by(20) {
         gapped[at] = b'N';
@@ -285,42 +292,72 @@ fn contained_contigs_follow() {
     assert!(followers.len() >= 16, "{} of 24 followed", followers.len());
 }
 
-/// Keys of fewer owners and copies weigh more; a conserved key of `HOT_OWNERS` owners in one
-/// copy each still reaches the support of a leader, while a key past them is hot and votes for
-/// nothing.
+/// Keys of fewer owners and copies weigh more; hot keys past `HOT_OWNERS` are counted and
+/// still route instead of dropping, and intra-sample copies vote with copy downweighting.
 #[test]
 fn votes_weighted() {
     assert_eq!(weight(2, 1), FULL_WEIGHT);
-    assert!((3..=HOT_OWNERS).all(|owners| weight(owners, 1) <= weight(owners - 1, 1)));
-    assert!(weight(3, 1) < weight(2, 1) && weight(HOT_OWNERS, 2) < MIN_SUPPORT);
-    assert_eq!(weight(HOT_OWNERS, 1), MIN_SUPPORT);
-    assert_eq!(
-        (weight(HOT_OWNERS, 64), weight(HOT_OWNERS, HOT_OWNERS)),
-        (79, 1)
-    );
+    assert!((3..=PACK_SLOTS).all(|owners| weight(owners, 1) <= weight(owners - 1, 1)));
+    assert!(weight(3, 1) < weight(2, 1) && weight(PACK_SLOTS, 2) < MIN_SUPPORT);
+    assert_eq!(weight(PACK_SLOTS, 1), MIN_SUPPORT);
     let directory = tempfile::tempdir().unwrap();
-    let starts: Vec<u64> = (0..=HOT_OWNERS as u64 + 1).collect();
+    let starts: Vec<u64> = (0..=HOT_OWNERS as u64 + 2).collect();
     let length = |ordinal: u32| 1_000 + ordinal % 7;
-    let owners: Vec<u32> = (0..HOT_OWNERS as u32).collect();
+    let owners: Vec<u32> = (0..HOT_OWNERS as u32 + 1).collect();
     let mut counts = RouteCounts::default();
     let mut votes = Runs::new(directory.path().join("votes"), 1 << 20, true);
-    let ballot = (&owners[..], HOT_OWNERS, &starts[..]);
+    let ballot = (&owners[..HOT_OWNERS], HOT_OWNERS, &starts[..]);
     vote(ballot, &length, &mut votes, &mut counts).unwrap();
+    assert_eq!((counts.votes, counts.hot_keys), (HOT_OWNERS as u64 - 1, 0));
+    let mut hot_votes = Runs::new(directory.path().join("hot"), 1 << 20, true);
     vote(
-        (ballot.0, HOT_OWNERS + 1, ballot.2),
+        (&owners[..], HOT_OWNERS + 1, &starts[..]),
         &length,
-        &mut votes,
+        &mut hot_votes,
         &mut counts,
     )
     .unwrap();
-    assert_eq!((counts.votes, counts.hot_keys), (HOT_OWNERS as u64 - 1, 1));
-    let (leaders, _) = elect(votes, &length, &mut counts).unwrap();
-    assert_eq!(leaders.len(), HOT_OWNERS - 1);
+    assert_eq!(counts.hot_keys, 1);
+    assert_eq!(counts.votes, 2 * HOT_OWNERS as u64 - 1);
+    let (leaders, _) = elect(hot_votes, &length, &mut counts).unwrap();
+    assert_eq!(leaders.len(), HOT_OWNERS);
     assert!(leaders.iter().all(|&pair| pair as u32 == 6));
+    // Intra-sample duplicates also vote (downweighted by copies = 3).
     let one = [0u32, 1, 2];
-    let mut votes = Runs::new(directory.path().join("alone"), 1 << 20, true);
-    vote((&one[..], 3, &[0, 5][..]), &length, &mut votes, &mut counts).unwrap();
-    assert_eq!(counts.votes, HOT_OWNERS as u64 - 1);
+    let before_votes = counts.votes;
+    let mut alone = Runs::new(directory.path().join("alone"), 1 << 20, true);
+    vote((&one[..], 3, &[0, 5][..]), &length, &mut alone, &mut counts).unwrap();
+    assert_eq!(counts.votes, before_votes + 2);
+}
+
+/// Hot keys exceeding `PACK_SLOTS` partition followers deterministically across top longest
+/// leaders with strict DAG ordering, and intra-sample strain copies co-pack.
+#[test]
+fn hot_strata_route() {
+    let directory = tempfile::tempdir().unwrap();
+    let total = PACK_SLOTS + 64;
+    let starts: Vec<u64> = (0..=total as u64).collect();
+    let owners: Vec<u32> = (0..total as u32).collect();
+    let length = |ordinal: u32| 1_000 + (ordinal % 17);
+    let mut counts = RouteCounts::default();
+    let mut votes = Runs::new(directory.path().join("strata"), 1 << 20, true);
+    vote((&owners, total, &starts), &length, &mut votes, &mut counts).unwrap();
+    assert_eq!(counts.hot_keys, 1);
+    // Two strata -> two top leaders, all other owners vote for one of them.
+    assert_eq!(counts.votes, (total - 2) as u64);
+    for record in votes.merge().unwrap() {
+        let [pair, _] = record.unwrap();
+        let (f, l) = ((pair >> 32) as u32, pair as u32);
+        assert!((length(l), Reverse(l)) > (length(f), Reverse(f)));
+    }
+    // Intra-sample strain copy inside a single sample groups together.
+    let mut random = rng(0x5e9);
+    let strain = random_bases(&mut random, 4_000);
+    let copy = with_substitutions(&mut random, &strain, 0.99);
+    let samples = Held(vec![vec![strain, copy, random_bases(&mut random, 3_000)]]);
+    let routes = route(&samples, directory.path()).unwrap();
+    let groups: Vec<&[Owner]> = routes.groups().collect();
+    assert_eq!(groups, [&[owner(0, 0), owner(0, 1)][..]]);
 }
 
 /// A follower takes the leader of the most weight, and links its group to the second-best one;
@@ -455,21 +492,21 @@ fn units_route_apart() {
 /// open pack when they fit, a lone slot forms no pack, and dropped samples leave their groups.
 #[test]
 fn packs_capped() {
-    let mut members: Vec<Owner> = (0..5_000).map(|contig| owner(0, contig)).collect();
+    let mut members: Vec<Owner> = (0..35_000).map(|contig| owner(0, contig)).collect();
     let mut bounds = vec![0, members.len()];
-    members.extend((5_000..5_100).map(|contig| owner(0, contig)));
+    members.extend((35_000..35_100).map(|contig| owner(0, contig)));
     bounds.push(members.len());
-    members.extend((0..20).map(|contig| owner(1, contig)));
+    members.extend((0..50).map(|contig| owner(1, contig)));
     bounds.push(members.len());
-    members.push(owner(0, 8_000));
+    members.push(owner(0, 38_000));
     bounds.push(members.len());
-    let lengths = [vec![1_000; 9_000], vec![3_000_000; 20]].concat();
+    let lengths = [vec![1_000; 39_000], vec![3_000_000; 50]].concat();
     let mut routes = Routes {
         members,
         bounds,
-        starts: vec![0, 9_000, 9_020],
+        starts: vec![0, 39_000, 39_050],
         lengths,
-        bases: vec![9_000_000, 60_000_000],
+        bases: vec![39_000_000, 150_000_000],
         counts: RouteCounts::default(),
     };
     let packs = pack_groups(&routes, PACK_CAPS);
@@ -478,18 +515,24 @@ fn packs_capped() {
         .collect();
     assert_eq!(
         shapes,
-        [(4_096, 4_096_000), (1_014, 31_004_000), (11, 30_001_000)]
+        [
+            (32_768, 32_768_000),
+            (2_332, 2_332_000),
+            (42, 126_000_000),
+            (9, 24_001_000)
+        ]
     );
-    assert_eq!(packs[1][0], owner(0, 4_096));
-    assert_eq!(packs[2][..2], [owner(1, 10), owner(1, 11)]);
+    assert_eq!(packs[1][0], owner(0, 32_768));
+    assert_eq!(packs[2][..2], [owner(1, 0), owner(1, 1)]);
+    assert_eq!(packs[3][..2], [owner(1, 42), owner(1, 43)]);
     let caps = PackCaps {
         slots: 8,
         bases: u64::MAX,
     };
-    let first: Vec<Owner> = (5_000..5_008).map(|contig| owner(0, contig)).collect();
-    assert_eq!(pack_groups(&routes, caps)[625], first);
+    let first: Vec<Owner> = (35_000..35_008).map(|contig| owner(0, contig)).collect();
+    assert_eq!(pack_groups(&routes, caps)[4_375], first);
     routes.drop_samples(&[true, false]);
     let groups: Vec<&[Owner]> = routes.groups().collect();
     assert_eq!(groups.len(), 1);
-    assert_eq!(groups[0].len(), 20);
+    assert_eq!(groups[0].len(), 50);
 }
