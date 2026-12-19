@@ -12,10 +12,11 @@ use crate::seeds::base_code;
 use crate::storage::{ReadAt, ReadCost, will_need_ranges};
 use rayon::prelude::*;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 const MAGIC: [u8; 16] = *b"jam-rs 2bit seq\0";
 const VERSION: u32 = 1;
@@ -165,8 +166,8 @@ impl PackedWriter {
         let block_contigs = name_block(lines.len() as u64) as usize;
         // Name blocks are compressed on their own, so a large entry compresses them in parallel.
         let blocks = (lines.par_chunks(block_contigs))
-            .map(|block| zstd::bulk::compress(&block.concat(), NAME_LEVEL))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|block| zstd_compress(&block.concat(), NAME_LEVEL))
+            .collect::<Result<Vec<_>, IndexError>>()?;
         for block in blocks {
             let start = names.len();
             names.extend(block);
@@ -269,6 +270,37 @@ impl PackedFile {
     }
 }
 
+thread_local! {
+    static ZSTD_ENC: RefCell<Option<(i32, zstd::bulk::Compressor<'static>)>> =
+        const { RefCell::new(None) };
+    static ZSTD_DEC: RefCell<Option<zstd::bulk::Decompressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
+/// Compresses `bytes` at `level` reusing a thread-local zstd context.
+pub(crate) fn zstd_compress(bytes: &[u8], level: i32) -> Result<Vec<u8>, IndexError> {
+    ZSTD_ENC.with_borrow_mut(|slot| {
+        let enc = match slot {
+            Some((cached, enc)) if *cached == level => enc,
+            _ => &mut slot.insert((level, zstd::bulk::Compressor::new(level)?)).1,
+        };
+        Ok(enc.compress(bytes)?)
+    })
+}
+
+/// Decompresses a zstd frame of at most `limit` bytes reusing a thread-local zstd context.
+pub(crate) fn zstd_decompress(bytes: &[u8], limit: usize) -> Result<Vec<u8>, IndexError> {
+    ZSTD_DEC.with_borrow_mut(|slot| {
+        let dec = match slot {
+            Some(dec) => dec,
+            None => slot.insert(zstd::bulk::Decompressor::new()?),
+        };
+        let size = zstd::bulk::Decompressor::upper_bound(bytes).map_or(limit, |s| s.min(limit));
+        dec.decompress(bytes, size)
+            .map_err(|_| IndexError::format("stored block"))
+    })
+}
+
 /// Tag of a stored block that holds its bytes as they are.
 const BLOCK_RAW: u8 = 0;
 /// Tag of a stored block that holds its bytes compressed with zstd.
@@ -282,19 +314,56 @@ const BLOCK_SAVING: usize = 16;
 /// offset, where packed bytes show one in four, but costs more on unique bases.
 const BLOCK_CODES: u8 = 2;
 
-/// Appends one stored tile of `codes`, one code per base: the smallest of their packed bytes,
-/// the zstd frame of these and the zstd frame of the codes, so unique bases cost 2 bits each.
+/// Fast phase-invariant 16-mer check: returns true when `codes` has enough internal repeats
+/// that running zstd on one-byte codes is worthwhile, avoiding wasted zstd work on unique DNA.
+fn has_repeats(codes: &[u8]) -> bool {
+    if codes.len() < 64 {
+        return false;
+    }
+    let mut table = [u32::MAX; 2048];
+    let mut kmer = 0u32;
+    let mut hits = 0usize;
+    let mut probes = 0usize;
+    for (pos, &code) in codes.iter().enumerate() {
+        kmer = (kmer << 2) | u32::from(code & 3);
+        if pos < 15 {
+            continue;
+        }
+        let h = kmer.wrapping_mul(0x9e37_79b1);
+        if (h & 15) != 0 && (pos & 31) != 0 {
+            continue;
+        }
+        probes += 1;
+        let slot = ((h >> 4) as usize) & 2047;
+        if table[slot] == kmer {
+            hits += 1;
+        } else {
+            table[slot] = kmer;
+        }
+    }
+    hits >= 4 && hits * 32 >= probes
+}
+
+/// Appends one stored tile of `codes`, one code per base: raw packed bytes on unique bases, or
+/// zstd of one-byte codes when internal repeats shrink it by at least 1/16.
 pub(crate) fn encode_tile(codes: &[u8], out: &mut Vec<u8>) -> Result<(), IndexError> {
     let start = out.len();
-    encode_block(&pack_codes(codes), out)?;
-    let frame = zstd::bulk::compress(codes, BLOCK_LEVEL)?;
-    if frame.len() + 5 < out.len() - start {
-        out.truncate(start);
-        out.extend_from_slice(&frame);
-        out.push(BLOCK_CODES);
-        let crc = crc32fast::hash(&out[start..]);
-        out.extend_from_slice(&crc.to_le_bytes());
+    let packed = pack_codes(codes);
+    let threshold = packed.len() - packed.len() / BLOCK_SAVING;
+    if has_repeats(codes) {
+        let frame = zstd_compress(codes, BLOCK_LEVEL)?;
+        if frame.len() < threshold {
+            out.extend_from_slice(&frame);
+            out.push(BLOCK_CODES);
+            let crc = crc32fast::hash(&out[start..]);
+            out.extend_from_slice(&crc.to_le_bytes());
+            return Ok(());
+        }
     }
+    out.extend_from_slice(&packed);
+    out.push(BLOCK_RAW);
+    let crc = crc32fast::hash(&out[start..]);
+    out.extend_from_slice(&crc.to_le_bytes());
     Ok(())
 }
 
@@ -308,8 +377,7 @@ pub(crate) fn decode_tile(stored: &[u8], bases: usize) -> Result<Cow<'_, [u8]>, 
     if u32_at(crc, 0) != Some(crc32fast::hash(body)) {
         return Err(IndexError::Checksum("stored block".into()));
     }
-    let codes = zstd::bulk::decompress(&body[..body.len() - 1], bases)
-        .map_err(|_| IndexError::format("stored block"))?;
+    let codes = zstd_decompress(&body[..body.len() - 1], bases)?;
     if codes.len() != bases || codes.iter().any(|&code| code > 3) {
         return Err(IndexError::format("stored block"));
     }
@@ -331,7 +399,7 @@ pub(crate) fn pack_codes(codes: &[u8]) -> Vec<u8> {
 /// frame, a tag byte, then the CRC-32 of both. Raw blocks keep their bytes at offset 0.
 pub(crate) fn encode_block(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), IndexError> {
     let start = out.len();
-    let compressed = zstd::bulk::compress(bytes, BLOCK_LEVEL)?;
+    let compressed = zstd_compress(bytes, BLOCK_LEVEL)?;
     if compressed.len() + bytes.len() / BLOCK_SAVING < bytes.len() {
         out.extend_from_slice(&compressed);
         out.push(BLOCK_ZSTD);
@@ -354,13 +422,7 @@ pub(crate) fn decode_block(stored: &[u8], limit: usize) -> Result<Cow<'_, [u8]>,
     }
     match body.split_last() {
         Some((&BLOCK_RAW, bytes)) if bytes.len() <= limit => Ok(bytes.into()),
-        Some((&BLOCK_ZSTD, bytes)) => {
-            // The frame records its size; a buffer of `limit` would reserve up to 1 GiB per block.
-            let size = zstd::bulk::Decompressor::upper_bound(bytes).map_or(limit, |s| s.min(limit));
-            zstd::bulk::decompress(bytes, size)
-                .map(Into::into)
-                .map_err(|_| IndexError::format("stored block"))
-        }
+        Some((&BLOCK_ZSTD, bytes)) => zstd_decompress(bytes, limit).map(Into::into),
         _ => Err(IndexError::format("stored block")),
     }
 }
@@ -432,14 +494,13 @@ pub(crate) struct MixedSample {
     pub(super) held: PackHandles,
 }
 
-/// Weak handles to the packs of a sample by their place in its list, made on first use. Threads
-/// that read contigs of one sample find an open pack again without a lock or a pool lookup.
+/// Weak handles to the packs of a sample by their place in its list, refreshed after eviction.
 #[derive(Default)]
-pub(crate) struct PackHandles(OnceLock<Box<[OnceLock<Weak<ClusterSequence>>]>>);
+pub(crate) struct PackHandles(OnceLock<Box<[RwLock<Weak<ClusterSequence>>]>>);
 
 impl PackHandles {
     /// Pack `index` of `count` if a reader or the pool still holds it, else the pack that `open`
-    /// gives, which the handle keeps once.
+    /// gives, updating the weak handle so later reads hit without a pool lookup.
     fn pack<E>(
         &self,
         (index, count): (usize, usize),
@@ -447,14 +508,16 @@ impl PackHandles {
     ) -> Result<Option<Arc<ClusterSequence>>, E> {
         let handles = self
             .0
-            .get_or_init(|| (0..count).map(|_| OnceLock::new()).collect());
-        let handle = handles.get(index);
-        if let Some(pack) = handle.and_then(OnceLock::get).and_then(Weak::upgrade) {
+            .get_or_init(|| (0..count).map(|_| RwLock::new(Weak::new())).collect());
+        let Some(handle) = handles.get(index) else {
+            return open();
+        };
+        if let Some(pack) = handle.read().unwrap_or_else(|e| e.into_inner()).upgrade() {
             return Ok(Some(pack));
         }
         let pack = open()?;
-        if let (Some(handle), Some(pack)) = (handle, &pack) {
-            let _ = handle.set(Arc::downgrade(pack));
+        if let Some(pack) = &pack {
+            *handle.write().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(pack);
         }
         Ok(pack)
     }
@@ -1490,7 +1553,7 @@ impl PackedSequence {
                     .ok_or_else(|| IndexError::format("packed names"))?;
                 let names: Arc<[Vec<u8>]> = self.block_names(block, size, bytes)?.into();
                 if let Some((cache, key)) = self.cached(block)
-                    && name_weight(&names) <= cache.names.capacity()
+                    && name_weight(&names) <= cache.names.capacity() / cache.name_shards
                 {
                     cache.names.insert(key, names.clone());
                 }
@@ -1543,7 +1606,10 @@ impl PackedSequence {
             return Err(damaged());
         }
         let wrong = || IndexError::format("packed sequence names");
-        let lines = zstd::stream::decode_all(packed).map_err(|_| wrong())?;
+        let lines = match zstd::bulk::Decompressor::upper_bound(packed) {
+            Some(size) if size <= 1 << 28 => zstd_decompress(packed, size).map_err(|_| wrong())?,
+            _ => zstd::stream::decode_all(packed).map_err(|_| wrong())?,
+        };
         let lines = lines.strip_suffix(b"\n").ok_or_else(wrong)?;
         let names: Vec<Vec<u8>> = lines.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect();
         let count = (self.contig_count() as u64 - block * size).min(size);
@@ -1559,6 +1625,7 @@ type BlockKey = (u64, u32, u64);
 pub(super) struct Blocks {
     bases: foyer::Cache<BlockKey, Arc<[u8]>>,
     names: foyer::Cache<BlockKey, Arc<[Vec<u8>]>>,
+    name_shards: usize,
 }
 
 impl Blocks {
@@ -1574,15 +1641,17 @@ impl Blocks {
 
     pub(super) fn new(bytes: usize) -> Self {
         let names = bytes / 5;
+        let name_shards = if names >= 1 << 20 { 8 } else { 1 };
         Self {
             bases: foyer::CacheBuilder::new(bytes - names)
                 .with_shards(if bytes - names >= 1 << 20 { 16 } else { 1 })
                 .with_weighter(|_: &BlockKey, data: &Arc<[u8]>| data.len() + 64)
                 .build(),
             names: foyer::CacheBuilder::new(names)
-                .with_shards(if names >= 1 << 20 { 8 } else { 1 })
+                .with_shards(name_shards)
                 .with_weighter(|_: &BlockKey, data: &Arc<[Vec<u8>]>| name_weight(data))
                 .build(),
+            name_shards,
         }
     }
 

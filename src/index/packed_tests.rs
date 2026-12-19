@@ -1072,3 +1072,103 @@ fn sample_packs_once() {
     assert!(sample.open_slot(0, 1_500).is_some() && sample.open_slot(4, 700).is_none());
     assert_eq!(opener.1.load(Ordering::Relaxed), 2);
 }
+
+/// Evicting a pack from the pool expires the weak handle; reopening refreshes it so subsequent
+/// reads hit the new weak handle without reopening again.
+#[test]
+fn handles_refresh_evicted() {
+    use crate::index::delta::{DeltaOptions, encode_slots};
+    use crate::index::placement::Slot;
+    use std::sync::Mutex;
+
+    struct EvictablePacks {
+        bytes: Vec<u8>,
+        pool: Mutex<Option<Arc<ClusterSequence>>>,
+        opens: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PackOpener for EvictablePacks {
+        fn open_pack(&self, _cluster: u32) -> Result<Arc<ClusterSequence>, IndexError> {
+            self.opens.fetch_add(1, Ordering::Relaxed);
+            let mut slot = self.pool.lock().unwrap();
+            if let Some(pack) = slot.as_ref() {
+                return Ok(pack.clone());
+            }
+            let pack = Arc::new(ClusterSequence::open(Arc::new(self.bytes.clone()))?);
+            *slot = Some(pack.clone());
+            Ok(pack)
+        }
+
+        fn open_already(&self, _cluster: u32) -> Option<Arc<ClusterSequence>> {
+            self.pool.lock().unwrap().clone()
+        }
+    }
+
+    let mut random = rng(0x5a7f);
+    let rep = random_bases(&mut random, 1_500);
+    let other = random_bases(&mut random, 1_500);
+    let seeder = crate::seeds::Seeder::new(crate::seeds::SeedScheme::default()).unwrap();
+    let encoded = encode_slots(
+        &rep,
+        &[other.as_slice()][..],
+        &seeder,
+        &DeltaOptions::default(),
+    )
+    .unwrap();
+    let opener = Arc::new(EvictablePacks {
+        bytes: encoded.bytes,
+        pool: Mutex::new(None),
+        opens: Default::default(),
+    });
+    let lengths = [1_500, 1_500];
+    let placed = [
+        Some(Slot { pack: 0, slot: 0 }),
+        Some(Slot { pack: 0, slot: 1 }),
+    ];
+    let table = ContigTable::new(lengths, Vec::new());
+    let map = Placement::encode(&lengths, &placed).unwrap();
+    let sample = MixedSample {
+        local_bases: 0,
+        placement: Arc::new(Placement::decode(map, &table, 0, 1).unwrap()),
+        packs: vec![0],
+        opener: opener.clone(),
+        held: Default::default(),
+    };
+    let first_id = sample.slot_of(0, 1_500).unwrap().unwrap().0.id();
+    assert_eq!(opener.opens.load(Ordering::Relaxed), 1);
+    assert_eq!(sample.slot_of(1, 1_500).unwrap().unwrap().0.id(), first_id);
+    assert_eq!(opener.opens.load(Ordering::Relaxed), 1);
+    // Evict from the pool so the cached Weak expires.
+    *opener.pool.lock().unwrap() = None;
+    let second_id = sample.slot_of(0, 1_500).unwrap().unwrap().0.id();
+    assert_ne!(second_id, first_id);
+    assert_eq!(opener.opens.load(Ordering::Relaxed), 2);
+    // Subsequent lookups hit the refreshed weak handle without calling open_pack.
+    for _ in 0..4 {
+        assert_eq!(sample.slot_of(1, 1_500).unwrap().unwrap().0.id(), second_id);
+    }
+    assert_eq!(opener.opens.load(Ordering::Relaxed), 2);
+}
+
+/// Oversized name blocks exceeding one shard of the name cache are skipped instead of admitted.
+#[test]
+fn name_shard_cap() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("big_names.packed");
+    let contigs: Vec<(Vec<u8>, Vec<u8>)> = (0..256)
+        .map(|i| {
+            (
+                format!("{}_{i}", "x".repeat(1_000)).into_bytes(),
+                b"ACGT".to_vec(),
+            )
+        })
+        .collect();
+    let table = write(&path, &contigs);
+    let mut packed = open(&path, &table);
+    // 5 MiB total -> 1 MiB name cache across 8 shards -> 128 KiB per shard < ~256 KiB block.
+    let cache = Arc::new(Blocks::new(5 << 20));
+    assert_eq!(cache.name_shards, 8);
+    packed.cache = Some((Arc::downgrade(&cache), 1, 1));
+    assert_eq!(packed.contig_name(0).unwrap(), contigs[0].0);
+    assert_eq!(cache.names.usage(), 0);
+}
