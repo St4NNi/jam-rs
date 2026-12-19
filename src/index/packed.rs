@@ -15,7 +15,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 
 const MAGIC: [u8; 16] = *b"jam-rs 2bit seq\0";
 const VERSION: u32 = 1;
@@ -428,8 +428,36 @@ pub(crate) struct MixedSample {
     pub(super) placement: Arc<Placement>,
     pub(super) packs: Vec<u32>,
     pub(super) opener: Arc<dyn PackOpener>,
-    /// The last pack this sample touched, so sequential contigs reuse it without pinning all packs.
-    pub(super) held: std::sync::Mutex<Option<(u32, Arc<ClusterSequence>)>>,
+    /// The packs this sample opened, held weakly so that none is pinned.
+    pub(super) held: PackHandles,
+}
+
+/// Weak handles to the packs of a sample by their place in its list, made on first use. Threads
+/// that read contigs of one sample find an open pack again without a lock or a pool lookup.
+#[derive(Default)]
+pub(crate) struct PackHandles(OnceLock<Box<[OnceLock<Weak<ClusterSequence>>]>>);
+
+impl PackHandles {
+    /// Pack `index` of `count` if a reader or the pool still holds it, else the pack that `open`
+    /// gives, which the handle keeps once.
+    fn pack<E>(
+        &self,
+        (index, count): (usize, usize),
+        open: impl FnOnce() -> Result<Option<Arc<ClusterSequence>>, E>,
+    ) -> Result<Option<Arc<ClusterSequence>>, E> {
+        let handles = self
+            .0
+            .get_or_init(|| (0..count).map(|_| OnceLock::new()).collect());
+        let handle = handles.get(index);
+        if let Some(pack) = handle.and_then(OnceLock::get).and_then(Weak::upgrade) {
+            return Ok(Some(pack));
+        }
+        let pack = open()?;
+        if let (Some(handle), Some(pack)) = (handle, &pack) {
+            let _ = handle.set(Arc::downgrade(pack));
+        }
+        Ok(pack)
+    }
 }
 
 impl MixedSample {
@@ -443,19 +471,11 @@ impl MixedSample {
             return Ok(None);
         };
         let wrong = || IndexError::format("mixed sample slot");
-        let cluster = *self.packs.get(slot.pack as usize).ok_or_else(wrong)?;
-        let held = crate::storage::lock(&self.held)
-            .as_ref()
-            .filter(|(id, _)| *id == cluster)
-            .map(|(_, pack)| pack.clone());
-        let pack = match held {
-            Some(pack) => pack,
-            None => {
-                let pack = self.opener.open_pack(cluster)?;
-                *crate::storage::lock(&self.held) = Some((cluster, pack.clone()));
-                pack
-            }
-        };
+        let index = slot.pack as usize;
+        let cluster = *self.packs.get(index).ok_or_else(wrong)?;
+        let count = self.packs.len();
+        let opened = (self.held).pack((index, count), || self.opener.open_pack(cluster).map(Some));
+        let pack = opened?.ok_or_else(wrong)?;
         let slot = slot.slot as usize;
         if !pack.slot_pack() || slot >= pack.entry_count() || pack.slot_len(slot)? != length {
             return Err(wrong());
@@ -467,12 +487,12 @@ impl MixedSample {
     /// `None` otherwise, or when the slot does not match.
     fn open_slot(&self, contig: usize, length: u64) -> Option<(Arc<ClusterSequence>, usize)> {
         let slot = self.placement.slot(contig)?;
-        let cluster = *self.packs.get(slot.pack as usize)?;
-        let held = crate::storage::lock(&self.held)
-            .as_ref()
-            .filter(|(id, _)| *id == cluster)
-            .map(|(_, pack)| pack.clone());
-        let pack = held.or_else(|| self.opener.open_already(cluster))?;
+        let index = slot.pack as usize;
+        let cluster = *self.packs.get(index)?;
+        let already = || Ok::<_, ()>(self.opener.open_already(cluster));
+        let pack = (self.held)
+            .pack((index, self.packs.len()), already)
+            .ok()??;
         let slot = slot.slot as usize;
         let fits = pack.slot_pack() && slot < pack.entry_count();
         (fits && pack.slot_len(slot).ok() == Some(length)).then_some((pack, slot))
@@ -1223,16 +1243,53 @@ impl PackedSequence {
         range: Range<u64>,
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
-        let contig_range = self.contig_range(contig)?;
-        if range.start > range.end || range.end > contig_range.end - contig_range.start {
+        let bounds = self.contig_range(contig)?;
+        if range.start > range.end || range.end > bounds.end - bounds.start {
             return Err(IndexError::Input(format!(
                 "bases {range:?} lie outside contig {contig}"
             )));
         }
-        self.read_bases(
-            contig_range.start + range.start..contig_range.start + range.end,
-            out,
-        )
+        let absolute = bounds.start + range.start..bounds.start + range.end;
+        let Some(mixed) = self.mixed.as_ref().filter(|_| self.cluster.is_none()) else {
+            return self.read_bases(absolute, out);
+        };
+        // One contig of a mixed sample reads its slot or its frames straight into `out`.
+        out.clear();
+        self.check_header()?;
+        self.read_contig(mixed, contig, bounds.end - bounds.start, range, out)?;
+        self.overlay_runs(absolute, out);
+        Ok(())
+    }
+
+    /// Replaces `out` with the clean bases `inner` (contig coordinates) of `contig` of a mixed
+    /// sample, which holds `length` bases: from its slot, or from its own frames.
+    fn read_contig(
+        &self,
+        mixed: &MixedSample,
+        contig: usize,
+        length: u64,
+        inner: Range<u64>,
+        out: &mut Vec<u8>,
+    ) -> Result<(), IndexError> {
+        if let Some((pack, slot)) = mixed.slot_of(contig, length)? {
+            return pack.read_slot(slot, inner, out);
+        }
+        let start = mixed.placement.local_start(&self.table, contig)?;
+        self.read_frames(start + inner.start..start + inner.end, out)?;
+        if out.len() as u64 != inner.end - inner.start {
+            return Err(IndexError::format("mixed sample bases"));
+        }
+        Ok(())
+    }
+
+    /// Writes the runs of other bytes that overlap bases `range` (entry coordinates) over `out`,
+    /// which holds the clean bases of the range.
+    fn overlay_runs(&self, range: Range<u64>, out: &mut [u8]) {
+        for run in self.table.runs_in(range.clone()) {
+            let from = run.start.max(range.start) - range.start;
+            let to = (run.start + u64::from(run.length)).min(range.end) - range.start;
+            out[from as usize..to as usize].fill(run.byte);
+        }
     }
 
     /// Replaces `out` with bases `range` in entry coordinates. Every block read is checked
@@ -1252,11 +1309,7 @@ impl PackedSequence {
             Some(mixed) => self.read_mixed(mixed, range.clone(), out)?,
             None => self.read_frames(range.clone(), out)?,
         }
-        for run in self.table.runs_in(range.clone()) {
-            let from = run.start.max(range.start) - range.start;
-            let to = (run.start + u64::from(run.length)).min(range.end) - range.start;
-            out[from as usize..to as usize].fill(run.byte);
-        }
+        self.overlay_runs(range, out);
         Ok(())
     }
 

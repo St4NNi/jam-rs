@@ -1006,3 +1006,69 @@ fn views_skip_clusters() {
         );
     }
 }
+
+/// Opens each slot pack it is asked for, counting the opens.
+struct CountedPacks(Vec<Arc<ClusterSequence>>, std::sync::atomic::AtomicUsize);
+
+impl PackOpener for CountedPacks {
+    fn open_pack(&self, cluster: u32) -> Result<Arc<ClusterSequence>, IndexError> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        Ok(self.0[cluster as usize].clone())
+    }
+
+    fn open_already(&self, cluster: u32) -> Option<Arc<ClusterSequence>> {
+        self.0.get(cluster as usize).cloned()
+    }
+}
+
+/// Threads that find the slots of contigs in two packs, in turn, open each pack once; the slots
+/// match the placement map and a contig of the own frames has none.
+#[test]
+fn sample_packs_once() {
+    use crate::index::delta::{DeltaOptions, encode_slots};
+    use crate::index::placement::Slot;
+    let mut random = rng(0x5a7e);
+    let slots: Vec<Vec<Vec<u8>>> = (0..2)
+        .map(|_| (0..2).map(|_| random_bases(&mut random, 1_500)).collect())
+        .collect();
+    let seeder = crate::seeds::Seeder::new(crate::seeds::SeedScheme::default()).unwrap();
+    let packs: Vec<Arc<ClusterSequence>> = (slots.iter())
+        .map(|pack| {
+            let others = [&pack[1][..]];
+            let options = DeltaOptions::default();
+            let encoded = encode_slots(&pack[0], &others[..], &seeder, &options).unwrap();
+            Arc::new(ClusterSequence::open(Arc::new(encoded.bytes)).unwrap())
+        })
+        .collect();
+    // Contigs 0 to 3 alternate between the packs; contig 4 lies in the own frames.
+    let placed = [(0, 1), (1, 0), (0, 0), (1, 1)].map(|(pack, slot)| Some(Slot { pack, slot }));
+    let placed: Vec<Option<Slot>> = placed.into_iter().chain([None]).collect();
+    let lengths = [1_500, 1_500, 1_500, 1_500, 700];
+    let table = ContigTable::new(lengths, Vec::new());
+    let map = Placement::encode(&lengths, &placed).unwrap();
+    let opener = Arc::new(CountedPacks(packs, Default::default()));
+    let sample = MixedSample {
+        local_bases: 700,
+        placement: Arc::new(Placement::decode(map, &table, 700, 2).unwrap()),
+        packs: vec![0, 1],
+        opener: opener.clone(),
+        held: Default::default(),
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..8 {
+                    for (contig, place) in placed.iter().enumerate() {
+                        let found = sample.slot_of(contig, lengths[contig]).unwrap();
+                        let found = found.map(|(pack, slot)| (pack.id(), slot as u32));
+                        let wanted = place.map(|at| (opener.0[at.pack as usize].id(), at.slot));
+                        assert_eq!(found, wanted, "contig {contig}");
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(opener.1.load(Ordering::Relaxed), 2);
+    assert!(sample.open_slot(0, 1_500).is_some() && sample.open_slot(4, 700).is_none());
+    assert_eq!(opener.1.load(Ordering::Relaxed), 2);
+}
