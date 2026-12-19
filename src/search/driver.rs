@@ -1426,6 +1426,7 @@ impl<'a> Searcher<'a> {
                     }
                     let finish = |index: usize,
                                   backlog: usize,
+                                  parallel: bool,
                                   possible: &PossibleEntry,
                                   worker: &mut Worker| {
                         let hits = match &locations {
@@ -1440,7 +1441,14 @@ impl<'a> Searcher<'a> {
                             ),
                         };
                         let backlog = backlog + (candidates.len() - end);
-                        self.finish_entry(possible, hits, backlog, slice_locate, request, worker)
+                        self.finish_entry(
+                            possible,
+                            hits,
+                            (backlog, parallel),
+                            slice_locate,
+                            request,
+                            worker,
+                        )
                     };
                     let prefetch = |taken| {
                         if offset + taken == hint_at && (offset == 0 || taken > 0) {
@@ -1545,11 +1553,12 @@ impl<'a> Searcher<'a> {
             }
             return;
         };
+        let parallel = deferred.len() < rayon::current_num_threads();
         let ends: Vec<WorkerEnd> = (deferred.into_par_iter())
             .map(|(located, packed)| {
                 let mut worker = Worker::default();
                 let entry = located.entry;
-                let waited = (lazy, reuse);
+                let waited = (lazy, reuse, parallel);
                 let result = self.align_waited(located, packed, request, waited, &mut worker);
                 if let Err(Halt { stage, .. }) = &result {
                     let unfinished = EntryEvent::Unfinished {
@@ -1578,7 +1587,7 @@ impl<'a> Searcher<'a> {
         located: LocatedEntry,
         packed: PackedSequence,
         request: &Request<'_>,
-        (lazy, reuse): (LazyPrepared<'_>, &ExactReuse),
+        (lazy, reuse, parallel): (LazyPrepared<'_>, &ExactReuse, bool),
         worker: &mut Worker,
     ) -> Result<(), Halt> {
         let halt = |error: SearchError| Halt {
@@ -1588,7 +1597,15 @@ impl<'a> Searcher<'a> {
         (request.control.check()).map_err(|stopped| halt(SearchError::Stopped(stopped)))?;
         let prepared = lazy.get().map_err(|error| halt(error.into()))?;
         let started = Instant::now();
-        let last = self.align_reused(prepared, &packed, &located, request, worker, reuse, false);
+        let last = self.align_reused(
+            prepared,
+            &packed,
+            &located,
+            request,
+            worker,
+            reuse,
+            (false, parallel),
+        );
         let last = match last.map_err(halt)? {
             Some(last) => last,
             None => {
@@ -1853,7 +1870,7 @@ impl<'a> Searcher<'a> {
         &self,
         possible: &PossibleEntry,
         locations: Hits<'_>,
-        backlog: usize,
+        (backlog, parallel): (usize, bool),
         locate: &LocateRequest<'_>,
         request: &Request<'_>,
         worker: &mut Worker,
@@ -1925,7 +1942,15 @@ impl<'a> Searcher<'a> {
                 // Short queries align a busy contig outright instead of deferring whole entries.
                 let bases = self.claims_bases(located.entry, reuse);
                 let defer = request.deferred.is_some() && bases && !reuse.is_selective();
-                self.align_reused(prepared, &packed, &located, request, worker, reuse, defer)
+                self.align_reused(
+                    prepared,
+                    &packed,
+                    &located,
+                    request,
+                    worker,
+                    reuse,
+                    (defer, parallel),
+                )
             }
             None => self
                 .align(prepared, &packed, &located, request, worker, None)
@@ -1996,7 +2021,7 @@ impl<'a> Searcher<'a> {
         request: &Request<'_>,
         worker: &mut Worker,
         reuse: &ExactReuse,
-        defer: bool,
+        (defer, parallel): (bool, bool),
     ) -> Result<Option<Concluded>, SearchError> {
         let entry = EntryRequest {
             packed,
@@ -2008,7 +2033,7 @@ impl<'a> Searcher<'a> {
             control: request.control,
         };
         let bases = self.claims_bases(located.entry, reuse);
-        match align_shared_entry(&entry, request.cache, reuse, (defer, bases)) {
+        match align_shared_entry(&entry, request.cache, reuse, (defer, bases, parallel)) {
             Ok(None) => Ok(None),
             Ok(Some(aligned)) => {
                 (self.conclude(Ok(aligned), packed, located, request, worker)).map(Some)
@@ -2395,7 +2420,7 @@ impl<'a> EntryQueue<'a> {
         summary: &mut SearchSummary,
     ) -> bool
     where
-        F: Fn(usize, usize, &PossibleEntry, &mut Worker) -> Result<(), Halt> + Sync,
+        F: Fn(usize, usize, bool, &PossibleEntry, &mut Worker) -> Result<(), Halt> + Sync,
         P: Fn(usize) + Sync,
     {
         prefetch(0);
@@ -2422,14 +2447,15 @@ impl<'a> EntryQueue<'a> {
         summary: &mut SearchSummary,
     ) -> bool
     where
-        F: Fn(usize, usize, &PossibleEntry, &mut Worker) -> Result<(), Halt> + Sync,
+        F: Fn(usize, usize, bool, &PossibleEntry, &mut Worker) -> Result<(), Halt> + Sync,
         P: Fn(usize) + Sync,
     {
         self.next.store(start, Ordering::Relaxed);
-        let workers = rayon::current_num_threads().min(end.saturating_sub(start));
+        let threads = rayon::current_num_threads();
+        let workers = threads.min(end.saturating_sub(start));
         let ends: Vec<WorkerEnd> = (0..workers)
             .into_par_iter()
-            .map(|_| self.work_on(end, finish, prefetch))
+            .map(|_| self.work_on(end, threads, finish, prefetch))
             .collect();
         let mut resource_incomplete = false;
         for end in ends {
@@ -2445,9 +2471,9 @@ impl<'a> EntryQueue<'a> {
         resource_incomplete
     }
 
-    fn work_on<F, P>(&self, end: usize, finish: &F, prefetch: &P) -> WorkerEnd
+    fn work_on<F, P>(&self, end: usize, threads: usize, finish: &F, prefetch: &P) -> WorkerEnd
     where
-        F: Fn(usize, usize, &PossibleEntry, &mut Worker) -> Result<(), Halt>,
+        F: Fn(usize, usize, bool, &PossibleEntry, &mut Worker) -> Result<(), Halt>,
         P: Fn(usize),
     {
         let mut worker = Worker::default();
@@ -2458,12 +2484,14 @@ impl<'a> EntryQueue<'a> {
             }
             prefetch(index + 1);
             let backlog = self.candidates.len().saturating_sub(index + 1);
+            // Skip nested per-contig Rayon splits while outer entries saturate all threads.
+            let parallel = end.saturating_sub(index + 1) < threads;
             let result = match self.control.check() {
                 Err(stopped) => Err(Halt {
                     stage: SearchStage::Locate,
                     error: SearchError::Stopped(stopped),
                 }),
-                Ok(()) => finish(index, backlog, possible, &mut worker),
+                Ok(()) => finish(index, backlog, parallel, possible, &mut worker),
             };
             if let Err(Halt { stage, error }) = result {
                 self.halted.store(true, Ordering::Relaxed);
