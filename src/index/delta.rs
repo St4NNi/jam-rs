@@ -577,6 +577,9 @@ pub(crate) struct ClusterSequence {
     flights: Mutex<FastMap<Block, Flight>>,
 }
 
+/// Global literal spans between cumulative pool-offset checkpoints (0.5 B/span overhead).
+const SPAN_BLOCK: usize = 16;
+
 /// Entry or slot base counts, stored as `u32` whenever all entries fit below 4 Gbp.
 enum Lengths {
     Small(Vec<u32>),
@@ -727,25 +730,178 @@ impl RepRanges {
     }
 }
 
+/// Contiguous stored byte ranges of pooled literal tiles, as cumulative `u32` ends when small.
+enum TileRanges {
+    Small { base: u64, ends: Vec<u32> },
+    Large(Vec<Range<u64>>),
+}
+
+impl TileRanges {
+    fn empty() -> Self {
+        Self::Small {
+            base: 0,
+            ends: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Small { ends, .. } => ends.len(),
+            Self::Large(ranges) => ranges.len(),
+        }
+    }
+
+    fn get(&self, at: usize) -> Range<u64> {
+        match self {
+            Self::Small { base, ends } => {
+                let start = if at == 0 { 0 } else { u64::from(ends[at - 1]) };
+                *base + start..*base + u64::from(ends[at])
+            }
+            Self::Large(ranges) => ranges[at].clone(),
+        }
+    }
+
+    fn shrink(&mut self) {
+        match self {
+            Self::Small { ends, .. } => ends.shrink_to_fit(),
+            Self::Large(ranges) => ranges.shrink_to_fit(),
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Small { ends, .. } => capacity_bytes(ends),
+            Self::Large(ranges) => capacity_bytes(ranges),
+        }
+    }
+}
+
+/// Entry-local literal `(start, length)` spans, stored as `u32` pairs when all fit below 4 Gbp.
+enum LiteralSpans {
+    Small(Vec<(u32, u32)>),
+    Large(Vec<(u64, u64)>),
+}
+
+impl LiteralSpans {
+    fn push(&mut self, start: u64, length: u64) {
+        match self {
+            Self::Small(items) => match (u32::try_from(start), u32::try_from(length)) {
+                (Ok(s), Ok(l)) => items.push((s, l)),
+                _ => {
+                    let mut wide = Vec::with_capacity(items.capacity().max(items.len() + 1));
+                    wide.extend(items.iter().map(|&(s, l)| (u64::from(s), u64::from(l))));
+                    wide.push((start, length));
+                    *self = Self::Large(wide);
+                }
+            },
+            Self::Large(items) => items.push((start, length)),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(items) => items.len(),
+            Self::Large(items) => items.len(),
+        }
+    }
+
+    fn slice(&self, range: Range<usize>) -> SpanSlice<'_> {
+        match self {
+            Self::Small(items) => SpanSlice::Small(&items[range]),
+            Self::Large(items) => SpanSlice::Large(&items[range]),
+        }
+    }
+
+    fn sum_lengths(&self, range: Range<usize>) -> u64 {
+        match self {
+            Self::Small(items) => items[range].iter().map(|&(_, len)| u64::from(len)).sum(),
+            Self::Large(items) => items[range].iter().map(|&(_, len)| len).sum(),
+        }
+    }
+
+    fn shrink(&mut self) {
+        match self {
+            Self::Small(items) => items.shrink_to_fit(),
+            Self::Large(items) => items.shrink_to_fit(),
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Small(items) => capacity_bytes(items),
+            Self::Large(items) => capacity_bytes(items),
+        }
+    }
+}
+
+/// Borrowed slice of one entry's literal `(start, length)` spans.
+#[derive(Clone, Copy)]
+enum SpanSlice<'a> {
+    Small(&'a [(u32, u32)]),
+    Large(&'a [(u64, u64)]),
+}
+
+impl SpanSlice<'_> {
+    fn len(self) -> usize {
+        match self {
+            Self::Small(items) => items.len(),
+            Self::Large(items) => items.len(),
+        }
+    }
+
+    fn at(self, at: usize) -> (u64, u64) {
+        match self {
+            Self::Small(items) => {
+                let (s, l) = items[at];
+                (u64::from(s), u64::from(l))
+            }
+            Self::Large(items) => items[at],
+        }
+    }
+
+    fn get(self, at: usize) -> Option<(u64, u64)> {
+        match self {
+            Self::Small(items) => items.get(at).map(|&(s, l)| (u64::from(s), u64::from(l))),
+            Self::Large(items) => items.get(at).copied(),
+        }
+    }
+
+    fn last(self) -> Option<(u64, u64)> {
+        self.len().checked_sub(1).map(|at| self.at(at))
+    }
+
+    /// Index of the first span ending strictly after `pos`.
+    fn first_after(self, pos: u64) -> usize {
+        match self {
+            Self::Small(items) => {
+                items.partition_point(|&(start, len)| u64::from(start) + u64::from(len) <= pos)
+            }
+            Self::Large(items) => items.partition_point(|&(start, len)| start + len <= pos),
+        }
+    }
+}
+
 /// Flat CSR storage of every entry's literal spans backed by pack-wide pooled literal tiles.
 struct LiteralTable {
-    tiles: Vec<Range<u64>>,
+    tiles: TileRanges,
     total_bases: u64,
-    span_rows: Vec<u32>,
-    spans: Vec<(u64, u64)>,
-    starts: Vec<u64>,
+    span_rows: CompactU32,
+    spans: LiteralSpans,
+    /// Cumulative literal pool offset every `SPAN_BLOCK` global spans.
+    checkpoints: Vec<u64>,
 }
 
 impl LiteralTable {
     fn with_entries(entries: usize) -> Self {
-        let mut span_rows = Vec::with_capacity(entries + 1);
+        let mut span_rows = CompactU32::with_capacity(entries + 1);
         span_rows.push(0);
         Self {
-            tiles: Vec::new(),
+            tiles: TileRanges::empty(),
             total_bases: 0,
             span_rows,
-            spans: Vec::new(),
-            starts: Vec::new(),
+            spans: LiteralSpans::Small(Vec::new()),
+            checkpoints: Vec::new(),
         }
     }
 
@@ -758,8 +914,10 @@ impl LiteralTable {
                 return Err(layout_wrong());
             }
             end = start.checked_add(length).ok_or_else(layout_wrong)?;
-            self.spans.push((start, length));
-            self.starts.push(self.total_bases);
+            if self.spans.len().is_multiple_of(SPAN_BLOCK) {
+                self.checkpoints.push(self.total_bases);
+            }
+            self.spans.push(start, length);
             self.total_bases = self
                 .total_bases
                 .checked_add(length)
@@ -771,50 +929,68 @@ impl LiteralTable {
     }
 
     /// Validates and places the pooled literal tiles after all reference tiles and slices.
-    fn place_tiles(
-        &mut self,
-        sizes: &[u32],
-        tile: u64,
-        take: &mut impl FnMut(u32) -> Range<u64>,
-    ) -> Result<(), IndexError> {
+    fn place_tiles(&mut self, sizes: &[u32], tile: u64, at: &mut u64) -> Result<(), IndexError> {
         if sizes.len() as u64 != self.total_bases.div_ceil(tile) || sizes.contains(&0) {
             return Err(layout_wrong());
         }
-        self.tiles.reserve_exact(sizes.len());
-        for &bytes in sizes {
-            self.tiles.push(take(bytes));
+        let base = *at;
+        let total = sizes
+            .iter()
+            .try_fold(0u64, |acc, &bytes| acc.checked_add(u64::from(bytes)))
+            .ok_or_else(layout_wrong)?;
+        *at = base.checked_add(total).ok_or_else(layout_wrong)?;
+        if total <= u64::from(u32::MAX) {
+            let mut ends = Vec::with_capacity(sizes.len());
+            let mut acc = 0u32;
+            for &bytes in sizes {
+                acc += bytes;
+                ends.push(acc);
+            }
+            self.tiles = TileRanges::Small { base, ends };
+        } else {
+            let mut ranges = Vec::with_capacity(sizes.len());
+            let mut cursor = base;
+            for &bytes in sizes {
+                let end = cursor + u64::from(bytes);
+                ranges.push(cursor..end);
+                cursor = end;
+            }
+            self.tiles = TileRanges::Large(ranges);
         }
         Ok(())
     }
 
-    fn spans_of(&self, entry: usize) -> &[(u64, u64)] {
+    fn spans_of(&self, entry: usize) -> SpanSlice<'_> {
         let (a, b) = (
-            self.span_rows[entry] as usize,
-            self.span_rows[entry + 1] as usize,
+            self.span_rows.at(entry) as usize,
+            self.span_rows.at(entry + 1) as usize,
         );
-        &self.spans[a..b]
+        self.spans.slice(a..b)
     }
 
-    fn starts_of(&self, entry: usize) -> &[u64] {
-        let (a, b) = (
-            self.span_rows[entry] as usize,
-            self.span_rows[entry + 1] as usize,
-        );
-        &self.starts[a..b]
+    /// Pool base offset of the `at`-th literal span of `entry` via checkpoints (<= 15 adds).
+    fn pool_start(&self, entry: usize, at: usize) -> u64 {
+        let idx = self.span_rows.at(entry) as usize + at;
+        let block = idx / SPAN_BLOCK;
+        self.checkpoints[block] + self.spans.sum_lengths(block * SPAN_BLOCK..idx)
+    }
+
+    fn tile_range(&self, at: usize) -> Range<u64> {
+        self.tiles.get(at)
     }
 
     fn shrink(&mut self) {
-        self.tiles.shrink_to_fit();
-        self.span_rows.shrink_to_fit();
-        self.spans.shrink_to_fit();
-        self.starts.shrink_to_fit();
+        self.tiles.shrink();
+        self.span_rows.shrink();
+        self.spans.shrink();
+        self.checkpoints.shrink_to_fit();
     }
 
     fn resident_bytes(&self) -> usize {
-        capacity_bytes(&self.tiles)
-            + capacity_bytes(&self.span_rows)
-            + capacity_bytes(&self.spans)
-            + capacity_bytes(&self.starts)
+        self.tiles.resident_bytes()
+            + self.span_rows.resident_bytes()
+            + self.spans.resident_bytes()
+            + capacity_bytes(&self.checkpoints)
     }
 }
 
@@ -1059,7 +1235,7 @@ impl ClusterSequence {
             index.push(&mut values, tiles as u64)?;
             literals.push(&mut values)?;
         }
-        literals.place_tiles(&literal_tiles, tile, &mut take)?;
+        literals.place_tiles(&literal_tiles, tile, &mut at)?;
         let (mut tables, mut names) = (Vec::new(), Vec::new());
         let mut orders = Vec::new();
         let mut lengths = match values.short()? {
@@ -1102,7 +1278,7 @@ impl ClusterSequence {
             };
             // Literal spans ascend, so the last one ends furthest.
             let end =
-                (literals.spans_of(entry).last()).map_or(0, |&(start, length)| start + length);
+                (literals.spans_of(entry).last()).map_or(0, |(start, length)| start + length);
             if index.rows(entry) != rows || end > bases || (entry == 0 && end > 0) {
                 return Err(wrong());
             }
@@ -1492,10 +1668,10 @@ impl ClusterSequence {
             }));
         }
         let literals = self.literals.spans_of(slot);
-        let first = literals.partition_point(|&(start, length)| start + length <= range.start);
+        let first = literals.first_after(range.start);
         if literals
             .get(first)
-            .is_some_and(|&(start, _)| start < range.end)
+            .is_some_and(|(start, _)| start < range.end)
         {
             return Ok(None);
         }
@@ -1677,28 +1853,34 @@ impl ClusterSequence {
     /// Whether one literal span of an entry holds all of `range`.
     fn literal_holds(&self, entry: usize, range: &Range<u64>) -> bool {
         let spans = self.literals.spans_of(entry);
-        let at = spans.partition_point(|&(start, length)| start + length <= range.start);
-        (spans.get(at))
-            .is_some_and(|&(start, length)| start <= range.start && range.end <= start + length)
+        let at = spans.first_after(range.start);
+        spans
+            .get(at)
+            .is_some_and(|(start, length)| start <= range.start && range.end <= start + length)
     }
 
     /// Literal tiles of the literal spans of an entry that overlap `range`.
     fn literal_tiles(&self, entry: usize, range: &Range<u64>) -> Vec<usize> {
         let spans = self.literals.spans_of(entry);
-        let starts = self.literals.starts_of(entry);
-        let first = spans.partition_point(|&(start, length)| start + length <= range.start);
+        let first = spans.first_after(range.start);
         let mut tiles = Vec::new();
-        for (at, &(start, length)) in spans.iter().enumerate().skip(first) {
+        if first >= spans.len() {
+            return tiles;
+        }
+        let mut pool_pos = self.literals.pool_start(entry, first);
+        for at in first..spans.len() {
+            let (start, length) = spans.at(at);
             if start >= range.end {
                 break;
             }
-            let from = starts[at] + range.start.max(start) - start;
-            let to = starts[at] + range.end.min(start + length) - start;
+            let from = pool_pos + range.start.max(start) - start;
+            let to = pool_pos + range.end.min(start + length) - start;
             for tile in from / self.tile..=(to - 1) / self.tile {
                 if tiles.last() != Some(&(tile as usize)) {
                     tiles.push(tile as usize);
                 }
             }
+            pool_pos += length;
         }
         tiles
     }
@@ -1711,7 +1893,7 @@ impl ClusterSequence {
             Block::Slice(t, group) => {
                 (self.slices.find(t, group)).map_or(0..0, |at| self.slices.stored(at))
             }
-            Block::Literal(at) => self.literals.tiles[at].clone(),
+            Block::Literal(at) => self.literals.tile_range(at),
             Block::Whole(_) => 0..0,
         }
     }
@@ -1891,8 +2073,9 @@ impl ClusterSequence {
             }
         }
         let spans = self.literals.spans_of(entry);
-        let first = spans.partition_point(|&(start, length)| start + length <= range.start);
-        for (at, &(start, _)) in spans.iter().enumerate().skip(first) {
+        let first = spans.first_after(range.start);
+        for at in first..spans.len() {
+            let (start, _) = spans.at(at);
             if start >= range.end {
                 break;
             }
@@ -1935,9 +2118,9 @@ impl ClusterSequence {
         decoded: &[Decoded],
         out: &mut Vec<u8>,
     ) -> Result<(), IndexError> {
-        let (start, length) = self.literals.spans_of(entry)[at];
+        let (start, length) = self.literals.spans_of(entry).at(at);
         let (mut base, to) = (range.start.max(start), range.end.min(start + length));
-        let mut position = self.literals.starts_of(entry)[at] + base - start;
+        let mut position = self.literals.pool_start(entry, at) + base - start;
         while base < to {
             let tile = (position / self.tile) as usize;
             let found = blocks.binary_search(&Block::Literal(tile));

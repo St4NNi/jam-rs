@@ -892,7 +892,7 @@ fn structure_damage_refused() {
     // Extents of a reference tile and a literal tile of zero bytes, their bytes cut.
     let tile = cluster.rep_at.get(1);
     assert!(open(rewrite(&bytes, |d| d.rep_tiles[1] = 0, tile)).is_err());
-    let literal = cluster.literals.tiles[0].clone();
+    let literal = cluster.literals.tile_range(0);
     let empty = |d: &mut Directory| d.literal_tiles[0] = 0;
     assert!(open(rewrite(&bytes, empty, literal)).is_err());
     // A corrupt shared Markov model is refused on open.
@@ -1015,8 +1015,7 @@ fn resident_directory_bytes() {
             + tables
             + 4 * cluster.lengths.len()
             + 2 * (cluster.index.tiles.len() + cluster.index.bounds.len())
-            + 8 * cluster.rep_at.len()
-            + 16 * cluster.literals.spans.len()
+            + 8 * (cluster.rep_at.len() + cluster.literals.spans.len())
             + cluster.names.iter().map(Vec::len).sum::<usize>();
         let bytes = cluster.resident_bytes();
         eprintln!("{count} members: {bytes} B resident, {meta} B stored directory");
@@ -1869,11 +1868,11 @@ impl Anatomy {
             }
         }
         self.literal_tiles += cluster.literals.tiles.len() as u64;
-        self.literal_bytes += cluster
-            .literals
-            .tiles
-            .iter()
-            .map(|r| r.end - r.start)
+        self.literal_bytes += (0..cluster.literals.tiles.len())
+            .map(|t| {
+                let r = cluster.literals.tile_range(t);
+                r.end - r.start
+            })
             .sum::<u64>();
         for entry in 0..cluster.lengths.len() {
             let length = cluster.lengths.at(entry);
@@ -1881,7 +1880,9 @@ impl Anatomy {
             self.bases += length;
             let spans = cluster.literals.spans_of(entry);
             self.literal_spans += spans.len() as u64;
-            self.literal_bases += spans.iter().map(|span| span.1).sum::<u64>();
+            for at in 0..spans.len() {
+                self.literal_bases += spans.at(at).1;
+            }
         }
         events.sort_unstable();
         let (mut depth, mut at, mut lone) = (0i64, cluster.lengths.at(0), false);

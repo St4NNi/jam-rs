@@ -582,9 +582,9 @@ impl SlotPacks {
 /// Slot packs whose headers and directories one batch of reads asks for at once.
 const OPEN_BATCH: usize = 64;
 
-/// Bytes that an open slot pack takes, with some room: 4 KiB and 12 per stored byte of its
-/// directory. Packs of 64 synthetic metagenomes took 10.7 per byte; one of 157 bytes 3.4 KiB.
-const OPEN_WEIGHT: u64 = 12;
+/// Bytes that an open slot pack takes, with margin: 4 KiB and 6 per stored byte of its
+/// directory. Compact 8,192-slot metagenome packs take ~4.0-4.4 per stored byte.
+const OPEN_WEIGHT: u64 = 6;
 const OPEN_FIXED: u64 = 4 << 10;
 
 /// Opens the slot pack of `record` in its sequence file `file` as `open_slot` does; an error
