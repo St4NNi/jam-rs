@@ -10,7 +10,7 @@ use crate::index::ExactKey;
 use hashbrown::HashTable;
 use std::hash::BuildHasher;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 
 /// Shard count for `ExactReuse` tables, keeping concurrent threads off the same lock.
@@ -197,6 +197,8 @@ pub(crate) struct ExactReuse {
     classes: Box<[RwLock<ClassMap>]>,
     /// Sharded copy-key tables: equal keys hold equal bases, finding a class without reading.
     copies: Box<[RwLock<HashTable<Learned>>]>,
+    /// Whether any copy key has been learned into `copies`, skipping lock probes when empty.
+    has_copies: AtomicBool,
     /// Sharded negative cache: copied reference spans proven empty with their anchor counts.
     empties: Box<[RwLock<HashTable<EmptyEntry>>]>,
     /// Bytes of inputs, fragments, copy keys and empty proofs that the tables may hold.
@@ -261,6 +263,7 @@ impl ExactReuse {
         Self {
             classes: (0..SHARDS).map(|_| RwLock::default()).collect(),
             copies: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
+            has_copies: AtomicBool::new(false),
             empties: (0..SHARDS).map(|_| RwLock::new(HashTable::new())).collect(),
             budget,
             held: AtomicUsize::new(0),
@@ -319,14 +322,19 @@ impl ExactReuse {
         }
     }
 
-    /// Atomically reserves `bytes` within `self.budget`, returning whether they fit.
-    fn reserve(&self, bytes: usize) -> bool {
+    /// Atomically reserves `bytes` within `cap`, returning whether they fit.
+    fn reserve_within(&self, bytes: usize, cap: usize) -> bool {
         self.held
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                 let next = held.checked_add(bytes)?;
-                (next <= self.budget).then_some(next)
+                (next <= cap).then_some(next)
             })
             .is_ok()
+    }
+
+    /// Atomically reserves `bytes` within `self.budget`, returning whether they fit.
+    fn reserve(&self, bytes: usize) -> bool {
+        self.reserve_within(bytes, self.budget)
     }
 
     fn free(&self, bytes: usize) {
@@ -354,6 +362,7 @@ impl ExactReuse {
             let freed: usize = copies.into_iter().map(|item| item.copy.bytes()).sum();
             self.free(freed);
         }
+        self.has_copies.store(false, Ordering::Relaxed);
         for shard in &self.empties {
             let empties = std::mem::take(&mut *write_lock(shard));
             self.free(empties.len() * EMPTY_BYTES);
@@ -398,11 +407,14 @@ impl ExactReuse {
     /// Claims the class of `input`: its result when done, the lead when new, else nothing.
     pub(super) fn claim(&self, input: ContigInput) -> Claim<'_> {
         let key = hash_of(&input);
-        self.claim_hashed(key, Arc::new(input)).0
+        self.claim_owned(key, input).0
     }
 
     /// The input hash and the input of the class that `copy` leads to, when known.
     fn known(&self, copy: &CopyInput) -> Option<(u64, Arc<ContigInput>)> {
+        if !self.has_copies.load(Ordering::Relaxed) {
+            return None;
+        }
         let hash = hash_of(copy);
         let copies = read_lock(&self.copies[shard_of(hash)]);
         let learned = copies.find(hash, |learned| learned.copy == *copy)?;
@@ -418,7 +430,7 @@ impl ExactReuse {
     /// when `copy` has not been learned yet.
     pub(super) fn claim_known(&self, copy: &CopyInput) -> Option<Claim<'_>> {
         let (key, input) = self.known(copy)?;
-        Some(self.claim_hashed(key, input).0)
+        Some(self.claim_arc(key, input).0)
     }
 
     /// Claims as `claim` does for a contig whose windows copy a cluster reference: by its key
@@ -431,13 +443,13 @@ impl ExactReuse {
         read: impl FnOnce() -> Option<ContigInput>,
     ) -> Claim<'_> {
         if let Some((key, input)) = self.known(&copy) {
-            return self.claim_hashed(key, input).0;
+            return self.claim_arc(key, input).0;
         }
         let Some(input) = input.or_else(read) else {
             return Claim::own();
         };
         let key = hash_of(&input);
-        let (claim, class) = self.claim_hashed(key, Arc::new(input));
+        let (claim, class) = self.claim_owned(key, input);
         if let Some(class) = class {
             self.learn(copy, key, &class);
         }
@@ -455,9 +467,10 @@ impl ExactReuse {
     fn learn(&self, copy: CopyInput, key: u64, input: &Arc<ContigInput>) {
         let hash = hash_of(&copy);
         let copy_shard = &self.copies[shard_of(hash)];
-        if read_lock(copy_shard)
-            .find(hash, |learned| learned.copy == copy)
-            .is_some()
+        if self.has_copies.load(Ordering::Relaxed)
+            && read_lock(copy_shard)
+                .find(hash, |learned| learned.copy == copy)
+                .is_some()
         {
             return;
         }
@@ -483,46 +496,45 @@ impl ExactReuse {
             input: Arc::downgrade(input),
         };
         copies.insert_unique(hash, learned, |learned| learned.hash);
+        self.has_copies.store(true, Ordering::Relaxed);
         class.copies.push(hash);
     }
 
     /// Records a claim outcome in `counts` and wraps it as a `Claim`.
     fn finish_claim<'r>(
         &'r self,
-        input: Arc<ContigInput>,
+        input: Option<Arc<ContigInput>>,
         kind: ClaimKind<'r>,
         class: Option<Arc<ContigInput>>,
     ) -> (Claim<'r>, Option<Arc<ContigInput>>) {
         let slot = match kind {
-            ClaimKind::Lead(_) => 0,
-            ClaimKind::Hit(_) => 1,
-            ClaimKind::Busy => 2,
-            ClaimKind::Own => 3,
+            ClaimKind::Lead(_) => Some(0),
+            ClaimKind::Hit(_) => Some(1),
+            ClaimKind::Busy => Some(2),
+            ClaimKind::Own => Some(3),
+            ClaimKind::Proven(_) | ClaimKind::ProvenOne(_, _) => None,
         };
-        self.counts[slot].fetch_add(1, Ordering::Relaxed);
+        if let Some(slot) = slot {
+            self.counts[slot].fetch_add(1, Ordering::Relaxed);
+        }
         let claim = Claim {
-            input: Some(input),
+            input,
             kind,
             base: 0,
             empty: None,
             length: None,
             copied: Vec::new(),
-            lazy: false,
         };
         (claim, class)
     }
 
-    /// Claims the class of `input` with hash `key`, and gives the input that the class keeps.
-    /// Multi-KB input equality checks run outside the shard lock to prevent reader stalls.
-    fn claim_hashed(
+    /// Claims the class of an already-shared `input` with hash `key`, matching by pointer first.
+    fn claim_arc(
         &self,
         key: u64,
         input: Arc<ContigInput>,
     ) -> (Claim<'_>, Option<Arc<ContigInput>>) {
         let shard = &self.classes[shard_of(key)];
-        // Fast path: inspect under read lock; compare single candidate on stack without allocating.
-        let mut single: Option<(Arc<ContigInput>, Option<Arc<Reused>>)> = None;
-        let mut extra: Vec<(Arc<ContigInput>, Option<Arc<Reused>>)> = Vec::new();
         {
             let classes = read_lock(shard);
             if let Some(list) = classes.get(&key) {
@@ -533,10 +545,73 @@ impl ExactReuse {
                             None => ClaimKind::Busy,
                         };
                         let found = class.input.clone();
+                        let kept = matches!(kind, ClaimKind::Busy).then(|| input.clone());
                         drop(classes);
-                        return self.finish_claim(input, kind, Some(found));
+                        return self.finish_claim(kept, kind, Some(found));
                     }
                 }
+            }
+        }
+        self.claim_miss(key, input)
+    }
+
+    /// Claims the class of `input` with hash `key`, avoiding `Arc` allocation on hits and running
+    /// multi-KB base comparisons outside the shard lock.
+    fn claim_owned(&self, key: u64, input: ContigInput) -> (Claim<'_>, Option<Arc<ContigInput>>) {
+        let shard = &self.classes[shard_of(key)];
+        let tiny = input.copied.is_some();
+        let mut single: Option<(Arc<ContigInput>, Option<Arc<Reused>>)> = None;
+        let mut extra: Vec<(Arc<ContigInput>, Option<Arc<Reused>>)> = Vec::new();
+        {
+            let classes = read_lock(shard);
+            if let Some(list) = classes.get(&key) {
+                if tiny {
+                    for class in list {
+                        if *class.input == input {
+                            let kind = match &class.done {
+                                Some(done) => ClaimKind::Hit(done.clone()),
+                                None => ClaimKind::Busy,
+                            };
+                            let found = class.input.clone();
+                            let kept = matches!(kind, ClaimKind::Busy).then(|| found.clone());
+                            drop(classes);
+                            return self.finish_claim(kept, kind, Some(found));
+                        }
+                    }
+                } else if list.len() == 1 {
+                    single = Some((list[0].input.clone(), list[0].done.clone()));
+                } else {
+                    extra.extend(list.iter().map(|c| (c.input.clone(), c.done.clone())));
+                }
+            }
+        }
+        let mut checked: Vec<Arc<ContigInput>> = Vec::new();
+        for (cand, done) in single.into_iter().chain(extra.drain(..)) {
+            if *cand == input {
+                let kind = match done {
+                    Some(done) => ClaimKind::Hit(done),
+                    None => ClaimKind::Busy,
+                };
+                let kept = matches!(kind, ClaimKind::Busy).then(|| cand.clone());
+                return self.finish_claim(kept, kind, Some(cand));
+            }
+            checked.push(cand);
+        }
+        self.claim_insert(key, Arc::new(input), checked, extra)
+    }
+
+    /// Fallback when `claim_arc` misses the fast pointer check.
+    fn claim_miss(
+        &self,
+        key: u64,
+        input: Arc<ContigInput>,
+    ) -> (Claim<'_>, Option<Arc<ContigInput>>) {
+        let shard = &self.classes[shard_of(key)];
+        let mut single: Option<(Arc<ContigInput>, Option<Arc<Reused>>)> = None;
+        let mut extra: Vec<(Arc<ContigInput>, Option<Arc<Reused>>)> = Vec::new();
+        {
+            let classes = read_lock(shard);
+            if let Some(list) = classes.get(&key) {
                 if list.len() == 1 {
                     single = Some((list[0].input.clone(), list[0].done.clone()));
                 } else {
@@ -544,7 +619,6 @@ impl ExactReuse {
                 }
             }
         }
-        // Keep checked `Arc`s alive so pointer identity stays ABA-free until write-lock check.
         let mut checked: Vec<Arc<ContigInput>> = Vec::new();
         for (cand, done) in single.into_iter().chain(extra.drain(..)) {
             if *cand == *input {
@@ -552,11 +626,24 @@ impl ExactReuse {
                     Some(done) => ClaimKind::Hit(done),
                     None => ClaimKind::Busy,
                 };
-                return self.finish_claim(input, kind, Some(cand));
+                let kept = matches!(kind, ClaimKind::Busy).then(|| cand.clone());
+                return self.finish_claim(kept, kind, Some(cand));
             }
             checked.push(cand);
         }
-        // Miss path: acquire write lock, re-check any concurrent inserts outside the lock, insert.
+        self.claim_insert(key, input, checked, extra)
+    }
+
+    /// Miss path: acquires shard write lock, re-checks concurrent inserts outside the lock, then
+    /// inserts a new `Lead` within budget.
+    fn claim_insert(
+        &self,
+        key: u64,
+        input: Arc<ContigInput>,
+        mut checked: Vec<Arc<ContigInput>>,
+        mut extra: Vec<(Arc<ContigInput>, Option<Arc<Reused>>)>,
+    ) -> (Claim<'_>, Option<Arc<ContigInput>>) {
+        let shard = &self.classes[shard_of(key)];
         loop {
             {
                 let mut classes = write_lock(shard);
@@ -568,8 +655,9 @@ impl ExactReuse {
                                 None => ClaimKind::Busy,
                             };
                             let found = class.input.clone();
+                            let kept = matches!(kind, ClaimKind::Busy).then(|| found.clone());
                             drop(classes);
-                            return self.finish_claim(input, kind, Some(found));
+                            return self.finish_claim(kept, kind, Some(found));
                         }
                         if !checked.iter().any(|seen| Arc::ptr_eq(seen, &class.input)) {
                             extra.push((class.input.clone(), class.done.clone()));
@@ -595,7 +683,8 @@ impl ExactReuse {
                         (ClaimKind::Own, None)
                     };
                     drop(classes);
-                    return self.finish_claim(input, kind, class);
+                    let kept = (!input.bases.is_empty()).then_some(input);
+                    return self.finish_claim(kept, kind, class);
                 }
             }
             for (cand, done) in extra.drain(..) {
@@ -604,7 +693,8 @@ impl ExactReuse {
                         Some(done) => ClaimKind::Hit(done),
                         None => ClaimKind::Busy,
                     };
-                    return self.finish_claim(input, kind, Some(cand));
+                    let kept = matches!(kind, ClaimKind::Busy).then(|| cand.clone());
+                    return self.finish_claim(kept, kind, Some(cand));
                 }
                 checked.push(cand);
             }
@@ -666,8 +756,6 @@ pub(super) struct Claim<'r> {
     pub length: Option<u64>,
     /// Per-window copied reference spans for populating `ExactReuse::empties` on round 1.
     pub copied: Vec<Option<CopySpan>>,
-    /// Short-query edited cluster contig: claim by bases after `prepare` only if non-empty.
-    pub lazy: bool,
 }
 
 impl Claim<'_> {
@@ -680,15 +768,22 @@ impl Claim<'_> {
             empty: None,
             length: None,
             copied: Vec::new(),
-            lazy: false,
         }
     }
 
     /// A contig whose windows `empty` were all proven empty, with their anchors, before any
-    /// read: it aligns on its own, as fast as any reuse, and its windows are not proven again.
+    /// read: `prepare` short-circuits it without building a `ContigJob` or entering alignment.
     pub fn proven(empty: Vec<(Range<u64>, usize)>) -> Self {
         Self {
-            empty: Some(empty),
+            kind: ClaimKind::Proven(empty),
+            ..Self::own()
+        }
+    }
+
+    /// A single-window contig already proven empty, kept inline without heap allocation.
+    pub fn proven_one(range: Range<u64>, anchors: usize) -> Self {
+        Self {
+            kind: ClaimKind::ProvenOne(range, anchors),
             ..Self::own()
         }
     }
@@ -697,6 +792,10 @@ impl Claim<'_> {
 pub(super) enum ClaimKind<'r> {
     /// Another contig with this input was aligned: its result.
     Hit(Arc<Reused>),
+    /// All windows of this contig were already proven empty with their anchor counts.
+    Proven(Vec<(Range<u64>, usize)>),
+    /// A single window already proven empty with its anchor count (stack-only fast path).
+    ProvenOne(Range<u64>, usize),
     /// This contig aligns the class and gives its result to the others.
     Lead(Lead<'r>),
     /// Another contig aligns this input now; this one may wait for it.
@@ -714,17 +813,24 @@ pub(super) struct Lead<'r> {
 }
 
 impl Lead<'_> {
-    /// Keeps the result of a closed contig for its class, within the budget.
+    /// Keeps the result of a closed contig for its class, within the budget. Bases-claimed empty
+    /// contigs cap at half the budget so unique-SNP empty windows cannot starve non-empty hits.
     pub fn fill(mut self, reused: Reused) {
         let bytes = reused.bytes();
         let reuse = self.reuse;
+        let cap =
+            if reuse.is_selective() && self.input.copied.is_none() && reused.fragments.is_empty() {
+                reuse.budget / 2
+            } else {
+                reuse.budget
+            };
         let mut classes = write_lock(&reuse.classes[shard_of(self.key)]);
         let list = classes.get_mut(&self.key);
         let class = list.and_then(|list| {
             (list.iter_mut()).find(|class| Arc::ptr_eq(&class.input, &self.input))
         });
         if let Some(class) = class
-            && reuse.reserve(bytes)
+            && reuse.reserve_within(bytes, cap)
         {
             class.done = Some(Arc::new(reused));
             self.filled = true;

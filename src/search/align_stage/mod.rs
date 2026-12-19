@@ -465,13 +465,12 @@ struct Prepared {
 type ContigClaim<'r> = (Claim<'r>, Option<Prepared>);
 
 /// How a contig enters reuse: fully proven empty, by bases, by reference copy with optional bases,
-/// by copy key alone, or lazily after `prepare` (short-query edited cluster contig).
+/// or by copy key alone.
 enum ContigKey {
     Empty(Vec<(Range<u64>, usize)>),
     Bases(ContigInput),
     Copy(CopyInput, Option<ContigInput>),
     Keyed(CopyInput),
-    Lazy,
 }
 
 /// Pre-claim plan for one contig, preserving partial empty proofs and per-window copy spans.
@@ -655,6 +654,36 @@ impl EntryRequest<'_> {
                 );
                 return (Some(round), None, work, (claim, None));
             }
+            if let ClaimKind::Proven(proofs) = &claim.kind {
+                let bytes: usize = proofs
+                    .iter()
+                    .map(|(range, _)| (range.end - range.start) as usize)
+                    .sum();
+                if required.is_some() && bytes <= self.config.max_prepared_bytes {
+                    if let Err(stopped) = control.check() {
+                        return (None, Some(Err(stopped.into())), work, (claim, None));
+                    }
+                    if prepared_bytes.fetch_add(bytes, order) + bytes > KEPT_PREPARED_BYTES {
+                        prepared_bytes.fetch_sub(bytes, order);
+                    }
+                    for (range, anchors) in proofs {
+                        let _ = window::empty_window(
+                            self.packed,
+                            windows.contig,
+                            range.clone(),
+                            self.query,
+                            self.config,
+                            *anchors,
+                            &mut work,
+                        );
+                    }
+                    let empty = ContigList {
+                        fragments: Vec::new(),
+                        charges: Vec::new(),
+                    };
+                    return (None, Some(Ok(empty)), work, (claim, None));
+                }
+            }
             let mut held = None;
             let round = control
                 .check()
@@ -662,7 +691,10 @@ impl EntryRequest<'_> {
                 .and_then(|()| {
                     let mut job = self.job(windows.contig, precomputed, claim.length)?;
                     job.preread = claim.input.as_deref().map(|input| (input, claim.base));
-                    job.proven = claim.empty.as_deref();
+                    job.proven = match &claim.kind {
+                        ClaimKind::Proven(proofs) => Some(proofs.as_slice()),
+                        _ => claim.empty.as_deref(),
+                    };
                     job.empty_cache = reuse
                         .filter(|_| !claim.copied.is_empty())
                         .map(|r| (r, &claim.copied[..]));
@@ -683,32 +715,20 @@ impl EntryRequest<'_> {
                     if !keep {
                         prepared_bytes.fetch_sub(bytes, order);
                     }
+                    // Empty short-query keyed leads cached in `empties` need no `classes` slot.
                     if let (Some(reuse), Some(prepared)) = (reuse, round.prepared.as_deref())
                         && work.widenings == 0
+                        && matches!(claim.kind, ClaimKind::Lead(_))
+                        && reuse.is_selective()
+                        && !prepared.is_empty()
+                        && prepared.iter().all(RoundWindow::is_empty)
+                        && !claim.copied.is_empty()
+                        && claim
+                            .copied
+                            .iter()
+                            .all(|c| c.is_some_and(|span| reuse.empty_anchors(span).is_some()))
                     {
-                        let all_empty =
-                            !prepared.is_empty() && prepared.iter().all(RoundWindow::is_empty);
-                        // Empty short-query keyed leads cached in `empties` need no `classes` slot.
-                        if matches!(claim.kind, ClaimKind::Lead(_))
-                            && reuse.is_selective()
-                            && all_empty
-                            && !claim.copied.is_empty()
-                            && claim
-                                .copied
-                                .iter()
-                                .all(|c| c.is_some_and(|span| reuse.empty_anchors(span).is_some()))
-                        {
-                            claim.kind = ClaimKind::Own;
-                        } else if claim.lazy && !all_empty {
-                            // Claim edited cluster contigs by bases only once proven non-empty.
-                            let input = prepared_input(prepared, job.contig_length);
-                            let lazy_claim = reuse.claim(input);
-                            claim.kind = lazy_claim.kind;
-                            claim.input = lazy_claim.input;
-                            if matches!(claim.kind, ClaimKind::Hit(_)) {
-                                round.prepared = None;
-                            }
-                        }
+                        claim.kind = ClaimKind::Own;
                     }
                     if !keep {
                         round.prepared = None;
@@ -899,16 +919,11 @@ impl EntryRequest<'_> {
                 Some(ContigKey::Keyed(copy)) => reuse
                     .claim_known(&copy)
                     .unwrap_or_else(|| reuse.claim_key(copy)),
-                Some(ContigKey::Lazy) => {
-                    let mut claim = Claim::own();
-                    claim.lazy = true;
-                    claim
-                }
             };
             claim.base = plan.base;
             claim.length = plan.length;
             claim.copied = plan.copied;
-            if claim.empty.is_none() && !plan.proofs.is_empty() {
+            if !matches!(claim.kind, ClaimKind::Proven(_)) && !plan.proofs.is_empty() {
                 claim.empty = Some(plan.proofs);
             }
             claim
@@ -1015,7 +1030,6 @@ impl EntryRequest<'_> {
             (true, _, Some(key)) | (false, false, Some(key)) => {
                 Some(ContigKey::Keyed(to_copy(key, at_end)))
             }
-            (true, true, None) => Some(ContigKey::Lazy),
             (_, false, None) => None,
             (false, true, Some(key)) => {
                 let copy = to_copy(key, at_end);
@@ -1027,7 +1041,7 @@ impl EntryRequest<'_> {
                 };
                 input.map(|input| ContigKey::Copy(copy, input))
             }
-            (false, true, None) => self
+            (_, true, None) => self
                 .read_partial(contig as usize, spans, &proven, at_end)
                 .map(ContigKey::Bases),
         };
@@ -1303,34 +1317,6 @@ fn collect_proofs(spans: &[Range<u64>], proven: &[Option<usize>]) -> Vec<(Range<
         .zip(proven)
         .filter_map(|(span, anchors)| anchors.map(|count| (span.clone(), count)))
         .collect()
-}
-
-/// Builds a `ContigInput` from an already-prepared round, avoiding re-reading window bases.
-fn prepared_input(prepared: &[RoundWindow], contig_length: u64) -> ContigInput {
-    let spans: Vec<Range<u64>> = prepared.iter().map(RoundWindow::range).collect();
-    let at_end: Vec<bool> = spans.iter().map(|s| s.end == contig_length).collect();
-    let mut proven = Vec::new();
-    let mut bases = Vec::with_capacity(prepared.len());
-    for (at, window) in prepared.iter().enumerate() {
-        match window {
-            RoundWindow::Empty(_, anchors) => {
-                proven.push((at as u32, *anchors));
-                bases.push(Vec::new());
-            }
-            RoundWindow::Read(read) => {
-                bases.push(read.bases.clone());
-            }
-        }
-    }
-    let (at_start, shifted) = shift_spans(&spans);
-    ContigInput {
-        at_start,
-        spans: shifted,
-        at_end,
-        copied: None,
-        proven,
-        bases,
-    }
 }
 
 /// Shifts `spans` to start at zero and reports whether the first starts at contig base zero.

@@ -788,7 +788,7 @@ fn partial_proofs_parity() {
     // One long contig with a query copy near the end and an isolated 21-mer far upstream so the
     // contig gets two windows (one empty, one hit), plus empty bystander contigs beside it.
     let mut entries: Vec<Vec<Vec<u8>>> = Vec::new();
-    for cluster in 0..3usize {
+    for cluster in 0..4usize {
         let mut main = random_bases(&mut random, 50_000);
         main[4_000..4_021].copy_from_slice(&query[200..221]);
         main[42_000..42_000 + query.len()].copy_from_slice(&query);
@@ -820,12 +820,18 @@ fn partial_proofs_parity() {
         assert_eq!(without_times(sum_def), without_times(sum_off));
         assert_eq!(confirmed(&ev_def), entries.len());
         let counts = default.reuse_counts();
-        assert!(counts.hits >= 18, "threads={threads} {counts:?}");
+        assert_eq!(counts.leads, 8, "threads={threads} {counts:?}");
+        assert_eq!(counts.own, 0, "threads={threads} {counts:?}");
+        assert_eq!(
+            counts.hits + counts.busy,
+            32,
+            "threads={threads} {counts:?}"
+        );
         if threads == 1 {
             assert_eq!(counts.busy, 0, "{counts:?}");
-            assert!(counts.hits >= 24, "{counts:?}");
+            assert_eq!(counts.hits, 32, "{counts:?}");
         } else {
-            assert!(counts.busy <= 6, "threads={threads} {counts:?}");
+            assert!(counts.hits >= 20, "threads={threads} {counts:?}");
         }
     }
 }

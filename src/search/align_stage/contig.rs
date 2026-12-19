@@ -628,7 +628,7 @@ fn empty_cacheable(window: &RoundWindow, span: &Range<u64>, k: u64) -> bool {
         return false;
     }
     match window {
-        RoundWindow::Empty(_, _) => true,
+        RoundWindow::Empty(_) => true,
         RoundWindow::Read(read) => {
             read.chains.is_empty() && read.walks.is_empty() && read.bytes() == len as usize
         }
