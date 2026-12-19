@@ -292,25 +292,20 @@ pub(crate) struct PackPool {
 }
 
 /// The cache of a pool and the budget it was built for: foyer reports its first capacity even
-/// after a resize, so a new budget builds a new cache.
+/// after a resize, so a new budget builds a new cache. One shard holds a pack up to the whole
+/// budget; a pool keeps at most a few thousand packs, which readers look up once per sample.
 struct OpenPacks {
     cache: foyer::Cache<u64, (Arc<ClusterSequence>, usize)>,
     bytes: usize,
-    shards: usize,
 }
 
 impl OpenPacks {
     fn new(bytes: usize) -> Self {
-        let shards = if bytes >= 4 << 20 { 4 } else { 1 };
         let cache = foyer::CacheBuilder::new(bytes.max(1))
-            .with_shards(shards)
+            .with_shards(1)
             .with_weighter(|_: &u64, open: &(Arc<ClusterSequence>, usize)| open.1)
             .build();
-        Self {
-            cache,
-            bytes,
-            shards,
-        }
+        Self { cache, bytes }
     }
 }
 
@@ -334,11 +329,11 @@ impl PackPool {
         (read(&self.open).cache.get(&id)).map(|open| open.value().0.clone())
     }
 
-    /// Keeps `pack` if its `weight` fits one cache shard, unless paused; the cache would hold a
-    /// larger one anyway. A pause clears under the write lock, so it also drops this insert.
+    /// Keeps `pack` if its `weight` fits the budget, unless paused; the cache would hold a larger
+    /// one anyway. A pause clears under the write lock, so it also drops this insert.
     fn keep(&self, id: u64, pack: &Arc<ClusterSequence>, weight: usize) {
         let open = read(&self.open);
-        if weight <= open.bytes / open.shards && !self.is_paused() {
+        if weight <= open.bytes && !self.is_paused() {
             open.cache.insert(id, (pack.clone(), weight));
         }
     }
@@ -374,7 +369,6 @@ impl PackPool {
     }
 
     /// The bytes of the kept directories.
-    #[cfg(test)]
     fn usage(&self) -> usize {
         read(&self.open).cache.usage()
     }
@@ -496,9 +490,9 @@ impl SlotPacks {
         if self.pool.is_paused() {
             return;
         }
-        // Open directories take about 8 to 14 times their stored bytes; a batch fills at most
-        // half the pool, so it never evicts the packs that it opens.
-        let mut room = self.pool.bytes() / 2;
+        // A batch fills at most the room that the pool has left, so it evicts none of the packs
+        // that it opens; a pool that holds them all opens all at once.
+        let mut room = self.pool.bytes().saturating_sub(self.pool.usage());
         let mut files = BTreeMap::<usize, Vec<&PackSlot>>::new();
         for &cluster in clusters {
             let Ok(slot) = self.slot(cluster) else {
@@ -507,7 +501,9 @@ impl SlotPacks {
             if slot.is_open(&self.pool) {
                 continue;
             }
-            let weight = usize::try_from(slot.record.meta_bytes.saturating_mul(16));
+            let weight =
+                (slot.record.meta_bytes.saturating_mul(OPEN_WEIGHT)).saturating_add(OPEN_FIXED);
+            let weight = usize::try_from(weight);
             let Some(left) = weight.ok().and_then(|weight| room.checked_sub(weight)) else {
                 break;
             };
@@ -573,6 +569,11 @@ impl SlotPacks {
 
 /// Slot packs whose headers and directories one batch of reads asks for at once.
 const OPEN_BATCH: usize = 64;
+
+/// Bytes that an open slot pack takes, with some room: 4 KiB and 12 per stored byte of its
+/// directory. Packs of 64 synthetic metagenomes took 10.7 per byte; one of 157 bytes 3.4 KiB.
+const OPEN_WEIGHT: u64 = 12;
+const OPEN_FIXED: u64 = 4 << 10;
 
 /// Opens the slot pack of `record` in its sequence file `file` as `open_slot` does; an error
 /// when the manifest names a cluster that is no slot pack.
@@ -1775,6 +1776,19 @@ mod tests {
         assert_eq!(opened.load(Ordering::SeqCst), 3);
     }
 
+    /// A pool keeps a pack that weighs more than a quarter of its budget, up to all of it, so
+    /// a large cluster is not opened again for every entry.
+    #[test]
+    fn pool_keeps_large() {
+        let (file, record, _) = slot_file();
+        let pack = Arc::new(open_slot(file, &record, None, DecodedCache::shared()).unwrap());
+        let pool = PackPool::new(8 << 20);
+        pool.keep(1, &pack, 6 << 20);
+        assert!(pool.get(1).is_some_and(|kept| Arc::ptr_eq(&kept, &pack)));
+        pool.keep(2, &pack, (8 << 20) + 1);
+        assert!(pool.get(2).is_none() && pool.get(1).is_some());
+    }
+
     #[test]
     fn sparse_sequence_hints() {
         let file = crate::storage::Hinted(Default::default(), ReadCost::Request);
@@ -2407,6 +2421,37 @@ mod tests {
         });
         assert_eq!(advised.reads.load(Ordering::SeqCst), 1);
         assert!(packs.open_already(cluster).is_some());
+    }
+
+    /// A batch opens the packs that the room left in its pool holds, even past half of the pool,
+    /// and none that the room cannot hold.
+    #[test]
+    fn batch_fills_room() {
+        let directory = tempfile::tempdir().unwrap();
+        let (path, _) = mixed_shard(directory.path());
+        let shard = Shard::open(&path).unwrap();
+        let named = (shard.manifest().entries.iter()).filter_map(|e| e.mixed.as_deref());
+        let mut clusters: Vec<u32> = named.flat_map(|mixed| mixed.packs.clone()).collect();
+        clusters.sort_unstable();
+        clusters.dedup();
+        let weights: Vec<u64> = (clusters.iter())
+            .map(|&c| shard.manifest().clusters[c as usize].meta_bytes * OPEN_WEIGHT + OPEN_FIXED)
+            .collect();
+        let total = weights.iter().sum::<u64>() as usize;
+        let least = *weights.iter().min().unwrap() as usize;
+        for (bytes, opened) in [(total + total / 4, clusters.len()), (least - 1, 0)] {
+            let pool = Arc::new(PackPool::new(bytes));
+            let packs = SlotPacks::new(shard.manifest(), &shard.clusters, &pool, &shard.decoded);
+            let packs = packs.unwrap();
+            for (file, source) in packs.sources.iter().enumerate() {
+                assert!(source.set(shard.files.sequence(file).unwrap()).is_ok());
+            }
+            packs.open_batch(&clusters);
+            let open = (clusters.iter()).filter(|&&c| packs.open_already(c).is_some());
+            assert_eq!(open.count(), opened, "{bytes} of {total}");
+            let resident = (clusters.iter()).filter_map(|&c| packs.open_already(c));
+            assert!(resident.map(|pack| pack_weight(&pack)).sum::<usize>() <= bytes);
+        }
     }
 
     /// Hinting a mixed sample with a flank opens only packs whose contigs touch the core range,
