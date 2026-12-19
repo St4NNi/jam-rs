@@ -171,6 +171,7 @@ Full tables (including GTDB 1,033-gene AMR batch, independent `blastn` discordan
 | Command | Purpose |
 | --- | --- |
 | `jam index build` | Build `NAME.jam` and `.jamseq` (plus optional `.jamfilter`) from FASTA files. |
+| `jam index partition` | Plan metadata-free balanced shards that group similar inputs together before building. |
 | `jam index reshard` | Merge and rebalance shards into a local directory or `s3://` prefix. |
 | `jam index warm` | Pin index sections into a local cache directory for S3 searches or servers. |
 | `jam index copy` | Copy an index and its sequence files between local storage and S3. |
@@ -204,8 +205,27 @@ Builds `NAME.jam` and `NAME.jamseq` (neither file may already exist).
 - `--locator-page-bits B` sets the locator page size to 2^B bytes. The range is 6 to 16 and the default is 14. Resharding preserves both page sizes and requires matching values across inputs.
 - `--sketch-only`: write only the sketch part and no `.jamseq` (supports `--level sketch` only; ignores `--chunks`).
 - `--chunks N`: split packed sequences into `NAME.1.jamseq`..`NAME.N.jamseq` (default: `1`; entries stay whole).
-- `--order ORDER`: `similarity` (default) puts similar entries next to each other and stores each cluster of them in the `.jamseq` as deltas to one representative, while runs of small clusters and singletons (entries up to 256 kb, such as plasmids) share one pack of up to 256 entries and 8 Mbp that stores their common modules once; `input` keeps the input order and packs every entry on its own.
+- `--order ORDER`: `similarity` (default) puts similar entries next to each other and stores each cluster of them in the `.jamseq` as deltas to one representative; runs of small clusters and singletons (entries up to 256 kb, such as plasmids) share one pack of up to 1,024 entries and 32 Mbp, while multi-contig samples route shared contigs into shared slot packs while keeping unshared contigs in their own frames; `input` keeps the input order and packs every entry on its own.
 - `--temp-dir DIR`: directory for temporary spill files (default: output directory).
+
+### jam index partition
+
+```sh
+jam index partition -o DIR (--shards N | --shard-bytes SIZE) [OPTIONS] FASTA...
+jam index partition --save-profiles -o PROFILES.zst [OPTIONS] FASTA...
+jam index partition --from-profiles -o DIR (--shards N | --shard-bytes SIZE) PROFILES...
+```
+
+Plans metadata-free similarity-grouped shards balanced by predicted index bytes and seed locations. Sample mode writes per-shard build lists (`shard-NNN.list`) and `partition.json` into the new directory `-o DIR`; `--singleton` mode writes `assignments.tsv` (with zero-based record ordinals per source file) and `partition.json`. An entry larger than `--shard-bytes` takes its own shard. With `--save-profiles`, `-o` is a new profile file (not a directory) and relative input paths are stored resolved against the producer's working directory; `--from-profiles` merges those profile files from any machine sharing the same path namespace (paths containing tabs, line breaks, or control characters are refused).
+
+- `-o, --output TARGET`: new plan directory (`shard-NNN.list` or `assignments.tsv` plus `partition.json`), or new profile file with `--save-profiles`.
+- `-l, --list FILE`: text file with one FASTA path per line (added to positional inputs).
+- `--singleton`: plan each FASTA record as its own entry instead of each file (emits `assignments.tsv` with zero-based record ordinals).
+- `--shards N`: exact number of output shards (mutually exclusive with `--shard-bytes` and `--save-profiles`).
+- `--shard-bytes SIZE`: target upper bound on predicted bytes per shard, such as `64GB` (mutually exclusive with `--shards` and `--save-profiles`).
+- `--save-profiles`: write streaming zstd sequence profiles to the file `-o` instead of planning shards.
+- `--from-profiles`: read profile files produced by `--save-profiles` and write the shard plan to directory `-o`.
+- `-t, --threads N`: worker threads (default: all cores).
 
 ### jam index reshard
 
@@ -262,7 +282,7 @@ Builds `NAME.jamfilter` for an existing local singleton index.
 jam stats INDEX [--json]
 ```
 
-Prints shard parameters (`k`, `w`, bin size), entry/contig/base/seed/color-set/location counts (seeds also by main and overflow tier), section byte sizes, and the RAM that the page tables and the overflow filter of the seeds take.
+Prints shard parameters (`k`, `w`, bin size), entry/contig/base/seed/color-set/location counts (seeds also by main and overflow tier), section byte sizes (`locator bytes` includes the section-9 `posting bytes`), cluster/pack counts (`clusters` includes `slot packs`; `clustered entries` counts whole-cluster entries beside `mixed entries`), and the RAM that the page tables and the overflow filter of the seeds take.
 
 - `--json`: write machine-readable JSON instead of a table.
 

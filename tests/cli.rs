@@ -573,8 +573,9 @@ fn screen_finds_copy() {
 fn readme_lists_options() {
     let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));
     let readme = readme.unwrap();
-    let commands: [&[&str]; 8] = [
+    let commands: [&[&str]; 9] = [
         &["index", "build"],
+        &["index", "partition"],
         &["index", "reshard"],
         &["index", "warm"],
         &["index", "copy"],
@@ -595,7 +596,7 @@ fn readme_lists_options() {
             .filter(|line| line.starts_with('-'))
             .flat_map(|line| line.split([' ', ',']))
             .filter(|word| word.starts_with("--") && *word != "--help");
-        for option in options.map(|word| word.trim_end_matches('.')) {
+        for option in options.map(|word| word.trim_end_matches(['.', ';', ')'])) {
             if !mentions(&readme, option) {
                 missing.push(format!("jam {} {option}", command.join(" ")));
             }
