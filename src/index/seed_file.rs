@@ -1357,6 +1357,20 @@ impl SeedFile {
         self.color_blocks.bytes()
     }
 
+    /// Bytes of the flat offsets of the multi-entry color sets once decoded: 4 or 8 for each
+    /// set and its end, as wide as `decode_offsets` makes them.
+    pub(crate) fn offset_bytes(&self) -> u64 {
+        let width = if self.color_bytes() <= u64::from(u32::MAX) {
+            4
+        } else {
+            8
+        };
+        match self.multi_color_sets {
+            0 => 0,
+            sets => (sets + 1) * width,
+        }
+    }
+
     pub(crate) fn overflow_filter(&self) -> &OverflowFilter {
         &self.overflow_filter
     }

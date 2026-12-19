@@ -56,8 +56,9 @@ const MAIN_SLICE_BITS: u32 = 13;
 const OVERFLOW_SLICE_BITS: u32 = 10;
 /// Maximum section-4 size (1 GiB) to pre-decode into `PinnedColors` for local mmap inputs.
 const LOCAL_PIN_COLORS_MAX_BYTES: u64 = 1 << 30;
-/// Bytes that pinned color sets of all inputs of one reshard take together while they decode:
-/// stored offsets and sets with the decoded sets. Inputs past it read their sets on demand.
+/// The most bytes that pinned color sets of all inputs of one reshard take together while they
+/// decode, stored offsets and sets with the decoded ones: a quarter of the free RAM up to this.
+/// Inputs past it read their sets on demand.
 const PIN_COLORS_BYTES: u64 = 16 << 30;
 
 /// How the entries are split into output shards.
@@ -744,7 +745,6 @@ fn reshard_opened_shards(
         .map(|source| shards[source.shard].manifest.entries[source.entry as usize].seed_locations)
         .collect();
     let groups = split_groups(&weights, options.split)?;
-    let last_group = groups.len().saturating_sub(1);
     match output {
         OutputTarget::Local(output) => {
             // Sequence files are named relative to where the output directory will be.
@@ -764,16 +764,7 @@ fn reshard_opened_shards(
                             directory,
                             target: target.as_path(),
                         };
-                        output_shard(
-                            shards,
-                            &part,
-                            dest,
-                            options,
-                            sequence_base,
-                            number == last_group,
-                            pool,
-                            gate,
-                        )
+                        output_shard(shards, &part, dest, options, sequence_base, pool, gate)
                     })
                     .collect::<Result<Vec<_>, IndexError>>()?;
                 let index = IndexFile {
@@ -801,16 +792,7 @@ fn reshard_opened_shards(
                         config,
                         part_bytes,
                     };
-                    output_shard(
-                        shards,
-                        &part,
-                        dest,
-                        options,
-                        sequence_base,
-                        number == last_group,
-                        pool,
-                        gate,
-                    )
+                    output_shard(shards, &part, dest, options, sequence_base, pool, gate)
                 })
                 .collect::<Result<Vec<_>, IndexError>>()?;
             let index = IndexFile {
@@ -875,6 +857,8 @@ struct EntrySource {
 
 /// An input shard contributing at least one entry to the current output shard.
 struct ActiveInput<'a> {
+    /// The input, by its place among the inputs.
+    shard: usize,
     seeds: &'a SeedFile,
     prefetch: Option<&'a PrefetchReader>,
     pinned_colors: Option<Arc<PinnedColors>>,
@@ -887,6 +871,11 @@ struct ActiveInput<'a> {
 }
 
 impl ActiveInput<'_> {
+    /// Whether no later output shard reads this input: this one holds its last entry.
+    fn is_finished(&self) -> bool {
+        self.new_entries.last().is_some_and(|&new| new != u32::MAX)
+    }
+
     fn clear_prefetch(&self) {
         if let Some(prefetch) = self.prefetch {
             prefetch.clear_ready();
@@ -1034,8 +1023,16 @@ fn open_input_locations(
         })
         .collect::<Result<Vec<_>, IndexError>>()?;
     validate_input_shards(&shards)?;
-    pin_colors(&shards, PIN_COLORS_BYTES)?;
+    pin_colors(&shards, pin_budget(crate::cli::memory::free_room()))?;
     Ok(shards)
+}
+
+/// The bytes that the color sets of all inputs may pin with `free` bytes of RAM, or a quarter of
+/// the most when the free RAM is unknown.
+fn pin_budget(free: Option<u64>) -> u64 {
+    free.map_or(PIN_COLORS_BYTES / 4, |free| {
+        (free / 4).min(PIN_COLORS_BYTES)
+    })
 }
 
 /// Pins the color sets of the inputs that `admit_pins` admits within `budget` bytes, all at once.
@@ -1052,14 +1049,14 @@ fn pin_colors(shards: &[InputShard], budget: u64) -> Result<(), IndexError> {
 }
 
 /// The bytes that pinning the color sets of `shard` holds at once, its stored offsets and sets
-/// with the decoded sets, and whether it may pin: a local input pins at most
+/// with the decoded sets and offsets, and whether it may pin: a local input pins at most
 /// `LOCAL_PIN_COLORS_MAX_BYTES`, as its pages come from its file.
 fn pin_cost(shard: &InputShard) -> (u64, bool) {
     let stored = [3, 4].map(|section| shard.seeds.section_range(section));
     let stored: u64 = stored.iter().map(|range| range.end - range.start).sum();
     let decoded = shard.seeds.color_bytes();
     let eligible = shard.is_s3() || decoded <= LOCAL_PIN_COLORS_MAX_BYTES;
-    (stored + decoded, eligible)
+    (stored + decoded + shard.seeds.offset_bytes(), eligible)
 }
 
 /// Whether each input of `costs` (bytes of its pin, whether it may pin) pins its color sets: the
@@ -1183,14 +1180,12 @@ fn validate_input_shards(shards: &[InputShard]) -> Result<(), IndexError> {
 }
 
 /// Writes the index file of output shard `part` into `dest` and returns its record.
-#[allow(clippy::too_many_arguments)]
 fn output_shard(
     shards: &[InputShard],
     part: &Part<'_>,
     dest: ShardDestination<'_>,
     options: &ReshardOptions,
     sequence_base: Option<&str>,
-    is_last_group: bool,
     pool: &rayon::ThreadPool,
     gate: &Arc<PrefetchGate>,
 ) -> Result<ShardRecord, IndexError> {
@@ -1202,7 +1197,6 @@ fn output_shard(
         &name,
         options,
         sequence_base,
-        is_last_group,
         pool,
         gate,
     )?;
@@ -1325,7 +1319,6 @@ fn write_shard(
     name: &str,
     options: &ReshardOptions,
     sequence_base: Option<&str>,
-    is_last_group: bool,
     pool: &rayon::ThreadPool,
     gate: &Arc<PrefetchGate>,
 ) -> Result<Manifest, IndexError> {
@@ -1549,26 +1542,21 @@ fn write_shard(
     // Free ColorTable immediately after Section 4 is written.
     drop(colors);
     drop(overflow_filter);
-    // When every input keeps all entries and this is the final output shard, Pass 2B needs zero
-    // color-set lookups, so drop pinned color sets (~17-20 GiB) before streaming locators.
-    if is_last_group && active.iter().all(|input| input.keep_all) {
-        for input in &mut active {
-            input.pinned_colors = None;
-        }
-        for shard in shards {
-            shard.drop_pinned_colors();
-        }
-    }
+    // Pass 2B looks up no color sets of an input that keeps all its entries, which no other
+    // output shard reads, so its pinned sets go before the postings are counted.
+    release_pins(shards, &mut active, |input| input.keep_all);
     // Pass 2B: count the postings of the merged seeds, write Section 9 (the posting table),
     // then stream Sections 6..8 (locators + locator directory) directly with zero PartFile.
     if locators {
         let tiers = std::iter::once(main).chain((overflow_bucket_bits > 0).then_some(overflow));
-        let mut counter = SetCounter::new(count_budget());
+        // Half the budget for the table, half for the slices that wait to merge.
+        let budget = count_budget() / 2;
+        let mut counter = SetCounter::new(budget);
         for tier in tiers.clone() {
             for input in &active {
                 input.set_prefetch_chunks(LOCATOR_PREFETCH_CHUNKS);
             }
-            count_postings(&active, tier, &mut counter, pool)?;
+            count_postings(&active, tier, (&mut counter, budget), pool)?;
             for input in &active {
                 input.clear_prefetch();
             }
@@ -1585,6 +1573,7 @@ fn write_shard(
             input.clear_prefetch();
         }
     }
+    release_pins(shards, &mut active, ActiveInput::is_finished);
     let seed_locations = entries.iter().map(|entry| entry.seed_locations).sum();
     let order = composed_order(shards, part);
     let mut built_manifest: Option<Manifest> = None;
@@ -1611,6 +1600,18 @@ fn write_shard(
         Ok(bytes)
     })?;
     Ok(built_manifest.expect("manifest built by finish_all"))
+}
+
+/// Drops the pinned color sets of the inputs of `active` that `release` picks, also in `shards`.
+fn release_pins<'a>(
+    shards: &[InputShard],
+    active: &mut [ActiveInput<'a>],
+    release: impl Fn(&ActiveInput<'a>) -> bool,
+) {
+    for input in active.iter_mut().filter(|input| release(input)) {
+        input.pinned_colors = None;
+        shards[input.shard].drop_pinned_colors();
+    }
 }
 
 /// The order of an output shard: its entries keep their input order and the kept members of each
@@ -1647,6 +1648,7 @@ fn build_active_inputs<'a>(shards: &'a [InputShard], part: &[EntrySource]) -> Ve
                     .enumerate()
                     .all(|(index, &new)| new == first_new + index as u32);
             active.push(ActiveInput {
+                shard,
                 seeds: &input.seeds,
                 prefetch: input.prefetch.as_deref(),
                 pinned_colors: input.pinned_colors(),
@@ -2047,11 +2049,12 @@ fn stream_sketch(
 }
 
 /// Counts the postings of the merged seeds of a tier into `counter`, slice by slice in key
-/// order, so that its budget keeps the same postings for every thread count.
+/// order, so that its budget keeps the same postings for every thread count. The slices that
+/// wait to merge take at most `budget` bytes, as no window holds more than `LOCAL_SLICE_WINDOW`.
 fn count_postings(
     active: &[ActiveInput<'_>],
     tier: MergeTier,
-    counter: &mut SetCounter,
+    (counter, budget): (&mut SetCounter, usize),
     pool: &rayon::ThreadPool,
 ) -> Result<(), IndexError> {
     let slices = 1usize << tier.slice_bits;
@@ -2062,7 +2065,7 @@ fn count_postings(
         workers,
         window,
         |slice| {
-            let mut counted = SetCounter::new(usize::MAX);
+            let mut counted = SetCounter::new(budget / LOCAL_SLICE_WINDOW);
             let mut scratch = (Vec::new(), Vec::new());
             merge_locator_slice(active, tier, slice, single_pool, |_, lists| {
                 each_posting(lists, &mut scratch, |_, posting| counted.add(posting, 1));
@@ -3366,6 +3369,14 @@ mod tests {
         let (partial, whole) = (open(), open());
         let costs: Vec<(u64, bool)> = partial.iter().map(pin_cost).collect();
         assert!(costs.iter().all(|&(cost, eligible)| cost > 0 && eligible));
+        for (shard, &(cost, _)) in partial.iter().zip(&costs) {
+            let offsets = shard.seeds.offset_bytes();
+            assert!(offsets > 0 && cost > offsets + shard.seeds.color_bytes());
+        }
+        let gib = 1u64 << 30;
+        assert_eq!(pin_budget(None), 4 * gib);
+        assert_eq!(pin_budget(Some(16 * gib)), 4 * gib);
+        assert_eq!(pin_budget(Some(256 * gib)), 16 * gib);
         let budget = costs[0].0 + costs[1].0 - 1;
         let admitted = admit_pins(&costs, budget);
         assert_eq!(admitted[..2], [true, false]);
@@ -3400,6 +3411,64 @@ mod tests {
         for record in &outputs[0].1.shards {
             let read = |at: usize| std::fs::read(outputs[at].0.join(&record.file)).unwrap();
             assert!(read(0) == read(1), "{}", record.file);
+        }
+        // Every input released its pins once its last output shard needed them no more.
+        assert_eq!(
+            (pinned(&partial), pinned(&whole)),
+            (vec![false; 3], vec![false; 3])
+        );
+    }
+
+    /// The postings that the slices of a tier count within a small budget are the same for every
+    /// thread count, and fewer than within an open budget.
+    #[test]
+    fn slice_postings_exact() {
+        let directory = tempfile::tempdir().unwrap();
+        let inputs = write_entries(directory.path(), &sample_entries(6));
+        let gate = PrefetchGate::new(PREFETCH_BG_LIMIT);
+        let _guard = GateGuard(Arc::clone(&gate));
+        let shards: Vec<InputShard> = (0..2)
+            .map(|at| {
+                let part = directory.path().join(format!("part{at}.jam"));
+                let options = build_options(directory.path(), 2);
+                build_shard(&inputs[3 * at..3 * at + 3], &part, &options).unwrap();
+                open_one_input(Location::File(part), None, &gate).unwrap()
+            })
+            .collect();
+        let part: Vec<EntrySource> = (0..6)
+            .map(|at| EntrySource {
+                shard: at / 3,
+                entry: at as u32 % 3,
+            })
+            .collect();
+        let active = build_active_inputs(&shards, &part);
+        let tier = MergeTier {
+            overflow: false,
+            key_bits: shards[0].manifest.parameters.key_widths().main,
+            bucket_bits: 8,
+            slice_bits: 4,
+        };
+        let table = |threads: usize, budget: usize| -> Vec<Vec<u8>> {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
+            let mut counter = SetCounter::new(budget);
+            count_postings(
+                &active,
+                tier,
+                (&mut counter, budget),
+                &pool.build().unwrap(),
+            )
+            .unwrap();
+            counter.finish().postings().map(<[u8]>::to_vec).collect()
+        };
+        let (open, small) = (table(1, usize::MAX), table(1, 8 << 10));
+        assert!(
+            !small.is_empty() && small.len() < open.len(),
+            "{}",
+            open.len()
+        );
+        for threads in [2, 5] {
+            assert!(table(threads, 8 << 10) == small, "{threads} threads");
+            assert!(table(threads, usize::MAX) == open, "{threads} threads");
         }
     }
 
