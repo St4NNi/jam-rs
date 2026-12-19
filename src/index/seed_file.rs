@@ -5,7 +5,7 @@
 
 use super::IndexError;
 use super::bits::{u32_at, u64_at};
-use super::buckets::{LocatorBucket, Posting, PostingSource, SketchBucket};
+use super::buckets::{LocatorBucket, Posting, PostingSource, PreparedBucket, SketchBucket};
 use super::color_offsets::{
     COLOR_BLOCK, ColorBlocks, EF_BLOCK, EF_ENTRY_BYTES, decode_dir_pair, decode_ef_block,
     directory_bytes,
@@ -2050,27 +2050,20 @@ impl SeedFile {
                 },
             );
         }
-        // Each bucket, copied, with the posting blocks that its wanted seeds name.
+        // Decode each bucket once: unwrap any zstd frame and scan only the Named header so
+        // inner packed streams are never inflated or varint-indexed twice.
         let (blocks, mut ids) = (&self.posting_blocks, Vec::new());
-        let mut copies: Vec<(usize, Vec<u8>, Vec<usize>)> = Vec::new();
+        let mut copies: Vec<(usize, PreparedBucket, Vec<usize>)> = Vec::new();
         self.read_checked_ranges(section, check, &ranges, view, what, hint, |at, bytes| {
             ids.clear();
-            LocatorBucket::lend_with(bytes, None, |bucket| {
-                let Some(places) = places else {
-                    bucket.named_ids(&mut ids);
-                    return Ok(());
-                };
-                let from = places.partition_point(|&(wanted, _)| wanted < buckets[at]);
-                let wanted = places[from..]
-                    .iter()
-                    .take_while(|&&(of, _)| of == buckets[at]);
-                ids.extend(wanted.filter_map(|&(_, place)| bucket.named_id(place)));
-                Ok(())
-            })?;
+            let prepared = LocatorBucket::prepare_named(bytes, places, buckets[at], &mut ids)?;
             let mut named: Vec<usize> = ids.iter().filter_map(|&id| blocks.block_of(id)).collect();
             named.sort_unstable();
             named.dedup();
-            copies.push((at, bytes.to_vec(), named));
+            if copies.is_empty() && ids.is_empty() {
+                return visit(buckets[at], prepared.decode_with(None)?);
+            }
+            copies.push((at, prepared, named));
             Ok(())
         })?;
         // Runs of buckets whose blocks that no read keeps fit one window are read together; a
@@ -2100,10 +2093,10 @@ impl SeedFile {
                     held: self.fetch_postings(&cache, &wanted)?,
                     cache: Arc::clone(&cache),
                 };
-                for (at, bytes, _) in &mut copies[first..next] {
+                for (at, prepared, _) in &mut copies[first..next] {
                     let source = Some(&postings as &dyn PostingSource);
-                    LocatorBucket::lend_with(bytes, source, |bucket| visit(buckets[*at], bucket))?;
-                    *bytes = Vec::new();
+                    visit(buckets[*at], prepared.decode_with(source)?)?;
+                    prepared.release();
                 }
                 (first, pending) = (next, 0);
             }
