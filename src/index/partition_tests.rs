@@ -603,3 +603,64 @@ fn profile_paths_absolute() {
         Err(IndexError::Input(_))
     ));
 }
+
+/// Saved profiles decode within a byte bound: a smaller bound, a cut file, a count past
+/// `MAX_OWNERS` and another mode fail, and a save never replaces a file or leaves one behind.
+#[test]
+fn profile_files_bounded() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0x9a09);
+    let entries: Vec<FastaFile> = (0..4)
+        .map(|at| {
+            let records = vec![(format!("c{at}"), random_bases(&mut random, 5_000))];
+            (format!("s{at}.fa"), records)
+        })
+        .collect();
+    let paths = write_files(directory.path(), &entries);
+    let saved = directory.path().join("batch.jamp");
+    assert_eq!(
+        save_profiles(directory.path(), &paths, false, 2, &saved).unwrap(),
+        4
+    );
+    let mut full = Loaded::default();
+    full.read(&saved, false, MAX_PROFILE_BYTES).unwrap();
+    assert_eq!((&full.paths, full.sources.len()), (&paths, 4));
+    let bytes = std::fs::read(&saved).unwrap();
+    let decoded = zstd::stream::decode_all(&bytes[4..]).unwrap().len() as u64;
+    Loaded::default().read(&saved, false, decoded).unwrap();
+    let over = Loaded::default().read(&saved, false, decoded - 1);
+    assert!(matches!(over, Err(IndexError::Format(_))), "{over:?}");
+    let cut = directory.path().join("cut.jamp");
+    std::fs::write(&cut, &bytes[..bytes.len() - 8]).unwrap();
+    assert!(
+        Loaded::default()
+            .read(&cut, false, MAX_PROFILE_BYTES)
+            .is_err()
+    );
+    let other = Loaded::default().read(&saved, true, MAX_PROFILE_BYTES);
+    assert!(matches!(other, Err(IndexError::Input(_))));
+    let head = ProfileHead {
+        records: false,
+        paths: paths.clone(),
+        entries: MAX_OWNERS as u64 + 1,
+    };
+    let mut crafted = PROFILE_MAGIC.to_vec();
+    let mut stream = zstd::stream::Encoder::new(&mut crafted, 3).unwrap();
+    write_frame(&mut stream, &head, &saved).unwrap();
+    stream.finish().unwrap();
+    let many = directory.path().join("many.jamp");
+    std::fs::write(&many, &crafted).unwrap();
+    let refused = Loaded::default().read(&many, false, MAX_PROFILE_BYTES);
+    assert!(matches!(refused, Err(IndexError::Input(_))), "{refused:?}");
+    assert!(save_profiles(directory.path(), &paths[..1], false, 1, &saved).is_err());
+    assert_eq!(
+        std::fs::read(&saved).unwrap(),
+        bytes,
+        "an existing file stays"
+    );
+    let staged = (std::fs::read_dir(directory.path()).unwrap())
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".jam-profiles-"))
+        .count();
+    assert_eq!(staged, 0);
+}

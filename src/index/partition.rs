@@ -11,10 +11,11 @@ use super::{AtPath, IndexError};
 use crate::radix::sort_u64;
 use crate::seeds::base_code;
 use rayon::prelude::*;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::io::{BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -1010,15 +1011,19 @@ pub struct Partition {
     pub summary: Summary,
 }
 
-/// Prefix of a saved profile batch, followed by a zstd-compressed postcard `ProfileBatch`.
+/// Prefix of a saved profile batch, followed by a zstd stream of frames, each a little-endian
+/// `u32` length and a postcard value: one `ProfileHead`, then one `(Source, Profile)` per entry.
 const PROFILE_MAGIC: &[u8; 4] = b"JAMP";
+/// Decoded bytes of one profile file at most, about 1.6 million sample profiles: a longer
+/// stream is damaged, and larger runs save more, smaller batches.
+const MAX_PROFILE_BYTES: u64 = 16 << 30;
 
-/// Saved sequence profiles of one batch of inputs for distributed `jam index partition`.
+/// What a saved batch of profiles for distributed `jam index partition` holds before its entries.
 #[derive(Serialize, Deserialize)]
-struct ProfileBatch {
+struct ProfileHead {
     records: bool,
     paths: Vec<PathBuf>,
-    entries: Vec<(Source, Profile)>,
+    entries: u64,
 }
 
 /// Profiles the inputs `paths` and saves them as one compressed file at `output`. Relative
@@ -1050,21 +1055,168 @@ fn save_profiles(
         .num_threads(threads)
         .build()?;
     let entries = pool.install(|| profile_inputs(&paths, records))?;
-    let count = entries.len();
-    let batch = ProfileBatch {
+    let head = ProfileHead {
         records,
         paths,
-        entries,
+        entries: entries.len() as u64,
     };
-    let raw = postcard::to_allocvec(&batch)
+    // Frames compress as they are encoded into a file beside `output`, which takes its name
+    // only once complete and only if no file has it.
+    let parent = output
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let parent = parent.unwrap_or(Path::new("."));
+    let staged = tempfile::Builder::new()
+        .prefix(".jam-profiles-")
+        .tempfile_in(parent)
+        .at(parent)?;
+    let mut out = BufWriter::with_capacity(1 << 20, staged);
+    out.write_all(PROFILE_MAGIC).at(output)?;
+    let mut stream = zstd::stream::Encoder::new(out, 3).at(output)?;
+    write_frame(&mut stream, &head, output)?;
+    for entry in &entries {
+        write_frame(&mut stream, entry, output)?;
+    }
+    let out = stream.finish().at(output)?;
+    let staged = out
+        .into_inner()
+        .map_err(|error| error.into_error())
+        .at(output)?;
+    staged.as_file().sync_all().at(output)?;
+    staged
+        .persist_noclobber(output)
+        .map_err(|error| error.error)
+        .at(output)?;
+    Ok(entries.len())
+}
+
+/// Writes `value` as one frame: the length of its postcard bytes, then the bytes.
+fn write_frame(
+    out: &mut impl Write,
+    value: &impl Serialize,
+    output: &Path,
+) -> Result<(), IndexError> {
+    let bytes = postcard::to_allocvec(value)
         .map_err(|error| IndexError::format(format!("profile encode: {error}")))?;
-    let packed = zstd::bulk::compress(&raw, 3)
-        .map_err(|error| IndexError::format(format!("profile compress: {error}")))?;
-    let mut file = BufWriter::new(std::fs::File::create_new(output).at(output)?);
-    file.write_all(PROFILE_MAGIC).at(output)?;
-    file.write_all(&packed).at(output)?;
-    file.flush().at(output)?;
-    Ok(count)
+    let length = u32::try_from(bytes.len())
+        .map_err(|_| IndexError::format("a profile frame passes 4 GiB"))?;
+    out.write_all(&length.to_le_bytes()).at(output)?;
+    out.write_all(&bytes).at(output)
+}
+
+/// The entries of saved profile files, with the paths of all files in one table.
+#[derive(Default)]
+struct Loaded {
+    paths: Vec<PathBuf>,
+    sources: Vec<Source>,
+    profiles: Vec<Profile>,
+}
+
+impl Loaded {
+    /// Adds the entries of the profile file `file` of mode `records`, decoding at most `limit`
+    /// bytes. Entries past `MAX_OWNERS` fail before they are read.
+    fn read(&mut self, file: &Path, records: bool, limit: u64) -> Result<(), IndexError> {
+        let damaged = |what: &str| IndexError::format(format!("{}: {what}", file.display()));
+        let mut reader = BufReader::with_capacity(1 << 20, std::fs::File::open(file).at(file)?);
+        let mut magic = [0u8; 4];
+        match reader.read_exact(&mut magic) {
+            Ok(()) if magic == *PROFILE_MAGIC => {}
+            Err(error) if error.kind() != std::io::ErrorKind::UnexpectedEof => {
+                return Err(error).at(file);
+            }
+            _ => return Err(damaged("not a jam profile file")),
+        }
+        let stream = zstd::stream::Decoder::with_buffer(reader).at(file)?;
+        let mut frames = Frames {
+            stream,
+            left: limit,
+            buffer: Vec::new(),
+        };
+        let head: ProfileHead = frames.next(file)?;
+        if head.records != records {
+            return Err(IndexError::Input(format!(
+                "{} has a different --singleton mode",
+                file.display()
+            )));
+        }
+        let room = MAX_OWNERS - self.sources.len();
+        let Some(entries) = usize::try_from(head.entries).ok().filter(|&n| n <= room) else {
+            return Err(IndexError::Input(format!(
+                "{}: the profiles pass {MAX_OWNERS} entries, the most one plan holds",
+                file.display()
+            )));
+        };
+        for path in &head.paths {
+            listed_text(path)?;
+        }
+        let (base, files) = (self.paths.len(), head.paths.len());
+        self.paths.extend(head.paths);
+        for _ in 0..entries {
+            let (mut source, profile): (Source, Profile) = frames.next(file)?;
+            if source.file >= files {
+                return Err(damaged("file index out of range"));
+            }
+            if profile.witnesses.len() != profile.windows.len() {
+                return Err(damaged("witnesses without their windows"));
+            }
+            source.file += base;
+            self.sources.push(source);
+            self.profiles.push(profile);
+        }
+        let mut byte = [0u8; 1];
+        match frames.stream.read(&mut byte).at(file)? {
+            0 => Ok(()),
+            _ => Err(damaged("bytes after the last profile")),
+        }
+    }
+}
+
+/// The frames of a decoded profile stream, which may decode `left` bytes more.
+struct Frames<R> {
+    stream: R,
+    left: u64,
+    buffer: Vec<u8>,
+}
+
+impl<R: Read> Frames<R> {
+    /// Decodes the next frame.
+    fn next<T: DeserializeOwned>(&mut self, file: &Path) -> Result<T, IndexError> {
+        self.fill(4, file)?;
+        let length = u32::from_le_bytes(self.buffer[..4].try_into().expect("four bytes"));
+        self.fill(u64::from(length), file)?;
+        match postcard::take_from_bytes(&self.buffer) {
+            Ok((value, [])) => Ok(value),
+            Ok(_) => Err(IndexError::format(format!(
+                "{}: a profile frame has bytes past its value",
+                file.display()
+            ))),
+            Err(error) => Err(IndexError::format(format!("{}: {error}", file.display()))),
+        }
+    }
+
+    /// Reads the next `count` bytes into the buffer; the buffer grows only as bytes arrive.
+    fn fill(&mut self, count: u64, file: &Path) -> Result<(), IndexError> {
+        if count > self.left {
+            return Err(IndexError::format(format!(
+                "{}: the profiles pass {MAX_PROFILE_BYTES} decoded bytes: the file is damaged, \
+                 or save smaller batches",
+                file.display()
+            )));
+        }
+        self.left -= count;
+        self.buffer.clear();
+        let read = (&mut self.stream)
+            .take(count)
+            .read_to_end(&mut self.buffer)
+            .at(file)?;
+        if (read as u64) < count {
+            return Err(IndexError::format(format!(
+                "{}: the profile stream ends early",
+                file.display()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Plans shards from saved profile files produced by [`write_profiles`].
@@ -1077,47 +1229,15 @@ pub fn partition_profiles(
         .num_threads(options.threads)
         .build()?;
     pool.install(|| {
-        let mut paths = Vec::new();
-        let mut sources = Vec::new();
-        let mut profiles = Vec::new();
+        let mut loaded = Loaded::default();
         for file in files {
-            let bytes = std::fs::read(file).at(file)?;
-            let Some(body) = bytes.strip_prefix(PROFILE_MAGIC) else {
-                return Err(IndexError::format(format!(
-                    "{} is not a jam profile file",
-                    file.display()
-                )));
-            };
-            let raw = zstd::stream::decode_all(body)
-                .map_err(|error| IndexError::format(format!("{}: {error}", file.display())))?;
-            let batch: ProfileBatch = postcard::from_bytes(&raw)
-                .map_err(|error| IndexError::format(format!("{}: {error}", file.display())))?;
-            if batch.records != options.records {
-                return Err(IndexError::Input(format!(
-                    "{} has a different --singleton mode",
-                    file.display()
-                )));
-            }
-            for path in &batch.paths {
-                listed_text(path)?;
-            }
-            let base = paths.len();
-            paths.extend(batch.paths);
-            for (mut source, profile) in batch.entries {
-                source.file = source
-                    .file
-                    .checked_add(base)
-                    .ok_or_else(|| IndexError::format("profile file index overflow"))?;
-                if source.file >= paths.len() {
-                    return Err(IndexError::format(format!(
-                        "{}: file index out of range",
-                        file.display()
-                    )));
-                }
-                sources.push(source);
-                profiles.push(profile);
-            }
+            loaded.read(file, options.records, MAX_PROFILE_BYTES)?;
         }
+        let Loaded {
+            paths,
+            sources,
+            profiles,
+        } = loaded;
         let loaded_at = started.elapsed().as_secs_f64();
         let plan = plan_profiles(&profiles, options.records, options.split)?;
         let total = started.elapsed().as_secs_f64();
