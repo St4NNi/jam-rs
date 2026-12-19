@@ -701,7 +701,7 @@ fn listed(cluster: &ClusterSequence) -> Vec<(usize, usize, u32)> {
     let mut slices = Vec::new();
     for t in 0..table.rows.len() - 1 {
         for at in table.rows[t] as usize..table.rows[t + 1] as usize {
-            slices.push((t, table.groups[at] as usize, table.lengths[at]));
+            slices.push((t, table.group_at(at) as usize, table.length_at(at)));
         }
     }
     slices
@@ -890,7 +890,7 @@ fn structure_damage_refused() {
     flagged[28] = 1;
     assert!(open(flagged).is_err());
     // Extents of a reference tile and a literal tile of zero bytes, their bytes cut.
-    let tile = cluster.rep_at[1].clone();
+    let tile = cluster.rep_at.get(1);
     assert!(open(rewrite(&bytes, |d| d.rep_tiles[1] = 0, tile)).is_err());
     let literal = cluster.literals.tiles[0].clone();
     let empty = |d: &mut Directory| d.literal_tiles[0] = 0;
@@ -1013,9 +1013,10 @@ fn resident_directory_bytes() {
         let tables: usize = cluster.tables.iter().map(|t| t.memory_bytes()).sum();
         let floor = size_of::<ClusterSequence>()
             + tables
-            + 8 * cluster.lengths.len()
+            + 4 * cluster.lengths.len()
             + 4 * (cluster.index.tiles.len() + cluster.index.bounds.len())
-            + 16 * (cluster.rep_at.len() + cluster.literals.spans.len())
+            + 8 * cluster.rep_at.len()
+            + 16 * cluster.literals.spans.len()
             + cluster.names.iter().map(Vec::len).sum::<usize>();
         let bytes = cluster.resident_bytes();
         eprintln!("{count} members: {bytes} B resident, {meta} B stored directory");
@@ -1044,7 +1045,7 @@ fn pack_directory_sparse() {
     let cluster = ClusterSequence::open(Arc::new(encoded.bytes)).unwrap();
     let (tiles, groups) = (stats.tiles, 1_023u64.div_ceil(16));
     let table = &cluster.slices;
-    let resident = 4 * table.rows.len() + 16 * table.groups.len();
+    let resident = table.resident_bytes();
     eprintln!(
         "1,024 plasmids: {} tiles, {} of {} pairs stored, slice table {resident} B, \
          directory {} B, {stats:?}",
@@ -1053,7 +1054,7 @@ fn pack_directory_sparse() {
         tiles * groups,
         stats.directory_bytes
     );
-    assert_eq!(resident as u64, 4 * (tiles + 1) + 16 * stats.slices);
+    assert_eq!(resident as u64, 4 * (tiles + 1) + 10 * stats.slices);
     assert!(stats.slices < 2 * tiles + groups, "{stats:?}");
     assert!(stats.directory_bytes < 48 * 1_024, "{stats:?}");
     let mut out = Vec::new();
@@ -1425,7 +1426,8 @@ fn threads_share_blocks() {
                     scope.spawn(move || {
                         source.asked.fetch_add(1, Ordering::SeqCst);
                         let mut out = Vec::new();
-                        let read = cluster.read_bases(entry, 0..cluster.lengths[entry], &mut out);
+                        let read =
+                            cluster.read_bases(entry, 0..cluster.lengths.at(entry), &mut out);
                         (entry, read.map(|()| out))
                     })
                 })
@@ -1576,7 +1578,7 @@ fn local_reps_lazy() {
         let all: u64 = blocks.iter().map(size).sum();
         let planned = cluster.plan_reads(&[(1, window.clone())]);
         let covered = |t: &usize| {
-            let tile = &cluster.rep_at[*t];
+            let tile = cluster.rep_at.get(*t);
             (planned.iter()).any(|r| r.start <= tile.start && tile.end <= r.end)
         };
         assert!(candidates.iter().all(covered), "plans stay one round");
@@ -1648,7 +1650,7 @@ fn open_reads_once() {
     assert_eq!(cluster.meta_bytes(), meta);
     let mut out = Vec::new();
     cluster
-        .read_bases(2, 0..cluster.lengths[2], &mut out)
+        .read_bases(2, 0..cluster.lengths.at(2), &mut out)
         .unwrap();
     assert!(
         out == members[1]
@@ -1813,11 +1815,14 @@ impl Anatomy {
         self.placements += size(&directory.entries);
         self.shapes += size(&directory.shapes);
         self.rep_tiles += cluster.rep_at.len() as u64;
-        self.rep_bytes += (cluster.rep_at.iter())
-            .map(|r| r.end - r.start)
+        self.rep_bytes += (0..cluster.rep_at.len())
+            .map(|t| {
+                let r = cluster.rep_at.get(t);
+                r.end - r.start
+            })
             .sum::<u64>();
         self.reference += cluster.reference;
-        self.first += cluster.lengths[0];
+        self.first += cluster.lengths.at(0);
         let mut events = Vec::new();
         for t in 0..cluster.rep_at.len() {
             let table = &cluster.slices;
@@ -1870,7 +1875,8 @@ impl Anatomy {
             .iter()
             .map(|r| r.end - r.start)
             .sum::<u64>();
-        for (entry, &length) in cluster.lengths.iter().enumerate() {
+        for entry in 0..cluster.lengths.len() {
+            let length = cluster.lengths.at(entry);
             self.entries += 1;
             self.bases += length;
             let spans = cluster.literals.spans_of(entry);
@@ -1878,9 +1884,9 @@ impl Anatomy {
             self.literal_bases += spans.iter().map(|span| span.1).sum::<u64>();
         }
         events.sort_unstable();
-        let (mut depth, mut at, mut lone) = (0i64, cluster.lengths[0], false);
+        let (mut depth, mut at, mut lone) = (0i64, cluster.lengths.at(0), false);
         for (place, step) in events {
-            let from = at.max(cluster.lengths[0]);
+            let from = at.max(cluster.lengths.at(0));
             if place > from {
                 let run = place - from;
                 match depth {
@@ -2028,7 +2034,7 @@ pub(crate) fn read_times(
             .flat_map(|t| {
                 let table = &cluster.slices;
                 let rows = table.rows[t] as usize..table.rows[t + 1] as usize;
-                rows.map(move |at| Block::Slice(t, table.groups[at] as usize))
+                rows.map(move |at| Block::Slice(t, table.group_at(at) as usize))
             })
             .collect();
         for (kind, slot) in best[4..].iter_mut().enumerate() {

@@ -556,7 +556,7 @@ pub(crate) struct ClusterSequence {
     /// Bases of the shared reference.
     reference: u64,
     /// Bases of each entry, or of each slot of a slot pack.
-    lengths: Vec<u64>,
+    lengths: Lengths,
     /// Contig tables, zstd names and input contig orders of whole entries; none in a slot pack.
     tables: Vec<Arc<ContigTable>>,
     names: Vec<Vec<u8>>,
@@ -564,7 +564,7 @@ pub(crate) struct ClusterSequence {
     /// The reference tiles that each `INDEX_BASES` of each member need.
     index: TileIndex,
     /// Stored ranges of the reference tiles, nonempty slices, and pooled literal tiles.
-    rep_at: Vec<Range<u64>>,
+    rep_at: RepRanges,
     slices: SliceTable,
     literals: LiteralTable,
     /// Optional shared Markov model bank (0..=4 models) for reference and literal tiles.
@@ -575,6 +575,156 @@ pub(crate) struct ClusterSequence {
     decoded: Arc<DecodedCache>,
     /// The blocks that some thread reads and decodes now.
     flights: Mutex<FastMap<Block, Flight>>,
+}
+
+/// Entry or slot base counts, stored as `u32` whenever all entries fit below 4 Gbp.
+enum Lengths {
+    Small(Vec<u32>),
+    Large(Vec<u64>),
+}
+
+impl Lengths {
+    fn with_capacity(count: usize) -> Self {
+        Self::Small(Vec::with_capacity(count))
+    }
+
+    fn push(&mut self, value: u64) {
+        match self {
+            Self::Small(items) => match u32::try_from(value) {
+                Ok(short) => items.push(short),
+                Err(_) => {
+                    let mut wide = Vec::with_capacity(items.capacity().max(items.len() + 1));
+                    wide.extend(items.iter().map(|&n| u64::from(n)));
+                    wide.push(value);
+                    *self = Self::Large(wide);
+                }
+            },
+            Self::Large(items) => items.push(value),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Small(items) => items.len(),
+            Self::Large(items) => items.len(),
+        }
+    }
+
+    fn get(&self, at: usize) -> Option<u64> {
+        match self {
+            Self::Small(items) => items.get(at).map(|&n| u64::from(n)),
+            Self::Large(items) => items.get(at).copied(),
+        }
+    }
+
+    fn at(&self, at: usize) -> u64 {
+        match self {
+            Self::Small(items) => u64::from(items[at]),
+            Self::Large(items) => items[at],
+        }
+    }
+
+    fn shrink(&mut self) {
+        match self {
+            Self::Small(items) => items.shrink_to_fit(),
+            Self::Large(items) => items.shrink_to_fit(),
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Small(items) => capacity_bytes(items),
+            Self::Large(items) => capacity_bytes(items),
+        }
+    }
+}
+
+/// Stored byte ranges of reference tiles, relative to `base` when the body fits `u32`.
+enum RepRanges {
+    Small {
+        base: u64,
+        starts: Vec<u32>,
+        lengths: Vec<u32>,
+    },
+    Large(Vec<Range<u64>>),
+}
+
+impl RepRanges {
+    fn with_capacity(tiles: usize, base: u64, compact: bool) -> Self {
+        if compact {
+            Self::Small {
+                base,
+                starts: Vec::with_capacity(tiles),
+                lengths: Vec::with_capacity(tiles),
+            }
+        } else {
+            Self::Large(Vec::with_capacity(tiles))
+        }
+    }
+
+    fn push(&mut self, range: Range<u64>) -> Result<(), IndexError> {
+        match self {
+            Self::Small {
+                base,
+                starts,
+                lengths,
+            } => {
+                let rel = range
+                    .start
+                    .checked_sub(*base)
+                    .and_then(|d| u32::try_from(d).ok())
+                    .ok_or_else(layout_wrong)?;
+                let len = u32::try_from(range.end.saturating_sub(range.start))
+                    .map_err(|_| layout_wrong())?;
+                starts.push(rel);
+                lengths.push(len);
+            }
+            Self::Large(ranges) => ranges.push(range),
+        }
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Small { starts, .. } => starts.len(),
+            Self::Large(ranges) => ranges.len(),
+        }
+    }
+
+    fn get(&self, at: usize) -> Range<u64> {
+        match self {
+            Self::Small {
+                base,
+                starts,
+                lengths,
+            } => {
+                let start = *base + u64::from(starts[at]);
+                start..start + u64::from(lengths[at])
+            }
+            Self::Large(ranges) => ranges[at].clone(),
+        }
+    }
+
+    fn shrink(&mut self) {
+        match self {
+            Self::Small {
+                starts, lengths, ..
+            } => {
+                starts.shrink_to_fit();
+                lengths.shrink_to_fit();
+            }
+            Self::Large(ranges) => ranges.shrink_to_fit(),
+        }
+    }
+
+    fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Small {
+                starts, lengths, ..
+            } => capacity_bytes(starts) + capacity_bytes(lengths),
+            Self::Large(ranges) => capacity_bytes(ranges),
+        }
+    }
 }
 
 /// Flat CSR storage of every entry's literal spans backed by pack-wide pooled literal tiles.
@@ -871,17 +1021,21 @@ impl ClusterSequence {
         if rep_tiles.len() != tiles || slice_counts.len() != tiles || rep_tiles.contains(&0) {
             return Err(wrong());
         }
+        let body_bytes = source.size().saturating_sub(body_at);
+        let compact_body = body_bytes <= u64::from(u32::MAX);
+        let compact_slices = compact_body && groups <= usize::from(u16::MAX);
         let mut at = body_at;
         let mut take = |bytes: u32| {
             let start = at;
             at += u64::from(bytes);
             start..at
         };
-        let mut rep_at = Vec::with_capacity(tiles);
-        let mut slices = SliceTable::with_capacity(tiles, slice_bytes.len());
+        let mut rep_at = RepRanges::with_capacity(tiles, body_at, compact_body);
+        let mut slices =
+            SliceTable::with_capacity(tiles, slice_bytes.len(), body_at, compact_slices);
         let (mut steps, mut sizes) = (slice_groups.iter(), slice_bytes.iter());
         for (t, &count) in slice_counts.iter().enumerate() {
-            rep_at.push(take(rep_tiles[t]));
+            rep_at.push(take(rep_tiles[t]))?;
             let full = count as usize == groups;
             let mut last = None;
             for listed in 0..count {
@@ -891,7 +1045,7 @@ impl ClusterSequence {
                 };
                 let next = (next.filter(|&g| (g as usize) < groups)).ok_or_else(wrong)?;
                 let bytes = *sizes.next().filter(|&&bytes| bytes > 0).ok_or_else(wrong)?;
-                slices.push(next, take(bytes).start, bytes);
+                slices.push(next, take(bytes).start, bytes)?;
                 last = Some(next);
             }
             slices.close_tile();
@@ -908,10 +1062,10 @@ impl ClusterSequence {
         literals.place_tiles(&literal_tiles, tile, &mut take)?;
         let (mut tables, mut names) = (Vec::new(), Vec::new());
         let mut orders = Vec::new();
-        let lengths = match values.short()? {
+        let mut lengths = match values.short()? {
             SHAPES_CONTIGS => {
                 let count = values.count()?;
-                let mut lengths = Vec::with_capacity(count);
+                let mut lengths = Lengths::with_capacity(count);
                 for _ in 0..count {
                     let (table, runs_offset) = (values.bytes()?, values.long()?);
                     let table = ContigTable::decode(table, runs_offset)?;
@@ -928,7 +1082,7 @@ impl ClusterSequence {
             }
             SHAPES_SLOTS => {
                 let count = values.count()?;
-                let mut lengths = Vec::with_capacity(count);
+                let mut lengths = Lengths::with_capacity(count);
                 for _ in 0..count {
                     lengths.push(values.long()?);
                 }
@@ -936,11 +1090,12 @@ impl ClusterSequence {
             }
             _ => return Err(wrong()),
         };
-        if !values.0.is_empty() || lengths.len() != entries || reference < lengths[0] {
+        if !values.0.is_empty() || lengths.len() != entries || reference < lengths.at(0) {
             return Err(wrong());
         }
         index.close()?;
-        for (entry, &bases) in lengths.iter().enumerate() {
+        for entry in 0..lengths.len() {
+            let bases = lengths.at(entry);
             let rows = match entry {
                 0 => 0,
                 _ => bases.div_ceil(INDEX_BASES),
@@ -959,12 +1114,16 @@ impl ClusterSequence {
         // A local pin of only some bytes, such as the header, leaves body reads remote.
         let local = source.read_cost_at(0, source.size()) == ReadCost::Local;
         // The directory stays open as long as its shard: it keeps no growth room.
+        lengths.shrink();
         tables.shrink_to_fit();
         names.shrink_to_fit();
         orders.shrink_to_fit();
         index.shrink();
+        rep_at.shrink();
         slices.shrink();
         literals.shrink();
+        let mut models = models;
+        models.shrink_to_fit();
         Ok(Self {
             source,
             local,
@@ -1001,7 +1160,7 @@ impl ClusterSequence {
         let names = self.names.iter().map(capacity_bytes);
         let orders = self.orders.iter().map(capacity_bytes);
         size_of::<Self>()
-            + capacity_bytes(&self.lengths)
+            + self.lengths.resident_bytes()
             + capacity_bytes(&self.tables)
             + tables.sum::<usize>()
             + capacity_bytes(&self.names)
@@ -1009,7 +1168,7 @@ impl ClusterSequence {
             + capacity_bytes(&self.orders)
             + orders.sum::<usize>()
             + self.index.resident_bytes()
-            + capacity_bytes(&self.rep_at)
+            + self.rep_at.resident_bytes()
             + self.slices.resident_bytes()
             + self.literals.resident_bytes()
             + capacity_bytes(&self.models)
@@ -1153,7 +1312,9 @@ impl ClusterSequence {
 
     /// Bases of a slot of a slot pack, or of an entry.
     pub(crate) fn slot_len(&self, slot: usize) -> Result<u64, IndexError> {
-        (self.lengths.get(slot).copied()).ok_or(IndexError::NoEntry(slot as u32))
+        self.lengths
+            .get(slot)
+            .ok_or(IndexError::NoEntry(slot as u32))
     }
 
     /// Replaces `out` with the clean bases `range` of a slot (from zero in the slot) as upper
@@ -1444,7 +1605,7 @@ impl ClusterSequence {
         let mut blocks = Vec::new();
         let cache = self.decoded.get();
         for (entry, range) in requests {
-            let Some(&bases) = self.lengths.get(*entry) else {
+            let Some(bases) = self.lengths.get(*entry) else {
                 continue;
             };
             let range = range.start..range.end.min(bases);
@@ -1542,7 +1703,7 @@ impl ClusterSequence {
     /// missing one reads nothing and fails to decode.
     fn stored(&self, block: Block) -> Range<u64> {
         match block {
-            Block::Rep(t) => self.rep_at[t].clone(),
+            Block::Rep(t) => self.rep_at.get(t),
             Block::Slice(t, group) => {
                 (self.slices.find(t, group)).map_or(0..0, |at| self.slices.stored(at))
             }
@@ -1560,7 +1721,7 @@ impl ClusterSequence {
     fn contig_span(&self, entry: usize, contig: usize) -> Result<Range<u64>, IndexError> {
         match self.tables.get(entry) {
             Some(table) => table.contig_range(contig),
-            None if contig == 0 => Ok(0..self.lengths[entry]),
+            None if contig == 0 => Ok(0..self.lengths.at(entry)),
             None => Err(layout_wrong()),
         }
     }
@@ -2194,78 +2355,195 @@ impl TileIndex {
     }
 }
 
+/// Compact (`u16` group + `u32` offset relative to `base`) or wide storage of slice entries.
+enum SliceEntries {
+    Small {
+        base: u64,
+        groups: Vec<u16>,
+        starts: Vec<u32>,
+        lengths: Vec<u32>,
+    },
+    Large {
+        groups: Vec<u32>,
+        starts: Vec<u64>,
+        lengths: Vec<u32>,
+    },
+}
+
 /// The nonempty slices of each reference tile: tile t holds `rows[t]..rows[t + 1]`, with their
 /// member groups ascending, stored starts and stored lengths.
 struct SliceTable {
     rows: Vec<u32>,
-    groups: Vec<u32>,
-    starts: Vec<u64>,
-    lengths: Vec<u32>,
+    entries: SliceEntries,
 }
 
 impl SliceTable {
-    fn with_capacity(tiles: usize, slices: usize) -> Self {
+    fn with_capacity(tiles: usize, slices: usize, base: u64, compact: bool) -> Self {
         let mut rows = Vec::with_capacity(tiles + 1);
         rows.push(0);
-        Self {
-            rows,
-            groups: Vec::with_capacity(slices),
-            starts: Vec::with_capacity(slices),
-            lengths: Vec::with_capacity(slices),
-        }
+        let entries = if compact {
+            SliceEntries::Small {
+                base,
+                groups: Vec::with_capacity(slices),
+                starts: Vec::with_capacity(slices),
+                lengths: Vec::with_capacity(slices),
+            }
+        } else {
+            SliceEntries::Large {
+                groups: Vec::with_capacity(slices),
+                starts: Vec::with_capacity(slices),
+                lengths: Vec::with_capacity(slices),
+            }
+        };
+        Self { rows, entries }
     }
 
     /// Adds a slice of the current tile.
-    fn push(&mut self, group: u32, start: u64, length: u32) {
-        self.groups.push(group);
-        self.starts.push(start);
-        self.lengths.push(length);
+    fn push(&mut self, group: u32, start: u64, length: u32) -> Result<(), IndexError> {
+        match &mut self.entries {
+            SliceEntries::Small {
+                base,
+                groups,
+                starts,
+                lengths,
+            } => {
+                let g = u16::try_from(group).map_err(|_| layout_wrong())?;
+                let rel = start
+                    .checked_sub(*base)
+                    .and_then(|d| u32::try_from(d).ok())
+                    .ok_or_else(layout_wrong)?;
+                groups.push(g);
+                starts.push(rel);
+                lengths.push(length);
+            }
+            SliceEntries::Large {
+                groups,
+                starts,
+                lengths,
+            } => {
+                groups.push(group);
+                starts.push(start);
+                lengths.push(length);
+            }
+        }
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        match &self.entries {
+            SliceEntries::Small { groups, .. } => groups.len(),
+            SliceEntries::Large { groups, .. } => groups.len(),
+        }
+    }
+
+    fn group_at(&self, at: usize) -> u32 {
+        match &self.entries {
+            SliceEntries::Small { groups, .. } => u32::from(groups[at]),
+            SliceEntries::Large { groups, .. } => groups[at],
+        }
+    }
+
+    #[cfg(test)]
+    fn length_at(&self, at: usize) -> u32 {
+        match &self.entries {
+            SliceEntries::Small { lengths, .. } => lengths[at],
+            SliceEntries::Large { lengths, .. } => lengths[at],
+        }
     }
 
     /// Ends the slices of the current tile.
     fn close_tile(&mut self) {
-        self.rows.push(self.groups.len() as u32);
+        self.rows.push(self.len() as u32);
     }
 
     /// The place in the directory of the slice of tile `t` and member group `group`, if stored.
     fn find(&self, t: usize, group: usize) -> Option<usize> {
         let (from, to) = (*self.rows.get(t)? as usize, *self.rows.get(t + 1)? as usize);
-        let group = u32::try_from(group).ok()?;
-        (self.groups[from..to].binary_search(&group).ok()).map(|at| from + at)
+        match &self.entries {
+            SliceEntries::Small { groups, .. } => {
+                let g = u16::try_from(group).ok()?;
+                groups[from..to].binary_search(&g).ok().map(|at| from + at)
+            }
+            SliceEntries::Large { groups, .. } => {
+                let g = u32::try_from(group).ok()?;
+                groups[from..to].binary_search(&g).ok().map(|at| from + at)
+            }
+        }
     }
 
     fn stored(&self, at: usize) -> Range<u64> {
-        self.starts[at]..self.starts[at] + u64::from(self.lengths[at])
+        match &self.entries {
+            SliceEntries::Small {
+                base,
+                starts,
+                lengths,
+                ..
+            } => {
+                let start = *base + u64::from(starts[at]);
+                start..start + u64::from(lengths[at])
+            }
+            SliceEntries::Large {
+                starts, lengths, ..
+            } => starts[at]..starts[at] + u64::from(lengths[at]),
+        }
     }
 
     fn shrink(&mut self) {
         self.rows.shrink_to_fit();
-        self.groups.shrink_to_fit();
-        self.starts.shrink_to_fit();
-        self.lengths.shrink_to_fit();
+        match &mut self.entries {
+            SliceEntries::Small {
+                groups,
+                starts,
+                lengths,
+                ..
+            } => {
+                groups.shrink_to_fit();
+                starts.shrink_to_fit();
+                lengths.shrink_to_fit();
+            }
+            SliceEntries::Large {
+                groups,
+                starts,
+                lengths,
+            } => {
+                groups.shrink_to_fit();
+                starts.shrink_to_fit();
+                lengths.shrink_to_fit();
+            }
+        }
     }
 
     fn resident_bytes(&self) -> usize {
-        capacity_bytes(&self.rows)
-            + capacity_bytes(&self.groups)
-            + capacity_bytes(&self.starts)
-            + capacity_bytes(&self.lengths)
+        let entries = match &self.entries {
+            SliceEntries::Small {
+                groups,
+                starts,
+                lengths,
+                ..
+            } => capacity_bytes(groups) + capacity_bytes(starts) + capacity_bytes(lengths),
+            SliceEntries::Large {
+                groups,
+                starts,
+                lengths,
+            } => capacity_bytes(groups) + capacity_bytes(starts) + capacity_bytes(lengths),
+        };
+        capacity_bytes(&self.rows) + entries
     }
 
     /// Checks that every slice a member's tile lists need is stored, and that every stored
     /// slice is needed: a missing slice would lose pieces, an extra one is damage.
     fn check_required(&self, index: &TileIndex, group: usize) -> Result<(), IndexError> {
-        let mut used = vec![false; self.groups.len()];
+        let mut used = vec![false; self.len()];
         // Entries ascend by group as do the slices of a tile, so each tile keeps its place.
         let mut next = self.rows.clone();
         for entry in 1..index.firsts.len().saturating_sub(1) {
             let group = ((entry - 1) / group) as u32;
             for &t in index.all(entry) {
                 let (at, end) = (&mut next[t as usize], self.rows[t as usize + 1]);
-                while *at < end && self.groups[*at as usize] < group {
+                while *at < end && self.group_at(*at as usize) < group {
                     *at += 1;
                 }
-                if *at == end || self.groups[*at as usize] != group {
+                if *at == end || self.group_at(*at as usize) != group {
                     return Err(slices_wrong());
                 }
                 used[*at as usize] = true;
