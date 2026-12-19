@@ -444,8 +444,14 @@ pub struct EntryRequest<'a> {
 /// The prepared round of a contig, with the query bases it can reach when that is asked.
 type PreparedContig = (contig::ContigRound, Option<Vec<Interval>>);
 
+/// Fragments of one contig, carrying original byte charges when replayed from reuse.
+struct ContigList {
+    fragments: Vec<Fragment>,
+    charges: Vec<usize>,
+}
+
 /// The fragments of a contig, or why it failed.
-type ContigResult = Result<Vec<Fragment>, AlignStageError>;
+type ContigResult = Result<ContigList, AlignStageError>;
 
 /// What preparing a contig that leads its reuse class gave, kept for its result.
 struct Prepared {
@@ -566,7 +572,7 @@ impl EntryRequest<'_> {
             if failure.passed_limit().is_some() {
                 *kept = (results.into_iter().zip(needed))
                     .map(|(result, bytes)| match result {
-                        Some(Ok(list)) => Some((list, bytes)),
+                        Some(Ok(list)) => Some((list.fragments, bytes)),
                         _ => None,
                     })
                     .collect();
@@ -574,7 +580,7 @@ impl EntryRequest<'_> {
             return Err(failure);
         }
         // Their fragments are added in contig order, so the limit acts as on one thread.
-        let (list, limited) = Self::collect(config, results, needed)?;
+        let (list, limited) = self.collect(results, needed)?;
         Ok((Some(list), work, limited))
     }
 
@@ -607,6 +613,10 @@ impl EntryRequest<'_> {
         )| {
             let mut work = AlignWork::default();
             if let Some((list, _)) = reused {
+                let list = ContigList {
+                    fragments: list,
+                    charges: Vec::new(),
+                };
                 return (None, Some(Ok(list)), work, (claim, None));
             }
             if let ClaimKind::Hit(done) = &claim.kind {
@@ -727,7 +737,10 @@ impl EntryRequest<'_> {
                 let mut contig_work = AlignWork::default();
                 if let ClaimKind::Hit(done) = &claim.kind {
                     let result = control.check().map_err(AlignStageError::from);
-                    let list = result.map(|()| done.fragments_on(windows[at].contig, claim.base));
+                    let list = result.map(|()| ContigList {
+                        fragments: done.fragments_on(windows[at].contig, claim.base),
+                        charges: done.charges.clone(),
+                    });
                     return (at, list, done.needed, done.finish_work);
                 }
                 let mut fragments = collected(config);
@@ -750,16 +763,22 @@ impl EntryRequest<'_> {
                         .iter()
                         .all(|f| f.alignment.contig_interval.start >= claim.base)
                 {
+                    let charges = list.iter().map(place::fragment_bytes).collect();
                     lead.fill(Reused {
                         base: claim.base,
                         prepare_work: held.work,
                         reach: held.reach,
                         prepared_bytes: held.bytes,
                         fragments: list.clone(),
+                        charges,
                         finish_work: contig_work,
                         needed: bytes,
                     });
                 }
+                let list = list.map(|fragments| ContigList {
+                    fragments,
+                    charges: Vec::new(),
+                });
                 (at, list, bytes, contig_work)
             };
             let aligned: Vec<_> = if taken.len() <= 1 {
@@ -985,55 +1004,20 @@ impl EntryRequest<'_> {
     }
 
     /// The fragments of the aligned contigs, whose `results` needed `needed` bytes each, added in
-    /// contig order, and how they were kept within the limits of `config`.
+    /// contig order (input contig order when keeping best within limits on a reordered cluster),
+    /// and how they were kept within the limits of `self.config`.
     fn collect(
-        config: &AlignStageConfig,
+        &self,
         results: Vec<Option<ContigResult>>,
         needed: Vec<usize>,
     ) -> Result<(Vec<Fragment>, Option<Limited>), AlignStageError> {
-        let within = config.keep_within_limits;
-        let mut fragments = collected(config);
-        let (mut entry_needed, mut left_out, mut passed) = (0, 0, None);
-        let results = results.into_iter().zip(needed);
-        for (result, bytes) in results.filter_map(|(result, bytes)| Some((result?, bytes))) {
-            let list = match result {
-                Ok(list) => list,
-                // The last resort leaves out a contig that passes a limit.
-                Err(error) if within && error.passed_limit().is_some() => {
-                    left_out += 1;
-                    passed.get_or_insert_with(|| error.to_string());
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            entry_needed += bytes;
-            for fragment in list {
-                fragments.push(fragment);
-            }
-        }
-        let list = fragments.into_list()?;
-        let kept: usize = list.iter().map(place::fragment_bytes).sum();
-        let limited = (within && (kept < entry_needed || left_out > 0)).then(|| {
-            let limit = match passed {
-                Some(passed) if kept >= entry_needed => passed,
-                _ => AlignStageError::TooLarge {
-                    what: "the fragments of one entry",
-                    needed: entry_needed as u64,
-                    limit: config.max_fragment_bytes as u64,
-                    kind: Limit::FragmentBytes,
-                }
-                .to_string(),
-            };
-            Limited {
-                limit,
-                kept: match entry_needed {
-                    0 => 1.0,
-                    needed => kept as f64 / needed as f64,
-                },
-                left_out_contigs: left_out,
-            }
-        });
-        Ok((list, limited))
+        collect_ordered(
+            self.config,
+            self.packed.contig_order(),
+            &self.located.alignment_windows,
+            results,
+            needed,
+        )
     }
 
     /// Whether the aligned fragments and the reach of the contigs not aligned yet cover fewer
@@ -1049,8 +1033,8 @@ impl EntryRequest<'_> {
                 (Some((_, Some(reach))), _) => covered.extend_from_slice(reach),
                 (Some((_, None)), _) | (None, Some(Err(_))) => return false,
                 (None, None) => {}
-                (None, Some(Ok(fragments))) => covered.extend(
-                    fragments
+                (None, Some(Ok(list))) => covered.extend(
+                    list.fragments
                         .iter()
                         .flat_map(|fragment| fragment.query_segments.iter().copied()),
                 ),
@@ -1058,6 +1042,77 @@ impl EntryRequest<'_> {
         }
         Interval::total_length(&Interval::union(covered)) < required
     }
+}
+
+/// Collects contig fragment lists under `config`, ordering by `input_order` when keeping best
+/// within limits so equal-score ties on reordered clusters break in original input contig order.
+fn collect_ordered(
+    config: &AlignStageConfig,
+    input_order: &[u32],
+    windows: &[super::ContigWindows],
+    mut results: Vec<Option<ContigResult>>,
+    needed: Vec<usize>,
+) -> Result<(Vec<Fragment>, Option<Limited>), AlignStageError> {
+    let within = config.keep_within_limits;
+    let mut order: Vec<usize> = (0..results.len()).collect();
+    if within && !input_order.is_empty() {
+        order.sort_by_key(|&at| {
+            let contig = windows[at].contig;
+            let rank = input_order.get(contig as usize).copied().unwrap_or(contig);
+            (rank, contig, at)
+        });
+    }
+    let mut fragments = collected(config);
+    let (mut entry_needed, mut left_out, mut passed) = (0, 0, None);
+    for at in order {
+        let Some(result) = results[at].take() else {
+            continue;
+        };
+        let bytes = needed[at];
+        let list = match result {
+            Ok(list) => list,
+            // The last resort leaves out a contig that passes a limit.
+            Err(error) if within && error.passed_limit().is_some() => {
+                left_out += 1;
+                passed.get_or_insert_with(|| error.to_string());
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        entry_needed += bytes;
+        if list.charges.is_empty() {
+            for fragment in list.fragments {
+                fragments.push(fragment);
+            }
+        } else {
+            debug_assert_eq!(list.charges.len(), list.fragments.len());
+            for (fragment, charge) in list.fragments.into_iter().zip(list.charges) {
+                fragments.push_charged(fragment, charge);
+            }
+        }
+    }
+    let (list, kept) = fragments.into_kept()?;
+    let limited = (within && (kept < entry_needed || left_out > 0)).then(|| {
+        let limit = match passed {
+            Some(passed) if kept >= entry_needed => passed,
+            _ => AlignStageError::TooLarge {
+                what: "the fragments of one entry",
+                needed: entry_needed as u64,
+                limit: config.max_fragment_bytes as u64,
+                kind: Limit::FragmentBytes,
+            }
+            .to_string(),
+        };
+        Limited {
+            limit,
+            kept: match entry_needed {
+                0 => 1.0,
+                needed => kept as f64 / needed as f64,
+            },
+            left_out_contigs: left_out,
+        }
+    });
+    Ok((list, limited))
 }
 
 /// Shifts `spans` to start at zero and reports whether the first starts at contig base zero.

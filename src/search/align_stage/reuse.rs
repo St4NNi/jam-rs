@@ -104,20 +104,23 @@ pub(super) struct Reused {
     pub reach: Option<Vec<Interval>>,
     pub prepared_bytes: usize,
     pub fragments: Vec<Fragment>,
+    /// Original `fragment_bytes` of each fragment before cloning shrank its vectors.
+    pub charges: Vec<usize>,
     pub finish_work: AlignWork,
     pub needed: usize,
 }
 
 impl Reused {
-    /// Bytes charged for keeping the result: its shared allocation, the capacity of its reach
-    /// and of its list of fragments, and what each fragment holds.
+    /// Bytes charged for keeping the result: its shared allocation, the capacity of its reach,
+    /// charges and fragment list, and what each fragment holds.
     fn bytes(&self) -> usize {
         let reach = self.reach.as_ref().map_or(0, capacity_bytes);
+        let charges = capacity_bytes(&self.charges);
         let fragments: usize = (self.fragments.iter())
             .map(super::place::fragment_bytes)
             .sum();
         let spare = self.fragments.capacity() - self.fragments.len();
-        ARC_BYTES + size_of::<Self>() + reach + fragments + spare * size_of::<Fragment>()
+        ARC_BYTES + size_of::<Self>() + reach + charges + fragments + spare * size_of::<Fragment>()
     }
 
     /// The fragments on contig `contig` shifted from the leader's window start to `base`.
@@ -520,6 +523,7 @@ mod tests {
             reach: None,
             prepared_bytes: 0,
             fragments: Vec::new(),
+            charges: Vec::new(),
             finish_work: AlignWork::default(),
             needed: 0,
         }

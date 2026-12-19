@@ -510,6 +510,7 @@ fn empty_results_bounded() {
         reach: Some(Vec::<Interval>::with_capacity(16)),
         prepared_bytes: 0,
         fragments: Vec::new(),
+        charges: Vec::new(),
         finish_work: Default::default(),
         needed: 0,
     };
@@ -634,4 +635,145 @@ fn shifted_windows_reused() {
     assert_eq!(confirmed(&events), entries.len());
     let counts = searcher.reuse_counts();
     assert!(counts.leads == 1 && counts.hits >= 3, "{counts:?}");
+}
+
+/// Reused fragments charge their original capacity bytes in `Collected`, matching fresh runs at
+/// exact / -1 / +1 byte boundaries in both normal and `keep_within_limits` modes.
+#[test]
+fn fragment_limit_parity() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut random = rng(0xf1a9);
+    let first = random_bases(&mut random, 1_500);
+    let second = random_bases(&mut random, 1_500);
+    let query = [first.clone(), second.clone()].concat();
+    // Substitutions produce multiple CIGAR edit runs so fresh `runs.capacity() > runs.len()`.
+    let mutate = |bases: &[u8], seed: u64| {
+        let mut out = bases.to_vec();
+        let mut r = rng(seed);
+        for pos in (120..out.len() - 120).step_by(200) {
+            out[pos] = if out[pos] == b'A' { b'C' } else { b'A' };
+        }
+        [
+            random_bases(&mut r, 2_000),
+            out,
+            random_bases(&mut r, 2_000),
+        ]
+        .concat()
+    };
+    let c0 = mutate(&first, 11);
+    let c1 = mutate(&second, 12);
+    let entries: Vec<Vec<Vec<u8>>> = (0..6).map(|_| vec![c0.clone(), c1.clone()]).collect();
+    let shard = test_shard(directory.path(), &entries);
+    // Measure exact fresh fragment bytes on entry 0 via `entry_fragments` (no cloning).
+    let defaults = super::AlignStageConfig::default();
+    let prepared = super::PreparedQuery::new(&query, false, &defaults).unwrap();
+    let packed = shard.packed(0).unwrap();
+    let located = super::tests::located(&shard, 0, &query, 8_192);
+    let (fresh, _, _) = super::entry_fragments(&super::EntryRequest {
+        packed: &packed,
+        query: &prepared,
+        located: &located,
+        config: &defaults,
+        rule: &SearchConfig::default().rule,
+        workspace: &super::AlignStageWorkspace::default(),
+        control: crate::test_support::no_stop(),
+    })
+    .unwrap();
+    let exact: usize = fresh.iter().map(super::fragment_bytes).sum();
+    let shrunk: usize = fresh
+        .iter()
+        .map(|f| super::fragment_bytes(&f.clone()))
+        .sum();
+    assert!(
+        exact > shrunk,
+        "expected spare run capacity: exact={exact}, shrunk={shrunk}"
+    );
+    // Test exact, exact - 1, exact + 1, and mid-capacity boundaries with reuse ON vs OFF.
+    for limit in [shrunk, exact - 1, exact, exact + 1] {
+        for within in [false, true] {
+            let mut cfg = SearchConfig {
+                last_stage: SearchStage::Align,
+                flank: 8_192,
+                ..search_config(1)
+            };
+            cfg.align.max_fragment_bytes = limit;
+            cfg.align.memory_budget = 0;
+            cfg.align.keep_within_limits = within;
+            let (counts, _) = parity(&shard, &query, &cfg);
+            assert!(counts.hits > 0, "limit={limit} within={within} {counts:?}");
+        }
+    }
+}
+
+/// Under `keep_within_limits`, equal-score ties across contigs of a reordered cluster must break
+/// in original input contig order (not stored order) before `reorder_contigs`.
+#[test]
+fn limited_tie_order() {
+    use super::{AlignStageConfig, ContigList, collect_ordered, fragment_bytes, reorder_contigs};
+    use crate::align::{Alignment, Interval, Strand, parse_cigar};
+    use crate::decide::Fragment;
+    use crate::search::ContigWindows;
+
+    let make_frag = |contig: u32, score: i32| {
+        let aln = Alignment {
+            score,
+            strand: Strand::Forward,
+            query_interval: Interval::new(0, 500).unwrap(),
+            contig_interval: Interval::new(0, 500).unwrap(),
+            runs: parse_cigar("500=").unwrap(),
+        };
+        Fragment::place(contig, aln, 500, false).unwrap().clone()
+    };
+    let one = fragment_bytes(&make_frag(0, 100));
+    let windows: Vec<ContigWindows> = (0..3u32)
+        .map(|contig| ContigWindows {
+            contig,
+            ranges: vec![0..500],
+        })
+        .collect();
+    let results = |charges: bool| {
+        (0..3u32)
+            .map(|c| {
+                let frag = make_frag(c, 100);
+                let list = ContigList {
+                    charges: if charges { vec![one] } else { Vec::new() },
+                    fragments: vec![frag],
+                };
+                Some(Ok(list))
+            })
+            .collect::<Vec<_>>()
+    };
+    // Room for 1 fragment of 3 equal-score contigs: stored 0 -> input 2, stored 1 -> input 0,
+    // stored 2 -> input 1. Stored contig 1 (original input contig 0) must win the tie.
+    let mut cfg = AlignStageConfig {
+        max_fragment_bytes: one + one / 2,
+        keep_within_limits: true,
+        ..AlignStageConfig::default()
+    };
+    let order = [2u32, 0, 1];
+    for replayed in [false, true] {
+        let (mut kept, limited) =
+            collect_ordered(&cfg, &order, &windows, results(replayed), vec![one; 3]).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].contig_index, 1, "input contig 0 must win");
+        assert!(limited.is_some());
+        assert!(reorder_contigs(&order, &mut kept).is_empty());
+        // Without reordering (empty input_order), stored contig 0 wins.
+        let (plain, _) =
+            collect_ordered(&cfg, &[], &windows, results(replayed), vec![one; 3]).unwrap();
+        assert_eq!(plain.len(), 1);
+        assert_eq!(plain[0].contig_index, 0);
+    }
+    // Room for 2 of 3 equal-score contigs: input contigs 0 (stored 1) and 1 (stored 2) stay.
+    cfg.max_fragment_bytes = (2 * (one + 48)) * 8 / 7 + 16;
+    let (mut kept, limited) =
+        collect_ordered(&cfg, &order, &windows, results(false), vec![one; 3]).unwrap();
+    let stored_ids: Vec<u32> = kept.iter().map(|f| f.contig_index).collect();
+    assert_eq!(stored_ids, [1, 2]);
+    assert!(limited.is_some());
+    // `reorder_contigs` maps kept stored contigs [1, 2] to input ranks [0, 1].
+    let map = reorder_contigs(&order, &mut kept);
+    assert_eq!(map, [1, 2]);
+    let ranks: Vec<u32> = kept.iter().map(|f| f.contig_index).collect();
+    assert_eq!(ranks, [0, 1]);
 }

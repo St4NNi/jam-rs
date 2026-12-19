@@ -52,27 +52,32 @@ struct Best {
     places: Vec<Option<Fragment>>,
     /// The number of each place: how many fragments came before it.
     numbers: Vec<u64>,
+    /// Original byte charge of each place, matching fresh alignment capacity.
+    charges: Vec<usize>,
     /// Score and number of the fragments held, lowest score first, the latest first of equals.
     /// Entries of places dropped by a reset are skipped.
     lowest: BinaryHeap<Reverse<(i32, Reverse<u64>)>>,
     /// Fragments that came so far.
     added: u64,
-    /// Bytes of the fragments held, with their numbers and entries by score.
+    /// Bytes of the fragments held, with their numbers, charges and entries by score.
     held: usize,
+    /// Sum of original byte charges of the fragments currently held.
+    kept: usize,
     /// Empty places.
     empty: usize,
 }
 
-/// Bytes of a held fragment beside the fragment: its number and its entry by score.
-const HELD_BYTES: usize = size_of::<u64>() + size_of::<Reverse<(i32, Reverse<u64>)>>();
-/// Bytes of an empty place and its number.
-const EMPTY_BYTES: usize = size_of::<Option<Fragment>>() + size_of::<u64>();
+/// Bytes of a held fragment beside the fragment: its number, charge and entry by score.
+const HELD_BYTES: usize =
+    size_of::<u64>() + size_of::<usize>() + size_of::<Reverse<(i32, Reverse<u64>)>>();
+/// Bytes of an empty place, its number and its charge.
+const EMPTY_BYTES: usize = size_of::<Option<Fragment>>() + size_of::<u64>() + size_of::<usize>();
 
 impl Best {
-    fn push(&mut self, fragment: Fragment, limit: usize) {
+    fn push(&mut self, fragment: Fragment, charge: usize, limit: usize) {
         let number = self.added;
         self.added += 1;
-        let size = fragment_bytes(&fragment) + HELD_BYTES;
+        let size = charge + HELD_BYTES;
         let key = (fragment.alignment.score, Reverse(number));
         let room = limit - limit / 8;
         if size > room {
@@ -87,8 +92,10 @@ impl Best {
         }
         self.places.push(Some(fragment));
         self.numbers.push(number);
+        self.charges.push(charge);
         self.lowest.push(Reverse(key));
         self.held += size;
+        self.kept += charge;
     }
 
     /// The key of the held fragment of the lowest score.
@@ -107,8 +114,10 @@ impl Best {
     fn leave_out(&mut self, number: u64, limit: usize) {
         self.lowest.pop();
         let at = (self.numbers.binary_search(&number)).expect("the fragment is held");
-        let fragment = self.places[at].take().expect("the fragment is held");
-        self.held -= fragment_bytes(&fragment) + HELD_BYTES;
+        self.places[at].take().expect("the fragment is held");
+        let charge = self.charges[at];
+        self.held -= charge + HELD_BYTES;
+        self.kept -= charge;
         self.empty += 1;
         if self.empty * EMPTY_BYTES > limit / 8 {
             self.free_places();
@@ -119,6 +128,8 @@ impl Best {
     fn free_places(&mut self) {
         let mut kept = self.places.iter().map(Option::is_some);
         self.numbers.retain(|_| kept.next() == Some(true));
+        let mut kept = self.places.iter().map(Option::is_some);
+        self.charges.retain(|_| kept.next() == Some(true));
         self.places.retain(Option::is_some);
         self.empty = 0;
         self.rebuild();
@@ -137,9 +148,12 @@ impl Best {
     /// Drops the fragments that came after the first `added`.
     fn reset(&mut self, added: u64) {
         let from = self.numbers.partition_point(|&number| number < added);
-        for place in self.places.drain(from..) {
+        for (place, charge) in self.places.drain(from..).zip(self.charges.drain(from..)) {
             match place {
-                Some(fragment) => self.held -= fragment_bytes(&fragment) + HELD_BYTES,
+                Some(_) => {
+                    self.held -= charge + HELD_BYTES;
+                    self.kept -= charge;
+                }
                 None => self.empty -= 1,
             }
         }
@@ -177,10 +191,18 @@ impl Collected {
 
     /// Adds a fragment; once the fragments pass the limit, it is only counted.
     pub(super) fn push(&mut self, fragment: Fragment) {
-        self.bytes += fragment_bytes(&fragment);
+        let charge = fragment_bytes(&fragment);
+        self.push_charged(fragment, charge);
+    }
+
+    /// Adds a fragment charged at `charge` bytes (at least its actual heap bytes), so replayed
+    /// reuse hits account identically to fresh alignments whose vectors had spare capacity.
+    pub(super) fn push_charged(&mut self, fragment: Fragment, charge: usize) {
+        let charge = charge.max(fragment_bytes(&fragment));
+        self.bytes += charge;
         self.peak = self.peak.max(self.bytes);
         if let Some(best) = &mut self.best {
-            best.push(fragment, self.limit);
+            best.push(fragment, charge, self.limit);
             return;
         }
         // Past the limit the list is incomplete, which only a reset before that point mends.
@@ -211,11 +233,11 @@ impl Collected {
         self.bytes
     }
 
-    /// The fragments, or the error of the limit when they passed it, with the most bytes they
-    /// needed at once. Fragments kept by score are never an error.
-    pub(super) fn into_list(self) -> Result<Vec<Fragment>, AlignStageError> {
+    /// The fragments and their accounted byte total, or the limit error when they passed it.
+    pub(super) fn into_kept(self) -> Result<(Vec<Fragment>, usize), AlignStageError> {
         if let Some(best) = self.best {
-            return Ok(best.places.into_iter().flatten().collect());
+            let kept = best.kept;
+            return Ok((best.places.into_iter().flatten().collect(), kept));
         }
         if self.peak > self.limit {
             return Err(AlignStageError::TooLarge {
@@ -225,7 +247,13 @@ impl Collected {
                 kind: Limit::FragmentBytes,
             });
         }
-        Ok(self.list)
+        Ok((self.list, self.bytes))
+    }
+
+    /// The fragments, or the error of the limit when they passed it, with the most bytes they
+    /// needed at once. Fragments kept by score are never an error.
+    pub(super) fn into_list(self) -> Result<Vec<Fragment>, AlignStageError> {
+        self.into_kept().map(|(list, _)| list)
     }
 }
 

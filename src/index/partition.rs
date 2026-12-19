@@ -628,7 +628,7 @@ impl Profiler {
             let code = u64::from(code);
             forward = ((forward << 2) | code) & mask;
             reverse = (reverse >> 2) | ((3 - code) << (2 * (KEY_BASES - 1)));
-            valid += 1;
+            valid = valid.saturating_add(1);
             if valid < KEY_BASES {
                 continue;
             }
