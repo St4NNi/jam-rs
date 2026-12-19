@@ -18,7 +18,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 const MAGIC: [u8; 16] = *b"jam-rs delta seq";
@@ -1100,7 +1100,10 @@ impl ClusterSequence {
                     needed.push(*t);
                 }
             }
-            let copied = |block: &Block| matches!(block, Block::Rep(t) if needed.contains(t));
+            needed.sort_unstable();
+            needed.dedup();
+            let copied =
+                |block: &Block| matches!(block, Block::Rep(t) if needed.binary_search(t).is_ok());
             self.fill(&blocks, &mut found, copied)?;
         }
         // Tiles that no piece in the range copies stay undecoded and leave the read.
@@ -1594,30 +1597,39 @@ enum Part {
 
 /// The decoded blocks of all open clusters, built on first use with `DECODED_BYTES`.
 static DECODED: OnceLock<foyer::Cache<(u64, Block), Decoded>> = OnceLock::new();
-static DECODED_BYTES: AtomicUsize = AtomicUsize::new(CACHE_BYTES);
+/// The one budget of `DECODED` in the process: the last joint budget set holds for every reader.
+/// It is set and applied under this lock, so the cache keeps the budget set last.
+static DECODED_BYTES: Mutex<usize> = Mutex::new(CACHE_BYTES);
 
 /// Sets the bytes that the decoded blocks of all clusters take together, the share of a joint
 /// budget; blocks past it leave the cache. A search that reads no cluster builds no cache.
 pub(crate) fn set_decoded_bytes(bytes: usize) {
     // A capacity of zero cannot be built; resizing a built cache only fails without shards.
-    DECODED_BYTES.store(bytes.max(1), Ordering::Relaxed);
-    if let Some(cache) = DECODED.get() {
-        let _ = cache.resize(bytes.max(1));
+    let bytes = bytes.max(1);
+    let mut held = lock(&DECODED_BYTES);
+    if *held != bytes {
+        *held = bytes;
+        if let Some(cache) = DECODED.get() {
+            let _ = cache.resize(bytes);
+        }
     }
 }
 
 /// The decoded blocks of all open clusters, by cluster and block.
 fn decoded_cache() -> &'static foyer::Cache<(u64, Block), Decoded> {
-    DECODED.get_or_init(|| {
-        foyer::CacheBuilder::new(DECODED_BYTES.load(Ordering::Relaxed))
-            .with_shards(16)
-            .with_weighter(|_: &(u64, Block), data: &Decoded| match data {
-                Decoded::Tile(packed) => packed.len() + 64,
-                Decoded::Slice(slice) => slice.bytes,
-                Decoded::Whole(blocks) => 64 + blocks.iter().map(|b| b.len() + 64).sum::<usize>(),
-            })
-            .build()
-    })
+    DECODED.get_or_init(|| decoded_with(*lock(&DECODED_BYTES)))
+}
+
+/// A cache of decoded blocks of `bytes` bytes, weighed by their decoded size.
+fn decoded_with(bytes: usize) -> foyer::Cache<(u64, Block), Decoded> {
+    foyer::CacheBuilder::new(bytes)
+        .with_shards(16)
+        .with_weighter(|_: &(u64, Block), data: &Decoded| match data {
+            Decoded::Tile(packed) => packed.len() + 64,
+            Decoded::Slice(slice) => slice.bytes,
+            Decoded::Whole(blocks) => 64 + blocks.iter().map(|b| b.len() + 64).sum::<usize>(),
+        })
+        .build()
 }
 
 /// The reference bases that a chain of pieces (sorted, with the start of their tile) copies

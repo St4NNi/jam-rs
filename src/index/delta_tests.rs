@@ -2260,3 +2260,24 @@ impl Slice {
         })
     }
 }
+
+/// The decoded block cache keeps a new budget both ways: a smaller one evicts the blocks past
+/// it at once, and a larger one holds more again.
+#[test]
+fn decoded_cache_resized() {
+    let cache = decoded_with(1 << 20);
+    let fill = |range: Range<usize>| {
+        for at in range {
+            let tile = Decoded::Tile(Arc::from(vec![0u8; 4 << 10]));
+            cache.insert((7, Block::Rep(at)), tile);
+        }
+    };
+    fill(0..512);
+    assert!(cache.usage() <= 1 << 20, "{}", cache.usage());
+    cache.resize(256 << 10).unwrap();
+    assert!(cache.usage() <= 256 << 10, "{}", cache.usage());
+    cache.resize(4 << 20).unwrap();
+    fill(512..2_560);
+    let usage = cache.usage();
+    assert!(usage > 1 << 20 && usage <= 4 << 20, "{usage}");
+}
