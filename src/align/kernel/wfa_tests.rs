@@ -1293,3 +1293,188 @@ fn align_fast_crossover_timed() {
         }
     }
 }
+
+#[test]
+fn surplus_pin_exact() {
+    use super::super::AlignmentWorkspace;
+    use rand::Rng;
+
+    let mut generator = rng(0x5029_1a77);
+    let mut fast = AlignmentWorkspace::default();
+    let mut scalar = AlignmentWorkspace::scalar();
+    let mut hits = 0usize;
+    let config = AlignmentConfig::default();
+
+    for case in 0..160usize {
+        let len = 1_100 + (case * 43) % 1_600;
+        let query = random_bases(&mut generator, len);
+        let mut contig = query.clone();
+        let mut points = vec![(64usize, 64usize)];
+        let mut shift = 0isize;
+        let mut pos = 180usize;
+        // Plant dense SNPs near 1..6 bp indels that fail single-run pinning but pass surplus pins.
+        let mut step = 0usize;
+        while pos + 200 < len {
+            let mut_pos = (pos as isize + shift) as usize;
+            if step.is_multiple_of(2) {
+                // Mutate a nearby SNP 24 bp BEFORE the indel (using pre-indel shift).
+                let pre = mut_pos - 24;
+                contig[pre] = match contig[pre] {
+                    b'A' => b'C',
+                    b'C' => b'G',
+                    b'G' => b'T',
+                    _ => b'A',
+                };
+                let k = 1 + ((case + step) % 6);
+                if (case + step).is_multiple_of(2) && mut_pos + k < contig.len() {
+                    contig.drain(mut_pos..mut_pos + k);
+                    shift -= k as isize;
+                } else {
+                    let ins = random_bases(&mut generator, k);
+                    contig.splice(mut_pos..mut_pos, ins);
+                    shift += k as isize;
+                }
+                // Mutate a nearby SNP 26 bp AFTER the indel (using post-indel shift).
+                let post = (pos as isize + 26 + shift) as usize;
+                if post < contig.len() {
+                    contig[post] = match contig[post] {
+                        b'A' => b'C',
+                        b'C' => b'G',
+                        b'G' => b'T',
+                        _ => b'A',
+                    };
+                }
+            } else if mut_pos < contig.len() {
+                contig[mut_pos] = match contig[mut_pos] {
+                    b'A' => b'T',
+                    _ => b'A',
+                };
+            }
+            let mid_q = pos + 70;
+            let mid_c = (mid_q as isize + shift) as usize;
+            pos += 160 + (case + step * 17) % 100;
+            if mid_q + 20 < len && mid_c + 20 < contig.len() && mid_q + 40 < pos {
+                points.push((mid_q, mid_c));
+            }
+            step += 1;
+        }
+        let end_q = len - 64;
+        let end_c = (end_q as isize + shift) as usize;
+        if end_c + 20 < contig.len() {
+            points.push((end_q, end_c));
+        }
+        let probe = WfaProbe {
+            cap: 512,
+            left: 32,
+            right: 32,
+            anchor: Some(&points),
+            guide: &[],
+        };
+        if let Some(split) = fast.split_alignment(&query, &contig, config, probe) {
+            let expected = scalar.align_raw(&query, &contig, config).unwrap();
+            assert_eq!(split.score, expected.score, "case {case} score");
+            assert_eq!(
+                split.query_interval, expected.query_interval,
+                "case {case} qi"
+            );
+            assert_eq!(
+                split.contig_interval, expected.contig_interval,
+                "case {case} ci"
+            );
+            assert_eq!(split.runs, expected.runs, "case {case} runs");
+            hits += 1;
+        }
+    }
+    assert!(
+        hits > 100,
+        "expected >100 surplus-pin split hits, got {hits}"
+    );
+
+    // Stress random 98-99.3% ID dense SNP + indel sequences including homopolymers and tie cases.
+    let mut rand_hits = 0usize;
+    for case in 0..160usize {
+        let len = 1_400 + (case * 67) % 2_000;
+        let mut query = random_bases(&mut generator, len);
+        if case % 5 == 0 {
+            // Inject short tandem / homopolymer motifs to exercise tie-breaking.
+            for off in (240..len - 240).step_by(240) {
+                for b in 0..8 {
+                    query[off + b] = b"ACGT"[(case + b / 2) & 3];
+                }
+            }
+        }
+        let mut contig = Vec::with_capacity(len + 64);
+        let mut points = Vec::new();
+        let snp_mod = 60 + (case % 80); // ~98.3-99.3% SNP identity
+        let mut i = 0usize;
+        let mut next_pt = 64usize;
+        while i < len {
+            let r = generator.next_u64() as usize;
+            if i >= 180 && i + 180 < len && r.is_multiple_of(400) {
+                let k = 1 + (r / 400) % 6;
+                if (r / 2400).is_multiple_of(2) {
+                    contig.extend_from_slice(&random_bases(&mut generator, k));
+                } else {
+                    i = (i + k).min(len);
+                    continue;
+                }
+            }
+            if i >= 160 && i + 160 < len && r.is_multiple_of(snp_mod) {
+                let alt = match query[i] {
+                    b'A' => b'C',
+                    b'C' => b'G',
+                    b'G' => b'T',
+                    _ => b'A',
+                };
+                contig.push(alt);
+            } else {
+                contig.push(query[i]);
+            }
+            i += 1;
+            if i >= next_pt && i + 12 < len {
+                let c = contig.len();
+                if i >= 8 && c >= 8 && query[i - 8..i] == contig[c - 8..c] && next_pt + 16 < len {
+                    points.push((i - 8, c - 8));
+                    next_pt = i + 320;
+                }
+            }
+        }
+        let end_q = len - 64;
+        if contig.len() >= 64
+            && query[end_q..end_q + 8] == contig[contig.len() - 64..contig.len() - 56]
+        {
+            let end_c = contig.len() - 64;
+            if points.last().is_none_or(|&(q, _)| q < end_q) {
+                points.push((end_q, end_c));
+            }
+        }
+        if points.len() < 2 {
+            continue;
+        }
+        let probe = WfaProbe {
+            cap: 512,
+            left: 32,
+            right: 32,
+            anchor: Some(&points),
+            guide: &[],
+        };
+        if let Some(split) = fast.split_alignment(&query, &contig, config, probe) {
+            let expected = scalar.align_raw(&query, &contig, config).unwrap();
+            assert_eq!(split.score, expected.score, "rand {case} score");
+            assert_eq!(
+                split.query_interval, expected.query_interval,
+                "rand {case} qi"
+            );
+            assert_eq!(
+                split.contig_interval, expected.contig_interval,
+                "rand {case} ci"
+            );
+            assert_eq!(split.runs, expected.runs, "rand {case} runs");
+            rand_hits += 1;
+        }
+    }
+    assert!(
+        rand_hits >= 30,
+        "expected >=30 random 98-99% ID split hits, got {rand_hits}"
+    );
+}
