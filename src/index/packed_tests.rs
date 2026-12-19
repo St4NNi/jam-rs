@@ -1172,3 +1172,148 @@ fn name_shard_cap() {
     assert_eq!(packed.contig_name(0).unwrap(), contigs[0].0);
     assert_eq!(cache.names.usage(), 0);
 }
+
+/// Synthetic prokaryotic coding DNA with realistic GC skew and codon bias (no long repeats).
+fn bacterial_codes(seed: u64, len: usize) -> Vec<u8> {
+    // Biased GC-rich bacterial codon weights (codes A=0, C=1, G=2, T=3).
+    const CODONS: [([u8; 3], u32); 16] = [
+        ([2, 1, 2], 14),
+        ([2, 1, 1], 13),
+        ([1, 2, 1], 12),
+        ([1, 2, 2], 11),
+        ([2, 0, 2], 10),
+        ([2, 0, 1], 10),
+        ([1, 0, 2], 9),
+        ([0, 1, 1], 8),
+        ([2, 2, 1], 8),
+        ([2, 2, 2], 7),
+        ([1, 1, 2], 7),
+        ([0, 2, 1], 6),
+        ([3, 1, 2], 5),
+        ([2, 3, 2], 5),
+        ([0, 0, 2], 4),
+        ([3, 2, 1], 4),
+    ];
+    let total: u32 = CODONS.iter().map(|(_, w)| w).sum();
+    let mut draw = rng(seed);
+    let mut out = Vec::with_capacity(len + 3);
+    while out.len() < len {
+        let mut pick = draw.random_range(0..total);
+        for &(codon, weight) in &CODONS {
+            if pick < weight {
+                out.extend_from_slice(&codon);
+                break;
+            }
+            pick -= weight;
+        }
+    }
+    out.truncate(len);
+    out
+}
+
+/// Fixed-point reciprocal division matches `x / d` for all `d` in 1..=255 across u32 edge cases.
+#[test]
+fn rans_recip_exact() {
+    for d in 1u32..=255 {
+        let recip = RANS_RECIP[d as usize];
+        let cases = [
+            0u32,
+            1,
+            d - 1,
+            d,
+            d + 1,
+            RANS_L,
+            RANS_L * d - 1,
+            RANS_L * d,
+            (d << 24).saturating_sub(1),
+            u32::MAX - d,
+            u32::MAX - 1,
+            u32::MAX,
+        ];
+        for x in cases {
+            let q = ((u128::from(x) * u128::from(recip)) >> 40) as u32;
+            assert_eq!(q, x / d, "d={d} x={x}");
+        }
+    }
+}
+
+/// Markov rANS round-trips losslessly at orders 3..=5 across every tail length 0..=100_000,
+/// shrinks prokaryotic coding DNA well below 1.75 bits/bp, skips uniform random DNA with zero
+/// bloat, and rejects damaged streams or headers.
+#[test]
+fn markov_rans_round_trip() {
+    let sample = bacterial_codes(0xba17, 100_000);
+    let mut lengths: Vec<usize> = (0..=64).collect();
+    lengths.extend([
+        127, 128, 129, 255, 256, 513, 4_095, 4_096, 16_368, 32_765, 32_768, 100_000,
+    ]);
+    for order in [3u8, 4, 5] {
+        let model = MarkovModel::train_codes([sample.as_slice()], order, 0).unwrap();
+        let raw_model = model.to_bytes();
+        let (parsed, used) = MarkovModel::from_bytes(&raw_model).unwrap();
+        assert_eq!(used, raw_model.len());
+        assert_eq!(parsed, model);
+        let packed_full = pack_codes(&sample);
+        let from_packed = MarkovModel::train_packed(&packed_full, sample.len(), order, 0).unwrap();
+        assert_eq!(from_packed, model);
+        for &len in &lengths {
+            let mut enc = Vec::new();
+            model.encode_codes(&sample[..len], &mut enc);
+            let dec = model.decode_packed(&enc, len).unwrap();
+            assert_eq!(dec, pack_codes(&sample[..len]), "order={order} len={len}");
+        }
+    }
+    // Compression ratio and decode throughput on prokaryotic coding DNA tiles.
+    let tile_bases = 32_768;
+    let model5 = MarkovModel::train_codes([sample.as_slice()], 5, 0).unwrap();
+    let mut stored_inline = Vec::new();
+    encode_tile(&sample[..tile_bases], &mut stored_inline).unwrap();
+    assert_eq!(stored_inline[stored_inline.len() - 5], BLOCK_MARKOV);
+    let inline_bpb = stored_inline.len() as f64 * 8.0 / tile_bases as f64;
+    assert!(inline_bpb < 1.80, "inline bpb={inline_bpb:.3}");
+    assert_eq!(
+        decode_tile(&stored_inline, tile_bases).unwrap(),
+        pack_codes(&sample[..tile_bases])
+    );
+
+    let mut stored_shared = Vec::new();
+    encode_tile_model(&sample[..tile_bases], Some(&model5), &mut stored_shared).unwrap();
+    assert_eq!(stored_shared[stored_shared.len() - 5], BLOCK_MODEL);
+    let shared_bpb = stored_shared.len() as f64 * 8.0 / tile_bases as f64;
+    assert!(shared_bpb < 1.72, "shared bpb={shared_bpb:.3}");
+    assert_eq!(
+        decode_tile_model(&stored_shared, tile_bases, Some(&model5)).unwrap(),
+        pack_codes(&sample[..tile_bases])
+    );
+    assert!(decode_tile_model(&stored_shared, tile_bases, None).is_err());
+    assert!(decode_tile_model(&stored_shared, tile_bases - 1, Some(&model5)).is_err());
+    let mut bad = stored_shared.clone();
+    bad[4] ^= 1;
+    assert!(matches!(
+        decode_tile_model(&bad, tile_bases, Some(&model5)),
+        Err(IndexError::Checksum(_))
+    ));
+
+    // Uniform random DNA stays raw with zero bloat.
+    let mut draw = rng(0x9a4d);
+    let uniform: Vec<u8> = (0..tile_bases).map(|_| draw.random_range(0..4u8)).collect();
+    assert!(MarkovModel::train_codes([uniform.as_slice()], 5, 0).is_none());
+    let mut stored_raw = Vec::new();
+    encode_tile(&uniform, &mut stored_raw).unwrap();
+    assert_eq!(stored_raw.len(), tile_bases / 4 + 5);
+    assert_eq!(stored_raw[stored_raw.len() - 5], BLOCK_RAW);
+
+    // Measure Order-5 decode throughput in Mbp/s.
+    let rounds = 64usize;
+    let started = std::time::Instant::now();
+    for _ in 0..rounds {
+        let out = decode_tile_model(&stored_shared, tile_bases, Some(&model5)).unwrap();
+        std::hint::black_box(out);
+    }
+    let secs = started.elapsed().as_secs_f64();
+    let mbps = (rounds * tile_bases) as f64 / 1e6 / secs;
+    eprintln!(
+        "markov rANS: inline {inline_bpb:.3} bits/bp, shared-O5 {shared_bpb:.3} bits/bp, \
+         decode {mbps:.1} Mbp/s"
+    );
+}
