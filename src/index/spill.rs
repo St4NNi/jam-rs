@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 
 /// Main tier spill partitions: 2^12 = 4,096 files (top 12 bits of a main-tier key).
@@ -82,6 +82,61 @@ pub(crate) struct SpillScratch {
     radix: Vec<(u64, u32)>,
     bytes: Vec<u8>,
     sketch: Vec<u64>,
+}
+
+/// Bounded memory cache holding sorted, deduplicated spill partitions between Pass 1 and Pass 2
+/// so Pass 2 avoids re-reading and re-sorting spill files when free RAM permits.
+struct SpillCache {
+    tiers: [Vec<Mutex<Option<Vec<SpillRecord>>>>; 2],
+    used: AtomicUsize,
+    budget: usize,
+}
+
+impl SpillCache {
+    fn new(counts: [usize; 2], budget: usize) -> Self {
+        let make = |n| (0..n).map(|_| Mutex::new(None)).collect();
+        Self {
+            tiers: [make(counts[0]), make(counts[1])],
+            used: AtomicUsize::new(0),
+            budget,
+        }
+    }
+
+    fn put(&self, tier: usize, part: usize, records: &mut Vec<SpillRecord>) {
+        let bytes = records.len() * size_of::<SpillRecord>();
+        if bytes == 0 {
+            *lock(&self.tiers[tier][part]) = Some(Vec::new());
+            return;
+        }
+        let reserved = self
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                cur.checked_add(bytes).filter(|&next| next <= self.budget)
+            });
+        if reserved.is_err() {
+            return;
+        }
+        let saved = if records.capacity() <= records.len() * 2 + 64 {
+            std::mem::take(records)
+        } else {
+            records.to_vec()
+        };
+        *lock(&self.tiers[tier][part]) = Some(saved);
+    }
+
+    fn take(&self, tier: usize, part: usize) -> Option<Vec<SpillRecord>> {
+        let records = lock(&self.tiers[tier][part]).take()?;
+        let bytes = records.len() * size_of::<SpillRecord>();
+        if bytes > 0 {
+            self.used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+        Some(records)
+    }
+}
+
+/// Memory budget for caching sorted spill partitions between Pass 1 and Pass 2 (`<= 1 GiB`).
+fn cache_budget(free: Option<u64>) -> usize {
+    free.map_or(256 << 20, |free| (free / 6).min(1 << 30)) as usize
 }
 
 /// Reusable per-thread buffers for reading and radix-sorting spill partitions.
@@ -305,6 +360,29 @@ impl SeedSpill {
         locators: bool,
         (remap, maps): (Option<&[u32]>, Option<&ContigMaps>),
     ) -> Result<(SeedTotals, WrittenSeeds), IndexError> {
+        let budget = cache_budget(crate::cli::memory::free_room());
+        self.write_cached(
+            path,
+            forced_bucket_bits,
+            parameters,
+            entries,
+            locators,
+            (remap, maps),
+            budget,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_cached(
+        self,
+        path: &Path,
+        forced_bucket_bits: Option<u8>,
+        parameters: &Parameters,
+        entries: u64,
+        locators: bool,
+        (remap, maps): (Option<&[u32]>, Option<&ContigMaps>),
+        spill_budget: usize,
+    ) -> Result<(SeedTotals, WrittenSeeds), IndexError> {
         let positions = (self.positions).then_some(Positions {
             bin_bits: u32::from(parameters.bin_bits),
             maps,
@@ -325,6 +403,8 @@ impl SeedSpill {
                 .at(path)?;
         }
         let tiers = self.paths.each_ref().map(Vec::as_slice);
+        let cache = (spill_budget > 0)
+            .then(|| SpillCache::new([tiers[0].len(), tiers[1].len()], spill_budget));
         let Counted {
             colors,
             postings,
@@ -335,6 +415,7 @@ impl SeedSpill {
             (entries, locators),
             (remap, positions),
             count_budget(),
+            cache.as_ref(),
         )?;
         let widths = self.widths;
         let bucket_bits = match forced_bucket_bits {
@@ -358,26 +439,32 @@ impl SeedSpill {
         };
         let mut writer = SeedWriter::create(path, self.directory.path(), shape)?;
         let main_units = Units {
+            tier: 0,
             paths: tiers[0],
             split: self.splits[0],
             bucket_bits,
             remap,
             positions,
+            cache: cache.as_ref(),
         };
+        let any_named = AtomicBool::new(false);
         let encoding = Encoding {
             colors: &colors,
             postings: locators.then_some(&postings),
+            any_named: &any_named,
         };
         let written_main = stream_tier(&main_units, encoding, &mut writer, None)?;
         let mut overflow_filter = OverflowFilter::new(overflow_seeds);
         let mut written_overflow = 0u64;
         if overflow_bucket_bits > 0 {
             let overflow_units = Units {
+                tier: 1,
                 paths: tiers[1],
                 split: self.splits[1],
                 bucket_bits: overflow_bucket_bits,
                 remap,
                 positions,
+                cache: cache.as_ref(),
             };
             written_overflow = stream_tier(
                 &overflow_units,
@@ -386,7 +473,14 @@ impl SeedSpill {
                 Some(&mut overflow_filter),
             )?;
         }
-        let written = writer.finish(&overflow_filter, colors.sets(), &postings)?;
+        drop(cache);
+        let empty = SetTable::default();
+        let active_postings = if any_named.load(Ordering::Relaxed) {
+            &postings
+        } else {
+            &empty
+        };
+        let written = writer.finish(&overflow_filter, colors.sets(), active_postings)?;
         let totals = SeedTotals {
             seeds: written_main + written_overflow,
             color_sets: entries + colors.len() as u64,
@@ -431,6 +525,7 @@ impl KeySplit {
 
 /// The spill files of one tier grouped into units.
 struct Units<'a> {
+    tier: usize,
     paths: &'a [PathBuf],
     split: KeySplit,
     bucket_bits: u32,
@@ -438,6 +533,8 @@ struct Units<'a> {
     remap: Option<&'a [u32]>,
     /// How locations become bins in a spill of positions.
     positions: Option<Positions<'a>>,
+    /// Optional Pass-1 sorted partition cache consumed once in Pass 2.
+    cache: Option<&'a SpillCache>,
 }
 
 impl Units<'_> {
@@ -448,8 +545,23 @@ impl Units<'_> {
     fn read_into(&self, unit: usize, scratch: &mut SpillReadScratch) -> Result<(), IndexError> {
         let per_unit = self.paths.len() / self.count();
         let first = unit * per_unit;
+        if per_unit == 1
+            && let Some(cached) = self.cache.and_then(|cache| cache.take(self.tier, first))
+        {
+            scratch.records = cached;
+            return Ok(());
+        }
         scratch.records.clear();
+        let mut any_disk = false;
         for partition in first..first + per_unit {
+            if let Some(cached) = self
+                .cache
+                .and_then(|cache| cache.take(self.tier, partition))
+            {
+                scratch.records.extend_from_slice(&cached);
+                continue;
+            }
+            any_disk = true;
             let start = scratch.records.len();
             read_spill_file(
                 &self.paths[partition],
@@ -463,7 +575,9 @@ impl Units<'_> {
             // partition slice in place produces a globally sorted unit before deduplication.
             radix_sort_spill_records(&mut scratch.records[start..], &mut scratch.radix);
         }
-        scratch.records.dedup();
+        if any_disk {
+            scratch.records.dedup();
+        }
         Ok(())
     }
 }
@@ -718,6 +832,7 @@ fn count_color_sets(
     (entries, locators): (u64, bool),
     (remap, positions): (Option<&[u32]>, Option<Positions<'_>>),
     budget: usize,
+    cache: Option<&SpillCache>,
 ) -> Result<Counted, IndexError> {
     let counter = ColorCounter::new();
     // Half the budget for the table, half for the counters that wait to merge.
@@ -745,14 +860,19 @@ fn count_color_sets(
         sparse: FastMap<u32, u64>,
         posting: PostingScratch,
     }
-    let tiers =
-        [(main_paths, main_split), (overflow_paths, overflow_split)].map(|(paths, split)| Units {
-            paths,
-            split,
-            bucket_bits: split.file_bits,
-            remap,
-            positions,
-        });
+    let tiers = [
+        (0, main_paths, main_split),
+        (1, overflow_paths, overflow_split),
+    ]
+    .map(|(tier, paths, split)| Units {
+        tier,
+        paths,
+        split,
+        bucket_bits: split.file_bits,
+        remap,
+        positions,
+        cache: None,
+    });
     let main_units = tiers[0].count();
     let units = main_units + tiers[1].count();
     // Claim units in order of both tiers while keeping one counter per worker across them.
@@ -766,8 +886,9 @@ fn count_color_sets(
         let unit_budget = (budget / 2) / COUNT_WINDOW;
         while let Some(unit) = OrderedPostings::claim(&postings, units) {
             let tier = usize::from(unit >= main_units);
+            let part = unit - tier * main_units;
             let seeds = &mut counts[tier];
-            tiers[tier].read_into(unit - tier * main_units, &mut scratch.read)?;
+            tiers[tier].read_into(part, &mut scratch.read)?;
             let mut counted = SetCounter::new(unit_budget);
             for_each_key(
                 &scratch.read.records,
@@ -793,6 +914,9 @@ fn count_color_sets(
                     Ok(())
                 },
             )?;
+            if let Some(cache) = cache {
+                cache.put(tier, part, &mut scratch.read.records);
+            }
             lock(&postings.0).deposit(unit, counted);
             postings.1.notify_all();
         }
@@ -837,6 +961,7 @@ fn count_color_sets(
 struct Encoding<'a> {
     colors: &'a ColorTable,
     postings: Option<&'a SetTable>,
+    any_named: &'a AtomicBool,
 }
 
 struct EncodedBucket {
@@ -910,7 +1035,11 @@ fn stream_tier(
 fn encode_unit(
     units: &Units<'_>,
     unit: usize,
-    Encoding { colors, postings }: Encoding<'_>,
+    Encoding {
+        colors,
+        postings,
+        any_named,
+    }: Encoding<'_>,
     record_keys: bool,
     scratch: &mut SpillReadScratch,
 ) -> Result<Vec<EncodedBucket>, IndexError> {
@@ -918,6 +1047,7 @@ fn encode_unit(
     let named = postings.filter(|table| !table.is_empty());
     let mut posting = PostingScratch::default();
     let mut ids = Vec::new();
+    let mut used_named = false;
     units.read_into(unit, scratch)?;
     let check_bits = units.split.bits - units.bucket_bits;
     let bucket_of = |record: &SpillRecord| (record.key >> check_bits) as usize;
@@ -946,15 +1076,28 @@ fn encode_unit(
                 keys.push(key);
             }
             if locators {
+                let pair_start = pair_locations.len();
+                let val_start = values.len();
                 seed_pairs.push(entries.len() as u32);
                 for pair in records.chunk_by(|a, b| a.entry == b.entry) {
                     pair_locations.push(pair.len() as u32);
                     values.extend(pair.iter().map(|record| record.location));
                 }
-            }
-            if let Some(table) = named {
-                let id = posting_of(records, &mut posting).map(|bytes| table.id_of(bytes));
-                ids.push(id.unwrap_or(NO_POSTING));
+                if let Some(table) = named {
+                    let id = if values.len() - val_start == 1 {
+                        NO_POSTING
+                    } else {
+                        posting.bytes.clear();
+                        encode_posting(
+                            &pair_locations[pair_start..],
+                            &values[val_start..],
+                            &mut posting.deltas,
+                            &mut posting.bytes,
+                        );
+                        table.id_of(&posting.bytes)
+                    };
+                    ids.push(id);
+                }
             }
             Ok(())
         })?;
@@ -968,7 +1111,7 @@ fn encode_unit(
         };
         encode_sketch_bucket(&seeds, check_bits, &mut bucket.sketch, &mut widths);
         if locators {
-            encode_locator_bucket(
+            used_named |= encode_locator_bucket(
                 &seed_pairs,
                 &pair_locations,
                 &values,
@@ -978,6 +1121,9 @@ fn encode_unit(
             );
         }
         encoded.push(bucket);
+    }
+    if used_named {
+        any_named.store(true, Ordering::Relaxed);
     }
     Ok(encoded)
 }
@@ -1262,7 +1408,7 @@ mod tests {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads);
             let counted = pool.build().unwrap().install(|| {
                 let parts = ((tiers, spill.splits), (3, true), (None, None));
-                count_color_sets(parts.0, parts.1, parts.2, budget).unwrap()
+                count_color_sets(parts.0, parts.1, parts.2, budget, None).unwrap()
             });
             counted.postings.postings().map(<[u8]>::to_vec).collect()
         };
@@ -1277,6 +1423,50 @@ mod tests {
             assert!(table(threads, 40 << 10) == small, "{threads} threads");
             assert!(table(threads, usize::MAX) == open, "{threads} threads");
         }
+    }
+
+    /// Cached and uncached Pass-1 -> Pass-2 spill writes produce byte-for-byte identical files.
+    #[test]
+    fn cache_matches_disk() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut random = rng(0x5a11_0009);
+        let widths = KeyWidths {
+            main: 45,
+            overflow: 49,
+        };
+        let mut batches = Vec::new();
+        for entry in 0..4u32 {
+            let mut records = Vec::new();
+            for _ in 0..2_500 {
+                let ov = random.random_range(0..5) == 0;
+                let bits = if ov { widths.overflow } else { widths.main };
+                let key = (u64::from(ov) << 63) | (random.random::<u64>() >> (64 - bits));
+                records.push((key, random.random_range(0..500)));
+            }
+            batches.push((entry, records));
+        }
+        let parameters = Parameters {
+            scheme: crate::seeds::SeedScheme {
+                gate_ranks: 640,
+                ..Default::default()
+            },
+            page_bits: 12,
+            ..Parameters::default()
+        };
+        let build = |name: &str, budget: usize| -> Vec<u8> {
+            let spill = SeedSpill::create(directory.path(), widths, false, false).unwrap();
+            for (entry, records) in &batches {
+                let mut copy = records.clone();
+                spill.push_entry(*entry, &mut copy).unwrap();
+            }
+            let path = directory.path().join(name);
+            let (_, written) = spill
+                .write_cached(&path, None, &parameters, 4, true, (None, None), budget)
+                .unwrap();
+            written.append_manifest(b"{}").unwrap();
+            std::fs::read(&path).unwrap()
+        };
+        assert_eq!(build("disk", 0), build("cached", usize::MAX));
     }
 
     /// A spill of positions turns them into bins in the stored contig order of each entry's map,
