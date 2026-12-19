@@ -818,3 +818,83 @@ fn narrow_band_exact() {
         "{narrowed_hits} {guide_hits}"
     );
 }
+
+#[test]
+fn gotoh_narrow_exact() {
+    if !avx2() {
+        return;
+    }
+    let mut random = rng(0x6070_4a22);
+    let (mut fast, mut scalar) = (AlignmentWorkspace::default(), AlignmentWorkspace::scalar());
+    // Cover every narrow band width 1..=15 across affine/linear gaps, ties, repeats, and chunks.
+    for case in 0..240usize {
+        let band_width = 1 + (case % 15) as u32;
+        let len = 48 + (case * 31) % 320;
+        let query = match case % 7 {
+            0 => vec![b'A'; len],
+            1 => b"AC".repeat(len / 2),
+            2 => b"ACG".repeat(len / 3),
+            _ => random_bases(&mut random, len),
+        };
+        let contig = mutate(
+            &mut random,
+            &query,
+            [0, 8, 25, 60, 140][case % 5],
+            case % 2 == 0,
+        );
+        let config = AlignmentConfig {
+            match_score: [2, 1, 3][case % 3],
+            mismatch_score: [-3, -1, -4][case % 3],
+            gap_open_score: [-5, 0, -2][case / 3 % 3],
+            gap_extend_score: [-1, -2][case / 9 % 2],
+            band_width,
+            diagonal_offset: (case % 11) as i64 - 5,
+            max_cells: if case % 4 == 0 {
+                1_500
+            } else {
+                AlignmentConfig::default().max_cells
+            },
+        };
+        let strand = if case % 2 == 0 {
+            Strand::Forward
+        } else {
+            Strand::Reverse
+        };
+        let _ = assert_paths_agree(&query, &contig, strand, config);
+        for reversed in [false, true] {
+            let (s, e) = fast
+                .flank_upper_bound(&query, &contig, config, i64::MAX, reversed)
+                .unwrap();
+            let (es, ee) = scalar
+                .flank_upper_bound(&query, &contig, config, i64::MAX, reversed)
+                .unwrap();
+            assert_eq!(s, es, "score case {case} {reversed} {config:?}");
+            assert_eq!(e[1..], ee[1..], "exits case {case} {reversed}");
+            assert!(
+                [ee[0], ee.into_iter().max().unwrap()].contains(&e[0]),
+                "h-exit case {case} {reversed}"
+            );
+        }
+    }
+    // Exercise score-first checkpointed Gotoh-H and forced base shifts on long narrow bands.
+    TEST_HOOKS.set(TestHooks {
+        limits: Some(RebaseLimits {
+            high: 150,
+            settle: 60,
+            low: 30,
+        }),
+        ..TestHooks::NONE
+    });
+    for band_width in [1u32, 7, 15] {
+        let query = random_bases(&mut random, 5_200);
+        let contig = mutate(&mut random, &query, 15, true);
+        let config = AlignmentConfig {
+            band_width,
+            max_cells: 70_000,
+            ..AlignmentConfig::default()
+        };
+        let _ = assert_paths_agree(&query, &contig, Strand::Forward, config);
+    }
+    let hooks = TEST_HOOKS.replace(TestHooks::NONE);
+    assert!(hooks.shifts_up > 20, "{hooks:?}");
+}

@@ -198,6 +198,7 @@ impl AlignmentWorkspace {
                     let traced = super::rebased_avx2::TracedWaves {
                         buffers: [older, previous, current],
                         cells: self.compact_cells.as_mut_ptr(),
+                        cells_len: self.compact_cells.len(),
                         offsets: &mut self.wave_offsets,
                         traced: &mut traced,
                     };

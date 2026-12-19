@@ -44,6 +44,22 @@ fn shift_above(previous_left: __m256i, left: __m256i) -> __m256i {
     _mm256_alignr_epi8::<14>(left, joined)
 }
 
+/// Shifts 16 `i16` lanes up by 1 (`lane[k] -> lane[k + 1]`), inserting `fill` at lane 0.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn shift_lane_up(v: __m256i, fill: __m256i) -> __m256i {
+    let joined = _mm256_permute2x128_si256::<0x02>(v, fill);
+    _mm256_alignr_epi8::<14>(v, joined)
+}
+
+/// Shifts 16 `i16` lanes down by 1 (`lane[k + 1] -> lane[k]`), inserting `fill` at lane 15.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn shift_lane_down(v: __m256i, fill: __m256i) -> __m256i {
+    let joined = _mm256_permute2x128_si256::<0x21>(v, fill);
+    _mm256_alignr_epi8::<2>(joined, v)
+}
+
 /// The largest of sixteen i16 lanes: flipping the low 15 bits makes the unsigned minimum of the
 /// flipped lanes the signed maximum.
 #[target_feature(enable = "avx2")]
@@ -202,6 +218,7 @@ pub(super) unsafe fn fill_span16_rebased<const TRACEBACK: bool, const BEST: bool
 pub(super) struct TracedWaves<'a> {
     pub(super) buffers: [*mut i16; 3],
     pub(super) cells: *mut u8,
+    pub(super) cells_len: usize,
     pub(super) offsets: &'a mut Vec<usize>,
     pub(super) traced: &'a mut usize,
 }
@@ -223,6 +240,22 @@ pub(super) unsafe fn fill_interior<const TRACEBACK: bool, const BEST: bool>(
     base: i32,
     gotoh: bool,
 ) -> usize {
+    if gotoh && (1..=15).contains(&config.band_width) {
+        // SAFETY: forwarded from this function's contract.
+        return unsafe {
+            fill_narrow::<TRACEBACK, BEST>(
+                query,
+                contig,
+                config,
+                stride,
+                (first, last),
+                ranges,
+                traced,
+                best,
+                base,
+            )
+        };
+    }
     let (diagonal, band) = (config.diagonal_offset, i64::from(config.band_width));
     // The rows of a wave when no edge clips them, as `wave_range` computes them.
     let rows = |wave: i64| {
@@ -248,6 +281,7 @@ pub(super) unsafe fn fill_interior<const TRACEBACK: bool, const BEST: bool>(
         cells,
         offsets,
         traced,
+        ..
     } = traced;
     let (mut older_start, mut previous_start) =
         (rows(first as i64 - 2).0, rows(first as i64 - 1).0);
@@ -364,6 +398,207 @@ pub(super) unsafe fn fill_interior<const TRACEBACK: bool, const BEST: bool>(
         (*ranges.0, *ranges.1) = (range(wave as i64 - 2), range(wave as i64 - 1));
     }
     wave - first
+}
+
+/// Register-resident single-vector Gotoh-H interior loop for `1 <= band_width <= 15`.
+/// Keeps the entire wave in AVX2 registers with zero wave-buffer memory traffic.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+unsafe fn fill_narrow<const TRACEBACK: bool, const BEST: bool>(
+    query: &[u8],
+    contig: &[u8],
+    config: AlignmentConfig,
+    stride: usize,
+    (first, last): (usize, usize),
+    ranges: (&mut Option<WaveRange>, &mut Option<WaveRange>),
+    traced: TracedWaves<'_>,
+    best: &mut BestCell,
+    base: i32,
+) -> usize {
+    let (diagonal, band) = (config.diagonal_offset, i64::from(config.band_width));
+    let b = config.band_width as usize;
+    let rows = |wave: i64| {
+        (
+            -((diagonal + band - wave) >> 1),
+            (wave - (diagonal - band)) >> 1,
+        )
+    };
+    let unclipped = |range: Option<WaveRange>, wave: i64| {
+        range.is_some_and(|range| rows(wave) == (range.start as i64, range.end as i64))
+    };
+    if first < 2
+        || (last as u64) >= 1 << 60
+        || diagonal.unsigned_abs() >= 1 << 60
+        || WAVE_PAD + 16 > stride
+        || !unclipped(*ranges.0, first as i64 - 2)
+        || !unclipped(*ranges.1, first as i64 - 1)
+    {
+        return 0;
+    }
+    let (query_len, contig_len) = (query.len() as i64, contig.len() as i64);
+    let can_wave = |w: usize, used: usize| -> Option<(i64, i64)> {
+        let at = w as i64;
+        let (lower, upper) = rows(at);
+        (lower >= 1
+            && lower >= at - contig_len
+            && upper <= query_len
+            && upper < at
+            && lower + 15 <= query_len
+            && lower + 16 <= at
+            && (!TRACEBACK || used + 16 <= traced.cells_len))
+            .then_some((lower, upper))
+    };
+    if can_wave(first, *traced.traced).is_none() {
+        return 0;
+    }
+    let TracedWaves {
+        buffers,
+        cells,
+        offsets,
+        traced: used,
+        ..
+    } = traced;
+    let zero = zero_offset(base);
+    let (o_lo, o_hi) = rows(first as i64 - 2);
+    let (mut prev_lower, p_hi) = rows(first as i64 - 1);
+    let (o_w, p_w) = ((o_hi - o_lo + 1) as usize, (p_hi - prev_lower + 1) as usize);
+    let mut wave = first;
+    unsafe {
+        let floor = _mm256_set1_epi16(zero);
+        let open = _mm256_set1_epi16(config.gap_open() as i16);
+        let extend = _mm256_set1_epi16(config.gap_extend_score as i16);
+        let match_s = _mm256_set1_epi16(config.match_score as i16);
+        let mismatch_s = _mm256_set1_epi16(config.mismatch_score as i16);
+        let lanes = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        let mask_w = |w: usize| _mm256_cmpgt_epi16(_mm256_set1_epi16(w as i16), lanes);
+        let (mask_wide, mask_thin) = (mask_w(b + 1), mask_w(b));
+        let (om, pm) = (mask_w(o_w), mask_w(p_w));
+        let load_p = |buf: *mut i16, plane: usize, m: __m256i| {
+            _mm256_blendv_epi8(
+                floor,
+                _mm256_loadu_si256(buf.add(plane * stride + WAVE_PAD).cast()),
+                m,
+            )
+        };
+        let mut older_h = load_p(buffers[0], 0, om);
+        let mut older_d = load_p(buffers[0], 1, om);
+        let mut older_i = load_p(buffers[0], 2, om);
+        let mut prev_h = load_p(buffers[1], 0, pm);
+        let mut prev_d = load_p(buffers[1], 1, pm);
+        let mut prev_i = load_p(buffers[1], 2, pm);
+        let mut threshold =
+            (best.score.max(1) - 1 - base).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        let mut v_thresh = _mm256_set1_epi16(threshold);
+        let q_base = query.as_ptr().wrapping_sub(1);
+        let c_end = contig.as_ptr().wrapping_add(contig.len());
+        while wave <= last {
+            let Some((lower, upper)) = can_wave(wave, *used) else {
+                break;
+            };
+            let start = lower as usize;
+            let width = (upper - lower + 1) as usize;
+            let valid = if width == b + 1 { mask_wide } else { mask_thin };
+            let (left_h, left_d, above_h, above_i) = if lower == prev_lower {
+                (
+                    prev_h,
+                    prev_d,
+                    shift_lane_up(prev_h, floor),
+                    shift_lane_up(prev_i, floor),
+                )
+            } else {
+                (
+                    shift_lane_down(prev_h, floor),
+                    shift_lane_down(prev_d, floor),
+                    prev_h,
+                    prev_i,
+                )
+            };
+            let qv = _mm_loadu_si128(q_base.wrapping_add(start).cast());
+            let cv = _mm_loadu_si128(c_end.wrapping_sub(wave).wrapping_add(start).cast());
+            let eq = _mm256_cvtepi8_epi16(_mm_cmpeq_epi8(qv, cv));
+            let sub = _mm256_blendv_epi8(mismatch_s, match_s, eq);
+            let m_raw = _mm256_adds_epi16(older_h, sub);
+            let matched = _mm256_max_epi16(m_raw, floor);
+            let d_open = _mm256_adds_epi16(left_h, open);
+            let d_ext = _mm256_adds_epi16(left_d, extend);
+            let deleted = _mm256_max_epi16(_mm256_max_epi16(d_open, d_ext), floor);
+            let i_open = _mm256_adds_epi16(above_h, open);
+            let i_ext = _mm256_adds_epi16(above_i, extend);
+            let inserted = _mm256_max_epi16(_mm256_max_epi16(i_open, i_ext), floor);
+            let md = _mm256_max_epi16(matched, deleted);
+            let h = _mm256_max_epi16(md, inserted);
+            let cur_h = _mm256_blendv_epi8(floor, h, valid);
+            let cur_d = _mm256_blendv_epi8(floor, deleted, valid);
+            let cur_i = _mm256_blendv_epi8(floor, inserted, valid);
+            if TRACEBACK {
+                let trace = pack_gotoh_flags(
+                    matched, deleted, inserted, md, h, floor, d_open, d_ext, i_open, i_ext,
+                );
+                let packed = _mm_packus_epi16(
+                    _mm256_castsi256_si128(trace),
+                    _mm256_extracti128_si256::<1>(trace),
+                );
+                offsets.push(*used);
+                _mm_storeu_si128(cells.add(*used).cast(), packed);
+                *used += width;
+            }
+            if BEST {
+                let m_valid = _mm256_blendv_epi8(floor, matched, valid);
+                let higher = _mm256_cmpgt_epi16(m_valid, v_thresh);
+                if _mm256_movemask_epi8(higher) != 0 {
+                    let best_off = horizontal_max(m_valid);
+                    let winners = _mm256_cmpeq_epi16(m_valid, _mm256_set1_epi16(best_off as i16));
+                    let lane = (_mm256_movemask_epi8(winners).trailing_zeros() >> 1) as usize;
+                    let row = start + lane;
+                    best.consider_match(row, wave - row, base + best_off);
+                    threshold = (best.score.max(1) - 1 - base)
+                        .clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+                        as i16;
+                    v_thresh = _mm256_set1_epi16(threshold);
+                }
+                if !TRACEBACK && upper == query_len {
+                    let mut tmp = [[0i16; 16]; 3];
+                    _mm256_storeu_si256(tmp[0].as_mut_ptr().cast(), cur_h);
+                    _mm256_storeu_si256(tmp[1].as_mut_ptr().cast(), cur_d);
+                    _mm256_storeu_si256(tmp[2].as_mut_ptr().cast(), cur_i);
+                    for state in 0..3 {
+                        let s = Offset16(tmp[state][width - 1]).read(base);
+                        best.exit_scores[state] = best.exit_scores[state].max(s);
+                    }
+                }
+            }
+            (older_h, older_d, older_i) = (prev_h, prev_d, prev_i);
+            (prev_h, prev_d, prev_i) = (cur_h, cur_d, cur_i);
+            prev_lower = lower;
+            wave += 1;
+        }
+        let filled = wave - first;
+        if filled > 0 {
+            let store_wave = |buf: *mut i16, vals: [__m256i; 3], w: usize| {
+                for (state, val) in vals.into_iter().enumerate() {
+                    let plane = buf.add(state * stride + WAVE_PAD);
+                    _mm256_storeu_si256(plane.cast(), val);
+                    *plane.sub(1) = zero;
+                    *plane.add(w) = zero;
+                }
+            };
+            let (r0_lo, r0_hi) = rows(wave as i64 - 2);
+            let (r1_lo, r1_hi) = rows(wave as i64 - 1);
+            let w0 = (r0_hi - r0_lo + 1) as usize;
+            let w1 = (r1_hi - r1_lo + 1) as usize;
+            store_wave(buffers[filled % 3], [older_h, older_d, older_i], w0);
+            store_wave(buffers[(filled + 1) % 3], [prev_h, prev_d, prev_i], w1);
+            *ranges.0 = Some(WaveRange {
+                start: r0_lo as usize,
+                end: r0_hi as usize,
+            });
+            *ranges.1 = Some(WaveRange {
+                start: r1_lo as usize,
+                end: r1_hi as usize,
+            });
+        }
+        filled
+    }
 }
 
 #[inline(always)]

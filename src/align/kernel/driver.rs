@@ -104,6 +104,7 @@ struct PassLayout {
 impl AlignmentWorkspace {
     /// The best local alignment of `query` and `contig` (already on the right strand), in the
     /// positions of both slices.
+    #[cfg(test)]
     pub(super) fn align_raw(
         &mut self,
         query: &[u8],
@@ -114,6 +115,7 @@ impl AlignmentWorkspace {
     }
 
     /// As `align_raw`, skipping `known_bases(query)` when `query_clean` is already verified.
+    #[cfg(test)]
     pub(super) fn align_raw_clean(
         &mut self,
         query: &[u8],
@@ -125,6 +127,7 @@ impl AlignmentWorkspace {
     }
 
     /// Reverse-strand DP without double-reversing `contig`: complements in forward order directly.
+    #[cfg(test)]
     pub(super) fn align_raw_reverse(
         &mut self,
         query: &[u8],
