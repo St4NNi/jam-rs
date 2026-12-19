@@ -209,7 +209,7 @@ fn pool_bytes(bytes: usize) -> usize {
 }
 
 /// The least bytes of open directories, and of decoded blocks, in a joint budget: with fewer,
-/// each sample opens its packs again. A budget below twice this still keeps both floors.
+/// each sample opens its packs again. A budget below twice this halves between the two.
 pub(crate) const READER_FLOOR: usize = 32 << 20;
 
 /// One budget split among contig tables, open directories and decoded cluster blocks.
@@ -222,12 +222,13 @@ pub(crate) struct Shares {
 
 impl Shares {
     /// The shares of `total` bytes: decoded blocks a quarter, at most the default cache, open
-    /// directories a third or up to half of `PACK_BYTES`, each at least `READER_FLOOR`, and the
-    /// tables the rest. All fit `total` from `2 * READER_FLOOR` on.
+    /// directories a third or up to half of `PACK_BYTES`, each at least `READER_FLOOR` or half of
+    /// `total`, and the tables the rest. All shares together never pass `total`.
     pub(crate) fn of(total: usize) -> Self {
-        let decoded = (total / 4).clamp(READER_FLOOR, super::delta::CACHE_BYTES);
+        let floor = READER_FLOOR.min(total / 2);
+        let decoded = (total / 4).clamp(floor, super::delta::CACHE_BYTES);
         let packs = (total / 3).max(total.min(PACK_BYTES) / 2);
-        let packs = packs.max(READER_FLOOR);
+        let packs = packs.max(floor);
         Self {
             tables: total.saturating_sub(decoded + packs),
             packs,
@@ -2360,7 +2361,6 @@ mod tests {
             );
             assert!(shares.packs >= READER_FLOOR && shares.decoded >= READER_FLOOR);
         }
-        assert_eq!(Shares::of(0).tables, 0);
         let sixteen = Shares::of(1_600 * mib);
         assert!(sixteen.packs >= 2 * 1_200 * (200 << 10), "{sixteen:?}");
         assert_eq!(sixteen.decoded, crate::index::delta::CACHE_BYTES);
@@ -2375,6 +2375,26 @@ mod tests {
         );
         assert!(small.tables < large.0 && small.packs < large.1);
         assert_eq!(read(&tables.tables).budget, small.tables);
+    }
+
+    /// A budget below both floors grants no floor beyond itself: none at zero, and below
+    /// 64 MiB the two readers halve it and the tables get nothing.
+    #[test]
+    fn small_budget_fits() {
+        let zero = Shares {
+            tables: 0,
+            packs: 0,
+            decoded: 0,
+        };
+        assert_eq!(Shares::of(0), zero);
+        for total in [1, 2, 3, 4_097, 1 << 20, 40 << 20, 2 * READER_FLOOR - 1] {
+            let shares = Shares::of(total);
+            let sum = shares.tables + shares.packs + shares.decoded;
+            assert!(sum <= total, "{total} {shares:?}");
+            assert_eq!((shares.packs, shares.decoded), (total / 2, total / 2));
+        }
+        let even = Shares::of(2 * READER_FLOOR);
+        assert_eq!((even.packs, even.decoded), (READER_FLOOR, READER_FLOOR));
     }
 
     #[test]
