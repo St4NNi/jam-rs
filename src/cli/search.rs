@@ -284,10 +284,9 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     if let Some(line) = storage.budget_line().filter(|_| args.verbose > 0) {
         eprintln!("{line}");
     }
-    // The RAM free once the shards are open gives the stage 3 budget of every query searched
-    // alone, as before batches and tables take any, and the plan of the run.
+    // The RAM free once the shards are open gives the plan of the run and the stage 3 budget
+    // of every query searched alone, as before batches and tables take any.
     let free = hooks.free.map_or_else(free_room, |free| free());
-    config.align.memory_budget = align_budget_from(free, storage.ram_budget(), at_once);
     let plan = MemoryPlan::of(free, storage.ram_budget(), at_once);
     if args.verbose > 1 {
         eprintln!("{}", plan.line());
@@ -295,6 +294,8 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
     // A single query also reuses locator and color pages, without preloading whole files.
     let room = preload.min(plan.tables) / shards.len().max(1) as u64;
     let pages: u64 = shards.iter_mut().map(|s| s.shard.reserve_pages(room)).sum();
+    let taken = storage.ram_budget().saturating_add(plan.held(pages));
+    config.align.memory_budget = align_budget_from(free, taken, at_once);
     let mut searchers = shards
         .iter()
         .map(|open| Searcher::new(&open.shard))
@@ -305,7 +306,7 @@ fn run_with(args: &SearchArgs, hooks: &RunHooks<'_>) -> Result<(), CliError> {
         }
     }
     let mut sink = Sink::new(args)?;
-    storage.set_tables_bytes(plan.tables.saturating_sub(pages));
+    storage.set_tables_bytes(plan.joint(pages));
     let local = LocalRun::new(
         args,
         hooks.shared_pass,
@@ -1977,14 +1978,17 @@ mod tests {
     }
 
     /// Free RAM for one run: 4,608 MiB across the two start reads (pre-open and post-open), then
-    /// 256 MiB less at any later read; stage 3 budget for one search at start is 3,072 MiB.
+    /// 256 MiB less at any later read; stage 3 budget for one search at start is 3,072 MiB less
+    /// the decoded blocks and open packs of the plan, which a raise keeps.
     fn start_free() -> (impl Fn() -> Option<u64>, u64) {
         let reads = AtomicUsize::new(0);
         let free = move || {
             let later = reads.fetch_add(1, Ordering::Relaxed) > 1;
             Some((4_608u64 - if later { 256 } else { 0 }) << 20)
         };
-        (free, 3_072 << 20)
+        let held = MemoryPlan::of(Some(4_608 << 20), 0, 1).held(0);
+        assert!(held > 0);
+        (free, (3_072 << 20) - held)
     }
 
     /// An early query of a batch whose entry passes a limit is searched again alone with the

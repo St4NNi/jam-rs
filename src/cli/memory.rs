@@ -3,6 +3,7 @@
 // Copyright (c) 2023-2026 Sebastian Beyvers
 // SPDX-License-Identifier: MIT
 
+use crate::index::ContigTables;
 use crate::search::AlignStageConfig;
 use bytesize::ByteSize;
 use std::path::{Path, PathBuf};
@@ -133,6 +134,19 @@ impl MemoryPlan {
     /// The fixed demands: pins and block cache, the searches and the margin.
     pub(super) fn fixed(&self) -> u64 {
         (self.storage.saturating_add(self.searches)).saturating_add(self.margin)
+    }
+
+    /// The joint budget of contig tables, open packs and decoded blocks: the table share less
+    /// the `pages` that the seeds files cache within it.
+    pub(super) fn joint(&self, pages: u64) -> u64 {
+        self.tables.saturating_sub(pages)
+    }
+
+    /// The bytes of `joint(pages)` that a raise does not give back, floors included; the stage
+    /// 3 budget leaves them out, so the RAM read free once is not spent twice.
+    pub(super) fn held(&self, pages: u64) -> u64 {
+        let joint = usize::try_from(self.joint(pages)).unwrap_or(usize::MAX);
+        ContigTables::held_share(joint) as u64
     }
 
     /// The plan as a line for the standard error.
@@ -518,6 +532,27 @@ mod tests {
             unknown.free,
             AlignStageConfig::default().memory_budget + SEARCH_BYTES
         );
+    }
+
+    /// The plan holds back for a raise the decoded blocks and open packs of its joint budget,
+    /// which a pause leaves resident, and a plan without a table share holds no floor.
+    #[test]
+    fn held_within_tables() {
+        let (mib, gib) = (1u64 << 20, 1u64 << 30);
+        // 16 GiB free: 1,600 MiB of tables, 256 MiB decoded blocks and a third for packs.
+        let plan = MemoryPlan::of(Some(16 * gib), 0, 1);
+        assert_eq!(plan.tables, 1_600 * mib);
+        assert_eq!(plan.held(0), 256 * mib + 1_600 * mib / 3);
+        for pages in [0, 64 * mib, plan.tables - 1, plan.tables, 2 * plan.tables] {
+            assert!(plan.held(pages) <= plan.joint(pages), "{pages}");
+        }
+        assert_eq!((plan.joint(plan.tables), plan.held(plan.tables)), (0, 0));
+        let small = MemoryPlan::of(Some(gib / 2), 0, 1);
+        assert_eq!((small.tables, small.held(0)), (0, 0));
+        // The stage 3 budget of a run leaves the held bytes out once.
+        let whole = align_budget_of(Some(16 * gib), 0, 0, 1);
+        let held = plan.held(0);
+        assert_eq!(align_budget_of(Some(16 * gib), held, 0, 1), whole - held);
     }
 
     #[test]

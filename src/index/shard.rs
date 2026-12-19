@@ -113,6 +113,13 @@ impl ContigTables {
         ));
     }
 
+    /// The bytes of a joint budget of `total` that a raise of a stage 3 limit does not give back:
+    /// the decoded blocks, which stay, and the open packs that active readers still hold.
+    pub fn held_share(total: usize) -> usize {
+        let shares = Shares::of(total);
+        shares.decoded + shares.packs
+    }
+
     /// Splits a new joint budget of `total` bytes as `joint` does: every share follows it, so a
     /// smaller budget leaves no larger allowance in another cache.
     pub fn share(&self, total: usize) {
