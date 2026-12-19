@@ -6,9 +6,9 @@
 use super::IndexError;
 use super::contig_table::{CONTIG_BLOCK, ContigTable, Run};
 use super::packed::{
-    CleanPackedView, MarkovModel, decode_block, decode_tile_model, encode_block, encode_tile_model,
-    pack_codes, packed_blocks, unpack_2bit_slice, unpack_blocks, uses_model, zstd_compress,
-    zstd_decompress,
+    CleanPackedView, DELTA_SAVING, MarkovModel, ModelBank, decode_block, decode_tile_models,
+    encode_block, encode_tile_bank, pack_codes, packed_blocks, unpack_2bit_slice, unpack_blocks,
+    uses_model, zstd_compress, zstd_decompress,
 };
 use crate::FastMap;
 use crate::seeds::{Kmer, SeedScratch, Seeder, base_code};
@@ -382,23 +382,23 @@ fn encode<M: Members + ?Sized>(
         stats.exact_pieces += member_stats.exact_pieces;
         stats.literal_bases += member_stats.literal_bases;
     }
-    let model = train_pack_model(&reference.forward, &pooled_lit);
+    let bank = train_pack_bank(&reference.forward, &pooled_lit, tile as usize);
     let rep_blocks = (reference.forward.par_chunks(tile as usize))
         .map(|codes| {
             let mut block = Vec::new();
-            encode_tile_model(codes, model.as_ref(), &mut block).map(|()| block)
+            encode_tile_bank(codes, bank.as_ref(), DELTA_SAVING, &mut block).map(|()| block)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let lit_blocks = (pooled_lit.par_chunks(tile as usize))
         .map(|codes| {
             let mut block = Vec::new();
-            encode_tile_model(codes, model.as_ref(), &mut block).map(|()| block)
+            encode_tile_bank(codes, bank.as_ref(), DELTA_SAVING, &mut block).map(|()| block)
         })
         .collect::<Result<Vec<_>, _>>()?;
     stats.tiles = rep_blocks.len() as u64;
     let used_model = rep_blocks.iter().chain(&lit_blocks).any(|b| uses_model(b));
-    let markov_model = match (used_model, &model) {
-        (true, Some(model)) => model.to_bytes(),
+    let markov_model = match (used_model, &bank) {
+        (true, Some(bank)) => bank.to_bytes(),
         _ => Vec::new(),
     };
     let mut body = Vec::new();
@@ -488,17 +488,14 @@ struct StoredSlice {
     stored: Vec<u8>,
 }
 
-/// Trains a pack-wide Markov model on all reference and literal DNA when large enough to pay
-/// for its compressed directory bytes.
-fn train_pack_model(reference: &[u8], pooled_lit: &[u8]) -> Option<MarkovModel> {
-    let total = reference.len() + pooled_lit.len();
-    let (order, overhead) = match total {
-        64_000.. => (5u8, 1_200usize),
-        8_192.. => (4u8, 350usize),
-        4_096.. => (3u8, 120usize),
-        _ => return None,
-    };
-    MarkovModel::train_codes([reference, pooled_lit], order, overhead)
+/// Trains a shared Markov model bank (either one narrow-GC model or a 4-GC-bin Order-4 bank)
+/// on all reference and literal tiles of the pack.
+fn train_pack_bank(reference: &[u8], pooled_lit: &[u8], tile: usize) -> Option<ModelBank> {
+    let tiles: Vec<&[u8]> = reference
+        .chunks(tile)
+        .chain(pooled_lit.chunks(tile))
+        .collect();
+    ModelBank::train_tiles(&tiles)
 }
 
 /// The nonempty slices of all drafts in tile and group order, each capped: pieces that do not
@@ -576,8 +573,8 @@ pub(crate) struct ClusterSequence {
     rep_at: Vec<Range<u64>>,
     slices: SliceTable,
     literals: LiteralTable,
-    /// Optional pack-wide Markov model shared by reference and literal tiles.
-    model: Option<MarkovModel>,
+    /// Optional shared Markov model bank (0..=4 models) for reference and literal tiles.
+    models: Vec<MarkovModel>,
     /// The key of this open cluster in the decoded cache.
     id: u64,
     /// Decoded block cache shared by the reader that opened this cluster.
@@ -861,14 +858,14 @@ impl ClusterSequence {
         let (slice_groups, slice_bytes) = (values.list()?, values.list()?);
         let literal_tiles = values.list()?;
         let model_bytes = values.bytes()?;
-        let model = if model_bytes.is_empty() {
-            None
+        let models = if model_bytes.is_empty() {
+            Vec::new()
         } else {
-            let (parsed, used) = MarkovModel::from_bytes(model_bytes).map_err(|_| wrong())?;
+            let (bank, used) = ModelBank::from_bytes(model_bytes).map_err(|_| wrong())?;
             if used != model_bytes.len() {
                 return Err(wrong());
             }
-            Some(parsed)
+            bank.into_models()
         };
         let entries = values.count()?;
         if entries == 0 || reference >= u64::from(REPEATED) {
@@ -989,7 +986,7 @@ impl ClusterSequence {
             rep_at,
             slices,
             literals,
-            model,
+            models,
             id,
             decoded,
             flights: Mutex::default(),
@@ -1021,7 +1018,12 @@ impl ClusterSequence {
             + capacity_bytes(&self.rep_at)
             + self.slices.resident_bytes()
             + self.literals.resident_bytes()
-            + self.model.as_ref().map_or(0, MarkovModel::memory_bytes)
+            + capacity_bytes(&self.models)
+            + self
+                .models
+                .iter()
+                .map(MarkovModel::memory_bytes)
+                .sum::<usize>()
     }
 
     /// Entries of the cluster, the representative first; slots of a slot pack.
@@ -1687,7 +1689,7 @@ impl ClusterSequence {
                 (self.literals.total_bases - at as u64 * self.tile).min(self.tile)
             }
         };
-        let packed = decode_tile_model(stored, bases as usize, self.model.as_ref())?;
+        let packed = decode_tile_models(stored, bases as usize, &self.models)?;
         if packed.len() as u64 != bases.div_ceil(4) {
             return Err(layout_wrong());
         }

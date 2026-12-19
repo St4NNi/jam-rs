@@ -537,6 +537,8 @@ const BLOCK_ZSTD: u8 = 1;
 const BLOCK_LEVEL: i32 = 3;
 /// Zstd must save at least 1/16 of a block, as random bases do not compress and decoding costs.
 const BLOCK_SAVING: usize = 16;
+/// Delta tiles decode as one 32 KiB unit, so saving 1/32 (3.1%) beats raw 2-bit storage.
+pub(crate) const DELTA_SAVING: usize = 32;
 /// Maximum bases scanned when training a Markov model; longer inputs sample 8 KiB windows.
 const TRAIN_SAMPLE: usize = 1 << 20;
 const TRAIN_WINDOW: usize = 8_192;
@@ -547,8 +549,9 @@ const TRAIN_WINDOWS: usize = TRAIN_SAMPLE / TRAIN_WINDOW;
 const BLOCK_CODES: u8 = 2;
 /// Tag of a stored tile with an inline Markov model followed by 4-way interleaved rANS bytes.
 const BLOCK_MARKOV: u8 = 3;
-/// Tag of a stored tile compressed with the enclosing pack or entry's shared Markov model.
+/// Tag base for a stored tile using shared model `0..MAX_MODELS` from the enclosing bank.
 const BLOCK_MODEL: u8 = 4;
+const MAX_MODELS: usize = 4;
 
 /// Lower normalization bound for 16-bit renormalized 32-bit rANS states.
 const RANS_L: u32 = 1 << 16;
@@ -585,6 +588,15 @@ fn count_packed(packed: &[u8], bases: usize, mask: usize, counts: &mut [[u32; 4]
     }
 }
 
+/// GC content of 1-byte DNA `codes` (`0..4`) in permille (`0..=1000`).
+fn tile_gc(codes: &[u8]) -> u16 {
+    if codes.is_empty() {
+        return 500;
+    }
+    let gc: usize = codes.iter().map(|&c| usize::from((c ^ (c >> 1)) & 1)).sum();
+    ((gc * 1_000) / codes.len()) as u16
+}
+
 /// Order-3, 4, or 5 Markov probability table (`M = 256`) for 4-way interleaved DNA rANS coding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct MarkovModel {
@@ -597,6 +609,7 @@ pub(crate) struct MarkovModel {
 impl MarkovModel {
     /// Trains an order `order` (`3..=5`) model from 1-byte DNA code slices (`0..4`). Samples
     /// evenly spaced 8 KiB windows when total bases exceed 1 Mbp.
+    #[cfg(test)]
     pub(crate) fn train_codes<'a>(
         chunks: impl IntoIterator<Item = &'a [u8]>,
         order: u8,
@@ -1076,6 +1089,148 @@ fn has_repeats(codes: &[u8]) -> bool {
     hits >= 4 && hits * 32 >= probes
 }
 
+/// One to four shared Markov models for delta tiles: either a single narrow-GC model or a
+/// GC-stratified Order-4 bank selected per tile by tile GC content.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ModelBank {
+    models: Vec<MarkovModel>,
+    bin_gc: Vec<u16>,
+}
+
+impl ModelBank {
+    /// Trains either a single pack-wide model or a 4-GC-bin Order-4 bank on `tiles`, choosing
+    /// whichever gives the lower estimated total size at the `DELTA_SAVING` (1/32) gate.
+    pub(crate) fn train_tiles(tiles: &[&[u8]]) -> Option<Self> {
+        let total: u64 = tiles.iter().map(|t| t.len() as u64).sum();
+        if total < 4_096 {
+            return None;
+        }
+        let (order, overhead) = match total {
+            64_000.. => (5u8, 1_200usize),
+            8_192.. => (4u8, 350usize),
+            _ => (3u8, 120usize),
+        };
+        let single = MarkovModel::train_codes_with(
+            tiles,
+            order,
+            overhead,
+            DELTA_SAVING,
+            total,
+            TRAIN_SAMPLE,
+        );
+        if tiles.len() >= 8 && total >= 128_000 {
+            let limit = tiles.len().min(512);
+            let mut scored: Vec<(u16, usize)> = (0..limit)
+                .filter_map(|k| {
+                    let idx = if limit == tiles.len() {
+                        k
+                    } else {
+                        (k * (tiles.len() - 1)) / (limit - 1)
+                    };
+                    (tiles[idx].len() >= 1_024).then(|| (tile_gc(tiles[idx]), idx))
+                })
+                .collect();
+            if scored.len() >= 8 {
+                scored.sort_unstable();
+                let n = scored.len();
+                let spread = scored[(n * 9) / 10].0.saturating_sub(scored[n / 10].0);
+                if spread >= 40 {
+                    let sampled_bases: u64 =
+                        scored.iter().map(|&(_, i)| tiles[i].len() as u64).sum();
+                    let mut models = Vec::with_capacity(MAX_MODELS);
+                    let mut bin_gc = Vec::with_capacity(MAX_MODELS);
+                    let mut bank_est = 0.0f64;
+                    for q in 0..MAX_MODELS {
+                        let lo = (q * n) / MAX_MODELS;
+                        let hi = ((q + 1) * n) / MAX_MODELS;
+                        let slice = &scored[lo..hi];
+                        let bin_tiles: Vec<&[u8]> = slice.iter().map(|&(_, i)| tiles[i]).collect();
+                        let bin_sampled: u64 = bin_tiles.iter().map(|t| t.len() as u64).sum();
+                        let bin_real = ((u128::from(bin_sampled) * u128::from(total))
+                            / u128::from(sampled_bases))
+                            as u64;
+                        let mean_gc = (slice.iter().map(|&(gc, _)| u64::from(gc)).sum::<u64>()
+                            / slice.len() as u64) as u16;
+                        if let Some((model, est)) = MarkovModel::train_codes_with(
+                            &bin_tiles,
+                            4,
+                            400,
+                            DELTA_SAVING,
+                            bin_real,
+                            TRAIN_SAMPLE / MAX_MODELS,
+                        ) {
+                            models.push(model);
+                            bin_gc.push(mean_gc);
+                            bank_est += est;
+                        } else {
+                            bank_est += bin_real.div_ceil(4) as f64;
+                        }
+                    }
+                    let single_est = single
+                        .as_ref()
+                        .map_or(total.div_ceil(4) as f64, |&(_, est)| est);
+                    if !models.is_empty() && bank_est < single_est {
+                        return Some(Self { models, bin_gc });
+                    }
+                }
+            }
+        }
+        single.map(|(model, _)| Self {
+            models: vec![model],
+            bin_gc: vec![500],
+        })
+    }
+
+    /// Serializes the bank as its model count (`1..=4`) followed by each model's bytes.
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(self.models.len() as u8);
+        for model in &self.models {
+            out.extend_from_slice(&model.to_bytes());
+        }
+        out
+    }
+
+    /// Parses a serialized bank from the start of `bytes`, returning the bank and bytes used.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<(Self, usize), IndexError> {
+        let wrong = || IndexError::format("stored block");
+        let count = usize::from(*bytes.first().ok_or_else(wrong)?);
+        if !(1..=MAX_MODELS).contains(&count) {
+            return Err(wrong());
+        }
+        let mut offset = 1usize;
+        let mut models = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (model, used) = MarkovModel::from_bytes(&bytes[offset..])?;
+            offset += used;
+            models.push(model);
+        }
+        Ok((
+            Self {
+                models,
+                bin_gc: Vec::new(),
+            },
+            offset,
+        ))
+    }
+
+    pub(crate) fn into_models(self) -> Vec<MarkovModel> {
+        self.models
+    }
+
+    /// Picks the model index whose training GC permille best matches `codes`.
+    fn pick(&self, codes: &[u8]) -> (usize, &MarkovModel) {
+        if self.models.len() == 1 {
+            return (0, &self.models[0]);
+        }
+        let gc = tile_gc(codes);
+        let idx = (0..self.models.len())
+            .min_by_key(|&i| gc.abs_diff(self.bin_gc[i]))
+            .unwrap_or(0);
+        (idx, &self.models[idx])
+    }
+}
+
 /// Appends one stored tile of `codes`, picking the smallest of raw 2-bit, zstd codes (when
 /// repeats exist), and Markov rANS (when it saves at least 1/16).
 #[cfg(test)]
@@ -1089,9 +1244,29 @@ pub(crate) fn encode_tile_model(
     model: Option<&MarkovModel>,
     out: &mut Vec<u8>,
 ) -> Result<(), IndexError> {
+    encode_tile_inner(codes, model.map(|m| (0usize, m)), BLOCK_SAVING, out)
+}
+
+/// As `encode_tile`, picking the best model from `bank` with a `1/saving` size gate.
+pub(crate) fn encode_tile_bank(
+    codes: &[u8],
+    bank: Option<&ModelBank>,
+    saving: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), IndexError> {
+    let picked = bank.map(|b| b.pick(codes));
+    encode_tile_inner(codes, picked, saving, out)
+}
+
+fn encode_tile_inner(
+    codes: &[u8],
+    picked: Option<(usize, &MarkovModel)>,
+    saving: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), IndexError> {
     let start = out.len();
     let packed = pack_codes(codes);
-    let threshold = packed.len() - packed.len() / BLOCK_SAVING;
+    let threshold = packed.len() - packed.len() / saving;
     let mut best_tag = BLOCK_RAW;
     let mut best_payload: Option<Vec<u8>> = None;
     let mut best_len = threshold;
@@ -1103,18 +1278,25 @@ pub(crate) fn encode_tile_model(
             best_payload = Some(frame);
         }
     }
-    if let Some(shared) = model {
+    if let Some((idx, shared)) = picked {
         if codes.len() >= 128 {
             let mut buf = Vec::with_capacity(packed.len());
             shared.encode_codes(codes, &mut buf);
             if buf.len() < best_len {
-                best_tag = BLOCK_MODEL;
+                best_tag = BLOCK_MODEL + idx as u8;
                 best_payload = Some(buf);
             }
         }
     } else if codes.len() >= 4_096 {
         let hdr = 1 + 3 * 64;
-        if let Some(inline) = MarkovModel::train_codes([codes], 3, hdr) {
+        if let Some((inline, _)) = MarkovModel::train_codes_with(
+            &[codes],
+            3,
+            hdr,
+            saving,
+            codes.len() as u64,
+            TRAIN_SAMPLE,
+        ) {
             let mut buf = inline.to_bytes();
             inline.encode_codes(codes, &mut buf);
             if buf.len() < best_len {
@@ -1138,22 +1320,32 @@ pub(crate) fn encode_tile_model(
     Ok(())
 }
 
-/// Whether a stored tile uses the enclosing pack's shared `MarkovModel`.
+/// Whether a stored tile uses any shared model from the enclosing pack's `ModelBank`.
 pub(crate) fn uses_model(stored: &[u8]) -> bool {
-    stored.len() >= 5 && stored[stored.len() - 5] == BLOCK_MODEL
+    stored.len() >= 5
+        && (BLOCK_MODEL..BLOCK_MODEL + MAX_MODELS as u8).contains(&stored[stored.len() - 5])
 }
 
 /// The packed bytes of a stored tile of `bases` bases after checking its CRC-32.
 #[cfg(test)]
 pub(crate) fn decode_tile(stored: &[u8], bases: usize) -> Result<Cow<'_, [u8]>, IndexError> {
-    decode_tile_model(stored, bases, None)
+    decode_tile_models(stored, bases, &[])
 }
 
-/// As `decode_tile`, supplying the enclosing pack's shared `model` for `BLOCK_MODEL` tiles.
+/// As `decode_tile`, supplying a single shared `model` for `BLOCK_MODEL` tiles.
 pub(crate) fn decode_tile_model<'a>(
     stored: &'a [u8],
     bases: usize,
     model: Option<&MarkovModel>,
+) -> Result<Cow<'a, [u8]>, IndexError> {
+    decode_tile_models(stored, bases, model.map_or(&[], std::slice::from_ref))
+}
+
+/// As `decode_tile`, supplying the enclosing pack's shared `models` slice for bank tiles.
+pub(crate) fn decode_tile_models<'a>(
+    stored: &'a [u8],
+    bases: usize,
+    models: &[MarkovModel],
 ) -> Result<Cow<'a, [u8]>, IndexError> {
     let damaged = || IndexError::Checksum("stored block".into());
     let (body, crc) = stored.split_at(stored.len().checked_sub(4).ok_or_else(damaged)?);
@@ -1179,8 +1371,8 @@ pub(crate) fn decode_tile_model<'a>(
                 .decode_packed(&payload[used..], bases)
                 .map(Into::into)
         }
-        BLOCK_MODEL => {
-            let shared = model.ok_or_else(wrong)?;
+        t if (BLOCK_MODEL..BLOCK_MODEL + MAX_MODELS as u8).contains(&t) => {
+            let shared = models.get(usize::from(t - BLOCK_MODEL)).ok_or_else(wrong)?;
             shared.decode_packed(payload, bases).map(Into::into)
         }
         _ => Err(wrong()),

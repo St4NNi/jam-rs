@@ -1420,6 +1420,39 @@ fn compressed_frames_exact() {
     ));
 }
 
+/// Generates 1-byte DNA codes with target `gc_pct` (30..=70) and realistic coding bias.
+fn gc_codes(seed: u64, len: usize, gc_pct: usize) -> Vec<u8> {
+    let gc = gc_pct.clamp(30, 70);
+    let at = 100 - gc;
+    let mut cdf = [[0u32; 4]; 4];
+    for (prev, row) in cdf.iter_mut().enumerate() {
+        let mut sum = 0u32;
+        for (next, slot) in row.iter_mut().enumerate() {
+            let base = if matches!(next, 1 | 2) { gc } else { at };
+            let pair = match (prev, next) {
+                (0, 0) | (3, 3) => 135,
+                (1, 1) | (2, 2) => 125,
+                (1, 2) => 70,
+                (0, 3) | (3, 0) => 85,
+                _ => 100,
+            };
+            sum += (base * pair) as u32;
+            *slot = sum;
+        }
+    }
+    let mut draw = rng(seed);
+    let mut out = Vec::with_capacity(len);
+    let mut prev = draw.random_range(0..4usize);
+    for _ in 0..len {
+        let row = &cdf[prev];
+        let pick = draw.random_range(0..row[3]);
+        let next = row.partition_point(|&c| c <= pick);
+        out.push(next as u8);
+        prev = next;
+    }
+    out
+}
+
 /// Fast-sampled Markov training on inputs past 1 Mbp matches full-scan quality within 0.01 b/bp
 /// and amortizes real entry overhead cleanly across the full entry length.
 #[test]
@@ -1444,6 +1477,66 @@ fn fast_sampled_training() {
         m_codes.decode_packed(&e2, probe.len()).unwrap(),
         pack_codes(probe)
     );
+}
+
+/// `ModelBank` picks a 4-GC-bin Order-4 bank on mixed-GC tiles (beating a single model), picks
+/// a single Order-5 model on narrow-GC tiles, stays raw on uniform DNA, and rejects damage.
+#[test]
+fn model_bank_gc() {
+    let gcs = [32, 36, 44, 52, 60, 68];
+    let mixed_tiles: Vec<Vec<u8>> = (0..24)
+        .map(|i| gc_codes(0x6c00 + i as u64, 32_768, gcs[i % gcs.len()]))
+        .collect();
+    let slices: Vec<&[u8]> = mixed_tiles.iter().map(Vec::as_slice).collect();
+    let bank = ModelBank::train_tiles(&slices).unwrap();
+    assert!(bank.models.len() >= 2, "expected multi-bin GC bank");
+    let raw_bank = bank.to_bytes();
+    let (parsed, used) = ModelBank::from_bytes(&raw_bank).unwrap();
+    assert_eq!(used, raw_bank.len());
+    assert_eq!(parsed.models, bank.models);
+    let mut tags = Vec::new();
+    for tile in &mixed_tiles {
+        let mut stored = Vec::new();
+        encode_tile_bank(tile, Some(&bank), DELTA_SAVING, &mut stored).unwrap();
+        let tag = stored[stored.len() - 5];
+        tags.push(tag);
+        let decoded = decode_tile_models(&stored, tile.len(), &parsed.models).unwrap();
+        assert_eq!(decoded.as_ref(), pack_codes(tile).as_slice());
+    }
+    let used_models: std::collections::BTreeSet<u8> = tags
+        .iter()
+        .copied()
+        .filter(|&t| (BLOCK_MODEL..BLOCK_MODEL + MAX_MODELS as u8).contains(&t))
+        .collect();
+    assert!(
+        used_models.len() >= 2,
+        "expected >=2 GC models used: {tags:?}"
+    );
+    // Rejects missing model slot, out-of-range bank count, and truncated bank bytes.
+    let mut one_tile = Vec::new();
+    encode_tile_bank(&mixed_tiles[0], Some(&bank), DELTA_SAVING, &mut one_tile).unwrap();
+    assert!(decode_tile_models(&one_tile, 32_768, &[]).is_err());
+    assert!(ModelBank::from_bytes(&[]).is_err());
+    assert!(ModelBank::from_bytes(&[0]).is_err());
+    assert!(ModelBank::from_bytes(&[5]).is_err());
+    assert!(ModelBank::from_bytes(&raw_bank[..raw_bank.len() - 1]).is_err());
+
+    // Narrow-GC prokaryotic tiles select a single Order-5 model.
+    let narrow_tiles: Vec<Vec<u8>> = (0..12)
+        .map(|i| bacterial_codes(0x7a00 + i as u64, 32_768))
+        .collect();
+    let narrow_slices: Vec<&[u8]> = narrow_tiles.iter().map(Vec::as_slice).collect();
+    let narrow_bank = ModelBank::train_tiles(&narrow_slices).unwrap();
+    assert_eq!(narrow_bank.models.len(), 1);
+    assert_eq!(narrow_bank.models[0].order, 5);
+
+    // Uniform random DNA produces no model bank.
+    let mut draw = rng(0xbeef);
+    let rand_tiles: Vec<Vec<u8>> = (0..8)
+        .map(|_| (0..32_768).map(|_| draw.random_range(0..4u8)).collect())
+        .collect();
+    let rand_slices: Vec<&[u8]> = rand_tiles.iter().map(Vec::as_slice).collect();
+    assert!(ModelBank::train_tiles(&rand_slices).is_none());
 }
 
 /// `PackedWriter::finish_raw` writes uncompressed 4 KiB frames that round-trip losslessly and
