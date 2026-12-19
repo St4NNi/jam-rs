@@ -483,3 +483,43 @@ fn groups_grow_capped() {
     let placed: BTreeSet<u32> = order.iter().map(|&(owner, _)| owner).collect();
     assert_eq!(placed.len(), 7);
 }
+
+/// Splitting inputs across saved profile files and merging them gives the exact same shard plan
+/// as partitioning the inputs directly, in both sample and record modes.
+#[test]
+fn profiles_match_direct() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut random = rng(0x5a7e);
+    let mut paths = Vec::new();
+    let base_a = random_bases(&mut random, 4_000);
+    let base_b = random_bases(&mut random, 4_000);
+    for index in 0..6 {
+        let root = if index % 2 == 0 { &base_a } else { &base_b };
+        let path = dir.path().join(format!("s{index}.fa"));
+        let seq = with_substitutions(&mut random, root, 0.99);
+        std::fs::write(
+            &path,
+            format!(">c{index}\n{}\n", std::str::from_utf8(&seq).unwrap()),
+        )
+        .unwrap();
+        paths.push(path);
+    }
+    for records in [false, true] {
+        let options = PartitionOptions {
+            records,
+            split: PartitionSplit::Shards(2),
+            threads: 2,
+        };
+        let direct = partition(&paths, &options).unwrap();
+        let part_a = dir.path().join(format!("a-{records}.jamp"));
+        let part_b = dir.path().join(format!("b-{records}.jamp"));
+        write_profiles(&paths[..3], records, 2, &part_a).unwrap();
+        write_profiles(&paths[3..], records, 2, &part_b).unwrap();
+        let merged = partition_profiles(&[part_a, part_b], &options).unwrap();
+        assert_eq!(merged.paths, direct.paths);
+        assert_eq!(merged.entries, direct.entries);
+        assert_eq!(merged.summary.groups, direct.summary.groups);
+        assert_eq!(merged.summary.edges, direct.summary.edges);
+        assert_eq!(merged.summary.cut_links, direct.summary.cut_links);
+    }
+}

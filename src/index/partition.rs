@@ -11,7 +11,7 @@ use super::{AtPath, IndexError};
 use crate::radix::sort_u64;
 use crate::seeds::base_code;
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io::{BufWriter, Write};
@@ -513,7 +513,7 @@ pub(crate) const GROUP_ENTRIES: u64 = 1_024;
 const ROUND_BYTES: usize = 64 << 20;
 
 /// What a plan knows of one entry, from its sequence alone.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Profile {
     pub(crate) bases: u64,
     pub(crate) contigs: u64,
@@ -628,7 +628,7 @@ impl Profiler {
 }
 
 /// Where a planned entry comes from: its input file, and for records its place and name there.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Source {
     pub file: usize,
     pub record: usize,
@@ -1008,6 +1008,112 @@ pub struct Partition {
     pub records: bool,
     pub entries: Vec<Planned>,
     pub summary: Summary,
+}
+
+/// Prefix of a saved profile batch, followed by a zstd-compressed postcard `ProfileBatch`.
+const PROFILE_MAGIC: &[u8; 4] = b"JAMP";
+
+/// Saved sequence profiles of one batch of inputs for distributed `jam index partition`.
+#[derive(Serialize, Deserialize)]
+struct ProfileBatch {
+    records: bool,
+    paths: Vec<PathBuf>,
+    entries: Vec<(Source, Profile)>,
+}
+
+/// Profiles the inputs `paths` and saves them as one compressed file at `output`.
+pub fn write_profiles(
+    paths: &[PathBuf],
+    records: bool,
+    threads: usize,
+    output: &Path,
+) -> Result<usize, IndexError> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .build()?;
+    let entries = pool.install(|| profile_inputs(paths, records))?;
+    let count = entries.len();
+    let batch = ProfileBatch {
+        records,
+        paths: paths.to_vec(),
+        entries,
+    };
+    let raw = postcard::to_allocvec(&batch)
+        .map_err(|error| IndexError::format(format!("profile encode: {error}")))?;
+    let packed = zstd::bulk::compress(&raw, 3)
+        .map_err(|error| IndexError::format(format!("profile compress: {error}")))?;
+    let mut file = BufWriter::new(std::fs::File::create_new(output).at(output)?);
+    file.write_all(PROFILE_MAGIC).at(output)?;
+    file.write_all(&packed).at(output)?;
+    file.flush().at(output)?;
+    Ok(count)
+}
+
+/// Plans shards from saved profile files produced by [`write_profiles`].
+pub fn partition_profiles(
+    files: &[PathBuf],
+    options: &PartitionOptions,
+) -> Result<Partition, IndexError> {
+    let started = Instant::now();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(options.threads)
+        .build()?;
+    pool.install(|| {
+        let mut paths = Vec::new();
+        let mut sources = Vec::new();
+        let mut profiles = Vec::new();
+        for file in files {
+            let bytes = std::fs::read(file).at(file)?;
+            let Some(body) = bytes.strip_prefix(PROFILE_MAGIC) else {
+                return Err(IndexError::format(format!(
+                    "{} is not a jam profile file",
+                    file.display()
+                )));
+            };
+            let raw = zstd::stream::decode_all(body)
+                .map_err(|error| IndexError::format(format!("{}: {error}", file.display())))?;
+            let batch: ProfileBatch = postcard::from_bytes(&raw)
+                .map_err(|error| IndexError::format(format!("{}: {error}", file.display())))?;
+            if batch.records != options.records {
+                return Err(IndexError::Input(format!(
+                    "{} has a different --singleton mode",
+                    file.display()
+                )));
+            }
+            let base = paths.len();
+            paths.extend(batch.paths);
+            for (mut source, profile) in batch.entries {
+                source.file = source
+                    .file
+                    .checked_add(base)
+                    .ok_or_else(|| IndexError::format("profile file index overflow"))?;
+                if source.file >= paths.len() {
+                    return Err(IndexError::format(format!(
+                        "{}: file index out of range",
+                        file.display()
+                    )));
+                }
+                sources.push(source);
+                profiles.push(profile);
+            }
+        }
+        let loaded_at = started.elapsed().as_secs_f64();
+        let plan = plan_profiles(&profiles, options.records, options.split)?;
+        let total = started.elapsed().as_secs_f64();
+        let seconds = Timing {
+            profile: loaded_at,
+            plan: total - loaded_at,
+            total,
+        };
+        Ok(Partition::new(
+            &paths,
+            options.records,
+            sources,
+            &profiles,
+            &plan,
+            seconds,
+        ))
+    })
 }
 
 /// Plans shards of the inputs `paths` from their sequences alone, on the threads of `options`.

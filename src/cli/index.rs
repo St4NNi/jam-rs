@@ -9,8 +9,8 @@ use super::{CliError, read_list};
 use crate::index::order::EntryOrder;
 use crate::index::{
     BuildOptions, EntryInput, Manifest, Parameters, Part, PartitionOptions, PartitionSplit, Place,
-    Plan, ReshardOptions, Split, build_shard, copy_index, index_file_path, partition, reshard,
-    warm,
+    Plan, ReshardOptions, Split, build_shard, copy_index, index_file_path, partition,
+    partition_profiles, reshard, warm, write_profiles,
 };
 use crate::index::{Location, Shard, ShardOptions};
 use crate::screen::{FILTER_WARNING_BYTES, KeyFilter};
@@ -176,6 +176,12 @@ struct PartitionArgs {
     /// Most predicted bytes per shard, for example 64GB
     #[arg(long, group = "split")]
     shard_bytes: Option<ByteSize>,
+    /// Save sequence profiles to -o FILE instead of writing a shard plan
+    #[arg(long, conflicts_with_all = ["from_profiles", "shards", "shard_bytes"])]
+    save_profiles: bool,
+    /// Read saved profile files from --save-profiles instead of FASTA inputs
+    #[arg(long)]
+    from_profiles: bool,
     /// Threads to use [default: all cores]
     #[arg(short, long)]
     threads: Option<usize>,
@@ -387,23 +393,39 @@ fn run_partition(args: &PartitionArgs) -> Result<(), CliError> {
             "give at least one input path or a --list file".into(),
         ));
     }
-    let split = match (args.shards, args.shard_bytes) {
-        (Some(shards), _) => PartitionSplit::Shards(shards),
-        (None, Some(bytes)) => PartitionSplit::Bytes(bytes.as_u64()),
-        (None, None) => return Err(CliError::Usage("give --shards or --shard-bytes".into())),
-    };
     if args.output.exists() {
         return Err(CliError::Usage(format!(
             "{} already exists: remove it or choose another output",
             args.output.display()
         )));
     }
+    let threads = super::thread_count(args.threads)?;
+    if args.save_profiles {
+        let started = Instant::now();
+        let count = write_profiles(&inputs, args.singleton, threads, &args.output)?;
+        println!(
+            "wrote {}: {} profiles in {:.1} s",
+            args.output.display(),
+            count,
+            started.elapsed().as_secs_f64()
+        );
+        return Ok(());
+    }
+    let split = match (args.shards, args.shard_bytes) {
+        (Some(shards), _) => PartitionSplit::Shards(shards),
+        (None, Some(bytes)) => PartitionSplit::Bytes(bytes.as_u64()),
+        (None, None) => return Err(CliError::Usage("give --shards or --shard-bytes".into())),
+    };
     let options = PartitionOptions {
         records: args.singleton,
         split,
-        threads: super::thread_count(args.threads)?,
+        threads,
     };
-    let plan = partition(&inputs, &options)?;
+    let plan = if args.from_profiles {
+        partition_profiles(&inputs, &options)?
+    } else {
+        partition(&inputs, &options)?
+    };
     plan.write(&args.output)?;
     let summary = &plan.summary;
     println!(
