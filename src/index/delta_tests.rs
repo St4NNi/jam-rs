@@ -209,13 +209,19 @@ fn repeats_literals_exact() {
     assert!(stats.literal_bases >= 34_900, "{stats:?}");
     assert!(stats.literal_bases <= 40_000, "{stats:?}");
     assert_eq!(stats.novel_bases, 0);
-    // By default they join the shared reference instead.
+    // Uncopied novel stretches are pruned from the reference into pooled literals, avoiding
+    // piece/slice overhead while shared novel stretches stay in the reference.
     let shared = round_trip(&rep, &members, &DeltaOptions::default());
-    assert!(shared.literal_bases < 1_000, "{shared:?}");
-    assert!(
-        (34_000..=40_000).contains(&shared.novel_bases),
-        "{shared:?}"
-    );
+    assert_eq!(shared.novel_bases, 0, "{shared:?}");
+    assert!(shared.literal_bases >= 34_900, "{shared:?}");
+    let with_copy = vec![
+        members[0].clone(),
+        members[1].clone(),
+        one_contig("novel_copy", novel),
+    ];
+    let kept = round_trip(&rep, &with_copy, &DeltaOptions::default());
+    assert!((19_000..=21_000).contains(&kept.novel_bases), "{kept:?}");
+    assert!(kept.literal_bases >= 14_900, "{kept:?}");
 }
 
 #[test]
@@ -269,12 +275,17 @@ fn pack_directory_lean() {
     let stats = round_trip(&plasmids[0], &plasmids[1..], &DeltaOptions::default());
     let packed = 128 * 10_000 / 4;
     eprintln!("{stats:?}");
-    assert!(stats.rep_bytes <= packed + 5 * 40, "{stats:?}");
+    assert!(
+        stats.rep_bytes + stats.literal_bytes <= packed + 5 * 40,
+        "{stats:?}"
+    );
     assert!(
         (stats.directory_bytes + stats.slice_bytes) * 50 < packed,
         "{stats:?}"
     );
-    assert_eq!(stats.novel_bases, 127 * 10_000);
+    assert_eq!(stats.novel_bases, 0);
+    assert_eq!(stats.slice_bytes, 0);
+    assert_eq!(stats.literal_bases, 127 * 10_000);
 }
 
 /// Short windows of shuffled draft members read only the reference tiles of the pieces near
@@ -745,28 +756,40 @@ fn relist(slices: Vec<(usize, usize, u32)>, groups: usize) -> impl FnOnce(&mut D
 fn sparse_slices_checked() {
     let mut random = rng(25);
     let rep_bases = random_bases(&mut random, 6_000);
+    // Secondary families each appear in 2 of 24 groups so they stay in reference with sparse slices.
+    let families: Vec<Vec<u8>> = (0..10).map(|_| random_bases(&mut random, 6_000)).collect();
     let plasmids: Vec<Entry> = (0..48)
-        .map(|at| match at % 4 {
-            _ if at == 0 => one_contig("rep", rep_bases.clone()),
-            1 => {
+        .map(|at| match at {
+            0 => one_contig("rep", rep_bases.clone()),
+            _ if at % 2 == 1 => {
                 let mut bases = rep_bases.clone();
                 substitute(&mut bases, 0.002, &mut random);
                 one_contig(&format!("clone_{at}"), bases)
+            }
+            2..=20 => {
+                let mut bases = families[(at / 2) - 1].clone();
+                substitute(&mut bases, 0.002, &mut random);
+                one_contig(&format!("fam_{at}"), bases)
+            }
+            22..=40 => {
+                let mut bases = families[(at / 2) - 11].clone();
+                substitute(&mut bases, 0.002, &mut random);
+                one_contig(&format!("fam_{at}"), bases)
             }
             _ => one_contig(&format!("p{at}"), random_bases(&mut random, 6_000)),
         })
         .collect();
     let options = DeltaOptions {
         tile_bases: 4_096,
-        group: 4,
+        group: 2,
         ..DeltaOptions::default()
     };
     let stats = round_trip(&plasmids[0], &plasmids[1..], &options);
-    let groups = 47usize.div_ceil(4);
+    let groups = 47usize.div_ceil(2);
     eprintln!(
         "sparse slices: {} of {} pairs, {stats:?}",
         stats.slices,
-        stats.tiles * 12
+        stats.tiles * groups as u64
     );
     assert!(stats.slices * 4 < stats.tiles * groups as u64, "{stats:?}");
     let bytes = encode_entries(&plasmids[0], &plasmids[1..], &options).bytes;
@@ -1051,14 +1074,16 @@ fn slot_pack_exact() {
     ambiguous[3_000..3_200].fill(b'N');
     ambiguous[9_000] = b'R';
     ambiguous[12_000..14_000].make_ascii_lowercase();
+    let shared_novel = random_bases(&mut random, 7_000);
     let slots = [
         rep.clone(),
         changed,
         reverse_complement(&rep),
-        random_bases(&mut random, 7_000),
+        shared_novel.clone(),
         ambiguous,
         Vec::new(),
         [&rep[20_000..], &random_bases(&mut random, 3_000)[..]].concat(),
+        shared_novel,
     ];
     let views: Vec<&[u8]> = slots.iter().map(Vec::as_slice).collect();
     let options = DeltaOptions::default();
@@ -1082,7 +1107,7 @@ fn slot_pack_exact() {
         assert_eq!(plan, cluster.plan_reads(&[(slot, all)]));
     }
     assert!(cluster.table(1).is_err() && cluster.contig_names(0).is_err());
-    assert!(matches!(cluster.table(9), Err(IndexError::NoEntry(9))));
+    assert!(matches!(cluster.table(10), Err(IndexError::NoEntry(10))));
     assert!(cluster.contig_order(1).is_empty());
     let (mut out, mut bases_read) = (Vec::new(), Vec::new());
     for (slot, bases) in std::iter::once(&rep).chain(&slots).enumerate() {
@@ -1128,12 +1153,18 @@ fn slot_pack_exact() {
         forward(20_000, 30_000)
     );
     assert_eq!(cluster.exact_slot_span(5, 3_000..3_200).unwrap(), None);
-    // Unrelated bases join the reference after the representative and copy it exactly.
+    // Shared novel bases join the reference after the representative and copy it exactly,
+    // while lone uncopied tails (slot 7 after 10,000) move to pooled literals.
     assert_eq!(
         cluster.exact_slot_span(4, 0..7_000).unwrap(),
         forward(30_000, 37_000)
     );
-    assert!(cluster.exact_slot_span(9, 0..1).is_err());
+    assert_eq!(
+        cluster.exact_slot_span(8, 0..7_000).unwrap(),
+        forward(30_000, 37_000)
+    );
+    assert_eq!(cluster.exact_slot_span(7, 10_000..13_000).unwrap(), None);
+    assert!(cluster.exact_slot_span(10, 0..1).is_err());
 }
 
 /// Plasmids of shared backbones with inserts of mobile elements, which the representative
@@ -1212,7 +1243,8 @@ fn repeat_rescue_mosaic() {
         "{plain:?} {rescued:?}"
     );
     assert!(
-        rescued.novel_bases * 10 < plain.novel_bases * 8,
+        (rescued.novel_bases + rescued.literal_bases) * 10
+            < (plain.novel_bases + plain.literal_bases) * 8,
         "{plain:?} {rescued:?}"
     );
     let small = DeltaOptions {
@@ -2495,4 +2527,114 @@ fn rep_tile_helper() {
         assert_eq!(unpacked, &rep[start..end], "tile {t}");
     }
     assert!(cluster.rep_tile_packed(99).is_err());
+}
+
+/// Pruning lone novel stretches compacts the reference to zero lone runs and splits pieces
+/// cleanly across tile boundaries on both strands, including straddling deletions and inserts.
+#[test]
+fn prune_lone_and_split() {
+    let mut random = rng(99);
+    let rep_bases = random_bases(&mut random, 4_000);
+    let lone_a = random_bases(&mut random, 3_500);
+    let shared_b = random_bases(&mut random, 6_000);
+    let lone_c = random_bases(&mut random, 2_500);
+    let mut shared_fwd = shared_b.clone();
+    substitute(&mut shared_fwd, 0.01, &mut random);
+    // Put an indel right near where compaction shifts shared_b across a 4096 tile boundary.
+    shared_fwd.drain(120..126);
+    shared_fwd.splice(300..300, b"ACGTAC".iter().copied());
+    let mut shared_rev = reverse_complement(&shared_b);
+    substitute(&mut shared_rev, 0.01, &mut random);
+    shared_rev.drain(5_850..5_858);
+    let rep = one_contig("rep", rep_bases);
+    let members = vec![
+        vec![
+            (b"m1_lone_a".to_vec(), lone_a),
+            (b"m1_shared".to_vec(), shared_b.clone()),
+            (b"m1_lone_c".to_vec(), lone_c),
+        ],
+        one_contig("m2_fwd", shared_fwd),
+        one_contig("m3_rev", shared_rev),
+    ];
+    let options = DeltaOptions {
+        tile_bases: 4_096,
+        min_novel: 256,
+        ..DeltaOptions::default()
+    };
+    let encoded = encode_entries(&rep, &members, &options);
+    round_trip(&rep, &members, &options);
+    let mut anatomy = Anatomy::default();
+    anatomy.add(&encoded.bytes);
+    assert_eq!(anatomy.lone_novel, 0, "no lone novel bases should remain");
+    assert_eq!(anatomy.lone_runs, 0, "no lone novel runs should remain");
+    assert!(anatomy.copied_novel >= 5_800, "{anatomy:?}");
+
+    // Direct unit check of split_piece with straddling deletion and all-deleted half.
+    let old_fwd: Vec<u8> = (0..32u8).map(|i| i & 3).collect();
+    let new_fwd = old_fwd.clone();
+    for reverse in [false, true] {
+        // Piece covering rep 10..22 shifted to new_start 10 with tile=16 (cut at 16).
+        let piece = Drafted {
+            record: Piece {
+                member: 1,
+                contig: 0,
+                offset: 5,
+                length: 10,
+                rep_start: 10,
+                rep_length: 12,
+                flags: if reverse {
+                    REVERSE | LEFT_EDGE | RIGHT_EDGE
+                } else {
+                    LEFT_EDGE | RIGHT_EDGE
+                },
+                script: 0,
+            },
+            script: vec![
+                Edit::Snp { skip: 1, xor: 2 },
+                Edit::Del { skip: 2, length: 4 },
+                Edit::Ins {
+                    skip: 1,
+                    length: 2,
+                    packed: pack_codes(&[3, 1]),
+                },
+            ],
+            literal: false,
+            novel_owner: false,
+        };
+        let expected = rebuild_from(&old_fwd, &piece).unwrap();
+        assert_eq!(expected.len(), 10);
+        let mut parts = Vec::new();
+        split_piece(piece, 10, 16, &old_fwd, &new_fwd, &mut parts);
+        assert_eq!(parts.len(), 2);
+        let mut got = Vec::new();
+        for part in &parts {
+            let start = u64::from(part.record.rep_start);
+            let end = start + u64::from(part.record.rep_length);
+            assert_eq!(start / 16, (end - 1) / 16);
+            got.extend_from_slice(&rebuild_from(&new_fwd, part).unwrap());
+        }
+        assert_eq!(got, expected);
+
+        // Edge case: entire first half deleted (mem1 == 0) emits only second half.
+        let all_del = Drafted {
+            record: Piece {
+                member: 1,
+                contig: 0,
+                offset: 0,
+                length: 6,
+                rep_start: 10,
+                rep_length: 12,
+                flags: if reverse { REVERSE } else { 0 },
+                script: 0,
+            },
+            script: vec![Edit::Del { skip: 0, length: 6 }],
+            literal: false,
+            novel_owner: false,
+        };
+        let exp_del = rebuild_from(&old_fwd, &all_del).unwrap();
+        let mut del_parts = Vec::new();
+        split_piece(all_del, 10, 16, &old_fwd, &new_fwd, &mut del_parts);
+        assert_eq!(del_parts.len(), 1);
+        assert_eq!(rebuild_from(&new_fwd, &del_parts[0]).unwrap(), exp_del);
+    }
 }

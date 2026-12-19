@@ -341,6 +341,11 @@ fn encode<M: Members + ?Sized>(
         }
         reference.absorb(fresh)?;
     }
+    prune_lone(&mut drafts, &mut reference, rep_bases, tile);
+    // Drop mapping indices before slice and tile encoding to keep peak build RAM low.
+    (reference.reverse, reference.reverse_at) = (Vec::new(), 0);
+    reference.seeds.clear();
+    reference.copies = None;
     let slot_pack = form == Form::Slots;
     let slices = slice_drafts(&mut drafts, &reference, tile, options, slot_pack)?;
     let collected = (drafts.par_iter_mut().enumerate())
@@ -2868,11 +2873,12 @@ struct Piece {
 }
 
 /// A piece while a cluster is encoded: its record with the reference start in reference
-/// coordinates, its script, and whether it was moved to the literal tiles.
+/// coordinates, its script, and whether it moved to literals or originated a novel stretch.
 struct Drafted {
     record: Piece,
     script: Vec<Edit>,
     literal: bool,
+    novel_owner: bool,
 }
 
 impl Drafted {
@@ -2980,7 +2986,7 @@ impl Draft {
                 &self.codes[(start + stretch.start) as usize..(start + stretch.end) as usize];
             let seeds = seeds_within(&self.seeds[contig], &stretch, fresh.k);
             let at = fresh.append(codes, &seeds)?;
-            for mut piece in exact_pieces(at, stretch, tile) {
+            for mut piece in exact_pieces(at, stretch, tile, true, true) {
                 piece.place(self.member, contig, 0, length);
                 self.pieces.push(piece);
             }
@@ -3107,7 +3113,13 @@ fn seeds_within(seeds: &[Kmer], range: &Range<u64>, k: u64) -> Vec<Kmer> {
 
 /// Exact pieces of member stretch `stretch` (contig coordinates) that was added to the reference
 /// at `at`, cut at reference tile boundaries.
-fn exact_pieces(at: u64, stretch: Range<u64>, tile: u64) -> Vec<Drafted> {
+fn exact_pieces(
+    at: u64,
+    stretch: Range<u64>,
+    tile: u64,
+    novel_owner: bool,
+    min_piece: bool,
+) -> Vec<Drafted> {
     let mut pieces = Vec::new();
     let (mut member, mut rep) = (stretch.start, at);
     while member < stretch.end {
@@ -3122,16 +3134,283 @@ fn exact_pieces(at: u64, stretch: Range<u64>, tile: u64) -> Vec<Drafted> {
             flags: 0,
             script: 0,
         };
-        let literal = length < MIN_PIECE;
+        let literal = min_piece && length < MIN_PIECE;
         let script = Vec::new();
         pieces.push(Drafted {
             record,
             script,
             literal,
+            novel_owner,
         });
         (member, rep) = (member + length, rep + length);
     }
     pieces
+}
+
+/// Drops novel reference stretches that no later member ever copied, demoting their owner pieces
+/// to pooled literals and compacting `reference.forward` while keeping every piece within one tile.
+fn prune_lone(drafts: &mut [Draft], reference: &mut Reference, rep_bases: u64, tile: u64) {
+    let mut kept = Vec::new();
+    if rep_bases > 0 {
+        kept.push(0..rep_bases);
+    }
+    for draft in drafts.iter() {
+        for piece in &draft.pieces {
+            if !piece.literal && !piece.novel_owner {
+                let start = u64::from(piece.record.rep_start);
+                let end = start + u64::from(piece.record.rep_length);
+                if end > rep_bases {
+                    kept.push(start.max(rep_bases)..end);
+                }
+            }
+        }
+    }
+    let kept = join_ranges(kept);
+    let new_len: u64 = kept.iter().map(|r| r.end - r.start).sum();
+    if new_len == reference.length() {
+        return;
+    }
+    let mut new_forward = Vec::with_capacity(new_len as usize);
+    let mut runs: Vec<(u64, u64, u64)> = Vec::with_capacity(kept.len());
+    for range in kept {
+        let new_start = new_forward.len() as u64;
+        new_forward.extend_from_slice(&reference.forward[range.start as usize..range.end as usize]);
+        runs.push((range.start, range.end, new_start));
+    }
+    let old_forward = std::mem::replace(&mut reference.forward, new_forward);
+    let new_forward = &reference.forward;
+    drafts.par_iter_mut().for_each(|draft| {
+        let old_pieces = std::mem::take(&mut draft.pieces);
+        let mut rebuilt = Vec::with_capacity(old_pieces.len());
+        for mut piece in old_pieces {
+            if piece.literal {
+                continue;
+            }
+            let old_start = u64::from(piece.record.rep_start);
+            let rep_len = u64::from(piece.record.rep_length);
+            let old_end = old_start + rep_len;
+            if piece.novel_owner {
+                let contig = piece.record.contig as usize;
+                let contig_range = draft.table.contig_range(contig).unwrap_or(0..0);
+                let contig_len = contig_range.end - contig_range.start;
+                let stash_sub =
+                    |stashed: &mut Option<Vec<(Range<u64>, Vec<u8>)>>, a: u64, b: u64| {
+                        if let Some(stashed) = stashed
+                            && b > a
+                        {
+                            let off = contig_range.start + piece.record.offset + (a - old_start);
+                            stashed.push((
+                                off..off + (b - a),
+                                old_forward[a as usize..b as usize].to_vec(),
+                            ));
+                        }
+                    };
+                let mut at = runs.partition_point(|r| r.1 <= old_start);
+                let mut cursor = old_start;
+                while let Some(&(r_start, r_end, new_base)) = runs.get(at) {
+                    if r_start >= old_end {
+                        break;
+                    }
+                    let ov_start = old_start.max(r_start);
+                    let ov_end = old_end.min(r_end);
+                    stash_sub(&mut draft.stashed, cursor, ov_start);
+                    if ov_end - ov_start < MIN_PIECE {
+                        stash_sub(&mut draft.stashed, ov_start, ov_end);
+                    } else {
+                        let new_rep = new_base + (ov_start - r_start);
+                        let sub_off = piece.record.offset + (ov_start - old_start);
+                        for mut sub in exact_pieces(
+                            new_rep,
+                            sub_off..sub_off + (ov_end - ov_start),
+                            tile,
+                            false,
+                            false,
+                        ) {
+                            sub.place(draft.member, contig, 0, contig_len);
+                            rebuilt.push(sub);
+                        }
+                    }
+                    cursor = ov_end;
+                    at += 1;
+                }
+                stash_sub(&mut draft.stashed, cursor, old_end);
+                continue;
+            }
+            let idx = runs.partition_point(|r| r.1 <= old_start);
+            let (r_start, r_end, new_base) = runs[idx];
+            debug_assert!(old_start >= r_start && old_end <= r_end);
+            let new_start = new_base + (old_start - r_start);
+            if new_start / tile == (new_start + rep_len - 1) / tile {
+                piece.record.rep_start = new_start as u32;
+                rebuilt.push(piece);
+            } else {
+                split_piece(
+                    piece,
+                    new_start,
+                    tile,
+                    &old_forward,
+                    new_forward,
+                    &mut rebuilt,
+                );
+            }
+        }
+        draft.pieces = rebuilt;
+    });
+}
+
+/// Splits a non-owner piece whose compacted reference span crosses one tile boundary into one or
+/// two tile-aligned pieces, dropping either half if all its reference bases are deleted.
+fn split_piece(
+    piece: Drafted,
+    new_start: u64,
+    tile: u64,
+    _old_forward: &[u8],
+    _new_forward: &[u8],
+    out: &mut Vec<Drafted>,
+) {
+    #[cfg(debug_assertions)]
+    let expected = rebuild_from(_old_forward, &piece).expect("valid piece before split");
+    let rep_len = u64::from(piece.record.rep_length);
+    let reverse = piece.record.flags & REVERSE != 0;
+    let cut = (new_start / tile + 1) * tile;
+    let left_rep = cut - new_start;
+    let right_rep = new_start + rep_len - cut;
+    let split_at = if reverse { right_rep } else { left_rep };
+    let (mut ori, mut mem1, mut last2) = (0u64, 0u64, split_at);
+    let (mut script1, mut script2) = (Vec::new(), Vec::new());
+    for edit in piece.script {
+        let skip = match &edit {
+            Edit::Snp { skip, .. } | Edit::Del { skip, .. } | Edit::Ins { skip, .. } => {
+                u64::from(*skip)
+            }
+        };
+        if ori + skip < split_at {
+            mem1 += skip;
+            ori += skip;
+            match edit {
+                Edit::Snp { skip, xor } => {
+                    script1.push(Edit::Snp { skip, xor });
+                    ori += 1;
+                    mem1 += 1;
+                }
+                Edit::Ins {
+                    skip,
+                    length,
+                    packed,
+                } => {
+                    script1.push(Edit::Ins {
+                        skip,
+                        length,
+                        packed,
+                    });
+                    mem1 += u64::from(length);
+                }
+                Edit::Del { skip, length } => {
+                    if ori + u64::from(length) <= split_at {
+                        script1.push(Edit::Del { skip, length });
+                        ori += u64::from(length);
+                    } else {
+                        let here = (split_at - ori) as u32;
+                        let rest = length - here;
+                        script1.push(Edit::Del { skip, length: here });
+                        script2.push(Edit::Del {
+                            skip: 0,
+                            length: rest,
+                        });
+                        ori += u64::from(length);
+                        last2 = ori;
+                    }
+                }
+            }
+        } else {
+            if ori < split_at {
+                mem1 += split_at - ori;
+            }
+            let new_skip = (ori + skip - last2) as u32;
+            ori += skip;
+            match edit {
+                Edit::Snp { xor, .. } => {
+                    script2.push(Edit::Snp {
+                        skip: new_skip,
+                        xor,
+                    });
+                    ori += 1;
+                }
+                Edit::Del { length, .. } => {
+                    script2.push(Edit::Del {
+                        skip: new_skip,
+                        length,
+                    });
+                    ori += u64::from(length);
+                }
+                Edit::Ins { length, packed, .. } => {
+                    script2.push(Edit::Ins {
+                        skip: new_skip,
+                        length,
+                        packed,
+                    });
+                }
+            }
+            last2 = ori;
+        }
+    }
+    if ori < split_at {
+        mem1 += split_at - ori;
+    }
+    let mem2 = u64::from(piece.record.length) - mem1;
+    let (rep1, len1, rep2, len2) = if reverse {
+        (cut, right_rep, new_start, left_rep)
+    } else {
+        (new_start, left_rep, cut, right_rep)
+    };
+    #[cfg(debug_assertions)]
+    let mark = out.len();
+    let base_flags = piece.record.flags & REVERSE;
+    if mem1 > 0 {
+        let mut flags = base_flags | (piece.record.flags & LEFT_EDGE);
+        if mem2 == 0 {
+            flags |= piece.record.flags & RIGHT_EDGE;
+        }
+        out.push(Drafted {
+            record: Piece {
+                length: mem1 as u32,
+                rep_start: rep1 as u32,
+                rep_length: len1 as u32,
+                flags,
+                ..piece.record
+            },
+            script: script1,
+            literal: false,
+            novel_owner: false,
+        });
+    }
+    if mem2 > 0 {
+        let mut flags = base_flags | (piece.record.flags & RIGHT_EDGE);
+        if mem1 == 0 {
+            flags |= piece.record.flags & LEFT_EDGE;
+        }
+        out.push(Drafted {
+            record: Piece {
+                offset: piece.record.offset + mem1,
+                length: mem2 as u32,
+                rep_start: rep2 as u32,
+                rep_length: len2 as u32,
+                flags,
+                ..piece.record
+            },
+            script: script2,
+            literal: false,
+            novel_owner: false,
+        });
+    }
+    #[cfg(debug_assertions)]
+    {
+        let mut got = Vec::with_capacity(expected.len());
+        for part in &out[mark..] {
+            got.extend_from_slice(&rebuild_from(_new_forward, part).expect("valid split part"));
+        }
+        debug_assert_eq!(got, expected, "split_piece must preserve member bases");
+    }
 }
 
 /// A stretch of the shared reference prepared for mapping: its codes on both strands from
@@ -3841,6 +4120,7 @@ fn cut_segment(reference: &Reference, segment: Segment, tile: u64, _codes: &[u8]
             },
             script,
             literal: false,
+            novel_owner: false,
         };
         #[cfg(debug_assertions)]
         let exact = {
@@ -4070,9 +4350,14 @@ const COMPLEMENT: [u8; 256] = {
 
 /// Rebuilds one drafted piece's member codes from `reference.forward` and its script.
 fn rebuild_piece(reference: &Reference, piece: &Drafted) -> Result<Vec<u8>, IndexError> {
+    rebuild_from(&reference.forward, piece)
+}
+
+/// Rebuilds one drafted piece's member codes from forward reference codes and its script.
+fn rebuild_from(forward: &[u8], piece: &Drafted) -> Result<Vec<u8>, IndexError> {
     let start = piece.record.rep_start as usize;
     let end = start + piece.record.rep_length as usize;
-    let raw = reference.forward.get(start..end).ok_or_else(layout_wrong)?;
+    let raw = forward.get(start..end).ok_or_else(layout_wrong)?;
     let mut out = Vec::with_capacity(piece.record.length as usize);
     if piece.record.flags & REVERSE == 0 {
         rebuild(raw, &piece.script, &mut out)?;
