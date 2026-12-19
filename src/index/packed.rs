@@ -29,6 +29,12 @@ const BLOCK_DATA: u64 = BLOCK_BYTES - 4;
 /// Fewest contigs whose names form one name block.
 const NAME_BLOCK: u64 = 256;
 const INLINE_NAMES_MAX: u64 = 64 << 10;
+/// Flag in header[52..56] marking Markov-rANS compressed superblocks with trailing `base_bytes`.
+const COMP_FLAG: u32 = 1 << 31;
+/// Bases per compressed superblock in a packed sequence (`16 KiB` raw 2-bit).
+const SUPER_BASES: u64 = 65_536;
+/// Cache key bit distinguishing decoded compressed superblocks from raw 4 KiB frame offsets.
+const SUPER_KEY: u64 = 1 << 63;
 /// Keep the fixed fields and name-block directory within 4 KiB.
 const INDEX_SLOTS: u64 = (BLOCK_BYTES - HEADER_BYTES) / 8;
 /// The zstd level of name blocks: level 3 compresses fast with near-optimal ratio on contig names.
@@ -189,10 +195,28 @@ impl PackedWriter {
         }
         header[56..64].copy_from_slice(&table_bytes.to_le_bytes());
         header[64..72].copy_from_slice(&runs_offset.to_le_bytes());
-        if names.len() as u64 <= INLINE_NAMES_MAX {
-            header[52..56].copy_from_slice(&(names.len() as u32).to_le_bytes());
+        let compressed = self.build_compressed()?;
+        let inline_len = if names.len() as u64 <= INLINE_NAMES_MAX {
+            let len = names.len() as u32;
             header.append(&mut names);
+            len
+        } else {
+            0
+        };
+        if let Some(comp_bytes) = compressed {
+            header[52..56].copy_from_slice(&(inline_len | COMP_FLAG).to_le_bytes());
+            header.extend_from_slice(&(comp_bytes.len() as u64).to_le_bytes());
+            let header_crc = meta_crc(&header);
+            header[48..52].copy_from_slice(&header_crc.to_le_bytes());
+            return Ok(PackedFile {
+                meta: header,
+                table_bytes,
+                packed: comp_bytes,
+                block_crcs: Vec::new(),
+                names,
+            });
         }
+        header[52..56].copy_from_slice(&inline_len.to_le_bytes());
         let header_crc = meta_crc(&header);
         header[48..52].copy_from_slice(&header_crc.to_le_bytes());
         self.packed
@@ -221,6 +245,59 @@ impl PackedWriter {
             frames.extend_from_slice(&crc32fast::hash(block).to_le_bytes());
         }
         frames
+    }
+
+    /// Tries Markov-rANS superblock compression on `self.packed`; returns `None` when the entry
+    /// is too short or saves less than `1/16` against raw 4 KiB frames.
+    fn build_compressed(&self) -> Result<Option<Vec<u8>>, IndexError> {
+        if self.bases < 16_384 {
+            return Ok(None);
+        }
+        let order = if self.bases >= SUPER_BASES { 5 } else { 4 };
+        let blocks = self.bases.div_ceil(SUPER_BASES) as usize;
+        let overhead = (if order == 5 { 1_400 } else { 450 }) + 16 + 4 * blocks;
+        let Some(model) =
+            MarkovModel::train_packed(&self.packed, self.bases as usize, order, overhead)
+        else {
+            return Ok(None);
+        };
+        let super_packed = (SUPER_BASES / 4) as usize;
+        let encoded: Vec<Vec<u8>> = (0..blocks)
+            .into_par_iter()
+            .map(|sb| {
+                let first = sb as u64 * SUPER_BASES;
+                let sb_bases = (self.bases - first).min(SUPER_BASES) as usize;
+                let byte_start = sb * super_packed;
+                let byte_end = (byte_start + sb_bases.div_ceil(4)).min(self.packed.len());
+                let mut codes = Vec::with_capacity(sb_bases);
+                unpack_codes_into(&self.packed[byte_start..byte_end], sb_bases, &mut codes);
+                let mut out = Vec::new();
+                encode_tile_model(&codes, Some(&model), &mut out)?;
+                Ok(out)
+            })
+            .collect::<Result<Vec<_>, IndexError>>()?;
+        let model_zstd = zstd_compress(&model.to_bytes(), BLOCK_LEVEL)?;
+        let hdr_len = 12 + model_zstd.len() + 4 * blocks + 4;
+        let body_len: usize = encoded.iter().map(Vec::len).sum();
+        let total = hdr_len + body_len;
+        let raw_len = frame_bytes(self.bases) as usize;
+        if total + raw_len / BLOCK_SAVING >= raw_len {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&(hdr_len as u32).to_le_bytes());
+        out.extend_from_slice(&(blocks as u32).to_le_bytes());
+        out.extend_from_slice(&(model_zstd.len() as u32).to_le_bytes());
+        out.extend_from_slice(&model_zstd);
+        for block in &encoded {
+            out.extend_from_slice(&(block.len() as u32).to_le_bytes());
+        }
+        let crc = crc32fast::hash(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        for block in encoded {
+            out.extend_from_slice(&block);
+        }
+        Ok(Some(out))
     }
 
     /// Adds one byte other than A, C, G or T, extending the last run when it continues it.
@@ -259,6 +336,9 @@ impl PackedFile {
 
     /// The bytes of the file as consecutive slices.
     pub fn parts(&self) -> Vec<&[u8]> {
+        if self.block_crcs.is_empty() {
+            return vec![&self.meta[..], &self.packed[..], &self.names[..]];
+        }
         let blocks = self
             .packed
             .chunks(BLOCK_DATA as usize)
@@ -267,6 +347,24 @@ impl PackedFile {
         parts.extend(blocks.flat_map(|(block, crc)| [block, &crc[..]]));
         parts.push(&self.names);
         parts
+    }
+}
+
+/// Unpacks `bases` 2-bit codes from LSB-first `packed` bytes into `out`.
+fn unpack_codes_into(packed: &[u8], bases: usize, out: &mut Vec<u8>) {
+    out.clear();
+    let full = bases / 4;
+    for &byte in &packed[..full] {
+        out.push(byte & 3);
+        out.push((byte >> 2) & 3);
+        out.push((byte >> 4) & 3);
+        out.push((byte >> 6) & 3);
+    }
+    if bases % 4 != 0 {
+        let last = packed[full];
+        for pos in 0..(bases % 4) {
+            out.push((last >> (2 * pos)) & 3);
+        }
     }
 }
 
@@ -638,7 +736,7 @@ impl MarkovModel {
             let (mut c0, mut c1, mut c2, mut c3) = (0usize, 0usize, 0usize, 0usize);
             let lut = self.lut.as_slice();
             let mask = self.mask;
-            macro_rules! step {
+            macro_rules! decode_sym {
                 ($s:ident, $c:ident, $b:ident, $shift:expr) => {{
                     let [t1, t2, t3, _] = lut[$c];
                     let lo = ($s & 0xFF) as u8;
@@ -654,6 +752,24 @@ impl MarkovModel {
                         (3u32, u32::from(t3), 256u32)
                     };
                     $s = (end - start) * ($s >> 8) + (u32::from(lo) - start);
+                    $c = (($c << 2) | sym as usize) & mask;
+                    $b |= (sym as u8) << $shift;
+                }};
+            }
+            macro_rules! renorm_fast {
+                ($s:ident) => {{
+                    let need = usize::from($s < RANS_L);
+                    let w = u16::from_le_bytes([word_bytes[at], word_bytes[at + 1]]);
+                    $s = if need != 0 {
+                        ($s << 16) | u32::from(w)
+                    } else {
+                        $s
+                    };
+                    at += need * 2;
+                }};
+            }
+            macro_rules! renorm_checked {
+                ($s:ident) => {{
                     if $s < RANS_L {
                         if at + 2 > word_bytes.len() {
                             return Err(wrong());
@@ -662,17 +778,26 @@ impl MarkovModel {
                         at += 2;
                         $s = ($s << 16) | u32::from(w);
                     }
-                    $c = (($c << 2) | sym as usize) & mask;
-                    $b |= (sym as u8) << $shift;
                 }};
             }
             for idx in 0..bytes_per_q {
                 let (mut b0, mut b1, mut b2, mut b3) = (0u8, 0u8, 0u8, 0u8);
                 for shift in [0u8, 2, 4, 6] {
-                    step!(s0, c0, b0, shift);
-                    step!(s1, c1, b1, shift);
-                    step!(s2, c2, b2, shift);
-                    step!(s3, c3, b3, shift);
+                    decode_sym!(s0, c0, b0, shift);
+                    decode_sym!(s1, c1, b1, shift);
+                    decode_sym!(s2, c2, b2, shift);
+                    decode_sym!(s3, c3, b3, shift);
+                    if at + 8 <= word_bytes.len() {
+                        renorm_fast!(s0);
+                        renorm_fast!(s1);
+                        renorm_fast!(s2);
+                        renorm_fast!(s3);
+                    } else {
+                        renorm_checked!(s0);
+                        renorm_checked!(s1);
+                        renorm_checked!(s2);
+                        renorm_checked!(s3);
+                    }
                 }
                 o0[idx] = b0;
                 o1[idx] = b1;
@@ -894,12 +1019,20 @@ static UNPACKED: [[u8; 4]; 256] = {
     table
 };
 
+/// Decoded superblock directory and shared Markov model of a compressed packed sequence.
+struct SuperIndex {
+    model: MarkovModel,
+    /// Cumulative byte offsets of superblocks `0..=blocks`, relative to `bases_at`.
+    offsets: Vec<u64>,
+}
+
 /// An open packed sequence with the contig table of its entry. Opening only hints the header,
 /// which the first read checks; names are read only for the contigs asked for.
 pub struct PackedSequence {
     source: Arc<dyn ReadAt>,
     table: Arc<ContigTable>,
     pub(super) names: OnceLock<NameBlocks>,
+    super_index: OnceLock<Arc<SuperIndex>>,
     pub(super) cache: Option<(std::sync::Weak<Blocks>, u64, u32)>,
     windows: BTreeMap<u64, Arc<[u8]>>,
     pub(super) network: Option<(Arc<dyn ReadAt>, u64)>,
@@ -1049,6 +1182,7 @@ impl PackedSequence {
             source,
             table: table.into(),
             names: OnceLock::new(),
+            super_index: OnceLock::new(),
             cache: None,
             windows: BTreeMap::new(),
             network: None,
@@ -1069,6 +1203,7 @@ impl PackedSequence {
             source,
             table,
             names: OnceLock::from(names),
+            super_index: OnceLock::new(),
             cache: None,
             windows: BTreeMap::new(),
             network: None,
@@ -1089,6 +1224,7 @@ impl PackedSequence {
             source: cluster.source().clone(),
             table,
             names: OnceLock::new(),
+            super_index: OnceLock::new(),
             cache: None,
             windows: BTreeMap::new(),
             network: None,
@@ -1397,16 +1533,34 @@ impl PackedSequence {
         }
         self.check_header()?;
         let base = self.local_base(contig, start);
-        let ranges = spans.filter_map(|r| {
-            let base = base?;
-            self.stored_range(base + r.start..base + r.end)
-        });
+        let windows = if self.is_compressed() {
+            let mut sbs = Vec::new();
+            for r in spans {
+                if let Some(base) = base
+                    && r.start < r.end
+                {
+                    let first = ((base + r.start) / SUPER_BASES) as usize;
+                    let last = ((base + r.end - 1) / SUPER_BASES) as usize;
+                    sbs.extend(first..=last);
+                }
+            }
+            sbs.sort_unstable();
+            sbs.dedup();
+            self.read_super_blocks(sbs.into_iter())?
+        } else {
+            let ranges = spans.filter_map(|r| {
+                let base = base?;
+                self.stored_range(base + r.start..base + r.end)
+            });
+            self.read_blocks(ranges)?
+        };
         Ok(Self {
             source: self.source.clone(),
             table: self.table.clone(),
             names: self.names.clone(),
+            super_index: self.super_index.clone(),
             cache: self.cache.clone(),
-            windows: self.read_blocks(ranges)?,
+            windows,
             network: self.network.clone(),
             verified: self.verified.clone(),
             advised: self.advised,
@@ -1494,6 +1648,9 @@ impl PackedSequence {
                 continue;
             }
             packed.check_header()?;
+            if packed.is_compressed() {
+                continue;
+            }
             let local = packed.local_span(contig, start, range);
             let Some(stored) = local.and_then(|local| packed.stored_range(local)) else {
                 continue;
@@ -1557,6 +1714,11 @@ impl PackedSequence {
             return Some(visit(0, PackedSpan::Cached(packed_blocks(&bases))));
         }
         self.check_header().ok()?;
+        if self.is_compressed() {
+            let mut bases = Vec::new();
+            self.read_frames(absolute, &mut bases).ok()?;
+            return Some(visit(0, PackedSpan::Cached(packed_blocks(&bases))));
+        }
         let stored = self.stored_range(absolute.clone())?;
         let offset = absolute.start % (4 * BLOCK_DATA);
         if self.cache.is_some() || !self.windows.is_empty() {
@@ -1601,6 +1763,28 @@ impl PackedSequence {
             return Ok(None);
         };
         self.check_header()?;
+        if self.is_compressed() {
+            let first_sb = (absolute.start / SUPER_BASES) as usize;
+            let last_sb = ((absolute.end - 1) / SUPER_BASES) as usize;
+            let held: Option<Vec<Arc<[u8]>>> = (first_sb..=last_sb)
+                .map(|sb| {
+                    let key_off = (sb as u64) | SUPER_KEY;
+                    self.windows.get(&key_off).cloned().or_else(|| {
+                        let (cache, key) = self.cached(key_off)?;
+                        cache.bases.get(&key).map(|data| data.value().clone())
+                    })
+                })
+                .collect();
+            let Some(held) = held else {
+                return Ok(None);
+            };
+            let chunks: Vec<&[u8]> = held.iter().map(|b| &b[..]).collect();
+            return Ok(Some(visit(CleanPackedView {
+                first_base_offset: (absolute.start % SUPER_BASES) as usize,
+                len: (absolute.end - absolute.start) as usize,
+                chunks: &chunks,
+            })));
+        }
         let Some(stored) = self.stored_range(absolute.clone()) else {
             return Ok(None);
         };
@@ -1835,6 +2019,12 @@ impl PackedSequence {
 
     /// Appends the clean bases `range` of the frames (frame coordinates).
     fn read_frames(&self, range: Range<u64>, out: &mut Vec<u8>) -> Result<(), IndexError> {
+        if range.is_empty() {
+            return Ok(());
+        }
+        if self.is_compressed() {
+            return self.read_super_range(range, out);
+        }
         let Some(stored) = self.stored_range(range.clone()) else {
             return Ok(());
         };
@@ -1853,6 +2043,158 @@ impl PackedSequence {
                 .get(&at)
                 .ok_or_else(|| IndexError::format("packed bases"))?;
             unpack_stored_bytes(block, at, self.bases_at(), &range, out);
+        }
+        Ok(())
+    }
+
+    fn is_compressed(&self) -> bool {
+        self.names
+            .get()
+            .is_some_and(|names| names.base_bytes.is_some())
+    }
+
+    fn load_super(&self) -> Result<&Arc<SuperIndex>, IndexError> {
+        if let Some(index) = self.super_index.get() {
+            return Ok(index);
+        }
+        let wrong = || IndexError::format("packed sequence layout");
+        let base_bytes = self
+            .names
+            .get()
+            .and_then(|n| n.base_bytes)
+            .ok_or_else(wrong)?;
+        let bases_at = self.bases_at();
+        if base_bytes < 16 {
+            return Err(wrong());
+        }
+        let hdr_len = with_bytes(self.source.as_ref(), bases_at..bases_at + 4, &[], |b| {
+            u32_at(b, 0).map(u64::from).ok_or_else(wrong)
+        })?;
+        if hdr_len < 16 || hdr_len > base_bytes || hdr_len > 16 << 20 {
+            return Err(wrong());
+        }
+        let index = with_bytes(
+            self.source.as_ref(),
+            bases_at..bases_at + hdr_len,
+            &[],
+            |hdr| {
+                let (body, crc) = hdr.split_at(hdr.len() - 4);
+                if u32_at(crc, 0) != Some(crc32fast::hash(body)) {
+                    return Err(IndexError::Checksum("packed bases".into()));
+                }
+                let blocks = u32_at(body, 4).ok_or_else(wrong)? as usize;
+                let model_len = u32_at(body, 8).ok_or_else(wrong)? as usize;
+                let expected = self.frame_bases().div_ceil(SUPER_BASES) as usize;
+                let lengths_at = 12usize.checked_add(model_len).ok_or_else(wrong)?;
+                let lengths_end = lengths_at
+                    .checked_add(blocks.checked_mul(4).ok_or_else(wrong)?)
+                    .ok_or_else(wrong)?;
+                if blocks != expected || lengths_end != body.len() {
+                    return Err(wrong());
+                }
+                let raw_model = zstd_decompress(&body[12..lengths_at], 1 + 3 * 1024)?;
+                let (model, used) = MarkovModel::from_bytes(&raw_model)?;
+                if used != raw_model.len() {
+                    return Err(wrong());
+                }
+                let mut offsets = Vec::with_capacity(blocks + 1);
+                let mut cursor = hdr_len;
+                offsets.push(cursor);
+                for sb in 0..blocks {
+                    let len = u32_at(body, lengths_at + 4 * sb).ok_or_else(wrong)?;
+                    if len == 0 {
+                        return Err(wrong());
+                    }
+                    cursor = cursor.checked_add(u64::from(len)).ok_or_else(wrong)?;
+                    offsets.push(cursor);
+                }
+                if cursor != base_bytes {
+                    return Err(wrong());
+                }
+                Ok(Arc::new(SuperIndex { model, offsets }))
+            },
+        )?;
+        Ok(self.super_index.get_or_init(|| index))
+    }
+
+    fn super_bases(&self, sb: usize) -> usize {
+        let first = sb as u64 * SUPER_BASES;
+        (self.frame_bases() - first).min(SUPER_BASES) as usize
+    }
+
+    fn read_super_blocks(
+        &self,
+        sbs: impl Iterator<Item = usize>,
+    ) -> Result<BTreeMap<u64, Arc<[u8]>>, IndexError> {
+        let index = self.load_super()?;
+        let bases_at = self.bases_at();
+        let mut found = BTreeMap::new();
+        let mut missing = Vec::new();
+        for sb in sbs {
+            let key_off = (sb as u64) | SUPER_KEY;
+            if let Some(data) = self.windows.get(&key_off) {
+                found.insert(key_off, data.clone());
+                continue;
+            }
+            if let Some((cache, key)) = self.cached(key_off)
+                && let Some(data) = cache.bases.get(&key)
+            {
+                found.insert(key_off, data.value().clone());
+                continue;
+            }
+            missing.push(sb);
+        }
+        if missing.is_empty() {
+            return Ok(found);
+        }
+        let ranges: Vec<Range<u64>> = missing
+            .iter()
+            .map(|&sb| bases_at + index.offsets[sb]..bases_at + index.offsets[sb + 1])
+            .collect();
+        let buffers = self.read_ranges(ranges.into_iter(), false)?;
+        for (sb, bytes) in missing.into_iter().zip(buffers) {
+            let decoded = decode_tile_model(&bytes, self.super_bases(sb), Some(&index.model))?;
+            let data: Arc<[u8]> = Arc::from(decoded.as_ref());
+            let key_off = (sb as u64) | SUPER_KEY;
+            if let Some((cache, key)) = self.cached(key_off) {
+                cache.bases.insert(key, data.clone());
+            }
+            found.insert(key_off, data);
+        }
+        Ok(found)
+    }
+
+    fn read_super_range(&self, range: Range<u64>, out: &mut Vec<u8>) -> Result<(), IndexError> {
+        let first = (range.start / SUPER_BASES) as usize;
+        let last = ((range.end - 1) / SUPER_BASES) as usize;
+        out.reserve((range.end - range.start) as usize);
+        if first == last && self.windows.is_empty() && self.cache.is_none() {
+            let index = self.load_super()?;
+            let bases_at = self.bases_at();
+            let span = bases_at + index.offsets[first]..bases_at + index.offsets[first + 1];
+            let sb_start = first as u64 * SUPER_BASES;
+            let sb_bases = self.super_bases(first);
+            return with_bytes(self.source.as_ref(), span, &[], |bytes| {
+                let decoded = decode_tile_model(bytes, sb_bases, Some(&index.model))?;
+                unpack_2bit_slice(
+                    &decoded,
+                    0,
+                    range.start - sb_start..range.end - sb_start,
+                    out,
+                );
+                Ok(())
+            });
+        }
+        let blocks = self.read_super_blocks(first..=last)?;
+        for sb in first..=last {
+            let key_off = (sb as u64) | SUPER_KEY;
+            let packed = blocks
+                .get(&key_off)
+                .ok_or_else(|| IndexError::format("packed bases"))?;
+            let sb_start = sb as u64 * SUPER_BASES;
+            let sub_start = range.start.max(sb_start) - sb_start;
+            let sub_end = range.end.min(sb_start + self.super_bases(sb) as u64) - sb_start;
+            unpack_2bit_slice(packed, 0, sub_start..sub_end, out);
         }
         Ok(())
     }
@@ -1925,11 +2267,26 @@ impl PackedSequence {
     }
 
     fn stored_range(&self, range: Range<u64>) -> Option<Range<u64>> {
+        if self.is_compressed() {
+            if range.is_empty() {
+                return None;
+            }
+            let index = self.super_index.get()?;
+            let first = (range.start / SUPER_BASES) as usize;
+            let last = ((range.end - 1) / SUPER_BASES) as usize;
+            let start = self.bases_at().checked_add(*index.offsets.get(first)?)?;
+            let end = self.bases_at().checked_add(*index.offsets.get(last + 1)?)?;
+            return (start < end).then_some(start..end);
+        }
         stored_range(self.frame_bases(), self.bases_at(), range)
     }
 
     fn names_at(&self) -> u64 {
-        self.bases_at() + frame_bytes(self.frame_bases())
+        let base_bytes = self.names.get().map_or_else(
+            || frame_bytes(self.frame_bases()),
+            |n| n.stored_base_bytes(self.frame_bases()),
+        );
+        self.bases_at() + base_bytes
     }
 
     /// Standalone pieces include their metadata. Shard reads already have it.
@@ -2241,8 +2598,16 @@ pub(crate) struct NameBlocks {
     pub(super) ends: Arc<[u64]>,
     pub(super) inline_names: Option<Arc<[u8]>>,
     frames_at: u64,
+    /// Stored base-region bytes when Markov-rANS compressed; `None` for raw 4 KiB frames.
+    pub(super) base_bytes: Option<u64>,
     /// The checked placement map of a mixed sample.
     pub(super) placement: Option<Arc<Placement>>,
+}
+
+impl NameBlocks {
+    pub(crate) fn stored_base_bytes(&self, frame_bases: u64) -> u64 {
+        self.base_bytes.unwrap_or_else(|| frame_bytes(frame_bases))
+    }
 }
 
 /// Borrow a mapped range or read it once, reusing any prefix already read from the source.
@@ -2297,16 +2662,33 @@ pub(super) fn table_from_bytes(
     let runs_offset = u64_at(header, 64).unwrap_or(0);
     let table_at = table_start(contigs);
     let inline = if names <= INLINE_NAMES_MAX { names } else { 0 };
+    let raw_inline = u32_at(header, 52).ok_or_else(wrong)?;
+    let compressed = (raw_inline & COMP_FLAG) != 0;
     let table_end = table_at.checked_add(table_bytes).ok_or_else(wrong)?;
+    let extra = if compressed { 8u64 } else { 0 };
     if u32_at(header, 20).map(u64::from) != Some(table_at)
         || u64_at(header, 56) != Some(table_bytes)
-        || u32_at(header, 52).map(u64::from) != Some(inline)
-        || table_end.checked_add(inline) != Some(bytes.len() as u64)
-        || frame_bytes(frames.unwrap_or(bases)).checked_add(names - inline) != Some(size)
+        || u64::from(raw_inline & !COMP_FLAG) != inline
+        || table_end
+            .checked_add(inline)
+            .and_then(|end| end.checked_add(extra))
+            != Some(bytes.len() as u64)
         || runs_offset > table_bytes
     {
         return Err(wrong());
     }
+    let base_bytes = if compressed {
+        let len = u64_at(bytes, (table_end + inline) as usize).ok_or_else(wrong)?;
+        if len.checked_add(names - inline) != Some(size) {
+            return Err(wrong());
+        }
+        Some(len)
+    } else {
+        if frame_bytes(frames.unwrap_or(bases)).checked_add(names - inline) != Some(size) {
+            return Err(wrong());
+        }
+        None
+    };
     check_meta(bytes)?;
     let name_ends: Arc<[u64]> = (HEADER_BYTES as usize..table_at as usize)
         .step_by(8)
@@ -2320,13 +2702,15 @@ pub(super) fn table_from_bytes(
     {
         return Err(wrong());
     }
-    let inline_names = (names == inline).then(|| Arc::from(&bytes[table_end as usize..]));
+    let inline_end = (table_end + inline) as usize;
+    let inline_names = (names == inline).then(|| Arc::from(&bytes[table_end as usize..inline_end]));
     Ok((
         table,
         NameBlocks {
             ends: name_ends,
             inline_names,
             frames_at: 0,
+            base_bytes,
             placement: None,
         },
     ))
@@ -2335,14 +2719,17 @@ pub(super) fn table_from_bytes(
 pub(crate) type TableHeader = (ContigTable, NameBlocks);
 
 /// A standalone piece stores its base frames directly after its metadata.
-fn read_table_header(source: &dyn ReadAt) -> Result<TableHeader, IndexError> {
+pub(crate) fn read_table_header(source: &dyn ReadAt) -> Result<TableHeader, IndexError> {
     with_bytes(source, 0..HEADER_BYTES, &[], |head| {
         let start = table_start(u64_at(head, 24).unwrap_or(0));
         let table_bytes = u64_at(head, 56).unwrap_or(0);
-        let inline = u64::from(u32_at(head, 52).unwrap_or(0));
+        let raw_inline = u32_at(head, 52).unwrap_or(0);
+        let inline = u64::from(raw_inline & !COMP_FLAG);
+        let extra = if (raw_inline & COMP_FLAG) != 0 { 8 } else { 0 };
         let total = start
             .checked_add(table_bytes)
             .and_then(|end| end.checked_add(inline))
+            .and_then(|end| end.checked_add(extra))
             .filter(|&end| end <= source.size())
             .ok_or_else(|| IndexError::format("packed sequence layout"))?;
         with_bytes(source, 0..total, head, |bytes| {
@@ -2362,7 +2749,7 @@ pub(crate) fn read_table_sized(
     table_bytes: u64,
     frames: Option<u64>,
 ) -> Result<TableHeader, IndexError> {
-    if source.size().saturating_sub(table_bytes) > BLOCK_BYTES + INLINE_NAMES_MAX {
+    if source.size().saturating_sub(table_bytes) > BLOCK_BYTES + INLINE_NAMES_MAX + 8 {
         return Err(IndexError::format("packed sequence metadata length"));
     }
     with_bytes(source, 0..source.size(), &[], |bytes| {
