@@ -4,84 +4,628 @@
 // SPDX-License-Identifier: MIT
 
 use super::IndexError;
-use super::bits::{BitWriter, bits_needed, read_bits, u32_at};
+use super::bits::{BitWriter, bits_needed, read_bits, u16_at, u32_at};
 use integer_encoding::VarInt;
 use std::cell::RefCell;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 
-const SKETCH_HEADER_BYTES: usize = 8;
-const LOCATOR_HEADER_BYTES: usize = 12;
-const MAX_ESCAPES: usize = (1 << 24) - 1;
+const SKETCH_HEADER_BYTES: usize = 4;
+const LOCATOR_HEADER_BYTES: usize = 8;
+/// Maximum escaped values in a mode-0 value array (19 bits in the spec word).
+const MAX_ESCAPES: usize = (1 << 19) - 1;
+/// Maximum class-1 count in a mode-1 value array (19 bits in the spec word).
+const MAX_HIGH: usize = (1 << 19) - 1;
+/// Maximum class-1 count in a mode-2 value array (14 bits in the spec word).
+const MAX_MID: usize = (1 << 14) - 1;
+/// Maximum class-2 count in a mode-2 value array (16 bits in the extra halfword).
+const MAX_RARE: usize = u16::MAX as usize;
 /// Limit the stack histogram to eight kibibytes and sort larger values instead.
 const HISTOGRAM_SIZE: usize = 2048;
 /// Minimum Elias-Fano group size at which `SketchBucket::find` switches from linear scan to binary
 /// search over the sorted low parts of the group.
 const BISECT_GROUP: u64 = 8;
 
-/// Smallest little-endian byte width (1..=4) that represents `value`.
-#[inline]
-fn bytes_for_value(value: u32) -> u32 {
-    if value <= u32::from(u8::MAX) {
-        1
-    } else if value <= u32::from(u16::MAX) {
-        2
-    } else if value <= 0x00ff_ffff {
-        3
+/// Compact value-array encoding: mode 0 (width + bit-packed delta escapes), mode 1 (2-class
+/// bit-packed), or mode 2 (3-class bit-packed). Modes 0 and 1 take 4 header bytes; mode 2 takes 6.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ValueSpec {
+    mode: u8,
+    widths: [u8; 3],
+    counts: [u32; 2],
+}
+
+impl ValueSpec {
+    #[inline]
+    const fn escaped(width: u32, escapes: u32, esc_bits: u32) -> Self {
+        Self {
+            mode: 0,
+            widths: [width as u8, esc_bits as u8, 0],
+            counts: [escapes, 0],
+        }
+    }
+
+    #[inline]
+    const fn pair(w0: u32, w1: u32, high: u32) -> Self {
+        Self {
+            mode: 1,
+            widths: [w0 as u8, w1 as u8, 0],
+            counts: [high, 0],
+        }
+    }
+
+    #[inline]
+    const fn triple(w0: u32, w1: u32, w2: u32, mid: u32, rare: u32) -> Self {
+        Self {
+            mode: 2,
+            widths: [w0 as u8, w1 as u8, w2 as u8],
+            counts: [mid, rare],
+        }
+    }
+
+    #[inline]
+    const fn header_bytes(self) -> usize {
+        if self.mode == 2 { 6 } else { 4 }
+    }
+
+    fn encode(self, out: &mut Vec<u8>) {
+        match self.mode {
+            0 => {
+                let esc = self.counts[0];
+                let eb = if esc == 0 {
+                    0
+                } else {
+                    u32::from(self.widths[1]) - 1
+                };
+                let word = (u32::from(self.widths[0]) << 24) | (eb << 19) | esc;
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+            1 => {
+                let word = (1u32 << 30)
+                    | (u32::from(self.widths[0]) << 25)
+                    | (u32::from(self.widths[1]) << 19)
+                    | self.counts[0];
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+            _ => {
+                let word = (2u32 << 30)
+                    | (u32::from(self.widths[0]) << 25)
+                    | (u32::from(self.widths[1]) << 20)
+                    | (u32::from(self.widths[2]) << 14)
+                    | self.counts[0];
+                out.extend_from_slice(&word.to_le_bytes());
+                out.extend_from_slice(&(self.counts[1] as u16).to_le_bytes());
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn decode(bytes: &[u8], at: usize) -> Option<(Self, usize)> {
+        let word = u32_at(bytes, at)?;
+        match word >> 30 {
+            0 => {
+                let width = (word >> 24) & 0x3f;
+                let esc_field = (word >> 19) & 0x1f;
+                let escapes = word & 0x7_ffff;
+                if width > 32 {
+                    return None;
+                }
+                if escapes == 0 {
+                    if esc_field != 0 {
+                        return None;
+                    }
+                    return Some((Self::escaped(width, 0, 0), 4));
+                }
+                if width > 31 || u64::from(escapes) > (1u64 << width) {
+                    return None;
+                }
+                Some((Self::escaped(width, escapes, esc_field + 1), 4))
+            }
+            1 => {
+                let w0 = (word >> 25) & 0x1f;
+                let w1 = (word >> 19) & 0x3f;
+                let high = word & 0x7_ffff;
+                if w1 > 32 || high == 0 {
+                    return None;
+                }
+                Some((Self::pair(w0, w1, high), 4))
+            }
+            2 => {
+                let w0 = (word >> 25) & 0x1f;
+                let w1 = (word >> 20) & 0x1f;
+                let w2 = (word >> 14) & 0x3f;
+                let mid = word & 0x3fff;
+                let rare = u32::from(u16_at(bytes, at + 4)?);
+                let split1 = (1u64 << w0) + (1u64 << w1);
+                if w2 > 32 || mid == 0 || rare == 0 || split1 > u64::from(u32::MAX) {
+                    return None;
+                }
+                Some((Self::triple(w0, w1, w2, mid, rare), 6))
+            }
+            _ => None,
+        }
+    }
+
+    /// Payload bits for `count` values, or `None` when the spec counts are out of range.
+    #[inline(always)]
+    fn bit_len(self, count: u64) -> Option<u64> {
+        match self.mode {
+            0 => {
+                let esc = u64::from(self.counts[0]);
+                if esc > count {
+                    return None;
+                }
+                Some(count * u64::from(self.widths[0]) + esc * u64::from(self.widths[1]))
+            }
+            1 => {
+                let n1 = u64::from(self.counts[0]);
+                if n1 >= count {
+                    return None;
+                }
+                let n0 = count - n1;
+                Some(count + n0 * u64::from(self.widths[0]) + n1 * u64::from(self.widths[1]))
+            }
+            _ => {
+                let n1 = u64::from(self.counts[0]);
+                let n2 = u64::from(self.counts[1]);
+                let n_hi = n1 + n2;
+                if n_hi >= count {
+                    return None;
+                }
+                let n0 = count - n_hi;
+                Some(
+                    count
+                        + n_hi
+                        + n0 * u64::from(self.widths[0])
+                        + n1 * u64::from(self.widths[1])
+                        + n2 * u64::from(self.widths[2]),
+                )
+            }
+        }
+    }
+
+    fn write_into(self, writer: &mut BitWriter<'_>, values: &[u32]) {
+        match self.mode {
+            0 => {
+                let width = u32::from(self.widths[0]);
+                let esc_bits = u32::from(self.widths[1]);
+                let escapes = u64::from(self.counts[0]);
+                let direct = (1u64 << width) - escapes;
+                push_codes(writer, values, width, direct);
+                if escapes > 0 {
+                    for &value in values {
+                        let v = u64::from(value);
+                        if v >= direct {
+                            writer.push(v - direct, esc_bits);
+                        }
+                    }
+                }
+            }
+            1 => {
+                let w0 = u32::from(self.widths[0]);
+                let w1 = u32::from(self.widths[1]);
+                let split0 = 1u64 << w0;
+                for &value in values {
+                    writer.push(u64::from(u64::from(value) >= split0), 1);
+                }
+                for &value in values {
+                    let v = u64::from(value);
+                    if v < split0 {
+                        writer.push(v, w0);
+                    }
+                }
+                for &value in values {
+                    let v = u64::from(value);
+                    if v >= split0 {
+                        writer.push(v - split0, w1);
+                    }
+                }
+            }
+            _ => {
+                let w0 = u32::from(self.widths[0]);
+                let w1 = u32::from(self.widths[1]);
+                let w2 = u32::from(self.widths[2]);
+                let split0 = 1u64 << w0;
+                let split1 = split0 + (1u64 << w1);
+                for &value in values {
+                    writer.push(u64::from(u64::from(value) >= split0), 1);
+                }
+                for &value in values {
+                    let v = u64::from(value);
+                    if v >= split0 {
+                        writer.push(u64::from(v >= split1), 1);
+                    }
+                }
+                for &value in values {
+                    let v = u64::from(value);
+                    if v < split0 {
+                        writer.push(v, w0);
+                    }
+                }
+                for &value in values {
+                    let v = u64::from(value);
+                    if v >= split0 && v < split1 {
+                        writer.push(v - split0, w1);
+                    }
+                }
+                for &value in values {
+                    let v = u64::from(value);
+                    if v >= split1 {
+                        writer.push(v - split1, w2);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Random-access decode of element `index` in a `count`-element array starting at bit `start`.
+    #[inline(always)]
+    fn get(self, bits: &[u8], start: u64, count: u64, index: u64) -> u32 {
+        match self.mode {
+            0 => {
+                let width = u32::from(self.widths[0]);
+                let value = read_bits(bits, start + index * u64::from(width), width);
+                let direct = (1u64 << width) - u64::from(self.counts[0]);
+                if value < direct {
+                    return value as u32;
+                }
+                let esc_bits = u32::from(self.widths[1]);
+                let esc_at = start + count * u64::from(width);
+                let delta = read_bits(
+                    bits,
+                    esc_at + (value - direct) * u64::from(esc_bits),
+                    esc_bits,
+                );
+                (direct + delta) as u32
+            }
+            1 => {
+                let w0 = u64::from(self.widths[0]);
+                let w1 = u64::from(self.widths[1]);
+                let n0 = count - u64::from(self.counts[0]);
+                let is_hi = read_bits(bits, start + index, 1);
+                let hi = count_ones(bits, start, index);
+                let lo = index - hi;
+                let v0_bit = start + count + lo * w0;
+                let v1_bit = start + count + n0 * w0 + hi * w1;
+                // Branchless select avoids random 50/50 branch mispredictions on class lookups.
+                let bit = if is_hi == 0 { v0_bit } else { v1_bit };
+                let width = if is_hi == 0 { w0 } else { w1 } as u32;
+                let base = if is_hi == 0 { 0 } else { 1u64 << w0 };
+                (base + read_bits(bits, bit, width)) as u32
+            }
+            _ => {
+                let w0 = u64::from(self.widths[0]);
+                let w1 = u64::from(self.widths[1]);
+                let w2 = u64::from(self.widths[2]);
+                let n1 = u64::from(self.counts[0]);
+                let n2 = u64::from(self.counts[1]);
+                let n_hi = n1 + n2;
+                let n0 = count - n_hi;
+                let is_hi = read_bits(bits, start + index, 1);
+                let hi = count_ones(bits, start, index);
+                let f1_at = start + count;
+                let v0_at = f1_at + n_hi;
+                // Skip flag1 popcount on class-0 hits (typically 65-90% of lookups).
+                if is_hi == 0 {
+                    let lo = index - hi;
+                    return read_bits(bits, v0_at + lo * w0, w0 as u32) as u32;
+                }
+                let is_rare = read_bits(bits, f1_at + hi, 1);
+                let rare = count_ones(bits, f1_at, hi);
+                let mid = hi - rare;
+                let v1_at = v0_at + n0 * w0;
+                let v2_at = v1_at + n1 * w1;
+                let bit = if is_rare == 0 {
+                    v1_at + mid * w1
+                } else {
+                    v2_at + rare * w2
+                };
+                let width = if is_rare == 0 { w1 } else { w2 } as u32;
+                let base = if is_rare == 0 {
+                    1u64 << w0
+                } else {
+                    (1u64 << w0) + (1u64 << w1)
+                };
+                (base + read_bits(bits, bit, width)) as u32
+            }
+        }
+    }
+}
+
+/// Forward/backward O(1)-per-element sequential cursor over a `ValueSpec` array.
+struct ValueCursor {
+    mode: u8,
+    w0: u64,
+    w1: u64,
+    w2: u64,
+    flag0_bit: u64,
+    flag1_bit: u64,
+    flag0_idx: u64,
+    flag0_word: u64,
+    v0_bit: u64,
+    v1_bit: u64,
+    v2_bit: u64,
+    direct: u64,
+    split1: u64,
+    masks: [u64; 3],
+}
+
+impl ValueCursor {
+    fn new(spec: ValueSpec, bits: &[u8], start: u64, count: u64, at: u64) -> Self {
+        let w0 = u64::from(spec.widths[0]);
+        let w1 = u64::from(spec.widths[1]);
+        let w2 = u64::from(spec.widths[2]);
+        let masks = [
+            mask_bits(w0 as u32),
+            mask_bits(w1 as u32),
+            mask_bits(w2 as u32),
+        ];
+        match spec.mode {
+            0 => Self {
+                mode: 0,
+                w0,
+                w1,
+                w2,
+                flag0_bit: 0,
+                flag1_bit: 0,
+                flag0_idx: u64::MAX,
+                flag0_word: 0,
+                v0_bit: start + at * w0,
+                v1_bit: start + count * w0,
+                v2_bit: 0,
+                direct: (1u64 << w0) - u64::from(spec.counts[0]),
+                split1: 0,
+                masks,
+            },
+            1 => {
+                let n0 = count - u64::from(spec.counts[0]);
+                let hi = count_ones(bits, start, at);
+                let lo = at - hi;
+                let v0_base = start + count;
+                let v1_base = v0_base + n0 * w0;
+                Self {
+                    mode: 1,
+                    w0,
+                    w1,
+                    w2,
+                    flag0_bit: start + at,
+                    flag1_bit: 0,
+                    flag0_idx: u64::MAX,
+                    flag0_word: 0,
+                    v0_bit: v0_base + lo * w0,
+                    v1_bit: v1_base + hi * w1,
+                    v2_bit: 0,
+                    direct: 1u64 << w0,
+                    split1: 0,
+                    masks,
+                }
+            }
+            _ => {
+                let n1 = u64::from(spec.counts[0]);
+                let n_hi = n1 + u64::from(spec.counts[1]);
+                let n0 = count - n_hi;
+                let hi = count_ones(bits, start, at);
+                let lo = at - hi;
+                let f1_base = start + count;
+                let rare = count_ones(bits, f1_base, hi);
+                let mid = hi - rare;
+                let v0_base = f1_base + n_hi;
+                let v1_base = v0_base + n0 * w0;
+                let v2_base = v1_base + n1 * w1;
+                let split0 = 1u64 << w0;
+                Self {
+                    mode: 2,
+                    w0,
+                    w1,
+                    w2,
+                    flag0_bit: start + at,
+                    flag1_bit: f1_base + hi,
+                    flag0_idx: u64::MAX,
+                    flag0_word: 0,
+                    v0_bit: v0_base + lo * w0,
+                    v1_bit: v1_base + mid * w1,
+                    v2_bit: v2_base + rare * w2,
+                    direct: split0,
+                    split1: split0 + (1u64 << w1),
+                    masks,
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn flag0_at(&mut self, bits: &[u8], bit: u64) -> u64 {
+        let word_idx = bit >> 6;
+        if self.flag0_idx != word_idx {
+            self.flag0_idx = word_idx;
+            self.flag0_word = read_word_padded(bits, (word_idx as usize) * 8);
+        }
+        (self.flag0_word >> (bit & 63)) & 1
+    }
+
+    #[inline(always)]
+    fn next(&mut self, bits: &[u8]) -> u32 {
+        match self.mode {
+            0 => {
+                let value = read_masked(bits, self.v0_bit, self.masks[0]);
+                self.v0_bit += self.w0;
+                if value < self.direct {
+                    return value as u32;
+                }
+                let delta = read_masked(
+                    bits,
+                    self.v1_bit + (value - self.direct) * self.w1,
+                    self.masks[1],
+                );
+                (self.direct + delta) as u32
+            }
+            1 => {
+                let bit_pos = self.flag0_bit;
+                self.flag0_bit = bit_pos + 1;
+                let is_hi = self.flag0_at(bits, bit_pos);
+                let bit = if is_hi == 0 { self.v0_bit } else { self.v1_bit };
+                let mask = if is_hi == 0 {
+                    self.masks[0]
+                } else {
+                    self.masks[1]
+                };
+                let base = if is_hi == 0 { 0 } else { self.direct };
+                self.v0_bit += if is_hi == 0 { self.w0 } else { 0 };
+                self.v1_bit += if is_hi == 0 { 0 } else { self.w1 };
+                (base + read_masked(bits, bit, mask)) as u32
+            }
+            _ => {
+                let bit_pos = self.flag0_bit;
+                self.flag0_bit = bit_pos + 1;
+                let is_hi = self.flag0_at(bits, bit_pos);
+                if is_hi == 0 {
+                    let v = read_masked(bits, self.v0_bit, self.masks[0]);
+                    self.v0_bit += self.w0;
+                    return v as u32;
+                }
+                let is_rare = read_bits(bits, self.flag1_bit, 1);
+                self.flag1_bit += 1;
+                let bit = if is_rare == 0 {
+                    self.v1_bit
+                } else {
+                    self.v2_bit
+                };
+                let mask = if is_rare == 0 {
+                    self.masks[1]
+                } else {
+                    self.masks[2]
+                };
+                let base = if is_rare == 0 {
+                    self.direct
+                } else {
+                    self.split1
+                };
+                self.v1_bit += if is_rare == 0 { self.w1 } else { 0 };
+                self.v2_bit += if is_rare == 0 { 0 } else { self.w2 };
+                (base + read_masked(bits, bit, mask)) as u32
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn prev(&mut self, bits: &[u8]) -> u32 {
+        match self.mode {
+            0 => {
+                self.v0_bit -= self.w0;
+                let value = read_masked(bits, self.v0_bit, self.masks[0]);
+                if value < self.direct {
+                    return value as u32;
+                }
+                let delta = read_masked(
+                    bits,
+                    self.v1_bit + (value - self.direct) * self.w1,
+                    self.masks[1],
+                );
+                (self.direct + delta) as u32
+            }
+            1 => {
+                self.flag0_bit -= 1;
+                let is_hi = self.flag0_at(bits, self.flag0_bit);
+                self.v0_bit -= if is_hi == 0 { self.w0 } else { 0 };
+                self.v1_bit -= if is_hi == 0 { 0 } else { self.w1 };
+                let bit = if is_hi == 0 { self.v0_bit } else { self.v1_bit };
+                let mask = if is_hi == 0 {
+                    self.masks[0]
+                } else {
+                    self.masks[1]
+                };
+                let base = if is_hi == 0 { 0 } else { self.direct };
+                (base + read_masked(bits, bit, mask)) as u32
+            }
+            _ => {
+                self.flag0_bit -= 1;
+                let is_hi = self.flag0_at(bits, self.flag0_bit);
+                if is_hi == 0 {
+                    self.v0_bit -= self.w0;
+                    return read_masked(bits, self.v0_bit, self.masks[0]) as u32;
+                }
+                self.flag1_bit -= 1;
+                let is_rare = read_bits(bits, self.flag1_bit, 1);
+                self.v1_bit -= if is_rare == 0 { self.w1 } else { 0 };
+                self.v2_bit -= if is_rare == 0 { 0 } else { self.w2 };
+                let bit = if is_rare == 0 {
+                    self.v1_bit
+                } else {
+                    self.v2_bit
+                };
+                let mask = if is_rare == 0 {
+                    self.masks[1]
+                } else {
+                    self.masks[2]
+                };
+                let base = if is_rare == 0 {
+                    self.direct
+                } else {
+                    self.split1
+                };
+                (base + read_masked(bits, bit, mask)) as u32
+            }
+        }
+    }
+}
+
+/// Rank-checkpoint bytes before a byte-aligned flag bitset in a multi-class `SketchBucket`:
+/// 0 for `<= 64` items, `u8` per 64-bit block for `<= 256` items, `u16` per block above 256.
+#[inline(always)]
+fn rank_table_bytes(count: u32) -> usize {
+    let blocks = ((count.saturating_sub(1)) >> 6) as usize;
+    if count <= 256 { blocks } else { blocks * 2 }
+}
+
+/// Total bytes of one checkpointed byte-aligned flag bitset in `SketchBucket`.
+#[inline(always)]
+fn flag_block_bytes(count: u32) -> usize {
+    rank_table_bytes(count) + (count as usize).div_ceil(8)
+}
+
+/// Appends `[ck_bytes][flag_bytes]` for `count` flags yielded by `bits`.
+fn write_flag_block(out: &mut Vec<u8>, count: usize, bits: impl Iterator<Item = bool>) {
+    let ck_bytes = rank_table_bytes(count as u32);
+    let ck_start = out.len();
+    out.resize(ck_start + ck_bytes, 0);
+    let flag_start = out.len();
+    out.resize(flag_start + count.div_ceil(8), 0);
+    let mut ones = 0u32;
+    for (i, is_set) in bits.enumerate() {
+        if i > 0 && (i & 63) == 0 {
+            let b = (i >> 6) - 1;
+            if count <= 256 {
+                out[ck_start + b] = ones as u8;
+            } else {
+                let bytes = (ones as u16).to_le_bytes();
+                out[ck_start + b * 2] = bytes[0];
+                out[ck_start + b * 2 + 1] = bytes[1];
+            }
+        }
+        if is_set {
+            out[flag_start + (i >> 3)] |= 1 << (i & 7);
+            ones += 1;
+        }
+    }
+}
+
+/// O(1) single-popcnt `(bit_at_index, ones_before_index)` over a checkpointed flag block.
+#[inline(always)]
+fn flag_rank(bytes: &[u8], off: usize, count: u32, index: u32) -> (u64, u64) {
+    let ck = rank_table_bytes(count);
+    let block = (index >> 6) as usize;
+    let base = if block == 0 {
+        0u64
+    } else if count <= 256 {
+        u64::from(bytes[off + block - 1])
     } else {
-        4
-    }
-}
-
-/// Packs `(width, escapes, escape_bytes)` into the 32-bit bucket header word:
-/// bits 0..24 hold `escapes`, bits 24..30 hold `width` (`0..=32`), and bits 30..32 hold
-/// `escape_bytes - 1` (`0..=3` for 1..=4 byte escaped values).
-#[inline]
-fn pack_header(width: u32, escapes: usize, escape_bytes: u32) -> u32 {
-    debug_assert!(width <= 32);
-    debug_assert!(escapes <= MAX_ESCAPES);
-    debug_assert!((1..=4).contains(&escape_bytes));
-    ((escape_bytes - 1) << 30) | (width << 24) | escapes as u32
-}
-
-/// Unpacks `(width, escapes, escape_bytes)` from the 32-bit bucket header word.
-#[inline]
-fn unpack_header(packed: u32) -> (u32, u32, u32) {
-    let escape_bytes = (packed >> 30) + 1;
-    let width = (packed >> 24) & 0x3f;
-    let escapes = packed & 0x00ff_ffff;
-    (width, escapes, escape_bytes)
-}
-
-/// Appends the low `escape_bytes` (1..=4) little-endian bytes of `value` to `out`.
-#[inline]
-fn push_le_var(out: &mut Vec<u8>, value: u32, escape_bytes: u32) {
-    out.extend_from_slice(&value.to_le_bytes()[..escape_bytes as usize]);
-}
-
-/// Reads an `escape_bytes`-byte (1..=4) little-endian `u32` at `offset` in `bytes`.
-#[inline]
-fn read_le_var(bytes: &[u8], offset: usize, escape_bytes: u32) -> u32 {
-    match escape_bytes {
-        1 => u32::from(bytes.get(offset).copied().unwrap_or(0)),
-        2 => bytes
-            .get(offset..offset + 2)
-            .map_or(0, |s| u32::from(u16::from_le_bytes([s[0], s[1]]))),
-        3 => bytes
-            .get(offset..offset + 3)
-            .map_or(0, |s| u32::from_le_bytes([s[0], s[1], s[2], 0])),
-        _ => u32_at(bytes, offset).unwrap_or(0),
-    }
-}
-
-/// The header and length checks keep every escape index inside the bucket.
-#[inline]
-fn decoded_value(bytes: &[u8], header: usize, value: u64, direct: u64, escape_bytes: u8) -> u32 {
-    if value < direct {
-        return value as u32;
-    }
-    let at = header + usize::from(escape_bytes) * (value - direct) as usize;
-    read_le_var(bytes, at, u32::from(escape_bytes))
+        u64::from(u16_at(bytes, off + (block - 1) * 2).unwrap_or(0))
+    };
+    let word = read_word_padded(bytes, off + ck + block * 8);
+    let rem = index & 63;
+    let is_set = (word >> rem) & 1;
+    let before = base + u64::from((word & mask_bits(rem)).count_ones());
+    (is_set, before)
 }
 
 /// Appends the sketch bucket of `seeds`, as (check value, color set id) with check values of
@@ -98,21 +642,45 @@ pub(crate) fn encode_sketch_bucket(
     }
     scratch.clear();
     scratch.extend(seeds.iter().map(|&(_, id)| id));
-    let (width, escapes, escape_bytes) = choose_width_in(scratch);
     let count = seeds.len() as u64;
+    let spec = plan_values_with(scratch, true);
     let (high_bits, low_bits) = check_split(count, check_bits);
-    let bits = (1u64 << high_bits) + count * u64::from(1 + low_bits + width);
+    let val_bits = spec.bit_len(count).expect("valid planned value spec");
+    let (flag_prefix, tail_val_bits) = match spec.mode {
+        0 => (0usize, val_bits),
+        1 => (flag_block_bytes(seeds.len() as u32), val_bits - count),
+        _ => {
+            let n_hi = spec.counts[0] + spec.counts[1];
+            (
+                flag_block_bytes(seeds.len() as u32) + flag_block_bytes(n_hi),
+                val_bits - count - u64::from(n_hi),
+            )
+        }
+    };
+    let bits = (1u64 << high_bits) + count * u64::from(1 + low_bits) + tail_val_bits;
     out.reserve_exact(
-        SKETCH_HEADER_BYTES + escapes * escape_bytes as usize + bits.div_ceil(8) as usize,
+        SKETCH_HEADER_BYTES + spec.header_bytes() + flag_prefix + bits.div_ceil(8) as usize,
     );
     out.extend_from_slice(&(seeds.len() as u32).to_le_bytes());
-    out.extend_from_slice(&pack_header(width, escapes, escape_bytes).to_le_bytes());
-    let direct = (1u64 << width) - escapes as u64;
-    if escapes > 0 {
-        for &(_, id) in seeds {
-            if u64::from(id) >= direct {
-                push_le_var(out, id, escape_bytes);
-            }
+    spec.encode(out);
+    if spec.mode != 0 {
+        let split0 = 1u64 << spec.widths[0];
+        write_flag_block(
+            out,
+            seeds.len(),
+            seeds.iter().map(|&(_, id)| u64::from(id) >= split0),
+        );
+        if spec.mode == 2 {
+            let n_hi = (spec.counts[0] + spec.counts[1]) as usize;
+            let split1 = split0 + (1u64 << spec.widths[1]);
+            write_flag_block(
+                out,
+                n_hi,
+                seeds
+                    .iter()
+                    .filter(|&&(_, id)| u64::from(id) >= split0)
+                    .map(|&(_, id)| u64::from(id) >= split1),
+            );
         }
     }
     let mut writer = BitWriter::new(out);
@@ -128,13 +696,71 @@ pub(crate) fn encode_sketch_bucket(
     for &(check, _) in seeds {
         writer.push(check, low_bits);
     }
-    let mut escaped = 0u64;
-    for &(_, id) in seeds {
-        if u64::from(id) < direct {
-            writer.push(u64::from(id), width);
-        } else {
-            writer.push(direct + escaped, width);
-            escaped += 1;
+    match spec.mode {
+        0 => {
+            let width = u32::from(spec.widths[0]);
+            let esc_bits = u32::from(spec.widths[1]);
+            let escapes = u64::from(spec.counts[0]);
+            let direct = (1u64 << width) - escapes;
+            let mut escaped = 0u64;
+            for &(_, id) in seeds {
+                if u64::from(id) < direct {
+                    writer.push(u64::from(id), width);
+                } else {
+                    writer.push(direct + escaped, width);
+                    escaped += 1;
+                }
+            }
+            if escapes > 0 {
+                for &(_, id) in seeds {
+                    let v = u64::from(id);
+                    if v >= direct {
+                        writer.push(v - direct, esc_bits);
+                    }
+                }
+            }
+        }
+        1 => {
+            let w0 = u32::from(spec.widths[0]);
+            let w1 = u32::from(spec.widths[1]);
+            let split0 = 1u64 << w0;
+            for &(_, id) in seeds {
+                let v = u64::from(id);
+                if v < split0 {
+                    writer.push(v, w0);
+                }
+            }
+            for &(_, id) in seeds {
+                let v = u64::from(id);
+                if v >= split0 {
+                    writer.push(v - split0, w1);
+                }
+            }
+        }
+        _ => {
+            let w0 = u32::from(spec.widths[0]);
+            let w1 = u32::from(spec.widths[1]);
+            let w2 = u32::from(spec.widths[2]);
+            let split0 = 1u64 << w0;
+            let split1 = split0 + (1u64 << w1);
+            for &(_, id) in seeds {
+                let v = u64::from(id);
+                if v < split0 {
+                    writer.push(v, w0);
+                }
+            }
+            for &(_, id) in seeds {
+                let v = u64::from(id);
+                if v >= split0 && v < split1 {
+                    writer.push(v - split0, w1);
+                }
+            }
+            for &(_, id) in seeds {
+                let v = u64::from(id);
+                if v >= split1 {
+                    writer.push(v - split1, w2);
+                }
+            }
         }
     }
     writer.finish();
@@ -143,61 +769,133 @@ pub(crate) fn encode_sketch_bucket(
 /// A decoded view of one sketch bucket.
 #[derive(Clone, Copy, Debug)]
 pub struct SketchBucket<'a> {
-    bytes: &'a [u8],
+    /// Elias-Fano checks and value payloads (for mode 1/2, flags live in `flags`).
     bits: &'a [u8],
+    /// Bucket slice from the flag prefix onward so 8-byte flag loads stay on the fast path.
+    flags: &'a [u8],
     seeds: u32,
-    width: u32,
-    escapes: u32,
-    escape_bytes: u8,
+    spec: ValueSpec,
     /// Bits of the low part of a check value.
     low_bits: u32,
     /// Bits of the unary high parts: one per seed and one per possible high part.
     upper_bits: u64,
+    /// Bit offset inside `bits` where the color-set payload begins.
+    color_at: u64,
 }
 
 impl<'a> SketchBucket<'a> {
     /// Checks the header and size of a bucket; empty bytes are an empty bucket.
+    #[inline(always)]
     pub(crate) fn decode(bytes: &'a [u8], check_bits: u32) -> Result<Self, IndexError> {
         if bytes.is_empty() {
             let (high_bits, low_bits) = check_split(0, check_bits);
             return Ok(Self {
-                bytes,
                 bits: bytes,
+                flags: bytes,
                 seeds: 0,
-                width: 0,
-                escapes: 0,
-                escape_bytes: 1,
+                spec: ValueSpec::default(),
                 low_bits,
                 upper_bits: 1 << high_bits,
+                color_at: 1 << high_bits,
             });
         }
         let damaged = || IndexError::format("seeds sketch bucket");
         let seeds = u32_at(bytes, 0).ok_or_else(damaged)?;
-        let packed = u32_at(bytes, 4).ok_or_else(damaged)?;
-        let (width, escapes, escape_bytes) = unpack_header(packed);
-        let (high_bits, low_bits) = check_split(u64::from(seeds), check_bits);
-        let upper_bits = u64::from(seeds) + (1 << high_bits);
-        let bits_count = upper_bits + u64::from(seeds) * u64::from(low_bits + width);
-        let escape_table_bytes = u64::from(escape_bytes) * u64::from(escapes);
-        let expected = SKETCH_HEADER_BYTES as u64 + escape_table_bytes + bits_count.div_ceil(8);
-        if seeds == 0
-            || width > 32
-            || u64::from(escapes) > (1u64 << width)
-            || (escapes == 0 && escape_bytes != 1)
-            || expected != bytes.len() as u64
-        {
+        let word = u32_at(bytes, SKETCH_HEADER_BYTES).ok_or_else(damaged)?;
+        if seeds == 0 {
             return Err(damaged());
         }
-        let bits_start = SKETCH_HEADER_BYTES + escape_table_bytes as usize;
+        let count = u64::from(seeds);
+        let (spec, flags_start, flag_prefix, tail_val_bits) = match word >> 30 {
+            0 => {
+                let width = (word >> 24) & 0x3f;
+                let esc_field = (word >> 19) & 0x1f;
+                let escapes = word & 0x7_ffff;
+                if width > 32 || u64::from(escapes) > count {
+                    return Err(damaged());
+                }
+                let esc_bits = if escapes == 0 {
+                    if esc_field != 0 {
+                        return Err(damaged());
+                    }
+                    0
+                } else {
+                    if width > 31 || u64::from(escapes) > (1u64 << width) {
+                        return Err(damaged());
+                    }
+                    esc_field + 1
+                };
+                let bits = count * u64::from(width) + u64::from(escapes) * u64::from(esc_bits);
+                (
+                    ValueSpec::escaped(width, escapes, esc_bits),
+                    8usize,
+                    0usize,
+                    bits,
+                )
+            }
+            1 => {
+                let w0 = (word >> 25) & 0x1f;
+                let w1 = (word >> 19) & 0x3f;
+                let high = word & 0x7_ffff;
+                if w1 > 32 || high == 0 || u64::from(high) >= count || seeds > 65_535 {
+                    return Err(damaged());
+                }
+                let n0 = count - u64::from(high);
+                let bits = n0 * u64::from(w0) + u64::from(high) * u64::from(w1);
+                (
+                    ValueSpec::pair(w0, w1, high),
+                    8usize,
+                    flag_block_bytes(seeds),
+                    bits,
+                )
+            }
+            2 => {
+                let w0 = (word >> 25) & 0x1f;
+                let w1 = (word >> 20) & 0x1f;
+                let w2 = (word >> 14) & 0x3f;
+                let mid = word & 0x3fff;
+                let rare = u32::from(u16_at(bytes, SKETCH_HEADER_BYTES + 4).ok_or_else(damaged)?);
+                let n_hi = u64::from(mid) + u64::from(rare);
+                let split1 = (1u64 << w0) + (1u64 << w1);
+                if w2 > 32
+                    || mid == 0
+                    || rare == 0
+                    || n_hi >= count
+                    || seeds > 65_535
+                    || split1 > u64::from(u32::MAX)
+                {
+                    return Err(damaged());
+                }
+                let n0 = count - n_hi;
+                let bits = n0 * u64::from(w0)
+                    + u64::from(mid) * u64::from(w1)
+                    + u64::from(rare) * u64::from(w2);
+                let prefix = flag_block_bytes(seeds) + flag_block_bytes(n_hi as u32);
+                (
+                    ValueSpec::triple(w0, w1, w2, mid, rare),
+                    10usize,
+                    prefix,
+                    bits,
+                )
+            }
+            _ => return Err(damaged()),
+        };
+        let (high_bits, low_bits) = check_split(count, check_bits);
+        let upper_bits = count + (1 << high_bits);
+        let color_at = upper_bits + count * u64::from(low_bits);
+        let bits_start = flags_start + flag_prefix;
+        let expected = bits_start as u64 + (color_at + tail_val_bits).div_ceil(8);
+        if expected != bytes.len() as u64 {
+            return Err(damaged());
+        }
         Ok(Self {
-            bytes,
             bits: &bytes[bits_start..],
+            flags: &bytes[flags_start..],
             seeds,
-            width,
-            escapes,
-            escape_bytes: escape_bytes as u8,
+            spec,
             low_bits,
             upper_bits,
+            color_at,
         })
     }
 
@@ -227,32 +925,38 @@ impl<'a> SketchBucket<'a> {
         let (start_place, group_len) = select_zero_run(bits, self.upper_bits, group)?;
         let wanted = check & ((1u64 << low_bits) - 1);
         let low_stride = u64::from(low_bits);
-        if group_len < BISECT_GROUP {
+        let found = if group_len < BISECT_GROUP {
+            let mut hit = None;
             for place in start_place..start_place + group_len {
                 let low = read_bits(bits, self.upper_bits + place * low_stride, low_bits);
                 if low >= wanted {
-                    let place = place as u32;
-                    return (low == wanted).then(|| (place, self.color_set(place)));
+                    if low == wanted {
+                        hit = Some(place as u32);
+                    }
+                    break;
                 }
             }
-            return None;
-        }
-        let mut lo = 0u64;
-        let mut hi = group_len;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let place = start_place + mid;
-            let low = read_bits(bits, self.upper_bits + place * low_stride, low_bits);
-            match low.cmp(&wanted) {
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => {
-                    let place = place as u32;
-                    return Some((place, self.color_set(place)));
+            hit
+        } else {
+            let mut lo = 0u64;
+            let mut hi = group_len;
+            let mut hit = None;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let place = start_place + mid;
+                let low = read_bits(bits, self.upper_bits + place * low_stride, low_bits);
+                match low.cmp(&wanted) {
+                    std::cmp::Ordering::Less => lo = mid + 1,
+                    std::cmp::Ordering::Greater => hi = mid,
+                    std::cmp::Ordering::Equal => {
+                        hit = Some(place as u32);
+                        break;
+                    }
                 }
             }
-        }
-        None
+            hit
+        };
+        found.map(|place| (place, self.color_set(place)))
     }
 
     /// The check value of the seed at `place`.
@@ -269,42 +973,139 @@ impl<'a> SketchBucket<'a> {
     }
 
     /// The color set id of the seed at `place`.
+    #[inline(always)]
     pub fn color_set(&self, place: u32) -> u32 {
-        let start = self.upper_bits + u64::from(self.seeds) * u64::from(self.low_bits);
-        let value = read_bits(
-            self.bits,
-            start + u64::from(place) * u64::from(self.width),
-            self.width,
-        );
-        let direct = (1u64 << self.width) - u64::from(self.escapes);
-        decoded_value(
-            self.bytes,
-            SKETCH_HEADER_BYTES,
-            value,
-            direct,
-            self.escape_bytes,
-        )
+        let count = u64::from(self.seeds);
+        let index = u64::from(place);
+        match self.spec.mode {
+            0 => self.spec.get(self.bits, self.color_at, count, index),
+            1 => {
+                let w0 = u64::from(self.spec.widths[0]);
+                let w1 = u64::from(self.spec.widths[1]);
+                let n0 = count - u64::from(self.spec.counts[0]);
+                let (is_hi, hi) = flag_rank(self.flags, 0, self.seeds, place);
+                let lo = index - hi;
+                let v0_bit = self.color_at + lo * w0;
+                let v1_bit = self.color_at + n0 * w0 + hi * w1;
+                let bit = if is_hi == 0 { v0_bit } else { v1_bit };
+                let width = if is_hi == 0 { w0 } else { w1 } as u32;
+                let base = if is_hi == 0 { 0 } else { 1u64 << w0 };
+                (base + read_bits(self.bits, bit, width)) as u32
+            }
+            _ => {
+                let w0 = u64::from(self.spec.widths[0]);
+                let w1 = u64::from(self.spec.widths[1]);
+                let w2 = u64::from(self.spec.widths[2]);
+                let n1 = u64::from(self.spec.counts[0]);
+                let n2 = u64::from(self.spec.counts[1]);
+                let n_hi = n1 + n2;
+                let n0 = count - n_hi;
+                let (is_hi, hi) = flag_rank(self.flags, 0, self.seeds, place);
+                let v0_at = self.color_at;
+                if is_hi == 0 {
+                    let lo = index - hi;
+                    return read_bits(self.bits, v0_at + lo * w0, w0 as u32) as u32;
+                }
+                let f1_off = flag_block_bytes(self.seeds);
+                let (is_rare, rare) = flag_rank(self.flags, f1_off, n_hi as u32, hi as u32);
+                let mid = hi - rare;
+                let v1_at = v0_at + n0 * w0;
+                let v2_at = v1_at + n1 * w1;
+                let bit = if is_rare == 0 {
+                    v1_at + mid * w1
+                } else {
+                    v2_at + rare * w2
+                };
+                let width = if is_rare == 0 { w1 } else { w2 } as u32;
+                let base = if is_rare == 0 {
+                    1u64 << w0
+                } else {
+                    (1u64 << w0) + (1u64 << w1)
+                };
+                (base + read_bits(self.bits, bit, width)) as u32
+            }
+        }
     }
 
     /// Walks every seed in the bucket in ascending order in `O(seeds)` time, calling
     /// `visit(place, check, color_set_id)`.
     pub fn for_each_seed(&self, mut visit: impl FnMut(u32, u64, u32)) {
-        let width = u64::from(self.width);
-        let width_mask = mask_bits(self.width);
-        let direct = (1u64 << self.width) - u64::from(self.escapes);
-        let mut color_bit = self.upper_bits + u64::from(self.seeds) * u64::from(self.low_bits);
-        self.for_each_check(|place, check| {
-            let value = read_masked(self.bits, color_bit, width_mask);
-            color_bit += width;
-            let color = decoded_value(
-                self.bytes,
-                SKETCH_HEADER_BYTES,
-                value,
-                direct,
-                self.escape_bytes,
-            );
-            visit(place, check, color);
-        });
+        if self.seeds == 0 {
+            return;
+        }
+        let count = u64::from(self.seeds);
+        match self.spec.mode {
+            0 => {
+                let mut cursor = ValueCursor::new(self.spec, self.bits, self.color_at, count, 0);
+                self.for_each_check(|place, check| {
+                    visit(place, check, cursor.next(self.bits));
+                });
+            }
+            1 => {
+                let ck = rank_table_bytes(self.seeds);
+                let flag_bytes = &self.flags[ck..];
+                let w0 = u64::from(self.spec.widths[0]);
+                let w1 = u64::from(self.spec.widths[1]);
+                let m0 = mask_bits(w0 as u32);
+                let m1 = mask_bits(w1 as u32);
+                let split0 = 1u64 << w0;
+                let n0 = count - u64::from(self.spec.counts[0]);
+                let mut v0 = self.color_at;
+                let mut v1 = self.color_at + n0 * w0;
+                self.for_each_check(|place, check| {
+                    let is_hi = u64::from((flag_bytes[(place >> 3) as usize] >> (place & 7)) & 1);
+                    let bit = if is_hi == 0 { v0 } else { v1 };
+                    let mask = if is_hi == 0 { m0 } else { m1 };
+                    let base = if is_hi == 0 { 0 } else { split0 };
+                    v0 += if is_hi == 0 { w0 } else { 0 };
+                    v1 += if is_hi == 0 { 0 } else { w1 };
+                    visit(
+                        place,
+                        check,
+                        (base + read_masked(self.bits, bit, mask)) as u32,
+                    );
+                });
+            }
+            _ => {
+                let ck0 = rank_table_bytes(self.seeds);
+                let flag0 = &self.flags[ck0..];
+                let n1 = u64::from(self.spec.counts[0]);
+                let n_hi = n1 + u64::from(self.spec.counts[1]);
+                let f1_off = flag_block_bytes(self.seeds);
+                let flag1 = &self.flags[f1_off + rank_table_bytes(n_hi as u32)..];
+                let w0 = u64::from(self.spec.widths[0]);
+                let w1 = u64::from(self.spec.widths[1]);
+                let w2 = u64::from(self.spec.widths[2]);
+                let m0 = mask_bits(w0 as u32);
+                let m1 = mask_bits(w1 as u32);
+                let m2 = mask_bits(w2 as u32);
+                let split0 = 1u64 << w0;
+                let split1 = split0 + (1u64 << w1);
+                let n0 = count - n_hi;
+                let mut hi = 0usize;
+                let mut v0 = self.color_at;
+                let mut v1 = v0 + n0 * w0;
+                let mut v2 = v1 + n1 * w1;
+                self.for_each_check(|place, check| {
+                    let is_hi = (flag0[(place >> 3) as usize] >> (place & 7)) & 1;
+                    let color = if is_hi == 0 {
+                        let v = read_masked(self.bits, v0, m0);
+                        v0 += w0;
+                        v as u32
+                    } else {
+                        let is_rare = (flag1[hi >> 3] >> (hi & 7)) & 1;
+                        hi += 1;
+                        let bit = if is_rare == 0 { v1 } else { v2 };
+                        let mask = if is_rare == 0 { m1 } else { m2 };
+                        let base = if is_rare == 0 { split0 } else { split1 };
+                        v1 += if is_rare == 0 { w1 } else { 0 };
+                        v2 += if is_rare == 0 { 0 } else { w2 };
+                        (base + read_masked(self.bits, bit, mask)) as u32
+                    };
+                    visit(place, check, color);
+                });
+            }
+        }
     }
 
     /// Walks every seed check value in the bucket in ascending order in `O(seeds)` time without
@@ -342,11 +1143,299 @@ fn check_split(seeds: u64, check_bits: u32) -> (u32, u32) {
     (high_bits, check_bits - high_bits)
 }
 
-/// The id width, escape count, and escaped-value byte width (1..=4) with the fewest bits for
-/// these values.
+/// Chooses the smallest value-array encoding (mode 0 escaped, mode 1 2-class, or mode 2 3-class)
+/// including its 4- or 6-byte header. May sort `values` in place.
+fn plan_values(values: &mut [u32]) -> ValueSpec {
+    plan_values_with(values, false)
+}
+
+fn plan_values_with(values: &mut [u32], is_sketch: bool) -> ValueSpec {
+    let count = values.len();
+    let Some(&maximum) = values.iter().max() else {
+        return ValueSpec::escaped(0, 0, 0);
+    };
+    if maximum == 0 {
+        return ValueSpec::escaped(0, 0, 0);
+    }
+    let max = u64::from(maximum);
+    let full = bits_needed(max);
+    let n = count as u64;
+    // Sketch checkpoints use u16 offsets, so buckets > 65,535 seeds stay in mode 0.
+    let allow_classes = !is_sketch || count <= 65_535;
+    let extra0 = if is_sketch {
+        (flag_block_bytes(count as u32) * 8) as u64 - n
+    } else {
+        0
+    };
+
+    // Mode 0 (1-class with bit-packed delta escapes) and bit-length histogram for Mode 1.
+    let mut by_bits = [0u32; 33];
+    for &value in values.iter() {
+        by_bits[bits_needed(u64::from(value)) as usize] += 1;
+    }
+
+    let mut best = ValueSpec::escaped(full, 0, 0);
+    let mut best_bits = 32 + n * u64::from(full);
+    if allow_classes {
+        plan_pair(&by_bits, n, max, full, extra0, &mut best, &mut best_bits);
+    }
+
+    if (maximum as usize) < HISTOGRAM_SIZE && count <= u32::MAX as usize {
+        let used = maximum as usize + 1;
+        let mut histogram = [MaybeUninit::uninit(); HISTOGRAM_SIZE];
+        let suffix = histogram[..used].write_copy_of_slice(&[0u32; HISTOGRAM_SIZE][..used]);
+        for &value in values.iter() {
+            suffix[value as usize] += 1;
+        }
+        for value in (1..used).rev() {
+            suffix[value - 1] += suffix[value];
+        }
+        if escaped_can_win(&by_bits, n, max, full, best_bits) {
+            let m0 = best_width(count, maximum, |direct, _| suffix[direct as usize] as usize);
+            let m0_bits = 32 + n * u64::from(m0.0) + m0.1 as u64 * u64::from(m0.2);
+            if m0_bits < best_bits {
+                best_bits = m0_bits;
+                best = ValueSpec::escaped(m0.0, m0.1 as u32, m0.2);
+            }
+        }
+        if allow_classes && count >= 8 && full >= 3 {
+            plan_triple_hist(
+                suffix,
+                n,
+                max,
+                full,
+                extra0,
+                is_sketch,
+                &mut best,
+                &mut best_bits,
+            );
+        }
+        return best;
+    }
+
+    let try_m0 = escaped_can_win(&by_bits, n, max, full, best_bits);
+    let try_m2 = allow_classes && count >= 8 && full >= 3;
+    if !try_m0 && !try_m2 {
+        return best;
+    }
+    values.sort_unstable();
+    if try_m0 {
+        let m0 = best_width(count, maximum, |direct, escapes| {
+            let remaining = &values[..count - escapes];
+            if remaining
+                .last()
+                .is_none_or(|&value| u64::from(value) < direct)
+            {
+                escapes
+            } else {
+                count - remaining.partition_point(|&value| u64::from(value) < direct)
+            }
+        });
+        let m0_bits = 32 + n * u64::from(m0.0) + m0.1 as u64 * u64::from(m0.2);
+        if m0_bits < best_bits {
+            best_bits = m0_bits;
+            best = ValueSpec::escaped(m0.0, m0.1 as u32, m0.2);
+        }
+    }
+    if try_m2 {
+        plan_triple_sorted(
+            values,
+            &by_bits,
+            n,
+            max,
+            full,
+            extra0,
+            is_sketch,
+            &mut best,
+            &mut best_bits,
+        );
+    }
+    best
+}
+
+/// Fast O(32) lower bound checking whether any Mode-0 escaped width can beat `best_bits`.
+fn escaped_can_win(by_bits: &[u32; 33], n: u64, max: u64, full: u32, best_bits: u64) -> bool {
+    let mut n0 = 0u64;
+    for width in 0..full {
+        let base = 32 + n * u64::from(width);
+        if base >= best_bits {
+            break;
+        }
+        n0 += u64::from(by_bits[width as usize]);
+        let min_esc = n - n0;
+        let slots = 1u64 << width;
+        if min_esc <= slots && min_esc <= MAX_ESCAPES as u64 {
+            let eb = u64::from(bits_needed(max - slots + 1).max(1));
+            if base + min_esc * eb < best_bits {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Evaluates all 2-class power-of-two splits in O(32) using the `bits_needed` histogram.
+fn plan_pair(
+    by_bits: &[u32; 33],
+    n: u64,
+    max: u64,
+    full: u32,
+    extra: u64,
+    best: &mut ValueSpec,
+    best_bits: &mut u64,
+) {
+    let mut n0 = 0u64;
+    for w0 in 0..full.min(32) {
+        n0 += u64::from(by_bits[w0 as usize]);
+        let n1 = n - n0;
+        if n0 == 0 || n1 == 0 || n1 > MAX_HIGH as u64 {
+            continue;
+        }
+        let split0 = 1u64 << w0;
+        let w1 = bits_needed(max - split0);
+        let bits = 32 + extra + n + n0 * u64::from(w0) + n1 * u64::from(w1);
+        if bits < *best_bits {
+            *best_bits = bits;
+            *best = ValueSpec::pair(w0, w1, n1 as u32);
+        }
+    }
+}
+
+/// Evaluates all 3-class splits using the dense suffix histogram (`max < HISTOGRAM_SIZE`).
+#[allow(clippy::too_many_arguments)]
+fn plan_triple_hist(
+    suffix: &[u32],
+    n: u64,
+    max: u64,
+    full: u32,
+    extra0: u64,
+    is_sketch: bool,
+    best: &mut ValueSpec,
+    best_bits: &mut u64,
+) {
+    for w0 in 0..full.min(32) {
+        let split0 = 1u64 << w0;
+        let n_hi = u64::from(suffix[split0 as usize]);
+        let n0 = n - n_hi;
+        if n0 == 0 || n_hi < 2 {
+            continue;
+        }
+        let extra1 = if is_sketch {
+            (flag_block_bytes(n_hi as u32) * 8) as u64 - n_hi
+        } else {
+            0
+        };
+        let base = 48 + extra0 + extra1 + n + n_hi + n0 * u64::from(w0);
+        if base >= *best_bits {
+            continue;
+        }
+        let max_w1 = bits_needed(max - split0).min(32);
+        for w1 in 0..max_w1 {
+            let split1 = split0 + (1u64 << w1);
+            if split1 > max {
+                break;
+            }
+            let n2 = u64::from(suffix[split1 as usize]);
+            let n1 = n_hi - n2;
+            if n1 == 0 || n2 == 0 || n1 > MAX_MID as u64 || n2 > MAX_RARE as u64 {
+                continue;
+            }
+            let w2 = bits_needed(max - split1);
+            let bits = base + n1 * u64::from(w1) + n2 * u64::from(w2);
+            if bits < *best_bits {
+                *best_bits = bits;
+                *best = ValueSpec::triple(w0, w1, w2, n1 as u32, n2 as u32);
+            }
+        }
+    }
+}
+
+/// Evaluates all 3-class splits on a sorted slice using fast monotonic boundary scans.
+#[allow(clippy::too_many_arguments)]
+fn plan_triple_sorted(
+    sorted: &[u32],
+    by_bits: &[u32; 33],
+    n: u64,
+    max: u64,
+    full: u32,
+    extra0: u64,
+    is_sketch: bool,
+    best: &mut ValueSpec,
+    best_bits: &mut u64,
+) {
+    let mut tail_start = 0usize;
+    for w0 in 0..full.min(32) {
+        tail_start += by_bits[w0 as usize] as usize;
+        let split0 = 1u64 << w0;
+        let n0 = tail_start as u64;
+        let n_hi = n - n0;
+        if n0 == 0 || n_hi < 2 {
+            continue;
+        }
+        let extra1 = if is_sketch {
+            (flag_block_bytes(n_hi as u32) * 8) as u64 - n_hi
+        } else {
+            0
+        };
+        let base = 48 + extra0 + extra1 + n + n_hi + n0 * u64::from(w0);
+        if base >= *best_bits {
+            continue;
+        }
+        let tail = &sorted[tail_start..];
+        let max_w1 = bits_needed(max - split0).min(32);
+        let mut mid_end = 0usize;
+        let mut w1 = bits_needed(u64::from(tail[0]) - split0);
+        while w1 < max_w1 {
+            let split1 = split0 + (1u64 << w1);
+            if split1 > u64::from(u32::MAX) || split1 > max {
+                break;
+            }
+            if mid_end < tail.len() && u64::from(tail[mid_end]) < split1 {
+                mid_end += gallop_below(&tail[mid_end..], split1);
+            }
+            let n1 = mid_end as u64;
+            let n2 = n_hi - n1;
+            if n2 == 0 {
+                break;
+            }
+            if n1 > 0 && n1 <= MAX_MID as u64 && n2 <= MAX_RARE as u64 {
+                let w2 = bits_needed(max - split1);
+                let bits = base + n1 * u64::from(w1) + n2 * u64::from(w2);
+                if bits < *best_bits {
+                    *best_bits = bits;
+                    *best = ValueSpec::triple(w0, w1, w2, n1 as u32, n2 as u32);
+                }
+            }
+            // Jump directly to the next `w1` that covers `tail[mid_end]` (strictly increasing).
+            let next_w1 = bits_needed(u64::from(tail[mid_end]) - split0);
+            w1 = if next_w1 > w1 + 1 {
+                next_w1.min(max_w1 - 1)
+            } else {
+                w1 + 1
+            };
+        }
+    }
+}
+
+/// First index in sorted `slice` with value `>= limit`, using exponential gallop from index 0.
+#[inline]
+fn gallop_below(slice: &[u32], limit: u64) -> usize {
+    let mut step = 1usize;
+    let mut lo = 0usize;
+    while step < slice.len() && u64::from(slice[step]) < limit {
+        lo = step;
+        step <<= 1;
+    }
+    let hi = step.min(slice.len());
+    lo + slice[lo..hi].partition_point(|&v| u64::from(v) < limit)
+}
+
+/// The id width, escape count, and escaped-delta bit width (0 when no escapes, else 1..=32) with
+/// the fewest bits for these values.
+#[cfg(test)]
 fn choose_width_in(values: &mut [u32]) -> (u32, usize, u32) {
     let Some(&maximum) = values.iter().max() else {
-        return (0, 0, 1);
+        return (0, 0, 0);
     };
     if maximum as usize >= HISTOGRAM_SIZE || values.len() > u32::MAX as usize {
         return sorted_width(values, maximum);
@@ -360,12 +1449,12 @@ fn choose_width_in(values: &mut [u32]) -> (u32, usize, u32) {
     for value in (1..used).rev() {
         suffix[value - 1] += suffix[value];
     }
-    // Every candidate width is smaller than the direct width, so slots <= maximum.
     best_width(values.len(), maximum, |direct, _| {
         suffix[direct as usize] as usize
     })
 }
 
+#[cfg(test)]
 fn sorted_width(values: &mut [u32], maximum: u32) -> (u32, usize, u32) {
     values.sort_unstable();
     let count = values.len();
@@ -388,17 +1477,17 @@ fn best_width(
     at_least: impl Fn(u64, usize) -> usize,
 ) -> (u32, usize, u32) {
     let max = u64::from(max_u32);
-    let escape_bytes = bytes_for_value(max_u32);
-    let escape_bits = u64::from(escape_bytes) * 8;
-    let mut best = (bits_needed(max), 0usize, 1u32);
-    let mut best_cost = count as u64 * u64::from(best.0);
-    for width in 0..best.0 {
+    let full = bits_needed(max);
+    let mut best = (full, 0usize, 0u32);
+    let mut best_cost = count as u64 * u64::from(full);
+    for width in 0..full {
         let base_cost = count as u64 * u64::from(width);
         if base_cost >= best_cost {
             break;
         }
         let slots = 1u64 << width;
-        let max_escapes = ((best_cost - 1 - base_cost) / escape_bits)
+        let min_esc = u64::from(bits_needed(max - slots + 1).max(1));
+        let max_escapes = ((best_cost - 1 - base_cost) / min_esc)
             .min(slots)
             .min(count.min(MAX_ESCAPES) as u64) as usize;
         // Find the least fixed point. Each escape takes one more direct code.
@@ -406,8 +1495,16 @@ fn best_width(
         while escapes <= max_escapes {
             let needed = at_least(slots - escapes as u64, escapes);
             if needed == escapes {
-                let cost = base_cost + escape_bits * escapes as u64;
-                (best, best_cost) = ((width, escapes, escape_bytes), cost);
+                if escapes == 0 {
+                    (best, best_cost) = ((width, 0, 0), base_cost);
+                } else {
+                    let direct = slots - escapes as u64;
+                    let esc_bits = bits_needed(max - direct);
+                    let cost = base_cost + u64::from(esc_bits) * escapes as u64;
+                    if cost < best_cost {
+                        (best, best_cost) = ((width, escapes, esc_bits), cost);
+                    }
+                }
                 break;
             }
             escapes = needed;
@@ -416,19 +1513,16 @@ fn best_width(
     best
 }
 
-/// Header bytes of a locator bucket that shares bin lists between pairs.
-const SHARED_HEADER_BYTES: usize = 16;
+/// Header bytes before the value spec of a shared locator bucket.
+const SHARED_HEADER_BYTES: usize = 12;
 /// Set alone in the first header word of a layered locator bucket, which stores the single bin
 /// of each simple seed (one pair with one bin) apart from a plain bucket of its other seeds.
 const LAYER_FLAG: u32 = 1 << 30;
-/// Header bytes of a layered bucket: its first word and the value shape of its simple seeds.
-const LAYER_HEADER_BYTES: usize = 8;
+/// Header bytes before the value specs of a layered bucket.
+const LAYER_HEADER_BYTES: usize = 4;
 /// Set with `LAYER_FLAG` in a layered bucket whose other seeds may name a posting of the table
 /// of the seeds file instead of storing their lists.
 const REFS_FLAG: u32 = 1 << 29;
-/// Header bytes of a layered bucket with posting ids: its first word and the value shapes of
-/// its simple seeds and of its ids.
-const REFS_HEADER_BYTES: usize = 12;
 /// The posting id of a seed that keeps its lists in its bucket.
 pub(crate) const NO_POSTING: u32 = u32::MAX;
 /// Set in the first header word of a locator bucket that shares bin lists between pairs.
@@ -465,6 +1559,68 @@ thread_local! {
     };
     /// The buffers of a packed bucket dropped on this thread, kept for the next one.
     static SPARE: RefCell<PackedLists> = RefCell::new(PackedLists::default());
+    /// Reusable per-thread workspace for encoding locator buckets without per-bucket heap churn.
+    static WORK: RefCell<EncodeWork> = RefCell::new(EncodeWork::default());
+}
+
+/// Reusable scratch buffers for `encode_locator_bucket`.
+#[derive(Default)]
+struct EncodeWork {
+    simple: Vec<u32>,
+    ids: Vec<u32>,
+    named: Vec<bool>,
+    other_pairs: Vec<u32>,
+    other_lengths: Vec<u32>,
+    other_values: Vec<u32>,
+    inline_pairs: Vec<u32>,
+    inline_lengths: Vec<u32>,
+    inline_values: Vec<u32>,
+    runs: SharedLists,
+    modal: SharedLists,
+    lists: Vec<Range<usize>>,
+    stream: Vec<u8>,
+    deltas: Vec<u32>,
+    frame: Vec<u8>,
+}
+
+impl EncodeWork {
+    fn trim(&mut self) {
+        let bytes = (self.simple.capacity()
+            + self.ids.capacity()
+            + self.other_pairs.capacity()
+            + self.other_lengths.capacity()
+            + self.other_values.capacity()
+            + self.inline_pairs.capacity()
+            + self.inline_lengths.capacity()
+            + self.inline_values.capacity()
+            + self.deltas.capacity())
+            * 4
+            + self.named.capacity()
+            + self.stream.capacity()
+            + self.frame.capacity()
+            + self.runs.held_bytes()
+            + self.modal.held_bytes();
+        if bytes > SPARE_BYTES {
+            *self = Self::default();
+        }
+    }
+}
+
+/// Uncompressed bit-packed plan for a plain locator bucket (raw, runs, or modal).
+#[derive(Clone, Copy, Debug)]
+struct PlainPlan {
+    mode: Lists,
+    spec: ValueSpec,
+    bytes: usize,
+    saved: usize,
+}
+
+/// Chosen outer locator bucket layout before optional single-pass zstd compression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BucketLayout {
+    Plain,
+    Layered,
+    Named,
 }
 
 /// How a locator bucket stores the bin lists of its pairs of seed and entry.
@@ -636,9 +1792,21 @@ pub(crate) fn posting_end(bytes: &[u8], at: usize) -> Option<usize> {
     skip_varints(bytes, values_at, usize::try_from(values).ok()?)
 }
 
-/// Appends the locator bucket of one sketch bucket's seeds in order: plain, or layered or named
-/// when strictly smaller. `seed_pairs` holds each seed's entries, `pair_locations` each pair's
-/// bins, `locations` all values, `postings` nothing or each seed's posting id or `NO_POSTING`.
+/// Returns `(pairs, values, delta_bytes)` for a valid encoded posting, or `None` if malformed.
+pub(crate) fn posting_stats(bytes: &[u8]) -> Option<(u32, u64, usize)> {
+    let mut codes = Varints {
+        stream: bytes,
+        at: 0,
+    };
+    let count = codes.next().filter(|&count| count > 0)?;
+    let (values, values_at) = sum_lengths(bytes, codes.at, count as usize)?;
+    let delta_bytes = bytes.len().checked_sub(values_at)?;
+    Some((count, values, delta_bytes))
+}
+
+/// Appends the locator bucket of one sketch bucket's seeds in order: evaluates the uncompressed
+/// bit-packed size of plain, layered and named without zstd, picks the smallest layout, and runs
+/// zstd at most once on the winner. Returns `true` when the bucket references Section 9 postings.
 pub(crate) fn encode_locator_bucket(
     seed_pairs: &[u32],
     pair_locations: &[u32],
@@ -646,31 +1814,605 @@ pub(crate) fn encode_locator_bucket(
     postings: &[u32],
     out: &mut Vec<u8>,
     scratch: &mut Vec<u32>,
-) {
+) -> bool {
     if seed_pairs.is_empty() {
+        return false;
+    }
+    WORK.with_borrow_mut(|work| {
+        let named = encode_locator_with(
+            (seed_pairs, pair_locations, locations),
+            postings,
+            out,
+            scratch,
+            work,
+        );
+        work.trim();
+        named
+    })
+}
+
+fn encode_locator_with(
+    (seed_pairs, pair_locations, locations): (&[u32], &[u32], &[u32]),
+    postings: &[u32],
+    out: &mut Vec<u8>,
+    scratch: &mut Vec<u32>,
+    work: &mut EncodeWork,
+) -> bool {
+    let seeds = seed_pairs.len();
+    let small = (seeds as u64) < SHARED_PAIRS;
+    work.simple.clear();
+    work.ids.clear();
+    work.named.clear();
+    work.other_pairs.clear();
+    work.other_lengths.clear();
+    work.other_values.clear();
+    work.inline_pairs.clear();
+    work.inline_lengths.clear();
+    work.inline_values.clear();
+
+    let has_postings = !postings.is_empty();
+    let (mut pair, mut at) = (0usize, 0usize);
+    for (index, &count) in seed_pairs.iter().enumerate() {
+        let len_end = pair + count as usize;
+        let lengths = &pair_locations[pair..len_end];
+        let single = count == 1 && lengths[0] == 1;
+        let vals = if single {
+            1
+        } else {
+            lengths.iter().sum::<u32>() as usize
+        };
+        if single {
+            work.simple.push(locations[at]);
+        } else {
+            work.other_pairs.push(count);
+            work.other_lengths.extend_from_slice(lengths);
+            work.other_values
+                .extend_from_slice(&locations[at..at + vals]);
+            if has_postings {
+                let id = postings[index];
+                if id != NO_POSTING {
+                    work.ids.push(id);
+                    work.named.push(true);
+                } else {
+                    work.named.push(false);
+                    work.inline_pairs.push(count);
+                    work.inline_lengths.extend_from_slice(lengths);
+                    work.inline_values
+                        .extend_from_slice(&locations[at..at + vals]);
+                }
+            }
+        }
+        (pair, at) = (len_end, at + vals);
+    }
+
+    let simple_count = work.simple.len();
+    let named_count = work.ids.len();
+    let can_layer = simple_count > 0 && small;
+    let can_name = named_count > 0 && small;
+
+    if !can_layer && !can_name {
+        let plan = plan_plain(
+            seed_pairs,
+            pair_locations,
+            locations,
+            scratch,
+            &mut work.runs,
+            &mut work.modal,
+            &mut work.lists,
+        );
+        emit_plain(seed_pairs, pair_locations, locations, plan, out, work, true);
+        return false;
+    }
+
+    // Plan the simple-seed value array once for both Layered and Named.
+    scratch.clear();
+    scratch.extend_from_slice(&work.simple);
+    let simple_spec = plan_values(scratch);
+    let simple_bits = simple_spec
+        .bit_len(simple_count as u64)
+        .expect("valid simple spec");
+    let layer_head = LAYER_HEADER_BYTES + simple_spec.header_bytes();
+    let layer_prefix = layer_head + (seeds as u64 + simple_bits).div_ceil(8) as usize;
+
+    let mut choice = BucketLayout::Plain;
+    let mut best_bytes = usize::MAX;
+    let mut plain_plan = None;
+    let mut other_plan = None;
+    let mut inline_plan = None;
+    let mut id_spec = ValueSpec::default();
+
+    // Evaluate Plain only when it can realistically beat Layered/Named uncompressed.
+    let need_plain = !can_layer || (simple_count * 2 <= work.other_pairs.len() + 64);
+    if need_plain {
+        let plan = plan_plain(
+            seed_pairs,
+            pair_locations,
+            locations,
+            scratch,
+            &mut work.runs,
+            &mut work.modal,
+            &mut work.lists,
+        );
+        best_bytes = plan.bytes;
+        plain_plan = Some(plan);
+    }
+
+    if can_layer {
+        let inner = if work.other_pairs.is_empty() {
+            0
+        } else {
+            let plan = plan_plain(
+                &work.other_pairs,
+                &work.other_lengths,
+                &work.other_values,
+                scratch,
+                &mut work.runs,
+                &mut work.modal,
+                &mut work.lists,
+            );
+            let bytes = plan.bytes;
+            other_plan = Some(plan);
+            bytes
+        };
+        let total = layer_prefix + inner;
+        if total < best_bytes {
+            best_bytes = total;
+            choice = BucketLayout::Layered;
+        }
+    }
+
+    if can_name {
+        scratch.clear();
+        scratch.extend_from_slice(&work.ids);
+        id_spec = plan_values(scratch);
+        let id_bits = id_spec.bit_len(named_count as u64).expect("valid id spec");
+        let named_bits = seeds as u64 + simple_bits + work.named.len() as u64 + id_bits;
+        let named_prefix = LAYER_HEADER_BYTES
+            + simple_spec.header_bytes()
+            + id_spec.header_bytes()
+            + named_bits.div_ceil(8) as usize;
+        let inner = if work.inline_pairs.is_empty() {
+            0
+        } else {
+            let plan = plan_plain(
+                &work.inline_pairs,
+                &work.inline_lengths,
+                &work.inline_values,
+                scratch,
+                &mut work.runs,
+                &mut work.modal,
+                &mut work.lists,
+            );
+            let bytes = plan.bytes;
+            inline_plan = Some(plan);
+            bytes
+        };
+        let total = named_prefix + inner;
+        if total < best_bytes {
+            best_bytes = total;
+            choice = BucketLayout::Named;
+        }
+    }
+
+    // Re-plan the winning shared lists if a later candidate overwrote work.runs/work.modal.
+    match choice {
+        BucketLayout::Plain => {
+            let plan = plain_plan.expect("plain planned");
+            if plan.mode != Lists::Raw {
+                let target = match plan.mode {
+                    Lists::Runs => &mut work.runs,
+                    _ => &mut work.modal,
+                };
+                target.plan_into(
+                    plan.mode,
+                    seed_pairs,
+                    pair_locations,
+                    locations,
+                    &mut work.lists,
+                );
+            }
+            emit_plain(seed_pairs, pair_locations, locations, plan, out, work, true);
+            false
+        }
+        BucketLayout::Layered => {
+            let start = out.len();
+            out.extend_from_slice(&(LAYER_FLAG | seeds as u32).to_le_bytes());
+            simple_spec.encode(out);
+            let mut writer = BitWriter::new(out);
+            for single in simple_seeds(seed_pairs, pair_locations) {
+                writer.push(u64::from(single), 1);
+            }
+            simple_spec.write_into(&mut writer, &work.simple);
+            writer.finish();
+            if work.other_pairs.is_empty() {
+                wrap_bucket_with(out, start, &mut work.frame);
+                return false;
+            }
+            let plan = other_plan.expect("other planned");
+            if plan.mode != Lists::Raw && can_name {
+                let target = match plan.mode {
+                    Lists::Runs => &mut work.runs,
+                    _ => &mut work.modal,
+                };
+                target.plan_into(
+                    plan.mode,
+                    &work.other_pairs,
+                    &work.other_lengths,
+                    &work.other_values,
+                    &mut work.lists,
+                );
+            }
+            finish_layered_inner(
+                (&work.other_pairs, &work.other_lengths, &work.other_values),
+                plan,
+                best_bytes,
+                start,
+                out,
+                &work.runs,
+                &work.modal,
+                (&mut work.stream, &mut work.deltas, &mut work.frame),
+            );
+            false
+        }
+        BucketLayout::Named => {
+            let start = out.len();
+            out.extend_from_slice(&(LAYER_FLAG | REFS_FLAG | seeds as u32).to_le_bytes());
+            simple_spec.encode(out);
+            id_spec.encode(out);
+            let mut writer = BitWriter::new(out);
+            for single in simple_seeds(seed_pairs, pair_locations) {
+                writer.push(u64::from(single), 1);
+            }
+            simple_spec.write_into(&mut writer, &work.simple);
+            for &flag in &work.named {
+                writer.push(u64::from(flag), 1);
+            }
+            id_spec.write_into(&mut writer, &work.ids);
+            writer.finish();
+            if work.inline_pairs.is_empty() {
+                wrap_bucket_with(out, start, &mut work.frame);
+                return true;
+            }
+            let plan = inline_plan.expect("inline planned");
+            finish_layered_inner(
+                (
+                    &work.inline_pairs,
+                    &work.inline_lengths,
+                    &work.inline_values,
+                ),
+                plan,
+                best_bytes,
+                start,
+                out,
+                &work.runs,
+                &work.modal,
+                (&mut work.stream, &mut work.deltas, &mut work.frame),
+            );
+            true
+        }
+    }
+}
+
+/// Emits the inner plain/packed section of a layered or named bucket with at most one zstd pass.
+#[allow(clippy::too_many_arguments)]
+fn finish_layered_inner(
+    (pairs, lengths, values): (&[u32], &[u32], &[u32]),
+    plan: PlainPlan,
+    best_bytes: usize,
+    start: usize,
+    out: &mut Vec<u8>,
+    runs: &SharedLists,
+    modal: &SharedLists,
+    (stream, deltas, frame): (&mut Vec<u8>, &mut Vec<u32>, &mut Vec<u8>),
+) {
+    let try_pack = plan.bytes * 2 >= best_bytes && should_try_pack(pairs, lengths, values, plan);
+    if try_pack {
+        if pack_lists_with(
+            pairs, lengths, values, plan.bytes, out, stream, deltas, frame,
+        ) {
+            return;
+        }
+        write_plain_bits(pairs, lengths, values, plan, out, runs, modal);
+        return;
+    }
+    write_plain_bits(pairs, lengths, values, plan, out, runs, modal);
+    wrap_bucket_with(out, start, frame);
+}
+
+/// Evaluates raw, runs and modal uncompressed sizes without allocating or calling zstd.
+fn plan_plain(
+    seed_pairs: &[u32],
+    pair_locations: &[u32],
+    locations: &[u32],
+    scratch: &mut Vec<u32>,
+    runs: &mut SharedLists,
+    modal: &mut SharedLists,
+    lists: &mut Vec<Range<usize>>,
+) -> PlainPlan {
+    scratch.clear();
+    scratch.extend_from_slice(locations);
+    let raw = plan_values(scratch);
+    let pairs = pair_locations.len() as u64;
+    // The flags of shared and layered buckets must stay clear in a raw one.
+    assert!(
+        pairs < u64::from(LAYER_FLAG),
+        "a locator bucket holds below 2^30 pairs"
+    );
+    let mut best = PlainPlan {
+        mode: Lists::Raw,
+        spec: raw,
+        bytes: list_bytes(LOCATOR_HEADER_BYTES, pairs, locations.len(), raw),
+        saved: 0,
+    };
+    // Shared modes require at least one seed with two or more pairs.
+    if pairs >= SHARED_PAIRS || pair_locations.len() <= seed_pairs.len() {
+        return best;
+    }
+    let min_saved = (pairs as usize + 32) / 32;
+    let runs_gain = runs_saved(seed_pairs, pair_locations, locations);
+    if runs_gain > min_saved {
+        runs.plan_into(Lists::Runs, seed_pairs, pair_locations, locations, lists);
+        let saved = locations.len().saturating_sub(runs.values.len());
+        scratch.clear();
+        scratch.extend_from_slice(&runs.values);
+        let spec = plan_values(scratch);
+        let bytes = list_bytes(SHARED_HEADER_BYTES, 2 * pairs, runs.values.len(), spec);
+        if bytes < best.bytes {
+            best = PlainPlan {
+                mode: Lists::Runs,
+                spec,
+                bytes,
+                saved,
+            };
+        }
+    }
+    let modal_gain = modal_saved(seed_pairs, pair_locations, locations, lists);
+    if modal_gain > min_saved && (modal_gain > runs_gain || best.mode != Lists::Raw) {
+        modal.plan_into(Lists::Modal, seed_pairs, pair_locations, locations, lists);
+        let saved = locations.len().saturating_sub(modal.values.len());
+        if saved > min_saved {
+            scratch.clear();
+            scratch.extend_from_slice(&modal.values);
+            let spec = plan_values(scratch);
+            let bytes = list_bytes(SHARED_HEADER_BYTES, 2 * pairs, modal.values.len(), spec);
+            if bytes < best.bytes {
+                best = PlainPlan {
+                    mode: Lists::Modal,
+                    spec,
+                    bytes,
+                    saved,
+                };
+            }
+        }
+    }
+    best
+}
+
+/// Zero-copy count of values deduplicated by adjacent `Lists::Runs` sharing.
+fn runs_saved(seed_pairs: &[u32], pair_locations: &[u32], locations: &[u32]) -> usize {
+    let mut saved = 0usize;
+    let (mut pair, mut at) = (0usize, 0usize);
+    for &count in seed_pairs {
+        let mut prev_start = 0usize;
+        let mut prev_len = 0usize;
+        for idx in 0..count as usize {
+            let len = pair_locations[pair + idx] as usize;
+            if idx > 0
+                && len == prev_len
+                && locations[prev_start..prev_start + len] == locations[at..at + len]
+            {
+                saved += len;
+            }
+            prev_start = at;
+            prev_len = len;
+            at += len;
+        }
+        pair += count as usize;
+    }
+    saved
+}
+
+/// Zero-copy upper bound on values deduplicated by `Lists::Modal` sharing.
+fn modal_saved(
+    seed_pairs: &[u32],
+    pair_locations: &[u32],
+    locations: &[u32],
+    lists: &mut Vec<Range<usize>>,
+) -> usize {
+    let mut saved = 0usize;
+    let (mut pair, mut at) = (0usize, 0usize);
+    for &count in seed_pairs {
+        let n = count as usize;
+        if n <= 1 {
+            if n == 1 {
+                at += pair_locations[pair] as usize;
+            }
+            pair += n;
+            continue;
+        }
+        if n == 2 {
+            let l0 = pair_locations[pair] as usize;
+            let l1 = pair_locations[pair + 1] as usize;
+            if l0 == l1 && locations[at..at + l0] == locations[at + l0..at + l0 + l1] {
+                saved += l0;
+            }
+            at += l0 + l1;
+            pair += 2;
+            continue;
+        }
+        if n > 16 {
+            return usize::MAX;
+        }
+        lists.clear();
+        for &length in &pair_locations[pair..pair + n] {
+            let end = at + length as usize;
+            lists.push(at..end);
+            at = end;
+        }
+        pair += n;
+        let mut best_gain = 0usize;
+        for (i, r) in lists.iter().enumerate() {
+            let cand = &locations[r.clone()];
+            let mut dups = 0usize;
+            for other in &lists[i + 1..] {
+                if &locations[other.clone()] == cand {
+                    dups += 1;
+                }
+            }
+            if dups > 0 {
+                best_gain = best_gain.max(dups * cand.len());
+            }
+        }
+        saved += best_gain;
+    }
+    saved
+}
+
+/// Encoded varint byte length of a `u32` value.
+#[inline(always)]
+fn varint_size(v: u32) -> usize {
+    if v < (1 << 7) {
+        1
+    } else if v < (1 << 14) {
+        2
+    } else if v < (1 << 21) {
+        3
+    } else if v < (1 << 28) {
+        4
+    } else {
+        5
+    }
+}
+
+/// Fast compressibility check before spending a zstd call on varint-delta `pack_lists`.
+fn should_try_pack(
+    seed_pairs: &[u32],
+    pair_locations: &[u32],
+    locations: &[u32],
+    plan: PlainPlan,
+) -> bool {
+    let pairs = pair_locations.len();
+    if pairs as u64 >= SHARED_PAIRS || plan.bytes < 32 {
+        return false;
+    }
+    // Single-pair single-bin seeds emit zero deltas in `pack_lists`; leave them to `wrap_bucket`.
+    if pairs == seed_pairs.len() && locations.len() == pairs {
+        return false;
+    }
+    if plan.saved * 8 >= locations.len() {
+        return true;
+    }
+    let mut small = 0usize;
+    let mut stream_bytes = seed_pairs.len() + pairs;
+    let (mut pair, mut at) = (0usize, 0usize);
+    for &count in seed_pairs {
+        let mut before: Option<&[u32]> = None;
+        for &length in &pair_locations[pair..pair + count as usize] {
+            let list = &locations[at..at + length as usize];
+            match before {
+                Some(prev) if prev.len() == list.len() => {
+                    for (&bin, &prev_bin) in list.iter().zip(prev) {
+                        let code = zigzag(bin.wrapping_sub(prev_bin));
+                        small += usize::from(code < 128);
+                        stream_bytes += varint_size(code);
+                    }
+                }
+                _ => {
+                    let first = match before {
+                        Some(prev) => zigzag(list[0].wrapping_sub(prev[0])),
+                        None => list[0],
+                    };
+                    small += usize::from(first < 128);
+                    stream_bytes += varint_size(first);
+                    for pair_bins in list.windows(2) {
+                        let gap = pair_bins[1].wrapping_sub(pair_bins[0]).wrapping_sub(1);
+                        small += usize::from(gap < 128);
+                        stream_bytes += varint_size(gap);
+                    }
+                }
+            }
+            (before, at) = (Some(list), at + length as usize);
+        }
+        pair += count as usize;
+    }
+    // Uncorrelated wide bins expand to 2-3 byte varints that cannot beat raw bit-packing.
+    small * 3 >= locations.len() || stream_bytes * 10 <= plan.bytes * 11
+}
+
+fn write_plain_bits(
+    seed_pairs: &[u32],
+    pair_locations: &[u32],
+    locations: &[u32],
+    plan: PlainPlan,
+    out: &mut Vec<u8>,
+    runs: &SharedLists,
+    modal: &SharedLists,
+) {
+    let pairs = pair_locations.len() as u32;
+    out.reserve_exact(plan.bytes);
+    match plan.mode {
+        Lists::Raw => {
+            out.extend_from_slice(&pairs.to_le_bytes());
+            out.extend_from_slice(&(locations.len() as u32).to_le_bytes());
+            write_lists(out, plan.spec, locations, &[seed_pairs, pair_locations]);
+        }
+        Lists::Runs | Lists::Modal => {
+            let shared = if plan.mode == Lists::Runs {
+                runs
+            } else {
+                modal
+            };
+            let modal_bit = if plan.mode == Lists::Modal {
+                MODAL_FLAG
+            } else {
+                0
+            };
+            out.extend_from_slice(&(pairs | SHARED_FLAG | modal_bit).to_le_bytes());
+            out.extend_from_slice(&(shared.lengths.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(shared.values.len() as u32).to_le_bytes());
+            let flags = [seed_pairs, &shared.shares, &shared.lengths];
+            write_lists(out, plan.spec, &shared.values, &flags);
+        }
+        Lists::Packed => unreachable!(),
+    }
+}
+
+fn emit_plain(
+    seed_pairs: &[u32],
+    pair_locations: &[u32],
+    locations: &[u32],
+    plan: PlainPlan,
+    out: &mut Vec<u8>,
+    work: &mut EncodeWork,
+    wrap: bool,
+) {
+    let try_pack = should_try_pack(seed_pairs, pair_locations, locations, plan);
+    if try_pack
+        && pack_lists_with(
+            seed_pairs,
+            pair_locations,
+            locations,
+            plan.bytes,
+            out,
+            &mut work.stream,
+            &mut work.deltas,
+            &mut work.frame,
+        )
+    {
         return;
     }
     let start = out.len();
-    encode_plain(seed_pairs, pair_locations, locations, out, scratch, true);
-    let simple = simple_seeds(seed_pairs, pair_locations).any(|simple| simple);
-    let small = (seed_pairs.len() as u64) < SHARED_PAIRS;
-    let mut layered = Vec::new();
-    if simple && small {
-        encode_layered(seed_pairs, pair_locations, locations, &mut layered, scratch);
-        if layered.len() < out.len() - start {
-            out.truncate(start);
-            out.extend_from_slice(&layered);
-        }
-    }
-    let named = postings.iter().any(|&id| id != NO_POSTING);
-    if named && small {
-        layered.clear();
-        let lists = (seed_pairs, pair_locations, locations);
-        encode_named(lists, postings, &mut layered, scratch);
-        if layered.len() < out.len() - start {
-            out.truncate(start);
-            out.extend_from_slice(&layered);
-        }
+    write_plain_bits(
+        seed_pairs,
+        pair_locations,
+        locations,
+        plan,
+        out,
+        &work.runs,
+        &work.modal,
+    );
+    if wrap && !try_pack {
+        wrap_bucket_with(out, start, &mut work.frame);
     }
 }
 
@@ -687,9 +2429,8 @@ fn simple_seeds<'a>(
     })
 }
 
-/// Appends the layered bucket of these seeds: a flag per seed, set for a simple one, the bins of
-/// the simple seeds at one width, then the plain bucket of the others. A zstd frame wraps it
-/// when that saves a sixteenth, unless its plain bucket is packed.
+/// Appends the layered bucket of these seeds (used directly by unit tests).
+#[cfg(test)]
 fn encode_layered(
     seed_pairs: &[u32],
     pair_locations: &[u32],
@@ -718,19 +2459,15 @@ fn encode_layered(
     }
     scratch.clear();
     scratch.extend_from_slice(&simple);
-    let (width, escapes, escape_bytes) = choose_width_in(scratch);
+    let spec = plan_values(scratch);
     let start = out.len();
     out.extend_from_slice(&(LAYER_FLAG | seed_pairs.len() as u32).to_le_bytes());
-    out.extend_from_slice(&pack_header(width, escapes, escape_bytes).to_le_bytes());
-    let direct = (1u64 << width) - escapes as u64;
-    for &value in simple.iter().filter(|&&value| u64::from(value) >= direct) {
-        push_le_var(out, value, escape_bytes);
-    }
+    spec.encode(out);
     let mut writer = BitWriter::new(out);
     for single in simple_seeds(seed_pairs, pair_locations) {
         writer.push(u64::from(single), 1);
     }
-    push_codes(&mut writer, &simple, width, direct);
+    spec.write_into(&mut writer, &simple);
     writer.finish();
     if other_pairs.is_empty() {
         return wrap_bucket(out, start);
@@ -750,9 +2487,8 @@ fn encode_layered(
     }
 }
 
-/// Appends the layered bucket of these seeds, whose other seeds name the postings of `postings`:
-/// a flag per seed for the simple ones, their bins at one width, a flag per other seed for those
-/// that name one, their ids at one width, then the plain rest; zstd wraps it as a layered one.
+/// Appends the named layered bucket of these seeds (used directly by unit tests).
+#[cfg(test)]
 fn encode_named(
     (seed_pairs, pair_locations, locations): (&[u32], &[u32], &[u32]),
     postings: &[u32],
@@ -784,30 +2520,23 @@ fn encode_named(
     }
     let start = out.len();
     out.extend_from_slice(&(LAYER_FLAG | REFS_FLAG | seed_pairs.len() as u32).to_le_bytes());
-    let mut shapes = [(0, 0, 1); 2];
-    for (shape, values) in shapes.iter_mut().zip([&simple, &ids]) {
-        scratch.clear();
-        scratch.extend_from_slice(values);
-        *shape = choose_width_in(scratch);
-        let (width, escapes, escape_bytes) = *shape;
-        out.extend_from_slice(&pack_header(width, escapes, escape_bytes).to_le_bytes());
-    }
-    let directs = shapes.map(|(width, escapes, _)| (1u64 << width) - escapes as u64);
-    for ((values, direct), (_, _, escape_bytes)) in [&simple, &ids].iter().zip(directs).zip(shapes)
-    {
-        for &value in values.iter().filter(|&&value| u64::from(value) >= direct) {
-            push_le_var(out, value, escape_bytes);
-        }
-    }
+    scratch.clear();
+    scratch.extend_from_slice(&simple);
+    let simple_spec = plan_values(scratch);
+    simple_spec.encode(out);
+    scratch.clear();
+    scratch.extend_from_slice(&ids);
+    let id_spec = plan_values(scratch);
+    id_spec.encode(out);
     let mut writer = BitWriter::new(out);
     for single in simple_seeds(seed_pairs, pair_locations) {
         writer.push(u64::from(single), 1);
     }
-    push_codes(&mut writer, &simple, shapes[0].0, directs[0]);
+    simple_spec.write_into(&mut writer, &simple);
     for &flag in &named {
         writer.push(u64::from(flag), 1);
     }
-    push_codes(&mut writer, &ids, shapes[1].0, directs[1]);
+    id_spec.write_into(&mut writer, &ids);
     writer.finish();
     if other_pairs.is_empty() {
         return wrap_bucket(out, start);
@@ -840,8 +2569,8 @@ fn push_codes(writer: &mut BitWriter<'_>, values: &[u32], width: u32, direct: u6
     }
 }
 
-/// Appends the plain bucket of these seeds, sharing equal bin lists of a seed's pairs when
-/// strictly smaller, in a zstd frame when `wrap` is set and that saves a sixteenth.
+/// Appends the plain bucket of these seeds (used directly by unit tests).
+#[cfg(test)]
 fn encode_plain(
     seed_pairs: &[u32],
     pair_locations: &[u32],
@@ -850,76 +2579,75 @@ fn encode_plain(
     scratch: &mut Vec<u32>,
     wrap: bool,
 ) {
-    scratch.clear();
-    scratch.extend_from_slice(locations);
-    let raw = choose_width_in(scratch);
-    let pairs = pair_locations.len() as u64;
-    // The flags of shared and layered buckets must stay clear in a raw one.
-    assert!(
-        pairs < u64::from(LAYER_FLAG),
-        "a locator bucket holds below 2^30 pairs"
-    );
-    let raw_bytes = list_bytes(LOCATOR_HEADER_BYTES, pairs, locations.len(), raw);
-    let mut best: Option<(usize, SharedLists, (u32, usize, u32))> = None;
-    if pairs < SHARED_PAIRS {
-        for mode in [Lists::Runs, Lists::Modal] {
-            let shared = SharedLists::plan(mode, seed_pairs, pair_locations, locations);
-            scratch.clear();
-            scratch.extend_from_slice(&shared.values);
-            let shape = choose_width_in(scratch);
-            let bytes = list_bytes(SHARED_HEADER_BYTES, 2 * pairs, shared.values.len(), shape);
-            if bytes < raw_bytes && best.as_ref().is_none_or(|(least, ..)| bytes < *least) {
-                best = Some((bytes, shared, shape));
-            }
-        }
-    }
-    let smallest = best.as_ref().map_or(raw_bytes, |(bytes, ..)| *bytes);
-    if pairs < SHARED_PAIRS && pack_lists(seed_pairs, pair_locations, locations, smallest, out) {
-        return;
-    }
-    let start = out.len();
-    match best {
-        None => {
-            out.reserve_exact(raw_bytes);
-            out.extend_from_slice(&(pairs as u32).to_le_bytes());
-            out.extend_from_slice(&(locations.len() as u32).to_le_bytes());
-            write_lists(out, raw, locations, &[seed_pairs, pair_locations]);
-        }
-        Some((bytes, shared, shape)) => {
-            out.reserve_exact(bytes);
-            let modal = if shared.mode == Lists::Modal {
-                MODAL_FLAG
-            } else {
-                0
-            };
-            out.extend_from_slice(&(pairs as u32 | SHARED_FLAG | modal).to_le_bytes());
-            out.extend_from_slice(&(shared.lengths.len() as u32).to_le_bytes());
-            out.extend_from_slice(&(shared.values.len() as u32).to_le_bytes());
-            let flags = [seed_pairs, &shared.shares, &shared.lengths];
-            write_lists(out, shape, &shared.values, &flags);
-        }
-    }
-    if wrap {
-        wrap_bucket(out, start);
-    }
+    WORK.with_borrow_mut(|work| {
+        let plan = plan_plain(
+            seed_pairs,
+            pair_locations,
+            locations,
+            scratch,
+            &mut work.runs,
+            &mut work.modal,
+            &mut work.lists,
+        );
+        emit_plain(seed_pairs, pair_locations, locations, plan, out, work, wrap);
+    });
 }
 
 /// Replaces the raw, runs or modal bucket at `out[start..]` by a zstd frame around it when that
 /// saves at least a sixteenth of its bytes.
+#[cfg(test)]
 fn wrap_bucket(out: &mut Vec<u8>, start: usize) {
+    let mut frame = Vec::new();
+    wrap_bucket_with(out, start, &mut frame);
+}
+
+/// Fast compressibility prefilter on a bit-packed bucket before running zstd: returns true
+/// when 4-byte chunks repeat or bit density is skewed enough to clear the 1/16 wrap bar.
+fn looks_compressible(bytes: &[u8]) -> bool {
+    let payload = bytes.get(8..).unwrap_or(bytes);
+    let words = payload.len() / 4;
+    if words < 16 {
+        return true;
+    }
+    let mut seen = [0u16; 64];
+    let mut matches = 0usize;
+    let mut ones = 0u32;
+    let (chunks, _) = payload.as_chunks::<4>();
+    for &chunk in chunks {
+        let w = u32::from_le_bytes(chunk);
+        ones += w.count_ones();
+        if w == 0 || w == u32::MAX {
+            matches += 1;
+            continue;
+        }
+        let h = w.wrapping_mul(0x9e37_79b1) >> 16;
+        let slot = (h & 63) as usize;
+        let tag = ((h >> 6) as u16) | 1;
+        if seen[slot] == tag {
+            matches += 1;
+        } else {
+            seen[slot] = tag;
+        }
+    }
+    let bits = (words * 32) as u32;
+    matches >= words / 10 + 10 || ones * 100 < bits * 29 || ones * 100 > bits * 71
+}
+
+fn wrap_bucket_with(out: &mut Vec<u8>, start: usize, frame: &mut Vec<u8>) {
     let inner = &out[start..];
     let bytes = inner.len();
-    if bytes < WRAP_BYTES || bytes as u64 >= SHARED_PAIRS {
+    if bytes < WRAP_BYTES || bytes as u64 >= SHARED_PAIRS || !looks_compressible(inner) {
         return;
     }
     let room = (bytes * 15 / 16).saturating_sub(WRAP_HEADER_BYTES);
-    let mut frame = Vec::with_capacity(room);
+    frame.clear();
+    frame.reserve(room);
     let compressed = COMPRESSOR.with_borrow_mut(|slot| {
         let compressor = match slot {
             Some(compressor) => compressor,
             None => slot.insert(zstd::bulk::Compressor::new(PACKED_LEVEL).ok()?),
         };
-        compressor.compress_to_buffer(inner, &mut frame).ok()
+        compressor.compress_to_buffer(inner, frame).ok()
     });
     let Some(compressed) = compressed.filter(|&size| size > 0 && size <= room) else {
         return;
@@ -957,8 +2685,8 @@ fn inflate(bytes: &[u8], out: &mut Vec<u8>) -> Option<()> {
 }
 
 /// Appends the packed bucket of these lists when it takes at most `PACKED_PERCENT` of `smallest`
-/// bytes, and tells whether it did. Its streams hold the pair count of each seed, the length of
-/// each list, and the values of the lists as differences to the list before (`push_deltas`).
+/// bytes, and tells whether it did.
+#[cfg(test)]
 fn pack_lists(
     seed_pairs: &[u32],
     pair_locations: &[u32],
@@ -966,43 +2694,71 @@ fn pack_lists(
     smallest: usize,
     out: &mut Vec<u8>,
 ) -> bool {
-    let mut stream = Vec::with_capacity(seed_pairs.len() + pair_locations.len() + locations.len());
+    let (mut stream, mut deltas, mut frame) = (Vec::new(), Vec::new(), Vec::new());
+    pack_lists_with(
+        seed_pairs,
+        pair_locations,
+        locations,
+        smallest,
+        out,
+        &mut stream,
+        &mut deltas,
+        &mut frame,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_lists_with(
+    seed_pairs: &[u32],
+    pair_locations: &[u32],
+    locations: &[u32],
+    smallest: usize,
+    out: &mut Vec<u8>,
+    stream: &mut Vec<u8>,
+    deltas: &mut Vec<u32>,
+    frame: &mut Vec<u8>,
+) -> bool {
+    let room = (smallest * PACKED_PERCENT / 100).saturating_sub(PACKED_HEADER_BYTES);
+    if room == 0 {
+        return false;
+    }
+    stream.clear();
+    stream.reserve(seed_pairs.len() + pair_locations.len() + locations.len());
     let mut buffer = [0u8; 5];
     let mut push = |stream: &mut Vec<u8>, value: u32| {
         let used = value.encode_var(&mut buffer);
         stream.extend_from_slice(&buffer[..used]);
     };
     for &count in seed_pairs.iter().chain(pair_locations) {
-        push(&mut stream, count);
+        push(stream, count);
     }
-    let mut deltas = Vec::new();
     let (mut pair, mut at) = (0usize, 0usize);
     for &count in seed_pairs {
         let mut before: Option<&[u32]> = None;
         for &length in &pair_locations[pair..pair + count as usize] {
             let list = &locations[at..at + length as usize];
             deltas.clear();
-            push_deltas(list, before, &mut deltas);
-            for &value in &deltas {
-                push(&mut stream, value);
+            push_deltas(list, before, deltas);
+            for &value in deltas.iter() {
+                push(stream, value);
             }
             (before, at) = (Some(list), at + length as usize);
         }
         pair += count as usize;
     }
-    let room = (smallest * PACKED_PERCENT / 100).saturating_sub(PACKED_HEADER_BYTES);
     let Ok(stream_bytes) = u32::try_from(stream.len()) else {
         return false;
     };
-    let mut packed = Vec::with_capacity(room);
+    frame.clear();
+    frame.reserve(room);
     let compressed = COMPRESSOR.with_borrow_mut(|slot| {
         let compressor = match slot {
             Some(compressor) => compressor,
             None => slot.insert(zstd::bulk::Compressor::new(PACKED_LEVEL).ok()?),
         };
-        compressor.compress_to_buffer(&stream, &mut packed).ok()
+        compressor.compress_to_buffer(stream, frame).ok()
     });
-    let Some(compressed) = compressed.filter(|&bytes| bytes > 0) else {
+    let Some(compressed) = compressed.filter(|&bytes| bytes > 0 && bytes <= room) else {
         return false;
     };
     let pairs = pair_locations.len() as u32;
@@ -1017,7 +2773,7 @@ fn pack_lists(
     for word in words {
         out.extend_from_slice(&word.to_le_bytes());
     }
-    out.extend_from_slice(&packed[..compressed]);
+    out.extend_from_slice(&frame[..compressed]);
     true
 }
 
@@ -1306,27 +3062,18 @@ impl Varints<'_> {
     }
 }
 
-/// Bytes of a locator bucket with this header, flag bits, values and value width.
-fn list_bytes(header: usize, flags: u64, values: usize, shape: (u32, usize, u32)) -> usize {
-    let (width, escapes, escape_bytes) = shape;
-    let bits = flags + values as u64 * u64::from(1 + width);
-    header + escapes * escape_bytes as usize + bits.div_ceil(8) as usize
+/// Bytes of a locator bucket with this fixed header, flag bits, values and value spec.
+fn list_bytes(header: usize, flags: u64, values: usize, spec: ValueSpec) -> usize {
+    let val_bits = spec.bit_len(values as u64).expect("valid value spec");
+    let bits = flags + values as u64 + val_bits;
+    header + spec.header_bytes() + bits.div_ceil(8) as usize
 }
 
-/// Appends the value header word, the escaped values, then the flag streams and values. The last
-/// flag stream ends each run of values; the others hold one count in unary or, for the shares of
-/// a shared bucket (`[0, 1]` counts), one bit per pair.
-fn write_lists(out: &mut Vec<u8>, shape: (u32, usize, u32), values: &[u32], flags: &[&[u32]]) {
-    let (width, escapes, escape_bytes) = shape;
-    out.extend_from_slice(&pack_header(width, escapes, escape_bytes).to_le_bytes());
-    let direct = (1u64 << width) - escapes as u64;
-    if escapes > 0 {
-        for &value in values {
-            if u64::from(value) >= direct {
-                push_le_var(out, value, escape_bytes);
-            }
-        }
-    }
+/// Appends the value spec header, then the flag streams and values. The last flag stream ends
+/// each run of values; the others hold one count in unary or, for the shares of a shared bucket
+/// (`[0, 1]` counts), one bit per pair.
+fn write_lists(out: &mut Vec<u8>, spec: ValueSpec, values: &[u32], flags: &[&[u32]]) {
+    spec.encode(out);
     let mut writer = BitWriter::new(out);
     for (stream, counts) in flags.iter().enumerate() {
         let bits = flags.len() == 3 && stream == 1;
@@ -1339,48 +3086,65 @@ fn write_lists(out: &mut Vec<u8>, shape: (u32, usize, u32), values: &[u32], flag
             }
         }
     }
-    push_codes(&mut writer, values, width, direct);
+    spec.write_into(&mut writer, values);
     writer.finish();
 }
 
 /// The lists a shared bucket stores: one share bit per pair, the length of each stored list,
 /// and their values.
+#[derive(Default)]
 struct SharedLists {
-    mode: Lists,
     shares: Vec<u32>,
     lengths: Vec<u32>,
     values: Vec<u32>,
 }
 
 impl SharedLists {
+    fn held_bytes(&self) -> usize {
+        (self.shares.capacity() + self.lengths.capacity() + self.values.capacity()) * 4
+    }
+
+    #[cfg(test)]
     fn plan(mode: Lists, seed_pairs: &[u32], pair_locations: &[u32], locations: &[u32]) -> Self {
-        let mut plan = Self {
-            mode,
-            shares: Vec::with_capacity(pair_locations.len()),
-            lengths: Vec::new(),
-            values: Vec::new(),
-        };
-        let mut lists: Vec<&[u32]> = Vec::new();
+        let mut plan = Self::default();
+        let mut lists = Vec::new();
+        plan.plan_into(mode, seed_pairs, pair_locations, locations, &mut lists);
+        plan
+    }
+
+    fn plan_into(
+        &mut self,
+        mode: Lists,
+        seed_pairs: &[u32],
+        pair_locations: &[u32],
+        locations: &[u32],
+        lists: &mut Vec<Range<usize>>,
+    ) {
+        self.shares.clear();
+        self.lengths.clear();
+        self.values.clear();
+        self.shares.reserve(pair_locations.len());
         let mut counts: crate::FastMap<&[u32], (u32, usize)> = crate::FastMap::default();
         let (mut pair, mut at) = (0usize, 0usize);
         for &count in seed_pairs {
             lists.clear();
             for &length in &pair_locations[pair..pair + count as usize] {
-                lists.push(&locations[at..at + length as usize]);
-                at += length as usize;
+                let end = at + length as usize;
+                lists.push(at..end);
+                at = end;
             }
             pair += count as usize;
             match mode {
-                Lists::Modal => plan.add_modal(&lists, &mut counts),
+                Lists::Modal => self.add_modal(locations, lists, &mut counts),
                 _ => {
-                    for (index, list) in lists.iter().enumerate() {
-                        let shared = index > 0 && lists[index - 1] == *list;
-                        plan.add(list, shared);
+                    for (index, range) in lists.iter().enumerate() {
+                        let list = &locations[range.clone()];
+                        let shared = index > 0 && &locations[lists[index - 1].clone()] == list;
+                        self.add(list, shared);
                     }
                 }
             }
         }
-        plan
     }
 
     fn add(&mut self, list: &[u32], shared: bool) {
@@ -1394,25 +3158,48 @@ impl SharedLists {
     /// Stores the most common list of a seed first, ties to the earliest, then the others.
     fn add_modal<'a>(
         &mut self,
-        lists: &[&'a [u32]],
+        locations: &'a [u32],
+        lists: &[Range<usize>],
         counts: &mut crate::FastMap<&'a [u32], (u32, usize)>,
     ) {
         let modal = match lists.len() {
-            0..=2 => lists[0],
+            0..=2 => &locations[lists[0].clone()],
+            3..=16 => {
+                // Small seeds avoid hashing overhead via direct slice comparison.
+                let mut best = &locations[lists[0].clone()];
+                let mut best_count = 1u32;
+                for (i, r) in lists.iter().enumerate() {
+                    let cand = &locations[r.clone()];
+                    let mut count = 1u32;
+                    for other in &lists[i + 1..] {
+                        if &locations[other.clone()] == cand {
+                            count += 1;
+                        }
+                    }
+                    if count > best_count {
+                        best = cand;
+                        best_count = count;
+                    }
+                }
+                best
+            }
             _ => {
                 counts.clear();
-                for (index, &list) in lists.iter().enumerate() {
+                for (index, range) in lists.iter().enumerate() {
+                    let list = &locations[range.clone()];
                     counts.entry(list).or_insert((0, index)).0 += 1;
                 }
+                let first = &locations[lists[0].clone()];
                 let (&list, _) = (counts.iter())
                     .max_by_key(|&(_, &(count, first))| (count, std::cmp::Reverse(first)))
-                    .unwrap_or((&lists[0], &(0, 0)));
+                    .unwrap_or((&first, &(0, 0)));
                 list
             }
         };
         self.lengths.push(modal.len() as u32);
         self.values.extend_from_slice(modal);
-        for &list in lists {
+        for range in lists {
+            let list = &locations[range.clone()];
             self.shares.push(u32::from(list == modal));
             if list != modal {
                 self.lengths.push(list.len() as u32);
@@ -1425,17 +3212,12 @@ impl SharedLists {
 /// A decoded view of one locator bucket.
 #[derive(Clone, Debug)]
 pub struct LocatorBucket<'a> {
-    bytes: &'a [u8],
     bits: &'a [u8],
     pairs: u64,
     /// Stored values: of every pair in a raw bucket, of each stored list in a shared one.
     locations: u64,
-    width: u32,
-    escape_bytes: u8,
-    direct: u64,
+    spec: ValueSpec,
     lists: Lists,
-    /// Byte offset of the escaped values.
-    escapes_at: usize,
     /// Bit offsets of the flags that end each list, and of the values.
     ends_at: u64,
     values_at: u64,
@@ -1453,17 +3235,13 @@ pub struct LocatorBucket<'a> {
 }
 
 /// The simple seeds of a layered bucket: a flag per seed, set for a simple one, and the bins of
-/// the simple seeds, in seed order at one width.
+/// the simple seeds, in seed order.
 #[derive(Clone, Copy, Debug)]
 struct Layer<'a> {
-    bytes: &'a [u8],
     bits: &'a [u8],
     seeds: u32,
-    width: u32,
-    escape_bytes: u8,
-    direct: u64,
-    /// Byte offset of the escaped bins.
-    escapes_at: usize,
+    simple: u64,
+    spec: ValueSpec,
     /// The posting ids of the other seeds, in a layered bucket that has them.
     named: Option<Named>,
 }
@@ -1489,7 +3267,7 @@ impl NamedPosting<'_> {
 }
 
 /// The posting ids of the other seeds of a layered bucket: a flag per other seed, set when it
-/// names a posting, then the ids at one width, all in the bits of the layer.
+/// names a posting, then the ids in the bits of the layer.
 #[derive(Clone, Copy, Debug)]
 struct Named {
     /// The seeds that name a posting.
@@ -1497,11 +3275,7 @@ struct Named {
     /// Bit offsets of the flags and of the ids.
     flags_at: u64,
     ids_at: u64,
-    width: u32,
-    escape_bytes: u8,
-    direct: u64,
-    /// Byte offset of the escaped ids.
-    escapes_at: usize,
+    spec: ValueSpec,
 }
 
 /// Where a seed of a layered bucket lies: at an index among the simple seeds, at an index among
@@ -1522,16 +3296,16 @@ impl Layer<'_> {
         if place >= self.seeds {
             return None;
         }
-        let simple = count_ones(self.bits, 0, u64::from(place));
-        if self.is_simple(place) {
+        let (is_simple, simple) = bit_and_rank(self.bits, 0, u64::from(place));
+        if is_simple {
             return Some(Layered::Simple(simple));
         }
         let other = u64::from(place) - simple;
         let Some(named) = &self.named else {
             return Some(Layered::Other(other as u32));
         };
-        let before = count_ones(self.bits, named.flags_at, other);
-        Some(match read_bits(self.bits, named.flags_at + other, 1) == 1 {
+        let (is_named, before) = bit_and_rank(self.bits, named.flags_at, other);
+        Some(match is_named {
             true => Layered::Named(before),
             false => Layered::Other((other - before) as u32),
         })
@@ -1542,38 +3316,128 @@ impl Layer<'_> {
         let Some(named) = &self.named else {
             return NO_POSTING;
         };
-        let bit = named.ids_at + index * u64::from(named.width);
-        let value = read_masked(self.bits, bit, mask_bits(named.width));
-        let escapes = named.escapes_at;
-        decoded_value(self.bytes, escapes, value, named.direct, named.escape_bytes)
+        named.spec.get(self.bits, named.ids_at, named.count, index)
     }
 
-    /// Visits the simple seeds from the place `cursor.0` on, the simple seeds before it being
-    /// `cursor.1`, up to the next other seed, and gives its place; `None` after the last seed.
+    /// Visits the simple seeds from `place` on using `values`, up to the next other seed, and
+    /// gives its place; `None` after the last seed.
     fn pass(
         &self,
-        cursor: &mut (u32, u64),
+        place: &mut u32,
+        values: &mut ValueCursor,
         visit: &mut impl FnMut(u32, u32, u32) -> Result<(), IndexError>,
     ) -> Result<Option<u32>, IndexError> {
-        while cursor.0 < self.seeds {
-            let place = cursor.0;
-            cursor.0 += 1;
-            if !self.is_simple(place) {
-                return Ok(Some(place));
+        let mut word_idx = u32::MAX;
+        let mut word = 0u64;
+        while *place < self.seeds {
+            let at = *place;
+            *place += 1;
+            let idx = at >> 6;
+            if word_idx != idx {
+                word_idx = idx;
+                word = read_word_padded(self.bits, (idx as usize) * 8);
             }
-            visit(place, 0, self.value(cursor.1))?;
-            cursor.1 += 1;
+            if (word >> (at & 63)) & 1 == 0 {
+                return Ok(Some(at));
+            }
+            visit(at, 0, values.next(self.bits))?;
         }
         Ok(None)
+    }
+
+    fn value_cursor(&self, at: u64) -> ValueCursor {
+        ValueCursor::new(self.spec, self.bits, u64::from(self.seeds), self.simple, at)
+    }
+
+    fn id_cursor(&self, at: u64) -> Option<ValueCursor> {
+        let named = self.named.as_ref()?;
+        Some(ValueCursor::new(
+            named.spec,
+            self.bits,
+            named.ids_at,
+            named.count,
+            at,
+        ))
+    }
+
+    /// Decodes only the optional `Named` layer header without decoding or unpacking inner lists.
+    fn decode_named_only(bytes: &[u8]) -> Result<Option<Layer<'_>>, IndexError> {
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let damaged = || IndexError::format("seeds locator bucket");
+        let first = u32_at(bytes, 0).ok_or_else(damaged)?;
+        if first & (SHARED_FLAG | LAYER_FLAG | REFS_FLAG) != (LAYER_FLAG | REFS_FLAG) {
+            return Ok(None);
+        }
+        let seeds = first & !(LAYER_FLAG | REFS_FLAG);
+        if seeds == 0 {
+            return Err(damaged());
+        }
+        let (spec, spec_len) = ValueSpec::decode(bytes, LAYER_HEADER_BYTES).ok_or_else(damaged)?;
+        let (id_spec, id_len) =
+            ValueSpec::decode(bytes, LAYER_HEADER_BYTES + spec_len).ok_or_else(damaged)?;
+        let start = (LAYER_HEADER_BYTES + spec_len + id_len) as u64;
+        if start + u64::from(seeds).div_ceil(8) > bytes.len() as u64 {
+            return Err(damaged());
+        }
+        let bits = &bytes[start as usize..];
+        let simple = count_ones(bits, 0, u64::from(seeds));
+        let simple_bits = spec.bit_len(simple).ok_or_else(damaged)?;
+        let others = u64::from(seeds) - simple;
+        let flags_at = u64::from(seeds) + simple_bits;
+        if (flags_at + others).div_ceil(8) > bits.len() as u64 {
+            return Err(damaged());
+        }
+        let count = count_ones(bits, flags_at, others);
+        if count == 0 {
+            return Err(damaged());
+        }
+        let id_bits = id_spec.bit_len(count).ok_or_else(damaged)?;
+        let end = start + (flags_at + others + id_bits).div_ceil(8);
+        if end > bytes.len() as u64 {
+            return Err(damaged());
+        }
+        Ok(Some(Layer {
+            bits,
+            seeds,
+            simple,
+            spec,
+            named: Some(Named {
+                count,
+                flags_at,
+                ids_at: flags_at + others,
+                spec: id_spec,
+            }),
+        }))
     }
 
     /// The bin of the simple seed at `index` among the simple seeds.
     #[inline(always)]
     fn value(&self, index: u64) -> u32 {
-        let bit = u64::from(self.seeds) + index * u64::from(self.width);
-        let value = read_masked(self.bits, bit, mask_bits(self.width));
-        let header = self.escapes_at;
-        decoded_value(self.bytes, header, value, self.direct, self.escape_bytes)
+        self.spec
+            .get(self.bits, u64::from(self.seeds), self.simple, index)
+    }
+}
+
+/// Unwrapped locator bucket bytes ready for a single final decode without re-inflating zstd or
+/// re-scanning packed varints.
+pub(crate) struct PreparedBucket {
+    plain: Vec<u8>,
+}
+
+impl PreparedBucket {
+    /// Decodes the already-unwrapped bucket once with `source`.
+    pub(crate) fn decode_with<'a>(
+        &'a self,
+        source: Option<&'a dyn PostingSource>,
+    ) -> Result<LocatorBucket<'a>, IndexError> {
+        Ok(LocatorBucket::decode(&self.plain)?.with_source(source))
+    }
+
+    /// Releases the unwrapped bucket buffer once visited.
+    pub(crate) fn release(&mut self) {
+        self.plain = Vec::new();
     }
 }
 
@@ -1637,21 +3501,56 @@ impl<'a> LocatorBucket<'a> {
         visit(LocatorBucket::decode(&spare.stream)?.with_source(source))
     }
 
+    /// Unwraps `bytes` once (if wrapped), reads only the optional `Named` layer header to collect
+    /// requested posting ids into `ids` (skipping inner packed decode), and returns the unwrapped
+    /// buffer for a single later decode.
+    pub(crate) fn prepare_named(
+        bytes: &[u8],
+        places: Option<&[(u32, u32)]>,
+        bucket_id: u32,
+        ids: &mut Vec<u32>,
+    ) -> Result<PreparedBucket, IndexError> {
+        let plain = if is_wrapped(bytes) {
+            let mut inflated = Vec::new();
+            inflate(bytes, &mut inflated)
+                .ok_or_else(|| IndexError::format("seeds locator bucket"))?;
+            inflated
+        } else {
+            bytes.to_vec()
+        };
+        if let Some(layer) = Layer::decode_named_only(&plain)? {
+            match places {
+                None => {
+                    if let Some(named) = &layer.named {
+                        let mut id_cur = layer.id_cursor(0).expect("named cursor");
+                        for _ in 0..named.count {
+                            ids.push(id_cur.next(layer.bits));
+                        }
+                    }
+                }
+                Some(places) => {
+                    let from = places.partition_point(|&(wanted, _)| wanted < bucket_id);
+                    let wanted = places[from..]
+                        .iter()
+                        .take_while(|&&(of, _)| of == bucket_id);
+                    for &(_, place) in wanted {
+                        if let Some(Layered::Named(index)) = layer.locate(place) {
+                            ids.push(layer.id(index));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(PreparedBucket { plain })
+    }
+
     /// Appends the posting ids that the seeds of this bucket name, in seed order.
+    #[cfg(test)]
     pub(crate) fn named_ids(&self, ids: &mut Vec<u32>) {
         if let Some(layer) = &self.layer
             && let Some(named) = &layer.named
         {
             ids.extend((0..named.count).map(|index| layer.id(index)));
-        }
-    }
-
-    /// The posting id that the seed at `place` names, when it names one.
-    pub(crate) fn named_id(&self, place: u32) -> Option<u32> {
-        let layer = self.layer.as_ref()?;
-        match layer.locate(place)? {
-            Layered::Named(index) => Some(layer.id(index)),
-            _ => None,
         }
     }
 
@@ -1678,15 +3577,11 @@ impl<'a> LocatorBucket<'a> {
     pub(crate) fn decode(bytes: &'a [u8]) -> Result<Self, IndexError> {
         if bytes.is_empty() {
             return Ok(Self {
-                bytes,
                 bits: bytes,
                 pairs: 0,
                 locations: 0,
-                width: 0,
-                escape_bytes: 1,
-                direct: 0,
+                spec: ValueSpec::default(),
                 lists: Lists::Raw,
-                escapes_at: LOCATOR_HEADER_BYTES,
                 ends_at: 0,
                 values_at: 0,
                 packed: PackedLists::default(),
@@ -1710,34 +3605,25 @@ impl<'a> LocatorBucket<'a> {
     fn layered(bytes: &'a [u8], word: u32) -> Result<Self, IndexError> {
         let damaged = || IndexError::format("seeds locator bucket");
         let (seeds, refs) = (word & !REFS_FLAG, word & REFS_FLAG != 0);
-        let header = if refs {
-            REFS_HEADER_BYTES
+        if seeds == 0 {
+            return Err(damaged());
+        }
+        let (spec, spec_len) = ValueSpec::decode(bytes, LAYER_HEADER_BYTES).ok_or_else(damaged)?;
+        let (id_spec, id_len) = if refs {
+            ValueSpec::decode(bytes, LAYER_HEADER_BYTES + spec_len).ok_or_else(damaged)?
         } else {
-            LAYER_HEADER_BYTES
+            (ValueSpec::default(), 0)
         };
-        let shape = |at: usize| u32_at(bytes, at).map(unpack_header).ok_or_else(damaged);
-        let (width, escapes, escape_bytes) = shape(4)?;
-        let ids = if refs { shape(8)? } else { (0, 0, 1) };
-        let sound = |(width, escapes, escape_bytes): (u32, u32, u32)| {
-            width <= 32
-                && u64::from(escapes) <= (1u64 << width)
-                && (escapes > 0 || escape_bytes == 1)
-        };
-        let table = u64::from(escape_bytes) * u64::from(escapes);
-        let id_table = u64::from(ids.2) * u64::from(ids.1);
-        let start = header as u64 + table + id_table;
+        let start = (LAYER_HEADER_BYTES + spec_len + id_len) as u64;
         let flags_end = start + u64::from(seeds).div_ceil(8);
-        if seeds == 0
-            || !sound((width, escapes, escape_bytes))
-            || !sound(ids)
-            || flags_end > bytes.len() as u64
-        {
+        if flags_end > bytes.len() as u64 {
             return Err(damaged());
         }
         let bits = &bytes[start as usize..];
         let simple = count_ones(bits, 0, u64::from(seeds));
+        let simple_bits = spec.bit_len(simple).ok_or_else(damaged)?;
         let others = u64::from(seeds) - simple;
-        let mut end = u64::from(seeds) + simple * u64::from(width);
+        let mut end = u64::from(seeds) + simple_bits;
         let mut named = None;
         let mut plain_others = others;
         if refs {
@@ -1746,19 +3632,17 @@ impl<'a> LocatorBucket<'a> {
                 return Err(damaged());
             }
             let count = count_ones(bits, flags_at, others);
-            if count == 0 || u64::from(ids.1) > count {
+            if count == 0 {
                 return Err(damaged());
             }
+            let id_bits = id_spec.bit_len(count).ok_or_else(damaged)?;
             plain_others = others - count;
-            end = flags_at + others + count * u64::from(ids.0);
+            end = flags_at + others + id_bits;
             named = Some(Named {
                 count,
                 flags_at,
                 ids_at: flags_at + others,
-                width: ids.0,
-                escape_bytes: ids.2 as u8,
-                direct: (1u64 << ids.0) - u64::from(ids.1),
-                escapes_at: header + table as usize,
+                spec: id_spec,
             });
         }
         let end = start + end.div_ceil(8);
@@ -1775,17 +3659,14 @@ impl<'a> LocatorBucket<'a> {
             }
         };
         // Only a whole walk counts the other seeds; lookups check their own places.
-        if (others == 0) != inner.is_empty() || escapes as u64 > simple {
+        if (others == 0) != inner.is_empty() {
             return Err(damaged());
         }
         bucket.layer = Some(Layer {
-            bytes,
             bits,
             seeds,
-            width,
-            escape_bytes: escape_bytes as u8,
-            direct: (1u64 << width) - u64::from(escapes),
-            escapes_at: header,
+            simple,
+            spec,
             named,
         });
         if refs {
@@ -1813,38 +3694,30 @@ impl<'a> LocatorBucket<'a> {
             Lists::Raw => pairs,
             _ => u64::from(u32_at(bytes, 4).ok_or_else(damaged)?),
         };
-        let locations = u64::from(u32_at(bytes, header - 8).ok_or_else(damaged)?);
-        let packed = u32_at(bytes, header - 4).ok_or_else(damaged)?;
-        let (width, escapes, escape_bytes) = unpack_header(packed);
+        let locations = u64::from(u32_at(bytes, header - 4).ok_or_else(damaged)?);
+        let (spec, spec_len) = ValueSpec::decode(bytes, header).ok_or_else(damaged)?;
+        let val_bits = spec.bit_len(locations).ok_or_else(damaged)?;
         let ends_at = if lists == Lists::Raw {
             pairs
         } else {
             2 * pairs
         };
-        let bits = ends_at + locations * (1 + u64::from(width));
-        let escape_table_bytes = u64::from(escape_bytes) * u64::from(escapes);
-        let expected = header as u64 + escape_table_bytes + bits.div_ceil(8);
-        if width > 32
-            || u64::from(escapes) > (1u64 << width)
-            || (escapes == 0 && escape_bytes != 1)
-            || stored > pairs
+        let bits = ends_at + locations + val_bits;
+        let bits_start = header + spec_len;
+        let expected = bits_start as u64 + bits.div_ceil(8);
+        if stored > pairs
             || stored > locations
-            || pairs > locations && lists == Lists::Raw
+            || (pairs > locations && lists == Lists::Raw)
             || expected != bytes.len() as u64
         {
             return Err(damaged());
         }
-        let bits_start = header + escape_table_bytes as usize;
         Ok(Self {
-            bytes,
             bits: &bytes[bits_start..],
             pairs,
             locations,
-            width,
-            escape_bytes: escape_bytes as u8,
-            direct: (1u64 << width) - u64::from(escapes),
+            spec,
             lists,
-            escapes_at: header,
             ends_at,
             values_at: ends_at + locations,
             packed: PackedLists::default(),
@@ -1874,15 +3747,11 @@ impl<'a> LocatorBucket<'a> {
         let packed =
             PackedLists::unpack(compressed, stream, (seeds, pairs, values)).ok_or_else(damaged)?;
         Ok(Self {
-            bytes,
             bits: &[],
             pairs: pairs as u64,
             locations: values as u64,
-            width: 0,
-            escape_bytes: 1,
-            direct: 0,
+            spec: ValueSpec::default(),
             lists: Lists::Packed,
-            escapes_at: PACKED_HEADER_BYTES,
             ends_at: 0,
             values_at: 0,
             packed,
@@ -1918,15 +3787,8 @@ impl<'a> LocatorBucket<'a> {
     /// The stored value at `index`.
     #[inline]
     fn stored_at(&self, index: u64) -> u32 {
-        let bit = self.values_at + index * u64::from(self.width);
-        let value = read_bits(self.bits, bit, self.width);
-        decoded_value(
-            self.bytes,
-            self.escapes_at,
-            value,
-            self.direct,
-            self.escape_bytes,
-        )
+        self.spec
+            .get(self.bits, self.values_at, self.locations, index)
     }
 
     /// Appends the seed location values of the seed at `place` in the entry at `rank` of its
@@ -1953,9 +3815,9 @@ impl<'a> LocatorBucket<'a> {
         if self.lists != Lists::Raw {
             // A sequential walk, apart from the cursor that `location_ranges` uses.
             let mut found = false;
-            self.walk(self.seek(None, 0)?, None, |at, at_rank, range, _| {
+            self.walk(self.seek(None, 0)?, None, |at, at_rank, values, _| {
                 if (at, at_rank) == (place, rank) {
-                    out.extend(range.map(|index| self.location_at(index)));
+                    out.extend_from_slice(values);
                     found = true;
                 }
                 Ok(())
@@ -2168,7 +4030,8 @@ impl<'a> LocatorBucket<'a> {
             return self.each_named(layer, visit);
         }
         let damaged = || IndexError::format("seeds locator bucket");
-        let mut cursor = (0u32, 0u64);
+        let mut next_place = 0u32;
+        let mut simple = layer.value_cursor(0);
         // The other seed visited last and its place.
         let mut current: Option<(u32, u32)> = None;
         self.each_value(|other, rank, value| {
@@ -2178,14 +4041,16 @@ impl<'a> LocatorBucket<'a> {
                     if other != current.map_or(0, |(at, _)| at + 1) {
                         return Err(damaged());
                     }
-                    let place = layer.pass(&mut cursor, &mut visit)?.ok_or_else(damaged)?;
+                    let place = layer
+                        .pass(&mut next_place, &mut simple, &mut visit)?
+                        .ok_or_else(damaged)?;
                     current = Some((other, place));
                     place
                 }
             };
             visit(place, rank, value)
         })?;
-        match layer.pass(&mut cursor, &mut visit)? {
+        match layer.pass(&mut next_place, &mut simple, &mut visit)? {
             Some(_) => Err(damaged()),
             None => Ok(()),
         }
@@ -2199,6 +4064,8 @@ impl<'a> LocatorBucket<'a> {
     ) -> Result<(), IndexError> {
         let damaged = || IndexError::format("seeds locator bucket");
         let mut cursor = PassCursor::default();
+        let mut simple = layer.value_cursor(0);
+        let mut id_cur = layer.id_cursor(0).ok_or_else(damaged)?;
         // The plain seed visited last and its place.
         let mut current: Option<(u32, u32)> = None;
         self.each_value(|plain, rank, value| {
@@ -2208,15 +4075,20 @@ impl<'a> LocatorBucket<'a> {
                     if plain != current.map_or(0, |(at, _)| at + 1) {
                         return Err(damaged());
                     }
-                    let place =
-                        (self.pass_named(layer, &mut cursor, &mut visit)?).ok_or_else(damaged)?;
+                    let place = (self.pass_named(
+                        layer,
+                        &mut cursor,
+                        (&mut simple, &mut id_cur),
+                        &mut visit,
+                    )?)
+                    .ok_or_else(damaged)?;
                     current = Some((plain, place));
                     place
                 }
             };
             visit(place, rank, value)
         })?;
-        match self.pass_named(layer, &mut cursor, &mut visit)? {
+        match self.pass_named(layer, &mut cursor, (&mut simple, &mut id_cur), &mut visit)? {
             Some(_) => Err(damaged()),
             None => Ok(()),
         }
@@ -2228,6 +4100,7 @@ impl<'a> LocatorBucket<'a> {
         &self,
         layer: &Layer<'_>,
         cursor: &mut PassCursor,
+        (simple, id_cur): (&mut ValueCursor, &mut ValueCursor),
         visit: &mut impl FnMut(u32, u32, u32) -> Result<(), IndexError>,
     ) -> Result<Option<u32>, IndexError> {
         let damaged = || IndexError::format("seeds locator bucket");
@@ -2236,7 +4109,7 @@ impl<'a> LocatorBucket<'a> {
             let place = cursor.place;
             cursor.place += 1;
             if layer.is_simple(place) {
-                visit(place, 0, layer.value(cursor.simple))?;
+                visit(place, 0, simple.next(layer.bits))?;
                 cursor.simple += 1;
                 continue;
             }
@@ -2245,7 +4118,7 @@ impl<'a> LocatorBucket<'a> {
             if read_bits(layer.bits, named.flags_at + other, 1) == 0 {
                 return Ok(Some(place));
             }
-            self.resolve(layer.id(cursor.named))?;
+            self.resolve(id_cur.next(layer.bits))?;
             cursor.named += 1;
             let named = self.named.borrow();
             let posting = named.posting();
@@ -2317,20 +4190,20 @@ impl<'a> LocatorBucket<'a> {
             &mut offsets,
             &mut values,
         )?;
+        let mut simple_cur = layer.value_cursor(cursor.simple);
+        let mut id_cur = layer.id_cursor(cursor.named).ok_or_else(missing)?;
         let (mut seed, mut pair, mut value) = (0usize, 0usize, 0usize);
         for place in place_start..place_end {
             if layer.is_simple(place) {
-                out_values.push(layer.value(cursor.simple));
+                out_values.push(simple_cur.next(layer.bits));
                 out_pair_offsets.push(out_values.len());
                 out_seed_pairs.push(1);
-                cursor.simple += 1;
                 continue;
             }
             let other = cursor.others;
             cursor.others += 1;
             if read_bits(layer.bits, named.flags_at + other, 1) == 1 {
-                let id = layer.id(cursor.named);
-                cursor.named += 1;
+                let id = id_cur.next(layer.bits);
                 out_seed_pairs.push(self.push_named(id, out_pair_offsets, out_values)?);
                 continue;
             }
@@ -2451,17 +4324,18 @@ impl<'a> LocatorBucket<'a> {
             return Ok(());
         }
         if self.lists != Lists::Raw && self.pairs > 0 {
-            return self.walk(self.seek(None, 0)?, None, |place, rank, range, _| {
-                for index in range {
-                    visit(place, rank, self.location_at(index))?;
+            return self.walk(self.seek(None, 0)?, None, |place, rank, values, _| {
+                for &value in values {
+                    visit(place, rank, value)?;
                 }
                 Ok(())
             });
         }
         let (mut place, mut rank) = (0u32, 0u32);
         let mut pair = 0u64;
+        let mut cursor = ValueCursor::new(self.spec, self.bits, self.values_at, self.locations, 0);
         for index in 0..self.locations {
-            let value = self.location_at(index);
+            let value = cursor.next(self.bits);
             visit(place, rank, value)?;
             if read_bits(self.bits, self.pairs + index, 1) == 1 {
                 if read_bits(self.bits, pair, 1) == 1 {
@@ -2527,7 +4401,8 @@ impl<'a> LocatorBucket<'a> {
             out_pair_offsets.len(),
             out_values.len(),
         );
-        let (mut place, mut simple) = (place_end, last);
+        let mut place = place_end;
+        let mut simple_cur = layer.value_cursor(last);
         let mut flags = (u64::MAX, 0u64);
         let mut is_simple = |place: u32| {
             let word = u64::from(place) / 64;
@@ -2539,10 +4414,10 @@ impl<'a> LocatorBucket<'a> {
         while shift > 0 && place > place_start {
             place -= 1;
             if is_simple(place) {
-                (simple, shift) = (simple - 1, shift - 1);
+                shift -= 1;
                 write = (write.0 - 1, write.1 - 1, write.2 - 1);
                 out_seed_pairs[write.0] = 1;
-                out_values[write.2] = layer.value(simple);
+                out_values[write.2] = simple_cur.prev(layer.bits);
                 out_pair_offsets[write.1] = write.2 + 1;
                 continue;
             }
@@ -2603,8 +4478,8 @@ impl<'a> LocatorBucket<'a> {
         if self.lists != Lists::Raw {
             let seed = self.seek(None, place_start)?;
             let mut pairs_in_seed = 0u32;
-            return self.walk(seed, Some(place_end), |_, _, range, seed_end| {
-                out_values.extend(range.map(|index| self.location_at(index)));
+            return self.walk(seed, Some(place_end), |_, _, values, seed_end| {
+                out_values.extend_from_slice(values);
                 out_pair_offsets.push(out_values.len());
                 pairs_in_seed += 1;
                 if seed_end {
@@ -2627,12 +4502,15 @@ impl<'a> LocatorBucket<'a> {
             }
         };
         let mut pair = first_pair;
-        let width = u64::from(self.width);
-        let width_mask = mask_bits(self.width);
-        let direct = self.direct;
         let mut flag_bit = self.pairs + first_location;
         let flags_end = self.pairs + self.locations;
-        let mut value_bit = flags_end + first_location * width;
+        let mut cursor = ValueCursor::new(
+            self.spec,
+            self.bits,
+            self.values_at,
+            self.locations,
+            first_location,
+        );
         for _ in place_start..place_end {
             let mut pairs_in_seed = 0u32;
             loop {
@@ -2644,15 +4522,7 @@ impl<'a> LocatorBucket<'a> {
                     if flag_bit >= flags_end {
                         return Err(missing());
                     }
-                    let value = read_masked(self.bits, value_bit, width_mask);
-                    value_bit += width;
-                    out_values.push(decoded_value(
-                        self.bytes,
-                        self.escapes_at,
-                        value,
-                        direct,
-                        self.escape_bytes,
-                    ));
+                    out_values.push(cursor.next(self.bits));
                     let end_pair = read_bits(self.bits, flag_bit, 1) == 1;
                     flag_bit += 1;
                     if end_pair {
@@ -2974,17 +4844,21 @@ impl<'a> LocatorBucket<'a> {
     }
 
     /// Calls `visit(place, rank, values, seed end)` for each pair of a shared bucket in order,
-    /// from `start` until the seed at `end` or the last pair.
+    /// decoding fresh lists sequentially with a `ValueCursor`.
     fn walk(
         &self,
         start: SeedLists,
         end: Option<u32>,
-        mut visit: impl FnMut(u32, u32, Range<u64>, bool) -> Result<(), IndexError>,
+        mut visit: impl FnMut(u32, u32, &[u32], bool) -> Result<(), IndexError>,
     ) -> Result<(), IndexError> {
         let damaged = || IndexError::format("seeds locator bucket");
         let (mut place, mut rank, mut value) = (start.place, 0u32, start.value);
-        let mut last: Option<Range<u64>> = None;
-        let mut modal: Option<Range<u64>> = None;
+        let mut cursor =
+            ValueCursor::new(self.spec, self.bits, self.values_at, self.locations, value);
+        let mut last = Vec::new();
+        let mut modal = Vec::new();
+        let mut has_last = false;
+        let mut has_modal = false;
         for pair in start.first_pair..self.pairs {
             if end.is_some_and(|end| place >= end) {
                 return Ok(());
@@ -2992,25 +4866,45 @@ impl<'a> LocatorBucket<'a> {
             let shared = self.is_shared(pair);
             if self.lists == Lists::Modal && rank == 0 {
                 let list = self.list_at(value)?;
+                modal.clear();
+                for _ in list.clone() {
+                    modal.push(cursor.next(self.bits));
+                }
                 value = list.end;
-                modal = Some(list);
+                has_modal = true;
             }
-            let range = match (self.lists, shared) {
-                (Lists::Modal, true) => modal.clone().ok_or_else(damaged)?,
-                (_, true) => last.clone().ok_or_else(damaged)?,
+            let values: &[u32] = match (self.lists, shared) {
+                (Lists::Modal, true) => {
+                    if !has_modal {
+                        return Err(damaged());
+                    }
+                    &modal
+                }
+                (_, true) => {
+                    if !has_last {
+                        return Err(damaged());
+                    }
+                    &last
+                }
                 (_, false) => {
                     let list = self.list_at(value)?;
+                    last.clear();
+                    for _ in list.clone() {
+                        last.push(cursor.next(self.bits));
+                    }
                     value = list.end;
-                    list
+                    has_last = true;
+                    &last
                 }
             };
             let seed_end = read_bits(self.bits, pair, 1) == 1;
-            last = (!seed_end).then(|| range.clone());
-            visit(place, rank, range, seed_end)?;
-            (place, rank) = match seed_end {
-                true => (place + 1, 0),
-                false => (place, rank + 1),
-            };
+            visit(place, rank, values, seed_end)?;
+            if seed_end {
+                has_last = false;
+                (place, rank) = (place + 1, 0);
+            } else {
+                rank += 1;
+            }
         }
         match end {
             Some(end) if place < end => Err(damaged()),
@@ -3041,25 +4935,60 @@ where
     }
 }
 
-/// Set bits among the `count` bits from bit `start`: an unaligned head, then whole words.
+/// Returns `(bit_at_index, ones_before_index)` for a bitset starting at `start`.
+#[inline(always)]
+fn bit_and_rank(bits: &[u8], start: u64, index: u64) -> (bool, u64) {
+    let is_set = read_bits(bits, start + index, 1) != 0;
+    let rank = count_ones(bits, start, index);
+    (is_set, rank)
+}
+
+/// Set bits among the `count` bits from bit `start`.
+#[inline(always)]
 fn count_ones(bits: &[u8], start: u64, count: u64) -> u64 {
+    if count == 0 {
+        return 0;
+    }
+    let shift = (start % 8) as u32;
+    let first = u64::from(64 - shift);
+    if count <= first {
+        let word = read_word_padded(bits, (start / 8) as usize) >> shift;
+        return u64::from((word & mask_bits(count as u32)).count_ones());
+    }
+    count_ones_long(bits, start, count)
+}
+
+#[inline(always)]
+fn count_ones_body(bits: &[u8], start: u64, count: u64) -> u64 {
     let head = count.min((8 - start % 8) % 8);
     let mut ones = u64::from(read_masked(bits, start, mask_bits(head as u32)).count_ones());
-    let (mut at, mut left) = (((start + head) / 8) as usize, count - head);
-    let whole = (left / 64) as usize;
-    if let Some(words) = bits.get(at..at + 8 * whole) {
-        let (chunks, _) = words.as_chunks::<8>();
-        ones += (chunks.iter())
-            .map(|&chunk| u64::from(u64::from_le_bytes(chunk).count_ones()))
-            .sum::<u64>();
-        (at, left) = (at + 8 * whole, left - 64 * whole as u64);
+    let mut at = ((start + head) / 8) as usize;
+    let mut left = count - head;
+    while left >= 64 {
+        ones += u64::from(read_word_padded(bits, at).count_ones());
+        at += 8;
+        left -= 64;
     }
-    while left > 0 {
-        let width = left.min(64) as u32;
-        ones += u64::from((read_word_padded(bits, at) & mask_bits(width)).count_ones());
-        (at, left) = (at + 8, left - u64::from(width));
+    if left > 0 {
+        ones += u64::from((read_word_padded(bits, at) & mask_bits(left as u32)).count_ones());
     }
     ones
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
+#[target_feature(enable = "popcnt")]
+fn count_ones_popcnt(bits: &[u8], start: u64, count: u64) -> u64 {
+    count_ones_body(bits, start, count)
+}
+
+#[inline]
+fn count_ones_long(bits: &[u8], start: u64, count: u64) -> u64 {
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "popcnt")))]
+    if std::arch::is_x86_feature_detected!("popcnt") {
+        // SAFETY: guarded by runtime x86 `popcnt` detection.
+        return unsafe { count_ones_popcnt(bits, start, count) };
+    }
+    count_ones_body(bits, start, count)
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
@@ -3431,27 +5360,30 @@ mod tests {
 
     fn choose_width_naive(ids: &[u32]) -> (u32, usize, u32) {
         if ids.is_empty() {
-            return (0, 0, 1);
+            return (0, 0, 0);
         }
         let mut sorted = ids.to_vec();
         sorted.sort_unstable();
         let count = sorted.len();
         let max_u32 = sorted[count - 1];
         let max = u64::from(max_u32);
-        let escape_bytes = bytes_for_value(max_u32);
-        let escape_bits = u64::from(escape_bytes) * 8;
-        let mut best = (bits_needed(max), 0, 1u32);
-        let mut best_cost = count as u64 * u64::from(best.0);
-        for width in 0..best.0 {
+        let full = bits_needed(max);
+        let mut best = (full, 0, 0u32);
+        let mut best_cost = count as u64 * u64::from(full);
+        for width in 0..full {
             let slots = 1u64 << width;
-            for escapes in 0..=count.min(MAX_ESCAPES) {
-                let cost = count as u64 * u64::from(width) + escape_bits * escapes as u64;
-                if cost >= best_cost || escapes as u64 > slots {
+            for escapes in 1..=count.min(MAX_ESCAPES) {
+                if escapes as u64 > slots {
                     break;
                 }
                 let direct = slots - escapes as u64;
+                let esc_bits = bits_needed(max - direct);
+                let cost = count as u64 * u64::from(width) + u64::from(esc_bits) * escapes as u64;
+                if cost >= best_cost {
+                    break;
+                }
                 if escapes == count || u64::from(sorted[count - 1 - escapes]) < direct {
-                    (best, best_cost) = ((width, escapes, escape_bytes), cost);
+                    (best, best_cost) = ((width, escapes, esc_bits), cost);
                     break;
                 }
             }
@@ -3540,22 +5472,25 @@ mod tests {
     #[test]
     fn escapes_round_trip() {
         let boundaries: &[(u32, u32)] = &[
-            (255, 1),
-            (256, 2),
-            (65_535, 2),
-            (65_536, 3),
-            (0x00ff_ffff, 3),
-            (0x0100_0000, 4),
-            (u32::MAX, 4),
+            (255, 8),
+            (256, 9),
+            (65_535, 16),
+            (65_536, 17),
+            (0x00ff_ffff, 24),
+            (0x0100_0000, 25),
+            (u32::MAX, 32),
         ];
-        for &(outlier, expected_escape_bytes) in boundaries {
-            // 64 zeros plus 2 outliers force compact escapes at `expected_escape_bytes`.
+        for &(outlier, expected_bits) in boundaries {
+            // 64 zeros plus 2 outliers force compact bit-packed escapes or 2-class encoding.
             let mut ids = vec![0u32; 64];
             ids[11] = outlier;
             ids[53] = outlier.saturating_sub(1).max(16);
-            let (width, escapes, escape_bytes) = choose_width_in(&mut ids.clone());
+            let (width, escapes, esc_bits) = choose_width_in(&mut ids.clone());
             assert!(escapes >= 1, "outlier={outlier}");
-            assert_eq!(escape_bytes, expected_escape_bytes, "outlier={outlier}");
+            assert!(
+                esc_bits <= expected_bits && esc_bits >= expected_bits.saturating_sub(1),
+                "outlier={outlier} esc_bits={esc_bits}"
+            );
             assert!(width <= 8);
 
             // SketchBucket round-trip & header inspection.
@@ -3566,16 +5501,18 @@ mod tests {
                 .collect();
             let mut sbytes = Vec::new();
             encode_sketch_bucket(&seeds, 20, &mut sbytes, &mut Vec::new());
-            let packed = u32_at(&sbytes, 4).unwrap();
-            let (dec_w, dec_e, dec_eb) = unpack_header(packed);
-            assert_eq!(
-                (dec_w, dec_e as usize, dec_eb),
-                (width, escapes, escape_bytes)
-            );
+            let (spec, _) = ValueSpec::decode(&sbytes, SKETCH_HEADER_BYTES).unwrap();
+            assert_eq!(spec, plan_values(&mut ids.clone()));
             let sbucket = SketchBucket::decode(&sbytes, 20).unwrap();
             for (place, &(check, id)) in seeds.iter().enumerate() {
                 assert_eq!(sbucket.find(check), Some((place as u32, id)));
                 assert_eq!(sbucket.color_set(place as u32), id);
+            }
+            let mut walked = Vec::new();
+            sbucket.for_each_seed(|p, c, id| walked.push((p, c, id)));
+            assert_eq!(walked.len(), seeds.len());
+            for (p, &(c, id)) in seeds.iter().enumerate() {
+                assert_eq!(walked[p], (p as u32, c, id));
             }
 
             // LocatorBucket round-trip & header inspection.
@@ -3592,9 +5529,8 @@ mod tests {
             );
             // Every seed is simple, so the bucket is layered.
             assert_eq!(u32_at(&lbytes, 0), Some(LAYER_FLAG | ids.len() as u32));
-            let lpacked = u32_at(&lbytes, 4).unwrap();
-            let (lw, le, leb) = unpack_header(lpacked);
-            assert_eq!((lw, le as usize, leb), (width, escapes, escape_bytes));
+            let (lspec, _) = ValueSpec::decode(&lbytes, LAYER_HEADER_BYTES).unwrap();
+            assert_eq!(lspec, spec);
             let lbucket = LocatorBucket::decode(&lbytes).unwrap();
             let mut decoded = Vec::new();
             lbucket
@@ -3610,19 +5546,23 @@ mod tests {
         let zero_seeds: Vec<(u64, u32)> = (0..10u64).map(|i| (i * 13, 0)).collect();
         let mut bytes = Vec::new();
         encode_sketch_bucket(&zero_seeds, 16, &mut bytes, &mut Vec::new());
-        assert_eq!(unpack_header(u32_at(&bytes, 4).unwrap()), (0, 0, 1));
+        assert_eq!(
+            ValueSpec::decode(&bytes, SKETCH_HEADER_BYTES),
+            Some((ValueSpec::escaped(0, 0, 0), 4))
+        );
         let bucket = SketchBucket::decode(&bytes, 16).unwrap();
         for (place, &(check, id)) in zero_seeds.iter().enumerate() {
             assert_eq!(bucket.find(check), Some((place as u32, id)));
         }
-        // Reject non-canonical escape_bytes when escapes == 0.
+        // Reject non-canonical esc_field when escapes == 0, and reserved mode 3.
         let mut bad = bytes.clone();
-        bad[7] |= 0x40;
+        bad[6] |= 0x08;
         assert!(SketchBucket::decode(&bad, 16).is_err());
+        let mut bad_mode = bytes.clone();
+        bad_mode[7] |= 0xc0;
+        assert!(SketchBucket::decode(&bad_mode, 16).is_err());
 
-        // Edge case: every entry escaped (e.g. width=1, escapes=2 on 2 large distinct values?
-        // width=1 has slots=2, escapes=2 -> direct=0; check manually constructed valid all-escaped
-        // buckets of width=0..2).
+        // Single large value and empty locator bucket.
         let all_escaped_seeds = vec![(10u64, 255u32)];
         let mut buf = Vec::new();
         encode_sketch_bucket(&all_escaped_seeds, 16, &mut buf, &mut Vec::new());
@@ -3630,11 +5570,76 @@ mod tests {
             SketchBucket::decode(&buf, 16).unwrap().find(10),
             Some((0, 255))
         );
-        // Empty locator bucket.
         let mut empty_loc = Vec::new();
         encode_locator_bucket(&[], &[], &[], &[], &mut empty_loc, &mut Vec::new());
         assert!(empty_loc.is_empty());
         assert!(LocatorBucket::decode(&empty_loc).is_ok());
+    }
+
+    #[test]
+    fn value_classes_exact() {
+        let mut draws = rng(0x2c1a55);
+        let mut seen = [false; 3];
+        // Exercise mode 0 (uniform), mode 1 (bimodal SPIRE), and mode 2 (trimodal Zipfian),
+        // both below and above HISTOGRAM_SIZE.
+        let cases: Vec<Vec<u32>> = vec![
+            (0..200).map(|_| draws.random_range(0..500)).collect(),
+            (0..200)
+                .map(|i| {
+                    if i % 3 == 0 {
+                        draws.random_range(20_000_000..25_000_000)
+                    } else {
+                        draws.random_range(0..1_000)
+                    }
+                })
+                .collect(),
+            (0..240)
+                .map(|i| match i % 10 {
+                    0..=5 => draws.random_range(0..2_000),
+                    6..=7 => draws.random_range(2_048..4_000),
+                    _ => draws.random_range(65_536..25_000_000),
+                })
+                .collect(),
+            (0..200)
+                .map(|i| match i % 10 {
+                    0..=5 => 0,
+                    6..=7 => draws.random_range(1..16),
+                    _ => draws.random_range(100..2_000),
+                })
+                .collect(),
+            // > 256 seeds exercises u16 rank checkpoints in SketchBucket.
+            (0..350)
+                .map(|i| match i % 10 {
+                    0..=5 => draws.random_range(0..2_000),
+                    6..=7 => draws.random_range(2_048..4_000),
+                    _ => draws.random_range(65_536..25_000_000),
+                })
+                .collect(),
+        ];
+        for ids in cases {
+            let spec = plan_values_with(&mut ids.clone(), true);
+            seen[spec.mode as usize] = true;
+            let seeds: Vec<(u64, u32)> = ids
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| ((i as u64) * 53 + 1, id))
+                .collect();
+            let mut sbytes = Vec::new();
+            encode_sketch_bucket(&seeds, 22, &mut sbytes, &mut Vec::new());
+            let bucket = SketchBucket::decode(&sbytes, 22).unwrap();
+            assert_eq!(bucket.spec, spec);
+            for (place, &(check, id)) in seeds.iter().enumerate() {
+                assert_eq!(bucket.find(check), Some((place as u32, id)));
+                assert_eq!(bucket.color_set(place as u32), id);
+            }
+            let mut walked = Vec::new();
+            bucket.for_each_seed(|p, c, id| walked.push((p, c, id)));
+            for (p, &(c, id)) in seeds.iter().enumerate() {
+                assert_eq!(walked[p], (p as u32, c, id));
+            }
+            assert!(SketchBucket::decode(&sbytes[..sbytes.len() - 1], 22).is_err());
+        }
+        assert_eq!(seen, [true, true, true]);
     }
 
     #[test]
@@ -3829,12 +5834,12 @@ mod tests {
             &mut bytes,
             &mut Vec::new(),
         );
-        let shape = choose_width_in(&mut locations.clone());
+        let spec = plan_values(&mut locations.clone());
         let raw = list_bytes(
             LOCATOR_HEADER_BYTES,
             pair_locations.len() as u64,
             locations.len(),
-            shape,
+            spec,
         );
         (bytes, raw)
     }
@@ -4093,20 +6098,20 @@ mod tests {
         let pairs = pair_locations.len() as u32;
         let mut out = Vec::new();
         if mode == Lists::Raw {
-            let shape = choose_width_in(&mut locations.clone());
+            let spec = plan_values(&mut locations.clone());
             out.extend_from_slice(&pairs.to_le_bytes());
             out.extend_from_slice(&(locations.len() as u32).to_le_bytes());
-            write_lists(&mut out, shape, &locations, &[&seed_pairs, &pair_locations]);
+            write_lists(&mut out, spec, &locations, &[&seed_pairs, &pair_locations]);
             return out;
         }
         let shared = SharedLists::plan(mode, &seed_pairs, &pair_locations, &locations);
-        let shape = choose_width_in(&mut shared.values.clone());
+        let spec = plan_values(&mut shared.values.clone());
         let modal = if mode == Lists::Modal { MODAL_FLAG } else { 0 };
         out.extend_from_slice(&(pairs | SHARED_FLAG | modal).to_le_bytes());
         out.extend_from_slice(&(shared.lengths.len() as u32).to_le_bytes());
         out.extend_from_slice(&(shared.values.len() as u32).to_le_bytes());
         let flags = [&seed_pairs[..], &shared.shares, &shared.lengths];
-        write_lists(&mut out, shape, &shared.values, &flags);
+        write_lists(&mut out, spec, &shared.values, &flags);
         out
     }
 
@@ -4538,12 +6543,11 @@ mod tests {
         let last = cut.len() - 1;
         cut[last].pop();
         assert!(refused(&bytes, &Table(cut)));
-        let (_, escapes, escape_bytes) = unpack_header(u32_at(&bytes, 4).unwrap());
-        let (_, id_escapes, id_bytes) = unpack_header(u32_at(&bytes, 8).unwrap());
-        let start = REFS_HEADER_BYTES + (escapes * escape_bytes + id_escapes * id_bytes) as usize;
+        let (spec, spec_len) = ValueSpec::decode(&bytes, LAYER_HEADER_BYTES).unwrap();
+        let (_, id_len) = ValueSpec::decode(&bytes, LAYER_HEADER_BYTES + spec_len).unwrap();
+        let start = LAYER_HEADER_BYTES + spec_len + id_len;
         let simple = count_ones(&bytes[start..], 0, 150);
-        let (width, _, _) = unpack_header(u32_at(&bytes, 4).unwrap());
-        let flags = 150 + simple * u64::from(width);
+        let flags = 150 + spec.bit_len(simple).unwrap();
         let others = 150 - simple;
         let first = (0..others)
             .find(|&other| read_bits(&bytes[start..], flags + other, 1) == 1)
@@ -4586,8 +6590,8 @@ mod tests {
             assert!(refused(&changed), "{first} seeds");
         }
         // A simple seed more or fewer than the other bucket holds.
-        let (_, escapes, escape_bytes) = unpack_header(u32_at(&bytes, 4).unwrap());
-        let flags = LAYER_HEADER_BYTES + (escapes * escape_bytes) as usize;
+        let (_, spec_len) = ValueSpec::decode(&bytes, LAYER_HEADER_BYTES).unwrap();
+        let flags = LAYER_HEADER_BYTES + spec_len;
         let mut flipped = bytes.clone();
         flipped[flags] ^= 1;
         assert!(refused(&flipped));

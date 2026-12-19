@@ -25,6 +25,10 @@ enum Fixture {
     Clones,
     /// Longitudinal samples of a few hosts that keep their strains, as in a SPIRE gut cohort.
     Cohort,
+    /// 250 skewed-size high-diversity metagenome samples, as in a SPIRE shard.
+    Meta250,
+    /// 500 clonal isolates of one species, as in a large ATB shard.
+    Clonal500,
 }
 
 impl Fixture {
@@ -35,6 +39,8 @@ impl Fixture {
             Self::Isolates => "isolates",
             Self::Clones => "clones",
             Self::Cohort => "cohort",
+            Self::Meta250 => "meta250",
+            Self::Clonal500 => "clonal500",
         }
     }
 
@@ -46,6 +52,8 @@ impl Fixture {
             Self::Isolates => isolate_entries(&mut draws, 40, 1_500_000),
             Self::Clones => isolate_entries(&mut draws, 240, 400_000),
             Self::Cohort => cohort_entries(&mut draws),
+            Self::Meta250 => meta_entries(&mut draws),
+            Self::Clonal500 => isolate_entries(&mut draws, 500, 180_000),
         }
     }
 }
@@ -220,6 +228,46 @@ fn cohort_entries(draws: &mut StdRng) -> Vec<Vec<Vec<u8>>> {
         .collect()
 }
 
+/// 250 metagenome samples with skewed sizes (16 Kbp to 3 Mbp) and high strain diversity.
+fn meta_entries(draws: &mut StdRng) -> Vec<Vec<Vec<u8>>> {
+    let species: Vec<Vec<u8>> = (0..320).map(|_| random_bases(draws, 120_000)).collect();
+    (0..250)
+        .map(|sample| {
+            // Power-law size skew: many tiny samples, moderate medium samples, a few huge ones.
+            let target = match sample % 25 {
+                0 => spread_length(draws, 1_200_000, 3_000_000),
+                1..=4 => spread_length(draws, 300_000, 900_000),
+                _ => spread_length(draws, 16_000, 180_000),
+            };
+            let mut contigs = Vec::new();
+            let mut bases = 0usize;
+            while bases < target * 2 / 3 {
+                let genome = &species[skewed_pick(draws, species.len())];
+                let identity = draws.random_range(0.96..0.996);
+                let span = spread_length(draws, 2_000, 50_000)
+                    .min(genome.len())
+                    .min(target - bases);
+                let start = draws.random_range(0..=genome.len() - span);
+                let piece = with_substitutions(draws, &genome[start..start + span], identity);
+                let contig = if draws.random_bool(0.5) {
+                    reverse_complement(&piece)
+                } else {
+                    piece
+                };
+                bases += contig.len();
+                contigs.push(contig);
+            }
+            while bases < target {
+                let len = spread_length(draws, 1_500, 32_000).min(target - bases);
+                contigs.push(random_bases(draws, len));
+                bases += len;
+            }
+            contigs.sort_by_key(|contig| std::cmp::Reverse(contig.len() / 4_096));
+            contigs
+        })
+        .collect()
+}
+
 /// The audit directory: `JAM_AUDIT_DIR`, else one below `TMPDIR`.
 fn audit_root() -> PathBuf {
     match std::env::var_os("JAM_AUDIT_DIR") {
@@ -371,8 +419,8 @@ fn audit(contents: &[Content], entries: u64) -> Anatomy {
         let n = content.seeds.len() as u64;
         sum.seeds += n;
         let ids: Vec<u32> = content.seeds.iter().map(|&(_, id)| id).collect();
-        let (width, escapes, escape_bytes) = choose_width_in(&mut ids.clone());
-        sum.id_bits += n * u64::from(width) + escapes as u64 * u64::from(escape_bytes) * 8;
+        let (width, escapes, esc_bits) = choose_width_in(&mut ids.clone());
+        sum.id_bits += n * u64::from(width) + escapes as u64 * u64::from(esc_bits);
         sum.singletons += ids.iter().filter(|&&id| u64::from(id) < entries).count() as u64;
         sum.class_bits += class_bits(&ids);
         if n == 0 {
@@ -428,8 +476,8 @@ fn audit(contents: &[Content], entries: u64) -> Anatomy {
 /// escapes, and four more header bytes.
 fn class_bits(ids: &[u32]) -> u64 {
     let width_cost = |values: &[u32]| {
-        let (width, escapes, bytes) = choose_width_in(&mut values.to_vec());
-        values.len() as u64 * u64::from(width) + escapes as u64 * u64::from(bytes) * 8
+        let (width, escapes, esc_bits) = choose_width_in(&mut values.to_vec());
+        values.len() as u64 * u64::from(width) + escapes as u64 * u64::from(esc_bits)
     };
     let mut best = width_cost(ids);
     for split in 0..32 {
@@ -443,8 +491,8 @@ fn class_bits(ids: &[u32]) -> u64 {
 
 /// Bits of `values` at their best width with byte escapes, without end flags.
 fn width_bits(values: &[u32]) -> u64 {
-    let (width, escapes, bytes) = choose_width_in(&mut values.to_vec());
-    values.len() as u64 * u64::from(width) + escapes as u64 * u64::from(bytes) * 8
+    let (width, escapes, esc_bits) = choose_width_in(&mut values.to_vec());
+    values.len() as u64 * u64::from(width) + escapes as u64 * u64::from(esc_bits)
 }
 
 /// Estimated bytes of each candidate locator code for these lists.
@@ -1230,4 +1278,271 @@ fn audit_lookups() {
             per(warm.1)
         );
     }
+}
+
+/// Process user+system CPU seconds from `/proc/self/stat`.
+fn cpu_seconds() -> f64 {
+    let Ok(text) = std::fs::read_to_string("/proc/self/stat") else {
+        return 0.0;
+    };
+    let Some(end) = text.rfind(')') else {
+        return 0.0;
+    };
+    let mut fields = text[end + 2..].split_whitespace();
+    let utime: f64 = fields.nth(11).and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let stime: f64 = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    (utime + stime) / 100.0
+}
+
+/// Builds and benchmarks the 250-sample metagenome and 500-genome clonal fixtures end to end.
+#[test]
+#[ignore = "benchmarks metagenome and clonal shard build, size, and lookup latency"]
+fn audit_release() {
+    let tag = std::env::var("JAM_AUDIT_TAG").unwrap_or_else(|_| "current".into());
+    for fixture in [Fixture::Meta250, Fixture::Clonal500] {
+        let root = audit_root().join(fixture.name());
+        let fasta = root.join("fasta");
+        let inputs: Vec<_> = match fasta.join("done").exists() {
+            true => (0..)
+                .map(|index| fasta.join(format!("entry{index}.fa")))
+                .take_while(|path| path.exists())
+                .map(crate::index::EntryInput::from_path)
+                .collect(),
+            false => {
+                std::fs::create_dir_all(&fasta).unwrap();
+                let inputs = write_entries(&fasta, &fixture.entries());
+                std::fs::write(fasta.join("done"), b"").unwrap();
+                inputs
+            }
+        };
+        let output = root.join(&tag).join("shard.jam");
+        let _ = std::fs::remove_file(&output);
+        let work = root.join(format!("{tag}-work"));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        let options = BuildOptions {
+            parameters: Parameters::default(),
+            bucket_bits: None,
+            threads: 4,
+            temporary_directory: work.clone(),
+            singleton: false,
+            sketch_only: false,
+            chunks: 1,
+        };
+        let cpu0 = cpu_seconds();
+        let wall0 = Instant::now();
+        build_shard(&inputs, &output, &options).unwrap();
+        let wall = wall0.elapsed().as_secs_f64();
+        let cpu = cpu_seconds() - cpu0;
+        std::fs::remove_dir_all(&work).unwrap();
+
+        let shard = Shard::open(&output).unwrap();
+        let file = shard.seed_file();
+        let total = std::fs::metadata(&output).unwrap().len();
+        let sec = |i: usize| {
+            let r = file.section_range(i);
+            r.end - r.start
+        };
+        let sketch_bytes = sec(0) + sec(1);
+        let color_bytes = sec(3) + sec(4);
+        let loc_bucket_bytes = sec(6) + sec(7);
+        let posting_bytes = file.posting_section_bytes();
+        let loc_part = file.locator_part().map_or(0, |r| r.end - r.start);
+        let (digest, tuples) = tuple_digest(file);
+        // Count how many Section 9 postings are actually referenced by buckets.
+        let total_postings =
+            super::super::bits::u64_at(file.header(), super::super::seed_file::POSTINGS_AT)
+                .unwrap_or(0);
+        let mut used_ids = crate::FastSet::default();
+        let mut id_buf = Vec::new();
+        let main_buckets: Vec<u32> = (0..1u32 << file.bucket_bits()).collect();
+        file.read_locator_buckets(&main_buckets, |_, part| {
+            id_buf.clear();
+            part.named_ids(&mut id_buf);
+            used_ids.extend(id_buf.iter().copied());
+            Ok(())
+        })
+        .unwrap();
+        if file.overflow_bucket_bits() > 0 {
+            let ov_buckets: Vec<u32> = (0..1u32 << file.overflow_bucket_bits()).collect();
+            file.read_overflow_locator_buckets(&ov_buckets, |_, part| {
+                id_buf.clear();
+                part.named_ids(&mut id_buf);
+                used_ids.extend(id_buf.iter().copied());
+                Ok(())
+            })
+            .unwrap();
+        }
+        println!(
+            "== {} [{tag}] build wall={wall:.3}s cpu={cpu:.3}s total={total} B \
+             sketch={sketch_bytes} color={color_bytes} loc_buckets={loc_bucket_bytes} \
+             postings={posting_bytes} loc_part={loc_part} dir={}+{} \
+             posting_ids={}/{total_postings} tuples={tuples} digest={digest:08x}",
+            fixture.name(),
+            sec(5),
+            sec(8),
+            used_ids.len()
+        );
+        let contents = tier_content(file, false);
+        let check_bits = file.widths().main - file.bucket_bits();
+        let enc_cpu0 = cpu_seconds();
+        let enc_wall0 = Instant::now();
+        let encoded = encode_tier(&contents, check_bits);
+        let enc_wall = enc_wall0.elapsed().as_secs_f64();
+        let enc_cpu = cpu_seconds() - enc_cpu0;
+        let sk_raw: usize = encoded.sketches.iter().map(Vec::len).sum();
+        let loc_raw: usize = encoded.locators.iter().map(Vec::len).sum();
+        println!(
+            "  encode_tier wall={enc_wall:.3}s cpu={enc_cpu:.3}s sketch_raw={sk_raw} \
+             loc_raw={loc_raw} (no postings)"
+        );
+        bench_tier(&format!("{} main", fixture.name()), &contents, &encoded);
+    }
+}
+
+/// Benchmarks SPIRE-scale sketch (E=2000, C_multi=25M) and skewed locator buckets directly.
+#[test]
+#[ignore = "benchmarks SPIRE-scale bucket size, encode speed, and lookup speed"]
+fn spire_bench() {
+    let mut draws = rng(0x5b12e);
+    let buckets = 2_000usize;
+    let check_bits = 24u32;
+    let entries = 2_000u32;
+    let max_multi = 25_000_000u32;
+
+    // 1. SPIRE-scale sketch buckets: 65% singletons (0..2000), 35% Zipfian multi-entry (2000..25M).
+    let mut sketch_inputs: Vec<Vec<(u64, u32)>> = Vec::with_capacity(buckets);
+    for _ in 0..buckets {
+        let count = draws.random_range(160..240);
+        let mut checks: Vec<u64> = (0..count)
+            .map(|_| draws.random::<u64>() & ((1 << check_bits) - 1))
+            .collect();
+        checks.sort_unstable();
+        checks.dedup();
+        let seeds = checks
+            .into_iter()
+            .map(|c| {
+                let u: f64 = draws.random();
+                let id = if u < 0.65 {
+                    draws.random_range(0..entries)
+                } else if u < 0.77 {
+                    entries + draws.random_range(0..2_048)
+                } else if u < 0.87 {
+                    entries + draws.random_range(2_048..65_536)
+                } else {
+                    entries + draws.random_range(65_536..max_multi)
+                };
+                (c, id)
+            })
+            .collect();
+        sketch_inputs.push(seeds);
+    }
+
+    let mut sketches = Vec::with_capacity(buckets);
+    let mut scratch = Vec::new();
+    let t0 = Instant::now();
+    for seeds in &sketch_inputs {
+        let mut out = Vec::new();
+        encode_sketch_bucket(seeds, check_bits, &mut out, &mut scratch);
+        sketches.push(out);
+    }
+    let sk_enc_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let total_seeds: usize = sketch_inputs.iter().map(Vec::len).sum();
+    let sk_bytes: usize = sketches.iter().map(Vec::len).sum();
+    let mut hits = Vec::new();
+    for (b, seeds) in sketch_inputs.iter().enumerate() {
+        for &(c, id) in seeds.iter().step_by(2) {
+            hits.push((b, c, id));
+        }
+    }
+    let hit_ns = fastest(hits.len(), || {
+        let mut sum = 0u64;
+        for &(b, c, expected) in &hits {
+            let bucket = SketchBucket::decode(&sketches[b], check_bits).unwrap();
+            let (place, id) = bucket.find(c).unwrap();
+            debug_assert_eq!(id, expected);
+            sum += u64::from(place ^ id);
+        }
+        sum
+    });
+    let miss_ns = fastest(hits.len(), || {
+        let mut sum = 0u64;
+        for &(b, c, _) in &hits {
+            let bucket = SketchBucket::decode(&sketches[b], check_bits).unwrap();
+            sum += bucket.find(c ^ 1).map_or(1, |(p, id)| u64::from(p ^ id));
+        }
+        sum
+    });
+    println!(
+        "SPIRE sketch ({total_seeds} seeds): {sk_bytes} B ({:.2} b/seed), encode {sk_enc_ms:.1} \
+         ms, hit {hit_ns:.1} ns, miss {miss_ns:.1} ns",
+        sk_bytes as f64 * 8.0 / total_seeds as f64
+    );
+
+    // 2. SPIRE-scale skewed metagenome locator buckets: 70% simple (skewed 10..18-bit bins),
+    // 30% multi-entry (2..12 entries with uncorrelated random 10..18-bit bins).
+    let sample_max: Vec<u32> = (0..250)
+        .map(|s| match s % 25 {
+            0 => 220_000,
+            1..=4 => 50_000,
+            5..=12 => 10_000,
+            _ => 1_500,
+        })
+        .collect();
+    let mut loc_inputs = Vec::with_capacity(buckets);
+    for _ in 0..buckets {
+        let n = draws.random_range(160..240);
+        let (mut sp, mut pl, mut vals) = (Vec::with_capacity(n), Vec::new(), Vec::new());
+        for _ in 0..n {
+            if draws.random_bool(0.70) {
+                let s = draws.random_range(0..sample_max.len());
+                sp.push(1);
+                pl.push(1);
+                vals.push(draws.random_range(0..sample_max[s]));
+            } else {
+                let pairs = draws.random_range(2..10);
+                sp.push(pairs);
+                for _ in 0..pairs {
+                    let s = draws.random_range(0..sample_max.len());
+                    pl.push(1);
+                    vals.push(draws.random_range(0..sample_max[s]));
+                }
+            }
+        }
+        loc_inputs.push((sp, pl, vals));
+    }
+    let mut locators = Vec::with_capacity(buckets);
+    let t0 = Instant::now();
+    for (sp, pl, vals) in &loc_inputs {
+        let mut out = Vec::new();
+        encode_locator_bucket(sp, pl, vals, &[], &mut out, &mut scratch);
+        locators.push(out);
+    }
+    let loc_enc_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let loc_bytes: usize = locators.iter().map(Vec::len).sum();
+    let loc_vals: usize = loc_inputs.iter().map(|(_, _, v)| v.len()).sum();
+    let loc_lookup_ns = fastest(buckets * 40, || {
+        let mut sum = 0u64;
+        for (b, bytes) in locators.iter().enumerate() {
+            let n = loc_inputs[b].0.len() as u32;
+            LocatorBucket::lend(bytes, |part| {
+                for place in (0..n).step_by(5).take(40) {
+                    part.location_ranges(place, [0], |_, range| {
+                        for i in range {
+                            sum += u64::from(part.location_at(i));
+                        }
+                    })?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        }
+        sum
+    });
+    println!(
+        "SPIRE locator ({loc_vals} vals): {loc_bytes} B ({:.2} b/val), encode {loc_enc_ms:.1} \
+         ms, lookup {loc_lookup_ns:.1} ns",
+        loc_bytes as f64 * 8.0 / loc_vals as f64
+    );
 }
