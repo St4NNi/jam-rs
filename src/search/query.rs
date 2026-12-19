@@ -11,7 +11,7 @@ use crate::index::{
 };
 #[cfg(test)]
 use crate::seeds::KeyWidths;
-use crate::seeds::{QueryWindow, Seeder, find_non_acgt};
+use crate::seeds::{QueryWindow, Seeder, find_non_acgt, kmers};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::convert::Infallible;
@@ -524,6 +524,82 @@ struct Windows<'a> {
     wave: usize,
 }
 
+/// Bases per parallel scan slice so both many-query and single-huge-query batches scale.
+const SCAN_CHUNK: usize = 65_536;
+
+/// Entries per parallel chunk when finding deduplicated window boundaries.
+const GROUP_CHUNK: usize = 65_536;
+
+/// Extracts `(WindowEntry)` items and exact k-mer count for one slice of a query.
+fn extract_slice(
+    seeder: &Seeder,
+    id: u32,
+    query: &[u8],
+    circular: bool,
+    plan: &LookupPlan,
+    range: Range<usize>,
+) -> (u64, Vec<WindowEntry>) {
+    let k = usize::from(seeder.scheme().k);
+    if plan.indels {
+        debug_assert_eq!(range, 0..query.len());
+        let (bases, exact) = scanned(seeder, query, circular);
+        let mut out = Vec::with_capacity(query.len());
+        for (position, sampled) in plan.are_sampled(0..query.len() as u64).enumerate() {
+            let level = plan.full + usize::from(sampled);
+            let mode = if level >= 2 { 3 } else { level.min(2) as u8 };
+            if let Some((word, ends)) = seeder.window_key(&bases[position..], mode) {
+                out.push(((mode, word, ends), (id, position as u32)));
+            }
+        }
+        return (exact, out);
+    }
+    let start = range.start;
+    let len = range.len();
+    let wrapped;
+    let slice: &[u8] = if circular && range.end + k - 1 > query.len() {
+        let suffix = &query[..k.min(query.len())];
+        let mut buf = Vec::with_capacity(query.len() - start + suffix.len());
+        buf.extend_from_slice(&query[start..]);
+        buf.extend_from_slice(suffix);
+        let need = (len + k - 1).min(buf.len());
+        buf.truncate(need);
+        wrapped = buf;
+        &wrapped
+    } else {
+        &query[start..(range.end + k - 1).min(query.len())]
+    };
+    let mut out = Vec::with_capacity(len);
+    let mut exact = 0u64;
+    if plan.sampled == 0 {
+        let mode = plan.full.min(2) as u8;
+        kmers(slice, k as u8, |code| {
+            if code.position < len {
+                exact += 1;
+                out.push((
+                    (mode, code.canonical(), 0),
+                    (id, (start + code.position) as u32),
+                ));
+            }
+        });
+    } else {
+        let mut known = (u64::MAX, 0u32);
+        kmers(slice, k as u8, |code| {
+            if code.position < len {
+                exact += 1;
+                let pos = (start + code.position) as u64;
+                let stratum = pos / 32;
+                if known.0 != stratum {
+                    known = (stratum, plan.sampled_in(stratum));
+                }
+                let sampled = (known.1 >> (pos % 32)) & 1 == 1;
+                let mode = (plan.full + usize::from(sampled)).min(2) as u8;
+                out.push(((mode, code.canonical(), 0), (id, pos as u32)));
+            }
+        });
+    }
+    (exact, out)
+}
+
 /// Sort occurrences once, after sampling. A window's first occurrence supplies the bases
 /// for both passes, including any circular suffix.
 pub(super) fn batch_lookups(
@@ -543,61 +619,103 @@ pub(super) fn batch_lookups(
     if queries.len() > u32::MAX as usize || positions > u64::from(u32::MAX) || fixed >= bytes {
         return Ok(None);
     }
-    let mut sorted = Vec::<WindowEntry>::with_capacity(positions as usize);
-    let mut results = Vec::with_capacity(queries.len());
-    for (id, &(query, circular)) in queries.iter().enumerate() {
-        let Some(plan) = plan(query, circular) else {
-            results.push(None);
+    let plans: Vec<Option<LookupPlan>> = queries
+        .iter()
+        .map(|&(query, circular)| plan(query, circular))
+        .collect();
+    let mut results: Vec<Option<SharedBatch>> = plans
+        .iter()
+        .map(|plan| plan.map(|_| SharedBatch::default()))
+        .collect();
+    let mut tasks = Vec::with_capacity(queries.len());
+    for (id, (&(query, circular), plan)) in queries.iter().zip(&plans).enumerate() {
+        let Some(plan) = *plan else {
             continue;
         };
-        let (bases, exact) = scanned(seeder, query, circular);
-        results.push(Some(SharedBatch {
-            exact,
-            ..SharedBatch::default()
-        }));
-        for (position, sampled) in plan.are_sampled(0..query.len() as u64).enumerate() {
-            let level = plan.full + usize::from(sampled);
-            let mode = if level >= 2 && plan.indels {
-                3
-            } else {
-                level.min(2) as u8
-            };
-            if let Some((word, ends)) = seeder.window_key(&bases[position..], mode) {
-                sorted.push(((mode, word, ends), (id as u32, position as u32)));
+        if plan.indels || query.len() <= SCAN_CHUNK {
+            tasks.push((id as u32, query, circular, plan, 0..query.len()));
+        } else {
+            for start in (0..query.len()).step_by(SCAN_CHUNK) {
+                let end = (start + SCAN_CHUNK).min(query.len());
+                tasks.push((id as u32, query, circular, plan, start..end));
             }
         }
     }
-    sorted.sort_unstable();
+    let extracted: Vec<(u32, u64, Vec<WindowEntry>)> = tasks
+        .into_par_iter()
+        .map(|(id, query, circular, plan, range)| {
+            let (exact, entries) = extract_slice(seeder, id, query, circular, &plan, range);
+            (id, exact, entries)
+        })
+        .collect();
+    let total_entries: usize = extracted.iter().map(|(_, _, entries)| entries.len()).sum();
+    let mut sorted = Vec::<WindowEntry>::with_capacity(total_entries);
+    for (id, exact, entries) in extracted {
+        if let Some(batch) = &mut results[id as usize] {
+            batch.exact += exact;
+        }
+        sorted.extend(entries);
+    }
+    sorted.par_sort_unstable();
+    let pair_windows = sorted.len() - sorted.partition_point(|&((mode, ..), _)| mode < 2);
+    let mut offsets: Vec<(u32, u8)> = if sorted.len() <= GROUP_CHUNK {
+        let mut out = Vec::with_capacity(sorted.len() + 1);
+        for i in 0..sorted.len() {
+            if i == 0 || sorted[i - 1].0 != sorted[i].0 {
+                out.push((i as u32, sorted[i].0.0));
+            }
+        }
+        out
+    } else {
+        let chunks: Vec<Vec<(u32, u8)>> = (0..sorted.len())
+            .into_par_iter()
+            .step_by(GROUP_CHUNK)
+            .map(|start| {
+                let end = (start + GROUP_CHUNK).min(sorted.len());
+                let mut out = Vec::new();
+                for i in start..end {
+                    if i == 0 || sorted[i - 1].0 != sorted[i].0 {
+                        out.push((i as u32, sorted[i].0.0));
+                    }
+                }
+                out
+            })
+            .collect();
+        let total: usize = chunks.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total + 1);
+        for chunk in chunks {
+            out.extend(chunk);
+        }
+        out
+    };
+    offsets.push((sorted.len() as u32, 0));
+    let occurrences: Vec<Occurrence> = sorted.par_iter().map(|&(_, at)| at).collect();
+    drop(sorted);
+    let bounds = lookups_per_position(seeder.scheme().k);
+    let (unique, fanout, largest) = offsets
+        .par_windows(2)
+        .map(|pair| {
+            let count = bounds[pair[0].1 as usize];
+            let len = u64::from(pair[1].0 - pair[0].0);
+            (count, count * len, count)
+        })
+        .reduce(
+            || (0u64, 0u64, 1u64),
+            |(u1, f1, l1), (u2, f2, l2)| (u1 + u2, f1 + f2, l1.max(l2)),
+        );
     let filters = SeedFile::overflow_group(files);
-    let mut windows = Windows {
+    let workers = rayon::current_num_threads();
+    let windows = Windows {
         queries,
         seeder,
         files,
         blocks: filters.blocks(),
         #[cfg(target_arch = "x86_64")]
         use_avx2: filters.uses_avx2(),
-        offsets: Vec::with_capacity(sorted.len() + 1),
-        occurrences: Vec::with_capacity(sorted.len()),
-        wave: 1,
+        offsets,
+        occurrences,
+        wave: workers * (32768 / largest as usize).clamp(1, 512),
     };
-    let bounds = lookups_per_position(seeder.scheme().k);
-    let (mut unique, mut fanout, mut largest) = (0, 0, 1);
-    for group in sorted.chunk_by(|a, b| a.0 == b.0) {
-        let ((mode, ..), _) = group[0];
-        windows
-            .offsets
-            .push((windows.occurrences.len() as u32, mode));
-        windows.occurrences.extend(group.iter().map(|&(_, at)| at));
-        let count = bounds[mode as usize];
-        largest = largest.max(count);
-        unique += count;
-        fanout += count * group.len() as u64;
-    }
-    let pair_windows = sorted.len() - sorted.partition_point(|&((mode, ..), _)| mode < 2);
-    drop(sorted);
-    windows.offsets.push((windows.occurrences.len() as u32, 0));
-    let workers = rayon::current_num_threads();
-    windows.wave = workers * (32768 / largest as usize).clamp(1, 512);
     let wave = windows.wave.min(windows.offsets.len() - 1) as u64;
     let scratch = wave * (largest * 8 + size_of::<(Vec<u64>, MadeLookups)>() as u64);
     let room = bytes.saturating_sub(fixed).saturating_sub(scratch);
@@ -770,34 +888,13 @@ impl Windows<'_> {
             });
         }
         drop((queries, keys));
-        let mut scatter = |queries: &mut [Option<SharedBatch>], index: usize, key| {
-            for &(id, position) in self.starts(index) {
-                let Some(query) = &mut queries[id as usize] else {
-                    continue;
-                };
-                let kept = &mut query.kept;
-                if kept.len() == kept.capacity() {
-                    let extra = kept.len().max(1);
-                    if (kept.len() + extra) as u64 * pair >= remaining
-                        || kept.try_reserve_exact(extra).is_err()
-                    {
-                        return false;
-                    }
-                    remaining -= extra as u64 * pair;
-                }
-                kept.push((key, position));
-            }
-            true
-        };
         if retained {
             for batch in &mut batches {
-                let mut held = batch.held.as_slice();
-                for &(key, index) in &pairs {
-                    if held_seed(&mut held, key).is_some()
-                        && !scatter(&mut batch.queries, index as usize, key)
-                    {
-                        return Ok(None);
-                    }
+                if batch.held.is_empty() {
+                    continue;
+                }
+                if !self.scatter_retained(&pairs, batch, &mut remaining) {
+                    return Ok(None);
                 }
             }
         } else {
@@ -805,6 +902,25 @@ impl Windows<'_> {
                 .iter_mut()
                 .map(|b| std::mem::take(&mut b.queries))
                 .collect();
+            let mut scatter = |queries: &mut [Option<SharedBatch>], index: usize, key| {
+                for &(id, position) in self.starts(index) {
+                    let Some(query) = &mut queries[id as usize] else {
+                        continue;
+                    };
+                    let kept = &mut query.kept;
+                    if kept.len() == kept.capacity() {
+                        let extra = kept.len().max(1);
+                        if (kept.len() + extra) as u64 * pair >= remaining
+                            || kept.try_reserve_exact(extra).is_err()
+                        {
+                            return false;
+                        }
+                        remaining -= extra as u64 * pair;
+                    }
+                    kept.push((key, position));
+                }
+                true
+            };
             if !self.visit(Some(&batches), |index, piece, _| {
                 piece.into_iter().all(|key| {
                     batches.iter().zip(&mut outputs).all(|(batch, output)| {
@@ -818,16 +934,82 @@ impl Windows<'_> {
                 batch.queries = output;
             }
         }
-        for query in batches
-            .iter_mut()
-            .flat_map(|b| b.queries.iter_mut().flatten())
-        {
-            query.kept.sort_unstable();
+        for batch in &mut batches {
+            batch.queries.par_iter_mut().for_each(|slot| {
+                if let Some(query) = slot {
+                    query.kept.sort_unstable();
+                }
+            });
         }
         for batch in &mut batches {
             batch.color_room = remaining / self.files.len() as u64;
         }
         Ok(Some(batches))
+    }
+
+    /// Parallel merge of sorted `pairs` against `batch.held`, reserving exact per-query capacity.
+    fn scatter_retained(
+        &self,
+        pairs: &[(u64, u32)],
+        batch: &mut BatchLookups,
+        remaining: &mut u64,
+    ) -> bool {
+        let pair_bytes = size_of::<(u64, u32)>() as u64;
+        let query_count = batch.queries.len();
+        let matched: Vec<Vec<(u64, u32)>> = pairs
+            .par_chunks(GROUP_CHUNK)
+            .map(|chunk| {
+                let Some(&(first, _)) = chunk.first() else {
+                    return Vec::new();
+                };
+                let at = batch.held.partition_point(|&(key, _)| key < first);
+                let mut held = &batch.held[at..];
+                let mut hits = Vec::new();
+                for &(key, index) in chunk {
+                    if held_seed(&mut held, key).is_some() {
+                        hits.push((key, index));
+                    }
+                }
+                hits
+            })
+            .collect();
+        let mut counts = vec![0usize; query_count];
+        for hits in &matched {
+            for &(_, index) in hits {
+                for &(id, _) in self.starts(index as usize) {
+                    if batch.queries[id as usize].is_some() {
+                        counts[id as usize] += 1;
+                    }
+                }
+            }
+        }
+        let needed: u64 = counts
+            .iter()
+            .map(|&n| n as u64)
+            .sum::<u64>()
+            .saturating_mul(pair_bytes);
+        if needed >= *remaining {
+            return false;
+        }
+        for (slot, &count) in batch.queries.iter_mut().zip(&counts) {
+            if let Some(query) = slot
+                && count > 0
+                && query.kept.try_reserve_exact(count).is_err()
+            {
+                return false;
+            }
+        }
+        *remaining -= needed;
+        for hits in matched {
+            for (key, index) in hits {
+                for &(id, position) in self.starts(index as usize) {
+                    if let Some(query) = &mut batch.queries[id as usize] {
+                        query.kept.push((key, position));
+                    }
+                }
+            }
+        }
+        true
     }
 }
 
