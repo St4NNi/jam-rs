@@ -313,6 +313,387 @@ const BLOCK_SAVING: usize = 16;
 /// Tag of a stored tile that holds the zstd frame of one code per base. It sees repeats at every
 /// offset, where packed bytes show one in four, but costs more on unique bases.
 const BLOCK_CODES: u8 = 2;
+/// Tag of a stored tile with an inline Markov model followed by 4-way interleaved rANS bytes.
+const BLOCK_MARKOV: u8 = 3;
+/// Tag of a stored tile compressed with the enclosing pack or entry's shared Markov model.
+const BLOCK_MODEL: u8 = 4;
+
+/// Lower normalization bound for 16-bit renormalized 32-bit rANS states.
+const RANS_L: u32 = 1 << 16;
+
+/// Exact fixed-point reciprocals `ceil(2^40 / d)` for branch-free rANS encoding (`d` in 1..=255).
+const RANS_RECIP: [u64; 256] = {
+    let mut table = [0u64; 256];
+    let mut d = 1usize;
+    while d < 256 {
+        table[d] = (1u64 << 40).div_ceil(d as u64);
+        d += 1;
+    }
+    table
+};
+
+/// Order-3, 4, or 5 Markov probability table (`M = 256`) for 4-way interleaved DNA rANS coding.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MarkovModel {
+    order: u8,
+    mask: usize,
+    /// Cumulative thresholds `[t1, t2, t3, 0]` per context with `1 <= t1 < t2 < t3 <= 255`.
+    lut: Vec<[u8; 4]>,
+}
+
+impl MarkovModel {
+    /// Trains an order `order` (`3..=5`) model from 1-byte DNA code slices (`0..4`). Returns
+    /// `None` when the sequence is too short or does not save at least `1/16` after overhead.
+    pub(crate) fn train_codes<'a>(
+        chunks: impl IntoIterator<Item = &'a [u8]>,
+        order: u8,
+        overhead: usize,
+    ) -> Option<Self> {
+        debug_assert!((3..=5).contains(&order));
+        let mask = (1usize << (2 * usize::from(order))) - 1;
+        let mut counts = vec![[0u32; 4]; mask + 1];
+        let mut total = 0u64;
+        for chunk in chunks {
+            let mut ctx = 0usize;
+            for &code in chunk {
+                let sym = usize::from(code & 3);
+                counts[ctx][sym] += 1;
+                ctx = ((ctx << 2) | sym) & mask;
+            }
+            total += chunk.len() as u64;
+        }
+        Self::from_counts(&counts, total, order, overhead)
+    }
+
+    /// Trains an order `order` (`3..=5`) model directly from 2-bit packed bytes of `bases` bases.
+    pub(crate) fn train_packed(
+        packed: &[u8],
+        bases: usize,
+        order: u8,
+        overhead: usize,
+    ) -> Option<Self> {
+        debug_assert!((3..=5).contains(&order));
+        let mask = (1usize << (2 * usize::from(order))) - 1;
+        let mut counts = vec![[0u32; 4]; mask + 1];
+        let mut ctx = 0usize;
+        let full = bases / 4;
+        for &byte in &packed[..full] {
+            for shift in [0u8, 2, 4, 6] {
+                let sym = usize::from((byte >> shift) & 3);
+                counts[ctx][sym] += 1;
+                ctx = ((ctx << 2) | sym) & mask;
+            }
+        }
+        if bases % 4 != 0 {
+            let last = packed[full];
+            for pos in 0..(bases % 4) {
+                let sym = usize::from((last >> (2 * pos)) & 3);
+                counts[ctx][sym] += 1;
+                ctx = ((ctx << 2) | sym) & mask;
+            }
+        }
+        Self::from_counts(&counts, bases as u64, order, overhead)
+    }
+
+    /// Smooths empirical context counts with hierarchical backoff and quantizes to `M = 256`.
+    fn from_counts(counts: &[[u32; 4]], total: u64, order: u8, overhead: usize) -> Option<Self> {
+        if total < 256 {
+            return None;
+        }
+        let n = counts.len();
+        let suf_bits = 2 * (usize::from(order) - 1);
+        let suf_n = 1usize << suf_bits;
+        let suf_mask = suf_n - 1;
+        let mut base_cnt = [0u64; 4];
+        let mut suf_cnt = vec![[0u64; 4]; suf_n];
+        for (c, cnt) in counts.iter().enumerate() {
+            let suf = c & suf_mask;
+            for s in 0..4 {
+                let v = u64::from(cnt[s]);
+                base_cnt[s] += v;
+                suf_cnt[suf][s] += v;
+            }
+        }
+        let inv_tot = 1.0 / (total as f64);
+        let p0 = base_cnt.map(|v| v as f64 * inv_tot);
+        let mut p_suf = vec![[0.0f64; 4]; suf_n];
+        for suf in 0..suf_n {
+            let tot = suf_cnt[suf].iter().sum::<u64>() as f64;
+            let denom = tot + 8.0;
+            for s in 0..4 {
+                p_suf[suf][s] = (suf_cnt[suf][s] as f64 + 8.0 * p0[s]) / denom;
+            }
+        }
+        let mut lut = vec![[0u8; 4]; n];
+        let mut est_bits = 0.0f64;
+        for (c, cnt) in counts.iter().enumerate() {
+            let suf = c & suf_mask;
+            let tot = cnt.iter().sum::<u32>() as f64;
+            let denom = tot + 4.0;
+            let mut exact = [0.0f64; 4];
+            let mut freqs = [1u16; 4];
+            let mut sum = 4u16;
+            for s in 0..4 {
+                let p = (f64::from(cnt[s]) + 4.0 * p_suf[suf][s]) / denom;
+                let scaled = p * 252.0;
+                let add = scaled as u16;
+                freqs[s] += add;
+                sum += add;
+                exact[s] = scaled - f64::from(add);
+            }
+            let rem = 256u16.saturating_sub(sum);
+            for _ in 0..rem {
+                let mut best = 0usize;
+                for s in 1..4 {
+                    if exact[s] > exact[best] {
+                        best = s;
+                    }
+                }
+                freqs[best] += 1;
+                exact[best] = -1.0;
+            }
+            let t1 = freqs[0] as u8;
+            let t2 = (freqs[0] + freqs[1]) as u8;
+            let t3 = (freqs[0] + freqs[1] + freqs[2]) as u8;
+            lut[c] = [t1, t2, t3, 0];
+            for s in 0..4 {
+                if cnt[s] > 0 {
+                    est_bits += f64::from(cnt[s]) * (8.0 - f64::from(freqs[s]).log2());
+                }
+            }
+        }
+        let raw_bytes = total.div_ceil(4) as f64;
+        let est_bytes = est_bits / 8.0 + overhead as f64 + 24.0;
+        if est_bytes + raw_bytes / (BLOCK_SAVING as f64) >= raw_bytes {
+            return None;
+        }
+        Some(Self {
+            order,
+            mask: n - 1,
+            lut,
+        })
+    }
+
+    /// Serializes the model as `order` followed by three suffix-major frequency planes.
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let n = self.lut.len();
+        let suf_bits = 2 * (usize::from(self.order) - 1);
+        let suf_n = 1usize << suf_bits;
+        let mut out = Vec::with_capacity(1 + 3 * n);
+        out.push(self.order);
+        for plane in 0..3 {
+            for suf in 0..suf_n {
+                for old in 0..4 {
+                    let [t1, t2, t3, _] = self.lut[(old << suf_bits) | suf];
+                    out.push(match plane {
+                        0 => t1,
+                        1 => t2 - t1,
+                        _ => t3 - t2,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Parses and validates a serialized model from the start of `bytes`, returning bytes used.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<(Self, usize), IndexError> {
+        let wrong = || IndexError::format("stored block");
+        let order = *bytes.first().ok_or_else(wrong)?;
+        if !(3..=5).contains(&order) {
+            return Err(wrong());
+        }
+        let n = 1usize << (2 * usize::from(order));
+        let used = 1 + 3 * n;
+        if bytes.len() < used {
+            return Err(wrong());
+        }
+        let suf_bits = 2 * (usize::from(order) - 1);
+        let suf_n = 1usize << suf_bits;
+        let p0 = &bytes[1..1 + n];
+        let p1 = &bytes[1 + n..1 + 2 * n];
+        let p2 = &bytes[1 + 2 * n..used];
+        let mut lut = vec![[0u8; 4]; n];
+        let mut idx = 0usize;
+        for suf in 0..suf_n {
+            for old in 0..4 {
+                let (f0, f1, f2) = (p0[idx], p1[idx], p2[idx]);
+                idx += 1;
+                if f0 == 0 || f1 == 0 || f2 == 0 {
+                    return Err(wrong());
+                }
+                let s12 = u16::from(f0) + u16::from(f1);
+                let s123 = s12 + u16::from(f2);
+                if s123 > 255 {
+                    return Err(wrong());
+                }
+                lut[(old << suf_bits) | suf] = [f0, s12 as u8, s123 as u8, 0];
+            }
+        }
+        Ok((
+            Self {
+                order,
+                mask: n - 1,
+                lut,
+            },
+            used,
+        ))
+    }
+
+    /// Encodes 1-byte DNA `codes` (`0..4`) into 4-way interleaved rANS bytes appended to `out`.
+    pub(crate) fn encode_codes(&self, codes: &[u8], out: &mut Vec<u8>) {
+        let len = codes.len();
+        let bytes_per_q = len / 16;
+        let q_bases = bytes_per_q * 4;
+        let main_bases = q_bases * 4;
+        let mut state = [RANS_L; 4];
+        let mut words: Vec<u16> = Vec::with_capacity(len / 8 + 16);
+        if q_bases > 0 {
+            let ord = usize::from(self.order);
+            let top_shift = 2 * (ord - 1);
+            let mut ctx = [0usize; 4];
+            let slices = [
+                &codes[0..q_bases],
+                &codes[q_bases..2 * q_bases],
+                &codes[2 * q_bases..3 * q_bases],
+                &codes[3 * q_bases..4 * q_bases],
+            ];
+            let from = (q_bases - 1).saturating_sub(ord);
+            for i in 0..4 {
+                let mut c = 0usize;
+                for &b in &slices[i][from..q_bases - 1] {
+                    c = (c << 2) | usize::from(b & 3);
+                }
+                ctx[i] = c & self.mask;
+            }
+            for pos in (0..q_bases).rev() {
+                for i in (0..4).rev() {
+                    let sym = slices[i][pos] & 3;
+                    let [t1, t2, t3, _] = self.lut[ctx[i]];
+                    let (start, end) = match sym {
+                        0 => (0u32, u32::from(t1)),
+                        1 => (u32::from(t1), u32::from(t2)),
+                        2 => (u32::from(t2), u32::from(t3)),
+                        _ => (u32::from(t3), 256u32),
+                    };
+                    let freq = end - start;
+                    if state[i] >= (freq << 24) {
+                        words.push((state[i] & 0xFFFF) as u16);
+                        state[i] >>= 16;
+                    }
+                    let recip = RANS_RECIP[freq as usize];
+                    let q = ((u128::from(state[i]) * u128::from(recip)) >> 40) as u32;
+                    state[i] = (q << 8) + (state[i] - q * freq) + start;
+                    if pos > 0 {
+                        let pre = if pos > ord {
+                            usize::from(slices[i][pos - 1 - ord] & 3)
+                        } else {
+                            0
+                        };
+                        ctx[i] = (ctx[i] >> 2) | (pre << top_shift);
+                    }
+                }
+            }
+        }
+        out.reserve(16 + words.len() * 2 + (len - main_bases).div_ceil(4));
+        for s in state {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        for &word in words.iter().rev() {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        if main_bases < len {
+            let tail = pack_codes(&codes[main_bases..]);
+            out.extend_from_slice(&tail);
+        }
+    }
+
+    /// Decodes 4-way interleaved rANS `src` of `bases` bases directly into 2-bit packed bytes.
+    pub(crate) fn decode_packed(&self, src: &[u8], bases: usize) -> Result<Vec<u8>, IndexError> {
+        let wrong = || IndexError::format("stored block");
+        let bytes_per_q = bases / 16;
+        let main_bases = bytes_per_q * 16;
+        let tail_bases = bases - main_bases;
+        let tail_bytes = tail_bases.div_ceil(4);
+        if src.len() < 16 + tail_bytes {
+            return Err(wrong());
+        }
+        let word_bytes = &src[16..src.len() - tail_bytes];
+        if !word_bytes.len().is_multiple_of(2) {
+            return Err(wrong());
+        }
+        let mut s0 = u32_at(src, 0).ok_or_else(wrong)?;
+        let mut s1 = u32_at(src, 4).ok_or_else(wrong)?;
+        let mut s2 = u32_at(src, 8).ok_or_else(wrong)?;
+        let mut s3 = u32_at(src, 12).ok_or_else(wrong)?;
+        if s0 < RANS_L || s1 < RANS_L || s2 < RANS_L || s3 < RANS_L {
+            return Err(wrong());
+        }
+        let mut packed = vec![0u8; bases.div_ceil(4)];
+        let mut at = 0usize;
+        if bytes_per_q > 0 {
+            let (left, right) = packed[..bytes_per_q * 4].split_at_mut(bytes_per_q * 2);
+            let (o0, o1) = left.split_at_mut(bytes_per_q);
+            let (o2, o3) = right.split_at_mut(bytes_per_q);
+            let (mut c0, mut c1, mut c2, mut c3) = (0usize, 0usize, 0usize, 0usize);
+            let lut = self.lut.as_slice();
+            let mask = self.mask;
+            macro_rules! step {
+                ($s:ident, $c:ident, $b:ident, $shift:expr) => {{
+                    let [t1, t2, t3, _] = lut[$c];
+                    let lo = ($s & 0xFF) as u8;
+                    let (sym, start, end) = if lo < t2 {
+                        if lo < t1 {
+                            (0u32, 0u32, u32::from(t1))
+                        } else {
+                            (1u32, u32::from(t1), u32::from(t2))
+                        }
+                    } else if lo < t3 {
+                        (2u32, u32::from(t2), u32::from(t3))
+                    } else {
+                        (3u32, u32::from(t3), 256u32)
+                    };
+                    $s = (end - start) * ($s >> 8) + (u32::from(lo) - start);
+                    if $s < RANS_L {
+                        if at + 2 > word_bytes.len() {
+                            return Err(wrong());
+                        }
+                        let w = u16::from_le_bytes([word_bytes[at], word_bytes[at + 1]]);
+                        at += 2;
+                        $s = ($s << 16) | u32::from(w);
+                    }
+                    $c = (($c << 2) | sym as usize) & mask;
+                    $b |= (sym as u8) << $shift;
+                }};
+            }
+            for idx in 0..bytes_per_q {
+                let (mut b0, mut b1, mut b2, mut b3) = (0u8, 0u8, 0u8, 0u8);
+                for shift in [0u8, 2, 4, 6] {
+                    step!(s0, c0, b0, shift);
+                    step!(s1, c1, b1, shift);
+                    step!(s2, c2, b2, shift);
+                    step!(s3, c3, b3, shift);
+                }
+                o0[idx] = b0;
+                o1[idx] = b1;
+                o2[idx] = b2;
+                o3[idx] = b3;
+            }
+        }
+        if at != word_bytes.len() || s0 != RANS_L || s1 != RANS_L || s2 != RANS_L || s3 != RANS_L {
+            return Err(wrong());
+        }
+        let tail = &src[src.len() - tail_bytes..];
+        if tail_bases % 4 != 0 {
+            let used = 2 * (tail_bases % 4);
+            if tail[tail_bytes - 1] >> used != 0 {
+                return Err(wrong());
+            }
+        }
+        packed[bytes_per_q * 4..].copy_from_slice(tail);
+        Ok(packed)
+    }
+}
 
 /// Fast phase-invariant 16-mer check: returns true when `codes` has enough internal repeats
 /// that running zstd on one-byte codes is worthwhile, avoiding wasted zstd work on unique DNA.
@@ -344,24 +725,62 @@ fn has_repeats(codes: &[u8]) -> bool {
     hits >= 4 && hits * 32 >= probes
 }
 
-/// Appends one stored tile of `codes`, one code per base: raw packed bytes on unique bases, or
-/// zstd of one-byte codes when internal repeats shrink it by at least 1/16.
+/// Appends one stored tile of `codes`, picking the smallest of raw 2-bit, zstd codes (when
+/// repeats exist), and Markov rANS (when it saves at least 1/16).
 pub(crate) fn encode_tile(codes: &[u8], out: &mut Vec<u8>) -> Result<(), IndexError> {
+    encode_tile_model(codes, None, out)
+}
+
+/// As `encode_tile`, using `model` when supplied so tiles pay zero per-tile model overhead.
+pub(crate) fn encode_tile_model(
+    codes: &[u8],
+    model: Option<&MarkovModel>,
+    out: &mut Vec<u8>,
+) -> Result<(), IndexError> {
     let start = out.len();
     let packed = pack_codes(codes);
     let threshold = packed.len() - packed.len() / BLOCK_SAVING;
+    let mut best_tag = BLOCK_RAW;
+    let mut best_payload: Option<Vec<u8>> = None;
+    let mut best_len = threshold;
     if has_repeats(codes) {
         let frame = zstd_compress(codes, BLOCK_LEVEL)?;
-        if frame.len() < threshold {
-            out.extend_from_slice(&frame);
-            out.push(BLOCK_CODES);
-            let crc = crc32fast::hash(&out[start..]);
-            out.extend_from_slice(&crc.to_le_bytes());
-            return Ok(());
+        if frame.len() < best_len {
+            best_len = frame.len();
+            best_tag = BLOCK_CODES;
+            best_payload = Some(frame);
         }
     }
-    out.extend_from_slice(&packed);
-    out.push(BLOCK_RAW);
+    if let Some(shared) = model {
+        if codes.len() >= 128 {
+            let mut buf = Vec::with_capacity(packed.len());
+            shared.encode_codes(codes, &mut buf);
+            if buf.len() < best_len {
+                best_tag = BLOCK_MODEL;
+                best_payload = Some(buf);
+            }
+        }
+    } else if codes.len() >= 4_096 {
+        let hdr = 1 + 3 * 64;
+        if let Some(inline) = MarkovModel::train_codes([codes], 3, hdr) {
+            let mut buf = inline.to_bytes();
+            inline.encode_codes(codes, &mut buf);
+            if buf.len() < best_len {
+                best_tag = BLOCK_MARKOV;
+                best_payload = Some(buf);
+            }
+        }
+    }
+    match best_payload {
+        Some(payload) => {
+            out.extend_from_slice(&payload);
+            out.push(best_tag);
+        }
+        None => {
+            out.extend_from_slice(&packed);
+            out.push(BLOCK_RAW);
+        }
+    }
     let crc = crc32fast::hash(&out[start..]);
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(())
@@ -369,19 +788,45 @@ pub(crate) fn encode_tile(codes: &[u8], out: &mut Vec<u8>) -> Result<(), IndexEr
 
 /// The packed bytes of a stored tile of `bases` bases after checking its CRC-32.
 pub(crate) fn decode_tile(stored: &[u8], bases: usize) -> Result<Cow<'_, [u8]>, IndexError> {
-    let tag = stored.len().checked_sub(5).map(|at| stored[at]);
-    if tag != Some(BLOCK_CODES) {
-        return decode_block(stored, bases.div_ceil(4));
-    }
-    let (body, crc) = stored.split_at(stored.len() - 4);
+    decode_tile_model(stored, bases, None)
+}
+
+/// As `decode_tile`, supplying the enclosing pack's shared `model` for `BLOCK_MODEL` tiles.
+pub(crate) fn decode_tile_model<'a>(
+    stored: &'a [u8],
+    bases: usize,
+    model: Option<&MarkovModel>,
+) -> Result<Cow<'a, [u8]>, IndexError> {
+    let damaged = || IndexError::Checksum("stored block".into());
+    let (body, crc) = stored.split_at(stored.len().checked_sub(4).ok_or_else(damaged)?);
     if u32_at(crc, 0) != Some(crc32fast::hash(body)) {
-        return Err(IndexError::Checksum("stored block".into()));
+        return Err(damaged());
     }
-    let codes = zstd_decompress(&body[..body.len() - 1], bases)?;
-    if codes.len() != bases || codes.iter().any(|&code| code > 3) {
-        return Err(IndexError::format("stored block"));
+    let wrong = || IndexError::format("stored block");
+    let (&tag, payload) = body.split_last().ok_or_else(wrong)?;
+    let limit = bases.div_ceil(4);
+    match tag {
+        BLOCK_RAW if payload.len() <= limit => Ok(payload.into()),
+        BLOCK_ZSTD => zstd_decompress(payload, limit).map(Into::into),
+        BLOCK_CODES => {
+            let codes = zstd_decompress(payload, bases)?;
+            if codes.len() != bases || codes.iter().any(|&code| code > 3) {
+                return Err(wrong());
+            }
+            Ok(pack_codes(&codes).into())
+        }
+        BLOCK_MARKOV => {
+            let (inline, used) = MarkovModel::from_bytes(payload)?;
+            inline
+                .decode_packed(&payload[used..], bases)
+                .map(Into::into)
+        }
+        BLOCK_MODEL => {
+            let shared = model.ok_or_else(wrong)?;
+            shared.decode_packed(payload, bases).map(Into::into)
+        }
+        _ => Err(wrong()),
     }
-    Ok(pack_codes(&codes).into())
 }
 
 /// Packs codes four per byte, the first lowest, as packed sequences do.
