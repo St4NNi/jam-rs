@@ -1248,6 +1248,11 @@ fn visit_chunk(
         }
         let mut buckets: Vec<u32> = part_chunk.iter().map(|(seed, _)| seed.bucket).collect();
         buckets.dedup();
+        let mut places: Vec<(u32, u32)> = part_chunk
+            .iter()
+            .map(|(seed, _)| (seed.bucket, seed.place))
+            .collect();
+        places.dedup();
         let mut next = 0;
         let mut visit = |bucket: u32, part: crate::index::LocatorBucket<'_>| {
             while let Some(&(stored, seed)) =
@@ -1298,9 +1303,9 @@ fn visit_chunk(
             Ok(())
         };
         if overflow {
-            seed_file.read_overflow_locator_buckets_prehinted(&buckets, &mut visit)?;
+            seed_file.read_overflow_places(&buckets, &places, &mut visit)?;
         } else {
-            seed_file.read_locator_buckets_prehinted(&buckets, &mut visit)?;
+            seed_file.read_locator_places(&buckets, &places, &mut visit)?;
         }
     }
     Ok(lookups)

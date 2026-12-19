@@ -1948,6 +1948,7 @@ impl SeedFile {
 
     /// Like `read_locator_buckets`, skipping duplicate per-chunk `will_need_ranges` hints when
     /// the caller already prefetched the batch via `will_need_locator_buckets`.
+    #[cfg(test)]
     pub(crate) fn read_locator_buckets_prehinted(
         &self,
         buckets: &[u32],
@@ -1956,9 +1957,8 @@ impl SeedFile {
         self.read_locators(buckets, None, false, visit)
     }
 
-    /// Like `read_locator_buckets_prehinted`, where a remote file reads only the posting blocks
-    /// that the seeds at `places`, as (bucket, place) ascending by bucket, name.
-    #[allow(dead_code, reason = "for sparse lookups of stage 2")]
+    /// Like `read_locator_buckets`, skipping duplicate per-chunk hints and reading only the
+    /// posting blocks that the seeds at `places`, as (bucket, place) ascending by bucket, name.
     pub(crate) fn read_locator_places(
         &self,
         buckets: &[u32],
@@ -2085,18 +2085,7 @@ impl SeedFile {
         self.read_overflow_locators(buckets, None, true, visit)
     }
 
-    /// Like `read_overflow_locator_buckets`, skipping duplicate per-chunk `will_need_ranges`
-    /// hints when the caller already prefetched the batch via `will_need_locator_buckets`.
-    pub(crate) fn read_overflow_locator_buckets_prehinted(
-        &self,
-        buckets: &[u32],
-        visit: impl FnMut(u32, LocatorBucket<'_>) -> Result<(), IndexError>,
-    ) -> Result<(), IndexError> {
-        self.read_overflow_locators(buckets, None, false, visit)
-    }
-
     /// `read_locator_places` of the overflow tier.
-    #[allow(dead_code, reason = "for sparse lookups of stage 2")]
     pub(crate) fn read_overflow_places(
         &self,
         buckets: &[u32],
